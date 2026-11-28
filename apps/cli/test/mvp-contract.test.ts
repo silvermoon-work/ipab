@@ -66,6 +66,13 @@ describe(
       ).toThrow("Malformed");
     });
     it("keeps force options before exec's App boundary and parses swarm management/search", () => {
+      expect(parse(["swarm", "status", "work", "--local"]).options).toEqual({
+        local: true,
+      });
+      expect(() => parse(["swarm", "status", "--local", "--local"])).toThrow(
+        "Duplicate",
+      );
+      expect(help("swarm status")).toContain("--local");
       const opaque = `--${"A".repeat(41)}`;
       expect(parse(["swarm", "exclude", opaque, "--yes"]).positional).toEqual([
         opaque,

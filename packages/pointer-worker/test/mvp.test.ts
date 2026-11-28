@@ -430,7 +430,7 @@ test(
         ownerFingerprint: string;
         owner: string;
         peerId: string;
-      }>(await cli("a", ["swarm", "status", "work"]));
+      }>(await cli("a", ["swarm", "status", "work", "--local"]));
       expect(ownerStatus.ownerFingerprint).toBe(setup.fingerprint);
       console.log("Device setup and CLI-owned detached node ready.");
       // Reuse only the installed executable on this physical test device, not
@@ -476,7 +476,7 @@ test(
       expect(await readFile(join(work, "request-again.json"), "utf8")).toBe(
         exactRequest,
       );
-      await cli("b", ["swarm", "status", "work"], 1);
+      await cli("b", ["swarm", "status", "work", "--local"], 1);
       const approval = await cli("a", [
         "swarm",
         "approve",
@@ -514,7 +514,7 @@ test(
         "--snapshot",
       ]);
       const memberStatus = json<{ peerId: string }>(
-        await cli("b", ["swarm", "status", "work"]),
+        await cli("b", ["swarm", "status", "work", "--local"]),
       );
       await cli("b", ["swarm", "update", "work", "--name", "NotOwner"], 1);
       await cli("a", ["swarm", "update", "work", "--name", "Renamed"]);
@@ -581,6 +581,7 @@ test(
               "swarm",
               "status",
               "work",
+              "--local",
             ],
             {
               env: {
@@ -615,7 +616,7 @@ test(
         requestC,
       ]);
       await cli("a", ["swarm", "approve", requestC, "--yes"]);
-      await cli("c", ["swarm", "status", "work"]);
+      await cli("c", ["swarm", "status", "work", "--local"]);
       const c = (await nodeRecords(states[2]!))[0]!;
       await shutdownOwned(c);
       const secondUrl = json<{ configUrl: string }>(
@@ -780,7 +781,7 @@ test(
       ]);
       await cli("b", ["--swarm", "work", "search", "new", "--force"], 1);
       const returnedC = json<{ epoch: number; peerId: string }>(
-        await cli("c", ["swarm", "status", "work"]),
+        await cli("c", ["swarm", "status", "work", "--local"]),
       );
       expect(returnedC.epoch).toBe(2);
       expect(returnedC.peerId).toBe(c.peerId);
@@ -806,7 +807,7 @@ test(
       ]);
       // Explicit reapproval of the same old non-expiring Request is allowed.
       await cli("a", ["swarm", "approve", requestFile, "--yes", "--again"]);
-      await cli("b", ["swarm", "status", "work"]);
+      await cli("b", ["swarm", "status", "work", "--local"]);
       expect((await nodeRecords(states[1]!))[0]!.epoch).toBe(2);
       console.log(
         `Kubo ${"0.43.2"}: A->B ${first.cid}, B->A ${second.cid}; both receiver refs/local inventory misses verified before fetch; separate 2 Scope repos/PeerIDs/keys/ports; CLI child exit retained daemon; uncached last pre-freeze publication preserved; interruption resumed to epoch 2, old HEAD/profile 410, old Request reapproved.`,

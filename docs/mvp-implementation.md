@@ -193,11 +193,15 @@ ipab config reset swarm.cacheTtl
 reuse. `swarm.forceRefresh` defaults to false. Their environment overrides are
 `IPAB_SWARM_CACHE_TTL` and `IPAB_SWARM_FORCE_REFRESH`. Failed refreshes do not
 extend cache lifetime or fall back to stale data. Malformed cache data fails
-explicitly and can be replaced with `--force`. `swarm status` always
-authenticates and refreshes, updating the cache. Creation/join populate the
-cache; a named publication invalidates it before attempting the remote write,
-including unknown write outcomes. Publication CAS baselines and membership
-authorization never use cached HEAD.
+explicitly and can be replaced with `--force`. Default `swarm status` reads
+public configuration, Scope and HEAD online and verifies State content, without
+updating the account-specific cache or loading local identity when content is
+available. `swarm status --local` preserves membership/node diagnostics and
+refreshes that cache. Missing State content may require the registered Swarm's
+private source; this is reported explicitly. Creation/join populate the cache; a
+named publication invalidates it before attempting the remote write, including
+unknown write outcomes. Publication CAS baselines and membership authorization
+never use cached HEAD.
 
 ### Update shared swarm information
 

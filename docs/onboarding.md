@@ -54,30 +54,43 @@ verifies exact Request/Owner/identity/resource bindings, decrypts, configures
 its private Kubo node and continues:
 
 ```sh
-ipab swarm status work
+ipab swarm status work --local
 ipab get ipab://work/notes/hello
 ipab --swarm work publish CONTENT_CID --name notes/new --snapshot
 ipab swarm profile work --name Wei
 ipab swarm profile work --address /ip4/192.168.1.12/tcp/PORT/p2p/PEER_ID
 ```
 
-Status groups organization details, identity, local addresses and content, with
-each full address on its own line and `(none)` for an empty description.
-`--json swarm status` retains its structured fields without display
-placeholders. The HEAD is the publication root; the Content CID identifies the
-HEAD value. Status shows the device's actual addresses and PeerID. IPv4 TCP
-LAN/VPN addresses must end in the approved PeerID; several addresses still
-represent one member. Initial addresses are detected from private IPv4
-interfaces and loopback. Use `swarm profile --address` to replace the advertised
-list where routing needs explicit configuration. Address updates do not rebind
-node identity. Owner alone changes organization name/description using
-`swarm update`. Members may share display names.
+Default `swarm status` reads public configuration, the immutable Scope Owner and
+HEAD online, and verifies the publication and State from the content Store. It
+does not load HOME identity, check local membership, fetch member profiles or
+activate a node when content is already available. It does not read the saved
+creation API key or update the account-specific HEAD cache. A missing local
+block may trigger the registered Swarm's private content source, with an
+explicit diagnostic; unregistered URLs and corrupt content do not trigger node
+activation.
 
-Status still refreshes configuration and HEAD online, checks local credentials,
-connects the managed node and verifies the Names snapshot. Related Windows ACL
-checks are batched, without caching permission decisions across commands. Member
-profiles are fetched concurrently within the 16-member limit; all reads settle
-and every profile is validated before node activation.
+Use `swarm status work --local` for the original full local diagnostic: validate
+membership, detect interrupted Owner switches, connect the managed node and
+update the account-specific HEAD cache. Related Windows ACL checks are batched
+without caching permission decisions across commands. Member profiles are
+fetched concurrently within the 16-member limit; all reads settle before node
+activation. Successful default status is not proof of local membership or a
+completed Owner switch.
+
+Status groups organization details, Owner fingerprint and content, with `(none)`
+for an empty description. `--local` additionally shows the device's actual
+PeerID and each full local address on its own line. JSON retains shared fields
+`configUrl`, `owner`, `ownerFingerprint`, `epoch`, `root`, `valueCid` and
+`properties`; `peerId` and `addresses` are returned only with `--local`, even if
+the default query needed private content. The HEAD is the publication root; the
+Content CID identifies the HEAD value. IPv4 TCP LAN/VPN addresses must end in
+the approved PeerID; several addresses still represent one member. Initial
+addresses are detected from private IPv4 interfaces and loopback. Use
+`swarm profile --address` to replace the advertised list where routing needs
+explicit configuration. Address updates do not rebind node identity. Owner alone
+changes organization name/description using `swarm update`. Members may share
+display names.
 
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well
 as HEAD. `ipab://ALIAS/path` selects its own Swarm, while `ipab:///path` uses

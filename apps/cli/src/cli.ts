@@ -43,6 +43,7 @@ import {
   verifiedRequest,
   membershipRequestSummary,
   swarmHeader,
+  sharedSwarmStatus,
   addSwarm,
   updateSwarm,
   searchNames,
@@ -246,10 +247,18 @@ const commandHelp: Record<
     ],
   },
   "swarm status": {
-    summary: "Authenticate the current swarm HEAD",
-    examples: ["ipab swarm status", "ipab swarm status work"],
+    summary: "Read the current shared Swarm state",
+    options: [
+      "--local  Also authenticate local membership, connect the node and diagnose interrupted Owner operations.",
+    ],
+    examples: [
+      "ipab swarm status",
+      "ipab swarm status work",
+      "ipab swarm status work --local",
+    ],
     notes: [
-      "Always authenticate and refresh HEAD; update the local header cache.",
+      "Always read public configuration, Scope and HEAD, and verify the State. Local content needs no HOME identity or node activation.",
+      "Missing local content may require the registered Swarm's private source. --local preserves the full local diagnostic and header-cache update.",
     ],
   },
   "swarm list": {
@@ -954,15 +963,17 @@ export function parse(argv: readonly string[]): Parsed {
                 ? ["current", "force", "no-force"]
                 : result.path === "swarm approve"
                   ? ["yes", "again"]
-                  : result.path === "swarm exclude"
-                    ? ["yes"]
-                    : result.path === "register set"
-                      ? ["replace"]
-                      : result.path === "history remove"
-                        ? ["yes"]
-                        : result.path === "open"
-                          ? ["log", "raw", "force", "no-force"]
-                          : [];
+                  : result.path === "swarm status"
+                    ? ["local"]
+                    : result.path === "swarm exclude"
+                      ? ["yes"]
+                      : result.path === "register set"
+                        ? ["replace"]
+                        : result.path === "history remove"
+                          ? ["yes"]
+                          : result.path === "open"
+                            ? ["log", "raw", "force", "no-force"]
+                            : [];
   const values =
     result.path === "swarm create"
       ? ["service", "resume", "name", "description", "alias"]
@@ -1199,7 +1210,10 @@ async function performCli(
       return 0;
     }
     const items = effectiveConfig(
-      state.config(),
+      state.config({
+        includeSecrets:
+          parsed.path !== "swarm status" || Boolean(parsed.options.local),
+      }),
       parsed.flags,
       env,
       (reference) => state!.resolveSwarm(reference),
@@ -1445,16 +1459,24 @@ async function performCli(
             syntax(
               "swarm status requires a configuration URL or swarm.default.",
             );
-          const { head, config } = await swarmHeader(context, cid, true);
+          const local = Boolean(parsed.options.local);
+          const { head, config } = local
+            ? await swarmHeader(context, cid, true)
+            : await sharedSwarmStatus(context, cid);
+          const fingerprint = await keyId(config.owner);
           store = context.store;
           emit(
             {
               configUrl: cid,
               owner: config.owner,
-              ownerFingerprint: await keyId(config.owner),
+              ownerFingerprint: fingerprint,
               epoch: config.epoch,
-              peerId: context.node!.peerId,
-              addresses: context.node!.addresses,
+              ...(local
+                ? {
+                    peerId: context.node!.peerId,
+                    addresses: context.node!.addresses,
+                  }
+                : {}),
               root: head.root,
               valueCid: head.cid,
               properties: {
@@ -1471,14 +1493,18 @@ async function performCli(
               "",
               "Identity",
               "  Owner fingerprint:",
-              `    ${await keyId(config.owner)}`,
-              "  PeerID:",
-              `    ${context.node!.peerId}`,
-              "",
-              "Local addresses",
-              ...context.node!.addresses.map(
-                (address) => `  ${printable(address)}`,
-              ),
+              `    ${fingerprint}`,
+              ...(local
+                ? [
+                    "  PeerID:",
+                    `    ${context.node!.peerId}`,
+                    "",
+                    "Local addresses",
+                    ...context.node!.addresses.map(
+                      (address) => `  ${printable(address)}`,
+                    ),
+                  ]
+                : []),
               "",
               "Content",
               "  HEAD (publication root):",

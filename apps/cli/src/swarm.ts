@@ -11,7 +11,7 @@ import {
   memoryTree,
   streamChunks,
 } from "@ipab/bundle-builder";
-import type { IpfsStore } from "@ipab/ipfs-store";
+import { ContentError, type IpfsStore } from "@ipab/ipfs-store";
 import {
   ScopeClient,
   ScopeApiError,
@@ -829,6 +829,38 @@ export interface SwarmHeader {
   config: Organization;
   source: "cache" | "network";
   verifiedAt: string;
+}
+export async function sharedSwarmStatus(
+  context: SwarmContext,
+  configUrl: string,
+): Promise<SwarmHeader> {
+  const { config } = await fetchConfig(context, configUrl);
+  const c = coordinates(configUrl);
+  const head = headValue(
+    await client(context, c.service).read(c.scopeId, config.headId),
+  );
+  let snapshot: Snapshot;
+  try {
+    snapshot = await readSnapshot(context.store, head.root);
+  } catch (cause) {
+    if (!(cause instanceof ContentError) || cause.code !== "missing_block")
+      throw cause;
+    const registered = withState(context, (state) =>
+      state.swarms().some((entry) => entry.cid === configUrl),
+    );
+    if (!registered) throw cause;
+    context.diagnostic?.(
+      "Shared State is missing locally; connecting the registered Swarm content source.",
+    );
+    return swarmHeader(context, configUrl, true);
+  }
+  return {
+    head,
+    snapshot,
+    config,
+    source: "network",
+    verifiedAt: new Date().toISOString(),
+  };
 }
 export async function swarmHeader(
   context: SwarmContext,

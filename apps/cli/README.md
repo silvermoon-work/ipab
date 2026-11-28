@@ -60,3 +60,10 @@ Owner uses `swarm update` for organization information and `swarm exclude` /
 `swarm resume` for irreversible, resumable member removal. Members change only
 their own public profile using `swarm profile`. HEAD uses content-CID CAS, not a
 history revision.
+
+`swarm status` reads public configuration, Scope, HEAD and verified State
+content. Available content needs no HOME identity or managed node; missing
+content may activate the registered Swarm's private source, with an explicit
+diagnostic. Use `swarm status --local` for membership/Owner-interruption checks,
+node connection, account-specific HEAD-cache updates and local PeerID/addresses.
+Default JSON omits `peerId` and `addresses`; `--local` retains those fields.

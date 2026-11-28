@@ -103,6 +103,11 @@ ipab get ipab:///apps/hello
 `swarm use` 不需要设置环境变量；`swarm remove work` 只移除本机登记，
 不删除证书、内容或远程成员资格。
 `swarm update` 只有 Owner 可修改公开组织名称和描述；成员只能改自己的资料。
+`swarm status work` 默认查询公开配置、Scope、HEAD 并验证 State；内容已可获取时
+不读取本机身份或启动节点，也不更新账号级 HEAD 缓存。内容缺失时才按需接入已登记
+Swarm 的私网源，并明确提示。查看本机 PeerID、地址、成员授权及 Owner 操作中断，
+使用 `swarm status work --local`；JSON 的 `peerId`／`addresses`
+也仅在此模式返回。
 所有存活 Variable 均公开读，只鉴权写，Owner 证书准确绑定 HEAD／本人资料 ID，
 不设过期。HEAD 用内容 CID CAS（允许 ABA），不是历史 revision。
 Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员：

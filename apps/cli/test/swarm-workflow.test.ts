@@ -10,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { IpfsStore } from "@ipab/ipfs-store";
+import { ContentError, IpfsStore } from "@ipab/ipfs-store";
 import {
   generateKeyPair,
   signEd25519,
@@ -43,6 +43,7 @@ import {
   resumeRemoval,
   searchNames,
   swarmHeader,
+  sharedSwarmStatus,
   updateProfile,
   updateSwarm,
   type SwarmContext,
@@ -117,6 +118,9 @@ vi.mock("../src/state.js", () => ({
     }
     resolveSwarm(value: string) {
       return this.aliases.get(value) ?? value;
+    }
+    swarms() {
+      return [...this.aliases].map(([alias, cid]) => ({ alias, cid }));
     }
     swarmHeader(account: string, url: string) {
       return this.headers.get(`${account}:${url}`);
@@ -298,6 +302,66 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     config().value = value as Variable["value"];
     config().cid = await valueCid(value);
   }
+  it("reads shared config, Scope, HEAD and cached State without identity, credentials, profiles or node activation", async () => {
+    const fetcher = vi.fn(owner.fetch);
+    owner.fetch = fetcher;
+    delete owner.identity;
+    delete owner.node;
+    ports.identities.delete("owner");
+    await rm(credentials(owner), { recursive: true, force: true });
+    ports.start.mockClear();
+    const header = await sharedSwarmStatus(owner, url);
+    expect(header.config.name).toBe("Organization");
+    expect(header.snapshot).toEqual({ v: 2, names: {} });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    for (const [input, init] of fetcher.mock.calls) {
+      const request = new Request(input, init);
+      expect(request.method).toBe("GET");
+      expect(request.headers.has("x-ipab-subject")).toBe(false);
+      expect(request.headers.has("authorization")).toBe(false);
+    }
+    expect(ports.start).not.toHaveBeenCalled();
+    expect(owner.node).toBeUndefined();
+  });
+  it("connects a registered Swarm only on a missing State block and reports the extra work", async () => {
+    const diagnostic = vi.fn<(text: string) => void>();
+    owner.diagnostic = diagnostic;
+    ports.start.mockClear();
+    vi.spyOn(store.block, "get").mockRejectedValueOnce(
+      new ContentError("missing_block", "missing State"),
+    );
+    const header = await sharedSwarmStatus(owner, url);
+    expect(header.snapshot.v).toBe(2);
+    expect(ports.start).toHaveBeenCalledOnce();
+    expect(diagnostic).toHaveBeenCalledWith(
+      "Shared State is missing locally; connecting the registered Swarm content source.",
+    );
+  });
+  it.each([
+    new ContentError("capacity_exceeded", "oversized State"),
+    new Error("corrupt block"),
+  ])(
+    "does not activate a node or hide non-missing content failures (%s)",
+    async (failure) => {
+      ports.start.mockClear();
+      vi.spyOn(store.block, "get").mockRejectedValueOnce(failure);
+      await expect(sharedSwarmStatus(owner, url)).rejects.toBe(failure);
+      expect(ports.start).not.toHaveBeenCalled();
+    },
+  );
+  it("does not use private credentials for unregistered Swarms and validates the public Scope Owner", async () => {
+    owner.state = new State(owner.stateDir);
+    const missing = new ContentError("missing_block", "missing State");
+    vi.spyOn(store.block, "get").mockRejectedValueOnce(missing);
+    ports.start.mockClear();
+    await expect(sharedSwarmStatus(owner, url)).rejects.toBe(missing);
+    expect(ports.start).not.toHaveBeenCalled();
+    scopeOwner = ports.identities.get("member")!.publicKey;
+    await expect(sharedSwarmStatus(owner, url)).rejects.toThrow(
+      "immutable Scope trust root",
+    );
+    expect(ports.start).not.toHaveBeenCalled();
+  });
   it.each([false, true])(
     "reads member profiles concurrently and waits for all reads before activation or failure (failure=%s)",
     async (rejectProfile) => {

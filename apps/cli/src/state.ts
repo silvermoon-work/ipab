@@ -180,8 +180,16 @@ export class State {
       throw error;
     }
   }
-  config(): Partial<Record<ConfigKey, ConfigValue>> {
-    const entries = this.db.prepare("SELECT key,value FROM config").all();
+  config({ includeSecrets = true }: { includeSecrets?: boolean } = {}): Partial<
+    Record<ConfigKey, ConfigValue>
+  > {
+    const entries = this.db
+      .prepare(
+        includeSecrets
+          ? "SELECT key,value FROM config"
+          : "SELECT key,value FROM config WHERE key != 'pointers.apiKey'",
+      )
+      .all();
     if (
       entries.some(
         (row) => row.key === "pointers.apiKey" && row.value !== "null",

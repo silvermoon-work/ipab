@@ -11,7 +11,11 @@ import {
   importPrivateKeyPkcs8,
   signEd25519,
 } from "@ipab/bundle/pointer/crypto";
-import { issueScopeCertificate, uniqueId } from "@ipab/bundle/pointer/scope";
+import {
+  issueScopeCertificate,
+  uniqueId,
+  uniqueResourceId,
+} from "@ipab/bundle/pointer/scope";
 import {
   canonicalSwarmUrl,
   formalName,
@@ -44,8 +48,8 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       v: 1 as const,
       id: uniqueId(),
       requestedAt: "1995-01-01T00:00:00.000Z",
-      configUrl: `https://service.example/v1/${"A".repeat(43)}/${"B".repeat(43)}`,
-      scopeId: "A".repeat(43),
+      configUrl: `https://service.example/v1/${"a".repeat(16)}/${"b".repeat(16)}`,
+      scopeId: "a".repeat(16),
       owner: owner.publicRaw,
       name: "Member\nfake prompt",
       member: member.publicRaw,
@@ -197,7 +201,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     }
   });
   it("accepts configuration URLs and encoded cross-device references without lowercasing identity", () => {
-    const url = `https://service.example/v1/${uniqueId()}/${uniqueId()}`;
+    const url = `https://service.example/v1/${uniqueResourceId()}/${uniqueResourceId()}`;
     expect(canonicalSwarmUrl(url)).toBe(url);
     expect(
       parseNameReference(
@@ -237,13 +241,13 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       encryption = encryptionIdentity();
     const binding: EnvelopeBinding = {
       configUrl: "https://service.example/v1/scope/config",
-      scopeId: uniqueId(),
+      scopeId: uniqueResourceId(),
       owner: owner.publicRaw,
       member: member.publicRaw,
       requestId: uniqueId(),
       peerId: peerId(member.publicRaw),
-      profileId: uniqueId(),
-      headId: uniqueId(),
+      profileId: uniqueResourceId(),
+      headId: uniqueResourceId(),
       epoch: 1,
       encryptionKey: encryption.publicKey,
     };
@@ -267,14 +271,14 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     for (const changes of [
       { requestId: uniqueId() },
       { epoch: 2 },
-      { profileId: uniqueId() },
-      { headId: uniqueId() },
+      { profileId: uniqueResourceId() },
+      { headId: uniqueResourceId() },
       { owner: member.publicRaw },
       { member: owner.publicRaw },
       { peerId: "another" },
       { encryptionKey: encryptionIdentity().publicKey },
       { configUrl: "https://other.example" },
-      { scopeId: uniqueId() },
+      { scopeId: uniqueResourceId() },
     ])
       await expect(
         openApproval(envelope, { ...binding, ...changes }, encryption),

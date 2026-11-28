@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { scopeSigningMessage, uniqueId } from "@ipab/bundle/pointer/scope";
+import {
+  scopeSigningMessage,
+  uniqueId,
+  uniqueResourceId,
+} from "@ipab/bundle/pointer/scope";
 import { signEd25519, sha256Hex } from "../src/crypto.ts";
 import { ScopeObject, type ScopeWire } from "../src/scope-object.ts";
 import {
@@ -107,14 +111,14 @@ describe(
       ).toBe(401);
       expect(
         (
-          await service.fetch(`${SERVICE}/v1/${uniqueId()}`, {
+          await service.fetch(`${SERVICE}/v1/${uniqueResourceId()}`, {
             headers: { "x-ipab-certificate": "x".repeat(8193) },
           })
         ).status,
       ).toBe(413);
       expect(
         (
-          await service.fetch(`${SERVICE}/v1/${uniqueId()}`, {
+          await service.fetch(`${SERVICE}/v1/${uniqueResourceId()}`, {
             headers: { arbitrary: "x".repeat(16385) },
           })
         ).status,
@@ -214,7 +218,13 @@ describe(
         ),
       ).toMatchObject({ error: { status: 404 } });
       await expect(
-        w.client.write(w.scope.id, uniqueId(), {}, w.variable.cid, uniqueId()),
+        w.client.write(
+          w.scope.id,
+          uniqueResourceId(),
+          {},
+          w.variable.cid,
+          uniqueId(),
+        ),
       ).rejects.toMatchObject({ status: 404 });
       const missingCas = await ownerWire(w, "PUT", '{"value":null}');
       expect(
@@ -236,9 +246,7 @@ describe("Scope durable capacity and recovery", { tags: ["mock"] }, () => {
   it("recovers the same allocation after an ambiguous registry commit and rejects a changed creation intent", async () => {
     const w = await scopeWorld(),
       key = uniqueId();
-    const registry = w.service.stores.get(
-      `scope-registry:${w.owner.publicRaw}`,
-    )!;
+    const registry = w.service.stores.get("scope-registry:resource-ids-v1")!;
     registry.failAfterCommit = true;
     await expect(w.client.createScope(key)).rejects.toMatchObject({
       status: 500,
@@ -261,7 +269,7 @@ describe("Scope durable capacity and recovery", { tags: ["mock"] }, () => {
       status: 500,
     });
     registry.failBeforeCommit = false;
-    await registry.put("count", 4096);
+    await registry.put(`count:${w.owner.publicRaw}`, 4096);
     await expect(w.client.createScope(uniqueId())).rejects.toMatchObject({
       status: 429,
       code: "owner_capacity",

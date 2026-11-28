@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { uniqueId } from "@ipab/bundle/pointer/scope";
+import { uniqueResourceId } from "@ipab/bundle/pointer/scope";
 import { sha256Hex } from "./crypto.ts";
 import { consumeNonce } from "./state.ts";
 import { apiFailure, ServiceError, type ApiFailure } from "./protocol.ts";
@@ -10,7 +10,7 @@ export class ScopeRegistry extends DurableObject<Env> {
     owner: string,
     auth: ScopeAuth,
   ): Promise<{ id: string; owner: string } | ApiFailure> {
-    const key = `creation:${await sha256Hex(auth.key)}`;
+    const key = `creation:${owner}:${await sha256Hex(auth.key)}`;
     try {
       return await this.ctx.storage.transaction(async (txn) => {
         const nonces = consumeNonce(
@@ -34,16 +34,21 @@ export class ScopeRegistry extends DurableObject<Env> {
               );
             return { id: prior.id, owner };
           }
-          const count = (await txn.get<number>("count")) ?? 0;
+          const countKey = `count:${owner}`;
+          const count = (await txn.get<number>(countKey)) ?? 0;
           if (count >= 4096)
             throw new ServiceError(
               429,
               "owner_capacity",
               "owner scope allocation limit reached",
             );
-          const id = uniqueId();
+          let id: string;
+          do {
+            id = uniqueResourceId();
+          } while (await txn.get(`scope:${id}`));
+          await txn.put(`scope:${id}`, owner);
           await txn.put(key, { fingerprint: auth.fingerprint, id, owner });
-          await txn.put("count", count + 1);
+          await txn.put(countKey, count + 1);
           return { id, owner };
         } catch (cause) {
           if (cause instanceof ServiceError) return apiFailure(cause);

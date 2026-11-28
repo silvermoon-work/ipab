@@ -12,7 +12,7 @@ describe(
   { tags: ["unit"] },
   () => {
     const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    const url = `https://pointer.example/v1/${"A".repeat(43)}/${"B".repeat(43)}`;
+    const url = `https://pointer.example/v1/${"a".repeat(16)}/${"b".repeat(16)}`;
     it("parses explicit shared references/raw modes without leaking exec flags to the host", () => {
       expect(
         parse(["--swarm", cid, "exec", "ipab:///apps/hello", "--raw"])

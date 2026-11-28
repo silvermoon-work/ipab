@@ -28,7 +28,7 @@ import {
   scopeCertificateMessage,
   scopeSigningMessage,
   issueScopeCertificate,
-  uniqueId,
+  uniqueResourceId,
   valueCid,
   verifyScopeCertificate,
 } from "@ipab/bundle/pointer/scope";
@@ -140,8 +140,8 @@ describe(
     it("does not grant wildcard or read/management capabilities", async () => {
       const owner = await generateKeyPair(),
         member = await generateKeyPair(),
-        scopeId = uniqueId(),
-        id = uniqueId();
+        scopeId = uniqueResourceId(),
+        id = uniqueResourceId();
       const cert = await issueScopeCertificate(
         {
           v: 1,
@@ -166,8 +166,8 @@ describe(
     it("rejects subject impersonation under a valid certificate", async () => {
       const owner = await generateKeyPair(),
         member = await generateKeyPair(),
-        scopeId = uniqueId(),
-        id = uniqueId();
+        scopeId = uniqueResourceId(),
+        id = uniqueResourceId();
       const cert = await issueScopeCertificate(
         {
           v: 1,
@@ -192,8 +192,8 @@ describe(
     it("allows exactly granted IDs, never lexical prefix containment", async () => {
       const owner = await generateKeyPair(),
         member = await generateKeyPair(),
-        scopeId = uniqueId(),
-        id = uniqueId();
+        scopeId = uniqueResourceId(),
+        id = uniqueResourceId();
       const cert = await issueScopeCertificate(
         {
           v: 1,

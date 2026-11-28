@@ -4,7 +4,6 @@ import { create as digest } from "multiformats/hashes/digest";
 import {
   canonicalService,
   isCanonicalPublicKey,
-  POINTER_ID_PATTERN,
   ServiceError,
 } from "./protocol.js";
 import {
@@ -53,6 +52,11 @@ export interface ScopeProof {
   subject: string;
 }
 export const uniqueId = (): string => toBase64Url(randomBytes(32));
+export const RESOURCE_ID_PATTERN = /^[a-f0-9]{16}$/;
+export const uniqueResourceId = (): string =>
+  Array.from(randomBytes(8), (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
 export function scopeSigningMessage(proof: ScopeProof): string {
   return JSON.stringify([
     "IPAB-SCOPE/1",
@@ -132,7 +136,7 @@ export function parseScopeCertificate(certificate: unknown): ScopeCertificate {
     b.v !== 1 ||
     typeof b.service !== "string" ||
     typeof b.scopeId !== "string" ||
-    !POINTER_ID_PATTERN.test(b.scopeId) ||
+    !RESOURCE_ID_PATTERN.test(b.scopeId) ||
     !isCanonicalPublicKey(b.subject) ||
     !Array.isArray(b.write) ||
     b.write.length < 1 ||
@@ -145,7 +149,7 @@ export function parseScopeCertificate(certificate: unknown): ScopeCertificate {
   for (const id of b.write) {
     if (
       typeof id !== "string" ||
-      !POINTER_ID_PATTERN.test(id) ||
+      !RESOURCE_ID_PATTERN.test(id) ||
       write.includes(id)
     )
       throw invalid();
@@ -267,7 +271,7 @@ export class ScopeClient {
     } = {},
   ): Promise<T> {
     for (const id of [scopeId, variableId])
-      if (id && !POINTER_ID_PATTERN.test(id))
+      if (id && !RESOURCE_ID_PATTERN.test(id))
         throw new Error("invalid Unique ID");
     const path = scopeId
       ? `/v1/${scopeId}${variableId ? `/${variableId}` : ""}${options.action ? `/${options.action}` : ""}`

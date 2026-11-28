@@ -16,7 +16,12 @@ import {
   signEd25519,
   type KeyPair,
 } from "@ipab/bundle/pointer/crypto";
-import { uniqueId, valueCid, type Variable } from "@ipab/bundle/pointer/scope";
+import {
+  uniqueId,
+  uniqueResourceId,
+  valueCid,
+  type Variable,
+} from "@ipab/bundle/pointer/scope";
 import type * as IdentityModule from "../src/identity.js";
 import type * as KuboModule from "../src/kubo.js";
 import type * as ProviderModule from "../src/content-provider.js";
@@ -165,7 +170,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       if (fault) return fault;
       const parts = new URL(request.url).pathname.split("/").filter(Boolean);
       if (parts[1] === "scopes") {
-        const id = uniqueId();
+        const id = uniqueResourceId();
         scopeOwner = request.headers.get("x-ipab-subject")!;
         return Response.json({ id, owner: scopeOwner }, { status: 201 });
       }
@@ -173,7 +178,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         return Response.json({ owner: scopeOwner });
       if (parts.length === 2 && request.method === "POST") {
         const data = (await request.json()) as { value: unknown },
-          id = uniqueId();
+          id = uniqueResourceId();
         const resource: Resource = {
           id,
           value: data.value as Variable["value"],
@@ -487,7 +492,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       if (request.method === "PUT" && !rejected) {
         rejected = true;
         const data = config().value as Record<string, unknown>;
-        data.headId = uniqueId();
+        data.headId = uniqueResourceId();
         return Response.json(
           { error: { code: "frozen", message: "frozen" } },
           { status: 423 },
@@ -633,7 +638,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     for (const value of [
       { ...original, v: 2 },
       { ...original, extra: true },
-      { ...original, scopeId: uniqueId() },
+      { ...original, scopeId: uniqueResourceId() },
       { ...original, owner: "invalid" },
       { ...original, name: 3 },
       { ...original, description: 3 },

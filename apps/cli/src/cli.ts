@@ -1270,10 +1270,17 @@ async function performCli(
           [
             ...result.swarms.map(
               (entry) =>
-                `${entry.cid === result.savedCurrent ? "*" : " "} ${printable(entry.alias ?? entry.cid)}  ${entry.cid}`,
+                `${entry.cid === result.effectiveCurrent ? "*" : " "} ${printable(entry.alias ?? entry.cid)}  ${entry.cid}`,
             ),
-            `Saved current: ${result.savedCurrent ?? "(none)"}`,
-            `Effective current: ${result.effectiveCurrent ?? "(none)"} (${result.source})`,
+            ...(result.swarms.length ? [] : ["No registered Swarms."]),
+            ...(result.effectiveCurrent === null
+              ? ["Use ipab swarm use <alias> to select a default Swarm."]
+              : []),
+            ...(result.effectiveCurrent !== result.savedCurrent
+              ? [
+                  `Selected via --swarm: ${printable(String(result.swarms.find((entry) => entry.cid === result.effectiveCurrent)?.alias ?? result.effectiveCurrent ?? "(none)"))}; saved default: ${printable(String(result.swarms.find((entry) => entry.cid === result.savedCurrent)?.alias ?? result.savedCurrent ?? "(none)"))}.`,
+                ]
+              : []),
           ].join("\n"),
         );
         break;

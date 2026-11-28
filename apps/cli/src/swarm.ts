@@ -15,6 +15,7 @@ import type { IpfsStore } from "@ipab/ipfs-store";
 import {
   ScopeClient,
   ScopeApiError,
+  RESOURCE_ID_PATTERN,
   issueScopeCertificate,
   uniqueId,
   verifyScopeCertificate,
@@ -182,7 +183,7 @@ export function canonicalSwarmUrl(value: string): string {
     url.username ||
     url.password ||
     url.toString() !== value ||
-    !/^\/v1\/[A-Za-z0-9_-]{43}\/[A-Za-z0-9_-]{43}$/.test(url.pathname)
+    !/^\/v1\/[a-f0-9]{16}\/[a-f0-9]{16}$/.test(url.pathname)
   )
     throw new HostError(
       "Swarm must be an exact Scope configuration URL; old Swarm CID protocol is unsupported.",
@@ -268,7 +269,7 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
     typeof data.description !== "string" ||
     data.description.length > 2048 ||
     typeof data.headId !== "string" ||
-    !POINTER_ID_PATTERN.test(data.headId) ||
+    !RESOURCE_ID_PATTERN.test(data.headId) ||
     typeof data.epoch !== "number" ||
     !Number.isSafeInteger(data.epoch) ||
     data.epoch < 1 ||
@@ -293,7 +294,7 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
       member.encryptionKey.length > 256 ||
       typeof member.peerId !== "string" ||
       typeof member.profileId !== "string" ||
-      !POINTER_ID_PATTERN.test(member.profileId) ||
+      !RESOURCE_ID_PATTERN.test(member.profileId) ||
       typeof member.requestId !== "string" ||
       !POINTER_ID_PATTERN.test(member.requestId) ||
       identities.has(member.publicKey) ||

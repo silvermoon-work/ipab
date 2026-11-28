@@ -9,6 +9,12 @@ authenticate. The old Pointer v2 routes and revision semantics are unsupported.
 See [the implemented protocol and device journey](../../docs/onboarding.md) for
 schemas, signing tuples, limits, certificates, Kubo onboarding and removal.
 
+Scope and Variable IDs are independent 64-bit random values encoded as 16
+lowercase hex characters. Scope allocation checks a global persistent registry;
+Variable allocation checks the Scope's live entries and deleted tombstones.
+Resource IDs are never reused. Old base64url resource URLs are unsupported;
+request IDs, nonces and signing keys are unchanged.
+
 ## Local operator
 
 Use the workspace's exact Node/pnpm. Configure `POINTER_SERVICE` and the

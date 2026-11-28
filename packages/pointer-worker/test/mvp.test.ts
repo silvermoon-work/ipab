@@ -64,7 +64,7 @@ test(
         const reject =
           rejectHeadAllocation &&
           incoming.method === "POST" &&
-          /^\/v1\/[A-Za-z0-9_-]{43}$/.test(incoming.url ?? "") &&
+          /^\/v1\/[a-f0-9]{16}$/.test(incoming.url ?? "") &&
           new TextDecoder().decode(body).includes('"root"');
         const response = reject
           ? Response.json(

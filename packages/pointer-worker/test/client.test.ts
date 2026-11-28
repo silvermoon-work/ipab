@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ScopeClient, uniqueId, valueCid } from "@ipab/bundle/pointer/scope";
+import {
+  ScopeClient,
+  uniqueId,
+  uniqueResourceId,
+  valueCid,
+} from "@ipab/bundle/pointer/scope";
 import { generateKeyPair } from "./helpers.ts";
 
 describe("Scope client", { tags: ["mock"] }, () => {
@@ -14,7 +19,7 @@ describe("Scope client", { tags: ["mock"] }, () => {
         );
       },
     });
-    await client.read(uniqueId(), uniqueId());
+    await client.read(uniqueResourceId(), uniqueResourceId());
     expect(request!.headers.has("authorization")).toBe(false);
     expect(request!.headers.has("x-api-key")).toBe(false);
     expect(request!.headers.has("x-ipab-certificate")).toBe(false);
@@ -30,18 +35,28 @@ describe("Scope client", { tags: ["mock"] }, () => {
           ),
         ),
     });
-    await expect(client.read(uniqueId(), uniqueId())).rejects.toMatchObject({
+    await expect(
+      client.read(uniqueResourceId(), uniqueResourceId()),
+    ).rejects.toMatchObject({
       status: 412,
       code: "cas_conflict",
     });
     await expect(
-      client.write(uniqueId(), uniqueId(), {}, "cid", uniqueId()),
+      client.write(
+        uniqueResourceId(),
+        uniqueResourceId(),
+        {},
+        "cid",
+        uniqueId(),
+      ),
     ).rejects.toThrow("signer");
     const giant = new ScopeClient({
       service: "https://service.example",
       fetch: () => Promise.resolve(new Response("x".repeat(131073))),
     });
-    await expect(giant.read(uniqueId(), uniqueId())).rejects.toThrow("128 KiB");
+    await expect(
+      giant.read(uniqueResourceId(), uniqueResourceId()),
+    ).rejects.toThrow("128 KiB");
   });
   it("validates canonical services, IDs and stable DAG-CBOR JSON value identity", async () => {
     expect(() => new ScopeClient({ service: "http://public.example" })).toThrow(
@@ -52,7 +67,13 @@ describe("Scope client", { tags: ["mock"] }, () => {
       service: "https://service.example",
       signer: { publicKey: owner.publicRaw, privateKey: owner.privatePkcs8 },
     });
-    await expect(client.read("*", uniqueId())).rejects.toThrow("Unique ID");
+    await expect(client.read("*", uniqueResourceId())).rejects.toThrow(
+      "Unique ID",
+    );
+    for (const invalid of [uniqueId(), "ABCDEF0123456789", "abcdef012345678"])
+      await expect(client.read(invalid, uniqueResourceId())).rejects.toThrow(
+        "Unique ID",
+      );
     expect(await valueCid({ b: 2, a: 1 })).toBe(await valueCid({ a: 1, b: 2 }));
     for (const invalid of [
       Number.NaN,

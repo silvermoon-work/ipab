@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
-import { issueScopeCertificate, uniqueId } from "@ipab/bundle/pointer/scope";
+import {
+  issueScopeCertificate,
+  uniqueId,
+  uniqueResourceId,
+} from "@ipab/bundle/pointer/scope";
 import {
   encryptionIdentity,
   sealApproval,
@@ -14,14 +18,14 @@ async function envelopeFixture() {
     subject = await generateKeyPair(),
     encryption = encryptionIdentity();
   const binding: EnvelopeBinding = {
-    configUrl: `https://scope.example/v1/${uniqueId()}/${uniqueId()}`,
-    scopeId: uniqueId(),
+    configUrl: `https://scope.example/v1/${uniqueResourceId()}/${uniqueResourceId()}`,
+    scopeId: uniqueResourceId(),
     owner: owner.publicRaw,
     member: subject.publicRaw,
     requestId: uniqueId(),
     peerId: "peer",
-    profileId: uniqueId(),
-    headId: uniqueId(),
+    profileId: uniqueResourceId(),
+    headId: uniqueResourceId(),
     epoch: 1,
     encryptionKey: encryption.publicKey,
   };
@@ -91,9 +95,9 @@ describe("approval envelope failure boundaries", { tags: ["unit"] }, () => {
     ).rejects.toThrow("binding");
     for (const change of [
       { configUrl: "https://different.example" },
-      { headId: uniqueId() },
-      { profileId: uniqueId() },
-      { scopeId: uniqueId() },
+      { headId: uniqueResourceId() },
+      { profileId: uniqueResourceId() },
+      { scopeId: uniqueResourceId() },
       { member: f.owner.publicRaw },
       { requestId: uniqueId() },
       { epoch: 2 },

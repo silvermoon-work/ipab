@@ -224,7 +224,7 @@ export function swarmUrl(value: string): string {
       url.search ||
       url.hash ||
       url.toString() !== value ||
-      !/^\/v1\/[A-Za-z0-9_-]{43}\/[A-Za-z0-9_-]{43}$/.test(url.pathname)
+      !/^\/v1\/[a-f0-9]{16}\/[a-f0-9]{16}$/.test(url.pathname)
     )
       throw new Error();
     return value;

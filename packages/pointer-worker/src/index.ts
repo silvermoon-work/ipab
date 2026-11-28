@@ -5,10 +5,10 @@ import { RegistryObject } from "./registry-object.ts";
 import {
   canonicalService,
   isCanonicalPublicKey,
-  POINTER_ID_PATTERN,
   ServiceError,
 } from "./protocol.ts";
 import { fromHex, sha256 } from "./crypto.ts";
+import { RESOURCE_ID_PATTERN } from "@ipab/bundle/pointer/scope";
 
 export { ScopeObject, ScopeRegistry, PointerObject, RegistryObject };
 export type Env = globalThis.Env;
@@ -75,7 +75,7 @@ export default {
           true,
         );
         const registry = env.SCOPE_REGISTRY.getByName(
-          `scope-registry:${body.owner}`,
+          "scope-registry:resource-ids-v1",
         );
         const allocation = await registry.reserve(body.owner, auth);
         if ("error" in allocation)
@@ -94,8 +94,8 @@ export default {
           variableId = match?.[2] ?? "",
           action = match?.[3] ?? "";
         if (
-          !POINTER_ID_PATTERN.test(scopeId) ||
-          (variableId && !POINTER_ID_PATTERN.test(variableId))
+          !RESOURCE_ID_PATTERN.test(scopeId) ||
+          (variableId && !RESOURCE_ID_PATTERN.test(variableId))
         )
           throw new ServiceError(
             404,

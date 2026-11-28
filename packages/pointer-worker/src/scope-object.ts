@@ -3,7 +3,7 @@ import {
   boundedText,
   decodeScopeCertificate,
   scopeSigningMessage,
-  uniqueId,
+  uniqueResourceId,
   valueCid,
   verifyScopeCertificate,
   type Json,
@@ -293,7 +293,7 @@ export class ScopeObject extends DurableObject<Env> {
                 "scope lifetime allocation limit reached",
               );
             do {
-              id = uniqueId();
+              id = uniqueResourceId();
             } while (await txn.get(`variable:${id}`));
             const state: Variable = {
               value: value!,

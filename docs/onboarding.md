@@ -82,8 +82,13 @@ require Kubo; selecting a Swarm enables its read-through block source.
 
 One SQLite-backed Scope Durable Object is the coordination atom. Scope holds the
 immutable Owner Ed25519 key; Variables do not repeat their trust root. Scope and
-Variable IDs independently use 32 CSPRNG bytes encoded as canonical 43-character
-base64url. IDs are opaque, not names.
+Variable IDs independently use 8 CSPRNG bytes encoded as exactly 16 lowercase
+hex characters (64 bits each). IDs are opaque, not names. Scope allocation uses
+a global persistent registry to reject collisions across owners; only allocation
+uses this coordinator. Variables check collisions within their Scope, including
+deleted tombstones. IDs are never reused. Request IDs, nonces and keys retain
+their existing longer encodings; they are not resource IDs. Old base64url
+resource URLs are deliberately unsupported and require explicit recreation.
 
 | Operation              | Endpoint                            | Authorization                                 |
 | ---------------------- | ----------------------------------- | --------------------------------------------- |

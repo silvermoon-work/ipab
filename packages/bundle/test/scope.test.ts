@@ -8,6 +8,7 @@ import {
   scopeCertificateMessage,
   scopeSigningMessage,
   uniqueId,
+  uniqueResourceId,
   valueCid,
   verifyScopeCertificate,
 } from "../src/pointer/scope.js";
@@ -48,8 +49,8 @@ describe("Scope protocol", { tags: ["unit"] }, () => {
     const owner = await generateKeyPair(),
       member = await generateKeyPair();
     const service = "https://service.example",
-      scope = uniqueId(),
-      id = uniqueId();
+      scope = uniqueResourceId(),
+      id = uniqueResourceId();
     const certificate = await issueScopeCertificate(
       { v: 1, service, scopeId: scope, subject: member.publicRaw, write: [id] },
       await importPrivateKeyPkcs8(owner.privatePkcs8),
@@ -93,8 +94,8 @@ describe("Scope protocol", { tags: ["unit"] }, () => {
     for (const [anchor, origin, targetScope, target, subject] of [
       [member.publicRaw, service, scope, id, member.publicRaw],
       [owner.publicRaw, "https://other.example", scope, id, member.publicRaw],
-      [owner.publicRaw, service, uniqueId(), id, member.publicRaw],
-      [owner.publicRaw, service, scope, uniqueId(), member.publicRaw],
+      [owner.publicRaw, service, uniqueResourceId(), id, member.publicRaw],
+      [owner.publicRaw, service, scope, uniqueResourceId(), member.publicRaw],
       [owner.publicRaw, service, scope, id, owner.publicRaw],
     ])
       await expect(
@@ -115,8 +116,8 @@ describe("Scope protocol", { tags: ["unit"] }, () => {
   it("binds every request mutation component to a deterministic domain-separated message", () => {
     const proof = {
       service: "https://service.example",
-      scopeId: uniqueId(),
-      variableId: uniqueId(),
+      scopeId: uniqueResourceId(),
+      variableId: uniqueResourceId(),
       method: "PUT",
       path: "/v1/scope/variable",
       bodySha256: "body",
@@ -140,8 +141,8 @@ describe("Scope client wire port", { tags: ["mock"] }, () => {
   it("supports public reads, all Owner lifecycle methods and subject certificates with content-CID CAS", async () => {
     const owner = await generateKeyPair(),
       service = "https://service.example",
-      scope = uniqueId(),
-      id = uniqueId();
+      scope = uniqueResourceId(),
+      id = uniqueResourceId();
     const requests: Request[] = [];
     const certificate = await issueScopeCertificate(
       { v: 1, service, scopeId: scope, subject: owner.publicRaw, write: [id] },
@@ -206,8 +207,8 @@ describe("Scope client wire port", { tags: ["mock"] }, () => {
   });
   it("preserves distinct HTTP errors and aborts oversized streamed responses", async () => {
     const service = "https://service.example",
-      scope = uniqueId(),
-      id = uniqueId();
+      scope = uniqueResourceId(),
+      id = uniqueResourceId();
     for (const body of [
       { error: { code: "frozen", message: "retired" } },
       {},

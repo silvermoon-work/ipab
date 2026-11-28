@@ -1,16 +1,71 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ScopeClient,
   ScopeApiError,
   uniqueId,
+  uniqueResourceId,
   valueCid,
 } from "@ipab/bundle/pointer/scope";
-import { SERVICE, generateKeyPair, scopeWorld } from "./helpers.ts";
+import { SERVICE, API_KEY, generateKeyPair, scopeWorld } from "./helpers.ts";
 describe("Scope / Variable service", { tags: ["mock"] }, () => {
+  it("checks random collisions globally across owners and preserves deleted Variable IDs after restart", async () => {
+    const w = await scopeWorld();
+    await w.client.freeze(w.scope.id, w.variable.id, uniqueId());
+    await w.client.delete(w.scope.id, w.variable.id, uniqueId());
+    w.service.restart();
+    const otherOwner = await generateKeyPair();
+    const client = new ScopeClient({
+      service: SERVICE,
+      signer: {
+        publicKey: otherOwner.publicRaw,
+        privateKey: otherOwner.privatePkcs8,
+      },
+      apiKey: API_KEY,
+      fetch: w.service.fetch,
+    });
+    const random = crypto.getRandomValues.bind(crypto);
+    const candidates = [
+      w.scope.id,
+      "0123456789abcdef",
+      w.variable.id,
+      "fedcba9876543210",
+    ];
+    const spy = vi
+      .spyOn(crypto, "getRandomValues")
+      .mockImplementation(
+        <T extends ArrayBufferView<ArrayBuffer>>(array: T): T => {
+          if (array instanceof Uint8Array && array.length === 8) {
+            const hex = candidates.shift();
+            if (!hex) throw new Error("Unexpected resource allocation");
+            for (let i = 0; i < 8; i++)
+              array[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+            return array;
+          }
+          random(array);
+          return array;
+        },
+      );
+    try {
+      const scope = await client.createScope(uniqueId());
+      expect(scope.id).toBe("0123456789abcdef");
+      const variable = await w.client.create(w.scope.id, {}, uniqueId());
+      expect(variable.id).toBe("fedcba9876543210");
+      expect(candidates).toHaveLength(0);
+      expect(await w.reader.send("GET", w.scope.id)).toMatchObject({
+        owner: w.owner.publicRaw,
+      });
+      await expect(
+        w.reader.read(w.scope.id, w.variable.id),
+      ).rejects.toMatchObject({ status: 410 });
+    } finally {
+      spy.mockRestore();
+    }
+  });
   it("uses independent opaque Scope and Variable IDs and allows completely public reads", async () => {
     const w = await scopeWorld();
     expect(w.scope.id).not.toBe(w.variable.id);
-    expect(w.scope.id).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(w.scope.id).toMatch(/^[a-f0-9]{16}$/);
+    expect(w.variable.id).toMatch(/^[a-f0-9]{16}$/);
     expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual({
       value: { root: "A" },
       cid: await valueCid({ root: "A" }),
@@ -76,7 +131,7 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
     const w = await scopeWorld();
     for (const body of [
       { ...w.certificate.body, service: "https://elsewhere.example" },
-      { ...w.certificate.body, scopeId: uniqueId() },
+      { ...w.certificate.body, scopeId: uniqueResourceId() },
       { ...w.certificate.body, write: ["*"] },
       { ...w.certificate.body, subject: w.owner.publicRaw },
     ]) {

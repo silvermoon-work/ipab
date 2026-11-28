@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import {
   ScopeClient,
+  RESOURCE_ID_PATTERN,
   issueScopeCertificate,
   uniqueId,
   type Json,
@@ -13,11 +14,7 @@ import {
   sha256Hex,
   toBase64Url,
 } from "./crypto.ts";
-import {
-  canonicalService,
-  isCanonicalPublicKey,
-  POINTER_ID_PATTERN,
-} from "./protocol.ts";
+import { canonicalService, isCanonicalPublicKey } from "./protocol.ts";
 import { readProtected, saveProtected } from "./protected-files.ts";
 import { runtime } from "./node-runtime.ts";
 export { runtime } from "./node-runtime.ts";
@@ -38,10 +35,11 @@ export async function runOperator(
       value = argv[index + 1];
     if (
       value !== undefined &&
-      ((["--scope", "--id", "--subject"].includes(option) &&
-        POINTER_ID_PATTERN.test(value)) ||
+      ((["--scope", "--id"].includes(option) &&
+        RESOURCE_ID_PATTERN.test(value)) ||
+        (option === "--subject" && isCanonicalPublicKey(value)) ||
         (option === "--write" &&
-          value.split(",").every((id) => POINTER_ID_PATTERN.test(id))) ||
+          value.split(",").every((id) => RESOURCE_ID_PATTERN.test(id))) ||
         (option === "--idempotency-key" &&
           /^[A-Za-z0-9._-]{16,128}$/.test(value)))
     ) {

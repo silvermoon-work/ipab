@@ -44,6 +44,49 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   const schema = appSchemaCid.toString();
   const another = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
+  it("marks the effective Swarm without redundant defaults and explains only overrides", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const second =
+      "https://pointer.example/v1/3333333333333333/4444444444444444";
+    const empty = await cli(work.stateDir, ["swarm", "list"]);
+    expect(empty.out).toContain("No registered Swarms.");
+    const state = new State(work.stateDir);
+    state.registerSwarm(first, "family");
+    state.registerSwarm(second, "work");
+    state.close();
+    const listed = await cli(work.stateDir, ["swarm", "list"]);
+    expect(listed.code, listed.err).toBe(0);
+    expect(listed.out).toBe(`* family  ${first}\n  work  ${second}`);
+    const override = await cli(work.stateDir, [
+      "--swarm",
+      "work",
+      "swarm",
+      "list",
+    ]);
+    expect(override.out).toBe(
+      `  family  ${first}\n* work  ${second}\nSelected via --swarm: work; saved default: family.`,
+    );
+    const json = await cli(work.stateDir, [
+      "--json",
+      "--swarm",
+      "work",
+      "swarm",
+      "list",
+    ]);
+    expect(JSON.parse(json.out)).toMatchObject({
+      savedCurrent: first,
+      effectiveCurrent: second,
+      source: "flag",
+    });
+    const reopened = new State(work.stateDir);
+    expect(reopened.config()["swarm.default"]).toBe(first);
+    reopened.resetConfig("swarm.default");
+    reopened.close();
+    expect((await cli(work.stateDir, ["swarm", "list"])).out).toContain(
+      "Use ipab swarm use <alias>",
+    );
+  });
   it("gets builtin Bundles offline by name and CID without importing their blocks", async () => {
     const contentConfig = join(work.root, "get-store.json");
     await writeFile(

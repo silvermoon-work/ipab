@@ -47,6 +47,11 @@ ipab history remove --status failed --until 2026-11-01T00:00:00Z --yes
 
 ### 获取 Bundle 与命令组合
 
+`swarm list` 用 `*` 标记本次有效 Swarm，默认不重复显示保存值和有效值。
+仅当 `--swarm` 覆盖保存的默认值时，补充本次选择与保存默认的区别；
+JSON 仍包含 `savedCurrent`、`effectiveCurrent` 和 `source`。
+Scope 与 Variable ID 各为 16 个小写 hex 字符（各 64 bit），旧长 ID URL 不兼容。
+
 `ipab get REF` 验证并解包 Bundle，不执行入口或附带脚本。省略 `--output`
 时，每次在系统临时目录中创建一个独立导出目录，不再默认写入当前目录下的 CID
 文件夹。需要固定位置时显式指定 `--output DIRECTORY`，目标仍须为新目录或空目录。

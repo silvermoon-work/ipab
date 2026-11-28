@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { protectAccountOnly } from "@ipab/bundle/pointer/protected-files";
 import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { runCli } from "@ipab/cli";
 import { appSchema } from "@ipab/cli/devtools";
 import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
@@ -142,6 +143,12 @@ test(
           HOME: homes[who],
           USERPROFILE: homes[who],
           IPAB_STATE_DIR: join(homes[who], "state"),
+          // Windows Firewall creates an inbound rule for every program that
+          // listens off-loopback, so a real LAN listener in each fresh
+          // kubo-bin path would prompt for authorization and stall automated
+          // runs. Every node here is on this machine and reaches the others
+          // over a loopback-only listener.
+          IPAB_SWARM_LISTEN: "loopback",
         },
       );
       const code = await activeOperation;
@@ -175,6 +182,7 @@ test(
               USERPROFILE: homes[who],
               IPAB_STATE_DIR: join(homes[who], "state"),
               TASK_CONTENT_CONFIG: join(homes[who], "content.json"),
+              IPAB_SWARM_LISTEN: "loopback",
             },
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true,
@@ -394,26 +402,76 @@ test(
         );
     }, 60_000);
     try {
-      const programCache = runtime.process.env.IPAB_TEST_KUBO_PROGRAM_CACHE;
-      if (programCache) {
+      // Installing Kubo costs one GitHub API request plus a ~43MB archive. A
+      // fresh state directory per run would repeat that every time, and the
+      // unauthenticated API allows only 60 requests per hour, so repeated runs
+      // fail with HTTP 403 or a download timeout and the test cannot be
+      // automated. Reuse the checksum-installed program instead; setup still
+      // re-verifies the executable hash. No identity, repo, PSK, Store block,
+      // port or daemon state is reused.
+      const executable =
+        runtime.process.platform === "win32" ? "ipfs.exe" : "ipfs";
+      const programFiles = [executable, "installation.json"];
+      // Both @ipab/pointer-worker and @ipab/cli run this journey, so a cache
+      // inside one package's test tree would still install twice per release
+      // run. Key it by pinned version, platform and architecture in the OS
+      // temporary directory instead.
+      const programCache =
+        runtime.process.env.IPAB_TEST_KUBO_PROGRAM_CACHE ??
+        join(
+          tmpdir(),
+          "ipab-test-kubo-program",
+          `${runtime.process.platform}-${runtime.process.arch}`,
+        );
+      const cached = (
+        await Promise.all(
+          programFiles.map((file) =>
+            lstat(join(programCache, file)).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        )
+      ).every(Boolean);
+      const seed = async () => {
         const directory = join(states[0]!, "kubo-bin");
         await mkdir(directory);
         await protectAccountOnly(directory);
-        const executable =
-          runtime.process.platform === "win32" ? "ipfs.exe" : "ipfs";
-        for (const file of [executable, "installation.json"]) {
+        for (const file of programFiles) {
           await copyFile(join(programCache, file), join(directory, file));
           await protectAccountOnly(join(directory, file));
         }
         if (runtime.process.platform !== "win32")
           await chmod(join(directory, executable), 0o700);
+      };
+      if (cached) {
+        await seed();
         console.log(
           "Reusing only the prior checksum-installed program; setup verifies its executable hash. New identities, stores and repos remain isolated.",
         );
       }
-      const setup = json<{ publicKey: string; fingerprint: string }>(
-        await cli("a", ["setup", "--yes"]),
-      );
+      const runSetup = async () =>
+        json<{ publicKey: string; fingerprint: string }>(
+          await cli("a", ["setup", "--yes"]),
+        );
+      let setup;
+      try {
+        setup = await runSetup();
+      } catch (cause) {
+        // A cached program from an earlier Kubo version fails the integrity
+        // check; discard it once and install the pinned release instead.
+        if (!cached) throw cause;
+        await rm(programCache, { recursive: true, force: true });
+        setup = await runSetup();
+      }
+      if (!cached) {
+        await mkdir(programCache, { recursive: true });
+        for (const file of programFiles)
+          await copyFile(
+            join(states[0]!, "kubo-bin", file),
+            join(programCache, file),
+          );
+      }
       await cli("a", ["config", "set", "pointers.service", origin]);
       await cli("a", ["config", "set", "pointers.apiKey", "-"]);
       const creation = await childCli("a", [
@@ -435,8 +493,6 @@ test(
       console.log("Device setup and CLI-owned detached node ready.");
       // Reuse only the installed executable on this physical test device, not
       // identity, repo, PSK, Store blocks, ports or daemon state.
-      const executable =
-        runtime.process.platform === "win32" ? "ipfs.exe" : "ipfs";
       for (const state of states.slice(1)) {
         const binary = join(state, "kubo-bin");
         await mkdir(binary);
@@ -589,6 +645,7 @@ test(
                 USERPROFILE: homes.a,
                 IPAB_STATE_DIR: states[0]!,
                 TASK_CONTENT_CONFIG: join(homes.a, "content.json"),
+                IPAB_SWARM_LISTEN: "loopback",
               },
               stdio: "ignore",
               windowsHide: true,

@@ -1225,6 +1225,7 @@ async function performCli(
       env,
       stateDir: stateLocation(parsed.flags, env).path,
       cacheTtl: Number(value("swarm.cacheTtl")),
+      listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
       forceRefresh: parsed.options.force
         ? true
         : parsed.options["no-force"]

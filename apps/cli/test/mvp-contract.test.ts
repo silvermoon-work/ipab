@@ -144,6 +144,35 @@ describe(
       expect(() => parseValue("swarm.forceRefresh", "yes", true)).toThrow(
         "true or false",
       );
+      expect(parseValue("swarm.listen", "default", true)).toBe("lan");
+      expect(parseValue("swarm.listen", "lan", true)).toBe("lan");
+      expect(parseValue("swarm.listen", "loopback", true)).toBe("loopback");
+      for (const value of ["", "listen", "0.0.0.0", "127.0.0.1", null])
+        expect(() => parseValue("swarm.listen", value, true)).toThrow(
+          "lan or loopback",
+        );
+      expect(
+        effectiveConfig({}, { json: false }, {}).find(
+          (item) => item.key === "swarm.listen",
+        ),
+      ).toMatchObject({ value: "lan", source: "default" });
+      expect(
+        effectiveConfig(
+          {},
+          { json: false },
+          { IPAB_SWARM_LISTEN: "loopback" },
+        ).find((item) => item.key === "swarm.listen"),
+      ).toMatchObject({ value: "loopback", source: "env" });
+      expect(
+        effectiveConfig(
+          { "swarm.listen": "loopback" },
+          { json: false },
+          {},
+        ).find((item) => item.key === "swarm.listen"),
+      ).toMatchObject({ value: "loopback", source: "user" });
+      expect(() =>
+        effectiveConfig({}, { json: false }, { IPAB_SWARM_LISTEN: "public" }),
+      ).toThrow("lan or loopback");
       const resolve = (alias: string) => {
         if (alias !== "work") throw new Error("Unknown alias");
         return url;

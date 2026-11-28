@@ -64,6 +64,7 @@ import {
   startNode,
   validateAddress,
   type KuboNode,
+  type ListenMode,
 } from "./kubo.js";
 
 export interface Member {
@@ -122,6 +123,7 @@ export interface SwarmContext {
   diagnostic?: (text: string) => void;
   node?: KuboNode;
   identity?: Identity;
+  listen?: ListenMode;
 }
 async function contextIdentity(
   context: SwarmContext,
@@ -489,6 +491,7 @@ async function activate(
     config.epoch,
     [...new Set(addresses)],
     context.diagnostic,
+    context.listen,
   );
   if (node.peerId !== self.peerId)
     throw new HostError(
@@ -982,6 +985,7 @@ export async function createSwarm(
       const node = await prepareNode(
         context.stateDir,
         nodeScope(service, record.scopeId),
+        context.listen,
       );
       if (!record.headId) {
         const root = await publication(
@@ -1135,6 +1139,7 @@ export async function requestMembership(
     const node = await prepareNode(
         context.stateDir,
         nodeScope(coordinates(url).service, config.scopeId),
+        context.listen,
       ),
       encryption = encryptionIdentity();
     const body = {

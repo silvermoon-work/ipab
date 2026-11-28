@@ -233,6 +233,18 @@ remains local; `withLocalSource()` supplies an isolated verified read-through
 block source. Publication explicitly imports/pins CAR roots into the selected
 node before CAS. No Store RPC backend or shared-daemon management is restored.
 
+`swarm.listen` (default `lan`) selects the swarm listener binding. `lan` binds
+`0.0.0.0` so other devices dial this node. `loopback` binds `127.0.0.1` and
+advertises only that address, for nodes reached exclusively on this machine; set
+it with `ipab config set swarm.listen loopback` or `IPAB_SWARM_LISTEN`. Windows
+Firewall creates an inbound rule per program that listens off-loopback (allow
+when the prompt is accepted, block when declined), so each new managed binary
+path would otherwise prompt again and cannot run unattended. A loopback listener
+creates no rule at all, which is why automated same-host tests use it. A repo
+keeps the binding it was created with; changing the mode for an existing repo
+fails instead of silently rebinding it. API/Gateway always bind loopback
+regardless of this setting.
+
 First release supports reachable LAN/VPN only; it does not provision a public
 relay, content host or NAT traversal service. Public metadata privacy is
 accepted. PSK is not a PeerID allowlist and private networking is **not content

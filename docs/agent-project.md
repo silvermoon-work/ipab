@@ -367,6 +367,15 @@ test-ci 直接调用 Turbo。成员直接运行 tsc、Vitest、publint；
 完整覆盖率与 E2E 门槛转由 check-release 强制执行，不降低四项 90% 门槛。
 这也是对标准中根 check 全量验证位置的项目特定差异，不修改标准 AGENTS.md。
 
+2026-11-28 实测确认 Windows 防火墙为每个**非回环**监听程序新建入站规则
+（接受提示为 Allow，拒绝为 Block），因此每次 setup 拷到新 `kubo-bin` 路径的
+`ipfs.exe` 都会再问一次并阻塞无人值守运行；只绑 `127.0.0.1` 完全不建规则。
+`swarm.listen`（`IPAB_SWARM_LISTEN`）因此区分 `lan`（默认，绑 `0.0.0.0`，
+供其他设备接入）与 `loopback`（只绑回环，仅广播回环地址）。同机多节点
+release-e2e 必须用 `loopback`；已有 repo 保持创建时的绑定，不静默改绑。
+该设置只影响 swarm 监听，API/Gateway 始终绑回环。
+声明式协议、端口分配和重置规则不变。
+
 ## Node selection
 
 2026-11-23 搭建时读取官方 index 与 release schedule，选择 LTS `26.13.1`。

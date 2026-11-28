@@ -424,6 +424,7 @@ describe(
         { auth: "bad" },
         { pid: -1 },
         { epoch: 0 },
+        { listen: "public" },
         { unexpected: true },
       ]) {
         const path = join(root, "swarm-nodes", scope, "node.json"),
@@ -435,6 +436,24 @@ describe(
       await writeFile(join(prepared.repo, "swarm.key"), "old private key");
       await rm(join(root, "swarm-nodes", scope, "node.json"));
       await expect(node()).rejects.toThrow("record is missing");
+    });
+    it("binds a new loopback repo to loopback, advertises only loopback and refuses to rebind an existing repo", async () => {
+      await fresh();
+      const loopback = await prepareNode(root, scope, "loopback");
+      const config = JSON.parse(
+        await readFile(join(loopback.repo, "config"), "utf8"),
+      ) as { Addresses: { Swarm: string[] } };
+      const listening = config.Addresses.Swarm[0]!;
+      expect(listening.startsWith("/ip4/127.0.0.1/tcp/")).toBe(true);
+      // A loopback-only listener is unreachable from other devices, so no
+      // private LAN address may be advertised for it.
+      expect(loopback.addresses).toEqual([
+        `${listening}/p2p/${loopback.peerId}`,
+      ]);
+      await expect(prepareNode(root, scope, "lan")).rejects.toThrow(
+        "different mode",
+      );
+      await expect(prepareNode(root, scope, "loopback")).resolves.toBeDefined();
     });
     it("reports port allocation failures without starting a daemon or touching a different repo", async () => {
       for (const mode of [

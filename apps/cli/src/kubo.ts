@@ -31,6 +31,15 @@ import { HostError, object } from "./errors.js";
 import { nodeError } from "./authoring.js";
 
 export const KUBO_VERSION = "0.43.2";
+// Windows Firewall creates an inbound rule for every program that listens on a
+// non-loopback address, so each new managed binary location prompts for
+// authorization. Binding only 127.0.0.1 creates no rule at all, which keeps
+// same-host private networks (and automated tests) unattended. A LAN swarms
+// still advertises private IPv4 addresses as peers dial *in* to that listener.
+export type ListenMode = "lan" | "loopback";
+function swarmAddress(listen: ListenMode, port: number): string {
+  return `/ip4/${listen === "loopback" ? "127.0.0.1" : "0.0.0.0"}/tcp/${port}`;
+}
 const run = promisify(execFile);
 const hash = (data: Uint8Array) =>
   createHash("sha256").update(data).digest("hex");
@@ -47,6 +56,7 @@ export interface NodeRecord {
   auth: string;
   epoch?: number;
   pid?: number;
+  listen?: ListenMode;
 }
 export interface KuboNode {
   repo: string;
@@ -59,7 +69,7 @@ export interface KuboNode {
 }
 function nodeRecord(value: unknown, scope: string): NodeRecord {
   const record = object(value, "protected managed-node record");
-  const { peerId, api, gateway, swarm, auth, pid, epoch } = record;
+  const { peerId, api, gateway, swarm, auth, pid, epoch, listen } = record;
   if (
     Object.keys(record).some(
       (key) =>
@@ -72,6 +82,7 @@ function nodeRecord(value: unknown, scope: string): NodeRecord {
           "auth",
           "pid",
           "epoch",
+          "listen",
         ].includes(key),
     ) ||
     record.scope !== scope ||
@@ -89,7 +100,10 @@ function nodeRecord(value: unknown, scope: string): NodeRecord {
     (pid !== undefined &&
       (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0)) ||
     (epoch !== undefined &&
-      (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 1))
+      (typeof epoch !== "number" ||
+        !Number.isSafeInteger(epoch) ||
+        epoch < 1)) ||
+    (listen !== undefined && listen !== "lan" && listen !== "loopback")
   )
     throw new HostError(
       "Invalid protected managed-node record; old node formats are unsupported.",
@@ -103,6 +117,7 @@ function nodeRecord(value: unknown, scope: string): NodeRecord {
     auth,
     ...(pid !== undefined ? { pid } : {}),
     ...(epoch !== undefined ? { epoch } : {}),
+    ...(listen !== undefined ? { listen } : {}),
   };
 }
 export async function kuboBinary(stateDir: string): Promise<string> {
@@ -266,16 +281,18 @@ async function freePort(): Promise<number> {
 export async function prepareNode(
   stateDir: string,
   scope: string,
+  listen: ListenMode = "lan",
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
     throw new HostError("Invalid service-bound local Scope identity.");
   const binary = await kuboBinary(stateDir);
-  return prepareWithBinary(stateDir, scope, binary);
+  return prepareWithBinary(stateDir, scope, binary, listen);
 }
 async function prepareWithBinary(
   stateDir: string,
   scope: string,
   binary: string,
+  listen: ListenMode,
 ): Promise<KuboNode> {
   const parent = join(stateDir, "swarm-nodes");
   const directory = join(parent, scope);
@@ -346,11 +363,12 @@ async function prepareWithBinary(
         gateway: await freePort(),
         swarm: await freePort(),
         auth: uniqueId(),
+        listen,
       };
       config.Addresses = {
         API: `/ip4/127.0.0.1/tcp/${record.api}`,
         Gateway: `/ip4/127.0.0.1/tcp/${record.gateway}`,
-        Swarm: [`/ip4/0.0.0.0/tcp/${record.swarm}`],
+        Swarm: [swarmAddress(listen, record.swarm)],
       };
       config.Bootstrap = [];
       config.Swarm.AddrFilters = [];
@@ -380,6 +398,12 @@ async function prepareWithBinary(
       await protectedPath(join(repo, "config"));
     }
     record = nodeRecord(record, scope);
+    // A repo created before listen modes existed binds 0.0.0.0, so it is LAN.
+    record.listen ??= "lan";
+    if (record.listen !== listen)
+      throw new HostError(
+        "Managed node already listens in a different mode; existing repos are not rebound.",
+      );
     const local = Object.values(networkInterfaces())
       .flatMap((items) => items ?? [])
       .filter(
@@ -391,6 +415,10 @@ async function prepareWithBinary(
       )
       .map((item) => item.address)
       .slice(0, 15);
+    // A loopback-only listener is reachable exclusively from this device, so it
+    // advertises just loopback; a LAN listener advertises its private IPv4 IPs.
+    const reachable =
+      record.listen === "loopback" ? ["127.0.0.1"] : [...local, "127.0.0.1"];
     return {
       repo,
       peerId: record.peerId,
@@ -398,7 +426,7 @@ async function prepareWithBinary(
       gateway: `http://127.0.0.1:${record.gateway}`,
       auth: record.auth,
       ...(record.pid !== undefined ? { pid: record.pid } : {}),
-      addresses: [...new Set([...local, "127.0.0.1"])].map(
+      addresses: [...new Set(reachable)].map(
         (ip) => `/ip4/${ip}/tcp/${record.swarm}/p2p/${record.peerId}`,
       ),
     };
@@ -513,12 +541,13 @@ export async function startNode(
   epoch: number,
   addresses: readonly string[],
   diagnostic?: (text: string) => void,
+  listen: ListenMode = "lan",
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
     throw new HostError("Invalid service-bound local Scope identity.");
   if (!/^[a-f0-9]{64}$/.test(key)) throw new HostError("Invalid Swarm key.");
   const binary = await kuboBinary(stateDir);
-  const node = await prepareWithBinary(stateDir, scope, binary);
+  const node = await prepareWithBinary(stateDir, scope, binary, listen);
   const directory = join(stateDir, "swarm-nodes", scope);
   return withPrivateLock(directory, async () => {
     const record = (await readPrivate<NodeRecord>(directory, "node.json"))!;

@@ -868,6 +868,7 @@ daemon pin，相关恢复／删除明确失败且保留元数据。请用新名�
 
 | 配置键             | 默认      | 值域／环境变量                                                           |
 | ------------------ | --------- | ------------------------------------------------------------------------ |
+| `swarm.listen`     | `lan`     | `lan/loopback`；`IPAB_SWARM_LISTEN`                                      |
 | `store.gateway`    | `null`    | 公共 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`              |
 | `history.enabled`  | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                     |
 | `history.limit`    | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`，只用于查询，不清理记录               |

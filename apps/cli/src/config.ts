@@ -6,6 +6,7 @@ import { HostError, object, syntax } from "./errors.js";
 
 export type ConfigKey =
   | "swarm.default"
+  | "swarm.listen"
   | "swarm.cacheTtl"
   | "swarm.forceRefresh"
   | "store.gateway"
@@ -30,6 +31,7 @@ export interface ConfigItem {
 }
 export const defaults: Record<ConfigKey, ConfigValue> = {
   "swarm.default": null,
+  "swarm.listen": "lan",
   "swarm.cacheTtl": 300,
   "swarm.forceRefresh": false,
   "store.gateway": null,
@@ -41,6 +43,7 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
   "bundle.outputDir": "dist",
 };
 const environments: Partial<Record<ConfigKey, string>> = {
+  "swarm.listen": "IPAB_SWARM_LISTEN",
   "swarm.cacheTtl": "IPAB_SWARM_CACHE_TTL",
   "swarm.forceRefresh": "IPAB_SWARM_FORCE_REFRESH",
   "store.gateway": "IPAB_STORE_GATEWAY",
@@ -121,7 +124,9 @@ export function parseValue(
 ): ConfigValue {
   if (text && typeof value === "string") {
     if (key.startsWith("swarm.") && value === "default")
-      return key === "swarm.cacheTtl" || key === "swarm.forceRefresh"
+      return key === "swarm.cacheTtl" ||
+        key === "swarm.forceRefresh" ||
+        key === "swarm.listen"
         ? defaults[key]
         : null;
     if (key === "history.enabled" || key === "swarm.forceRefresh") {
@@ -174,6 +179,10 @@ export function parseValue(
   if (key === "swarm.forceRefresh") {
     if (typeof value === "boolean") return value;
     syntax("swarm.forceRefresh requires true or false.");
+  }
+  if (key === "swarm.listen") {
+    if (value === "lan" || value === "loopback") return value;
+    syntax("swarm.listen requires lan or loopback.");
   }
   if (key.startsWith("swarm.") && value === null) return null;
   if (key === "swarm.default" && typeof value === "string") {

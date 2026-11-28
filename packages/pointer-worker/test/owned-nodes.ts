@@ -22,6 +22,7 @@ export function nodeRuntime() {
   if (
     typeof process.execPath !== "string" ||
     typeof process.platform !== "string" ||
+    typeof process.arch !== "string" ||
     !process.env ||
     typeof process.env !== "object" ||
     Array.isArray(process.env)
@@ -34,7 +35,12 @@ export function nodeRuntime() {
       throw new Error("Invalid Node environment");
     env[key] = value;
   }
-  return { execPath: process.execPath, platform: process.platform, env };
+  return {
+    execPath: process.execPath,
+    platform: process.platform,
+    arch: process.arch,
+    env,
+  };
 }
 function record(value: unknown, directory: string, scope: string): OwnedNode {
   if (!value || typeof value !== "object" || Array.isArray(value))

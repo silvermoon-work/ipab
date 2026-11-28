@@ -1,7 +1,8 @@
 # Bundle runtime
 
-`0.1.0-rc.2` is published, including the shared portable pointer protocol and
-signed client exports.
+The next candidate is `0.1.0-rc.3` (not yet published), with separate instance
+manifests and pure type definitions, Markdown entry validation and the portable
+Scope protocol. `0.1.0-rc.2` is published.
 
 `@ipab/bundle` validates immutable UnixFS Content Bundles and their complete
 single-block type definitions. Callers own the block resolver/Store. There is no

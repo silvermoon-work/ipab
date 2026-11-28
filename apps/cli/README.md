@@ -7,7 +7,9 @@ sandbox**: only execute Apps you trust.
 protected HOME identity without contacting or starting a daemon. It is
 idempotent; independent CID/local Store use still does not require Kubo.
 
-`0.1.0-rc.2` is published. Install this RC:
+The next candidate is `0.1.0-rc.3` (not yet published), with automated Swarm
+onboarding, temporary Bundle exports and the built-in IPAB Skill. `0.1.0-rc.2`
+is published. Install this RC:
 
 ```sh
 npm install --global @ipab/cli@0.1.0-rc.2

@@ -69,7 +69,8 @@ Content Bundle 与 Store 已迁入 `packages/bundle` 和 `packages/ipfs-store`�
 Schema 编码与校验仍在统一的 Bundle runtime，已移除专用 Schema Bundle Builder。
 五个 code 成员显式登记 npm 交付，Store、Bundle、Builder、CLI 当前已发布
 `0.1.0-rc.2`；`@ipab/web-app` 保持已发布的 `0.1.0-rc.1`，
-因交付源码未变化不重复发布。`@ipab/web-app`
+因交付源码未变化不重复发布。下一候选版仅将 Bundle、Builder、CLI 升为
+`0.1.0-rc.3`（尚未发布）；Store 复用 rc.2，Web App 复用 rc.1。`@ipab/web-app`
 是本机浏览器桥接框架。
 `@ipab/bundle-viewer` 为 private React 同构封装，通过 Web App 的显式
 renderFrontend hook 渲染真实内容并 hydration；标准数据式模板位于

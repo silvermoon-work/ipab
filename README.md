@@ -24,6 +24,9 @@ macOS 和 Linux。安装现有 RC：
 npm install --global @ipab/cli@0.1.0-rc.2
 ```
 
+下一候选版为 `0.1.0-rc.3`，尚未发布；包含拆分的 Bundle 类型协议、
+自动 Swarm 接入、临时目录导出与内置 IPAB Skill。
+
 使用当前源码：
 请先安装 Git、[指定版本的 Node](.node-version) 和
 [packageManager 指定版本的 pnpm](package.json)，然后执行：

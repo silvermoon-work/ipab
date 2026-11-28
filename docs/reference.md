@@ -22,8 +22,9 @@ IPAB 以普通 Node 子进程执行 App Bundle，保留应用的 argv 与 stdin/
 通过独立 IPC 提供 IPFS 文件流及可写输出 Space。**它不是沙箱**：应用拥有
 当前用户的 Node、文件系统、网络和环境权限；只执行你信任的应用。
 根 workspace 保持 private；五个 npm 包均已发布 `0.1.0-rc.1`。
-本轮 Store、Bundle、Builder、CLI 已发布 `0.1.0-rc.2`，Web App 保持 rc.1，
-不包含节点管理流程。
+Store、Bundle、Builder、CLI 已发布 `0.1.0-rc.2`，Web App 保持 rc.1；
+下一候选版 Bundle、Builder、CLI 为 `0.1.0-rc.3`（尚未发布），包括自动
+Swarm 接入与节点管理，Store 继续复用 rc.2。
 
 ## 使用
 

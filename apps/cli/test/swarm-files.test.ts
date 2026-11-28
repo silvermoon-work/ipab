@@ -19,6 +19,8 @@ import {
 
 const ports = vi.hoisted(() => ({
   protect: vi.fn<(path: string, directory?: boolean) => Promise<void>>(),
+  batch:
+    vi.fn<(paths: readonly IdentityModule.ProtectedPath[]) => Promise<void>>(),
   secure: vi.fn<(path: string, directory?: boolean) => Promise<void>>(),
   exec: vi.fn<(sql: string) => void>(),
   close: vi.fn<() => void>(),
@@ -28,6 +30,7 @@ const ports = vi.hoisted(() => ({
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
   protectedPath: ports.protect,
+  protectedPaths: ports.batch,
   secureNew: ports.secure,
 }));
 vi.mock("node:sqlite", () => ({
@@ -65,6 +68,7 @@ describe(
       ports.inspectError = undefined;
       ports.unlinkError = undefined;
       ports.protect.mockResolvedValue();
+      ports.batch.mockResolvedValue();
       ports.secure.mockResolvedValue();
       const root = resolve(".test-work");
       await mkdir(root, { recursive: true });
@@ -131,6 +135,28 @@ describe(
       expect(
         (await readdir(directory)).some((name) => name.startsWith(".write-")),
       ).toBe(false);
+    });
+    it("batches related file checks without treating a missing required dependency as absent credentials", async () => {
+      const dependency = join(directory, "binary");
+      const required = [{ path: dependency }];
+      expect(await readPrivate(directory, "absent", required)).toBeUndefined();
+      expect(ports.batch).not.toHaveBeenCalled();
+      await writeFile(join(directory, "record"), '{"version":1}');
+      ports.batch.mockRejectedValueOnce(failure("ENOENT"));
+      await expect(
+        readPrivate(directory, "record", required),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      ports.batch.mockRejectedValueOnce(new Error("untrusted dependency"));
+      await expect(readPrivate(directory, "record", required)).rejects.toThrow(
+        "untrusted dependency",
+      );
+      expect(await readPrivate(directory, "record", required)).toEqual({
+        version: 1,
+      });
+      expect(ports.batch).toHaveBeenLastCalledWith([
+        { path: join(directory, "record") },
+        ...required,
+      ]);
     });
     it("does not hide a temporary-file cleanup failure", async () => {
       ports.secure.mockRejectedValueOnce(new Error("write failed"));

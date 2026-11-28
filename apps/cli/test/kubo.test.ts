@@ -38,6 +38,8 @@ const ports = vi.hoisted(() => ({
   fetch: vi.fn<typeof fetch>(),
   spawn: vi.fn(),
   protect: vi.fn<(path: string, directory?: boolean) => Promise<void>>(),
+  batch:
+    vi.fn<(paths: readonly IdentityModule.ProtectedPath[]) => Promise<void>>(),
   secure: vi.fn<(path: string, directory?: boolean) => Promise<void>>(),
   platform: "win32",
   architecture: "x64",
@@ -50,6 +52,7 @@ const ports = vi.hoisted(() => ({
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
   protectedPath: ports.protect,
+  protectedPaths: ports.batch,
   secureNew: ports.secure,
 }));
 vi.mock("node:sqlite", () => ({
@@ -150,6 +153,10 @@ describe(
       key = await generateKeyPair();
       ports.protect.mockImplementation(async (path) => {
         await lstat(path);
+      });
+      ports.batch.mockImplementation(async (paths) => {
+        for (const entry of paths)
+          await ports.protect(entry.path, entry.directory);
       });
       ports.secure.mockResolvedValue();
       ports.run.mockImplementation(async (_file, args, options) => {
@@ -291,6 +298,28 @@ describe(
         new Error("account permission denied"),
       );
       await expect(kuboBinary(root)).rejects.toThrow("permission denied");
+      expect(ports.fetch).not.toHaveBeenCalled();
+    });
+    it("batches existing repo directories and related credential files while still checking each required path", async () => {
+      await node();
+      ports.batch.mockClear();
+      await node();
+      const parent = join(root, "swarm-nodes");
+      const directory = join(parent, scope);
+      const repo = join(directory, "repo");
+      expect(ports.batch).toHaveBeenCalledWith([
+        { path: join(root, "kubo-bin", "installation.json") },
+        { path: executable },
+      ]);
+      expect(ports.batch).toHaveBeenCalledWith(
+        [parent, directory, repo].map((path) => ({ path, directory: true })),
+      );
+      expect(ports.batch).toHaveBeenCalledWith([
+        { path: join(directory, "node.json") },
+        { path: join(repo, "config") },
+      ]);
+      await rm(join(repo, "config"));
+      await expect(node()).rejects.toMatchObject({ code: "ENOENT" });
       expect(ports.fetch).not.toHaveBeenCalled();
     });
     it("installs only a stable officially named digest-verified archive and protects extraction", async () => {

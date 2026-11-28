@@ -29,6 +29,19 @@ export async function protectedPath(
   await requireAccountOnly(path);
 }
 
+export interface ProtectedPath {
+  path: string;
+  directory?: boolean;
+}
+
+export async function protectedPaths(
+  paths: readonly ProtectedPath[],
+): Promise<void> {
+  for (const entry of paths)
+    await regularPath(entry.path, entry.directory ?? false);
+  await requireAccountOnlyMany(paths.map((entry) => entry.path));
+}
+
 async function regularPath(path: string, directory: boolean): Promise<void> {
   const stat = await lstat(path);
   if (

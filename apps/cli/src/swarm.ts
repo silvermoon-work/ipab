@@ -470,8 +470,13 @@ async function activate(
   const addresses = [...config.bootstrap];
   const api = client(context, c.service);
   let selfProfile: { profile: Profile; cid: string } | undefined;
-  for (const member of config.members) {
-    const profile = await api.read(c.scopeId, member.profileId);
+  const profiles = await Promise.allSettled(
+    config.members.map((member) => api.read(c.scopeId, member.profileId)),
+  );
+  for (const [index, member] of config.members.entries()) {
+    const result = profiles[index]!;
+    if (result.status === "rejected") throw result.reason;
+    const profile = result.value;
     const value = parseProfile(profile.value, member.peerId);
     if (member.publicKey === identity.publicKey)
       selfProfile = { profile: value, cid: profile.cid };
@@ -621,7 +626,17 @@ export async function pointer(
   context: SwarmContext,
   configUrl: string,
 ): Promise<BoundHead> {
-  let record = await readyMembership(context, configUrl);
+  return boundPointer(
+    context,
+    configUrl,
+    await readyMembership(context, configUrl),
+  );
+}
+async function boundPointer(
+  context: SwarmContext,
+  configUrl: string,
+  record: LocalMembership,
+): Promise<BoundHead> {
   const identity = await contextIdentity(context),
     c = coordinates(configUrl);
   const operation = async (
@@ -850,13 +865,13 @@ export async function swarmHeader(
       source: "cache",
       verifiedAt: new Date(cached.verifiedAt).toISOString(),
     };
-  let head = await (await pointer(context, configUrl)).read();
+  let head = await (await boundPointer(context, configUrl, record)).read();
   let snapshot: Snapshot;
   try {
     snapshot = await readSnapshot(context.store, head.root);
   } catch {
     record = await refresh(context, configUrl);
-    head = await (await pointer(context, configUrl)).read();
+    head = await (await boundPointer(context, configUrl, record)).read();
     snapshot = await readSnapshot(context.store, head.root);
   }
   const current = await local(context, configUrl),

@@ -298,6 +298,76 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     config().value = value as Variable["value"];
     config().cid = await valueCid(value);
   }
+  it.each([false, true])(
+    "reads member profiles concurrently and waits for all reads before activation or failure (failure=%s)",
+    async (rejectProfile) => {
+      await joined();
+      const profileIds = new Set(
+        [...variables.values()]
+          .filter(
+            ({ value }) =>
+              value !== null &&
+              typeof value === "object" &&
+              !Array.isArray(value) &&
+              "addresses" in value,
+          )
+          .map(({ id }) => id),
+      );
+      expect(profileIds.size).toBe(2);
+      const originalFetch = owner.fetch!;
+      const started = new Set<string>();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      owner.fetch = async (input, init) => {
+        const request = new Request(input, init);
+        const id = new URL(request.url).pathname.split("/").at(-1)!;
+        if (request.method === "GET" && profileIds.has(id)) {
+          started.add(id);
+          if (rejectProfile && started.size === 1)
+            return Response.json(
+              {
+                error: { code: "unavailable", message: "profile unavailable" },
+              },
+              { status: 503 },
+            );
+          await gate;
+        }
+        return originalFetch(input, init);
+      };
+      ports.start.mockClear();
+      const operation = swarmHeader(owner, url, true);
+      let settled = false;
+      const finished = operation.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      try {
+        await vi.waitFor(() => {
+          expect(started.size).toBe(2);
+        });
+        expect(settled).toBe(false);
+        expect(ports.start).not.toHaveBeenCalled();
+        release();
+        if (rejectProfile) {
+          await expect(operation).rejects.toThrow("profile unavailable");
+          expect(ports.start).not.toHaveBeenCalled();
+        } else {
+          expect((await operation).source).toBe("network");
+          expect(ports.start).toHaveBeenCalledOnce();
+        }
+      } finally {
+        release();
+        await finished;
+        owner.fetch = originalFetch;
+      }
+    },
+  );
   it("requires trusted Owner confirmation, preserves the exact saved Request and rejects another identity or target", async () => {
     await expect(
       requestMembership(member, url, { ownerFingerprint: "wrong" }),

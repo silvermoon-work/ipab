@@ -2,7 +2,12 @@ import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { protectedPath, secureNew } from "./identity.js";
+import {
+  protectedPath,
+  protectedPaths,
+  secureNew,
+  type ProtectedPath,
+} from "./identity.js";
 import { nodeError } from "./authoring.js";
 import { HostError } from "./errors.js";
 
@@ -24,13 +29,24 @@ export async function privateDirectory(
 export async function readPrivate<T>(
   directory: string,
   name: string,
+  additionalPaths: readonly ProtectedPath[] = [],
 ): Promise<T | undefined> {
   const path = join(directory, name);
-  try {
-    await protectedPath(path);
-  } catch (cause) {
-    if (nodeError(cause, "ENOENT")) return undefined;
-    throw cause;
+  if (additionalPaths.length) {
+    try {
+      await lstat(path);
+    } catch (cause) {
+      if (nodeError(cause, "ENOENT")) return undefined;
+      throw cause;
+    }
+    await protectedPaths([{ path }, ...additionalPaths]);
+  } else {
+    try {
+      await protectedPath(path);
+    } catch (cause) {
+      if (nodeError(cause, "ENOENT")) return undefined;
+      throw cause;
+    }
   }
   if ((await lstat(path)).size > 2 * 1024 * 1024)
     throw new HostError("Protected state is oversized.");

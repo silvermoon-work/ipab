@@ -1,12 +1,51 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   accountIdentity,
   readIdentityFile,
   secureNew,
+  protectedPaths,
 } from "../src/identity.js";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import * as protectedFiles from "@ipab/bundle/pointer/protected-files";
+
+it(
+  "checks a group of regular credential paths in one ACL batch and propagates failures",
+  { tags: ["mock"] },
+  async () => {
+    const base = resolve(".test-work");
+    await mkdir(base, { recursive: true });
+    const directory = await mkdtemp(join(base, "acl-batch-"));
+    const file = join(directory, "record");
+    const batch = vi
+      .spyOn(protectedFiles, "requireAccountOnlyMany")
+      .mockResolvedValue();
+    try {
+      await writeFile(file, "{}");
+      await protectedPaths([
+        { path: directory, directory: true },
+        { path: file },
+      ]);
+      expect(batch).toHaveBeenCalledExactlyOnceWith([directory, file]);
+      batch.mockClear();
+      await expect(protectedPaths([{ path: directory }])).rejects.toThrow(
+        "regular",
+      );
+      await expect(
+        protectedPaths([{ path: join(directory, "missing") }]),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      expect(batch).not.toHaveBeenCalled();
+      batch.mockRejectedValueOnce(new Error("untrusted ACL"));
+      await expect(protectedPaths([{ path: file }])).rejects.toThrow(
+        "untrusted ACL",
+      );
+    } finally {
+      batch.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 it(
   "reuses one HOME identity across state directories and never replaces missing or corrupt keys",

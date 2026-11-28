@@ -20,7 +20,7 @@ import { createServer } from "node:net";
 import { networkInterfaces } from "node:os";
 import { base58btc } from "multiformats/bases/base58";
 import { boundedText, uniqueId } from "@ipab/bundle/pointer/scope";
-import { protectedPath, secureNew } from "./identity.js";
+import { protectedPath, protectedPaths, secureNew } from "./identity.js";
 import {
   privateDirectory,
   readPrivate,
@@ -115,9 +115,9 @@ export async function kuboBinary(stateDir: string): Promise<string> {
     const installed = await readPrivate<Installation>(
       directory,
       "installation.json",
+      [{ path: executable }],
     );
     if (installed) {
-      await protectedPath(executable);
       if (
         installed.version !== KUBO_VERSION ||
         installed.hash !== hash(await readFile(executable))
@@ -277,11 +277,23 @@ async function prepareWithBinary(
   scope: string,
   binary: string,
 ): Promise<KuboNode> {
-  const parent = await privateDirectory(stateDir, "swarm-nodes");
-  const directory = await privateDirectory(parent, scope);
+  const parent = join(stateDir, "swarm-nodes");
+  const directory = join(parent, scope);
+  const repo = join(directory, "repo");
+  try {
+    await protectedPaths(
+      [parent, directory, repo].map((path) => ({ path, directory: true })),
+    );
+  } catch (cause) {
+    if (!nodeError(cause, "ENOENT")) throw cause;
+    await privateDirectory(stateDir, "swarm-nodes");
+    await privateDirectory(parent, scope);
+    await privateDirectory(directory, "repo");
+  }
   return withPrivateLock(directory, async () => {
-    const repo = await privateDirectory(directory, "repo");
-    let record = await readPrivate<NodeRecord>(directory, "node.json");
+    let record = await readPrivate<NodeRecord>(directory, "node.json", [
+      { path: join(repo, "config") },
+    ]);
     if (record === undefined) {
       try {
         await lstat(join(repo, "swarm.key"));
@@ -365,8 +377,8 @@ async function prepareWithBinary(
       });
       await secureNew(join(repo, "config"));
       await writePrivate(directory, "node.json", record);
+      await protectedPath(join(repo, "config"));
     }
-    await protectedPath(join(repo, "config"));
     record = nodeRecord(record, scope);
     const local = Object.values(networkInterfaces())
       .flatMap((items) => items ?? [])

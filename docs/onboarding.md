@@ -73,6 +73,12 @@ list where routing needs explicit configuration. Address updates do not rebind
 node identity. Owner alone changes organization name/description using
 `swarm update`. Members may share display names.
 
+Status still refreshes configuration and HEAD online, checks local credentials,
+connects the managed node and verifies the Names snapshot. Related Windows ACL
+checks are batched, without caching permission decisions across commands. Member
+profiles are fetched concurrently within the 16-member limit; all reads settle
+and every profile is validated before node activation.
+
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well
 as HEAD. `ipab://ALIAS/path` selects its own Swarm, while `ipab:///path` uses
 the saved default. Cross-device references encode the exact configuration URL as

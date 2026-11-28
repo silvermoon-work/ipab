@@ -12,10 +12,9 @@ pnpm check
 真实构建／执行链路和服务／持久存储集成测试只在发布前完整验证中执行；
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
-五个 code package 显式登记为 npm 交付项；Store、Bundle、Builder、CLI 当前已发布
-`0.1.0-rc.2`，Web App 保持已发布的 `0.1.0-rc.1`；
-下一候选版仅将 Bundle、Builder、CLI 升为 `0.1.0-rc.3`（尚未发布），
-Store 复用 rc.2，Web App 复用 rc.1。
+五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
+`0.1.0-rc.3`，Store 复用已发布的 `0.1.0-rc.2`，
+Web App 复用已发布的 `0.1.0-rc.1`。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
@@ -226,8 +225,8 @@ Trusted Publisher 的约定为 `silvermoon-work/ipab`、
 手动 dispatch 只能从 main 选择自身准确 SHA、包名和版本，始终 `--dry-run`；
 它仍须满足相同的远程证据与依赖可用性门禁。
 
-本轮候选版单包顺序为 `bundle` → `bundle-builder` → `cli`，
-三个候选包版本为 `0.1.0-rc.3`（尚未发布）；`ipfs-store` 复用已发布的
+本轮已按 `bundle` → `bundle-builder` → `cli` 顺序发布
+`0.1.0-rc.3`；`ipfs-store` 复用已发布的
 `0.1.0-rc.2`，`web-app` 复用已发布的 `0.1.0-rc.1`，
 两者没有交付源码变更，不重复发布。各包 workspace 依赖由 native pnpm 转换为所引用
 包的准确版本，因此必须逐包确认内部依赖可用后再发布下一包。

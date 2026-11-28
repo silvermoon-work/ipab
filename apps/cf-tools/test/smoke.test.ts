@@ -154,7 +154,10 @@ describe("Worker Bundle execution", { tags: ["release-e2e"] }, () => {
         });
         const response = await fetch(`http://127.0.0.1:${listen}/_health`);
         expect(response.status).toBe(200);
-        expect(await response.json()).toEqual({ ok: true, protocol: 2 });
+        expect(await response.json()).toEqual({
+          ok: true,
+          protocol: "scope-variable/1",
+        });
       } finally {
         if (child.pid && child.exitCode === null) {
           const closed = new Promise<void>((accept) => {
@@ -185,6 +188,8 @@ describe("Worker Bundle execution", { tags: ["release-e2e"] }, () => {
       expect(result.stderr).toContain("--dry-run: exiting now");
       expect(result.stderr).toContain("PointerObject");
       expect(result.stderr).toContain("RegistryObject");
+      expect(result.stderr).toContain("ScopeObject");
+      expect(result.stderr).toContain("ScopeRegistry");
       expect(result.stderr).toContain("Output:");
     } finally {
       await rm(temp, { recursive: true, force: true });

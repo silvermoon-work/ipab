@@ -21,6 +21,8 @@ import { appSchemaCid } from "../src/space.js";
 import { appBuiltinAlias } from "../src/app-definition.js";
 import { builtinContent } from "../src/builtins.js";
 import { pinDetails } from "../src/pins.js";
+import * as swarmModule from "../src/swarm.js";
+import { keyId } from "@ipab/bundle/pointer/crypto";
 import {
   fixture,
   cli,
@@ -43,6 +45,95 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   });
   const schema = appSchemaCid.toString();
   const another = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
+  it("groups Swarm status with one full address per line and preserves JSON fields", async () => {
+    const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const owner = "A".repeat(43);
+    const peerId = "12D3KooWEmERJagwdPjoWDh8qrLpawVtKeZAbuWF4GBdJi7cMcLN";
+    const addresses = [
+      `/ip4/100.64.0.1/tcp/52159/p2p/${peerId}`,
+      `/ip4/192.168.3.117/tcp/52159/p2p/${peerId}`,
+      `/ip4/127.0.0.1/tcp/52159/p2p/${peerId}`,
+    ];
+    const header: swarmModule.SwarmHeader = {
+      head: {
+        value: { root: another },
+        root: another,
+        cid: schema,
+        etag: schema,
+        status: "writable",
+      },
+      snapshot: { v: 2, names: {} },
+      config: {
+        v: 1,
+        scopeId: "1111111111111111",
+        owner,
+        name: "Family\nContent",
+        description: "",
+        headId: "3333333333333333",
+        epoch: 1,
+        bootstrap: [],
+        members: [],
+      },
+      source: "network",
+      verifiedAt: new Date().toISOString(),
+    };
+    vi.spyOn(swarmModule, "swarmHeader").mockImplementation((context) => {
+      context.node = {
+        repo: join(work.stateDir, "unused-node"),
+        peerId,
+        api: "http://127.0.0.1:1",
+        gateway: "http://127.0.0.1:2",
+        auth: "test",
+        addresses,
+      };
+      return Promise.resolve(header);
+    });
+    const fingerprint = await keyId(owner);
+    const result = await cli(work.stateDir, ["swarm", "status", url]);
+    expect(result.code, result.err).toBe(0);
+    expect(result.out).toBe(
+      [
+        "Swarm",
+        "  Name: Family\\nContent",
+        "  Description: (none)",
+        "  Config URL:",
+        `    ${url}`,
+        "",
+        "Identity",
+        "  Owner fingerprint:",
+        `    ${fingerprint}`,
+        "  PeerID:",
+        `    ${peerId}`,
+        "",
+        "Local addresses",
+        ...addresses.map((address) => `  ${address}`),
+        "",
+        "Content",
+        "  HEAD (publication root):",
+        `    ${another}`,
+        "  Content CID (HEAD value):",
+        `    ${schema}`,
+      ].join("\n"),
+    );
+    const json = await cli(work.stateDir, ["--json", "swarm", "status", url]);
+    expect(json.code, json.err).toBe(0);
+    expect(JSON.parse(json.out)).toEqual({
+      configUrl: url,
+      owner,
+      ownerFingerprint: fingerprint,
+      epoch: 1,
+      peerId,
+      addresses,
+      root: another,
+      valueCid: schema,
+      properties: { name: "Family\nContent", description: "" },
+    });
+    header.config.description = "Shared family notes";
+    const described = await cli(work.stateDir, ["swarm", "status", url]);
+    expect(described.code, described.err).toBe(0);
+    expect(described.out).toContain("  Description: Shared family notes\n");
+  });
 
   it("marks the effective Swarm without redundant defaults and explains only overrides", async () => {
     const first =

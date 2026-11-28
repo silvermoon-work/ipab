@@ -1462,7 +1462,30 @@ async function performCli(
                 description: config.description,
               },
             },
-            `Swarm: ${cid}\nOwner fingerprint: ${await keyId(config.owner)}\nPeerID: ${context.node!.peerId}\nLocal address: ${context.node!.addresses.join(", ")}\nName: ${printable(config.name)}\nDescription: ${printable(config.description)}\nHEAD: ${head.root}\nContent CID: ${head.cid}`,
+            [
+              "Swarm",
+              `  Name: ${printable(config.name)}`,
+              `  Description: ${config.description ? printable(config.description) : "(none)"}`,
+              "  Config URL:",
+              `    ${cid}`,
+              "",
+              "Identity",
+              "  Owner fingerprint:",
+              `    ${await keyId(config.owner)}`,
+              "  PeerID:",
+              `    ${context.node!.peerId}`,
+              "",
+              "Local addresses",
+              ...context.node!.addresses.map(
+                (address) => `  ${printable(address)}`,
+              ),
+              "",
+              "Content",
+              "  HEAD (publication root):",
+              `    ${head.root}`,
+              "  Content CID (HEAD value):",
+              `    ${head.cid}`,
+            ].join("\n"),
           );
           break;
         }

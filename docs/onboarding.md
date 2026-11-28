@@ -61,12 +61,16 @@ ipab swarm profile work --name Wei
 ipab swarm profile work --address /ip4/192.168.1.12/tcp/PORT/p2p/PEER_ID
 ```
 
-Status shows the device's actual addresses and PeerID. IPv4 TCP LAN/VPN
-addresses must end in the approved PeerID; several addresses still represent one
-member. Initial addresses are detected from private IPv4 interfaces and
-loopback. Use `swarm profile --address` to replace the advertised list where
-routing needs explicit configuration. Address updates do not rebind node
-identity. Owner alone changes organization name/description using
+Status groups organization details, identity, local addresses and content, with
+each full address on its own line and `(none)` for an empty description.
+`--json swarm status` retains its structured fields without display
+placeholders. The HEAD is the publication root; the Content CID identifies the
+HEAD value. Status shows the device's actual addresses and PeerID. IPv4 TCP
+LAN/VPN addresses must end in the approved PeerID; several addresses still
+represent one member. Initial addresses are detected from private IPv4
+interfaces and loopback. Use `swarm profile --address` to replace the advertised
+list where routing needs explicit configuration. Address updates do not rebind
+node identity. Owner alone changes organization name/description using
 `swarm update`. Members may share display names.
 
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well

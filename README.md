@@ -17,14 +17,14 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
-已发布 `0.1.0-rc.2`。支持 Windows、
+已发布 `0.1.0-rc.3`。支持 Windows、
 macOS 和 Linux。安装现有 RC：
 
 ```sh
-npm install --global @ipab/cli@0.1.0-rc.2
+npm install --global @ipab/cli@0.1.0-rc.3
 ```
 
-下一候选版为 `0.1.0-rc.3`，尚未发布；包含拆分的 Bundle 类型协议、
+`0.1.0-rc.3` 包含拆分的 Bundle 类型协议、
 自动 Swarm 接入、临时目录导出与内置 IPAB Skill。
 
 使用当前源码：
@@ -137,7 +137,7 @@ folder=$(ipab get builtin:skill.ipab) &&
 ```
 
 随 CLI 交付不等于自动安装到 Agent 或默认加载正文；发现、加载与始终加载配置由
-具体 Agent 决定。此内置 Skill 尚不包含在已发布的 `0.1.0-rc.2` 中。
+具体 Agent 决定。此内置 Skill 从已发布的 `0.1.0-rc.3` 开始提供。
 
 ### 运行应用
 

@@ -1,8 +1,7 @@
 # Bundle builder
 
-Deterministic CAR construction; no Store upload or pinning. The next candidate
-is `0.1.0-rc.3` (not yet published), using separate Bundle instance manifests
-and pure type definitions. `0.1.0-rc.2` is published.
+Deterministic CAR construction; no Store upload or pinning. `0.1.0-rc.3` is
+published, using separate Bundle instance manifests and pure type definitions.
 
 `encodeBundleCar(tree, { signal?, limits? })` fully consumes and validates a
 repeatable `ReadonlyFileTree` before returning

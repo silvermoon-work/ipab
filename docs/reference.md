@@ -22,8 +22,7 @@ IPAB 以普通 Node 子进程执行 App Bundle，保留应用的 argv 与 stdin/
 通过独立 IPC 提供 IPFS 文件流及可写输出 Space。**它不是沙箱**：应用拥有
 当前用户的 Node、文件系统、网络和环境权限；只执行你信任的应用。
 根 workspace 保持 private；五个 npm 包均已发布 `0.1.0-rc.1`。
-Store、Bundle、Builder、CLI 已发布 `0.1.0-rc.2`，Web App 保持 rc.1；
-下一候选版 Bundle、Builder、CLI 为 `0.1.0-rc.3`（尚未发布），包括自动
+Bundle、Builder、CLI 已发布 `0.1.0-rc.3`，Web App 保持 rc.1；本轮包括自动
 Swarm 接入与节点管理，Store 继续复用 rc.2。
 
 ## 使用
@@ -87,7 +86,7 @@ ipab get builtin:template.web-app
 
 ### 本机命令与上游 Gateway
 
-CLI 包名为 `@ipab/cli`，命令为 `ipab`；当前已发布 `0.1.0-rc.2`。
+CLI 包名为 `@ipab/cli`，命令为 `ipab`；当前已发布 `0.1.0-rc.3`。
 在仓库根目录构建并将本地包链接到全局（支持 macOS、Linux 和 Windows）：
 
 ```sh

@@ -7,12 +7,11 @@ sandbox**: only execute Apps you trust.
 protected HOME identity without contacting or starting a daemon. It is
 idempotent; independent CID/local Store use still does not require Kubo.
 
-The next candidate is `0.1.0-rc.3` (not yet published), with automated Swarm
-onboarding, temporary Bundle exports and the built-in IPAB Skill. `0.1.0-rc.2`
-is published. Install this RC:
+`0.1.0-rc.3` is published, with automated Swarm onboarding, temporary Bundle
+exports and the built-in IPAB Skill. Install this RC:
 
 ```sh
-npm install --global @ipab/cli@0.1.0-rc.2
+npm install --global @ipab/cli@0.1.0-rc.3
 ipab --version
 ipab --help
 ```
@@ -24,8 +23,8 @@ offline and does not install dependencies or run hooks.
 The current source also ships `builtin:skill.ipab`, a validated Markdown Skill
 Bundle about sharing information and Artifacts between people and Agents within
 a Swarm. Export it offline with `ipab get builtin:skill.ipab`; its concise
-`SKILL.md` links bundled usage references. It is not included in the published
-rc.2 release. Shipping the Bundle does not install it into Agent directories or
+`SKILL.md` links bundled usage references. It is included starting with the rc.3
+release. Shipping the Bundle does not install it into Agent directories or
 configure automatic loading.
 
 See the [user guide](https://github.com/silvermoon-work/ipab#readme) and

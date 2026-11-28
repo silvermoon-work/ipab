@@ -1,6 +1,6 @@
 # @ipab/web-app
 
-`0.1.0-rc.1` is published. The rc.3 candidates of the other IPAB packages keep
+`0.1.0-rc.1` is published. The rc.3 release of the other IPAB packages keeps
 this framework at rc.1 because its delivered source has not changed.
 
 A small local browser bridge for **trusted Node IPAB Apps**. This is not a Node

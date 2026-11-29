@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { options, secretDigest, targetConfig } from "../src/main.js";
 import { bytes } from "../src/setup.js";
 import { readWorker } from "../src/worker.js";
-import definition from "../../../packages/pointer-worker/bundle-definition.json" with { type: "json" };
+import definition from "../../../packages/variables-worker/bundle-definition.json" with { type: "json" };
 
 const stream = (value: string) =>
   new ReadableStream<Uint8Array>({

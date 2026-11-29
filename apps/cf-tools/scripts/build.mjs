@@ -14,7 +14,7 @@ import { join } from "node:path";
 
 const definition = JSON.parse(
   await readFile(
-    "../../packages/pointer-worker/bundle-definition.json",
+    "../../packages/variables-worker/bundle-definition.json",
     "utf8",
   ),
 );

@@ -63,6 +63,10 @@ export interface RunWebAppOptions {
   onDiagnostic?: (message: string) => void;
   signal?: AbortSignal;
   renderFrontend?: (options: { signal: AbortSignal }) => Promise<string>;
+  /** Explicit service ownership for apps that also expose non-browser interfaces. */
+  closeOnLastDisconnect?: boolean;
+  handleSignals?: boolean;
+  onListening?: (url: string) => void;
 }
 
 const mime: Record<string, string> = {
@@ -161,7 +165,11 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     for (const controller of session.calls.values()) controller.abort();
     if (session.poll) reply(session.poll, { events: [] });
     sessions.delete(id);
-    if (!closing && sessions.size === 0)
+    if (
+      !closing &&
+      sessions.size === 0 &&
+      options.closeOnLastDisconnect !== false
+    )
       reconnect = setTimeout(() => {
         stop();
       }, 3000);
@@ -461,13 +469,16 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     throw new Error("Missing server address");
   host = `127.0.0.1:${address.port}`;
   origin = `http://${host}`;
-  process.on("SIGINT", interrupted);
-  process.on("SIGTERM", interrupted);
+  if (options.handleSignals !== false) {
+    process.on("SIGINT", interrupted);
+    process.on("SIGTERM", interrupted);
+  }
   options.signal?.addEventListener("abort", interrupted, { once: true });
   if (options.signal?.aborted) interrupted();
   else {
     try {
       report(`Web App URL: ${origin}/ (waiting for frontend connection)`);
+      if (server.listening) options.onListening?.(`${origin}/`);
       if (
         options.openBrowser !== false &&
         !process.argv.slice(2).includes("--no-open") &&

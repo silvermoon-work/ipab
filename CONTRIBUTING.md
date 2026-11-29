@@ -20,7 +20,7 @@ Web App 复用已发布的 `0.1.0-rc.1`。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
 Markdown Reader 也是 private App；构建只生成 CAR，运行需要当前 CLI 的
 `context.inspectBundle`。它不自动注册、发布或执行链接目标。
-private `@ipab/pointer-worker` 是 Scope / Variable 服务（Cloudflare Worker），
+private `@ipab/variables-worker` 是 Scope / Variable 服务（Cloudflare Worker），
 不属于 npm 交付项；CLI 已接入其授权与共享 Name/HEAD 同步。
 portable Scope 协议在 Bundle 包复用；创建 Scope 使用受保护、origin-bound API
 key（安全 STDIN 设置、查询掩码）与 Owner 持钥证明。每 Scope 一个 SQLite DO
@@ -28,7 +28,7 @@ key（安全 STDIN 设置、查询掩码）与 Owner 持钥证明。每 Scope �
 certificate 写，不设过期或历史 revision，无旧 Swarm/Pointer fallback。
 生成 Worker binding types 后须检查配置／类型一致。
 完整 [Onboarding](docs/onboarding.md) 及
-`packages/pointer-worker/test/mvp.test.ts` 覆盖真实 checksum-installed Kubo、
+`packages/variables-worker/test/mvp.test.ts` 覆盖真实 checksum-installed Kubo、
 独立 repo/key/PeerID/ports、receiver 缓存 miss 后双向新内容获取、CLI 退出常驻，
 以及 Owner freeze 中断与 resume。测试只控制本次创建并验证 PeerID 的节点；
 不读取 HOME 身份或管理已有 daemon。首版仅 LAN/VPN。
@@ -36,6 +36,13 @@ certificate 写，不设过期或历史 revision，无旧 Swarm/Pointer fallback
 迁移及验收边界见 [MVP 实现](docs/mvp-implementation.md)。
 Check SDK 同样 private；其显式模板的真实测试覆盖 STDIN 输入、正常业务失败报告
 提交，以及原始 Check model 根 CID 在 App／Result 中的准确复用。
+Open SDK 与 Open Note App 同样是 private 成员，通过现有 workspace/Turbo 自动进入
+build、typecheck、test、test-ci 和完整覆盖率门禁，不加入 npm 交付清单。
+`@ipab/bundle/open` 独立定义并校验 v1 Descriptor；SDK 显式选择回环 Web／官方 MCP
+Streamable HTTP 服务，stdout 单行发现、stderr 诊断，tab 关闭不结束 MCP。
+真实 HTTP handshake/list/read/tool、在途取消及 App CAR
+exec/open 是 release-e2e；
+日常 CI 仅运行其 unit/mock。试用与定向验证见 [Open Note](apps/open-note)。
 它们的日常测试包括有界 Markdown 引用、静态校验器、移动／桌面 hydration，
 以及真实 App CAR 读取示例 Content Bundle 后的内容 SSR 与关闭行为。
 Check Viewer 的仓库构建使用独立临时 CLI 状态目录，不读取或修改设备已有的

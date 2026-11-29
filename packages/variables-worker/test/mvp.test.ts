@@ -412,7 +412,7 @@ test(
       const executable =
         runtime.process.platform === "win32" ? "ipfs.exe" : "ipfs";
       const programFiles = [executable, "installation.json"];
-      // Both @ipab/pointer-worker and @ipab/cli run this journey, so a cache
+      // Both @ipab/variables-worker and @ipab/cli run this journey, so a cache
       // inside one package's test tree would still install twice per release
       // run. Key it by pinned version, platform and architecture in the OS
       // temporary directory instead.

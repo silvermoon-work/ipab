@@ -29,7 +29,7 @@ try {
   await writeFile(
     join(stage, ".bundle.yaml"),
     JSON.stringify({
-      title: "IPAB Pointer Worker",
+      title: "IPAB Variables Worker",
       entry: "worker.json",
       type: ".bundle-type.yaml",
     }),
@@ -58,7 +58,7 @@ try {
     await writeFile(join(stage, "worker.car"), car.stream);
     await rename(join(stage, "worker.car"), join("dist", "worker.car"));
     await writeFile("dist/worker.cid", `${car.cid}\n`);
-    console.log(`Pointer Worker Bundle: ${car.cid}`);
+    console.log(`Variables Worker Bundle: ${car.cid}`);
   } finally {
     await car.close();
   }

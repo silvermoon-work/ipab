@@ -483,7 +483,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     async () => {
       const { State: Registry } =
         await vi.importActual<typeof StateModule>("../src/state.js");
-      const registry = new Registry(member.stateDir);
+      const registry = new Registry(join(root, "member-registry"));
       member.state = registry;
       try {
         const path = await joined();

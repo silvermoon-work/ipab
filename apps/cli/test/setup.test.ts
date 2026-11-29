@@ -159,14 +159,14 @@ describe("device setup", { tags: ["mock"] }, () => {
     const error = vi.fn<(text: string) => void>();
     expect(
       await runCli(
-        ["--state-dir", root, "setup", "--yes"],
+        ["--state-dir", join(root, "state"), "setup", "--yes"],
         {
           tty: false,
           out: () => {},
           err: error,
           confirm: () => Promise.resolve(false),
         },
-        { HOME: root },
+        { HOME: join(root, "home") },
       ),
     ).toBe(1);
     const text = error.mock.calls.flat().join();

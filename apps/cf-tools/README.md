@@ -2,7 +2,7 @@
 
 This private workspace builds two ordinary IPAB Node App Bundles:
 `dist/cf-local.car` and `dist/cf-deploy.car`. Both consume the exact Worker type
-defined by `packages/pointer-worker/bundle-definition.json`. There is no new
+defined by `packages/variables-worker/bundle-definition.json`. There is no new
 IPAB runtime, global Wrangler requirement or automatic npm publication.
 
 ## Build and import
@@ -11,12 +11,12 @@ From the repository root:
 
 ```powershell
 pnpm exec turbo run build --filter=@ipab/cf-tools
-ipab bundle import .\packages\pointer-worker\dist\worker.car
+ipab bundle import .\packages\variables-worker\dist\worker.car
 ipab bundle import .\apps\cf-tools\dist\cf-local.car
 ipab bundle import .\apps\cf-tools\dist\cf-deploy.car
 ```
 
-Each import prints a CID. Pin the returned CIDs under `pointer-worker`,
+Each import prints a CID. Pin the returned CIDs under `variables-worker`,
 `cf-local` and `cf-deploy` respectively. Import alone does not retain content.
 The builds do not import or change the device's Store.
 
@@ -65,8 +65,8 @@ stderr.
 ## Local Pointer service
 
 ```powershell
-ipab exec cf-local pointer-worker --port 8787 --state-dir .\.wrangler\pointer-state
-ipab exec cf-local pointer-worker --reinstall --port 8787
+ipab exec cf-local variables-worker --port 8787 --state-dir .\.wrangler\pointer-state
+ipab exec cf-local variables-worker --reinstall --port 8787
 ```
 
 Only local bindings are enabled, listening on `127.0.0.1`. The default
@@ -79,7 +79,7 @@ file containing only `POINTER_API_KEY_SHA256`, a 64-character lowercase SHA-256
 digest. The local App writes a protected temporary `.dev.vars`; it never embeds
 secrets in a Bundle. Without this secret, health checks work but pointer
 creation is disabled. See
-[operator setup](../../packages/pointer-worker/README.md).
+[operator setup](../../packages/variables-worker/README.md).
 
 ## Deployment
 
@@ -105,10 +105,10 @@ routes; never put its value in shell arguments or IPAB history.
 
 ```powershell
 # Default: packaging/validation only, no upload.
-ipab exec cf-deploy pointer-worker --target .\target.json
+ipab exec cf-deploy variables-worker --target .\target.json
 
 # Explicit remote write; this is not executed by repository builds/tests.
-ipab exec cf-deploy pointer-worker --target .\target.json --secrets-file .\.keys\worker-secrets.json --deploy
+ipab exec cf-deploy variables-worker --target .\target.json --secrets-file .\.keys\worker-secrets.json --deploy
 ```
 
 For the first deployment provide the digest secrets file; when omitted, Wrangler

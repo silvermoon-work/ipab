@@ -1,5 +1,5 @@
 {
-  "name": "@ipab/pointer-worker",
+  "name": "@ipab/variables-worker",
   "version": "0.0.0",
   "private": true,
   "description": "Public Scope Variables with exact-ID subject certificates, content CID CAS and irreversible lifecycle.",

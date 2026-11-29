@@ -88,14 +88,14 @@ describe("Worker Bundle execution", { tags: ["release-e2e"] }, () => {
       });
     try {
       for (const file of [
-        join(root, "packages", "pointer-worker", "dist", "worker.car"),
+        join(root, "packages", "variables-worker", "dist", "worker.car"),
         join(root, "apps", "cf-tools", "dist", "cf-local.car"),
         join(root, "apps", "cf-tools", "dist", "cf-deploy.car"),
       ])
         await run(["bundle", "import", file]);
       const worker = (
         await readFile(
-          join(root, "packages", "pointer-worker", "dist", "worker.cid"),
+          join(root, "packages", "variables-worker", "dist", "worker.cid"),
           "utf8",
         )
       ).trim();

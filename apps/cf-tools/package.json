@@ -20,7 +20,7 @@
   },
   "devDependencies": {
     "@ipab/cli": "workspace:*",
-    "@ipab/pointer-worker": "workspace:*",
+    "@ipab/variables-worker": "workspace:*",
     "@ipab/bundle-builder": "workspace:*",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",

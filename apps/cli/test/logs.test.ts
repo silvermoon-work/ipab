@@ -81,11 +81,11 @@ it(
   "treats manually removed files as absent and deletes logs with unretained history",
   { tags: ["release-e2e"] },
   async () => {
-    const logs = await ExecutionLogs.create(work.stateDir, "unretained");
-    await logs.close();
-    await unlink(join(work.stateDir, "logs", "unretained", "stdout.log"));
     const state = new State(work.stateDir);
     try {
+      const logs = await ExecutionLogs.create(work.stateDir, "unretained");
+      await logs.close();
+      await unlink(join(work.stateDir, "logs", "unretained", "stdout.log"));
       state.saveRun(
         record("unretained", appSchemaCid.toString(), { log: "complete" }),
       );
@@ -110,12 +110,12 @@ it(
   "failed log deletion preserves history for retry and never deletes unexpected files",
   { tags: ["release-e2e"] },
   async () => {
-    const logs = await ExecutionLogs.create(work.stateDir, "retry");
-    await logs.close();
-    const extra = join(work.stateDir, "logs", "retry", "foreign.txt");
-    await writeFile(extra, "keep");
     const state = new State(work.stateDir);
     try {
+      const logs = await ExecutionLogs.create(work.stateDir, "retry");
+      await logs.close();
+      const extra = join(work.stateDir, "logs", "retry", "foreign.txt");
+      await writeFile(extra, "keep");
       state.saveRun(
         record("retry", appSchemaCid.toString(), { log: "complete" }),
       );

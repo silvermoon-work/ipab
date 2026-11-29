@@ -1,0 +1,356 @@
+import { dirname, join, resolve } from "node:path";
+import type * as FilesModule from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  prepareStateStorage,
+  verifyStateStorage,
+} from "../src/state-storage.js";
+
+const disk = vi.hoisted(() => ({
+  entries: new Map<
+    string,
+    {
+      directory: boolean;
+      mode: number;
+      uid: number;
+      nlink: number;
+      data: Buffer;
+    }
+  >(),
+  handles: new Map<number, string>(),
+  next: 1,
+  chmodFails: false,
+}));
+
+vi.mock("node:fs", async (original) => {
+  const actual = await original<typeof FilesModule>();
+  const prototype = actual.lstatSync(process.cwd());
+  function entry(path: string) {
+    const found = disk.entries.get(path);
+    if (!found)
+      throw Object.assign(new Error("Missing fixture path"), {
+        code: "ENOENT",
+      });
+    return found;
+  }
+  function stat(path: string) {
+    const found = entry(path);
+    return new Proxy(prototype, {
+      get(target, property, receiver) {
+        if (property === "isDirectory") return () => found.directory;
+        if (property === "isFile") return () => !found.directory;
+        if (property === "size") return found.data.length;
+        if (property === "mode" || property === "uid" || property === "nlink")
+          return found[property];
+        const value: unknown = Reflect.get(target, property, receiver);
+        return value;
+      },
+    });
+  }
+  return {
+    ...actual,
+    lstatSync(path: string, options?: { throwIfNoEntry?: boolean }) {
+      if (options?.throwIfNoEntry === false && !disk.entries.has(path))
+        return undefined;
+      return stat(path);
+    },
+    mkdirSync(path: string) {
+      if (!disk.entries.has(path))
+        disk.entries.set(path, {
+          directory: true,
+          mode: 0o700,
+          uid: 1,
+          nlink: 1,
+          data: Buffer.alloc(0),
+        });
+    },
+    readdirSync(path: string) {
+      return [...disk.entries.keys()]
+        .filter(
+          (candidate) => candidate !== path && dirname(candidate) === path,
+        )
+        .map((candidate) => candidate.slice(path.length + 1));
+    },
+    openSync(path: string, flags: string | number) {
+      if (flags === "wx") {
+        if (disk.entries.has(path))
+          throw Object.assign(new Error("Existing fixture path"), {
+            code: "EEXIST",
+          });
+        disk.entries.set(path, {
+          directory: false,
+          mode: 0o666,
+          uid: 1,
+          nlink: 1,
+          data: Buffer.alloc(0),
+        });
+      }
+      entry(path);
+      const fd = disk.next++;
+      disk.handles.set(fd, path);
+      return fd;
+    },
+    fstatSync(fd: number) {
+      return stat(disk.handles.get(fd)!);
+    },
+    fchmodSync(fd: number, mode: number) {
+      if (!disk.chmodFails) entry(disk.handles.get(fd)!).mode = mode;
+    },
+    closeSync(fd: number) {
+      disk.handles.delete(fd);
+    },
+    readSync(
+      fd: number,
+      buffer: Buffer,
+      offset: number,
+      length: number,
+      position: number,
+    ) {
+      return entry(disk.handles.get(fd)!).data.copy(
+        buffer,
+        offset,
+        position,
+        position + length,
+      );
+    },
+  };
+});
+
+describe("POSIX state storage preflight", { tags: ["mock"] }, () => {
+  const root = resolve(".test-work", "posix-preflight", "state");
+  const db = join(root, "state.sqlite");
+  function put(
+    path: string,
+    directory: boolean,
+    mode = directory ? 0o700 : 0o600,
+    data: Buffer = Buffer.alloc(0),
+  ) {
+    disk.entries.set(path, { directory, mode, uid: 1, nlink: 1, data });
+  }
+  function managed() {
+    put(root, true);
+    put(join(root, ".ipab-state-v1"), false);
+    put(db, false);
+  }
+  function page() {
+    const bytes = Buffer.alloc(512);
+    bytes.write("SQLite format 3\0", "latin1");
+    bytes.writeUInt16BE(512, 16);
+    bytes.write(
+      "CREATE TABLE identity (id TEXT NOT NULL) CREATE TABLE holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL)",
+      100,
+      "latin1",
+    );
+    return bytes;
+  }
+  beforeEach(() => {
+    disk.entries.clear();
+    disk.handles.clear();
+    disk.chmodFails = false;
+    const original = process;
+    vi.stubGlobal(
+      "process",
+      new Proxy(original, {
+        get(target, property, receiver) {
+          if (property === "platform") return "linux";
+          if (property === "geteuid") return () => 1;
+          const value: unknown = Reflect.get(target, property, receiver);
+          return value;
+        },
+      }),
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("creates private files, repairs only managed paths and preserves children", () => {
+    expect(prepareStateStorage(root)).toBe(db);
+    expect(disk.entries.get(db)?.mode).toBe(0o600);
+    put(join(root, "runtime"), true, 0o775);
+    put(join(root, "logs"), true, 0o775);
+    put(join(root, "logs", "existing.log"), false, 0o644);
+    put(join(root, "swarm-nodes"), true, 0o700);
+    disk.entries.get(root)!.mode = 0o775;
+    disk.entries.get(db)!.mode = 0o664;
+    expect(prepareStateStorage(root)).toBe(db);
+    expect(disk.entries.get(root)?.mode).toBe(0o700);
+    expect(disk.entries.get(join(root, "runtime"))?.mode).toBe(0o700);
+    expect(disk.entries.get(join(root, "logs"))?.mode).toBe(0o700);
+    expect(disk.entries.get(join(root, "logs", "existing.log"))?.mode).toBe(
+      0o644,
+    );
+    expect(() => {
+      verifyStateStorage(root);
+    }).not.toThrow();
+    expect(disk.handles.size).toBe(0);
+  });
+
+  it("never repairs an ambiguous directory or silently accepts failed chmod", () => {
+    put(root, true, 0o755);
+    expect(() => prepareStateStorage(root)).toThrow("account-only");
+    expect(disk.entries.get(root)?.mode).toBe(0o755);
+    managed();
+    disk.entries.get(db)!.mode = 0o664;
+    expect(() => {
+      verifyStateStorage(root);
+    }).toThrow("account-only");
+    disk.chmodFails = true;
+    expect(() => prepareStateStorage(root)).toThrow("account-only");
+    expect(disk.handles.size).toBe(0);
+    disk.entries.clear();
+    expect(() => prepareStateStorage(root)).toThrow("account-only");
+    expect(disk.handles.size).toBe(0);
+  });
+
+  it("rejects foreign owners, hard links, unknown children and nonempty markers", () => {
+    for (const change of [
+      () => {
+        disk.entries.get(root)!.uid = 2;
+      },
+      () => {
+        disk.entries.get(db)!.nlink = 2;
+      },
+      () => {
+        put(join(root, "foreign"), false);
+      },
+      () => {
+        put(join(root, ".ipab-state-v1"), false, 0o600, Buffer.from("x"));
+      },
+      () => {
+        put(join(root, "logs"), false);
+      },
+    ]) {
+      disk.entries.clear();
+      managed();
+      change();
+      expect(() => prepareStateStorage(root)).toThrow("account-only");
+    }
+  });
+
+  it("rejects replaceable ancestors but permits a system-owned sticky directory", () => {
+    managed();
+    const parent = dirname(root);
+    put(parent, true, 0o777);
+    expect(() => prepareStateStorage(root)).toThrow("account-only");
+    disk.entries.get(parent)!.uid = 0;
+    disk.entries.get(parent)!.mode = 0o1777;
+    expect(prepareStateStorage(root)).toBe(db);
+    disk.entries.get(parent)!.uid = 2;
+    expect(() => {
+      verifyStateStorage(root);
+    }).toThrow("account-only");
+    put(parent, false);
+    expect(() => prepareStateStorage(root)).toThrow("account-only");
+  });
+
+  it("requires initialized state for read-only checks and refuses reserved roots", () => {
+    expect(() => {
+      verifyStateStorage(root);
+    }).toThrow("account-only");
+    put(root, true);
+    expect(() => {
+      verifyStateStorage(root);
+    }).toThrow("account-only");
+    put(join(root, ".ipab-state-v1"), false);
+    expect(() => {
+      verifyStateStorage(root);
+    }).toThrow("account-only");
+    expect(() => prepareStateStorage(dirname(resolve(".")))).toThrow(
+      "account-only",
+    );
+    expect(() =>
+      prepareStateStorage(root, { HOME: join(root, "home") }),
+    ).toThrow("account-only");
+  });
+
+  it("recognizes a legacy schema without opening SQLite and rejects malformed pages", () => {
+    for (const bytes of [
+      Buffer.alloc(0),
+      Buffer.alloc(100),
+      Buffer.from(page().subarray(0, 100)),
+      (() => {
+        const bytes = page();
+        bytes.writeUInt16BE(513, 16);
+        return bytes;
+      })(),
+      (() => {
+        const bytes = page();
+        bytes.fill(0, 100);
+        return bytes;
+      })(),
+    ]) {
+      disk.entries.clear();
+      put(root, true);
+      put(db, false, 0o600, bytes);
+      expect(() => prepareStateStorage(root)).toThrow("account-only");
+    }
+    disk.entries.clear();
+    put(root, true, 0o775);
+    put(db, false, 0o664, page());
+    expect(prepareStateStorage(root)).toBe(db);
+    expect(disk.entries.get(db)?.mode).toBe(0o600);
+    disk.entries.clear();
+    const large = Buffer.alloc(65536);
+    page().copy(large);
+    large.writeUInt16BE(1, 16);
+    put(root, true);
+    put(db, false, 0o600, large);
+    expect(prepareStateStorage(root)).toBe(db);
+  });
+
+  it("accepts a legacy first page only from a matching WAL and rejects corrupt frames", () => {
+    const empty = page();
+    empty.fill(0, 100);
+    empty.writeUInt32BE(1, 28);
+    empty[100] = 13;
+    put(root, true);
+    put(db, false, 0o600, empty);
+    expect(() => prepareStateStorage(root)).toThrow("account-only");
+    const wal = Buffer.alloc(32 + 24 + 512);
+    wal.writeUInt32BE(0x377f0682, 0);
+    wal.writeUInt32BE(512, 8);
+    wal.writeUInt32BE(1, 32);
+    page().copy(wal, 56);
+    for (const corrupt of [
+      (bytes: Buffer) => bytes.subarray(0, 31),
+      (bytes: Buffer) => {
+        bytes.writeUInt32BE(0, 0);
+        return bytes;
+      },
+      (bytes: Buffer) => {
+        bytes.writeUInt32BE(1024, 8);
+        return bytes;
+      },
+      (bytes: Buffer) => bytes.subarray(0, 40),
+      (bytes: Buffer) => {
+        bytes[40] = 1;
+        return bytes;
+      },
+      (bytes: Buffer) => bytes.subarray(0, 100),
+      (bytes: Buffer) => {
+        bytes.writeUInt32BE(2, 32);
+        return bytes;
+      },
+      (bytes: Buffer) => {
+        const frames = Buffer.alloc(32 + 128 * (24 + 512));
+        bytes.subarray(0, 32).copy(frames);
+        for (let i = 0; i < 128; i++)
+          frames.writeUInt32BE(2, 32 + i * (24 + 512));
+        return frames;
+      },
+    ]) {
+      disk.entries.clear();
+      put(root, true);
+      put(db, false, 0o600, empty);
+      put(`${db}-wal`, false, 0o600, corrupt(Buffer.from(wal)));
+      expect(() => prepareStateStorage(root)).toThrow("account-only");
+      expect(disk.handles.size).toBe(0);
+    }
+    disk.entries.clear();
+    put(root, true);
+    put(db, false, 0o600, empty);
+    put(`${db}-wal`, false, 0o600, wal);
+    expect(prepareStateStorage(root)).toBe(db);
+  });
+});

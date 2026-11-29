@@ -7,14 +7,18 @@ sandbox**: only execute Apps you trust.
 protected HOME identity without contacting or starting a daemon. It is
 idempotent; independent CID/local Store use still does not require Kubo.
 
-`0.1.0-rc.3` is published, with automated Swarm onboarding, temporary Bundle
-exports and the built-in IPAB Skill. Install this RC:
+`0.1.0-rc.4` is published, with short Scope IDs, shared status queries and
+configurable Swarm listeners. Install this RC:
 
 ```sh
-npm install --global @ipab/cli@0.1.0-rc.3
+npm install --global @ipab/cli@0.1.0-rc.4
 ipab --version
 ipab --help
 ```
+
+The current source prepares `0.1.0-rc.5` (not yet published), including Kubo
+installation progress and cancellation, protected state storage, Scope request
+retries and local alias references in search text output.
 
 Node.js 22.15.0 or newer is required. Built-in Node and Web App project
 templates are validated CAR assets shipped in this package; initialization works

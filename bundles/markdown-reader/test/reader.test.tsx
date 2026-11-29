@@ -7,6 +7,7 @@ import {
   bundlePath,
   followLink,
   parsePage,
+  parseTarget,
   record,
   string,
   targetFromReference,
@@ -54,6 +55,22 @@ function context(contentType = "text/markdown", entry = "issue.md") {
 }
 const signal = () => new AbortController().signal;
 describe("Markdown navigation", { tags: ["unit"] }, () => {
+  it("rejects malformed references and transport data before navigation", () => {
+    for (const value of [null, [], "page"])
+      expect(() => record(value)).toThrow("object");
+    expect(() =>
+      parseTarget({ reference: "", path: "", fragment: "" }),
+    ).toThrow("required");
+    expect(() => parsePage({ ...page, files: [5] })).toThrow("file list");
+    expect(() =>
+      parsePage({ ...page, files: Array<string>(2049).fill("a") }),
+    ).toThrow("file list");
+    expect(() => string(5)).toThrow("text");
+    expect(() => targetFromReference("ipfs://")).toThrow("Expected ipfs");
+    expect(() => targetFromReference("ipab://work/")).toThrow("Expected ipab");
+    expect(() => bundlePath("bad\u007fpath")).toThrow("Unsafe");
+    expect(followLink("", { ...page, swarm: "" }).path).toBe(page.path);
+  });
   it("follows IPAB names within the viewed Swarm and IPFS file links", () => {
     expect(followLink("ipab:///work/items/test", page)).toEqual({
       reference: `ipab://${encodeURIComponent(page.swarm)}/work/items/test`,
@@ -124,6 +141,42 @@ describe("Markdown navigation", { tags: ["unit"] }, () => {
   });
 });
 describe("Reader backend", { tags: ["mock"] }, () => {
+  it("bounds retained snapshots, expires them, validates offsets and preserves cancellation", async () => {
+    const source = context();
+    const methods = readerMethods(source, vi.fn());
+    const call = { signal: signal(), emit: vi.fn() };
+    const target = { reference: cid, path: "", fragment: "" };
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const first = record(await methods.load.invoke(target, call));
+      for (let i = 1; i < 32; i++) await methods.load.invoke(target, call);
+      await expect(methods.load.invoke(target, call)).rejects.toThrow(
+        "capacity",
+      );
+      await expect(
+        methods.chunk.invoke({ token: first.token, offset: -1 }, call),
+      ).rejects.toThrow("offset");
+      clock.mockReturnValue(now + 60_001);
+      await expect(
+        methods.chunk.invoke({ token: first.token, offset: 0 }, call),
+      ).rejects.toThrow("expired");
+      expect(record(await methods.load.invoke(target, call)).ok).toBe(true);
+      source.inspectBundle.mockRejectedValue("unavailable");
+      expect(await methods.load.invoke(target, call)).toEqual({
+        ok: false,
+        error: "Cannot read Bundle",
+      });
+      const controller = new AbortController();
+      controller.abort(new Error("Cancelled"));
+      source.inspectBundle.mockRejectedValue(controller.signal.reason);
+      await expect(
+        methods.load.invoke(target, { ...call, signal: controller.signal }),
+      ).rejects.toThrow("Cancelled");
+    } finally {
+      clock.mockRestore();
+    }
+  });
   it("opens the actual Markdown entry and validates explicit file selection", async () => {
     const source = context();
     const loaded = await loadPage(

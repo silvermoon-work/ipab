@@ -13,14 +13,24 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { generateKeyPair, type KeyPair } from "@ipab/bundle/pointer/crypto";
 import { uniqueId } from "@ipab/bundle/pointer/scope";
-import { advertisedIps } from "../src/kubo-peers.js";
-import { memberPeers, type PeeringPeer } from "../src/kubo-peering.js";
+import {
+  advertisedIps,
+  BlockUnavailable,
+  readWithPeers,
+} from "../src/kubo-peers.js";
+import {
+  memberPeers,
+  reconcilePeers,
+  persistPeers,
+  type PeeringPeer,
+} from "../src/kubo-peering.js";
 import type * as IdentityModule from "../src/identity.js";
 import type * as ChildModule from "node:child_process";
 import type * as OsModule from "node:os";
 import type * as FilesModule from "node:fs/promises";
 import type * as ReleaseModule from "../src/kubo-release.js";
 import { releaseDigests } from "../src/kubo-release.js";
+import { setupFailure } from "../src/kubo-install.js";
 import {
   checkCachedNode,
   kuboBinary,
@@ -1019,6 +1029,130 @@ describe(
         },
         { ID: "Other", Addrs: ["/ip4/10.0.0.1/tcp/4001"] },
       ]);
+    });
+    it("rejects malformed owned peering responses before making mutations", async () => {
+      const rpc =
+        vi.fn<(command: string, signal: AbortSignal) => Promise<Response>>();
+      for (const value of [
+        {},
+        { Peers: {} },
+        { Peers: [{ ID: 5, Addrs: [] }] },
+        { Peers: [{ ID: "invalid peer", Addrs: [] }] },
+        { Peers: [{ ID: "Other", Addrs: "route" }] },
+        { Peers: [{ ID: "Other", Addrs: [5] }] },
+      ]) {
+        rpc.mockClear();
+        rpc.mockResolvedValue(Response.json(value));
+        await expect(reconcilePeers(rpc, [])).rejects.toThrow("peering");
+        expect(rpc).toHaveBeenCalledTimes(1);
+      }
+      rpc.mockResolvedValue(
+        Response.json({ Peers: [{ ID: "Other", Addrs: null }] }),
+      );
+      await reconcilePeers(rpc, [{ ID: "Other", Addrs: [] }]);
+      expect(rpc.mock.lastCall?.[0]).toBe("swarm/peering/ls");
+      expect(() =>
+        memberPeers("Self", new Map([["Other", [address("Wrong")]]]), []),
+      ).toThrow("binding changed");
+      expect(memberPeers("Self", new Map([["Other", []]]), [])).toEqual([]);
+      await expect(persistPeers(join(root, "missing"), [])).rejects.toThrow(
+        "Missing",
+      );
+    });
+    it("keeps optional dial failures distinct from block failures and diagnoses only when requested", async () => {
+      const groups = new Map([["Other", ["/ip4/10.0.0.1/tcp/4001"]]]);
+      const diagnostic = vi.fn<(line: string) => void>();
+      for (const failure of [
+        new Error("private network details"),
+        new BlockUnavailable("owned RPC unavailable"),
+      ]) {
+        await expect(
+          readWithPeers(
+            groups,
+            () => Promise.reject(new BlockUnavailable("missing block")),
+            () => Promise.reject(failure),
+            async () => {},
+            () => true,
+            undefined,
+            diagnostic,
+            true,
+          ),
+        ).rejects.toThrow("missing block");
+        expect(diagnostic.mock.calls.flat().join("\n")).not.toContain(
+          "private network details",
+        );
+        await expect(
+          readWithPeers(
+            groups,
+            () => Promise.reject(new BlockUnavailable("missing block")),
+            () => Promise.resolve(new Set<string>()),
+            () => Promise.reject(failure),
+            () => true,
+            undefined,
+            diagnostic,
+            true,
+          ),
+        ).rejects.toThrow("missing block");
+        expect(diagnostic.mock.calls.flat().join("\n")).not.toContain(
+          "private network details",
+        );
+      }
+      expect(diagnostic.mock.calls.flat().join("\n")).toContain(
+        "owned RPC unavailable",
+      );
+      diagnostic.mockClear();
+      await expect(
+        readWithPeers(
+          groups,
+          () => Promise.reject(new Error("invalid block")),
+          () => Promise.resolve(new Set<string>()),
+          async () => {},
+          () => true,
+        ),
+      ).rejects.toThrow("invalid block");
+      expect(diagnostic).not.toHaveBeenCalled();
+    });
+    it("reports actionable installer failures without leaking nested paths or process commands", () => {
+      const secret = "private-path-and-command";
+      const failure = new AggregateError(
+        [
+          secret,
+          Object.assign(new Error(secret), { code: "ENOSPC" }),
+          Object.assign(new Error(secret), { code: 7, cmd: secret }),
+          new Error(secret, {
+            cause: Object.assign(new Error(secret), { code: "EACCES" }),
+          }),
+          Object.assign(new Error(secret), { name: "TimeoutError" }),
+        ],
+        secret,
+      );
+      const result = setupFailure(
+        "extraction",
+        "verified release archive",
+        failure,
+      );
+      expect(result.message).toContain("ENOSPC");
+      expect(result.message).toContain("process exit 7");
+      expect(result.message).toContain("EACCES");
+      expect(result.message).not.toContain(secret);
+      expect(
+        setupFailure("metadata", "official source", new SyntaxError(secret))
+          .message,
+      ).toContain("invalid data");
+      expect(
+        setupFailure(
+          "installation",
+          "local",
+          new Error("permission denied at " + secret),
+        ).message,
+      ).toContain("unsafe ownership");
+      expect(
+        setupFailure(
+          "installation",
+          "local",
+          Object.assign(new Error(secret), { code: "INVALID CODE" }),
+        ).message,
+      ).toContain("operation failed");
     });
     it("persists cold-start desired peers, reconciles runtime drift and changed members without waiting for dials, refuses epoch rollback", async () => {
       const prepared = await node(),

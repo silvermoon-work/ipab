@@ -1,5 +1,6 @@
 packages:
   - apps/*
+  - bundles/*
   - packages/*
 
 engineStrict: true

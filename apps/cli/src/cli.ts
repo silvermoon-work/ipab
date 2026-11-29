@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { readFile } from "node:fs/promises";
-import { IpfsStore } from "@ipab/ipfs-store";
+import { ContentError, IpfsStore } from "@ipab/ipfs-store";
+import { ContentBundleError } from "@ipab/bundle";
 import { randomUUID } from "node:crypto";
 import { CID } from "multiformats/cid";
 import stringWidth from "string-width";
@@ -48,6 +49,7 @@ import {
   updateSwarm,
   searchNames,
   resolveReference,
+  parseNameReference,
   publish,
   type SwarmContext,
 } from "./swarm.js";
@@ -72,7 +74,8 @@ export const processIO: IO = {
   },
   err(text, progress = false) {
     if (progress && process.stderr.isTTY) {
-      const width = Math.max(0, process.stderr.columns - 1);
+      const width =
+        (process.stderr.columns > 1 ? process.stderr.columns : 80) - 1;
       process.stderr.write(`\r\x1b[2K${text.slice(0, width)}`);
       progressLine = true;
     } else {
@@ -107,7 +110,7 @@ export const processIO: IO = {
   },
 };
 const commands: Record<string, string> = {
-  setup: "setup [--yes]",
+  setup: "setup [--yes] [--kubo-archive FILE]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
   "swarm request":
     "swarm request CONFIG_URL --owner-fingerprint FINGERPRINT [--output FILE] [--alias ALIAS]",
@@ -180,6 +183,7 @@ const commandHelp: Record<
     examples: ["ipab setup --yes", "ipab setup"],
     options: [
       "--yes  Confirm installation and identity initialization outside a TTY.",
+      "--kubo-archive FILE  Use a local official archive matching this CLI's pinned platform digest, without network access.",
     ],
     notes: [
       "Idempotent: reuse the same verified program and existing identity.",
@@ -219,6 +223,7 @@ const commandHelp: Record<
     ],
     notes: [
       "No Invite, Response file, password or Join. Next normal use fetches and decrypts the approved package.",
+      "If the alias is taken, choose another to keep both Swarms. If you mean to replace only the local registration, run ipab swarm remove ALIAS and retry.",
     ],
   },
   "swarm approve": {
@@ -366,6 +371,7 @@ const commandHelp: Record<
       "Stdout contains only the absolute directory path; --json also returns content and original target CIDs.",
       "Temporary exports remain after exit; copy before cleanup, not symlink. Use --output for a persistent destination.",
       "ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH selects its own swarm; ipab:///PATH uses --swarm or swarm.default.",
+      "Copy the reference from ipab search, or percent-encode the entire configuration URL and each Name path segment separately.",
       "Does not install, build, edit, or automatically retrieve associated source.",
     ],
   },
@@ -591,7 +597,7 @@ const commandHelp: Record<
       "store.gateway is a read-only HTTP gateway; blocks, pins and GC remain local.",
       "pointers.service is a canonical HTTPS origin (HTTP loopback allowed).",
       "pointers.apiKey is accepted only through stdin using VALUE '-'; queries and confirmations redact it.",
-      "Saving pointers.apiKey protects state SQLite files with account-only Unix modes or Windows ACLs.",
+      "SQLite state is account-only even without a key. Reading or saving a nonempty key rechecks Unix modes or Windows ACLs.",
     ],
   },
   "config reset": {
@@ -645,7 +651,7 @@ const commandHelp: Record<
 export function help(path = ""): string {
   const globalOptions = `Global options (before COMMAND):
   --swarm URL|ALIAS Select shared swarm (otherwise swarm.default; URI swarm takes precedence)
-  --state-dir PATH  Set the local state directory
+  --state-dir PATH  Set a dedicated, account-private local state directory
   --store-gateway URL  Use a read-only upstream HTTP gateway
   --json            Output management/development metadata, not App stdio`;
   const footer =
@@ -1020,6 +1026,7 @@ export function parse(argv: readonly string[]): Parsed {
                               : result.path === "pin list"
                                 ? ["type"]
                                 : [];
+  if (result.path === "setup") values.push("kubo-archive");
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1161,6 +1168,7 @@ async function performCli(
   let state: State | undefined;
   let store: IpfsStore | undefined;
   let appExitCode: number | undefined;
+  let readContext: SwarmContext | undefined;
   try {
     const parsed = parse(argv);
     if (parsed.help) {
@@ -1205,10 +1213,15 @@ async function performCli(
         const result = await setupDevice(
           stateLocation(parsed.flags, env).path,
           env,
-          (text, progress) => {
-            io.err(text, progress);
+          {
+            diagnostic: (text, progress) => {
+              io.err(text, progress);
+            },
+            signal: controller.signal,
+            ...(typeof parsed.options["kubo-archive"] === "string"
+              ? { archive: parsed.options["kubo-archive"] }
+              : {}),
           },
-          controller.signal,
         );
         io.out(
           parsed.flags.json
@@ -1222,7 +1235,11 @@ async function performCli(
       }
     }
     const builtins = await builtinContent();
-    state = new State(stateLocation(parsed.flags, env).path, builtins.pins);
+    state = new State(
+      stateLocation(parsed.flags, env).path,
+      builtins.pins,
+      env,
+    );
     if (
       parsed.path === "config reset" &&
       parsed.positional[0] === "store.rpc"
@@ -1285,14 +1302,12 @@ async function performCli(
       ? filters(state, parsed.options)
       : {};
     const selection = () => {
-      const current = effectiveConfig(
-        state!.config(),
-        parsed.flags,
-        env,
-        (reference) => state!.resolveSwarm(reference),
+      const saved = state!.config({ includeSecrets: false });
+      const current = effectiveConfig(saved, parsed.flags, env, (reference) =>
+        state!.resolveSwarm(reference),
       ).find((item) => item.key === "swarm.default")!;
       return {
-        savedCurrent: state!.config()["swarm.default"] ?? null,
+        savedCurrent: saved["swarm.default"] ?? null,
         effectiveCurrent: current.value,
         source: current.source,
       };
@@ -1339,7 +1354,11 @@ async function performCli(
       case "swarm remove": {
         const removed = state.removeSwarm(first!);
         emit(
-          { removed, savedCurrent: state.config()["swarm.default"] ?? null },
+          {
+            removed,
+            savedCurrent:
+              state.config({ includeSecrets: false })["swarm.default"] ?? null,
+          },
           `Removed registration ${removed}. Credentials, content and remote membership are unchanged.`,
         );
         break;
@@ -1440,7 +1459,9 @@ async function performCli(
             {
               configUrl: entry.cid,
               alias: entry.alias,
-              savedCurrent: state.config()["swarm.default"] ?? null,
+              savedCurrent:
+                state.config({ includeSecrets: false })["swarm.default"] ??
+                null,
             },
             `Registered swarm ${entry.alias ?? cid} (${cid}).`,
           );
@@ -1543,7 +1564,8 @@ async function performCli(
           break;
         }
         if (parsed.path === "get") {
-          const localCid = first!.startsWith("ipab://")
+          readContext = context;
+          const localCid = /^(ipab|name):/i.test(first!)
             ? undefined
             : state.resolve(first!);
           const builtin = builtins.pins.find((pin) => pin.cid === localCid);
@@ -1555,6 +1577,7 @@ async function performCli(
                 selectedSwarm,
                 (reference) => state!.resolve(reference),
                 Boolean(parsed.options.raw),
+                "local-first",
               );
           const contentStore = context.store;
           const source = IpfsStore.fromClient(
@@ -1660,7 +1683,7 @@ async function performCli(
         store = context.store;
         if (parsed.path === "swarm create")
           io.err(
-            `Registered swarm ${state.registeredSwarm(cid).alias ?? cid}. Saved current: ${state.config()["swarm.default"] ?? "(none)"}.`,
+            `Registered swarm ${state.registeredSwarm(cid).alias ?? cid}. Saved current: ${state.config({ includeSecrets: false })["swarm.default"] ?? "(none)"}.`,
           );
         emit(
           parsed.path === "swarm request"
@@ -2116,6 +2139,56 @@ async function performCli(
           )
         ).cid;
         store = context.store;
+        const resolveBundleReference = async (
+          reference: string,
+          signal: AbortSignal,
+          preferredSwarm?: string,
+        ) => {
+          signal.throwIfAborted();
+          const lookup: SwarmContext = {
+            ...swarmContext(),
+            store: new IpfsStore(
+              await storeConfiguration(value("store.gateway")),
+            ),
+          };
+          try {
+            const named = parseNameReference(reference);
+            const swarm = named?.swarm
+              ? state!.resolveSwarm(named.swarm)
+              : preferredSwarm
+                ? state!.resolveSwarm(preferredSwarm)
+                : selectedSwarm;
+            const resolve = (source: string | undefined) =>
+              resolveReference(lookup, reference, source, (input) =>
+                state!.resolve(input),
+              );
+            let resolved;
+            try {
+              resolved = await resolve(named ? swarm : undefined);
+            } catch (cause) {
+              let failure: unknown = cause;
+              for (
+                let depth = 0;
+                depth < 8 && failure instanceof ContentBundleError;
+                depth++
+              )
+                failure = failure.cause;
+              if (
+                named ||
+                !swarm ||
+                !(failure instanceof ContentError) ||
+                failure.code !== "missing_block"
+              )
+                throw cause;
+              signal.throwIfAborted();
+              resolved = await resolve(swarm);
+            }
+            signal.throwIfAborted();
+            return { ...resolved, ...(swarm ? { swarm } : {}) };
+          } finally {
+            await lookup.store.close();
+          }
+        };
         let appCid: string;
         let appArgv: string[];
         if (parsed.path === "open") {
@@ -2145,6 +2218,7 @@ async function performCli(
               { origin: "open", appCid, argv: appArgv },
               {
                 inputSchema: schema,
+                resolveBundleReference,
                 history: Boolean(value("history.enabled")),
                 retain: value("output.retention") === "history",
                 log: Boolean(parsed.options.log),
@@ -2168,6 +2242,7 @@ async function performCli(
             store,
             { origin: "exec", appCid, argv: appArgv },
             {
+              resolveBundleReference,
               history: Boolean(value("history.enabled")),
               retain: value("output.retention") === "history",
               log: Boolean(parsed.options.log),
@@ -2188,6 +2263,7 @@ async function performCli(
     return error instanceof HostError ? error.exitCode : 1;
   } finally {
     try {
+      await readContext?.finishRead?.();
       await closeStore(store, appExitCode);
     } finally {
       state?.close();

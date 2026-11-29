@@ -1,23 +1,14 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import {
-  createHash,
-  createPrivateKey,
-  createPublicKey,
-  sign,
-} from "node:crypto";
-import {
-  chmod,
-  lstat,
-  open,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { createPrivateKey, createPublicKey, sign } from "node:crypto";
+import { lstat, open, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:net";
-import { networkInterfaces } from "node:os";
+import {
+  advertisedIps,
+  BlockUnavailable,
+  readWithPeers,
+} from "./kubo-peers.js";
 import { base58btc } from "multiformats/bases/base58";
 import { boundedText, uniqueId } from "@ipab/bundle/pointer/scope";
 import { protectedPath, protectedPaths, secureNew } from "./identity.js";
@@ -29,8 +20,16 @@ import {
 } from "./swarm-files.js";
 import { HostError, object } from "./errors.js";
 import { nodeError } from "./authoring.js";
+import {
+  peerArguments,
+  persistPeers,
+  reconcilePeers,
+  type PeeringPeer,
+} from "./kubo-peering.js";
 
-export const KUBO_VERSION = "0.43.2";
+import { kuboBinary } from "./kubo-install.js";
+export { kuboBinary };
+export { KUBO_VERSION } from "./kubo-release.js";
 // Windows Firewall creates an inbound rule for every program that listens on a
 // non-loopback address, so each new managed binary location prompts for
 // authorization. Binding only 127.0.0.1 creates no rule at all, which keeps
@@ -41,12 +40,6 @@ function swarmAddress(listen: ListenMode, port: number): string {
   return `/ip4/${listen === "loopback" ? "127.0.0.1" : "0.0.0.0"}/tcp/${port}`;
 }
 const run = promisify(execFile);
-const hash = (data: Uint8Array) =>
-  createHash("sha256").update(data).digest("hex");
-interface Installation {
-  version: string;
-  hash: string;
-}
 export interface NodeRecord {
   scope: string;
   peerId: string;
@@ -120,213 +113,6 @@ function nodeRecord(value: unknown, scope: string): NodeRecord {
     ...(listen !== undefined ? { listen } : {}),
   };
 }
-export async function kuboBinary(
-  stateDir: string,
-  diagnostic?: (text: string, progress?: boolean) => void,
-  signal?: AbortSignal,
-): Promise<string> {
-  signal?.throwIfAborted();
-  const directory = await privateDirectory(stateDir, "kubo-bin");
-  diagnostic?.(
-    "Checking the Kubo installation (local lock wait: up to 30s)...",
-  );
-  return withPrivateLock(
-    directory,
-    async () => {
-      const executable = join(
-        directory,
-        process.platform === "win32" ? "ipfs.exe" : "ipfs",
-      );
-      const installed = await readPrivate<Installation>(
-        directory,
-        "installation.json",
-        [{ path: executable }],
-      );
-      if (installed) {
-        diagnostic?.(`Verifying installed Kubo ${KUBO_VERSION}...`);
-        if (
-          installed.version !== KUBO_VERSION ||
-          installed.hash !== hash(await readFile(executable))
-        )
-          throw new HostError(
-            "Kubo installation integrity mismatch; do not use this binary.",
-          );
-        return executable;
-      }
-      const platforms: Partial<Record<NodeJS.Platform, string>> = {
-        win32: "windows",
-        darwin: "darwin",
-        linux: "linux",
-      };
-      const platform = platforms[process.platform];
-      if (!platform || !["x64", "arm64"].includes(process.arch))
-        throw new HostError("Unsupported Kubo platform.");
-      const arch = process.arch === "x64" ? "amd64" : "arm64";
-      const filename = `kubo_v${KUBO_VERSION}_${platform}-${arch}.${platform === "windows" ? "zip" : "tar.gz"}`;
-      diagnostic?.(
-        `Checking official Kubo ${KUBO_VERSION} release (timeout: 30s)...`,
-      );
-      // Official release metadata supplies the immutable archive digest; HTTPS is the trust boundary.
-      const release = await fetch(
-        `https://api.github.com/repos/ipfs/kubo/releases/tags/v${KUBO_VERSION}`,
-        {
-          redirect: "error",
-          signal: signal
-            ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
-            : AbortSignal.timeout(30_000),
-          headers: { accept: "application/vnd.github+json" },
-        },
-      );
-      if (!release.ok)
-        throw new HostError(
-          `Could not verify official Kubo release (HTTP ${release.status}).`,
-        );
-      const metadata = JSON.parse(await boundedText(release)) as {
-        draft: boolean;
-        prerelease: boolean;
-        assets: {
-          name: string;
-          digest: string;
-          size: number;
-          browser_download_url: string;
-        }[];
-      };
-      const asset = metadata.assets.find((item) => item.name === filename);
-      if (
-        metadata.draft ||
-        metadata.prerelease ||
-        !asset ||
-        !/^sha256:[a-f0-9]{64}$/.test(asset.digest) ||
-        !Number.isSafeInteger(asset.size) ||
-        asset.size <= 0 ||
-        asset.size > 150 * 1024 * 1024 ||
-        asset.browser_download_url !==
-          `https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${filename}`
-      )
-        throw new HostError(
-          "Official stable Kubo archive/digest/size unavailable.",
-        );
-      const totalMiB = (asset.size / (1024 * 1024)).toFixed(1);
-      const archive = join(
-        directory,
-        `${uniqueId()}.${platform === "windows" ? "zip" : "tar.gz"}`,
-      );
-      const stage = await privateDirectory(directory, `extract-${uniqueId()}`);
-      const controller = new AbortController();
-      const downloadSignal = signal
-        ? AbortSignal.any([signal, controller.signal])
-        : controller.signal;
-      let total = 0;
-      let receivedAt = Date.now();
-      let startedAt: number | undefined;
-      let progress: ReturnType<typeof setInterval> | undefined;
-      try {
-        diagnostic?.(
-          `Downloading ${filename} from GitHub (${totalMiB} MiB)...`,
-        );
-        if (diagnostic)
-          progress = setInterval(() => {
-            try {
-              const now = Date.now();
-              const idle = Math.floor((now - receivedAt) / 1000);
-              const waiting =
-                idle >= 5
-                  ? `; waiting for data (${idle}s without new data)`
-                  : "";
-              const elapsed =
-                startedAt === undefined ? 0 : (now - startedAt) / 1000;
-              let eta = idle >= 5 ? "unavailable" : "estimating";
-              if (total > 0 && elapsed > 0 && idle < 5) {
-                const seconds = Math.ceil(
-                  (Math.max(0, asset.size - total) * elapsed) / total,
-                );
-                eta = `~${seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`}`;
-              }
-              diagnostic(
-                `Kubo: ${(total / (1024 * 1024)).toFixed(1)}/${totalMiB} MiB (${((total * 100) / asset.size).toFixed(1)}%); ETA ${eta}${waiting}`,
-                true,
-              );
-            } catch (cause) {
-              controller.abort(cause);
-            }
-          }, 5_000);
-        const response = await fetch(asset.browser_download_url, {
-          signal: downloadSignal,
-        });
-        if (!response.ok || !response.body)
-          throw new HostError("Kubo download failed.");
-        startedAt = Date.now();
-        const handle = await open(archive, "wx", 0o600);
-        const digest = createHash("sha256");
-        try {
-          await secureNew(archive);
-          const stream: ReadableStream<Uint8Array> = response.body;
-          for await (const chunk of stream) {
-            downloadSignal.throwIfAborted();
-            total += chunk.length;
-            if (total > 150 * 1024 * 1024)
-              throw new HostError("Kubo archive exceeds limit.");
-            digest.update(chunk);
-            await handle.write(chunk);
-            receivedAt = Date.now();
-          }
-          downloadSignal.throwIfAborted();
-          await handle.sync();
-        } finally {
-          await handle.close();
-        }
-        clearInterval(progress);
-        diagnostic?.(
-          `Kubo download complete: ${(total / (1024 * 1024)).toFixed(1)} MiB. Verifying checksum...`,
-        );
-        if (`sha256:${digest.digest("hex")}` !== asset.digest)
-          throw new HostError("Kubo archive checksum mismatch.");
-        if (total !== asset.size)
-          throw new HostError("Kubo archive size mismatch.");
-        diagnostic?.("Extracting and verifying the Kubo executable...");
-        downloadSignal.throwIfAborted();
-        await run("tar", ["-xf", archive, "-C", stage], {
-          timeout: 30_000,
-          windowsHide: true,
-        });
-        downloadSignal.throwIfAborted();
-        const extracted = join(
-          stage,
-          "kubo",
-          process.platform === "win32" ? "ipfs.exe" : "ipfs",
-        );
-        if (
-          !(await lstat(extracted)).isFile() ||
-          (await lstat(extracted)).isSymbolicLink()
-        )
-          throw new HostError("Invalid Kubo executable.");
-        await secureNew(extracted);
-        if (process.platform !== "win32") await chmod(extracted, 0o700);
-        const version = await run(extracted, ["version", "--number"], {
-          timeout: 10_000,
-          windowsHide: true,
-        });
-        if (version.stdout.trim() !== KUBO_VERSION)
-          throw new HostError("Kubo executable version mismatch.");
-        downloadSignal.throwIfAborted();
-        await rename(extracted, executable);
-        await writePrivate(directory, "installation.json", {
-          version: KUBO_VERSION,
-          hash: hash(await readFile(executable)),
-        });
-        return executable;
-      } catch (cause) {
-        downloadSignal.throwIfAborted();
-        throw cause;
-      } finally {
-        clearInterval(progress);
-        await rm(stage, { recursive: true, force: true });
-        await rm(archive, { force: true });
-      }
-    },
-    signal,
-  );
-}
 async function freePort(): Promise<number> {
   const server = createServer();
   return new Promise((resolve, reject) => {
@@ -355,11 +141,31 @@ export async function prepareNode(
   const binary = await kuboBinary(stateDir);
   return prepareWithBinary(stateDir, scope, binary, listen);
 }
+export async function checkCachedNode(
+  stateDir: string,
+  scope: string,
+  epoch: number,
+  peer: string,
+) {
+  if (!/^[a-f0-9]{64}$/.test(scope))
+    throw new HostError("Invalid service-bound local Scope identity.");
+  const saved = await readPrivate<unknown>(
+    join(stateDir, "swarm-nodes", scope),
+    "node.json",
+  );
+  if (saved === undefined) return;
+  const node = nodeRecord(saved, scope);
+  if (node.peerId !== peer || (node.epoch !== undefined && node.epoch > epoch))
+    throw new HostError(
+      "Cached membership does not match the recorded node identity or epoch; retry with --force.",
+    );
+}
 async function prepareWithBinary(
   stateDir: string,
   scope: string,
   binary: string,
   listen: ListenMode,
+  signal?: AbortSignal,
 ): Promise<KuboNode> {
   const parent = join(stateDir, "swarm-nodes");
   const directory = join(parent, scope);
@@ -374,7 +180,7 @@ async function prepareWithBinary(
     await privateDirectory(parent, scope);
     await privateDirectory(directory, "repo");
   }
-  return withPrivateLock(directory, async () => {
+  const prepare = async () => {
     let record = await readPrivate<NodeRecord>(directory, "node.json", [
       { path: join(repo, "config") },
     ]);
@@ -394,6 +200,7 @@ async function prepareWithBinary(
         if (!nodeError(cause, "ENOENT")) throw cause;
         await run(binary, ["init", "--profile=server"], {
           env,
+          signal,
           timeout: 30_000,
           windowsHide: true,
         });
@@ -471,21 +278,6 @@ async function prepareWithBinary(
       throw new HostError(
         "Managed node already listens in a different mode; existing repos are not rebound.",
       );
-    const local = Object.values(networkInterfaces())
-      .flatMap((items) => items ?? [])
-      .filter(
-        (item) =>
-          item.family === "IPv4" &&
-          /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(
-            item.address,
-          ),
-      )
-      .map((item) => item.address)
-      .slice(0, 15);
-    // A loopback-only listener is reachable exclusively from this device, so it
-    // advertises just loopback; a LAN listener advertises its private IPv4 IPs.
-    const reachable =
-      record.listen === "loopback" ? ["127.0.0.1"] : [...local, "127.0.0.1"];
     return {
       repo,
       peerId: record.peerId,
@@ -493,11 +285,12 @@ async function prepareWithBinary(
       gateway: `http://127.0.0.1:${record.gateway}`,
       auth: record.auth,
       ...(record.pid !== undefined ? { pid: record.pid } : {}),
-      addresses: [...new Set(reachable)].map(
+      addresses: advertisedIps(record.listen).map(
         (ip) => `/ip4/${ip}/tcp/${record.swarm}/p2p/${record.peerId}`,
       ),
     };
-  });
+  };
+  return withPrivateLock(directory, prepare, signal);
 }
 export async function peerProof(
   node: KuboNode,
@@ -558,9 +351,9 @@ async function rpc(
       : AbortSignal.timeout(timeout),
   });
 }
-async function ready(node: KuboNode): Promise<boolean> {
+async function ready(node: KuboNode, signal?: AbortSignal): Promise<boolean> {
   try {
-    const response = await rpc(node, "id");
+    const response = await rpc(node, "id", signal);
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel();
       throw new HostError(
@@ -578,6 +371,7 @@ async function ready(node: KuboNode): Promise<boolean> {
       );
     return true;
   } catch (cause) {
+    signal?.throwIfAborted();
     if (cause instanceof HostError) throw cause;
     return false;
   }
@@ -606,20 +400,49 @@ export async function startNode(
   scope: string,
   key: string,
   epoch: number,
-  addresses: readonly string[],
-  diagnostic?: (text: string) => void,
   listen: ListenMode = "lan",
+  membership?: {
+    self: string;
+    peers: readonly PeeringPeer[];
+    signal?: AbortSignal;
+  },
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
     throw new HostError("Invalid service-bound local Scope identity.");
   if (!/^[a-f0-9]{64}$/.test(key)) throw new HostError("Invalid Swarm key.");
-  const binary = await kuboBinary(stateDir);
-  const node = await prepareWithBinary(stateDir, scope, binary, listen);
+  const signal = membership?.signal;
+  signal?.throwIfAborted();
+  const binary = await kuboBinary(stateDir, signal ? { signal } : {});
+  signal?.throwIfAborted();
+  const node = await prepareWithBinary(stateDir, scope, binary, listen, signal);
+  if (membership && node.peerId !== membership.self)
+    throw new HostError(
+      "Approved PeerID differs from this local Request's Kubo identity.",
+    );
   const directory = join(stateDir, "swarm-nodes", scope);
-  return withPrivateLock(directory, async () => {
+  const start = async () => {
+    signal?.throwIfAborted();
     const record = (await readPrivate<NodeRecord>(directory, "node.json"))!;
+    if (record.epoch !== undefined && record.epoch > epoch)
+      throw new HostError(
+        "Refusing to restore an older Swarm epoch; refresh membership.",
+      );
     if (record.epoch !== undefined && record.epoch !== epoch)
       await stopNode(node);
+    const online = await ready(node, signal);
+    if (!online && record.pid !== undefined) {
+      try {
+        process.kill(record.pid, 0);
+        throw new HostError(
+          "Owned node process is still running but not ready; retry before changing its configuration.",
+        );
+      } catch (cause) {
+        if (!nodeError(cause, "ESRCH")) throw cause;
+      }
+    }
+    const call = (command: string, budget: AbortSignal) =>
+      rpc(node, command, signal ? AbortSignal.any([signal, budget]) : budget);
+    const desired = membership?.peers ?? [];
     const keyPath = join(node.repo, "swarm.key");
     if (record.epoch === epoch) {
       await protectedPath(keyPath);
@@ -629,12 +452,16 @@ export async function startNode(
       )
         throw new HostError("Swarm key file does not match approved epoch.");
     } else {
+      await persistPeers(node.repo, desired, online ? call : undefined);
       await writeFile(keyPath, `/key/swarm/psk/1.0.0/\n/base16/\n${key}\n`, {
         mode: 0o600,
       });
       await secureNew(keyPath);
     }
-    if (!(await ready(node))) {
+    if (record.epoch === epoch)
+      await persistPeers(node.repo, desired, online ? call : undefined);
+    if (!online) {
+      signal?.throwIfAborted();
       const logfile = join(directory, "daemon.log");
       const log = await open(logfile, "a", 0o600);
       await secureNew(logfile);
@@ -667,8 +494,9 @@ export async function startNode(
           await writePrivate(directory, "node.json", record);
         }
         for (let i = 0; ; i++) {
+          signal?.throwIfAborted();
           if (failure) throw failure;
-          if (await ready(node)) break;
+          if (await ready(node, signal)) break;
           if (i >= 150 || child.exitCode !== null)
             throw new HostError(
               "Owned Kubo startup failed; inspect protected daemon.log.",
@@ -689,52 +517,10 @@ export async function startNode(
     }
     record.epoch = epoch;
     await writePrivate(directory, "node.json", record);
-    const groups = new Map<string, string[]>();
-    for (const address of addresses) {
-      validateAddress(address);
-      const target = address.split("/").at(-1)!;
-      if (target === node.peerId) continue;
-      const group = groups.get(target) ?? [];
-      if (group.length < 16 && !group.includes(address)) group.push(address);
-      groups.set(target, group);
-    }
-    const budget = AbortSignal.timeout(10_000);
-    await Promise.all(
-      [...groups.values()].map(async (group) => {
-        const connected = new AbortController();
-        await Promise.all(
-          group.map(async (address) => {
-            try {
-              const response = await rpc(
-                node,
-                `swarm/connect?arg=${encodeURIComponent(address)}`,
-                AbortSignal.any([budget, connected.signal]),
-              );
-              const ok = response.ok;
-              if (!ok) {
-                const reason = JSON.parse(await boundedText(response)) as {
-                  Message?: string;
-                };
-                diagnostic?.(
-                  `Swarm peer dial failed at ${address}: ${reason.Message?.slice(0, 512) ?? `HTTP ${response.status}`}`,
-                );
-              }
-              await response.body?.cancel();
-              if (ok) connected.abort();
-            } catch (cause) {
-              if (!connected.signal.aborted)
-                diagnostic?.(
-                  `Swarm peer dial unavailable at ${address}: ${cause instanceof Error ? cause.message : "network error"}`,
-                );
-              // An offline address must not hide a reachable address of the same PeerID.
-              // Content reads still report actual network failure, not authorization failure.
-            }
-          }),
-        );
-      }),
-    );
+    await reconcilePeers(call, desired);
     return node;
-  });
+  };
+  return withPrivateLock(directory, start, signal);
 }
 export function validateAddress(address: string, expectedPeer?: string): void {
   const match =
@@ -751,48 +537,133 @@ export function validateAddress(address: string, expectedPeer?: string): void {
       "LAN/VPN profile requires IPv4 TCP multiaddr bound to its PeerID.",
     );
 }
-export function kuboSource(node: KuboNode) {
+export function kuboSource(
+  node: KuboNode,
+  addresses: readonly string[] = [],
+  diagnostic?: (line: string) => void,
+  detailed = false,
+) {
+  const groups = new Map<string, string[]>();
+  for (const address of new Set(addresses)) {
+    validateAddress(address);
+    const target = address.split("/").at(-1)!;
+    if (target === node.peerId) continue;
+    const group = groups.get(target) ?? [];
+    if (group.length < 16)
+      group.push(address.slice(0, -`/p2p/${target}`.length));
+    groups.set(target, group);
+  }
+  let fallbackUsed = false;
+  const connected = async (signal: AbortSignal) => {
+    const response = await rpc(node, "swarm/peers", signal);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new HostError(`HTTP ${response.status}`);
+    }
+    const data = object(
+      JSON.parse(await boundedText(response)) as unknown,
+      "owned Kubo connections",
+    );
+    if (data.Peers === null) return new Set<string>();
+    if (!Array.isArray(data.Peers))
+      throw new HostError("Invalid owned Kubo connections.");
+    return new Set(
+      data.Peers.map((entry: unknown) => {
+        const { Peer } = object(entry, "owned Kubo connection");
+        if (typeof Peer !== "string")
+          throw new HostError("Invalid owned Kubo connection.");
+        return Peer;
+      }),
+    );
+  };
+  const connect = async (
+    id: string,
+    addrs: readonly string[],
+    signal: AbortSignal,
+  ) => {
+    const response = await rpc(
+      node,
+      `swarm/connect?${peerArguments(id, addrs)}`,
+      signal,
+    );
+    try {
+      if (!response.ok) throw new HostError(`HTTP ${response.status}`);
+      // swarm/connect may stream the result. Do not treat headers alone as success.
+      await boundedText(response);
+    } finally {
+      await response.body?.cancel();
+    }
+  };
   return {
     block: {
       async get(
         cid: string,
         options: { signal?: AbortSignal } = {},
       ): Promise<Uint8Array> {
-        const response = await rpc(
-          node,
-          `block/get?arg=${encodeURIComponent(cid)}`,
-          options.signal,
-          30_000,
-        );
-        if (!response.ok || !response.body)
-          throw new HostError(
-            `Swarm block unavailable (HTTP ${response.status}).`,
-          );
-        const stream: ReadableStream<Uint8Array> = response.body;
-        const reader = stream.getReader();
-        const chunks: Uint8Array[] = [];
-        let size = 0;
-        try {
-          for (;;) {
-            const part = await reader.read();
-            if (part.done) break;
-            size += part.value.length;
-            if (size > 2 * 1024 * 1024) {
-              await reader.cancel();
-              throw new HostError("Kubo block exceeds limit.");
+        return readWithPeers(
+          groups,
+          async (signal, offline) => {
+            const response = await rpc(
+              node,
+              `block/get?arg=${encodeURIComponent(cid)}${offline ? "&offline=true" : ""}`,
+              signal,
+              30_000,
+            );
+            if (!response.ok || !response.body) {
+              const error = `Swarm block unavailable (HTTP ${response.status}).`;
+              if (offline && [404, 500].includes(response.status)) {
+                const detail = object(
+                  JSON.parse(await boundedText(response)) as unknown,
+                  "owned Kubo block error",
+                ).Message;
+                if (
+                  typeof detail === "string" &&
+                  detail.startsWith("block was not found locally (offline):")
+                )
+                  throw new BlockUnavailable(error);
+              }
+              await response.body?.cancel();
+              if (!offline && [404, 500].includes(response.status))
+                throw new BlockUnavailable(error);
+              throw new HostError(error);
             }
-            chunks.push(part.value);
-          }
-        } finally {
-          reader.releaseLock();
-        }
-        const bytes = new Uint8Array(size);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.length;
-        }
-        return bytes;
+            const stream: ReadableStream<Uint8Array> = response.body;
+            const reader = stream.getReader();
+            const chunks: Uint8Array[] = [];
+            let size = 0;
+            try {
+              for (;;) {
+                const part = await reader.read();
+                if (part.done) break;
+                size += part.value.length;
+                if (size > 2 * 1024 * 1024) {
+                  await reader.cancel();
+                  throw new HostError("Kubo block exceeds limit.");
+                }
+                chunks.push(part.value);
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            const bytes = new Uint8Array(size);
+            let offset = 0;
+            for (const chunk of chunks) {
+              bytes.set(chunk, offset);
+              offset += chunk.length;
+            }
+            return bytes;
+          },
+          connected,
+          connect,
+          () => {
+            if (fallbackUsed) return false;
+            fallbackUsed = true;
+            return true;
+          },
+          options.signal,
+          diagnostic,
+          detailed,
+        );
       },
     },
   };

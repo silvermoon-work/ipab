@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ScopeClient,
   ScopeApiError,
@@ -19,6 +19,261 @@ import {
   utf8,
 } from "../src/pointer/crypto.js";
 
+describe("Scope transport budgets", { tags: ["mock"] }, () => {
+  const service = "https://service.example";
+  const scope = "0000000000000000";
+  const id = "1111111111111111";
+  const failure = (code: string) =>
+    Object.assign(new Error("private socket address"), { code });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("recovers a public read from a nested timeout without changing the target or sending credentials", async () => {
+    vi.useFakeTimers();
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(
+        new TypeError("fetch failed", { cause: failure("ETIMEDOUT") }),
+      )
+      .mockResolvedValueOnce(Response.json({ value: "ok" }));
+    const client = new ScopeClient({
+      service,
+      fetch: fetcher,
+      apiKey: "private",
+    });
+    const result = client.read(scope, id);
+    await vi.advanceTimersByTimeAsync(199);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(51);
+    expect(await result).toEqual({ value: "ok" });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetcher.mock.calls) {
+      expect(url).toBe(`${service}/v1/${scope}/${id}`);
+      expect([...new Headers(init?.headers).keys()]).toEqual(["accept"]);
+      expect(init).toMatchObject({
+        method: "GET",
+        redirect: "error",
+        cache: "no-store",
+      });
+    }
+  });
+
+  it("bounds slow headers plus a stalled body to eight seconds per attempt, canceling every stream", async () => {
+    vi.useFakeTimers();
+    const starts: number[] = [];
+    const cancelled: number[] = [];
+    const client = new ScopeClient({
+      service,
+      fetch: () => {
+        starts.push(performance.now());
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(
+              new Response(
+                new ReadableStream<Uint8Array>({
+                  cancel() {
+                    cancelled.push(performance.now());
+                  },
+                }),
+              ),
+            );
+          }, 7_000);
+        });
+      },
+    });
+    const check = expect(client.read(scope, id)).rejects.toThrow(
+      /Scope GET at https:\/\/service\.example: transport failure \(ETIMEDOUT\)/,
+    );
+    await vi.runAllTimersAsync();
+    await check;
+    expect(starts).toHaveLength(3);
+    expect(cancelled.map((end, i) => end - starts[i]!)).toEqual([
+      8_000, 8_000, 8_000,
+    ]);
+    expect(cancelled[2]! - starts[0]!).toBeLessThanOrEqual(24_800);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("times out unresponsive headers and disposes any responses that arrive afterward", async () => {
+    vi.useFakeTimers();
+    const late: ((response: Response) => void)[] = [];
+    const signals: AbortSignal[] = [];
+    const client = new ScopeClient({
+      service,
+      fetch: (_, init) => {
+        signals.push(init!.signal!);
+        return new Promise((resolve) => {
+          late.push(resolve);
+        });
+      },
+    });
+    const check = expect(client.read(scope, id)).rejects.toThrow("ETIMEDOUT");
+    await vi.advanceTimersByTimeAsync(24_800);
+    await check;
+    expect(late).toHaveLength(3);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    const cancel = vi.fn();
+    for (const resolve of late)
+      resolve(new Response(new ReadableStream({ cancel })));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not start another attempt without budget for both backoff and the request", async () => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const fetcher = vi.fn(() => {
+      clock.mockReturnValue(22_000);
+      return Promise.reject<Response>(failure("ETIMEDOUT"));
+    });
+    await expect(
+      new ScopeClient({ service, fetch: fetcher }).read(scope, id),
+    ).rejects.toThrow("ETIMEDOUT");
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("interrupts a pending backoff and does no work for an already canceled read", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(failure("ECONNRESET"));
+    const client = new ScopeClient({ service, fetch: fetcher });
+    const options = { signal: controller.signal };
+    const result = client.read(scope, id, options);
+    await vi.advanceTimersByTimeAsync(100);
+    const stopped = new Error("caller stopped");
+    controller.abort(stopped);
+    await expect(result).rejects.toBe(stopped);
+    await expect(client.read(scope, id, options)).rejects.toBe(stopped);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("releases intermediate gateway error bodies and reports the final HTTP status even for HTML", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const fetcher = vi.fn<typeof fetch>();
+    for (const status of [502, 504])
+      fetcher.mockResolvedValueOnce(
+        new Response(new ReadableStream({ cancel }), { status }),
+      );
+    fetcher.mockResolvedValueOnce(
+      new Response("<html>private proxy details</html>", { status: 503 }),
+    );
+    const check = expect(
+      new ScopeClient({ service, fetch: fetcher }).read(scope, id),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "http_error",
+      message: `Scope GET at ${service}: HTTP 503 (http_error). Check service availability.`,
+      body: undefined,
+    });
+    await vi.runAllTimersAsync();
+    await check;
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(cancel).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [403, "forbidden"],
+    [404, "not_found"],
+    [409, "idempotency_conflict"],
+    [412, "cas_conflict"],
+    [429, "retry_capacity"],
+    [500, "internal"],
+  ] as const)(
+    "preserves HTTP %i and its business code without including untrusted service text",
+    async (status, code) => {
+      const body = { error: { code, message: "private response text" } };
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(Response.json(body, { status }));
+      const error: unknown = await new ScopeClient({
+        service,
+        fetch: fetcher,
+      })
+        .read(scope, id)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ScopeApiError);
+      expect(error).toMatchObject({ status, code, body });
+      expect(JSON.stringify(error)).not.toContain("private");
+      expect((error as Error).message).not.toContain("private");
+      expect(fetcher).toHaveBeenCalledOnce();
+    },
+  );
+  it("does not retry or display malformed successful data, nor retry a stable HTTP rejection with an interrupted body", async () => {
+    for (const [response, expected] of [
+      [new Response("private response text"), { code: "invalid_json" }],
+      [new Response(new Uint8Array([255])), { code: "invalid_utf8" }],
+      [new Response(new Uint8Array(131073)), { code: "too_large" }],
+      [
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.error(failure("ECONNRESET"));
+            },
+          }),
+          { status: 403 },
+        ),
+        { status: 403, code: "http_error" },
+      ],
+    ] as const) {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response);
+      const error: unknown = await new ScopeClient({
+        service,
+        fetch: fetcher,
+      })
+        .read(scope, id)
+        .catch((e: unknown) => e);
+      expect(error).toMatchObject(expected);
+      expect((error as Error).message).not.toContain("private");
+      expect(fetcher).toHaveBeenCalledOnce();
+    }
+  });
+  it("reports bounded aggregate codes without retrying a certificate failure or echoing private addresses", async () => {
+    const network = new TypeError("secrets", {
+      cause: new AggregateError(
+        [failure("ENETUNREACH"), failure("CERT_HAS_EXPIRED")],
+        "private addresses",
+      ),
+    });
+    const fetcher = vi.fn<typeof fetch>().mockRejectedValue(network);
+    await expect(
+      new ScopeClient({ service, fetch: fetcher }).read(scope, id),
+    ).rejects.toThrow(
+      "Scope GET at https://service.example: transport failure (ENETUNREACH, CERT_HAS_EXPIRED). Check connectivity to the Scope service.",
+    );
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+  it("never resends a signed write after response loss or a gateway status", async () => {
+    const owner = await generateKeyPair();
+    const nonce = vi.fn(uniqueId);
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(failure("ECONNRESET"))
+      .mockResolvedValueOnce(new Response("private response", { status: 502 }));
+    const client = new ScopeClient({
+      service,
+      fetch: fetcher,
+      nonce,
+      apiKey: "private",
+      signer: { publicKey: owner.publicRaw, privateKey: owner.privatePkcs8 },
+    });
+    await expect(client.createScope("private-key")).rejects.toThrow(
+      /ECONNRESET.*Write outcome unknown/,
+    );
+    await expect(
+      client.write(scope, id, {}, "original", "same-key"),
+    ).rejects.toMatchObject({ status: 502 });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(nonce).toHaveBeenCalledTimes(2);
+    expect(
+      new Headers(fetcher.mock.calls[1]![1]?.headers).get("if-match"),
+    ).toBe('"original"');
+  });
+});
 describe("Scope protocol", { tags: ["unit"] }, () => {
   it("canonicalizes JSON DAG-CBOR while bounding encoding, numeric, Unicode and structural complexity", async () => {
     expect(await valueCid({ a: 1, b: ["hello", true, null, 1.5] })).toBe(

@@ -386,6 +386,7 @@ async function operation(
       schemaKey: schema.cid.toString(),
       schema,
       validation,
+      files: Object.freeze([...files].sort()),
       readFile: reader(cid, files, options, limits),
     });
   } catch (cause) {

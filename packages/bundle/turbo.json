@@ -4,22 +4,22 @@
     "test": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/packages/variables-worker/src/**",
-        "$TURBO_ROOT$/packages/variables-worker/test/**"
+        "$TURBO_ROOT$/bundles/variables-worker/src/**",
+        "$TURBO_ROOT$/bundles/variables-worker/test/**"
       ]
     },
     "test-ci": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/packages/variables-worker/src/**",
-        "$TURBO_ROOT$/packages/variables-worker/test/**"
+        "$TURBO_ROOT$/bundles/variables-worker/src/**",
+        "$TURBO_ROOT$/bundles/variables-worker/test/**"
       ]
     },
     "test-coverage": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/packages/variables-worker/src/**",
-        "$TURBO_ROOT$/packages/variables-worker/test/**"
+        "$TURBO_ROOT$/bundles/variables-worker/src/**",
+        "$TURBO_ROOT$/bundles/variables-worker/test/**"
       ]
     }
   }

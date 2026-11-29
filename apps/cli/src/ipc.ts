@@ -1,8 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 import type { IpfsStore } from "@ipab/ipfs-store";
+import { openBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
-import { requestFrame, type Reply } from "./context.js";
+import { requestFrame, type BundleInspection, type Reply } from "./context.js";
 import { CHUNK_BYTES, type OutputSpace, relativePath } from "./space.js";
 import type { Ownership } from "./history.js";
 
@@ -78,6 +79,11 @@ export class ContextServer {
     readonly resolvePin: (name: string) => string | undefined = () => {
       throw new HostError("Pin lookup is unavailable in this context.");
     },
+    readonly resolveBundleReference?: (
+      reference: string,
+      signal: AbortSignal,
+      swarm?: string,
+    ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>,
   ) {
     child.on("message", this.receive);
   }
@@ -156,6 +162,49 @@ export class ContextServer {
   ): Promise<unknown> {
     signal.throwIfAborted();
     if (operation === "identity") return this.appCid;
+    if (operation === "inspectBundle") {
+      const request = object(args, "Bundle inspection request");
+      if (
+        typeof request.reference !== "string" ||
+        !request.reference ||
+        request.reference.length > 2048
+      )
+        throw new HostError(
+          "Bundle reference must contain 1..2048 characters.",
+        );
+      if (
+        request.swarm !== undefined &&
+        (typeof request.swarm !== "string" || request.swarm.length > 2048)
+      )
+        throw new HostError("Invalid Bundle inspection Swarm.");
+      if (!this.resolveBundleReference)
+        throw new HostError(
+          "Bundle inspection is unavailable in this context.",
+        );
+      const resolved = await this.resolveBundleReference(
+        request.reference,
+        signal,
+        request.swarm,
+      );
+      await this.owner.retain([resolved.targetCid, resolved.cid], signal);
+      const bundle = await openBundle(CID.parse(resolved.cid), {
+        signal,
+        resolveCid: (cid, options) =>
+          this.store.block.get(cid.toString(), options),
+      });
+      const result: BundleInspection = {
+        ...resolved,
+        title: bundle.manifest.title,
+        description: bundle.manifest.description,
+        entry: bundle.manifest.entry,
+        contentType: bundle.schema.type.contentType,
+        schemaCid: bundle.schemaKey,
+        files: [...bundle.files],
+      };
+      if (Buffer.byteLength(JSON.stringify(result)) > 1024 * 1024)
+        throw new HostError("Bundle inspection exceeds 1 MiB.");
+      return result;
+    }
     if (operation === "resolvePin") {
       if (typeof args !== "string" || !args || args.length > 256)
         throw new HostError("Pin name must contain 1..256 characters.");

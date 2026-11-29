@@ -6,16 +6,11 @@ import { processIO, runCli } from "../src/cli.js";
 import type { Identity } from "../src/identity.js";
 import type * as KuboModule from "../src/kubo.js";
 import type * as IdentityModule from "../src/identity.js";
+import type { InstallOptions } from "../src/kubo-install.js";
 
 const ports = vi.hoisted(() => ({
   binary:
-    vi.fn<
-      (
-        stateDir: string,
-        diagnostic?: (text: string, progress?: boolean) => void,
-        signal?: AbortSignal,
-      ) => Promise<string>
-    >(),
+    vi.fn<(stateDir: string, options?: InstallOptions) => Promise<string>>(),
   identity:
     vi.fn<
       (env: NodeJS.ProcessEnv, initialize?: boolean) => Promise<Identity>
@@ -47,6 +42,7 @@ describe("device setup", { tags: ["mock"] }, () => {
   it.each([
     [true, 80],
     [true, 12],
+    [true, 0],
     [false, 80],
   ] as const)(
     "renders progress on stderr with TTY=%s and width=%s, then ends the line before diagnostics",
@@ -71,15 +67,15 @@ describe("device setup", { tags: ["mock"] }, () => {
       if (tty) {
         expect(output[0]!.startsWith("\r\x1b[2K")).toBe(true);
         expect(output[1]!.startsWith("\r\x1b[2K")).toBe(true);
-        if (columns === 80) {
+        if (columns === 80 || columns === 0) {
           expect(output[0]).toBe(`\r\x1b[2K${first}`);
           expect(output[1]).toBe(`\r\x1b[2K${second}`);
         }
         expect(output[0]!.replace("\r\x1b[2K", "").length).toBeLessThan(
-          columns,
+          columns > 1 ? columns : 80,
         );
         expect(output[1]!.replace("\r\x1b[2K", "").length).toBeLessThan(
-          columns,
+          columns > 1 ? columns : 80,
         );
         expect(output[2]).toBe("\nVerifying checksum...\n");
       } else {
@@ -114,10 +110,10 @@ describe("device setup", { tags: ["mock"] }, () => {
   it("is repeatable, prepares the existing identity and never accesses a daemon or Store", async () => {
     const stateDir = resolve(".test-work", `setup-${randomUUID()}`);
     directories.push(stateDir);
-    const env = { HOME: resolve(stateDir, "home") };
+    const env = { HOME: resolve(`${stateDir}-home`) };
     const binary = resolve(stateDir, "ipfs.exe");
-    ports.binary.mockImplementation((_stateDir, diagnostic) => {
-      diagnostic?.("Downloading Kubo...");
+    ports.binary.mockImplementation((_stateDir, options) => {
+      options?.diagnostic?.("Downloading Kubo...");
       return Promise.resolve(binary);
     });
     ports.identity.mockResolvedValue({
@@ -139,7 +135,15 @@ describe("device setup", { tags: ["mock"] }, () => {
     for (let i = 0; i < 2; i++)
       expect(
         await runCli(
-          ["--json", "--state-dir", stateDir, "setup", "--yes"],
+          [
+            "--json",
+            "--state-dir",
+            stateDir,
+            "setup",
+            "--yes",
+            "--kubo-archive",
+            "copied.zip",
+          ],
           io,
           env,
         ),
@@ -149,9 +153,11 @@ describe("device setup", { tags: ["mock"] }, () => {
     expect(output.join()).not.toContain("PRIVATE-NOT-OUTPUT");
     expect(ports.binary).toHaveBeenCalledWith(
       stateDir,
-      expect.any(Function),
-      expect.any(AbortSignal),
+      expect.objectContaining({ archive: "copied.zip" }),
     );
+    const options = ports.binary.mock.calls[0]?.[1];
+    expect(options?.diagnostic).toBeTypeOf("function");
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
     expect(diagnostics).toContain("Downloading Kubo...");
     expect(diagnostics).toContain(
       "Preparing the protected HOME account identity...",
@@ -171,9 +177,9 @@ describe("device setup", { tags: ["mock"] }, () => {
       const stateDir = resolve(".test-work", `setup-${randomUUID()}`);
       directories.push(stateDir);
       const listeners = process.listenerCount(name);
-      ports.binary.mockImplementation((_stateDir, _diagnostic, signal) => {
+      ports.binary.mockImplementation((_stateDir, options) => {
         process.emit(name);
-        signal?.throwIfAborted();
+        options?.signal?.throwIfAborted();
         return Promise.resolve("unreachable");
       });
       const output: string[] = [];
@@ -246,5 +252,32 @@ describe("device setup", { tags: ["mock"] }, () => {
     expect(error).toContain("regular directory");
     expect(ports.binary).not.toHaveBeenCalled();
     expect(ports.identity).not.toHaveBeenCalled();
+  });
+  it("distinguishes identity preparation from a verified install without leaking a private file path", async () => {
+    const root = resolve(".test-work", `setup-${randomUUID()}`);
+    directories.push(root);
+    ports.binary.mockResolvedValue(join(root, "ipfs"));
+    ports.identity.mockRejectedValueOnce(
+      Object.assign(new Error("sensitive-home-path"), { code: "EACCES" }),
+    );
+    const error = vi.fn<(text: string) => void>();
+    expect(
+      await runCli(
+        ["--state-dir", join(root, "state"), "setup", "--yes"],
+        {
+          tty: false,
+          out: () => {},
+          err: error,
+          confirm: () => Promise.resolve(false),
+        },
+        { HOME: join(root, "home") },
+      ),
+    ).toBe(1);
+    const text = error.mock.calls.flat().join();
+    expect(text).toContain(
+      "identity preparation (protected account identity): EACCES",
+    );
+    expect(text).not.toContain("sensitive-home-path");
+    expect(ports.start).not.toHaveBeenCalled();
   });
 });

@@ -13,9 +13,16 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { generateKeyPair, type KeyPair } from "@ipab/bundle/pointer/crypto";
 import { uniqueId } from "@ipab/bundle/pointer/scope";
+import { advertisedIps } from "../src/kubo-peers.js";
+import { memberPeers, type PeeringPeer } from "../src/kubo-peering.js";
 import type * as IdentityModule from "../src/identity.js";
 import type * as ChildModule from "node:child_process";
+import type * as OsModule from "node:os";
+import type * as FilesModule from "node:fs/promises";
+import type * as ReleaseModule from "../src/kubo-release.js";
+import { releaseDigests } from "../src/kubo-release.js";
 import {
+  checkCachedNode,
   kuboBinary,
   kuboSource,
   peerId,
@@ -48,6 +55,7 @@ const ports = vi.hoisted(() => ({
   spawnError: false,
   portMode: "normal",
   nextPort: 61000,
+  failArchiveWrite: false,
 }));
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
@@ -61,6 +69,44 @@ vi.mock("node:sqlite", () => ({
     close() {}
   },
 }));
+vi.mock("node:os", async (importOriginal) => ({
+  ...(await importOriginal<typeof OsModule>()),
+  networkInterfaces: () => ({
+    vpn: [{ address: "100.64.0.10", family: "IPv4", internal: false }],
+  }),
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof FilesModule>();
+  const open: typeof actual.open = async (...args) => {
+    const handle = await actual.open(...args);
+    if (
+      ports.failArchiveWrite &&
+      args[1] === "wx" &&
+      typeof args[0] === "string" &&
+      args[0].endsWith(".zip")
+    )
+      vi.spyOn(handle, "writeFile").mockRejectedValue(
+        Object.assign(new Error("sensitive path"), { code: "ENOSPC" }),
+      );
+    return handle;
+  };
+  return { ...actual, open };
+});
+vi.mock("../src/kubo-release.js", async () => {
+  const actual = await vi.importActual<typeof ReleaseModule>(
+    "../src/kubo-release.js",
+  );
+  const { createHash } = await import("node:crypto");
+  return {
+    ...actual,
+    releaseDigests: Object.fromEntries(
+      Object.keys(actual.releaseDigests).map((name) => [
+        name,
+        createHash("sha256").update(`archive:${name}`).digest("hex"),
+      ]),
+    ),
+  };
+});
 vi.mock("node:child_process", async () => {
   const actual =
       await vi.importActual<typeof ChildModule>("node:child_process"),
@@ -126,6 +172,7 @@ describe(
       ports.spawnError = false;
       ports.portMode = "normal";
       ports.nextPort = 61000;
+      ports.failArchiveWrite = false;
       originalProcess = process;
       vi.stubGlobal(
         "process",
@@ -209,11 +256,14 @@ describe(
         }
         if (url.includes("/swarm/connect"))
           return Promise.resolve(Response.json({}));
+        if (url.includes("/swarm/peering/ls"))
+          return Promise.resolve(Response.json({ Peers: [] }));
         const filename = `kubo_v${KUBO_VERSION}_${ports.platform === "win32" ? "windows" : ports.platform}-${ports.architecture === "x64" ? "amd64" : "arm64"}.${ports.platform === "win32" ? "zip" : "tar.gz"}`;
-        const archive = new TextEncoder().encode("archive");
+        const archive = new TextEncoder().encode(`archive:${filename}`);
         return Promise.resolve(
           url.includes("/releases/tags/")
             ? Response.json({
+                tag_name: `v${KUBO_VERSION}`,
                 draft: false,
                 prerelease: false,
                 assets: [
@@ -332,7 +382,7 @@ describe(
       expect(await kuboBinary(root)).toBe(executable);
       expect(
         (await readdir(join(root, "kubo-bin"))).some((name) =>
-          name.startsWith("extract-"),
+          name.startsWith("install-"),
         ),
       ).toBe(false);
       ports.platform = "linux";
@@ -344,6 +394,9 @@ describe(
       const original = ports.fetch.getMockImplementation()!;
       const chunk = new Uint8Array(1024 * 1024);
       const archive = Buffer.concat([chunk, chunk]);
+      const filename = `kubo_v${KUBO_VERSION}_windows-amd64.zip`;
+      const originalDigest = releaseDigests[filename]!;
+      Reflect.set(releaseDigests, filename, digest(archive));
       let resume: ((response: Response) => void) | undefined;
       let announce: () => void;
       const ready = new Promise<void>((resolveReady) => {
@@ -366,8 +419,10 @@ describe(
       });
       vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
       const messages: string[] = [];
-      const installing = kuboBinary(root, (text) => {
-        messages.push(text);
+      const installing = kuboBinary(root, {
+        diagnostic: (text) => {
+          messages.push(text);
+        },
       });
       await ready;
       await vi.advanceTimersByTimeAsync(4_999);
@@ -394,11 +449,11 @@ describe(
       );
       await vi.waitFor(async () => {
         const directory = join(root, "kubo-bin");
-        const archiveName = (await readdir(directory)).find((name) =>
-          name.endsWith(".zip"),
+        const stage = (await readdir(directory)).find((name) =>
+          name.startsWith("install-"),
         );
-        expect(archiveName).toBeDefined();
-        expect((await lstat(join(directory, archiveName!))).size).toBe(
+        expect(stage).toBeDefined();
+        expect((await lstat(join(directory, stage!, filename))).size).toBe(
           chunk.length,
         );
       });
@@ -407,6 +462,7 @@ describe(
       transfer!.enqueue(chunk);
       transfer!.close();
       expect(await installing).toBe(executable);
+      Reflect.set(releaseDigests, filename, originalDigest);
       expect(messages.join()).not.toContain("Ctrl+C");
       expect(messages.join()).not.toContain("No total download timeout");
       const download = messages.findIndex((text) =>
@@ -457,12 +513,15 @@ describe(
       });
       vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
       const failure = new Error("Diagnostic output failed");
-      const installing = kuboBinary(root, (text) => {
-        if (text.startsWith("Kubo:")) throw failure;
+      const installing = kuboBinary(root, {
+        diagnostic: (text) => {
+          if (text.startsWith("Kubo:")) throw failure;
+        },
       }).catch((cause: unknown) => cause);
       await ready;
       await vi.advanceTimersByTimeAsync(5_000);
-      expect(await installing).toBe(failure);
+      expect(await installing).toBeInstanceOf(Error);
+      expect(String(await installing)).toContain("archive transfer");
       expect(await readdir(join(root, "kubo-bin"))).toEqual([
         "operation.sqlite",
       ]);
@@ -496,7 +555,7 @@ describe(
           );
         });
         await expect(
-          kuboBinary(root, undefined, controller.signal),
+          kuboBinary(root, { signal: controller.signal }),
         ).rejects.toThrow("User cancelled setup");
         expect(await readdir(join(root, "kubo-bin"))).toEqual([
           "operation.sqlite",
@@ -545,7 +604,9 @@ describe(
           ],
         },
       ]) {
-        ports.fetch.mockResolvedValueOnce(Response.json(data));
+        ports.fetch.mockResolvedValueOnce(
+          Response.json({ tag_name: `v${KUBO_VERSION}`, ...data }),
+        );
         await expect(kuboBinary(root)).rejects.toThrow("archive/digest");
       }
     });
@@ -579,7 +640,15 @@ describe(
       ports.fetch.mockImplementation((input, init) =>
         urlOf(input).includes("/releases/tags/")
           ? original(input, init)
-          : Promise.resolve(new Response("different bytes")),
+          : Promise.resolve(
+              new Response(
+                new Uint8Array(
+                  new TextEncoder().encode(
+                    `archive:kubo_v${KUBO_VERSION}_windows-amd64.zip`,
+                  ).length,
+                ),
+              ),
+            ),
       );
       await expect(kuboBinary(root)).rejects.toThrow("checksum mismatch");
       ports.fetch.mockImplementation(original);
@@ -592,9 +661,112 @@ describe(
       await expect(kuboBinary(root)).rejects.toThrow("version mismatch");
       expect(
         (await readdir(join(root, "kubo-bin"))).filter((name) =>
-          name.startsWith("extract-"),
+          name.startsWith("install-"),
         ),
       ).toEqual([]);
+    });
+    const archiveName = `kubo_v${KUBO_VERSION}_windows-amd64.zip`;
+    it("installs a verified local archive offline, rejects a different platform before execution, and preserves the verified install", async () => {
+      await fresh();
+      const archive = join(root, "copied.zip");
+      await writeFile(
+        archive,
+        `archive:${archiveName.replace("amd64", "arm64")}`,
+      );
+      await expect(kuboBinary(root, { archive })).rejects.toThrow(
+        "archive verification (local archive): Kubo archive checksum mismatch",
+      );
+      expect(ports.run).not.toHaveBeenCalled();
+      await writeFile(archive, `archive:${archiveName}`);
+      await expect(kuboBinary(root, { archive })).resolves.toBe(executable);
+      const record = join(root, "kubo-bin", "installation.json");
+      const before = await readFile(record);
+      await expect(kuboBinary(root, { archive })).resolves.toBe(executable);
+      await writeFile(archive, "modified");
+      await expect(kuboBinary(root, { archive })).rejects.toThrow(
+        "checksum mismatch",
+      );
+      expect(await readFile(record)).toEqual(before);
+      expect(ports.fetch).not.toHaveBeenCalled();
+      expect(ports.spawn).not.toHaveBeenCalled();
+    });
+    it("distinguishes metadata failure, a truncated/timed out transfer, and a disk write failure; removes only its own staging", async () => {
+      await fresh();
+      const base = join(root, "kubo-bin"),
+        legacy = `${"x".repeat(43)}.zip`;
+      await mkdir(base);
+      await writeFile(join(base, legacy), "unknown archive");
+      const diagnostic = vi.fn();
+      const original = ports.fetch.getMockImplementation()!;
+      ports.fetch.mockRejectedValueOnce(
+        new TypeError("secret url", {
+          cause: Object.assign(new Error(), { code: "ECONNRESET" }),
+        }),
+      );
+      await expect(kuboBinary(root, { diagnostic })).rejects.toThrow(
+        "release metadata (api.github.com/ipfs/kubo): ECONNRESET",
+      );
+      expect(
+        diagnostic.mock.calls.filter(
+          ([line]) =>
+            typeof line === "string" &&
+            line.startsWith("Untracked Kubo staging files"),
+        ),
+      ).toHaveLength(1);
+      for (const reason of [
+        Object.assign(new Error("secret path"), { code: "ECONNRESET" }),
+        new DOMException("secret path", "TimeoutError"),
+      ]) {
+        ports.fetch.mockImplementation((url, init) =>
+          urlOf(url).includes("/releases/tags/")
+            ? original(url, init)
+            : Promise.resolve(
+                new Response(
+                  new ReadableStream<Uint8Array>({
+                    start(controller) {
+                      controller.enqueue(new Uint8Array([1, 2, 3]));
+                    },
+                    pull(controller) {
+                      controller.error(reason);
+                    },
+                  }),
+                ),
+              ),
+        );
+        await expect(kuboBinary(root)).rejects.toThrow(
+          `archive transfer (github.com/ipfs/kubo): ${reason.name === "TimeoutError" ? "TimeoutError" : "ECONNRESET"}`,
+        );
+      }
+      ports.fetch.mockImplementation(original);
+      ports.failArchiveWrite = true;
+      await expect(kuboBinary(root)).rejects.toThrow(
+        "archive transfer (github.com/ipfs/kubo): ENOSPC",
+      );
+      expect((await readdir(base)).sort()).toEqual(
+        [legacy, "operation.sqlite"].sort(),
+      );
+    });
+    it("finishes a verified published binary after interruption but never adopts unrecorded or changed programs", async () => {
+      const dir = join(root, "kubo-bin"),
+        record = "installation.json",
+        stage = "install-12345678-1234-1234-a234-123456789012";
+      await mkdir(join(dir, stage));
+      const verified = await readFile(join(dir, record));
+      await rm(join(dir, record));
+      await expect(kuboBinary(root)).rejects.toThrow("not adopted");
+      await writeFile(join(dir, stage, record), verified);
+      await writeFile(join(dir, "installing.json"), JSON.stringify({ stage }));
+      await writeFile(executable, "manual replacement");
+      await expect(kuboBinary(root)).rejects.toThrow("integrity mismatch");
+      await expect(lstat(join(dir, record))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      await writeFile(executable, "verified executable");
+      await expect(kuboBinary(root)).resolves.toBe(executable);
+      expect(await readFile(join(dir, record))).toEqual(verified);
+      expect(await readdir(dir)).not.toContain(stage);
+      expect(ports.run).not.toHaveBeenCalled();
+      expect(ports.fetch).not.toHaveBeenCalled();
     });
     it("never creates a new node identity over a missing managed record or accepts malformed ports/tokens", async () => {
       const prepared = await node();
@@ -651,6 +823,56 @@ describe(
         expect(ports.spawn).not.toHaveBeenCalled();
       }
     });
+    it("cancels a lazy private-node activation even when its verified program needs reinstalling", async () => {
+      await fresh();
+      const controller = new AbortController();
+      let notify!: () => void;
+      const fetching = new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+      ports.fetch.mockImplementation(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            notify();
+            init!.signal!.addEventListener(
+              "abort",
+              () => {
+                reject(new Error("cancelled transport"));
+              },
+              { once: true },
+            );
+          }),
+      );
+      const result = expect(
+        startNode(root, scope, "a".repeat(64), 1, "loopback", {
+          self: peerId(key.publicRaw),
+          peers: [],
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow("export cancelled");
+      await fetching;
+      controller.abort(new Error("export cancelled"));
+      await result;
+      expect(ports.spawn).not.toHaveBeenCalled();
+      expect(await readdir(join(root, "kubo-bin"))).not.toContain(
+        "installation.json",
+      );
+    });
+    it("checks a cached membership against the protected node identity and epoch without contacting the daemon", async () => {
+      const prepared = await node();
+      await mutateRecord({ epoch: 3 });
+      await expect(
+        checkCachedNode(root, scope, 2, prepared.peerId),
+      ).rejects.toThrow("retry with --force");
+      await expect(
+        checkCachedNode(root, scope, 3, "different"),
+      ).rejects.toThrow("identity or epoch");
+      await expect(
+        checkCachedNode(root, scope, 3, prepared.peerId),
+      ).resolves.toBeUndefined();
+      expect(ports.fetch).not.toHaveBeenCalled();
+      expect(ports.spawn).not.toHaveBeenCalled();
+    });
     it("validates PeerID possession and rejects unsupported or mismatched stored node keys", async () => {
       const prepared = await node(),
         path = join(prepared.repo, "config");
@@ -677,7 +899,7 @@ describe(
       ).rejects.toThrow("mismatch");
     });
     it("rejects invalid PSKs, foreign API identities and authorization failures before controlling a node", async () => {
-      await expect(startNode(root, scope, "bad", 1, [])).rejects.toThrow(
+      await expect(startNode(root, scope, "bad", 1)).rejects.toThrow(
         "Swarm key",
       );
       ports.started = true;
@@ -688,29 +910,29 @@ describe(
       ]) {
         ports.fetch.mockResolvedValueOnce(response);
         await expect(
-          startNode(root, scope, "a".repeat(64), 1, []),
+          startNode(root, scope, "a".repeat(64), 1),
         ).rejects.toThrow();
         expect(ports.spawn).not.toHaveBeenCalled();
       }
     });
     it("starts only its owned repo, reuses an approved epoch and rejects changed PSK files", async () => {
-      const started = await startNode(root, scope, "a".repeat(64), 1, []);
+      const started = await startNode(root, scope, "a".repeat(64), 1);
       expect(ports.spawn).toHaveBeenCalledOnce();
       expect((ports.spawn.mock.calls[0] as unknown[])[1]).toEqual([
         "daemon",
         "--enable-gc=false",
         "--migrate=false",
       ]);
-      await startNode(root, scope, "a".repeat(64), 1, []);
+      await startNode(root, scope, "a".repeat(64), 1);
       expect(ports.spawn).toHaveBeenCalledOnce();
       await writeFile(join(started.repo, "swarm.key"), "tampered");
-      await expect(
-        startNode(root, scope, "a".repeat(64), 1, []),
-      ).rejects.toThrow("approved epoch");
+      await expect(startNode(root, scope, "a".repeat(64), 1)).rejects.toThrow(
+        "approved epoch",
+      );
     });
     it("stops and waits for its old owned PID before switching epochs, and reports a node that refuses to stop", async () => {
-      const started = await startNode(root, scope, "a".repeat(64), 1, []);
-      await startNode(root, scope, "b".repeat(64), 2, []);
+      const started = await startNode(root, scope, "a".repeat(64), 1);
+      await startNode(root, scope, "b".repeat(64), 2);
       expect(ports.spawn).toHaveBeenCalledTimes(2);
       await stopNode(started);
       expect(ports.alive).toBe(false);
@@ -731,50 +953,312 @@ describe(
     });
     it("cleans a spawned process if readiness or spawn fails instead of leaving an untracked background daemon", async () => {
       ports.spawnError = true;
-      const result = startNode(root, scope, "a".repeat(64), 1, []).catch(
+      const result = startNode(root, scope, "a".repeat(64), 1).catch(
         (cause: unknown) => cause,
       );
       expect(await result).toBeInstanceOf(Error);
       expect(ports.alive).toBe(false);
     });
-    it("tries another address for a PeerID and reports failed/offline dial diagnostics", async () => {
-      ports.started = true;
+    it("advertises routed LAN/VPN interfaces, never an internal or known bridge, and deduplicates before capping", () => {
+      const item = (address: string, internal = false) => ({
+        family: "IPv4",
+        address,
+        internal,
+      });
+      const interfaces = {
+        docker0: [item("172.17.0.1")],
+        "br-deadbeef": [item("172.18.0.1")],
+        "vEthernet (WSL)": [item("172.19.0.1")],
+        lo: [item("10.0.0.5", true), item("127.0.0.1")],
+        eth0: Array.from({ length: 17 }, () => item("172.17.1.1")),
+        tailscale0: [item("100.64.1.2")],
+      };
+      expect(advertisedIps("lan", interfaces)).toEqual([
+        "172.17.1.1",
+        "100.64.1.2",
+      ]);
+      expect(advertisedIps("lan", { lo: interfaces.lo })).toEqual([]);
+      expect(advertisedIps("loopback", interfaces)).toEqual(["127.0.0.1"]);
+    });
+    const address = (peer: string, ip = "10.0.0.1") =>
+      `/ip4/${ip}/tcp/4001/p2p/${peer}`;
+    const miss = () =>
+      Response.json(
+        {
+          Message:
+            "block was not found locally (offline): ipld: could not find test",
+        },
+        { status: 500 },
+      );
+    it("uses only approved other members, prefers explicit profile routes to stale bootstrap and preserves loopback", () => {
+      expect(
+        memberPeers(
+          "Self",
+          new Map([
+            ["Self", [address("Self")]],
+            [
+              "Member",
+              [
+                address("Member", "127.0.0.1"),
+                address("Member", "10.0.0.2"),
+                address("Member", "10.0.0.2"),
+              ],
+            ],
+            ["Other", []],
+          ]),
+          [
+            address("Unapproved"),
+            address("Member", "10.0.0.3"),
+            address("Other"),
+          ],
+        ),
+      ).toEqual([
+        {
+          ID: "Member",
+          Addrs: ["/ip4/10.0.0.2/tcp/4001", "/ip4/127.0.0.1/tcp/4001"],
+        },
+        { ID: "Other", Addrs: ["/ip4/10.0.0.1/tcp/4001"] },
+      ]);
+    });
+    it("persists cold-start desired peers, reconciles runtime drift and changed members without waiting for dials, refuses epoch rollback", async () => {
+      const prepared = await node(),
+        file = join(prepared.repo, "config"),
+        self = prepared.peerId;
+      const peer = { ID: "Other", Addrs: ["/ip4/10.0.0.1/tcp/4001"] },
+        changed = {
+          ...peer,
+          Addrs: [...peer.Addrs, "/ip4/127.0.0.1/tcp/4002"],
+        };
       const original = ports.fetch.getMockImplementation()!;
-      ports.fetch.mockImplementation((input, init) =>
-        urlOf(input).includes("/swarm/connect")
-          ? Promise.resolve(
-              Response.json({ Message: "unreachable" }, { status: 500 }),
-            )
-          : original(input, init),
+      let actual: PeeringPeer[] = [],
+        failure = false;
+      const updates: string[] = [];
+      ports.fetch.mockImplementation(async (input, init) => {
+        const url = new URL(urlOf(input)),
+          args = url.searchParams.getAll("arg");
+        if (url.pathname.endsWith("/config")) {
+          expect(args[0]).toBe("Peering.Peers");
+          const value = JSON.parse(await readFile(file, "utf8")) as Record<
+            string,
+            unknown
+          >;
+          await writeFile(
+            file,
+            JSON.stringify({
+              ...value,
+              Peering: { Peers: JSON.parse(args[1]!) as unknown },
+            }),
+          );
+          updates.push("persist");
+        } else if (url.pathname.endsWith("/peering/ls"))
+          return Response.json({ Peers: actual });
+        else if (url.pathname.endsWith("/peering/add")) {
+          if (failure) return new Response(null, { status: 503 });
+          expect(args.every((addr) => addr.endsWith("/p2p/Other"))).toBe(true);
+          actual = [
+            { ID: "Other", Addrs: args.map((addr) => addr.split("/p2p/")[0]!) },
+          ];
+          updates.push("add");
+        } else if (url.pathname.endsWith("/peering/rm")) {
+          actual = actual.filter((peer) => peer.ID !== args[0]);
+          updates.push("rm");
+        } else return original(input, init);
+        return Response.json({});
+      });
+      const start = (peers: PeeringPeer[], epoch = 1) =>
+        startNode(root, scope, "c".repeat(64), epoch, "lan", { self, peers });
+      await start([peer]);
+      expect(
+        (
+          JSON.parse(await readFile(file, "utf8")) as {
+            Peering: { Peers: PeeringPeer[] };
+          }
+        ).Peering.Peers,
+      ).toEqual([peer]);
+      expect(updates.splice(0)).toEqual(["add"]);
+      await start([peer]);
+      expect(updates).toEqual([]);
+      failure = true;
+      await expect(start([changed])).rejects.toThrow("HTTP 503");
+      failure = false;
+      await start([changed]);
+      expect(actual).toEqual([changed]);
+      expect(updates.splice(0)).toEqual(["persist", "add"]);
+      await start([]);
+      expect(updates.splice(0)).toEqual(["persist", "rm"]);
+      await start([peer], 2);
+      await expect(start([peer], 1)).rejects.toThrow("older Swarm epoch");
+      expect(
+        ports.fetch.mock.calls.some(([url]) =>
+          urlOf(url).includes("swarm/connect"),
+        ),
+      ).toBe(false);
+    });
+    it("completes local hits without dialing and a remote miss in 100ms despite dead addresses and a connected non-provider", async () => {
+      const source = kuboSource(await node(), [
+        address("Offline"),
+        address("AlreadyConnected"),
+        address("Empty"),
+        address("Provider"),
+        address("Provider", "10.0.0.2"),
+      ]);
+      vi.useFakeTimers();
+      ports.fetch.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(() => {
+              resolve(new Response("local"));
+            }, 250);
+          }),
       );
-      const messages: string[] = [];
-      await startNode(
-        root,
-        scope,
-        "a".repeat(64),
-        1,
-        ["/ip4/10.0.0.1/tcp/4001/p2p/Other"],
-        (text) => {
-          messages.push(text);
-        },
+      const local = source.block.get("local");
+      await vi.advanceTimersByTimeAsync(250);
+      await expect(local).resolves.toEqual(new TextEncoder().encode("local"));
+      expect(
+        ports.fetch.mock.calls.filter(([url]) =>
+          urlOf(url).includes("swarm/connect"),
+        ),
+      ).toHaveLength(0);
+      expect(
+        ports.fetch.mock.calls
+          .map(([url]) => urlOf(url))
+          .filter((url) => url.includes("swarm/peers")),
+      ).toEqual([]);
+      const aborted: string[] = [];
+      let provider = false,
+        reads = 0;
+      ports.fetch.mockImplementation((url, init) => {
+        const u = new URL(urlOf(url)),
+          target = u.searchParams.get("arg")!;
+        if (u.searchParams.has("offline")) return Promise.resolve(miss());
+        if (u.pathname.endsWith("/peers"))
+          return Promise.resolve(
+            Response.json({ Peers: [{ Peer: "AlreadyConnected" }] }),
+          );
+        if (target === "missing") {
+          reads++;
+          return Promise.resolve(
+            provider
+              ? new Response("block")
+              : new Response(null, { status: 500 }),
+          );
+        }
+        return new Promise((resolve, reject) => {
+          if (target === address("Provider") || target === address("Empty"))
+            setTimeout(
+              () => {
+                provider ||= target === address("Provider");
+                resolve(Response.json({}));
+              },
+              target === address("Empty") ? 10 : 100,
+            );
+          else
+            init!.signal!.addEventListener(
+              "abort",
+              () => {
+                aborted.push(target);
+                reject(new Error("cancelled"));
+              },
+              { once: true },
+            );
+        });
+      });
+      const result = source.block.get("missing");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await result).toEqual(new TextEncoder().encode("block"));
+      expect(reads).toBe(3);
+      expect(aborted).toEqual([address("Offline")]);
+      expect(
+        ports.fetch.mock.calls.filter(
+          ([url]) =>
+            new URL(urlOf(url)).searchParams.get("arg") ===
+            address("AlreadyConnected"),
+        ),
+      ).toHaveLength(0);
+      const request = ports.fetch.mock.calls
+        .map(([url]) => new URL(urlOf(url)))
+        .find((url) => url.searchParams.get("arg") === address("Provider"));
+      expect(request?.searchParams.getAll("arg")).toEqual([
+        address("Provider"),
+        address("Provider", "10.0.0.2"),
+      ]);
+    });
+    it("summarizes repeated offline peers once, with per-address output only on request", async () => {
+      const prepared = await node(),
+        diagnostic = vi.fn();
+      ports.fetch.mockImplementation((url) =>
+        Promise.resolve(
+          urlOf(url).includes("offline=true")
+            ? miss()
+            : urlOf(url).endsWith("/peers")
+              ? Response.json({ Peers: [] })
+              : new Response(null, { status: 500 }),
+        ),
       );
-      expect(messages.join()).toContain("unreachable");
-      ports.fetch.mockImplementation((input, init) =>
-        urlOf(input).includes("/swarm/connect")
-          ? Promise.reject(new TypeError("offline"))
-          : original(input, init),
-      );
-      await startNode(
-        root,
-        scope,
-        "a".repeat(64),
-        1,
-        ["/ip4/10.0.0.2/tcp/4001/p2p/Other"],
-        (text) => {
-          messages.push(text);
-        },
-      );
-      expect(messages.join()).toContain("offline");
+      const candidates = [
+        address("Offline"),
+        address("Offline"),
+        address("Offline", "10.0.0.2"),
+      ];
+      const source = kuboSource(prepared, candidates, diagnostic);
+      await expect(source.block.get("missing")).rejects.toThrow("unavailable");
+      expect(diagnostic).toHaveBeenCalledOnce();
+      expect(diagnostic.mock.calls[0]?.[0]).toContain("0/1");
+      expect(
+        ports.fetch.mock.calls.filter(([url]) =>
+          urlOf(url).includes("swarm/connect"),
+        ),
+      ).toHaveLength(1);
+      await expect(source.block.get("another")).rejects.toThrow("unavailable");
+      expect(
+        ports.fetch.mock.calls.filter(([url]) =>
+          urlOf(url).includes("swarm/connect"),
+        ),
+      ).toHaveLength(1);
+      diagnostic.mockClear();
+      await expect(
+        kuboSource(prepared, candidates, diagnostic, true).block.get("missing"),
+      ).rejects.toThrow("unavailable");
+      expect(diagnostic).toHaveBeenCalledTimes(2);
+    });
+    it("cancels the pending block and every active peer when the caller leaves or the read expires", async () => {
+      const prepared = await node();
+      vi.useFakeTimers();
+      for (const cancel of [true, false]) {
+        const source = kuboSource(prepared, [address("Offline")]);
+        const controller = new AbortController();
+        let pending = 0;
+        ports.fetch.mockImplementation((url, init) =>
+          urlOf(url).includes("offline=true")
+            ? Promise.resolve(miss())
+            : urlOf(url).endsWith("/peers")
+              ? Promise.resolve(Response.json({ Peers: null }))
+              : new Promise((_resolve, reject) => {
+                  pending++;
+                  init!.signal!.addEventListener(
+                    "abort",
+                    () => {
+                      pending--;
+                      reject(new Error("cancelled"));
+                    },
+                    { once: true },
+                  );
+                }),
+        );
+        const result = source.block
+          .get("block", { signal: controller.signal })
+          .catch((cause: unknown) => cause);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(pending).toBe(2);
+        if (cancel) controller.abort(new Error("caller stopped"));
+        else await vi.advanceTimersByTimeAsync(30_000);
+        const cause = await result;
+        expect(cause).toBeInstanceOf(Error);
+        expect((cause as Error).message).toContain(
+          cancel ? "caller stopped" : "timed out",
+        );
+        expect(pending).toBe(0);
+      }
     });
     it("provides a bounded cancellable block port and reports unavailable or oversized block responses", async () => {
       const prepared = await node(),

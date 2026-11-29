@@ -1,9 +1,16 @@
 import { HostError } from "./errors.js";
 import { CHUNK_BYTES, relativePath } from "./space.js";
 
+import type { BundleInspection } from "./context-types.js";
+export type { BundleInspection } from "./context-types.js";
+
 export interface AppContext {
   readonly appCid: string;
   resolvePin(name: string): Promise<string | undefined>;
+  inspectBundle(
+    reference: string,
+    options?: { signal?: AbortSignal; swarm?: string },
+  ): Promise<BundleInspection>;
   readFile(
     rootCid: string,
     path: string,
@@ -127,6 +134,39 @@ export function createContext(port: Port): {
     }
   };
   const context: AppContext = {
+    async inspectBundle(reference, options = {}) {
+      if (!reference || reference.length > 2048)
+        throw new HostError(
+          "Bundle reference must contain 1..2048 characters.",
+        );
+      const result = await rpc(
+        "inspectBundle",
+        {
+          reference,
+          ...(options.swarm ? { swarm: options.swarm } : {}),
+        },
+        options.signal,
+      );
+      if (!result || typeof result !== "object")
+        throw new HostError("Invalid Bundle inspection response.");
+      const data = result as Partial<BundleInspection>;
+      if (
+        ![
+          "targetCid",
+          "cid",
+          "title",
+          "description",
+          "entry",
+          "contentType",
+          "schemaCid",
+        ].every((key) => typeof Reflect.get(data, key) === "string") ||
+        !Array.isArray(data.files) ||
+        !data.files.every((path) => typeof path === "string") ||
+        (data.swarm !== undefined && typeof data.swarm !== "string")
+      )
+        throw new HostError("Invalid Bundle inspection response.");
+      return data as BundleInspection;
+    },
     async resolvePin(name) {
       if (!name || name.length > 256)
         throw new HostError("Pin name must contain 1..256 characters.");

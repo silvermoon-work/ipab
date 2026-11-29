@@ -9,7 +9,8 @@ import {
   lstat,
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import type * as Sqlite from "node:sqlite";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
 import {
   generateKeyPair,
@@ -25,9 +26,11 @@ import {
 import type * as IdentityModule from "../src/identity.js";
 import type * as KuboModule from "../src/kubo.js";
 import type * as ProviderModule from "../src/content-provider.js";
+import type * as StateModule from "../src/state.js";
 import type { Identity } from "../src/identity.js";
 import type { KuboNode } from "../src/kubo.js";
 import { State } from "../src/state.js";
+import { getBundle } from "../src/get.js";
 import {
   addSwarm,
   approveMembership,
@@ -95,12 +98,16 @@ vi.mock("../src/content-provider.js", async () => ({
   )),
   provideContent: ports.provide,
 }));
-vi.mock("node:sqlite", () => ({
-  DatabaseSync: class {
-    exec() {}
-    close() {}
-  },
-}));
+vi.mock("node:sqlite", async (importOriginal) => {
+  const { DatabaseSync } = await importOriginal<typeof Sqlite>();
+  return {
+    DatabaseSync: class extends DatabaseSync {
+      constructor(path: string) {
+        super(basename(path) === "operation.sqlite" ? ":memory:" : path);
+      }
+    },
+  };
+});
 vi.mock("../src/state.js", () => ({
   State: class {
     aliases = new Map<string, string>();
@@ -379,7 +386,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       );
       expect(profileIds.size).toBe(2);
       const originalFetch = owner.fetch!;
-      const started = new Set<string>();
+      const attempts = new Map<string, number>();
+      const firstProfile = [...profileIds][0];
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
         release = resolve;
@@ -388,8 +396,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         const request = new Request(input, init);
         const id = new URL(request.url).pathname.split("/").at(-1)!;
         if (request.method === "GET" && profileIds.has(id)) {
-          started.add(id);
-          if (rejectProfile && started.size === 1)
+          attempts.set(id, (attempts.get(id) ?? 0) + 1);
+          if (rejectProfile && id === firstProfile)
             return Response.json(
               {
                 error: { code: "unavailable", message: "profile unavailable" },
@@ -413,16 +421,28 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       );
       try {
         await vi.waitFor(() => {
-          expect(started.size).toBe(2);
+          expect(attempts.size).toBe(2);
         });
+        if (rejectProfile)
+          await vi.waitFor(
+            () => {
+              expect(attempts.get(firstProfile!)).toBe(3);
+            },
+            { timeout: 3000 },
+          );
         expect(settled).toBe(false);
         expect(ports.start).not.toHaveBeenCalled();
         release();
         if (rejectProfile) {
-          await expect(operation).rejects.toThrow("profile unavailable");
+          await expect(operation).rejects.toMatchObject({
+            status: 503,
+            code: "unavailable",
+          });
+          expect([...attempts.values()].sort()).toEqual([1, 3]);
           expect(ports.start).not.toHaveBeenCalled();
         } else {
           expect((await operation).source).toBe("network");
+          expect([...attempts.values()]).toEqual([1, 1]);
           expect(ports.start).toHaveBeenCalledOnce();
         }
       } finally {
@@ -458,6 +478,57 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       exportRequest(owner, url, join(root, "owner-request")),
     ).rejects.toThrow("no Request");
   });
+  it(
+    "keeps alias conflicts local and preserves membership after explicit removal and retry",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { State: Registry } =
+        await vi.importActual<typeof StateModule>("../src/state.js");
+      const registry = new Registry(join(root, "member-registry"));
+      member.state = registry;
+      try {
+        const path = await joined();
+        const originalRequest = await readFile(path, "utf8");
+        const membership = await saved(member);
+        expect(membership.secret).toHaveProperty("certificate");
+        const oldConfig = structuredClone(config());
+        const other = await createSwarm(owner, { alias: "other" });
+        const { keyId } = await import("@ipab/bundle/pointer/crypto");
+        const options = {
+          alias: "work",
+          ownerFingerprint: await keyId(
+            ports.identities.get("owner")!.publicKey,
+          ),
+        };
+        const reads = vi.fn(member.fetch);
+        member.fetch = reads;
+        const conflict = requestMembership(member, other, options);
+        await expect(conflict).rejects.toThrow(url);
+        await expect(conflict).rejects.toThrow("different --alias");
+        await expect(conflict).rejects.toThrow("ipab swarm remove work");
+        expect(registry.swarms()).toEqual([{ cid: url, alias: "work" }]);
+        expect(registry.config()["swarm.default"]).toBe(url);
+        expect(
+          reads.mock.calls.map(([input]) => new Request(input).url),
+        ).not.toContain(url);
+
+        const output = join(root, "repeat.json");
+        await requestMembership(member, url, { ...options, output });
+        expect(await readFile(output, "utf8")).toBe(originalRequest);
+        await requestMembership(member, other, { ...options, alias: "second" });
+        expect(registry.resolveSwarm("second")).toBe(other);
+        expect(registry.resolveSwarm("work")).toBe(url);
+        registry.removeSwarm("work");
+        expect(registry.config()["swarm.default"]).toBeUndefined();
+        await requestMembership(member, other, options);
+        expect(registry.resolveSwarm("work")).toBe(other);
+        expect(await saved(member)).toEqual(membership);
+        expect(config()).toEqual(oldConfig);
+      } finally {
+        registry.close();
+      }
+    },
+  );
   it("rejects malformed, oversized and tampered Request proofs before approval", async () => {
     const path = await request(),
       record = JSON.parse(await readFile(path, "utf8")) as Record<
@@ -489,9 +560,15 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ).rejects.toThrow("Only");
     const profile = await updateProfile(member, url, {
       name: "Renamed",
-      addresses: [],
+      addresses: [`/ip4/172.20.1.1/tcp/4001/p2p/${member.node!.peerId}`],
     });
     expect(profile.name).toBe("Renamed");
+    await swarmHeader(member, url, true);
+    expect(
+      [...variables.values()].find(
+        (resource) => (resource.value as { name?: string }).name === "Renamed",
+      )?.value,
+    ).toEqual(profile);
     await expect(
       removeMember(owner, url, ports.identities.get("owner")!.publicKey),
     ).rejects.toThrow("Owner removal");
@@ -507,7 +584,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         ? new TypeError("network down")
         : undefined;
     await expect(approveMembership(owner, path)).rejects.toThrow(
-      "network down",
+      "Write outcome unknown",
     );
     await expect(
       approveMembership(owner, path, { again: true }),
@@ -615,7 +692,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       request.method === "PUT" ? new TypeError("network outage") : undefined;
     await expect(
       head.write(current.root, current.cid, uniqueId()),
-    ).rejects.toThrow("network outage");
+    ).rejects.toThrow("Write outcome unknown");
+    expect(configReads).toBe(0);
   });
   it("replaces stale HEAD authorization after a resource switch and makes callers recompute CAS", async () => {
     await joined();
@@ -638,6 +716,31 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       head.write(current.root, current.cid, uniqueId()),
     ).rejects.toThrow();
   });
+  it("resolves the search URI, case-sensitive alias and default Swarm to the same Name", async () => {
+    const name = "notes/Hello #1";
+    const content = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      {},
+    );
+    await publish(owner, content, { swarm: url, name, snapshot: true });
+    owner.state!.registerSwarm(url, "Work");
+    const { matches } = await searchNames(owner, "Hello", [
+      { cid: url, alias: "Work" },
+    ]);
+    const path = "notes/Hello%20%231";
+    expect(matches.map((item) => item.reference)).toEqual([
+      `ipab://${encodeURIComponent(url)}/${path}`,
+    ]);
+    for (const [reference, selected] of [
+      [matches[0]!.reference, undefined],
+      [`ipab://Work/${path}`, undefined],
+      [`ipab:///${path}`, url],
+    ] as const)
+      expect(
+        await resolveReference(owner, reference, selected, (value) => value),
+      ).toEqual({ cid: content, targetCid: content });
+  });
   it("reuses valid caches, refreshes a missing Name once, and diagnoses malformed HEAD/State reads", async () => {
     const first = await swarmHeader(owner, url),
       second = await swarmHeader(owner, url);
@@ -651,6 +754,237 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     variables.get(id)!.value = { wrong: true };
     await expect(swarmHeader(owner, url, true)).rejects.toThrow("HEAD");
   });
+  function freshContext(
+    source: SwarmContext,
+    store: IpfsStore = source.store,
+  ): SwarmContext {
+    const ctx = { ...source, store };
+    delete ctx.identity;
+    delete ctx.node;
+    delete ctx.sourcePeers;
+    delete ctx.finishRead;
+    return ctx;
+  }
+  it("uses only the bound local account for warm search; expired, forced and missing-name reads still refresh", async () => {
+    await swarmHeader(owner, url, true);
+    const query = [{ cid: url, alias: "work" }];
+    const warm = freshContext(owner);
+    const fetcher = vi.fn(owner.fetch);
+    warm.fetch = fetcher;
+    ports.start.mockClear();
+    expect((await searchNames(warm, "absent", query)).swarms[0]?.source).toBe(
+      "cache",
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(ports.start).not.toHaveBeenCalled();
+    await expect(
+      searchNames(
+        { ...warm, identity: ports.identities.get("member")! },
+        "absent",
+        query,
+      ),
+    ).rejects.toThrow("HOME identity");
+    expect(fetcher).not.toHaveBeenCalled();
+    for (const options of [{ cacheTtl: 0 }, { forceRefresh: true }]) {
+      expect(
+        (
+          await searchNames(
+            { ...freshContext(owner), ...options, fetch: fetcher },
+            "absent",
+            query,
+          )
+        ).swarms[0]?.source,
+      ).toBe("network");
+      expect(fetcher).toHaveBeenCalled();
+      fetcher.mockClear();
+    }
+    await expect(
+      resolveReference(
+        { ...freshContext(owner), fetch: fetcher },
+        "ipab://work/absent",
+        url,
+        () => "unused",
+        true,
+        "local-first",
+      ),
+    ).rejects.toThrow("not found");
+    expect(fetcher).toHaveBeenCalled();
+    await replace(owner, { completed: false }, `transition-${localName(url)}`);
+    await expect(
+      searchNames(freshContext(owner), "absent", query),
+    ).rejects.toThrow("swarm resume");
+  });
+  it("does not start private content work after a cancelled authorization or a changed epoch", async () => {
+    const value = await jsonBundle(
+      owner.store,
+      { contentType: "application/json" },
+      { data: "fixture" },
+    );
+    await publish(owner, value, {
+      swarm: url,
+      name: "guarded",
+      snapshot: true,
+    });
+    await swarmHeader(owner, url, true);
+    for (const scenario of ["cancel", "epoch"] as const) {
+      const reader = freshContext(owner);
+      const mount = vi.spyOn(store, "withLocalSource");
+      let notify!: () => void;
+      const requestSeen = new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+      if (scenario === "cancel")
+        reader.fetch = (_input, init) =>
+          new Promise((_resolve, reject) => {
+            notify();
+            init!.signal!.addEventListener(
+              "abort",
+              () => {
+                reject(new Error("cancelled scope read"));
+              },
+              { once: true },
+            );
+          });
+      await resolveReference(
+        reader,
+        "ipab://work/guarded",
+        url,
+        () => "",
+        true,
+        "local-first",
+      );
+      const port = mount.mock.lastCall![0];
+      ports.start.mockClear();
+      if (scenario === "epoch") {
+        const values = config().value as Record<string, unknown>;
+        await changeConfig({ ...values, epoch: 2, headId: uniqueResourceId() });
+      }
+      const controller = new AbortController();
+      const pending = expect(
+        port.block.get(value, { signal: controller.signal }),
+      ).rejects.toThrow(
+        scenario === "epoch" ? "retry with --force" : "cached read cancelled",
+      );
+      if (scenario === "cancel") {
+        await requestSeen;
+        controller.abort(new Error("cached read cancelled"));
+      }
+      await pending;
+      await reader.finishRead!();
+      expect(ports.start).not.toHaveBeenCalled();
+    }
+  });
+  it(
+    "exports raw and dereferenced warm Artifacts with both transports disabled, then reauthorizes exactly once on an actual missing block",
+    { tags: ["release-e2e"] },
+    async () => {
+      const dataDir = join(root, "isolated-blocks");
+      const device = freshContext(owner, new IpfsStore({ dataDir }));
+      const contexts = [device];
+      const name = "ipab://warm/example";
+      try {
+        const target = await createSwarm(device, { alias: "warm" });
+        const value = await jsonBundle(
+          device.store,
+          { contentType: "application/json" },
+          { hello: "warm" },
+        );
+        const artifact = await publish(device, value, {
+          swarm: target,
+          name: "example",
+        });
+        await swarmHeader(device, target, true);
+        const privateRpc = vi
+          .spyOn(globalThis, "fetch")
+          .mockRejectedValue(new Error("Kubo disabled"));
+        const newReader = () => {
+          const reader = freshContext(device, new IpfsStore({ dataDir }));
+          contexts.push(reader);
+          return reader;
+        };
+        const pointerReads = vi.fn(device.fetch);
+        for (const raw of [true, false]) {
+          const reader = newReader();
+          reader.fetch = vi
+            .fn<typeof fetch>()
+            .mockRejectedValue(new Error("Scope disabled"));
+          ports.start.mockClear();
+          const result = await resolveReference(
+            reader,
+            name,
+            target,
+            () => "",
+            raw,
+            "local-first",
+          );
+          expect(result).toEqual({
+            targetCid: artifact,
+            cid: raw ? artifact : value,
+          });
+          const out = await getBundle(
+            reader.store,
+            result.cid,
+            join(root, raw ? "raw" : "ordinary"),
+          );
+          expect(
+            JSON.parse(await readFile(join(out, "entry.json"), "utf8")),
+          ).toMatchObject(raw ? { value } : { hello: "warm" });
+          expect(reader.fetch).not.toHaveBeenCalled();
+          expect(ports.start).not.toHaveBeenCalled();
+          expect(privateRpc).not.toHaveBeenCalled();
+        }
+        const missing = join(dataDir, "blocks", artifact),
+          bytes = await readFile(missing);
+        const corrupt = newReader();
+        corrupt.fetch = pointerReads;
+        await writeFile(missing, "corrupt");
+        await resolveReference(
+          corrupt,
+          name,
+          target,
+          () => "",
+          true,
+          "local-first",
+        );
+        await expect(corrupt.store.block.get(artifact)).rejects.toThrow(
+          /hash verification/,
+        );
+        expect(pointerReads).not.toHaveBeenCalled();
+        expect(ports.start).not.toHaveBeenCalled();
+        await rm(missing);
+        const reader = newReader();
+        reader.fetch = pointerReads;
+        const result = await resolveReference(
+          reader,
+          name,
+          target,
+          () => "",
+          true,
+          "local-first",
+        );
+        expect(pointerReads).not.toHaveBeenCalled();
+        expect(ports.start).not.toHaveBeenCalled();
+        privateRpc.mockResolvedValueOnce(new Response(Uint8Array.from(bytes)));
+        const out = await getBundle(
+          reader.store,
+          result.cid,
+          join(root, "recovered"),
+        );
+        expect(
+          JSON.parse(await readFile(join(out, "entry.json"), "utf8")),
+        ).toMatchObject({ value });
+        expect(ports.start).toHaveBeenCalledOnce();
+        expect(pointerReads).toHaveBeenCalled();
+        expect(privateRpc).toHaveBeenCalledOnce();
+        expect(await readFile(missing)).toEqual(bytes);
+      } finally {
+        for (const context of contexts) {
+          await context.finishRead?.();
+          await context.store.close();
+        }
+      }
+    },
+  );
   it("persists creation recovery, binds it to this Owner/service, and never allocates a replacement for unknown recovery", async () => {
     await expect(createSwarm(owner, { resume: uniqueId() })).rejects.toThrow(
       "Unknown creation",
@@ -962,7 +1296,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         : undefined;
     await expect(
       removeMember(owner, url, ports.identities.get("member")!.publicKey),
-    ).rejects.toThrow("retirement network failed");
+    ).rejects.toThrow("Write outcome unknown");
     expect(
       (await saved(owner, `transition-${localName(url)}`)).completed,
     ).not.toBe(true);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -24,14 +24,16 @@ for (const name of names) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), pkg.version);
     if (name === "@ipab/cli") {
-      const stateDir = await mkdtemp(join(tmpdir(), "ipab-builtin-smoke-"));
+      const stateDir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-builtin-smoke-"),
+      );
       try {
         const pins = spawnSync(
           process.execPath,
           [
             join("node_modules", name, entry),
             "--state-dir",
-            stateDir,
+            join(stateDir, "state"),
             "--json",
             "pin",
             "list",

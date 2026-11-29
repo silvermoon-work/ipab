@@ -96,7 +96,7 @@ ipab get ipab:///apps/hello
 
 共享名称使用
 `ipab://<本机别名或百分号编码的配置URL>/<path>`；URI 中的 swarm 优先，
-省略时用 `ipab:///<path>`，按 `--swarm CID或别名`、保存的 `swarm.default`
+省略时用 `ipab:///<path>`，按 `--swarm 配置URL或别名`、保存的 `swarm.default`
 选择。搜索结果使用稳定配置 URL 的完整 URI，不用本机别名或旧 descriptor CID。
 旧 `name:<path>` 已移除；`IPAB_SWARM` 不再支持，需移除该环境变量并改用
 `--swarm` 或 `swarm use`。
@@ -209,13 +209,27 @@ ipab --help
 
 ## 更多文档
 
+### Monorepo 结构
+
+- `bundles/`：不发布 npm（`private: true`），但构建交付 Bundle/CAR 的 workspace，
+  包括 App 和 Worker，供显式发布到 Swarm。新建这类成员统一放在这里。
+- `packages/`：可复用代码库、SDK 和开发工具；即使是 private，也不因其被
+  Bundle 使用而搬入 `bundles/`。
+- `apps/`：以 npm 包交付的可执行应用，当前为 CLI。
+- `templates/`、`skills/`、`examples/`：模板、Skill 源码和示例，保持各自布局；
+  它们不是因可构建为 Bundle 就自动归入 `bundles/` 的 code workspace。
+
+构建只生成产物，不自动发布到 Swarm 或 npm。新成员的配置与验证规则见
+[Workspace](CONTRIBUTING.md#workspace)。
+
 - [MVP 主链路](docs/mvp-user-journey.md)：两台设备按同一个正式名称运行、修改并验证 App
   Bundle（目标场景）。
 - [Swarm onboarding](docs/onboarding.md)：文件 Request、加密批准、懒接入、托管私网和可恢复成员移除；
-  对应的签名指针服务见 [variables-worker](packages/variables-worker)。
-- [Scope / Variable 服务](packages/variables-worker)：Scope 持 Owner，多资源公开读，
+  对应的签名指针服务见 [variables-worker](bundles/variables-worker)。
+- [Scope / Variable 服务](bundles/variables-worker)：Scope 持 Owner，多资源公开读，
   Ed25519 subject 持钥写、内容 CID CAS 与不可逆 freeze/delete。
-- [Cloudflare 自安装 Apps](apps/cf-tools)：将 Pointer Worker 构建为内容 Bundle，
+- [Cloudflare 自安装 Apps](bundles/cf-tools)：将 Pointer
+  Worker 构建为内容 Bundle，
   用两个普通 App 本地运行／部署；首次安装锁定的 npm 依赖，支持 `--reinstall`。
 - [Scope service API](docs/pointers-service.md)：独立随机 Scope/Variable ID，
   API key 仅创建 Scope、Owner 管理、准确 ID 证书写与 nonce 防重放。
@@ -225,10 +239,13 @@ ipab --help
 - [React Bundle Viewer](templates/bundle-viewer)：用一个同构组件封装内容查看器，
   提供真实内容 SSR 与浏览器 hydration。
 - [可选 Open SDK](packages/open-sdk)：以一个目标 Bundle 提供 Web UI 和官方 MCP
-  消费接口；[Open Note 完整示例](apps/open-note) 包含真实 App／Content CAR、
+  消费接口；[Open Note 完整示例](bundles/open-note) 包含真实 App／Content CAR、
   隔离 Store 的 `open`／`exec` 试用命令和 MCP 客户端。
-- [Check Spec 查看器](apps/check-viewer)：查看有序检查定义，长 Instructions
+- [Check Spec 查看器](bundles/check-viewer)：查看有序检查定义，长 Instructions
   拆成 Bundle 内的 Markdown 文件；[示例](examples/check-spec)。
+- [Markdown Reader](bundles/markdown-reader)：用本地 Web App 只读查看 Issues、
+  Work Items 和其他 Markdown
+  Bundle，支持 IPAB/IPFS 链接、Bundle 内相对路径与历史导航。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；

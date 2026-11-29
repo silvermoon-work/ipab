@@ -33,6 +33,33 @@ including while waiting for the server or a stalled transfer. Press Ctrl+C to
 cancel. Cancellation removes temporary archive/extraction files and releases the
 local installation lock before returning exit code 130; SIGTERM returns 143.
 
+Use a dedicated local state directory even if you have no pointer API key. Setup
+and normal commands protect SQLite and its live sidecars before use. If an old
+custom directory is shared, linked, or not recognizably IPAB's, stop the
+clients, back up the state, and migrate only known IPAB files to a new private
+directory. Do not reset the permissions of HOME or a project tree.
+
+For offline setup, copy the official **v0.43.2 archive for this device's OS and
+architecture** from the
+[Kubo release](https://github.com/ipfs/kubo/releases/tag/v0.43.2), then run
+`ipab setup --yes --kubo-archive FILE`. Keep the archive intact; do not unpack
+or place an executable in `kubo-bin`. No URL, user-supplied digest or PATH
+program is trusted. The CLI carries the official per-platform SHA-256; the
+online path additionally requires matching stable release metadata. Both paths
+verify the staged bytes and executable version without a custom archive-layout
+whitelist. When updating Kubo, maintainers must review each exact asset name and
+SHA-256 in the stable official release API and update
+`apps/cli/src/kubo-release.ts` together. A missing digest or online mismatch
+blocks installation.
+
+Failures identify release metadata, archive transfer/verification, extraction,
+installation, or account identity preparation. Retry setup after correcting the
+reported problem. A killed installation is recovered under the local
+installation lock. Only the journaled stage is reclaimed; unidentified legacy
+archives and unrecorded executables are left for manual inspection. Do not
+delete a verified installation or reset an existing identity to retry a
+download.
+
 Owner configures an HTTPS Scope service and its origin-bound creation API key:
 
 ```sh
@@ -55,7 +82,14 @@ ipab swarm export work --output request-again.json
 ```
 
 The exact signed Request, X25519 encryption identity and Kubo PeerID association
-are saved locally. Re-export does not rotate identity, node or Request ID.
+are saved locally. Re-export does not rotate identity, node or Request ID. If
+`work` already points to another configuration URL, the error shows that URL.
+Check `ipab swarm list`. To keep both Swarms, retry with a different `--alias`.
+If you intend to replace only the local registration, run
+`ipab swarm remove work`, then retry the Request. Removal clears a matching
+default but leaves credentials, content and remote membership intact. A failed
+request never reassigns a conflicting alias, even if its old target is offline.
+
 Requests have a signed file ID and application time, not expiry. Owner must
 confirm the applicant's real identity, using IM or an in-person second channel:
 
@@ -102,20 +136,28 @@ PeerID and each full local address on its own line. JSON retains shared fields
 the default query needed private content. The HEAD is the publication root; the
 Content CID identifies the HEAD value. IPv4 TCP LAN/VPN addresses must end in
 the approved PeerID; several addresses still represent one member. Initial
-addresses are detected from private IPv4 interfaces and loopback. Use
-`swarm profile --address` to replace the advertised list where routing needs
-explicit configuration. Address updates do not rebind node identity. Owner alone
-changes organization name/description using `swarm update`. Members may share
-display names.
+addresses come from non-internal private LAN/VPN IPv4 interfaces (including
+CGNAT VPNs), skipping known container bridges. A LAN listener does not advertise
+loopback as a substitute for a missing routed interface. Check
+`swarm status work --local`; use `swarm profile work --address MULTIADDR` to
+replace **your own** stale or manual list with the reachable IP, swarm port and
+approved PeerID. Nonempty profiles and existing bootstrap entries are never
+automatically rewritten. Address updates do not rebind node identity. Owner
+alone changes organization name/description using `swarm update`. Members may
+share display names.
 
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well
-as HEAD. `ipab://ALIAS/path` selects its own Swarm, while `ipab:///path` uses
-the saved default. Cross-device references encode the exact configuration URL as
-the URI authority, for example
-`ipab://https%3A%2F%2Fservice.example%2Fv1%2FSCOPE_ID%2FCONFIG_ID/notes/hello`.
-Search emits that canonical form, never a local alias or old descriptor CID.
-Direct CID/pin operations without a selected Swarm remain local and do not
-require Kubo; selecting a Swarm enables its read-through block source.
+as HEAD. `ipab://Work/path` selects the exact case-sensitive local alias;
+`ipab:///path` uses `--swarm` or the saved default. For a cross-device
+reference, copy the URI from `ipab search`. To construct it, percent-encode the
+**entire** configuration URL, then encode each Name segment separately, keeping
+`/` between segments. For example:
+`ipab://https%3A%2F%2Fservice.example%2Fv1%2F1111111111111111%2F2222222222222222/notes/Hello%20World`.
+Do not paste a bare `https://` after `ipab://` or encode a Name separator as
+`%2F`. Unknown aliases can be checked with `ipab swarm list`; for an old Swarm
+descriptor CID, ask the Owner for the configuration URL. Direct CID/pin
+operations without a selected Swarm remain local and do not require Kubo;
+selecting a Swarm enables its read-through block source.
 
 ## Resource service
 
@@ -138,6 +180,22 @@ resource URLs are deliberately unsupported and require explicit recreation.
 | CAS value              | `PUT /v1/SCOPE/VARIABLE`, `{value}` | Owner or exact-ID certificate + subject proof |
 | Freeze writes          | `POST /v1/SCOPE/VARIABLE/freeze`    | Owner proof                                   |
 | Delete frozen resource | `DELETE /v1/SCOPE/VARIABLE`         | Owner proof                                   |
+
+The client retries public Scope and Variable **GET** requests only. A transient
+connection/stream failure (for example `ETIMEDOUT` or `ECONNRESET`), a read
+timeout, or HTTP 502/503/504 allows at most three attempts including the first.
+Each attempt has eight seconds for headers **and** body; backoffs of 200 and 500
+ms plus up to 50 ms jitter share a 30-second budget per GET. Cancellation also
+stops a pending backoff. Parallel member profile reads keep separate budgets;
+this is not a timeout for the whole command.
+
+Malformed success data, TLS/authorization failures, missing resources and CAS
+conflicts are not transient. A final gateway error still reports its HTTP status
+even if the body is not JSON. Check connectivity to the reported Scope service
+origin and its availability, not the content peers. The client does not force
+IPv4 or change address-family preferences. A signed write is sent once: after a
+lost response the result is unknown. Inspect the resource or use the operation's
+existing recovery flow; do not generate a new intent or replay its signature.
 
 Values return `{value,cid,status}`. `If-Match: "VALUE_CID"` is the only write
 precondition. The server computes canonical CIDv1 / DAG-CBOR / SHA-256 itself;
@@ -205,6 +263,20 @@ content CAS conflict is handled separately, not mistaken for revoked
 authorization. Signature, decryption, networking and identity errors remain
 distinct. Frozen old HEAD is readable until deleted, permitting old snapshots.
 
+A normal shared-name `get` (including `--raw`) or `search` can use a verified,
+unexpired HEAD from an earlier CLI process. It checks the protected local
+account and membership, known epoch and any pending Owner transition. With all
+requested blocks in the local Store, it neither reads remote profiles nor starts
+or waits for Kubo. This is a cached read, not proof of current remote
+membership. `--force`, expired HEADs and exact Names absent from a cached HEAD
+still refresh. Search returns matches from its selected snapshot.
+
+On the first missing block, `get` rechecks live membership and the cached
+epoch/HEAD identity before attaching the approved private source; an epoch
+switch requires a new `--force` resolution. Corrupt local blocks do not cause a
+network fallback. Explicit local node diagnostics, publication and its
+provide/pin-before-HEAD semantics are unchanged.
+
 ## Member removal and interruption
 
 ```sh
@@ -261,6 +333,26 @@ only the verified managed node before replacing its PSK and connections. Store
 remains local; `withLocalSource()` supplies an isolated verified read-through
 block source. Publication explicitly imports/pins CAR roots into the selected
 node before CAS. No Store RPC backend or shared-daemon management is restored.
+
+On activation IPAB reconciles the managed repo's `Peering.Peers` and the live
+daemon's peering set from the approved roster. A nonempty member profile takes
+precedence over that PeerID's bootstrap hints; self and nonmembers are never
+added. The complete address set is replaced together. Only the authenticated,
+PeerID-verified local daemon is controlled. IPAB persists changes first and
+repairs runtime differences on the next activation if interrupted. Removing a
+peering target stops automatic reconnects; it does not forcibly disconnect an
+open socket or replace the PSK rotation required for member exclusion.
+
+Node readiness does not await peer dials. Kubo maintains connections and
+reconnects in the background with backoff. On a Store miss the CLI checks Kubo's
+local block cache offline; a hit never triggers a supplemental dial. After a
+confirmed miss, Bitswap gets the first chance. To avoid waiting out peering
+backoff, at most once per content source the CLI may supplement a slow read with
+one bounded connect per **disconnected** approved peer, grouping all its
+addresses. A connected non-provider does not exclude other candidates.
+Unfinished supplemental RPCs are cancelled when the read ends. Failed reads
+report a peer count; `IPAB_SWARM_DIAL_DEBUG=1` opts into address-level stderr
+diagnostics. Publishing confirms the local managed node's pin, not a replica.
 
 `swarm.listen` (default `lan`) selects the swarm listener binding. `lan` binds
 `0.0.0.0` so other devices dial this node. `loopback` binds `127.0.0.1` and

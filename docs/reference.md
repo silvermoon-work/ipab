@@ -11,12 +11,16 @@
 `@ipab/cli/devtools` 项目工具的配置背景，不可把旧命令直接当作新 root
 build 使用。
 
-共享 Name 引用改用 `ipab://<swarm CID或本机别名>/<path>`，URI 内的 swarm
+共享 Name 引用使用
+`ipab://<完整编码的配置 URL 或本机别名>/<path>`，URI 内的 swarm
 优先；`ipab:///<path>` 按 `--swarm`、保存的 `swarm.default` 选择。
 `exec`、`open`、`get` 均支持此格式，裸 CID／具名 pin 行为不变。
 旧 `name:<path>` 与 `IPAB_SWARM` 已移除；移除该环境变量，改用
-`--swarm` 或 `ipab swarm use`。搜索结果提供带 swarm CID 的可分享 URI。
-路径中的空格、`#` 等字符须按段进行百分号编码，不支持 query／fragment。
+`--swarm` 或 `ipab swarm use`。可以直接复制 `ipab search` 返回的可分享 URI。
+手写时须对整个配置 URL 做百分号编码，不能写成 `ipab://https://…`；
+Name 中的空格、`#` 等按路径段编码，段间保留 `/`，不能用
+`%2F`，不支持 query／fragment。
+本机别名区分大小写，可用 `ipab swarm list` 核对；旧 Swarm CID 不能替代配置 URL。
 
 IPAB 以普通 Node 子进程执行 App Bundle，保留应用的 argv 与 stdin/stdout/stderr，
 通过独立 IPC 提供 IPFS 文件流及可写输出 Space。**它不是沙箱**：应用拥有
@@ -26,6 +30,11 @@ Bundle、Builder、CLI 已发布 `0.1.0-rc.3`，Web App 保持 rc.1；本轮包�
 Swarm 接入与节点管理，Store 继续复用 rc.2。
 
 ## 使用
+
+`ipab setup --yes [--kubo-archive FILE]` 准备共享 Kubo 和账号身份，不启动节点。
+离线模式必须使用本机平台的固定版本官方归档，使用随 CLI 交付的 SHA-256 而不接受
+自报摘要。中断后可重试同一命令；只回收安装日志所指的自有暂存目录，详见
+[设备准备](onboarding.md#device-journey)。
 
 ```sh
 pnpm build
@@ -50,6 +59,11 @@ ipab history remove --status failed --until 2026-11-01T00:00:00Z --yes
 仅当 `--swarm` 覆盖保存的默认值时，补充本次选择与保存默认的区别；
 JSON 仍包含 `savedCurrent`、`effectiveCurrent` 和 `source`。
 Scope 与 Variable ID 各为 16 个小写 hex 字符（各 64 bit），旧长 ID URL 不兼容。
+
+`swarm request` 报别名冲突时，先核对错误中的现有配置 URL。要保留两个 Swarm，
+请换一个 `--alias` 重试。只在确认要替换本机登记时执行
+`ipab swarm remove <alias>`
+再重试；这会清除与之匹配的默认选择，不删除证书、内容或远端成员资格。
 
 `ipab get REF` 验证并解包 Bundle，不执行入口或附带脚本。省略 `--output`
 时，每次在系统临时目录中创建一个独立导出目录，不再默认写入当前目录下的 CID
@@ -884,6 +898,15 @@ daemon pin，相关恢复／删除明确失败且保留元数据。请用新名�
 状态目录由 `--state-dir`／`IPAB_STATE_DIR` 引导；默认 Windows
 `%LOCALAPPDATA%\ipab`，其他平台 `$XDG_DATA_HOME/ipab` 或
 `~/.local/share/ipab`，不存为自定位配置键。
+请选择只供 IPAB 使用的新目录，不要指定 HOME、项目、共享目录或链接路径。
+即使没有 API key，Setup 和普通命令也会在打开 SQLite 前验证账号、路径类型及
+专用范围。POSIX 状态与 runtime 目录为 `0700`，数据库及其 WAL／SHM／journal
+为 `0600`；Windows 要求私有可继承的当前账号 ACL，而非模拟 mode 位。
+安全可识别的旧状态会保留登记和历史并收紧权限，不递归改写其他文件。
+若被拒绝，请停止使用该状态的 IPAB 进程并做好完整备份。用
+`ipab --state-dir NEW config get state-dir` 初始化不存在的专用目录，退出后将
+确认属于 IPAB 的数据库及配套文件一致地迁入，保留新目录的私有权限。
+不要丢弃未 checkpoint 的 WAL，也不要对共享目录递归 chmod／重置 ACL。
 
 Pointers API key 通过 `config set pointers.apiKey -` 从标准输入保存，
 不接受秘密作为配置命令的 VALUE 参数。例如在 PowerShell 中：
@@ -894,17 +917,19 @@ Get-Content -Raw .keys\api-key.txt | ipab config set pointers.apiKey -
 ```
 
 配置查询与保存确认的文本和 JSON 均隐藏 key。
-保存非空 key 时，将状态目录和已有 SQLite／WAL／SHM 文件限制为当前
-OS 账号可访问；Unix 目录 `700`、文件 `600`，Windows 使用当前账号 SID 的
-受保护 ACL。读取已存 key 时校验权限；这不是对所有既有状态目录的自动迁移。
+读取已存 key 和写入非空 key 时另行校验存储权限，失败不会降级为警告。
 服务 key 只用于创建 Scope，也不赋予 owner/member 资格。私钥、Swarm Key 与
 证书明文不会进入公开组织配置；成员获得 Owner 签署的加密授权包。
 完整的新 Swarm 创建、Request/审批、懒接入、同步与成员移除恢复已经接入，
 流程和明确限制见 [Onboarding](onboarding.md)；
 服务运维工具使用显式参数、`IPAB_POINTERS_*` 环境变量或受保护的平面 JSON
 cfg，不直接读取 IPAB 的 SQLite 配置。具体配置输入见
-[variables-worker](../packages/variables-worker/README.md)，HTTP 契约见
+[variables-worker](../bundles/variables-worker/README.md)，HTTP 契约见
 [Scope / Variable service API](pointers-service.md)。
+Scope／Variable 的公开 GET 遇暂态网络错误或 HTTP 502/503/504 时最多尝试三次，
+每次含响应体最多 8 秒，同一 GET 总预算 30 秒。确认是指针服务连接故障后，
+检查该服务的可达性，不要因此更改 Kubo 节点或全局 IPv4 配置。客户端不会重放
+签名写入；若响应丢失，先核实操作状态，再按原操作恢复。
 
 成功执行（包括空输出）固化整个输出 UnixFS 目录根；输出不要求 `.bundle.yaml`
 或 Schema。执行失败／取消或固化前发生错误时，不固化部分输出，记录

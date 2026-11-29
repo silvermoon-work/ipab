@@ -14,7 +14,7 @@ least one Web URL or `streamable-http` MCP URL, without executing an App or
 importing the optional SDK. It rejects unknown fields, invalid CIDs and
 credential/fragment/non-HTTP URLs. This is endpoint discovery, not a new Bundle
 type or CLI JSON mode. See [Open SDK](../open-sdk) and
-[real App example](../../apps/open-note).
+[real App example](../../bundles/open-note).
 
 ## Instance manifest and pure type
 
@@ -177,7 +177,8 @@ const stream = await bundle.readFile(bundle.manifest.entry);
 - `inspectSchema(value, options?)`: pure low-level Draft 2020-12 schema check;
   it does not encode or publish a standalone type.
 - `openBundle(root, options)`: verify storage, definition and entry; return
-  `kind: "content"`, `manifest`, `schemaKey`, `schema`, `cid`, `readFile`, and
+  `kind: "content"`, `manifest`, `schemaKey`, `schema`, `cid`, `readFile`,
+  `files` (sorted, immutable validated file paths), and
   `validation: {status, contentType}`. Status is `validated` only when a
   supported parser and an explicit schema validate actual data; `schema-absent`
   means parsed data without schema constraints; `unsupported` means the MIME has

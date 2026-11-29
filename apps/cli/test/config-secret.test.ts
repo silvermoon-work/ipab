@@ -1,105 +1,92 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, existsSync, lstatSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
 import { execFileSync } from "node:child_process";
-import { join } from "node:path";
-import { secureConfigurationStorage } from "../src/config-secret.js";
+import { join, resolve } from "node:path";
+import { prepareStateStorage } from "../src/state-storage.js";
+import { windowsStateAccess } from "../src/state-storage-windows.js";
 
-vi.mock("node:fs", () => ({
-  chmodSync: vi.fn(),
-  existsSync: vi.fn(),
-  lstatSync: vi.fn(),
-}));
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
-const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
-const originalUid = Object.getOwnPropertyDescriptor(process, "getuid");
-const stat = (mode = 0o600, uid = 1000) => ({
-  mode,
-  uid,
-  isFile: () => true,
-  isDirectory: () => false,
-  isSymbolicLink: () => false,
-});
-describe("SQLite config secret protection", { tags: ["mock"] }, () => {
+describe("state storage preflight", { tags: ["mock"] }, () => {
+  let base: string;
   beforeEach(() => {
-    vi.resetAllMocks();
-    vi.mocked(existsSync).mockReturnValue(true);
-    vi.mocked(lstatSync).mockReturnValue(
-      stat() as ReturnType<typeof lstatSync>,
-    );
+    vi.mocked(execFileSync).mockReturnValue("");
+    const root = resolve(".test-work");
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    base = mkdtempSync(join(root, "privacy-"));
   });
   afterEach(() => {
-    Object.defineProperty(process, "platform", originalPlatform);
-    if (originalUid) Object.defineProperty(process, "getuid", originalUid);
-    else Reflect.deleteProperty(process, "getuid");
+    rmSync(base, { recursive: true, force: true });
+    vi.resetAllMocks();
   });
-  it("protects and validates Unix state directory plus SQLite/WAL/SHM files", () => {
-    Object.defineProperty(process, "platform", {
-      configurable: true,
-      value: "linux",
-    });
-    Object.defineProperty(process, "getuid", {
-      configurable: true,
-      value: () => 1000,
-    });
-    vi.mocked(lstatSync).mockReturnValueOnce({
-      ...stat(0o755),
-      isDirectory: () => true,
-    } as ReturnType<typeof lstatSync>);
-    secureConfigurationStorage("private-state", true);
-    expect(chmodSync).toHaveBeenNthCalledWith(1, "private-state", 0o700);
-    expect(chmodSync).toHaveBeenCalledTimes(4);
-    secureConfigurationStorage("private-state", false);
-    vi.mocked(lstatSync).mockReturnValue(
-      stat(0o644) as ReturnType<typeof lstatSync>,
+  it("does not adopt a shared directory, a HOME directory or an unrelated database", () => {
+    const state = join(base, "state");
+    mkdirSync(state);
+    expect(() => prepareStateStorage(state, { HOME: state })).toThrow(
+      "dedicated",
     );
-    expect(() => {
-      secureConfigurationStorage("private-state", false);
-    }).toThrow("account-only");
-    vi.mocked(lstatSync).mockReturnValue(
-      stat(0o600, 2000) as ReturnType<typeof lstatSync>,
-    );
-    expect(() => {
-      secureConfigurationStorage("private-state", true);
-    }).toThrow("account-only");
-    vi.mocked(lstatSync).mockReturnValue({
-      ...stat(),
-      isSymbolicLink: () => true,
-    } as ReturnType<typeof lstatSync>);
-    expect(() => {
-      secureConfigurationStorage("private-state", true);
-    }).toThrow("account-only");
-    vi.mocked(existsSync).mockReturnValue(false);
-    expect(() => {
-      secureConfigurationStorage("private-state", false);
-    }).not.toThrow();
+    writeFileSync(join(state, "unrelated"), "unchanged");
+    expect(() => prepareStateStorage(state)).toThrow("dedicated");
+    expect(readdirSync(state)).toEqual(["unrelated"]);
+    rmSync(join(state, "unrelated"));
+    writeFileSync(join(state, "state.sqlite"), "not IPAB");
+    expect(() => prepareStateStorage(state)).toThrow("dedicated");
+    expect(readFileSync(join(state, "state.sqlite"), "utf8")).toBe("not IPAB");
   });
-  it("uses encoded Windows ACL commands with path in env and propagates ACL failures without secret text", () => {
-    Object.defineProperty(process, "platform", {
-      configurable: true,
-      value: "win32",
-    });
-    secureConfigurationStorage("private-state", true);
-    expect(execFileSync).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(execFileSync).mock.calls[0]?.[2]).toMatchObject({
-      env: { IPAB_CONFIG_PROTECT: "true" },
-    });
-    const options = vi.mocked(execFileSync).mock.calls[0]?.[2];
-    expect(options).toMatchObject({
-      env: {
-        IPAB_CONFIG_PATHS: JSON.stringify([
-          "private-state",
-          ...["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"].map(
-            (name) => join("private-state", name),
-          ),
-        ]),
-      },
-    });
-    secureConfigurationStorage("private-state", false);
-    vi.mocked(execFileSync).mockImplementation(() => {
-      throw new Error("private-internal");
-    });
-    expect(() => {
-      secureConfigurationStorage("private-state", false);
-    }).toThrow("account-only");
+  it("rejects linked or mistyped targets before creating a DB or fixing another path", () => {
+    const state = join(base, "state"),
+      target = join(base, "target");
+    mkdirSync(state);
+    symlinkSync(state, join(base, "link"), "junction");
+    expect(() => prepareStateStorage(join(base, "link", "child"))).toThrow(
+      "account-only",
+    );
+    expect(existsSync(join(state, "child"))).toBe(false);
+    writeFileSync(target, "original");
+    linkSync(target, join(state, "state.sqlite-shm"));
+    expect(() => prepareStateStorage(state)).toThrow("account-only");
+    expect(readFileSync(target, "utf8")).toBe("original");
+    rmSync(join(state, "state.sqlite-shm"));
+    mkdirSync(join(state, "state.sqlite-wal"));
+    expect(() => prepareStateStorage(state)).toThrow("account-only");
+    expect(existsSync(join(state, "state.sqlite"))).toBe(false);
+    expect(execFileSync).not.toHaveBeenCalled();
+  });
+  it("batches Windows ACL inspection and keeps paths out of command text", () => {
+    vi.stubEnv("SystemRoot", "C:\\Windows");
+    try {
+      const state = join(base, "state [a] 'x'");
+      windowsStateAccess(
+        state,
+        ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"],
+        "verify",
+        true,
+      );
+      expect(execFileSync).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(execFileSync).mock.calls[0]?.[2]).toMatchObject({
+        env: {
+          IPAB_STATE_ROOT: state,
+          IPAB_STATE_ENTRIES: "state.sqlite|state.sqlite-wal|state.sqlite-shm",
+          IPAB_STATE_ACTION: "verify",
+        },
+      });
+      vi.mocked(execFileSync).mockImplementation(() => {
+        throw new Error("ACL failed");
+      });
+      expect(() => {
+        windowsStateAccess(state, [], "verify", true);
+      }).toThrow("ACL failed");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

@@ -147,6 +147,63 @@ describe(
         "not a Bundle pin",
       );
     });
+    it("inspects a resolved Bundle through IPC and retains its exact content", async () => {
+      const source = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Issue",
+          entry: "issue.md",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({ contentType: "text/markdown" }),
+        "issue.md": "# Issue",
+        "notes/detail.md": "# Detail",
+      });
+      await server.close();
+      const resolve = vi.fn((reference: string, signal: AbortSignal) => {
+        signal.throwIfAborted();
+        if (reference !== "ipab:///issues/test")
+          throw new Error("Unknown reference");
+        return Promise.resolve({
+          targetCid: source,
+          cid: source,
+          swarm: "https://example.test/v1/scope/config",
+        });
+      });
+      server = new ContextServer(
+        transport as unknown as ChildProcess,
+        work.store,
+        owner,
+        output,
+        fatal,
+        appSchemaCid.toString(),
+        (name) => state.resolvePin(name),
+        resolve,
+      );
+      const result = await client.context.inspectBundle("ipab:///issues/test");
+      expect(result).toMatchObject({
+        cid: source,
+        targetCid: source,
+        title: "Issue",
+        entry: "issue.md",
+        contentType: "text/markdown",
+        files: [
+          ".bundle-type.yaml",
+          ".bundle.yaml",
+          "issue.md",
+          "notes/detail.md",
+        ],
+      });
+      expect(resolve).toHaveBeenCalledOnce();
+      expect(
+        await new Response(
+          await client.context.readFile(result.cid, "notes/detail.md"),
+        ).text(),
+      ).toBe("# Detail");
+      await expect(client.context.inspectBundle("")).rejects.toThrow("1..2048");
+      await expect(client.context.inspectBundle("missing")).rejects.toThrow(
+        "Unknown reference",
+      );
+    });
     it("supports read backpressure, streamed writes and UnixFS links without Bundle validation", async () => {
       expect(() => client.context.appCid).toThrow("not initialized");
       await client.initialize();

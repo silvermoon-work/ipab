@@ -6,6 +6,12 @@ import {
   isCanonicalPublicKey,
   ServiceError,
 } from "./protocol.js";
+import { scopeRequest } from "./scope-transport.js";
+export {
+  boundedText,
+  MAX_WIRE_BYTES,
+  ScopeApiError,
+} from "./scope-transport.js";
 import {
   fromBase64Url,
   importPrivateKeyPkcs8,
@@ -20,7 +26,6 @@ import {
 } from "./crypto.js";
 
 export const MAX_VALUE_BYTES = 64 * 1024;
-export const MAX_WIRE_BYTES = 128 * 1024;
 export type Json =
   null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface Variable {
@@ -234,17 +239,6 @@ export interface ScopeSigner {
   privateKey: string;
   certificate?: ScopeCertificate;
 }
-export class ScopeApiError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-    readonly body: unknown,
-  ) {
-    super(message);
-    this.name = "ScopeApiError";
-  }
-}
 export class ScopeClient {
   readonly service: string;
   constructor(
@@ -268,6 +262,7 @@ export class ScopeClient {
       action?: "freeze";
       ifCid?: string;
       idempotencyKey?: string;
+      signal?: AbortSignal;
     } = {},
   ): Promise<T> {
     for (const id of [scopeId, variableId])
@@ -313,29 +308,19 @@ export class ScopeClient {
       if (!scopeId && this.options.apiKey)
         headers.set("x-api-key", this.options.apiKey);
     }
-    const response = await (this.options.fetch ?? fetch)(
-      `${this.service}${path}`,
+    return scopeRequest<T>(
+      this.service,
+      path,
       {
         method,
         headers,
         redirect: "error",
         cache: "no-store",
-        signal: AbortSignal.timeout(30_000),
         ...(body ? { body } : {}),
       },
+      this.options.fetch ?? fetch,
+      options.signal,
     );
-    const text = await boundedText(response);
-    const parsed = JSON.parse(text) as T & {
-      error?: { code: string; message: string };
-    };
-    if (!response.ok)
-      throw new ScopeApiError(
-        response.status,
-        parsed.error?.code ?? "http_error",
-        parsed.error?.message ?? `HTTP ${response.status}`,
-        parsed,
-      );
-    return parsed;
   }
   createScope(key: string): Promise<{ id: string; owner: string }> {
     return this.send(
@@ -354,8 +339,12 @@ export class ScopeClient {
     await valueCid(value);
     return this.send("POST", scope, "", { value }, { idempotencyKey: key });
   }
-  read(scope: string, id: string): Promise<Variable> {
-    return this.send("GET", scope, id);
+  read(
+    scope: string,
+    id: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<Variable> {
+    return this.send("GET", scope, id, undefined, options);
   }
   async write(
     scope: string,
@@ -381,39 +370,6 @@ export class ScopeClient {
   }
   delete(scope: string, id: string, key: string): Promise<Variable> {
     return this.send("DELETE", scope, id, undefined, { idempotencyKey: key });
-  }
-}
-export async function boundedText(
-  response: Response | Request,
-): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) return "";
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const part = await reader.read();
-      if (part.done) break;
-      size += part.value.length;
-      if (size > MAX_WIRE_BYTES) {
-        await reader.cancel();
-        throw new ServiceError(413, "too_large", "wire body exceeds 128 KiB");
-      }
-      chunks.push(part.value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    throw new ServiceError(400, "invalid_utf8", "body must be valid UTF-8");
   }
 }
 export function decodeScopeCertificate(encoded: string): ScopeCertificate {

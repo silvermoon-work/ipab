@@ -379,7 +379,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       );
       expect(profileIds.size).toBe(2);
       const originalFetch = owner.fetch!;
-      const started = new Set<string>();
+      const attempts = new Map<string, number>();
+      const firstProfile = [...profileIds][0];
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
         release = resolve;
@@ -388,8 +389,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         const request = new Request(input, init);
         const id = new URL(request.url).pathname.split("/").at(-1)!;
         if (request.method === "GET" && profileIds.has(id)) {
-          started.add(id);
-          if (rejectProfile && started.size === 1)
+          attempts.set(id, (attempts.get(id) ?? 0) + 1);
+          if (rejectProfile && id === firstProfile)
             return Response.json(
               {
                 error: { code: "unavailable", message: "profile unavailable" },
@@ -413,16 +414,28 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       );
       try {
         await vi.waitFor(() => {
-          expect(started.size).toBe(2);
+          expect(attempts.size).toBe(2);
         });
+        if (rejectProfile)
+          await vi.waitFor(
+            () => {
+              expect(attempts.get(firstProfile!)).toBe(3);
+            },
+            { timeout: 3000 },
+          );
         expect(settled).toBe(false);
         expect(ports.start).not.toHaveBeenCalled();
         release();
         if (rejectProfile) {
-          await expect(operation).rejects.toThrow("profile unavailable");
+          await expect(operation).rejects.toMatchObject({
+            status: 503,
+            code: "unavailable",
+          });
+          expect([...attempts.values()].sort()).toEqual([1, 3]);
           expect(ports.start).not.toHaveBeenCalled();
         } else {
           expect((await operation).source).toBe("network");
+          expect([...attempts.values()]).toEqual([1, 1]);
           expect(ports.start).toHaveBeenCalledOnce();
         }
       } finally {
@@ -507,7 +520,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         ? new TypeError("network down")
         : undefined;
     await expect(approveMembership(owner, path)).rejects.toThrow(
-      "network down",
+      "Write outcome unknown",
     );
     await expect(
       approveMembership(owner, path, { again: true }),
@@ -615,7 +628,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       request.method === "PUT" ? new TypeError("network outage") : undefined;
     await expect(
       head.write(current.root, current.cid, uniqueId()),
-    ).rejects.toThrow("network outage");
+    ).rejects.toThrow("Write outcome unknown");
+    expect(configReads).toBe(0);
   });
   it("replaces stale HEAD authorization after a resource switch and makes callers recompute CAS", async () => {
     await joined();
@@ -962,7 +976,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         : undefined;
     await expect(
       removeMember(owner, url, ports.identities.get("member")!.publicKey),
-    ).rejects.toThrow("retirement network failed");
+    ).rejects.toThrow("Write outcome unknown");
     expect(
       (await saved(owner, `transition-${localName(url)}`)).completed,
     ).not.toBe(true);

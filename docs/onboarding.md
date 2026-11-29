@@ -123,6 +123,22 @@ resource URLs are deliberately unsupported and require explicit recreation.
 | Freeze writes          | `POST /v1/SCOPE/VARIABLE/freeze`    | Owner proof                                   |
 | Delete frozen resource | `DELETE /v1/SCOPE/VARIABLE`         | Owner proof                                   |
 
+The client retries public Scope and Variable **GET** requests only. A transient
+connection/stream failure (for example `ETIMEDOUT` or `ECONNRESET`), a read
+timeout, or HTTP 502/503/504 allows at most three attempts including the first.
+Each attempt has eight seconds for headers **and** body; backoffs of 200 and 500
+ms plus up to 50 ms jitter share a 30-second budget per GET. Cancellation also
+stops a pending backoff. Parallel member profile reads keep separate budgets;
+this is not a timeout for the whole command.
+
+Malformed success data, TLS/authorization failures, missing resources and CAS
+conflicts are not transient. A final gateway error still reports its HTTP status
+even if the body is not JSON. Check connectivity to the reported Scope service
+origin and its availability, not the content peers. The client does not force
+IPv4 or change address-family preferences. A signed write is sent once: after a
+lost response the result is unknown. Inspect the resource or use the operation's
+existing recovery flow; do not generate a new intent or replay its signature.
+
 Values return `{value,cid,status}`. `If-Match: "VALUE_CID"` is the only write
 precondition. The server computes canonical CIDv1 / DAG-CBOR / SHA-256 itself;
 A→B→A permits a writer holding old A to write C. There is no history revision.

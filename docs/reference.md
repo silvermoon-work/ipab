@@ -905,6 +905,10 @@ OS 账号可访问；Unix 目录 `700`、文件 `600`，Windows 使用当前账�
 cfg，不直接读取 IPAB 的 SQLite 配置。具体配置输入见
 [pointer-worker](../packages/pointer-worker/README.md)，HTTP 契约见
 [Scope / Variable service API](pointers-service.md)。
+Scope／Variable 的公开 GET 遇暂态网络错误或 HTTP 502/503/504 时最多尝试三次，
+每次含响应体最多 8 秒，同一 GET 总预算 30 秒。确认是指针服务连接故障后，
+检查该服务的可达性，不要因此更改 Kubo 节点或全局 IPv4 配置。客户端不会重放
+签名写入；若响应丢失，先核实操作状态，再按原操作恢复。
 
 成功执行（包括空输出）固化整个输出 UnixFS 目录根；输出不要求 `.bundle.yaml`
 或 Schema。执行失败／取消或固化前发生错误时，不固化部分输出，记录

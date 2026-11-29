@@ -226,6 +226,9 @@ ipab --help
   提供真实内容 SSR 与浏览器 hydration。
 - [Check Spec 查看器](apps/check-viewer)：查看有序检查定义，长 Instructions
   拆成 Bundle 内的 Markdown 文件；[示例](examples/check-spec)。
+- [Markdown Reader](apps/markdown-reader)：用本地 Web App 只读查看 Issues、
+  Work Items 和其他 Markdown
+  Bundle，支持 IPAB/IPFS 链接、Bundle 内相对路径与历史导航。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；

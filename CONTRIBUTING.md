@@ -18,6 +18,8 @@ Web App 复用已发布的 `0.1.0-rc.1`。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
+Markdown Reader 也是 private App；构建只生成 CAR，运行需要当前 CLI 的
+`context.inspectBundle`。它不自动注册、发布或执行链接目标。
 private `@ipab/pointer-worker` 是 Scope / Variable 服务（Cloudflare Worker），
 不属于 npm 交付项；CLI 已接入其授权与共享 Name/HEAD 同步。
 portable Scope 协议在 Bundle 包复用；创建 Scope 使用受保护、origin-bound API

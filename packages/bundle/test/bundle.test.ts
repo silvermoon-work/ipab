@@ -114,6 +114,28 @@ describe(
   "single-block schemas and immutable content",
   { tags: ["unit"] },
   () => {
+    it("exposes a sorted immutable index of validated Bundle files", async () => {
+      const f = await fixture(
+        true,
+        {},
+        {
+          "notes/z.md": text("# Z"),
+          "notes/a.md": text("# A"),
+        },
+      );
+      const bundle = await openBundle(f.root, f);
+      expect(bundle.files).toEqual([
+        ".bundle-type.yaml",
+        ".bundle.yaml",
+        "data.json",
+        "notes/a.md",
+        "notes/z.md",
+      ]);
+      expect(Object.isFrozen(bundle.files)).toBe(true);
+      expect(await read(await bundle.readFile("notes/a.md"))).toEqual(
+        text("# A"),
+      );
+    });
     it.each([
       "image/png",
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

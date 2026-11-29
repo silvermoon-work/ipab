@@ -10,6 +10,7 @@ import { ContextServer } from "./ipc.js";
 import { loadApp, OutputSpace } from "./space.js";
 import type { RunRecord, State } from "./state.js";
 import { ExecutionLogs } from "./logs.js";
+import type { BundleInspection } from "./context.js";
 
 export interface Invocation {
   origin: "exec" | "open";
@@ -23,6 +24,11 @@ export interface ExecutionOptions {
   log?: boolean;
   signal?: AbortSignal;
   inputSchema?: string;
+  resolveBundleReference?: (
+    reference: string,
+    signal: AbortSignal,
+    swarm?: string,
+  ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
 }
 
 export async function execute(
@@ -162,6 +168,7 @@ export async function execute(
       },
       invocation.appCid,
       (name) => state.resolvePin(name),
+      options.resolveBundleReference,
     );
     const result = await new Promise<{
       code: number | null;

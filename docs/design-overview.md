@@ -268,6 +268,10 @@ App argv/stdio，因此不强制使用 `runTask`，也不复制 Engine。
 ```ts
 interface AppContext {
   readonly appCid: string; // 本次准确 App Bundle 根 CID，由 IPC 初始化，不占用 argv
+  inspectBundle(
+    reference: string,
+    options?: { signal?: AbortSignal; swarm?: string },
+  ): Promise<BundleInspection>;
   readFile(
     rootCid: string,
     path: string,
@@ -302,6 +306,12 @@ interface AppContext {
 
 rootCid 必须是有效 UnixFS 目录；路径以 `/` 分隔，拒绝绝对路径、穿越、
 空段、编码路径、反斜杠和有歧义的字符。普通 read 不强制 Bundle 校验。
+`inspectBundle` 是显式有界只读发现：通过现有名称／Artifact 解析返回准确
+targetCid／cid、实例标题／描述、entry、contentType、schemaCid、已验证文件列表
+和选定 Swarm。可指定上下文 Swarm；显式 IPAB authority 优先。读取 CID 优先本地，
+缺块才按需接入选定 Swarm；不会关闭运行中 App 的 Store 或切换其内容源。
+宿主验证完整 Bundle 并为运行保留目标及内容，响应上限 1 MiB，不 pin、发布、
+注册或执行目标。旧宿主缺少该能力时 App 必须明确报错。
 这个 Node profile 允许应用通过 context 按 CID 请求任意可读 Space；
 没有声明 CID whitelist 或操作系统隔离。
 

@@ -77,7 +77,15 @@ describe("device setup", { tags: ["mock"] }, () => {
     for (let i = 0; i < 2; i++)
       expect(
         await runCli(
-          ["--json", "--state-dir", stateDir, "setup", "--yes"],
+          [
+            "--json",
+            "--state-dir",
+            stateDir,
+            "setup",
+            "--yes",
+            "--kubo-archive",
+            "copied.zip",
+          ],
           io,
           env,
         ),
@@ -85,7 +93,10 @@ describe("device setup", { tags: ["mock"] }, () => {
     expect(output[0]).toBe(output[1]);
     expect(output[0]).toContain(binary.replace(/\\/g, "\\\\"));
     expect(output.join()).not.toContain("PRIVATE-NOT-OUTPUT");
-    expect(ports.binary).toHaveBeenCalledWith(stateDir);
+    expect(ports.binary).toHaveBeenCalledWith(
+      stateDir,
+      expect.objectContaining({ archive: "copied.zip" }),
+    );
     expect(ports.identity).toHaveBeenCalledWith(env, true);
     expect(ports.prepare).not.toHaveBeenCalled();
     expect(ports.start).not.toHaveBeenCalled();
@@ -137,5 +148,32 @@ describe("device setup", { tags: ["mock"] }, () => {
     expect(error).toContain("regular directory");
     expect(ports.binary).not.toHaveBeenCalled();
     expect(ports.identity).not.toHaveBeenCalled();
+  });
+  it("distinguishes identity preparation from a verified install without leaking a private file path", async () => {
+    const root = resolve(".test-work", `setup-${randomUUID()}`);
+    directories.push(root);
+    ports.binary.mockResolvedValue(join(root, "ipfs"));
+    ports.identity.mockRejectedValueOnce(
+      Object.assign(new Error("sensitive-home-path"), { code: "EACCES" }),
+    );
+    const error = vi.fn<(text: string) => void>();
+    expect(
+      await runCli(
+        ["--state-dir", root, "setup", "--yes"],
+        {
+          tty: false,
+          out: () => {},
+          err: error,
+          confirm: () => Promise.resolve(false),
+        },
+        { HOME: root },
+      ),
+    ).toBe(1);
+    const text = error.mock.calls.flat().join();
+    expect(text).toContain(
+      "identity preparation (protected account identity): EACCES",
+    );
+    expect(text).not.toContain("sensitive-home-path");
+    expect(ports.start).not.toHaveBeenCalled();
   });
 });

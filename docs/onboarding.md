@@ -22,6 +22,26 @@ custom directory is shared, linked, or not recognizably IPAB's, stop the
 clients, back up the state, and migrate only known IPAB files to a new private
 directory. Do not reset the permissions of HOME or a project tree.
 
+For offline setup, copy the official **v0.43.2 archive for this device's OS and
+architecture** from the
+[Kubo release](https://github.com/ipfs/kubo/releases/tag/v0.43.2), then run
+`ipab setup --yes --kubo-archive FILE`. Keep the archive intact; do not unpack
+or place an executable in `kubo-bin`. No URL, user-supplied digest or PATH
+program is trusted. The CLI carries the official per-platform SHA-256; the
+online path additionally requires matching stable release metadata. Both paths
+verify the staged bytes, layout, and executable version. When updating Kubo,
+maintainers must review each exact asset name and SHA-256 in the stable official
+release API and update `apps/cli/src/kubo-release.ts` together. A missing digest
+or online mismatch blocks installation.
+
+Failures identify release metadata, archive transfer/verification, extraction,
+installation, or account identity preparation. Retry setup after correcting the
+reported problem. A killed installation is recovered under the local
+installation lock. Only the journaled stage is reclaimed; unidentified legacy
+archives and unrecorded executables are left for manual inspection. Do not
+delete a verified installation or reset an existing identity to retry a
+download.
+
 Owner configures an HTTPS Scope service and its origin-bound creation API key:
 
 ```sh

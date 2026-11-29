@@ -99,7 +99,7 @@ export const processIO: IO = {
   },
 };
 const commands: Record<string, string> = {
-  setup: "setup [--yes]",
+  setup: "setup [--yes] [--kubo-archive FILE]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
   "swarm request":
     "swarm request CONFIG_URL --owner-fingerprint FINGERPRINT [--output FILE] [--alias ALIAS]",
@@ -172,6 +172,7 @@ const commandHelp: Record<
     examples: ["ipab setup --yes", "ipab setup"],
     options: [
       "--yes  Confirm installation and identity initialization outside a TTY.",
+      "--kubo-archive FILE  Use a local official archive matching this CLI's pinned platform digest, without network access.",
     ],
     notes: [
       "Idempotent: reuse the same verified program and existing identity.",
@@ -1014,6 +1015,7 @@ export function parse(argv: readonly string[]): Parsed {
                               : result.path === "pin list"
                                 ? ["type"]
                                 : [];
+  if (result.path === "setup") values.push("kubo-archive");
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1189,6 +1191,14 @@ async function performCli(
       const result = await setupDevice(
         stateLocation(parsed.flags, env).path,
         env,
+        {
+          diagnostic: (text) => {
+            io.err(text);
+          },
+          ...(typeof parsed.options["kubo-archive"] === "string"
+            ? { archive: parsed.options["kubo-archive"] }
+            : {}),
+        },
       );
       io.out(
         parsed.flags.json

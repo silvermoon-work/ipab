@@ -18,6 +18,8 @@ import { memberPeers, type PeeringPeer } from "../src/kubo-peering.js";
 import type * as IdentityModule from "../src/identity.js";
 import type * as ChildModule from "node:child_process";
 import type * as OsModule from "node:os";
+import type * as FilesModule from "node:fs/promises";
+import type * as ReleaseModule from "../src/kubo-release.js";
 import {
   kuboBinary,
   kuboSource,
@@ -51,6 +53,7 @@ const ports = vi.hoisted(() => ({
   spawnError: false,
   portMode: "normal",
   nextPort: 61000,
+  failArchiveWrite: false,
 }));
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
@@ -70,6 +73,38 @@ vi.mock("node:os", async (importOriginal) => ({
     vpn: [{ address: "100.64.0.10", family: "IPv4", internal: false }],
   }),
 }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof FilesModule>();
+  const open: typeof actual.open = async (...args) => {
+    const handle = await actual.open(...args);
+    if (
+      ports.failArchiveWrite &&
+      args[1] === "wx" &&
+      typeof args[0] === "string" &&
+      args[0].endsWith(".zip")
+    )
+      vi.spyOn(handle, "writeFile").mockRejectedValue(
+        Object.assign(new Error("sensitive path"), { code: "ENOSPC" }),
+      );
+    return handle;
+  };
+  return { ...actual, open };
+});
+vi.mock("../src/kubo-release.js", async () => {
+  const actual = await vi.importActual<typeof ReleaseModule>(
+    "../src/kubo-release.js",
+  );
+  const { createHash } = await import("node:crypto");
+  return {
+    ...actual,
+    releaseDigests: Object.fromEntries(
+      Object.keys(actual.releaseDigests).map((name) => [
+        name,
+        createHash("sha256").update(`archive:${name}`).digest("hex"),
+      ]),
+    ),
+  };
+});
 vi.mock("node:child_process", async () => {
   const actual =
       await vi.importActual<typeof ChildModule>("node:child_process"),
@@ -135,6 +170,7 @@ describe(
       ports.spawnError = false;
       ports.portMode = "normal";
       ports.nextPort = 61000;
+      ports.failArchiveWrite = false;
       originalProcess = process;
       vi.stubGlobal(
         "process",
@@ -203,7 +239,7 @@ describe(
         return {
           stdout:
             args[0] === "-tf"
-              ? "kubo/ipfs.exe\nkubo/LICENSE\n"
+              ? `kubo/${ports.platform === "win32" ? "ipfs.exe" : "ipfs"}\nkubo/LICENSE\n`
               : KUBO_VERSION + "\n",
           stderr: "",
         };
@@ -224,10 +260,11 @@ describe(
         if (url.includes("/swarm/peering/ls"))
           return Promise.resolve(Response.json({ Peers: [] }));
         const filename = `kubo_v${KUBO_VERSION}_${ports.platform === "win32" ? "windows" : ports.platform}-${ports.architecture === "x64" ? "amd64" : "arm64"}.${ports.platform === "win32" ? "zip" : "tar.gz"}`;
-        const archive = new TextEncoder().encode("archive");
+        const archive = new TextEncoder().encode(`archive:${filename}`);
         return Promise.resolve(
           url.includes("/releases/tags/")
             ? Response.json({
+                tag_name: `v${KUBO_VERSION}`,
                 draft: false,
                 prerelease: false,
                 assets: [
@@ -338,7 +375,7 @@ describe(
       expect(await kuboBinary(root)).toBe(executable);
       expect(
         (await readdir(join(root, "kubo-bin"))).some((name) =>
-          name.startsWith("extract-"),
+          name.startsWith("install-"),
         ),
       ).toBe(false);
       ports.platform = "linux";
@@ -384,7 +421,9 @@ describe(
           ],
         },
       ]) {
-        ports.fetch.mockResolvedValueOnce(Response.json(data));
+        ports.fetch.mockResolvedValueOnce(
+          Response.json({ tag_name: `v${KUBO_VERSION}`, ...data }),
+        );
         await expect(kuboBinary(root)).rejects.toThrow("archive/digest");
       }
     });
@@ -419,9 +458,106 @@ describe(
       await expect(kuboBinary(root)).rejects.toThrow("version mismatch");
       expect(
         (await readdir(join(root, "kubo-bin"))).filter((name) =>
-          name.startsWith("extract-"),
+          name.startsWith("install-"),
         ),
       ).toEqual([]);
+    });
+    const archiveName = `kubo_v${KUBO_VERSION}_windows-amd64.zip`;
+    it("installs a verified local archive offline, rejects a different platform before execution, and preserves the verified install", async () => {
+      await fresh();
+      const archive = join(root, "copied.zip");
+      await writeFile(
+        archive,
+        `archive:${archiveName.replace("amd64", "arm64")}`,
+      );
+      await expect(kuboBinary(root, { archive })).rejects.toThrow(
+        "archive verification (local archive): Kubo archive checksum mismatch",
+      );
+      expect(ports.run).not.toHaveBeenCalled();
+      await writeFile(archive, `archive:${archiveName}`);
+      await expect(kuboBinary(root, { archive })).resolves.toBe(executable);
+      const record = join(root, "kubo-bin", "installation.json");
+      const before = await readFile(record);
+      await expect(kuboBinary(root, { archive })).resolves.toBe(executable);
+      await writeFile(archive, "modified");
+      await expect(kuboBinary(root, { archive })).rejects.toThrow(
+        "checksum mismatch",
+      );
+      expect(await readFile(record)).toEqual(before);
+      expect(ports.fetch).not.toHaveBeenCalled();
+      expect(ports.spawn).not.toHaveBeenCalled();
+    });
+    it("distinguishes metadata failure, a truncated/timed out transfer, and a disk write failure; removes only its own staging", async () => {
+      await fresh();
+      const base = join(root, "kubo-bin"),
+        legacy = `${"x".repeat(43)}.zip`;
+      await mkdir(base);
+      await writeFile(join(base, legacy), "unknown archive");
+      const diagnostic = vi.fn();
+      const original = ports.fetch.getMockImplementation()!;
+      ports.fetch.mockRejectedValueOnce(
+        new TypeError("secret url", {
+          cause: Object.assign(new Error(), { code: "ECONNRESET" }),
+        }),
+      );
+      await expect(kuboBinary(root, { diagnostic })).rejects.toThrow(
+        "release metadata (api.github.com/ipfs/kubo): ECONNRESET",
+      );
+      expect(diagnostic).toHaveBeenCalledOnce();
+      for (const reason of [
+        Object.assign(new Error("secret path"), { code: "ECONNRESET" }),
+        new DOMException("secret path", "TimeoutError"),
+      ]) {
+        ports.fetch.mockImplementation((url, init) =>
+          urlOf(url).includes("/releases/tags/")
+            ? original(url, init)
+            : Promise.resolve(
+                new Response(
+                  new ReadableStream<Uint8Array>({
+                    start(controller) {
+                      controller.enqueue(new Uint8Array([1, 2, 3]));
+                    },
+                    pull(controller) {
+                      controller.error(reason);
+                    },
+                  }),
+                ),
+              ),
+        );
+        await expect(kuboBinary(root)).rejects.toThrow(
+          `archive transfer (github.com/ipfs/kubo): ${reason.name === "TimeoutError" ? "TimeoutError" : "ECONNRESET"}`,
+        );
+      }
+      ports.fetch.mockImplementation(original);
+      ports.failArchiveWrite = true;
+      await expect(kuboBinary(root)).rejects.toThrow(
+        "archive transfer (github.com/ipfs/kubo): ENOSPC",
+      );
+      expect((await readdir(base)).sort()).toEqual(
+        [legacy, "operation.sqlite"].sort(),
+      );
+    });
+    it("finishes a verified published binary after interruption but never adopts unrecorded or changed programs", async () => {
+      const dir = join(root, "kubo-bin"),
+        record = "installation.json",
+        stage = "install-12345678-1234-1234-a234-123456789012";
+      await mkdir(join(dir, stage));
+      const verified = await readFile(join(dir, record));
+      await rm(join(dir, record));
+      await expect(kuboBinary(root)).rejects.toThrow("not adopted");
+      await writeFile(join(dir, stage, record), verified);
+      await writeFile(join(dir, "installing.json"), JSON.stringify({ stage }));
+      await writeFile(executable, "manual replacement");
+      await expect(kuboBinary(root)).rejects.toThrow("integrity mismatch");
+      await expect(lstat(join(dir, record))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      await writeFile(executable, "verified executable");
+      await expect(kuboBinary(root)).resolves.toBe(executable);
+      expect(await readFile(join(dir, record))).toEqual(verified);
+      expect(await readdir(dir)).not.toContain(stage);
+      expect(ports.run).not.toHaveBeenCalled();
+      expect(ports.fetch).not.toHaveBeenCalled();
     });
     it("never creates a new node identity over a missing managed record or accepts malformed ports/tokens", async () => {
       const prepared = await node();

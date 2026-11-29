@@ -31,6 +31,11 @@ Swarm 接入与节点管理，Store 继续复用 rc.2。
 
 ## 使用
 
+`ipab setup --yes [--kubo-archive FILE]` 准备共享 Kubo 和账号身份，不启动节点。
+离线模式必须使用本机平台的固定版本官方归档，使用随 CLI 交付的 SHA-256 而不接受
+自报摘要。中断后可重试同一命令；只回收安装日志所指的自有暂存目录，详见
+[设备准备](onboarding.md#device-journey)。
+
 ```sh
 pnpm build
 node apps/cli/dist/main.js --help

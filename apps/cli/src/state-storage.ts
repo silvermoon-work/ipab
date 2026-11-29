@@ -35,9 +35,13 @@ const directories = [
   "swarm-credentials",
 ];
 const windows = () => process.platform === "win32";
-function unsafe(): never {
+function unsafe(reason?: string): never {
   throw new HostError(
-    "State storage requires a dedicated, account-only regular directory and files. Stop IPAB processes, back up your state, and migrate only known IPAB files to a new private --state-dir; do not change permissions on a shared directory.",
+    "State storage requires a dedicated, account-only regular directory and files. " +
+      (reason ??
+        "Stop IPAB processes, back up your state, and migrate only known IPAB files to a new private --state-dir; do not change permissions on a shared directory."),
+    1,
+    "UNSAFE_STATE_STORAGE",
   );
 }
 
@@ -222,7 +226,10 @@ function access(directory: string, initialize: boolean, sealed = false): void {
   const entries: Entry[] = [];
   for (const name of root ? readdirSync(directory) : []) {
     const dir = directories.includes(name);
-    if (!dir && !files.includes(name)) unsafe();
+    if (!dir && !files.includes(name))
+      unsafe(
+        `Unexpected entry ${JSON.stringify(name)} in the state directory. Move backups or unrelated entries outside this directory; keep state.sqlite and the IPAB runtime directories in place. No files were moved or deleted.`,
+      );
     const info = lstatSync(join(directory, name), { throwIfNoEntry: false });
     // SQLite may unlink a transient sidecar as another connection closes.
     if (!info) {
@@ -314,7 +321,9 @@ export function prepareStateStorage(
     const path = join(directory, database);
     createFile(path);
     return path;
-  } catch {
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
+      throw cause;
     unsafe();
   }
 }
@@ -323,7 +332,9 @@ export function verifyStateStorage(directory: string): void {
   try {
     checkLocation(resolve(directory), process.env);
     access(directory, false);
-  } catch {
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
+      throw cause;
     unsafe();
   }
 }

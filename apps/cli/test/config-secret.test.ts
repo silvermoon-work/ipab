@@ -12,7 +12,10 @@ import {
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
-import { prepareStateStorage } from "../src/state-storage.js";
+import {
+  prepareStateStorage,
+  verifyStateStorage,
+} from "../src/state-storage.js";
 import { windowsStateAccess } from "../src/state-storage-windows.js";
 
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
@@ -42,6 +45,31 @@ describe("state storage preflight", { tags: ["mock"] }, () => {
     expect(() => prepareStateStorage(state)).toThrow("dedicated");
     expect(readFileSync(join(state, "state.sqlite"), "utf8")).toBe("not IPAB");
   });
+  it.each([prepareStateStorage, verifyStateStorage])(
+    "identifies unexpected backups without altering state during preflight %#",
+    (check) => {
+      const state = join(base, "state");
+      mkdirSync(state, { mode: 0o700 });
+      writeFileSync(join(state, ".ipab-state-v1"), "", { mode: 0o600 });
+      writeFileSync(join(state, "state.sqlite"), "database sentinel", {
+        mode: 0o600,
+      });
+      const backup = "state.before-cleanup [old].sqlite";
+      writeFileSync(join(state, backup), "backup sentinel");
+      expect(() => check(state)).toThrow(
+        `Unexpected entry ${JSON.stringify(backup)}`,
+      );
+      expect(() => check(state)).toThrow("Move backups");
+      expect(() => check(state)).toThrowError(
+        expect.objectContaining({ code: "UNSAFE_STATE_STORAGE" }),
+      );
+      expect(readFileSync(join(state, backup), "utf8")).toBe("backup sentinel");
+      expect(readFileSync(join(state, "state.sqlite"), "utf8")).toBe(
+        "database sentinel",
+      );
+      expect(execFileSync).not.toHaveBeenCalled();
+    },
+  );
   it("rejects linked or mistyped targets before creating a DB or fixing another path", () => {
     const state = join(base, "state"),
       target = join(base, "target");

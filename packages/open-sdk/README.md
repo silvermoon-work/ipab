@@ -86,8 +86,8 @@ readiness is not browser hydration. Shutdown failures are reported on stderr and
 
 ## Real example and validation
 
-[Open Note](../../apps/open-note/README.md) builds a self-contained App CAR plus
-a Content CAR, declares the exact note type, reads only the target's
+[Open Note](../../bundles/open-note/README.md) builds a self-contained App CAR
+plus a Content CAR, declares the exact note type, reads only the target's
 manifest/type/ entry and shares one loaded note between its Web UI and official
 MCP resources and `read_entry` tool. It includes isolated exec/open trial
 commands.

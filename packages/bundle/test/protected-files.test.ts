@@ -11,7 +11,7 @@ vi.mock(
 
 await import(
   new URL(
-    "../../variables-worker/test/protected-files.test.ts",
+    "../../../bundles/variables-worker/test/protected-files.test.ts",
     import.meta.url,
   ).href
 );

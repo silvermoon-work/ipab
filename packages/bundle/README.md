@@ -14,7 +14,7 @@ least one Web URL or `streamable-http` MCP URL, without executing an App or
 importing the optional SDK. It rejects unknown fields, invalid CIDs and
 credential/fragment/non-HTTP URLs. This is endpoint discovery, not a new Bundle
 type or CLI JSON mode. See [Open SDK](../open-sdk) and
-[real App example](../../apps/open-note).
+[real App example](../../bundles/open-note).
 
 ## Instance manifest and pure type
 

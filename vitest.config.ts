@@ -10,7 +10,7 @@ export default defineConfig({
       // the real declarations from @cloudflare/workers-types.
       "cloudflare:workers": fileURLToPath(
         new URL(
-          "./packages/variables-worker/test/cloudflare-workers.ts",
+          "./bundles/variables-worker/test/cloudflare-workers.ts",
           import.meta.url,
         ),
       ),

@@ -22,7 +22,7 @@
     "check": "run-s format-check build typecheck lint test-ci lint-package",
     "check-ci": "run-s format-check build typecheck lint test-ci lint-package",
     "check-release": "run-s format-check build typecheck lint test-coverage lint-package test-package-smoke",
-    "clean": "rimraf --glob \"{dist,coverage,.turbo}\" \"{apps,packages}/*/{dist,coverage,.turbo}\"",
+    "clean": "rimraf --glob \"{dist,coverage,.turbo}\" \"{apps,bundles,packages}/*/{dist,coverage,.turbo}\"",
     "format": "prettier --write .",
     "format-check": "prettier --check .",
     "lint": "eslint . --max-warnings=0",

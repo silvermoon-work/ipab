@@ -903,7 +903,7 @@ OS 账号可访问；Unix 目录 `700`、文件 `600`，Windows 使用当前账�
 流程和明确限制见 [Onboarding](onboarding.md)；
 服务运维工具使用显式参数、`IPAB_POINTERS_*` 环境变量或受保护的平面 JSON
 cfg，不直接读取 IPAB 的 SQLite 配置。具体配置输入见
-[variables-worker](../packages/variables-worker/README.md)，HTTP 契约见
+[variables-worker](../bundles/variables-worker/README.md)，HTTP 契约见
 [Scope / Variable service API](pointers-service.md)。
 
 成功执行（包括空输出）固化整个输出 UnixFS 目录根；输出不要求 `.bundle.yaml`

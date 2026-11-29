@@ -28,7 +28,7 @@ key（安全 STDIN 设置、查询掩码）与 Owner 持钥证明。每 Scope �
 certificate 写，不设过期或历史 revision，无旧 Swarm/Pointer fallback。
 生成 Worker binding types 后须检查配置／类型一致。
 完整 [Onboarding](docs/onboarding.md) 及
-`packages/variables-worker/test/mvp.test.ts` 覆盖真实 checksum-installed Kubo、
+`bundles/variables-worker/test/mvp.test.ts` 覆盖真实 checksum-installed Kubo、
 独立 repo/key/PeerID/ports、receiver 缓存 miss 后双向新内容获取、CLI 退出常驻，
 以及 Owner freeze 中断与 resume。测试只控制本次创建并验证 PeerID 的节点；
 不读取 HOME 身份或管理已有 daemon。首版仅 LAN/VPN。
@@ -42,7 +42,7 @@ build、typecheck、test、test-ci 和完整覆盖率门禁，不加入 npm 交�
 Streamable HTTP 服务，stdout 单行发现、stderr 诊断，tab 关闭不结束 MCP。
 真实 HTTP handshake/list/read/tool、在途取消及 App CAR
 exec/open 是 release-e2e；
-日常 CI 仅运行其 unit/mock。试用与定向验证见 [Open Note](apps/open-note)。
+日常 CI 仅运行其 unit/mock。试用与定向验证见 [Open Note](bundles/open-note)。
 它们的日常测试包括有界 Markdown 引用、静态校验器、移动／桌面 hydration，
 以及真实 App CAR 读取示例 Content Bundle 后的内容 SSR 与关闭行为。
 Check Viewer 的仓库构建使用独立临时 CLI 状态目录，不读取或修改设备已有的
@@ -115,7 +115,22 @@ CLI 另用隔离状态目录执行 `pin list`，确认安装后的内置 Skill C
 
 ## Workspace
 
-- 可执行应用放在 `apps/`，公共代码放在 `packages/`。
+- 新建成员按交付方式分类，不仅按是否可执行或是否 private 分类：
+  - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
+    用于显式发布到 Swarm；包括 App、Worker 和其他 Bundle 产物。
+    当前成员为 cf-tools、check-viewer、markdown-reader、open-note、
+    variables-worker。构建不得自动导入设备 Store、发布到 Swarm 或 npm。
+  - `packages/`：可复用代码库、SDK 和开发工具，无论是否 private。
+    被 Bundle 引用、使用 esbuild 编译 JS 或名称含 bundle 都不是迁入
+    `bundles/` 的条件。
+  - `apps/`：以 npm 包交付的可执行应用，当前为 CLI。
+  - `templates/`、`skills/`、`examples/` 保留专用布局，不纳入上述 code
+    workspace 分类。
+- pnpm workspace 同时包含 `apps/*`、`bundles/*`、`packages/*`。
+  新成员保持两层布局，扩展根配置并声明独立 build/typecheck/test/test-ci/
+  test-coverage，沿用共享配置和 Turbo 依赖图，不人为维护测试成员白名单。
+  移动成员时同步锁文件 workspace links、跨包路径、缓存输入、测试夹具、
+  清理范围与 Markdown 文档。不要仅因新目录而改变包名、private 或 npm 交付范围。
 - 共享第三方依赖放在 pnpm catalog，内部依赖使用 `workspace:*`。
 - 根包保持 private，不发布整个 workspace。
 - TypeScript 源码和测试保持 strict，并由 type-aware ESLint 检查。

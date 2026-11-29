@@ -224,6 +224,9 @@ ipab --help
   App 模板与构建。
 - [React Bundle Viewer](templates/bundle-viewer)：用一个同构组件封装内容查看器，
   提供真实内容 SSR 与浏览器 hydration。
+- [可选 Open SDK](packages/open-sdk)：以一个目标 Bundle 提供 Web UI 和官方 MCP
+  消费接口；[Open Note 完整示例](apps/open-note) 包含真实 App／Content CAR、
+  隔离 Store 的 `open`／`exec` 试用命令和 MCP 客户端。
 - [Check Spec 查看器](apps/check-viewer)：查看有序检查定义，长 Instructions
   拆成 Bundle 内的 Markdown 文件；[示例](examples/check-spec)。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN

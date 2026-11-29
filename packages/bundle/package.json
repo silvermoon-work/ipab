@@ -24,6 +24,10 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./open": {
+      "types": "./dist/open.d.ts",
+      "import": "./dist/open.js"
+    },
     "./pointer/scope": {
       "types": "./dist/pointer/scope.d.ts",
       "import": "./dist/pointer/scope.js"

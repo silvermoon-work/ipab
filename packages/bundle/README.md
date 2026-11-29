@@ -7,6 +7,15 @@ definitions, Markdown entry validation and the portable Scope protocol.
 single-block type definitions. Callers own the block resolver/Store. There is no
 upload, pinning, network schema resolution or Schema Bundle directory.
 
+The independent `@ipab/bundle/open` subpath exports the optional Open
+consumption protocol: `OpenDescriptor` and runtime
+`parseOpenDescriptor(unknown)`. Version 1 identifies `appCid`/`bundleCid` and at
+least one Web URL or `streamable-http` MCP URL, without executing an App or
+importing the optional SDK. It rejects unknown fields, invalid CIDs and
+credential/fragment/non-HTTP URLs. This is endpoint discovery, not a new Bundle
+type or CLI JSON mode. See [Open SDK](../open-sdk) and
+[real App example](../../apps/open-note).
+
 ## Instance manifest and pure type
 
 The root `.bundle.yaml` describes one instance. JSON-style YAML is legal:

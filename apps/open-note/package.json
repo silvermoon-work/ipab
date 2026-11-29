@@ -1,0 +1,36 @@
+{
+  "name": "@ipab/open-note",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A real Open App Bundle sharing a note between Web UI and MCP.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "ipab-prebuild": "node scripts/ipab-prebuild.mjs",
+    "read-mcp": "node scripts/read-mcp.mjs",
+    "typecheck": "tsc --noEmit --project tsconfig.json",
+    "test": "vitest run --root . --config ../../vitest.config.ts",
+    "test-ci": "vitest run --root . --config ../../vitest.config.ts --tags-filter \"(unit or mock) and !release-e2e\"",
+    "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
+  },
+  "dependencies": {
+    "@ipab/open-sdk": "workspace:*",
+    "@ipab/bundle": "workspace:*",
+    "@ipab/web-app": "workspace:*",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@ipab/cli": "workspace:*",
+    "@ipab/bundle-builder": "workspace:*",
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "esbuild": "catalog:"
+  }
+}

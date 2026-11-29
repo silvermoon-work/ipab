@@ -33,14 +33,16 @@ export function advertisedIps(
 
 export class BlockUnavailable extends HostError {}
 
-/** Give an existing connection or local Kubo block the first opportunity.
- * A pending Bitswap request can use new peers; if it returned a miss already,
- * try again after each new connection, not just the first one.
- */
 export async function readWithPeers(
   groups: ReadonlyMap<string, readonly string[]>,
-  read: (signal: AbortSignal) => Promise<Uint8Array>,
-  connect: (address: string, signal: AbortSignal) => Promise<void>,
+  read: (signal: AbortSignal, offline: boolean) => Promise<Uint8Array>,
+  connected: (signal: AbortSignal) => Promise<Set<string>>,
+  connect: (
+    id: string,
+    addresses: readonly string[],
+    signal: AbortSignal,
+  ) => Promise<void>,
+  claimFallback: () => boolean,
   parent?: AbortSignal,
   diagnostic?: (line: string) => void,
   detailed = false,
@@ -58,44 +60,64 @@ export async function readWithPeers(
   const progress = { connections: 0, finished: false };
   let wake: (() => void) | undefined;
   let dialing: Promise<void> | undefined;
-  const start = () => {
-    dialing ??= Promise.all(
-      [...groups.values()].map(async (addresses) => {
-        const peer = new AbortController();
-        const attempt = AbortSignal.any([signal, peer.signal]);
-        await Promise.all(
-          addresses.map(async (address) => {
+  const supplement = async () => {
+    try {
+      if (!claimFallback()) return;
+      const live = await connected(signal);
+      await Promise.allSettled(
+        [...groups]
+          .filter(([id]) => !live.has(id))
+          .map(async ([id, addresses]) => {
             try {
-              await connect(address, attempt);
-              if (attempt.aborted) return;
-              peer.abort();
-              progress.connections++;
-              wake?.();
+              // Kubo groups these addresses into one AddrInfo and races known routes
+              // for this peer. Different providers must not wait on one another.
+              await connect(id, addresses, signal);
+              if (!signal.aborted) {
+                progress.connections++;
+                wake?.();
+              }
             } catch (cause) {
-              if (detailed && !attempt.aborted)
-                try {
-                  diagnostic?.(
-                    `Swarm dial ${address}: ${cause instanceof HostError ? cause.message : "network unavailable"}`,
-                  );
-                } catch (error) {
-                  lifetime.abort(error);
-                }
+              if (detailed && !signal.aborted)
+                diagnostic?.(
+                  `Swarm supplemental dial ${id} (${addresses.join(", ")}): ${cause instanceof HostError ? cause.message : "network unavailable"}`,
+                );
             }
           }),
+      );
+    } catch (cause) {
+      // The fallback is optional. A failed local RPC does not cancel Bitswap.
+      if (detailed && !signal.aborted)
+        diagnostic?.(
+          `Swarm supplemental dialing unavailable: ${cause instanceof HostError ? cause.message : "local RPC unavailable"}`,
         );
-      }),
-    ).then(() => {
+    } finally {
       progress.finished = true;
       wake?.();
+    }
+  };
+  const start = () => {
+    dialing ??= supplement().catch((cause: unknown) => {
+      lifetime.abort(cause);
     });
   };
-  const grace = groups.size ? setTimeout(start, 50) : undefined;
+  let grace: NodeJS.Timeout | undefined;
   try {
+    if (groups.size) {
+      try {
+        return await read(signal, true);
+      } catch (cause) {
+        if (!(cause instanceof BlockUnavailable)) throw cause;
+      }
+      signal.throwIfAborted();
+      // Only after a confirmed offline miss: allow an already-connected
+      // provider to answer before spending this source's one supplemental dial.
+      grace = setTimeout(start, 50);
+    }
     for (;;) {
       signal.throwIfAborted();
       const seen = progress.connections;
       try {
-        return await read(signal);
+        return await read(signal, false);
       } catch (cause) {
         signal.throwIfAborted();
         if (!(cause instanceof BlockUnavailable) || !groups.size) throw cause;

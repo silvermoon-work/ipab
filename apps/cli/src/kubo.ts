@@ -33,6 +33,12 @@ import {
 } from "./swarm-files.js";
 import { HostError, object } from "./errors.js";
 import { nodeError } from "./authoring.js";
+import {
+  peerArguments,
+  persistPeers,
+  reconcilePeers,
+  type PeeringPeer,
+} from "./kubo-peering.js";
 
 export const KUBO_VERSION = "0.43.2";
 // Windows Firewall creates an inbound rule for every program that listens on a
@@ -529,17 +535,40 @@ export async function startNode(
   key: string,
   epoch: number,
   listen: ListenMode = "lan",
+  membership?: { self: string; peers: readonly PeeringPeer[] },
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
     throw new HostError("Invalid service-bound local Scope identity.");
   if (!/^[a-f0-9]{64}$/.test(key)) throw new HostError("Invalid Swarm key.");
   const binary = await kuboBinary(stateDir);
   const node = await prepareWithBinary(stateDir, scope, binary, listen);
+  if (membership && node.peerId !== membership.self)
+    throw new HostError(
+      "Approved PeerID differs from this local Request's Kubo identity.",
+    );
   const directory = join(stateDir, "swarm-nodes", scope);
   return withPrivateLock(directory, async () => {
     const record = (await readPrivate<NodeRecord>(directory, "node.json"))!;
+    if (record.epoch !== undefined && record.epoch > epoch)
+      throw new HostError(
+        "Refusing to restore an older Swarm epoch; refresh membership.",
+      );
     if (record.epoch !== undefined && record.epoch !== epoch)
       await stopNode(node);
+    const online = await ready(node);
+    if (!online && record.pid !== undefined) {
+      try {
+        process.kill(record.pid, 0);
+        throw new HostError(
+          "Owned node process is still running but not ready; retry before changing its configuration.",
+        );
+      } catch (cause) {
+        if (!nodeError(cause, "ESRCH")) throw cause;
+      }
+    }
+    const call = (command: string, signal: AbortSignal) =>
+      rpc(node, command, signal);
+    const desired = membership?.peers ?? [];
     const keyPath = join(node.repo, "swarm.key");
     if (record.epoch === epoch) {
       await protectedPath(keyPath);
@@ -549,12 +578,15 @@ export async function startNode(
       )
         throw new HostError("Swarm key file does not match approved epoch.");
     } else {
+      await persistPeers(node.repo, desired, online ? call : undefined);
       await writeFile(keyPath, `/key/swarm/psk/1.0.0/\n/base16/\n${key}\n`, {
         mode: 0o600,
       });
       await secureNew(keyPath);
     }
-    if (!(await ready(node))) {
+    if (record.epoch === epoch)
+      await persistPeers(node.repo, desired, online ? call : undefined);
+    if (!online) {
       const logfile = join(directory, "daemon.log");
       const log = await open(logfile, "a", 0o600);
       await secureNew(logfile);
@@ -609,6 +641,7 @@ export async function startNode(
     }
     record.epoch = epoch;
     await writePrivate(directory, "node.json", record);
+    await reconcilePeers(call, desired);
     return node;
   });
 }
@@ -639,13 +672,41 @@ export function kuboSource(
     const target = address.split("/").at(-1)!;
     if (target === node.peerId) continue;
     const group = groups.get(target) ?? [];
-    if (group.length < 16) group.push(address);
+    if (group.length < 16)
+      group.push(address.slice(0, -`/p2p/${target}`.length));
     groups.set(target, group);
   }
-  const connect = async (address: string, signal: AbortSignal) => {
+  let fallbackUsed = false;
+  const connected = async (signal: AbortSignal) => {
+    const response = await rpc(node, "swarm/peers", signal);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new HostError(`HTTP ${response.status}`);
+    }
+    const data = object(
+      JSON.parse(await boundedText(response)) as unknown,
+      "owned Kubo connections",
+    );
+    if (data.Peers === null) return new Set<string>();
+    if (!Array.isArray(data.Peers))
+      throw new HostError("Invalid owned Kubo connections.");
+    return new Set(
+      data.Peers.map((entry: unknown) => {
+        const { Peer } = object(entry, "owned Kubo connection");
+        if (typeof Peer !== "string")
+          throw new HostError("Invalid owned Kubo connection.");
+        return Peer;
+      }),
+    );
+  };
+  const connect = async (
+    id: string,
+    addrs: readonly string[],
+    signal: AbortSignal,
+  ) => {
     const response = await rpc(
       node,
-      `swarm/connect?arg=${encodeURIComponent(address)}`,
+      `swarm/connect?${peerArguments(id, addrs)}`,
       signal,
     );
     try {
@@ -664,17 +725,28 @@ export function kuboSource(
       ): Promise<Uint8Array> {
         return readWithPeers(
           groups,
-          async (signal) => {
+          async (signal, offline) => {
             const response = await rpc(
               node,
-              `block/get?arg=${encodeURIComponent(cid)}`,
+              `block/get?arg=${encodeURIComponent(cid)}${offline ? "&offline=true" : ""}`,
               signal,
               30_000,
             );
             if (!response.ok || !response.body) {
-              await response.body?.cancel();
               const error = `Swarm block unavailable (HTTP ${response.status}).`;
-              if ([404, 500].includes(response.status))
+              if (offline && [404, 500].includes(response.status)) {
+                const detail = object(
+                  JSON.parse(await boundedText(response)) as unknown,
+                  "owned Kubo block error",
+                ).Message;
+                if (
+                  typeof detail === "string" &&
+                  detail.startsWith("block was not found locally (offline):")
+                )
+                  throw new BlockUnavailable(error);
+              }
+              await response.body?.cancel();
+              if (!offline && [404, 500].includes(response.status))
                 throw new BlockUnavailable(error);
               throw new HostError(error);
             }
@@ -704,7 +776,13 @@ export function kuboSource(
             }
             return bytes;
           },
+          connected,
           connect,
+          () => {
+            if (fallbackUsed) return false;
+            fallbackUsed = true;
+            return true;
+          },
           options.signal,
           diagnostic,
           detailed,

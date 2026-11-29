@@ -282,13 +282,25 @@ remains local; `withLocalSource()` supplies an isolated verified read-through
 block source. Publication explicitly imports/pins CAR roots into the selected
 node before CAS. No Store RPC backend or shared-daemon management is restored.
 
-Node readiness does not await peer dials. On a Store miss the CLI requests the
-block from Kubo first; if needed it dials candidate peers concurrently within
-that read's budget. A connection is not proof of content availability; another
-provider can still supply the block. The CLI cancels unfinished dials when the
-read ends. Failed reads report a peer count; set `IPAB_SWARM_DIAL_DEBUG=1` for
-address-level stderr diagnostics (these contain local network addresses).
-Publishing confirms the local managed node's pin, not a remote replica.
+On activation IPAB reconciles the managed repo's `Peering.Peers` and the live
+daemon's peering set from the approved roster. A nonempty member profile takes
+precedence over that PeerID's bootstrap hints; self and nonmembers are never
+added. The complete address set is replaced together. Only the authenticated,
+PeerID-verified local daemon is controlled. IPAB persists changes first and
+repairs runtime differences on the next activation if interrupted. Removing a
+peering target stops automatic reconnects; it does not forcibly disconnect an
+open socket or replace the PSK rotation required for member exclusion.
+
+Node readiness does not await peer dials. Kubo maintains connections and
+reconnects in the background with backoff. On a Store miss the CLI checks Kubo's
+local block cache offline; a hit never triggers a supplemental dial. After a
+confirmed miss, Bitswap gets the first chance. To avoid waiting out peering
+backoff, at most once per content source the CLI may supplement a slow read with
+one bounded connect per **disconnected** approved peer, grouping all its
+addresses. A connected non-provider does not exclude other candidates.
+Unfinished supplemental RPCs are cancelled when the read ends. Failed reads
+report a peer count; `IPAB_SWARM_DIAL_DEBUG=1` opts into address-level stderr
+diagnostics. Publishing confirms the local managed node's pin, not a replica.
 
 `swarm.listen` (default `lan`) selects the swarm listener binding. `lan` binds
 `0.0.0.0` so other devices dial this node. `loopback` binds `127.0.0.1` and

@@ -14,8 +14,10 @@ import { createHash } from "node:crypto";
 import { generateKeyPair, type KeyPair } from "@ipab/bundle/pointer/crypto";
 import { uniqueId } from "@ipab/bundle/pointer/scope";
 import { advertisedIps } from "../src/kubo-peers.js";
+import { memberPeers, type PeeringPeer } from "../src/kubo-peering.js";
 import type * as IdentityModule from "../src/identity.js";
 import type * as ChildModule from "node:child_process";
+import type * as OsModule from "node:os";
 import {
   kuboBinary,
   kuboSource,
@@ -61,6 +63,12 @@ vi.mock("node:sqlite", () => ({
     exec() {}
     close() {}
   },
+}));
+vi.mock("node:os", async (importOriginal) => ({
+  ...(await importOriginal<typeof OsModule>()),
+  networkInterfaces: () => ({
+    vpn: [{ address: "100.64.0.10", family: "IPv4", internal: false }],
+  }),
 }));
 vi.mock("node:child_process", async () => {
   const actual =
@@ -213,6 +221,8 @@ describe(
         }
         if (url.includes("/swarm/connect"))
           return Promise.resolve(Response.json({}));
+        if (url.includes("/swarm/peering/ls"))
+          return Promise.resolve(Response.json({ Peers: [] }));
         const filename = `kubo_v${KUBO_VERSION}_${ports.platform === "win32" ? "windows" : ports.platform}-${ports.architecture === "x64" ? "amd64" : "arm64"}.${ports.platform === "win32" ? "zip" : "tar.gz"}`;
         const archive = new TextEncoder().encode("archive");
         return Promise.resolve(
@@ -577,28 +587,159 @@ describe(
     });
     const address = (peer: string, ip = "10.0.0.1") =>
       `/ip4/${ip}/tcp/4001/p2p/${peer}`;
+    const miss = () =>
+      Response.json(
+        {
+          Message:
+            "block was not found locally (offline): ipld: could not find test",
+        },
+        { status: 500 },
+      );
+    it("uses only approved other members, prefers explicit profile routes to stale bootstrap and preserves loopback", () => {
+      expect(
+        memberPeers(
+          "Self",
+          new Map([
+            ["Self", [address("Self")]],
+            [
+              "Member",
+              [
+                address("Member", "127.0.0.1"),
+                address("Member", "10.0.0.2"),
+                address("Member", "10.0.0.2"),
+              ],
+            ],
+            ["Other", []],
+          ]),
+          [
+            address("Unapproved"),
+            address("Member", "10.0.0.3"),
+            address("Other"),
+          ],
+        ),
+      ).toEqual([
+        {
+          ID: "Member",
+          Addrs: ["/ip4/10.0.0.2/tcp/4001", "/ip4/127.0.0.1/tcp/4001"],
+        },
+        { ID: "Other", Addrs: ["/ip4/10.0.0.1/tcp/4001"] },
+      ]);
+    });
+    it("persists cold-start desired peers, reconciles runtime drift and changed members without waiting for dials, refuses epoch rollback", async () => {
+      const prepared = await node(),
+        file = join(prepared.repo, "config"),
+        self = prepared.peerId;
+      const peer = { ID: "Other", Addrs: ["/ip4/10.0.0.1/tcp/4001"] },
+        changed = {
+          ...peer,
+          Addrs: [...peer.Addrs, "/ip4/127.0.0.1/tcp/4002"],
+        };
+      const original = ports.fetch.getMockImplementation()!;
+      let actual: PeeringPeer[] = [],
+        failure = false;
+      const updates: string[] = [];
+      ports.fetch.mockImplementation(async (input, init) => {
+        const url = new URL(urlOf(input)),
+          args = url.searchParams.getAll("arg");
+        if (url.pathname.endsWith("/config")) {
+          expect(args[0]).toBe("Peering.Peers");
+          const value = JSON.parse(await readFile(file, "utf8")) as Record<
+            string,
+            unknown
+          >;
+          await writeFile(
+            file,
+            JSON.stringify({
+              ...value,
+              Peering: { Peers: JSON.parse(args[1]!) as unknown },
+            }),
+          );
+          updates.push("persist");
+        } else if (url.pathname.endsWith("/peering/ls"))
+          return Response.json({ Peers: actual });
+        else if (url.pathname.endsWith("/peering/add")) {
+          if (failure) return new Response(null, { status: 503 });
+          expect(args.every((addr) => addr.endsWith("/p2p/Other"))).toBe(true);
+          actual = [
+            { ID: "Other", Addrs: args.map((addr) => addr.split("/p2p/")[0]!) },
+          ];
+          updates.push("add");
+        } else if (url.pathname.endsWith("/peering/rm")) {
+          actual = actual.filter((peer) => peer.ID !== args[0]);
+          updates.push("rm");
+        } else return original(input, init);
+        return Response.json({});
+      });
+      const start = (peers: PeeringPeer[], epoch = 1) =>
+        startNode(root, scope, "c".repeat(64), epoch, "lan", { self, peers });
+      await start([peer]);
+      expect(
+        (
+          JSON.parse(await readFile(file, "utf8")) as {
+            Peering: { Peers: PeeringPeer[] };
+          }
+        ).Peering.Peers,
+      ).toEqual([peer]);
+      expect(updates.splice(0)).toEqual(["add"]);
+      await start([peer]);
+      expect(updates).toEqual([]);
+      failure = true;
+      await expect(start([changed])).rejects.toThrow("HTTP 503");
+      failure = false;
+      await start([changed]);
+      expect(actual).toEqual([changed]);
+      expect(updates.splice(0)).toEqual(["persist", "add"]);
+      await start([]);
+      expect(updates.splice(0)).toEqual(["persist", "rm"]);
+      await start([peer], 2);
+      await expect(start([peer], 1)).rejects.toThrow("older Swarm epoch");
+      expect(
+        ports.fetch.mock.calls.some(([url]) =>
+          urlOf(url).includes("swarm/connect"),
+        ),
+      ).toBe(false);
+    });
     it("completes local hits without dialing and a remote miss in 100ms despite dead addresses and a connected non-provider", async () => {
       const source = kuboSource(await node(), [
         address("Offline"),
+        address("AlreadyConnected"),
         address("Empty"),
         address("Provider"),
         address("Provider", "10.0.0.2"),
       ]);
-      ports.fetch.mockResolvedValueOnce(new Response("local"));
-      await expect(source.block.get("local")).resolves.toEqual(
-        new TextEncoder().encode("local"),
+      vi.useFakeTimers();
+      ports.fetch.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(() => {
+              resolve(new Response("local"));
+            }, 250);
+          }),
       );
+      const local = source.block.get("local");
+      await vi.advanceTimersByTimeAsync(250);
+      await expect(local).resolves.toEqual(new TextEncoder().encode("local"));
       expect(
         ports.fetch.mock.calls.filter(([url]) =>
           urlOf(url).includes("swarm/connect"),
         ),
       ).toHaveLength(0);
-      vi.useFakeTimers();
+      expect(
+        ports.fetch.mock.calls
+          .map(([url]) => urlOf(url))
+          .filter((url) => url.includes("swarm/peers")),
+      ).toEqual([]);
       const aborted: string[] = [];
       let provider = false,
         reads = 0;
       ports.fetch.mockImplementation((url, init) => {
-        const target = new URL(urlOf(url)).searchParams.get("arg")!;
+        const u = new URL(urlOf(url)),
+          target = u.searchParams.get("arg")!;
+        if (u.searchParams.has("offline")) return Promise.resolve(miss());
+        if (u.pathname.endsWith("/peers"))
+          return Promise.resolve(
+            Response.json({ Peers: [{ Peer: "AlreadyConnected" }] }),
+          );
         if (target === "missing") {
           reads++;
           return Promise.resolve(
@@ -631,56 +772,83 @@ describe(
       await vi.advanceTimersByTimeAsync(100);
       expect(await result).toEqual(new TextEncoder().encode("block"));
       expect(reads).toBe(3);
-      expect(aborted.sort()).toEqual(
-        [address("Offline"), address("Provider", "10.0.0.2")].sort(),
-      );
+      expect(aborted).toEqual([address("Offline")]);
+      expect(
+        ports.fetch.mock.calls.filter(
+          ([url]) =>
+            new URL(urlOf(url)).searchParams.get("arg") ===
+            address("AlreadyConnected"),
+        ),
+      ).toHaveLength(0);
+      const request = ports.fetch.mock.calls
+        .map(([url]) => new URL(urlOf(url)))
+        .find((url) => url.searchParams.get("arg") === address("Provider"));
+      expect(request?.searchParams.getAll("arg")).toEqual([
+        address("Provider"),
+        address("Provider", "10.0.0.2"),
+      ]);
     });
     it("summarizes repeated offline peers once, with per-address output only on request", async () => {
       const prepared = await node(),
         diagnostic = vi.fn();
-      ports.fetch.mockImplementation(() =>
-        Promise.resolve(new Response(null, { status: 500 })),
+      ports.fetch.mockImplementation((url) =>
+        Promise.resolve(
+          urlOf(url).includes("offline=true")
+            ? miss()
+            : urlOf(url).endsWith("/peers")
+              ? Response.json({ Peers: [] })
+              : new Response(null, { status: 500 }),
+        ),
       );
       const candidates = [
         address("Offline"),
         address("Offline"),
         address("Offline", "10.0.0.2"),
       ];
-      await expect(
-        kuboSource(prepared, candidates, diagnostic).block.get("missing"),
-      ).rejects.toThrow("unavailable");
+      const source = kuboSource(prepared, candidates, diagnostic);
+      await expect(source.block.get("missing")).rejects.toThrow("unavailable");
       expect(diagnostic).toHaveBeenCalledOnce();
       expect(diagnostic.mock.calls[0]?.[0]).toContain("0/1");
       expect(
         ports.fetch.mock.calls.filter(([url]) =>
           urlOf(url).includes("swarm/connect"),
         ),
-      ).toHaveLength(2);
+      ).toHaveLength(1);
+      await expect(source.block.get("another")).rejects.toThrow("unavailable");
+      expect(
+        ports.fetch.mock.calls.filter(([url]) =>
+          urlOf(url).includes("swarm/connect"),
+        ),
+      ).toHaveLength(1);
       diagnostic.mockClear();
       await expect(
         kuboSource(prepared, candidates, diagnostic, true).block.get("missing"),
       ).rejects.toThrow("unavailable");
-      expect(diagnostic).toHaveBeenCalledTimes(3);
+      expect(diagnostic).toHaveBeenCalledTimes(2);
     });
     it("cancels the pending block and every active peer when the caller leaves or the read expires", async () => {
-      const source = kuboSource(await node(), [address("Offline")]);
+      const prepared = await node();
       vi.useFakeTimers();
       for (const cancel of [true, false]) {
+        const source = kuboSource(prepared, [address("Offline")]);
         const controller = new AbortController();
         let pending = 0;
-        ports.fetch.mockImplementation(
-          (_url, init) =>
-            new Promise((_resolve, reject) => {
-              pending++;
-              init!.signal!.addEventListener(
-                "abort",
-                () => {
-                  pending--;
-                  reject(new Error("cancelled"));
-                },
-                { once: true },
-              );
-            }),
+        ports.fetch.mockImplementation((url, init) =>
+          urlOf(url).includes("offline=true")
+            ? Promise.resolve(miss())
+            : urlOf(url).endsWith("/peers")
+              ? Promise.resolve(Response.json({ Peers: null }))
+              : new Promise((_resolve, reject) => {
+                  pending++;
+                  init!.signal!.addEventListener(
+                    "abort",
+                    () => {
+                      pending--;
+                      reject(new Error("cancelled"));
+                    },
+                    { once: true },
+                  );
+                }),
         );
         const result = source.block
           .get("block", { signal: controller.signal })

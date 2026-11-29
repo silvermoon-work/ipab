@@ -67,6 +67,7 @@ import {
   type KuboNode,
   type ListenMode,
 } from "./kubo.js";
+import { memberPeers } from "./kubo-peering.js";
 
 export interface Member {
   publicKey: string;
@@ -452,7 +453,7 @@ async function activate(
       identity.publicKey,
     );
   }
-  const addresses: string[] = [];
+  const addresses = new Map<string, readonly string[]>();
   const api = client(context, c.service);
   let selfProfile: { profile: Profile; cid: string } | undefined;
   const profiles = await Promise.allSettled(
@@ -465,20 +466,24 @@ async function activate(
     const value = parseProfile(profile.value, member.peerId);
     if (member.publicKey === identity.publicKey)
       selfProfile = { profile: value, cid: profile.cid };
-    addresses.push(...value.addresses);
+    addresses.set(member.peerId, value.addresses);
   }
+  const desired = memberPeers(self.peerId, addresses, config.bootstrap);
   const node = await startNode(
     context.stateDir,
     nodeScope(c.service, config.scopeId),
     secret.swarmKey,
     config.epoch,
     context.listen,
+    { self: self.peerId, peers: desired },
   );
   if (node.peerId !== self.peerId)
     throw new HostError(
       "Approved PeerID differs from this local Request's Kubo identity.",
     );
-  const peers = [...new Set([...addresses, ...config.bootstrap])];
+  const peers = desired.flatMap(({ ID, Addrs }) =>
+    Addrs.map((addr) => `${addr}/p2p/${ID}`),
+  );
   if (
     context.node?.api !== node.api ||
     context.sourcePeers?.length !== peers.length ||

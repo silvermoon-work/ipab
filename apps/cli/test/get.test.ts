@@ -28,11 +28,12 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
     contentType: "application/json",
     schema: { type: "object" },
   } as const;
-  let work: string, store: IpfsStore;
+  let work: string, stateDir: string, store: IpfsStore;
   const exports: string[] = [];
   beforeEach(async () => {
     await mkdir(resolve(".test-work"), { recursive: true });
     work = await mkdtemp(join(resolve(".test-work"), "get-mock-"));
+    stateDir = join(work, "state");
     store = IpfsStore.fromClient({
       block: { get: () => Promise.reject(new Error("Missing mocked content")) },
     });
@@ -50,7 +51,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
   it("exports unique temporary directories with path-only stdout and JSON metadata", async () => {
     const payload = await jsonBundle(store, noteType, { text: "Temporary" });
     for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await cli(work, ["get", payload]);
+      const result = await cli(stateDir, ["get", payload]);
       expect(result.code, result.err).toBe(0);
       exports.push(result.out);
       expect(isAbsolute(result.out)).toBe(true);
@@ -62,7 +63,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
     }
     expect(exports[0]).not.toBe(exports[1]);
     expect(existsSync(resolve(payload))).toBe(false);
-    const result = await cli(work, ["--json", "get", payload]);
+    const result = await cli(stateDir, ["--json", "get", payload]);
     expect(result.code, result.err).toBe(0);
     const downloaded = JSON.parse(result.out) as { directory: string };
     exports.push(downloaded.directory);
@@ -80,7 +81,13 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       timestamp: new Date().toISOString(),
     });
     const directory = join(work, "raw get");
-    const result = await cli(work, ["get", "--raw", artifact, "-o", directory]);
+    const result = await cli(stateDir, [
+      "get",
+      "--raw",
+      artifact,
+      "-o",
+      directory,
+    ]);
     expect(result.code, result.err).toBe(0);
     expect(result.out).toBe(directory);
     expect(
@@ -92,7 +99,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       "not-a-cid",
       "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
     ]) {
-      const result = await cli(work, ["get", reference]);
+      const result = await cli(stateDir, ["get", reference]);
       expect(result.code).not.toBe(0);
       expect(result.out).toBe("");
       expect(result.err).toContain("Error:");
@@ -103,7 +110,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       directory = target;
       return Promise.reject(new Error("Export write failed"));
     });
-    const failed = await cli(work, ["get", payload]);
+    const failed = await cli(stateDir, ["get", payload]);
     expect(failed.code).toBe(1);
     expect(failed.out).toBe("");
     expect(failed.err).toContain("Export write failed");
@@ -115,7 +122,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
     vi.spyOn(store, "close").mockRejectedValueOnce(
       new Error("Store close failed"),
     );
-    const result = await cli(work, [
+    const result = await cli(stateDir, [
       "get",
       payload,
       "-o",

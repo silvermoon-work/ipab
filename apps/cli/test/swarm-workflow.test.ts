@@ -30,6 +30,7 @@ import type * as StateModule from "../src/state.js";
 import type { Identity } from "../src/identity.js";
 import type { KuboNode } from "../src/kubo.js";
 import { State } from "../src/state.js";
+import { getBundle } from "../src/get.js";
 import {
   addSwarm,
   approveMembership,
@@ -753,6 +754,237 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     variables.get(id)!.value = { wrong: true };
     await expect(swarmHeader(owner, url, true)).rejects.toThrow("HEAD");
   });
+  function freshContext(
+    source: SwarmContext,
+    store: IpfsStore = source.store,
+  ): SwarmContext {
+    const ctx = { ...source, store };
+    delete ctx.identity;
+    delete ctx.node;
+    delete ctx.sourcePeers;
+    delete ctx.finishRead;
+    return ctx;
+  }
+  it("uses only the bound local account for warm search; expired, forced and missing-name reads still refresh", async () => {
+    await swarmHeader(owner, url, true);
+    const query = [{ cid: url, alias: "work" }];
+    const warm = freshContext(owner);
+    const fetcher = vi.fn(owner.fetch);
+    warm.fetch = fetcher;
+    ports.start.mockClear();
+    expect((await searchNames(warm, "absent", query)).swarms[0]?.source).toBe(
+      "cache",
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(ports.start).not.toHaveBeenCalled();
+    await expect(
+      searchNames(
+        { ...warm, identity: ports.identities.get("member")! },
+        "absent",
+        query,
+      ),
+    ).rejects.toThrow("HOME identity");
+    expect(fetcher).not.toHaveBeenCalled();
+    for (const options of [{ cacheTtl: 0 }, { forceRefresh: true }]) {
+      expect(
+        (
+          await searchNames(
+            { ...freshContext(owner), ...options, fetch: fetcher },
+            "absent",
+            query,
+          )
+        ).swarms[0]?.source,
+      ).toBe("network");
+      expect(fetcher).toHaveBeenCalled();
+      fetcher.mockClear();
+    }
+    await expect(
+      resolveReference(
+        { ...freshContext(owner), fetch: fetcher },
+        "ipab://work/absent",
+        url,
+        () => "unused",
+        true,
+        "local-first",
+      ),
+    ).rejects.toThrow("not found");
+    expect(fetcher).toHaveBeenCalled();
+    await replace(owner, { completed: false }, `transition-${localName(url)}`);
+    await expect(
+      searchNames(freshContext(owner), "absent", query),
+    ).rejects.toThrow("swarm resume");
+  });
+  it("does not start private content work after a cancelled authorization or a changed epoch", async () => {
+    const value = await jsonBundle(
+      owner.store,
+      { contentType: "application/json" },
+      { data: "fixture" },
+    );
+    await publish(owner, value, {
+      swarm: url,
+      name: "guarded",
+      snapshot: true,
+    });
+    await swarmHeader(owner, url, true);
+    for (const scenario of ["cancel", "epoch"] as const) {
+      const reader = freshContext(owner);
+      const mount = vi.spyOn(store, "withLocalSource");
+      let notify!: () => void;
+      const requestSeen = new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+      if (scenario === "cancel")
+        reader.fetch = (_input, init) =>
+          new Promise((_resolve, reject) => {
+            notify();
+            init!.signal!.addEventListener(
+              "abort",
+              () => {
+                reject(new Error("cancelled scope read"));
+              },
+              { once: true },
+            );
+          });
+      await resolveReference(
+        reader,
+        "ipab://work/guarded",
+        url,
+        () => "",
+        true,
+        "local-first",
+      );
+      const port = mount.mock.lastCall![0];
+      ports.start.mockClear();
+      if (scenario === "epoch") {
+        const values = config().value as Record<string, unknown>;
+        await changeConfig({ ...values, epoch: 2, headId: uniqueResourceId() });
+      }
+      const controller = new AbortController();
+      const pending = expect(
+        port.block.get(value, { signal: controller.signal }),
+      ).rejects.toThrow(
+        scenario === "epoch" ? "retry with --force" : "cancelled scope read",
+      );
+      if (scenario === "cancel") {
+        await requestSeen;
+        controller.abort();
+      }
+      await pending;
+      await reader.finishRead!();
+      expect(ports.start).not.toHaveBeenCalled();
+    }
+  });
+  it(
+    "exports raw and dereferenced warm Artifacts with both transports disabled, then reauthorizes exactly once on an actual missing block",
+    { tags: ["release-e2e"] },
+    async () => {
+      const dataDir = join(root, "isolated-blocks");
+      const device = freshContext(owner, new IpfsStore({ dataDir }));
+      const contexts = [device];
+      const name = "ipab://warm/example";
+      try {
+        const target = await createSwarm(device, { alias: "warm" });
+        const value = await jsonBundle(
+          device.store,
+          { contentType: "application/json" },
+          { hello: "warm" },
+        );
+        const artifact = await publish(device, value, {
+          swarm: target,
+          name: "example",
+        });
+        await swarmHeader(device, target, true);
+        const privateRpc = vi
+          .spyOn(globalThis, "fetch")
+          .mockRejectedValue(new Error("Kubo disabled"));
+        const newReader = () => {
+          const reader = freshContext(device, new IpfsStore({ dataDir }));
+          contexts.push(reader);
+          return reader;
+        };
+        const pointerReads = vi.fn(device.fetch);
+        for (const raw of [true, false]) {
+          const reader = newReader();
+          reader.fetch = vi
+            .fn<typeof fetch>()
+            .mockRejectedValue(new Error("Scope disabled"));
+          ports.start.mockClear();
+          const result = await resolveReference(
+            reader,
+            name,
+            target,
+            () => "",
+            raw,
+            "local-first",
+          );
+          expect(result).toEqual({
+            targetCid: artifact,
+            cid: raw ? artifact : value,
+          });
+          const out = await getBundle(
+            reader.store,
+            result.cid,
+            join(root, raw ? "raw" : "ordinary"),
+          );
+          expect(
+            JSON.parse(await readFile(join(out, "entry.json"), "utf8")),
+          ).toMatchObject(raw ? { value } : { hello: "warm" });
+          expect(reader.fetch).not.toHaveBeenCalled();
+          expect(ports.start).not.toHaveBeenCalled();
+          expect(privateRpc).not.toHaveBeenCalled();
+        }
+        const missing = join(dataDir, "blocks", artifact),
+          bytes = await readFile(missing);
+        const corrupt = newReader();
+        corrupt.fetch = pointerReads;
+        await writeFile(missing, "corrupt");
+        await resolveReference(
+          corrupt,
+          name,
+          target,
+          () => "",
+          true,
+          "local-first",
+        );
+        await expect(corrupt.store.block.get(artifact)).rejects.toThrow(
+          /hash verification/,
+        );
+        expect(pointerReads).not.toHaveBeenCalled();
+        expect(ports.start).not.toHaveBeenCalled();
+        await rm(missing);
+        const reader = newReader();
+        reader.fetch = pointerReads;
+        const result = await resolveReference(
+          reader,
+          name,
+          target,
+          () => "",
+          true,
+          "local-first",
+        );
+        expect(pointerReads).not.toHaveBeenCalled();
+        expect(ports.start).not.toHaveBeenCalled();
+        privateRpc.mockResolvedValueOnce(new Response(Uint8Array.from(bytes)));
+        const out = await getBundle(
+          reader.store,
+          result.cid,
+          join(root, "recovered"),
+        );
+        expect(
+          JSON.parse(await readFile(join(out, "entry.json"), "utf8")),
+        ).toMatchObject({ value });
+        expect(ports.start).toHaveBeenCalledOnce();
+        expect(pointerReads).toHaveBeenCalled();
+        expect(privateRpc).toHaveBeenCalledOnce();
+        expect(await readFile(missing)).toEqual(bytes);
+      } finally {
+        for (const context of contexts) {
+          await context.finishRead?.();
+          await context.store.close();
+        }
+      }
+    },
+  );
   it("persists creation recovery, binds it to this Owner/service, and never allocates a replacement for unknown recovery", async () => {
     await expect(createSwarm(owner, { resume: uniqueId() })).rejects.toThrow(
       "Unknown creation",

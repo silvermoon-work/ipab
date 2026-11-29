@@ -21,6 +21,7 @@ import type * as OsModule from "node:os";
 import type * as FilesModule from "node:fs/promises";
 import type * as ReleaseModule from "../src/kubo-release.js";
 import {
+  checkCachedNode,
   kuboBinary,
   kuboSource,
   peerId,
@@ -613,6 +614,56 @@ describe(
         await expect(node()).rejects.toThrow();
         expect(ports.spawn).not.toHaveBeenCalled();
       }
+    });
+    it("cancels a lazy private-node activation even when its verified program needs reinstalling", async () => {
+      await fresh();
+      const controller = new AbortController();
+      let notify!: () => void;
+      const fetching = new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+      ports.fetch.mockImplementation(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            notify();
+            init!.signal!.addEventListener(
+              "abort",
+              () => {
+                reject(new Error("cancelled transport"));
+              },
+              { once: true },
+            );
+          }),
+      );
+      const result = expect(
+        startNode(root, scope, "a".repeat(64), 1, "loopback", {
+          self: peerId(key.publicRaw),
+          peers: [],
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow("export cancelled");
+      await fetching;
+      controller.abort(new Error("export cancelled"));
+      await result;
+      expect(ports.spawn).not.toHaveBeenCalled();
+      expect(await readdir(join(root, "kubo-bin"))).not.toContain(
+        "installation.json",
+      );
+    });
+    it("checks a cached membership against the protected node identity and epoch without contacting the daemon", async () => {
+      const prepared = await node();
+      await mutateRecord({ epoch: 3 });
+      await expect(
+        checkCachedNode(root, scope, 2, prepared.peerId),
+      ).rejects.toThrow("retry with --force");
+      await expect(
+        checkCachedNode(root, scope, 3, "different"),
+      ).rejects.toThrow("identity or epoch");
+      await expect(
+        checkCachedNode(root, scope, 3, prepared.peerId),
+      ).resolves.toBeUndefined();
+      expect(ports.fetch).not.toHaveBeenCalled();
+      expect(ports.spawn).not.toHaveBeenCalled();
     });
     it("validates PeerID possession and rejects unsupported or mismatched stored node keys", async () => {
       const prepared = await node(),

@@ -1157,6 +1157,7 @@ async function performCli(
   let state: State | undefined;
   let store: IpfsStore | undefined;
   let appExitCode: number | undefined;
+  let readContext: SwarmContext | undefined;
   try {
     const parsed = parse(argv);
     if (parsed.help) {
@@ -1537,6 +1538,7 @@ async function performCli(
           break;
         }
         if (parsed.path === "get") {
+          readContext = context;
           const localCid = /^(ipab|name):/i.test(first!)
             ? undefined
             : state.resolve(first!);
@@ -1549,6 +1551,7 @@ async function performCli(
                 selectedSwarm,
                 (reference) => state!.resolve(reference),
                 Boolean(parsed.options.raw),
+                "local-first",
               );
           const contentStore = context.store;
           const source = IpfsStore.fromClient(
@@ -2182,6 +2185,7 @@ async function performCli(
     return error instanceof HostError ? error.exitCode : 1;
   } finally {
     try {
+      await readContext?.finishRead?.();
       await closeStore(store, appExitCode);
     } finally {
       state?.close();

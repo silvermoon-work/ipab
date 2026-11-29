@@ -37,6 +37,7 @@ interface Installation {
 export interface InstallOptions {
   archive?: string;
   diagnostic?: (line: string) => void;
+  signal?: AbortSignal;
 }
 
 function failure(cause: unknown): string {
@@ -130,12 +131,20 @@ async function verifyProgram(executable: string, installed: Installation) {
     );
   if (process.platform !== "win32") await access(executable, constants.X_OK);
 }
-async function officialAsset(filename: string, expected: string) {
+function deadline(ms: number, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+async function officialAsset(
+  filename: string,
+  expected: string,
+  signal?: AbortSignal,
+) {
   const release = await fetch(
     `https://api.github.com/repos/ipfs/kubo/releases/tags/v${KUBO_VERSION}`,
     {
       redirect: "error",
-      signal: AbortSignal.timeout(30_000),
+      signal: deadline(30_000, signal),
       headers: { accept: "application/vnd.github+json" },
     },
   );
@@ -169,6 +178,7 @@ async function officialAsset(filename: string, expected: string) {
 async function transfer(
   target: string,
   source: { archive: string } | { url: string },
+  signal?: AbortSignal,
 ) {
   const handle = await open(target, "wx", 0o600);
   try {
@@ -177,7 +187,7 @@ async function transfer(
     if ("archive" in source) stream = fileBytes(source.archive, MAX_ARCHIVE);
     else {
       const response = await fetch(source.url, {
-        signal: AbortSignal.timeout(180_000),
+        signal: deadline(180_000, signal),
       });
       if (!response.ok || !response.body) {
         await response.body?.cancel();
@@ -187,6 +197,7 @@ async function transfer(
     }
     let total = 0;
     for await (const chunk of stream) {
+      signal?.throwIfAborted();
       total += chunk.byteLength;
       if (total > MAX_ARCHIVE)
         throw new HostError("Kubo archive exceeds limit.");
@@ -259,7 +270,7 @@ export async function kuboBinary(
       );
     const program = platform === "windows" ? "ipfs.exe" : "ipfs";
     const executable = join(directory, program);
-    return await withPrivateLock(directory, async () => {
+    const install = async () => {
       let installed = await readPrivate<Installation>(directory, record, [
         { path: executable },
       ]);
@@ -294,7 +305,9 @@ export async function kuboBinary(
       else {
         phase = "release metadata";
         source = "api.github.com/ipfs/kubo";
-        input = { url: await officialAsset(filename, expected) };
+        input = {
+          url: await officialAsset(filename, expected, options.signal),
+        };
       }
       phase = "installation";
       source = "protected local staging";
@@ -312,13 +325,14 @@ export async function kuboBinary(
         const archive = join(stage, filename);
         phase = "archive transfer";
         source = "archive" in input ? "local archive" : "github.com/ipfs/kubo";
-        await transfer(archive, input);
+        await transfer(archive, input, options.signal);
         phase = "archive verification";
         if ((await digest(archive, MAX_ARCHIVE)) !== expected)
           throw new HostError("Kubo archive checksum mismatch.");
         phase = "extraction";
         source = "verified release archive";
         const listing = await run("tar", ["-tf", archive], {
+          signal: options.signal,
           timeout: 30_000,
           maxBuffer: 1024 * 1024,
           windowsHide: true,
@@ -338,6 +352,7 @@ export async function kuboBinary(
             "Unsafe Kubo archive layout or missing platform executable.",
           );
         await run("tar", ["-xf", archive, "-C", stage, member], {
+          signal: options.signal,
           timeout: 30_000,
           windowsHide: true,
         });
@@ -349,6 +364,7 @@ export async function kuboBinary(
         phase = "executable verification";
         source = "staged Kubo program";
         const version = await run(extracted, ["version", "--number"], {
+          signal: options.signal,
           env: {
             ...process.env,
             HOME: stage,
@@ -379,8 +395,10 @@ export async function kuboBinary(
         if (created) await clean(directory, stage);
         else await rm(join(directory, journal));
       }
-    });
+    };
+    return await withPrivateLock(directory, install, options.signal);
   } catch (cause) {
+    options.signal?.throwIfAborted();
     throw setupFailure(phase, source, cause);
   }
 }

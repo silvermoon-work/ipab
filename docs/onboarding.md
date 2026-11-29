@@ -245,6 +245,20 @@ content CAS conflict is handled separately, not mistaken for revoked
 authorization. Signature, decryption, networking and identity errors remain
 distinct. Frozen old HEAD is readable until deleted, permitting old snapshots.
 
+A normal shared-name `get` (including `--raw`) or `search` can use a verified,
+unexpired HEAD from an earlier CLI process. It checks the protected local
+account and membership, known epoch and any pending Owner transition. With all
+requested blocks in the local Store, it neither reads remote profiles nor starts
+or waits for Kubo. This is a cached read, not proof of current remote
+membership. `--force`, expired HEADs and exact Names absent from a cached HEAD
+still refresh. Search returns matches from its selected snapshot.
+
+On the first missing block, `get` rechecks live membership and the cached
+epoch/HEAD identity before attaching the approved private source; an epoch
+switch requires a new `--force` resolution. Corrupt local blocks do not cause a
+network fallback. Explicit local node diagnostics, publication and its
+provide/pin-before-HEAD semantics are unchanged.
+
 ## Member removal and interruption
 
 ```sh

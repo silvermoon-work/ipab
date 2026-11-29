@@ -58,6 +58,7 @@ import {
   parseEnvelope,
 } from "./swarm-envelope.js";
 import {
+  checkCachedNode,
   kuboSource,
   peerId,
   peerProof,
@@ -125,6 +126,7 @@ export interface SwarmContext {
   diagnostic?: (text: string) => void;
   node?: KuboNode;
   sourcePeers?: readonly string[];
+  finishRead?: () => Promise<void>;
   identity?: Identity;
   listen?: ListenMode;
 }
@@ -420,10 +422,11 @@ async function validateMembershipSecret(
       );
   }
 }
-async function activate(
+async function privateSource(
   context: SwarmContext,
   record: LocalMembership,
-): Promise<void> {
+  signal?: AbortSignal,
+) {
   const config = record.config!,
     secret = record.secret!;
   const identity = await contextIdentity(context);
@@ -469,13 +472,14 @@ async function activate(
     addresses.set(member.peerId, value.addresses);
   }
   const desired = memberPeers(self.peerId, addresses, config.bootstrap);
+  signal?.throwIfAborted();
   const node = await startNode(
     context.stateDir,
     nodeScope(c.service, config.scopeId),
     secret.swarmKey,
     config.epoch,
     context.listen,
-    { self: self.peerId, peers: desired },
+    { self: self.peerId, peers: desired, ...(signal ? { signal } : {}) },
   );
   if (node.peerId !== self.peerId)
     throw new HostError(
@@ -484,24 +488,7 @@ async function activate(
   const peers = desired.flatMap(({ ID, Addrs }) =>
     Addrs.map((addr) => `${addr}/p2p/${ID}`),
   );
-  if (
-    context.node?.api !== node.api ||
-    context.sourcePeers?.length !== peers.length ||
-    peers.some((peer, index) => context.sourcePeers?.[index] !== peer)
-  ) {
-    const store = context.store.withLocalSource(
-      kuboSource(
-        node,
-        peers,
-        context.diagnostic,
-        context.env.IPAB_SWARM_DIAL_DEBUG === "1",
-      ),
-    );
-    await context.store.close();
-    context.store = store;
-    context.sourcePeers = peers;
-  }
-  context.node = node;
+  signal?.throwIfAborted();
   if (!node.addresses.length && !selfProfile?.profile.addresses.length)
     context.diagnostic?.(
       "No private LAN/VPN IPv4 address to advertise. Connect a routed interface or set your own address with swarm profile --address.",
@@ -530,8 +517,32 @@ async function activate(
       uniqueId(),
     );
   }
+  return {
+    node,
+    peers,
+    source: kuboSource(
+      node,
+      peers,
+      context.diagnostic,
+      context.env.IPAB_SWARM_DIAL_DEBUG === "1",
+    ),
+  };
 }
-async function refresh(
+async function activate(context: SwarmContext, record: LocalMembership) {
+  const { node, peers, source } = await privateSource(context, record);
+  if (
+    context.node?.api !== node.api ||
+    context.sourcePeers?.length !== peers.length ||
+    peers.some((peer, i) => context.sourcePeers?.[i] !== peer)
+  ) {
+    const store = context.store.withLocalSource(source);
+    await context.store.close();
+    context.store = store;
+    context.sourcePeers = peers;
+  }
+  context.node = node;
+}
+async function localForRead(
   context: SwarmContext,
   configUrl: string,
 ): Promise<LocalMembership> {
@@ -546,6 +557,10 @@ async function refresh(
         "Organization switch incomplete; only Owner can continue with swarm resume.",
       );
   }
+  return record;
+}
+async function approvedMembership(context: SwarmContext, configUrl: string) {
+  const record = await localForRead(context, configUrl);
   const { config } = await fetchConfig(context, configUrl);
   if (config.owner !== record.owner)
     throw new HostError("Pinned Owner changed; refusing configuration.");
@@ -580,6 +595,10 @@ async function refresh(
     );
   record.config = config;
   await validateMembershipSecret(record, config, member);
+  return record;
+}
+async function refresh(context: SwarmContext, configUrl: string) {
+  const record = await approvedMembership(context, configUrl);
   await saveLocal(context, record);
   await activate(context, record);
   return record;
@@ -588,17 +607,7 @@ async function readyMembership(
   context: SwarmContext,
   configUrl: string,
 ): Promise<LocalMembership> {
-  const record = await local(context, configUrl);
-  if (record.account === record.owner) {
-    const transition = await readPrivate<Removal>(
-      await directory(context),
-      `transition-${localName(configUrl)}`,
-    );
-    if (transition && !transition.completed)
-      throw new HostError(
-        "Organization switch incomplete; run swarm resume before normal Owner operations.",
-      );
-  }
+  const record = await localForRead(context, configUrl);
   if (!record.config || !record.secret) return refresh(context, configUrl);
   if (
     !context.node ||
@@ -881,32 +890,8 @@ export async function swarmHeader(
   let record = force
     ? await refresh(context, configUrl)
     : await readyMembership(context, configUrl);
-  const ttl = context.cacheTtl ?? 300;
-  const cached = force
-    ? undefined
-    : (withState(context, (state) =>
-        state.swarmHeader(record.account, configUrl),
-      ) as
-        | {
-            head: Variable;
-            snapshot: string;
-            verifiedAt: number;
-            headId: string;
-          }
-        | undefined);
-  if (
-    cached &&
-    cached.headId === record.config!.headId &&
-    Date.now() >= cached.verifiedAt &&
-    Date.now() - cached.verifiedAt < ttl * 1000
-  )
-    return {
-      head: headValue(cached.head),
-      snapshot: decodeSnapshot(Buffer.from(cached.snapshot, "base64")),
-      config: record.config!,
-      source: "cache",
-      verifiedAt: new Date(cached.verifiedAt).toISOString(),
-    };
+  const cached = !force && cachedHeader(context, record);
+  if (cached) return cached;
   let head = await (await boundPointer(context, configUrl, record)).read();
   let snapshot: Snapshot;
   try {
@@ -924,6 +909,7 @@ export async function swarmHeader(
       snapshot: Buffer.from(dagCbor.encode(snapshot)).toString("base64"),
       verifiedAt,
       headId: current.config!.headId,
+      epoch: current.config!.epoch,
     });
   });
   return {
@@ -932,6 +918,138 @@ export async function swarmHeader(
     config: current.config!,
     source: "network",
     verifiedAt: new Date(verifiedAt).toISOString(),
+  };
+}
+function cachedHeader(
+  context: SwarmContext,
+  record: LocalMembership,
+): SwarmHeader | undefined {
+  const config = record.config;
+  if (!config || !record.secret) return;
+  const cached = withState(context, (state) =>
+    state.swarmHeader(record.account, record.configUrl),
+  ) as
+    | {
+        head: Variable;
+        snapshot: string;
+        verifiedAt: number;
+        headId: string;
+        epoch?: number;
+      }
+    | undefined;
+  const age = cached ? Date.now() - cached.verifiedAt : NaN;
+  if (
+    !cached ||
+    cached.headId !== config.headId ||
+    (cached.epoch !== undefined && cached.epoch !== config.epoch) ||
+    !(age >= 0 && age < (context.cacheTtl ?? 300) * 1000)
+  )
+    return;
+  return {
+    head: headValue(cached.head),
+    snapshot: decodeSnapshot(Buffer.from(cached.snapshot, "base64")),
+    config,
+    source: "cache",
+    verifiedAt: new Date(cached.verifiedAt).toISOString(),
+  };
+}
+async function localHeader(context: SwarmContext, url: string) {
+  if (context.forceRefresh) return;
+  canonicalSwarmUrl(url);
+  const record = await localForRead(context, url);
+  const header = cachedHeader(context, record);
+  if (!header) return;
+  const config = parseOrganization(header.config, url);
+  const member = config.members.find(
+    (item) => item.publicKey === record.account,
+  );
+  if (!member || config.owner !== record.owner)
+    throw new HostError(
+      "Cached membership no longer matches the account or Owner.",
+    );
+  if (
+    record.account !== config.owner &&
+    (!record.request ||
+      record.request.id !== member.requestId ||
+      record.request.peerId !== member.peerId ||
+      !member.approval)
+  )
+    throw new HostError("Cached membership does not match the saved Request.");
+  await validateMembershipSecret(record, config, member);
+  const c = coordinates(url);
+  await checkCachedNode(
+    context.stateDir,
+    nodeScope(c.service, c.scopeId),
+    config.epoch,
+    member.peerId,
+  );
+  return { header, account: record.account };
+}
+
+// SharedContent invokes this source only after a genuine local ENOENT. Its
+// store is not replaced from inside its own pending read (which would deadlock).
+async function lazyPrivateSource(
+  context: SwarmContext,
+  url: string,
+  account: string,
+  basis: Organization,
+) {
+  const lifetime = new AbortController();
+  let pending: Promise<ReturnType<typeof kuboSource>> | undefined;
+  const load = async (signal: AbortSignal) => {
+    const fetcher = context.fetch ?? fetch;
+    const scoped: SwarmContext = {
+      ...context,
+      fetch: (input, init) => {
+        signal.throwIfAborted();
+        return fetcher(input, {
+          ...init,
+          signal: init?.signal
+            ? AbortSignal.any([signal, init.signal])
+            : signal,
+        });
+      },
+    };
+    // Re-read the protected HOME binding and live approval on the first miss;
+    // do not serve an old resolved Name through a different epoch or identity.
+    delete scoped.identity;
+    const authorize = async () => {
+      const record = await approvedMembership(scoped, url);
+      signal.throwIfAborted();
+      if (
+        record.account !== account ||
+        record.config!.owner !== basis.owner ||
+        record.config!.epoch !== basis.epoch ||
+        record.config!.headId !== basis.headId
+      )
+        throw new HostError(
+          "Swarm membership changed since this cached HEAD; retry with --force.",
+        );
+      return (await privateSource(scoped, record, signal)).source;
+    };
+    // Same lock order as Owner rotation: credentials first, then the node.
+    return withPrivateLock(await directory(scoped), authorize, signal);
+  };
+  const store = context.store.withLocalSource({
+    block: {
+      async get(cid, options = {}) {
+        const signal = options.signal
+          ? AbortSignal.any([lifetime.signal, options.signal])
+          : lifetime.signal;
+        signal.throwIfAborted();
+        const source = await (pending ??= load(signal));
+        signal.throwIfAborted();
+        return source.block.get(cid, { signal });
+      },
+    },
+  });
+  await context.store.close();
+  context.store = store;
+  delete context.node;
+  delete context.sourcePeers;
+  context.finishRead = async () => {
+    lifetime.abort();
+    await pending?.catch(() => {});
   };
 }
 export async function addSwarm(
@@ -1862,6 +1980,7 @@ export async function resolveReference(
   swarm: string | undefined,
   local: (reference: string) => string,
   raw = false,
+  mode: "active" | "local-first" = "active",
 ): Promise<{ targetCid: string; cid: string }> {
   const shared = parseNameReference(reference);
   let targetCid: string;
@@ -1873,7 +1992,9 @@ export async function resolveReference(
       throw new HostError(
         "Select a configuration URL/alias using --swarm or swarm use.",
       );
-    let header = await swarmHeader(context, selected);
+    const warm =
+      mode === "local-first" ? await localHeader(context, selected) : undefined;
+    let header = warm?.header ?? (await swarmHeader(context, selected));
     let link = Object.hasOwn(header.snapshot.names, shared.name)
       ? header.snapshot.names[shared.name]
       : undefined;
@@ -1887,6 +2008,8 @@ export async function resolveReference(
       throw new HostError(
         `Formal Name "${shared.name}" was not found after refreshing HEAD.`,
       );
+    if (warm && header === warm.header)
+      await lazyPrivateSource(context, selected, warm.account, header.config);
     targetCid = link.toString();
   } else {
     if (swarm) await readyMembership(context, swarm);
@@ -1943,7 +2066,9 @@ export async function searchNames(
     verifiedAt: string;
   }[] = [];
   for (const swarm of swarms) {
-    const header = await swarmHeader(context, swarm.cid);
+    const header =
+      (await localHeader(context, swarm.cid))?.header ??
+      (await swarmHeader(context, swarm.cid));
     searched.push({
       configUrl: swarm.cid,
       source: header.source,

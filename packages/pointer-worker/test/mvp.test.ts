@@ -42,7 +42,15 @@ test(
     const work = await mkdtemp(join(base, "onboarding-"));
     const states: string[] = [];
     let rejectHeadAllocation = false;
+    let forbidScope = false,
+      scopeCalls = 0;
     const server = createServer((incoming, outgoing) => {
+      scopeCalls++;
+      if (forbidScope) {
+        outgoing.writeHead(403);
+        outgoing.end();
+        return;
+      }
       void (async () => {
         const chunks: Uint8Array[] = [];
         let size = 0;
@@ -601,6 +609,61 @@ test(
       expect(await hasLocalBlock(b.api, first.cid)).toBe(true);
       expect(await storeHasBlock("b", first.cid)).toBe(true);
       console.log(`A->B uncached Store/Kubo transfer PASS: ${first.cid}`);
+      // Separate real CLI processes, with the verified test daemon stopped
+      // and the Scope server rejecting every request during both commands.
+      await shutdownOwned(b);
+      const beforeWarm = scopeCalls;
+      forbidScope = true;
+      try {
+        const warmOutput = join(homes.b, "warm-local");
+        const warm = await childCli("b", [
+          "get",
+          "ipab://work/notes/a",
+          "--output",
+          warmOutput,
+        ]);
+        expect(warm.code, warm.err).toBe(0);
+        expect(await readFile(join(warmOutput, "data.txt"), "utf8")).toBe(
+          first.data,
+        );
+        const search = await childCli("b", [
+          "--swarm",
+          "work",
+          "search",
+          "notes/a",
+        ]);
+        expect(search.code, search.err).toBe(0);
+        expect(search.out).toContain('"source":"cache"');
+        expect(scopeCalls).toBe(beforeWarm);
+        expect((await nodeRecords(states[1]!))[0]!.pid).toBe(b.pid);
+        await expect(rpc(b.api, "id")).rejects.toThrow();
+      } finally {
+        forbidScope = false;
+      }
+      // Only remove this fixture's local Store copy. The same warm Name must
+      // now reauthorize, restart its private source and verify/cache the block.
+      await rm(
+        join(
+          homes.b,
+          "content",
+          "blocks",
+          CID.parse(first.cid).toV1().toString(),
+        ),
+      );
+      const recoveredOutput = join(homes.b, "warm-miss");
+      const recovered = await childCli("b", [
+        "get",
+        "ipab://work/notes/a",
+        "--output",
+        recoveredOutput,
+      ]);
+      expect(recovered.code, recovered.err).toBe(0);
+      expect(await readFile(join(recoveredOutput, "data.txt"), "utf8")).toBe(
+        first.data,
+      );
+      expect(scopeCalls).toBeGreaterThan(beforeWarm);
+      expect(await storeHasBlock("b", first.cid)).toBe(true);
+      expect((await nodeRecords(states[1]!))[0]!.peerId).toBe(b.peerId);
       const second = await makeContent("b", "b-fresh");
       await cli("b", [
         "--swarm",

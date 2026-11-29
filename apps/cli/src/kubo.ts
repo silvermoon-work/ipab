@@ -141,11 +141,31 @@ export async function prepareNode(
   const binary = await kuboBinary(stateDir);
   return prepareWithBinary(stateDir, scope, binary, listen);
 }
+export async function checkCachedNode(
+  stateDir: string,
+  scope: string,
+  epoch: number,
+  peer: string,
+) {
+  if (!/^[a-f0-9]{64}$/.test(scope))
+    throw new HostError("Invalid service-bound local Scope identity.");
+  const saved = await readPrivate<unknown>(
+    join(stateDir, "swarm-nodes", scope),
+    "node.json",
+  );
+  if (saved === undefined) return;
+  const node = nodeRecord(saved, scope);
+  if (node.peerId !== peer || (node.epoch !== undefined && node.epoch > epoch))
+    throw new HostError(
+      "Cached membership does not match the recorded node identity or epoch; retry with --force.",
+    );
+}
 async function prepareWithBinary(
   stateDir: string,
   scope: string,
   binary: string,
   listen: ListenMode,
+  signal?: AbortSignal,
 ): Promise<KuboNode> {
   const parent = join(stateDir, "swarm-nodes");
   const directory = join(parent, scope);
@@ -160,7 +180,7 @@ async function prepareWithBinary(
     await privateDirectory(parent, scope);
     await privateDirectory(directory, "repo");
   }
-  return withPrivateLock(directory, async () => {
+  const prepare = async () => {
     let record = await readPrivate<NodeRecord>(directory, "node.json", [
       { path: join(repo, "config") },
     ]);
@@ -180,6 +200,7 @@ async function prepareWithBinary(
         if (!nodeError(cause, "ENOENT")) throw cause;
         await run(binary, ["init", "--profile=server"], {
           env,
+          signal,
           timeout: 30_000,
           windowsHide: true,
         });
@@ -268,7 +289,8 @@ async function prepareWithBinary(
         (ip) => `/ip4/${ip}/tcp/${record.swarm}/p2p/${record.peerId}`,
       ),
     };
-  });
+  };
+  return withPrivateLock(directory, prepare, signal);
 }
 export async function peerProof(
   node: KuboNode,
@@ -329,9 +351,9 @@ async function rpc(
       : AbortSignal.timeout(timeout),
   });
 }
-async function ready(node: KuboNode): Promise<boolean> {
+async function ready(node: KuboNode, signal?: AbortSignal): Promise<boolean> {
   try {
-    const response = await rpc(node, "id");
+    const response = await rpc(node, "id", signal);
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel();
       throw new HostError(
@@ -349,6 +371,7 @@ async function ready(node: KuboNode): Promise<boolean> {
       );
     return true;
   } catch (cause) {
+    signal?.throwIfAborted();
     if (cause instanceof HostError) throw cause;
     return false;
   }
@@ -378,19 +401,27 @@ export async function startNode(
   key: string,
   epoch: number,
   listen: ListenMode = "lan",
-  membership?: { self: string; peers: readonly PeeringPeer[] },
+  membership?: {
+    self: string;
+    peers: readonly PeeringPeer[];
+    signal?: AbortSignal;
+  },
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
     throw new HostError("Invalid service-bound local Scope identity.");
   if (!/^[a-f0-9]{64}$/.test(key)) throw new HostError("Invalid Swarm key.");
-  const binary = await kuboBinary(stateDir);
-  const node = await prepareWithBinary(stateDir, scope, binary, listen);
+  const signal = membership?.signal;
+  signal?.throwIfAborted();
+  const binary = await kuboBinary(stateDir, signal ? { signal } : {});
+  signal?.throwIfAborted();
+  const node = await prepareWithBinary(stateDir, scope, binary, listen, signal);
   if (membership && node.peerId !== membership.self)
     throw new HostError(
       "Approved PeerID differs from this local Request's Kubo identity.",
     );
   const directory = join(stateDir, "swarm-nodes", scope);
-  return withPrivateLock(directory, async () => {
+  const start = async () => {
+    signal?.throwIfAborted();
     const record = (await readPrivate<NodeRecord>(directory, "node.json"))!;
     if (record.epoch !== undefined && record.epoch > epoch)
       throw new HostError(
@@ -398,7 +429,7 @@ export async function startNode(
       );
     if (record.epoch !== undefined && record.epoch !== epoch)
       await stopNode(node);
-    const online = await ready(node);
+    const online = await ready(node, signal);
     if (!online && record.pid !== undefined) {
       try {
         process.kill(record.pid, 0);
@@ -409,8 +440,8 @@ export async function startNode(
         if (!nodeError(cause, "ESRCH")) throw cause;
       }
     }
-    const call = (command: string, signal: AbortSignal) =>
-      rpc(node, command, signal);
+    const call = (command: string, budget: AbortSignal) =>
+      rpc(node, command, signal ? AbortSignal.any([signal, budget]) : budget);
     const desired = membership?.peers ?? [];
     const keyPath = join(node.repo, "swarm.key");
     if (record.epoch === epoch) {
@@ -430,6 +461,7 @@ export async function startNode(
     if (record.epoch === epoch)
       await persistPeers(node.repo, desired, online ? call : undefined);
     if (!online) {
+      signal?.throwIfAborted();
       const logfile = join(directory, "daemon.log");
       const log = await open(logfile, "a", 0o600);
       await secureNew(logfile);
@@ -462,8 +494,9 @@ export async function startNode(
           await writePrivate(directory, "node.json", record);
         }
         for (let i = 0; ; i++) {
+          signal?.throwIfAborted();
           if (failure) throw failure;
-          if (await ready(node)) break;
+          if (await ready(node, signal)) break;
           if (i >= 150 || child.exitCode !== null)
             throw new HostError(
               "Owned Kubo startup failed; inspect protected daemon.log.",
@@ -486,7 +519,8 @@ export async function startNode(
     await writePrivate(directory, "node.json", record);
     await reconcilePeers(call, desired);
     return node;
-  });
+  };
+  return withPrivateLock(directory, start, signal);
 }
 export function validateAddress(address: string, expectedPeer?: string): void {
   const match =

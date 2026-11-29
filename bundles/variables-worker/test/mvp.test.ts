@@ -461,7 +461,13 @@ test(
       }
       const runSetup = async () =>
         json<{ publicKey: string; fingerprint: string }>(
-          await cli("a", ["setup", "--yes"]),
+          await cli("a", [
+            "setup",
+            "--yes",
+            ...(runtime.process.env.IPAB_TEST_KUBO_ARCHIVE
+              ? ["--kubo-archive", runtime.process.env.IPAB_TEST_KUBO_ARCHIVE]
+              : []),
+          ]),
         );
       let setup;
       try {

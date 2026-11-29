@@ -12,7 +12,7 @@
     },
     "test": {
       "dependsOn": ["^build"],
-      "env": ["VITEST_MAX_WORKERS"],
+      "env": ["VITEST_MAX_WORKERS", "IPAB_TEST_KUBO_ARCHIVE"],
       "outputs": []
     },
     "test-ci": {
@@ -22,7 +22,7 @@
     },
     "test-coverage": {
       "dependsOn": ["^build"],
-      "env": ["VITEST_MAX_WORKERS"],
+      "env": ["VITEST_MAX_WORKERS", "IPAB_TEST_KUBO_ARCHIVE"],
       "outputs": ["coverage/**"]
     },
     "lint-package": {

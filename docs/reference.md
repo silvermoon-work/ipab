@@ -924,7 +924,7 @@ Get-Content -Raw .keys\api-key.txt | ipab config set pointers.apiKey -
 流程和明确限制见 [Onboarding](onboarding.md)；
 服务运维工具使用显式参数、`IPAB_POINTERS_*` 环境变量或受保护的平面 JSON
 cfg，不直接读取 IPAB 的 SQLite 配置。具体配置输入见
-[variables-worker](../packages/variables-worker/README.md)，HTTP 契约见
+[variables-worker](../bundles/variables-worker/README.md)，HTTP 契约见
 [Scope / Variable service API](pointers-service.md)。
 Scope／Variable 的公开 GET 遇暂态网络错误或 HTTP 502/503/504 时最多尝试三次，
 每次含响应体最多 8 秒，同一 GET 总预算 30 秒。确认是指针服务连接故障后，

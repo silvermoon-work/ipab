@@ -2,6 +2,19 @@
 
 ## Scope
 
+2026-11-29 monorepo 结构规则：新建 code workspace 按交付方式选择目录。
+`private: true` 且构建交付 Bundle/CAR、供显式发布到 Swarm 的成员统一放在
+`bundles/<name>`，包括 App 与 Worker。当前为 cf-tools、check-viewer、
+markdown-reader、open-note、variables-worker；构建不自动发布或导入设备 Store。
+可复用库、SDK 与开发工具保留 `packages/<name>`，即使 private 或被 Bundle
+引用也不迁入 bundles；编译出 bundled JS 不等于交付 IPAB Bundle。
+以 npm 包交付的可执行应用放在 `apps/<name>`，当前为 CLI。
+templates、skills、examples 保持各自专用布局，不因能构建 Bundle 自动变为
+code workspace。新增或移动成员须同步 pnpm workspace／锁文件 links、跨包路径、
+Turbo 输入、测试夹具、clean 范围与 Markdown 文档，保留两层目录及共享
+TypeScript／Vitest／lint 门禁；包名、private 和 npm 发布范围不因目录变化而改变。
+详细贡献规则见 [Workspace](../CONTRIBUTING.md#workspace)。
+
 2026-11-28 onboarding 实施协议优先于下文旧 Pointer/Swarm 记录：
 组织标识是稳定 `/v1/{scope}/{configVariable}` HTTPS URL，不再是 descriptor CID。
 Scope 持唯一 Owner；所有 Variable 公开读，写由 Owner 或无过期准确 ID certificate
@@ -95,7 +108,7 @@ docs/pointers-service.md。服务尚未接入完整 CLI 入群与同步流程，
 测试在 Node 中以内存 DurableObjectState 运行 Worker 路由与 DO，
 `cloudflare:workers` 由共享 Vitest 配置别名到测试桩；不启动 workerd。
 private `@ipab/check-spec` 迁入 okr-agent 的 MIT React 定义查看器；
-`apps/check-viewer` 由 bundle-viewer 模板初始化，为独立 private App。
+`bundles/check-viewer` 由 bundle-viewer 模板初始化，为独立 private App。
 Check 类型入口 check.yaml，instructions 为正文或显式 {path} Markdown 引用；
 其他文档保持内联。Node prepareData 完成参数 Schema／唯一性检查与有界资源加载，
 SSR／hydration 共用展开数据；浏览器使用构建期生成的静态 AJV 形状校验器，
@@ -125,8 +138,8 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 
 ## Engineering
 
-- `@ipab/open-sdk` and `apps/open-note` are optional private prototypes, not npm
-  deliverables. `@ipab/bundle/open` owns the versioned runtime-validated
+- `@ipab/open-sdk` and `bundles/open-note` are optional private prototypes, not
+  npm deliverables. `@ipab/bundle/open` owns the versioned runtime-validated
   endpoint descriptor independently of the SDK. Only opted-in Apps write the
   single stdout descriptor after all endpoints listen; preserve legacy exec/open
   stdio and CLI `--json` rejection. Reuse Web App's opaque frame and typed
@@ -143,13 +156,13 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   isolate both CLI state and TASK_CONTENT_CONFIG, not just `--state-dir`, and
   clean only created paths/processes.
 
-- private `apps/cf-tools` builds two ordinary Node App CARs, cf-local/cf-deploy.
-  Their shared bootstrap installs the embedded locked pnpm payload per App CID,
-  platform/architecture/exact Node version; ready caches are trusted without
-  content revalidation. `--reinstall` uses fresh staging and preserves
-  application state. Installation holds an exclusive SQLite rollback-journal
-  transaction; running instances hold shared read transactions, allowing
-  concurrent normal runs but rejecting reinstall while in use. Process
+- private `bundles/cf-tools` builds two ordinary Node App CARs,
+  cf-local/cf-deploy. Their shared bootstrap installs the embedded locked pnpm
+  payload per App CID, platform/architecture/exact Node version; ready caches
+  are trusted without content revalidation. `--reinstall` uses fresh staging and
+  preserves application state. Installation holds an exclusive SQLite
+  rollback-journal transaction; running instances hold shared read transactions,
+  allowing concurrent normal runs but rejecting reinstall while in use. Process
   termination releases locks automatically. Exact locally installed payload
   packageManager is required; no automatic pnpm download/version switching or
   global policy edits. Payload enables pnpm's global virtual store to share
@@ -163,7 +176,8 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   runtime/profile is added.
 
 - 使用根 `.node-version` 的准确开发 Node 和 `packageManager` 的准确 pnpm。
-- workspace 为 `apps/*` 与 `packages/*`；共享依赖使用 catalog，内部依赖使用
+- workspace 为 `apps/*`、`bundles/*` 与
+  `packages/*`；共享依赖使用 catalog，内部依赖使用
   `workspace:*`。
 - 根包 private，五个 code 成员是单包 npm 交付项，声明 deliverable.yaml 和
   真实 lint-package；验证执行实际业务源码／测试和全部 tarball 安装。

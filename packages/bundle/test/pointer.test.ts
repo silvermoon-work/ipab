@@ -24,14 +24,26 @@ vi.mock(
 );
 
 await import(
-  new URL("../../variables-worker/test/core.test.ts", import.meta.url).href
+  new URL(
+    "../../../bundles/variables-worker/test/core.test.ts",
+    import.meta.url,
+  ).href
 );
 await import(
-  new URL("../../variables-worker/test/client.test.ts", import.meta.url).href
+  new URL(
+    "../../../bundles/variables-worker/test/client.test.ts",
+    import.meta.url,
+  ).href
 );
 await import(
-  new URL("../../variables-worker/test/service.test.ts", import.meta.url).href
+  new URL(
+    "../../../bundles/variables-worker/test/service.test.ts",
+    import.meta.url,
+  ).href
 );
 await import(
-  new URL("../../variables-worker/test/lifecycle.test.ts", import.meta.url).href
+  new URL(
+    "../../../bundles/variables-worker/test/lifecycle.test.ts",
+    import.meta.url,
+  ).href
 );

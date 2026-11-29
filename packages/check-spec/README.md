@@ -8,7 +8,7 @@ modified.
 
 ## Content Bundle
 
-The [Check viewer App](../../apps/check-viewer) declares the complete
+The [Check viewer App](../../bundles/check-viewer) declares the complete
 `IPAB Check Spec` type with `check.yaml` as its YAML entry. The new Bundle entry
 keeps Spec `1.0`, but checkpoint `instructions` may be either inline text or:
 

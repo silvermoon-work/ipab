@@ -1,5 +1,6 @@
 import { dirname, join, resolve } from "node:path";
 import type * as FilesModule from "node:fs";
+import type * as PathModule from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   prepareStateStorage,
@@ -20,8 +21,36 @@ const disk = vi.hoisted(() => ({
   handles: new Map<number, string>(),
   next: 1,
   chmodFails: false,
+  platform: "linux",
+  canonical: new Map<string, string>(),
+  acl: vi.fn<
+    (
+      root: string,
+      entries: string[],
+      action: string,
+      managed: boolean,
+    ) => boolean
+  >(),
 }));
 
+vi.mock("../src/state-storage-windows.js", () => ({
+  windowsStateAccess: disk.acl,
+}));
+vi.mock("node:path", async (original) => {
+  const actual = await original<typeof PathModule>();
+  const paths = () => (disk.platform === "win32" ? actual.win32 : actual);
+  return {
+    ...actual,
+    dirname: (path: string) => paths().dirname(path),
+    join: (...parts: string[]) => paths().join(...parts),
+    resolve: (...parts: string[]) => paths().resolve(...parts),
+    relative: (from: string, to: string) => paths().relative(from, to),
+    isAbsolute: (path: string) => paths().isAbsolute(path),
+    get sep() {
+      return paths().sep;
+    },
+  };
+});
 vi.mock("node:fs", async (original) => {
   const actual = await original<typeof FilesModule>();
   const prototype = actual.lstatSync(process.cwd());
@@ -49,6 +78,10 @@ vi.mock("node:fs", async (original) => {
   }
   return {
     ...actual,
+    realpathSync: Object.assign(
+      (path: string) => disk.canonical.get(path) ?? path,
+      { native: (path: string) => disk.canonical.get(path) ?? path },
+    ),
     lstatSync(path: string, options?: { throwIfNoEntry?: boolean }) {
       if (options?.throwIfNoEntry === false && !disk.entries.has(path))
         return undefined;
@@ -116,7 +149,7 @@ vi.mock("node:fs", async (original) => {
   };
 });
 
-describe("POSIX state storage preflight", { tags: ["mock"] }, () => {
+describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
   const root = resolve(".test-work", "posix-preflight", "state");
   const db = join(root, "state.sqlite");
   function put(
@@ -147,12 +180,19 @@ describe("POSIX state storage preflight", { tags: ["mock"] }, () => {
     disk.entries.clear();
     disk.handles.clear();
     disk.chmodFails = false;
+    disk.platform = "linux";
+    disk.canonical.clear();
+    disk.acl.mockReset();
+    disk.acl.mockImplementation((path, _entries, action) => {
+      if (action === "prepare" && !disk.entries.has(path)) put(path, true);
+      return false;
+    });
     const original = process;
     vi.stubGlobal(
       "process",
       new Proxy(original, {
         get(target, property, receiver) {
-          if (property === "platform") return "linux";
+          if (property === "platform") return disk.platform;
           if (property === "geteuid") return () => 1;
           const value: unknown = Reflect.get(target, property, receiver);
           return value;
@@ -162,6 +202,62 @@ describe("POSIX state storage preflight", { tags: ["mock"] }, () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("validates Windows canonical locations before touching storage", () => {
+    disk.platform = "win32";
+    for (const path of [
+      "C:\\",
+      "C:\\fixtures\\state.",
+      "C:\\fixtures\\state ",
+      "C:\\fixtures\\state:stream",
+    ]) {
+      expect(() => prepareStateStorage(path)).toThrow("account-only");
+      expect(disk.acl).not.toHaveBeenCalled();
+    }
+    const path = "C:\\fixtures\\state";
+    put("C:\\fixtures", true);
+    disk.canonical.set("C:\\fixtures", "C:\\other");
+    expect(() => prepareStateStorage(path)).toThrow("account-only");
+    disk.canonical.clear();
+    put(path, true);
+    disk.canonical.set(path, "C:\\other\\state");
+    expect(() => prepareStateStorage(path)).toThrow("account-only");
+    expect(disk.acl).not.toHaveBeenCalled();
+  });
+
+  it("reinspects Windows state after sealing and refuses repeated or failed ACL repair", () => {
+    disk.platform = "win32";
+    const path = "C:\\fixtures\\state";
+    put(path, true);
+    put(join(path, ".ipab-state-v1"), false);
+    put(join(path, "state.sqlite"), false);
+    disk.acl.mockReturnValueOnce(true).mockReturnValueOnce(false);
+    expect(prepareStateStorage(path)).toBe(join(path, "state.sqlite"));
+    expect(disk.acl).toHaveBeenCalledTimes(2);
+    expect(() => {
+      verifyStateStorage(path);
+    }).not.toThrow();
+    disk.acl.mockReturnValue(true);
+    expect(() => prepareStateStorage(path)).toThrow("account-only");
+    disk.acl.mockImplementation(() => {
+      throw new Error("ACL unavailable");
+    });
+    expect(() => prepareStateStorage(path)).toThrow("account-only");
+  });
+
+  it("checks Windows legacy ownership before adopting an unmarked database", () => {
+    disk.platform = "win32";
+    const path = "C:\\fixtures\\state";
+    put(path, true);
+    put(join(path, "state.sqlite"), false, 0o600, page());
+    expect(prepareStateStorage(path)).toBe(join(path, "state.sqlite"));
+    expect(disk.acl.mock.calls.map((call) => call[2])).toEqual([
+      "owners",
+      "prepare",
+    ]);
+    disk.entries.get(join(path, "state.sqlite"))!.nlink = 2;
+    expect(() => prepareStateStorage(path)).toThrow("account-only");
   });
 
   it("creates private files, repairs only managed paths and preserves children", () => {

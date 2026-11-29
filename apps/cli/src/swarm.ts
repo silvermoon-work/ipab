@@ -1963,13 +1963,13 @@ export function parseNameReference(
     );
   }
 }
-function referenceFor(url: string, name: string): string {
+export function formatNameReference(swarm: string, name: string): string {
   const segment = (value: string) =>
     encodeURIComponent(value).replace(
       /[!'()*]/g,
       (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
     );
-  return `ipab://${segment(url)}/${name.split("/").map(segment).join("/")}`;
+  return `ipab://${segment(swarm)}/${name.split("/").map(segment).join("/")}`;
 }
 export async function resolveReference(
   context: SwarmContext,
@@ -2079,7 +2079,7 @@ export async function searchNames(
           swarm: swarm.cid,
           alias: swarm.alias,
           name,
-          reference: referenceFor(swarm.cid, name),
+          reference: formatNameReference(swarm.cid, name),
           targetCid: header.snapshot.names[name]!.toString(),
         });
   }

@@ -48,6 +48,7 @@ import {
   addSwarm,
   updateSwarm,
   searchNames,
+  formatNameReference,
   resolveReference,
   parseNameReference,
   publish,
@@ -324,6 +325,7 @@ const commandHelp: Record<
       "Searches all registered swarms unless --current or --swarm selects one.",
       "Valid caches use local Names only; absent/expired caches refresh. No payload downloads.",
       "No matches is success, not a reason to refresh valid caches. Any failed swarm fails the whole search.",
+      "Text uses local alias URIs when available; JSON references use full configuration URLs for cross-device sharing.",
     ],
   },
   publish: {
@@ -717,6 +719,19 @@ function printable(text: string): string {
         : char,
     )
     .join("");
+}
+
+export function formatSearchResults(
+  matches: Awaited<ReturnType<typeof searchNames>>["matches"],
+): string {
+  return matches.length
+    ? matches
+        .map(
+          (match) =>
+            `${printable(match.alias ?? match.swarm)}  ${printable(match.name)}  ${match.targetCid}\n  ipab get ${formatNameReference(match.alias ?? match.swarm, match.name)}`,
+        )
+        .join("\n")
+    : "No matching Names.";
 }
 
 function runTime(value: string, field: "start" | "end"): string {
@@ -1464,17 +1479,7 @@ async function performCli(
               ]
             : registrations;
           const result = await searchNames(context, first!, scope);
-          emit(
-            result,
-            result.matches.length
-              ? result.matches
-                  .map(
-                    (match) =>
-                      `${printable(match.alias ?? match.swarm)}  ${printable(match.name)}  ${match.targetCid}\n  ipab get ${printable(match.reference)}`,
-                  )
-                  .join("\n")
-              : "No matching Names.",
-          );
+          emit(result, formatSearchResults(result.matches));
           break;
         }
         if (parsed.path === "swarm status") {

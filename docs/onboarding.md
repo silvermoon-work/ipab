@@ -131,9 +131,11 @@ share display names.
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well
 as HEAD. `ipab://Work/path` selects the exact case-sensitive local alias;
 `ipab:///path` uses `--swarm` or the saved default. For a cross-device
-reference, copy the URI from `ipab search`. To construct it, percent-encode the
-**entire** configuration URL, then encode each Name segment separately, keeping
-`/` between segments. For example:
+reference, copy the `reference` field from `ipab --json search`. Ordinary search
+text uses local aliases when available, or the full configuration URL otherwise.
+To construct a cross-device URI, percent-encode the **entire** configuration
+URL, then encode each Name segment separately, keeping `/` between segments. For
+example:
 `ipab://https%3A%2F%2Fservice.example%2Fv1%2F1111111111111111%2F2222222222222222/notes/Hello%20World`.
 Do not paste a bare `https://` after `ipab://` or encode a Name separator as
 `%2F`. Unknown aliases can be checked with `ipab swarm list`; for an old Swarm

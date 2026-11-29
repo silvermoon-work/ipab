@@ -97,7 +97,9 @@ ipab get ipab:///apps/hello
 共享名称使用
 `ipab://<本机别名或百分号编码的配置URL>/<path>`；URI 中的 swarm 优先，
 省略时用 `ipab:///<path>`，按 `--swarm 配置URL或别名`、保存的 `swarm.default`
-选择。搜索结果使用稳定配置 URL 的完整 URI，不用本机别名或旧 descriptor CID。
+选择。搜索的普通输出优先使用本机别名 URI；无别名时使用完整配置 URL。
+`ipab --json search` 的 `reference` 始终使用稳定配置 URL，适合跨设备分享，
+不使用本机别名或旧 descriptor CID。
 旧 `name:<path>` 已移除；`IPAB_SWARM` 不再支持，需移除该环境变量并改用
 `--swarm` 或 `swarm use`。
 `get` 省略 `--output`

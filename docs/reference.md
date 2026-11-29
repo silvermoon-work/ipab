@@ -16,7 +16,8 @@ build 使用。
 优先；`ipab:///<path>` 按 `--swarm`、保存的 `swarm.default` 选择。
 `exec`、`open`、`get` 均支持此格式，裸 CID／具名 pin 行为不变。
 旧 `name:<path>` 与 `IPAB_SWARM` 已移除；移除该环境变量，改用
-`--swarm` 或 `ipab swarm use`。可以直接复制 `ipab search` 返回的可分享 URI。
+`--swarm` 或 `ipab swarm use`。`ipab search` 的普通输出优先使用本机别名，
+无别名时使用配置 URL；跨设备分享请复制 `ipab --json search` 中的 `reference`。
 手写时须对整个配置 URL 做百分号编码，不能写成 `ipab://https://…`；
 Name 中的空格、`#` 等按路径段编码，段间保留 `/`，不能用
 `%2F`，不支持 query／fragment。

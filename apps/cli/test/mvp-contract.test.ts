@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parse, help } from "../src/cli.js";
+import { parse, help, formatSearchResults } from "../src/cli.js";
 import { parseNameReference } from "../src/swarm.js";
 import {
   effectiveConfig,
@@ -13,6 +13,27 @@ describe(
   () => {
     const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
     const url = `https://pointer.example/v1/${"a".repeat(16)}/${"b".repeat(16)}`;
+    it("prints local alias commands while preserving cross-device JSON references", () => {
+      const name = "issues/Hello #1!'()";
+      const path = "issues/Hello%20%231%21%27%28%29";
+      const reference = `ipab://${encodeURIComponent(url)}/${path}`;
+      const matches = [
+        { swarm: url, alias: "Work", name, reference, targetCid: cid },
+        { swarm: url, alias: null, name, reference, targetCid: cid },
+      ];
+      const json = JSON.stringify({ matches });
+      expect(formatSearchResults(matches)).toBe(
+        `Work  ${name}  ${cid}\n  ipab get ipab://Work/${path}\n` +
+          `${url}  ${name}  ${cid}\n  ipab get ${reference}`,
+      );
+      expect(JSON.stringify({ matches })).toBe(json);
+      expect(
+        parseNameReference(
+          formatSearchResults(matches.slice(0, 1)).split("ipab get ")[1]!,
+        ),
+      ).toEqual({ swarm: "Work", name });
+      expect(formatSearchResults([])).toBe("No matching Names.");
+    });
     it("parses explicit shared references/raw modes without leaking exec flags to the host", () => {
       expect(
         parse(["--swarm", cid, "exec", "ipab:///apps/hello", "--raw"])

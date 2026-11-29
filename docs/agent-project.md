@@ -66,9 +66,11 @@ bridge 只提供／pin 内容，
 不恢复 Store RPC backend，不管理部署。决定与迁移见
 [mvp-implementation.md](mvp-implementation.md)。
 
-共享 Name 引用使用 `ipab://SWARM_CID_OR_ALIAS/PATH`，authority 保持大小写，
+共享 Name 引用使用
+`ipab://ENCODED_CONFIG_URL_OR_ALIAS/PATH`，authority 保持大小写，
 显式 URI swarm 优先；`ipab:///PATH` 按 `--swarm`、`swarm.default` 选择。
-不再支持 `name:PATH` 或 `IPAB_SWARM`。搜索输出带 canonical swarm CID 和
+不再支持 `name:PATH` 或 `IPAB_SWARM`。搜索普通输出优先使用本机别名，
+无别名时使用完整配置 URL；JSON reference 始终使用稳定配置 URL 和
 按段编码路径的完整 URI，不使用本机别名生成跨设备引用。
 
 本仓库是 IPAB（InterPlanetary Artifact Bundle）的独立工程 workspace。

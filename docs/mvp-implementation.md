@@ -260,15 +260,20 @@ matches is success (exit 0) and does not refresh valid caches. Any unavailable
 swarm fails the entire search (exit 1), rather than outputting an incomplete
 success. Invalid queries/options exit 2.
 
+Text output uses `ipab://ALIAS/ENCODED_PATH` when a local alias is available,
+falling back to the full configuration-URL URI. Aliases are local and
+case-sensitive; use JSON references for cross-device sharing.
+
 JSON stdout is `{matches,swarms}`. Each match has `swarm`, nullable `alias`,
-`name`, `reference` (`ipab://SWARM_CID/ENCODED_PATH`) and `targetCid`, the
-direct Name target, not an expanded Artifact payload CID. Each searched swarm
-reports `cid`, `source` (`cache` or `network`), `root`, `revision` and RFC3339
-`verifiedAt`. Results sort by canonical swarm CID and Name; same Names in
-different swarms remain distinct. References contain canonical swarm CIDs rather
-than local aliases, so they can be passed directly to `get`, `exec` or `open` on
-another authorized device without a separate swarm flag. Progress/errors use
-stderr. Search never downloads every Artifact or its payload just to list names.
+`name`, `reference` (`ipab://ENCODED_CONFIG_URL/ENCODED_PATH`) and `targetCid`,
+the direct Name target, not an expanded Artifact payload CID. Each searched
+swarm reports `configUrl`, `source` (`cache` or `network`), `root`, `valueCid`
+and RFC3339 `verifiedAt`. Results sort by configuration URL and Name; same Names
+in different swarms remain distinct. JSON references contain full configuration
+URLs rather than local aliases, so they can be passed directly to `get`, `exec`
+or `open` on another authorized device without a separate swarm flag.
+Progress/errors use stderr. Search never downloads every Artifact or its payload
+just to list names.
 
 Swarm flows require a prepared private Kubo network. `store.gateway` stays
 read-only; it does not upload. `swarm.provider` (default local port 5001) is an

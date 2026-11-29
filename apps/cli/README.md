@@ -51,10 +51,11 @@ exists.
 
 Shared references use `ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH`; `ipab:///PATH`
 selects `--swarm` or the saved `swarm.default`, in that order. URI swarm
-authorities take precedence and local aliases are case-sensitive. Search emits
-full configuration-URL-based URIs for sharing across devices. Legacy `name:PATH`
-references and `IPAB_SWARM` are no longer supported; remove the variable and use
-`--swarm` or `swarm use`.
+authorities take precedence and local aliases are case-sensitive. Search text
+uses local alias URIs when available, falling back to full configuration URLs.
+JSON `reference` fields always use full configuration-URL-based URIs for sharing
+across devices. Legacy `name:PATH` references and `IPAB_SWARM` are no longer
+supported; remove the variable and use `--swarm` or `swarm use`.
 
 Owner uses `swarm update` for organization information and `swarm exclude` /
 `swarm resume` for irreversible, resumable member removal. Members change only

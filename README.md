@@ -27,6 +27,11 @@ npm install --global @ipab/cli@0.1.0-rc.3
 `0.1.0-rc.3` 包含拆分的 Bundle 类型协议、
 自动 Swarm 接入、临时目录导出与内置 IPAB Skill。
 
+正在准备 Bundle、Builder、CLI 的 `0.1.0-rc.4`，尚未发布：
+包含短 Scope ID 协议、共享状态与 `--local` 本机诊断分离、ACL 批量校验、
+并行成员资料读取，以及 Windows 节点监听地址配置以避免防火墙弹窗。
+Store 保持 `0.1.0-rc.2`，Web App 保持 `0.1.0-rc.1`。
+
 使用当前源码：
 请先安装 Git、[指定版本的 Node](.node-version) 和
 [packageManager 指定版本的 pnpm](package.json)，然后执行：

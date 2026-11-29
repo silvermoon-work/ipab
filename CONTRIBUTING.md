@@ -232,6 +232,11 @@ Trusted Publisher 的约定为 `silvermoon-work/ipab`、
 包的准确版本，因此必须逐包确认内部依赖可用后再发布下一包。
 候选版本变更不是发布授权；确认最终 commit 后逐包批准 tag。
 
+下一候选版本为 Bundle、Builder、CLI 的 `0.1.0-rc.4`，尚未发布。
+Bundle 提供短 Scope ID 协议；Builder 重新绑定新版 Bundle，CLI 包含共享状态
+查询优化和 Windows 节点监听配置。仍复用 Store rc.2、Web App rc.1。
+先验证准确版本提交，再按 Bundle → Builder → CLI 逐包确认并发布。
+
 发布 workflow 用 `publish-gate target --json` 选择唯一包，构建并 lint 所选包及
 构建依赖，然后使用 native pnpm 在包目录执行 `publish --no-git-checks`。
 pnpm 负责 workspace/catalog 转换和打包；不发布 tarball、不跳过生命周期。

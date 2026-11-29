@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { generateKeyPair, type KeyPair } from "@ipab/bundle/pointer/crypto";
 import { uniqueId } from "@ipab/bundle/pointer/scope";
+import { advertisedIps } from "../src/kubo-peers.js";
 import type * as IdentityModule from "../src/identity.js";
 import type * as ChildModule from "node:child_process";
 import {
@@ -493,7 +494,7 @@ describe(
       ).rejects.toThrow("mismatch");
     });
     it("rejects invalid PSKs, foreign API identities and authorization failures before controlling a node", async () => {
-      await expect(startNode(root, scope, "bad", 1, [])).rejects.toThrow(
+      await expect(startNode(root, scope, "bad", 1)).rejects.toThrow(
         "Swarm key",
       );
       ports.started = true;
@@ -504,29 +505,29 @@ describe(
       ]) {
         ports.fetch.mockResolvedValueOnce(response);
         await expect(
-          startNode(root, scope, "a".repeat(64), 1, []),
+          startNode(root, scope, "a".repeat(64), 1),
         ).rejects.toThrow();
         expect(ports.spawn).not.toHaveBeenCalled();
       }
     });
     it("starts only its owned repo, reuses an approved epoch and rejects changed PSK files", async () => {
-      const started = await startNode(root, scope, "a".repeat(64), 1, []);
+      const started = await startNode(root, scope, "a".repeat(64), 1);
       expect(ports.spawn).toHaveBeenCalledOnce();
       expect((ports.spawn.mock.calls[0] as unknown[])[1]).toEqual([
         "daemon",
         "--enable-gc=false",
         "--migrate=false",
       ]);
-      await startNode(root, scope, "a".repeat(64), 1, []);
+      await startNode(root, scope, "a".repeat(64), 1);
       expect(ports.spawn).toHaveBeenCalledOnce();
       await writeFile(join(started.repo, "swarm.key"), "tampered");
-      await expect(
-        startNode(root, scope, "a".repeat(64), 1, []),
-      ).rejects.toThrow("approved epoch");
+      await expect(startNode(root, scope, "a".repeat(64), 1)).rejects.toThrow(
+        "approved epoch",
+      );
     });
     it("stops and waits for its old owned PID before switching epochs, and reports a node that refuses to stop", async () => {
-      const started = await startNode(root, scope, "a".repeat(64), 1, []);
-      await startNode(root, scope, "b".repeat(64), 2, []);
+      const started = await startNode(root, scope, "a".repeat(64), 1);
+      await startNode(root, scope, "b".repeat(64), 2);
       expect(ports.spawn).toHaveBeenCalledTimes(2);
       await stopNode(started);
       expect(ports.alive).toBe(false);
@@ -547,50 +548,154 @@ describe(
     });
     it("cleans a spawned process if readiness or spawn fails instead of leaving an untracked background daemon", async () => {
       ports.spawnError = true;
-      const result = startNode(root, scope, "a".repeat(64), 1, []).catch(
+      const result = startNode(root, scope, "a".repeat(64), 1).catch(
         (cause: unknown) => cause,
       );
       expect(await result).toBeInstanceOf(Error);
       expect(ports.alive).toBe(false);
     });
-    it("tries another address for a PeerID and reports failed/offline dial diagnostics", async () => {
-      ports.started = true;
-      const original = ports.fetch.getMockImplementation()!;
-      ports.fetch.mockImplementation((input, init) =>
-        urlOf(input).includes("/swarm/connect")
-          ? Promise.resolve(
-              Response.json({ Message: "unreachable" }, { status: 500 }),
-            )
-          : original(input, init),
+    it("advertises routed LAN/VPN interfaces, never an internal or known bridge, and deduplicates before capping", () => {
+      const item = (address: string, internal = false) => ({
+        family: "IPv4",
+        address,
+        internal,
+      });
+      const interfaces = {
+        docker0: [item("172.17.0.1")],
+        "br-deadbeef": [item("172.18.0.1")],
+        "vEthernet (WSL)": [item("172.19.0.1")],
+        lo: [item("10.0.0.5", true), item("127.0.0.1")],
+        eth0: Array.from({ length: 17 }, () => item("172.17.1.1")),
+        tailscale0: [item("100.64.1.2")],
+      };
+      expect(advertisedIps("lan", interfaces)).toEqual([
+        "172.17.1.1",
+        "100.64.1.2",
+      ]);
+      expect(advertisedIps("lan", { lo: interfaces.lo })).toEqual([]);
+      expect(advertisedIps("loopback", interfaces)).toEqual(["127.0.0.1"]);
+    });
+    const address = (peer: string, ip = "10.0.0.1") =>
+      `/ip4/${ip}/tcp/4001/p2p/${peer}`;
+    it("completes local hits without dialing and a remote miss in 100ms despite dead addresses and a connected non-provider", async () => {
+      const source = kuboSource(await node(), [
+        address("Offline"),
+        address("Empty"),
+        address("Provider"),
+        address("Provider", "10.0.0.2"),
+      ]);
+      ports.fetch.mockResolvedValueOnce(new Response("local"));
+      await expect(source.block.get("local")).resolves.toEqual(
+        new TextEncoder().encode("local"),
       );
-      const messages: string[] = [];
-      await startNode(
-        root,
-        scope,
-        "a".repeat(64),
-        1,
-        ["/ip4/10.0.0.1/tcp/4001/p2p/Other"],
-        (text) => {
-          messages.push(text);
-        },
+      expect(
+        ports.fetch.mock.calls.filter(([url]) =>
+          urlOf(url).includes("swarm/connect"),
+        ),
+      ).toHaveLength(0);
+      vi.useFakeTimers();
+      const aborted: string[] = [];
+      let provider = false,
+        reads = 0;
+      ports.fetch.mockImplementation((url, init) => {
+        const target = new URL(urlOf(url)).searchParams.get("arg")!;
+        if (target === "missing") {
+          reads++;
+          return Promise.resolve(
+            provider
+              ? new Response("block")
+              : new Response(null, { status: 500 }),
+          );
+        }
+        return new Promise((resolve, reject) => {
+          if (target === address("Provider") || target === address("Empty"))
+            setTimeout(
+              () => {
+                provider ||= target === address("Provider");
+                resolve(Response.json({}));
+              },
+              target === address("Empty") ? 10 : 100,
+            );
+          else
+            init!.signal!.addEventListener(
+              "abort",
+              () => {
+                aborted.push(target);
+                reject(new Error("cancelled"));
+              },
+              { once: true },
+            );
+        });
+      });
+      const result = source.block.get("missing");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await result).toEqual(new TextEncoder().encode("block"));
+      expect(reads).toBe(3);
+      expect(aborted.sort()).toEqual(
+        [address("Offline"), address("Provider", "10.0.0.2")].sort(),
       );
-      expect(messages.join()).toContain("unreachable");
-      ports.fetch.mockImplementation((input, init) =>
-        urlOf(input).includes("/swarm/connect")
-          ? Promise.reject(new TypeError("offline"))
-          : original(input, init),
+    });
+    it("summarizes repeated offline peers once, with per-address output only on request", async () => {
+      const prepared = await node(),
+        diagnostic = vi.fn();
+      ports.fetch.mockImplementation(() =>
+        Promise.resolve(new Response(null, { status: 500 })),
       );
-      await startNode(
-        root,
-        scope,
-        "a".repeat(64),
-        1,
-        ["/ip4/10.0.0.2/tcp/4001/p2p/Other"],
-        (text) => {
-          messages.push(text);
-        },
-      );
-      expect(messages.join()).toContain("offline");
+      const candidates = [
+        address("Offline"),
+        address("Offline"),
+        address("Offline", "10.0.0.2"),
+      ];
+      await expect(
+        kuboSource(prepared, candidates, diagnostic).block.get("missing"),
+      ).rejects.toThrow("unavailable");
+      expect(diagnostic).toHaveBeenCalledOnce();
+      expect(diagnostic.mock.calls[0]?.[0]).toContain("0/1");
+      expect(
+        ports.fetch.mock.calls.filter(([url]) =>
+          urlOf(url).includes("swarm/connect"),
+        ),
+      ).toHaveLength(2);
+      diagnostic.mockClear();
+      await expect(
+        kuboSource(prepared, candidates, diagnostic, true).block.get("missing"),
+      ).rejects.toThrow("unavailable");
+      expect(diagnostic).toHaveBeenCalledTimes(3);
+    });
+    it("cancels the pending block and every active peer when the caller leaves or the read expires", async () => {
+      const source = kuboSource(await node(), [address("Offline")]);
+      vi.useFakeTimers();
+      for (const cancel of [true, false]) {
+        const controller = new AbortController();
+        let pending = 0;
+        ports.fetch.mockImplementation(
+          (_url, init) =>
+            new Promise((_resolve, reject) => {
+              pending++;
+              init!.signal!.addEventListener(
+                "abort",
+                () => {
+                  pending--;
+                  reject(new Error("cancelled"));
+                },
+                { once: true },
+              );
+            }),
+        );
+        const result = source.block
+          .get("block", { signal: controller.signal })
+          .catch((cause: unknown) => cause);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(pending).toBe(2);
+        if (cancel) controller.abort(new Error("caller stopped"));
+        else await vi.advanceTimersByTimeAsync(30_000);
+        const cause = await result;
+        expect(cause).toBeInstanceOf(Error);
+        expect((cause as Error).message).toContain(
+          cancel ? "caller stopped" : "timed out",
+        );
+        expect(pending).toBe(0);
+      }
     });
     it("provides a bounded cancellable block port and reports unavailable or oversized block responses", async () => {
       const prepared = await node(),

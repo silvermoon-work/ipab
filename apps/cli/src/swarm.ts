@@ -123,6 +123,7 @@ export interface SwarmContext {
   forceRefresh?: boolean;
   diagnostic?: (text: string) => void;
   node?: KuboNode;
+  sourcePeers?: readonly string[];
   identity?: Identity;
   listen?: ListenMode;
 }
@@ -451,7 +452,7 @@ async function activate(
       identity.publicKey,
     );
   }
-  const addresses = [...config.bootstrap];
+  const addresses: string[] = [];
   const api = client(context, c.service);
   let selfProfile: { profile: Profile; cid: string } | undefined;
   const profiles = await Promise.allSettled(
@@ -471,21 +472,40 @@ async function activate(
     nodeScope(c.service, config.scopeId),
     secret.swarmKey,
     config.epoch,
-    [...new Set(addresses)],
-    context.diagnostic,
     context.listen,
   );
   if (node.peerId !== self.peerId)
     throw new HostError(
       "Approved PeerID differs from this local Request's Kubo identity.",
     );
-  if (context.node?.api !== node.api) {
-    const store = context.store.withLocalSource(kuboSource(node));
+  const peers = [...new Set([...addresses, ...config.bootstrap])];
+  if (
+    context.node?.api !== node.api ||
+    context.sourcePeers?.length !== peers.length ||
+    peers.some((peer, index) => context.sourcePeers?.[index] !== peer)
+  ) {
+    const store = context.store.withLocalSource(
+      kuboSource(
+        node,
+        peers,
+        context.diagnostic,
+        context.env.IPAB_SWARM_DIAL_DEBUG === "1",
+      ),
+    );
     await context.store.close();
     context.store = store;
+    context.sourcePeers = peers;
   }
   context.node = node;
-  if (selfProfile && selfProfile.profile.addresses.length === 0) {
+  if (!node.addresses.length && !selfProfile?.profile.addresses.length)
+    context.diagnostic?.(
+      "No private LAN/VPN IPv4 address to advertise. Connect a routed interface or set your own address with swarm profile --address.",
+    );
+  if (
+    node.addresses.length &&
+    selfProfile &&
+    selfProfile.profile.addresses.length === 0
+  ) {
     const writer = client(
       context,
       c.service,

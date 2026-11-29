@@ -559,9 +559,15 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ).rejects.toThrow("Only");
     const profile = await updateProfile(member, url, {
       name: "Renamed",
-      addresses: [],
+      addresses: [`/ip4/172.20.1.1/tcp/4001/p2p/${member.node!.peerId}`],
     });
     expect(profile.name).toBe("Renamed");
+    await swarmHeader(member, url, true);
+    expect(
+      [...variables.values()].find(
+        (resource) => (resource.value as { name?: string }).name === "Renamed",
+      )?.value,
+    ).toEqual(profile);
     await expect(
       removeMember(owner, url, ports.identities.get("owner")!.publicKey),
     ).rejects.toThrow("Owner removal");

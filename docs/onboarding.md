@@ -98,11 +98,15 @@ PeerID and each full local address on its own line. JSON retains shared fields
 the default query needed private content. The HEAD is the publication root; the
 Content CID identifies the HEAD value. IPv4 TCP LAN/VPN addresses must end in
 the approved PeerID; several addresses still represent one member. Initial
-addresses are detected from private IPv4 interfaces and loopback. Use
-`swarm profile --address` to replace the advertised list where routing needs
-explicit configuration. Address updates do not rebind node identity. Owner alone
-changes organization name/description using `swarm update`. Members may share
-display names.
+addresses come from non-internal private LAN/VPN IPv4 interfaces (including
+CGNAT VPNs), skipping known container bridges. A LAN listener does not advertise
+loopback as a substitute for a missing routed interface. Check
+`swarm status work --local`; use `swarm profile work --address MULTIADDR` to
+replace **your own** stale or manual list with the reachable IP, swarm port and
+approved PeerID. Nonempty profiles and existing bootstrap entries are never
+automatically rewritten. Address updates do not rebind node identity. Owner
+alone changes organization name/description using `swarm update`. Members may
+share display names.
 
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well
 as HEAD. `ipab://Work/path` selects the exact case-sensitive local alias;
@@ -277,6 +281,14 @@ only the verified managed node before replacing its PSK and connections. Store
 remains local; `withLocalSource()` supplies an isolated verified read-through
 block source. Publication explicitly imports/pins CAR roots into the selected
 node before CAS. No Store RPC backend or shared-daemon management is restored.
+
+Node readiness does not await peer dials. On a Store miss the CLI requests the
+block from Kubo first; if needed it dials candidate peers concurrently within
+that read's budget. A connection is not proof of content availability; another
+provider can still supply the block. The CLI cancels unfinished dials when the
+read ends. Failed reads report a peer count; set `IPAB_SWARM_DIAL_DEBUG=1` for
+address-level stderr diagnostics (these contain local network addresses).
+Publishing confirms the local managed node's pin, not a remote replica.
 
 `swarm.listen` (default `lan`) selects the swarm listener binding. `lan` binds
 `0.0.0.0` so other devices dial this node. `loopback` binds `127.0.0.1` and

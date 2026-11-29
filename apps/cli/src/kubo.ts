@@ -17,7 +17,11 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:net";
-import { networkInterfaces } from "node:os";
+import {
+  advertisedIps,
+  BlockUnavailable,
+  readWithPeers,
+} from "./kubo-peers.js";
 import { base58btc } from "multiformats/bases/base58";
 import { boundedText, uniqueId } from "@ipab/bundle/pointer/scope";
 import { protectedPath, protectedPaths, secureNew } from "./identity.js";
@@ -404,21 +408,6 @@ async function prepareWithBinary(
       throw new HostError(
         "Managed node already listens in a different mode; existing repos are not rebound.",
       );
-    const local = Object.values(networkInterfaces())
-      .flatMap((items) => items ?? [])
-      .filter(
-        (item) =>
-          item.family === "IPv4" &&
-          /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(
-            item.address,
-          ),
-      )
-      .map((item) => item.address)
-      .slice(0, 15);
-    // A loopback-only listener is reachable exclusively from this device, so it
-    // advertises just loopback; a LAN listener advertises its private IPv4 IPs.
-    const reachable =
-      record.listen === "loopback" ? ["127.0.0.1"] : [...local, "127.0.0.1"];
     return {
       repo,
       peerId: record.peerId,
@@ -426,7 +415,7 @@ async function prepareWithBinary(
       gateway: `http://127.0.0.1:${record.gateway}`,
       auth: record.auth,
       ...(record.pid !== undefined ? { pid: record.pid } : {}),
-      addresses: [...new Set(reachable)].map(
+      addresses: advertisedIps(record.listen).map(
         (ip) => `/ip4/${ip}/tcp/${record.swarm}/p2p/${record.peerId}`,
       ),
     };
@@ -539,8 +528,6 @@ export async function startNode(
   scope: string,
   key: string,
   epoch: number,
-  addresses: readonly string[],
-  diagnostic?: (text: string) => void,
   listen: ListenMode = "lan",
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
@@ -622,50 +609,6 @@ export async function startNode(
     }
     record.epoch = epoch;
     await writePrivate(directory, "node.json", record);
-    const groups = new Map<string, string[]>();
-    for (const address of addresses) {
-      validateAddress(address);
-      const target = address.split("/").at(-1)!;
-      if (target === node.peerId) continue;
-      const group = groups.get(target) ?? [];
-      if (group.length < 16 && !group.includes(address)) group.push(address);
-      groups.set(target, group);
-    }
-    const budget = AbortSignal.timeout(10_000);
-    await Promise.all(
-      [...groups.values()].map(async (group) => {
-        const connected = new AbortController();
-        await Promise.all(
-          group.map(async (address) => {
-            try {
-              const response = await rpc(
-                node,
-                `swarm/connect?arg=${encodeURIComponent(address)}`,
-                AbortSignal.any([budget, connected.signal]),
-              );
-              const ok = response.ok;
-              if (!ok) {
-                const reason = JSON.parse(await boundedText(response)) as {
-                  Message?: string;
-                };
-                diagnostic?.(
-                  `Swarm peer dial failed at ${address}: ${reason.Message?.slice(0, 512) ?? `HTTP ${response.status}`}`,
-                );
-              }
-              await response.body?.cancel();
-              if (ok) connected.abort();
-            } catch (cause) {
-              if (!connected.signal.aborted)
-                diagnostic?.(
-                  `Swarm peer dial unavailable at ${address}: ${cause instanceof Error ? cause.message : "network error"}`,
-                );
-              // An offline address must not hide a reachable address of the same PeerID.
-              // Content reads still report actual network failure, not authorization failure.
-            }
-          }),
-        );
-      }),
-    );
     return node;
   });
 }
@@ -684,48 +627,88 @@ export function validateAddress(address: string, expectedPeer?: string): void {
       "LAN/VPN profile requires IPv4 TCP multiaddr bound to its PeerID.",
     );
 }
-export function kuboSource(node: KuboNode) {
+export function kuboSource(
+  node: KuboNode,
+  addresses: readonly string[] = [],
+  diagnostic?: (line: string) => void,
+  detailed = false,
+) {
+  const groups = new Map<string, string[]>();
+  for (const address of new Set(addresses)) {
+    validateAddress(address);
+    const target = address.split("/").at(-1)!;
+    if (target === node.peerId) continue;
+    const group = groups.get(target) ?? [];
+    if (group.length < 16) group.push(address);
+    groups.set(target, group);
+  }
+  const connect = async (address: string, signal: AbortSignal) => {
+    const response = await rpc(
+      node,
+      `swarm/connect?arg=${encodeURIComponent(address)}`,
+      signal,
+    );
+    try {
+      if (!response.ok) throw new HostError(`HTTP ${response.status}`);
+      // swarm/connect may stream the result. Do not treat headers alone as success.
+      await boundedText(response);
+    } finally {
+      await response.body?.cancel();
+    }
+  };
   return {
     block: {
       async get(
         cid: string,
         options: { signal?: AbortSignal } = {},
       ): Promise<Uint8Array> {
-        const response = await rpc(
-          node,
-          `block/get?arg=${encodeURIComponent(cid)}`,
-          options.signal,
-          30_000,
-        );
-        if (!response.ok || !response.body)
-          throw new HostError(
-            `Swarm block unavailable (HTTP ${response.status}).`,
-          );
-        const stream: ReadableStream<Uint8Array> = response.body;
-        const reader = stream.getReader();
-        const chunks: Uint8Array[] = [];
-        let size = 0;
-        try {
-          for (;;) {
-            const part = await reader.read();
-            if (part.done) break;
-            size += part.value.length;
-            if (size > 2 * 1024 * 1024) {
-              await reader.cancel();
-              throw new HostError("Kubo block exceeds limit.");
+        return readWithPeers(
+          groups,
+          async (signal) => {
+            const response = await rpc(
+              node,
+              `block/get?arg=${encodeURIComponent(cid)}`,
+              signal,
+              30_000,
+            );
+            if (!response.ok || !response.body) {
+              await response.body?.cancel();
+              const error = `Swarm block unavailable (HTTP ${response.status}).`;
+              if ([404, 500].includes(response.status))
+                throw new BlockUnavailable(error);
+              throw new HostError(error);
             }
-            chunks.push(part.value);
-          }
-        } finally {
-          reader.releaseLock();
-        }
-        const bytes = new Uint8Array(size);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.length;
-        }
-        return bytes;
+            const stream: ReadableStream<Uint8Array> = response.body;
+            const reader = stream.getReader();
+            const chunks: Uint8Array[] = [];
+            let size = 0;
+            try {
+              for (;;) {
+                const part = await reader.read();
+                if (part.done) break;
+                size += part.value.length;
+                if (size > 2 * 1024 * 1024) {
+                  await reader.cancel();
+                  throw new HostError("Kubo block exceeds limit.");
+                }
+                chunks.push(part.value);
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            const bytes = new Uint8Array(size);
+            let offset = 0;
+            for (const chunk of chunks) {
+              bytes.set(chunk, offset);
+              offset += chunk.length;
+            }
+            return bytes;
+          },
+          connect,
+          options.signal,
+          diagnostic,
+          detailed,
+        );
       },
     },
   };

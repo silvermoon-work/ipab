@@ -59,18 +59,26 @@ import { readSecretStream } from "./config-secret.js";
 
 export interface IO {
   out(text: string): void;
-  err(text: string): void;
+  err(text: string, progress?: boolean): void;
   tty: boolean;
   columns?(): number | undefined;
   confirm(text: string): Promise<boolean>;
   readSecret?(): Promise<string>;
 }
+let progressLine = false;
 export const processIO: IO = {
   out(text) {
     process.stdout.write(`${text}\n`);
   },
-  err(text) {
-    process.stderr.write(`${text}\n`);
+  err(text, progress = false) {
+    if (progress && process.stderr.isTTY) {
+      const width = Math.max(0, process.stderr.columns - 1);
+      process.stderr.write(`\r\x1b[2K${text.slice(0, width)}`);
+      progressLine = true;
+    } else {
+      process.stderr.write(`${progressLine ? "\n" : ""}${text}\n`);
+      progressLine = false;
+    }
   },
   tty: Boolean(process.stdin.isTTY && process.stderr.isTTY),
   columns() {
@@ -1184,16 +1192,34 @@ async function performCli(
         throw new HostError(
           "Setup requires explicit --yes or interactive confirmation.",
         );
-      const result = await setupDevice(
-        stateLocation(parsed.flags, env).path,
-        env,
-      );
-      io.out(
-        parsed.flags.json
-          ? JSON.stringify(result)
-          : `Kubo ${result.kuboVersion}: ${result.binary}\nAccount fingerprint: ${result.fingerprint}\nReady. Nodes start only when a Swarm is used.`,
-      );
-      return 0;
+      const controller = new AbortController();
+      const interrupt = () => {
+        controller.abort(new HostError("Setup interrupted.", 130, "ABORTED"));
+      };
+      const terminate = () => {
+        controller.abort(new HostError("Setup terminated.", 143, "ABORTED"));
+      };
+      process.once("SIGINT", interrupt);
+      process.once("SIGTERM", terminate);
+      try {
+        const result = await setupDevice(
+          stateLocation(parsed.flags, env).path,
+          env,
+          (text, progress) => {
+            io.err(text, progress);
+          },
+          controller.signal,
+        );
+        io.out(
+          parsed.flags.json
+            ? JSON.stringify(result)
+            : `Kubo ${result.kuboVersion}: ${result.binary}\nAccount fingerprint: ${result.fingerprint}\nReady. Nodes start only when a Swarm is used.`,
+        );
+        return 0;
+      } finally {
+        process.removeListener("SIGINT", interrupt);
+        process.removeListener("SIGTERM", terminate);
+      }
     }
     const builtins = await builtinContent();
     state = new State(stateLocation(parsed.flags, env).path, builtins.pins);

@@ -120,145 +120,212 @@ function nodeRecord(value: unknown, scope: string): NodeRecord {
     ...(listen !== undefined ? { listen } : {}),
   };
 }
-export async function kuboBinary(stateDir: string): Promise<string> {
+export async function kuboBinary(
+  stateDir: string,
+  diagnostic?: (text: string, progress?: boolean) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
   const directory = await privateDirectory(stateDir, "kubo-bin");
-  return withPrivateLock(directory, async () => {
-    const executable = join(
-      directory,
-      process.platform === "win32" ? "ipfs.exe" : "ipfs",
-    );
-    const installed = await readPrivate<Installation>(
-      directory,
-      "installation.json",
-      [{ path: executable }],
-    );
-    if (installed) {
-      if (
-        installed.version !== KUBO_VERSION ||
-        installed.hash !== hash(await readFile(executable))
-      )
-        throw new HostError(
-          "Kubo installation integrity mismatch; do not use this binary.",
-        );
-      return executable;
-    }
-    const platforms: Partial<Record<NodeJS.Platform, string>> = {
-      win32: "windows",
-      darwin: "darwin",
-      linux: "linux",
-    };
-    const platform = platforms[process.platform];
-    if (!platform || !["x64", "arm64"].includes(process.arch))
-      throw new HostError("Unsupported Kubo platform.");
-    const arch = process.arch === "x64" ? "amd64" : "arm64";
-    const filename = `kubo_v${KUBO_VERSION}_${platform}-${arch}.${platform === "windows" ? "zip" : "tar.gz"}`;
-    // Official release metadata supplies the immutable archive digest; HTTPS is the trust boundary.
-    const release = await fetch(
-      `https://api.github.com/repos/ipfs/kubo/releases/tags/v${KUBO_VERSION}`,
-      {
-        redirect: "error",
-        signal: AbortSignal.timeout(30_000),
-        headers: { accept: "application/vnd.github+json" },
-      },
-    );
-    if (!release.ok)
-      throw new HostError(
-        `Could not verify official Kubo release (HTTP ${release.status}).`,
-      );
-    const metadata = JSON.parse(await boundedText(release)) as {
-      draft: boolean;
-      prerelease: boolean;
-      assets: { name: string; digest: string; browser_download_url: string }[];
-    };
-    const asset = metadata.assets.find((item) => item.name === filename);
-    if (
-      metadata.draft ||
-      metadata.prerelease ||
-      !asset ||
-      !/^sha256:[a-f0-9]{64}$/.test(asset.digest) ||
-      asset.browser_download_url !==
-        `https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${filename}`
-    )
-      throw new HostError("Official stable Kubo archive/digest unavailable.");
-    const archive = join(
-      directory,
-      `${uniqueId()}.${platform === "windows" ? "zip" : "tar.gz"}`,
-    );
-    const stage = await privateDirectory(directory, `extract-${uniqueId()}`);
-    try {
-      const response = await fetch(asset.browser_download_url, {
-        signal: AbortSignal.timeout(180_000),
-      });
-      if (!response.ok || !response.body)
-        throw new HostError("Kubo download failed.");
-      const handle = await open(archive, "wx", 0o600);
-      let total = 0;
-      const digest = createHash("sha256");
-      try {
-        await secureNew(archive);
-        const stream: ReadableStream<Uint8Array> = response.body;
-        for await (const chunk of stream) {
-          total += chunk.length;
-          if (total > 150 * 1024 * 1024)
-            throw new HostError("Kubo archive exceeds limit.");
-          digest.update(chunk);
-          await handle.write(chunk);
-        }
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      if (`sha256:${digest.digest("hex")}` !== asset.digest)
-        throw new HostError("Kubo archive checksum mismatch.");
-      const listing = await run("tar", ["-tf", archive], {
-        timeout: 30_000,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-      });
-      if (
-        listing.stdout
-          .split(/\r?\n/)
-          .filter(Boolean)
-          .some(
-            (path) =>
-              !/^kubo\/[A-Za-z0-9._/-]+$/.test(path) ||
-              path.split("/").includes(".."),
-          )
-      )
-        throw new HostError("Unsafe Kubo archive layout.");
-      await run("tar", ["-xf", archive, "-C", stage], {
-        timeout: 30_000,
-        windowsHide: true,
-      });
-      const extracted = join(
-        stage,
-        "kubo",
+  diagnostic?.(
+    "Checking the Kubo installation (local lock wait: up to 30s)...",
+  );
+  return withPrivateLock(
+    directory,
+    async () => {
+      const executable = join(
+        directory,
         process.platform === "win32" ? "ipfs.exe" : "ipfs",
       );
+      const installed = await readPrivate<Installation>(
+        directory,
+        "installation.json",
+        [{ path: executable }],
+      );
+      if (installed) {
+        diagnostic?.(`Verifying installed Kubo ${KUBO_VERSION}...`);
+        if (
+          installed.version !== KUBO_VERSION ||
+          installed.hash !== hash(await readFile(executable))
+        )
+          throw new HostError(
+            "Kubo installation integrity mismatch; do not use this binary.",
+          );
+        return executable;
+      }
+      const platforms: Partial<Record<NodeJS.Platform, string>> = {
+        win32: "windows",
+        darwin: "darwin",
+        linux: "linux",
+      };
+      const platform = platforms[process.platform];
+      if (!platform || !["x64", "arm64"].includes(process.arch))
+        throw new HostError("Unsupported Kubo platform.");
+      const arch = process.arch === "x64" ? "amd64" : "arm64";
+      const filename = `kubo_v${KUBO_VERSION}_${platform}-${arch}.${platform === "windows" ? "zip" : "tar.gz"}`;
+      diagnostic?.(
+        `Checking official Kubo ${KUBO_VERSION} release (timeout: 30s)...`,
+      );
+      // Official release metadata supplies the immutable archive digest; HTTPS is the trust boundary.
+      const release = await fetch(
+        `https://api.github.com/repos/ipfs/kubo/releases/tags/v${KUBO_VERSION}`,
+        {
+          redirect: "error",
+          signal: signal
+            ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+            : AbortSignal.timeout(30_000),
+          headers: { accept: "application/vnd.github+json" },
+        },
+      );
+      if (!release.ok)
+        throw new HostError(
+          `Could not verify official Kubo release (HTTP ${release.status}).`,
+        );
+      const metadata = JSON.parse(await boundedText(release)) as {
+        draft: boolean;
+        prerelease: boolean;
+        assets: {
+          name: string;
+          digest: string;
+          size: number;
+          browser_download_url: string;
+        }[];
+      };
+      const asset = metadata.assets.find((item) => item.name === filename);
       if (
-        !(await lstat(extracted)).isFile() ||
-        (await lstat(extracted)).isSymbolicLink()
+        metadata.draft ||
+        metadata.prerelease ||
+        !asset ||
+        !/^sha256:[a-f0-9]{64}$/.test(asset.digest) ||
+        !Number.isSafeInteger(asset.size) ||
+        asset.size <= 0 ||
+        asset.size > 150 * 1024 * 1024 ||
+        asset.browser_download_url !==
+          `https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${filename}`
       )
-        throw new HostError("Invalid Kubo executable.");
-      await secureNew(extracted);
-      if (process.platform !== "win32") await chmod(extracted, 0o700);
-      const version = await run(extracted, ["version", "--number"], {
-        timeout: 10_000,
-        windowsHide: true,
-      });
-      if (version.stdout.trim() !== KUBO_VERSION)
-        throw new HostError("Kubo executable version mismatch.");
-      await rename(extracted, executable);
-      await writePrivate(directory, "installation.json", {
-        version: KUBO_VERSION,
-        hash: hash(await readFile(executable)),
-      });
-      return executable;
-    } finally {
-      await rm(stage, { recursive: true, force: true });
-      await rm(archive, { force: true });
-    }
-  });
+        throw new HostError(
+          "Official stable Kubo archive/digest/size unavailable.",
+        );
+      const totalMiB = (asset.size / (1024 * 1024)).toFixed(1);
+      const archive = join(
+        directory,
+        `${uniqueId()}.${platform === "windows" ? "zip" : "tar.gz"}`,
+      );
+      const stage = await privateDirectory(directory, `extract-${uniqueId()}`);
+      const controller = new AbortController();
+      const downloadSignal = signal
+        ? AbortSignal.any([signal, controller.signal])
+        : controller.signal;
+      let total = 0;
+      let receivedAt = Date.now();
+      let startedAt: number | undefined;
+      let progress: ReturnType<typeof setInterval> | undefined;
+      try {
+        diagnostic?.(
+          `Downloading ${filename} from GitHub (${totalMiB} MiB)...`,
+        );
+        if (diagnostic)
+          progress = setInterval(() => {
+            try {
+              const now = Date.now();
+              const idle = Math.floor((now - receivedAt) / 1000);
+              const waiting =
+                idle >= 5
+                  ? `; waiting for data (${idle}s without new data)`
+                  : "";
+              const elapsed =
+                startedAt === undefined ? 0 : (now - startedAt) / 1000;
+              let eta = idle >= 5 ? "unavailable" : "estimating";
+              if (total > 0 && elapsed > 0 && idle < 5) {
+                const seconds = Math.ceil(
+                  (Math.max(0, asset.size - total) * elapsed) / total,
+                );
+                eta = `~${seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`}`;
+              }
+              diagnostic(
+                `Kubo: ${(total / (1024 * 1024)).toFixed(1)}/${totalMiB} MiB (${((total * 100) / asset.size).toFixed(1)}%); ETA ${eta}${waiting}`,
+                true,
+              );
+            } catch (cause) {
+              controller.abort(cause);
+            }
+          }, 5_000);
+        const response = await fetch(asset.browser_download_url, {
+          signal: downloadSignal,
+        });
+        if (!response.ok || !response.body)
+          throw new HostError("Kubo download failed.");
+        startedAt = Date.now();
+        const handle = await open(archive, "wx", 0o600);
+        const digest = createHash("sha256");
+        try {
+          await secureNew(archive);
+          const stream: ReadableStream<Uint8Array> = response.body;
+          for await (const chunk of stream) {
+            downloadSignal.throwIfAborted();
+            total += chunk.length;
+            if (total > 150 * 1024 * 1024)
+              throw new HostError("Kubo archive exceeds limit.");
+            digest.update(chunk);
+            await handle.write(chunk);
+            receivedAt = Date.now();
+          }
+          downloadSignal.throwIfAborted();
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        clearInterval(progress);
+        diagnostic?.(
+          `Kubo download complete: ${(total / (1024 * 1024)).toFixed(1)} MiB. Verifying checksum...`,
+        );
+        if (`sha256:${digest.digest("hex")}` !== asset.digest)
+          throw new HostError("Kubo archive checksum mismatch.");
+        if (total !== asset.size)
+          throw new HostError("Kubo archive size mismatch.");
+        diagnostic?.("Extracting and verifying the Kubo executable...");
+        downloadSignal.throwIfAborted();
+        await run("tar", ["-xf", archive, "-C", stage], {
+          timeout: 30_000,
+          windowsHide: true,
+        });
+        downloadSignal.throwIfAborted();
+        const extracted = join(
+          stage,
+          "kubo",
+          process.platform === "win32" ? "ipfs.exe" : "ipfs",
+        );
+        if (
+          !(await lstat(extracted)).isFile() ||
+          (await lstat(extracted)).isSymbolicLink()
+        )
+          throw new HostError("Invalid Kubo executable.");
+        await secureNew(extracted);
+        if (process.platform !== "win32") await chmod(extracted, 0o700);
+        const version = await run(extracted, ["version", "--number"], {
+          timeout: 10_000,
+          windowsHide: true,
+        });
+        if (version.stdout.trim() !== KUBO_VERSION)
+          throw new HostError("Kubo executable version mismatch.");
+        downloadSignal.throwIfAborted();
+        await rename(extracted, executable);
+        await writePrivate(directory, "installation.json", {
+          version: KUBO_VERSION,
+          hash: hash(await readFile(executable)),
+        });
+        return executable;
+      } catch (cause) {
+        downloadSignal.throwIfAborted();
+        throw cause;
+      } finally {
+        clearInterval(progress);
+        await rm(stage, { recursive: true, force: true });
+        await rm(archive, { force: true });
+      }
+    },
+    signal,
+  );
 }
 async function freePort(): Promise<number> {
   const server = createServer();

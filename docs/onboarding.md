@@ -16,6 +16,22 @@ ipab setup --yes
 Setup verifies/installs the shared Kubo program and initializes or validates the
 protected HOME identity. Repeating it preserves both. It does not create a Swarm
 repo, contact/start existing daemons, deploy services or install login startup.
+The archive is trusted only after its official release URL and SHA-256 digest
+are verified. Setup then extracts it directly, without a custom archive-layout
+whitelist, and verifies the installed executable and exact Kubo version. Setup
+reports installation stages and download progress on stderr, including with
+`--yes` or `--json`; stdout retains only the final result. The local
+installation lock wait and release metadata request each have a 30-second limit.
+The GitHub archive download has no fixed total timeout: every five seconds
+stderr reports received/total MiB, percentage and estimated remaining time. The
+total comes from official GitHub release metadata; ETA uses average transfer
+speed since the response arrived and is unavailable before data or during a
+stall. TTY stderr updates one line in place; redirected output retains ordinary
+lines without terminal control codes, and JSON stdout remains unchanged. After
+at least five seconds without new data, it also reports the wait duration,
+including while waiting for the server or a stalled transfer. Press Ctrl+C to
+cancel. Cancellation removes temporary archive/extraction files and releases the
+local installation lock before returning exit code 130; SIGTERM returns 143.
 
 Owner configures an HTTPS Scope service and its origin-bound creation API key:
 

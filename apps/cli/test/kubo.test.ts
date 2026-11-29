@@ -192,10 +192,7 @@ describe(
           );
         }
         return {
-          stdout:
-            args[0] === "-tf"
-              ? "kubo/ipfs.exe\nkubo/LICENSE\n"
-              : KUBO_VERSION + "\n",
+          stdout: KUBO_VERSION + "\n",
           stderr: "",
         };
       });
@@ -223,6 +220,7 @@ describe(
                   {
                     name: filename,
                     digest: `sha256:${digest(archive)}`,
+                    size: archive.length,
                     browser_download_url: `https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${filename}`,
                   },
                 ],
@@ -258,6 +256,7 @@ describe(
     });
     afterEach(async () => {
       vi.useRealTimers();
+      vi.restoreAllMocks();
       vi.unstubAllGlobals();
       await rm(root, { recursive: true, force: true });
     });
@@ -322,8 +321,14 @@ describe(
       await expect(node()).rejects.toMatchObject({ code: "ENOENT" });
       expect(ports.fetch).not.toHaveBeenCalled();
     });
-    it("installs only a stable officially named digest-verified archive and protects extraction", async () => {
+    it("extracts a digest-verified official release without a separate archive layout whitelist", async () => {
       await fresh();
+      const runner = ports.run.getMockImplementation()!;
+      ports.run.mockImplementation((file, args, options) => {
+        if (args[0] === "-tf")
+          throw new Error("Archive layout inspection is not required.");
+        return runner(file, args, options);
+      });
       expect(await kuboBinary(root)).toBe(executable);
       expect(
         (await readdir(join(root, "kubo-bin"))).some((name) =>
@@ -334,6 +339,173 @@ describe(
       await fresh();
       expect(await kuboBinary(root)).toBe(join(root, "kubo-bin", "ipfs"));
     });
+    it("reports stalled download progress every five seconds without a total deadline and verifies before extracting", async () => {
+      await fresh();
+      const original = ports.fetch.getMockImplementation()!;
+      const chunk = new Uint8Array(1024 * 1024);
+      const archive = Buffer.concat([chunk, chunk]);
+      let resume: ((response: Response) => void) | undefined;
+      let announce: () => void;
+      const ready = new Promise<void>((resolveReady) => {
+        announce = resolveReady;
+      });
+      ports.fetch.mockImplementation(async (input, init) => {
+        if (urlOf(input).includes("/releases/tags/")) {
+          const response = await original(input, init);
+          const metadata = (await response.json()) as {
+            assets: { digest: string; size: number }[];
+          };
+          metadata.assets[0]!.digest = `sha256:${digest(archive)}`;
+          metadata.assets[0]!.size = archive.length;
+          return Response.json(metadata);
+        }
+        return new Promise<Response>((resolveResponse) => {
+          resume = resolveResponse;
+          announce();
+        });
+      });
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      const messages: string[] = [];
+      const installing = kuboBinary(root, (text) => {
+        messages.push(text);
+      });
+      await ready;
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(messages.filter((text) => text.startsWith("Kubo:"))).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(messages.filter((text) => text.startsWith("Kubo:"))).toEqual([
+        "Kubo: 0.0/2.0 MiB (0.0%); ETA unavailable; waiting for data (5s without new data)",
+      ]);
+      await vi.advanceTimersByTimeAsync(180_000);
+      const downloadSignal = ports.fetch.mock.calls[1]?.[1]?.signal;
+      expect(downloadSignal?.aborted).toBe(false);
+      expect(messages.at(-1)).toContain("185s without new data");
+      await vi.advanceTimersByTimeAsync(4_000);
+      let transfer: ReadableStreamDefaultController<Uint8Array>;
+      resume!(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              transfer = controller;
+              controller.enqueue(chunk);
+            },
+          }),
+        ),
+      );
+      await vi.waitFor(async () => {
+        const directory = join(root, "kubo-bin");
+        const archiveName = (await readdir(directory)).find((name) =>
+          name.endsWith(".zip"),
+        );
+        expect(archiveName).toBeDefined();
+        expect((await lstat(join(directory, archiveName!))).size).toBe(
+          chunk.length,
+        );
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(messages.at(-1)).toBe("Kubo: 1.0/2.0 MiB (50.0%); ETA ~1s");
+      transfer!.enqueue(chunk);
+      transfer!.close();
+      expect(await installing).toBe(executable);
+      expect(messages.join()).not.toContain("Ctrl+C");
+      expect(messages.join()).not.toContain("No total download timeout");
+      const download = messages.findIndex((text) =>
+        text.startsWith("Downloading "),
+      );
+      const checksum = messages.findIndex((text) =>
+        text.includes("Verifying checksum"),
+      );
+      const extraction = messages.indexOf(
+        "Extracting and verifying the Kubo executable...",
+      );
+      expect(download).toBeGreaterThanOrEqual(0);
+      expect(checksum).toBeGreaterThan(download);
+      expect(extraction).toBeGreaterThan(checksum);
+      expect(messages[checksum]).toContain("2.0 MiB");
+      const count = messages.length;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(messages).toHaveLength(count);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+    it("aborts and cleans a stalled download when the progress diagnostic fails", async () => {
+      await fresh();
+      const original = ports.fetch.getMockImplementation()!;
+      let announce: () => void;
+      const ready = new Promise<void>((resolveReady) => {
+        announce = resolveReady;
+      });
+      ports.fetch.mockImplementation((input, init) => {
+        if (urlOf(input).includes("/releases/tags/"))
+          return original(input, init);
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              const reason: unknown = init.signal?.reason;
+              reject(
+                reason instanceof Error
+                  ? reason
+                  : new Error("Unexpected cancellation reason", {
+                      cause: reason,
+                    }),
+              );
+            },
+            { once: true },
+          );
+          announce();
+        });
+      });
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const failure = new Error("Diagnostic output failed");
+      const installing = kuboBinary(root, (text) => {
+        if (text.startsWith("Kubo:")) throw failure;
+      }).catch((cause: unknown) => cause);
+      await ready;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await installing).toBe(failure);
+      expect(await readdir(join(root, "kubo-bin"))).toEqual([
+        "operation.sqlite",
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+    it.each(["headers", "body"])(
+      "cancels during %s, removes partial files and allows retry",
+      async (phase) => {
+        await fresh();
+        const original = ports.fetch.getMockImplementation()!;
+        const controller = new AbortController();
+        ports.fetch.mockImplementation((input, init) => {
+          if (urlOf(input).includes("/releases/tags/"))
+            return original(input, init);
+          const failure = new Error("User cancelled setup");
+          if (phase === "headers") {
+            controller.abort(failure);
+            return Promise.reject(failure);
+          }
+          return Promise.resolve(
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(stream) {
+                  queueMicrotask(() => {
+                    controller.abort(failure);
+                    stream.error(failure);
+                  });
+                },
+              }),
+            ),
+          );
+        });
+        await expect(
+          kuboBinary(root, undefined, controller.signal),
+        ).rejects.toThrow("User cancelled setup");
+        expect(await readdir(join(root, "kubo-bin"))).toEqual([
+          "operation.sqlite",
+        ]);
+        expect(ports.run).not.toHaveBeenCalled();
+        ports.fetch.mockImplementation(original);
+        expect(await kuboBinary(root)).toBe(executable);
+      },
+    );
     it("rejects unsupported platforms and release metadata failures before downloading", async () => {
       await fresh();
       ports.platform = "aix";
@@ -377,7 +549,25 @@ describe(
         await expect(kuboBinary(root)).rejects.toThrow("archive/digest");
       }
     });
-    it("rejects download failure, checksum mismatch, unsafe archive paths and wrong executable version", async () => {
+    it.each([undefined, -1, 1.5, 151 * 1024 * 1024])(
+      "rejects invalid official archive size %s before downloading",
+      async (size) => {
+        await fresh();
+        const original = ports.fetch.getMockImplementation()!;
+        const metadata = (await (
+          await original(
+            `https://api.github.com/repos/ipfs/kubo/releases/tags/v${KUBO_VERSION}`,
+          )
+        ).json()) as { assets: { size?: number }[] };
+        if (size === undefined) delete metadata.assets[0]!.size;
+        else metadata.assets[0]!.size = size;
+        ports.fetch.mockResolvedValueOnce(Response.json(metadata));
+        await expect(kuboBinary(root)).rejects.toThrow("archive/digest/size");
+        expect(ports.fetch).toHaveBeenCalledOnce();
+        expect(ports.run).not.toHaveBeenCalled();
+      },
+    );
+    it("rejects download failure, checksum mismatch and wrong executable version", async () => {
       await fresh();
       const original = ports.fetch.getMockImplementation()!;
       ports.fetch.mockImplementation((input, init) =>
@@ -394,12 +584,6 @@ describe(
       await expect(kuboBinary(root)).rejects.toThrow("checksum mismatch");
       ports.fetch.mockImplementation(original);
       const runner = ports.run.getMockImplementation()!;
-      ports.run.mockImplementation((file, args, opts) =>
-        args[0] === "-tf"
-          ? Promise.resolve({ stdout: "../escape\n", stderr: "" })
-          : runner(file, args, opts),
-      );
-      await expect(kuboBinary(root)).rejects.toThrow("Unsafe");
       ports.run.mockImplementation((file, args, opts) =>
         args[0] === "version"
           ? Promise.resolve({ stdout: "0.0.0", stderr: "" })

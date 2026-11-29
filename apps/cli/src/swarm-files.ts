@@ -76,7 +76,9 @@ export async function writePrivate(
 export async function withPrivateLock<T>(
   directory: string,
   operation: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
+  signal?.throwIfAborted();
   const path = join(directory, "operation.sqlite");
   try {
     const handle = await open(path, "wx", 0o600);
@@ -91,6 +93,7 @@ export async function withPrivateLock<T>(
   try {
     db.exec("PRAGMA busy_timeout=0");
     for (let attempt = 0; attempt < 300; attempt++) {
+      signal?.throwIfAborted();
       try {
         db.exec("BEGIN IMMEDIATE");
         locked = true;
@@ -108,6 +111,7 @@ export async function withPrivateLock<T>(
       throw new HostError(
         "Another local Swarm operation is still running; retry later.",
       );
+    signal?.throwIfAborted();
     return await operation();
   } finally {
     if (locked) db.exec("ROLLBACK");

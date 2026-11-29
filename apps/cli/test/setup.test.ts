@@ -2,13 +2,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { rm, mkdir, symlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve, join } from "node:path";
-import { runCli } from "../src/cli.js";
+import { processIO, runCli } from "../src/cli.js";
 import type { Identity } from "../src/identity.js";
 import type * as KuboModule from "../src/kubo.js";
 import type * as IdentityModule from "../src/identity.js";
 
 const ports = vi.hoisted(() => ({
-  binary: vi.fn<(stateDir: string) => Promise<string>>(),
+  binary:
+    vi.fn<
+      (
+        stateDir: string,
+        diagnostic?: (text: string, progress?: boolean) => void,
+        signal?: AbortSignal,
+      ) => Promise<string>
+    >(),
   identity:
     vi.fn<
       (env: NodeJS.ProcessEnv, initialize?: boolean) => Promise<Identity>
@@ -35,7 +42,56 @@ describe("device setup", { tags: ["mock"] }, () => {
     for (const directory of directories.splice(0))
       await rm(directory, { recursive: true, force: true });
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
   });
+  it.each([
+    [true, 80],
+    [true, 12],
+    [false, 80],
+  ] as const)(
+    "renders progress on stderr with TTY=%s and width=%s, then ends the line before diagnostics",
+    (tty, columns) => {
+      const original = process;
+      const write = vi.fn();
+      vi.stubGlobal(
+        "process",
+        new Proxy(original, {
+          get(target, property, receiver) {
+            if (property === "stderr") return { isTTY: tty, columns, write };
+            return Reflect.get(target, property, receiver) as unknown;
+          },
+        }),
+      );
+      const first = "Kubo: 1.0/2.0 MiB (50.0%); ETA ~1s";
+      const second = "Kubo: 2.0/2.0 MiB (100.0%); ETA ~0s";
+      processIO.err(first, true);
+      processIO.err(second, true);
+      processIO.err("Verifying checksum...");
+      const output = write.mock.calls.map((call) => String(call[0]));
+      if (tty) {
+        expect(output[0]!.startsWith("\r\x1b[2K")).toBe(true);
+        expect(output[1]!.startsWith("\r\x1b[2K")).toBe(true);
+        if (columns === 80) {
+          expect(output[0]).toBe(`\r\x1b[2K${first}`);
+          expect(output[1]).toBe(`\r\x1b[2K${second}`);
+        }
+        expect(output[0]!.replace("\r\x1b[2K", "").length).toBeLessThan(
+          columns,
+        );
+        expect(output[1]!.replace("\r\x1b[2K", "").length).toBeLessThan(
+          columns,
+        );
+        expect(output[2]).toBe("\nVerifying checksum...\n");
+      } else {
+        expect(output).toEqual([
+          `${first}\n`,
+          `${second}\n`,
+          "Verifying checksum...\n",
+        ]);
+        expect(output.join()).not.toContain("\x1b");
+      }
+    },
+  );
   it("requires confirmation before any installation or identity access", async () => {
     let error = "";
     const code = await runCli(
@@ -60,18 +116,24 @@ describe("device setup", { tags: ["mock"] }, () => {
     directories.push(stateDir);
     const env = { HOME: resolve(stateDir, "home") };
     const binary = resolve(stateDir, "ipfs.exe");
-    ports.binary.mockResolvedValue(binary);
+    ports.binary.mockImplementation((_stateDir, diagnostic) => {
+      diagnostic?.("Downloading Kubo...");
+      return Promise.resolve(binary);
+    });
     ports.identity.mockResolvedValue({
       publicKey: "A".repeat(43),
       privateKey: "PRIVATE-NOT-OUTPUT",
     });
     const output: string[] = [];
+    const diagnostics: string[] = [];
     const io = {
       tty: false,
       out: (text: string) => {
         output.push(text);
       },
-      err: () => {},
+      err: (text: string) => {
+        diagnostics.push(text);
+      },
       confirm: () => Promise.resolve(false),
     };
     for (let i = 0; i < 2; i++)
@@ -85,12 +147,59 @@ describe("device setup", { tags: ["mock"] }, () => {
     expect(output[0]).toBe(output[1]);
     expect(output[0]).toContain(binary.replace(/\\/g, "\\\\"));
     expect(output.join()).not.toContain("PRIVATE-NOT-OUTPUT");
-    expect(ports.binary).toHaveBeenCalledWith(stateDir);
+    expect(ports.binary).toHaveBeenCalledWith(
+      stateDir,
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    expect(diagnostics).toContain("Downloading Kubo...");
+    expect(diagnostics).toContain(
+      "Preparing the protected HOME account identity...",
+    );
+    expect(JSON.parse(output[0]!)).toMatchObject({ binary });
     expect(ports.identity).toHaveBeenCalledWith(env, true);
     expect(ports.prepare).not.toHaveBeenCalled();
     expect(ports.start).not.toHaveBeenCalled();
     expect(ports.stop).not.toHaveBeenCalled();
   });
+  it.each([
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ] as const)(
+    "cancels on %s without preparing identity or leaving signal listeners",
+    async (name, exitCode) => {
+      const stateDir = resolve(".test-work", `setup-${randomUUID()}`);
+      directories.push(stateDir);
+      const listeners = process.listenerCount(name);
+      ports.binary.mockImplementation((_stateDir, _diagnostic, signal) => {
+        process.emit(name);
+        signal?.throwIfAborted();
+        return Promise.resolve("unreachable");
+      });
+      const output: string[] = [];
+      const errors: string[] = [];
+      expect(
+        await runCli(
+          ["--state-dir", stateDir, "setup", "--yes"],
+          {
+            tty: false,
+            out: (text) => {
+              output.push(text);
+            },
+            err: (text) => {
+              errors.push(text);
+            },
+            confirm: () => Promise.resolve(false),
+          },
+          {},
+        ),
+      ).toBe(exitCode);
+      expect(output).toEqual([]);
+      expect(errors.join()).toMatch(/Setup (interrupted|terminated)/);
+      expect(ports.identity).not.toHaveBeenCalled();
+      expect(process.listenerCount(name)).toBe(listeners);
+    },
+  );
   it("propagates checksum/install failures without initializing a replacement identity", async () => {
     const stateDir = resolve(".test-work", `setup-${randomUUID()}`);
     directories.push(stateDir);

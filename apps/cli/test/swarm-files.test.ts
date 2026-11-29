@@ -209,6 +209,22 @@ describe(
         ),
       ).rejects.toMatchObject({ code: "ENOENT" });
     });
+    it("cancels a contended lock wait before running the operation and closes the database", async () => {
+      const controller = new AbortController();
+      ports.exec.mockImplementation((sql) => {
+        if (sql === "BEGIN IMMEDIATE") {
+          controller.abort(new Error("Setup cancelled"));
+          throw new Error("database is locked");
+        }
+      });
+      const operation = vi.fn(() => Promise.resolve());
+      await expect(
+        withPrivateLock(directory, operation, controller.signal),
+      ).rejects.toThrow("Setup cancelled");
+      expect(operation).not.toHaveBeenCalled();
+      expect(ports.close).toHaveBeenCalledOnce();
+      expect(ports.exec).not.toHaveBeenCalledWith("ROLLBACK");
+    });
     it("fails closed after bounded lock contention and closes the connection without rolling back an unacquired lock", async () => {
       vi.useFakeTimers();
       ports.exec.mockImplementation((sql) => {

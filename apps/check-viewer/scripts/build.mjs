@@ -14,7 +14,7 @@ try {
     [
       fileURLToPath(new URL("../../cli/dist/main.js", import.meta.url)),
       "--state-dir",
-      state,
+      join(state, "state"),
       "build",
       fileURLToPath(new URL("../dist/prepared-app/", import.meta.url)),
       "--output",

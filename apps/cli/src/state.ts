@@ -1,6 +1,5 @@
-import { mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import type { StoreConfiguration } from "@ipab/ipfs-store";
@@ -13,6 +12,7 @@ import {
 } from "./config.js";
 import { HostError, object, syntax } from "./errors.js";
 import { secureConfigurationStorage } from "./config-secret.js";
+import { prepareStateStorage } from "./state-storage.js";
 
 export interface Association {
   schemaCid: string;
@@ -139,17 +139,43 @@ function persistedHold(value: string, owner: string): Hold {
   }
 }
 
+// SQLite can report BUSY immediately when concurrent first opens both try to
+// upgrade their read lock to switch journal mode, even with a busy timeout.
+function enableWal(db: DatabaseSync): void {
+  const until = performance.now() + 5000;
+  for (;;) {
+    try {
+      db.exec("PRAGMA journal_mode=WAL");
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal")
+        throw new HostError(
+          "Cannot enable WAL for the private state database.",
+        );
+      return;
+    } catch (error) {
+      if (
+        (((error as { errcode?: number }).errcode ?? 0) & 0xff) !== 5 ||
+        performance.now() >= until
+      )
+        throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 export class State {
   readonly db: DatabaseSync;
   readonly identity: string;
+  readonly directory: string;
   constructor(
-    readonly directory: string,
+    directory: string,
     private readonly builtins: readonly NamedPin[] = [],
+    env: NodeJS.ProcessEnv = process.env,
   ) {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(join(directory, "state.sqlite"));
-    this.db
-      .exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    this.directory = resolve(directory);
+    this.db = new DatabaseSync(prepareStateStorage(this.directory, env));
+    try {
+      enableWal(this.db);
+      this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       DROP TABLE IF EXISTS aliases;
@@ -159,13 +185,17 @@ export class State {
       CREATE TABLE IF NOT EXISTS swarm_headers (account TEXT NOT NULL, swarm TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (account,swarm));
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);`);
-    this.transaction(() => {
-      if (!this.db.prepare("SELECT id FROM identity").get())
-        this.db.prepare("INSERT INTO identity VALUES (?)").run(randomUUID());
-    });
-    this.identity = String(
-      this.db.prepare("SELECT id FROM identity").get()!.id,
-    );
+      this.transaction(() => {
+        if (!this.db.prepare("SELECT id FROM identity").get())
+          this.db.prepare("INSERT INTO identity VALUES (?)").run(randomUUID());
+      });
+      this.identity = String(
+        this.db.prepare("SELECT id FROM identity").get()!.id,
+      );
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
   close(): void {
     this.db.close();
@@ -187,16 +217,20 @@ export class State {
     const entries = this.db
       .prepare(
         includeSecrets
-          ? "SELECT key,value FROM config"
+          ? "SELECT key, CASE WHEN key='pointers.apiKey' AND value!='null' THEN NULL ELSE value END AS value FROM config"
           : "SELECT key,value FROM config WHERE key != 'pointers.apiKey'",
       )
       .all();
-    if (
-      entries.some(
-        (row) => row.key === "pointers.apiKey" && row.value !== "null",
-      )
-    )
-      secureConfigurationStorage(this.directory, false);
+    const secret = entries.find(
+      (row) => row.key === "pointers.apiKey" && row.value === null,
+    );
+    if (secret) {
+      secureConfigurationStorage(this.directory);
+      secret.value =
+        this.db
+          .prepare("SELECT value FROM config WHERE key='pointers.apiKey'")
+          .get()?.value ?? "null";
+    }
     if (entries.some((row) => row.key === "store.rpc"))
       throw new HostError(
         "store.rpc is no longer supported. Run ipab config reset store.rpc, then configure store.gateway with an HTTP gateway URL. Existing Kubo pins are not migrated or released.",
@@ -218,7 +252,7 @@ export class State {
   }
   setConfig(key: ConfigKey, value: ConfigValue): void {
     if (key === "pointers.apiKey" && value !== null)
-      secureConfigurationStorage(this.directory, true);
+      secureConfigurationStorage(this.directory);
     this.db
       .prepare("INSERT OR REPLACE INTO config VALUES (?,?)")
       .run(key, JSON.stringify(value));
@@ -276,7 +310,7 @@ export class State {
       this.db
         .prepare("INSERT OR REPLACE INTO swarms VALUES (?,?)")
         .run(cid, entry.alias);
-      if (this.config()["swarm.default"] == null)
+      if (this.config({ includeSecrets: false })["swarm.default"] == null)
         this.setConfig("swarm.default", cid);
       return entry;
     });
@@ -292,7 +326,7 @@ export class State {
     return this.transaction(() => {
       const entry = this.registeredSwarm(reference);
       this.db.prepare("DELETE FROM swarms WHERE cid=?").run(entry.cid);
-      if (this.config()["swarm.default"] === entry.cid)
+      if (this.config({ includeSecrets: false })["swarm.default"] === entry.cid)
         this.resetConfig("swarm.default");
       return entry.cid;
     });

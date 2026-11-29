@@ -58,7 +58,7 @@ describe("device setup", { tags: ["mock"] }, () => {
   it("is repeatable, prepares the existing identity and never accesses a daemon or Store", async () => {
     const stateDir = resolve(".test-work", `setup-${randomUUID()}`);
     directories.push(stateDir);
-    const env = { HOME: resolve(stateDir, "home") };
+    const env = { HOME: resolve(`${stateDir}-home`) };
     const binary = resolve(stateDir, "ipfs.exe");
     ports.binary.mockResolvedValue(binary);
     ports.identity.mockResolvedValue({

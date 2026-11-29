@@ -893,6 +893,15 @@ daemon pin，相关恢复／删除明确失败且保留元数据。请用新名�
 状态目录由 `--state-dir`／`IPAB_STATE_DIR` 引导；默认 Windows
 `%LOCALAPPDATA%\ipab`，其他平台 `$XDG_DATA_HOME/ipab` 或
 `~/.local/share/ipab`，不存为自定位配置键。
+请选择只供 IPAB 使用的新目录，不要指定 HOME、项目、共享目录或链接路径。
+即使没有 API key，Setup 和普通命令也会在打开 SQLite 前验证账号、路径类型及
+专用范围。POSIX 状态与 runtime 目录为 `0700`，数据库及其 WAL／SHM／journal
+为 `0600`；Windows 要求私有可继承的当前账号 ACL，而非模拟 mode 位。
+安全可识别的旧状态会保留登记和历史并收紧权限，不递归改写其他文件。
+若被拒绝，请停止使用该状态的 IPAB 进程并做好完整备份。用
+`ipab --state-dir NEW config get state-dir` 初始化不存在的专用目录，退出后将
+确认属于 IPAB 的数据库及配套文件一致地迁入，保留新目录的私有权限。
+不要丢弃未 checkpoint 的 WAL，也不要对共享目录递归 chmod／重置 ACL。
 
 Pointers API key 通过 `config set pointers.apiKey -` 从标准输入保存，
 不接受秘密作为配置命令的 VALUE 参数。例如在 PowerShell 中：
@@ -903,9 +912,7 @@ Get-Content -Raw .keys\api-key.txt | ipab config set pointers.apiKey -
 ```
 
 配置查询与保存确认的文本和 JSON 均隐藏 key。
-保存非空 key 时，将状态目录和已有 SQLite／WAL／SHM 文件限制为当前
-OS 账号可访问；Unix 目录 `700`、文件 `600`，Windows 使用当前账号 SID 的
-受保护 ACL。读取已存 key 时校验权限；这不是对所有既有状态目录的自动迁移。
+读取已存 key 和写入非空 key 时另行校验存储权限，失败不会降级为警告。
 服务 key 只用于创建 Scope，也不赋予 owner/member 资格。私钥、Swarm Key 与
 证书明文不会进入公开组织配置；成员获得 Owner 签署的加密授权包。
 完整的新 Swarm 创建、Request/审批、懒接入、同步与成员移除恢复已经接入，

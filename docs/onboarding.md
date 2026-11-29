@@ -16,6 +16,11 @@ ipab setup --yes
 Setup verifies/installs the shared Kubo program and initializes or validates the
 protected HOME identity. Repeating it preserves both. It does not create a Swarm
 repo, contact/start existing daemons, deploy services or install login startup.
+Use a dedicated local state directory even if you have no pointer API key. Setup
+and normal commands protect SQLite and its live sidecars before use. If an old
+custom directory is shared, linked, or not recognizably IPAB's, stop the
+clients, back up the state, and migrate only known IPAB files to a new private
+directory. Do not reset the permissions of HOME or a project tree.
 
 Owner configures an HTTPS Scope service and its origin-bound creation API key:
 

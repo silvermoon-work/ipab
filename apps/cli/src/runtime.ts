@@ -10,6 +10,7 @@ import { ContextServer } from "./ipc.js";
 import { loadApp, OutputSpace } from "./space.js";
 import type { RunRecord, State } from "./state.js";
 import { ExecutionLogs } from "./logs.js";
+import { verifyStateStorage } from "./state-storage.js";
 
 export interface Invocation {
   origin: "exec" | "open";
@@ -114,7 +115,10 @@ export async function execute(
         "validation",
       );
     phase = "startup";
-    await mkdir(directory, { recursive: true });
+    const runtime = join(state.directory, "runtime");
+    verifyStateStorage(state.directory);
+    await mkdir(runtime, { recursive: true, mode: 0o700 });
+    await mkdir(directory, { mode: 0o700 });
     directoryCreated = true;
     await writeFile(entry, app.source, { flag: "wx", mode: 0o600 });
     entryCreated = true;

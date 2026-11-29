@@ -585,7 +585,7 @@ const commandHelp: Record<
       "store.gateway is a read-only HTTP gateway; blocks, pins and GC remain local.",
       "pointers.service is a canonical HTTPS origin (HTTP loopback allowed).",
       "pointers.apiKey is accepted only through stdin using VALUE '-'; queries and confirmations redact it.",
-      "Saving pointers.apiKey protects state SQLite files with account-only Unix modes or Windows ACLs.",
+      "SQLite state is account-only even without a key. Reading or saving a nonempty key rechecks Unix modes or Windows ACLs.",
     ],
   },
   "config reset": {
@@ -639,7 +639,7 @@ const commandHelp: Record<
 export function help(path = ""): string {
   const globalOptions = `Global options (before COMMAND):
   --swarm URL|ALIAS Select shared swarm (otherwise swarm.default; URI swarm takes precedence)
-  --state-dir PATH  Set the local state directory
+  --state-dir PATH  Set a dedicated, account-private local state directory
   --store-gateway URL  Use a read-only upstream HTTP gateway
   --json            Output management/development metadata, not App stdio`;
   const footer =
@@ -1198,7 +1198,11 @@ async function performCli(
       return 0;
     }
     const builtins = await builtinContent();
-    state = new State(stateLocation(parsed.flags, env).path, builtins.pins);
+    state = new State(
+      stateLocation(parsed.flags, env).path,
+      builtins.pins,
+      env,
+    );
     if (
       parsed.path === "config reset" &&
       parsed.positional[0] === "store.rpc"
@@ -1261,14 +1265,12 @@ async function performCli(
       ? filters(state, parsed.options)
       : {};
     const selection = () => {
-      const current = effectiveConfig(
-        state!.config(),
-        parsed.flags,
-        env,
-        (reference) => state!.resolveSwarm(reference),
+      const saved = state!.config({ includeSecrets: false });
+      const current = effectiveConfig(saved, parsed.flags, env, (reference) =>
+        state!.resolveSwarm(reference),
       ).find((item) => item.key === "swarm.default")!;
       return {
-        savedCurrent: state!.config()["swarm.default"] ?? null,
+        savedCurrent: saved["swarm.default"] ?? null,
         effectiveCurrent: current.value,
         source: current.source,
       };
@@ -1315,7 +1317,11 @@ async function performCli(
       case "swarm remove": {
         const removed = state.removeSwarm(first!);
         emit(
-          { removed, savedCurrent: state.config()["swarm.default"] ?? null },
+          {
+            removed,
+            savedCurrent:
+              state.config({ includeSecrets: false })["swarm.default"] ?? null,
+          },
           `Removed registration ${removed}. Credentials, content and remote membership are unchanged.`,
         );
         break;
@@ -1416,7 +1422,9 @@ async function performCli(
             {
               configUrl: entry.cid,
               alias: entry.alias,
-              savedCurrent: state.config()["swarm.default"] ?? null,
+              savedCurrent:
+                state.config({ includeSecrets: false })["swarm.default"] ??
+                null,
             },
             `Registered swarm ${entry.alias ?? cid} (${cid}).`,
           );
@@ -1636,7 +1644,7 @@ async function performCli(
         store = context.store;
         if (parsed.path === "swarm create")
           io.err(
-            `Registered swarm ${state.registeredSwarm(cid).alias ?? cid}. Saved current: ${state.config()["swarm.default"] ?? "(none)"}.`,
+            `Registered swarm ${state.registeredSwarm(cid).alias ?? cid}. Saved current: ${state.config({ includeSecrets: false })["swarm.default"] ?? "(none)"}.`,
           );
         emit(
           parsed.path === "swarm request"

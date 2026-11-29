@@ -108,7 +108,6 @@ test(
     for (const home of Object.values(homes)) {
       await mkdir(home);
       const state = join(home, "state");
-      await mkdir(state);
       states.push(state);
       await writeFile(
         join(home, "content.json"),
@@ -409,6 +408,8 @@ test(
       // automated. Reuse the checksum-installed program instead; setup still
       // re-verifies the executable hash. No identity, repo, PSK, Store block,
       // port or daemon state is reused.
+      for (const who of ["a", "b", "c"] as const)
+        await cli(who, ["config", "get", "state-dir"]);
       const executable =
         runtime.process.platform === "win32" ? "ipfs.exe" : "ipfs";
       const programFiles = [executable, "installation.json"];

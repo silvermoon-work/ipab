@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { it, expect, vi } from "vitest";
 import { setupDevice } from "../src/setup.js";
+import { prepareStateStorage } from "../src/state-storage.js";
 
 it(
   "reclaims only the installer-owned stage after a process is killed mid-transfer",
@@ -20,7 +21,14 @@ it(
     const base = resolve(".test-work");
     await mkdir(base, { recursive: true });
     const root = await mkdtemp(join(base, "interrupted-install-"));
-    const env = { ...process.env, HOME: root, USERPROFILE: root };
+    const state = join(root, "state");
+    const env = {
+      ...process.env,
+      HOME: root,
+      USERPROFILE: root,
+      IPAB_STATE_DIR: state,
+    };
+    prepareStateStorage(state, env);
     const path = (file: string) => pathToFileURL(resolve("dist", file)).href;
     const child = spawn(
       process.execPath,
@@ -36,7 +44,7 @@ it(
       assets:Object.entries(releaseDigests).map(([name,digest])=>({name,digest:'sha256:'+digest,browser_download_url:'https://github.com/ipfs/kubo/releases/download/'+tag_name+'/'+name}))
     }) : new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(8192));}}));
     setInterval(()=>{},1000);
-    await kuboBinary(process.env.HOME);
+    await kuboBinary(process.env.IPAB_STATE_DIR);
   `,
       ],
       { env, stdio: "ignore", windowsHide: true },
@@ -47,7 +55,7 @@ it(
         done();
       });
     });
-    const directory = join(root, "kubo-bin"),
+    const directory = join(state, "kubo-bin"),
       journal = join(directory, "installing.json");
     try {
       let stage = "";
@@ -77,7 +85,7 @@ it(
         .mockRejectedValue(new Error("network disabled"));
       try {
         await expect(
-          setupDevice(root, env, { archive: legacy }),
+          setupDevice(state, env, { archive: legacy }),
         ).rejects.toThrow("archive checksum mismatch");
         const leftovers = await readdir(directory);
         expect(leftovers).not.toContain(stage);
@@ -89,8 +97,8 @@ it(
         // An operator-supplied test fixture still must match the shipped release digest.
         if (process.env.IPAB_TEST_KUBO_ARCHIVE) {
           const options = { archive: process.env.IPAB_TEST_KUBO_ARCHIVE };
-          const installed = await setupDevice(root, env, options);
-          expect(await setupDevice(root, env, options)).toEqual(installed);
+          const installed = await setupDevice(state, env, options);
+          expect(await setupDevice(state, env, options)).toEqual(installed);
         }
         expect(network).not.toHaveBeenCalled();
       } finally {

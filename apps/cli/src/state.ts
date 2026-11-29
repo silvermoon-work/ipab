@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import type { StoreConfiguration } from "@ipab/ipfs-store";
 import {
+  rejectLegacySwarmCid,
   validateUserConfig,
   swarmUrl,
   type ConfigKey,
@@ -242,13 +243,12 @@ export class State {
   }
   resolveSwarm(reference: string): string {
     if (/^https?:/.test(reference)) return swarmUrl(reference);
-    {
-      const entry = this.swarms().find((entry) => entry.alias === reference);
-      if (entry) return entry.cid;
-      throw new HostError(
-        `Unknown swarm alias "${reference}". Run ipab swarm list.`,
-      );
-    }
+    const entry = this.swarms().find((entry) => entry.alias === reference);
+    if (entry) return entry.cid;
+    rejectLegacySwarmCid(reference);
+    throw new HostError(
+      `Unknown swarm alias "${reference}". Run ipab swarm list.`,
+    );
   }
   registeredSwarm(reference: string): RegisteredSwarm {
     const cid = this.resolveSwarm(reference);
@@ -261,11 +261,10 @@ export class State {
   }
   checkSwarmAlias(alias: string, cid?: string): void {
     swarmAlias(alias);
-    if (
-      this.swarms().some((entry) => entry.alias === alias && entry.cid !== cid)
-    )
+    const existing = this.swarms().find((entry) => entry.alias === alias);
+    if (existing && existing.cid !== cid)
       throw new HostError(
-        `Swarm alias "${alias}" is already assigned. Choose another alias.`,
+        `Swarm alias "${alias}" is already assigned to "${existing.cid}". To keep both Swarms, retry with a different --alias. To replace only this local registration, run ipab swarm remove ${alias} and retry. Removal clears a matching default but preserves credentials and remote membership.`,
       );
   }
   registerSwarm(cid: string, alias?: string): RegisteredSwarm {

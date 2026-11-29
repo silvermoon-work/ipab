@@ -211,6 +211,7 @@ const commandHelp: Record<
     ],
     notes: [
       "No Invite, Response file, password or Join. Next normal use fetches and decrypts the approved package.",
+      "If the alias is taken, choose another to keep both Swarms. If you mean to replace only the local registration, run ipab swarm remove ALIAS and retry.",
     ],
   },
   "swarm approve": {
@@ -358,6 +359,7 @@ const commandHelp: Record<
       "Stdout contains only the absolute directory path; --json also returns content and original target CIDs.",
       "Temporary exports remain after exit; copy before cleanup, not symlink. Use --output for a persistent destination.",
       "ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH selects its own swarm; ipab:///PATH uses --swarm or swarm.default.",
+      "Copy the reference from ipab search, or percent-encode the entire configuration URL and each Name path segment separately.",
       "Does not install, build, edit, or automatically retrieve associated source.",
     ],
   },
@@ -1517,7 +1519,7 @@ async function performCli(
           break;
         }
         if (parsed.path === "get") {
-          const localCid = first!.startsWith("ipab://")
+          const localCid = /^(ipab|name):/i.test(first!)
             ? undefined
             : state.resolve(first!);
           const builtin = builtins.pins.find((pin) => pin.cid === localCid);

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
+import { base58btc } from "multiformats/bases/base58";
 import { sha256 } from "multiformats/hashes/sha2";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -223,6 +224,46 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect((await cli(work.stateDir, ["swarm", "list"])).out).toContain(
       "Use ipab swarm use <alias>",
     );
+  });
+  it("reports URI and local alias errors on stderr without fetching a Swarm", async () => {
+    const config = join(work.root, "content.json");
+    await writeFile(
+      config,
+      JSON.stringify({ backend: "local", dataDir: join(work.root, "blocks") }),
+    );
+    vi.stubEnv("TASK_CONTENT_CONFIG", config);
+    const fetcher = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("offline"));
+    const state = new State(work.stateDir);
+    try {
+      state.registerSwarm(
+        "https://pointer.example/v1/1111111111111111/2222222222222222",
+        "Work",
+      );
+      for (const [reference, diagnostic] of [
+        [
+          "ipab://work/notes",
+          'Unknown swarm alias "work". Run ipab swarm list',
+        ],
+        [`ipab://${another}/notes`, "old Swarm CID protocol"],
+        [
+          `ipab://${CID.parse(another).toString(base58btc)}/notes`,
+          "old Swarm CID protocol",
+        ],
+        ["ipab://bafyNotACid/notes", 'Unknown swarm alias "bafyNotACid"'],
+        ["IPAB://https://service.example/notes", "Unencoded configuration URL"],
+        ["ipab://Work/a%2Fb", "Invalid IPAB URI path separator"],
+      ] as const) {
+        const result = await cli(work.stateDir, ["--json", "get", reference]);
+        expect(result.code).not.toBe(0);
+        expect(result.err).toContain(diagnostic);
+        expect(result.out).toBe("");
+      }
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      state.close();
+    }
   });
   it("gets builtin Bundles offline by name and CID without importing their blocks", async () => {
     const contentConfig = join(work.root, "get-store.json");

@@ -39,7 +39,14 @@ ipab swarm export work --output request-again.json
 ```
 
 The exact signed Request, X25519 encryption identity and Kubo PeerID association
-are saved locally. Re-export does not rotate identity, node or Request ID.
+are saved locally. Re-export does not rotate identity, node or Request ID. If
+`work` already points to another configuration URL, the error shows that URL.
+Check `ipab swarm list`. To keep both Swarms, retry with a different `--alias`.
+If you intend to replace only the local registration, run
+`ipab swarm remove work`, then retry the Request. Removal clears a matching
+default but leaves credentials, content and remote membership intact. A failed
+request never reassigns a conflicting alias, even if its old target is offline.
+
 Requests have a signed file ID and application time, not expiry. Owner must
 confirm the applicant's real identity, using IM or an in-person second channel:
 
@@ -93,13 +100,17 @@ changes organization name/description using `swarm update`. Members may share
 display names.
 
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well
-as HEAD. `ipab://ALIAS/path` selects its own Swarm, while `ipab:///path` uses
-the saved default. Cross-device references encode the exact configuration URL as
-the URI authority, for example
-`ipab://https%3A%2F%2Fservice.example%2Fv1%2FSCOPE_ID%2FCONFIG_ID/notes/hello`.
-Search emits that canonical form, never a local alias or old descriptor CID.
-Direct CID/pin operations without a selected Swarm remain local and do not
-require Kubo; selecting a Swarm enables its read-through block source.
+as HEAD. `ipab://Work/path` selects the exact case-sensitive local alias;
+`ipab:///path` uses `--swarm` or the saved default. For a cross-device
+reference, copy the URI from `ipab search`. To construct it, percent-encode the
+**entire** configuration URL, then encode each Name segment separately, keeping
+`/` between segments. For example:
+`ipab://https%3A%2F%2Fservice.example%2Fv1%2F1111111111111111%2F2222222222222222/notes/Hello%20World`.
+Do not paste a bare `https://` after `ipab://` or encode a Name separator as
+`%2F`. Unknown aliases can be checked with `ipab swarm list`; for an old Swarm
+descriptor CID, ask the Owner for the configuration URL. Direct CID/pin
+operations without a selected Swarm remain local and do not require Kubo;
+selecting a Swarm enables its read-through block source.
 
 ## Resource service
 

@@ -201,6 +201,30 @@ describe(
         effectiveConfig({}, { json: false }, { IPAB_SWARM: cid }),
       ).toThrow("ipab swarm use");
     });
+    it("diagnoses an unencoded configuration URL without echoing it", () => {
+      const reference =
+        "ipab://https://private:secret@service.example/v1/scope/config/notes";
+      expect(() => parseNameReference(reference)).toThrow(
+        /unencoded configuration URL.*entire configuration URL.*each Name path segment.*ipab search/i,
+      );
+      expect(() => parseNameReference(reference)).not.toThrow(/secret/);
+    });
+    it.each([
+      [
+        "ipab://Work%/notes",
+        "Malformed percent-encoding in IPAB URI authority",
+      ],
+      ["ipab://Work/a%C0%AF", "Malformed percent-encoding in IPAB URI path"],
+      ["ipab://Work/a%2fb", "Invalid IPAB URI path separator"],
+      ["ipab://Work/a%5Cb", "Invalid IPAB URI path separator"],
+      ["ipab://Work/%2e%2e/b", "Invalid IPAB URI path"],
+      ["ipab://Work/a?b", "Invalid IPAB URI path"],
+      ["ipab://user@Work/a", "Invalid IPAB URI authority"],
+      [`ipab://${encodeURIComponent(`${url}?secret`)}/a`, "exact /v1/"],
+    ])("classifies invalid URI %s", (reference, diagnostic) => {
+      expect(() => parseNameReference(reference)).toThrow(diagnostic);
+      expect(() => parseNameReference(reference)).not.toThrow(/old.*CID/i);
+    });
     it("parses IPAB URI authorities without changing case and decodes bounded formal Names", () => {
       expect(parseNameReference(`ipab://${cid}/Apps/Hello`)).toEqual({
         swarm: cid,

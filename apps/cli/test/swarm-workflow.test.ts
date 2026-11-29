@@ -9,7 +9,8 @@ import {
   lstat,
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import type * as Sqlite from "node:sqlite";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
 import {
   generateKeyPair,
@@ -25,6 +26,7 @@ import {
 import type * as IdentityModule from "../src/identity.js";
 import type * as KuboModule from "../src/kubo.js";
 import type * as ProviderModule from "../src/content-provider.js";
+import type * as StateModule from "../src/state.js";
 import type { Identity } from "../src/identity.js";
 import type { KuboNode } from "../src/kubo.js";
 import { State } from "../src/state.js";
@@ -95,12 +97,16 @@ vi.mock("../src/content-provider.js", async () => ({
   )),
   provideContent: ports.provide,
 }));
-vi.mock("node:sqlite", () => ({
-  DatabaseSync: class {
-    exec() {}
-    close() {}
-  },
-}));
+vi.mock("node:sqlite", async (importOriginal) => {
+  const { DatabaseSync } = await importOriginal<typeof Sqlite>();
+  return {
+    DatabaseSync: class extends DatabaseSync {
+      constructor(path: string) {
+        super(basename(path) === "operation.sqlite" ? ":memory:" : path);
+      }
+    },
+  };
+});
 vi.mock("../src/state.js", () => ({
   State: class {
     aliases = new Map<string, string>();
@@ -471,6 +477,57 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       exportRequest(owner, url, join(root, "owner-request")),
     ).rejects.toThrow("no Request");
   });
+  it(
+    "keeps alias conflicts local and preserves membership after explicit removal and retry",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { State: Registry } =
+        await vi.importActual<typeof StateModule>("../src/state.js");
+      const registry = new Registry(member.stateDir);
+      member.state = registry;
+      try {
+        const path = await joined();
+        const originalRequest = await readFile(path, "utf8");
+        const membership = await saved(member);
+        expect(membership.secret).toHaveProperty("certificate");
+        const oldConfig = structuredClone(config());
+        const other = await createSwarm(owner, { alias: "other" });
+        const { keyId } = await import("@ipab/bundle/pointer/crypto");
+        const options = {
+          alias: "work",
+          ownerFingerprint: await keyId(
+            ports.identities.get("owner")!.publicKey,
+          ),
+        };
+        const reads = vi.fn(member.fetch);
+        member.fetch = reads;
+        const conflict = requestMembership(member, other, options);
+        await expect(conflict).rejects.toThrow(url);
+        await expect(conflict).rejects.toThrow("different --alias");
+        await expect(conflict).rejects.toThrow("ipab swarm remove work");
+        expect(registry.swarms()).toEqual([{ cid: url, alias: "work" }]);
+        expect(registry.config()["swarm.default"]).toBe(url);
+        expect(
+          reads.mock.calls.map(([input]) => new Request(input).url),
+        ).not.toContain(url);
+
+        const output = join(root, "repeat.json");
+        await requestMembership(member, url, { ...options, output });
+        expect(await readFile(output, "utf8")).toBe(originalRequest);
+        await requestMembership(member, other, { ...options, alias: "second" });
+        expect(registry.resolveSwarm("second")).toBe(other);
+        expect(registry.resolveSwarm("work")).toBe(url);
+        registry.removeSwarm("work");
+        expect(registry.config()["swarm.default"]).toBeUndefined();
+        await requestMembership(member, other, options);
+        expect(registry.resolveSwarm("work")).toBe(other);
+        expect(await saved(member)).toEqual(membership);
+        expect(config()).toEqual(oldConfig);
+      } finally {
+        registry.close();
+      }
+    },
+  );
   it("rejects malformed, oversized and tampered Request proofs before approval", async () => {
     const path = await request(),
       record = JSON.parse(await readFile(path, "utf8")) as Record<
@@ -651,6 +708,31 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(
       head.write(current.root, current.cid, uniqueId()),
     ).rejects.toThrow();
+  });
+  it("resolves the search URI, case-sensitive alias and default Swarm to the same Name", async () => {
+    const name = "notes/Hello #1";
+    const content = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      {},
+    );
+    await publish(owner, content, { swarm: url, name, snapshot: true });
+    owner.state!.registerSwarm(url, "Work");
+    const { matches } = await searchNames(owner, "Hello", [
+      { cid: url, alias: "Work" },
+    ]);
+    const path = "notes/Hello%20%231";
+    expect(matches.map((item) => item.reference)).toEqual([
+      `ipab://${encodeURIComponent(url)}/${path}`,
+    ]);
+    for (const [reference, selected] of [
+      [matches[0]!.reference, undefined],
+      [`ipab://Work/${path}`, undefined],
+      [`ipab:///${path}`, url],
+    ] as const)
+      expect(
+        await resolveReference(owner, reference, selected, (value) => value),
+      ).toEqual({ cid: content, targetCid: content });
   });
   it("reuses valid caches, refreshes a missing Name once, and diagnoses malformed HEAD/State reads", async () => {
     const first = await swarmHeader(owner, url),

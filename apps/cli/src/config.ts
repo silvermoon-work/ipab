@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { CID } from "multiformats/cid";
 import { readContentConfiguration } from "@ipab/ipfs-store/node";
 import type { StoreConfiguration } from "@ipab/ipfs-store";
 import { HostError, object, syntax } from "./errors.js";
@@ -223,6 +224,17 @@ export function parseValue(
   );
 }
 
+export function rejectLegacySwarmCid(value: string): void {
+  try {
+    CID.parse(value);
+  } catch {
+    return;
+  }
+  throw new HostError(
+    "The old Swarm CID protocol is unsupported. Ask the Owner for the Swarm configuration URL.",
+  );
+}
+
 export function swarmUrl(value: string): string {
   try {
     const url = new URL(value);
@@ -238,8 +250,9 @@ export function swarmUrl(value: string): string {
       throw new Error();
     return value;
   } catch {
+    rejectLegacySwarmCid(value);
     return syntax(
-      "Swarm requires an exact /v1/{scope}/{variable} configuration URL; old CID protocol is unsupported.",
+      "Swarm requires an exact /v1/{scope}/{variable} configuration URL (HTTPS or HTTP loopback), with two 16-character lowercase hex IDs and no credentials, query or fragment.",
     );
   }
 }

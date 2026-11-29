@@ -11,12 +11,16 @@
 `@ipab/cli/devtools` 项目工具的配置背景，不可把旧命令直接当作新 root
 build 使用。
 
-共享 Name 引用改用 `ipab://<swarm CID或本机别名>/<path>`，URI 内的 swarm
+共享 Name 引用使用
+`ipab://<完整编码的配置 URL 或本机别名>/<path>`，URI 内的 swarm
 优先；`ipab:///<path>` 按 `--swarm`、保存的 `swarm.default` 选择。
 `exec`、`open`、`get` 均支持此格式，裸 CID／具名 pin 行为不变。
 旧 `name:<path>` 与 `IPAB_SWARM` 已移除；移除该环境变量，改用
-`--swarm` 或 `ipab swarm use`。搜索结果提供带 swarm CID 的可分享 URI。
-路径中的空格、`#` 等字符须按段进行百分号编码，不支持 query／fragment。
+`--swarm` 或 `ipab swarm use`。可以直接复制 `ipab search` 返回的可分享 URI。
+手写时须对整个配置 URL 做百分号编码，不能写成 `ipab://https://…`；
+Name 中的空格、`#` 等按路径段编码，段间保留 `/`，不能用
+`%2F`，不支持 query／fragment。
+本机别名区分大小写，可用 `ipab swarm list` 核对；旧 Swarm CID 不能替代配置 URL。
 
 IPAB 以普通 Node 子进程执行 App Bundle，保留应用的 argv 与 stdin/stdout/stderr，
 通过独立 IPC 提供 IPFS 文件流及可写输出 Space。**它不是沙箱**：应用拥有
@@ -50,6 +54,11 @@ ipab history remove --status failed --until 2026-11-01T00:00:00Z --yes
 仅当 `--swarm` 覆盖保存的默认值时，补充本次选择与保存默认的区别；
 JSON 仍包含 `savedCurrent`、`effectiveCurrent` 和 `source`。
 Scope 与 Variable ID 各为 16 个小写 hex 字符（各 64 bit），旧长 ID URL 不兼容。
+
+`swarm request` 报别名冲突时，先核对错误中的现有配置 URL。要保留两个 Swarm，
+请换一个 `--alias` 重试。只在确认要替换本机登记时执行
+`ipab swarm remove <alias>`
+再重试；这会清除与之匹配的默认选择，不删除证书、内容或远端成员资格。
 
 `ipab get REF` 验证并解包 Bundle，不执行入口或附带脚本。省略 `--output`
 时，每次在系统临时目录中创建一个独立导出目录，不再默认写入当前目录下的 CID

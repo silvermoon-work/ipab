@@ -36,6 +36,7 @@ import {
 } from "@ipab/bundle/pointer/crypto";
 import { HostError, object, message } from "./errors.js";
 import { accountIdentity, type Identity } from "./identity.js";
+import { swarmUrl as canonicalSwarmUrl } from "./config.js";
 import { bundleJson, provideContent } from "./content-provider.js";
 import { bytes, relativePath } from "./space.js";
 import { appSchemaCid } from "./app-definition.js";
@@ -172,26 +173,7 @@ function withState<T>(
     state.close();
   }
 }
-export function canonicalSwarmUrl(value: string): string {
-  if (!/^https?:\/\//.test(value))
-    throw new HostError(
-      "Swarm requires a configuration URL; old Swarm CID protocol is unsupported.",
-    );
-  const url = new URL(value);
-  canonicalService(url.origin);
-  if (
-    url.search ||
-    url.hash ||
-    url.username ||
-    url.password ||
-    url.toString() !== value ||
-    !/^\/v1\/[a-f0-9]{16}\/[a-f0-9]{16}$/.test(url.pathname)
-  )
-    throw new HostError(
-      "Swarm must be an exact Scope configuration URL; old Swarm CID protocol is unsupported.",
-    );
-  return value;
-}
+export { canonicalSwarmUrl };
 function coordinates(configUrl: string): {
   service: string;
   scopeId: string;
@@ -1779,30 +1761,67 @@ export function formalName(name: string): string {
     throw new HostError("Invalid formal Name.");
   return name;
 }
+function decodeNameComponent(
+  value: string,
+  part: "authority" | "path",
+): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new HostError(
+      `Malformed percent-encoding in IPAB URI ${part}; use valid UTF-8 escapes or copy the reference from ipab search.`,
+    );
+  }
+}
 export function parseNameReference(
   reference: string,
 ): { swarm?: string; name: string } | undefined {
   if (/^name:/i.test(reference))
     throw new HostError("name: is unsupported; use ipab://ALIAS/PATH.");
   if (!/^ipab:/i.test(reference)) return undefined;
-  const match = /^ipab:\/\/([^/]*)\/([^?#\s]*)$/i.exec(reference);
+  if (/^ipab:\/\/https?:\/\//i.test(reference))
+    throw new HostError(
+      "Unencoded configuration URL in IPAB URI. Percent-encode the entire configuration URL and each Name path segment separately, or copy the reference from ipab search.",
+    );
+  const match = /^ipab:\/\/([^/]*)\/(.*)$/is.exec(reference);
   if (!match)
     throw new HostError(
       "Invalid IPAB URI; percent-encode the configuration URL authority and each path segment.",
     );
-  const authority = decodeURIComponent(match[1]!);
-  if (authority && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(authority))
+  const authority = decodeNameComponent(match[1]!, "authority");
+  if (authority && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(authority)) {
+    if (!/^https?:\/\//i.test(authority))
+      throw new HostError(
+        "Invalid IPAB URI authority; use a registered alias or the percent-encoded configuration URL.",
+      );
     canonicalSwarmUrl(authority);
+  }
+  if (/[?#\s]/.test(match[2]!))
+    throw new HostError(
+      "Invalid IPAB URI path; percent-encode each Name path segment. Queries and fragments are not supported.",
+    );
   const segments = match[2]!.split("/").map((segment) => {
-    const decoded = decodeURIComponent(segment);
-    if (decoded.includes("/"))
-      throw new HostError("Encoded path separators are unsupported.");
+    const decoded = decodeNameComponent(segment, "path");
+    if (/[/\\]/.test(decoded))
+      throw new HostError(
+        "Invalid IPAB URI path separator; use literal / between Name segments, never an encoded slash or backslash.",
+      );
     return decoded;
   });
-  return {
-    ...(authority ? { swarm: authority } : {}),
-    name: formalName(segments.join("/")),
-  };
+  try {
+    return {
+      ...(authority ? { swarm: authority } : {}),
+      name: formalName(segments.join("/")),
+    };
+  } catch (error) {
+    if (!(error instanceof HostError)) throw error;
+    throw new HostError(
+      "Invalid IPAB URI path; use a safe relative Name of at most 256 characters without empty, . or .. segments.",
+      error.exitCode,
+      error.code,
+      error.phase,
+    );
+  }
 }
 function referenceFor(url: string, name: string): string {
   const segment = (value: string) =>

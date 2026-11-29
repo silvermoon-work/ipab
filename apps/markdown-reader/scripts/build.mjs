@@ -7,14 +7,14 @@ const { prepareApp } = await import("@ipab/cli/devtools");
 await prepareApp(fileURLToPath(new URL("../", import.meta.url)), {
   replace: true,
 });
-const state = mkdtempSync(join(process.cwd(), ".ipab-reader-build-"));
+const work = mkdtempSync(join(process.cwd(), ".ipab-reader-build-"));
 try {
   const result = spawnSync(
     process.execPath,
     [
       fileURLToPath(new URL("../../cli/dist/main.js", import.meta.url)),
       "--state-dir",
-      state,
+      join(work, "state"),
       "build",
       fileURLToPath(new URL("../dist/prepared-app/", import.meta.url)),
       "--output",
@@ -27,5 +27,5 @@ try {
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
 } finally {
-  rmSync(state, { recursive: true, force: true });
+  rmSync(work, { recursive: true, force: true });
 }

@@ -6,7 +6,7 @@ import { prepareApp } from "@ipab/cli/devtools";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 await prepareApp(root, { replace: true });
-const state = mkdtempSync(join(root, ".ipab-open-build-"));
+const work = mkdtempSync(join(root, ".ipab-open-build-"));
 try {
   const cli = fileURLToPath(new URL("../../cli/dist/main.js", import.meta.url));
   for (const [command, input, output] of [
@@ -26,7 +26,7 @@ try {
       [
         cli,
         "--state-dir",
-        state,
+        join(work, "state"),
         ...command,
         input,
         "--output",
@@ -41,5 +41,5 @@ try {
       throw new Error(`Bundle build failed (${result.status})`);
   }
 } finally {
-  rmSync(state, { recursive: true, force: true });
+  rmSync(work, { recursive: true, force: true });
 }

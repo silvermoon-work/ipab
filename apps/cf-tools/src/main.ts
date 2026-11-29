@@ -6,7 +6,7 @@ import { parseData } from "@ipab/bundle/data";
 import {
   readProtected,
   saveProtected,
-} from "../../../packages/pointer-worker/src/protected-files.ts";
+} from "../../../packages/variables-worker/src/protected-files.ts";
 import type { AppContext } from "../../cli/dist/context.js";
 import { bytes, runNode, withInstallation } from "./setup.js";
 import { object, readWorker } from "./worker.js";

@@ -212,8 +212,8 @@ ipab --help
 - [MVP 主链路](docs/mvp-user-journey.md)：两台设备按同一个正式名称运行、修改并验证 App
   Bundle（目标场景）。
 - [Swarm onboarding](docs/onboarding.md)：文件 Request、加密批准、懒接入、托管私网和可恢复成员移除；
-  对应的签名指针服务见 [pointer-worker](packages/pointer-worker)。
-- [Scope / Variable 服务](packages/pointer-worker)：Scope 持 Owner，多资源公开读，
+  对应的签名指针服务见 [variables-worker](packages/variables-worker)。
+- [Scope / Variable 服务](packages/variables-worker)：Scope 持 Owner，多资源公开读，
   Ed25519 subject 持钥写、内容 CID CAS 与不可逆 freeze/delete。
 - [Cloudflare 自安装 Apps](apps/cf-tools)：将 Pointer Worker 构建为内容 Bundle，
   用两个普通 App 本地运行／部署；首次安装锁定的 npm 依赖，支持 `--reinstall`。

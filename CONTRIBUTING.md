@@ -18,7 +18,7 @@ Web App 复用已发布的 `0.1.0-rc.1`。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
-private `@ipab/pointer-worker` 是 Scope / Variable 服务（Cloudflare Worker），
+private `@ipab/variables-worker` 是 Scope / Variable 服务（Cloudflare Worker），
 不属于 npm 交付项；CLI 已接入其授权与共享 Name/HEAD 同步。
 portable Scope 协议在 Bundle 包复用；创建 Scope 使用受保护、origin-bound API
 key（安全 STDIN 设置、查询掩码）与 Owner 持钥证明。每 Scope 一个 SQLite DO
@@ -26,7 +26,7 @@ key（安全 STDIN 设置、查询掩码）与 Owner 持钥证明。每 Scope �
 certificate 写，不设过期或历史 revision，无旧 Swarm/Pointer fallback。
 生成 Worker binding types 后须检查配置／类型一致。
 完整 [Onboarding](docs/onboarding.md) 及
-`packages/pointer-worker/test/mvp.test.ts` 覆盖真实 checksum-installed Kubo、
+`packages/variables-worker/test/mvp.test.ts` 覆盖真实 checksum-installed Kubo、
 独立 repo/key/PeerID/ports、receiver 缓存 miss 后双向新内容获取、CLI 退出常驻，
 以及 Owner freeze 中断与 resume。测试只控制本次创建并验证 PeerID 的节点；
 不读取 HOME 身份或管理已有 daemon。首版仅 LAN/VPN。

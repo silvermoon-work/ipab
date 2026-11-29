@@ -1,4 +1,4 @@
-# @ipab/pointer-worker
+# @ipab/variables-worker
 
 Private Cloudflare Scope / Variable service. One immutable-Owner Scope Durable
 Object atomically coordinates independent opaque Variables, content CID CAS
@@ -21,6 +21,14 @@ Use the workspace's exact Node/pnpm. Configure `POINTER_SERVICE` and the
 `POINTER_API_KEY_SHA256` secret in ignored `.dev.vars` for local development.
 Production deployment is always explicit. Logs/traces are enabled without
 logging credentials, keys, certificates or request bodies.
+
+The package is `@ipab/variables-worker`, with default Worker name
+`ipab-variables`. Supply the deployment's custom domain and canonical
+`POINTER_SERVICE` origin explicitly; the configuration intentionally contains no
+personal production hostname. The existing `POINTER_SERVICE`,
+`POINTER_API_KEY_SHA256` and `pointers.service` names remain unchanged protocol
+and CLI interfaces. Renaming the package does not migrate deployed Durable
+Objects or existing Swarm URLs and credentials to another origin.
 
 ```powershell
 pnpm cli api-key

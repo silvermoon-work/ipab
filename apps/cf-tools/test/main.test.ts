@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { main } from "../src/main.js";
 import { bytes, runNode } from "../src/setup.js";
 import { readWorker } from "../src/worker.js";
-import { readProtected } from "../../../packages/pointer-worker/src/protected-files.ts";
+import { readProtected } from "../../../packages/variables-worker/src/protected-files.ts";
 import type { Files } from "../src/setup.js";
 import type * as Setup from "../src/setup.js";
 import type * as Worker from "../src/worker.js";
@@ -31,7 +31,7 @@ vi.mock("../src/worker.js", async (original) => ({
     }),
   ),
 }));
-vi.mock("../../../packages/pointer-worker/src/protected-files.ts", () => ({
+vi.mock("../../../packages/variables-worker/src/protected-files.ts", () => ({
   readProtected: vi.fn((path: string) => readFile(path, "utf8")),
   saveProtected: async (path: string, text: string) => {
     await mkdir(dirname(path), { recursive: true });

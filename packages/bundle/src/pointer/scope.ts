@@ -352,6 +352,7 @@ export class ScopeClient {
     value: unknown,
     cid: string,
     key: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<Variable> {
     await valueCid(value);
     return this.send(
@@ -359,7 +360,11 @@ export class ScopeClient {
       scope,
       id,
       { value },
-      { ifCid: cid, idempotencyKey: key },
+      {
+        ifCid: cid,
+        idempotencyKey: key,
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
     );
   }
   freeze(scope: string, id: string, key: string): Promise<Variable> {

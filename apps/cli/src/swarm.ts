@@ -352,12 +352,14 @@ function parseProfile(value: unknown, expectedPeer: string): Profile {
 async function fetchConfig(
   context: SwarmContext,
   configUrl: string,
+  signal?: AbortSignal,
 ): Promise<{ config: Organization; variable: Variable }> {
   const c = coordinates(configUrl),
     api = client(context, c.service);
+  const options = signal ? { signal } : {};
   const [variable, scope] = await Promise.all([
-    api.read(c.scopeId, c.configId),
-    api.send<{ owner: string }>("GET", c.scopeId),
+    api.read(c.scopeId, c.configId, options),
+    api.send<{ owner: string }>("GET", c.scopeId, "", undefined, options),
   ]);
   const config = parseOrganization(variable.value, configUrl);
   if (scope.owner !== config.owner)
@@ -460,7 +462,9 @@ async function privateSource(
   const api = client(context, c.service);
   let selfProfile: { profile: Profile; cid: string } | undefined;
   const profiles = await Promise.allSettled(
-    config.members.map((member) => api.read(c.scopeId, member.profileId)),
+    config.members.map((member) =>
+      api.read(c.scopeId, member.profileId, signal ? { signal } : {}),
+    ),
   );
   for (const [index, member] of config.members.entries()) {
     const result = profiles[index]!;
@@ -515,6 +519,7 @@ async function privateSource(
       profile,
       selfProfile.cid,
       uniqueId(),
+      signal ? { signal } : {},
     );
   }
   return {
@@ -559,9 +564,13 @@ async function localForRead(
   }
   return record;
 }
-async function approvedMembership(context: SwarmContext, configUrl: string) {
+async function approvedMembership(
+  context: SwarmContext,
+  configUrl: string,
+  signal?: AbortSignal,
+) {
   const record = await localForRead(context, configUrl);
-  const { config } = await fetchConfig(context, configUrl);
+  const { config } = await fetchConfig(context, configUrl, signal);
   if (config.owner !== record.owner)
     throw new HostError("Pinned Owner changed; refusing configuration.");
   if (record.config && config.epoch < record.config.epoch)
@@ -997,24 +1006,12 @@ async function lazyPrivateSource(
   const lifetime = new AbortController();
   let pending: Promise<ReturnType<typeof kuboSource>> | undefined;
   const load = async (signal: AbortSignal) => {
-    const fetcher = context.fetch ?? fetch;
-    const scoped: SwarmContext = {
-      ...context,
-      fetch: (input, init) => {
-        signal.throwIfAborted();
-        return fetcher(input, {
-          ...init,
-          signal: init?.signal
-            ? AbortSignal.any([signal, init.signal])
-            : signal,
-        });
-      },
-    };
+    const scoped: SwarmContext = { ...context };
     // Re-read the protected HOME binding and live approval on the first miss;
     // do not serve an old resolved Name through a different epoch or identity.
     delete scoped.identity;
     const authorize = async () => {
-      const record = await approvedMembership(scoped, url);
+      const record = await approvedMembership(scoped, url, signal);
       signal.throwIfAborted();
       if (
         record.account !== account ||

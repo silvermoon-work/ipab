@@ -863,11 +863,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       const pending = expect(
         port.block.get(value, { signal: controller.signal }),
       ).rejects.toThrow(
-        scenario === "epoch" ? "retry with --force" : "cancelled scope read",
+        scenario === "epoch" ? "retry with --force" : "cached read cancelled",
       );
       if (scenario === "cancel") {
         await requestSeen;
-        controller.abort();
+        controller.abort(new Error("cached read cancelled"));
       }
       await pending;
       await reader.finishRead!();

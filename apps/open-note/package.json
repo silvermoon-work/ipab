@@ -1,39 +1,36 @@
 {
-  "name": "@ipab/pointer-worker",
+  "name": "@ipab/open-note",
   "version": "0.0.0",
   "private": true,
-  "description": "Public Scope Variables with exact-ID subject certificates, content CID CAS and irreversible lifecycle.",
   "type": "module",
+  "description": "A real Open App Bundle sharing a note between Web UI and MCP.",
   "license": "MIT",
   "engines": {
     "node": ">=22.15.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "ipab-prebuild": "node scripts/ipab-prebuild.mjs",
+    "read-mcp": "node scripts/read-mcp.mjs",
     "typecheck": "tsc --noEmit --project tsconfig.json",
     "test": "vitest run --root . --config ../../vitest.config.ts",
     "test-ci": "vitest run --root . --config ../../vitest.config.ts --tags-filter \"(unit or mock) and !release-e2e\"",
-    "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage",
-    "cli": "tsx scripts/cli.ts"
+    "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
+    "@ipab/open-sdk": "workspace:*",
     "@ipab/bundle": "workspace:*",
-    "multiformats": "catalog:"
+    "@ipab/web-app": "workspace:*",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
-    "@ipab/ipfs-store": "workspace:*",
     "@ipab/cli": "workspace:*",
-    "@ipld/car": "catalog:",
     "@ipab/bundle-builder": "workspace:*",
-    "esbuild": "catalog:",
-    "@cloudflare/workers-types": "catalog:",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
-    "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
-    "wrangler": "catalog:"
+    "esbuild": "catalog:"
   }
 }

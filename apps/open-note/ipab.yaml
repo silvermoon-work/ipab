@@ -1,0 +1,11 @@
+entry: app.cjs
+resources: []
+supportedSchemas:
+  - schemas/note.json
+build:
+  includeSource: true
+  strategy: ipab-prebuild
+  typecheck:
+    - config: tsconfig.json
+      entry: src/main.ts
+app: {}

@@ -1,7 +1,7 @@
 # @ipab/web-app
 
-`0.1.0-rc.1` is published. The rc.3 release of the other IPAB packages keeps
-this framework at rc.1 because its delivered source has not changed.
+`0.1.0-rc.1` is published. Current source additionally provides explicit
+service-ownership hooks for the private Open SDK; these are not a new release.
 
 A small local browser bridge for **trusted Node IPAB Apps**. This is not a Node
 sandbox and does not make an untrusted application safe. The browser author page
@@ -92,6 +92,14 @@ reconnecting tab, then closes. Polling renews a 30-second lease to clean up tabs
 that disappear without a disconnect. Individual calls time out after 30 seconds.
 Host pagehide and `app.close()` disconnect. A reloaded author iframe should
 reload the host page too; a host grants only one port.
+
+Optional service-owner hooks leave all defaults above unchanged:
+`onListening(url)` runs after the listener is available (not after hydration);
+`closeOnLastDisconnect: false` keeps the server alive after the last tab/lease;
+`handleSignals: false` lets an enclosing owner manage process signals instead.
+That owner must provide cancellation and await cleanup. The
+[optional Open SDK](../open-sdk) uses these hooks so a browser tab cannot end an
+independently useful MCP interface.
 
 Only safe relative paths below the configured bundle frontend root are read.
 `/frame/index.html` and relative `./assets/*` work without rewriting Vite

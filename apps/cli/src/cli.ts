@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { readFile } from "node:fs/promises";
-import { IpfsStore } from "@ipab/ipfs-store";
+import { ContentError, IpfsStore } from "@ipab/ipfs-store";
+import { ContentBundleError } from "@ipab/bundle";
 import { randomUUID } from "node:crypto";
 import { CID } from "multiformats/cid";
 import stringWidth from "string-width";
@@ -48,6 +49,7 @@ import {
   updateSwarm,
   searchNames,
   resolveReference,
+  parseNameReference,
   publish,
   type SwarmContext,
 } from "./swarm.js";
@@ -2113,6 +2115,56 @@ async function performCli(
           )
         ).cid;
         store = context.store;
+        const resolveBundleReference = async (
+          reference: string,
+          signal: AbortSignal,
+          preferredSwarm?: string,
+        ) => {
+          signal.throwIfAborted();
+          const lookup: SwarmContext = {
+            ...swarmContext(),
+            store: new IpfsStore(
+              await storeConfiguration(value("store.gateway")),
+            ),
+          };
+          try {
+            const named = parseNameReference(reference);
+            const swarm = named?.swarm
+              ? state!.resolveSwarm(named.swarm)
+              : preferredSwarm
+                ? state!.resolveSwarm(preferredSwarm)
+                : selectedSwarm;
+            const resolve = (source: string | undefined) =>
+              resolveReference(lookup, reference, source, (input) =>
+                state!.resolve(input),
+              );
+            let resolved;
+            try {
+              resolved = await resolve(named ? swarm : undefined);
+            } catch (cause) {
+              let failure: unknown = cause;
+              for (
+                let depth = 0;
+                depth < 8 && failure instanceof ContentBundleError;
+                depth++
+              )
+                failure = failure.cause;
+              if (
+                named ||
+                !swarm ||
+                !(failure instanceof ContentError) ||
+                failure.code !== "missing_block"
+              )
+                throw cause;
+              signal.throwIfAborted();
+              resolved = await resolve(swarm);
+            }
+            signal.throwIfAborted();
+            return { ...resolved, ...(swarm ? { swarm } : {}) };
+          } finally {
+            await lookup.store.close();
+          }
+        };
         let appCid: string;
         let appArgv: string[];
         if (parsed.path === "open") {
@@ -2142,6 +2194,7 @@ async function performCli(
               { origin: "open", appCid, argv: appArgv },
               {
                 inputSchema: schema,
+                resolveBundleReference,
                 history: Boolean(value("history.enabled")),
                 retain: value("output.retention") === "history",
                 log: Boolean(parsed.options.log),
@@ -2165,6 +2218,7 @@ async function performCli(
             store,
             { origin: "exec", appCid, argv: appArgv },
             {
+              resolveBundleReference,
               history: Boolean(value("history.enabled")),
               retain: value("output.retention") === "history",
               log: Boolean(parsed.options.log),

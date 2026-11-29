@@ -6,7 +6,7 @@ import {
   safePath,
   validateSchemaValue,
 } from "@ipab/bundle/data";
-import definition from "../../../packages/pointer-worker/bundle-definition.json" with { type: "json" };
+import definition from "../../../packages/variables-worker/bundle-definition.json" with { type: "json" };
 import { bytes } from "./setup.js";
 import type { Files } from "./setup.js";
 

@@ -47,6 +47,7 @@ export interface ContentBundle {
   readonly schemaKey: string;
   readonly schema: SchemaBlock;
   readonly validation: EntryValidation;
+  readonly files: readonly string[];
   readFile(
     path: string,
     options?: { signal?: AbortSignal },

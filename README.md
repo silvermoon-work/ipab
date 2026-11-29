@@ -212,8 +212,8 @@ ipab --help
 - [MVP 主链路](docs/mvp-user-journey.md)：两台设备按同一个正式名称运行、修改并验证 App
   Bundle（目标场景）。
 - [Swarm onboarding](docs/onboarding.md)：文件 Request、加密批准、懒接入、托管私网和可恢复成员移除；
-  对应的签名指针服务见 [pointer-worker](packages/pointer-worker)。
-- [Scope / Variable 服务](packages/pointer-worker)：Scope 持 Owner，多资源公开读，
+  对应的签名指针服务见 [variables-worker](packages/variables-worker)。
+- [Scope / Variable 服务](packages/variables-worker)：Scope 持 Owner，多资源公开读，
   Ed25519 subject 持钥写、内容 CID CAS 与不可逆 freeze/delete。
 - [Cloudflare 自安装 Apps](apps/cf-tools)：将 Pointer Worker 构建为内容 Bundle，
   用两个普通 App 本地运行／部署；首次安装锁定的 npm 依赖，支持 `--reinstall`。
@@ -224,8 +224,14 @@ ipab --help
   App 模板与构建。
 - [React Bundle Viewer](templates/bundle-viewer)：用一个同构组件封装内容查看器，
   提供真实内容 SSR 与浏览器 hydration。
+- [可选 Open SDK](packages/open-sdk)：以一个目标 Bundle 提供 Web UI 和官方 MCP
+  消费接口；[Open Note 完整示例](apps/open-note) 包含真实 App／Content CAR、
+  隔离 Store 的 `open`／`exec` 试用命令和 MCP 客户端。
 - [Check Spec 查看器](apps/check-viewer)：查看有序检查定义，长 Instructions
   拆成 Bundle 内的 Markdown 文件；[示例](examples/check-spec)。
+- [Markdown Reader](apps/markdown-reader)：用本地 Web App 只读查看 Issues、
+  Work Items 和其他 Markdown
+  Bundle，支持 IPAB/IPFS 链接、Bundle 内相对路径与历史导航。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；

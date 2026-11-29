@@ -85,7 +85,7 @@ private
 根 test-package-smoke 调用其 CLI，scripts/package-smoke.mjs 负责项目特有验证。
 该试验包不加入五个 npm 交付项。
 Store 的 ipfs-access/ipfs-payload 基础依赖仍使用原发布包，未迁入本仓库。
-private `@ipab/pointer-worker` 是 swarm root
+private `@ipab/variables-worker` 是 swarm root
 pointer 服务：POST 创建服务端随机 ID，
 GET／PUT 按 ID 读取和 CAS 更新 root；每个 pointer 一个 Durable Object。
 API key 只允许创建，owner Ed25519 直接签名或 owner 签发的 member 证书授权
@@ -125,6 +125,24 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 
 ## Engineering
 
+- `@ipab/open-sdk` and `apps/open-note` are optional private prototypes, not npm
+  deliverables. `@ipab/bundle/open` owns the versioned runtime-validated
+  endpoint descriptor independently of the SDK. Only opted-in Apps write the
+  single stdout descriptor after all endpoints listen; preserve legacy exec/open
+  stdio and CLI `--json` rejection. Reuse Web App's opaque frame and typed
+  handler contract. Open services bind loopback/random ports and are
+  process/signal-owned: closing the last tab must not kill MCP. The official SDK
+  runs stateless Streamable HTTP POST requests with bounded JSON/concurrency and
+  per-request servers; await the actual response lifetime for asynchronous
+  handlers and cancel in-flight calls on disconnect/shutdown. Open Note builds
+  App/source/content CARs using explicit trusted prebuild and `--no-import`,
+  declares an exact note type and reads only bounded target control files/entry
+  through context. Keep its own `.gitignore` excluding `.turbo`, coverage and
+  test/build state from source snapshots. Actual HTTP and App exec/open tests
+  remain release-e2e; unit/mock alone enter daily CI. Trial commands must
+  isolate both CLI state and TASK_CONTENT_CONFIG, not just `--state-dir`, and
+  clean only created paths/processes.
+
 - private `apps/cf-tools` builds two ordinary Node App CARs, cf-local/cf-deploy.
   Their shared bootstrap installs the embedded locked pnpm payload per App CID,
   platform/architecture/exact Node version; ready caches are trusted without
@@ -136,7 +154,7 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   packageManager is required; no automatic pnpm download/version switching or
   global policy edits. Payload enables pnpm's global virtual store to share
   dependencies and avoid Windows native-executable path-length failures. Worker
-  CARs are built by pointer-worker from wrangler.toml's portable contract,
+  CARs are built by variables-worker from wrangler.toml's portable contract,
   excluding instance configuration and secrets. cf-deploy defaults to dry-run;
   only the App's explicit `--deploy` flag enables remote writes. Builds never
   touch the device Store. Real startup/install smoke is release-e2e, not CI

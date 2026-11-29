@@ -408,12 +408,12 @@ collisions, missing/corrupt inputs. Worker tests verify version-2
 service/variable binding, non-delegating certificates and nonce replay
 rejection.
 
-The `pointer-worker/test/mvp.test.ts` release-E2E fixture uses separate account
-HOME/state/Store contexts, a real isolated HTTP server, the actual Worker router
-with isolated in-memory Durable Object storage, and an isolated verified-CAR
-provider implementing Kubo's import/Gateway HTTP contract. It never contacts a
-shared daemon. This is not a public deployment, real Kubo daemon test,
-Cloudflare runtime certification or release authorization. It asserts
+The `variables-worker/test/mvp.test.ts` release-E2E fixture uses separate
+account HOME/state/Store contexts, a real isolated HTTP server, the actual
+Worker router with isolated in-memory Durable Object storage, and an isolated
+verified-CAR provider implementing Kubo's import/Gateway HTTP contract. It never
+contacts a shared daemon. This is not a public deployment, real Kubo daemon
+test, Cloudflare runtime certification or release authorization. It asserts
 membership, Name resolution, v1/v2 output, separate App/source get, raw node
 get, prior release availability, same-name conflict, different-name merge/retry
 and provider failure before HEAD. It calls the canonical production Worker

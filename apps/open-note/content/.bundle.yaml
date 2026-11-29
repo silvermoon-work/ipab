@@ -1,0 +1,4 @@
+title: Open paradigm demo note
+description: One immutable note consumed by both a human and an MCP client.
+entry: note.json
+type: .bundle-type.yaml

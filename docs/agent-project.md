@@ -83,9 +83,8 @@ Content Bundle 与 Store 已迁入 `packages/bundle` 和 `packages/ipfs-store`�
 `workspace:*` 引用 Store。`@ipab/bundle-builder` 同属 npm 交付项；
 Schema 编码与校验仍在统一的 Bundle runtime，已移除专用 Schema Bundle Builder。
 五个 code 成员显式登记 npm 交付，Bundle、Builder、CLI 已发布
-`0.1.0-rc.4`；Store 已发布 rc.2，Web App 已发布 rc.1。
-当前候选为 Bundle、Builder、CLI rc.5 与 Web App rc.2，尚未发布；
-Store 因交付源码未变化继续复用 rc.2。`@ipab/web-app`
+`0.1.0-rc.5`；Web App 已发布 rc.2；
+Store 因交付源码未变化继续复用已发布的 rc.2。`@ipab/web-app`
 是本机浏览器桥接框架。
 `@ipab/bundle-viewer` 为 private React 同构封装，通过 Web App 的显式
 renderFrontend hook 渲染真实内容并 hydration；标准数据式模板位于

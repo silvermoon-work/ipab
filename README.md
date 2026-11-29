@@ -17,11 +17,11 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
-已发布 `0.1.0-rc.4`。支持 Windows、
+已发布 `0.1.0-rc.5`。支持 Windows、
 macOS 和 Linux。安装现有 RC：
 
 ```sh
-npm install --global @ipab/cli@0.1.0-rc.4
+npm install --global @ipab/cli@0.1.0-rc.5
 ```
 
 `0.1.0-rc.3` 包含拆分的 Bundle 类型协议、
@@ -31,8 +31,8 @@ npm install --global @ipab/cli@0.1.0-rc.4
 本机诊断分离、ACL 批量校验、
 并行成员资料读取，以及 Windows 节点监听地址配置以避免防火墙弹窗。
 
-正在准备 Bundle、Builder、CLI 的 `0.1.0-rc.5` 和 Web App 的
-`0.1.0-rc.2`，尚未发布：包含 Kubo 安装进度与取消、受保护的状态目录、
+Bundle、Builder、CLI 的 `0.1.0-rc.5` 和 Web App 的
+`0.1.0-rc.2` 已发布：包含 Kubo 安装进度与取消、受保护的状态目录、
 Scope 请求重试、搜索本机别名输出及可选 Open 接口的服务生命周期支持。
 Store 保持 `0.1.0-rc.2`。
 

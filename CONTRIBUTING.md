@@ -13,8 +13,8 @@ pnpm check
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
 五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
-`0.1.0-rc.4`，Store 已发布 `0.1.0-rc.2`，
-Web App 已发布 `0.1.0-rc.1`。
+`0.1.0-rc.5`，Store 已发布 `0.1.0-rc.2`，
+Web App 已发布 `0.1.0-rc.2`。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
@@ -253,19 +253,21 @@ Trusted Publisher 的约定为 `silvermoon-work/ipab`、
 手动 dispatch 只能从 main 选择自身准确 SHA、包名和版本，始终 `--dry-run`；
 它仍须满足相同的远程证据与依赖可用性门禁。
 
-本轮已按 `bundle` → `bundle-builder` → `cli` 顺序发布
+上轮已按 `bundle` → `bundle-builder` → `cli` 顺序发布
 `0.1.0-rc.4`；`ipfs-store` 复用已发布的
 `0.1.0-rc.2`，`web-app` 复用已发布的 `0.1.0-rc.1`，
 两者没有交付源码变更，不重复发布。各包 workspace 依赖由 native pnpm 转换为所引用
 包的准确版本，因此必须逐包确认内部依赖可用后再发布下一包。
 候选版本变更不是发布授权；确认最终 commit 后逐包批准 tag。
 
-下一候选版本为 Bundle、Builder、CLI 的 `0.1.0-rc.5` 和 Web App 的
-`0.1.0-rc.2`，尚未发布。Bundle 提供 Scope 请求重试与 Open Descriptor；
+本轮已发布 Bundle、Builder、CLI 的 `0.1.0-rc.5` 和 Web App 的
+`0.1.0-rc.2`。Bundle 提供 Scope 请求重试与 Open Descriptor；
 Builder 重新绑定新版 Bundle；CLI 包含 Kubo 安装进度与取消、受保护状态目录
 和搜索本机别名输出；Web App 提供可选 Open 接口的显式服务生命周期。
 Store 交付源码未变化，仍复用 rc.2。
-先验证准确版本提交，再按 Bundle → Builder → Web App → CLI 逐包确认并发布。
+发布提交为 `22117dda782d740627b4c20fe7c4aed5d0a49704`，准确 SHA 的日常 CI
+和三环境完整验证均通过，再按 Bundle → Builder → Web App → CLI 顺序发布。
+四个包均使用 `rc` dist-tag。
 
 发布 workflow 用 `publish-gate target --json` 选择唯一包，构建并 lint 所选包及
 构建依赖，然后使用 native pnpm 在包目录执行 `publish --no-git-checks`。

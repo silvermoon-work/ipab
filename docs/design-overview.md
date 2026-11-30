@@ -80,29 +80,29 @@ CLI 默认在生成 CAR 后将其导入当前 Store；--no-import 可关闭，�
 未知配置、动态外部依赖、源文件输出与覆盖都明确失败；覆盖已有普通 CAR
 仅由 --replace 授权。staging 与 CAR 临时文件都仅删除本次拥有的路径。
 
-## 具名 pin 与短名
+## 内容 pin 与 Swarm Names
 
-用户短名由具名 pin 统一管理，不再维护独立 Alias 与 pin 开关。
-`pin add/delete/list/show/rename` 详见 [使用说明](reference.md#具名-pin)。
-pin 不是执行或信任授权，删除只释放本记录保留，不删除 block 或执行 GC。
-只接受完整 Bundle；add 保存经过验证的非空实例 title 和准确类型 CID，
-list/show 不联网。`--kind` 已移除，`--type CID|Bundle短名` 按类型 CID 过滤；
-Bundle 短名取其类型而非内容 CID，App 元数据名称不是 Bundle 类型身份。
-内置模板是只读 Bundle pin，内置类型 block 不再充当 pin。
-旧的非 Bundle pin 原记录及保留不变，list 将其单列 invalid，不能解析或改名；
-只有用户显式 delete 才解除其原 owner 的保留责任。
+Swarm Names 是唯一可变用户命名权威，`publish NAME SOURCE` 是唯一共享命名动作。
+本机 `pin CID` 固定版本，`pin ipab://SWARM/NAME` 跟随该共享名称；
+`unpin REF` 释放保存的实际 roots 而不重新解析、修改 Name 或自动 GC。
+`pin list/show` 只读记录；只读 `builtin:` Bundle 引用仍随安装包交付。
+详见 [使用说明](reference.md#pin-与共享名称)。
 
-具名记录使用独立稳定 owner，原后端配置与 holds 共同持久化。SQLite 的
-`named_pins` 事务先预留名称与 hold，再执行 Store retain；类型与 roots 提交后
-confirm，关闭成功才从 pending 转 ready。删除原子登记 deleting 和空 roots，
-recoverOwner/reconcile 读取持久引用，成功关闭后才移除登记／hold。
-异常保留原 owner／后端与意图，显式重复 add/delete 恢复；活跃进程不能抢占。
-rename 在单一 SQLite 事务中只改 name；ready 才能解析或改名，临时执行／历史
-恢复跳过所有 named pin owner。多个名字、运行及历史互相独立，外部节点 pin
-的引用和保留仍由本地 Store 协调规则保护，不代理上游 pin。
+`content_pins` 和 holds 持久保存 canonical 配置 URL／准确 Name 或 CID、
+独立稳定 owner、原 Store、已保留版本与 current/stale/missing 状态。
+相关 HEAD 刷新或缓存复用都检查 target CID；下载校验、retain、confirm 成功后
+才提交新版本并减少订阅旧 roots。失败保留最后成功版本；删除 Name 只标 missing。
+不自动保留 Artifact previous 字符串历史、不执行 App、不新增持续跟随 daemon。
+删除先持久登记 deleting／空 roots，recoverOwner/reconcile 成功后删除登记／hold；
+中断保留恢复数据，显式重复 pin/unpin 可重试，活跃操作不能抢占。
+临时执行／历史恢复跳过活动 pin 与归档 pin owner。发布使用普通 CID pin 保护当前
+payload，独立保留发布元数据和以前版本合法历史闭包，避免隐形永久重复当前 payload
+owner。
+旧 `named_pins` 原样归档为 `legacy_named_pins`，保留原 owner／Store／恢复责任，
+不提供活动别名；list 可发现，用 `unpin EXACT_CID` 释放相应归档 holders。
 
 旧 aliases 表在打开状态库时删除，不兼容、解析、展示或迁移旧数据；
-用户显式 add 验证并实际保留后才可使用原名。register 和历史保存准确 CID，
+本机内容别名不再恢复。register 和历史保存准确 CID，
 不随 pin 改名重写。
 
 内置 Schema 和预制模板以只读 built-in pin 合并到 list/show：

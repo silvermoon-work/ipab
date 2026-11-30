@@ -4,7 +4,6 @@ import { CID } from "multiformats/cid";
 
 export async function resolveViewerSource(
   source: string,
-  context: { resolvePin?: (name: string) => Promise<string | undefined> },
 ): Promise<{ folder: string } | { contentCid: string }> {
   if (!source || source.length > 4096)
     throw new Error("Viewer source must contain 1..4096 characters");
@@ -24,19 +23,11 @@ export async function resolveViewerSource(
       throw error;
   }
   if (directory) return { folder: resolve(source) };
-  const named =
-    source.length <= 256 && context.resolvePin
-      ? await context.resolvePin(source)
-      : undefined;
-  if (named !== undefined)
-    return { contentCid: CID.parse(named).toV1().toString() };
   try {
     return { contentCid: CID.parse(source).toV1().toString() };
   } catch (cause) {
     throw new Error(
-      context.resolvePin
-        ? `Unknown viewer folder, pin or CID: ${source}`
-        : `Viewer pin lookup requires a host with resolvePin: ${source}`,
+      `Unknown viewer folder or exact CID: ${source}. Local content aliases are unsupported.`,
       { cause },
     );
   }

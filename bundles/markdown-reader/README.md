@@ -16,13 +16,13 @@ node apps\cli\dist\main.js bundle import bundles\markdown-reader\dist\app.car
 node apps\cli\dist\main.js exec <reader-app-cid> ipab:///issues/index
 ```
 
-Pass one CID, named pin, IPAB reference or `ipfs://CID/path.md`. The system
-browser opens automatically; `--no-open` reports a URL for manual opening. The
-server binds only to localhost and closes after the last browser tab
-disconnects. It is a trusted Node App, not a Node sandbox.
+Pass one CID, packaged builtin, Swarm IPAB reference or `ipfs://CID/path.md`.
+The system browser opens automatically; `--no-open` reports a URL for manual
+opening. The server binds only to localhost and closes after the last browser
+tab disconnects. It is a trusted Node App, not a Node sandbox.
 
 Build creates App/source CARs without importing, pinning, publishing or
-registering them. To retain the imported App, explicitly use `pin add`. To
+registering them. To retain the imported App, explicitly use `pin APP_CID`. To
 associate **plain** Markdown Bundles, explicitly register the exact type:
 
 ```powershell

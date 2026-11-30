@@ -85,7 +85,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           .prepare("SELECT 1 FROM sqlite_master WHERE name='registrations'")
           .get(),
       ).toBeUndefined();
-      expect(reopened.pin("preserved-pin")?.cid).toBe(another);
+      expect(
+        reopened.archivedPins().find((pin) => pin.name === "preserved-pin")
+          ?.cid,
+      ).toBe(another);
       reopened.close();
     }
   });
@@ -979,7 +982,9 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(JSON.parse(reset.out) as unknown).toEqual({ reset: ["store.rpc"] });
     const reopened = new State(work.stateDir);
     try {
-      expect(reopened.resolve("existing")).toBe(another);
+      expect(
+        reopened.archivedPins().find((pin) => pin.name === "existing")?.cid,
+      ).toBe(another);
       expect(reopened.config()).toEqual({});
     } finally {
       reopened.close();
@@ -1152,27 +1157,21 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.saveRun(succeeded);
     state.close();
     const pins = await cli(work.stateDir, ["pin", "list"]);
-    expect(pins.out).toMatch(
-      /^NAME\s+CID\s+KIND\s+TITLE\s+TYPE CID\s+SOURCE\nreader\s+/,
-    );
+    expect(pins.out).toMatch(/^REFERENCE\s+CID\s+STATUS\s+SOURCE\n/);
     expect(pins.out).toContain(another);
     expect(
       JSON.parse(
         (await cli(work.stateDir, ["--json", "pin", "list"])).out,
       ) as unknown,
-    ).toEqual({
-      items: [
+    ).toMatchObject({
+      items: [],
+      builtins: builtinPins,
+      archived: [
         {
           name: "reader",
           cid: another,
-          kind: "bundle",
-          title: "Fixture App",
-          schemaCid: schema,
         },
-        ...builtinPins,
       ],
-      pending: [],
-      invalid: [],
     });
     const config = await cli(work.stateDir, [
       "config",
@@ -1198,7 +1197,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     });
     const page = await cli(work.stateDir, ["history", "list", "--limit", "1"]);
     expect(page.out).toMatch(/^run run-002\n {2}Status: {3}succeeded\n/);
-    expect(page.out).toContain("reader");
+    expect(page.out).not.toContain("reader");
     expect(page.out).toContain(`Output:   ${output}`);
     expect(page.out).toContain("use --before run-002 with the same filters");
     const machine = JSON.parse(
@@ -1241,13 +1240,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(retained.out).toContain("Error: none");
     expect(retained.out).toContain("Retention owner: record-owner");
     expect(
-      [pins, config, page, details, retained].every(
-        (result) => result.err === "",
+      [pins, config, page, details, retained].every((result) =>
+        result.err.includes("Legacy local pin names are inactive"),
       ),
     ).toBe(true);
   });
 
-  it("history lists full references, current pin names and joined arguments without changing full records", async () => {
+  it("history lists full references and joined arguments without reviving archived local pin names", async () => {
     const argv = ["--flag", "two words", "", 'quote"x', "\n"];
     const state = new State(work.stateDir);
     seedDisplayPin(state, "z-reader", another);
@@ -1257,11 +1256,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.close();
     const result = await cli(work.stateDir, ["history", "list"]);
     expect(result.code).toBe(0);
-    expect(result.out).toContain("reader");
-    expect(result.out).toContain("result");
+    expect(result.out).not.toContain("reader");
+    expect(result.out).not.toContain("result");
     expect(result.out).not.toContain("z-reader");
-    expect(result.out).toContain(`${another} (reader)`);
-    expect(result.out).toContain(`${schema} (result)`);
+    expect(result.out).toContain(another);
+    expect(result.out).toContain(schema);
     expect(result.out).toContain('--flag two words  quote"x \\n');
     expect(result.out.split("\n")).toHaveLength(8);
     const machine = await cli(work.stateDir, ["--json", "history", "list"]);
@@ -1304,7 +1303,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     seedDisplayPin(updated, "a-long-readable-app-name", another);
     updated.close();
     const aliased = await cli(work.stateDir, ["history", "list"]);
-    expect(aliased.out).toContain(`${another} (a-long-readable-app-name)`);
+    expect(aliased.out).toContain(another);
+    expect(aliased.out).not.toContain("a-long-readable-app-name");
   });
 
   it("lists full run IDs while unique prefixes resolve safely for show, pagination and removal", async () => {
@@ -1549,10 +1549,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   );
 
   it("empty human lists succeed clearly and confirmations are not JSON fallbacks", async () => {
-    for (const [group, text] of [
-      ["register", "No associations."],
-      ["history", "No ended executions."],
-    ])
+    for (const [group, text] of [["history", "No ended executions."]])
       expect((await cli(work.stateDir, [group!, "list"])).out).toBe(text);
     expect(
       (await cli(work.stateDir, ["config", "set", "history.limit", "5"])).out,
@@ -1561,11 +1558,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       (await cli(work.stateDir, ["config", "reset", "history.limit"])).out,
     ).toBe("Reset user override: history.limit.");
     expect(
-      (await cli(work.stateDir, ["register", "set", schema, another])).out,
-    ).toBe(`${schema} → ${another} ["%"]`);
-    expect((await cli(work.stateDir, ["register", "remove", schema])).out).toBe(
-      `Removed association for ${schema}.`,
-    );
+      (await cli(work.stateDir, ["register", "set", schema, another])).err,
+    ).toContain("Register requires a selected Swarm");
+    expect(
+      (await cli(work.stateDir, ["register", "remove", schema])).err,
+    ).toContain("Register requires a selected Swarm");
     const state = new State(work.stateDir);
     state.saveRun(record("unknown-exit", another, { appExitCode: null }));
     state.close();
@@ -1581,8 +1578,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(root).toContain("NOT sandboxed");
     for (const command of ["init", "build", "exec", "open"])
       expect(root).toMatch(new RegExp(`  ${command} +\\S`));
-    const leaves = ["init", "build", "exec", "open"];
-    for (const group of ["bundle", "pin", "register", "config", "history"]) {
+    const leaves = [
+      "init",
+      "build",
+      "exec",
+      "open",
+      "pin",
+      "unpin",
+      "pin list",
+      "pin show",
+    ];
+    for (const group of ["bundle", "register", "config", "history"]) {
       const navigation = help(group);
       expect(navigation).not.toContain("Examples:");
       expect(navigation).toContain(`ipab ${group} COMMAND --help`);
@@ -1611,7 +1617,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     }
     expect(help("init")).not.toContain("--without-source");
     expect(help("build")).not.toContain("--template");
-    expect(help("pin delete")).not.toContain("--kind");
+    expect(help("unpin")).not.toContain("--kind");
     expect(help("config get")).not.toContain("--log");
     expect(help("history remove")).toContain(
       "required outside an interactive terminal",
@@ -1630,10 +1636,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "history",
       ...[
         "pin list",
-        "pin add",
-        "pin delete",
+        "unpin",
         "pin show",
-        "pin rename",
         "register list",
         "register set",
         "register remove",
@@ -1725,7 +1729,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(() => help("unknown")).toThrow("Unknown command");
   });
 
-  it("pin names resolve exact identities and opening State discards legacy aliases without touching pins", async () => {
+  it("old local pin names remain inactive and opening State discards obsolete aliases without deleting archived pins", async () => {
     const state = new State(work.stateDir);
     seedDisplayPin(state, "a", schema);
     seedDisplayPin(state, "z", another);
@@ -1733,33 +1737,32 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "CREATE TABLE aliases (name TEXT PRIMARY KEY, cid TEXT NOT NULL)",
     );
     state.db.prepare("INSERT INTO aliases VALUES (?,?)").run("legacy", another);
-    expect(state.resolve("a", true)).toBe(schema);
-    expect(state.resolve("z")).toBe(another);
+    expect(() => state.resolve("a", true)).toThrow("aliases");
+    expect(() => state.resolve("z")).toThrow("aliases");
     expect(() => state.resolve("legacy")).toThrow("Unknown");
     state.close();
     const listed = await cli(work.stateDir, ["--json", "pin", "list"]);
     expect(JSON.parse(listed.out) as unknown).toEqual({
-      items: [
+      items: [],
+      builtins: builtinPins,
+      archived: [
         {
           name: "a",
           cid: schema,
-          kind: "bundle",
-          title: "Fixture App",
-          schemaCid: schema,
+          owner: "display-fixture:a",
+          status: "ready",
+          metadata: { kind: "bundle", title: "Fixture App", schemaCid: schema },
         },
         {
           name: "z",
           cid: another,
-          kind: "bundle",
-          title: "Fixture App",
-          schemaCid: schema,
+          owner: "display-fixture:z",
+          status: "ready",
+          metadata: { kind: "bundle", title: "Fixture App", schemaCid: schema },
         },
-        ...builtinPins,
       ],
-      pending: [],
-      invalid: [],
     });
-    expect(listed.err).toBe("");
+    expect(listed.err).toContain("inactive");
     for (const name of ["1x", "../x", schema])
       expect(() => {
         pinName(name);
@@ -1785,7 +1788,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         )
         .get(),
     ).toBeUndefined();
-    expect(reopened.resolve("z")).toBe(another);
+    expect(() => reopened.resolve("z")).toThrow("aliases");
     reopened.close();
   });
 
@@ -1794,7 +1797,16 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(listed.code).toBe(0);
     expect(listed.out).toContain("builtin:template.node");
     expect(listed.out).not.toContain(appBuiltinAlias);
-    expect(listed.out).toContain("built-in (read-only)");
+    expect(listed.out).toContain("read-only");
+    const configured = new State(work.stateDir);
+    configured.setConfig(
+      "swarm.default",
+      "https://pointer.example/v1/1111111111111111/2222222222222222",
+    );
+    configured.close();
+    vi.spyOn(swarmModule, "setSwarmAssociation").mockImplementation(
+      (_context, _url, association) => Promise.resolve(association),
+    );
     expect(
       (await cli(work.stateDir, ["register", "set", appBuiltinAlias, another]))
         .out,
@@ -1821,17 +1833,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       JSON.parse(
         (await cli(work.stateDir, ["--json", "pin", "list"])).out,
       ) as unknown,
-    ).toEqual({ items: builtinPins, pending: [], invalid: [] });
+    ).toEqual({ items: [], builtins: builtinPins, archived: [] });
     const shown = await cli(work.stateDir, [
       "pin",
       "show",
       "builtin:template.node",
     ]);
     expect(shown.code).toBe(0);
-    expect(shown.out).toContain("content bundled with IPAB");
+    expect(shown.out).toContain('"builtin": true');
     expect(
       (await cli(work.stateDir, ["pin", "show", appBuiltinAlias])).code,
-    ).toBe(1);
+    ).toBe(2);
   });
 
   it("requires a selected Swarm for every registry operation without contacting a registry", async () => {

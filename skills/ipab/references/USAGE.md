@@ -29,7 +29,7 @@ ipab --json search hello --current
 只更新指定字段，空描述清除；`ipab profile` 只读。更新先保存本机，再同步已登记
 成员资格，部分失败返回非零并逐项报告；可重试同一修改或正常接入失败的 Swarm。
 `swarm profile --address` 仅配置所选 Swarm 的网络地址，不修改个人姓名。
-Swarm 选择同时决定共享名称和内容获取来源；独立 CID 和具名 pin 也可仅在本机使用。
+Swarm 选择同时决定共享名称和内容获取来源；独立 CID pin 也可仅在本机使用。
 
 ## 检查与读取
 
@@ -74,15 +74,31 @@ contentType: text/markdown
 
 ```sh
 ipab --json bundle build ./note
-ipab pin add my-note CONTENT_CID
-ipab --swarm work publish CONTENT_CID --name notes/hello
-ipab --swarm work publish NEXT_CONTENT_CID --name notes/hello --expect OLD_TARGET_CID
+ipab pin CONTENT_CID
+ipab --swarm work publish notes/hello CONTENT_CID
+ipab --swarm work publish notes/hello NEXT_CONTENT_CID --expect OLD_TARGET_CID
+ipab pin ipab://work/notes/hello
+ipab pin list
+ipab unpin ipab://work/notes/hello
 ```
 
-`pin` 是本机短名和保留，不等于 Swarm 共享发布。发布具名内容默认创建 Artifact；
+`publish NAME SOURCE` 是唯一的共享命名动作，没有匿名发布或本机内容别名。
+SOURCE 是准确 Bundle CID、CAR、普通文件或目录；严格包装／校验标准 Bundle，
+不会编译、执行 hooks、安装依赖或运行 App。普通项目采用既有 package.json
+源码快照默认；独立 `.json/.yaml/.yml/.md/.txt` 文件按后缀包装，
+其他入口／类型须明确 manifest。发布自动保护内容，本机 `unpin CONTENT_CID`
+仅释放普通 CID pin，合法历史保护仍保留。`--snapshot` 把 payload 直接链接进
+永久保留的 publication 历史，普通 unpin 无法释放该保护；目前没有释放发布历史的 CLI。
+`pin CID` 固定版本；`pin ipab://SWARM/NAME` 按规范配置 URL 和准确名称保存订阅，
+在相关 Swarm HEAD 读取／同步时刷新，不持续后台监视。新版本校验保留成功前
+绝不释放旧版本；失败标 stale，删除名称标 missing，保留最后成功版本。
+`unpin REF` 仅释放保存的实际版本，不重新解析 Name，不修改共享名称、不自动 GC。
+旧具名 pins 原样归档为 `legacy_named_pins`，list 可见，准确 CID
+unpin 可释放原 owner。
+发布具名内容默认创建 Artifact；
 名称须未占用，迭代须提供准确旧 Artifact CID。冲突后重新获取当前版本并处理差异，
 不以新内容直接覆盖。`publish --snapshot` 可为普通内容创建初始名称，不提供
-该 Artifact 迭代链。发布不构建内容；根 `ipab build` 是通用配方组装，不负责
+该 Artifact 迭代链。根 `ipab build` 是通用配方组装，不负责
 应用编译。应用开发可从 `ipab init --help` 和 `ipab build --help` 开始。
 
 ## 使用 App 与 Skill

@@ -2,6 +2,27 @@
 
 ## Scope
 
+2026-11-30 内容命名／保留重设计：`publish NAME SOURCE` 是唯一共享命名动作，
+NAME 和 SOURCE 必填；Swarm Names 是唯一可修改用户内容命名权威。
+SOURCE 接受准确 Bundle CID、自足 CAR、普通文件或目录，复用通用 Bundle 作者工具，
+不执行项目编译／hooks。显式目录严格使用 manifest／类型；普通无 manifest 项目
+沿用 package.json 源码快照默认；独立 json/yaml/yml/md/txt 文件按后缀包装，
+其他类型要求明确 manifest，不猜测 Schema。occupied Name 仍须
+`--expect EXACT_OLD_ARTIFACT_CID`，`--snapshot` 初始-only。
+`pin CID` 固定版本，`pin ipab://SWARM/NAME` 跟随规范配置 URL／准确 Name，
+相关 HEAD 读取／同步（含缓存复用）比较 target，完整 retain/confirm 成功前
+不减少旧版本 roots；失败 stale，删除 Name missing，保留最后成功版本。
+只同步内容，不执行 App，不提供持续后台跟随 daemon。`unpin REF` 幂等释放
+原 Store 中保存的实际 roots，不重新解析 Name、不修改共享状态、不自动 GC。
+发布当前 payload 的本机保护复用普通 CID pin，合法旧历史／其他 holders 独立保留。
+`pin list/show` 提供本机发现，JSON
+list 为 items/builtins/archived，旧 --type 移除。
+旧 named_pins 原样归档 legacy_named_pins，identity／历史／owner／原 Store／恢复
+roots 不丢弃，按准确 CID unpin 可释放相应归档 holders，不复活本机别名。
+旧 Kubo RPC owners 明确阻止自动转换／释放。旧 register 归档继续保留。
+`resolvePin`
+App／IPC 接口与所有本机内容短名解析移除；builtin: 仍为只读包装引用。
+
 2026-11-29 monorepo 结构规则：新建 code workspace 按交付方式选择目录。
 `private: true` 且构建交付 Bundle/CAR、供显式发布到 Swarm 的成员统一放在
 `bundles/<name>`，包括 App 与 Worker。当前为 cf-tools、check-viewer、
@@ -140,7 +161,7 @@ Bundle Viewer 新增显式 folder 与 contentCid 互斥本地输入；
 有界重读并复核 .bundle.yaml／引用的类型文件／entry／被引用资源，不导入 Store、不全目录扫描。
 更新复用 React，错误隐藏旧视图并自动恢复；Check App 保留有效 checkpoint ID，
 删除 ID 回总览。CID 模式一次加载不变；关闭停止连接／计时／读取。
-Viewer 单参数 source 按现有目录／具名 pin／CID 顺序解析，--folder 保留消歧。
+Viewer 单参数 source 接受现有目录或准确 CID，--folder 保留消歧。
 private `@ipab/check-sdk` 与显式 `templates/check` 提供新 IPAB Check 作者接口；
 全局 JSON Schema/typed parse、单步或有序数组、同次前序 outputOf，不迁入旧
 Task Protocol。STDIN 单 JSON 值最多 1 MiB；结果固定 result.json，当前步骤、
@@ -150,10 +171,8 @@ resources/check/ UnixFS 子 Bundle 内嵌，resources/check-model.json 保存准
 CID；运行先复核 model 再检查，结果 check/ 直接链接原 DAG，不计算 Markdown
 闭包。业务失败正常提交，异常／取消／无效输入不提交。仅嵌套资源文件末段
 .bundle.yaml 和 .bundle-type.yaml 可突破隐藏资源限制；其他隐藏文件／目录仍拒绝。
-App context.resolvePin 为有界只读 IPC 查询，复用 State 用户／builtin ready
-pins；
-不存在返回 undefined，非 ready／坏状态抛错，不使用 legacy aliases、不改 argv，
-不 fetch／pin／retain。源名称只解析一次；只有目录模式更新。
+App context.resolvePin 与对应 IPC 已移除。共享引用通过现有 inspectBundle
+解析为准确 CID；只有 Viewer 目录模式更新。
 根 build 只生成 App/source
 CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 该 Node runtime 不是沙箱，不宣称隔离不可信程序。
@@ -380,7 +399,7 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u；
   入口由 manifest.entry 指定，数据固定 version:1/root:project/render.suffix:.liquid。
   默认 node 是离线预构建 CAR Bundle；init 的 --template 接受同类型本地目录、
-  自足单根 CAR、准确 CID 或 ready named pin，templateCid 返回准确内容身份。
+  自足单根 CAR、准确 CID 或只读 builtin 引用，templateCid 返回准确内容身份。
   project/ 是输出布局，LiquidJS 渲染 .liquid 后去后缀，其他文件原字节复制，
   包括 binary/dotfiles；不做 HTML autoescape，json filter 负责 JSON 引号。
   name 为 init NAME 提供的 required string，description 为 string/default:""；
@@ -390,23 +409,12 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   web-app 是预构建 Template
   Bundle；已有 manifest 的非法／旧 profile 或缺失类型文件明确失败，
   不能降级到独立映射。
-- 用户 Alias 由具名 pin 替代；打开状态库时删除旧 aliases 表，
-  不兼容、解析、展示或迁移旧数据。pin list JSON 返回 items/pending/invalid。
-  pin add 仅接受完整 Bundle，验证后再 retain；每个可用 pin 都有非空实例 title 及
-  准确类型 CID。裸文件／无定义目录／独立类型 block 不可新增 pin。
-  旧非 Bundle pin 保留原记录与保留责任，单列 invalid 并提示显式 delete，
-  不可解析／show／rename／用作类型来源；不能自动解除保留或修改 CID。
-  使用稳定随机 owner 和
-  原后端 hold；pending/deleting 操作可重试，ready 才解析。rename 只原子改名，
-  不触发 Store 操作，不改 register/历史 CID。执行/历史恢复必须跳过 named pin
-  owner。list/show 合并只读内置模板 pin 与用户本地登记；内置类型／模板来自
-  安装包，计算并验证准确 CID，提供离线 block 源，不伪造用户 Store owner。
-  只有 builtin:template.node、builtin:template.web-app 为可见只读 Bundle pin，
-  显示 built-in 来源与 builtin:true；内置类型 block 仍供离线使用但不伪装成 pin。
-  保留 builtin
-  命名空间，禁止 add/delete/rename，普通用户 pin 的持久保留规则不变。
-  --kind 已移除；--type 支持准确类型 CID 或 Bundle pin 名称，
-  名称取其类型 CID 而非内容 CID，类型显示名不作为身份。
+- pin／publish 行为以本页 2026-11-30 内容命名／保留重设计和
+  [命令参考](reference.md#pin-与共享名称) 为准。旧本机 names 不再生效；
+  活动 CID／Name 订阅与原样归档 records 的 owner 都必须跳过临时执行／历史恢复。
+  安装包的 builtin:template.node、builtin:template.web-app、builtin:skill.ipab
+  继续计算／校验准确 Bundle CID，提供离线 block 源，不伪造用户 Store owner；
+  独立内置类型 block 不伪装成 pin。
 - history list 使用逐条记录显示完整 CID，argv 仅 join 空格后转义控制字符，
   不截断或用 pin 替代 CID。exec --log APP / open --log CONTENT 是按次调试开关，
   要求 history 开启；默认 stdio inherit，日志模式只接管 stdout/stderr，

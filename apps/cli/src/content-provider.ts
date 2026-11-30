@@ -60,6 +60,7 @@ export async function provideContent(
   endpoint: string,
   fetcher: typeof fetch = fetch,
   authorizationToken?: string,
+  retainedRoots: readonly string[] = roots,
 ): Promise<void> {
   const url = new URL(publicUrl(endpoint));
   if (
@@ -71,8 +72,9 @@ export async function provideContent(
     );
   const car = await contentCar(store, roots);
   const owner = `publication:${roots[0]!}`;
-  store.registerOwner(owner, roots);
-  await store.retain(owner, roots);
+  store.registerOwner(owner, retainedRoots);
+  await store.retain(owner, retainedRoots);
+  await store.confirmRetained(owner, retainedRoots);
   const data = new FormData();
   data.append("file", new Blob([Uint8Array.from(car)]), "content.car");
   const response = await fetcher(

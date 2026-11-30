@@ -8,13 +8,10 @@ only displays definitions, never executes instructions or checks.
 
 ## Local folder watch
 
-The single source argument resolves in order: existing local directory, host
-named pin, then CID. `--folder PATH` remains an explicit disambiguation option.
-A matching directory that is invalid or inaccessible, or a pin that is not
-ready, produces an error rather than falling back. Named pins resolve once to an
-immutable CID; only folders auto-update. "Alias" here means the existing named
-pin, not the preserved legacy aliases table. Named input requires a host
-providing `resolvePin`.
+The single source argument accepts an existing local directory or an exact CID.
+`--folder PATH` remains an explicit disambiguation option. An invalid or
+inaccessible directory fails rather than falling back. Only folders auto-update;
+mutable local content aliases and the former `resolvePin` host API are removed.
 
 After rebuilding and importing the viewer App once, supply a local Bundle folder
 instead of a content CID:

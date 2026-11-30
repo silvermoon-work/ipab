@@ -8,7 +8,12 @@ import { CarBlockIterator } from "@ipld/car/iterator";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { encodeSchema, openBundle, type BundleType } from "@ipab/bundle";
+import {
+  ContentBundleError,
+  encodeSchema,
+  openBundle,
+  type BundleType,
+} from "@ipab/bundle";
 import {
   encodeBundleCar,
   memoryTree,
@@ -47,6 +52,13 @@ import {
 import { nodeError } from "./authoring.js";
 import { swarmUrl as canonicalSwarmUrl } from "./config.js";
 import { bundleJson, provideContent } from "./content-provider.js";
+import {
+  failedPin,
+  pinCid,
+  refreshPinClaim,
+  reservePin,
+  retainPin,
+} from "./pins.js";
 import { bytes, relativePath } from "./space.js";
 import { appSchemaCid } from "./app-definition.js";
 import {
@@ -1364,6 +1376,7 @@ export interface SwarmHeader {
   verifiedAt: string;
   stateCid: string;
   projection?: SwarmProjection;
+  localSourceReady?: boolean;
 }
 export async function sharedSwarmStatus(
   context: SwarmContext,
@@ -1389,15 +1402,47 @@ export async function sharedSwarmStatus(
     );
     return swarmHeader(context, configUrl, true);
   }
-  return {
+  const header: SwarmHeader = {
     head,
     ...content,
     config,
     source: "network",
     verifiedAt: new Date().toISOString(),
   };
+  if (
+    withState(context, (state) =>
+      state
+        .contentPins()
+        .some((pin) => pin.swarm === configUrl && pin.status !== "deleting"),
+    )
+  ) {
+    const record = await localForRead(context, configUrl);
+    await lazyPrivateSource(context, configUrl, record.account, config);
+    await refreshNamePins(context, configUrl, header);
+  }
+  return header;
 }
 export async function swarmHeader(
+  context: SwarmContext,
+  configUrl: string,
+  force = context.forceRefresh ?? false,
+): Promise<SwarmHeader> {
+  try {
+    return await readSwarmHeader(context, configUrl, force);
+  } catch (cause) {
+    withState(context, (state) => {
+      for (const pin of state.contentPins())
+        if (pin.swarm === configUrl && pin.status !== "deleting")
+          state.saveContentPin({
+            ...pin,
+            freshness: "stale",
+            error: message(cause),
+          });
+    });
+    throw cause;
+  }
+}
+async function readSwarmHeader(
   context: SwarmContext,
   configUrl: string,
   force = context.forceRefresh ?? false,
@@ -1409,6 +1454,7 @@ export async function swarmHeader(
   const cached = !force && (await cachedHeader(context, record));
   if (cached) {
     projectHeader(context, record, cached);
+    await refreshNamePins(context, configUrl, cached);
     return cached;
   }
   let head = await (await boundPointer(context, configUrl, record)).read();
@@ -1442,6 +1488,7 @@ export async function swarmHeader(
     verifiedAt: new Date(verifiedAt).toISOString(),
   };
   projectHeader(context, current, header);
+  await refreshNamePins(context, configUrl, header);
   return header;
 }
 async function cachedHeader(
@@ -1558,6 +1605,17 @@ async function localHeader(context: SwarmContext, url: string) {
     member.peerId,
   );
   projectHeader(context, record, header);
+  if (
+    withState(context, (state) =>
+      state
+        .contentPins()
+        .some((pin) => pin.swarm === url && pin.status !== "deleting"),
+    )
+  ) {
+    await lazyPrivateSource(context, url, record.account, header.config);
+    header.localSourceReady = true;
+    await refreshNamePins(context, url, header);
+  }
   return { header, account: record.account };
 }
 
@@ -1569,6 +1627,9 @@ async function lazyPrivateSource(
   account: string,
   basis: Organization,
 ) {
+  const finishPrevious = context.finishRead;
+  delete context.finishRead;
+  await finishPrevious?.();
   const lifetime = new AbortController();
   let pending: Promise<ReturnType<typeof kuboSource>> | undefined;
   const load = async (signal: AbortSignal) => {
@@ -2691,33 +2752,219 @@ export async function resolveReference(
       throw new HostError(
         `Formal Name "${shared.name}" was not found after refreshing HEAD.`,
       );
-    if (warm && header === warm.header)
+    if (warm && header === warm.header && !header.localSourceReady)
       await lazyPrivateSource(context, selected, warm.account, header.config);
     targetCid = link.toString();
   } else {
     if (swarm) await readyMembership(context, swarm);
     targetCid = local(reference);
   }
+  const cid = raw ? targetCid : await artifactValue(context.store, targetCid);
+  return { targetCid, cid };
+}
+async function artifactValue(
+  store: IpfsStore,
+  targetCid: string,
+): Promise<string> {
   let cid = targetCid;
   const visited = new Set<string>();
-  for (let depth = 0; !raw; depth++) {
+  for (let depth = 0; ; depth++) {
     if (depth >= 64 || visited.has(cid))
       throw new HostError(
         "Artifact resolution exceeds limits or contains a cycle.",
       );
     visited.add(cid);
     const bundle = await openBundle(CID.parse(cid), {
-      resolveCid: (cid) => context.store.block.get(cid.toString()),
+      resolveCid: (cid) => store.block.get(cid.toString()),
     });
     if (bundle.schemaKey !== (await encodeSchema(artifactType)).cid.toString())
       break;
     cid = CID.parse(
-      parseArtifact(await typedJson(context.store, cid, artifactType)).value,
+      parseArtifact(await typedJson(store, cid, artifactType)).value,
     )
       .toV1()
       .toString();
   }
-  return { targetCid, cid };
+  return cid;
+}
+export function pinReference(
+  state: State,
+  reference: string,
+  selected?: string,
+): { reference: string; swarm?: string; name?: string } {
+  const shared = parseNameReference(reference);
+  if (!shared) return { reference: exactCid(reference) };
+  const swarm = shared.swarm ? state.resolveSwarm(shared.swarm) : selected;
+  if (!swarm)
+    throw new HostError(
+      "Pinning a shared Name requires --swarm or swarm use, or a Swarm authority in the IPAB URI.",
+    );
+  return {
+    reference: formatNameReference(swarm, shared.name),
+    swarm,
+    name: shared.name,
+  };
+}
+export async function pinNameSubscription(
+  context: SwarmContext,
+  reference: string,
+  selected?: string,
+) {
+  const canonical = withState(context, (state) =>
+    pinReference(state, reference, selected),
+  );
+  if (!canonical.swarm || !canonical.name) {
+    let roots: string[];
+    try {
+      roots = [
+        ...(await currentDependencies(context.store, canonical.reference)),
+      ];
+    } catch (cause) {
+      let failure: unknown = cause;
+      for (
+        let depth = 0;
+        depth < 8 && failure instanceof ContentBundleError;
+        depth++
+      )
+        failure = failure.cause;
+      if (
+        !selected ||
+        !(failure instanceof ContentError) ||
+        failure.code !== "missing_block"
+      )
+        throw cause;
+      const swarm = withState(context, (state) => state.resolveSwarm(selected));
+      await readyMembership(context, swarm);
+      roots = [
+        ...(await currentDependencies(context.store, canonical.reference)),
+      ];
+    }
+    return withStateAsync(context, (state) =>
+      pinCid(state, canonical.reference, context.store, roots),
+    );
+  }
+  const resolved = await resolveReference(
+    context,
+    canonical.reference,
+    canonical.swarm,
+    exactCid,
+    false,
+    "local-first",
+  );
+  const roots = await currentDependencies(context.store, resolved.targetCid);
+  const pin = withState(context, (state) =>
+    reservePin(state, canonical.reference, context.store.configuration, {
+      swarm: canonical.swarm!,
+      name: canonical.name!,
+    }),
+  );
+  return withStateAsync(context, (state) =>
+    retainPin(state, pin, context.store, { ...resolved, roots: [...roots] }),
+  );
+}
+async function withStateAsync<T>(
+  context: SwarmContext,
+  operation: (state: State) => Promise<T>,
+): Promise<T> {
+  if (context.state) return operation(context.state);
+  const state = new State(context.stateDir);
+  try {
+    return await operation(state);
+  } finally {
+    state.close();
+  }
+}
+export async function refreshNamePins(
+  context: SwarmContext,
+  url: string,
+  header: Pick<SwarmHeader, "snapshot">,
+): Promise<void> {
+  const pins = withState(context, (state) =>
+    state
+      .contentPins()
+      .filter((pin) => pin.swarm === url && pin.status !== "deleting"),
+  );
+  const failures: string[] = [];
+  for (const saved of pins) {
+    const target = Object.hasOwn(header.snapshot.names, saved.name!)
+      ? header.snapshot.names[saved.name!]!.toString()
+      : undefined;
+    if (!target) {
+      withState(context, (state) => {
+        failedPin(
+          state,
+          saved.reference,
+          new Error(
+            "Shared Name is missing; keeping its last verified version.",
+          ),
+          true,
+        );
+      });
+      context.diagnostic?.(
+        `Pin ${saved.reference} is missing; its last verified version remains retained.`,
+      );
+      continue;
+    }
+    let claimed = false;
+    try {
+      // A cached HEAD can differ from the saved subscription after publication or a failed refresh.
+      if (
+        saved.targetCid === target &&
+        saved.status === "ready" &&
+        saved.freshness === "current"
+      )
+        continue;
+      const pin = withState(context, (state) => refreshPinClaim(state, saved));
+      if (!pin) continue;
+      claimed = true;
+      const cid = await artifactValue(context.store, target);
+      const roots = [...(await currentDependencies(context.store, target))];
+      await withStateAsync(context, (state) =>
+        retainPin(state, pin, context.store, { cid, targetCid: target, roots }),
+      );
+    } catch (cause) {
+      if (claimed)
+        withState(context, (state) => {
+          failedPin(state, saved.reference, cause);
+        });
+      failures.push(`${saved.reference}: ${message(cause)}`);
+    }
+  }
+  if (failures.length)
+    throw new HostError(
+      `Name subscription refresh failed; prior verified versions remain retained:\n${failures.join("\n")}`,
+      1,
+      "PIN_STALE",
+    );
+}
+async function currentDependencies(
+  store: IpfsStore,
+  root: string,
+  found = new Set<string>(),
+): Promise<Set<string>> {
+  if (found.has(root)) return found;
+  if (found.size >= 64)
+    throw new HostError("Current pin dependency limit exceeded.");
+  found.add(root);
+  const bundle = await openBundle(CID.parse(root), {
+    resolveCid: (cid) => store.block.get(cid.toString()),
+  });
+  if (bundle.schemaKey === (await encodeSchema(artifactType)).cid.toString()) {
+    await currentDependencies(
+      store,
+      parseArtifact(await typedJson(store, root, artifactType)).value,
+      found,
+    );
+  } else if (bundle.schemaKey === appSchemaCid.toString()) {
+    const app = object((await bundleJson(store, root)).value, "App");
+    if (app.source) {
+      const source = object(app.source, "source");
+      if (typeof source.cid !== "string")
+        throw new HostError("Invalid App source association.");
+      await currentDependencies(store, source.cid, found);
+    }
+  }
+  return found;
 }
 export async function searchNames(
   context: SwarmContext,
@@ -2884,6 +3131,7 @@ async function editSwarmAssociation(
           "HEAD_UNCONFIRMED",
           "publication",
         );
+      continue;
     }
   }
   throw new HostError(
@@ -2986,7 +3234,7 @@ export async function publish(
   content: string,
   options: {
     swarm?: string;
-    name?: string;
+    name: string;
     expect?: string;
     snapshot?: boolean;
   },
@@ -2997,19 +3245,10 @@ export async function publish(
     );
   const head = await pointer(context, options.swarm);
   const roots = await dependencies(context.store, content);
-  if (!options.name) {
-    if (options.expect || options.snapshot)
-      throw new HostError("--expect/--snapshot require --name.");
-    await head.read();
-    await provideContent(
-      context.store,
-      [...roots],
-      context.node!.api,
-      context.fetch,
-      context.node!.auth,
-    );
-    return content;
-  }
+  const currentRoots = [...(await currentDependencies(context.store, content))];
+  await withStateAsync(context, (state) =>
+    pinCid(state, content, context.store, currentRoots),
+  );
   const name = formalName(options.name);
   if (options.snapshot && options.expect)
     throw new HostError("Snapshots cannot replace an occupied Name.");
@@ -3038,7 +3277,7 @@ export async function publish(
         : undefined) !== expected
     )
       throw new HostError(
-        `Edit conflict for ${name}; candidate ${candidate} remains retained. Choose an explicit baseline.`,
+        `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_ARTIFACT_CID; inspect the current Name before retrying.`,
         3,
         "EDIT_CONFLICT",
         "publication",
@@ -3057,13 +3296,13 @@ export async function publish(
       context.node!.api,
       context.fetch,
       context.node!.auth,
+      [next, ...(expected ? await dependencies(context.store, expected) : [])],
     );
     withState(context, (state) => {
       state.invalidateSwarmHeader(options.swarm!);
     });
     try {
       await head.write(next, currentHead.cid, uniqueId());
-      return candidate;
     } catch (cause) {
       if (!(cause instanceof ScopeApiError) || cause.status !== 412)
         throw new HostError(
@@ -3072,7 +3311,19 @@ export async function publish(
           "HEAD_UNCONFIRMED",
           "publication",
         );
+      continue;
     }
+    try {
+      await swarmHeader(context, options.swarm, true);
+    } catch (cause) {
+      throw new HostError(
+        `Publication committed as ${candidate}, but its HEAD/subscription refresh failed: ${message(cause)}. Published content remains pinned; inspect HEAD and retry the affected Name pin.`,
+        1,
+        "PIN_STALE",
+        "publication",
+      );
+    }
+    return candidate;
   }
   throw new HostError(`HEAD is busy; candidate ${candidate} remains retained.`);
 }

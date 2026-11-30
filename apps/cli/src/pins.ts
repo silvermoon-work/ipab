@@ -5,19 +5,14 @@ import { openBundle } from "@ipab/bundle";
 import { HostError, message } from "./errors.js";
 import { alive, type StoreFactory } from "./history.js";
 import {
-  exactCid,
-  pinName,
   bundlePinMetadata,
+  exactCid,
+  type ContentPin,
   type NamedPin,
-  type PinMetadata,
   type State,
 } from "./state.js";
 
 export function pinDetails(pin: NamedPin) {
-  if (pin.status !== "ready" || !pin.metadata)
-    throw new HostError(
-      `Pin "${pin.name}" is ${pin.status}. Retry ipab pin add ${pin.name} ${pin.cid}, or ipab pin delete ${pin.name}.`,
-    );
   return {
     name: pin.name,
     cid: pin.cid,
@@ -26,15 +21,7 @@ export function pinDetails(pin: NamedPin) {
   };
 }
 
-function requiredPin(state: State, name: string): NamedPin {
-  pinName(name);
-  const pin = state.pin(name);
-  if (!pin)
-    throw new HostError(`Pin "${name}" does not exist. Run ipab pin list.`);
-  return pin;
-}
-
-function idleHold(state: State, pin: NamedPin) {
+function claim(state: State, pin: ContentPin) {
   const hold = state.hold(pin.owner);
   if (!hold)
     throw new HostError(
@@ -42,141 +29,136 @@ function idleHold(state: State, pin: NamedPin) {
     );
   if (hold.pid !== null && alive(hold.pid))
     throw new HostError(
-      `Pin "${pin.name}" has an active operation; retry after it finishes.`,
+      `Pin ${pin.reference} has an active operation; retry after it finishes.`,
     );
-  return hold;
+  state.saveHold({ ...hold, pid: process.pid });
 }
-
-async function classify(
-  cid: string,
-  store: IpfsStore,
-): Promise<Extract<PinMetadata, { kind: "bundle" }>> {
-  const root = CID.parse(cid);
-  const resolveCid = (cid: CID, options: { signal?: AbortSignal }) =>
-    store.block.get(cid.toString(), options);
-  const bundle = await openBundle(root, { resolveCid });
-  return {
-    kind: "bundle",
-    title: bundle.manifest.title,
-    schemaCid: bundle.schemaKey,
-  };
-}
-
-export async function addPin(
+export function refreshPinClaim(
   state: State,
-  name: string,
-  input: string,
+  saved: ContentPin,
+): ContentPin | undefined {
+  return state.transaction(() => {
+    const current = state.contentPin(saved.reference);
+    if (
+      !current ||
+      current.owner !== saved.owner ||
+      current.status === "deleting"
+    )
+      return undefined;
+    claim(state, current);
+    return current;
+  });
+}
+
+export function reservePin(
+  state: State,
+  reference: string,
   configuration: IpfsStore["configuration"],
-  factory: StoreFactory = (config) => new IpfsStore(config),
-) {
-  pinName(name);
-  const cid = exactCid(input);
-  const pin = state.transaction(() => {
-    const old = state.pin(name);
+  shared?: { swarm: string; name: string },
+): ContentPin {
+  return state.transaction(() => {
+    const old = state.contentPin(reference);
     if (old) {
-      if (old.status !== "pending" || old.cid !== cid)
-        throw new HostError(
-          `Pin name "${name}" is occupied; no replace is supported.`,
-        );
-      const hold = idleHold(state, old);
-      state.saveHold({ ...hold, pid: process.pid });
+      if (old.status === "deleting")
+        throw new HostError("Pin deletion is incomplete; retry unpin first.");
+      claim(state, old);
       return old;
     }
-    const owner = `ipab:${state.identity}:pin:${randomUUID()}`;
-    const reserved: NamedPin = {
-      name,
-      cid,
-      owner,
+    const pin: ContentPin = {
+      reference,
+      owner: `ipab:${state.identity}:pin:${randomUUID()}`,
+      cid: null,
+      targetCid: null,
+      swarm: shared?.swarm ?? null,
+      name: shared?.name ?? null,
       status: "pending",
-      metadata: null,
+      freshness: "stale",
+      error: null,
     };
-    state.savePin(reserved);
-    // Reserve the name and original backend before any Store side effect.
+    state.saveContentPin(pin);
     state.saveHold({
-      owner,
+      owner: pin.owner,
       backend: configuration,
       roots: [],
       pid: process.pid,
       session: null,
       recordId: null,
     });
-    return reserved;
+    return pin;
   });
-  let store: IpfsStore | undefined;
-  let finished = false;
+}
+
+/** Confirm the complete new version before reducing this owner's saved roots. */
+export async function retainPin(
+  state: State,
+  pin: ContentPin,
+  store: IpfsStore,
+  version: { cid: string; targetCid: string; roots: readonly string[] },
+): Promise<ContentPin> {
+  const backend = state.hold(pin.owner)!.backend;
+  let base: IpfsStore | undefined;
+  let original: IpfsStore | undefined;
   try {
-    store = factory(state.hold(pin.owner)!.backend);
-    await store.recoverOwner(pin.owner, () => state.hold(pin.owner)!.roots);
-    const metadata = await classify(cid, store);
-    await store.retain(pin.owner, [cid]);
-    state.transaction(() => {
-      state.savePin({ ...pin, metadata });
-      state.saveHold({ ...state.hold(pin.owner)!, roots: [cid] });
+    if (JSON.stringify(backend) !== JSON.stringify(store.configuration)) {
+      base = new IpfsStore(backend);
+      original = base.withLocalSource({
+        block: { get: (cid, options) => store.block.get(cid, options) },
+      });
+    }
+    const retainedStore = original ?? store;
+    await base?.close();
+    await retainedStore.recoverOwner(
+      pin.owner,
+      () => state.hold(pin.owner)!.roots,
+    );
+    await openBundle(CID.parse(version.cid), {
+      resolveCid: (cid) => retainedStore.block.get(cid.toString()),
     });
-    await store.confirmRetained(pin.owner, [cid]);
-    await store.close();
-    store = undefined;
-    const ready: NamedPin = { ...pin, status: "ready", metadata };
+    const roots = [...new Set(version.roots.map((root) => exactCid(root)))];
+    if (
+      !roots.includes(exactCid(version.cid)) ||
+      !roots.includes(exactCid(version.targetCid))
+    )
+      throw new HostError(
+        "Pin roots must include its exact payload and target version.",
+      );
+    await retainedStore.retain(pin.owner, roots);
+    const hold = state.hold(pin.owner)!;
+    state.saveHold({ ...hold, roots: [...new Set([...hold.roots, ...roots])] });
+    await retainedStore.confirmRetained(pin.owner, roots);
+    const ready: ContentPin = {
+      ...pin,
+      cid: version.cid,
+      targetCid: version.targetCid,
+      status: "ready",
+      freshness: "current",
+      error: null,
+    };
     state.transaction(() => {
-      state.savePin(ready);
-      state.saveHold({ ...state.hold(pin.owner)!, pid: null });
+      state.saveContentPin(ready);
+      state.saveHold({ ...state.hold(pin.owner)!, roots });
     });
-    finished = true;
-    return pinDetails(ready);
+    await retainedStore.reconcile(
+      pin.owner,
+      () => state.hold(pin.owner)!.roots,
+    );
+    return ready;
   } catch (cause) {
+    const current = state.contentPin(pin.reference)!;
+    state.saveContentPin({
+      ...current,
+      freshness: "stale",
+      error: message(cause),
+    });
     throw new HostError(
-      `Pin add incomplete for "${name}": ${message(cause)}. Durable recovery data is preserved; retry the same add or delete this pending pin.`,
+      `Pin ${pin.reference} is stale: ${message(cause)}. Its last verified version and durable recovery data are preserved; retry pin or unpin.`,
       1,
       "PIN_INCOMPLETE",
     );
   } finally {
     try {
-      await store?.close();
-    } finally {
-      const hold = state.hold(pin.owner);
-      if (hold && !finished) state.saveHold({ ...hold, pid: null });
-    }
-  }
-}
-
-export async function deletePin(
-  state: State,
-  name: string,
-  factory: StoreFactory = (config) => new IpfsStore(config),
-) {
-  const pin = state.transaction(() => {
-    const pin = requiredPin(state, name);
-    const hold = idleHold(state, pin);
-    state.savePin({ ...pin, status: "deleting" });
-    state.saveHold({ ...hold, roots: [], pid: process.pid });
-    return pin;
-  });
-  let store: IpfsStore | undefined;
-  try {
-    store = factory(state.hold(pin.owner)!.backend);
-    await store.recoverOwner(pin.owner, () => state.hold(pin.owner)!.roots);
-    await store.reconcile(pin.owner, () => state.hold(pin.owner)!.roots);
-    await store.close();
-    store = undefined;
-    state.transaction(() => {
-      state.deletePin(name);
-      state.deleteHold(pin.owner);
-    });
-    return {
-      removed: [name],
-      retentionClaimsReleased: true,
-      garbageCollectionGuaranteed: false,
-    };
-  } catch (cause) {
-    throw new HostError(
-      `Pin deletion incomplete for "${name}": ${message(cause)}. Retry ipab pin delete ${name}; original backend and recovery data are preserved. No GC requested.`,
-      1,
-      "RELEASE_FAILED",
-      "cleanup",
-    );
-  } finally {
-    try {
-      await store?.close();
+      await original?.close();
+      await base?.close();
     } finally {
       const hold = state.hold(pin.owner);
       if (hold) state.saveHold({ ...hold, pid: null });
@@ -184,17 +166,97 @@ export async function deletePin(
   }
 }
 
-export function renamePin(state: State, oldName: string, newName: string) {
-  pinName(newName);
-  return state.transaction(() => {
-    const pin = requiredPin(state, oldName);
-    const details = pinDetails(pin);
-    idleHold(state, pin);
-    if (oldName === newName) return details;
-    if (state.pin(newName))
-      throw new HostError(`Pin name "${newName}" is occupied.`);
-    state.deletePin(oldName);
-    state.savePin({ ...pin, name: newName });
-    return { ...details, name: newName };
+export async function pinCid(
+  state: State,
+  input: string,
+  store: IpfsStore,
+  roots: readonly string[] = [input],
+) {
+  const cid = exactCid(input);
+  const pin = reservePin(state, cid, store.configuration);
+  return retainPin(state, pin, store, { cid, targetCid: cid, roots });
+}
+
+export function failedPin(
+  state: State,
+  reference: string,
+  cause: unknown,
+  missing = false,
+) {
+  const pin = state.contentPin(reference);
+  if (!pin) return;
+  state.saveContentPin({
+    ...pin,
+    freshness: missing ? "missing" : "stale",
+    error: message(cause),
   });
+  const hold = state.hold(pin.owner);
+  if (hold && !missing) state.saveHold({ ...hold, pid: null });
+}
+
+export async function unpin(
+  state: State,
+  reference: string,
+  factory: StoreFactory = (config) => new IpfsStore(config),
+) {
+  const pin = state.contentPin(reference);
+  const archived = state.archivedPins().filter((pin) => pin.cid === reference);
+  const owners = [...(pin ? [pin] : []), ...archived];
+  for (const record of owners) {
+    state.transaction(() => {
+      if ("reference" in record) claim(state, record);
+      else {
+        const hold = state.hold(record.owner);
+        if (!hold)
+          throw new HostError(
+            "Archived pin retention metadata is missing; recovery is blocked.",
+          );
+        if (hold.pid !== null && alive(hold.pid))
+          throw new HostError("Archived pin has an active operation.");
+        state.saveHold({ ...hold, pid: process.pid });
+      }
+      if ("reference" in record)
+        state.saveContentPin({ ...record, status: "deleting" });
+      state.saveHold({ ...state.hold(record.owner)!, roots: [] });
+    });
+    let store: IpfsStore | undefined;
+    try {
+      store = factory(state.hold(record.owner)!.backend);
+      await store.recoverOwner(
+        record.owner,
+        () => state.hold(record.owner)!.roots,
+      );
+      await store.reconcile(
+        record.owner,
+        () => state.hold(record.owner)!.roots,
+      );
+      await store.close();
+      store = undefined;
+      state.transaction(() => {
+        if ("reference" in record) state.deleteContentPin(record.reference);
+        else state.deletePin(record.name);
+        state.deleteHold(record.owner);
+      });
+    } catch (cause) {
+      throw new HostError(
+        `Unpin incomplete for ${reference}: ${message(cause)}. Retry the same unpin; original Store ownership and recovery data are preserved. No GC requested.`,
+        1,
+        "RELEASE_FAILED",
+        "cleanup",
+      );
+    } finally {
+      try {
+        await store?.close();
+      } finally {
+        const hold = state.hold(record.owner);
+        if (hold) state.saveHold({ ...hold, pid: null });
+      }
+    }
+  }
+  return {
+    reference,
+    releasedOwners: owners.map((record) => record.owner),
+    retentionClaimsReleased: true,
+    garbageCollectionGuaranteed: false,
+  };
 }

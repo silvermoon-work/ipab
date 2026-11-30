@@ -73,7 +73,6 @@ describe(
         output,
         fatal,
         appSchemaCid.toString(),
-        (name) => state.resolvePin(name),
       );
       client = createContext(transport.port());
     });
@@ -109,43 +108,10 @@ describe(
       });
     }
 
-    it("resolves ready named pins through IPC without changing Store retention", async () => {
-      const cid = appSchemaCid.toString();
-      state.savePin({
-        name: "check",
-        cid,
-        owner: "test-pin",
-        status: "ready",
-        metadata: { kind: "bundle", title: "App", schemaCid: cid },
-      });
-      expect(await client.context.resolvePin("check")).toBe(cid);
-      expect(await client.context.resolvePin("absent")).toBeUndefined();
-      state.savePin({
-        name: "pending",
-        cid,
-        owner: "pending-pin",
-        status: "pending",
-        metadata: null,
-      });
-      await expect(client.context.resolvePin("pending")).rejects.toThrow(
-        "pending",
-      );
-      await expect(client.context.resolvePin("")).rejects.toThrow("1..256");
-      const invalid = await raw(transport, 900, "resolvePin", 42);
-      expect(invalid.error).toContain("1..256");
-      expect(
-        await client.context.resolvePin("builtin:node-app.v1"),
-      ).toBeUndefined();
-      state.savePin({
-        name: "legacy",
-        cid,
-        owner: "legacy-pin",
-        status: "ready",
-        metadata: { kind: "schema", title: "App", schemaCid: cid },
-      });
-      await expect(client.context.resolvePin("legacy")).rejects.toThrow(
-        "not a Bundle pin",
-      );
+    it("rejects removed mutable-local-pin lookup over IPC", async () => {
+      const invalid = await raw(transport, 900, "resolvePin", "check");
+      expect(invalid.error).toContain("Unknown");
+      expect(client.context).not.toHaveProperty("resolvePin");
     });
     it("inspects a resolved Bundle through IPC and retains its exact content", async () => {
       const source = await importFiles(work.store, {
@@ -176,7 +142,6 @@ describe(
         output,
         fatal,
         appSchemaCid.toString(),
-        (name) => state.resolvePin(name),
         resolve,
       );
       const result = await client.context.inspectBundle("ipab:///issues/test");

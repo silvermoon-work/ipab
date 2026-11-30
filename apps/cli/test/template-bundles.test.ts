@@ -262,9 +262,9 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     const listed = await cli(work.stateDir, [...offline, "pin", "list"]);
     expect(listed.code, listed.err).toBe(0);
     expect(JSON.parse(listed.out) as unknown).toEqual({
-      items: builtins.pins.map(pinDetails),
-      pending: [],
-      invalid: [],
+      items: [],
+      builtins: builtins.pins.map(pinDetails),
+      archived: [],
     });
     const state = new State(work.stateDir, builtins.pins);
     try {
@@ -294,16 +294,11 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
           schemaCid: pin.metadata!.schemaCid,
         });
         expect(() => {
-          state.savePin(pin);
-        }).toThrow("read-only");
-        expect(() => {
           state.deletePin(pin.name);
         }).toThrow("read-only");
         for (const args of [
-          ["pin", "add", pin.name, pin.cid],
-          ["pin", "delete", pin.name],
-          ["pin", "rename", pin.name, "new-name"],
-          ["pin", "rename", "user-pin", pin.name],
+          ["pin", pin.name],
+          ["unpin", pin.name],
         ]) {
           const result = await cli(work.stateDir, args);
           expect(result.code).toBe(2);
@@ -320,12 +315,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       "--type",
       "builtin:template.node",
     ]);
-    expect(JSON.parse(filtered.out) as unknown).toMatchObject({
-      items: [
-        { name: "builtin:template.node", builtin: true },
-        { name: "builtin:template.web-app", builtin: true },
-      ],
-    });
+    expect(filtered.code).toBe(2);
     const inspected = await cli(work.stateDir, [
       ...offline,
       "bundle",
@@ -415,18 +405,13 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       built.output,
     ]);
     expect(imported.code, imported.err).toBe(0);
-    const pinned = await cli(work.stateDir, [
-      "pin",
-      "add",
-      "document-template",
-      built.cid,
-    ]);
+    const pinned = await cli(work.stateDir, ["pin", built.cid]);
     expect(pinned.code, pinned.err).toBe(0);
     for (const [index, selector] of [
       source,
       built.output,
       built.cid,
-      "document-template",
+      built.cid,
     ].entries()) {
       const target = join(work.root, `document-${index}`);
       const created = await cli(work.stateDir, [
@@ -480,37 +465,25 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     expect(human.out).not.toContain("App");
     expect(human.out).not.toContain("Schema CID");
   });
-  it("resolves CLI named pins and provides repeatable parameters with clean JSON output", async () => {
+  it("resolves fixed template CIDs and provides repeatable parameters without local aliases", async () => {
     const source = await bundle();
     const built = await buildBundle(source);
     expect(
       (await cli(work.stateDir, ["bundle", "import", built.output])).code,
     ).toBe(0);
-    expect(
-      (await cli(work.stateDir, ["pin", "add", "project-template", built.cid]))
-        .code,
-    ).toBe(0);
+    expect((await cli(work.stateDir, ["pin", built.cid])).code).toBe(0);
     const selected = await cli(work.stateDir, [
       "--json",
       "init",
       "demo",
       join(work.root, "cli"),
       "--template",
-      "project-template",
+      built.cid,
       "--param",
       "description=hello",
     ]);
     expect(selected.code, selected.err).toBe(0);
     expect(JSON.parse(selected.out)).toMatchObject({ templateCid: built.cid });
-    const state = new State(work.stateDir);
-    state.savePin({
-      name: "pending-template",
-      cid: built.cid,
-      owner: "pending-test",
-      status: "pending",
-      metadata: null,
-    });
-    state.close();
     const pending = await cli(work.stateDir, [
       "init",
       "demo",
@@ -519,7 +492,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       "pending-template",
     ]);
     expect(pending.code).toBe(1);
-    expect(pending.err).toContain("pending");
+    expect(pending.err).toContain("aliases");
     expect(
       (await cli(work.stateDir, ["init", "demo", "--param", "invalid"])).code,
     ).toBe(2);

@@ -130,7 +130,9 @@ export function targetFromReference(value: string, swarm = ""): ReaderTarget {
     };
   }
   if (!reference || /[:/\\?\s]/u.test(reference))
-    throw new Error("Expected a CID, named pin, IPAB or IPFS reference");
+    throw new Error(
+      "Expected a CID, packaged builtin, Swarm IPAB or IPFS reference",
+    );
   return { reference, path: "", fragment, ...(swarm ? { swarm } : {}) };
 }
 export function followLink(href: string, page: ReaderPage): ReaderTarget {

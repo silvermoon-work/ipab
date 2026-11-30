@@ -76,9 +76,6 @@ export class ContextServer {
     readonly output: OutputSpace,
     readonly fatal: (error: Error) => void,
     readonly appCid: string,
-    readonly resolvePin: (name: string) => string | undefined = () => {
-      throw new HostError("Pin lookup is unavailable in this context.");
-    },
     readonly resolveBundleReference?: (
       reference: string,
       signal: AbortSignal,
@@ -204,11 +201,6 @@ export class ContextServer {
       if (Buffer.byteLength(JSON.stringify(result)) > 1024 * 1024)
         throw new HostError("Bundle inspection exceeds 1 MiB.");
       return result;
-    }
-    if (operation === "resolvePin") {
-      if (typeof args !== "string" || !args || args.length > 256)
-        throw new HostError("Pin name must contain 1..256 characters.");
-      return this.resolvePin(args) ?? null;
     }
     if (operation === "read") {
       if (this.reads.size + this.writes.size + this.openingReads >= 32)

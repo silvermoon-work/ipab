@@ -8,7 +8,7 @@
 IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和标准输入输出，
 并提供 IPFS 文件读取与可写输出空间。你可以：
 
-- 通过 CID 运行应用，用具名 pin 保留内容并设置易记的短名。
+- 通过 CID 或 Swarm 共享 Name 运行应用，用 pin 保留固定版本或跟随共享名称。
 - 为内容类型关联应用，使用 `ipab open` 打开内容。
 - 查看执行历史和输出 CID，按需记录运行日志。
 
@@ -81,7 +81,7 @@ SQLite 使用受保护临时副本读取已提交 WAL 数据，完成后清理�
 已有程序来源未确认时，`--fix`
 可经授权下载同版本官方归档比较字节；一致则复用原程序，
 不重装、不停止节点，不一致则报错并保留原程序。
-独立 CID／具名 pin 的本机操作仍不要求 Kubo。
+独立 CID pin 的本机操作仍不要求 Kubo。
 
 ### 多 swarm 与名称缓存
 
@@ -191,12 +191,12 @@ folder=$(ipab get builtin:skill.ipab) &&
 将示例中的 `<app-cid>` 替换为你信任且当前 Store 可获取的 App Bundle CID：
 
 ```sh
-ipab pin add reader <app-cid>
-ipab exec reader --help
-ipab exec reader
+ipab pin <app-cid>
+ipab exec <app-cid> --help
+ipab exec <app-cid>
 ```
 
-`pin add` 只接受完整 Bundle，获取、验证并保留它，同时设置短名和类型信息；
+`pin CID` 只接受完整 Bundle，获取、验证并保留固定的不可变版本；
 裸文件需先与 `.bundle.yaml` 和其引用的 `.bundle-type.yaml`
 包装，独立类型 block 不能 pin。
 它不会运行应用或安装依赖。
@@ -208,7 +208,36 @@ ipab exec reader
 ipab bundle import ./app.car
 ```
 
-导入不等于持久保留；需要保留内容时使用 `pin add`。
+导入不等于持久保留；需要保留内容时使用 `pin CID`。
+
+共享命名只有一个动作，名称和来源都必填：
+
+```sh
+ipab --swarm work publish apps/reader ./app.car
+ipab --swarm work publish notes/readme ./README.md
+ipab --swarm work publish apps/reader NEXT_APP_CID --expect OLD_ARTIFACT_CID
+ipab pin ipab://work/apps/reader
+ipab pin show ipab://work/apps/reader
+ipab unpin ipab://work/apps/reader
+```
+
+`publish NAME SOURCE` 接受准确 Bundle CID、CAR、普通文件或目录；严格生成／校验
+标准 Bundle，不执行项目编译器或 hooks。目录有 manifest 时使用准确入口／类型，
+无 manifest 的普通项目沿用 package.json 源码快照默认；独立
+`.json/.yaml/.yml/.md/.txt` 文件按后缀包装，其他类型须明确 manifest／类型。
+发布自动建立本机 `pin CONTENT_CID` 保护，并在 Kubo 提供确认后提交 HEAD。
+已有 Name 必须显式提供准确旧 Artifact CID，不能自动覆盖。
+Name pin 保存规范 Swarm 配置 URL 与准确 Name，在相关 HEAD 读取／同步时更新，
+不是持续后台监视。新版本校验保留成功后才释放订阅旧版本；
+失败保留最后版本并显示 stale，名称删除显示 missing，不自动删内容。
+`unpin REF` 只释放保存的实际 roots，不重新解析或修改共享 Name，不自动 GC；
+`unpin CONTENT_CID`
+仅释放普通 CID pin owner，合法历史／其他 owner 仍保护各自内容。`--snapshot`
+将 payload 直接链接进永久保留的 publication 历史，普通 unpin 不解除这份保护；
+目前没有释放 publication 历史的 CLI。
+本机内容别名和 `pin add/delete/rename` 已移除，Swarm Names 是唯一可变命名权威。
+旧具名 pins 原样归档为 `legacy_named_pins`，list 可审查，按准确 CID unpin 释放
+原 Store owner，不丢弃历史、身份或恢复数据。旧 Kubo RPC owner 仍需独立管理。
 
 ### 打开内容
 
@@ -216,7 +245,7 @@ ipab bundle import ./app.car
 
 ```sh
 ipab swarm use work
-ipab register set <schema-cid> reader
+ipab register set <schema-cid> <app-cid>
 ipab open <content-cid>
 ```
 
@@ -263,7 +292,7 @@ ipab store usage
 ipab store gc
 ipab history list
 ipab history show <run-id>
-ipab exec --log reader
+ipab exec --log <app-cid>
 ipab --help
 ```
 
@@ -302,7 +331,8 @@ ipab --help
   用两个普通 App 本地运行／部署；首次安装锁定的 npm 依赖，支持 `--reinstall`。
 - [Scope service API](docs/pointers-service.md)：独立随机 Scope/Variable ID，
   API key 仅创建 Scope、Owner 管理、准确 ID 证书写与 nonce 防重放。
-- [命令参考](docs/reference.md)：具名 pin、应用关联、配置、历史与隐私。
+- [命令参考](docs/reference.md)：CID／共享 Name
+  pin、发布、应用关联、配置、历史与隐私。
 - [创建应用](docs/reference.md#app-开发上层-node-profile)：Node / Web
   App 模板与构建。
 - [React Bundle Viewer](templates/bundle-viewer)：用一个同构组件封装内容查看器，

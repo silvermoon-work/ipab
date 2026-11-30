@@ -29,7 +29,6 @@ import { validatedBundle } from "./space.js";
 import {
   createAssociation,
   exactCid,
-  pinName,
   State,
   type Association,
   type RunRecord,
@@ -62,7 +61,10 @@ import {
   formatNameReference,
   resolveReference,
   parseNameReference,
+  formalName,
   publish,
+  pinNameSubscription,
+  pinReference,
   swarmRegistrations,
   swarmAssociation,
   setSwarmAssociation,
@@ -70,7 +72,8 @@ import {
   type SwarmContext,
 } from "./swarm.js";
 import { schemaAlias } from "./app-definition.js";
-import { addPin, deletePin, pinDetails, renamePin } from "./pins.js";
+import { unpin, pinDetails } from "./pins.js";
+import { publicationSource } from "./publish-source.js";
 import { logFiles } from "./logs.js";
 import { builtinContent } from "./builtins.js";
 import { readSecretStream } from "./config-secret.js";
@@ -152,8 +155,7 @@ const commands: Record<string, string> = {
   "swarm use": "swarm use URL_OR_ALIAS",
   "swarm remove": "swarm remove URL_OR_ALIAS",
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
-  publish:
-    "publish CID_OR_CAR [--name NAME [--expect OLD_NODE_CID | --snapshot]]",
+  publish: "publish NAME SOURCE [--expect OLD_ARTIFACT_CID | --snapshot]",
   get: "get REF [--raw] [--force | --no-force] [-o DIRECTORY]",
   search: "search QUERY [--current] [--force | --no-force]",
   init: "init NAME [DIR] [OPTIONS]",
@@ -163,11 +165,10 @@ const commands: Record<string, string> = {
   "bundle import": "bundle import FILE.car",
   exec: "exec [--log] [--force | --no-force] APP [APP_ARGS...]",
   open: "open [--log] [--raw] [--force | --no-force] CONTENT",
-  "pin add": "pin add NAME CID",
-  "pin delete": "pin delete NAME",
-  "pin list": "pin list [--type TYPE]",
-  "pin show": "pin show NAME",
-  "pin rename": "pin rename OLD_NAME NEW_NAME",
+  pin: "pin REF",
+  unpin: "unpin REF",
+  "pin list": "pin list",
+  "pin show": "pin show REF",
   "register list": "register list [--swarm URL_OR_ALIAS]...",
   "register set":
     "register set SCHEMA APP [--swarm URL_OR_ALIAS]... [--replace] [-- TEMPLATE...]",
@@ -186,7 +187,7 @@ const commands: Record<string, string> = {
 const groups: Record<string, string> = {
   swarm: "Create, authorize, select and manage personal swarms",
   bundle: "Create, inspect and import content bundles",
-  pin: "Retain content and manage short names",
+  pin: "Retain an exact CID or follow a shared Swarm Name",
   register: "Associate content types with Apps",
   config: "Manage local configuration",
   store: "Query local storage and collect unreferenced blocks",
@@ -398,25 +399,26 @@ const commandHelp: Record<
     examples: ["ipab search hello", "ipab --swarm work search hello --force"],
     notes: [
       "Searches all registered swarms unless --current or --swarm selects one.",
-      "Valid caches use local Names only; absent/expired caches refresh. No payload downloads.",
+      "Valid caches use local Names; absent/expired caches refresh. Active Name pins may synchronize content.",
       "No matches is success, not a reason to refresh valid caches. Any failed swarm fails the whole search.",
       "Text uses local alias URIs when available; JSON references use full configuration URLs for cross-device sharing.",
     ],
   },
   publish: {
-    summary: "Provide built content and explicitly publish a Name",
+    summary: "Protect content locally and publish a shared Swarm Name",
     options: [
-      "--name NAME  New formal Name; occupied Names fail.",
       "--expect CID  Exact old Artifact node, required for iteration.",
       "--snapshot  Name ordinary content without an Artifact; initial only.",
     ],
     examples: [
-      "ipab publish app.car --name apps/hello",
-      "ipab publish APP_CID --name apps/hello --expect OLD_NODE_CID",
-      "ipab publish CONTENT_CID",
+      "ipab --swarm work publish apps/hello app.car",
+      "ipab publish apps/hello APP_CID --expect OLD_ARTIFACT_CID",
+      "ipab publish notes/readme ./README.md",
     ],
     notes: [
-      "No build, edit, install or execution. CID-only stdout.",
+      "SOURCE is an exact Bundle CID, CAR, regular file or directory. No compiler, hooks, install or App execution.",
+      "Directories require .bundle.yaml/type, or a package.json source snapshot. Standalone .json/.yaml/.yml/.md/.txt entries get a standard Bundle; other file types require explicit metadata.",
+      "Occupied Names require --expect EXACT_OLD_ARTIFACT_CID. Published payloads are local CID pins; unpin CID releases that current protection, not legitimate history holders.",
       "Different-name CAS contention is rebased; same-name edits conflict (exit 3).",
       "Kubo pin confirmation precedes HEAD; it does not prove a remote device is online.",
     ],
@@ -516,7 +518,9 @@ const commandHelp: Record<
   },
   "bundle inspect": {
     summary: "Inspect a Bundle or type definition",
-    arguments: ["SOURCE  Directory, definition file, CAR, CID or named pin."],
+    arguments: [
+      "SOURCE  Directory, definition file, CAR, CID or packaged builtin reference.",
+    ],
     examples: ["ipab bundle inspect note\\dist\\bundle.car"],
     notes: ["Does not execute Apps, import content or create pins."],
   },
@@ -526,11 +530,11 @@ const commandHelp: Record<
     examples: ["ipab bundle import hello\\dist\\app.car"],
     notes: [
       "Repeated imports are safe; no App execution or daemon startup.",
-      "Does not pin or retain content. Use pin add for persistent retention.",
+      "Does not pin or retain content. Use pin CID for persistent retention.",
     ],
   },
   exec: {
-    summary: "Run an App by CID, named pin or IPAB URI",
+    summary: "Run an App by exact CID or Swarm IPAB URI",
     arguments: [
       "APP_ARGS  Everything after APP is passed verbatim, including --help.",
     ],
@@ -554,7 +558,9 @@ const commandHelp: Record<
   },
   open: {
     summary: "Open content with its registered App",
-    arguments: ["CONTENT  Bundle CID, named pin or IPAB URI."],
+    arguments: [
+      "CONTENT  Bundle CID, packaged builtin reference or Swarm IPAB URI.",
+    ],
     options: [
       "--log  Record stdout/stderr; requires history enabled.",
       "--raw  Open the Artifact node rather than its value.",
@@ -577,52 +583,48 @@ const commandHelp: Record<
       "--json is not supported; App stdio is passed through.",
     ],
   },
-  "pin add": {
-    summary: "Verify, retain and name a Bundle",
+  pin: {
+    summary: "Retain an immutable CID or follow a shared Swarm Name",
     arguments: [
-      "NAME  Unused short name.",
-      "CID   Exact Bundle CID, not another pin name or a standalone type block.",
+      "REF  Exact Bundle CID or ipab://SWARM/NAME; no local content aliases.",
     ],
-    examples: ["ipab pin add reader APP_CID"],
+    examples: [
+      "ipab pin APP_CID",
+      "ipab pin ipab://work/apps/reader",
+      "ipab pin list",
+    ],
     notes: [
       "Validates a complete Bundle and retains its full DAG in the configured Store.",
-      "Does not execute or trust Apps, install dependencies or start a daemon.",
+      "A CID stays fixed. A shared Name saves its canonical configuration URL and exact Name, refreshing on related Swarm HEAD reads/sync, not continuously.",
+      "New content is verified and retained before the previous subscription version is released. Failures keep the last good version marked stale; deleted Names keep it marked missing.",
+      "Does not execute Apps or install dependencies. Shared Names connect to their Swarm content source only as needed.",
       "The builtin namespace is read-only.",
     ],
   },
-  "pin delete": {
-    summary: "Remove a user pin and release its retention",
-    examples: ["ipab pin delete reader"],
+  unpin: {
+    summary: "Release a CID pin or stop following a shared Name",
+    examples: ["ipab unpin APP_CID", "ipab unpin ipab://work/apps/reader"],
     notes: [
       "Releases only this pin's ownership on its original backend; no block deletion or GC.",
-      "Does not change registrations or history. Built-in pins are read-only.",
+      "Never re-resolves a shared Name to release content. Uses only saved actual roots. Missing pins are success.",
+      "Exact CID also releases archived legacy named-pin holders for that CID. Does not change shared Names, registrations or history. Built-ins are read-only.",
+      "Publication/history owners are independent; --snapshot payloads remain recursively retained by publication history after ordinary unpin.",
     ],
   },
   "pin list": {
-    summary: "List user and built-in pins",
-    options: [
-      "--type TYPE  Exact type CID or the name of a Bundle pin of that type.",
-    ],
-    examples: ["ipab pin list", "ipab pin list --type reader"],
+    summary: "List local retention, following Names and packaged built-ins",
+    examples: ["ipab pin list"],
     notes: [
-      "Unfinished operations and legacy non-Bundle pins are reported separately.",
-      "Legacy retention is preserved; use pin delete to explicitly release it.",
+      "Includes pending/stale/missing records and inactive archived local pin names.",
+      "Legacy retention is preserved; use unpin EXACT_CID to explicitly release its archived holders.",
       "Reads local registrations and packaged built-ins, not live node status.",
     ],
   },
   "pin show": {
-    summary: "Show a pin's CID and type metadata",
-    examples: ["ipab pin show reader", "ipab pin show builtin:template.node"],
+    summary: "Show saved retention and following status",
+    examples: ["ipab pin show APP_CID", "ipab pin show builtin:template.node"],
     notes: [
       "Reads local metadata; built-in pins do not claim user Store retention.",
-    ],
-  },
-  "pin rename": {
-    summary: "Rename a user pin without changing its content",
-    examples: ["ipab pin rename reader my-reader"],
-    notes: [
-      "NEW_NAME must be unused. Built-in pins are read-only.",
-      "CID, ownership, registrations and history are unchanged.",
     ],
   },
   "register list": {
@@ -640,7 +642,7 @@ const commandHelp: Record<
     summary: "Associate a content type with an App",
     arguments: [
       "SCHEMA    Exact type CID or builtin:node-app.v1.",
-      "APP       App CID, named pin or IPAB URI; the exact CID is saved.",
+      "APP       App CID or Swarm IPAB URI; the exact CID is saved.",
       "TEMPLATE  App argv after --; must contain a whole argument % (default: %).",
     ],
     options: [
@@ -700,7 +702,7 @@ const commandHelp: Record<
   "history list": {
     summary: "List execution history",
     options: [
-      "--app APP       Filter by App CID or named pin.",
+      "--app APP       Filter by exact App CID.",
       "--status STATUS succeeded, failed or cancelled.",
       "--since TIME    Include runs ended at or after TIME.",
       "--until TIME    Include runs ended before TIME.",
@@ -723,7 +725,7 @@ const commandHelp: Record<
   "history remove": {
     summary: "Remove execution records and their logs",
     options: [
-      "--app APP       Filter by App CID or named pin.",
+      "--app APP       Filter by exact App CID.",
       "--status STATUS succeeded, failed or cancelled.",
       "--since TIME    Include runs ended at or after TIME.",
       "--until TIME    Include runs ended before TIME.",
@@ -771,6 +773,7 @@ Manage:
   publish   ${commandHelp.publish!.summary}
   get       ${commandHelp.get!.summary}
   pin       ${groups.pin}
+  unpin     ${commandHelp.unpin!.summary}
   register  ${groups.register}
   config    ${groups.config}
   store     ${groups.store}
@@ -1062,6 +1065,7 @@ export function parse(argv: readonly string[]): Parsed {
       "search",
       "doctor",
       "profile",
+      "unpin",
     ].includes(group)
   ) {
     if (
@@ -1078,11 +1082,15 @@ export function parse(argv: readonly string[]): Parsed {
       syntax(
         `Unknown command "${group}".${group === "setup" ? " Run ipab doctor to inspect, or ipab doctor --fix to prepare this device." : " Run ipab --help."}`,
       );
-    if (!tokens.length || tokens[0] === "-h" || tokens[0] === "--help") {
+    if (group === "pin" && !["list", "show"].includes(tokens[0] ?? "")) {
+      if (!tokens.length || tokens[0] === "-h" || tokens[0] === "--help") {
+        result.help = true;
+        return result;
+      }
+    } else if (!tokens.length || tokens[0] === "-h" || tokens[0] === "--help") {
       result.help = true;
       return result;
-    }
-    result.path = `${group} ${tokens.shift()!}`;
+    } else result.path = `${group} ${tokens.shift()!}`;
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
   if (!commands[result.path]) syntax(`Unknown command "${result.path}".`);
@@ -1143,7 +1151,7 @@ export function parse(argv: readonly string[]): Parsed {
                 : result.path === "swarm approve"
                   ? []
                   : result.path === "publish"
-                    ? ["name", "expect"]
+                    ? ["expect"]
                     : result.path === "get"
                       ? ["output"]
                       : result.path === "init"
@@ -1162,9 +1170,7 @@ export function parse(argv: readonly string[]): Parsed {
                               ]
                             : result.path === "history remove"
                               ? ["app", "status", "since", "until"]
-                              : result.path === "pin list"
-                                ? ["type"]
-                                : [];
+                              : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1236,7 +1242,7 @@ export function parse(argv: readonly string[]): Parsed {
     "swarm use": [1, 1],
     "swarm remove": [1, 1],
     "swarm update": [0, 0],
-    publish: [1, 1],
+    publish: [2, 2],
     get: [1, 1],
     search: [1, 1],
     init: [1, 2],
@@ -1245,11 +1251,10 @@ export function parse(argv: readonly string[]): Parsed {
     "bundle inspect": [1, 1],
     "bundle import": [1, 1],
     open: [1, 1],
-    "pin add": [2, 2],
-    "pin delete": [1, 1],
+    pin: [1, 1],
+    unpin: [1, 1],
     "pin list": [0, 0],
     "pin show": [1, 1],
-    "pin rename": [2, 2],
     "register list": [0, 0],
     "register set": [2, 2],
     "register remove": [1, 1],
@@ -1299,10 +1304,26 @@ export function parse(argv: readonly string[]): Parsed {
       syntax("history remove requires explicit IDs OR filters, not both.");
   }
   // Validate syntactic values before state access, let alone a backend connection.
-  if (result.path.startsWith("pin ") && result.path !== "pin list") {
-    pinName(result.positional[0]!, result.path === "pin show");
-    if (result.path === "pin add") exactCid(result.positional[1]!);
-    if (result.path === "pin rename") pinName(result.positional[1]!);
+  if (["pin", "unpin", "pin show"].includes(result.path)) {
+    const reference = result.positional[0]!;
+    if (reference.startsWith("builtin:") && result.path !== "pin show")
+      syntax(
+        "Packaged builtin references are read-only; they cannot be pinned or unpinned.",
+      );
+    if (
+      !(result.path === "pin show" && reference.startsWith("builtin:")) &&
+      !parseNameReference(reference)
+    )
+      exactCid(reference);
+  }
+  if (result.path === "publish") {
+    formalName(result.positional[0]!);
+    if (typeof result.options.expect === "string")
+      exactCid(result.options.expect);
+    if (result.options.expect && result.options.snapshot)
+      syntax(
+        "--snapshot is initial-only and cannot be combined with --expect.",
+      );
   }
   if (result.path.startsWith("config ") && result.positional[0]) {
     if (
@@ -1482,6 +1503,10 @@ async function performCli(
           `Legacy User registrations are inactive. ${state.legacyRegistrationCount} entries are preserved in legacy_user_registrations in the state database under ${state.directory}; nothing was uploaded or deleted. Review the archived values and explicitly run ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS [-- TEMPLATE...] to publish only intended associations.`,
         );
     }
+    if (state.legacyPinCount)
+      io.err(
+        `Legacy local pin names are inactive: ${state.legacyPinCount} records are preserved in legacy_named_pins under ${state.directory}. Retention and original Store owners are unchanged; inspect ipab pin list and release intended archived holders with ipab unpin EXACT_CID.`,
+      );
     if (parsed.path.startsWith("register ")) {
       const references = parsed.registrySwarms?.length
         ? parsed.registrySwarms
@@ -1569,6 +1594,8 @@ async function performCli(
             cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
             "publication",
           );
+        } finally {
+          await context.finishRead?.();
         }
       }
       emit(
@@ -1585,6 +1612,7 @@ async function performCli(
     switch (parsed.path) {
       case "profile": {
         const context = swarmContext();
+        readContext = context;
         const changes = {
           ...(typeof parsed.options.name === "string"
             ? { name: parsed.options.name }
@@ -1685,9 +1713,25 @@ async function performCli(
       case "swarm members":
       case "swarm status":
       case "publish":
+      case "pin":
       case "get": {
         store = new IpfsStore(await storeConfiguration(value("store.gateway")));
         const context = swarmContext();
+        readContext = context;
+        if (parsed.path === "pin") {
+          io.err("Fetching, verifying and retaining content...");
+          const result = await pinNameSubscription(
+            context,
+            first!,
+            selectedSwarm,
+          );
+          store = context.store;
+          emit(
+            result,
+            `${result.reference} → ${result.cid}\nStatus: ${result.freshness}`,
+          );
+          break;
+        }
         if (parsed.path === "swarm members") {
           const result = await swarmMembers(context, requireSwarm());
           emit(
@@ -1864,7 +1908,6 @@ async function performCli(
           break;
         }
         if (parsed.path === "get") {
-          readContext = context;
           const localCid = /^(ipab|name):/i.test(first!)
             ? undefined
             : state.resolve(first!);
@@ -1908,6 +1951,11 @@ async function performCli(
           } finally {
             await source.close();
           }
+          try {
+            await context.finishRead?.();
+          } finally {
+            readContext = undefined;
+          }
           const closing = store;
           store = undefined;
           await closeStore(closing, undefined);
@@ -1917,6 +1965,7 @@ async function performCli(
           break;
         }
         let cid: string;
+        let contentCid: string | undefined;
         if (parsed.path === "swarm create") {
           cid = await createSwarm(context, {
             ...(typeof parsed.options.service === "string"
@@ -1992,17 +2041,11 @@ async function performCli(
             again: Boolean(parsed.options.again),
           });
         } else {
-          let content: string;
-          if (first!.toLowerCase().endsWith(".car"))
-            content = (
-              await importBundle(first!, () => Promise.resolve(store!))
-            ).cid;
-          else content = exactCid(first!);
+          const content = await publicationSource(second!, store);
+          contentCid = content;
           cid = await publish(context, content, {
             ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
-            ...(typeof parsed.options.name === "string"
-              ? { name: parsed.options.name }
-              : {}),
+            name: first!,
             ...(typeof parsed.options.expect === "string"
               ? { expect: parsed.options.expect }
               : {}),
@@ -2014,10 +2057,14 @@ async function performCli(
           io.err(
             `Registered swarm ${state.registeredSwarm(cid).alias ?? cid}. Saved current: ${state.config({ includeSecrets: false })["swarm.default"] ?? "(none)"}.`,
           );
+        if (contentCid)
+          io.err(
+            `Locally protected payload: ${contentCid}. Use ipab unpin ${contentCid} to release this CID pin only; Name subscriptions and publication/history owners remain. --snapshot links payloads directly into retained publication history, so unpin cannot release that protection.`,
+          );
         emit(
           parsed.path === "swarm create" || parsed.path === "swarm approve"
             ? { configUrl: cid }
-            : { cid },
+            : { cid, ...(contentCid ? { contentCid } : {}) },
           cid,
         );
         break;
@@ -2200,94 +2247,74 @@ async function performCli(
         break;
       }
       case "pin list": {
-        const type =
-          typeof parsed.options.type === "string"
-            ? state.resolve(parsed.options.type, true)
-            : undefined;
-        const pins = state.pins();
-        const listed = pins
-          .filter(
-            (pin) => pin.status === "ready" && pin.metadata?.kind === "bundle",
-          )
-          .map(pinDetails)
-          .filter((pin) => type === undefined || pin.schemaCid === type);
-        const invalid = pins
-          .filter(
-            (pin) => pin.status === "ready" && pin.metadata?.kind !== "bundle",
-          )
-          .map(({ name, cid, metadata }) => ({
-            name,
-            cid,
-            kind: metadata?.kind,
-            reason:
-              "Not a Bundle pin; retention is preserved. Use pin delete to release it.",
-          }));
-        const pending = pins
-          .filter((pin) => pin.status !== "ready")
-          .map(({ name, cid, status }) => ({ name, cid, status }));
-        if (pending.length)
-          io.err(
-            `Unfinished pin operations (not usable pins): ${JSON.stringify(pending)}. Retry pin add/delete.`,
-          );
-        if (invalid.length)
-          io.err(
-            `Legacy non-Bundle pins (not usable pins): ${JSON.stringify(invalid)}. Retention is unchanged; delete explicitly and wrap content in a Bundle before pinning again.`,
-          );
+        const listed = state.contentPins();
+        const archived = state.archivedPins();
+        const builtins = state.pins().map(pinDetails);
         emit(
-          { items: listed, pending, invalid },
+          { items: listed, builtins, archived },
           table(
-            ["NAME", "CID", "KIND", "TITLE", "TYPE CID", "SOURCE"],
-            listed.map((pin) => [
-              pin.name,
-              pin.cid,
-              pin.kind,
-              pin.title,
-              pin.schemaCid,
-              pin.builtin ? "built-in (read-only)" : "user",
-            ]),
-            "No named pins.",
+            ["REFERENCE", "CID", "STATUS", "SOURCE"],
+            [
+              ...listed.map((pin) => [
+                pin.reference,
+                pin.cid ?? "(none)",
+                `${pin.status}/${pin.freshness}${pin.error ? `: ${pin.error}` : ""}`,
+                pin.swarm ? "following shared Name" : "fixed CID",
+              ]),
+              ...builtins.map((pin) => [
+                pin.name,
+                pin.cid,
+                "read-only",
+                "built-in",
+              ]),
+              ...archived.map((pin) => [
+                pin.cid,
+                pin.cid,
+                pin.status,
+                `inactive archive (${pin.name}); unpin exact CID`,
+              ]),
+            ],
+            "No pins.",
           ),
         );
         break;
       }
-      case "pin add": {
-        io.err("Fetching, verifying and retaining content in Store...");
-        const result = await addPin(
-          state,
-          first!,
-          second!,
-          await storeConfiguration(value("store.gateway")),
-        );
+      case "unpin": {
+        const canonical = pinReference(state, first!, selectedSwarm);
+        const result = await unpin(state, canonical.reference);
         emit(
           result,
-          `${result.name} → ${result.cid}\nTitle: ${printable(result.title)}\nType CID: ${result.schemaCid}`,
-        );
-        break;
-      }
-      case "pin delete": {
-        const result = await deletePin(state, first!);
-        emit(
-          result,
-          `Deleted ${first}; released only its retention responsibility. No blocks deleted or GC requested.`,
+          `Unpinned ${canonical.reference}; released only its saved retention responsibility. No blocks deleted or GC requested.`,
         );
         break;
       }
       case "pin show": {
-        const pin = state.pin(first!);
-        if (!pin)
+        const builtin = first!.startsWith("builtin:")
+          ? state.pin(first!)
+          : undefined;
+        const canonical = builtin
+          ? undefined
+          : pinReference(state, first!, selectedSwarm);
+        const pin = canonical
+          ? state.contentPin(canonical.reference)
+          : undefined;
+        const archived = canonical
+          ? state
+              .archivedPins()
+              .filter((pin) => pin.cid === canonical.reference)
+          : [];
+        if (!pin && !builtin && !archived.length)
           throw new HostError(
             `Pin "${first}" does not exist. Run ipab pin list.`,
           );
-        const result = pinDetails(pin);
-        emit(
-          result,
-          `Name: ${printable(result.name)}\nCID: ${result.cid}\nTitle: ${printable(result.title)}\nType CID: ${result.schemaCid}\nSource: ${result.builtin ? "built-in (read-only; content bundled with IPAB)" : "local registration (not live node verification)"}`,
-        );
-        break;
-      }
-      case "pin rename": {
-        const result = renamePin(state, first!, second!);
-        emit(result, `${first} → ${result.name} (${result.cid})`);
+        const result = builtin
+          ? pinDetails(builtin)
+          : {
+              pin: pin ?? null,
+              roots: pin ? state.hold(pin.owner)?.roots : [],
+              archived,
+            };
+        emit(result, JSON.stringify(result, null, 2));
         break;
       }
       case "config get": {
@@ -2531,7 +2558,11 @@ async function performCli(
                   "local-first",
                 );
               } finally {
-                await lookup.store.close();
+                try {
+                  await lookup.finishRead?.();
+                } finally {
+                  await lookup.store.close();
+                }
               }
             }
             if (!association)

@@ -32,12 +32,40 @@ Swarm 接入与节点管理，Store 继续复用 rc.2。
 
 ## 使用
 
-`ipab setup --yes [--kubo-archive FILE]` 准备共享 Kubo 和账号身份，不启动节点。
-交互确认会说明已有有效组件会复用，仅创建尚未安装的受管 Kubo 或尚未初始化的身份；
-已有 Kubo 校验通过后会明确提示无需下载或重装。不采用系统 PATH 中另行安装的
-IPFS，也不覆盖损坏的安装或身份；校验失败会报错。
-离线模式必须使用本机平台的固定版本官方归档，使用随 CLI 交付的 SHA-256 而不接受
-自报摘要。中断后可重试同一命令；只回收安装日志所指的自有暂存目录，详见
+`ipab doctor` 固定只读检查全部本机状态／配置、受管 Kubo、HOME 身份、本机
+Swarm 登记与兼容更新，不创建目录、锁、数据库、身份或缓存，不启动节点。
+`ipab doctor --fix` 在检查后仅为实际安全动作询问确认；非交互修复需
+`--fix --yes`，单独 `--yes` 是参数错误。已有健康组件复用，不覆盖坏安装或身份，
+不采用 PATH 中的 IPFS，也不接触现有 daemon、迁移 repo 或更改远端授权。
+兼容范围 `^0.43.2` 只选择有可信官方平台归档与 SHA-256 的最新非草稿稳定版本；
+正常按需安装也使用该选择；已有安装不会仅为了选择安装目标查询或升级。
+SemVer build metadata 不影响版本先后，不能仅因 build metadata 不同而升级。
+元数据不可达明确报告更新未检查，不盲目安装。有效官方归档自动缓存于
+`STATE_DIR/kubo-cache/`，按版本与平台区分；无缓存才下载，异常缓存报错。
+不再提供 `--kubo-archive`、范围 flag 或配置，旧 `setup` 返回 2 并指引 doctor。
+`--json` stdout 是单个稳定 `{ready,checks,repairs}`
+对象；进度、提示与错误仅 stderr。
+检查状态为 `ok/missing/invalid/blocked/not-checked/update-available`，每项包含
+`id,capability,required,status,message,repairable,guidance`；修复包含
+`id,action,status`
+（`completed/failed/skipped`）。缺少可选 Swarm 不单独导致失败；基础缺失、
+已有配置异常、修复失败或拒绝所需修复退出 1，参数错误退出 2，取消为 130／143。
+已有受保护 receipt 的本机 hash 比较不等于官方来源证明：基线需匹配随包批准摘要的
+已有归档，新版还需官方元数据确认摘要。检查只把已有验证归档的程序字节读到内存比较，
+不下载或解包到文件系统。来源未确认时明确报告 `not-checked`
+检查不下载任何归档。`--fix`
+可明确授权下载／缓存**同版本**官方归档来比较已有程序，
+不是重装：提示包含具体版本与“不重装／不停止节点”，一致则复用，不一致则报错、
+绝不覆盖。基线随包批准摘要与固定官方 URL 可提供同版本验证证据，不据此声称最新；
+新版必须另有可信官方同版本元数据。验证后复查，再执行已授权的依赖身份修复或兼容升级。
+运行中的节点不阻止只缓存／比较的验证，但仍阻止程序切换。未授权或验证失败时仍阻止依赖修复；
+有其他修复成功也不会掩盖该阻塞。
+SQLite 检查将数据库和 WAL 复制到受保护的独立临时目录，确认两次读取一致后，
+在副本上读取已提交数据；不会修改原数据库、checkpoint 原 WAL 或创建原 SHM，
+检查后清理副本。WAL 存在不代表有进程占用，也不会单凭存在就阻塞。
+复制期间持续变化、每文件超过 256 MiB 诊断预算或非空 rollback journal 时明确
+报告无法取得安全快照；保留 sidecar，不要删除日志。
+中断后可重试修复；只回收安装日志所指的自有暂存目录，详见
 [设备准备](onboarding.md#device-journey)。
 
 ```sh
@@ -930,7 +958,7 @@ daemon pin，相关恢复／删除明确失败且保留元数据。请用新名�
 `%LOCALAPPDATA%\ipab`，其他平台 `$XDG_DATA_HOME/ipab` 或
 `~/.local/share/ipab`，不存为自定位配置键。
 请选择只供 IPAB 使用的新目录，不要指定 HOME、项目、共享目录或链接路径。
-首次初始化和显式 `ipab setup --yes` 检查状态目录的账号、路径类型及专用范围；
+首次初始化和显式 `ipab doctor` 检查状态目录的账号、路径类型及专用范围；
 安全可识别的旧状态会保留登记和历史并收紧权限，不递归改写其他文件。
 新建 POSIX 状态与 runtime 目录为 `0700`，数据库及其 WAL／SHM／journal
 为 `0600`；Windows 初始化私有可继承的当前账号 ACL，而非模拟 mode 位。
@@ -955,8 +983,8 @@ Get-Content -Raw .keys\api-key.txt | ipab config set pointers.apiKey -
 
 配置查询与保存确认的文本和 JSON 均隐藏 key。
 读取已存 key 和写入非空 key 不额外启动 ACL 检查；实际操作失败直接报错。
-新建凭据仍设置私有权限；显式 `ipab setup --yes` 检查状态、HOME 身份和 Kubo
-安装权限。普通命令不检测已有凭据是否被放宽为其他账号可读，需要检查时运行 Setup。
+新建凭据仍设置私有权限；显式 `ipab doctor` 检查状态、HOME 身份和 Kubo
+安装权限。普通命令不检测已有凭据是否被放宽为其他账号可读，需要检查时运行 doctor。
 服务 key 只用于创建 Scope，也不赋予 owner/member 资格。私钥、Swarm Key 与
 证书明文不会进入公开组织配置；成员获得 Owner 签署的加密授权包。
 完整的新 Swarm 创建、Request/审批、懒接入、同步与成员移除恢复已经接入，

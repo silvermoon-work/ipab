@@ -10,50 +10,106 @@ and unrelated Kubo daemons are never cleared.
 Prepare the device explicitly before Swarm onboarding:
 
 ```sh
-ipab setup --yes
+ipab doctor
+ipab doctor --fix --yes
 ```
 
-Setup verifies/installs the shared Kubo program and initializes or validates the
-protected HOME identity. Repeating it preserves both. It does not create a Swarm
-repo, contact/start existing daemons, deploy services or install login startup.
-The archive is trusted only after its official release URL and SHA-256 digest
-are verified. Setup then extracts it directly, without a custom archive-layout
-whitelist, and verifies the installed executable and exact Kubo version. Setup
-reports installation stages and download progress on stderr, including with
-`--yes` or `--json`; stdout retains only the final result. The local
-installation lock wait and release metadata request each have a 30-second limit.
-The GitHub archive download has no fixed total timeout: every five seconds
-stderr reports received/total MiB, percentage and estimated remaining time. The
-total comes from official GitHub release metadata; ETA uses average transfer
-speed since the response arrived and is unavailable before data or during a
-stall. TTY stderr updates one line in place; redirected output retains ordinary
-lines without terminal control codes, and JSON stdout remains unchanged. After
-at least five seconds without new data, it also reports the wait duration,
-including while waiting for the server or a stalled transfer. Press Ctrl+C to
-cancel. Cancellation removes temporary archive/extraction files and releases the
-local installation lock before returning exit code 130; SIGTERM returns 143.
+Doctor always checks state/configuration, managed Kubo, HOME identity and local
+Swarm registration, plus official compatible release metadata. Inspection is
+read-only: no directories, locks, SQLite sidecars, credentials or cache writes.
+Missing optional sharing components do not fail basic local readiness; existing
+damaged configuration does. It does not create a Swarm repo, contact/start/stop
+daemons, deploy services or install login startup. The archive is trusted only
+after its official release URL and SHA-256 digest are verified. Only `--fix`
+authorizes safe missing-component repair and upgrades of healthy managed Kubo
+within `^0.43.2` (>=0.43.2, <0.44.0). Draft/prerelease releases are excluded,
+all official release pages are inspected and versions are compared by SemVer
+precedence. Build metadata is accepted but does not make a version newer;
+equivalent-build ties are selected deterministically. Metadata failures
+explicitly leave updates unchecked; they never establish that the installed
+program is latest. Repair extracts the verified archive directly and checks the
+executable version, the supported repo format (18) and required command surface;
+SemVer alone is not runtime proof. The isolated onboarding test also exercises
+real private-network RPC, content transfer, identity isolation and
+interruption/recovery. Doctor reports installation stages and download progress
+on stderr, including with `--yes` or `--json`; stdout retains only the final
+result. The local installation lock wait and release metadata request each have
+a 30-second limit. The GitHub archive download has no fixed total timeout: every
+five seconds stderr reports received/total MiB, percentage and estimated
+remaining time. The total comes from official GitHub release metadata; ETA uses
+average transfer speed since the response arrived and is unavailable before data
+or during a stall. TTY stderr updates one line in place; redirected output
+retains ordinary lines without terminal control codes, and JSON stdout remains
+unchanged. After at least five seconds without new data, it also reports the
+wait duration, including while waiting for the server or a stalled transfer.
+Press Ctrl+C to cancel. Cancellation removes temporary archive/extraction files
+and releases the local installation lock before returning exit code 130; SIGTERM
+returns 143.
 
-Use a dedicated local state directory even if you have no pointer API key. Setup
-and normal commands protect SQLite and its live sidecars before use. If an old
-custom directory is shared, linked, or not recognizably IPAB's, stop the
-clients, back up the state, and migrate only known IPAB files to a new private
-directory. Do not reset the permissions of HOME or a project tree.
+Use a dedicated local state directory even if you have no pointer API key.
+Doctor inspects existing permissions but does not change them; safe missing
+state is created only with authorized repair. Normal first initialization
+protects SQLite and its live sidecars before use. If an old custom directory is
+shared, linked, or not recognizably IPAB's, stop the clients, back up the state,
+and migrate only known IPAB files to a new private directory. Do not reset the
+permissions of HOME or a project tree.
 
-For offline setup, copy the official **v0.43.2 archive for this device's OS and
-architecture** from the
-[Kubo release](https://github.com/ipfs/kubo/releases/tag/v0.43.2), then run
-`ipab setup --yes --kubo-archive FILE`. Keep the archive intact; do not unpack
-or place an executable in `kubo-bin`. No URL, user-supplied digest or PATH
-program is trusted. The CLI carries the official per-platform SHA-256; the
-online path additionally requires matching stable release metadata. Both paths
-verify the staged bytes and executable version without a custom archive-layout
-whitelist. When updating Kubo, maintainers must review each exact asset name and
-SHA-256 in the stable official release API and update
-`apps/cli/src/kubo-release.ts` together. A missing digest or online mismatch
-blocks installation.
+There is no archive-source flag/configuration or diagnosis scope option. A
+current installation is never reinstalled merely because its verification
+archive cache is absent. When installation or upgrade is needed, IPAB uses its
+automatic protected `STATE_DIR/kubo-cache/kubo_vVERSION_PLATFORM-ARCH.EXT`
+cache. Existing cache entries require private regular paths and the official
+SHA-256; invalid cache is an explicit error, not silently deleted or
+redownloaded. Absent cache is downloaded into journaled staging, verified and
+atomically cached before installation; partial transfers are never valid cache
+entries. The reviewed baseline digests remain bundled; newer receipts are bound
+to official metadata and the verified archive's executable rather than trusting
+a local hash alone. Baseline provenance also uses the reviewed bundled archive
+digest. A protected legacy receipt alone establishes only a local byte
+comparison, not official provenance. Without a vetted archive cache, read-only
+doctor reports provenance unchecked and never downloads an archive. Authorized
+`--fix` may download/cache the **same-version** trusted official archive for
+byte verification, not reinstallation. The prompt names that exact version and
+says no reinstall or node stopping. Matching executable bytes are reused; a
+mismatch is an error and the existing program and receipt are never overwritten.
+Verification is allowed while nodes are running, but binary switching remains
+blocked. After verification, doctor rechecks before authorized dependent repairs
+or a separately authorized compatible upgrade. Refusal or cancellation never
+silently continues with dependent repair. The baseline's reviewed bundled digest
+and fixed official URL are trusted same-version evidence even if update metadata
+is unavailable; this does not establish the latest release. Downloads with no
+known total size remain bounded and report received bytes without inventing a
+total or ETA. For newer versions, official release metadata independently
+establishes the expected digest. An existing verified cache member is streamed
+to memory for comparison with the installed binary, without filesystem
+extraction or locks. Verification repair uses the existing installation lock,
+journaled staging and atomic cache placement; partial files are never treated as
+cache. It never executes the unverified program to authenticate itself. Do not
+unpack or place an executable in `kubo-bin`. A missing digest or metadata
+mismatch blocks installation. Healthy obsolete installations are retained until
+the candidate passes validation. Live/uncertain managed nodes block switching;
+doctor never stops them or migrates repos. A blocked upgrade or dependent repair
+keeps `--fix` unsuccessful even if an independent repair succeeds. Startup
+shares the installation lock through PID persistence so it cannot race the final
+switching check.
+
+`--fix` prompts after inspection only when there are actual actions; healthy
+current components do not prompt. Noninteractive repairs require `--fix --yes`;
+`--yes` without `--fix` is invalid. After repair all checks are repeated.
+`--json` emits one `{ready,checks,repairs}` object; private keys and API keys
+are never reported. `ready` is basic readiness without configuration/repair
+errors, not a claim that optional Swarm is configured or updates were checked.
+Exit 0 means ready, 1 means missing required state/configuration errors or
+failed/ declined repair, and 2 means invalid arguments. Old `setup` returns 2
+with doctor guidance and never installs. SQLite inspection reads committed WAL
+data from a protected temporary copy, verifies two captures agree, then removes
+the copy without modifying the source database or sidecars. A WAL alone does not
+prove another process is running. Continuously changing files, a nonempty
+rollback journal or files exceeding the 256 MiB per-file snapshot budget block
+inspection explicitly; preserve sidecars rather than deleting them.
 
 Failures identify release metadata, archive transfer/verification, extraction,
-installation, or account identity preparation. Retry setup after correcting the
+installation, or account identity preparation. Retry doctor after correcting the
 reported problem. A killed installation is recovered under the local
 installation lock. Only the journaled stage is reclaimed; unidentified legacy
 archives and unrecorded executables are left for manual inspection. Do not
@@ -123,9 +179,9 @@ activation.
 Use `swarm status work --local` for the original full local diagnostic: validate
 membership, detect interrupted Owner switches, connect the managed node and
 update the account-specific HEAD cache. Existing credential reads rely on OS
-access errors; use `ipab setup --yes` for state and installation permission
-checks. New credentials still receive private permissions. Member profiles are
-fetched concurrently within the 16-member limit; all reads settle before node
+access errors; use `ipab doctor` for state and installation permission checks.
+New credentials still receive private permissions. Member profiles are fetched
+concurrently within the 16-member limit; all reads settle before node
 activation. Successful default status is not proof of local membership or a
 completed Owner switch.
 
@@ -370,20 +426,24 @@ keys have no system recovery, second Owner or recovery key: make secure backups.
 
 ## Managed node boundary
 
-Kubo **0.43.2** is the selected stable release. Installation retrieves the
-official version-specific release asset and SHA-256 digest over HTTPS, bounds
-the download, verifies the archive before extraction, validates layout/version
-and protects/verifies the cached executable. Windows, macOS and Linux x64/arm64
-assets are supported when published by that exact release. One protected binary
-installation is shared across this state directory's Swarms; each Scope gets a
-different protected repo, node identity, PSK, daemon log and API/Gateway/TCP
-ports. Repo identity uses the full service-origin + Scope ID, preventing cross-
-service ID collisions. API/Gateway bind loopback; admin RPC also requires a
-separate protected random Bearer secret, never published in configuration or
-approval packages. The server profile's private-address dial filters are cleared
-for LAN/VPN. Public bootstrap, mDNS, AutoConf, AutoTLS, NAT port mapping, hole
-punching, relays and public DHT routing are off; `LIBP2P_FORCE_PNET=1` prevents
-accidental public networking.
+Kubo **^0.43.2** is the maintained compatible stable range. Doctor selects the
+latest verified compatible platform release; ordinary lazy installs make the
+same verified selection only when installation is needed, without querying
+latest releases or upgrading an existing installation merely to choose a target.
+Installation retrieves the official version-specific release asset and SHA-256
+digest over HTTPS, bounds the download, verifies the archive before extraction,
+validates layout/version and protects/verifies the installed executable.
+Windows, macOS and Linux x64/arm64 assets are supported when published by that
+exact release. One protected binary installation is shared across this state
+directory's Swarms; each Scope gets a different protected repo, node identity,
+PSK, daemon log and API/Gateway/TCP ports. Repo identity uses the full
+service-origin + Scope ID, preventing cross- service ID collisions. API/Gateway
+bind loopback; admin RPC also requires a separate protected random Bearer
+secret, never published in configuration or approval packages. The server
+profile's private-address dial filters are cleared for LAN/VPN. Public
+bootstrap, mDNS, AutoConf, AutoTLS, NAT port mapping, hole punching, relays and
+public DHT routing are off; `LIBP2P_FORCE_PNET=1` prevents accidental public
+networking.
 
 CLI starts an owned daemon only on demand, verifies readiness and PeerID and
 leaves it running after CLI exits. Device restart needs no login service: next

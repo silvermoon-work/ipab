@@ -3,9 +3,17 @@
 Node subprocess App host for IPAB (InterPlanetary Artifact Bundle). **Not a
 sandbox**: only execute Apps you trust.
 
-`ipab setup --yes` verifies/installs the shared Kubo program and prepares the
-protected HOME identity without contacting or starting a daemon. It is
-idempotent; independent CID/local Store use still does not require Kubo.
+Current source replaces `setup` with `ipab doctor`: read-only inspection of
+state/configuration, managed Kubo, HOME identity, local Swarm registration and
+compatible updates. `ipab doctor --fix --yes` authorizes only safe missing
+components and compatible stable Kubo upgrades within `^0.43.2`. Healthy current
+components require neither prompting nor download; archives are automatically
+verified and cached in the protected state directory. No daemon is contacted,
+started or stopped, and damaged credentials/installations are never replaced.
+For existing unverified Kubo, authorized repair downloads/caches the
+same-version official archive and compares bytes without executing or
+reinstalling the program. Matching bytes are reused; a mismatch is an error and
+never overwritten. Independent CID/local Store use still does not require Kubo.
 
 `0.1.0-rc.5` is published, with Kubo installation progress and cancellation,
 protected state storage, Scope request retries and local alias references in
@@ -45,7 +53,7 @@ the migration from legacy creation/membership records.
 The current source implements
 [Scope / Variable onboarding](../../docs/onboarding.md): signed Request files,
 trusted Owner fingerprints, encrypted nonexpiring exact-ID certificates, lazy
-membership activation and checksum-verified managed Kubo 0.43.2 nodes. Each
+membership activation and checksum-verified managed Kubo within `^0.43.2`. Each
 Swarm uses a separate protected repo, key and ports; daemons start on demand and
 survive CLI exit. No Invite/Response/Join or old Swarm CID protocol fallback
 exists.

@@ -238,7 +238,8 @@ CLI 的 `test/onboarding.test.ts` 在收集时动态导入 variables-worker 的
    最后五包 tarball 安装、JS 入口加载和 CLI 版本 smoke。
    workflow 先从官方 GitHub release 下载当前 CLI 固定版本／架构的 Kubo
    archive，按随 CLI 交付的 SHA-256 校验，再通过 `IPAB_TEST_KUBO_ARCHIVE`
-   交给真实 setup／中断恢复测试。setup 仍复核 checksum、解包和执行程序；
+   交给内部安装夹具／中断恢复测试。安装器仍复核 checksum、解包、程序版本、
+   repo 格式与所需命令；CLI 不提供归档来源 flag；
    不依赖共享 runner 的匿名 release API 配额，不降低生产安装验证或改用 mock。
 3. 只有目标检查与全部完整矩阵成功，才产生 `Release verification (v2)`。
    旧 `Release verification (v1)` 及新的日常汇总均不能单独作为完整发布证据。

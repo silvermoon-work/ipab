@@ -27,7 +27,7 @@ import {
   type PeeringPeer,
 } from "./kubo-peering.js";
 
-import { kuboBinary } from "./kubo-install.js";
+import { kuboBinary, withKuboProgram } from "./kubo-install.js";
 export { kuboBinary };
 export { KUBO_VERSION } from "./kubo-release.js";
 // Windows Firewall creates an inbound rule for every program that listens on a
@@ -60,7 +60,7 @@ export interface KuboNode {
   auth: string;
   pid?: number;
 }
-function nodeRecord(value: unknown, scope: string): NodeRecord {
+export function nodeRecord(value: unknown, scope: string): NodeRecord {
   const record = object(value, "protected managed-node record");
   const { peerId, api, gateway, swarm, auth, pid, epoch, listen } = record;
   if (
@@ -138,8 +138,9 @@ export async function prepareNode(
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
     throw new HostError("Invalid service-bound local Scope identity.");
-  const binary = await kuboBinary(stateDir);
-  return prepareWithBinary(stateDir, scope, binary, listen);
+  return withKuboProgram(stateDir, (binary) =>
+    prepareWithBinary(stateDir, scope, binary, listen),
+  );
 }
 export async function checkCachedNode(
   stateDir: string,
@@ -412,117 +413,142 @@ export async function startNode(
   if (!/^[a-f0-9]{64}$/.test(key)) throw new HostError("Invalid Swarm key.");
   const signal = membership?.signal;
   signal?.throwIfAborted();
-  const binary = await kuboBinary(stateDir, signal ? { signal } : {});
-  signal?.throwIfAborted();
-  const node = await prepareWithBinary(stateDir, scope, binary, listen, signal);
-  if (membership && node.peerId !== membership.self)
-    throw new HostError(
-      "Approved PeerID differs from this local Request's Kubo identity.",
-    );
-  const directory = join(stateDir, "swarm-nodes", scope);
-  const start = async () => {
-    signal?.throwIfAborted();
-    const record = (await readPrivate<NodeRecord>(directory, "node.json"))!;
-    if (record.epoch !== undefined && record.epoch > epoch)
-      throw new HostError(
-        "Refusing to restore an older Swarm epoch; refresh membership.",
-      );
-    if (record.epoch !== undefined && record.epoch !== epoch)
-      await stopNode(node);
-    const online = await ready(node, signal);
-    if (!online && record.pid !== undefined) {
-      try {
-        process.kill(record.pid, 0);
-        throw new HostError(
-          "Owned node process is still running but not ready; retry before changing its configuration.",
-        );
-      } catch (cause) {
-        if (!nodeError(cause, "ESRCH")) throw cause;
-      }
-    }
-    const call = (command: string, budget: AbortSignal) =>
-      rpc(node, command, signal ? AbortSignal.any([signal, budget]) : budget);
-    const desired = membership?.peers ?? [];
-    const keyPath = join(node.repo, "swarm.key");
-    if (record.epoch === epoch) {
-      await protectedPath(keyPath);
-      if (
-        (await readFile(keyPath, "utf8")) !==
-        `/key/swarm/psk/1.0.0/\n/base16/\n${key}\n`
-      )
-        throw new HostError("Swarm key file does not match approved epoch.");
-    } else {
-      await persistPeers(node.repo, desired, online ? call : undefined);
-      await writeFile(keyPath, `/key/swarm/psk/1.0.0/\n/base16/\n${key}\n`, {
-        mode: 0o600,
-      });
-      await secureNew(keyPath);
-    }
-    if (record.epoch === epoch)
-      await persistPeers(node.repo, desired, online ? call : undefined);
-    if (!online) {
+  return withKuboProgram(
+    stateDir,
+    async (binary) => {
       signal?.throwIfAborted();
-      const logfile = join(directory, "daemon.log");
-      const log = await open(logfile, "a", 0o600);
-      await secureNew(logfile);
-      const child = spawn(
+      const node = await prepareWithBinary(
+        stateDir,
+        scope,
         binary,
-        ["daemon", "--enable-gc=false", "--migrate=false"],
-        {
-          env: { ...process.env, IPFS_PATH: node.repo, LIBP2P_FORCE_PNET: "1" },
-          detached: true,
-          windowsHide: true,
-          stdio: ["ignore", log.fd, log.fd],
-        },
+        listen,
+        signal,
       );
-      let failure: Error | undefined;
-      child.once("error", (error) => {
-        failure = error;
-      });
-      const closed = new Promise<void>((resolve) => {
-        child.once("close", () => {
-          resolve();
-        });
-      });
-      child.unref();
-      await log.close();
-      try {
-        if (child.pid !== undefined) {
-          record.pid = child.pid;
-          node.pid = child.pid;
+      if (membership && node.peerId !== membership.self)
+        throw new HostError(
+          "Approved PeerID differs from this local Request's Kubo identity.",
+        );
+      const directory = join(stateDir, "swarm-nodes", scope);
+      const start = async () => {
+        signal?.throwIfAborted();
+        const record = (await readPrivate<NodeRecord>(directory, "node.json"))!;
+        if (record.epoch !== undefined && record.epoch > epoch)
+          throw new HostError(
+            "Refusing to restore an older Swarm epoch; refresh membership.",
+          );
+        if (record.epoch !== undefined && record.epoch !== epoch)
+          await stopNode(node);
+        const online = await ready(node, signal);
+        if (!online && record.pid !== undefined) {
+          try {
+            process.kill(record.pid, 0);
+            throw new HostError(
+              "Owned node process is still running but not ready; retry before changing its configuration.",
+            );
+          } catch (cause) {
+            if (!nodeError(cause, "ESRCH")) throw cause;
+          }
+        }
+        const call = (command: string, budget: AbortSignal) =>
+          rpc(
+            node,
+            command,
+            signal ? AbortSignal.any([signal, budget]) : budget,
+          );
+        const desired = membership?.peers ?? [];
+        const keyPath = join(node.repo, "swarm.key");
+        if (record.epoch === epoch) {
+          await protectedPath(keyPath);
+          if (
+            (await readFile(keyPath, "utf8")) !==
+            `/key/swarm/psk/1.0.0/\n/base16/\n${key}\n`
+          )
+            throw new HostError(
+              "Swarm key file does not match approved epoch.",
+            );
+        } else {
+          await persistPeers(node.repo, desired, online ? call : undefined);
+          await writeFile(
+            keyPath,
+            `/key/swarm/psk/1.0.0/\n/base16/\n${key}\n`,
+            {
+              mode: 0o600,
+            },
+          );
+          await secureNew(keyPath);
+        }
+        if (record.epoch === epoch)
+          await persistPeers(node.repo, desired, online ? call : undefined);
+        if (!online) {
+          signal?.throwIfAborted();
+          const logfile = join(directory, "daemon.log");
+          const log = await open(logfile, "a", 0o600);
+          await secureNew(logfile);
+          const child = spawn(
+            binary,
+            ["daemon", "--enable-gc=false", "--migrate=false"],
+            {
+              env: {
+                ...process.env,
+                IPFS_PATH: node.repo,
+                LIBP2P_FORCE_PNET: "1",
+              },
+              detached: true,
+              windowsHide: true,
+              stdio: ["ignore", log.fd, log.fd],
+            },
+          );
+          let failure: Error | undefined;
+          child.once("error", (error) => {
+            failure = error;
+          });
+          const closed = new Promise<void>((resolve) => {
+            child.once("close", () => {
+              resolve();
+            });
+          });
+          child.unref();
+          await log.close();
+          try {
+            if (child.pid !== undefined) {
+              record.pid = child.pid;
+              node.pid = child.pid;
+              record.epoch = epoch;
+              await writePrivate(directory, "node.json", record);
+            }
+            for (let i = 0; ; i++) {
+              signal?.throwIfAborted();
+              if (failure) throw failure;
+              if (await ready(node, signal)) break;
+              if (i >= 150 || child.exitCode !== null)
+                throw new HostError(
+                  "Owned Kubo startup failed; inspect protected daemon.log.",
+                );
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+          } catch (cause) {
+            child.kill();
+            await Promise.race([
+              closed,
+              new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+            ]);
+            if (child.exitCode === null && child.signalCode === null)
+              child.kill("SIGKILL");
+            await closed;
+            throw cause;
+          }
+        }
+        if (record.epoch !== epoch) {
           record.epoch = epoch;
           await writePrivate(directory, "node.json", record);
         }
-        for (let i = 0; ; i++) {
-          signal?.throwIfAborted();
-          if (failure) throw failure;
-          if (await ready(node, signal)) break;
-          if (i >= 150 || child.exitCode !== null)
-            throw new HostError(
-              "Owned Kubo startup failed; inspect protected daemon.log.",
-            );
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-      } catch (cause) {
-        child.kill();
-        await Promise.race([
-          closed,
-          new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-        ]);
-        if (child.exitCode === null && child.signalCode === null)
-          child.kill("SIGKILL");
-        await closed;
-        throw cause;
-      }
-    }
-    if (record.epoch !== epoch) {
-      record.epoch = epoch;
-      await writePrivate(directory, "node.json", record);
-    }
-    await reconcilePeers(call, desired);
-    return node;
-  };
-  return withPrivateLock(directory, start, signal);
+        await reconcilePeers(call, desired);
+        return node;
+      };
+      return withPrivateLock(directory, start, signal);
+    },
+    signal,
+  );
 }
 export function validateAddress(address: string, expectedPeer?: string): void {
   const match =

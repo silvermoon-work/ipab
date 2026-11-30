@@ -38,7 +38,7 @@ import { buildBundle, inspectBundle, importBundle } from "./authoring.js";
 import { initApp } from "./app-authoring.js";
 import { assembleBundle } from "./assembly.js";
 import { getBundle } from "./get.js";
-import { setupDevice } from "./setup.js";
+import { doctorDevice, doctorText } from "./doctor.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import {
   createSwarm,
@@ -76,7 +76,7 @@ export interface IO {
   err(text: string, progress?: boolean): void;
   tty: boolean;
   columns?(): number | undefined;
-  confirm(text: string): Promise<boolean>;
+  confirm(text: string, signal?: AbortSignal): Promise<boolean>;
   readSecret?(): Promise<string>;
 }
 let progressLine = false;
@@ -107,14 +107,16 @@ export const processIO: IO = {
     process.stdin.setEncoding("utf8");
     return readSecretStream(process.stdin as AsyncIterable<string>);
   },
-  async confirm(text) {
+  async confirm(text, signal) {
     const reader = createInterface({
       input: process.stdin,
       output: process.stderr,
     });
     try {
       return /^(y|yes)$/i.test(
-        (await reader.question(`${text} [y/N] `)).trim(),
+        (
+          await reader.question(`${text} [y/N] `, signal ? { signal } : {})
+        ).trim(),
       );
     } finally {
       reader.close();
@@ -122,7 +124,7 @@ export const processIO: IO = {
   },
 };
 const commands: Record<string, string> = {
-  setup: "setup [--yes] [--kubo-archive FILE]",
+  doctor: "doctor [--fix [--yes]]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
   "swarm request":
     "swarm request CONFIG_URL --owner-fingerprint FINGERPRINT [--output FILE] [--alias ALIAS]",
@@ -190,16 +192,23 @@ const commandHelp: Record<
     notes?: string[];
   }
 > = {
-  setup: {
+  doctor: {
     summary:
-      "Check device setup and create missing Kubo installation/account identity",
-    examples: ["ipab setup --yes", "ipab setup"],
+      "Inspect device readiness without writes; explicitly authorize safe repairs",
+    examples: [
+      "ipab doctor",
+      "ipab doctor --fix",
+      "ipab --json doctor --fix --yes",
+    ],
     options: [
-      "--yes  Confirm setup without prompting; existing verified components are reused.",
-      "--kubo-archive FILE  Use a local official archive matching this CLI's pinned platform digest, without network access.",
+      "--fix  Repair missing components, cache official archives to verify existing Kubo without reinstall, and authorize healthy compatible upgrades within ^0.43.2.",
+      "--yes  Authorize planned repairs without prompting; requires --fix.",
     ],
     notes: [
-      "Idempotent: reuse the same verified program and existing identity.",
+      "Always checks local state/configuration, managed Kubo, HOME identity, local Swarm registry and compatible updates.",
+      "Inspection never creates state, locks, credentials or caches. Official release metadata may be queried; unavailable updates are not claimed current.",
+      "Healthy current components are reused without download or confirmation. Fixed protected archive cache is automatic.",
+      "Unverified existing Kubo: --fix may download/cache its exact-version official archive for byte comparison only; never execute it to authenticate itself or overwrite a mismatch.",
       "Does not create Swarm repos, start or contact any daemon, deploy services or install login startup.",
     ],
   },
@@ -708,7 +717,7 @@ Create:
   bundle    ${groups.bundle}
 
 Manage:
-  setup     ${commandHelp.setup!.summary}
+  doctor    ${commandHelp.doctor!.summary}
   swarm     ${groups.swarm}
   search    Search formal Names across registered swarms
   publish   ${commandHelp.publish!.summary}
@@ -978,7 +987,7 @@ export function parse(argv: readonly string[]): Parsed {
     return result;
   }
   if (
-    !["open", "init", "build", "publish", "get", "search", "setup"].includes(
+    !["open", "init", "build", "publish", "get", "search", "doctor"].includes(
       group,
     )
   ) {
@@ -993,7 +1002,9 @@ export function parse(argv: readonly string[]): Parsed {
         "swarm",
       ].includes(group)
     )
-      syntax(`Unknown command "${group}".`);
+      syntax(
+        `Unknown command "${group}".${group === "setup" ? " Run ipab doctor to inspect, or ipab doctor --fix to prepare this device." : " Run ipab --help."}`,
+      );
     if (!tokens.length || tokens[0] === "-h" || tokens[0] === "--help") {
       result.help = true;
       return result;
@@ -1018,8 +1029,8 @@ export function parse(argv: readonly string[]): Parsed {
       "API key must be provided through '-' and piped stdin; never pass it in command arguments.",
     );
   const booleans =
-    result.path === "setup"
-      ? ["yes"]
+    result.path === "doctor"
+      ? ["fix", "yes"]
       : result.path === "bundle build"
         ? ["replace", "schema-only", "no-import"]
         : result.path === "build"
@@ -1081,7 +1092,6 @@ export function parse(argv: readonly string[]): Parsed {
                               : result.path === "pin list"
                                 ? ["type"]
                                 : [];
-  if (result.path === "setup") values.push("kubo-archive");
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1133,7 +1143,7 @@ export function parse(argv: readonly string[]): Parsed {
   )
     syntax("--current and --swarm are mutually exclusive.");
   const counts: Record<string, [number, number]> = {
-    setup: [0, 0],
+    doctor: [0, 0],
     "swarm create": [0, 0],
     "swarm request": [1, 1],
     "swarm approve": [1, 1],
@@ -1219,6 +1229,8 @@ export function parse(argv: readonly string[]): Parsed {
     parseValue("history.limit", result.options.limit, true);
   if (result.options.output === "-")
     syntax("CAR output requires a file path; binary stdout is not supported.");
+  if (result.path === "doctor" && result.options.yes && !result.options.fix)
+    syntax("doctor --yes requires --fix.");
   return result;
 }
 
@@ -1251,28 +1263,18 @@ async function performCli(
     }
     if (parsed.path === "history remove" && !parsed.options.yes && !io.tty)
       syntax("Non-interactive history remove requires --yes.");
-    if (parsed.path === "setup") {
-      if (
-        !parsed.options.yes &&
-        (!io.tty ||
-          !(await io.confirm(
-            "Check device setup and create missing components? Existing verified IPAB-managed Kubo and HOME account identity will be reused, not replaced. No IPFS daemon will be contacted or started.",
-          )))
-      )
-        throw new HostError(
-          "Setup requires explicit --yes or interactive confirmation.",
-        );
+    if (parsed.path === "doctor") {
       const controller = new AbortController();
       const interrupt = () => {
-        controller.abort(new HostError("Setup interrupted.", 130, "ABORTED"));
+        controller.abort(new HostError("Doctor interrupted.", 130, "ABORTED"));
       };
       const terminate = () => {
-        controller.abort(new HostError("Setup terminated.", 143, "ABORTED"));
+        controller.abort(new HostError("Doctor terminated.", 143, "ABORTED"));
       };
       process.once("SIGINT", interrupt);
       process.once("SIGTERM", terminate);
       try {
-        const result = await setupDevice(
+        const result = await doctorDevice(
           stateLocation(parsed.flags, env).path,
           env,
           {
@@ -1280,17 +1282,14 @@ async function performCli(
               io.err(text, progress);
             },
             signal: controller.signal,
-            ...(typeof parsed.options["kubo-archive"] === "string"
-              ? { archive: parsed.options["kubo-archive"] }
-              : {}),
+            fix: Boolean(parsed.options.fix),
+            yes: Boolean(parsed.options.yes),
+            tty: io.tty,
+            confirm: (text, signal) => io.confirm(text, signal),
           },
         );
-        io.out(
-          parsed.flags.json
-            ? JSON.stringify(result)
-            : `Kubo ${result.kuboVersion}: ${result.binary}\nAccount fingerprint: ${result.fingerprint}\nReady. Nodes start only when a Swarm is used.`,
-        );
-        return 0;
+        io.out(parsed.flags.json ? JSON.stringify(result) : doctorText(result));
+        return result.ready ? 0 : 1;
       } finally {
         process.removeListener("SIGINT", interrupt);
         process.removeListener("SIGTERM", terminate);

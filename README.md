@@ -67,12 +67,20 @@ ipab config set store.gateway http://127.0.0.1:8080
 旧节点上的 pin 由你独立管理。
 
 共享 Name 使用 Scope / Variable 服务与独立私网 Kubo。IPAB 按需校验下载安装
-Kubo 0.43.2，每个 Swarm 独立受保护 repo、密钥和端口，后台节点随 CLI 退出
+Kubo（兼容范围
+`^0.43.2`），每个 Swarm 独立受保护 repo、密钥和端口，后台节点随 CLI 退出
 仍常驻；设备重启后下次使用恢复，不安装登录自启。服务部署仍由运营者明确完成。
 首版仅 LAN／可互访 VPN，无公共中继、内容托管或内容加密。
 完整流程和限制见 [Onboarding](docs/onboarding.md)。
-首次准备设备运行 `ipab setup --yes`：校验安装共享 Kubo 程序、准备受保护 HOME
-身份，重复运行幂等；不接触现有 daemon，不创建 Swarm repo 或登录自启。
+当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
+缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份
+不会被覆盖；归档缓存自动保存在选定状态目录。检查不修改原状态、锁、数据库或缓存；
+SQLite 使用受保护临时副本读取已提交 WAL 数据，完成后清理副本，
+不启动或联系 daemon，不创建 Swarm repo 或登录自启。旧 `setup`
+返回错误并指引 doctor。
+已有程序来源未确认时，`--fix`
+可经授权下载同版本官方归档比较字节；一致则复用原程序，
+不重装、不停止节点，不一致则报错并保留原程序。
 独立 CID／具名 pin 的本机操作仍不要求 Kubo。
 
 ### 多 swarm 与名称缓存

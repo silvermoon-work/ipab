@@ -62,6 +62,7 @@ import {
   type EnvelopeBinding,
   type MembershipSecret,
   parseEnvelope,
+  validateEncryptionIdentity,
 } from "./swarm-envelope.js";
 import {
   checkCachedNode,
@@ -153,6 +154,67 @@ interface LocalMembership {
   request?: MembershipRequest;
   config?: Organization;
   secret?: MembershipSecret;
+}
+export async function inspectLocalMembership(
+  input: unknown,
+  account: string | undefined,
+) {
+  const value = object(input, "local membership");
+  if (
+    typeof value.configUrl !== "string" ||
+    !isCanonicalPublicKey(value.owner) ||
+    !isCanonicalPublicKey(value.account) ||
+    value.account !== account
+  )
+    throw new HostError(
+      "Stored membership is inconsistent with HOME identity.",
+    );
+  const configUrl = canonicalSwarmUrl(value.configUrl);
+  if (configUrl !== value.configUrl)
+    throw new HostError("Noncanonical membership URL.");
+  const encryption = object(value.encryption, "encryption identity");
+  if (
+    typeof encryption.privateKey !== "string" ||
+    typeof encryption.publicKey !== "string"
+  )
+    throw new HostError("Invalid encryption identity.");
+  validateEncryptionIdentity({
+    privateKey: encryption.privateKey,
+    publicKey: encryption.publicKey,
+  });
+  const request =
+    value.request === undefined
+      ? undefined
+      : await verifyRequest(value.request);
+  if (
+    request &&
+    (request.configUrl !== configUrl ||
+      request.member !== account ||
+      request.owner !== value.owner ||
+      request.encryptionKey !== encryption.publicKey)
+  )
+    throw new HostError("Stored Request binding mismatch.");
+  const config =
+    value.config === undefined
+      ? undefined
+      : parseOrganization(value.config, configUrl);
+  if (config && config.owner !== value.owner)
+    throw new HostError("Stored Owner binding mismatch.");
+  let peer = request?.peerId;
+  if (value.secret !== undefined) {
+    if (!config)
+      throw new HostError("Stored secret has no configuration binding.");
+    const member = config.members.find(
+      (member) => member.publicKey === account,
+    );
+    if (!member)
+      throw new HostError("Stored membership lacks its member binding.");
+    const record = value as unknown as LocalMembership;
+    await validateMembershipSecret(record, config, member);
+    peer = member.peerId;
+  }
+  const c = coordinates(configUrl);
+  return { configUrl, scope: nodeScope(c.service, c.scopeId), peer };
 }
 const cidField = { type: "string", minLength: 1, maxLength: 128 } as const;
 export const artifactType: BundleType = {

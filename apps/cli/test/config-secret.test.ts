@@ -56,11 +56,15 @@ describe("state storage preflight", { tags: ["mock"] }, () => {
       });
       const backup = "state.before-cleanup [old].sqlite";
       writeFileSync(join(state, backup), "backup sentinel");
-      expect(() => check(state)).toThrow(
-        `Unexpected entry ${JSON.stringify(backup)}`,
-      );
-      expect(() => check(state)).toThrow("Move backups");
-      expect(() => check(state)).toThrowError(
+      expect(() => {
+        check(state);
+      }).toThrow(`Unexpected entry ${JSON.stringify(backup)}`);
+      expect(() => {
+        check(state);
+      }).toThrow("Move backups");
+      expect(() => {
+        check(state);
+      }).toThrowError(
         expect.objectContaining({ code: "UNSAFE_STATE_STORAGE" }),
       );
       expect(readFileSync(join(state, backup), "utf8")).toBe("backup sentinel");

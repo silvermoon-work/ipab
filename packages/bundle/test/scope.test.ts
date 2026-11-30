@@ -29,6 +29,23 @@ describe("Scope transport budgets", { tags: ["mock"] }, () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
+  it.each([undefined, '"not-the-value-cid"'])(
+    "rejects a missing or mismatched Variable ETag (%s) without retrying",
+    async (etag) => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json(
+          { value: "user field", status: "user field" },
+          {
+            headers: etag ? { etag } : {},
+          },
+        ),
+      );
+      await expect(
+        new ScopeClient({ service, fetch: fetcher }).read(scope, id),
+      ).rejects.toThrow("ETag");
+      expect(fetcher).toHaveBeenCalledOnce();
+    },
+  );
 
   it("recovers a public read from a nested timeout without changing the target or sending credentials", async () => {
     vi.useFakeTimers();
@@ -37,7 +54,9 @@ describe("Scope transport budgets", { tags: ["mock"] }, () => {
       .mockRejectedValueOnce(
         new TypeError("fetch failed", { cause: failure("ETIMEDOUT") }),
       )
-      .mockResolvedValueOnce(Response.json({ value: "ok" }));
+      .mockResolvedValueOnce(
+        Response.json("ok", { headers: { etag: `"${await valueCid("ok")}"` } }),
+      );
     const client = new ScopeClient({
       service,
       fetch: fetcher,
@@ -47,7 +66,7 @@ describe("Scope transport budgets", { tags: ["mock"] }, () => {
     await vi.advanceTimersByTimeAsync(199);
     expect(fetcher).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(51);
-    expect(await result).toEqual({ value: "ok" });
+    expect(await result).toEqual({ value: "ok", cid: await valueCid("ok") });
     expect(fetcher).toHaveBeenCalledTimes(2);
     for (const [url, init] of fetcher.mock.calls) {
       expect(url).toBe(`${service}/v1/${scope}/${id}`);
@@ -413,16 +432,20 @@ describe("Scope client wire port", { tags: ["mock"] }, () => {
       },
       now: () => 1,
       nonce: () => uniqueId(),
-      fetch: (input, init) => {
-        requests.push(new Request(input, init));
-        return Promise.resolve(
-          Response.json({
-            id,
-            value: null,
-            cid: "current",
-            status: "writable",
-          }),
-        );
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        requests.push(request);
+        if (request.method === "DELETE")
+          return new Response(null, { status: 204 });
+        if (new URL(request.url).pathname === "/v1/scopes")
+          return Response.json({ id: scope, owner: owner.publicRaw });
+        const value = request.method === "PUT" ? { changed: true } : null;
+        return Response.json(value, {
+          headers: {
+            etag: `"${await valueCid(value)}"`,
+            location: `/v1/${scope}/${id}`,
+          },
+        });
       },
     });
     await client.createScope(uniqueId());

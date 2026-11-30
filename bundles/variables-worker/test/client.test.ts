@@ -12,11 +12,11 @@ describe("Scope client", { tags: ["mock"] }, () => {
     let request: Request | undefined;
     const client = new ScopeClient({
       service: "https://service.example",
-      fetch: (input, init) => {
+      fetch: async (input, init) => {
         request = new Request(input, init);
-        return Promise.resolve(
-          Response.json({ value: null, cid: "cid", status: "writable" }),
-        );
+        return Response.json(null, {
+          headers: { etag: `"${await valueCid(null)}"` },
+        });
       },
     });
     await client.read(uniqueResourceId(), uniqueResourceId());

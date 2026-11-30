@@ -69,7 +69,6 @@ describe("Scope operator", { tags: ["mock"] }, () => {
     await runOperator(["read", ...shared], io);
     expect(JSON.parse(output.at(-1)!) as unknown).toMatchObject({
       value: { value: "A" },
-      status: "writable",
     });
     await runOperator(
       [
@@ -89,7 +88,6 @@ describe("Scope operator", { tags: ["mock"] }, () => {
     await runOperator(["freeze", "--key", "owner", ...shared], io);
     expect(JSON.parse(output.at(-1)!) as unknown).toMatchObject({
       value: { value: "B" },
-      status: "frozen",
     });
     await runOperator(["delete", "--key", "owner", ...shared], io);
     await expect(runOperator(["read", ...shared], io)).rejects.toMatchObject({

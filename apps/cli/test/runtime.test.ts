@@ -24,6 +24,7 @@ import { execute } from "../src/runtime.js";
 import { addPin, renamePin } from "../src/pins.js";
 import { ExecutionLogs, logFiles } from "../src/logs.js";
 import { parse } from "../src/cli.js";
+import * as swarmModule from "../src/swarm.js";
 import {
   app,
   cli,
@@ -1035,6 +1036,111 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect(failure.code).toBe(1);
       expect(failure.err).toContain("Store cleanup failed");
       vi.restoreAllMocks();
+    }, 20000);
+
+    it("opens with User-first associations, restores Swarm fallback on removal, and uses the content URI's Swarm", async () => {
+      const input = await content(work.store);
+      const schema = await encodeSchema(input.definition);
+      const supported = schemaCar([schema.cid], [schema]);
+      const userApp = await app(
+        work.store,
+        "process.stdout.write('user');",
+        supported,
+      );
+      const swarmApp = await app(
+        work.store,
+        "process.stdout.write(JSON.stringify(process.argv.slice(2)));",
+        supported,
+      );
+      const first =
+        "https://pointer.example/v1/1111111111111111/2222222222222222";
+      const second =
+        "https://pointer.example/v1/3333333333333333/4444444444444444";
+      state.registerSwarm(first, "work");
+      state.registerSwarm(second, "team");
+      vi.spyOn(swarmModule, "resolveReference").mockResolvedValue({
+        cid: input.root,
+        targetCid: input.root,
+      });
+      const lookup = vi
+        .spyOn(swarmModule, "swarmAssociation")
+        .mockResolvedValue({
+          schemaCid: input.schema,
+          appCid: swarmApp,
+          argv: ["--cid", "%", "--cid=%"],
+        });
+      state.setAssociation(input.schema, userApp, ["%"], false);
+      const user = await cli(work.stateDir, ["open", input.root]);
+      expect(user.code, user.err).toBe(0);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(state.runs().at(-1)?.appCid).toBe(userApp);
+      state.removeAssociation(input.schema);
+      const shared = await cli(work.stateDir, [
+        "--swarm",
+        "work",
+        "open",
+        "ipab://team/notes/example",
+      ]);
+      expect(shared.code, shared.err).toBe(0);
+      expect(lookup).toHaveBeenCalledWith(
+        expect.anything(),
+        second,
+        input.schema,
+      );
+      const opened = state.runs().find((run) => run.appCid === swarmApp);
+      expect(opened?.argv).toEqual(["--cid", input.root, "--cid=%"]);
+      lookup.mockClear();
+      expect((await cli(work.stateDir, ["open", input.root])).code).toBe(0);
+      expect(lookup).toHaveBeenCalledWith(
+        expect.anything(),
+        first,
+        input.schema,
+      );
+      lookup.mockResolvedValue(undefined);
+      const missing = await cli(work.stateDir, ["open", input.root]);
+      expect(missing.code).toBe(1);
+      expect(missing.err).toContain("No App registered");
+    }, 20000);
+
+    it("never falls back from a broken User association and still validates a Swarm App's exact supported type", async () => {
+      const input = await content(work.store);
+      const schema = await encodeSchema(input.definition);
+      const supported = schemaCar([schema.cid], [schema]);
+      const incompatible = await app(
+        work.store,
+        "throw Error('must not execute');",
+      );
+      const failing = await app(work.store, "process.exitCode = 7;", supported);
+      state.registerSwarm(
+        "https://pointer.example/v1/1111111111111111/2222222222222222",
+        "work",
+      );
+      vi.spyOn(swarmModule, "resolveReference").mockResolvedValue({
+        cid: input.root,
+        targetCid: input.root,
+      });
+      const lookup = vi
+        .spyOn(swarmModule, "swarmAssociation")
+        .mockResolvedValue({
+          schemaCid: input.schema,
+          appCid: incompatible,
+          argv: ["%"],
+        });
+      for (const [appCid, exit] of [
+        [incompatible, 1],
+        [failing, 7],
+        [appSchemaCid.toString(), 1],
+      ] as const) {
+        state.setAssociation(input.schema, appCid, ["%"], true);
+        const result = await cli(work.stateDir, ["open", input.root]);
+        expect(result.code, result.err).toBe(exit);
+        expect(lookup).not.toHaveBeenCalled();
+      }
+      state.removeAssociation(input.schema);
+      const shared = await cli(work.stateDir, ["open", input.root]);
+      expect(shared.code).toBe(1);
+      expect(shared.err).toContain("does not declare support");
+      expect(lookup).toHaveBeenCalledOnce();
     }, 20000);
 
     it("cancels a real uncooperative subprocess, bounds stopping and never commits cancelled output", async () => {

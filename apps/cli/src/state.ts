@@ -19,6 +19,19 @@ export interface Association {
   appCid: string;
   argv: string[];
 }
+export function createAssociation(
+  schemaCid: string,
+  appCid: string,
+  argv: string[],
+): Association {
+  if (!argv.length || !argv.includes("%"))
+    syntax('Argument template must contain a whole "%" argument.');
+  return {
+    schemaCid: exactCid(schemaCid, true),
+    appCid: exactCid(appCid),
+    argv: [...argv],
+  };
+}
 export interface RegisteredSwarm {
   // Keep the storage column name, but values are configuration URLs; old CID rows are rejected.
   cid: string;
@@ -476,13 +489,11 @@ export class State {
     argv: string[],
     replace: boolean,
   ): Association {
-    const value: Association = {
-      schemaCid: this.resolve(schema, true),
-      appCid: this.resolve(app),
+    const value = createAssociation(
+      this.resolve(schema, true),
+      this.resolve(app),
       argv,
-    };
-    if (!argv.length || !argv.includes("%"))
-      syntax('Argument template must contain a whole "%" argument.');
+    );
     this.transaction(() => {
       const old = this.association(value.schemaCid);
       if (old && JSON.stringify(old) !== JSON.stringify(value) && !replace)

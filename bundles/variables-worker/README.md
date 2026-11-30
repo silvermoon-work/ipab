@@ -6,6 +6,13 @@ Object atomically coordinates independent opaque Variables, content CID CAS
 lifecycle. Live values are public; only writes and Owner management
 authenticate. The old Pointer v2 routes and revision semantics are unsupported.
 
+The current source returns raw Variable values with a content-CID `ETag`, not
+`{value,cid,status}`. Allocation identifies the new resource through `Location`;
+delete returns HTTP 204. Frozen values remain readable, while writes fail
+with 423. CAS still uses `If-Match`. Upgrade clients and the Worker together; no
+deployment is automatic. SDK callers retain `{value,cid}` internally. The
+operator's delete result is `{deleted:[id]}`.
+
 See [the implemented protocol and device journey](../../docs/onboarding.md) for
 schemas, signing tuples, limits, certificates, Kubo onboarding and removal.
 

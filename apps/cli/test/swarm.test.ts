@@ -36,7 +36,7 @@ import {
   type EnvelopeBinding,
 } from "../src/swarm-envelope.js";
 import { peerId, validateAddress } from "../src/kubo.js";
-import { appSchema } from "../src/app-definition.js";
+import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { contentCar } from "../src/content-provider.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
@@ -328,6 +328,41 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         names: { "apps/hello": target },
       });
       const root = await block({ v: 1, state: CID.parse(state) });
+      const firstState = dagCbor.decode<{
+        v: number;
+        names: CID;
+        registrations: CID;
+      }>(await store.block.get(state));
+      expect(firstState.v).toBe(3);
+      const registrationChanged = await writeSnapshot(store, {
+        v: 2,
+        names: { "apps/hello": target },
+        registrations: {
+          [appSchemaCid.toString()]: { appCid: target, argv: ["%"] },
+        },
+      });
+      const secondState = dagCbor.decode<{ names: CID; registrations: CID }>(
+        await store.block.get(registrationChanged),
+      );
+      expect(secondState.names.equals(firstState.names)).toBe(true);
+      expect(secondState.registrations.equals(firstState.registrations)).toBe(
+        false,
+      );
+      const nameChanged = await writeSnapshot(store, {
+        v: 2,
+        names: { "apps/other": target },
+        registrations: {
+          [appSchemaCid.toString()]: { appCid: target, argv: ["%"] },
+        },
+      });
+      const thirdState = dagCbor.decode<{
+        names: CID;
+        registrations: CID;
+      }>(await store.block.get(nameChanged));
+      expect(thirdState.names.equals(secondState.names)).toBe(false);
+      expect(thirdState.registrations.equals(secondState.registrations)).toBe(
+        true,
+      );
       expect(
         (await readSnapshot(store, root.toString())).names[
           "apps/hello"
@@ -348,6 +383,30 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       await expect(
         readSnapshot(store, (await block({ v: 1, state: invalid })).toString()),
       ).rejects.toThrow("link");
+      const schema = appSchemaCid.toString();
+      const registered = await block({
+        v: 2,
+        names: {},
+        registrations: { [schema]: { appCid: target, argv: ["--cid", "%"] } },
+      });
+      const read = await readSnapshot(
+        store,
+        (await block({ v: 1, state: registered })).toString(),
+      );
+      expect(read.registrations?.[schema]?.appCid.equals(target)).toBe(true);
+      expect(read.registrations?.[schema]?.argv).toEqual(["--cid", "%"]);
+      for (const registrations of [
+        { [schema]: { appCid: target.toString(), argv: ["%"] } },
+        { [schema]: { appCid: target, argv: ["--cid=%"] } },
+        { [schema]: { appCid: target, argv: [1, "%"] } },
+        { [schema]: { appCid: target, argv: ["%"], extra: true } },
+        { invalid: { appCid: target, argv: ["%"] } },
+      ]) {
+        const state = await block({ v: 2, names: {}, registrations });
+        await expect(
+          readSnapshot(store, (await block({ v: 1, state })).toString()),
+        ).rejects.toThrow();
+      }
     } finally {
       await store.close();
     }

@@ -31,7 +31,6 @@ export type Json =
 export interface Variable {
   value: Json;
   cid: string;
-  status: "writable" | "frozen" | "deleted";
 }
 export interface ScopeCertificate {
   body: {
@@ -263,6 +262,7 @@ export class ScopeClient {
       ifCid?: string;
       idempotencyKey?: string;
       signal?: AbortSignal;
+      decode?: (value: unknown, response: Response) => Promise<T>;
     } = {},
   ): Promise<T> {
     for (const id of [scopeId, variableId])
@@ -320,6 +320,7 @@ export class ScopeClient {
       },
       this.options.fetch ?? fetch,
       options.signal,
+      options.decode,
     );
   }
   createScope(key: string): Promise<{ id: string; owner: string }> {
@@ -337,14 +338,39 @@ export class ScopeClient {
     key: string,
   ): Promise<Variable & { id: string }> {
     await valueCid(value);
-    return this.send("POST", scope, "", { value }, { idempotencyKey: key });
+    return this.send(
+      "POST",
+      scope,
+      "",
+      { value },
+      {
+        idempotencyKey: key,
+        decode: async (value, response) => {
+          const variable = await this.variable(value, response);
+          const location = response.headers.get("location");
+          const match = new RegExp(`^/v1/${scope}/([a-f0-9]{16})$`).exec(
+            location ?? "",
+          );
+          if (!match)
+            throw new ServiceError(
+              502,
+              "invalid_response",
+              "Variable allocation requires its Location header",
+            );
+          return { ...variable, id: match[1]! };
+        },
+      },
+    );
   }
   read(
     scope: string,
     id: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<Variable> {
-    return this.send("GET", scope, id, undefined, options);
+    return this.send("GET", scope, id, undefined, {
+      ...options,
+      decode: (value, response) => this.variable(value, response),
+    });
   }
   async write(
     scope: string,
@@ -364,6 +390,7 @@ export class ScopeClient {
         ifCid: cid,
         idempotencyKey: key,
         ...(options.signal ? { signal: options.signal } : {}),
+        decode: (value, response) => this.variable(value, response),
       },
     );
   }
@@ -371,10 +398,35 @@ export class ScopeClient {
     return this.send("POST", scope, id, undefined, {
       action: "freeze",
       idempotencyKey: key,
+      decode: (value, response) => this.variable(value, response),
     });
   }
-  delete(scope: string, id: string, key: string): Promise<Variable> {
-    return this.send("DELETE", scope, id, undefined, { idempotencyKey: key });
+  delete(scope: string, id: string, key: string): Promise<void> {
+    return this.send("DELETE", scope, id, undefined, {
+      idempotencyKey: key,
+      decode: (_value, response) => {
+        if (response.status !== 204)
+          throw new ServiceError(
+            502,
+            "invalid_response",
+            "Variable deletion requires HTTP 204",
+          );
+        return Promise.resolve();
+      },
+    });
+  }
+  private async variable(
+    value: unknown,
+    response: Response,
+  ): Promise<Variable> {
+    const cid = await valueCid(value);
+    if (response.headers.get("etag") !== `"${cid}"`)
+      throw new ServiceError(
+        502,
+        "invalid_response",
+        "Variable ETag is missing or does not match its value",
+      );
+    return { value: value as Json, cid };
   }
 }
 export function decodeScopeCertificate(encoded: string): ScopeCertificate {

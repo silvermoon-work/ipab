@@ -147,6 +147,11 @@ ipab register set <schema-cid> <app-cid> '--' '--cid' '%'
   校验存储完整性、路径、纯类型定义和入口数据，从 `.bundle.yaml` 引用的类型文件
   计算准确类型 CID，使用保存的
   Schema → App + argv 关联。没有 `--app` 或临时模板覆盖，也不自动选择应用。
+  User 注册表优先；仅该类型未登记时 fallback 到目标所选 Swarm 注册表。
+  目标 URI 的 Swarm 优先于 `--swarm` 和保存的默认 Swarm；裸 CID／pin 使用
+  后两者，没有所选 Swarm 时只查询 User。用户关联无法获取、不兼容或运行失败
+  都明确报错，不会改用 Swarm App。注册表缺项时，有效缓存会刷新 HEAD 一次；
+  不跨其他 Swarm 搜索或猜测 App。
   启动子进程前还要求所选 App 的 supportedSchemas CAR roots 包含输入的准确
   类型 CID；省略声明意味着不支持任何 open 类型，不是通配符。关联本身不证明支持。
   不匹配须重建 App 并显式更新 pin/register，或使用普通 `exec`；不会成功回退。
@@ -157,6 +162,26 @@ ipab register set <schema-cid> <app-cid> '--' '--cid' '%'
   也接受离线内置类型 alias
   `builtin:node-app.v1`，set/remove 都解析并保存准确 CID。
   不接受 UnixFS 目录 CID 或旧 builtin 注册键；builtin 不是 App 执行目标。
+- `register list/set/remove` 省略显式 `--swarm` 时只操作 User 注册表，
+  即使已经保存 `swarm.default`。显式 `--swarm URL_OR_ALIAS` 操作该 Swarm
+  注册表，可放在命令前或叶子参数中，并可重复指定多个（相同配置 URL 去重）。
+  Swarm ID 使用当前稳定配置 URL，不接受旧 descriptor CID。
+  共享 set 的 App 还接受 IPAB URI；`ipab:///apps/reader` 在每个目标 Swarm
+  独立解析并保存准确 App CID，不保存设备别名或动态 Name 引用。
+  共享 set/remove 需要 HEAD 写权限；不验证 App 声明，Open 执行前仍严格校验。
+  多个 Swarm 逐个执行，没有跨 Swarm 原子事务，失败返回非零并在 stderr
+  报告失败目标和已完成目标。User 注册表始终不受这些共享操作影响。
+  共享 JSON 使用 `{swarms:[{configUrl,items}]}`（list）、
+  `{swarms:[{configUrl,association}]}`（set）、
+  `{swarms:[{configUrl,removed}]}`（remove）；本机 JSON 形状保持不变。
+  例如：
+
+  ```sh
+  ipab register set TYPE_CID ipab:///apps/reader --swarm work --swarm team
+  ipab --json register list --swarm work --swarm team
+  ipab register remove TYPE_CID --swarm work
+  ```
+
 - 用户短名由具名 Bundle pin 提供；内置模板也以只读 built-in pin
   出现在 `pin list` 中，用户不能占用、删除或改名；其离线解析能力不变。
   `register list/set/remove` 保存解析后的准确 CID。改变已有关联需要
@@ -719,7 +744,9 @@ app.json 的可选 supportedSchemas 是安全的 `resources/` 普通文件路径
 work 预算，拒绝空的已声明 CAR。该声明不解析或改写 argv，exec 不做输入类型匹配。
 嵌套 CAR 永不自动导入 Store、注册、pin 或 retain 其 roots；外层 App 保留的是
 嵌套文件字节，不承诺其中 Schema blocks 可以全局按 CID 读取。
-通用 Bundle Builder／import 对该资源保持不透明；register 仍是本地离线关联登记。
+通用 Bundle Builder／import 对该资源保持不透明；User
+register 仍是本地离线关联登记，
+显式 `--swarm` 才读写共享注册表。
 
 ## Bundle 开发（底层）
 

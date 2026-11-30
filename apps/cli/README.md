@@ -63,6 +63,25 @@ Owner uses `swarm update` for organization information and `swarm exclude` /
 their own public profile using `swarm profile`. HEAD uses content-CID CAS, not a
 history revision.
 
+Current-source protocol updates (not in rc.5) keep Variable JSON bodies raw and
+use content-CID ETags for CAS. Config v2 supports 256 members through compact
+Member Variable references; Owner-only Member records and member-writable
+Profiles remain separate. State v3 links independent Names and registrations
+roots. Existing inline Config/State can be read, but the HTTP client and Worker
+must be upgraded together. See [the protocol](../../docs/onboarding.md).
+
+The current source adds a shared App registry (not included in rc.5). User and
+Swarm registries both save exact type CID -> App CID + argv associations.
+`register list/set/remove` without explicit `--swarm` stays local, regardless of
+the saved default. Use
+`ipab register set TYPE_CID ipab:///apps/reader --swarm work --swarm team` to
+register in multiple Swarms; an IPAB URI resolves independently for each target
+and only the exact App CID is saved. Shared writes require HEAD write access and
+commit sequentially, not atomically across Swarms. Failures identify completed
+targets. Open uses the User association first and consults the content's
+selected Swarm only when the User association is absent; retrieval,
+compatibility and execution failures never trigger fallback.
+
 `swarm status` reads public configuration, Scope, HEAD and verified State
 content. Available content needs no HOME identity or managed node; missing
 content may activate the registered Swarm's private source, with an explicit

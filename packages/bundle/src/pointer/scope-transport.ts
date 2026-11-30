@@ -165,6 +165,7 @@ export async function scopeRequest<T>(
   init: RequestInit,
   fetcher: typeof fetch,
   caller?: AbortSignal,
+  decode?: (value: unknown, response: Response) => Promise<T>,
 ): Promise<T> {
   const read = init.method === "GET";
   const label = `Scope ${read ? "GET" : "write"} at ${origin}`;
@@ -209,11 +210,15 @@ export async function scopeRequest<T>(
       }
       const text = await boundedText(response, signal);
       signal.throwIfAborted();
+      if (response.status === 204 && decode)
+        return await decode(undefined, response);
+      let value: unknown;
       try {
-        return JSON.parse(text) as T;
+        value = JSON.parse(text) as unknown;
       } catch {
         throw new ServiceError(502, "invalid_json", "invalid JSON response");
       }
+      return decode ? await decode(value, response) : (value as T);
     } catch (cause) {
       caller?.throwIfAborted();
       if (cause instanceof ScopeApiError) {

@@ -19,8 +19,25 @@ TypeScript／Vitest／lint 门禁；包名、private 和 npm 发布范围不因�
 组织标识是稳定 `/v1/{scope}/{configVariable}` HTTPS URL，不再是 descriptor CID。
 Scope 持唯一 Owner；所有 Variable 公开读，写由 Owner 或无过期准确 ID certificate
 及 subject 请求签名授权。Scope DO 原子协调内容 CID CAS（允许 ABA）与不可逆
-freeze/delete，删除 ID 墓碑不复活。State v2 只含 Names CID links；公开 config
-含组织资料、HEAD/epoch/成员身份/资料 ID/加密批准包，成员本人资料可写。
+freeze/delete，删除 ID 墓碑不复活。2026-11-30 Variable HTTP 正文直接返回 value，
+内容 CID 放入 ETag，客户端校验 ETag 并保留 If-Match CAS；不返回生命周期，
+freeze 后读正常／写 423，delete 返回 204。客户端与 Worker 须协调升级。
+State v3 的 names／registrations 是独立 DAG-CBOR CID roots，旧 inline
+v2 保持可读，
+后续发布写 v3；当前仍全量读取和缓存两索引，不宣称分片或按需读取。
+Config v2 只含组织资料、HEAD/epoch 和 {publicKey,memberId} 目录，成员上限
+256（含 Owner）。Member Variable 保存身份／Profile ID／加密授权包，
+只授 Owner 写；Profile 仍只授本人写，成员证书准确绑定 HEAD／本人 Profile。
+成员资料通过公开 HTTPS 在私网接入前读取，按最多 16 并发分批，失败等在途批次完成。
+旧 inline Config
+v1 可读，Owner 审批／成员移除时通过持久 journal 分配成员记录并升级；
+授权包生成须先持久化，再分配新记录，最后发布目录，避免重试随机密文变化或混合 epoch。
+仍保留 64 KiB value 和 Scope 的 4096 次生命周期分配限制，不自动部署或提高门槛。
+共享 State 的本机 SQLite 查询投影按账号与稳定配置 URL 隔离，Names 与共享
+registrations 分表，并绑定已验证 State CID、HEAD、成员身份及 epoch。
+State 未变化时只更新来源记录；变化时同事务替换该 Swarm 的映射与 checkpoint。
+查询沿用 HEAD 缓存 TTL／强制刷新与验证规则，不成为发布写入的真值来源；
+名称仍按 JavaScript 小写后的字面子串检索，不下载 Bundle metadata 或正文。
 Request 是本机持久自包含签名文件，独立 X25519 key 与 Kubo PeerID 持钥绑定；
 Owner 指纹须第二可信渠道确认，无 Invite/Response/Join。`ipab setup --yes`
 校验安装
@@ -29,7 +46,7 @@ Kubo
 0.43.2 使用受保护 repo/key/ports、后台常驻；仅 LAN/VPN，不部署、不登录自启，
 绝不管理既有共享 daemon。成员减少先 freeze，收集最终 State 和历史发布中的
 Artifact value/previous、App source 字符串依赖闭包，在旧网下载/保留并持久记录，
-再新 HEAD/key/epoch 与剩余包，同 URL 发布配置、删除旧 profile/HEAD。
+再新 HEAD/key/epoch 与剩余包，同 URL 发布配置、删除旧 profile/HEAD 及替换的 Member 记录。
 持久 Owner-only resume 在新网提供完全相同的闭包；无内容加密、Owner 恢复或旧协议
 fallback；旧 HOME/Store 不自动清理。完整协议见 [onboarding.md](onboarding.md)。
 
@@ -288,7 +305,12 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   保持不透明，不 graft 类型依赖；永不自动导入、注册、pin 或 retain 嵌套 roots。
   外层 App 保留其嵌套文件字节，不保证内部块独立可寻址。open 在唯一 App load
   后、spawn 前要求输入 schemaKey 准确在 roots 中，否则明确失败；exec 不根据声明
-  改写／解析 argv 或匹配输入。register 仍本地离线，关联不证明声明。
+  改写／解析 argv 或匹配输入。User
+  register 仍本地离线；显式 --swarm 读写共享注册表，
+  可重复指定多个，逐个提交并显式报告部分完成，不承诺跨 Swarm 原子性。
+  Open 仅在 User 未登记准确类型时 fallback 到目标所选 Swarm，已登记关联失败绝不回退；
+  两种注册表均保存准确 App CID + argv，关联不证明声明。Names 发布和成员移除保留
+  共享注册表及其 App/source 历史依赖闭包。
   新 App 纯类型 CID 为 bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm，
   builtin 指向新身份，不静默接受旧身份；须重建并显式更新 pin/register。
   profile/runtime 已移除，完整类型 CID 确定 Node 合约。元数据不得改共享定义，

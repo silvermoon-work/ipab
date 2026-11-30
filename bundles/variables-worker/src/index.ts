@@ -120,7 +120,24 @@ export default {
             result.error.code,
             result.error.message,
           );
-        response = json(JSON.parse(result.json) as unknown, result.status);
+        if (result.status < 300 && (variableId || request.method === "POST")) {
+          const stored = JSON.parse(result.json) as {
+            value: unknown;
+            cid: string;
+            id?: string;
+          };
+          response =
+            request.method === "DELETE"
+              ? new Response(null, {
+                  status: 204,
+                  headers: { "cache-control": "no-store, no-transform" },
+                })
+              : json(stored.value, result.status);
+          response.headers.set("etag", `"${stored.cid}"`);
+          if (stored.id)
+            response.headers.set("location", `/v1/${scopeId}/${stored.id}`);
+        } else
+          response = json(JSON.parse(result.json) as unknown, result.status);
       }
     } catch (cause) {
       if (cause instanceof ServiceError)
@@ -160,6 +177,7 @@ export default {
         "authorization, content-type, if-match, idempotency-key, x-api-key, x-ipab-certificate, x-ipab-subject, x-ipab-timestamp, x-ipab-nonce",
       );
       response.headers.set("vary", "origin");
+      response.headers.set("access-control-expose-headers", "etag, location");
     }
     return response;
   },

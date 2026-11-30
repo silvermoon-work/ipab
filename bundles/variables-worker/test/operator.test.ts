@@ -69,7 +69,6 @@ describe("Scope operator", { tags: ["mock"] }, () => {
     await runOperator(["read", ...shared], io);
     expect(JSON.parse(output.at(-1)!) as unknown).toMatchObject({
       value: { value: "A" },
-      status: "writable",
     });
     await runOperator(
       [
@@ -87,11 +86,34 @@ describe("Scope operator", { tags: ["mock"] }, () => {
       io,
     );
     await runOperator(["freeze", "--key", "owner", ...shared], io);
-    expect(JSON.parse(output.at(-1)!) as unknown).toMatchObject({
+    const frozen = JSON.parse(output.at(-1)!) as {
+      value: unknown;
+      cid: string;
+    };
+    expect(frozen).toMatchObject({
       value: { value: "B" },
-      status: "frozen",
     });
+    await expect(
+      runOperator(
+        [
+          "write",
+          "--key",
+          "owner",
+          ...shared,
+          "--value",
+          '{"value":"C"}',
+          "--if-cid",
+          frozen.cid,
+        ],
+        io,
+      ),
+    ).rejects.toMatchObject({ status: 423 });
+    const beforeDelete = output.length;
     await runOperator(["delete", "--key", "owner", ...shared], io);
+    expect(output).toHaveLength(beforeDelete + 1);
+    expect(JSON.parse(output.at(-1)!) as unknown).toEqual({
+      deleted: [initial.id],
+    });
     await expect(runOperator(["read", ...shared], io)).rejects.toMatchObject({
       status: 410,
     });

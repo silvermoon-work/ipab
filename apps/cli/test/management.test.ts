@@ -48,6 +48,144 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   const schema = appSchemaCid.toString();
   const another = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
+  it("keeps the default registry local and targets explicit Swarms once each without consuming argv flags", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const second =
+      "https://pointer.example/v1/3333333333333333/4444444444444444";
+    const state = new State(work.stateDir);
+    state.registerSwarm(first, "work");
+    state.registerSwarm(second, "team");
+    state.close();
+    const value = {
+      schemaCid: schema,
+      appCid: another,
+      argv: ["%", "--swarm", "app-value"],
+    };
+    const set = vi
+      .spyOn(swarmModule, "setSwarmAssociation")
+      .mockResolvedValue(value);
+    const list = vi
+      .spyOn(swarmModule, "swarmRegistrations")
+      .mockResolvedValue([value]);
+    const remove = vi
+      .spyOn(swarmModule, "removeSwarmAssociation")
+      .mockResolvedValue(schema);
+    const local = await cli(work.stateDir, [
+      "register",
+      "set",
+      schema,
+      another,
+    ]);
+    expect(local.code, local.err).toBe(0);
+    expect(set).not.toHaveBeenCalled();
+    const shared = await cli(work.stateDir, [
+      "--json",
+      "--swarm",
+      "work",
+      "register",
+      "set",
+      schema,
+      another,
+      "--swarm",
+      "team",
+      "--swarm",
+      first,
+      "--",
+      ...value.argv,
+    ]);
+    expect(shared.code, shared.err).toBe(0);
+    expect(JSON.parse(shared.out)).toEqual({
+      swarms: [
+        { configUrl: first, association: value },
+        { configUrl: second, association: value },
+      ],
+    });
+    expect(
+      set.mock.calls.map(([, url, association]) => [url, association]),
+    ).toEqual([
+      [first, value],
+      [second, value],
+    ]);
+    const listed = await cli(work.stateDir, [
+      "--json",
+      "register",
+      "list",
+      "--swarm",
+      "work",
+      "--swarm",
+      "team",
+    ]);
+    expect(JSON.parse(listed.out)).toEqual({
+      swarms: [
+        { configUrl: first, items: [value] },
+        { configUrl: second, items: [value] },
+      ],
+    });
+    expect(list).toHaveBeenCalledTimes(2);
+    const removed = await cli(work.stateDir, [
+      "--json",
+      "register",
+      "remove",
+      schema,
+      "--swarm",
+      "work",
+      "--swarm",
+      "team",
+    ]);
+    expect(JSON.parse(removed.out)).toEqual({
+      swarms: [
+        { configUrl: first, removed: [schema] },
+        { configUrl: second, removed: [schema] },
+      ],
+    });
+    expect(remove).toHaveBeenCalledTimes(2);
+    const reopened = new State(work.stateDir);
+    expect(reopened.association(schema)).toEqual({
+      schemaCid: schema,
+      appCid: another,
+      argv: ["%"],
+    });
+    reopened.close();
+    set.mockRejectedValueOnce(new HostError("write denied"));
+    const failed = await cli(work.stateDir, [
+      "register",
+      "set",
+      schema,
+      another,
+      "--swarm",
+      "work",
+    ]);
+    expect(failed.code).toBe(1);
+    expect(failed.out).toBe("");
+    expect(failed.err).toContain("write denied");
+  });
+  it("reports completed Swarms when a later registry write fails", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const second =
+      "https://pointer.example/v1/3333333333333333/4444444444444444";
+    const value = { schemaCid: schema, appCid: another, argv: ["%"] };
+    vi.spyOn(swarmModule, "setSwarmAssociation")
+      .mockResolvedValueOnce(value)
+      .mockRejectedValueOnce(new Error("second write failed"));
+    const result = await cli(work.stateDir, [
+      "--json",
+      "register",
+      "set",
+      schema,
+      another,
+      "--swarm",
+      first,
+      "--swarm",
+      second,
+    ]);
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(result.err).toContain(`failed for ${second}`);
+    expect(result.err).toContain(`Completed Swarms: ${first}`);
+    expect(result.err).toContain("not atomic");
+  });
   it.each([false, true])(
     "groups shared status and gates local diagnostics and JSON fields behind --local (local=%s)",
     async (local) => {
@@ -66,7 +204,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           root: another,
           cid: schema,
           etag: schema,
-          status: "writable",
         },
         snapshot: { v: 2, names: {} },
         config: {
@@ -82,6 +219,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         },
         source: "network",
         verifiedAt: new Date().toISOString(),
+        stateCid: schema,
       };
       vi.spyOn(swarmModule, "swarmHeader").mockImplementation((context) => {
         context.node = {

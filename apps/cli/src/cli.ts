@@ -26,7 +26,14 @@ import {
 } from "./history.js";
 import { execute } from "./runtime.js";
 import { validatedBundle } from "./space.js";
-import { exactCid, pinName, State, type RunRecord } from "./state.js";
+import {
+  createAssociation,
+  exactCid,
+  pinName,
+  State,
+  type Association,
+  type RunRecord,
+} from "./state.js";
 import { buildBundle, inspectBundle, importBundle } from "./authoring.js";
 import { initApp } from "./app-authoring.js";
 import { assembleBundle } from "./assembly.js";
@@ -52,6 +59,10 @@ import {
   resolveReference,
   parseNameReference,
   publish,
+  swarmRegistrations,
+  swarmAssociation,
+  setSwarmAssociation,
+  removeSwarmAssociation,
   type SwarmContext,
 } from "./swarm.js";
 import { schemaAlias } from "./app-definition.js";
@@ -145,9 +156,10 @@ const commands: Record<string, string> = {
   "pin list": "pin list [--type TYPE]",
   "pin show": "pin show NAME",
   "pin rename": "pin rename OLD_NAME NEW_NAME",
-  "register list": "register list",
-  "register set": "register set SCHEMA APP [--replace] [-- TEMPLATE...]",
-  "register remove": "register remove SCHEMA",
+  "register list": "register list [--swarm URL_OR_ALIAS]...",
+  "register set":
+    "register set SCHEMA APP [--swarm URL_OR_ALIAS]... [--replace] [-- TEMPLATE...]",
+  "register remove": "register remove SCHEMA [--swarm URL_OR_ALIAS]...",
   "config get": "config get [KEY]",
   "config set":
     "config set KEY VALUE\n       ipab config set pointers.apiKey - < protected-key-file",
@@ -502,6 +514,8 @@ const commandHelp: Record<
     ],
     notes: [
       "Requires a saved registration and App support for the exact content type.",
+      "User registry first; only an absent association falls back to the content's selected Swarm registry.",
+      "A registered App's retrieval, compatibility or execution failure never triggers fallback.",
       "ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH selects its own swarm; ipab:///PATH uses --swarm or swarm.default.",
       "Apps are NOT sandboxed; run only Apps you trust.",
       "Logs may contain secrets; stdin is never logged. Logging makes output non-TTY.",
@@ -558,30 +572,51 @@ const commandHelp: Record<
   },
   "register list": {
     summary: "List saved content-type associations",
-    examples: ["ipab register list"],
+    options: [
+      "--swarm URL_OR_ALIAS  Read this Swarm registry; repeat for multiple Swarms.",
+    ],
+    examples: ["ipab register list", "ipab register list --swarm work"],
+    notes: [
+      "Without explicit --swarm, reads only the User registry, even with a saved default Swarm.",
+    ],
   },
   "register set": {
     summary: "Associate a content type with an App",
     arguments: [
       "SCHEMA    Exact type CID or builtin:node-app.v1.",
-      "APP       App CID or named pin; the exact CID is saved.",
+      "APP       App CID, named pin or (for Swarm registration) IPAB URI; the exact CID is saved.",
       "TEMPLATE  App argv after --; must contain a whole argument % (default: %).",
     ],
-    options: ["--replace  Allow changing an existing association."],
+    options: [
+      "--replace  Allow changing an existing association.",
+      "--swarm URL_OR_ALIAS  Write this Swarm registry; repeat for multiple Swarms.",
+    ],
     examples: [
       "ipab register set SCHEMA_CID reader",
       "ipab register set SCHEMA_CID reader '--' '--cid' '%'",
+      "ipab register set SCHEMA_CID ipab:///apps/reader --swarm work --swarm team",
     ],
     notes: [
       "Replaces only the whole % argument with the content CID; no shell expansion.",
       "Does not verify App type support; open checks it before execution.",
+      "Without explicit --swarm, writes only the User registry. Swarm writes require HEAD write access.",
+      "Multiple Swarms commit sequentially, not atomically; failures report completed targets.",
     ],
   },
   "register remove": {
     summary: "Remove a saved content-type association",
     arguments: ["SCHEMA  Exact type CID or builtin:node-app.v1."],
-    examples: ["ipab register remove SCHEMA_CID"],
-    notes: ["Does not remove Apps, pins or content."],
+    options: [
+      "--swarm URL_OR_ALIAS  Remove from this Swarm registry; repeat for multiple Swarms.",
+    ],
+    examples: [
+      "ipab register remove SCHEMA_CID",
+      "ipab register remove SCHEMA_CID --swarm work",
+    ],
+    notes: [
+      "Removing a User association restores Open's fallback to the selected Swarm. Multiple Swarm edits are not atomic.",
+      "Does not remove Apps, pins or content.",
+    ],
   },
   "config get": {
     summary: "Show effective configuration",
@@ -844,6 +879,7 @@ interface Parsed {
   options: Record<string, string | boolean>;
   template?: string[];
   parameters?: string[];
+  registrySwarms?: string[];
   help: boolean;
   version: boolean;
 }
@@ -867,6 +903,7 @@ async function closeStore(
 export function parse(argv: readonly string[]): Parsed {
   const tokens = [...argv];
   const flags: GlobalOptions = { json: false };
+  const swarms: string[] = [];
   while (tokens[0]?.startsWith("-")) {
     const flag = tokens.shift()!;
     if (flag === "-h" || flag === "--help")
@@ -902,8 +939,10 @@ export function parse(argv: readonly string[]): Parsed {
       const value = tokens.shift();
       if (!value || value.startsWith("-")) syntax(`${flag} needs a value.`);
       if (flag === "--state-dir") flags.stateDir = value;
-      else if (flag === "--swarm") flags.swarm = value;
-      else {
+      else if (flag === "--swarm") {
+        flags.swarm = value;
+        swarms.push(value);
+      } else {
         flags.storeGateway = publicUrl(value);
       }
     } else syntax(`Unknown global option "${flag}".`);
@@ -916,6 +955,7 @@ export function parse(argv: readonly string[]): Parsed {
     options: {},
     help: !group,
     version: false,
+    ...(group === "register" ? { registrySwarms: swarms } : {}),
   };
   if (!group) return result;
   if (group === "exec") {
@@ -1051,6 +1091,13 @@ export function parse(argv: readonly string[]): Parsed {
       result.positional.push(value);
     } else if (value.startsWith("--") || value === "-o") {
       const option = value === "-o" ? "output" : value.slice(2);
+      if (result.path.startsWith("register ") && option === "swarm") {
+        const input = tokens.shift();
+        if (!input || input.startsWith("-")) syntax("--swarm needs a value.");
+        result.registrySwarms!.push(input);
+        flags.swarm = input;
+        continue;
+      }
       if (result.path === "init" && option === "param") {
         const input = tokens.shift();
         if (!input || input.startsWith("--") || input.indexOf("=") < 1)
@@ -1327,6 +1374,99 @@ async function performCli(
         source: current.source,
       };
     };
+    if (parsed.registrySwarms?.length) {
+      const targets = [
+        ...new Set(
+          parsed.registrySwarms.map((reference) =>
+            state!.resolveSwarm(reference),
+          ),
+        ),
+      ];
+      const schema = first
+        ? state.resolve(schemaAlias(first), true)
+        : undefined;
+      const results: (
+        | {
+            items: Association[];
+          }
+        | {
+            association: Association;
+          }
+        | {
+            removed: string[];
+          }
+      )[] = [];
+      const completed: string[] = [];
+      const human: string[] = [];
+      store = new IpfsStore(await storeConfiguration(value("store.gateway")));
+      for (const configUrl of targets) {
+        const context = swarmContext();
+        try {
+          if (parsed.path === "register list") {
+            const items = await swarmRegistrations(context, configUrl);
+            results.push({ items });
+            human.push(
+              `${configUrl}\n${table(
+                ["SCHEMA CID", "APP CID", "ARGV"],
+                items.map((item) => [
+                  item.schemaCid,
+                  item.appCid,
+                  JSON.stringify(item.argv),
+                ]),
+                "No associations.",
+              )}`,
+            );
+          } else if (parsed.path === "register set") {
+            const appCid = parseNameReference(second!)
+              ? (
+                  await resolveReference(
+                    context,
+                    second!,
+                    configUrl,
+                    (reference) => state!.resolve(reference),
+                  )
+                ).cid
+              : state.resolve(second!);
+            const association = await setSwarmAssociation(
+              context,
+              configUrl,
+              createAssociation(schema!, appCid, parsed.template ?? ["%"]),
+              Boolean(parsed.options.replace),
+            );
+            results.push({ association });
+            human.push(
+              `${configUrl}: ${association.schemaCid} → ${association.appCid} ${JSON.stringify(association.argv)}`,
+            );
+          } else {
+            const removed = await removeSwarmAssociation(
+              context,
+              configUrl,
+              schema!,
+            );
+            results.push({ removed: [removed] });
+            human.push(`${configUrl}: removed association for ${removed}.`);
+          }
+          completed.push(configUrl);
+        } catch (cause) {
+          throw new HostError(
+            `Registry operation failed for ${configUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
+            cause instanceof HostError ? cause.exitCode : 1,
+            cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
+            "publication",
+          );
+        }
+      }
+      emit(
+        {
+          swarms: results.map((result, index) => ({
+            configUrl: targets[index],
+            ...result,
+          })),
+        },
+        human.join("\n\n"),
+      );
+      return 0;
+    }
     switch (parsed.path) {
       case "swarm list": {
         const result = { swarms: state.swarms(), ...selection() };
@@ -2207,7 +2347,28 @@ async function performCli(
           try {
             const content = await validatedBundle(root, store, owner);
             const schema = content.schemaKey;
-            const association = state.association(schema);
+            let association = state.association(schema);
+            const named = parseNameReference(first!);
+            const registrySwarm = named?.swarm
+              ? state.resolveSwarm(named.swarm)
+              : selectedSwarm;
+            if (!association && registrySwarm) {
+              const lookup: SwarmContext = {
+                ...swarmContext(),
+                store: new IpfsStore(
+                  await storeConfiguration(value("store.gateway")),
+                ),
+              };
+              try {
+                association = await swarmAssociation(
+                  lookup,
+                  registrySwarm,
+                  schema,
+                );
+              } finally {
+                await lookup.store.close();
+              }
+            }
             if (!association)
               throw new HostError(
                 `No App registered for Schema ${schema}. Use ipab register set or ipab exec.`,

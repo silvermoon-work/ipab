@@ -14,7 +14,9 @@ export async function setupDevice(
   const binary = await kuboBinary(stateDir, options);
   try {
     options.signal?.throwIfAborted();
-    options.diagnostic?.("Preparing the protected HOME account identity...");
+    options.diagnostic?.(
+      "Checking the protected HOME account identity; an existing identity will be reused, and a new one created only if absent...",
+    );
     const identity = await accountIdentity(env, true);
     options.signal?.throwIfAborted();
     return {

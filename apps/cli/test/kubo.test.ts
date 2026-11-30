@@ -350,9 +350,21 @@ describe(
       await writeFile(path, JSON.stringify({ ...record, ...change }));
     }
     it("rejects changed or inaccessible cached executables without replacing them", async () => {
-      expect(await kuboBinary(root)).toBe(executable);
+      const diagnostic = vi.fn();
+      expect(await kuboBinary(root, { diagnostic })).toBe(executable);
+      expect(diagnostic).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "reusing the existing installation. No download or reinstall needed.",
+        ),
+      );
+      diagnostic.mockClear();
       await writeFile(executable, "tampered");
-      await expect(kuboBinary(root)).rejects.toThrow("integrity mismatch");
+      await expect(kuboBinary(root, { diagnostic })).rejects.toThrow(
+        "integrity mismatch",
+      );
+      expect(diagnostic).not.toHaveBeenCalledWith(
+        expect.stringContaining("reusing the existing installation"),
+      );
       ports.protect.mockRejectedValueOnce(
         new Error("account permission denied"),
       );

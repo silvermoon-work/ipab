@@ -4,6 +4,7 @@
     "build": {
       "inputs": [
         "$TURBO_DEFAULT$",
+        "!test/**",
         "$TURBO_ROOT$/templates/node/**",
         "$TURBO_ROOT$/templates/web-app/**",
         "$TURBO_ROOT$/skills/ipab/**"
@@ -11,11 +12,33 @@
     },
     "test": {
       "dependsOn": ["build"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/templates/bundle-viewer/**"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/templates/bundle-viewer/**",
+        "$TURBO_ROOT$/package.json",
+        "$TURBO_ROOT$/bundles/variables-worker/{package.json,tsconfig.json}",
+        "$TURBO_ROOT$/bundles/variables-worker/src/**",
+        "$TURBO_ROOT$/bundles/variables-worker/test/{mvp.test,helpers,owned-nodes,cloudflare-workers}.ts"
+      ]
+    },
+    "test-ci": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/bundles/variables-worker/{package.json,tsconfig.json}",
+        "$TURBO_ROOT$/bundles/variables-worker/src/**",
+        "$TURBO_ROOT$/bundles/variables-worker/test/{mvp.test,helpers,owned-nodes,cloudflare-workers}.ts"
+      ]
     },
     "test-coverage": {
       "dependsOn": ["build"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/templates/bundle-viewer/**"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/templates/bundle-viewer/**",
+        "$TURBO_ROOT$/package.json",
+        "$TURBO_ROOT$/bundles/variables-worker/{package.json,tsconfig.json}",
+        "$TURBO_ROOT$/bundles/variables-worker/src/**",
+        "$TURBO_ROOT$/bundles/variables-worker/test/{mvp.test,helpers,owned-nodes,cloudflare-workers}.ts"
+      ]
     }
   }
 }

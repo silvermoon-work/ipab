@@ -180,10 +180,10 @@ const commandHelp: Record<
 > = {
   setup: {
     summary:
-      "Verify/install Kubo and prepare the protected HOME account identity",
+      "Check device setup and create missing Kubo installation/account identity",
     examples: ["ipab setup --yes", "ipab setup"],
     options: [
-      "--yes  Confirm installation and identity initialization outside a TTY.",
+      "--yes  Confirm setup without prompting; existing verified components are reused.",
       "--kubo-archive FILE  Use a local official archive matching this CLI's pinned platform digest, without network access.",
     ],
     notes: [
@@ -1209,7 +1209,7 @@ async function performCli(
         !parsed.options.yes &&
         (!io.tty ||
           !(await io.confirm(
-            "Install checksum-verified Kubo and initialize/reuse the protected HOME identity? No daemon will be contacted or started.",
+            "Check device setup and create missing components? Existing verified IPAB-managed Kubo and HOME account identity will be reused, not replaced. No IPFS daemon will be contacted or started.",
           )))
       )
         throw new HostError(

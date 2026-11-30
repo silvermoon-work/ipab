@@ -13,8 +13,8 @@ pnpm check
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
 五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
-`0.1.0-rc.5`，Store 已发布 `0.1.0-rc.2`，
-Web App 已发布 `0.1.0-rc.2`。
+`0.1.0-rc.6`，Store 已发布 `0.1.0-rc.2`，
+Web App 已发布 `0.1.0-rc.3`。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
@@ -279,7 +279,7 @@ Trusted Publisher 的约定为 `silvermoon-work/ipab`、
 包的准确版本，因此必须逐包确认内部依赖可用后再发布下一包。
 候选版本变更不是发布授权；确认最终 commit 后逐包批准 tag。
 
-本轮已发布 Bundle、Builder、CLI 的 `0.1.0-rc.5` 和 Web App 的
+上一轮已发布 Bundle、Builder、CLI 的 `0.1.0-rc.5` 和 Web App 的
 `0.1.0-rc.2`。Bundle 提供 Scope 请求重试与 Open Descriptor；
 Builder 重新绑定新版 Bundle；CLI 包含 Kubo 安装进度与取消、受保护状态目录
 和搜索本机别名输出；Web App 提供可选 Open 接口的显式服务生命周期。
@@ -287,6 +287,43 @@ Store 交付源码未变化，仍复用 rc.2。
 发布提交为 `22117dda782d740627b4c20fe7c4aed5d0a49704`，准确 SHA 的日常 CI
 和三环境完整验证均通过，再按 Bundle → Builder → Web App → CLI 顺序发布。
 四个包均使用 `rc` dist-tag。
+
+### rc.6 冻结发布记录
+
+用户授权将业务内容锁定在 `7722dcc`，并批准发布分支验证例外。
+最终发布 SHA 为 `3bd38999e0c2c795d16483f36e709d24e9bac69f`；
+相比业务快照只增加两个验证 workflow 的分支支持及贡献说明。
+`release/rc6` push 执行相同日常 CI，显式 dispatch 执行相同的三环境完整验证。
+`e4d77de` 是 ancestry-only merge，保留当时 main 的文件树不变，
+同时让冻结提交真实成为 main 祖先，未伪造 Git refs 或替换共享发布门禁。
+本次例外不将后续 Root State Bundle／Swarm
+Meta、模板管理或 Skills 同步纳入 rc.6。
+
+准确 SHA 的
+[CI](https://github.com/silvermoon-work/ipab/actions/runs/46444970225)
+和
+[完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/46444991130)
+均成功，包括默认 Node、22.15.0、24.11.1 和两个 v2 汇总检查。
+依次使用原有 tag／npm environment／OIDC／包内 prepublishOnly 发布：
+
+| 包                     | 准确版本     | 成功发布证据                                                                                   |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------------------- |
+| `@ipab/bundle`         | `0.1.0-rc.6` | [run 46447245371](https://github.com/silvermoon-work/ipab/actions/runs/46447245371)            |
+| `@ipab/bundle-builder` | `0.1.0-rc.6` | [run 46447441924](https://github.com/silvermoon-work/ipab/actions/runs/46447441924)，attempt 2 |
+| `@ipab/web-app`        | `0.1.0-rc.3` | [run 46447982922](https://github.com/silvermoon-work/ipab/actions/runs/46447982922)            |
+| `@ipab/cli`            | `0.1.0-rc.6` | [run 46448255436](https://github.com/silvermoon-work/ipab/actions/runs/46448255436)，attempt 2 |
+
+四个准确包名／版本 tag 均指向同一发布 SHA，发布 channel 为 `rc`，
+Store 保持已发布 `0.1.0-rc.2`，不改动 `latest`。
+Builder／CLI 首次被刚发布内部依赖的索引传播延迟阻断，
+等待依赖可见后重试同一 run 成功；未移动 tag、跳过生命周期或放宽门禁。
+本机保持原 Tencent registry，镜像索引可晚于官方发布；不因镜像暂不可见重复发布。
+本次未部署 Worker 或更新设备。冻结分支／tag 不追加发布后文档；
+本记录仅更新 main，后续功能进入下个 RC。
+发布后在 main `650fe0f` 上补充本文时另跑根 `check`：
+新 Skills 同步测试有 5 个 Windows timeout，并伴随 SQLite `EBUSY` 清理错误。
+它们不在冻结发布 SHA 中，不回写 rc.6，不降低门槛，留待后续开发处理；
+不能据此把 main 当前状态宣称为已通过 rc.6 的完整发布验证。
 
 发布 workflow 用 `publish-gate target --json` 选择唯一包，构建并 lint 所选包及
 构建依赖，然后使用 native pnpm 在包目录执行 `publish --no-git-checks`。

@@ -17,11 +17,11 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
-已发布 `0.1.0-rc.5`。支持 Windows、
+已发布 `0.1.0-rc.6`。支持 Windows、
 macOS 和 Linux。安装现有 RC：
 
 ```sh
-npm install --global @ipab/cli@0.1.0-rc.5
+npm install --global @ipab/cli@0.1.0-rc.6
 ```
 
 `0.1.0-rc.3` 包含拆分的 Bundle 类型协议、
@@ -35,6 +35,16 @@ Bundle、Builder、CLI 的 `0.1.0-rc.5` 和 Web App 的
 `0.1.0-rc.2` 已发布：包含 Kubo 安装进度与取消、受保护的状态目录、
 Scope 请求重试、搜索本机别名输出及可选 Open 接口的服务生命周期支持。
 Store 保持 `0.1.0-rc.2`。
+
+Bundle、Builder、CLI `0.1.0-rc.6` 和 Web App `0.1.0-rc.3` 已发布至 `rc`，
+Store 仍为 `0.1.0-rc.2`。本次冻结在
+`3bd38999e0c2c795d16483f36e709d24e9bac69f`，包含统一 publish／跟随 Name pin、
+Swarm-only Register/Open、raw Variable／验证 ETag、Config v2／State v3、
+doctor／账号管理及 Search 默认当前 Swarm。
+准确 SHA 的日常 CI、三环境完整验证及逐包 Trusted Publishing 均成功。
+后续 main 的 Root State Bundle／Swarm Meta、模板管理和 Skills 同步等改动
+**不在 rc.6 中**，留待下个 RC；下文源码功能说明可能包含这些未发布能力。
+本轮未更新设备或部署 Variables Worker；HTTP 协议变化仍须协调客户端／服务升级。
 
 使用当前源码：
 请先安装 Git、[指定版本的 Node](.node-version) 和

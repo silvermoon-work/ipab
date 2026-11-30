@@ -756,7 +756,13 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       });
       expect(await readFile(path)).toEqual(original);
       const state = new State(work.stateDir);
-      expect(state.registrations()).toEqual([]);
+      expect(
+        state.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('registrations', 'legacy_user_registrations')",
+          )
+          .get(),
+      ).toBeUndefined();
       expect(state.runs()).toEqual([]);
       expect(state.holds()).toEqual([]);
       state.close();

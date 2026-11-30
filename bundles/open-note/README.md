@@ -41,9 +41,7 @@ $env:TASK_CONTENT_CONFIG = Join-Path $trial "store.json"
 function Invoke-TrialIpab { & node .\apps\cli\dist\main.js --state-dir (Join-Path $trial "state") @args }
 $app = (Invoke-TrialIpab --json bundle import .\bundles\open-note\dist\app.car | ConvertFrom-Json).cid
 $bundle = (Invoke-TrialIpab --json bundle import .\bundles\open-note\dist\note.car | ConvertFrom-Json).cid
-$type = (Invoke-TrialIpab --json bundle inspect $bundle | ConvertFrom-Json).schemaCid
-Invoke-TrialIpab register set $type $app -- "%" --no-open
-Invoke-TrialIpab open $bundle | Tee-Object -FilePath (Join-Path $trial "descriptor.json")
+Invoke-TrialIpab exec $app $bundle --no-open | Tee-Object -FilePath (Join-Path $trial "descriptor.json")
 ```
 
 The last command **stays running** and outputs one Open Descriptor line when
@@ -64,17 +62,20 @@ original entry, lists tools and calls `read_entry`, printing the same note as
 the Web UI. An Agent's MCP client can also connect using Streamable HTTP and the
 descriptor's MCP URL. No web bridge token is needed or returned.
 
-For direct exec instead of registration/open, stop the prior command, then:
+This isolated trial deliberately uses `exec`: `register` and `open` require a
+Swarm and never use local associations. To opt into shared routing separately,
+review the App and publish its association to an explicitly chosen Swarm:
 
 ```powershell
-Invoke-TrialIpab exec $app $bundle --no-open
+ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS -- "%" --no-open
+ipab open CONTENT_CID --swarm URL_OR_ALIAS
 ```
 
-Omit `--no-open` to allow automatic browser launch (for open, reset the
-registration without its custom template). Closing a tab leaves MCP alive. Use
-**Ctrl+C in the owning terminal** to stop the App and both endpoints. After all
-trial processes have exited, restore the environment and remove **only this
-trial**:
+Those commands write shared metadata and are not part of the no-network trial.
+Omit `--no-open` from exec to allow automatic browser launch. Closing a tab
+leaves MCP alive. Use **Ctrl+C in the owning terminal** to stop the App and both
+endpoints. After all trial processes have exited, restore the environment and
+remove **only this trial**:
 
 ```powershell
 $env:TASK_CONTENT_CONFIG = $previousContentConfig

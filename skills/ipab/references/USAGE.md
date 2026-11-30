@@ -82,19 +82,25 @@ ipab --swarm work publish NEXT_CONTENT_CID --name notes/hello --expect OLD_TARGE
 ```sh
 ipab exec APP_CID --help
 ipab exec ipab://work/apps/reader CONTENT_CID
-ipab register set TYPE_CID APP_CID
+ipab register set TYPE_CID APP_CID --swarm work
 ipab register set TYPE_CID ipab:///apps/reader --swarm work --swarm team
 ipab register list --swarm work
-ipab open CONTENT_CID
+ipab open CONTENT_CID --swarm work
 ```
 
 `exec` 将 App 引用之后的参数原样传给 App。`open` 使用已保存的准确类型到
 App 的关联，要求 App 声明支持该类型；不是自动选择应用。
-`register` 省略显式 `--swarm` 时只操作 User 注册表；显式指定时操作对应 Swarm，
+`register` 仅操作 Swarm；省略显式 `--swarm` 时使用保存的默认 Swarm，
+未选择则报错，需传入 `--swarm` 或执行
+`ipab swarm use`。显式指定时操作对应 Swarm，
 可重复指定多个，逐个提交，不保证跨 Swarm 原子性。共享登记保存解析后的准确 App
 CID，
-App 更新后须显式替换。Open 优先使用 User 关联，仅未登记时 fallback 到目标所选 Swarm；
-已登记 App 的获取、兼容性或运行失败不会回退。删除 User 关联恢复共享默认。
+App 更新后须显式替换。Open 仅查询内容 URI 的 Swarm，其次显式 `--swarm`，
+最后保存的默认 Swarm；没有选择则报错。不查询本机关联或其他 Swarm，
+已登记 App 的获取、兼容性或运行失败不会回退。
+旧 User 关联原样保存在状态数据库的 `legacy_user_registrations`
+归档表，不再生效，
+不自动上传或删除；检查提示的归档位置后显式登记需要共享的条目。
 
 标准 Skill Bundle 包含 `SKILL.md` 和它引用的资源。Bash 中可先导出再复制安装：
 

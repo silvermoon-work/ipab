@@ -181,9 +181,10 @@ ipab bundle import ./app.car
 
 ### 打开内容
 
-应用声明支持某个内容类型后，可以保存类型与应用的关联：
+应用声明支持某个内容类型后，可以在 Swarm 中保存统一的类型与应用关联：
 
 ```sh
+ipab swarm use work
 ipab register set <schema-cid> reader
 ipab open <content-cid>
 ```
@@ -192,8 +193,9 @@ ipab open <content-cid>
 [关联与参数模板](docs/reference.md#本机命令与上游-gateway)。
 IPAB 不会自动选择应用；关联的类型必须与应用声明支持的准确类型 CID 匹配。
 
-当前源码支持同模型的 User 和 Swarm 注册表（尚未随 rc.5 发布）。
-省略 `--swarm` 时，`register` 只操作 User 注册表，不受保存的默认 Swarm 影响。
+当前源码仅支持 Swarm 注册表（尚未随 rc.5 发布）。
+省略 `--swarm` 时，`register` 操作保存的默认 Swarm；未选择时明确报错，
+需传入 `--swarm` 或先执行 `ipab swarm use`。
 显式指定 `--swarm` 操作共享注册表，可重复指定多个：
 
 ```sh
@@ -203,9 +205,15 @@ ipab register remove <schema-cid> --swarm work
 ipab open ipab://work/notes/example
 ```
 
-Open 优先使用该类型的 User 关联，仅在未登记时查询目标所选 Swarm 的关联。
-用户关联无法获取、不兼容或执行失败时不会回退。删除 User 关联即可恢复 Swarm
-fallback。共享关联也保存准确 App CID；App 更新后须显式替换关联。
+Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默认 Swarm。
+没有所选 Swarm 时明确报错；需要直接选择 App 时使用 `exec`。
+不会查询本机关联或其他 Swarm，获取、不兼容或执行失败均不回退。
+关联保存准确 App CID；App 更新后须显式替换关联。
+旧 User 注册表在状态数据库中原样改名为 `legacy_user_registrations`，不再生效，
+不自动上传或删除；`register`／`open`
+会提示归档位置。检查归档后仅对确实需要共享的
+条目显式执行 `register set ... --swarm ...`，迁移方式见
+[命令参考](docs/reference.md#本机命令与上游-gateway)。
 共享写入需要 HEAD 写权限；多个 Swarm 逐个提交，不保证跨 Swarm 原子性，
 失败会报告已完成的目标。App 仍拥有当前用户权限，注册不代表安全运行保证。
 

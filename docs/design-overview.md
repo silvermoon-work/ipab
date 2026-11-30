@@ -217,7 +217,10 @@ runtime 不在启动时构造 VFS/CAR。`builtin:node-app.v1`
 不自动导入、注册、pin 或 retain 嵌套 roots。外层 App 保留嵌套文件字节，
 不意味着其内部 block 成为 Store 可独立寻址内容。
 open 在 execute 的唯一 App load 后、materialize／spawn 前按输入 schemaKey
-准确匹配 roots；遗漏／不匹配显式失败，无成功回退。register 仍本地离线，
+准确匹配 roots；遗漏／不匹配显式失败，无成功回退。register 仅操作 Swarm，
+无显式目标时使用保存的默认 Swarm，无选择则报错。Open 仅查询 URI 的 Swarm >
+显式 --swarm > 保存默认，不使用本机关联；旧 User 注册表原样归档为
+legacy_user_registrations，不自动上传或删除。
 关联不等于支持声明。exec 保留原 argv，不根据声明解析参数或做类型匹配。
 新增字段有意改变完整 App 类型 CID；旧身份不自动接受或迁移，须重建并更新 pin/register。
 

@@ -43,11 +43,12 @@ entry `{ "message": "..." }`. Its referenced pure type file (usually
 `.bundle-type.yaml`) must equal `schemas/content.json`. Instance title,
 description and entry/type paths can vary without changing type identity.
 Build/import that Content Bundle with the existing bundle tools, build/import
-the reader App, register the exact type CID to the reader App, then
-`ipab open CONTENT_CID`. Direct `ipab exec APP_CID CONTENT_CID` also validates
-the type before serving. `--no-open` is preserved. The example's More/Less
-interaction is hydrated; its heading is already present in the initial HTTP
-HTML.
+the reader App, register the exact type CID to the reader App in a chosen Swarm
+with `--swarm URL_OR_ALIAS`, then `ipab open CONTENT_CID --swarm URL_OR_ALIAS`.
+Omitting `--swarm` requires a saved default; no local registry is used. Direct
+`ipab exec APP_CID CONTENT_CID` also validates the type before serving.
+`--no-open` is preserved. The example's More/Less interaction is hydrated; its
+heading is already present in the initial HTTP HTML.
 
 Never access `window` or `document` during initial render. Browser-only
 navigation and responsive state must initialize deterministically and update in

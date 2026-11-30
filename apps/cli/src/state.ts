@@ -179,6 +179,7 @@ export class State {
   readonly db: DatabaseSync;
   readonly identity: string;
   readonly directory: string;
+  readonly legacyRegistrationCount: number;
   constructor(
     directory: string,
     private readonly builtins: readonly NamedPin[] = [],
@@ -193,15 +194,48 @@ export class State {
       CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       DROP TABLE IF EXISTS aliases;
       CREATE TABLE IF NOT EXISTS named_pins (name TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS swarms (cid TEXT PRIMARY KEY, alias TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS swarm_headers (account TEXT NOT NULL, swarm TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (account,swarm));
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);`);
       this.transaction(() => {
+        if (
+          this.db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='registrations'",
+            )
+            .get()
+        ) {
+          if (
+            this.db
+              .prepare(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
+              )
+              .get()
+          )
+            throw new HostError(
+              "Both registrations and legacy_user_registrations exist in the state database. Preserve both tables and resolve the archive conflict before retrying; no User registrations were uploaded or deleted.",
+            );
+          this.db.exec(
+            "ALTER TABLE registrations RENAME TO legacy_user_registrations",
+          );
+        }
         if (!this.db.prepare("SELECT id FROM identity").get())
           this.db.prepare("INSERT INTO identity VALUES (?)").run(randomUUID());
       });
+      this.legacyRegistrationCount = this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
+        )
+        .get()
+        ? Number(
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS count FROM legacy_user_registrations",
+              )
+              .get()!.count,
+          )
+        : 0;
       this.identity = String(
         this.db.prepare("SELECT id FROM identity").get()!.id,
       );
@@ -470,52 +504,6 @@ export class State {
   deletePin(name: string): void {
     pinName(name);
     this.db.prepare("DELETE FROM named_pins WHERE name=?").run(name);
-  }
-  registrations(): Association[] {
-    return this.db
-      .prepare("SELECT value FROM registrations ORDER BY schema_cid")
-      .all()
-      .map((row) => JSON.parse(String(row.value)) as Association);
-  }
-  association(schemaCid: string): Association | undefined {
-    const row = this.db
-      .prepare("SELECT value FROM registrations WHERE schema_cid=?")
-      .get(schemaCid);
-    return row ? (JSON.parse(String(row.value)) as Association) : undefined;
-  }
-  setAssociation(
-    schema: string,
-    app: string,
-    argv: string[],
-    replace: boolean,
-  ): Association {
-    const value = createAssociation(
-      this.resolve(schema, true),
-      this.resolve(app),
-      argv,
-    );
-    this.transaction(() => {
-      const old = this.association(value.schemaCid);
-      if (old && JSON.stringify(old) !== JSON.stringify(value) && !replace)
-        throw new HostError(
-          "Schema has another association; use --replace before --.",
-        );
-      this.db
-        .prepare("INSERT OR REPLACE INTO registrations VALUES (?,?)")
-        .run(value.schemaCid, JSON.stringify(value));
-    });
-    return value;
-  }
-  removeAssociation(schema: string): string {
-    const cid = this.resolve(schema, true);
-    if (
-      !this.db.prepare("DELETE FROM registrations WHERE schema_cid=?").run(cid)
-        .changes
-    )
-      throw new HostError(
-        "No association exists for this Schema. Run ipab register list.",
-      );
-    return cid;
   }
   runs(): RunRecord[] {
     return this.db

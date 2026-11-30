@@ -7,7 +7,7 @@ import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { State } from "../src/state.js";
+import { State, createAssociation } from "../src/state.js";
 import { appDescription } from "../src/app-definition.js";
 import {
   bytes,
@@ -21,6 +21,7 @@ import {
 } from "../src/space.js";
 import { Ownership } from "../src/history.js";
 import { execute } from "../src/runtime.js";
+import * as runtimeModule from "../src/runtime.js";
 import { addPin, renamePin } from "../src/pins.js";
 import { ExecutionLogs, logFiles } from "../src/logs.js";
 import { parse } from "../src/cli.js";
@@ -33,6 +34,7 @@ import {
   importFiles,
   subprocess,
   schemaCar,
+  record,
 } from "./helpers.js";
 
 async function invalidBlock(store: IpfsStore): Promise<CID> {
@@ -86,12 +88,31 @@ describe(
     let work: Awaited<ReturnType<typeof fixture>>;
     let state: State;
     let config: string;
+    const registryUrl =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    function registration(schema: string, app: string, argv: string[]) {
+      state.setConfig("swarm.default", registryUrl);
+      const association = createAssociation(
+        state.resolve(schema, true),
+        state.resolve(app),
+        argv,
+      );
+      return vi
+        .spyOn(swarmModule, "swarmAssociation")
+        .mockResolvedValue(association);
+    }
     beforeEach(async () => {
       work = await fixture();
       state = new State(work.stateDir);
       config = join(work.root, "store.json");
       await writeFile(config, JSON.stringify(work.store.configuration));
       vi.stubEnv("TASK_CONTENT_CONFIG", config);
+      state.registerSwarm(registryUrl, "work");
+      const resolve = swarmModule.resolveReference;
+      vi.spyOn(swarmModule, "resolveReference").mockImplementation(
+        (context, reference, _swarm, local, raw, mode) =>
+          resolve(context, reference, undefined, local, raw, mode),
+      );
     });
     afterEach(async () => {
       state.close();
@@ -458,33 +479,27 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       );
       await addPin(state, "document", input.root, work.store.configuration);
       await addPin(state, "program", root, work.store.configuration);
-      state.setAssociation(
-        input.schema,
-        "program",
-        ["--cid", "%", "--literal=%", "%"],
-        false,
-      );
+      const lookup = registration(input.schema, "program", [
+        "--cid",
+        "%",
+        "--literal=%",
+        "%",
+      ]);
       renamePin(state, "program", "renamed-program");
-      const result = await subprocess(
-        ["--state-dir", work.stateDir, "open", "--log", "document"],
-        config,
-      );
-      expect(result.code, result.stderr).toBe(0);
+      const result = await cli(work.stateDir, ["open", "--log", "document"]);
+      expect(result.code, result.err).toBe(0);
       const actual = ["--cid", input.root, "--literal=%", input.root];
-      expect(result.stdout.toString()).toBe(JSON.stringify(actual));
       expect(state.runs()[0]?.argv).toEqual(actual);
       expect(state.runs()[0]?.origin).toBe("open");
       const logs = await logFiles(work.stateDir, state.runs()[0]!.id);
       expect((await readFile(logs.stdout!)).toString()).toBe(
         JSON.stringify(actual),
       );
-      state.removeAssociation(input.schema);
-      const missing = await subprocess(
-        ["--state-dir", work.stateDir, "open", input.root],
-        config,
-      );
+      lookup.mockResolvedValue(undefined);
+      const missing = await cli(work.stateDir, ["open", input.root]);
       expect(missing.code).toBe(1);
-      expect(missing.stderr).toContain("register set or ipab exec");
+      expect(missing.err).toContain("ipab register set");
+      expect(missing.err).toContain("or ipab exec");
       expect(state.runs()).toHaveLength(1);
     }, 20000);
     it("open requires exact declared support before child invocation, while exec preserves ordinary argv", async () => {
@@ -503,16 +518,14 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         schemaCar([other.cid], [other]),
       );
       for (const root of [omitted, mismatch]) {
-        state.setAssociation(input.schema, root, ["%"], true);
-        const result = await subprocess(
-          ["--state-dir", work.stateDir, "open", input.root],
-          config,
-        );
+        registration(input.schema, root, ["%"]);
+        const result = await cli(work.stateDir, ["open", "--log", input.root]);
         expect(result.code).toBe(1);
-        expect(result.stdout.length).toBe(0);
-        expect(result.stderr).toContain("does not declare support");
-        expect(result.stderr).toContain("ipab.yaml supportedSchemas");
+        expect(result.out).toBe("");
+        expect(result.err).toContain("does not declare support");
+        expect(result.err).toContain("ipab.yaml supportedSchemas");
         const run = state.runs().find((run) => run.appCid === root)!;
+        expect((await logFiles(work.stateDir, run.id)).stdout).toBeNull();
         expect(run.appExitCode).toBeNull();
         expect(run.outputCid).toBeNull();
         expect(run.error).toMatchObject({
@@ -525,16 +538,18 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         source,
         schemaCar([other.cid, supported.cid], [supported, other]),
       );
-      state.setAssociation(input.schema, multi, ["--cid", "%"], true);
-      const opened = await subprocess(
-        ["--state-dir", work.stateDir, "open", input.root],
-        config,
+      registration(input.schema, multi, ["--cid", "%"]);
+      const opened = await cli(work.stateDir, ["open", "--log", input.root]);
+      expect(opened.code, opened.err).toBe(0);
+      const logs = await logFiles(
+        work.stateDir,
+        state.runs().find((run) => run.appCid === multi)!.id,
       );
-      expect(opened.code, opened.stderr).toBe(0);
-      expect(opened.stdout.toString()).toBe(
+      expect(await readFile(logs.stdout!, "utf8")).toBe(
         JSON.stringify(["--cid", input.root]),
       );
       const argv = ["--help", "--json", "--", "%", "--cid=unrelated"];
+      state.resetConfig("swarm.default");
       const explicit = await subprocess(
         ["--state-dir", work.stateDir, "exec", mismatch, ...argv],
         config,
@@ -1000,7 +1015,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         schemaCar([schema.cid], [schema]),
       );
       await addPin(state, "app", root, work.store.configuration);
-      state.setAssociation(input.schema, root, ["%", "--cid=%"], false);
+      const lookup = registration(input.schema, root, ["%", "--cid=%"]);
       const explicit = await cli(work.stateDir, [
         "exec",
         "app",
@@ -1014,7 +1029,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         input.root,
         "--cid=%",
       ]);
-      state.removeAssociation(input.schema);
+      lookup.mockResolvedValue(undefined);
       expect((await cli(work.stateDir, ["open", input.root])).err).toContain(
         "No App registered",
       );
@@ -1038,7 +1053,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       vi.restoreAllMocks();
     }, 20000);
 
-    it("opens with User-first associations, restores Swarm fallback on removal, and uses the content URI's Swarm", async () => {
+    it("ignores archived User associations and runs only the content URI's Swarm App", async () => {
       const input = await content(work.store);
       const schema = await encodeSchema(input.definition);
       const supported = schemaCar([schema.cid], [schema]);
@@ -1058,6 +1073,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "https://pointer.example/v1/3333333333333333/4444444444444444";
       state.registerSwarm(first, "work");
       state.registerSwarm(second, "team");
+      state.setConfig("swarm.default", first);
       vi.spyOn(swarmModule, "resolveReference").mockResolvedValue({
         cid: input.root,
         targetCid: input.root,
@@ -1069,12 +1085,13 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
           appCid: swarmApp,
           argv: ["--cid", "%", "--cid=%"],
         });
-      state.setAssociation(input.schema, userApp, ["%"], false);
-      const user = await cli(work.stateDir, ["open", input.root]);
-      expect(user.code, user.err).toBe(0);
-      expect(lookup).not.toHaveBeenCalled();
-      expect(state.runs().at(-1)?.appCid).toBe(userApp);
-      state.removeAssociation(input.schema);
+      state.db.exec(
+        "CREATE TABLE registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL)",
+      );
+      const legacy = createAssociation(input.schema, userApp, ["%"]);
+      state.db
+        .prepare("INSERT INTO registrations VALUES (?,?)")
+        .run(input.schema, JSON.stringify(legacy));
       const shared = await cli(work.stateDir, [
         "--swarm",
         "work",
@@ -1082,6 +1099,12 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "ipab://team/notes/example",
       ]);
       expect(shared.code, shared.err).toBe(0);
+      expect(shared.err).toContain("Legacy User registrations are inactive");
+      expect(state.runs().some((run) => run.appCid === userApp)).toBe(false);
+      expect(
+        state.db.prepare("SELECT value FROM legacy_user_registrations").get()
+          ?.value,
+      ).toBe(JSON.stringify(legacy));
       expect(lookup).toHaveBeenCalledWith(
         expect.anything(),
         second,
@@ -1089,8 +1112,69 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       );
       const opened = state.runs().find((run) => run.appCid === swarmApp);
       expect(opened?.argv).toEqual(["--cid", input.root, "--cid=%"]);
+      lookup.mockResolvedValue(undefined);
+      const missing = await cli(work.stateDir, ["open", input.root]);
+      expect(missing.code).toBe(1);
+      expect(missing.err).toContain("No App registered");
+      expect(state.runs().some((run) => run.appCid === userApp)).toBe(false);
+    }, 20000);
+
+    it("selects the Open registry from URI, explicit and default Swarms and requires selection", async () => {
+      const input = await content(work.store);
+      const first = registryUrl;
+      const second =
+        "https://pointer.example/v1/3333333333333333/4444444444444444";
+      state.registerSwarm(second, "team");
+      state.setConfig("swarm.default", first);
+      vi.spyOn(swarmModule, "resolveReference").mockResolvedValue({
+        cid: input.root,
+        targetCid: input.root,
+      });
+      const lookup = registration(input.schema, appSchemaCid.toString(), ["%"]);
+      const execution = vi
+        .spyOn(runtimeModule, "execute")
+        .mockImplementation((_state, _store, invocation) =>
+          Promise.resolve({
+            exitCode: 0,
+            record: record("mock-open", invocation.appCid, invocation),
+          }),
+        );
+      expect(
+        (
+          await cli(work.stateDir, [
+            "--swarm",
+            "work",
+            "open",
+            "ipab://team/notes/example",
+          ])
+        ).code,
+      ).toBe(0);
+      expect(lookup).toHaveBeenCalledWith(
+        expect.anything(),
+        second,
+        input.schema,
+      );
+      lookup.mockClear();
+      expect(
+        (await cli(work.stateDir, ["--swarm", "team", "open", input.root]))
+          .code,
+      ).toBe(0);
+      expect(lookup).toHaveBeenCalledWith(
+        expect.anything(),
+        second,
+        input.schema,
+      );
       lookup.mockClear();
       expect((await cli(work.stateDir, ["open", input.root])).code).toBe(0);
+      expect(lookup).toHaveBeenCalledWith(
+        expect.anything(),
+        first,
+        input.schema,
+      );
+      lookup.mockClear();
+      expect(
+        (await cli(work.stateDir, ["open", "ipab:///notes/example"])).code,
+      ).toBe(0);
       expect(lookup).toHaveBeenCalledWith(
         expect.anything(),
         first,
@@ -1100,9 +1184,36 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       const missing = await cli(work.stateDir, ["open", input.root]);
       expect(missing.code).toBe(1);
       expect(missing.err).toContain("No App registered");
+      state.resetConfig("swarm.default");
+      lookup.mockClear();
+      const unselected = await cli(work.stateDir, ["open", input.root]);
+      expect(unselected.code).toBe(1);
+      expect(unselected.err).toContain("Open requires a selected Swarm");
+      expect(unselected.err).toContain("ipab swarm use");
+      expect(lookup).not.toHaveBeenCalled();
+      expect(execution).toHaveBeenCalledTimes(4);
+      const emptyAuthority = await cli(work.stateDir, [
+        "open",
+        "ipab:///notes/example",
+      ]);
+      expect(emptyAuthority.code).toBe(1);
+      expect(emptyAuthority.err).toContain("Open requires a selected Swarm");
+      expect(lookup).not.toHaveBeenCalled();
+      expect(execution).toHaveBeenCalledTimes(4);
+      lookup.mockResolvedValue(
+        createAssociation(input.schema, appSchemaCid.toString(), ["%"]),
+      );
+      expect(
+        (await cli(work.stateDir, ["open", "ipab://team/notes/example"])).code,
+      ).toBe(0);
+      expect(lookup).toHaveBeenCalledWith(
+        expect.anything(),
+        second,
+        input.schema,
+      );
     }, 20000);
 
-    it("never falls back from a broken User association and still validates a Swarm App's exact supported type", async () => {
+    it("never falls back from a broken Swarm association and validates its exact supported type", async () => {
       const input = await content(work.store);
       const schema = await encodeSchema(input.definition);
       const supported = schemaCar([schema.cid], [schema]);
@@ -1115,6 +1226,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "https://pointer.example/v1/1111111111111111/2222222222222222",
         "work",
       );
+      state.setConfig("swarm.default", registryUrl);
       vi.spyOn(swarmModule, "resolveReference").mockResolvedValue({
         cid: input.root,
         targetCid: input.root,
@@ -1131,12 +1243,18 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         [failing, 7],
         [appSchemaCid.toString(), 1],
       ] as const) {
-        state.setAssociation(input.schema, appCid, ["%"], true);
+        lookup.mockResolvedValue(
+          createAssociation(input.schema, appCid, ["%"]),
+        );
+        lookup.mockClear();
         const result = await cli(work.stateDir, ["open", input.root]);
         expect(result.code, result.err).toBe(exit);
-        expect(lookup).not.toHaveBeenCalled();
+        expect(lookup).toHaveBeenCalledOnce();
       }
-      state.removeAssociation(input.schema);
+      lookup.mockResolvedValue(
+        createAssociation(input.schema, incompatible, ["%"]),
+      );
+      lookup.mockClear();
       const shared = await cli(work.stateDir, ["open", input.root]);
       expect(shared.code).toBe(1);
       expect(shared.err).toContain("does not declare support");

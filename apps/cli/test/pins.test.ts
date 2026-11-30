@@ -14,7 +14,13 @@ import { CarBlockIterator } from "@ipld/car/iterator";
 import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { addPin, deletePin, pinDetails, renamePin } from "../src/pins.js";
-import { State, type NamedPin, type PinMetadata } from "../src/state.js";
+import {
+  State,
+  createAssociation,
+  type NamedPin,
+  type PinMetadata,
+} from "../src/state.js";
+import * as swarmModule from "../src/swarm.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { builtinContent } from "../src/builtins.js";
 import {
@@ -336,7 +342,18 @@ describe("named pins", { tags: ["release-e2e"] }, () => {
     await addPin(state, "other", root, work.store.configuration);
     const original = state.pin("reader")!;
     const hold = state.hold(original.owner);
-    state.setAssociation(appSchemaCid.toString(), "reader", ["%"], false);
+    const association = createAssociation(
+      appSchemaCid.toString(),
+      state.resolve("reader"),
+      ["%"],
+    );
+    const registryUrl =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    state.registerSwarm(registryUrl, "work");
+    vi.spyOn(swarmModule, "swarmRegistrations").mockResolvedValue([
+      association,
+    ]);
+    const editing = vi.spyOn(swarmModule, "setSwarmAssociation");
     state.saveRun(record("pin-run", root));
     expect(
       (await cli(work.stateDir, ["pin", "add", "reader", root])).code,
@@ -362,7 +379,23 @@ describe("named pins", { tags: ["release-e2e"] }, () => {
     expect(state.resolve("my-reader")).toBe(root);
     expect(() => state.resolve("reader")).toThrow("Unknown");
     expect(state.hold(original.owner)).toEqual(hold);
-    expect(state.association(appSchemaCid.toString())?.appCid).toBe(root);
+    expect(
+      JSON.parse(
+        (
+          await cli(work.stateDir, [
+            "--json",
+            "register",
+            "list",
+            "--swarm",
+            "work",
+          ])
+        ).out,
+      ),
+    ).toEqual({
+      swarms: [{ configUrl: registryUrl, items: [association] }],
+    });
+    expect(association.appCid).toBe(root);
+    expect(editing).not.toHaveBeenCalled();
     expect(state.run("pin-run").appCid).toBe(root);
     expect((await cli(work.stateDir, ["history", "list"])).out).toContain(
       "my-reader",

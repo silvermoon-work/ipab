@@ -70,17 +70,22 @@ Profiles remain separate. State v3 links independent Names and registrations
 roots. Existing inline Config/State can be read, but the HTTP client and Worker
 must be upgraded together. See [the protocol](../../docs/onboarding.md).
 
-The current source adds a shared App registry (not included in rc.5). User and
-Swarm registries both save exact type CID -> App CID + argv associations.
-`register list/set/remove` without explicit `--swarm` stays local, regardless of
-the saved default. Use
+The current source adds a Swarm-only App registry (not included in rc.5), saving
+exact type CID -> App CID + argv associations. `register list/set/remove`
+without explicit `--swarm` uses the saved default Swarm; no selection is an
+error with `--swarm` / `ipab swarm use` guidance. Use
 `ipab register set TYPE_CID ipab:///apps/reader --swarm work --swarm team` to
 register in multiple Swarms; an IPAB URI resolves independently for each target
 and only the exact App CID is saved. Shared writes require HEAD write access and
 commit sequentially, not atomically across Swarms. Failures identify completed
-targets. Open uses the User association first and consults the content's
-selected Swarm only when the User association is absent; retrieval,
-compatibility and execution failures never trigger fallback.
+targets. Open uses only the content URI's Swarm, then explicit `--swarm`, then
+the saved default; no selection is an error. Local associations and other Swarms
+are never consulted; retrieval, compatibility and execution failures never
+trigger fallback. `exec` remains the way to select an App directly. Existing
+User registrations are preserved in-place as the inactive
+`legacy_user_registrations` state-database table, never uploaded or deleted.
+Register/Open warn with the archive location; review it and explicitly publish
+only intended associations with `register set ... --swarm ...`.
 
 `swarm status` reads public configuration, Scope, HEAD and verified State
 content. Available content needs no HOME identity or managed node; missing

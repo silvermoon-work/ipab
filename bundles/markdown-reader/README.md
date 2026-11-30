@@ -26,8 +26,8 @@ registering them. To retain the imported App, explicitly use `pin add`. To
 associate **plain** Markdown Bundles, explicitly register the exact type:
 
 ```powershell
-node apps\cli\dist\main.js register set bafyreibgy3656jwtmixp3ysgvgzfhcy2hehvchylkqc35oyddbvxrqeuqi <reader-app-cid>
-node apps\cli\dist\main.js open ipab:///work/items/ipab-swarm-onboarding-reliability
+node apps\cli\dist\main.js register set bafyreibgy3656jwtmixp3ysgvgzfhcy2hehvchylkqc35oyddbvxrqeuqi <reader-app-cid> --swarm <url-or-alias>
+node apps\cli\dist\main.js open ipab:///work/items/ipab-swarm-onboarding-reliability --swarm <url-or-alias>
 ```
 
 That type is exactly `{contentType: text/markdown}`. Markdown Bundles with

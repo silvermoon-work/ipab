@@ -514,8 +514,9 @@ const commandHelp: Record<
     ],
     notes: [
       "Requires a saved registration and App support for the exact content type.",
-      "User registry first; only an absent association falls back to the content's selected Swarm registry.",
+      "Uses only the content URI's Swarm, otherwise --swarm, otherwise swarm.default. A selected Swarm is required.",
       "A registered App's retrieval, compatibility or execution failure never triggers fallback.",
+      "Legacy User registrations are inactive and preserved in the state database's legacy_user_registrations table; review them before explicit Swarm registration.",
       "ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH selects its own swarm; ipab:///PATH uses --swarm or swarm.default.",
       "Apps are NOT sandboxed; run only Apps you trust.",
       "Logs may contain secrets; stdin is never logged. Logging makes output non-TTY.",
@@ -577,14 +578,15 @@ const commandHelp: Record<
     ],
     examples: ["ipab register list", "ipab register list --swarm work"],
     notes: [
-      "Without explicit --swarm, reads only the User registry, even with a saved default Swarm.",
+      "Without explicit --swarm, reads the saved default Swarm. Select one with --swarm or ipab swarm use.",
+      "Legacy User registrations are inactive and preserved in legacy_user_registrations; no automatic upload or deletion.",
     ],
   },
   "register set": {
     summary: "Associate a content type with an App",
     arguments: [
       "SCHEMA    Exact type CID or builtin:node-app.v1.",
-      "APP       App CID, named pin or (for Swarm registration) IPAB URI; the exact CID is saved.",
+      "APP       App CID, named pin or IPAB URI; the exact CID is saved.",
       "TEMPLATE  App argv after --; must contain a whole argument % (default: %).",
     ],
     options: [
@@ -599,7 +601,7 @@ const commandHelp: Record<
     notes: [
       "Replaces only the whole % argument with the content CID; no shell expansion.",
       "Does not verify App type support; open checks it before execution.",
-      "Without explicit --swarm, writes only the User registry. Swarm writes require HEAD write access.",
+      "Without explicit --swarm, writes the saved default Swarm. Swarm writes require HEAD write access.",
       "Multiple Swarms commit sequentially, not atomically; failures report completed targets.",
     ],
   },
@@ -614,7 +616,7 @@ const commandHelp: Record<
       "ipab register remove SCHEMA_CID --swarm work",
     ],
     notes: [
-      "Removing a User association restores Open's fallback to the selected Swarm. Multiple Swarm edits are not atomic.",
+      "Without explicit --swarm, removes from the saved default Swarm. Multiple Swarm edits are not atomic.",
       "Does not remove Apps, pins or content.",
     ],
   },
@@ -1374,12 +1376,25 @@ async function performCli(
         source: current.source,
       };
     };
-    if (parsed.registrySwarms?.length) {
+    if (parsed.path === "open" || parsed.path.startsWith("register ")) {
+      if (state.legacyRegistrationCount)
+        io.err(
+          `Legacy User registrations are inactive. ${state.legacyRegistrationCount} entries are preserved in legacy_user_registrations in the state database under ${state.directory}; nothing was uploaded or deleted. Review the archived values and explicitly run ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS [-- TEMPLATE...] to publish only intended associations.`,
+        );
+    }
+    if (parsed.path.startsWith("register ")) {
+      const references = parsed.registrySwarms?.length
+        ? parsed.registrySwarms
+        : selectedSwarm
+          ? [selectedSwarm]
+          : [];
+      if (!references.length)
+        throw new HostError(
+          "Register requires a selected Swarm. Pass --swarm URL_OR_ALIAS (repeat for multiple Swarms), or save a default with ipab swarm use URL_OR_ALIAS.",
+        );
       const targets = [
         ...new Set(
-          parsed.registrySwarms.map((reference) =>
-            state!.resolveSwarm(reference),
-          ),
+          references.map((reference) => state!.resolveSwarm(reference)),
         ),
       ];
       const schema = first
@@ -2108,40 +2123,6 @@ async function performCli(
         emit(result, `${first} → ${result.name} (${result.cid})`);
         break;
       }
-      case "register list": {
-        const associations = state.registrations();
-        emit(
-          { items: associations },
-          table(
-            ["SCHEMA CID", "APP CID", "ARGV"],
-            associations.map((association) => [
-              association.schemaCid,
-              association.appCid,
-              JSON.stringify(association.argv),
-            ]),
-            "No associations.",
-          ),
-        );
-        break;
-      }
-      case "register set": {
-        const association = state.setAssociation(
-          schemaAlias(first!),
-          second!,
-          parsed.template ?? ["%"],
-          Boolean(parsed.options.replace),
-        );
-        emit(
-          association,
-          `${association.schemaCid} → ${association.appCid} ${JSON.stringify(association.argv)}`,
-        );
-        break;
-      }
-      case "register remove": {
-        const removed = state.removeAssociation(schemaAlias(first!));
-        emit({ removed: [removed] }, `Removed association for ${removed}.`);
-        break;
-      }
       case "config get": {
         const selected = (
           first ? items.filter((item) => item.key === first) : items
@@ -2267,6 +2248,15 @@ async function performCli(
       }
       case "exec":
       case "open": {
+        const named =
+          parsed.path === "open" ? parseNameReference(first!) : undefined;
+        const registrySwarm = named?.swarm
+          ? state.resolveSwarm(named.swarm)
+          : selectedSwarm;
+        if (parsed.path === "open" && !registrySwarm)
+          throw new HostError(
+            "Open requires a selected Swarm. Use ipab://URL_OR_ALIAS/PATH, pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS. To select an App directly, use ipab exec.",
+          );
         if (parsed.options.log && !value("history.enabled"))
           throw new HostError(
             "Execution logging requires history.enabled=true.",
@@ -2347,12 +2337,8 @@ async function performCli(
           try {
             const content = await validatedBundle(root, store, owner);
             const schema = content.schemaKey;
-            let association = state.association(schema);
-            const named = parseNameReference(first!);
-            const registrySwarm = named?.swarm
-              ? state.resolveSwarm(named.swarm)
-              : selectedSwarm;
-            if (!association && registrySwarm) {
+            let association: Association | undefined;
+            if (registrySwarm) {
               const lookup: SwarmContext = {
                 ...swarmContext(),
                 store: new IpfsStore(
@@ -2371,7 +2357,7 @@ async function performCli(
             }
             if (!association)
               throw new HostError(
-                `No App registered for Schema ${schema}. Use ipab register set or ipab exec.`,
+                `No App registered for Schema ${schema} in Swarm ${registrySwarm}. Use ipab register set ${schema} APP_CID --swarm ${registrySwarm} or ipab exec.`,
               );
             appCid = association.appCid;
             appArgv = association.argv.map((argument) =>

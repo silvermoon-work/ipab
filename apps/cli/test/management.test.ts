@@ -17,7 +17,7 @@ import {
   validateUserConfig,
 } from "../src/config.js";
 import { HostError, message, object } from "../src/errors.js";
-import { pinName, exactCid, State } from "../src/state.js";
+import { pinName, exactCid, State, createAssociation } from "../src/state.js";
 import { appSchemaCid } from "../src/space.js";
 import { appBuiltinAlias } from "../src/app-definition.js";
 import { builtinContent } from "../src/builtins.js";
@@ -38,6 +38,9 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   let builtinPins: ReturnType<typeof pinDetails>[];
   beforeEach(async () => {
     work = await fixture();
+    const storeConfig = join(work.root, "store.json");
+    await writeFile(storeConfig, JSON.stringify(work.store.configuration));
+    vi.stubEnv("TASK_CONTENT_CONFIG", storeConfig);
     builtinPins = (await builtinContent()).pins.map(pinDetails);
   });
   afterEach(async () => {
@@ -48,7 +51,62 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   const schema = appSchemaCid.toString();
   const another = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
-  it("keeps the default registry local and targets explicit Swarms once each without consuming argv flags", async () => {
+  it("archives legacy User storage losslessly without publishing and leaves fresh state without a local registry", async () => {
+    const state = new State(work.stateDir);
+    expect(
+      state.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE name='registrations'")
+        .get(),
+    ).toBeUndefined();
+    state.db.exec(
+      "CREATE TABLE registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    );
+    const legacy = '{"unrecognized":"preserve these bytes too"}';
+    state.db
+      .prepare("INSERT INTO registrations VALUES (?,?)")
+      .run("legacy-key", legacy);
+    seedDisplayPin(state, "preserved-pin", another);
+    state.close();
+    const publication = vi.spyOn(swarmModule, "setSwarmAssociation");
+    const result = await cli(work.stateDir, ["--json", "register", "list"]);
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(result.err).toContain("legacy_user_registrations");
+    expect(result.err).toContain("nothing was uploaded or deleted");
+    expect(publication).not.toHaveBeenCalled();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reopened = new State(work.stateDir);
+      expect(reopened.legacyRegistrationCount).toBe(1);
+      expect(
+        reopened.db.prepare("SELECT * FROM legacy_user_registrations").all(),
+      ).toEqual([{ schema_cid: "legacy-key", value: legacy }]);
+      expect(
+        reopened.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE name='registrations'")
+          .get(),
+      ).toBeUndefined();
+      expect(reopened.pin("preserved-pin")?.cid).toBe(another);
+      reopened.close();
+    }
+  });
+
+  it("refuses a legacy archive table conflict without altering either table", () => {
+    const state = new State(work.stateDir);
+    state.db.exec(
+      "CREATE TABLE registrations (value TEXT); INSERT INTO registrations VALUES ('old'); CREATE TABLE legacy_user_registrations (value TEXT); INSERT INTO legacy_user_registrations VALUES ('archive')",
+    );
+    expect(() => new State(work.stateDir)).toThrow("Preserve both tables");
+    expect(
+      state.db.prepare("SELECT value FROM registrations").get()?.value,
+    ).toBe("old");
+    expect(
+      state.db.prepare("SELECT value FROM legacy_user_registrations").get()
+        ?.value,
+    ).toBe("archive");
+    state.close();
+  });
+
+  it("uses the saved default registry and targets explicit Swarms once each without consuming argv flags", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
     const second =
@@ -56,6 +114,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const state = new State(work.stateDir);
     state.registerSwarm(first, "work");
     state.registerSwarm(second, "team");
+    state.setConfig("swarm.default", second);
     state.close();
     const value = {
       schemaCid: schema,
@@ -71,14 +130,39 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const remove = vi
       .spyOn(swarmModule, "removeSwarmAssociation")
       .mockResolvedValue(schema);
-    const local = await cli(work.stateDir, [
+    const defaults = await cli(work.stateDir, [
       "register",
       "set",
       schema,
       another,
     ]);
-    expect(local.code, local.err).toBe(0);
-    expect(set).not.toHaveBeenCalled();
+    expect(defaults.code, defaults.err).toBe(0);
+    expect(set).toHaveBeenCalledWith(
+      expect.anything(),
+      second,
+      createAssociation(schema, another, ["%"]),
+      false,
+    );
+    const defaultList = await cli(work.stateDir, [
+      "--json",
+      "register",
+      "list",
+    ]);
+    expect(JSON.parse(defaultList.out)).toEqual({
+      swarms: [{ configUrl: second, items: [value] }],
+    });
+    const defaultRemove = await cli(work.stateDir, [
+      "--json",
+      "register",
+      "remove",
+      schema,
+    ]);
+    expect(JSON.parse(defaultRemove.out)).toEqual({
+      swarms: [{ configUrl: second, removed: [schema] }],
+    });
+    set.mockClear();
+    list.mockClear();
+    remove.mockClear();
     const shared = await cli(work.stateDir, [
       "--json",
       "--swarm",
@@ -140,13 +224,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       ],
     });
     expect(remove).toHaveBeenCalledTimes(2);
-    const reopened = new State(work.stateDir);
-    expect(reopened.association(schema)).toEqual({
-      schemaCid: schema,
-      appCid: another,
-      argv: ["%"],
-    });
-    reopened.close();
     set.mockRejectedValueOnce(new HostError("write denied"));
     const failed = await cli(work.stateDir, [
       "register",
@@ -740,15 +817,44 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     },
   );
 
+  it("Swarm registry tables are human-readable and JSON identifies the selected Swarm", async () => {
+    const association = createAssociation(schema, another, [
+      "--cid",
+      "%",
+      "multi word",
+    ]);
+    const registryUrl =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    vi.spyOn(swarmModule, "swarmRegistrations").mockResolvedValue([
+      association,
+    ]);
+    const registered = await cli(work.stateDir, [
+      "register",
+      "list",
+      "--swarm",
+      registryUrl,
+    ]);
+    expect(registered.code, registered.err).toBe(0);
+    expect(registered.err).toBe("");
+    expect(registered.out).toMatch(/SCHEMA CID\s+APP CID\s+ARGV\n/);
+    expect(registered.out).toContain(JSON.stringify(association.argv));
+    const machine = await cli(work.stateDir, [
+      "--json",
+      "register",
+      "list",
+      "--swarm",
+      registryUrl,
+    ]);
+    expect(machine.code, machine.err).toBe(0);
+    expect(machine.err).toBe("");
+    expect(JSON.parse(machine.out) as unknown).toEqual({
+      swarms: [{ configUrl: registryUrl, items: [association] }],
+    });
+  });
+
   it("management tables/details are human-readable while JSON schemas remain unchanged", async () => {
     const state = new State(work.stateDir);
     const output = await importFiles(work.store, { file: "output" });
-    const association = state.setAssociation(
-      schema,
-      another,
-      ["--cid", "%", "multi word"],
-      false,
-    );
     seedDisplayPin(state, "reader", another);
     const failed = record("run-001", another, {
       argv: ["multi word", ""],
@@ -792,14 +898,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       pending: [],
       invalid: [],
     });
-    const registered = await cli(work.stateDir, ["register", "list"]);
-    expect(registered.out).toMatch(/^SCHEMA CID\s+APP CID\s+ARGV\n/);
-    expect(registered.out).toContain(JSON.stringify(association.argv));
-    expect(
-      JSON.parse(
-        (await cli(work.stateDir, ["--json", "register", "list"])).out,
-      ) as unknown,
-    ).toEqual({ items: [association] });
     const config = await cli(work.stateDir, [
       "config",
       "get",
@@ -867,7 +965,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(retained.out).toContain("Error: none");
     expect(retained.out).toContain("Retention owner: record-owner");
     expect(
-      [pins, registered, config, page, details, retained].every(
+      [pins, config, page, details, retained].every(
         (result) => result.err === "",
       ),
     ).toBe(true);
@@ -1460,39 +1558,26 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ).toBe(1);
   });
 
-  it("registrations validate full-token templates and require deliberate replacement", async () => {
-    expect((await cli(work.stateDir, ["--json", "register", "list"])).out).toBe(
-      '{"items":[]}',
-    );
-    const command = ["--json", "register", "set", schema, another];
-    expect((await cli(work.stateDir, command)).code).toBe(0);
-    expect((await cli(work.stateDir, command)).code).toBe(0);
-    expect(
-      (await cli(work.stateDir, [...command, "--", "--cid", "%"])).code,
-    ).toBe(1);
-    expect(
-      (
-        await cli(work.stateDir, [
-          ...command,
-          "--replace",
-          "--",
-          "--cid",
-          "%",
-          "%",
-        ])
-      ).code,
-    ).toBe(0);
-    expect(
-      (await cli(work.stateDir, ["--json", "register", "remove", schema])).out,
-    ).toBe(JSON.stringify({ removed: [schema] }));
-    expect(
-      (await cli(work.stateDir, ["register", "remove", schema])).code,
-    ).toBe(1);
-    const state = new State(work.stateDir);
-    expect(() => state.setAssociation(schema, another, [], false)).toThrow(
-      "template",
-    );
-    state.close();
+  it("requires a selected Swarm for every registry operation without contacting a registry", async () => {
+    const list = vi.spyOn(swarmModule, "swarmRegistrations");
+    const set = vi.spyOn(swarmModule, "setSwarmAssociation");
+    const remove = vi.spyOn(swarmModule, "removeSwarmAssociation");
+    for (const args of [
+      ["list"],
+      ["set", schema, another],
+      ["remove", schema],
+    ]) {
+      const result = await cli(work.stateDir, ["--json", "register", ...args]);
+      expect(result.code).toBe(1);
+      expect(result.out).toBe("");
+      expect(result.err).toContain("Register requires a selected Swarm");
+      expect(result.err).toContain("--swarm");
+      expect(result.err).toContain("ipab swarm use");
+    }
+    expect(list).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(() => createAssociation(schema, another, [])).toThrow("template");
   });
 
   it("config preserves types, precedence and only removes a single user override", async () => {

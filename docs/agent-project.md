@@ -300,11 +300,14 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   保持不透明，不 graft 类型依赖；永不自动导入、注册、pin 或 retain 嵌套 roots。
   外层 App 保留其嵌套文件字节，不保证内部块独立可寻址。open 在唯一 App load
   后、spawn 前要求输入 schemaKey 准确在 roots 中，否则明确失败；exec 不根据声明
-  改写／解析 argv 或匹配输入。User
-  register 仍本地离线；显式 --swarm 读写共享注册表，
+  改写／解析 argv 或匹配输入。register 仅操作 Swarm，省略 --swarm 使用保存的默认
+  Swarm，无选择则明确报错；显式 --swarm 读写共享注册表，
   可重复指定多个，逐个提交并显式报告部分完成，不承诺跨 Swarm 原子性。
-  Open 仅在 User 未登记准确类型时 fallback 到目标所选 Swarm，已登记关联失败绝不回退；
-  两种注册表均保存准确 App CID + argv，关联不证明声明。Names 发布和成员移除保留
+  Open 仅查询内容 URI 的 Swarm > 显式 --swarm > 保存默认，无选择则明确报错，
+  不查询本机关联或其他 Swarm，已登记关联失败绝不回退。
+  旧本机 registrations 表原样改名为 legacy_user_registrations 并提示归档位置，
+  不自动上传／删除、不作为活动关联；用户审查后显式 register set 到目标 Swarm。
+  注册表保存准确 App CID + argv，关联不证明声明。Names 发布和成员移除保留
   共享注册表及其 App/source 历史依赖闭包。
   新 App 纯类型 CID 为 bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm，
   builtin 指向新身份，不静默接受旧身份；须重建并显式更新 pin/register。

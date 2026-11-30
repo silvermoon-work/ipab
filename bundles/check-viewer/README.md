@@ -58,11 +58,11 @@ node apps\cli\dist\main.js bundle import bundles\check-viewer\dist\app.car
 ```
 
 The example build prints its content CID and exact Check type CID; the App
-import prints the viewer App CID. To associate them:
+import prints the viewer App CID. To associate them in a chosen Swarm:
 
 ```powershell
-node apps\cli\dist\main.js register set <check-type-cid> <viewer-app-cid>
-node apps\cli\dist\main.js open <check-content-cid>
+node apps\cli\dist\main.js register set <check-type-cid> <viewer-app-cid> --swarm <url-or-alias>
+node apps\cli\dist\main.js open <check-content-cid> --swarm <url-or-alias>
 ```
 
 Or run the App directly:

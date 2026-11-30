@@ -2404,6 +2404,7 @@ async function performCli(
         await recoverInactive(state);
         store = new IpfsStore(await storeConfiguration(value("store.gateway")));
         const context = swarmContext();
+        readContext = context;
         const target = (
           await resolveReference(
             context,
@@ -2411,6 +2412,7 @@ async function performCli(
             selectedSwarm,
             (reference) => state!.resolve(reference),
             Boolean(parsed.options.raw),
+            "local-first",
           )
         ).cid;
         store = context.store;
@@ -2434,8 +2436,13 @@ async function performCli(
                 ? state!.resolveSwarm(preferredSwarm)
                 : selectedSwarm;
             const resolve = (source: string | undefined) =>
-              resolveReference(lookup, reference, source, (input) =>
-                state!.resolve(input),
+              resolveReference(
+                lookup,
+                reference,
+                source,
+                (input) => state!.resolve(input),
+                false,
+                "local-first",
               );
             let resolved;
             try {
@@ -2461,7 +2468,11 @@ async function performCli(
             signal.throwIfAborted();
             return { ...resolved, ...(swarm ? { swarm } : {}) };
           } finally {
-            await lookup.store.close();
+            try {
+              await lookup.finishRead?.();
+            } finally {
+              await lookup.store.close();
+            }
           }
         };
         let appCid: string;
@@ -2494,6 +2505,7 @@ async function performCli(
                   lookup,
                   registrySwarm,
                   schema,
+                  "local-first",
                 );
               } finally {
                 await lookup.store.close();
@@ -2559,8 +2571,11 @@ async function performCli(
     return error instanceof HostError ? error.exitCode : 1;
   } finally {
     try {
-      await readContext?.finishRead?.();
-      await closeStore(store, appExitCode);
+      try {
+        await readContext?.finishRead?.();
+      } finally {
+        await closeStore(store, appExitCode);
+      }
     } finally {
       state?.close();
     }

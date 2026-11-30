@@ -328,6 +328,30 @@ export function prepareStateStorage(
   }
 }
 
+export function openStateStorage(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  directory = resolve(directory);
+  const markerInfo = lstatSync(join(directory, marker), {
+    throwIfNoEntry: false,
+  });
+  if (!markerInfo) return prepareStateStorage(directory, env);
+  const root = lstatSync(directory);
+  if (
+    !root.isDirectory() ||
+    !markerInfo.isFile() ||
+    markerInfo.nlink !== 1 ||
+    markerInfo.size !== 0
+  )
+    unsafe();
+  const path = join(directory, database);
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return prepareStateStorage(directory, env);
+  if (!info.isFile() || info.nlink !== 1) unsafe();
+  return path;
+}
+
 export function verifyStateStorage(directory: string): void {
   try {
     checkLocation(resolve(directory), process.env);

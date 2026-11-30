@@ -11,8 +11,7 @@ import {
   type ConfigValue,
 } from "./config.js";
 import { HostError, object, syntax } from "./errors.js";
-import { secureConfigurationStorage } from "./config-secret.js";
-import { prepareStateStorage } from "./state-storage.js";
+import { openStateStorage } from "./state-storage.js";
 
 export interface Association {
   schemaCid: string;
@@ -197,7 +196,7 @@ export class State {
     env: NodeJS.ProcessEnv = process.env,
   ) {
     this.directory = resolve(directory);
-    this.db = new DatabaseSync(prepareStateStorage(this.directory, env));
+    this.db = new DatabaseSync(openStateStorage(this.directory, env));
     try {
       enableWal(this.db);
       this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
@@ -245,20 +244,10 @@ export class State {
     const entries = this.db
       .prepare(
         includeSecrets
-          ? "SELECT key, CASE WHEN key='pointers.apiKey' AND value!='null' THEN NULL ELSE value END AS value FROM config"
+          ? "SELECT key,value FROM config"
           : "SELECT key,value FROM config WHERE key != 'pointers.apiKey'",
       )
       .all();
-    const secret = entries.find(
-      (row) => row.key === "pointers.apiKey" && row.value === null,
-    );
-    if (secret) {
-      secureConfigurationStorage(this.directory);
-      secret.value =
-        this.db
-          .prepare("SELECT value FROM config WHERE key='pointers.apiKey'")
-          .get()?.value ?? "null";
-    }
     if (entries.some((row) => row.key === "store.rpc"))
       throw new HostError(
         "store.rpc is no longer supported. Run ipab config reset store.rpc, then configure store.gateway with an HTTP gateway URL. Existing Kubo pins are not migrated or released.",
@@ -279,8 +268,6 @@ export class State {
     }
   }
   setConfig(key: ConfigKey, value: ConfigValue): void {
-    if (key === "pointers.apiKey" && value !== null)
-      secureConfigurationStorage(this.directory);
     this.db
       .prepare("INSERT OR REPLACE INTO config VALUES (?,?)")
       .run(key, JSON.stringify(value));

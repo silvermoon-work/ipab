@@ -157,6 +157,12 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 
 ## Engineering
 
+- 普通命令对已初始化状态和既有身份／凭据按需读写，不做全目录扫描或
+  ACL／mode 权限预检；操作系统拒绝访问时明确报错。保留必要的文件类型、
+  格式、签名、CID 和节点身份校验。新建状态与凭据仍设置私有权限；
+  全量状态及安装权限检查由首次初始化和显式 `ipab setup --yes` 执行，
+  不把每个子命令当作设备诊断命令。
+
 - `@ipab/open-sdk` and `bundles/open-note` are optional private prototypes, not
   npm deliverables. `@ipab/bundle/open` owns the versioned runtime-validated
   endpoint descriptor independently of the SDK. Only opted-in Apps write the

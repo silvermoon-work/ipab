@@ -4,6 +4,7 @@ import type * as PathModule from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   prepareStateStorage,
+  openStateStorage,
   verifyStateStorage,
 } from "../src/state-storage.js";
 
@@ -258,6 +259,38 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     ]);
     disk.entries.get(join(path, "state.sqlite"))!.nlink = 2;
     expect(() => prepareStateStorage(path)).toThrow("account-only");
+  });
+
+  it("opens initialized state without ACL checks, permission repairs or a directory-wide scan", () => {
+    for (const platform of ["linux", "win32"]) {
+      disk.platform = platform;
+      const path = platform === "win32" ? "C:\\fixtures\\state" : root;
+      put(path, true, 0o775);
+      put(join(path, ".ipab-state-v1"), false, 0o644);
+      put(join(path, "state.sqlite"), false, 0o664);
+      put(join(path, "backup"), false);
+      disk.acl.mockImplementation(() => {
+        throw new Error("unexpected ACL preflight");
+      });
+      expect(openStateStorage(path)).toBe(join(path, "state.sqlite"));
+      expect(disk.acl).not.toHaveBeenCalled();
+      expect(disk.entries.get(path)?.mode).toBe(0o775);
+      expect(disk.entries.get(join(path, "state.sqlite"))?.mode).toBe(0o664);
+      expect(() => prepareStateStorage(path)).toThrow("Unexpected entry");
+      disk.entries.clear();
+    }
+  });
+
+  it("still rejects a linked or malformed initialized database", () => {
+    managed();
+    disk.entries.get(db)!.nlink = 2;
+    expect(() => openStateStorage(root)).toThrow("dedicated");
+    disk.entries.get(db)!.nlink = 1;
+    disk.entries.get(db)!.directory = true;
+    expect(() => openStateStorage(root)).toThrow("dedicated");
+    disk.entries.get(db)!.directory = false;
+    disk.entries.get(join(root, ".ipab-state-v1"))!.data = Buffer.from("x");
+    expect(() => openStateStorage(root)).toThrow("dedicated");
   });
 
   it("creates private files, repairs only managed paths and preserves children", () => {

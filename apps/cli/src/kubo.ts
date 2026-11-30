@@ -515,8 +515,10 @@ export async function startNode(
         throw cause;
       }
     }
-    record.epoch = epoch;
-    await writePrivate(directory, "node.json", record);
+    if (record.epoch !== epoch) {
+      record.epoch = epoch;
+      await writePrivate(directory, "node.json", record);
+    }
     await reconcilePeers(call, desired);
     return node;
   };

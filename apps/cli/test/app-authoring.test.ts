@@ -246,17 +246,19 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     ).toThrow(expect.objectContaining({ cause }));
   });
   it("discovers root help, validates syntax and scaffolds without installing or overwriting", async () => {
-    for (const name of ["init", "build"]) {
-      const response = await cli(work.stateDir, [name, "-h"]);
+    for (const name of ["templates render", "build"]) {
+      const response = await cli(work.stateDir, [...name.split(" "), "-h"]);
       expect(response.code).toBe(0);
       expect(response.out).toContain(`ipab [GLOBAL_OPTIONS] ${name}`);
     }
     for (const args of [
       ["init"],
-      ["init", "hello", "one", "two"],
+      ["templates", "render"],
+      ["templates", "render", "node"],
+      ["templates", "render", "node", "hello", "one", "two"],
       ["build", "one", "two"],
       ["build", "--schema-only"],
-      ["init", "hello", "--replace"],
+      ["templates", "render", "node", "hello", "--replace"],
       ["build", "-o", "-"],
       ["build", "--with-source", "--without-source"],
       ["bundle", "build", "example", "--with-source"],
@@ -266,11 +268,11 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       "--json",
       "--store-gateway",
       "http://127.0.0.1:1",
-      "init",
+      "templates",
+      "render",
+      nodeTemplate,
       "hello",
       project,
-      "--template",
-      nodeTemplate,
     ]);
     expect(response.code, response.err).toBe(0);
     expect(result(response.out)).toMatchObject({
@@ -327,10 +329,10 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         "--state-dir",
         work.stateDir,
         "--json",
-        "init",
-        "default-app",
-        "--template",
+        "templates",
+        "render",
         nodeTemplate,
+        "default-app",
       ],
       { cwd: work.root },
     );
@@ -987,11 +989,11 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     );
     const created = await cli(work.stateDir, [
       "--json",
-      "init",
+      "templates",
+      "render",
+      template,
       "custom",
       project,
-      "--template",
-      template,
     ]);
     expect(created.code, created.err).toBe(0);
     expect(result(created.out).template).toBe(template);
@@ -1002,7 +1004,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       Buffer.from([0, 255, 128]),
     );
     expect(
-      (await cli(work.stateDir, ["init", "unknown", "--template", "unknown"]))
+      (await cli(work.stateDir, ["templates", "render", "unknown", "unknown"]))
         .err,
     ).toContain("require a selected Swarm");
     const legacy = join(work.root, "legacy-template");
@@ -1023,6 +1025,20 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     const legacyProject = join(work.root, "legacy-project");
     const mapped = await initApp("legacy", legacyProject, { template: legacy });
     expect(mapped.templateCid).toBeNull();
+    const legacyCli = await cli(work.stateDir, [
+      "--json",
+      "templates",
+      "render",
+      legacy,
+      "legacy-cli",
+      join(work.root, "legacy-cli"),
+    ]);
+    expect(legacyCli.code, legacyCli.err).toBe(0);
+    expect(result(legacyCli.out)).toMatchObject({
+      kind: "project-init",
+      name: "legacy-cli",
+      templateCid: null,
+    });
     expect(
       JSON.parse(await readFile(join(legacyProject, "package.json"), "utf8")),
     ).toMatchObject({ name: "legacy" });

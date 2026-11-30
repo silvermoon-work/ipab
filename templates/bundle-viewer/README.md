@@ -12,15 +12,16 @@ edits need no build, import or pin. See the
 This is a standard **data-only Project Template Bundle**, selectable through the
 existing explicit directory/CAR/CID template interface. There is no runtime
 `builtin:template.*` shortcut. New Swarms seed this ordinary Bundle under their
-Meta templatePath as `bundle-viewer`; select it with `--template bundle-viewer`
-in that Swarm. Init runs no code and installs nothing.
+Meta templatePath as `bundle-viewer`; use
+`ipab templates render bundle-viewer reader` in that Swarm. Rendering runs no
+hooks and installs nothing.
 
 From this repository, after `pnpm build`, use the local private framework:
 
 ```powershell
 $template = (Resolve-Path .\templates\bundle-viewer).Path
 $framework = (Resolve-Path .\packages\bundle-viewer).Path
-ipab init reader --template $template --param "bundleViewerDependency=link:$framework"
+ipab templates render $template reader --param "bundleViewerDependency=link:$framework"
 ```
 
 Install the generated project's dependencies, then `pnpm typecheck` and

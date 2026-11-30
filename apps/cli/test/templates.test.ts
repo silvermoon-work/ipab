@@ -19,6 +19,55 @@ import { schemaCar } from "./helpers.js";
 const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
 describe("templates command syntax", { tags: ["unit"] }, () => {
+  it("requires the explicit render template first and rejects removed entry points with migration guidance", () => {
+    expect(
+      parse([
+        "--json",
+        "templates",
+        "render",
+        ".\\template.car",
+        "my-app",
+        "output",
+        "--description",
+        "",
+        "--param",
+        "enabled=false",
+        "--no-force",
+      ]),
+    ).toMatchObject({
+      path: "templates render",
+      positional: [".\\template.car", "my-app", "output"],
+      options: { description: "", "no-force": true },
+      parameters: ["enabled=false"],
+      flags: { json: true },
+    });
+    expect(
+      parse(["templates", "render", "ipab://work/custom/node", "my-app"])
+        .positional[0],
+    ).toBe("ipab://work/custom/node");
+    for (const args of [
+      ["init", "hello"],
+      ["init", "--help"],
+      ["templates", "render", "node", "hello", "--template", "node"],
+    ])
+      expect(() => parse(args)).toThrow("templates render TEMPLATE NAME");
+    for (const args of [
+      ["templates", "render"],
+      ["templates", "render", "node"],
+      ["templates", "render", "node", "app", "dir", "extra"],
+      [
+        "--swarm",
+        "work",
+        "--swarm",
+        "team",
+        "templates",
+        "render",
+        "node",
+        "app",
+      ],
+    ])
+      expect(() => parse(args)).toThrow();
+  });
   it("supports bare group help, one global target and command-local read refresh", () => {
     expect(parse(["templates"]).help).toBe(true);
     expect(help("templates")).toContain("remove");

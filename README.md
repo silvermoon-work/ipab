@@ -321,8 +321,8 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 根配置，
 不需要特殊 Name `ipab`；同名用户内容不会覆盖根配置。
 四个默认模板 node、web-app、check、bundle-viewer 都是该 Swarm 内的普通 Bundle，
-`init`
-的短选择器（默认 node）通过 Meta 解析；显式目录／CAR／可用 CID 仍支持离线。
+`templates render TEMPLATE NAME [DIR]`
+的显式选择器通过 Meta 解析；没有默认模板，显式目录／CAR／可用 CID 仍支持离线。
 注册表只是 `${registryPath}/${exactTypeCid}` 到准确 App CID 的 Names 映射，
 与 Meta 使用同一已验证 HEAD，不存在平行注册索引或 builtin 模板回退。
 升级不改写已有 Swarm；旧 v2/v3/v4 State 仍只按原 typed Meta Name 解析，
@@ -335,6 +335,7 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 ```sh
 ipab --swarm work templates list
 ipab --swarm work templates show node --force
+ipab --swarm work templates render node my-app
 ipab --swarm work templates set team/node ./template.car
 ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
 ```
@@ -345,6 +346,9 @@ CID（有 Artifact 包装时用包装 CID）。
 `remove` 只移除 Name，不 unpin、不 GC、不删内容或历史。只选一个 Swarm，
 全局 `--swarm`／`--json` 放在命令前，省略目标时用保存的默认值，无回退。
 路径由同一验证快照的 Meta `templatePath` 决定；嵌套模板名受完整 Name 限制。
+`show` 普通输出包含使用示例、参数表和有界输出文件树；JSON 保留完整技术元数据。
+`get` 导出原始 Bundle；`templates render` 校验参数与默认值、只渲染 `project/`
+到新建或空目录，不执行 hooks 或安装依赖。旧根 `init`／`--template` 已移除。
 
 新 State 使用 Names-only v4，并通过
 Config 成员目录与 Owner 管理的 Member Variables 支持 256 位成员（含 Owner）；
@@ -417,7 +421,8 @@ ipab --help
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；
-  根 `ipab init` 通过通用 Template Bundle 创建项目或内容。
+  `ipab templates render TEMPLATE NAME [DIR]` 通过通用 Template
+  Bundle 创建项目或内容。
 - [Agent Skill Bundle](docs/reference.md#agent-skill-bundle)：以 Markdown 为入口，
   校验 frontmatter 元数据；[可构建示例](examples/agent-skill)。
 - [问题反馈](https://github.com/silvermoon-work/ipab/issues) ·

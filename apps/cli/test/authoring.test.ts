@@ -1024,11 +1024,11 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       );
       const response = await cli(work.stateDir, [
         "--json",
-        "init",
+        "templates",
+        "render",
+        resolve("..", "..", "templates", "node"),
         "cancelled",
         target,
-        "--template",
-        resolve("..", "..", "templates", "node"),
       ]);
       expect(response.code, response.err).toBe(exitCode);
       expect(response.out).toBe("");

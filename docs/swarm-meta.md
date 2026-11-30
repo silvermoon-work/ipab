@@ -95,16 +95,16 @@ reported as a successful newly seeded creation. There are five ordinary Names,
 no bootstrap Meta Name. Existing creation journals replay their exact saved
 CAR/root unchanged, including older root types and seeds.
 
-`init NAME` defaults to selector `node`; `--template node` resolves the selected
-Swarm's Meta and `${templatePath}/node` from one verified HEAD. Selection, HEAD
-TTL, forced refresh, missing-Name refresh and lazy retrieval follow the ordinary
-Swarm rules. Explicit local Bundle directories, self-contained CARs and
-available exact CIDs remain usable without a selected Swarm. Explicit IPAB URIs
-use the existing resolver, including their explicit Swarm priority. There is no
-`builtin:template.*` lookup or fallback. Packaged template CARs are only
-initialization seeds. The packaged IPAB Skill CAR is likewise seed-only:
-`builtin:skill.ipab` is removed from runtime resolution, pin lists and export.
-Explicit cached `get CID` remains available offline.
+`templates render TEMPLATE NAME [DIR]` requires an explicit template; `node`
+resolves the selected Swarm's Meta and `${templatePath}/node` from one verified
+HEAD. Selection, HEAD TTL, forced refresh, missing-Name refresh and lazy
+retrieval follow the ordinary Swarm rules. Explicit local Bundle directories,
+self-contained CARs and available exact CIDs remain usable without a selected
+Swarm. Explicit IPAB URIs use the existing resolver, including their explicit
+Swarm priority. There is no `builtin:template.*` lookup or fallback. Packaged
+template CARs are only initialization seeds. The packaged IPAB Skill CAR is
+likewise seed-only: `builtin:skill.ipab` is removed from runtime resolution, pin
+lists and export. Explicit cached `get CID` remains available offline.
 
 ## Skills
 
@@ -201,6 +201,29 @@ checks.
 Text list output identifies the Swarm alias, configuration URL and template
 count, followed by selector, title and target/template CIDs; an empty list
 includes guidance for adding a template. JSON list uses `{ "items": [...] }`;
+human `show` presents location, a shell-quoted `templates render` example with
+required inputs, a parameter table, a bounded output-file tree and versions. The
+tree strips file `.liquid` suffixes exactly as rendering does, without rendering
+project file contents or running hooks. It explicitly marks truncation (64
+entries, depth 8, 16 KiB of path text, 512 source reads or 2 MiB of source
+bytes); genuine source and path/collision failures remain errors. Only human
+`show` requests the tree; JSON and other management reads do not. `name` comes
+from the `NAME` positional, `description` from `--description` (or
+`--param description=TEXT`), and extra parameters use `--param KEY=VALUE`.
+Required inputs with defaults need not be supplied. Version output includes the
+Template CID and usable reference, plus the Name target CID only when different,
+for `--expect`. Meta/type CIDs and raw declarations remain in JSON, not human
+text.
+
+`get` exports the raw Bundle, including its template control files.
+`templates render` validates supplied parameters/defaults and renders only
+`project/` into a new or empty directory. It supports the former explicit
+directory (including standalone legacy mapping), CAR, CID and IPAB URI inputs,
+`--description`, repeatable `--param` and command-local refresh flags. Root
+`init` and the old `--template` option are removed, without an alias.
+Local/CAR/available exact-CID rendering needs no selected Swarm. Render JSON
+retains the former `project-init` payload shape.
+
 `show` and `set` return a single item with `selector`, full `name`, stable
 `reference`, `swarm`, `metaCid`, `templatePath`, `targetCid`, `templateCid`,
 `typeCid`, `title`, `description`, `definition` and `parameters`. Remove JSON is
@@ -237,11 +260,11 @@ or old registrations.
 CLI upgrades never overwrite existing Names, implicitly convert a legacy State
 into a root Bundle, or install default content. Legacy States still resolve only
 their typed `ipab` Meta; missing or invalid Meta explicitly blocks dependent
-selector init, open and register operations, but not ordinary content reading or
-publication. An existing Names-only Swarm can explicitly publish the typed Meta
-Bundle and the desired templates/Apps, checking occupied Names with `--expect`.
-Export the seed Bundles from a deliberately created Swarm with `get`, not a
-hidden runtime builtin.
+selector rendering, open and register operations, but not ordinary content
+reading or publication. An existing Names-only Swarm can explicitly publish the
+typed Meta Bundle and the desired templates/Apps, checking occupied Names with
+`--expect`. Export the seed Bundles from a deliberately created Swarm with
+`get`, not a hidden runtime builtin.
 
 For an earlier **v5 State Bundle root without skillPath**, adding the field
 changes the exact State type CID (both types have v:5 and

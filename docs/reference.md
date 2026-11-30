@@ -108,6 +108,22 @@ ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
 或 builtin。`list`／`show` 的 `--force`／`--no-force` 放在命令后，
 沿用 HEAD TTL、缺失 Name 刷新一次与缺块时的懒接入规则。
 
+`show`
+普通输出按位置、创建示例、参数、输出文件树和版本分节；示例保留选定 Swarm，
+使用显式 IPAB URI，避免同名本机路径或 CAR 覆盖模板选择，
+包含无默认值的必填参数，并按 PowerShell／POSIX shell 转义。文件树仅预览
+`project/` 的真实输出路径，去掉文件的 `.liquid` 后缀，不渲染文件、不执行 hooks。
+预览最多 64 项、深度 8、路径文字 16 KiB、512 次源读取与 2 MiB 源字节；
+超限明确标记截断，真实源错误和路径碰撞仍报错。JSON 形状与技术字段不变，
+不会为 JSON 或其他管理命令额外遍历文件树。
+
+`templates render TEMPLATE NAME [DIR]` 要求显式 TEMPLATE 在前，无默认 node。
+目录／CAR／可用准确 CID 可离线且无需选定 Swarm；共享选择器和 URI 沿用域解析规则。
+`--description TEXT` 设置 description，重复 `--param KEY=VALUE` 设置其他参数，
+重复设置同一参数报错。`get` 导出整个原始 Bundle；`render` 校验参数与默认值，
+只渲染 `project/` 到新建／空目录，不覆盖已有文件、不安装依赖、不运行 hooks。
+旧根 `init` 与 `--template` 已移除；render JSON 保持原 `project-init` 返回形状。
+
 `NAME` 是安全相对模板名，可嵌套；拼接 Meta 实际路径后仍须符合完整 Name
 的 256 字符限制。`set` 仅接受准确 Template Bundle CID、自足单根 CAR、
 或显式 `.bundle.yaml` 目录，校验准确模板类型与参数声明语义，不接受 URI、
@@ -412,12 +428,13 @@ Node App 的旧 `ipab.resolvePin` 和对应 IPC 操作已移除；按准确 CID 
 共享引用使用现有 `inspectBundle`。Viewer 单参数只接受目录或准确 CID，
 不会通过本机别名解析；目录仍优先，CID 内容不自动更新。
 
-根 `init` 通过通用 Template Bundle 创建任意项目或内容，默认使用 Node App 模板；
+`templates render TEMPLATE NAME [DIR]` 通过通用 Template
+Bundle 创建任意项目或内容，必须显式选择模板；
 项目 `pnpm run build` 负责编译和打包；通用 `ipab build` 本身不编译。
 使用已安装的 `ipab`：
 
 ```powershell
-ipab init hello
+ipab templates render node hello
 Set-Location .\hello
 pnpm install
 pnpm run build
@@ -430,7 +447,8 @@ pnpm run build --no-import
 ipab bundle import .\dist\app.car
 ```
 
-`init NAME [DIR]` 默认创建普通 private TypeScript npm package；所有 Template
+`templates render node NAME [DIR]` 创建普通 private TypeScript npm
+package；所有 Template
 Bundle 均使用自身声明的参数规则，不再有内置模板专用的 npm 包名校验。
 生成需要安装的 Node／Web App 项目时，应自行选择合法 npm 包名。
 省略 DIR 时创建 NAME 目录。目标必须不存在或为空，没有覆盖
@@ -450,15 +468,16 @@ Bundle 均使用自身声明的参数规则，不再有内置模板专用的 npm
 
 ### 模板与扩展
 
-`init NAME [DIR] --template TEMPLATE [--param KEY=VALUE]...` 选择数据模板，
+`templates render TEMPLATE NAME [DIR] [--description TEXT] [--param KEY=VALUE]...`
+选择数据模板，
 不选择或执行 App：
 
 ```powershell
-ipab init hello
-ipab init my-web-app --template web-app --param webAppDependency=0.1.0-rc.2
-ipab init custom-app --template .\my-template
-ipab init custom-app --template .\template.car --param description="My project"
-ipab init custom-app --template ipab://work/templates/custom --param enabled=true
+ipab templates render node hello
+ipab templates render web-app my-web-app --param webAppDependency=0.1.0-rc.2
+ipab templates render .\my-template custom-app
+ipab templates render .\template.car custom-app --description "My project"
+ipab templates render ipab://work/templates/custom custom-app --param enabled=true
 ```
 
 模板是 **Content Bundle 数据**，不是可执行 App Bundle。`node` 是默认短选择器，
@@ -488,7 +507,7 @@ init 从不执行 hooks、安装依赖、构建、运行 App 或自动 pin。
 Copy-Item -Recurse .\templates\node .\my-template
 # 修改 template.yaml 和 project 下的模板文件，再构建／导入（不执行模板）：
 ipab bundle build .\my-template --no-import
-ipab init demo --template .\my-template\dist\bundle.car
+ipab templates render .\my-template\dist\bundle.car demo
 ```
 
 `template.yaml` 完整 v1 结构如下；不支持其他 root、suffix 或 render 选项：
@@ -510,7 +529,8 @@ parameters:
     default: false
 ```
 
-`name` 必须是 required string，由 `init NAME` 提供且不能用 `--param name=...`
+`name` 必须是 required string，由 `templates render TEMPLATE NAME`
+的 NAME 提供且不能用 `--param name=...`
 覆盖；`description` 必须声明 string 和空字符串默认值。可额外声明最多 64 个参数，
 类型仅 `string`／`number`／`boolean`／`json`，允许 `required` 和 `default`；
 未知、重复、缺少必填参数或错误类型均失败。字符串值原样接受，其他类型必须是合法
@@ -542,10 +562,10 @@ Web App 模板的所有来源均须显式提供 `webAppDependency`，例如已�
 Check／Bundle Viewer 的私有 SDK 参数也须显式提供本地依赖路径。
 
 ```powershell
-ipab init dashboard --template web-app `
+ipab templates render web-app dashboard `
   --param 'webAppDependency=file:D:/Code/ipab/packages/web-app'
 ipab bundle build .\templates\web-app --no-import
-ipab init dashboard --template .\templates\web-app\dist\bundle.car `
+ipab templates render .\templates\web-app\dist\bundle.car dashboard `
   --param 'webAppDependency=file:D:/Code/ipab/packages/web-app'
 ```
 
@@ -646,7 +666,7 @@ esbuild 必需的安装脚本，不全局开放第三方生命周期脚本。
 `@ipab/cli@0.1.0-rc.5` 开发依赖，安装后无需手动 approve 或链接 CLI 即可构建。
 
 ```powershell
-ipab init my-web-app --template web-app
+ipab templates render web-app my-web-app --param webAppDependency=0.1.0-rc.2
 Set-Location .\my-web-app
 npm install
 npm run build -- --no-import
@@ -897,7 +917,8 @@ ipab --json bundle inspect .\my-note\dist\bundle.car
   命令非零且不输出成功结果，可通过 `bundle import FILE.car` 重试。
   JSON `validation` 为入口 `{status, contentType}`；`--schema-only` 为 null，
   不把类型定义有效误报为入口数据已验证。
-- `bundle init` 已移除。使用根 `ipab init NAME [DIR] --template TEMPLATE`
+- `bundle init` 与根 `init` 已移除。使用
+  `ipab templates render TEMPLATE NAME [DIR]`
   和通用 Template Bundle 创建内容，或手工编写完整定义与实际入口；
   类型 CID／类型 CAR 不是模板，不会自动生成数据。
 - `bundle inspect SOURCE` 接受目录、定义文件、`.car` 或 CID；

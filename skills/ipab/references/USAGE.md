@@ -102,7 +102,8 @@ unpin 可释放原 owner。
 名称须未占用，迭代须提供准确旧 Artifact CID。冲突后重新获取当前版本并处理差异，
 不以新内容直接覆盖。`publish --snapshot` 可为普通内容创建初始名称，不提供
 该 Artifact 迭代链。根 `ipab build` 是通用配方组装，不负责
-应用编译。应用开发可从 `ipab init --help` 和 `ipab build --help` 开始。
+应用编译。应用开发可从 `ipab templates render --help` 和 `ipab build --help`
+开始。
 
 ## 使用 App 与 Skill
 
@@ -120,9 +121,16 @@ App 的关联，要求 App 声明支持该类型；不是自动选择应用。
 关联是所选 Swarm 的准确类型 Meta Name `ipab` 声明的 registryPath 下的
 普通 Name，直接指向 App CID。Open 固定只传一个内容 CID 参数；
 旧自定义 argv 不支持，需要其他参数请用 `exec`。
-`init` 的短模板选择器（默认 node）同样通过 Meta.templatePath 解析；
+`templates render TEMPLATE NAME [DIR]`
+的显式模板选择器同样通过 Meta.templatePath 解析，无默认模板；
 新建 Swarm 首个 HEAD 包含全部默认模板，包内模板不提供 builtin fallback。
 显式目录／CAR／可用 CID 仍可离线初始化。升级不自动改写已有 Swarm；
+`get` 导出原始 Bundle，`templates render` 校验参数并只渲染 `project/`
+到新建／空目录；
+可用 `--description TEXT` 和重复的
+`--param KEY=VALUE`，不运行 hooks 或安装依赖。
+`templates show NAME`
+普通输出提供使用示例、参数和有界文件树，JSON 保留技术元数据。
 缺失／无效 Meta 或旧共享注册表会明确报错，须显式迁移。
 `register` 仅操作 Swarm；省略显式 `--swarm` 时使用保存的默认 Swarm，
 未选择则报错，需传入 `--swarm` 或执行

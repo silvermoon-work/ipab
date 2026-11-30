@@ -84,6 +84,11 @@ import {
 import { schemaAlias } from "./app-definition.js";
 import { unpin, pinDetails } from "./pins.js";
 import { publicationSource } from "./publish-source.js";
+import {
+  templateRenderExample,
+  templateOutputTree,
+  templateParameterRows,
+} from "./template-presentation.js";
 import { logFiles } from "./logs.js";
 import { builtinContent } from "./builtins.js";
 import { readSecretStream } from "./config-secret.js";
@@ -172,7 +177,7 @@ const commands: Record<string, string> = {
   publish: "publish NAME SOURCE [--expect OLD_CID | --snapshot]",
   get: "get REF [--raw] [--force | --no-force] [-o DIRECTORY]",
   search: "search QUERY [--all | --current] [--force | --no-force]",
-  init: "init NAME [DIR] [OPTIONS]",
+  "templates render": "templates render TEMPLATE NAME [DIR] [OPTIONS]",
   build: "build [SOURCE] [OPTIONS]",
   "bundle build": "bundle build SOURCE [OPTIONS]",
   "bundle inspect": "bundle inspect SOURCE",
@@ -208,7 +213,7 @@ const groups: Record<string, string> = {
   bundle: "Create, inspect and import content bundles",
   pin: "Retain an exact CID or follow a shared Swarm Name",
   register: "Associate content types with Apps",
-  templates: "Manage Template Bundles in the selected Swarm",
+  templates: "Inspect, render and manage Template Bundles",
   config: "Manage local configuration",
   store: "Query local storage and collect unreferenced blocks",
   history: "View and remove execution history",
@@ -577,19 +582,22 @@ const commandHelp: Record<
       "Does not unpin, clear history, delete unknown files or request Kubo daemon GC.",
     ],
   },
-  init: {
-    summary: "Create files from a Template Bundle (default: Node App project)",
-    arguments: ["NAME  Project name; DIR defaults to NAME (new/empty only)."],
+  "templates render": {
+    summary: "Render a template's project files into a new or empty folder",
+    arguments: [
+      "TEMPLATE  Explicit Swarm selector, directory, CAR, exact CID or IPAB URI.",
+      "NAME  Project name parameter; DIR defaults to NAME (new/empty only).",
+    ],
     options: [
-      "--template TEMPLATE  Swarm selector (default: node), directory, CAR, exact CID or IPAB URI.",
+      "--description TEXT   Set the declared description parameter.",
       "--force / --no-force  Refresh Swarm HEAD now / allow its valid cached snapshot.",
       "--param KEY=VALUE    Template parameter; repeatable. Strings are literal;",
       "                     other parameter types use JSON.",
     ],
     examples: [
-      "ipab init hello",
-      "ipab init dashboard --template web-app --param webAppDependency=0.1.0-rc.2",
-      "ipab init hello --param description=Demo",
+      "ipab templates render node hello",
+      "ipab templates render web-app dashboard --param webAppDependency=0.1.0-rc.2",
+      "ipab templates render ./template.car hello --description Demo",
     ],
     notes: [
       "Short selectors resolve through the selected Swarm's typed root configuration (legacy v2/v3/v4 use Meta Name ipab); no builtin fallback.",
@@ -881,7 +889,7 @@ Run Apps:
   open      ${commandHelp.open!.summary}
 
 Create:
-  init      ${commandHelp.init!.summary}
+  templates ${groups.templates}
   build     ${commandHelp.build!.summary}
   bundle    ${groups.bundle}
 
@@ -896,7 +904,6 @@ Manage:
   pin       ${groups.pin}
   unpin     ${commandHelp.unpin!.summary}
   register  ${groups.register}
-  templates ${groups.templates}
   config    ${groups.config}
   store     ${groups.store}
   history   ${groups.history}
@@ -1149,6 +1156,10 @@ export function parse(argv: readonly string[]): Parsed {
     } else syntax(`Unknown global option "${flag}".`);
   }
   const group = tokens.shift() ?? "";
+  if (group === "init")
+    syntax(
+      "Root init was removed. Use ipab templates render TEMPLATE NAME [DIR]; TEMPLATE is the first positional argument, not --template.",
+    );
   if (group === "templates" && swarms.length > 1)
     syntax("Templates accepts only one global --swarm, before the command.");
   const result: Parsed = {
@@ -1183,7 +1194,6 @@ export function parse(argv: readonly string[]): Parsed {
   if (
     ![
       "open",
-      "init",
       "build",
       "publish",
       "get",
@@ -1252,10 +1262,13 @@ export function parse(argv: readonly string[]): Parsed {
           ? ["replace", "no-import"]
           : result.path === "publish"
             ? ["snapshot"]
-            : ["get", "init", "templates list", "templates show"].includes(
-                  result.path,
-                )
-              ? result.path === "init"
+            : [
+                  "get",
+                  "templates render",
+                  "templates list",
+                  "templates show",
+                ].includes(result.path)
+              ? result.path === "templates render"
                 ? ["force", "no-force"]
                 : result.path === "get"
                   ? ["raw", "force", "no-force"]
@@ -1296,8 +1309,8 @@ export function parse(argv: readonly string[]): Parsed {
                     ? ["expect"]
                     : result.path === "get"
                       ? ["output"]
-                      : result.path === "init"
-                        ? ["template"]
+                      : result.path === "templates render"
+                        ? ["description"]
                         : result.path === "bundle build" ||
                             result.path === "build"
                           ? ["output"]
@@ -1335,7 +1348,11 @@ export function parse(argv: readonly string[]): Parsed {
         flags.swarm = input;
         continue;
       }
-      if (result.path === "init" && option === "param") {
+      if (result.path === "templates render" && option === "template")
+        syntax(
+          "--template was removed. Use ipab templates render TEMPLATE NAME [DIR], with TEMPLATE first.",
+        );
+      if (result.path === "templates render" && option === "param") {
         const input = tokens.shift();
         if (!input || input.startsWith("--") || input.indexOf("=") < 1)
           syntax("--param requires KEY=VALUE.");
@@ -1351,7 +1368,10 @@ export function parse(argv: readonly string[]): Parsed {
           input === undefined ||
           (input.startsWith("--") &&
             !(option === "resume" && /^[A-Za-z0-9_-]{43}$/.test(input))) ||
-          (input === "" && !["swarm update", "profile"].includes(result.path))
+          (input === "" &&
+            !["swarm update", "profile", "templates render"].includes(
+              result.path,
+            ))
         )
           syntax(`${value} needs a value.`);
         result.options[option] = input;
@@ -1408,7 +1428,7 @@ export function parse(argv: readonly string[]): Parsed {
     publish: [2, 2],
     get: [1, 1],
     search: [1, 1],
-    init: [1, 2],
+    "templates render": [2, 3],
     build: [0, 1],
     "bundle build": [1, 1],
     "bundle inspect": [1, 1],
@@ -1491,7 +1511,10 @@ export function parse(argv: readonly string[]): Parsed {
         "--snapshot is initial-only and cannot be combined with --expect.",
       );
   }
-  if (result.path.startsWith("templates ")) {
+  if (
+    result.path.startsWith("templates ") &&
+    result.path !== "templates render"
+  ) {
     if (result.positional[0] !== undefined) templateName(result.positional[0]);
     if (typeof result.options.expect === "string")
       exactCid(result.options.expect);
@@ -1680,7 +1703,10 @@ async function performCli(
       io.err(
         `Legacy local pin names are inactive: ${state.legacyPinCount} records are preserved in legacy_named_pins under ${state.directory}. Retention and original Store owners are unchanged; inspect ipab pin list and release intended archived holders with ipab unpin EXACT_CID.`,
       );
-    if (parsed.path.startsWith("templates ")) {
+    if (
+      parsed.path.startsWith("templates ") &&
+      parsed.path !== "templates render"
+    ) {
       const configUrl = requireSwarm();
       store = new IpfsStore(await storeConfiguration(value("store.gateway")));
       const context = swarmContext();
@@ -1709,22 +1735,62 @@ async function performCli(
           );
         } else if (parsed.path === "templates show") {
           const item = (await swarmTemplates(context, configUrl, first))[0]!;
-          emit(
-            item,
-            [
-              `${printable(item.title)}${item.description ? ` — ${printable(item.description)}` : ""}`,
-              `Name: ${item.name}`,
-              `Reference: ${item.reference}`,
-              `Swarm: ${item.swarm}`,
-              `Meta CID: ${item.metaCid}`,
-              `Template path: ${item.templatePath}`,
-              `Target CID: ${item.targetCid}`,
-              `Template CID: ${item.templateCid}`,
-              `Type CID: ${item.typeCid}`,
-              `Definition: ${JSON.stringify(item.definition, null, 2)}`,
-              `Parameters: ${JSON.stringify(item.parameters, null, 2)}`,
-            ].join("\n"),
-          );
+          if (parsed.flags.json) io.out(JSON.stringify(item));
+          else {
+            const alias = state
+              .swarms()
+              .find((swarm) => swarm.cid === configUrl)?.alias;
+            const swarm = alias ?? configUrl;
+            const reference = formatNameReference(swarm, item.name);
+            const tree = await templateOutputTree(
+              context.store,
+              item.templateCid,
+            );
+            const shell = process.platform === "win32" ? "powershell" : "posix";
+            io.out(
+              [
+                `${printable(item.selector)} — ${printable(item.title)}`,
+                printable(item.description) || "(No description.)",
+                "",
+                "Location",
+                `  Swarm: ${printable(swarm)}`,
+                `  Name: ${printable(item.name)}`,
+                "",
+                `Create a project (${shell === "powershell" ? "PowerShell" : "POSIX shell"})`,
+                `  ${templateRenderExample(reference, swarm, item.definition, shell)}`,
+                "  Replace example parameter values as needed. No code is run by show.",
+                "",
+                "Parameters",
+                table(
+                  ["NAME", "TYPE", "REQUIRED", "DEFAULT", "INPUT"],
+                  templateParameterRows(item.definition),
+                  "No parameters declared.",
+                ),
+                "Required means an input is needed when no default is declared.",
+                "",
+                "Output files (from project/)",
+                "  my-project/",
+                ...tree.entries.map(
+                  (entry) =>
+                    `${"  ".repeat(entry.path.split("/").length + 1)}${printable(entry.path.split("/").at(-1)!)}${entry.kind === "directory" ? "/" : ""}`,
+                ),
+                ...(tree.truncated
+                  ? [
+                      `  ... truncated: ${tree.truncated}; more files may exist.`,
+                    ]
+                  : tree.entries.length
+                    ? []
+                    : ["    (no output files)"]),
+                "",
+                "Versions",
+                `  Template CID: ${item.templateCid}`,
+                `  Reference: ${reference}`,
+                ...(item.targetCid !== item.templateCid
+                  ? [`  Target CID (--expect): ${item.targetCid}`]
+                  : []),
+              ].join("\n"),
+            );
+          }
         } else if (parsed.path === "templates set") {
           const item = await setSwarmTemplate(
             context,
@@ -2370,7 +2436,7 @@ async function performCli(
         }
         break;
       }
-      case "init":
+      case "templates render":
       case "build":
       case "bundle build":
       case "bundle inspect":
@@ -2419,11 +2485,8 @@ async function performCli(
               ? builtinSource.cid
               : first;
           let selectedTemplate: string | undefined;
-          if (parsed.path === "init") {
-            const selector =
-              typeof parsed.options.template === "string"
-                ? parsed.options.template
-                : "node";
+          if (parsed.path === "templates render") {
+            const selector = first!;
             selectedTemplate = selector;
             if (parseNameReference(selector)) {
               await getStore();
@@ -2461,7 +2524,8 @@ async function performCli(
                     throw cause;
                 }
               }
-              if (!explicit && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(selector)) {
+              if (!explicit) {
+                templateName(selector);
                 if (!selectedSwarm)
                   throw new HostError(
                     "Template selectors require a selected Swarm. Use --swarm or swarm use, or supply an explicit Bundle directory, CAR, exact CID or IPAB URI.",
@@ -2487,13 +2551,16 @@ async function performCli(
           if (parsed.path === "bundle import")
             io.err("Validating and importing CAR into Store...");
           const result =
-            parsed.path === "init"
-              ? await initApp(first!, second, {
+            parsed.path === "templates render"
+              ? await initApp(second!, parsed.positional[2], {
                   ...request,
                   ...(selectedTemplate ? { template: selectedTemplate } : {}),
-                  ...(parsed.parameters
-                    ? { parameters: parsed.parameters }
-                    : {}),
+                  parameters: [
+                    ...(parsed.parameters ?? []),
+                    ...(typeof parsed.options.description === "string"
+                      ? [`description=${parsed.options.description}`]
+                      : []),
+                  ],
                 })
               : parsed.path === "build"
                 ? await assembleBundle(first, {

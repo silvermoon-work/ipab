@@ -24,6 +24,7 @@ import { builtinContent } from "../src/builtins.js";
 import { seedSkillSource } from "../src/skill-source.js";
 import { pinDetails } from "../src/pins.js";
 import * as swarmModule from "../src/swarm.js";
+import * as templatePresentation from "../src/template-presentation.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import * as configSecret from "../src/config-secret.js";
 import * as skillsModule from "../src/skills.js";
@@ -453,6 +454,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const second =
       "https://pointer.example/v1/3333333333333333/4444444444444444";
     const list = vi.spyOn(swarmModule, "swarmTemplates");
+    const preview = vi
+      .spyOn(templatePresentation, "templateOutputTree")
+      .mockResolvedValue({
+        entries: [{ path: "README.md", kind: "file" }],
+        truncated: undefined,
+      });
     const missing = await cli(work.stateDir, ["templates", "list"]);
     expect(missing.code).not.toBe(0);
     expect(missing.err).toContain("Select a Swarm");
@@ -507,6 +514,15 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(empty.code, empty.err).toBe(0);
     expect(empty.out).toContain("Templates: 0");
     expect(empty.out).toContain("ipab templates set NAME SOURCE");
+    expect(preview).not.toHaveBeenCalled();
+    const jsonShow = await cli(work.stateDir, [
+      "--json",
+      "templates",
+      "show",
+      "team/node",
+    ]);
+    expect(JSON.parse(jsonShow.out)).toEqual(item);
+    expect(preview).not.toHaveBeenCalled();
     const shown = await cli(work.stateDir, [
       "--swarm",
       "work",
@@ -525,10 +541,82 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       item.title,
       item.description,
       item.name,
-      "Parameters:",
-      "Definition:",
+      "Parameters",
+      "Create a project",
+      "Output files (from project/)",
+      "Versions",
+      "Swarm: work",
+      "README.md",
     ])
       expect(shown.out).toContain(text);
+    expect(shown.out).not.toContain("Definition:");
+    expect(shown.out).not.toContain("Meta CID:");
+    expect(shown.out).not.toContain("Target CID");
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(shown.out).toBe(
+      [
+        "team/node — Test Template",
+        "Template metadata",
+        "",
+        "Location",
+        "  Swarm: work",
+        "  Name: custom/templates/team/node",
+        "",
+        `Create a project (${process.platform === "win32" ? "PowerShell" : "POSIX shell"})`,
+        `  ipab --swarm 'work' templates render '${swarmModule.formatNameReference("work", item.name)}' 'my-project'`,
+        "  Replace example parameter values as needed. No code is run by show.",
+        "",
+        "Parameters",
+        "No parameters declared.",
+        "Required means an input is needed when no default is declared.",
+        "",
+        "Output files (from project/)",
+        "  my-project/",
+        "    README.md",
+        "",
+        "Versions",
+        `  Template CID: ${another}`,
+        `  Reference: ${swarmModule.formatNameReference("work", item.name)}`,
+      ].join("\n"),
+    );
+    preview.mockResolvedValueOnce({
+      entries: [],
+      truncated: "entry limit (64)",
+    });
+    list.mockResolvedValueOnce([{ ...item, targetCid: schema }]);
+    const wrapped = await cli(work.stateDir, [
+      "templates",
+      "show",
+      "team/node",
+    ]);
+    expect(wrapped.out).toContain(`Target CID (--expect): ${schema}`);
+    expect(wrapped.out).toContain(
+      "... truncated: entry limit (64); more files may exist.",
+    );
+    preview.mockRejectedValueOnce(new Error("preview source unavailable"));
+    const failedShow = await cli(work.stateDir, [
+      "templates",
+      "show",
+      "team/node",
+    ]);
+    expect(failedShow.code).not.toBe(0);
+    expect(failedShow.err).toContain("preview source unavailable");
+    expect(failedShow.out).toBe("");
+    const fallbackUrl =
+      "https://pointer.example/v1/5555555555555555/6666666666666666";
+    const fallback = await cli(work.stateDir, [
+      "--swarm",
+      fallbackUrl,
+      "templates",
+      "show",
+      "team/node",
+    ]);
+    expect(fallback.code, fallback.err).toBe(0);
+    expect(fallback.out).toContain(`Swarm: ${fallbackUrl}`);
+    expect(fallback.out).toContain(
+      `ipab --swarm '${fallbackUrl}' templates render`,
+    );
+    const previewCount = preview.mock.calls.length;
     const removed = {
       swarm: second,
       templatePath: item.templatePath,
@@ -557,6 +645,21 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       item.selector,
       another,
     );
+    const set = vi
+      .spyOn(swarmModule, "setSwarmTemplate")
+      .mockResolvedValue(item);
+    expect(
+      (await cli(work.stateDir, ["templates", "set", "team/node", another]))
+        .code,
+    ).toBe(0);
+    expect(set).toHaveBeenCalledWith(
+      expect.anything(),
+      second,
+      "team/node",
+      another,
+      undefined,
+    );
+    expect(preview).toHaveBeenCalledTimes(previewCount);
   });
   it("lists only the current or selected Swarm with a useful summary and unchanged JSON", async () => {
     const first =
@@ -1900,10 +2003,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(root).not.toContain("Examples:");
     expect(root).toContain("--state-dir PATH");
     expect(root).toContain("NOT sandboxed");
-    for (const command of ["init", "build", "exec", "open"])
+    for (const command of ["templates", "build", "exec", "open"])
       expect(root).toMatch(new RegExp(`  ${command} +\\S`));
     const leaves = [
-      "init",
+      "templates render",
       "build",
       "exec",
       "open",
@@ -1939,7 +2042,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         expect(example.trim()).toMatch(new RegExp(`^ipab ${path}(?: |$)`));
       }
     }
-    expect(help("init")).not.toContain("--without-source");
+    expect(help("templates render")).not.toContain("--without-source");
     expect(help("build")).not.toContain("--template");
     expect(help("unpin")).not.toContain("--kind");
     expect(help("config get")).not.toContain("--log");

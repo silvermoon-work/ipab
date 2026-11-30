@@ -46,9 +46,9 @@ Skill，
 持久 creation journal 在分配远程 HEAD 前保存自足 seed CAR／root，重试不随
 CLI 资源改变，完整保留与提供成功才返回。包内模板 CAR 仅是创建 seed，
 不再有 builtin:template.* pin、运行时快捷分支或离线默认 fallback；
-Skill
-seed-only 行为按上文 Skills 实施规则。Init 短选择器（缺省 node）按选定 Swarm
-Meta 解析，
+Skill seed-only 行为按上文 Skills 实施规则。
+`templates render TEMPLATE NAME [DIR]` 的显式选择器按选定 Swarm 配置解析，
+无默认模板，
 目录／CAR／可用准确 CID 离线可用，显式 IPAB URI 沿用 resolver。
 所有模板只使用声明参数，Web App dependency 不再由 CLI 隐式注入。
 Registry 只有 `${registryPath}/${exactTypeCid}` 到 App CID 的直接 Names 映射；
@@ -367,13 +367,15 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   Builder 固定 UnixFS/CAR 参数，直接从定义计算类型 block 并纳入内容 CAR；
   不 graft 目录、不读取外部 Schema，保留内容根即可再生类型 block。
   CLI bundle build/inspect 支持本地定义、单根 CAR 和 CID；bundle init 已移除；
-  根 init 通过通用 Template Bundle 创建项目或内容。build --schema-only
+  `templates render TEMPLATE NAME [DIR]` 通过通用 Template
+  Bundle 创建项目或内容。build --schema-only
   生成单 block 类型 CAR。两种构建共用 bundle.outputDir，默认根 dist；
   .bundle-ignore 使用 gitignore 风格且自身不打包，初始化写入 /dist/。
   本次输出与活跃默认输出目录不能成为输入，忽略 manifest/类型文件/入口须失败；
   只清理自身临时文件，产物替换须 --replace，不覆盖源码或非普通文件。
-- 根 init NAME [DIR] 使用通用 Template Bundle，默认 Node 模板创建普通
-  private TypeScript npm package；仅内置 App／旧 App 模板要求 npm 包名；
+- `templates render TEMPLATE NAME [DIR]` 使用显式通用 Template
+  Bundle，无默认模板；Node 模板创建普通
+  private TypeScript npm package；参数遵循模板声明，不额外限制 npm 包名；
   根 build [DIR] 默认严格执行项目本地 tsc、esbuild self-contained Node CJS、
   新建自有 staging、再调用内部通用 Bundle Builder 输出默认 dist/app.car。
   ipab.yaml 是注释式规范配置，旧 ipab.json 仅在 YAML 缺省时兼容，二者并存拒绝；
@@ -438,7 +440,8 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   不把 CAR 文件作为不透明资源内嵌。两个产物分别原子提交，不承诺
   跨文件事务或任意环境可复现；关闭不删除既有源码产物。新增 source 改变 App
   类型身份，旧包须重建并显式更新 pin/register，不能静默接受旧类型。
-- Init 支持 `--template node|web-app|显式本地目录`，Bundle 使用拆分协议；
+- `templates render TEMPLATE NAME [DIR]`
+  支持 node、web-app 或显式本地目录，Bundle 使用拆分协议；
   无 `.bundle.yaml` 的显式本地目录仍可使用独立 `ipab-template.json` v1
   source/target/render 映射，不运行脚本或安装模板依赖。
   有 manifest 时严格走 Bundle 校验，非法／旧 manifest 不降级到映射。
@@ -468,12 +471,13 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   用 encodeSchema 编码，离线类型 alias builtin:project-template.v1 对应
   bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u；
   入口由 manifest.entry 指定，数据固定 version:1/root:project/render.suffix:.liquid。
-  默认 node 通过所选 Swarm
-  Meta.templatePath 解析；init 的 --template 接受同类型本地目录、
+  显式 node 通过所选 Swarm
+  Meta.templatePath 解析；render 的 TEMPLATE 接受同类型本地目录、
   自足单根 CAR、准确 CID 或 IPAB URI，templateCid 返回准确内容身份。
   project/ 是输出布局，LiquidJS 渲染 .liquid 后去后缀，其他文件原字节复制，
   包括 binary/dotfiles；不做 HTML autoescape，json filter 负责 JSON 引号。
-  name 为 init NAME 提供的 required string，description 为 string/default:""；
+  name 为 render NAME 提供的 required
+  string，description 为 string/default:""，可用 --description；
   额外参数由 repeatable --param KEY=VALUE 提供，string literal，其余 JSON。
   严格参数、路径／大小写碰撞、UTF8、字节／路径／渲染预算和取消校验；
   无 include/render/layout/file IO、自定义 JS filters、hooks 或 install。

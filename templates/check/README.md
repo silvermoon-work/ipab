@@ -1,15 +1,16 @@
 # Check App template
 
 Data-only Project Template Bundle, selected through the existing explicit
-directory/CAR/CID interface. Init runs no code and installs nothing. The private
-SDK is linked explicitly; there is no invented npm version or builtin shortcut.
+directory/CAR/CID interface. Rendering runs no hooks and installs nothing. The
+private SDK is linked explicitly; there is no invented npm version or builtin
+shortcut.
 
 After building this workspace, with the locally linked IPAB CLI:
 
 ```powershell
 $template = (Resolve-Path .\templates\check).Path
 $sdk = (Resolve-Path .\packages\check-sdk).Path
-ipab init greeting-check --template $template --param "checkSdkDependency=link:$sdk"
+ipab templates render $template greeting-check --param "checkSdkDependency=link:$sdk"
 Set-Location .\greeting-check
 pnpm install
 pnpm typecheck

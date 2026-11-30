@@ -492,6 +492,93 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       another,
     );
   });
+  it("lists only the current or selected Swarm with a useful summary and unchanged JSON", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const second =
+      "https://pointer.example/v1/3333333333333333/4444444444444444";
+    const state = new State(work.stateDir);
+    state.registerSwarm(first, "work");
+    state.registerSwarm(second, "team");
+    state.setConfig("swarm.default", first);
+    state.close();
+    const value = createAssociation(schema, another, ["%"]);
+    const list = vi
+      .spyOn(swarmModule, "swarmRegistrations")
+      .mockResolvedValue([value]);
+    const current = await cli(work.stateDir, ["register", "list"]);
+    expect(current.code, current.err).toBe(0);
+    expect(current.out).toContain(
+      `Swarm: work\nConfig URL: ${first}\nAssociations: 1`,
+    );
+    expect(current.out).toContain("TYPE CID");
+    expect(current.out).toContain(schema);
+    expect(current.out).toContain(another);
+    expect(current.out).not.toContain("ARGV");
+    expect(current.out).not.toContain(second);
+    expect(list.mock.calls.map(([, url]) => url)).toEqual([first]);
+    list.mockClear();
+    list.mockResolvedValue([]);
+    const empty = await cli(work.stateDir, [
+      "register",
+      "list",
+      "--swarm",
+      "team",
+    ]);
+    expect(empty.code, empty.err).toBe(0);
+    expect(empty.out).toContain(
+      `Swarm: team\nConfig URL: ${second}\nAssociations: 0`,
+    );
+    expect(empty.out).toContain("No associations registered in this Swarm.");
+    expect(empty.out).toContain(
+      "ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS",
+    );
+    expect(list.mock.calls.map(([, url]) => url)).toEqual([second]);
+    const json = await cli(work.stateDir, [
+      "--json",
+      "--swarm",
+      "team",
+      "register",
+      "list",
+    ]);
+    expect(json.code, json.err).toBe(0);
+    expect(JSON.parse(json.out)).toEqual({
+      swarms: [{ configUrl: second, items: [] }],
+    });
+    const unaliased = await cli(work.stateDir, [
+      "--swarm",
+      "https://pointer.example/v1/5555555555555555/6666666666666666",
+      "register",
+      "list",
+    ]);
+    expect(unaliased.code, unaliased.err).toBe(0);
+    expect(unaliased.out).toContain("Swarm: (no local alias)");
+    list.mockRejectedValue(new HostError("Meta is missing"));
+    const failed = await cli(work.stateDir, ["register", "list"]);
+    expect(failed.code).toBe(1);
+    expect(failed.err).toContain(
+      `Cannot list associations for Swarm ${first}: Meta is missing`,
+    );
+    expect(failed.err).not.toContain("Multiple Swarm edits");
+    expect(failed.out).toBe("");
+  });
+  it.each([
+    ["register", "list", "--swarm", "work", "--swarm", "team"],
+    ["--swarm", "work", "register", "list", "--swarm", "team"],
+    ["--swarm", "work", "--swarm", "work", "register", "list"],
+  ])(
+    "rejects repeated register list selectors before reading any Swarm: %j",
+    async (...args) => {
+      const list = vi.spyOn(swarmModule, "swarmRegistrations");
+      const response = await cli(work.stateDir, args);
+      expect(response.code).toBe(2);
+      expect(response.err).toContain(
+        "register list accepts --swarm at most once",
+      );
+      expect(list).not.toHaveBeenCalled();
+      expect(existsSync(work.stateDir)).toBe(false);
+    },
+  );
   it("uses the saved default registry and targets explicit Swarms once each, rejecting custom argv before writes", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
@@ -594,16 +681,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "list",
       "--swarm",
       "work",
-      "--swarm",
-      "team",
     ]);
     expect(JSON.parse(listed.out)).toEqual({
-      swarms: [
-        { configUrl: first, items: [value] },
-        { configUrl: second, items: [value] },
-      ],
+      swarms: [{ configUrl: first, items: [value] }],
     });
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledOnce();
     const removed = await cli(work.stateDir, [
       "--json",
       "register",
@@ -1280,11 +1362,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   );
 
   it("Swarm registry tables are human-readable and JSON identifies the selected Swarm", async () => {
-    const association = createAssociation(schema, another, [
-      "--cid",
-      "%",
-      "multi word",
-    ]);
+    const association = createAssociation(schema, another, ["%"]);
     const registryUrl =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
     vi.spyOn(swarmModule, "swarmRegistrations").mockResolvedValue([
@@ -1298,8 +1376,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ]);
     expect(registered.code, registered.err).toBe(0);
     expect(registered.err).toBe("");
-    expect(registered.out).toMatch(/SCHEMA CID\s+APP CID\s+ARGV\n/);
-    expect(registered.out).toContain(JSON.stringify(association.argv));
+    expect(registered.out).toMatch(/TYPE CID\s+APP CID\n/);
+    expect(registered.out).not.toContain("ARGV");
     const machine = await cli(work.stateDir, [
       "--json",
       "register",

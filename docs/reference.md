@@ -231,7 +231,11 @@ Open 固定将内容 CID 作为唯一参数。旧关联 argv／`-- TEMPLATE...` 
   保存的 `swarm.default`。无选择则明确报错，需传入 `--swarm` 或执行
   `ipab swarm use`。
   显式 `--swarm URL_OR_ALIAS` 操作该 Swarm
-  注册表，可放在命令前或叶子参数中，并可重复指定多个（相同配置 URL 去重）。
+  注册表，可放在命令前或叶子参数中。
+  `register list` 只查询当前或单个指定 Swarm，重复 `--swarm` 即报错，
+  不查询其他已登记 Swarm；普通输出显示本机别名、配置 URL、关联数量和
+  类型 CID／App CID 表，空列表提供登记指引，不再显示 ARGV 列。
+  `set/remove` 仍可重复指定多个 Swarm（相同配置 URL 去重）。
   Swarm ID 使用当前稳定配置 URL，不接受旧 descriptor CID。
   共享 set 的 App 还接受 IPAB URI；`ipab:///apps/reader` 在每个目标 Swarm
   独立解析并保存准确 App CID，不保存设备别名或动态 Name 引用。
@@ -245,7 +249,7 @@ Open 固定将内容 CID 作为唯一参数。旧关联 argv／`-- TEMPLATE...` 
 
   ```sh
   ipab register set TYPE_CID ipab:///apps/reader --swarm work --swarm team
-  ipab --json register list --swarm work --swarm team
+  ipab --json register list --swarm work
   ipab register remove TYPE_CID --swarm work
   ```
 

@@ -259,7 +259,9 @@ IPAB 不会自动选择应用；关联的类型必须与应用声明支持的准
 当前源码仅支持 Swarm 注册表（尚未随 rc.5 发布）。
 省略 `--swarm` 时，`register` 操作保存的默认 Swarm；未选择时明确报错，
 需传入 `--swarm` 或先执行 `ipab swarm use`。
-显式指定 `--swarm` 操作共享注册表，可重复指定多个：
+显式指定 `--swarm` 操作共享注册表；`register list` 只看当前或单个指定
+Swarm，重复 `--swarm` 报错。普通列表显示别名、配置 URL 和关联数量，
+空列表提供登记指引。`set/remove` 仍可重复指定多个 Swarm：
 
 ```sh
 ipab register set <schema-cid> ipab:///apps/reader --swarm work --swarm team

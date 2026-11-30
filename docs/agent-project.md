@@ -2,6 +2,11 @@
 
 ## Scope
 
+`register list` 只读当前或单个显式选择的 Swarm，命令前后累计重复
+`--swarm` 均为语法错误，不去重后批量查询。普通输出包含本机别名、配置 URL、
+关联数量及 TYPE CID／APP CID，空列表提示 register set；JSON 形状不变。
+`register set/remove` 的多 Swarm 写入与部分失败语义保持不变。
+
 2026-11-30 Meta／模板／Registry 重设计优先于下文旧内置模板和双索引记录：
 固定 Name `ipab` 直接指向准确类型 Swarm Meta Bundle，JSON 仅声明当前域普通
 Name 前缀 templatePath、registryPath，初值 ipab/template、ipab/registry。

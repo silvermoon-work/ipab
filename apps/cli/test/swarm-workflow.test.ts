@@ -14,7 +14,7 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { basename, join, relative, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
-import { encodeSchema } from "@ipab/bundle";
+import { encodeSchema, openBundle } from "@ipab/bundle";
 import { appSchema } from "../src/app-definition.js";
 import {
   generateKeyPair,
@@ -75,7 +75,7 @@ import {
   updateSwarm,
   type SwarmContext,
 } from "../src/swarm.js";
-import { swarmMetaType } from "../src/swarm-meta.js";
+import { swarmMetaType, swarmStateSchema } from "../src/swarm-meta.js";
 import { object } from "../src/errors.js";
 import * as templateSources from "../src/template-source.js";
 import type { Association, SwarmProjection } from "../src/state.js";
@@ -412,6 +412,19 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await swarmHeader(member, url, true);
     return path;
   }
+  async function changeState(snapshot: Parameters<typeof writeSnapshot>[1]) {
+    const head = await pointer(owner, url);
+    const previous = await head.read();
+    const data = dagCbor.encode({
+      v: 1,
+      state: CID.parse(await writeSnapshot(store, snapshot)),
+      previous: CID.parse(previous.root),
+    });
+    const cid = CID.createV1(dagCbor.code, await sha256.digest(data));
+    await store.put(cid, data);
+    await head.write(cid.toString(), previous.cid, uniqueId());
+    await swarmHeader(owner, url, true);
+  }
   const config = (): Resource => {
     const resource = variables.get(configId)!;
     const value = resource.value as Record<string, unknown>;
@@ -637,8 +650,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       2,
     );
   });
-  it("seeds all templates and typed Meta in the first HEAD, keeps names flat, and resolves changed Meta and registry Names together", async () => {
+  it("seeds a valid root State Bundle and keeps its configuration authoritative across ordinary ipab publication and registry writes", async () => {
     const initial = await swarmHeader(owner, url, true);
+    const bundle = await openBundle(CID.parse(initial.stateCid), {
+      resolveCid: (cid) => store.block.get(cid.toString()),
+    });
+    expect(bundle.schemaKey).toBe(swarmStateSchema.cid.toString());
+    expect(initial.snapshot.names.ipab).toBeUndefined();
     expect(await swarmMeta(owner, initial)).toEqual({
       templatePath: "ipab/template",
       registryPath: "ipab/registry",
@@ -648,6 +666,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     );
     const closure = await frozenPublicationClosure(store, initial.head.root);
     expect(closure).toEqual(expect.arrayContaining(seeded));
+    await pinNameSubscription(owner, initial.stateCid);
+    expect(vi.mocked(pinModule.pinCid).mock.lastCall?.[3]).toEqual(
+      expect.arrayContaining([initial.stateCid, ...seeded]),
+    );
     expect(await resolveTemplateSelector(owner, "node", url)).toBe(seeded[0]);
     const metaCid = await jsonBundle(store, swarmMetaType, {
       templatePath: "custom/templates",
@@ -655,7 +677,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     await publish(owner, seeded[0]!, {
       swarm: url,
-      name: "custom/templates/node",
+      name: "ipab/template/custom/node",
       snapshot: true,
     });
     const schemaCid = (
@@ -669,14 +691,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(
       await publish(owner, appCid, {
         swarm: url,
-        name: `custom/apps/${schemaCid}`,
+        name: `ipab/registry/${schemaCid}`,
       }),
     ).toBe(appCid);
     expect(
       await publish(owner, metaCid, {
         swarm: url,
         name: "ipab",
-        expect: initial.snapshot.names.ipab!.toString(),
       }),
     ).toBe(metaCid);
     expect(await resolveTemplateSelector(owner, "node", url)).toBe(seeded[0]);
@@ -691,6 +712,17 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       seeded[0],
     );
     expect(next.snapshot.registrations).toBeUndefined();
+    expect(ports.provide.mock.lastCall?.[1]).toEqual(
+      expect.arrayContaining([metaCid, ...seeded]),
+    );
+    expect(await swarmMeta(owner, next)).toEqual(
+      initial.snapshot.stateBundle!.meta,
+    );
+    expect(next.snapshot.stateBundle!.cid).toBe(next.stateCid);
+    await removeSwarmAssociation(owner, url, schemaCid);
+    expect(await swarmMeta(owner, await swarmHeader(owner, url, true))).toEqual(
+      initial.snapshot.stateBundle!.meta,
+    );
   });
   it("manages nested templates with Artifact targets, exact conflicts and Name-only removal retaining history", async () => {
     const initial = await swarmHeader(owner, url, true);
@@ -708,7 +740,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(
       (await swarmTemplates(owner, url)).map((item) => item.selector),
     ).toContain("team/node");
-    expect(await swarmTemplates(owner, url, "team/node")).toEqual([item]);
+    expect(await swarmTemplates(owner, url, "team/node")).toEqual([
+      { ...item, metaCid: (await swarmHeader(owner, url)).stateCid },
+    ]);
     await expect(
       setSwarmTemplate(owner, url, "team/node", content),
     ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
@@ -757,14 +791,16 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it("reads custom template paths and Names from a coherent cached snapshot, refreshing missing and forced reads", async () => {
     await joined();
     const original = (await swarmTemplates(member, url, "node"))[0]!;
-    const meta = await jsonBundle(store, swarmMetaType, {
-      templatePath: "custom/templates",
-      registryPath: "custom/apps",
-    });
-    await publish(owner, meta, {
-      swarm: url,
-      name: "ipab",
-      expect: original.metaCid,
+    const initial = await swarmHeader(owner, url, true);
+    await changeState({
+      ...initial.snapshot,
+      stateBundle: {
+        cid: initial.stateCid,
+        meta: {
+          templatePath: "custom/templates",
+          registryPath: "custom/apps",
+        },
+      },
     });
     const custom = await setSwarmTemplate(
       owner,
@@ -782,7 +818,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(member.fetch).not.toHaveBeenCalled();
     member.fetch = fetcher;
     member.forceRefresh = true;
-    expect((await swarmTemplates(member, url, "node"))[0]).toEqual(custom);
+    expect((await swarmTemplates(member, url, "node"))[0]).toEqual({
+      ...custom,
+      metaCid: (await swarmHeader(member, url)).stateCid,
+    });
     member.forceRefresh = false;
     const nested = await setSwarmTemplate(
       owner,
@@ -790,7 +829,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       "team/node",
       original.templateCid,
     );
-    expect((await swarmTemplates(member, url, "team/node"))[0]).toEqual(nested);
+    expect((await swarmTemplates(member, url, "team/node"))[0]).toEqual({
+      ...nested,
+      metaCid: (await swarmHeader(member, url)).stateCid,
+    });
     expect(
       (await swarmTemplates(member, url)).every((item) =>
         item.name.startsWith("custom/templates/"),
@@ -830,14 +872,16 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     "conflicts instead of writing to an obsolete Meta path when HEAD changes during %s",
     async (operation) => {
       const original = (await swarmTemplates(owner, url, "node"))[0]!;
-      const meta = await jsonBundle(store, swarmMetaType, {
-        templatePath: "moved/templates",
-        registryPath: "ipab/registry",
-      });
       const initial = await swarmHeader(owner, url, true);
       const state = await writeSnapshot(store, {
         ...initial.snapshot,
-        names: { ...initial.snapshot.names, ipab: CID.parse(meta) },
+        stateBundle: {
+          cid: initial.stateCid,
+          meta: {
+            templatePath: "moved/templates",
+            registryPath: "ipab/registry",
+          },
+        },
       });
       const bytes = dagCbor.encode({
         v: 1,
@@ -938,6 +982,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   );
   it("rejects invalid Meta without breaking ordinary publication or content resolution", async () => {
     const initial = await swarmHeader(owner, url, true);
+    await changeState({ v: 2, names: initial.snapshot.names });
     const wrong = await jsonBundle(
       store,
       { contentType: "application/json" },
@@ -946,7 +991,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await publish(owner, wrong, {
       swarm: url,
       name: "ipab",
-      expect: initial.snapshot.names.ipab!.toString(),
     });
     await expect(resolveTemplateSelector(owner, "node", url)).rejects.toThrow(
       "Invalid Swarm Meta",
@@ -1106,19 +1150,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const original = warm.snapshot.names["ipab/template/node"]!.toString();
     const replacement =
       warm.snapshot.names["ipab/template/web-app"]!.toString();
-    const nextMeta = await jsonBundle(store, swarmMetaType, {
-      templatePath: "custom",
-      registryPath: "custom-registry",
-    });
     await publish(owner, replacement, {
       swarm: url,
       name: "custom/node",
       snapshot: true,
     });
-    await publish(owner, nextMeta, {
-      swarm: url,
-      name: "ipab",
-      expect: warm.snapshot.names.ipab!.toString(),
+    const before = await swarmHeader(owner, url, true);
+    await changeState({
+      ...before.snapshot,
+      stateBundle: {
+        cid: before.stateCid,
+        meta: { templatePath: "custom", registryPath: "custom-registry" },
+      },
     });
     expect(await resolveTemplateSelector(member, "node", url)).toBe(original);
     member.forceRefresh = true;
@@ -1130,7 +1173,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       await encodeSchema({ contentType: "application/json" })
     ).cid.toString();
     const stateCid = await writeSnapshot(store, {
-      ...latest.snapshot,
+      v: 2,
+      names: latest.snapshot.names,
       registrations: {
         [schemaCid]: { appCid: CID.parse(original), argv: ["--cid", "%"] },
       },
@@ -1193,7 +1237,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       );
       expect(
         Object.keys((await swarmHeader(owner, resumed, true)).snapshot.names),
-      ).toHaveLength(5);
+      ).toHaveLength(4);
+      const restored = await swarmHeader(owner, resumed, true);
+      expect(restored.snapshot.stateBundle!.cid).toBe(restored.stateCid);
+      expect(await swarmMeta(owner, restored)).toEqual({
+        templatePath: "ipab/template",
+        registryPath: "ipab/registry",
+      });
     } finally {
       seeds.mockRestore();
     }
@@ -1240,7 +1290,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const header = await sharedSwarmStatus(owner, url);
     expect(header.config.name).toBe("Organization");
     expect(Object.keys(header.snapshot.names).sort()).toEqual([
-      "ipab",
       "ipab/template/bundle-viewer",
       "ipab/template/check",
       "ipab/template/node",
@@ -1257,20 +1306,35 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(ports.start).not.toHaveBeenCalled();
     expect(owner.node).toBeUndefined();
   });
-  it("connects a registered Swarm only on a missing State block and reports the extra work", async () => {
-    const diagnostic = vi.fn<(text: string) => void>();
-    owner.diagnostic = diagnostic;
-    ports.start.mockClear();
-    vi.spyOn(store.block, "get").mockRejectedValueOnce(
-      new ContentError("missing_block", "missing State"),
-    );
-    const header = await sharedSwarmStatus(owner, url);
-    expect(header.snapshot.v).toBe(2);
-    expect(ports.start).toHaveBeenCalledOnce();
-    expect(diagnostic).toHaveBeenCalledWith(
-      "Shared State is missing locally; connecting the registered Swarm content source.",
-    );
-  });
+  it.each(["publication", "bundle"] as const)(
+    "connects a registered Swarm only on a missing State %s block and reports the extra work",
+    async (location) => {
+      const diagnostic = vi.fn<(text: string) => void>();
+      owner.diagnostic = diagnostic;
+      const initial = await swarmHeader(owner, url, true);
+      ports.start.mockClear();
+      const original = store.block.get.bind(store.block);
+      let missing = true;
+      vi.spyOn(store.block, "get").mockImplementation((cid) => {
+        if (
+          missing &&
+          cid === (location === "bundle" ? initial.stateCid : initial.head.root)
+        ) {
+          missing = false;
+          return Promise.reject(
+            new ContentError("missing_block", "missing State"),
+          );
+        }
+        return original(cid);
+      });
+      const header = await sharedSwarmStatus(owner, url);
+      expect(header.snapshot.v).toBe(2);
+      expect(ports.start).toHaveBeenCalledOnce();
+      expect(diagnostic).toHaveBeenCalledWith(
+        "Shared State is missing locally; connecting the registered Swarm content source.",
+      );
+    },
+  );
   it.each([
     new ContentError("capacity_exceeded", "oversized State"),
     new Error("corrupt block"),

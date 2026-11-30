@@ -464,7 +464,8 @@ ipab init custom-app --template ipab://work/templates/custom --param enabled=tru
 ```
 
 模板是 **Content Bundle 数据**，不是可执行 App Bundle。`node` 是默认短选择器，
-通过所选 Swarm 的准确类型 Meta Name `ipab` 声明的 templatePath 解析。
+通过所选 Swarm 根 State Bundle entry 声明的 templatePath 解析；
+旧 v2/v3/v4 State 仍使用准确类型 Meta Name `ipab`，不隐式迁移。
 创建 Swarm 的首个 HEAD 包含全部四个仓库默认模板，包内 CAR 仅用于初始化，
 不是运行时 builtin lookup 或 fallback。目录、自足单根 CAR、可用准确 CID
 无需 Swarm；IPAB URI 沿用显式域优先规则。

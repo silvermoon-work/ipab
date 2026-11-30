@@ -19,6 +19,24 @@ export interface SwarmMeta {
   templatePath: string;
   registryPath: string;
 }
+export const swarmStateType: BundleType = {
+  contentType: "application/json",
+  schema: {
+    type: "object",
+    required: ["v", "templatePath", "registryPath", "names"],
+    properties: {
+      v: { const: 5 },
+      templatePath: { type: "string", minLength: 1, maxLength: 196 },
+      registryPath: { type: "string", minLength: 1, maxLength: 196 },
+      names: {
+        type: "object",
+        additionalProperties: { type: "string" },
+      },
+    },
+    additionalProperties: false,
+  },
+};
+export const swarmStateSchema = await encodeSchema(swarmStateType);
 export function parseSwarmMeta(value: unknown): SwarmMeta {
   const data = object(value, "Swarm Meta");
   if (

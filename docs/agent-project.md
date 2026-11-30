@@ -7,11 +7,19 @@
 关联数量及 TYPE CID／APP CID，空列表提示 register set；JSON 形状不变。
 `register set/remove` 的多 Swarm 写入与部分失败语义保持不变。
 
-2026-11-30 Meta／模板／Registry 重设计优先于下文旧内置模板和双索引记录：
-固定 Name `ipab` 直接指向准确类型 Swarm Meta Bundle，JSON 仅声明当前域普通
-Name 前缀 templatePath、registryPath，初值 ipab/template、ipab/registry。
+2026-11-30 Root State Bundle 优先于旧 Meta Name 与下文旧内置模板和双索引记录：
+新建 State 根本身是普通有效 UnixFS Content Bundle，准确类型 JSON entry
+为 v:5、templatePath、registryPath、names（扁平 Name 到准确 canonical
+CID 字符串）。
+前缀初值 ipab/template、ipab/registry；配置与 Names 在同一验证快照中，
+所有 Names CAS 写入保留根配置，普通用户 Name ipab 不覆盖根配置。
+不新增 viewer App、CLI 命令或外层授权／HEAD／publication 协议。
+JSON CID 字符串无原生 DAG link，seed／排除成员恢复闭包显式收集 Name、
+Artifact 历史和 App source；普通发布显式保留／提供各历史 State Name targets，
+保持旧原生 Names links 语义及当前 Artifact payload 仅由普通 CID pin 保护的约定。
+直接 pin State Bundle 包含当前 Name 依赖闭包。
 Names 是扁平路径，ipab 不阻挡 ipab/template/node；禁止外域 URI 与递归 Meta。
-新建首个 HEAD 包含 Meta 和 node/web-app/check/bundle-viewer 全部模板；
+新建首个 HEAD 包含根配置和 node/web-app/check/bundle-viewer 全部模板；
 持久 creation journal 在分配远程 HEAD 前保存自足 seed CAR／root，重试不随
 CLI 资源改变，完整保留与提供成功才返回。包内模板 CAR 仅是创建 seed，
 不再有 builtin:template.* pin、运行时快捷分支或离线默认 fallback；
@@ -23,7 +31,8 @@ register 是同一 Names CAS publication 的便利读写，Open 同一验证快�
 与映射，准确 supportedSchemas 验证后固定仅传内容 CID，拒绝旧自定义 argv。
 App／Meta 的普通 publish 写直接 link，其他发布保持 Artifact；
 --expect 可核对旧直接 CID 或 Artifact CID，--snapshot 仍初始-only。
-新 Names-only State v4；旧 v2/v3 内容与完整历史可读，非空旧共享 registrations
+旧 v2/v3/v4 内容与完整历史可读；旧 State 普通写入保持 v3／v4，不隐式转换，
+仅这些旧 State 从固定 Name ipab 读取准确类型 Meta。非空旧共享 registrations
 只原样保留恢复，绝不作为索引回退，并明确阻止依赖 registry 的操作；
 安全迁移为明确新建 Swarm、审查并重登记预期关联，不转换／覆盖旧数据。
 普通读写不依赖 Meta；已有 Names-only Swarm 可显式发布准确 Meta／模板。

@@ -282,14 +282,17 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 共享写入需要 HEAD 写权限；多个 Swarm 逐个提交，不保证跨 Swarm 原子性，
 失败会报告已完成的目标。App 仍拥有当前用户权限，注册不代表安全运行保证。
 
-新 Swarm 的首个 HEAD 已包含固定 Name `ipab` 指向的准确类型 Meta Bundle，
-声明 `templatePath: ipab/template` 和 `registryPath: ipab/registry`。
+新 Swarm 的 State CID 本身是可用普通 Bundle 工具打开的 UnixFS Content Bundle，
+其准确类型 JSON entry 同时保存扁平 Names 与
+`templatePath: ipab/template`、`registryPath: ipab/registry` 根配置，
+不需要特殊 Name `ipab`；同名用户内容不会覆盖根配置。
 四个默认模板 node、web-app、check、bundle-viewer 都是该 Swarm 内的普通 Bundle，
 `init`
 的短选择器（默认 node）通过 Meta 解析；显式目录／CAR／可用 CID 仍支持离线。
 注册表只是 `${registryPath}/${exactTypeCid}` 到准确 App CID 的 Names 映射，
 与 Meta 使用同一已验证 HEAD，不存在平行注册索引或 builtin 模板回退。
-升级不改写已有 Swarm；缺失／无效 Meta 对依赖操作明确报错，旧共享注册表
+升级不改写已有 Swarm；旧 v2/v3/v4 State 仍只按原 typed Meta Name 解析，
+缺失／无效 Meta 对依赖操作明确报错，旧共享注册表
 仅为恢复保留，不再参与 Open。迁移与完整 Meta 类型见
 [Swarm Meta](docs/swarm-meta.md)。
 

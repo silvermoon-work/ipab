@@ -21,6 +21,7 @@ describe(
         expect(frozen.status).toBe("fulfilled");
         const final = await w.reader.read(w.scope.id, w.variable.id);
         expect(frozen).toMatchObject({ status: "fulfilled", value: final });
+        expect(final).not.toHaveProperty("status");
         if (written.status === "fulfilled")
           expect(final.cid).toBe(written.value.cid);
         else expect(written.reason).toMatchObject({ status: 423 });

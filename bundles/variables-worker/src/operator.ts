@@ -215,5 +215,9 @@ export async function runOperator(
         await client.freeze(required("scope"), required("id"), key),
       ),
     );
-  else await client.delete(required("scope"), required("id"), key);
+  else {
+    const id = required("id");
+    await client.delete(required("scope"), id, key);
+    print(JSON.stringify({ deleted: [id] }));
+  }
 }

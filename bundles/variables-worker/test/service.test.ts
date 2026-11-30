@@ -82,6 +82,30 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
       (await w.service.fetch(`${SERVICE}/v1/pointers/${w.variable.id}`)).status,
     ).toBe(404);
   });
+  it("returns raw values with ETag, hides lifecycle on reads, and keeps Owner-only member records outside member certificates", async () => {
+    const w = await scopeWorld();
+    const value = {
+      value: "application data",
+      cid: "application field",
+      status: "application field",
+    };
+    const member = await w.client.create(w.scope.id, value, uniqueId());
+    const endpoint = `${SERVICE}/v1/${w.scope.id}/${member.id}`;
+    const response = await w.service.fetch(endpoint);
+    expect(await response.json()).toEqual(value);
+    expect(response.headers.get("etag")).toBe(`"${await valueCid(value)}"`);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    await expect(
+      w.memberClient.write(w.scope.id, member.id, {}, member.cid, uniqueId()),
+    ).rejects.toMatchObject({ status: 403 });
+    await w.client.freeze(w.scope.id, member.id, uniqueId());
+    const frozen = await w.service.fetch(endpoint);
+    expect(await frozen.json()).toEqual(value);
+    expect(frozen.headers.get("etag")).toBe(response.headers.get("etag"));
+    await expect(
+      w.client.write(w.scope.id, member.id, {}, member.cid, uniqueId()),
+    ).rejects.toMatchObject({ status: 423 });
+  });
   it("allows subject possession for exact HEAD and profile IDs, not other resources or management", async () => {
     const w = await scopeWorld();
     const written = await w.memberClient.write(
@@ -223,6 +247,7 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
       value: w.variable.value,
       cid: w.variable.cid,
     });
+    expect(final).not.toHaveProperty("status");
     expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual(final);
     await expect(
       w.client.write(w.scope.id, w.variable.id, {}, final.cid, uniqueId()),

@@ -9,6 +9,7 @@ import {
   lstat,
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import * as dagCbor from "@ipld/dag-cbor";
 import { basename, join, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
@@ -17,12 +18,15 @@ import { appSchema } from "../src/app-definition.js";
 import {
   generateKeyPair,
   signEd25519,
+  importPrivateKeyPkcs8,
   type KeyPair,
 } from "@ipab/bundle/pointer/crypto";
 import {
   uniqueId,
   uniqueResourceId,
   valueCid,
+  ScopeClient,
+  issueScopeCertificate,
   type Variable,
 } from "@ipab/bundle/pointer/scope";
 import type * as IdentityModule from "../src/identity.js";
@@ -32,6 +36,7 @@ import type * as StateModule from "../src/state.js";
 import type { Identity } from "../src/identity.js";
 import type { KuboNode } from "../src/kubo.js";
 import { State } from "../src/state.js";
+import { encryptionIdentity, sealApproval } from "../src/swarm-envelope.js";
 import { getBundle } from "../src/get.js";
 import {
   addSwarm,
@@ -268,7 +273,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
           status: 201,
           headers: {
             etag: `"${resource.cid}"`,
-            location: `/v1/${parts[1]!}/${id}`,
+            location: `/v1/${parts[1]}/${id}`,
           },
         });
       }
@@ -298,16 +303,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         resource.value = data.value;
         resource.cid = await valueCid(data.value);
       } else if (request.method === "POST") resource.status = "frozen";
-      else if (request.method === "DELETE") {
-        resource.status = "deleted";
-        return new Response(null, {
-          status: 204,
-          headers: { etag: `"${resource.cid}"` },
-        });
-      }
-      return Response.json(resource.value, {
-        headers: { etag: `"${resource.cid}"` },
-      });
+      else if (request.method === "DELETE") resource.status = "deleted";
+      return request.method === "DELETE"
+        ? new Response(null, { status: 204 })
+        : Response.json(resource.value, {
+            headers: { etag: `"${resource.cid}"` },
+          });
     };
     const context = async (name: string): Promise<SwarmContext> => {
       const stateDir = join(root, name);
@@ -385,44 +386,233 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await swarmHeader(member, url, true);
     return path;
   }
-  const config = () => {
+  const config = (): Resource => {
     const resource = variables.get(configId)!;
     const value = resource.value as Record<string, unknown>;
-    if (value.v !== 2) return resource;
-    const members = (value.members as { memberId: string }[]).map((entry) => ({
-      ...(variables.get(entry.memberId)!.value as Record<string, unknown>),
-      memberId: entry.memberId,
-    }));
-    return { ...resource, value: { ...value, members } };
+    if (value.v !== 2 || !Array.isArray(value.members)) return resource;
+    return {
+      ...resource,
+      value: {
+        ...value,
+        members: value.members.map((raw: unknown) => {
+          const entry = raw as { publicKey: string; memberId: string };
+          return {
+            ...(variables.get(entry.memberId)!.value as Record<
+              string,
+              Variable["value"]
+            >),
+            memberId: entry.memberId,
+          };
+        }),
+      },
+    };
   };
   async function changeConfig(value: unknown) {
-    const data = value as Record<string, unknown>;
+    const data = structuredClone(value) as Record<string, unknown>;
     if (data.v === 2 && Array.isArray(data.members)) {
-      const members: unknown[] = [];
-      for (const raw of data.members as unknown[]) {
-        if (
-          raw &&
-          typeof raw === "object" &&
-          "encryptionKey" in raw &&
-          "memberId" in raw
-        ) {
-          const { memberId, ...member } = raw as Record<string, unknown>;
-          const id = String(memberId);
-          variables.set(id, {
-            id,
-            value: member as Variable["value"],
-            cid: await valueCid(member),
-            status: "writable",
-          });
-          members.push({ publicKey: member.publicKey, memberId });
-        } else members.push(raw);
+      const entries: { publicKey: unknown; memberId: unknown }[] = [];
+      for (const raw of data.members as Record<string, unknown>[]) {
+        const { memberId, ...member } = raw;
+        if (typeof memberId !== "string")
+          throw new Error("fixture member ID missing");
+        const record = variables.get(memberId)!;
+        record.value = member as Variable["value"];
+        record.cid = await valueCid(member);
+        entries.push({ publicKey: member.publicKey, memberId });
       }
-      value = { ...data, members };
+      data.members = entries;
     }
     const resource = variables.get(configId)!;
-    resource.value = value as Variable["value"];
-    resource.cid = await valueCid(value);
+    resource.value = data as Variable["value"];
+    resource.cid = await valueCid(data);
   }
+  it("fits 256 members with maximum organization text and bootstrap into 64 KiB and bounds member/profile reads", async () => {
+    const path = await request();
+    const original = config().value as Record<string, unknown>;
+    const identity = ports.identities.get("owner")!;
+    const scopeId = original.scopeId as string,
+      headId = original.headId as string;
+    const api = new ScopeClient({
+      service: "https://scope.example",
+      fetch: owner.fetch!,
+      signer: identity,
+    });
+    const entries = structuredClone(
+      (variables.get(configId)!.value as Record<string, unknown>).members,
+    ) as { publicKey: string; memberId: string }[];
+    const ownerPeer = ports.nodes.get(owner.stateDir)!.node.peerId;
+    const { peerId } =
+      await vi.importActual<typeof KuboModule>("../src/kubo.js");
+    for (let index = 0; index < 254; index++) {
+      const keys = await generateKeyPair();
+      const encryption = encryptionIdentity();
+      const profile = await api.create(
+        scopeId,
+        { name: "Member", addresses: [], updatedAt: new Date().toISOString() },
+        uniqueId(),
+      );
+      const requestId = uniqueId(),
+        nodePeer = peerId(keys.publicRaw);
+      const certificate = await issueScopeCertificate(
+        {
+          v: 1,
+          service: "https://scope.example",
+          scopeId,
+          subject: keys.publicRaw,
+          write: [headId, profile.id],
+        },
+        await importPrivateKeyPkcs8(identity.privateKey),
+      );
+      const approval = await sealApproval(
+        {
+          configUrl: url,
+          scopeId,
+          owner: identity.publicKey,
+          member: keys.publicRaw,
+          requestId,
+          peerId: nodePeer,
+          profileId: profile.id,
+          headId,
+          epoch: 1,
+          encryptionKey: encryption.publicKey,
+        },
+        { certificate, swarmKey: "1".repeat(64) },
+        identity,
+      );
+      const record = await api.create(
+        scopeId,
+        {
+          publicKey: keys.publicRaw,
+          encryptionKey: encryption.publicKey,
+          peerId: nodePeer,
+          profileId: profile.id,
+          requestId,
+          approval,
+        },
+        uniqueId(),
+      );
+      entries.push({ publicKey: keys.publicRaw, memberId: record.id });
+    }
+    const directory = {
+      ...original,
+      v: 2,
+      name: "名".repeat(256),
+      description: "述".repeat(2048),
+      bootstrap: Array.from(
+        { length: 64 },
+        () => `/ip4/192.168.1.254/tcp/65535/p2p/${ownerPeer}`,
+      ),
+      members: entries,
+    };
+    await api.write(
+      scopeId,
+      configId,
+      directory,
+      variables.get(configId)!.cid,
+      uniqueId(),
+    );
+    await approveMembership(owner, path);
+    const value = variables.get(configId)!.value as Record<string, unknown>;
+    expect((value.members as unknown[]).length).toBe(256);
+    expect(Buffer.byteLength(JSON.stringify(value))).toBeLessThanOrEqual(65536);
+    expect(dagCbor.encode(value).length).toBeLessThanOrEqual(65536);
+    await expect(valueCid(value)).resolves.toBe(variables.get(configId)!.cid);
+    let active = 0,
+      maximum = 0;
+    const fetcher = owner.fetch!;
+    owner.fetch = async (input, init) => {
+      active++;
+      maximum = Math.max(maximum, active);
+      try {
+        return await fetcher(input, init);
+      } finally {
+        active--;
+      }
+    };
+    expect((await swarmHeader(owner, url, true)).config.members.length).toBe(
+      256,
+    );
+    expect(maximum).toBeLessThanOrEqual(16);
+    const extraKeys = await generateKeyPair(),
+      extraNodeKey = await generateKeyPair();
+    const extraState = join(root, "extra");
+    await mkdir(extraState);
+    ports.identities.set("extra", {
+      publicKey: extraKeys.publicRaw,
+      privateKey: extraKeys.privatePkcs8,
+    });
+    ports.nodes.set(extraState, {
+      node: {
+        ...ports.nodes.get(member.stateDir)!.node,
+        repo: join(extraState, "repo"),
+        peerId: peerId(extraNodeKey.publicRaw),
+      },
+      key: extraNodeKey,
+    });
+    const extra: SwarmContext = {
+      ...member,
+      stateDir: extraState,
+      env: { HOME: "extra" },
+      state: new State(extraState),
+    };
+    delete extra.identity;
+    delete extra.node;
+    const extraPath = join(root, "extra-request.json");
+    const { keyId } = await import("@ipab/bundle/pointer/crypto");
+    await requestMembership(extra, url, {
+      ownerFingerprint: await keyId(identity.publicKey),
+      output: extraPath,
+    });
+    await expect(approveMembership(owner, extraPath)).rejects.toThrow(
+      "member limit is 256",
+    );
+    expect(
+      (
+        (variables.get(configId)!.value as Record<string, unknown>)
+          .members as unknown[]
+      ).length,
+    ).toBe(256);
+    const overflow = {
+      ...value,
+      members: [
+        ...(value.members as unknown[]),
+        {
+          publicKey: (await generateKeyPair()).publicRaw,
+          memberId: uniqueResourceId(),
+        },
+      ],
+    };
+    await api.write(
+      scopeId,
+      configId,
+      overflow,
+      variables.get(configId)!.cid,
+      uniqueId(),
+    );
+    await expect(sharedSwarmStatus(owner, url)).rejects.toThrow(
+      "member directory",
+    );
+  }, 20000);
+  it("upgrades an existing inline Config during approval without replacing its stable URL or HEAD", async () => {
+    const previous = config().value as Record<string, unknown>;
+    const members = (previous.members as Record<string, unknown>[]).map(
+      (member) => {
+        const value = { ...member };
+        delete value.memberId;
+        return value;
+      },
+    );
+    await changeConfig({ ...previous, v: 1, members });
+    const path = await request();
+    await approveMembership(owner, path);
+    const value = variables.get(configId)!.value as Record<string, unknown>;
+    expect(value.v).toBe(2);
+    expect(value.headId).toBe(previous.headId);
+    expect((value.members as unknown[]).length).toBe(2);
+    expect((await swarmHeader(member, url, true)).config.members.length).toBe(
+      2,
+    );
+  });
   it("shares exact associations with members, preserves Names during CAS retries, and retains registered App sources through removal", async () => {
     await joined();
     const type = {

@@ -199,7 +199,14 @@ IPv4 or change address-family preferences. A signed write is sent once: after a
 lost response the result is unknown. Inspect the resource or use the operation's
 existing recovery flow; do not generate a new intent or replay its signature.
 
-Values return `{value,cid,status}`. `If-Match: "VALUE_CID"` is the only write
+Successful Variable GET, PUT, allocation and freeze responses return the value
+directly as the JSON body, with `ETag: "VALUE_CID"` in the response headers.
+Allocation also returns `Location: /v1/SCOPE/VARIABLE`; deletion returns
+HTTP 204. Lifecycle is not included in read responses: frozen values remain
+readable, but writes fail with HTTP 423; deleted resources return HTTP 410. JSON
+fields named `value`, `cid` or `status` inside application data are not
+unwrapped. The client verifies ETag against the canonical value CID and retains
+`{value,cid}` internally for CAS. `If-Match: "VALUE_CID"` is the only write
 precondition. The server computes canonical CIDv1 / DAG-CBOR / SHA-256 itself;
 A→B→A permits a writer holding old A to write C. There is no history revision.
 State-changing proofs use `Ed25519 SIGNATURE`, `x-ipab-subject`,
@@ -240,20 +247,63 @@ allocate a replacement or overwrite later configuration.
 
 ## Configuration, publication and crypto
 
-Public configuration contains version, immutable Scope/Owner binding,
-name/description, current HEAD ID, epoch, bootstrap addresses and each member's
-signing public key, distinct X25519 encryption key, PeerID, profile ID, Request
-ID and encrypted approval. Public profile is `{name,addresses,updatedAt}`. An
-organization has at most 16 members; each profile has at most 16 addresses. HEAD
-value is `{root:PUBLICATION_CID}`; publication links a DAG-CBOR State and
-optional previous publication. State v2 contains CID-linked Names and optional
-`registrations`: exact type CID keys map to `{appCid:CID-link,argv:string[]}`.
-Names-only v2 remains valid with an empty registry. State has no organization
-metadata, profiles or node addresses. Registry changes share the same HEAD CAS,
+Config v2 contains immutable Scope/Owner binding, name/description, current HEAD
+ID, epoch, bootstrap addresses and a compact `members:[{publicKey,memberId}]`
+directory. Each Member Variable holds
+`{publicKey,encryptionKey,peerId,profileId,requestId,approval}`, is publicly
+readable over HTTPS before private-network activation, and is writable only by
+Owner (member certificates do not grant its ID). Public Profile remains
+`{name,addresses,updatedAt}` with only that member's Profile ID granted to them.
+An organization has at most 256 members including Owner; each profile has at
+most 16 addresses. A normal N-member Swarm has 2N+2 live Variables: Config,
+HEAD, N Member records and N Profiles. Member/Profile reads run in batches of at
+most 16 and await in-flight batch completion on failure.
+
+Using real certificates and encrypted approval envelopes, 256 inline members
+require about 398 KiB compact JSON (a short service URL, empty description and
+no bootstrap). Moving only approvals still leaves about 73 KiB. The compact
+directory requires about 23 KiB; individual Member records are about 1.6 KiB.
+Tests enforce both 64 KiB encodings at 256 members with maximum Unicode
+organization text and 64 bootstrap addresses. The limit is not raised.
+
+New Swarms use Config v2. Existing inline Config v1 remains readable; an Owner
+approval or member-removal publication upgrades its members into separate
+records using journaled allocation. New approval/epoch records are created
+before publishing the directory, so readers do not combine a new approval with
+an old Config generation. Interrupted allocation reuses the same saved payload
+and operation key. Removed/replaced Member records from a membership rotation
+are frozen/deleted after the new configuration and network are confirmed. The
+existing 4096-Variable lifetime allocation limit still applies:
+generation-specific records consume it even after deletion, especially with
+large membership rotations.
+
+HEAD value is `{root:PUBLICATION_CID}`; publication links a DAG-CBOR State and
+optional previous publication. State v3 is the small
+`{v:3,names:CID-link,registrations:CID-link}` root. The Names block maps names
+to CID links; the registry block maps exact type CID keys to
+`{appCid:CID-link,argv:string[]}`. Changing one index preserves the other root
+CID. Existing inline State v2 remains readable, including names-only snapshots,
+and subsequent publications write v3. State has no organization metadata,
+profiles or node addresses. Registry changes share the same HEAD CAS,
 publication history and content retention as Names; member removal also
 preserves registered App/source dependencies from every historical publication.
 Artifact Bundles retain their exact Bundle type and optional previous Artifact
-link.
+link. This is a first semantic split, not a sharded/lazy index: the current
+reader still loads both roots and caches the hydrated snapshot. Publication
+history, CAR memory budgets and single-index block limits remain unchanged.
+
+Verified State also feeds a versioned, account/configuration-URL-scoped SQLite
+query projection for Names and shared registrations. Its checkpoint binds the
+actual State CID and selected HEAD/membership provenance; unchanged State reuses
+mapping rows, while changed State replaces mappings and checkpoint atomically.
+Reads retain existing cache freshness and verification rules, and publication
+writes still read fresh shared State with HEAD CAS. See
+[the local query implementation](mvp-implementation.md#swarm-registry-and-header-cache).
+
+The raw-value/ETag HTTP format requires a coordinated client/Worker upgrade; the
+CLI rejects old envelope responses or missing/mismatched ETags, rather than
+silently accepting a different wire contract. No Worker deployment occurs
+automatically.
 
 Request has independent account and node possession signatures. Kubo's new
 Ed25519 node identity signs its account-bound Request; the account signs the
@@ -302,10 +352,11 @@ closure on the old network, records its exact roots, and provides/pins those
 same roots after switching networks. It rotates PSK and remaining packages,
 freezes/deletes the leaving profile, CAS-publishes configuration at the
 unchanged URL, switches the managed Owner node, provides the captured final DAG
-to the new network and deletes old HEAD. Interrupted operations visibly require
-`swarm resume`; no step unfreezes old HEAD. Do not abandon a failed transition
-by creating another organization or editing progress files. Successful
-pre-freeze writes are included regardless of content creation time.
+to the new network, deletes old HEAD and retires replaced Member records.
+Interrupted operations visibly require `swarm resume`; no step unfreezes old
+HEAD. Do not abandon a failed transition by creating another organization or
+editing progress files. Successful pre-freeze writes are included regardless of
+content creation time.
 
 Approval history only warns about repeated Requests. An exact
 completed-operation retry returns its prior result with a warning, without

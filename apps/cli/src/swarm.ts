@@ -458,8 +458,14 @@ async function createMemberRecord(
   member: Member,
   key: string,
 ): Promise<Member> {
-  const value = { ...member };
-  delete value.memberId;
+  const value = {
+    publicKey: member.publicKey,
+    encryptionKey: member.encryptionKey,
+    peerId: member.peerId,
+    profileId: member.profileId,
+    requestId: member.requestId,
+    approval: member.approval,
+  };
   const created = await api.create(scopeId, value, key);
   return { ...value, memberId: created.id };
 }
@@ -1791,6 +1797,7 @@ export async function approveMembership(
       };
       const config = {
         ...fetched.config,
+        v: 2 as const,
         members: fetched.config.members.filter(
           (m) => m.publicKey !== request.member,
         ),
@@ -1822,20 +1829,19 @@ export async function approveMembership(
       await save();
     }
     if (operation.value.v === 2) {
-      const member = operation.value.members.find(
-        (item) => item.publicKey === request.member,
-      )!;
-      if (!member.memberId) {
-        Object.assign(
-          member,
-          await createMemberRecord(
-            api,
-            c.scopeId,
+      for (const member of operation.value.members) {
+        if (!member.memberId) {
+          Object.assign(
             member,
-            `${operation.operation}.member`,
-          ),
-        );
-        await save();
+            await createMemberRecord(
+              api,
+              c.scopeId,
+              member,
+              `${operation.operation}.${member.publicKey}.member`,
+            ),
+          );
+          await save();
+        }
       }
     }
     const observed = await api.read(c.scopeId, c.configId);
@@ -2039,6 +2045,7 @@ export async function resumeRemoval(
       if (!record.nextConfig) {
         const config = {
           ...record.oldConfig,
+          v: 2 as const,
           headId: record.newHeadId,
           epoch: record.oldConfig.epoch + 1,
           members: structuredClone(
@@ -2070,7 +2077,7 @@ export async function resumeRemoval(
             { certificate, swarmKey: record.newKey },
             identity,
           );
-          if (config.v === 2) delete member.memberId;
+          delete member.memberId;
         }
         record.nextConfig = config;
         await save();

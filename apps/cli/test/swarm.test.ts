@@ -328,6 +328,41 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         names: { "apps/hello": target },
       });
       const root = await block({ v: 1, state: CID.parse(state) });
+      const firstState = dagCbor.decode<{
+        v: number;
+        names: CID;
+        registrations: CID;
+      }>(await store.block.get(state));
+      expect(firstState.v).toBe(3);
+      const registrationChanged = await writeSnapshot(store, {
+        v: 2,
+        names: { "apps/hello": target },
+        registrations: {
+          [appSchemaCid.toString()]: { appCid: target, argv: ["%"] },
+        },
+      });
+      const secondState = dagCbor.decode<{ names: CID; registrations: CID }>(
+        await store.block.get(registrationChanged),
+      );
+      expect(secondState.names.equals(firstState.names)).toBe(true);
+      expect(secondState.registrations.equals(firstState.registrations)).toBe(
+        false,
+      );
+      const nameChanged = await writeSnapshot(store, {
+        v: 2,
+        names: { "apps/other": target },
+        registrations: {
+          [appSchemaCid.toString()]: { appCid: target, argv: ["%"] },
+        },
+      });
+      const thirdState = dagCbor.decode<{
+        names: CID;
+        registrations: CID;
+      }>(await store.block.get(nameChanged));
+      expect(thirdState.names.equals(secondState.names)).toBe(false);
+      expect(thirdState.registrations.equals(secondState.registrations)).toBe(
+        true,
+      );
       expect(
         (await readSnapshot(store, root.toString())).names[
           "apps/hello"

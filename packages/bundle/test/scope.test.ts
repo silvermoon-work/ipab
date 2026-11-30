@@ -29,6 +29,23 @@ describe("Scope transport budgets", { tags: ["mock"] }, () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
+  it.each([undefined, '"not-the-value-cid"'])(
+    "rejects a missing or mismatched Variable ETag (%s) without retrying",
+    async (etag) => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json(
+          { value: "user field", status: "user field" },
+          {
+            headers: etag ? { etag } : {},
+          },
+        ),
+      );
+      await expect(
+        new ScopeClient({ service, fetch: fetcher }).read(scope, id),
+      ).rejects.toThrow("ETag");
+      expect(fetcher).toHaveBeenCalledOnce();
+    },
+  );
 
   it("recovers a public read from a nested timeout without changing the target or sending credentials", async () => {
     const cid = await valueCid("ok");

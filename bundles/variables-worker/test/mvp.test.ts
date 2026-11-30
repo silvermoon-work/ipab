@@ -815,25 +815,30 @@ test(
         expect(await storeHasBlock("a", cid)).toBe(false);
       }
       const before = JSON.parse(await (await fetch(url)).text()) as {
-        value: {
-          headId: string;
-          scopeId: string;
-          members: { publicKey: string; profileId: string }[];
-        };
+        headId: string;
+        scopeId: string;
+        members: { publicKey: string; memberId: string }[];
       };
       rejectHeadAllocation = true;
       const request = JSON.parse(exactRequest) as { member: string };
+      const departedMemberId = before.members.find(
+        (member) => member.publicKey === request.member,
+      )!.memberId;
+      const departedMember = JSON.parse(
+        await (
+          await fetch(`${origin}/v1/${before.scopeId}/${departedMemberId}`)
+        ).text(),
+      ) as { profileId: string };
       await cli(
         "a",
         ["--swarm", "work", "swarm", "exclude", request.member, "--yes"],
         1,
       );
-      const oldHeadUrl = `${origin}/v1/${before.value.scopeId}/${before.value.headId}`;
+      const oldHeadUrl = `${origin}/v1/${before.scopeId}/${before.headId}`;
       const frozen = JSON.parse(await (await fetch(oldHeadUrl)).text()) as {
-        status: string;
-        value: { root: string };
+        root: string;
       };
-      expect(frozen.status).toBe("frozen");
+      expect(frozen).not.toHaveProperty("status");
       console.log("Old HEAD frozen; allocation interruption persisted.");
       rejectHeadAllocation = false;
       await cli("a", ["swarm", "resume", "work"]);
@@ -842,16 +847,20 @@ test(
         await cli("a", ["swarm", "status", "work"]),
       );
       expect(final.epoch).toBe(2);
-      expect(final.root).toBe(frozen.value.root);
+      expect(final.root).toBe(frozen.root);
       console.log(
         "Owner resume reached epoch 2 with identical final publication.",
       );
-      const departedProfile = before.value.members.find(
-        (member) => member.publicKey === request.member,
-      )!.profileId;
       expect(
-        (await fetch(`${origin}/v1/${before.value.scopeId}/${departedProfile}`))
+        (await fetch(`${origin}/v1/${before.scopeId}/${departedMemberId}`))
           .status,
+      ).toBe(410);
+      expect(
+        (
+          await fetch(
+            `${origin}/v1/${before.scopeId}/${departedMember.profileId}`,
+          )
+        ).status,
       ).toBe(410);
       const finalDirectory = join(homes.a, "final-before-freeze");
       await cli("a", [

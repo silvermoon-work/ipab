@@ -209,6 +209,13 @@ fallback。共享关联也保存准确 App CID；App 更新后须显式替换关
 共享写入需要 HEAD 写权限；多个 Swarm 逐个提交，不保证跨 Swarm 原子性，
 失败会报告已完成的目标。App 仍拥有当前用户权限，注册不代表安全运行保证。
 
+当前源码还将 State 拆为独立 Names／registrations 两个 CID roots，并通过
+Config 成员目录与 Owner 管理的 Member Variables 支持 256 位成员（含 Owner）；
+成员本人可写的 Profile 保持独立。Variable HTTP 正文直接返回 value，
+内容 CID 放入 ETag，CAS 仍使用 If-Match。此协议变更尚未发布或部署，
+需要 CLI 与 Variables Worker 配套升级；数据结构与容量边界见
+[Onboarding](docs/onboarding.md#configuration-publication-and-crypto)。
+
 ### 管理内容与历史
 
 ```sh

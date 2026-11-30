@@ -63,6 +63,13 @@ Owner uses `swarm update` for organization information and `swarm exclude` /
 their own public profile using `swarm profile`. HEAD uses content-CID CAS, not a
 history revision.
 
+Current-source protocol updates (not in rc.5) keep Variable JSON bodies raw and
+use content-CID ETags for CAS. Config v2 supports 256 members through compact
+Member Variable references; Owner-only Member records and member-writable
+Profiles remain separate. State v3 links independent Names and registrations
+roots. Existing inline Config/State can be read, but the HTTP client and Worker
+must be upgraded together. See [the protocol](../../docs/onboarding.md).
+
 The current source adds a shared App registry (not included in rc.5). User and
 Swarm registries both save exact type CID -> App CID + argv associations.
 `register list/set/remove` without explicit `--swarm` stays local, regardless of

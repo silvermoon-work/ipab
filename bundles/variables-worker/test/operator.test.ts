@@ -110,7 +110,10 @@ describe("Scope operator", { tags: ["mock"] }, () => {
     ).rejects.toMatchObject({ status: 423 });
     const beforeDelete = output.length;
     await runOperator(["delete", "--key", "owner", ...shared], io);
-    expect(output).toHaveLength(beforeDelete);
+    expect(output).toHaveLength(beforeDelete + 1);
+    expect(JSON.parse(output.at(-1)!) as unknown).toEqual({
+      deleted: [initial.id],
+    });
     await expect(runOperator(["read", ...shared], io)).rejects.toMatchObject({
       status: 410,
     });

@@ -59,6 +59,9 @@ import {
   setSwarmAssociation,
   removeSwarmAssociation,
   updateProfile,
+  accountProfile,
+  updateAccountProfile,
+  swarmMembers,
   updateSwarm,
   type SwarmContext,
 } from "../src/swarm.js";
@@ -315,10 +318,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       await mkdir(stateDir);
       const identity = await generateKeyPair(),
         nodeKey = await generateKeyPair();
-      ports.identities.set(name, {
+      const account = {
         publicKey: identity.publicRaw,
         privateKey: identity.privatePkcs8,
-      });
+      };
+      ports.identities.set(name, account);
+      ports.identities.set(stateDir, account);
       const { peerId } =
         await vi.importActual<typeof KuboModule>("../src/kubo.js");
       const node: KuboNode = {
@@ -333,7 +338,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       return {
         store,
         stateDir,
-        env: { HOME: name },
+        env: { HOME: stateDir },
         state: new State(stateDir),
         pointerService: "https://scope.example",
         pointerApiKey: uniqueId(),
@@ -372,11 +377,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const identity = ports.identities.get("owner")!,
       { keyId } = await import("@ipab/bundle/pointer/crypto");
     const path = join(root, "request.json");
+    await updateAccountProfile(member, { name: "Member" });
     await requestMembership(member, url, {
       ownerFingerprint: await keyId(identity.publicKey),
       output: path,
       alias: "work",
-      name: "Member",
     });
     return path;
   }
@@ -537,7 +542,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       extraNodeKey = await generateKeyPair();
     const extraState = join(root, "extra");
     await mkdir(extraState);
-    ports.identities.set("extra", {
+    ports.identities.set(extraState, {
       publicKey: extraKeys.publicRaw,
       privateKey: extraKeys.privatePkcs8,
     });
@@ -552,7 +557,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const extra: SwarmContext = {
       ...member,
       stateDir: extraState,
-      env: { HOME: "extra" },
+      env: { HOME: extraState },
       state: new State(extraState),
     };
     delete extra.identity;
@@ -962,8 +967,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(
       removeMember(member, url, ports.identities.get("owner")!.publicKey),
     ).rejects.toThrow("Only");
+    await updateAccountProfile(member, { name: "Renamed" });
     const profile = await updateProfile(member, url, {
-      name: "Renamed",
       addresses: [`/ip4/172.20.1.1/tcp/4001/p2p/${member.node!.peerId}`],
     });
     expect(profile.name).toBe("Renamed");
@@ -980,6 +985,250 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       "Unknown member",
     );
     await expect(resumeRemoval(member, url)).rejects.toThrow("No resumable");
+  });
+  it("lists all public members including Owner without local identity or node activation and rejects failed profile reads", async () => {
+    await joined();
+    await updateAccountProfile(member, { description: "Developer" });
+    const starts = ports.start.mock.calls.length;
+    const anonymous = { ...owner, env: { HOME: join(root, "no-account") } };
+    delete anonymous.identity;
+    const listed = await swarmMembers(anonymous, url);
+    expect(listed.members).toEqual([
+      {
+        publicKey: ports.identities.get("owner")!.publicKey,
+        role: "owner",
+        name: "",
+        description: "",
+      },
+      {
+        publicKey: ports.identities.get("member")!.publicKey,
+        role: "member",
+        name: "Member",
+        description: "Developer",
+      },
+    ]);
+    expect(ports.start.mock.calls.length).toBe(starts);
+    const self = (
+      config().value as { members: { publicKey: string; profileId: string }[] }
+    ).members[1]!;
+    fail = (request) =>
+      request.url.endsWith(self.profileId)
+        ? new Error("profile unavailable")
+        : undefined;
+    await expect(swarmMembers(anonymous, url)).rejects.toThrow(
+      "transport failure",
+    );
+  });
+  it("persists personal fields by public key across state directories and keeps each Swarm's addresses and organization name", async () => {
+    await updateAccountProfile(owner, {
+      name: "Owner",
+      description: "Personal",
+    });
+    const second = await createSwarm(owner, {
+      alias: "second",
+      properties: {
+        name: "Another organization",
+        description: "Organization text",
+      },
+    });
+    const firstAddress = `/ip4/172.20.1.1/tcp/4001/p2p/${owner.node!.peerId}`;
+    const secondAddress = `/ip4/172.20.1.2/tcp/4002/p2p/${owner.node!.peerId}`;
+    await updateProfile(owner, url, { addresses: [firstAddress] });
+    await updateProfile(owner, second, { addresses: [secondAddress] });
+    const result = await updateAccountProfile(owner, { description: "" });
+    expect(result.localPersisted).toBe(true);
+    expect(result.swarms.every((entry) => entry.synchronized)).toBe(true);
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Owner",
+      description: "",
+    });
+    const firstMembers = await swarmMembers(owner, url);
+    const secondMembers = await swarmMembers(owner, second);
+    expect(firstMembers.members[0]).toMatchObject({
+      name: "Owner",
+      description: "",
+    });
+    expect(secondMembers.members[0]).toMatchObject({
+      name: "Owner",
+      description: "",
+    });
+    const firstSelf = (config().value as { members: { profileId: string }[] })
+      .members[0]!;
+    const secondRaw = variables.get(second.split("/").at(-1)!)!.value as {
+      name: string;
+      members: { memberId: string }[];
+    };
+    const secondSelf = variables.get(secondRaw.members[0]!.memberId)!.value as {
+      profileId: string;
+    };
+    expect(variables.get(firstSelf.profileId)!.value).toMatchObject({
+      addresses: [firstAddress],
+    });
+    expect(variables.get(secondSelf.profileId)!.value).toMatchObject({
+      addresses: [secondAddress],
+    });
+    expect(secondRaw.name).toBe("Another organization");
+    expect((config().value as { name: string }).name).toBe("Organization");
+    const elsewhere = { ...owner, stateDir: join(root, "elsewhere") };
+    delete elsewhere.state;
+    expect(await accountProfile(elsewhere)).toMatchObject({
+      name: "Owner",
+      description: "",
+    });
+    const anotherAccount = {
+      ...owner,
+      identity: ports.identities.get("member")!,
+    };
+    expect(await accountProfile(anotherAccount)).toMatchObject({
+      publicKey: anotherAccount.identity.publicKey,
+      name: "",
+      description: "",
+      updatedAt: null,
+    });
+    await updateAccountProfile(anotherAccount, { name: "Separate identity" });
+    expect(await accountProfile(owner)).toMatchObject({ name: "Owner" });
+    expect(await accountProfile(anotherAccount)).toMatchObject({
+      name: "Separate identity",
+    });
+  });
+  it("reports partial profile propagation, retains the saved profile and retries through normal activation and later memberships", async () => {
+    await joined();
+    const second = await createSwarm(owner, { alias: "second" });
+    const firstSelf = (config().value as { members: { profileId: string }[] })
+      .members[0]!;
+    fail = (request) =>
+      request.method === "PUT" && request.url.endsWith(firstSelf.profileId)
+        ? Response.json(
+            {
+              error: { code: "unavailable", message: "profile write refused" },
+            },
+            { status: 503 },
+          )
+        : undefined;
+    const result = await updateAccountProfile(owner, {
+      name: "Latest",
+      description: "Across Swarms",
+    });
+    expect(result).toMatchObject({
+      localPersisted: true,
+      profile: { name: "Latest", description: "Across Swarms" },
+      swarms: [
+        {
+          configUrl: url,
+          synchronized: false,
+        },
+        { configUrl: second, synchronized: true },
+      ],
+    });
+    expect(result.swarms[0]!.error).toContain("HTTP 503");
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Latest",
+      description: "Across Swarms",
+    });
+    fail = undefined;
+    await swarmHeader(owner, url, true);
+    expect((await swarmMembers(owner, url)).members[0]).toMatchObject({
+      name: "Latest",
+      description: "Across Swarms",
+    });
+    const future = await createSwarm(owner, {
+      alias: "future",
+      properties: { name: "Future organization", description: "" },
+    });
+    expect((await swarmMembers(owner, future)).members[0]).toMatchObject({
+      name: "Latest",
+      description: "Across Swarms",
+    });
+    await updateAccountProfile(member, {
+      name: "New name",
+      description: "Member description",
+    });
+    expect((await swarmMembers(owner, url)).members[1]).toMatchObject({
+      name: "New name",
+      description: "Member description",
+    });
+    const { keyId } = await import("@ipab/bundle/pointer/crypto");
+    const path = join(root, "future-member-request.json");
+    await requestMembership(member, second, {
+      ownerFingerprint: await keyId(ports.identities.get("owner")!.publicKey),
+      alias: "second",
+      output: path,
+    });
+    await approveMembership(owner, path);
+    await swarmHeader(member, second, true);
+    expect((await swarmMembers(owner, second)).members[1]).toMatchObject({
+      name: "New name",
+      description: "Member description",
+    });
+  });
+  it("reads legacy personal profiles without writing or activation, preserves unanimous fields and requires explicit conflict resolution", async () => {
+    const second = await createSwarm(owner, { alias: "second" });
+    const self = (config().value as { members: { profileId: string }[] })
+      .members[0]!;
+    const secondDirectory = variables.get(second.split("/").at(-1)!)!.value as {
+      members: { memberId: string }[];
+    };
+    const secondSelf = variables.get(secondDirectory.members[0]!.memberId)!
+      .value as { profileId: string };
+    const address = `/ip4/172.20.1.1/tcp/4001/p2p/${owner.node!.peerId}`;
+    const legacy = {
+      name: "Legacy",
+      addresses: [address],
+      updatedAt: new Date().toISOString(),
+    };
+    for (const id of [self.profileId, secondSelf.profileId]) {
+      const resource = variables.get(id)!;
+      resource.value = legacy;
+      resource.cid = await valueCid(legacy);
+    }
+    await rm(join(owner.env.HOME!, ".ipab", "profiles"), { recursive: true });
+    const starts = ports.start.mock.calls.length;
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Legacy",
+      description: "",
+      updatedAt: null,
+    });
+    await expect(
+      lstat(join(owner.env.HOME!, ".ipab", "profiles")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(ports.start.mock.calls.length).toBe(starts);
+    const changed = { ...legacy, name: "Different" };
+    variables.get(secondSelf.profileId)!.value = changed;
+    variables.get(secondSelf.profileId)!.cid = await valueCid(changed);
+    await expect(accountProfile(owner)).rejects.toThrow("disagree on name");
+    const result = await updateAccountProfile(owner, { name: "Chosen" });
+    expect(result.swarms.every((entry) => entry.synchronized)).toBe(true);
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Chosen",
+      description: "",
+    });
+    expect(variables.get(self.profileId)!.value).toMatchObject({
+      addresses: [address],
+      description: "",
+    });
+  });
+  it("never guesses legacy fields on failed reads but allows explicit full initialization and reports unsynchronized memberships", async () => {
+    await rm(join(owner.env.HOME!, ".ipab", "profiles"), { recursive: true });
+    const starts = ports.start.mock.calls.length;
+    fail = (request) =>
+      request.method === "GET" ? new Error("offline") : undefined;
+    await expect(accountProfile(owner)).rejects.toThrow("transport failure");
+    await expect(
+      updateAccountProfile(owner, { name: "Explicit" }),
+    ).rejects.toThrow("local persistence failed");
+    const result = await updateAccountProfile(owner, {
+      name: "Explicit",
+      description: "Complete personal data",
+    });
+    expect(result.localPersisted).toBe(true);
+    expect(result.swarms).toHaveLength(1);
+    expect(result.swarms[0]!.synchronized).toBe(false);
+    expect(result.swarms[0]!.error).toContain("transport failure");
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Explicit",
+      description: "Complete personal data",
+    });
+    expect(ports.start.mock.calls.length).toBe(starts);
   });
   it("recovers approval retries, gives only a duplicate hint and refuses a fresh intent while one is unconfirmed", async () => {
     const path = await request();
@@ -1513,8 +1762,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       updateSwarm(owner, url, { name: "x".repeat(257) }),
     ).rejects.toThrow("limit");
     await expect(
-      updateProfile(owner, url, { name: "x".repeat(257) }),
-    ).rejects.toThrow("256");
+      updateAccountProfile(owner, { name: "x".repeat(257) }),
+    ).rejects.toThrow("limit");
     await expect(
       updateProfile(owner, url, { addresses: Array<string>(17).fill("bad") }),
     ).rejects.toThrow("16");
@@ -1522,12 +1771,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       updateProfile(owner, url, { addresses: ["invalid"] }),
     ).rejects.toThrow("multiaddr");
     await expect(searchNames(owner, "\u0000", [])).rejects.toThrow("controls");
-    await expect(
-      requestMembership(member, url, {
-        ownerFingerprint: "",
-        name: "x".repeat(257),
-      }),
-    ).rejects.toThrow("256");
     await expect(frozenPublicationClosure(store, uniqueId())).rejects.toThrow();
   });
   it("rejects damaged organization/member/bootstrap records rather than silently replacing its pinned trust root", async () => {
@@ -1580,6 +1823,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const profile = variables.get(first.profileId as string)!,
       original = profile.value;
     for (const value of [
+      {
+        name: "Profile",
+        description: 123,
+        addresses: [],
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        name: "Profile",
+        description: "x".repeat(2049),
+        addresses: [],
+        updatedAt: new Date().toISOString(),
+      },
       { name: "Profile", addresses: [], updatedAt: "invalid" },
       {
         name: "Profile",

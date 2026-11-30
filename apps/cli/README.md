@@ -60,8 +60,17 @@ supported; remove the variable and use `--swarm` or `swarm use`.
 
 Owner uses `swarm update` for organization information and `swarm exclude` /
 `swarm resume` for irreversible, resumable member removal. Members change only
-their own public profile using `swarm profile`. HEAD uses content-CID CAS, not a
-history revision.
+their account-wide personal name/description using `ipab profile`, independently
+of Swarm selection. Updates save protected public-key-bound HOME data first,
+then synchronize all registered memberships, preserving each Swarm's addresses.
+Partial failures exit nonzero with per-Swarm results; retry the update or
+activate the failed membership normally. Future memberships adopt the same
+profile. Legacy fields are reused only when unanimous; conflicts require
+explicit choices. `swarm profile --address` is network-only. `swarm members`
+publicly lists all members, including Owner, with full public keys; no identity
+or node is needed. Existing Swarm operations use global `--swarm URL_OR_ALIAS`
+or the saved default, never target positionals. `swarm create --name` still sets
+the organization name. HEAD uses content-CID CAS, not a history revision.
 
 Current-source protocol updates (not in rc.5) keep Variable JSON bodies raw and
 use content-CID ETags for CAS. Config v2 supports 256 members through compact

@@ -21,6 +21,14 @@ ipab --json search hello --current
 
 已有 Swarm 的设备接入通过 `swarm request` 和 Owner 的 `swarm approve` 完成；
 不是 `join`。具体参数按需查看 `ipab swarm request --help`。
+
+已有 Swarm 的操作只用全局 `--swarm URL_OR_ALIAS` 或保存的默认值选目标，
+例如 `ipab --swarm work swarm status`、`ipab --swarm work swarm members`；
+不在命令后传 Swarm 位置参数。members 公开列出包含 Owner 的所有成员与完整公钥。
+个人姓名／描述用 `ipab profile --name NAME --description TEXT`，跨 Swarm 共用、
+只更新指定字段，空描述清除；`ipab profile` 只读。更新先保存本机，再同步已登记
+成员资格，部分失败返回非零并逐项报告；可重试同一修改或正常接入失败的 Swarm。
+`swarm profile --address` 仅配置所选 Swarm 的网络地址，不修改个人姓名。
 Swarm 选择同时决定共享名称和内容获取来源；独立 CID 和具名 pin 也可仅在本机使用。
 
 ## 检查与读取

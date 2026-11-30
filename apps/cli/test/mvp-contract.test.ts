@@ -86,8 +86,53 @@ describe(
         validateUserConfig({ "swarm.default": "not-a-cid" }),
       ).toThrow("Malformed");
     });
+    it("uses global selection only for existing Swarms and keeps personal profiles independent", () => {
+      for (const command of [
+        "status",
+        "update",
+        "resume",
+        "profile",
+        "export",
+        "members",
+      ]) {
+        expect(() => parse(["swarm", command, "work"])).toThrow(
+          "--swarm URL_OR_ALIAS",
+        );
+        expect(parse(["--swarm", "work", "swarm", command]).flags.swarm).toBe(
+          "work",
+        );
+      }
+      expect(
+        parse(["profile", "--name", "Wei", "--description", ""]).options,
+      ).toEqual({ name: "Wei", description: "" });
+      expect(() => parse(["--swarm", "work", "profile"])).toThrow(
+        "account-wide",
+      );
+      expect(() => parse(["swarm", "profile", "--name", "Wei"])).toThrow(
+        "ipab profile --name",
+      );
+      expect(() => parse(["swarm", "request", url, "--name", "Wei"])).toThrow(
+        "ipab profile --name",
+      );
+      expect(
+        parse([
+          "swarm",
+          "profile",
+          "--address",
+          "/ip4/192.168.1.2/tcp/4001/p2p/PEER",
+        ]).options,
+      ).toEqual({ address: "/ip4/192.168.1.2/tcp/4001/p2p/PEER" });
+      expect(
+        parse(["swarm", "approve", "request.json", "--yes"]).positional,
+      ).toEqual(["request.json"]);
+      expect(parse(["swarm", "request", url]).positional).toEqual([url]);
+      for (const command of ["add", "use", "remove"])
+        expect(parse(["swarm", command, url]).positional).toEqual([url]);
+    });
     it("keeps force options before exec's App boundary and parses swarm management/search", () => {
-      expect(parse(["swarm", "status", "work", "--local"]).options).toEqual({
+      expect(
+        parse(["--swarm", "work", "swarm", "status", "--local"]).options,
+      ).toEqual({
         local: true,
       });
       expect(() => parse(["swarm", "status", "--local", "--local"])).toThrow(
@@ -138,9 +183,10 @@ describe(
       expect(parse(["search", "--help"]).help).toBe(true);
       expect(
         parse([
+          "--swarm",
+          "work",
           "swarm",
           "update",
-          "work",
           "--name",
           "Team",
           "--description",

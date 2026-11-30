@@ -66,7 +66,7 @@ Owner configures an HTTPS Scope service and its origin-bound creation API key:
 ipab config set pointers.service https://service.example
 ipab config set pointers.apiKey -
 ipab swarm create --name Team --alias work
-ipab swarm status work
+ipab --swarm work swarm status
 ```
 
 Pipe the API key through stdin; never put it in arguments. The key permits Scope
@@ -77,8 +77,9 @@ fingerprint shown by status through a trusted independent channel.
 Member creates a self-contained Request without needing private-network access:
 
 ```sh
-ipab swarm request CONFIG_URL --owner-fingerprint TRUSTED_FINGERPRINT --name Wei --alias work --output request.json
-ipab swarm export work --output request-again.json
+ipab profile --name Wei
+ipab swarm request CONFIG_URL --owner-fingerprint TRUSTED_FINGERPRINT --alias work --output request.json
+ipab --swarm work swarm export --output request-again.json
 ```
 
 The exact signed Request, X25519 encryption identity and Kubo PeerID association
@@ -94,7 +95,7 @@ Requests have a signed file ID and application time, not expiry. Owner must
 confirm the applicant's real identity, using IM or an in-person second channel:
 
 ```sh
-ipab swarm approve request.json --yes
+ipab --swarm work swarm approve request.json --yes
 ```
 
 Approval creates the member's public profile and publishes an encrypted,
@@ -104,11 +105,12 @@ verifies exact Request/Owner/identity/resource bindings, decrypts, configures
 its private Kubo node and continues:
 
 ```sh
-ipab swarm status work --local
+ipab --swarm work swarm status --local
 ipab get ipab://work/notes/hello
 ipab --swarm work publish CONTENT_CID --name notes/new --snapshot
-ipab swarm profile work --name Wei
-ipab swarm profile work --address /ip4/192.168.1.12/tcp/PORT/p2p/PEER_ID
+ipab profile --name Wei --description "Developer"
+ipab --swarm work swarm members
+ipab --swarm work swarm profile --address /ip4/192.168.1.12/tcp/PORT/p2p/PEER_ID
 ```
 
 Default `swarm status` reads public configuration, the immutable Scope Owner and
@@ -120,12 +122,12 @@ block may trigger the registered Swarm's private content source, with an
 explicit diagnostic; unregistered URLs and corrupt content do not trigger node
 activation.
 
-Use `swarm status work --local` for the original full local diagnostic: validate
-membership, detect interrupted Owner switches, connect the managed node and
-update the account-specific HEAD cache. Related Windows ACL checks are batched
-without caching permission decisions across commands. Member profiles are
-fetched concurrently within the 16-member limit; all reads settle before node
-activation. Successful default status is not proof of local membership or a
+Use `ipab --swarm work swarm status --local` for the full local diagnostic:
+validate membership, detect interrupted Owner switches, connect the managed node
+and update the account-specific HEAD cache. Related Windows ACL checks are
+batched without caching permission decisions across commands. Member profiles
+are fetched concurrently within the 16-member limit; all reads settle before
+node activation. Successful default status is not proof of local membership or a
 completed Owner switch.
 
 Status groups organization details, Owner fingerprint and content, with `(none)`
@@ -139,12 +141,62 @@ the approved PeerID; several addresses still represent one member. Initial
 addresses come from non-internal private LAN/VPN IPv4 interfaces (including
 CGNAT VPNs), skipping known container bridges. A LAN listener does not advertise
 loopback as a substitute for a missing routed interface. Check
-`swarm status work --local`; use `swarm profile work --address MULTIADDR` to
-replace **your own** stale or manual list with the reachable IP, swarm port and
-approved PeerID. Nonempty profiles and existing bootstrap entries are never
-automatically rewritten. Address updates do not rebind node identity. Owner
-alone changes organization name/description using `swarm update`. Members may
-share display names.
+`ipab --swarm work swarm status --local`; use
+`ipab --swarm work swarm profile --address MULTIADDR` to replace **your own**
+stale or manual list with the reachable IP, swarm port and approved PeerID.
+Nonempty profiles and existing bootstrap entries are never automatically
+rewritten. Address updates do not rebind node identity. Owner alone changes
+organization name/description using `swarm update`. Members may share display
+names.
+
+### Account-wide personal profile and member directory
+
+`ipab profile` reads one personal name and description per HOME account public
+key. It never initializes identity, saves personal data, or activates a remote
+node. A read requires an existing account (`ipab setup --yes` prepares it). An
+explicit update prepares a missing account identity without starting Kubo.
+Updating with `ipab profile --name NAME --description TEXT` preserves
+unspecified fields; `--description ""` clears the description. No Swarm selector
+is accepted. Protected files under `HOME/.ipab/profiles/` are keyed by public
+key, independent of the selected Swarm or CLI state directory. No private keys
+appear in output.
+
+On first use, existing public profiles are read across registered Swarms.
+Unanimous values are preserved; missing legacy descriptions mean empty text.
+Differing values require an explicit replacement for each conflicting field; no
+Swarm is arbitrarily chosen. Public read failures block initialization rather
+than silently dropping profiles. Reads do not persist this inferred baseline.
+Supplying both personal fields explicitly avoids legacy baseline reads, so local
+initialization can succeed offline; subsequent synchronization failures are
+still reported per Swarm.
+
+Updates persist locally before synchronizing registered memberships through
+public HTTP reads and authorized Profile writes, without activating nodes.
+Name/description are synchronized independently of each Swarm's addresses. JSON
+returns `{profile, localPersisted, swarms}` with each Swarm's `configUrl`,
+`synchronized`, and optional `error`. Partial failure reports all results and
+exits nonzero; local changes remain saved. Repeat a profile update to retry all
+registered Swarms, or perform normal membership activation for a failed Swarm to
+synchronize the saved profile. Pending requests may fail synchronization until
+approval; their first activation adopts the saved profile. Future created/joined
+memberships also adopt it. `swarm create --name` still sets the **organization**
+name, not the Owner's personal name. The old `swarm request --name` and
+`swarm profile --name` are rejected with a personal-profile replacement hint.
+`swarm profile --address` is network-only.
+
+`ipab --swarm work swarm members` lists every member including the Owner, with
+name, description, owner/member role, and full public key for `swarm exclude`.
+JSON is `{configUrl, members: [{publicKey, role, name, description}]}` in Config
+directory order. Config/Member/Profile reads use batches of at most 16 and fail
+the command on any invalid/unavailable record, after in-flight reads settle.
+Listing uses public HTTP only, without local membership, identity or Kubo.
+
+All operations selecting an existing Swarm use the global `--swarm URL_OR_ALIAS`
+before the command, otherwise the saved `swarm.default`; neither means an error.
+Old target positionals on status/update/resume/export/profile are rejected with
+a replacement hint. Approval's Request must match the selected Swarm. Object
+positionals remain: approve REQUEST_FILE, exclude MEMBER_PUBLIC_KEY, request
+CONFIG_URL, and local add/use/remove. `swarm list` remains local-only.
 
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well
 as HEAD. `ipab://Work/path` selects the exact case-sensitive local alias;
@@ -253,11 +305,13 @@ directory. Each Member Variable holds
 `{publicKey,encryptionKey,peerId,profileId,requestId,approval}`, is publicly
 readable over HTTPS before private-network activation, and is writable only by
 Owner (member certificates do not grant its ID). Public Profile remains
-`{name,addresses,updatedAt}` with only that member's Profile ID granted to them.
-An organization has at most 256 members including Owner; each profile has at
-most 16 addresses. A normal N-member Swarm has 2N+2 live Variables: Config,
-HEAD, N Member records and N Profiles. Member/Profile reads run in batches of at
-most 16 and await in-flight batch completion on failure.
+`{name,description,addresses,updatedAt}` with only that member's Profile ID
+granted to them. Legacy `{name,addresses,updatedAt}` remains readable with an
+empty description; unrelated or malformed fields are rejected. An organization
+has at most 256 members including Owner; each profile has at most 16 addresses.
+A normal N-member Swarm has 2N+2 live Variables: Config, HEAD, N Member records
+and N Profiles. Member/Profile reads run in batches of at most 16 and await
+in-flight batch completion on failure.
 
 Using real certificates and encrypted approval envelopes, 256 inline members
 require about 398 KiB compact JSON (a short service URL, empty description and
@@ -338,7 +392,7 @@ provide/pin-before-HEAD semantics are unchanged.
 
 ```sh
 ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes
-ipab swarm resume work
+ipab --swarm work swarm resume
 ```
 
 The persistent Owner-only operation records the old configuration, final frozen

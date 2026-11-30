@@ -376,12 +376,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await writeFile(join(credentials(context), name), JSON.stringify(value));
   }
   async function request() {
-    const identity = ports.identities.get("owner")!,
-      { keyId } = await import("@ipab/bundle/pointer/crypto");
     const path = join(root, "request.json");
     await updateAccountProfile(member, { name: "Member" });
     await requestMembership(member, url, {
-      ownerFingerprint: await keyId(identity.publicKey),
       output: path,
       alias: "work",
     });
@@ -565,9 +562,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     delete extra.identity;
     delete extra.node;
     const extraPath = join(root, "extra-request.json");
-    const { keyId } = await import("@ipab/bundle/pointer/crypto");
     await requestMembership(extra, url, {
-      ownerFingerprint: await keyId(identity.publicKey),
       output: extraPath,
     });
     await expect(approveMembership(owner, extraPath)).rejects.toThrow(
@@ -863,20 +858,25 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       }
     },
   );
-  it("requires trusted Owner confirmation, preserves the exact saved Request and rejects another identity or target", async () => {
-    await expect(
-      requestMembership(member, url, { ownerFingerprint: "wrong" }),
-    ).rejects.toThrow("fingerprint");
+  it("returns the Owner fingerprint without prior confirmation, preserves the exact saved Request and rejects another identity or Owner", async () => {
     const path = await request(),
       first = await readFile(path, "utf8");
     const out = join(root, "again.json");
     const { keyId } = await import("@ipab/bundle/pointer/crypto");
-    await requestMembership(member, url, {
-      ownerFingerprint: await keyId(ports.identities.get("owner")!.publicKey),
+    const result = await requestMembership(member, url, {
       output: out,
+    });
+    expect(result).toEqual({
+      requestId: (JSON.parse(first) as { id: string }).id,
+      ownerFingerprint: await keyId(ports.identities.get("owner")!.publicKey),
     });
     expect(await readFile(out, "utf8")).toBe(first);
     const record = await saved(member);
+    await replace(member, {
+      ...record,
+      owner: ports.identities.get("member")!.publicKey,
+    });
+    await expect(request()).rejects.toThrow("pinned Owner");
     await replace(member, {
       ...record,
       account: ports.identities.get("owner")!.publicKey,
@@ -904,12 +904,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         expect(membership.secret).toHaveProperty("certificate");
         const oldConfig = structuredClone(config());
         const other = await createSwarm(owner, { alias: "other" });
-        const { keyId } = await import("@ipab/bundle/pointer/crypto");
         const options = {
           alias: "work",
-          ownerFingerprint: await keyId(
-            ports.identities.get("owner")!.publicKey,
-          ),
         };
         const reads = vi.fn(member.fetch);
         member.fetch = reads;
@@ -1149,10 +1145,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       name: "New name",
       description: "Member description",
     });
-    const { keyId } = await import("@ipab/bundle/pointer/crypto");
     const path = join(root, "future-member-request.json");
     await requestMembership(member, second, {
-      ownerFingerprint: await keyId(ports.identities.get("owner")!.publicKey),
       alias: "second",
       output: path,
     });

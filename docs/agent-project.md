@@ -39,7 +39,9 @@ State 未变化时只更新来源记录；变化时同事务替换该 Swarm 的�
 查询沿用 HEAD 缓存 TTL／强制刷新与验证规则，不成为发布写入的真值来源；
 名称仍按 JavaScript 小写后的字面子串检索，不下载 Bundle metadata 或正文。
 Request 是本机持久自包含签名文件，独立 X25519 key 与 Kubo PeerID 持钥绑定；
-Owner 指纹须第二可信渠道确认，无 Invite/Response/Join。`ipab setup --yes`
+创建 Request 不要求输入或预先校验 Owner 指纹；输出指纹供用户通过第二可信渠道
+核对后手工发送文件，既有 Request 仍绑定原 Owner。无 Invite/Response/Join。
+`ipab setup --yes`
 校验安装
 程序并准备 HOME 身份，不接触 daemon；正常使用按 Swarm 懒接入独立节点和内容源。
 Kubo

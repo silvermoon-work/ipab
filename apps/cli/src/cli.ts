@@ -128,8 +128,7 @@ const commands: Record<string, string> = {
   setup: "setup [--yes] [--kubo-archive FILE]",
   profile: "profile [--name NAME] [--description TEXT]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
-  "swarm request":
-    "swarm request CONFIG_URL --owner-fingerprint FINGERPRINT [--output FILE] [--alias ALIAS]",
+  "swarm request": "swarm request CONFIG_URL [--output FILE] [--alias ALIAS]",
   "swarm export": "swarm export --output FILE",
   "swarm approve": "swarm approve REQUEST_FILE [--again] --yes",
   "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
@@ -247,14 +246,14 @@ const commandHelp: Record<
   "swarm request": {
     summary: "Save and export a signed self-contained membership Request",
     examples: [
-      "ipab swarm request CONFIG_URL --owner-fingerprint TRUSTED_FINGERPRINT --output request.json --alias work",
+      "ipab swarm request CONFIG_URL --output request.json --alias work",
     ],
     options: [
-      "--owner-fingerprint VALUE  Verify Owner through a trusted independent channel.",
       "--alias ALIAS  Pre-register the target for lazy onboarding.",
       "--output FILE  Export the saved exact Request; no expiry or new PeerID on retry.",
     ],
     notes: [
+      "Verify the printed Owner fingerprint through an independent trusted channel before manually sending the Request file to the Owner.",
       "No Invite, Response file, password or Join. Next normal use fetches and decrypts the approved package.",
       "Set your account-wide personal name with ipab profile --name NAME before requesting membership.",
       "If the alias is taken, choose another to keep both Swarms. If you mean to replace only the local registration, run ipab swarm remove ALIAS and retry.",
@@ -1104,7 +1103,7 @@ export function parse(argv: readonly string[]): Parsed {
       : result.path === "swarm add"
         ? ["alias"]
         : result.path === "swarm request"
-          ? ["owner-fingerprint", "alias", "output"]
+          ? ["alias", "output"]
           : result.path === "swarm export"
             ? ["output"]
             : result.path === "swarm profile"
@@ -1168,10 +1167,7 @@ export function parse(argv: readonly string[]): Parsed {
         if (
           input === undefined ||
           (input.startsWith("--") &&
-            !(
-              ["resume", "owner-fingerprint"].includes(option) &&
-              /^[A-Za-z0-9_-]{43}$/.test(input)
-            )) ||
+            !(option === "resume" && /^[A-Za-z0-9_-]{43}$/.test(input))) ||
           (input === "" && !["swarm update", "profile"].includes(result.path))
         )
           syntax(`${value} needs a value.`);
@@ -1906,9 +1902,8 @@ async function performCli(
               ? { alias: parsed.options.alias }
               : {}),
           });
-        } else if (parsed.path === "swarm request")
-          cid = await requestMembership(context, first!, {
-            ownerFingerprint: String(parsed.options["owner-fingerprint"] ?? ""),
+        } else if (parsed.path === "swarm request") {
+          const result = await requestMembership(context, first!, {
             ...(typeof parsed.options.alias === "string"
               ? { alias: parsed.options.alias }
               : {}),
@@ -1916,7 +1911,13 @@ async function performCli(
               ? { output: parsed.options.output }
               : {}),
           });
-        else if (parsed.path === "swarm approve") {
+          store = context.store;
+          io.err(
+            `Owner fingerprint: ${result.ownerFingerprint}\nVerify this fingerprint through an independent trusted channel before manually sending the Request file to the Owner.`,
+          );
+          emit(result, result.requestId);
+          break;
+        } else if (parsed.path === "swarm approve") {
           const selected = requireSwarm();
           const request = await verifiedRequest(first!);
           if (request.configUrl !== selected)
@@ -1961,11 +1962,9 @@ async function performCli(
             `Registered swarm ${state.registeredSwarm(cid).alias ?? cid}. Saved current: ${state.config({ includeSecrets: false })["swarm.default"] ?? "(none)"}.`,
           );
         emit(
-          parsed.path === "swarm request"
-            ? { requestId: cid }
-            : parsed.path === "swarm create" || parsed.path === "swarm approve"
-              ? { configUrl: cid }
-              : { cid },
+          parsed.path === "swarm create" || parsed.path === "swarm approve"
+            ? { configUrl: cid }
+            : { cid },
           cid,
         );
         break;

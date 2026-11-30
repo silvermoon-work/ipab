@@ -78,9 +78,16 @@ Member creates a self-contained Request without needing private-network access:
 
 ```sh
 ipab profile --name Wei
-ipab swarm request CONFIG_URL --owner-fingerprint TRUSTED_FINGERPRINT --alias work --output request.json
+ipab swarm request CONFIG_URL --alias work --output request.json
 ipab --swarm work swarm export --output request-again.json
 ```
+
+No Owner fingerprint input or confirmation is required to create the Request.
+The command prints the Owner fingerprint and a verification reminder on stderr;
+stdout retains the Request ID, while `--json` returns `requestId` and
+`ownerFingerprint`. Verify the printed fingerprint through a trusted independent
+channel before manually sending the file to the Owner. Creation does not send
+the Request or grant membership.
 
 The exact signed Request, X25519 encryption identity and Kubo PeerID association
 are saved locally. Re-export does not rotate identity, node or Request ID. If

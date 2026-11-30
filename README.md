@@ -78,7 +78,8 @@ Kubo 0.43.2，每个 Swarm 独立受保护 repo、密钥和端口，后台节点
 ### 多 swarm 与名称缓存
 
 Owner 创建 Swarm，分享返回的公开配置 URL，并通过可信第二渠道提供 status
-显示的 Owner 指纹。成员生成自包含 Request 文件，Owner 人工核对并审批后，
+显示的 Owner 指纹。成员生成自包含 Request 文件，核对生成时显示的 Owner 指纹后
+手工将文件发送给 Owner；Owner 人工核对并审批后，
 成员下一次正常使用自动取得加密授权包并启动自己的私网节点；没有 Invite、
 Response 文件或 Join 步骤。Request 可原样重导出，无自动到期。
 
@@ -86,7 +87,8 @@ Response 文件或 Join 步骤。Request 可原样重导出，无自动到期。
 ipab swarm create --name Team --alias work
 ipab --swarm work swarm status
 # 在成员设备上：
-ipab swarm request <config-url> --owner-fingerprint <trusted-fingerprint> --alias work --output request.json
+ipab swarm request <config-url> --alias work --output request.json
+# 核对输出的 Owner 指纹后，手工将 request.json 发给 Owner。
 # Owner 核对身份后：
 ipab swarm approve request.json --yes
 # 成员正常使用，自动接入：

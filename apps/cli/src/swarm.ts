@@ -1775,11 +1775,10 @@ export async function requestMembership(
   context: SwarmContext,
   url: string,
   options: {
-    ownerFingerprint: string;
     alias?: string;
     output?: string;
   },
-): Promise<string> {
+): Promise<{ requestId: string; ownerFingerprint: string }> {
   if ("name" in options)
     throw new HostError(
       "Set your account-wide name with ipab profile --name NAME before requesting membership.",
@@ -1787,10 +1786,6 @@ export async function requestMembership(
   canonicalSwarmUrl(url);
   const identity = await contextIdentity(context, true);
   const { config } = await fetchConfig(context, url);
-  if (options.ownerFingerprint !== (await keyId(config.owner)))
-    throw new HostError(
-      `Trusted Owner fingerprint required; observed ${await keyId(config.owner)}. Verify through an independent trusted channel.`,
-    );
   const personal = await ensureAccountProfile(context);
   const dir = await directory(context);
   await withPrivateLock(dir, async () => {
@@ -1852,7 +1847,11 @@ export async function requestMembership(
     withState(context, (state) => state.registerSwarm(url, options.alias));
   });
   if (options.output) await exportRequest(context, url, options.output);
-  return (await local(context, url)).request!.id;
+  const record = await local(context, url);
+  return {
+    requestId: record.request!.id,
+    ownerFingerprint: await keyId(record.owner),
+  };
 }
 export async function verifiedRequest(
   path: string,

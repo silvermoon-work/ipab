@@ -48,6 +48,48 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   const schema = appSchemaCid.toString();
   const another = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
+  it("creates Requests without fingerprint input and prints verification guidance without prompting", async () => {
+    const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const result = { requestId: "saved-request", ownerFingerprint: "observed" };
+    const request = vi
+      .spyOn(swarmModule, "requestMembership")
+      .mockResolvedValue(result);
+    const confirm = vi.fn(() => Promise.resolve(false));
+    for (const json of [false, true]) {
+      const response = await cli(
+        work.stateDir,
+        [
+          ...(json ? ["--json"] : []),
+          "swarm",
+          "request",
+          url,
+          "--alias",
+          "work",
+          "--output",
+          "request.json",
+        ],
+        { tty: true, confirm },
+      );
+      expect(response.code, response.err).toBe(0);
+      expect(response.err).toContain(
+        `Owner fingerprint: ${result.ownerFingerprint}`,
+      );
+      expect(response.err).toContain("independent trusted channel");
+      expect(response.err).toContain(
+        "before manually sending the Request file",
+      );
+      if (json) expect(JSON.parse(response.out)).toEqual(result);
+      else expect(response.out).toBe(result.requestId);
+    }
+    expect(confirm).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0]!.slice(1)).toEqual([
+      url,
+      { alias: "work", output: "request.json" },
+    ]);
+    expect(help("swarm request")).not.toContain("--owner-fingerprint");
+  });
+
   it.each([
     ["status", []],
     ["members", []],

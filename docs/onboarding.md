@@ -412,28 +412,33 @@ existing 4096-Variable lifetime allocation limit still applies:
 generation-specific records consume it even after deletion, especially with
 large membership rotations.
 
-HEAD value is `{root:PUBLICATION_CID}`; publication links a DAG-CBOR State and
-optional previous publication. New State v4 is the Names-only
-`{v:4,names:CID-link}` root. The Names block maps flat paths to CID links. Fixed
-Name `ipab` directly identifies a typed Meta Bundle with current-Swarm
-`templatePath` and `registryPath` prefixes. New Swarms seed Meta and all four
-default template Bundles in their first HEAD; persistent creation recovery
-reuses the exact saved seed CAR, even after CLI resources change. Registry Names
-`${registryPath}/${exactTypeCid}` directly identify App Bundle CIDs; Open passes
-only the content CID, without per-association argv. Existing inline State v2 and
-linked State v3 remain readable for content and history. Nonempty old shared
-registrations remain inert recovery data and explicitly block registry
-operations; ordinary publication preserves that index without making it
-authoritative. Missing/invalid Meta blocks only dependent operations; upgrades
-never overwrite existing Swarms. See the exact type and safe migration in
-[Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
+HEAD value is `{root:PUBLICATION_CID}`; publication links a State and optional
+previous publication. New State is an ordinary UnixFS Content Bundle with an
+exact-type JSON entry containing `v:5`, current-Swarm `templatePath` and
+`registryPath` prefixes, and `names` mapping flat paths to canonical CID
+strings. Configuration and Names are one immutable snapshot; an ordinary Name
+`ipab` never overrides root configuration. New Swarms seed root configuration
+and all four default template Bundles in their first HEAD; persistent creation
+recovery reuses the exact saved seed CAR, even after CLI resources change.
+Registry Names `${registryPath}/${exactTypeCid}` directly identify App Bundle
+CIDs; Open passes only the content CID, without per-association argv. Existing
+inline State v2 and linked DAG-CBOR State v3/v4 remain readable for content and
+history, keeping their typed `ipab` Meta configuration and old write format.
+Nonempty old shared registrations remain inert recovery data and explicitly
+block registry operations; ordinary publication preserves that index without
+making it authoritative. Missing/invalid Meta blocks only dependent operations;
+upgrades never overwrite existing Swarms. See the exact type and safe migration
+in [Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
 node addresses. Registry changes share the same Names HEAD CAS, publication
 history and content retention as Names; member removal also preserves registered
 App/source dependencies from every historical publication. Artifact Bundles
 retain their exact Bundle type and optional previous Artifact link. This is a
 first semantic split, not a sharded/lazy index: the current reader still loads
-the Names root and caches the hydrated snapshot. Publication history, CAR memory
-budgets and single-index block limits remain unchanged.
+the complete Names map and caches the hydrated snapshot. JSON CID references
+require explicit retention/provision: seed and frozen recovery CARs include the
+complete content/history/source closure; normal publication explicitly includes
+State Name targets while preserving ordinary current-payload pin semantics.
+Publication history and CAR memory budgets remain enforced.
 
 Verified State also feeds a versioned, account/configuration-URL-scoped SQLite
 query projection for Names. Registry reads derive only from Names and Meta in

@@ -38,6 +38,7 @@ import {
 import { peerId, validateAddress } from "../src/kubo.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { contentCar } from "../src/content-provider.js";
+import { swarmStateType } from "../src/swarm-meta.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
   it("shows verified approval identity, PeerID and old requestedAt without secrets or terminal injection", async () => {
@@ -151,6 +152,10 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
           await writeSnapshot(sender, {
             v: 2,
             names: { old: CID.parse(historic) },
+            stateBundle: {
+              cid: "",
+              meta: { templatePath: "templates", registryPath: "registry" },
+            },
           }),
         ),
       });
@@ -160,6 +165,10 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
           await writeSnapshot(sender, {
             v: 2,
             names: { app: CID.parse(latest) },
+            stateBundle: {
+              cid: "",
+              meta: { templatePath: "templates", registryPath: "registry" },
+            },
           }),
         ),
         previous: CID.parse(oldRoot),
@@ -195,6 +204,56 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       expect(await typedJson(receiver, historicPayload, noteType)).toEqual({
         historical: true,
       });
+      const restored = await readSnapshot(receiver, root);
+      expect(
+        await typedJson(receiver, restored.stateBundle!.cid, swarmStateType),
+      ).toEqual({
+        v: 5,
+        templatePath: "templates",
+        registryPath: "registry",
+        names: { app: latest },
+      });
+      const updated = await writeSnapshot(receiver, {
+        ...restored,
+        names: { ...restored.names, ipab: CID.parse(source) },
+      });
+      const nextRoot = await put({ v: 1, state: CID.parse(updated) });
+      await receiver.put(CID.parse(nextRoot), await sender.block.get(nextRoot));
+      const next = await readSnapshot(receiver, nextRoot);
+      expect(next.stateBundle!.meta).toEqual(restored.stateBundle!.meta);
+      for (const entry of [
+        {
+          v: 5,
+          templatePath: "../outside",
+          registryPath: "registry",
+          names: {},
+        },
+        {
+          v: 5,
+          templatePath: "templates",
+          registryPath: "registry",
+          names: { bad: "not-a-cid" },
+        },
+      ]) {
+        const invalid = await jsonBundle(receiver, swarmStateType, entry);
+        const invalidRoot = await put({ v: 1, state: CID.parse(invalid) });
+        await receiver.put(
+          CID.parse(invalidRoot),
+          await sender.block.get(invalidRoot),
+        );
+        await expect(readSnapshot(receiver, invalidRoot)).rejects.toThrow();
+      }
+      await expect(
+        writeSnapshot(receiver, {
+          ...next,
+          registrations: {
+            [appSchemaCid.toString()]: {
+              appCid: CID.parse(payload),
+              argv: ["--cid", "%"],
+            },
+          },
+        }),
+      ).rejects.toThrow("legacy registrations");
     } finally {
       await receiver.close();
       await sender.close();

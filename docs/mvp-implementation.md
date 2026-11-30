@@ -175,7 +175,9 @@ so a cached header is not proof of fresh service authorization.
 
 Name search uses a versioned SQLite projection of that verified State. Registry
 reads derive direct App CID mappings from Names under the prefix declared by the
-typed `ipab` Meta Bundle, using that same verified snapshot. Legacy registration
+root State Bundle's typed entry (legacy v2/v3/v4 use the typed `ipab` Meta
+Bundle), using that same verified snapshot. Names-only mutations preserve root
+configuration; an ordinary `ipab` Name cannot replace it. Legacy registration
 projections are not authoritative and rebuild empty. A
 per-account/configuration-URL checkpoint binds Name mappings to the actual State
 CID from the Publication, HEAD root/value CID, verification time, membership

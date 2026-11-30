@@ -1,11 +1,51 @@
-# Swarm Meta, templates and registry
+# Swarm State Bundle, templates and registry
 
 Swarm Names are the only mutable naming authority. Names are flat paths: `ipab`
-and `ipab/template/node` coexist; neither is a directory lookup. The only
-bootstrap Name is `ipab`, directly linked to a typed Meta Bundle. There is no
-recursive Meta lookup, external prefix URI or cross-Swarm prefix.
+and `ipab/template/node` coexist; neither is a directory lookup. New Swarms have
+no bootstrap Name: their State CID is an ordinary UnixFS Content Bundle that
+ordinary Bundle inspection/export tooling can open. Its typed JSON entry
+contains configuration and the complete Names mapping together. A user Name
+`ipab`, even when it points to a legacy Meta Bundle, never overrides this
+configuration. There is no recursive Meta lookup, external prefix URI or
+cross-Swarm prefix. No State viewer App is introduced.
 
-## Exact Meta Bundle type
+## Exact State Bundle type
+
+The root Bundle uses the ordinary manifest, type and JSON entry machinery. Its
+exact type is:
+
+```yaml
+contentType: application/json
+schema:
+  type: object
+  required: [v, templatePath, registryPath, names]
+  properties:
+    v: { const: 5 }
+    templatePath: { type: string, minLength: 1, maxLength: 196 }
+    registryPath: { type: string, minLength: 1, maxLength: 196 }
+    names:
+      type: object
+      additionalProperties: { type: string }
+  additionalProperties: false
+```
+
+The entry is
+`{ "v": 5, "templatePath": "ipab/template", "registryPath": "ipab/registry", "names": { "NAME": "EXACT_CANONICAL_CID" } }`.
+Names remain flat and authoritative; configuration is not duplicated in a
+special Name. Every Names write preserves the root configuration. Template and
+registry operations read both from the same verified snapshot, including cache
+hits and CAS retries. The outer HEAD/publication/history protocol and
+authorization are unchanged.
+
+JSON CID strings are not native DAG links. Creation CARs and frozen recovery
+closures explicitly include all Name, Artifact/history and App/source
+dependencies. Ordinary publication explicitly provides/retains historical State
+Name targets, preserving the old native-Name-link semantics; current Artifact
+payload protection still uses the ordinary content pin, without a hidden
+duplicate current-payload owner. Pinning a State Bundle explicitly includes its
+current Name dependency closure.
+
+## Legacy exact Meta Bundle type
 
 Use the ordinary `.bundle.yaml` manifest with a JSON entry and this complete
 `.bundle-type.yaml` definition. The exact canonical DAG-CBOR/SHA-256 type CID,
@@ -30,17 +70,17 @@ The JSON entry initially contains:
 
 Both values are safe, relative current-Swarm Name prefixes: no empty, dot,
 parent, backslash, absolute or URI segments. The length reserves space within
-the 256-character Name limit for `/` and a canonical type CID. The fixed Meta
-Name and exact type contract are bootstrap constants; the two paths are data,
-not additional configuration settings.
+the 256-character Name limit for `/` and a canonical type CID. For legacy
+v2/v3/v4 States only, the fixed Meta Name and exact type contract are bootstrap
+constants; the two paths are data, not additional local settings.
 
 ## Creation and templates
 
-New Swarms have Meta and all four repository project-template Bundles in their
-**first HEAD**: `node`, `web-app`, `check`, `bundle-viewer`, under
-`ipab/template/`. Complete content is retained and provided before creation
-reports success. The protected creation journal saves the exact initial CAR and
-root before remote HEAD allocation; resume restores those bytes, not the
+New Swarms have root configuration and all four repository project-template
+Bundles in their **first HEAD**: `node`, `web-app`, `check`, `bundle-viewer`,
+under `ipab/template/`. Complete content is retained and provided before
+creation reports success. The protected creation journal saves the exact initial
+CAR and root before remote HEAD allocation; resume restores those bytes, not the
 currently installed CLI's resources. Existing creation operation IDs retain
 their idempotency; an old unseeded HEAD cannot be reported as a successful newly
 seeded creation.
@@ -53,7 +93,7 @@ self-contained CARs and available exact CIDs remain usable without a selected
 Swarm. Explicit IPAB URIs use the existing resolver, including their explicit
 Swarm priority. There is no `builtin:template.*` lookup or fallback. Packaged
 template CARs are only initialization seeds; the built-in IPAB Skill remains
-unchanged.
+available.
 
 All templates use their declared parameters without runtime shortcuts, including
 literal `name` values rather than a special builtin npm-name gate. Choose a
@@ -130,7 +170,9 @@ retains the former `project-init` payload shape.
 `reference`, `swarm`, `metaCid`, `templatePath`, `targetCid`, `templateCid`,
 `typeCid`, `title`, `description`, `definition` and `parameters`. Remove JSON is
 `{ "removed": { ... } }` with the removed Name's location and target
-identifiers.
+identifiers. For State Bundles, `metaCid` identifies the root State CID used to
+resolve configuration for that operation, not a special `ipab` target; writes
+report the mutation's basis snapshot.
 
 ## Registry and publishing
 
@@ -157,24 +199,26 @@ or old registrations.
 
 ## Existing Swarms and migration
 
-CLI upgrades never overwrite existing Names or install default content. Missing
-or invalid Meta explicitly blocks dependent selector rendering, open and
-register operations, but not ordinary content reading or publication. An
-existing Names-only Swarm can explicitly publish the typed Meta Bundle and the
-desired templates/Apps, checking occupied Names with `--expect`. Export the seed
-Bundles from a deliberately created Swarm with `get`, not a hidden runtime
-builtin.
+CLI upgrades never overwrite existing Names, implicitly convert a legacy State
+into a root Bundle, or install default content. Legacy States still resolve only
+their typed `ipab` Meta; missing or invalid Meta explicitly blocks dependent
+selector rendering, open and register operations, but not ordinary content
+reading or publication. An existing Names-only Swarm can explicitly publish the
+typed Meta Bundle and the desired templates/Apps, checking occupied Names with
+`--expect`. Export the seed Bundles from a deliberately created Swarm with
+`get`, not a hidden runtime builtin.
 
-Old inline State v2 and linked State v3 remain readable for content/history. An
-existing nonempty shared `registrations` index is retained unchanged for
+Old inline State v2 and linked State v3/v4 remain readable for content/history.
+An existing nonempty shared `registrations` index is retained unchanged for
 recovery but is **inactive**, and dependent registry operations fail with an
 explicit migration/custom-argv error. The supported safe migration is to create
 a new seeded Swarm, review the old associations and explicitly register only
 intended Apps there, adapting custom argv first. No automatic index conversion
 or dual-authority fallback occurs. Ordinary publication in an old Swarm
-preserves its inert index; new Names-only writes use `{v:4,names:CID-link}`.
-Owner exclusion/recovery retains the complete old and new publication dependency
-closures, including inert legacy App sources.
+preserves its inert index as v3; legacy Names-only writes keep
+`{v:4,names:CID-link}`. There is no implicit conversion into a State Bundle or
+dual configuration authority. Owner exclusion/recovery retains the complete old
+and new publication dependency closures, including inert legacy App sources.
 
 Legacy local `legacy_user_registrations` remains an untouched archive, not an
 input to automatic migration. Existing Store owners, history and pins are not

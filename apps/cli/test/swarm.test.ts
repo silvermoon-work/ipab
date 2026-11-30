@@ -36,7 +36,7 @@ import {
   type EnvelopeBinding,
 } from "../src/swarm-envelope.js";
 import { peerId, validateAddress } from "../src/kubo.js";
-import { appSchema } from "../src/app-definition.js";
+import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { contentCar } from "../src/content-provider.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
@@ -348,6 +348,30 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       await expect(
         readSnapshot(store, (await block({ v: 1, state: invalid })).toString()),
       ).rejects.toThrow("link");
+      const schema = appSchemaCid.toString();
+      const registered = await block({
+        v: 2,
+        names: {},
+        registrations: { [schema]: { appCid: target, argv: ["--cid", "%"] } },
+      });
+      const read = await readSnapshot(
+        store,
+        (await block({ v: 1, state: registered })).toString(),
+      );
+      expect(read.registrations?.[schema]?.appCid.equals(target)).toBe(true);
+      expect(read.registrations?.[schema]?.argv).toEqual(["--cid", "%"]);
+      for (const registrations of [
+        { [schema]: { appCid: target.toString(), argv: ["%"] } },
+        { [schema]: { appCid: target, argv: ["--cid=%"] } },
+        { [schema]: { appCid: target, argv: [1, "%"] } },
+        { [schema]: { appCid: target, argv: ["%"], extra: true } },
+        { invalid: { appCid: target, argv: ["%"] } },
+      ]) {
+        const state = await block({ v: 2, names: {}, registrations });
+        await expect(
+          readSnapshot(store, (await block({ v: 1, state })).toString()),
+        ).rejects.toThrow();
+      }
     } finally {
       await store.close();
     }

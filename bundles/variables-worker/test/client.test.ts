@@ -9,20 +9,52 @@ import { generateKeyPair } from "./helpers.ts";
 
 describe("Scope client", { tags: ["mock"] }, () => {
   it("public GET has no signer, certificate or secret header", async () => {
+    const cid = await valueCid(null);
     let request: Request | undefined;
     const client = new ScopeClient({
       service: "https://service.example",
       fetch: (input, init) => {
         request = new Request(input, init);
         return Promise.resolve(
-          Response.json({ value: null, cid: "cid", status: "writable" }),
+          Response.json(null, { headers: { etag: `"${cid}"` } }),
         );
       },
     });
-    await client.read(uniqueResourceId(), uniqueResourceId());
+    expect(await client.read(uniqueResourceId(), uniqueResourceId())).toEqual({
+      value: null,
+      cid,
+    });
     expect(request!.headers.has("authorization")).toBe(false);
     expect(request!.headers.has("x-api-key")).toBe(false);
     expect(request!.headers.has("x-ipab-certificate")).toBe(false);
+  });
+  it("rejects invalid ETags, allocation Locations and deletion status rather than trusting response envelopes", async () => {
+    const owner = await generateKeyPair();
+    const scope = uniqueResourceId(),
+      id = uniqueResourceId(),
+      cid = await valueCid(null);
+    const client = (response: Response) =>
+      new ScopeClient({
+        service: "https://service.example",
+        signer: { publicKey: owner.publicRaw, privateKey: owner.privatePkcs8 },
+        fetch: () => Promise.resolve(response),
+      });
+    for (const etag of ["", `"${await valueCid({ different: true })}"`])
+      await expect(
+        client(Response.json(null, { headers: { etag } })).read(scope, id),
+      ).rejects.toMatchObject({ status: 502, code: "invalid_response" });
+    for (const location of ["", `/v1/${uniqueResourceId()}/${id}`])
+      await expect(
+        client(
+          Response.json(null, {
+            status: 201,
+            headers: { etag: `"${cid}"`, location },
+          }),
+        ).create(scope, null, uniqueId()),
+      ).rejects.toMatchObject({ status: 502, code: "invalid_response" });
+    await expect(
+      client(Response.json({ deleted: true })).delete(scope, id, uniqueId()),
+    ).rejects.toMatchObject({ status: 502, code: "invalid_response" });
   });
   it("reports service errors distinctly and rejects unbounded responses or unsigned writes", async () => {
     const client = new ScopeClient({

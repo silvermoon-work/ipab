@@ -19,7 +19,10 @@ TypeScript／Vitest／lint 门禁；包名、private 和 npm 发布范围不因�
 组织标识是稳定 `/v1/{scope}/{configVariable}` HTTPS URL，不再是 descriptor CID。
 Scope 持唯一 Owner；所有 Variable 公开读，写由 Owner 或无过期准确 ID certificate
 及 subject 请求签名授权。Scope DO 原子协调内容 CID CAS（允许 ABA）与不可逆
-freeze/delete，删除 ID 墓碑不复活。State v2 只含 Names CID links；公开 config
+freeze/delete，删除 ID 墓碑不复活。State v2 含 Names CID
+links 和可选 registrations
+（准确类型 CID → App CID link + argv），旧 names-only
+v2 视为空注册表；公开 config
 含组织资料、HEAD/epoch/成员身份/资料 ID/加密批准包，成员本人资料可写。
 Request 是本机持久自包含签名文件，独立 X25519 key 与 Kubo PeerID 持钥绑定；
 Owner 指纹须第二可信渠道确认，无 Invite/Response/Join。`ipab setup --yes`
@@ -288,7 +291,12 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   保持不透明，不 graft 类型依赖；永不自动导入、注册、pin 或 retain 嵌套 roots。
   外层 App 保留其嵌套文件字节，不保证内部块独立可寻址。open 在唯一 App load
   后、spawn 前要求输入 schemaKey 准确在 roots 中，否则明确失败；exec 不根据声明
-  改写／解析 argv 或匹配输入。register 仍本地离线，关联不证明声明。
+  改写／解析 argv 或匹配输入。User
+  register 仍本地离线；显式 --swarm 读写共享注册表，
+  可重复指定多个，逐个提交并显式报告部分完成，不承诺跨 Swarm 原子性。
+  Open 仅在 User 未登记准确类型时 fallback 到目标所选 Swarm，已登记关联失败绝不回退；
+  两种注册表均保存准确 App CID + argv，关联不证明声明。Names 发布和成员移除保留
+  共享注册表及其 App/source 历史依赖闭包。
   新 App 纯类型 CID 为 bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm，
   builtin 指向新身份，不静默接受旧身份；须重建并显式更新 pin/register。
   profile/runtime 已移除，完整类型 CID 确定 Node 合约。元数据不得改共享定义，

@@ -69,7 +69,6 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
     expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual({
       value: { root: "A" },
       cid: await valueCid({ root: "A" }),
-      status: "writable",
     });
     expect(await w.reader.send("GET", w.scope.id)).toEqual({
       id: w.scope.id,
@@ -220,22 +219,20 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
       w.client.delete(w.scope.id, w.variable.id, uniqueId()),
     ).rejects.toMatchObject({ status: 409 });
     const final = await w.client.freeze(w.scope.id, w.variable.id, uniqueId());
-    expect(final.status).toBe("frozen");
+    expect(final).toMatchObject({
+      value: w.variable.value,
+      cid: w.variable.cid,
+    });
     expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual(final);
     await expect(
       w.client.write(w.scope.id, w.variable.id, {}, final.cid, uniqueId()),
     ).rejects.toMatchObject({ status: 423 });
-    const deleted = await w.client.delete(
-      w.scope.id,
-      w.variable.id,
-      uniqueId(),
-    );
-    expect(deleted.status).toBe("deleted");
+    await w.client.delete(w.scope.id, w.variable.id, uniqueId());
     await expect(
       w.reader.read(w.scope.id, w.variable.id),
     ).rejects.toMatchObject({ status: 410 });
     await expect(
-      w.client.write(w.scope.id, w.variable.id, {}, deleted.cid, uniqueId()),
+      w.client.write(w.scope.id, w.variable.id, {}, final.cid, uniqueId()),
     ).rejects.toMatchObject({ status: 410 });
     expect((await w.client.create(w.scope.id, {}, uniqueId())).id).not.toBe(
       w.variable.id,

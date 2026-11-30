@@ -192,6 +192,23 @@ ipab open <content-cid>
 [关联与参数模板](docs/reference.md#本机命令与上游-gateway)。
 IPAB 不会自动选择应用；关联的类型必须与应用声明支持的准确类型 CID 匹配。
 
+当前源码支持同模型的 User 和 Swarm 注册表（尚未随 rc.5 发布）。
+省略 `--swarm` 时，`register` 只操作 User 注册表，不受保存的默认 Swarm 影响。
+显式指定 `--swarm` 操作共享注册表，可重复指定多个：
+
+```sh
+ipab register set <schema-cid> ipab:///apps/reader --swarm work --swarm team
+ipab register list --swarm work
+ipab register remove <schema-cid> --swarm work
+ipab open ipab://work/notes/example
+```
+
+Open 优先使用该类型的 User 关联，仅在未登记时查询目标所选 Swarm 的关联。
+用户关联无法获取、不兼容或执行失败时不会回退。删除 User 关联即可恢复 Swarm
+fallback。共享关联也保存准确 App CID；App 更新后须显式替换关联。
+共享写入需要 HEAD 写权限；多个 Swarm 逐个提交，不保证跨 Swarm 原子性，
+失败会报告已完成的目标。App 仍拥有当前用户权限，注册不代表安全运行保证。
+
 ### 管理内容与历史
 
 ```sh

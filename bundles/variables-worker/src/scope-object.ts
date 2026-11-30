@@ -19,6 +19,9 @@ import {
 } from "./protocol.ts";
 import { consumeNonce } from "./state.ts";
 
+interface StoredVariable extends Variable {
+  status: "writable" | "frozen" | "deleted";
+}
 export interface ScopeWire {
   method: string;
   path: string;
@@ -196,7 +199,7 @@ export class ScopeObject extends DurableObject<Env> {
             "GET must not have a body",
           );
         if (!variableId) return { status: 200, body: { id: scopeId, owner } };
-        const value = await this.ctx.storage.get<Variable>(
+        const value = await this.ctx.storage.get<StoredVariable>(
           `variable:${variableId}`,
         );
         if (!value)
@@ -295,7 +298,7 @@ export class ScopeObject extends DurableObject<Env> {
             do {
               id = uniqueResourceId();
             } while (await txn.get(`variable:${id}`));
-            const state: Variable = {
+            const state: StoredVariable = {
               value: value!,
               cid: cid!,
               status: "writable",
@@ -304,7 +307,7 @@ export class ScopeObject extends DurableObject<Env> {
             await txn.put("count", count + 1);
             result = { status: 201, body: { id, ...state } };
           } else {
-            const current = await txn.get<Variable>(`variable:${id}`);
+            const current = await txn.get<StoredVariable>(`variable:${id}`);
             if (!current)
               throw new ServiceError(
                 404,

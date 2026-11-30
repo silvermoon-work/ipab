@@ -215,10 +215,5 @@ export async function runOperator(
         await client.freeze(required("scope"), required("id"), key),
       ),
     );
-  else
-    print(
-      JSON.stringify(
-        await client.delete(required("scope"), required("id"), key),
-      ),
-    );
+  else await client.delete(required("scope"), required("id"), key);
 }

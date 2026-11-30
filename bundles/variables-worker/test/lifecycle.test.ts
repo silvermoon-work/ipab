@@ -20,7 +20,7 @@ describe(
         const [written, frozen] = await Promise.allSettled([write, freeze]);
         expect(frozen.status).toBe("fulfilled");
         const final = await w.reader.read(w.scope.id, w.variable.id);
-        expect(final.status).toBe("frozen");
+        expect(frozen).toMatchObject({ status: "fulfilled", value: final });
         if (written.status === "fulfilled")
           expect(final.cid).toBe(written.value.cid);
         else expect(written.reason).toMatchObject({ status: 423 });
@@ -70,15 +70,20 @@ describe(
       const freeze = uniqueId();
       await w.client.freeze(w.scope.id, created.id, freeze);
       w.service.restart();
-      expect(
-        (await w.client.freeze(w.scope.id, created.id, freeze)).status,
-      ).toBe("frozen");
+      expect(await w.client.freeze(w.scope.id, created.id, freeze)).toEqual({
+        value: created.value,
+        cid: created.cid,
+      });
+      await expect(
+        w.client.write(w.scope.id, created.id, {}, created.cid, uniqueId()),
+      ).rejects.toMatchObject({ status: 423 });
       const deletion = uniqueId();
       await w.client.delete(w.scope.id, created.id, deletion);
       w.service.restart();
-      expect(
-        (await w.client.delete(w.scope.id, created.id, deletion)).status,
-      ).toBe("deleted");
+      await w.client.delete(w.scope.id, created.id, deletion);
+      await expect(w.reader.read(w.scope.id, created.id)).rejects.toMatchObject(
+        { status: 410 },
+      );
     });
     it("persists allocation retry identity forever and does not allocate a replacement after failure", async () => {
       const w = await scopeWorld(),

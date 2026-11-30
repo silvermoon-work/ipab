@@ -246,9 +246,14 @@ signing public key, distinct X25519 encryption key, PeerID, profile ID, Request
 ID and encrypted approval. Public profile is `{name,addresses,updatedAt}`. An
 organization has at most 16 members; each profile has at most 16 addresses. HEAD
 value is `{root:PUBLICATION_CID}`; publication links a DAG-CBOR State and
-optional previous publication. State v2 contains only CID-linked Names, not
-organization metadata, profiles or node addresses. Artifact Bundles retain their
-exact Bundle type and optional previous Artifact link.
+optional previous publication. State v2 contains CID-linked Names and optional
+`registrations`: exact type CID keys map to `{appCid:CID-link,argv:string[]}`.
+Names-only v2 remains valid with an empty registry. State has no organization
+metadata, profiles or node addresses. Registry changes share the same HEAD CAS,
+publication history and content retention as Names; member removal also
+preserves registered App/source dependencies from every historical publication.
+Artifact Bundles retain their exact Bundle type and optional previous Artifact
+link.
 
 Request has independent account and node possession signatures. Kubo's new
 Ed25519 node identity signs its account-bound Request; the account signs the

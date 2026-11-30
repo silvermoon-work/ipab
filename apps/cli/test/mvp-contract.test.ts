@@ -13,6 +13,22 @@ describe(
   () => {
     const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
     const url = `https://pointer.example/v1/${"a".repeat(16)}/${"b".repeat(16)}`;
+    it("exposes doctor repairs alongside account-wide profiles without restoring setup", () => {
+      expect(parse(["doctor", "--fix", "--yes"]).options).toEqual({
+        fix: true,
+        yes: true,
+      });
+      expect(parse(["profile", "--name", "Wei"]).options).toEqual({
+        name: "Wei",
+      });
+      expect(help()).toMatch(/^\s+doctor\s+/m);
+      expect(help()).toMatch(/^\s+profile\s+/m);
+      expect(help("doctor")).toContain("doctor [--fix [--yes]]");
+      expect(help("profile")).toContain(
+        "profile [--name NAME] [--description TEXT]",
+      );
+      expect(() => parse(["setup", "--yes"])).toThrow("ipab doctor");
+    });
     it("prints local alias commands while preserving cross-device JSON references", () => {
       const name = "issues/Hello #1!'()";
       const path = "issues/Hello%20%231%21%27%28%29";
@@ -86,8 +102,53 @@ describe(
         validateUserConfig({ "swarm.default": "not-a-cid" }),
       ).toThrow("Malformed");
     });
+    it("uses global selection only for existing Swarms and keeps personal profiles independent", () => {
+      for (const command of [
+        "status",
+        "update",
+        "resume",
+        "profile",
+        "export",
+        "members",
+      ]) {
+        expect(() => parse(["swarm", command, "work"])).toThrow(
+          "--swarm URL_OR_ALIAS",
+        );
+        expect(parse(["--swarm", "work", "swarm", command]).flags.swarm).toBe(
+          "work",
+        );
+      }
+      expect(
+        parse(["profile", "--name", "Wei", "--description", ""]).options,
+      ).toEqual({ name: "Wei", description: "" });
+      expect(() => parse(["--swarm", "work", "profile"])).toThrow(
+        "account-wide",
+      );
+      expect(() => parse(["swarm", "profile", "--name", "Wei"])).toThrow(
+        "ipab profile --name",
+      );
+      expect(() => parse(["swarm", "request", url, "--name", "Wei"])).toThrow(
+        "ipab profile --name",
+      );
+      expect(
+        parse([
+          "swarm",
+          "profile",
+          "--address",
+          "/ip4/192.168.1.2/tcp/4001/p2p/PEER",
+        ]).options,
+      ).toEqual({ address: "/ip4/192.168.1.2/tcp/4001/p2p/PEER" });
+      expect(
+        parse(["swarm", "approve", "request.json", "--yes"]).positional,
+      ).toEqual(["request.json"]);
+      expect(parse(["swarm", "request", url]).positional).toEqual([url]);
+      for (const command of ["add", "use", "remove"])
+        expect(parse(["swarm", command, url]).positional).toEqual([url]);
+    });
     it("keeps force options before exec's App boundary and parses swarm management/search", () => {
-      expect(parse(["swarm", "status", "work", "--local"]).options).toEqual({
+      expect(
+        parse(["--swarm", "work", "swarm", "status", "--local"]).options,
+      ).toEqual({
         local: true,
       });
       expect(() => parse(["swarm", "status", "--local", "--local"])).toThrow(
@@ -138,9 +199,10 @@ describe(
       expect(parse(["search", "--help"]).help).toBe(true);
       expect(
         parse([
+          "--swarm",
+          "work",
           "swarm",
           "update",
-          "work",
           "--name",
           "Team",
           "--description",

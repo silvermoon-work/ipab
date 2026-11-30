@@ -225,20 +225,31 @@ never use cached HEAD.
 
 ### Update shared swarm information
 
-Any authenticated owner or member can update the swarm display name and
-description using the same HEAD write authorization as shared Names:
+Only the Owner can update the organization display name and description using
+Owner authorization and Config content-CID CAS:
 
 ```sh
-ipab swarm update work --name "Team" --description "Shared workspace"
+ipab --swarm work swarm update --name "Team" --description "Shared workspace"
 ipab swarm update --description ""
-ipab --json swarm status work
+ipab --json --swarm work swarm status
 ```
 
-The optional positional argument accepts a Swarm CID or local alias and
-otherwise uses the effective current swarm. At least one of `--name` and
-`--description` is required; an empty string clears that field. Unspecified
-fields and the current Names mapping are preserved. A shared name change does
-not alter local aliases or registry selection.
+Existing Swarm operations select only through global `--swarm URL_OR_ALIAS` or
+the saved default; removed target positionals return a replacement hint. At
+least one of `--name` and `--description` is required; an empty string clears
+that field. Unspecified fields and the current Names mapping are preserved. A
+shared name change does not alter local aliases or registry selection.
+
+Personal data instead uses account-wide
+`ipab profile --name NAME --description TEXT`. Updates preserve unspecified
+fields and each Swarm's network addresses, save locally by public key, then
+synchronize registered memberships; partial failures exit nonzero and can be
+retried by the same update or normal activation. New memberships reuse this
+profile. Legacy conflicting fields require explicit selection, not an arbitrary
+Swarm winner. `swarm profile --address` remains network-only. `swarm members`
+reads all public members including Owner without identity or node activation.
+See
+[onboarding](onboarding.md#account-wide-personal-profile-and-member-directory).
 
 The user-facing policy is last successful write wins for each specified field:
 no `--expect` or revision input is accepted, and stale client data does not

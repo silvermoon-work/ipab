@@ -48,6 +48,190 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   const schema = appSchemaCid.toString();
   const another = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
+  it("creates Requests without fingerprint input and prints verification guidance without prompting", async () => {
+    const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const result = { requestId: "saved-request", ownerFingerprint: "observed" };
+    const request = vi
+      .spyOn(swarmModule, "requestMembership")
+      .mockResolvedValue(result);
+    const confirm = vi.fn(() => Promise.resolve(false));
+    for (const json of [false, true]) {
+      const response = await cli(
+        work.stateDir,
+        [
+          ...(json ? ["--json"] : []),
+          "swarm",
+          "request",
+          url,
+          "--alias",
+          "work",
+          "--output",
+          "request.json",
+        ],
+        { tty: true, confirm },
+      );
+      expect(response.code, response.err).toBe(0);
+      expect(response.err).toContain(
+        `Owner fingerprint: ${result.ownerFingerprint}`,
+      );
+      expect(response.err).toContain("independent trusted channel");
+      expect(response.err).toContain(
+        "before manually sending the Request file",
+      );
+      if (json) expect(JSON.parse(response.out)).toEqual(result);
+      else expect(response.out).toBe(result.requestId);
+    }
+    expect(confirm).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0]!.slice(1)).toEqual([
+      url,
+      { alias: "work", output: "request.json" },
+    ]);
+    expect(help("swarm request")).not.toContain("--owner-fingerprint");
+  });
+
+  it.each([
+    ["status", []],
+    ["members", []],
+    ["update", ["--name", "Organization"]],
+    ["resume", []],
+    ["profile", ["--address", "/ip4/192.168.1.2/tcp/4001/p2p/PEER"]],
+    ["export", ["--output", "request.json"]],
+    ["exclude", ["A".repeat(43), "--yes"]],
+    ["approve", ["request.json", "--yes"]],
+  ] as const)("requires an effective Swarm for %s", async (command, args) => {
+    const missing = await cli(work.stateDir, ["swarm", command, ...args]);
+    expect(missing.code).not.toBe(0);
+    expect(missing.err).toContain("--swarm URL_OR_ALIAS");
+  });
+  it("honors global Swarm override and lists full member keys", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const second =
+      "https://pointer.example/v1/3333333333333333/4444444444444444";
+    const state = new State(work.stateDir);
+    state.registerSwarm(first, "work");
+    state.registerSwarm(second, "team");
+    state.close();
+    const members = [
+      {
+        publicKey: "A".repeat(43),
+        name: "Owner",
+        description: "Organization founder",
+        role: "owner",
+      },
+      {
+        publicKey: "B".repeat(43),
+        name: "Member",
+        description: "Developer",
+        role: "member",
+      },
+    ];
+    const listing = vi
+      .spyOn(swarmModule, "swarmMembers")
+      .mockImplementation((_context, url) =>
+        Promise.resolve({ configUrl: url, members }),
+      );
+    const normal = await cli(work.stateDir, ["swarm", "members"]);
+    expect(normal.code, normal.err).toBe(0);
+    expect(listing.mock.calls[0]![1]).toBe(first);
+    expect(normal.out).toContain(members[0]!.publicKey);
+    expect(normal.out).toContain("Developer");
+    const override = await cli(work.stateDir, [
+      "--json",
+      "--swarm",
+      "team",
+      "swarm",
+      "members",
+    ]);
+    expect(override.code, override.err).toBe(0);
+    expect(JSON.parse(override.out)).toEqual({ configUrl: second, members });
+    const update = vi
+      .spyOn(swarmModule, "updateSwarm")
+      .mockImplementation((_context, url, changes) =>
+        Promise.resolve({
+          configUrl: url,
+          headId: "5555555555555555",
+          valueCid: another,
+          properties: {
+            name: changes.name ?? "Unchanged",
+            description: changes.description ?? "Unchanged",
+          },
+        }),
+      );
+    expect(
+      (
+        await cli(work.stateDir, [
+          "--swarm",
+          "team",
+          "swarm",
+          "update",
+          "--description",
+          "Selected",
+        ])
+      ).code,
+    ).toBe(0);
+    expect(update.mock.calls[0]!.slice(1)).toEqual([
+      second,
+      { description: "Selected" },
+    ]);
+    const rejected = await cli(work.stateDir, ["swarm", "status", "team"]);
+    expect(rejected.code).not.toBe(0);
+    expect(rejected.err).toContain("--swarm URL_OR_ALIAS");
+  });
+  it("keeps personal profile reads Swarm-independent and exposes nonzero partial synchronization results in JSON", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const state = new State(work.stateDir);
+    state.registerSwarm(first, "work");
+    state.close();
+    const profile = {
+      publicKey: "A".repeat(43),
+      name: "Personal",
+      description: "Biography",
+      updatedAt: new Date().toISOString(),
+    };
+    const read = vi
+      .spyOn(swarmModule, "accountProfile")
+      .mockResolvedValue(profile);
+    const update = vi
+      .spyOn(swarmModule, "updateAccountProfile")
+      .mockResolvedValue({
+        profile: { ...profile, description: "" },
+        localPersisted: true,
+        swarms: [
+          { configUrl: first, synchronized: false, error: "Write failed" },
+          {
+            configUrl:
+              "https://pointer.example/v1/3333333333333333/4444444444444444",
+            synchronized: true,
+          },
+        ],
+      });
+    const result = await cli(work.stateDir, ["--json", "profile"]);
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toEqual({ profile, localPersisted: true });
+    expect(read).toHaveBeenCalledOnce();
+    expect(update).not.toHaveBeenCalled();
+    const partial = await cli(work.stateDir, [
+      "--json",
+      "profile",
+      "--description",
+      "",
+    ]);
+    expect(partial.code).toBe(1);
+    expect(JSON.parse(partial.out)).toMatchObject({
+      localPersisted: true,
+      swarms: [
+        { configUrl: first, synchronized: false },
+        { synchronized: true },
+      ],
+    });
+    expect(update.mock.calls[0]![1]).toEqual({ description: "" });
+    expect(partial.err).toContain("Profile saved locally");
+    expect(partial.err).toContain("Retry");
+  });
+
   it("keeps the default registry local and targets explicit Swarms once each without consuming argv flags", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
@@ -248,9 +432,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       const localOptions = local ? ["--local"] : [];
       const fingerprint = await keyId(owner);
       const result = await cli(work.stateDir, [
+        "--swarm",
+        url,
         "swarm",
         "status",
-        url,
         ...localOptions,
       ]);
       expect(result.code, result.err).toBe(0);
@@ -284,9 +469,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       );
       const json = await cli(work.stateDir, [
         "--json",
+        "--swarm",
+        url,
         "swarm",
         "status",
-        url,
         ...localOptions,
       ]);
       expect(json.code, json.err).toBe(0);
@@ -302,9 +488,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       });
       header.config.description = "Shared family notes";
       const described = await cli(work.stateDir, [
+        "--swarm",
+        url,
         "swarm",
         "status",
-        url,
         ...localOptions,
       ]);
       expect(described.code, described.err).toBe(0);

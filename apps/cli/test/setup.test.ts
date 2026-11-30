@@ -113,6 +113,27 @@ describe("device setup", { tags: ["mock"] }, () => {
     expect(ports.binary).not.toHaveBeenCalled();
     expect(ports.identity).not.toHaveBeenCalled();
   });
+  it("explains reuse before confirmation and leaves the device untouched when declined", async () => {
+    const confirm = vi.fn<(text: string) => Promise<boolean>>(() => {
+      expect(ports.binary).not.toHaveBeenCalled();
+      expect(ports.identity).not.toHaveBeenCalled();
+      return Promise.resolve(false);
+    });
+    expect(
+      await runCli(
+        ["setup"],
+        { tty: true, out: () => {}, err: () => {}, confirm },
+        {},
+      ),
+    ).toBe(1);
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /create missing components.*IPAB-managed Kubo.*reused, not replaced.*No IPFS daemon/,
+      ),
+    );
+    expect(ports.binary).not.toHaveBeenCalled();
+    expect(ports.identity).not.toHaveBeenCalled();
+  });
   it("is repeatable, prepares the existing identity and never accesses a daemon or Store", async () => {
     const stateDir = resolve(".test-work", `setup-${randomUUID()}`);
     directories.push(stateDir);
@@ -166,7 +187,7 @@ describe("device setup", { tags: ["mock"] }, () => {
     expect(options?.signal).toBeInstanceOf(AbortSignal);
     expect(diagnostics).toContain("Downloading Kubo...");
     expect(diagnostics).toContain(
-      "Preparing the protected HOME account identity...",
+      "Checking the protected HOME account identity; an existing identity will be reused, and a new one created only if absent...",
     );
     expect(JSON.parse(output[0]!)).toMatchObject({ binary });
     expect(ports.identity).toHaveBeenCalledWith(env, true, true);

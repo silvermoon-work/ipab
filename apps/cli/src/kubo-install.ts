@@ -354,6 +354,9 @@ export async function kuboBinary(
           if ((await digest(options.archive, MAX_ARCHIVE)) !== expected)
             throw new HostError("Kubo archive checksum mismatch.");
         }
+        options.diagnostic?.(
+          `Kubo ${KUBO_VERSION} verified; reusing the existing installation. No download or reinstall needed.`,
+        );
         return executable;
       }
       if (await exists(executable))

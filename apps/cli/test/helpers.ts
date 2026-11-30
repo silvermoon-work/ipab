@@ -182,6 +182,7 @@ export async function cli(
     columns?: number;
     confirm?: IO["confirm"];
     readSecret?: IO["readSecret"];
+    requestInput?: IO["requestInput"];
     diagnostic?: (text: string) => void;
   } = {},
 ): Promise<{ code: number; out: string; err: string }> {
@@ -203,6 +204,7 @@ export async function cli(
       },
       confirm: options.confirm ?? (() => Promise.resolve(false)),
       ...(options.readSecret ? { readSecret: options.readSecret } : {}),
+      ...(options.requestInput ? { requestInput: options.requestInput } : {}),
     },
     options.env ?? {},
   );

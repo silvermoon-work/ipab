@@ -108,12 +108,41 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
 
   it("creates Requests without fingerprint input and prints verification guidance without prompting", async () => {
     const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const result = { requestId: "saved-request", ownerFingerprint: "observed" };
+    const result = {
+      requestId: "saved-request",
+      ownerFingerprint: "observed",
+      request: {
+        v: 1 as const,
+        id: "saved-request",
+        requestedAt: "2026-11-30T00:00:00.000Z",
+        configUrl: url,
+        scopeId: "1111111111111111",
+        owner: "owner",
+        name: "Member",
+        member: "member",
+        encryptionKey: "encryption",
+        peerId: "peer",
+        peerPublicKey: "peer-key",
+        peerSignature: "peer-signature",
+        signature: "signature",
+      },
+    };
+    const file = join(work.root, "request.json");
     const request = vi
       .spyOn(swarmModule, "requestMembership")
-      .mockResolvedValue(result);
+      .mockImplementation((_context, _url, options) =>
+        Promise.resolve({
+          ...result,
+          ...(options.output === undefined ? {} : { file }),
+        }),
+      );
     const confirm = vi.fn(() => Promise.resolve(false));
-    for (const json of [false, true]) {
+    for (const [json, output] of [
+      [false, undefined],
+      [true, undefined],
+      [false, "request.json"],
+      [true, "request.json"],
+    ] as const) {
       const response = await cli(
         work.stateDir,
         [
@@ -123,8 +152,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           url,
           "--alias",
           "work",
-          "--output",
-          "request.json",
+          ...(output === undefined ? [] : ["--output", output]),
         ],
         { tty: true, confirm },
       );
@@ -136,16 +164,76 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       expect(response.err).toContain(
         "before manually sending the Request file",
       );
-      if (json) expect(JSON.parse(response.out)).toEqual(result);
-      else expect(response.out).toBe(result.requestId);
+      if (output === undefined)
+        expect(JSON.parse(response.out)).toEqual(result.request);
+      else {
+        expect(response.err).toContain(`Request saved to: ${file}`);
+        if (json)
+          expect(JSON.parse(response.out)).toEqual({
+            file,
+            requestId: result.requestId,
+            ownerFingerprint: result.ownerFingerprint,
+          });
+        else expect(response.out).toBe("");
+      }
     }
     expect(confirm).not.toHaveBeenCalled();
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(request.mock.calls[0]!.slice(1)).toEqual([
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(request.mock.calls[0]!.slice(1)).toEqual([url, { alias: "work" }]);
+    expect(request.mock.calls[2]!.slice(1)).toEqual([
       url,
       { alias: "work", output: "request.json" },
     ]);
     expect(help("swarm request")).not.toContain("--owner-fingerprint");
+    const input = async function* () {
+      yield await Promise.resolve(JSON.stringify(result.request));
+    };
+    vi.spyOn(swarmModule, "verifiedRequestStream").mockResolvedValue(
+      result.request,
+    );
+    vi.spyOn(swarmModule, "membershipRequestSummary").mockResolvedValue(
+      "Verified applicant",
+    );
+    const approve = vi
+      .spyOn(swarmModule, "approveMembership")
+      .mockResolvedValue(url);
+    const approved = await cli(
+      work.stateDir,
+      ["--swarm", url, "swarm", "approve", "-", "--yes"],
+      { tty: true, confirm, requestInput: input },
+    );
+    expect(approved.code, approved.err).toBe(0);
+    expect(approved.out).toBe(url);
+    expect(approved.err).toContain("Verified applicant");
+    expect(approve.mock.calls[0]!.slice(1)).toEqual([
+      result.request,
+      { again: false },
+    ]);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+  it("requires explicit approval before reading stdin and rejects invalid JSON without prompting", async () => {
+    const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const input = vi.fn(async function* () {
+      yield await Promise.resolve("not JSON");
+    });
+    const confirm = vi.fn(() => Promise.resolve(true));
+    const args = ["--swarm", url, "swarm", "approve", "-"];
+    const missing = await cli(work.stateDir, args, {
+      tty: true,
+      requestInput: input,
+      confirm,
+    });
+    expect(missing.code).not.toBe(0);
+    expect(missing.err).toContain("requires explicit --yes");
+    expect(input).not.toHaveBeenCalled();
+    const invalid = await cli(work.stateDir, [...args, "--yes"], {
+      requestInput: input,
+      confirm,
+    });
+    expect(invalid.code).not.toBe(0);
+    expect(invalid.err).toContain("Invalid Request JSON");
+    expect(input).toHaveBeenCalledOnce();
+    expect(confirm).not.toHaveBeenCalled();
   });
 
   it.each([

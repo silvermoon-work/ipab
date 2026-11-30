@@ -1,4 +1,5 @@
-import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { lstat, mkdir, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -1840,7 +1841,12 @@ export async function requestMembership(
     alias?: string;
     output?: string;
   },
-): Promise<{ requestId: string; ownerFingerprint: string }> {
+): Promise<{
+  requestId: string;
+  ownerFingerprint: string;
+  request: MembershipRequest;
+  file?: string;
+}> {
   if ("name" in options)
     throw new HostError(
       "Set your account-wide name with ipab profile --name NAME before requesting membership.",
@@ -1908,11 +1914,15 @@ export async function requestMembership(
     });
     withState(context, (state) => state.registerSwarm(url, options.alias));
   });
-  if (options.output) await exportRequest(context, url, options.output);
+  const file =
+    options.output === undefined ? undefined : resolve(options.output);
+  if (file !== undefined) await exportRequest(context, url, file);
   const record = await local(context, url);
   return {
     requestId: record.request!.id,
     ownerFingerprint: await keyId(record.owner),
+    request: record.request!,
+    ...(file === undefined ? {} : { file }),
   };
 }
 export async function verifiedRequest(
@@ -1920,7 +1930,30 @@ export async function verifiedRequest(
 ): Promise<MembershipRequest> {
   if ((await lstat(path)).size > 16 * 1024)
     throw new HostError("Request file exceeds 16 KiB.");
-  return verifyRequest(JSON.parse(await readFile(path, "utf8")) as unknown);
+  return verifiedRequestStream(createReadStream(path));
+}
+export async function verifiedRequestStream(
+  input: AsyncIterable<string | Uint8Array>,
+): Promise<MembershipRequest> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of input) {
+    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    size += bytes.byteLength;
+    if (size > 16 * 1024) throw new HostError("Request input exceeds 16 KiB.");
+    chunks.push(bytes);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(
+      Buffer.concat(chunks)
+        .toString("utf8")
+        .replace(/^\uFEFF/, ""),
+    );
+  } catch (cause) {
+    throw new HostError(`Invalid Request JSON: ${message(cause)}.`);
+  }
+  return verifyRequest(value);
 }
 async function verifyRequest(input: unknown): Promise<MembershipRequest> {
   const fields = object(input, "Request");

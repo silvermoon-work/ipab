@@ -11,7 +11,7 @@ import {
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import * as dagCbor from "@ipld/dag-cbor";
-import { basename, join, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
 import { encodeSchema } from "@ipab/bundle";
@@ -63,6 +63,7 @@ import {
   accountProfile,
   updateAccountProfile,
   swarmMembers,
+  verifiedRequestStream,
   updateSwarm,
   type SwarmContext,
 } from "../src/swarm.js";
@@ -858,17 +859,86 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       }
     },
   );
+  it("returns a verifiable Request without exporting a file and preserves its exact bytes on retry", async () => {
+    const first = await requestMembership(member, url, { alias: "work" });
+    expect(first.file).toBeUndefined();
+    const original = JSON.stringify(first.request);
+    const bytes = Buffer.from(`\uFEFF${original}`);
+    const verified = await verifiedRequestStream(
+      (async function* () {
+        for (let offset = 0; offset < bytes.length; offset += 7)
+          yield await Promise.resolve(bytes.subarray(offset, offset + 7));
+      })(),
+    );
+    expect(verified.id).toBe(first.requestId);
+    expect(verified.configUrl).toBe(url);
+    const again = await requestMembership(member, url, {});
+    expect(again.file).toBeUndefined();
+    expect(again.requestId).toBe(first.requestId);
+    expect(again.ownerFingerprint).toBe(first.ownerFingerprint);
+    expect(JSON.stringify(again.request)).toBe(original);
+    await approveMembership(owner, verified);
+    expect(config().value).toHaveProperty("members");
+  });
+  it("bounds streamed Request input and rejects invalid or tampered JSON", async () => {
+    const result = await requestMembership(member, url, {});
+    for (const text of [
+      "",
+      "not JSON",
+      JSON.stringify({ ...result.request, signature: "bad" }),
+    ])
+      await expect(
+        verifiedRequestStream(
+          (async function* () {
+            yield await Promise.resolve(text);
+          })(),
+        ),
+      ).rejects.toThrow();
+    let reachedEnd = false;
+    await expect(
+      verifiedRequestStream(
+        (async function* () {
+          yield await Promise.resolve(" ".repeat(8192));
+          yield " ".repeat(8193);
+          reachedEnd = true;
+        })(),
+      ),
+    ).rejects.toThrow("exceeds 16 KiB");
+    expect(reachedEnd).toBe(false);
+    const json = JSON.stringify(result.request);
+    const padded = `${json}${" ".repeat(16384 - Buffer.byteLength(json))}`;
+    await expect(
+      verifiedRequestStream(
+        (async function* () {
+          yield await Promise.resolve(padded);
+        })(),
+      ),
+    ).resolves.toEqual(result.request);
+  });
+  it("does not overwrite an existing export and can retry the saved Request after export failure", async () => {
+    const output = join(root, "existing.json");
+    await writeFile(output, "keep this file");
+    await expect(
+      requestMembership(member, url, { output }),
+    ).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readFile(output, "utf8")).toBe("keep this file");
+    const record = await saved(member);
+    const result = await requestMembership(member, url, {});
+    expect(result.request).toEqual(record.request);
+  });
   it("returns the Owner fingerprint without prior confirmation, preserves the exact saved Request and rejects another identity or Owner", async () => {
     const path = await request(),
       first = await readFile(path, "utf8");
     const out = join(root, "again.json");
     const { keyId } = await import("@ipab/bundle/pointer/crypto");
     const result = await requestMembership(member, url, {
-      output: out,
+      output: relative(process.cwd(), out),
     });
     expect(result).toEqual({
       requestId: (JSON.parse(first) as { id: string }).id,
       ownerFingerprint: await keyId(ports.identities.get("owner")!.publicKey),
+      file: out,
+      request: JSON.parse(first) as unknown,
     });
     expect(await readFile(out, "utf8")).toBe(first);
     const record = await saved(member);

@@ -52,6 +52,7 @@ import {
   updateAccountProfile,
   swarmMembers,
   verifiedRequest,
+  verifiedRequestStream,
   membershipRequestSummary,
   swarmHeader,
   sharedSwarmStatus,
@@ -81,6 +82,7 @@ export interface IO {
   columns?(): number | undefined;
   confirm(text: string, signal?: AbortSignal): Promise<boolean>;
   readSecret?(): Promise<string>;
+  requestInput?(): AsyncIterable<string | Uint8Array>;
 }
 let progressLine = false;
 export const processIO: IO = {
@@ -101,6 +103,13 @@ export const processIO: IO = {
   tty: Boolean(process.stdin.isTTY && process.stderr.isTTY),
   columns() {
     return process.stdout.columns;
+  },
+  requestInput() {
+    if (process.stdin.isTTY)
+      syntax(
+        "Pipe Request JSON into swarm approve - --yes, or pass a Request file.",
+      );
+    return process.stdin;
   },
   async readSecret() {
     if (process.stdin.isTTY)
@@ -255,14 +264,18 @@ const commandHelp: Record<
   "swarm request": {
     summary: "Save and export a signed self-contained membership Request",
     examples: [
+      "ipab swarm request CONFIG_URL --alias work",
       "ipab swarm request CONFIG_URL --output request.json --alias work",
     ],
     options: [
       "--alias ALIAS  Pre-register the target for lazy onboarding.",
-      "--output FILE  Export the saved exact Request; no expiry or new PeerID on retry.",
+      "--output FILE  Export to a new file instead of stdout; never overwrites.",
     ],
     notes: [
       "Verify the printed Owner fingerprint through an independent trusted channel before manually sending the Request file to the Owner.",
+      "Without --output, stdout is the signed Request JSON, including in --json mode.",
+      "With --output, reports the file on stderr; --json returns file, requestId and ownerFingerprint.",
+      "Retries export the exact saved Request without expiry or a new PeerID.",
       "No Invite, Response file, password or Join. Next normal use fetches and decrypts the approved package.",
       "Set your account-wide personal name with ipab profile --name NAME before requesting membership.",
       "If the alias is taken, choose another to keep both Swarms. If you mean to replace only the local registration, run ipab swarm remove ALIAS and retry.",
@@ -274,8 +287,12 @@ const commandHelp: Record<
       "--yes  Explicit approval; required outside a TTY.",
       "--again  Explicit fresh approval of an old Request; history is advisory.",
     ],
-    examples: ["ipab swarm approve request.json --yes"],
+    examples: [
+      "ipab swarm approve request.json --yes",
+      "ipab swarm approve - --yes < request.json",
+    ],
     notes: [
+      "Use '-' to read Request JSON from stdin (maximum 16 KiB); --yes is required and no confirmation prompt reads stdin.",
       "Creates a public profile and publishes an Owner-signed X25519/AES-GCM package. Exact-ID certificates have no expiry.",
     ],
   },
@@ -1929,11 +1946,33 @@ async function performCli(
           io.err(
             `Owner fingerprint: ${result.ownerFingerprint}\nVerify this fingerprint through an independent trusted channel before manually sending the Request file to the Owner.`,
           );
-          emit(result, result.requestId);
+          if (result.file === undefined)
+            io.out(JSON.stringify(result.request, null, 2));
+          else {
+            io.err(`Request saved to: ${result.file}`);
+            if (parsed.flags.json)
+              emit(
+                {
+                  file: result.file,
+                  requestId: result.requestId,
+                  ownerFingerprint: result.ownerFingerprint,
+                },
+                "",
+              );
+          }
           break;
         } else if (parsed.path === "swarm approve") {
           const selected = requireSwarm();
-          const request = await verifiedRequest(first!);
+          if (first === "-" && !parsed.options.yes)
+            syntax(
+              "Reading a Request from stdin requires explicit --yes; no interactive confirmation is available.",
+            );
+          const request =
+            first === "-"
+              ? await verifiedRequestStream(
+                  (io.requestInput ?? processIO.requestInput!)(),
+                )
+              : await verifiedRequest(first!);
           if (request.configUrl !== selected)
             syntax(
               `Request belongs to ${request.configUrl}, not the selected Swarm. Use ipab --swarm ${request.configUrl} swarm approve REQUEST_FILE --yes.`,

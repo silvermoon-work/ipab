@@ -134,16 +134,22 @@ Member creates a self-contained Request without needing private-network access:
 
 ```sh
 ipab profile --name Wei
+ipab swarm request CONFIG_URL --alias work > request.json
+# Or write directly to a new file:
 ipab swarm request CONFIG_URL --alias work --output request.json
 ipab --swarm work swarm export --output request-again.json
 ```
 
 No Owner fingerprint input or confirmation is required to create the Request.
 The command prints the Owner fingerprint and a verification reminder on stderr;
-stdout retains the Request ID, while `--json` returns `requestId` and
-`ownerFingerprint`. Verify the printed fingerprint through a trusted independent
-channel before manually sending the file to the Owner. Creation does not send
-the Request or grant membership.
+without `--output`, stdout is the complete signed Request JSON, including with
+`--json`, so redirection creates a directly approvable file. With
+`--output FILE`, the command writes to a new file and reports its absolute path
+on stderr; ordinary stdout is empty and `--json` returns `file`, `requestId` and
+`ownerFingerprint` metadata instead of the Request. Existing files are never
+overwritten by `--output`. Verify the printed fingerprint through a trusted
+independent channel before manually sending the file to the Owner. Creation does
+not send the Request or grant membership.
 
 The exact signed Request, X25519 encryption identity and Kubo PeerID association
 are saved locally. Re-export does not rotate identity, node or Request ID. If
@@ -159,7 +165,18 @@ confirm the applicant's real identity, using IM or an in-person second channel:
 
 ```sh
 ipab --swarm work swarm approve request.json --yes
+# Or read JSON from stdin:
+ipab --swarm work swarm approve - --yes < request.json
 ```
+
+In PowerShell, use
+`Get-Content -Raw request.json | ipab --swarm work swarm approve - --yes`. Stdin
+input is bounded to 16 KiB and undergoes the same format and signature checks as
+file input. `approve -` requires explicit `--yes` before reading input; it never
+reads an interactive confirmation from the JSON stream. The verified applicant
+summary remains on stderr. Empty, malformed, oversized or tampered input fails
+without approval. Use UTF-8 when redirecting JSON; in Windows PowerShell 5.1,
+prefer `--output` to avoid its default UTF-16 file encoding.
 
 Approval creates the member's public profile and publishes an encrypted,
 Owner-signed package in configuration. No Invite, password, Response file or

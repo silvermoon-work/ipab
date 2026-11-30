@@ -95,10 +95,14 @@ Response 文件或 Join 步骤。Request 可原样重导出，无自动到期。
 ipab swarm create --name Team --alias work
 ipab --swarm work swarm status
 # 在成员设备上：
+ipab swarm request <config-url> --alias work > request.json
+# 默认 stdout 输出完整签名 Request JSON；也可直接指定文件：
 ipab swarm request <config-url> --alias work --output request.json
 # 核对输出的 Owner 指纹后，手工将 request.json 发给 Owner。
 # Owner 核对身份后：
 ipab swarm approve request.json --yes
+# PowerShell 也可从 stdin 审批：
+Get-Content -Raw request.json | ipab --swarm work swarm approve - --yes
 # 成员正常使用，自动接入：
 ipab swarm list
 ipab swarm use work

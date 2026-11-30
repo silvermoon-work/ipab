@@ -28,9 +28,12 @@ import type * as IdentityModule from "../src/identity.js";
 import type * as ChildModule from "node:child_process";
 import type * as OsModule from "node:os";
 import type * as FilesModule from "node:fs/promises";
-import type * as ReleaseModule from "../src/kubo-release.js";
 import type * as ProtectedFilesModule from "@ipab/bundle/pointer/protected-files";
-import { releaseDigests } from "../src/kubo-release.js";
+import {
+  assetName,
+  officialDownloadUrl,
+  releaseDigests,
+} from "../src/kubo-release.js";
 import { setupFailure } from "../src/kubo-install.js";
 import {
   checkCachedNode,
@@ -109,21 +112,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
   return { ...actual, open };
 });
-vi.mock("../src/kubo-release.js", async () => {
-  const actual = await vi.importActual<typeof ReleaseModule>(
-    "../src/kubo-release.js",
-  );
-  const { createHash } = await import("node:crypto");
-  return {
-    ...actual,
-    releaseDigests: Object.fromEntries(
-      Object.keys(actual.releaseDigests).map((name) => [
-        name,
-        createHash("sha256").update(`archive:${name}`).digest("hex"),
-      ]),
-    ),
-  };
-});
 vi.mock("node:child_process", async () => {
   const actual =
       await vi.importActual<typeof ChildModule>("node:child_process"),
@@ -167,6 +155,20 @@ vi.mock("node:net", async () => {
 });
 const digest = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
+const reviewedDigests = { ...releaseDigests };
+function baselineRelease() {
+  const filename = assetName(KUBO_VERSION);
+  const archive = Buffer.from(`archive:${filename}`);
+  return {
+    version: KUBO_VERSION,
+    filename,
+    digest: digest(archive),
+    size: archive.length,
+    url: officialDownloadUrl(KUBO_VERSION, filename),
+  };
+}
+const metadataUrl =
+  "https://api.github.com/repos/ipfs/kubo/releases?per_page=100&page=1";
 const urlOf = (input: string | URL | Request) =>
   typeof input === "string"
     ? input
@@ -192,6 +194,12 @@ describe(
       ports.failArchiveWrite = false;
       ports.programVersion = KUBO_VERSION;
       ports.repoVersion = "18";
+      for (const name of Object.keys(reviewedDigests))
+        Reflect.set(
+          releaseDigests,
+          name,
+          digest(Buffer.from(`archive:${name}`)),
+        );
       originalProcess = process;
       vi.stubGlobal(
         "process",
@@ -298,20 +306,22 @@ describe(
         const filename = `kubo_v${KUBO_VERSION}_${ports.platform === "win32" ? "windows" : ports.platform}-${ports.architecture === "x64" ? "amd64" : "arm64"}.${ports.platform === "win32" ? "zip" : "tar.gz"}`;
         const archive = new TextEncoder().encode(`archive:${filename}`);
         return Promise.resolve(
-          url.includes("/releases/tags/")
-            ? Response.json({
-                tag_name: `v${KUBO_VERSION}`,
-                draft: false,
-                prerelease: false,
-                assets: [
-                  {
-                    name: filename,
-                    digest: `sha256:${digest(archive)}`,
-                    size: archive.length,
-                    browser_download_url: `https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${filename}`,
-                  },
-                ],
-              })
+          url === metadataUrl
+            ? Response.json([
+                {
+                  tag_name: `v${KUBO_VERSION}`,
+                  draft: false,
+                  prerelease: false,
+                  assets: [
+                    {
+                      name: filename,
+                      digest: `sha256:${digest(archive)}`,
+                      size: archive.length,
+                      browser_download_url: `https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${filename}`,
+                    },
+                  ],
+                },
+              ])
             : new Response(archive),
         );
       });
@@ -345,6 +355,8 @@ describe(
       vi.useRealTimers();
       vi.restoreAllMocks();
       vi.unstubAllGlobals();
+      for (const [name, hash] of Object.entries(reviewedDigests))
+        Reflect.set(releaseDigests, name, hash);
       await rm(root, { recursive: true, force: true });
     });
     async function cachedProgram() {
@@ -438,7 +450,7 @@ describe(
       await fresh();
       expect(await kuboBinary(root)).toBe(join(root, "kubo-bin", "ipfs"));
     });
-    it("persists verified archives and reuses cache on a subsequent missing installation without network", async () => {
+    it("persists verified archives and reuses cache offline with a known verified release target", async () => {
       await fresh();
       await kuboBinary(root);
       const filename = `kubo_v${KUBO_VERSION}_windows-amd64.zip`;
@@ -448,8 +460,28 @@ describe(
       await fresh();
       ports.fetch.mockClear();
       ports.fetch.mockRejectedValue(new Error("network unavailable"));
-      expect(await kuboBinary(root)).toBe(executable);
+      expect(await kuboBinary(root, { release: baselineRelease() })).toBe(
+        executable,
+      );
       expect(ports.fetch).not.toHaveBeenCalled();
+    });
+    it("does not treat a cached archive as proof of the latest compatible release", async () => {
+      await fresh();
+      await kuboBinary(root);
+      await fresh();
+      ports.fetch.mockClear();
+      ports.run.mockClear();
+      ports.fetch.mockRejectedValue(new Error("metadata unavailable"));
+      await expect(kuboBinary(root)).rejects.toMatchObject({
+        code: "KUBO_SETUP_FAILED",
+        phase: "release metadata",
+      });
+      expect(ports.fetch).toHaveBeenCalledOnce();
+      expect(ports.fetch).toHaveBeenCalledWith(
+        metadataUrl,
+        expect.objectContaining({ redirect: "error" }),
+      );
+      expect(ports.run).not.toHaveBeenCalled();
     });
     it("healthy installation wins without cache checks; invalid cache blocks installation rather than redownload", async () => {
       const cache = join(root, "kubo-cache");
@@ -460,7 +492,9 @@ describe(
       );
       expect(await kuboBinary(root)).toBe(executable);
       await fresh();
-      await expect(kuboBinary(root)).rejects.toThrow("cache checksum mismatch");
+      await expect(
+        kuboBinary(root, { release: baselineRelease() }),
+      ).rejects.toThrow("cache checksum mismatch");
       expect(ports.fetch).not.toHaveBeenCalled();
       expect(await readdir(join(root, "kubo-bin"))).not.toContain(
         "installation.json",
@@ -558,13 +592,13 @@ describe(
         announce = resolveReady;
       });
       ports.fetch.mockImplementation(async (input, init) => {
-        if (urlOf(input).includes("/releases/tags/")) {
+        if (urlOf(input) === metadataUrl) {
           const response = await original(input, init);
           const metadata = (await response.json()) as {
             assets: { digest: string; size: number }[];
-          };
-          metadata.assets[0]!.digest = `sha256:${digest(archive)}`;
-          metadata.assets[0]!.size = archive.length;
+          }[];
+          metadata[0]!.assets[0]!.digest = `sha256:${digest(archive)}`;
+          metadata[0]!.assets[0]!.size = archive.length;
           return Response.json(metadata);
         }
         return new Promise<Response>((resolveResponse) => {
@@ -646,8 +680,7 @@ describe(
         announce = resolveReady;
       });
       ports.fetch.mockImplementation((input, init) => {
-        if (urlOf(input).includes("/releases/tags/"))
-          return original(input, init);
+        if (urlOf(input) === metadataUrl) return original(input, init);
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener(
             "abort",
@@ -689,8 +722,7 @@ describe(
         const original = ports.fetch.getMockImplementation()!;
         const controller = new AbortController();
         ports.fetch.mockImplementation((input, init) => {
-          if (urlOf(input).includes("/releases/tags/"))
-            return original(input, init);
+          if (urlOf(input) === metadataUrl) return original(input, init);
           const failure = new Error("User cancelled setup");
           if (phase === "headers") {
             controller.abort(failure);
@@ -731,7 +763,9 @@ describe(
       ports.fetch.mockResolvedValueOnce(
         new Response("unavailable", { status: 503 }),
       );
-      await expect(kuboBinary(root)).rejects.toThrow("official Kubo release");
+      await expect(kuboBinary(root)).rejects.toThrow(
+        "release metadata (api.github.com/ipfs/kubo): operation failed",
+      );
       for (const data of [
         { draft: true, prerelease: false, assets: [] },
         { draft: false, prerelease: true, assets: [] },
@@ -760,9 +794,11 @@ describe(
         },
       ]) {
         ports.fetch.mockResolvedValueOnce(
-          Response.json({ tag_name: `v${KUBO_VERSION}`, ...data }),
+          Response.json([{ tag_name: `v${KUBO_VERSION}`, ...data }]),
         );
-        await expect(kuboBinary(root)).rejects.toThrow("archive/digest");
+        await expect(kuboBinary(root)).rejects.toThrow(
+          "release metadata (api.github.com/ipfs/kubo): operation failed",
+        );
       }
     });
     it.each([undefined, -1, 1.5, 151 * 1024 * 1024])(
@@ -770,15 +806,15 @@ describe(
       async (size) => {
         await fresh();
         const original = ports.fetch.getMockImplementation()!;
-        const metadata = (await (
-          await original(
-            `https://api.github.com/repos/ipfs/kubo/releases/tags/v${KUBO_VERSION}`,
-          )
-        ).json()) as { assets: { size?: number }[] };
-        if (size === undefined) delete metadata.assets[0]!.size;
-        else metadata.assets[0]!.size = size;
+        const metadata = (await (await original(metadataUrl)).json()) as {
+          assets: { size?: number }[];
+        }[];
+        if (size === undefined) delete metadata[0]!.assets[0]!.size;
+        else metadata[0]!.assets[0]!.size = size;
         ports.fetch.mockResolvedValueOnce(Response.json(metadata));
-        await expect(kuboBinary(root)).rejects.toThrow("archive/digest/size");
+        await expect(kuboBinary(root)).rejects.toThrow(
+          "release metadata (api.github.com/ipfs/kubo): operation failed",
+        );
         expect(ports.fetch).toHaveBeenCalledOnce();
         expect(ports.run).not.toHaveBeenCalled();
       },
@@ -787,13 +823,15 @@ describe(
       await fresh();
       const original = ports.fetch.getMockImplementation()!;
       ports.fetch.mockImplementation((input, init) =>
-        urlOf(input).includes("/releases/tags/")
+        urlOf(input) === metadataUrl
           ? original(input, init)
           : Promise.resolve(new Response("failed", { status: 500 })),
       );
-      await expect(kuboBinary(root)).rejects.toThrow("download failed");
+      await expect(kuboBinary(root)).rejects.toThrow(
+        "archive transfer (github.com/ipfs/kubo): Kubo download failed (HTTP 500)",
+      );
       ports.fetch.mockImplementation((input, init) =>
-        urlOf(input).includes("/releases/tags/")
+        urlOf(input) === metadataUrl
           ? original(input, init)
           : Promise.resolve(
               new Response(
@@ -873,7 +911,7 @@ describe(
         new DOMException("secret path", "TimeoutError"),
       ]) {
         ports.fetch.mockImplementation((url, init) =>
-          urlOf(url).includes("/releases/tags/")
+          urlOf(url) === metadataUrl
             ? original(url, init)
             : Promise.resolve(
                 new Response(
@@ -1605,8 +1643,8 @@ describe(
       await fresh();
       ports.architecture = "arm64";
       expect(await kuboBinary(root)).toBe(executable);
-      const metadataRequest = ports.fetch.mock.calls.find(([input]) =>
-        urlOf(input).includes("/releases/tags/"),
+      const metadataRequest = ports.fetch.mock.calls.find(
+        ([input]) => urlOf(input) === metadataUrl,
       );
       expect(metadataRequest).toBeDefined();
     });

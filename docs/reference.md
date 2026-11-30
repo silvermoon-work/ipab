@@ -600,6 +600,8 @@ stdout／stderr 流失败或诊断接收器抛错同样失败，先停止自有�
 模板同时支持 npm 和 pnpm；使用 pnpm 时可执行 `pnpm install`、
 `pnpm typecheck`、`pnpm build`。生成的 `pnpm-workspace.yaml` 仅允许
 esbuild 必需的安装脚本，不全局开放第三方生命周期脚本。
+与 Node 模板相同，项目声明 `packageManager: pnpm@11.28.12` 和
+`@ipab/cli@0.1.0-rc.5` 开发依赖，安装后无需手动 approve 或链接 CLI 即可构建。
 
 ```powershell
 ipab init my-web-app --template web-app

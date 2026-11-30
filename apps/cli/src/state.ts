@@ -89,15 +89,24 @@ export interface NamedPin {
   metadata: PinMetadata | null;
   builtin?: true;
 }
+export interface ContentPin {
+  reference: string;
+  owner: string;
+  cid: string | null;
+  targetCid: string | null;
+  swarm: string | null;
+  name: string | null;
+  status: "pending" | "ready" | "deleting";
+  freshness: "current" | "stale" | "missing";
+  error: string | null;
+}
 export function bundlePinMetadata(pin: NamedPin) {
   if (pin.status !== "ready" || !pin.metadata)
     throw new HostError(
-      `Pin "${pin.name}" is ${pin.status}; retry pin add/delete before using it.`,
+      `Packaged reference "${pin.name}" is ${pin.status}; reinstall a verified CLI package before using it.`,
     );
   if (pin.metadata.kind !== "bundle")
-    throw new HostError(
-      `Pin "${pin.name}" is not a Bundle pin. Its retention is preserved; run ipab pin delete ${pin.name}, then wrap the content in a Bundle before adding a new pin.`,
-    );
+    throw new HostError(`Packaged reference "${pin.name}" is not a Bundle.`);
   return pin.metadata;
 }
 
@@ -191,6 +200,7 @@ export class State {
   readonly identity: string;
   readonly directory: string;
   readonly legacyRegistrationCount: number;
+  readonly legacyPinCount: number;
   constructor(
     directory: string,
     private readonly builtins: readonly NamedPin[] = [],
@@ -204,7 +214,7 @@ export class State {
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       DROP TABLE IF EXISTS aliases;
-      CREATE TABLE IF NOT EXISTS named_pins (name TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS content_pins (reference TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS swarms (cid TEXT PRIMARY KEY, alias TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS swarm_headers (account TEXT NOT NULL, swarm TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (account,swarm));
       CREATE TABLE IF NOT EXISTS swarm_projection_checkpoints (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, state_cid TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (account,swarm));
@@ -213,6 +223,28 @@ export class State {
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);`);
       this.transaction(() => {
+        if (
+          this.db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='named_pins'",
+            )
+            .get()
+        ) {
+          if (
+            this.db
+              .prepare(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_named_pins'",
+              )
+              .get()
+          )
+            throw new HostError(
+              "Both named_pins and legacy_named_pins exist; preserve both and resolve the archive conflict before retrying.",
+            );
+          this.db.exec("ALTER TABLE named_pins RENAME TO legacy_named_pins");
+        }
+        this.db.exec(
+          "CREATE TABLE IF NOT EXISTS legacy_named_pins (name TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, value TEXT NOT NULL)",
+        );
         if (
           this.db
             .prepare(
@@ -237,6 +269,11 @@ export class State {
         if (!this.db.prepare("SELECT id FROM identity").get())
           this.db.prepare("INSERT INTO identity VALUES (?)").run(randomUUID());
       });
+      this.legacyPinCount = Number(
+        this.db
+          .prepare("SELECT COUNT(*) AS count FROM legacy_named_pins")
+          .get()!.count,
+      );
       this.legacyRegistrationCount = this.db
         .prepare(
           "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
@@ -585,43 +622,26 @@ export class State {
       try {
         CID.parse(value);
       } catch {
-        const pin = this.pin(value);
+        const pin = value.startsWith("builtin:") ? this.pin(value) : undefined;
         if (pin) {
           const metadata = bundlePinMetadata(pin);
           if (schema) return metadata.schemaCid;
           return exactCid(pin.cid, schema);
         }
         throw new HostError(
-          `Unknown CID or pin "${value}". Run ipab pin list.`,
+          `Unknown CID or packaged builtin reference "${value}". Local content aliases are unsupported; use an exact CID or a Swarm IPAB URI.`,
         );
       }
       throw error;
     }
   }
-  resolvePin(name: string): string | undefined {
-    const pin = this.pin(name);
-    if (!pin) return undefined;
-    bundlePinMetadata(pin);
-    return exactCid(pin.cid);
-  }
   pins(): NamedPin[] {
-    const user = this.db
-      .prepare("SELECT name,owner,value FROM named_pins ORDER BY name")
-      .all()
-      .map((row) =>
-        this.readPin(String(row.name), String(row.owner), String(row.value)),
-      );
-    return [...user, ...this.builtins];
+    return [...this.builtins];
   }
   pin(name: string): NamedPin | undefined {
     const builtin = this.builtins.find((pin) => pin.name === name);
     if (builtin) return builtin;
-    const row = this.db
-      .prepare("SELECT owner,value FROM named_pins WHERE name=?")
-      .get(name);
-    return row
-      ? this.readPin(name, String(row.owner), String(row.value))
-      : undefined;
+    return undefined;
   }
   private readPin(name: string, owner: string, value: string): NamedPin {
     const data = object(JSON.parse(value) as unknown, "named pin");
@@ -666,25 +686,84 @@ export class State {
       metadata,
     };
   }
-  savePin(pin: NamedPin): void {
-    pinName(pin.name);
+  archivedPins(): NamedPin[] {
+    return this.db
+      .prepare("SELECT name,owner,value FROM legacy_named_pins ORDER BY name")
+      .all()
+      .map((row) =>
+        this.readPin(String(row.name), String(row.owner), String(row.value)),
+      );
+  }
+  contentPins(): ContentPin[] {
+    return this.db
+      .prepare(
+        "SELECT reference,owner,value FROM content_pins ORDER BY reference",
+      )
+      .all()
+      .map((row) => {
+        const pin = JSON.parse(String(row.value)) as ContentPin;
+        if (
+          pin.reference !== row.reference ||
+          pin.owner !== row.owner ||
+          !["pending", "ready", "deleting"].includes(pin.status) ||
+          !["current", "stale", "missing"].includes(pin.freshness) ||
+          (pin.error !== null && typeof pin.error !== "string") ||
+          (pin.cid !== null && typeof pin.cid !== "string") ||
+          (pin.targetCid !== null && typeof pin.targetCid !== "string") ||
+          (pin.swarm !== null && typeof pin.swarm !== "string") ||
+          (pin.name !== null && typeof pin.name !== "string")
+        )
+          throw new HostError(
+            "Invalid persisted content pin; recovery is blocked.",
+          );
+        if (pin.cid) exactCid(pin.cid);
+        if (pin.targetCid) exactCid(pin.targetCid);
+        if (pin.swarm) swarmUrl(pin.swarm);
+        if (
+          (pin.swarm === null) !== (pin.name === null) ||
+          (pin.swarm === null &&
+            (exactCid(pin.reference) !== pin.reference ||
+              (pin.cid !== null && pin.cid !== pin.reference))) ||
+          (pin.swarm !== null &&
+            (!pin.name || !pin.reference.startsWith("ipab://"))) ||
+          (pin.status === "ready" && (!pin.cid || !pin.targetCid))
+        )
+          throw new HostError(
+            "Invalid persisted pin reference/version binding; recovery is blocked.",
+          );
+        return pin;
+      });
+  }
+  contentPin(reference: string): ContentPin | undefined {
+    return this.contentPins().find((pin) => pin.reference === reference);
+  }
+  saveContentPin(pin: ContentPin): void {
     if (
       !this.db
         .prepare(
-          "INSERT INTO named_pins VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE owner=excluded.owner",
+          "INSERT INTO content_pins VALUES (?,?,?) ON CONFLICT(reference) DO UPDATE SET value=excluded.value WHERE owner=excluded.owner",
         )
-        .run(pin.name, pin.owner, JSON.stringify(pin)).changes
+        .run(pin.reference, pin.owner, JSON.stringify(pin)).changes
     )
-      throw new HostError(`Pin name "${pin.name}" is occupied.`);
+      throw new HostError("Content pin reference is occupied.");
+  }
+  deleteContentPin(reference: string): void {
+    this.db
+      .prepare("DELETE FROM content_pins WHERE reference=?")
+      .run(reference);
   }
   isPinOwner(owner: string): boolean {
     return Boolean(
-      this.db.prepare("SELECT 1 FROM named_pins WHERE owner=?").get(owner),
+      this.db
+        .prepare(
+          "SELECT 1 FROM content_pins WHERE owner=? UNION ALL SELECT 1 FROM legacy_named_pins WHERE owner=?",
+        )
+        .get(owner, owner),
     );
   }
   deletePin(name: string): void {
     pinName(name);
-    this.db.prepare("DELETE FROM named_pins WHERE name=?").run(name);
+    this.db.prepare("DELETE FROM legacy_named_pins WHERE name=?").run(name);
   }
   runs(): RunRecord[] {
     return this.db

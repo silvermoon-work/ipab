@@ -71,9 +71,6 @@ describe("bootstrap execution", { tags: ["mock"] }, () => {
     const outputs = new Map<string, string>();
     const context = {
       appCid: cid,
-      resolvePin: vi.fn<() => Promise<string | undefined>>(() =>
-        Promise.resolve(cid),
-      ),
       readFile: vi.fn(() =>
         Promise.resolve(
           new ReadableStream<Uint8Array>({
@@ -140,7 +137,7 @@ describe("bootstrap execution", { tags: ["mock"] }, () => {
   });
 
   it("dry-runs by default and writes a typed receipt; remote writes require --deploy", async () => {
-    const { root, outputs, context } = await fixture(["worker-pin"]);
+    const { root, outputs } = await fixture([cid]);
     const target = join(root, "target.json");
     await writeFile(
       target,
@@ -152,7 +149,6 @@ describe("bootstrap execution", { tags: ["mock"] }, () => {
     );
     process.argv.push("--target", target);
     await main("deploy");
-    expect(context.resolvePin).toHaveBeenCalledWith("worker-pin");
     expect(vi.mocked(runNode).mock.calls[0]?.[1]).toContain("--dry-run");
     expect(JSON.parse(outputs.get("result.json")!)).toEqual({
       appCid: cid,
@@ -174,10 +170,9 @@ describe("bootstrap execution", { tags: ["mock"] }, () => {
     expect(outputs.get("result.json")).toContain('"status":"deployed"');
   });
 
-  it("does not produce a success receipt on subprocess failure and reports unknown pins", async () => {
-    const { context, outputs } = await fixture(["missing"]);
-    context.resolvePin.mockResolvedValueOnce(undefined);
-    await expect(main("local")).rejects.toThrow("Unknown");
+  it("does not produce a success receipt on subprocess failure and rejects local aliases", async () => {
+    const { outputs } = await fixture(["missing"]);
+    await expect(main("local")).rejects.toThrow();
     process.argv = ["node", "app", cid];
     vi.mocked(runNode).mockRejectedValueOnce(new Error("Wrangler failed"));
     await expect(main("local")).rejects.toThrow("Wrangler failed");

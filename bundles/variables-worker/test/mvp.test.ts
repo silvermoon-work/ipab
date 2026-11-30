@@ -658,9 +658,8 @@ test(
         "--swarm",
         "work",
         "publish",
-        first.cid,
-        "--name",
         "notes/a",
+        first.cid,
         "--snapshot",
       ]);
       const memberStatus = json<{ peerId: string }>(
@@ -765,9 +764,8 @@ test(
         "--swarm",
         "work",
         "publish",
-        second.cid,
-        "--name",
         "notes/b",
+        second.cid,
         "--snapshot",
       ]);
       expect(await hasLocalBlock(a.api, second.cid)).toBe(false);
@@ -865,9 +863,8 @@ test(
         "--swarm",
         "work",
         "publish",
-        last.cid,
-        "--name",
         "notes/final",
+        last.cid,
         "--snapshot",
       ]);
       expect(await hasLocalBlock(a.api, last.cid)).toBe(false);
@@ -877,9 +874,8 @@ test(
           "--swarm",
           "work",
           "publish",
-          appOld.cid,
-          "--name",
           "apps/final",
+          appOld.cid,
         ]),
       ).cid;
       const appLast = await makeApp("app-final");
@@ -887,9 +883,8 @@ test(
         "--swarm",
         "work",
         "publish",
-        appLast.cid,
-        "--name",
         "apps/final",
+        appLast.cid,
         "--expect",
         oldArtifact,
       ]);
@@ -998,9 +993,8 @@ test(
         "--swarm",
         "work",
         "publish",
-        third.cid,
-        "--name",
         "notes/new",
+        third.cid,
         "--snapshot",
       ]);
       await cli("b", ["--swarm", "work", "search", "new", "--force"], 1);
@@ -1024,9 +1018,8 @@ test(
         "--swarm",
         "work",
         "publish",
-        fromC.cid,
-        "--name",
         "notes/c",
+        fromC.cid,
         "--snapshot",
       ]);
       // Explicit reapproval of the same old non-expiring Request is allowed.

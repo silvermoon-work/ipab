@@ -22,7 +22,7 @@ import {
 import { Ownership } from "../src/history.js";
 import { execute } from "../src/runtime.js";
 import * as runtimeModule from "../src/runtime.js";
-import { addPin, renamePin } from "../src/pins.js";
+import { pinCid } from "../src/pins.js";
 import { ExecutionLogs, logFiles } from "../src/logs.js";
 import { parse } from "../src/cli.js";
 import * as swarmModule from "../src/swarm.js";
@@ -108,6 +108,7 @@ describe(
       await writeFile(config, JSON.stringify(work.store.configuration));
       vi.stubEnv("TASK_CONTENT_CONFIG", config);
       state.registerSwarm(registryUrl, "work");
+      state.resetConfig("swarm.default");
       const resolve = swarmModule.resolveReference;
       vi.spyOn(swarmModule, "resolveReference").mockImplementation(
         (context, reference, _swarm, local, raw, mode) =>
@@ -477,16 +478,15 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         "process.stdout.write(JSON.stringify(process.argv.slice(2)));",
         schemaCar([schema.cid], [schema]),
       );
-      await addPin(state, "document", input.root, work.store.configuration);
-      await addPin(state, "program", root, work.store.configuration);
-      const lookup = registration(input.schema, "program", [
+      await pinCid(state, input.root, work.store);
+      await pinCid(state, root, work.store);
+      const lookup = registration(input.schema, root, [
         "--cid",
         "%",
         "--literal=%",
         "%",
       ]);
-      renamePin(state, "program", "renamed-program");
-      const result = await cli(work.stateDir, ["open", "--log", "document"]);
+      const result = await cli(work.stateDir, ["open", "--log", input.root]);
       expect(result.code, result.err).toBe(0);
       const actual = ["--cid", input.root, "--literal=%", input.root];
       expect(state.runs()[0]?.argv).toEqual(actual);
@@ -1025,14 +1025,9 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "process.exitCode = 0;",
         schemaCar([schema.cid], [schema]),
       );
-      await addPin(state, "app", root, work.store.configuration);
+      await pinCid(state, root, work.store);
       const lookup = registration(input.schema, root, ["%", "--cid=%"]);
-      const explicit = await cli(work.stateDir, [
-        "exec",
-        "app",
-        "--help",
-        "--",
-      ]);
+      const explicit = await cli(work.stateDir, ["exec", root, "--help", "--"]);
       expect(explicit.code, explicit.err).toBe(0);
       expect(finishRead).toHaveBeenCalledTimes(1);
       const opened = await cli(work.stateDir, ["open", input.root]);
@@ -1224,6 +1219,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         expect.anything(),
         second,
         input.schema,
+        "local-first",
       );
       lookup.mockClear();
       expect(
@@ -1234,6 +1230,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         expect.anything(),
         second,
         input.schema,
+        "local-first",
       );
       lookup.mockClear();
       expect((await cli(work.stateDir, ["open", input.root])).code).toBe(0);
@@ -1251,6 +1248,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         expect.anything(),
         first,
         input.schema,
+        "local-first",
       );
       lookup.mockResolvedValue(undefined);
       const missing = await cli(work.stateDir, ["open", input.root]);
@@ -1282,6 +1280,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         expect.anything(),
         second,
         input.schema,
+        "local-first",
       );
     }, 20000);
 

@@ -136,7 +136,7 @@ export async function main(mode: "local" | "deploy"): Promise<void> {
   const args = options(mode, process.argv.slice(2));
   if (args.help) {
     console.log(
-      `cf-${mode} <worker-cid-or-pin> [--reinstall] [--secrets-file JSON]\n` +
+      `cf-${mode} <worker-cid> [--reinstall] [--secrets-file JSON]\n` +
         (mode === "local"
           ? "  [--port 8787] [--state-dir PATH]\n"
           : "  --target JSON [--deploy]\nDefault: deployment dry-run; --deploy explicitly enables remote writes.\n"),
@@ -144,14 +144,7 @@ export async function main(mode: "local" | "deploy"): Promise<void> {
     return;
   }
   const context = globalThis.ipab;
-  let cid: string;
-  try {
-    cid = CID.parse(args.source).toV1().toString();
-  } catch {
-    const pin = await context.resolvePin(args.source);
-    if (!pin) throw new Error(`Unknown Worker Bundle pin: ${args.source}`);
-    cid = CID.parse(pin).toV1().toString();
-  }
+  const cid = CID.parse(args.source).toV1().toString();
   const worker = await readWorker(context, cid);
   const target =
     mode === "deploy"

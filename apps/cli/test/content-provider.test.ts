@@ -19,6 +19,7 @@ describe("selected-node CAR publication", { tags: ["mock"] }, () => {
       retainCalls++;
       return Promise.resolve();
     });
+    vi.spyOn(store, "confirmRetained").mockResolvedValue();
     const bytes = new TextEncoder().encode("private network payload");
     const cid = CID.createV1(0x55, await sha256.digest(bytes));
     await store.put(cid, bytes);

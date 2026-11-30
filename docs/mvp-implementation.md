@@ -110,12 +110,11 @@ Artifact values; `get --raw` and `open --raw` select the node itself. `exec` has
 no raw mode. One operation freezes its resolved target/content CIDs.
 
 ```sh
-ipab publish dist/app.car --name apps/hello
+ipab publish apps/hello dist/app.car
 ipab --json get ipab:///apps/hello -o downloaded-app
 ipab get ipab://work/apps/hello -o downloaded-app
-ipab publish APP_V2 --name apps/hello --expect RELEASE_V1
-ipab publish CONTENT_CID --name documents/snapshot --snapshot
-ipab publish CONTENT_CID
+ipab publish apps/hello APP_V2 --expect RELEASE_V1
+ipab publish documents/snapshot CONTENT_CID --snapshot
 ```
 
 `get` without `--output` exports to a unique system temporary directory, not a
@@ -374,7 +373,7 @@ are retained there, outside root build. Generated templates provide:
 # Explicitly link this candidate CLI as a project dependency first:
 pnpm add --save-dev @ipab/cli@link:PATH_TO_THIS_WORKTREE/apps/cli
 pnpm build
-ipab publish dist/app.car --name apps/hello
+ipab publish apps/hello dist/app.car
 ```
 
 Replace the link with an authorized released version when one actually exists;

@@ -169,7 +169,6 @@ export async function execute(
         stop(error);
       },
       invocation.appCid,
-      (name) => state.resolvePin(name),
       options.resolveBundleReference,
     );
     const result = await new Promise<{

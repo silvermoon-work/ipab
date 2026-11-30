@@ -1,12 +1,11 @@
 # @ipab/bundle-viewer (private)
 
 `runBundleViewer` accepts exactly one of `source`, `contentCid` or `folder`.
-`source` resolves an existing local directory first, then a host named pin using
-`context.resolvePin`, then a CID. Only absent matches permit fallback; directory
-access errors, non-directory existing files and pin lookup failures are
-explicit. Named pins resolve once, not on every update. Legacy aliases are not
-used. Hosts without pin lookup can still use exact CIDs or directories, but
-unresolved names report the missing capability.
+`source` accepts an existing local directory or an exact CID. Directory access
+errors and existing non-directory files fail explicitly. Mutable local content
+aliases and the former `context.resolvePin` IPC API are removed; use shared
+references through the host's `inspectBundle` when resolving content before
+passing its exact CID.
 
 CID mode keeps its immutable one-time snapshot. Explicit `folder` mode reads a
 local Bundle directory and exposes bounded revision/chunk methods over the

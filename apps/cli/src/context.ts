@@ -6,7 +6,6 @@ export type { BundleInspection } from "./context-types.js";
 
 export interface AppContext {
   readonly appCid: string;
-  resolvePin(name: string): Promise<string | undefined>;
   inspectBundle(
     reference: string,
     options?: { signal?: AbortSignal; swarm?: string },
@@ -166,15 +165,6 @@ export function createContext(port: Port): {
       )
         throw new HostError("Invalid Bundle inspection response.");
       return data as BundleInspection;
-    },
-    async resolvePin(name) {
-      if (!name || name.length > 256)
-        throw new HostError("Pin name must contain 1..256 characters.");
-      const result = await rpc("resolvePin", name);
-      if (result === null) return undefined;
-      if (typeof result !== "string")
-        throw new HostError("Invalid pin lookup response.");
-      return result;
     },
     get appCid() {
       if (!appCid)

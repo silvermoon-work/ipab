@@ -81,7 +81,7 @@ export async function runBundleViewer(
     const { source, ...rest } = options;
     return runBundleViewer({
       ...rest,
-      ...(await resolveViewerSource(source, options.context)),
+      ...(await resolveViewerSource(source)),
     });
   }
   const lifetime = new AbortController();

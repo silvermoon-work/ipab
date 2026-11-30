@@ -17,7 +17,7 @@ void (async () => {
   const args = process.argv.slice(2).filter((arg) => arg !== "--no-open");
   if (args.length !== 1)
     throw new Error(
-      "Expected one CID, named pin, IPAB or IPFS Bundle reference",
+      "Expected one CID, packaged builtin, Swarm IPAB or IPFS Bundle reference",
     );
   if (typeof ipab.inspectBundle !== "function")
     throw new Error(

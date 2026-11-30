@@ -54,7 +54,7 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
     const first = listHistory(
       state,
       filters(state, {
-        app: "app",
+        app: cid,
         since: "2026-11-23T00:00:01Z",
         until: "2026-11-23T00:00:02Z",
         status: "succeeded",

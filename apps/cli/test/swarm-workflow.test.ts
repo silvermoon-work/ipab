@@ -51,6 +51,8 @@ import {
   removeMember,
   requestMembership,
   resolveReference,
+  pinNameSubscription,
+  formatNameReference,
   resumeRemoval,
   searchNames,
   swarmHeader,
@@ -69,6 +71,8 @@ import {
 } from "../src/swarm.js";
 import type { Association, SwarmProjection } from "../src/state.js";
 import type { CID } from "multiformats/cid";
+import { CarBlockIterator } from "@ipld/car/iterator";
+import * as pinModule from "../src/pins.js";
 import { app as fixtureApp } from "./helpers.js";
 
 const ports = vi.hoisted(() => ({
@@ -117,6 +121,10 @@ vi.mock("../src/content-provider.js", async () => ({
   )),
   provideContent: ports.provide,
 }));
+vi.mock("../src/pins.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof pinModule>()),
+  pinCid: vi.fn(() => Promise.resolve()),
+}));
 vi.mock("node:sqlite", async (importOriginal) => {
   const { DatabaseSync } = await importOriginal<typeof Sqlite>();
   return {
@@ -150,6 +158,9 @@ vi.mock("../src/state.js", async (importOriginal) => ({
       } else MockState.stores.set(directory, this);
     }
     close() {}
+    contentPins() {
+      return [];
+    }
     checkSwarmAlias(alias: string, url?: string) {
       if (this.aliases.has(alias) && this.aliases.get(alias) !== url)
         throw new Error("alias conflict");
@@ -1962,9 +1973,6 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       "selected Swarm",
     );
     await expect(
-      publish(owner, content, { swarm: url, snapshot: true }),
-    ).rejects.toThrow("require --name");
-    await expect(
       publish(owner, content, {
         swarm: url,
         name: "name",
@@ -1977,9 +1985,9 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       publish(owner, content, { swarm: url, name: "name", snapshot: true }),
     ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
     ports.provide.mockRejectedValueOnce(new Error("import failed"));
-    await expect(publish(owner, content, { swarm: url })).rejects.toThrow(
-      "import failed",
-    );
+    await expect(
+      publish(owner, content, { swarm: url, name: "transport" }),
+    ).rejects.toThrow("import failed");
     fail = (request) =>
       request.method === "PUT" ? new TypeError("result unknown") : undefined;
     await expect(
@@ -1995,6 +2003,209 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     await expect(
       publish(owner, content, { swarm: url, name: "new", snapshot: true }),
     ).rejects.toThrow("busy");
+  });
+  it(
+    "protects publication payloads with ordinary CID pins and safely advances following Names without hidden duplicate current-payload owners",
+    { tags: ["release-e2e"] },
+    async () => {
+      const actualState =
+        await vi.importActual<typeof StateModule>("../src/state.js");
+      const actualPins =
+        await vi.importActual<typeof pinModule>("../src/pins.js");
+      const provider = await vi.importActual<typeof ProviderModule>(
+        "../src/content-provider.js",
+      );
+      const verifyFixedCidSource = async () => {
+        const actualState =
+          await vi.importActual<typeof StateModule>("../src/state.js");
+        const actualPins =
+          await vi.importActual<typeof pinModule>("../src/pins.js");
+        const payload = await jsonBundle(
+          store,
+          { contentType: "application/json" },
+          { fixed: true },
+        );
+        const dataDir = join(root, "fixed-cid-source");
+        const device = freshContext(owner, new IpfsStore({ dataDir }));
+        const state = new actualState.State(join(root, "fixed-cid-state"));
+        device.state = state;
+        state.registerSwarm(url, "work");
+        const rpc = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementation(async (input) => {
+            const address = new URL(
+              input instanceof Request ? input.url : input.toString(),
+            );
+            const cid = address.searchParams.get("arg");
+            if (!address.pathname.endsWith("/block/get") || !cid)
+              throw new Error("Unexpected private-source request");
+            return new Response(Uint8Array.from(await store.block.get(cid)));
+          });
+        try {
+          vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
+          await pinNameSubscription(device, payload, url);
+          expect(rpc).toHaveBeenCalled();
+          expect(state.contentPin(payload)).toMatchObject({
+            cid: payload,
+            swarm: null,
+          });
+          const cached = freshContext(device, new IpfsStore({ dataDir }));
+          cached.state = state;
+          const started = ports.start.mock.calls.length;
+          rpc.mockClear();
+          try {
+            vi.mocked(pinModule.pinCid).mockImplementationOnce(
+              actualPins.pinCid,
+            );
+            await pinNameSubscription(cached, payload, url);
+            expect(rpc).not.toHaveBeenCalled();
+            expect(ports.start.mock.calls).toHaveLength(started);
+          } finally {
+            await cached.finishRead?.();
+            await cached.store.close();
+          }
+          await writeFile(join(dataDir, "blocks", payload), "corrupt");
+          const corrupt = freshContext(device, new IpfsStore({ dataDir }));
+          corrupt.state = state;
+          try {
+            await expect(
+              pinNameSubscription(corrupt, payload, url),
+            ).rejects.toThrow("Cannot read or verify bundle content");
+            expect(rpc).not.toHaveBeenCalled();
+            expect(ports.start.mock.calls).toHaveLength(started);
+          } finally {
+            await corrupt.finishRead?.();
+            await corrupt.store.close();
+          }
+        } finally {
+          await device.finishRead?.();
+          await device.store.close();
+          state.close();
+          rpc.mockRestore();
+        }
+      };
+      await verifyFixedCidSource();
+      const dataDir = join(root, "publication-pins");
+      const device = freshContext(owner, new IpfsStore({ dataDir }));
+      const target = await createSwarm(device);
+      const state = new actualState.State(join(root, "publication-state"));
+      device.state = state;
+      state.registerSwarm(target, "work");
+      const scopeFetch = device.fetch!;
+      device.fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        if (url.includes("/api/v0/dag/import")) {
+          const body = init?.body;
+          if (!(body instanceof FormData))
+            throw new Error("Expected CAR FormData");
+          const file = body.get("file");
+          if (!(file instanceof Blob)) throw new Error("Expected CAR Blob");
+          const car = await CarBlockIterator.fromBytes(
+            new Uint8Array(await file.arrayBuffer()),
+          );
+          return new Response(
+            (await car.getRoots())
+              .map((cid) =>
+                JSON.stringify({ Root: { Cid: { "/": cid.toString() } } }),
+              )
+              .join("\n"),
+          );
+        }
+        return scopeFetch(input, init);
+      };
+      try {
+        const first = await jsonBundle(
+          device.store,
+          { contentType: "application/json" },
+          { version: 1 },
+        );
+        vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
+        ports.provide.mockImplementationOnce(provider.provideContent);
+        const baseline = await publish(device, first, {
+          swarm: target,
+          name: "notes/example",
+        });
+        const reference = formatNameReference(target, "notes/example");
+        await pinNameSubscription(device, reference);
+        expect(state.contentPin(first)).toMatchObject({
+          cid: first,
+          swarm: null,
+        });
+        const next = await jsonBundle(
+          device.store,
+          { contentType: "application/json" },
+          { version: 2 },
+        );
+        vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
+        ports.provide.mockImplementationOnce(provider.provideContent);
+        const artifact = await publish(device, next, {
+          swarm: target,
+          name: "notes/example",
+          expect: baseline,
+        });
+        const following = state.contentPin(reference)!;
+        expect(following).toMatchObject({
+          cid: next,
+          targetCid: artifact,
+          freshness: "current",
+        });
+        expect(state.hold(following.owner)!.roots).not.toContain(first);
+        await actualPins.unpin(state, reference);
+        await actualPins.unpin(state, next);
+        await device.store.gc();
+        const reader = new IpfsStore({ dataDir });
+        try {
+          await expect(reader.block.get(next)).rejects.toThrow();
+          expect(await reader.block.get(first)).toBeInstanceOf(Uint8Array);
+        } finally {
+          await reader.close();
+        }
+        const snapshot = await jsonBundle(
+          device.store,
+          { contentType: "application/json" },
+          { snapshot: true },
+        );
+        vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
+        ports.provide.mockImplementationOnce(provider.provideContent);
+        await publish(device, snapshot, {
+          swarm: target,
+          name: "notes/snapshot",
+          snapshot: true,
+        });
+        await actualPins.unpin(state, snapshot);
+        await device.store.gc();
+        const snapshotReader = new IpfsStore({ dataDir });
+        try {
+          expect(await snapshotReader.block.get(snapshot)).toBeInstanceOf(
+            Uint8Array,
+          );
+          expect(state.contentPin(snapshot)).toBeUndefined();
+        } finally {
+          await snapshotReader.close();
+        }
+      } finally {
+        await device.finishRead?.();
+        await device.store.close();
+        state.close();
+      }
+    },
+  );
+  it("reports an already committed publication distinctly when the following HEAD refresh fails", async () => {
+    const content = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { value: "fixture" },
+    );
+    let written = false;
+    fail = (request) => {
+      if (request.method === "PUT") written = true;
+      else if (written && request.method === "GET")
+        return new TypeError("refresh unavailable");
+      return undefined;
+    };
+    await expect(
+      publish(owner, content, { swarm: url, name: "committed" }),
+    ).rejects.toThrow("Publication committed");
   });
   it("bounds public text/profile input and does not accept unknown update or search targets", async () => {
     await expect(updateSwarm(owner, url, {})).rejects.toThrow("requires name");

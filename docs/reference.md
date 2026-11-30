@@ -14,7 +14,7 @@ build 使用。
 共享 Name 引用使用
 `ipab://<完整编码的配置 URL 或本机别名>/<path>`，URI 内的 swarm
 优先；`ipab:///<path>` 按 `--swarm`、保存的 `swarm.default` 选择。
-`exec`、`open`、`get` 均支持此格式，裸 CID／具名 pin 行为不变。
+`exec`、`open`、`get` 均支持此格式，也接受准确 CID；本机内容别名已移除。
 旧 `name:<path>` 与 `IPAB_SWARM` 已移除；移除该环境变量，改用
 `--swarm` 或 `ipab swarm use`。`ipab search` 的普通输出优先使用本机别名，
 无别名时使用配置 URL；跨设备分享请复制 `ipab --json search` 中的 `reference`。
@@ -77,9 +77,9 @@ node apps/cli/dist/main.js --help
 CID 占位符应替换为真实的 CID：
 
 ```sh
-ipab pin add reader <app-cid>
-ipab exec reader --cid <content-cid>
-ipab register set <schema-cid> reader --swarm work -- --cid %
+ipab pin <app-cid>
+ipab exec <app-cid> --cid <content-cid>
+ipab register set <schema-cid> <app-cid> --swarm work -- --cid %
 ipab open <content-cid> --swarm work
 ipab --json history list --status succeeded
 ipab history remove --status failed --until 2026-11-01T00:00:00Z --yes
@@ -269,99 +269,107 @@ coordinationDir；不同 registry 或不参与协调的外部写入者不受此�
 未 pin／retain 的普通读写不获得 GC 保留责任；并发写入不承诺事务式统计快照，
 GC 仅处理本轮开始时已枚举的 block。
 
-### 具名 pin
+### pin 与共享名称
 
-用户具名 pin 同时承担内容保留责任和 `NAME → 准确 CID` 短名解析；不另设 Alias
-与 pin 开关。名称以 ASCII 字母开头，后续允许字母、数字、`.`、`_`、`-`，
-不能本身是 CID，不能占用 builtin 名字。不同名字允许指向同一 CID，各有独立
-且不依赖可变名称的 Store owner。
-
-内置 pin 的内容由 IPAB 安装提供，按相同 Bundle 协议计算并验证 CID；
-无需联网或额外建立用户 Store owner，也不冒充 Kubo 的物理 pin。
-它们始终只读，不能 `pin add/delete/rename`；安装升级可更新内置模板的准确 CID。
-`pin list/show` 的 SOURCE 标明 `built-in (read-only)`，JSON 额外标记
-`builtin: true`。
-内置内容可直接用名字或准确 CID 供 Bundle 检查／模板初始化读取，
-不需要先导入用户 Store：
-
-| 内置 pin                   | 实例标题                      | 内容                                |
-| -------------------------- | ----------------------------- | ----------------------------------- |
-| `builtin:template.node`    | IPAB Node Project Template    | 默认 Node 项目模板                  |
-| `builtin:template.web-app` | IPAB Web App Project Template | 前后端 Web App 项目模板             |
-| `builtin:skill.ipab`       | IPAB Skill                    | 人与 Agents 的 Swarm 信息共享 Skill |
-
-内置 App／Template 类型 block 仍是离线类型定义来源，但不是 pin，
-不会出现在 `pin list/show` 或 `resolvePin` 中。
+Swarm Names 是唯一可修改的用户内容命名权威。本机没有内容别名：
+`pin add/delete/rename` 和按本机短名执行／查询均已移除。
 
 ```sh
-ipab build
-ipab pin add reader <构建返回的CID>
-ipab exec reader
+ipab pin APP_CID
+ipab exec APP_CID
+ipab pin ipab://work/apps/reader
 ipab pin list
-ipab pin show reader
-ipab pin rename reader my-reader
-ipab exec my-reader
-ipab pin delete my-reader
+ipab pin show ipab://work/apps/reader
+ipab unpin ipab://work/apps/reader
+ipab unpin APP_CID
 ipab pin show builtin:template.web-app
-ipab init dashboard --template builtin:template.web-app
 ```
 
-- `pin add NAME CID` 要求未占用名字和准确 CID，不支持覆盖、replace 或名称链。
-  CID 必须指向完整 Bundle，先校验定义、入口及完整 DAG，再建立持久保留。
-  裸文件、无定义的目录、单独类型 block 或普通 DAG-CBOR 均拒绝；
-  图片等非结构化文件需与 `.bundle.yaml` 和其类型文件一起包装为 Bundle。
-  owner／retain／confirm 协调仅作用于本地。没有可获取内容的来源、缺块、损坏、类型
-  校验或存储失败均非零，不凭空登记为成功。
-- `pin delete NAME` 释放该记录在**原后端**的保留责任并删除名字；不存在则失败。
-  不删除共享 block、不卸载、不请求 GC、不保证立即释放磁盘；不影响其他名字、
-  运行、历史或外部参与者的保留。后续改变 Store 配置不改变旧记录的释放目标。
-- `pin rename OLD_NAME NEW_NAME` 原子地修改名字；冲突失败，不覆盖。CID、类型
-  元数据、owner、register 和历史不变，不重新获取，也不执行 unpin → pin。
-- `pin list [--type TYPE]` 只列 IPAB 管理的可用 Bundle pin，
-  不冒充上游节点的 pin 清单。`pin show NAME` 显示完整名字、CID、
-  非空实例 title 和准确类型 CID；`--kind` 已移除。
-- `--type` 接受准确类型 CID或可用 Bundle pin 的名称，名称解析为该 Bundle 的
-  类型 CID，不是其内容 CID；可使用内置模板 pin。
-  不以可能重复的类型名称作为身份，不使用 `app.json` 的应用名称代替类型名。
-  例如 `ipab pin list --type reader` 或
-  `ipab pin list --type builtin:template.node`。
-- 类型识别复用 Bundle 校验，显示标题来自 manifest 的 `title`，不伪造类型名；
-  不 catch 校验失败并降级为普通内容。存储完整性通过不表示未知 MIME
-  的入口业务校验已执行，具体能力仍遵循 Bundle 的校验报告。
-  add 保存校验得到的类型元数据；list/show 只读用户登记与内置内容，不隐式联网或宣称刚
-  在线验证了节点状态。
-- SQLite 在 Store 操作前原子预留名称、稳定 owner、原后端与恢复记录；
-  retain 后提交引用和类型信息，confirm 与 Store 关闭成功后才登记为可用。
-  删除先持久化 releasing 意图，Store 恢复／释放成功后再删除登记。
-  中断或失败留下 `pending`／`deleting`，不能解析、改名或冒充成功；
-  list 的 JSON 将其单独放在 `pending`，stderr 给出重试提示。
-  重试相同 `pin add NAME CID` 或 `pin delete NAME` 使用原 owner／后端；
-  活跃并发操作明确拒绝，执行／历史的临时 owner 清理不会释放具名 pin。
+`pin REF` 获取、校验完整 Bundle 并建立本机持久保留，不执行 App。
+准确 CID 优先本机读取；只有真正缺块时才按所选 Swarm 接入私网源重试，
+内容已在本机时不会因设置了 Swarm 就启动节点。损坏／校验失败不触发该回退。
+准确 CID 固定保留该不可变版本；Artifact 的字符串 value 与 App source 也会保留，
+但不会因为 previous 字符串而任意保留全部历史。
+共享 `ipab://SWARM/NAME` 保存在 `content_pins`
+中，存的是规范配置 URL 和准确 Name，
+而非本机 Swarm 别名。URI authority 优先，否则按 `--swarm`／保存默认选择。
+更换／移除本机 Swarm 别名不会改变已有订阅的身份。
 
-pin 不意味着执行、安装依赖或信任 App；IPAB 不启动／配置 daemon、不自动换后端。
-`--json pin list` 返回 `items`、`pending`、`invalid`；成功项包含完整
-`name`、`cid`、`kind: "bundle"`、非空实例 `title` 和准确 `schemaCid`；
-内置项另有 `builtin: true`，用户项保持原字段形状。
+订阅在相关 Swarm 的正常 HEAD 读取／同步时刷新，不新增持续后台监视 daemon。
+HEAD 缓存 TTL 和 `--force` 规则不变；即使复用缓存，也比较保存的准确 target CID。
+仅当新内容下载、完整校验、retain 与 confirm 都成功后，才减少该订阅旧版本的
+保留责任。失败返回非零，保存 `stale` 和错误，仍保护最后成功版本；
+Name 被删除时保存 `missing`，保留最后版本而不自动删除。
+订阅只保留当前版本；独立 CID pin、历史、发布历史及其他参与者仍各有责任。
+过程只同步内容，绝不执行 App。
 
-旧版本的非 Bundle pin 不自动删除、转换或解除保留，list 将其单列为
-`invalid: [{ name, cid, kind, reason }]` 并在 stderr 提示清理。
-它们不能解析、show、rename 或作为 `--type` 来源；只能显式 `pin delete NAME`
-释放该 owner 的原保留，再将内容包装为 Bundle 并建立新 pin。
-查询和执行／历史恢复都不改变旧记录或保留责任。
+`unpin REF` 幂等地释放该记录在**原 Store**中保存的实际 roots，不重新解析 Name，
+因此未同步的新版本不会被误释放。它不修改共享 Name／注册表／运行历史，不删除
+block，不自动 GC，也不解除其他 owner 或私网 Kubo 的可用性 pin。
+不存在的有效引用返回成功，无效 CID／URI 明确报错。
+`pin list` 和 `pin show REF`
+只读本机记录，展示 pending／deleting、current／stale／missing，
+及错误与实际 roots。JSON list 返回 `items`、`builtins`、`archived`；旧 `--type`
+已移除。
 
-旧 Alias 功能和数据兼容已彻底移除。打开状态库时删除旧 `aliases` 表，
-不解析、展示或迁移其内容，JSON 不再返回 `legacyAliases`。
-具名 pin、register 和历史不受影响；builtin 快捷名继续离线使用。
+旧 `named_pins` 表原样归档为 `legacy_named_pins`，不再提供活动别名；
+identity、历史、原后端、稳定 owner 和恢复 roots 不改、不上传、不丢弃。
+list 显示归档名字和准确 CID，并在 stderr 提示迁移。
+审查后用 `unpin EXACT_CID`
+释放该 CID 的归档 owner（包括旧非 Bundle／pending 记录）。
+旧 Kubo RPC owner 不自动转换或释放；保留归档并明确报告，旧 daemon
+pin 仍须独立管理。
+旧 User 注册表也继续原样保存在 `legacy_user_registrations`。
+
+安装包的
+`builtin:template.node`、`builtin:template.web-app`、`builtin:skill.ipab`
+仍是明确只读离线 Bundle 引用，list/show 另标记 `builtin: true`；
+不是可修改本机别名，也不虚构用户 Store owner。
+
+### 发布内容
+
+```sh
+ipab --swarm work publish apps/reader app.car
+ipab --swarm work publish apps/reader NEXT_APP_CID --expect OLD_ARTIFACT_CID
+ipab --swarm work publish notes/readme ./README.md
+ipab --swarm work publish source/project ./project
+```
+
+唯一命名动作是 `publish NAME SOURCE`，NAME 和 SOURCE 都必填；没有匿名 publish。
+SOURCE 接受准确 Bundle CID、自足单根 CAR、普通文件或目录。
+有 `.bundle.yaml` 的目录按其入口／类型严格构建标准 Bundle，使用
+`.bundle-ignore`，
+排除默认 dist；无 manifest 的普通项目采用既有 package.json 源码快照默认，
+遵循项目
+`.gitignore`，不修改原目录。缺少入口／类型、旧 manifest 或符号链接失败。
+独立 `.json`、`.yaml`、`.yml`、`.md`、`.txt` 文件使用文件名作为 title／entry，
+按后缀设置标准 MIME，类型文件不虚构 Schema；其他类型或隐藏文件入口不猜测，
+须提供明确 manifest／类型目录。不会执行编译器、项目 hooks、安装依赖或 App。
+
+发布先建立等价 `pin CONTENT_CID`
+的本机保护，再确认私网 Kubo 提供内容，最后提交 HEAD。
+普通 stdout 仍返回共享 target CID（默认是 Artifact），JSON 另含 `contentCid`，
+stderr 明示实际受保护 payload CID 及相应 unpin 命令；两者不可混淆。
+`unpin CONTENT_CID` 只解除普通 CID pin owner，不能保证发布内容可被 GC。
+默认 Artifact 的 value／previous 是字符串 CID，不是递归 DAG 链接；
+发布元数据 owner 不因当前 Artifact 的 value 字符串重复保留当前 payload，
+但显式提供的旧 Artifact／payload 历史闭包仍保留。
+`--snapshot` 则把 payload 作为 Names 的真实 CID 链接直接写入 publication，
+递归 publication owner 会永久保护该 payload，previous publication 的真实链接也
+保护整个发布快照历史。其他 Name／注册表的真实链接同样可能独立保护相同内容。
+这些 owner 不由普通 unpin 移除；目前没有释放 publication 历史的 CLI。
+因此 snapshot 发布后 unpin 的实际作用仅为释放普通 CID pin 及其本机登记，
+不是撤销发布、释放所有历史保护或解除 Kubo 的可用性 pin。
+默认创建 Artifact；occupied Name 必须显式 `--expect EXACT_OLD_ARTIFACT_CID`，
+同名冲突返回 exit 3，不自动选择替换基线。`--snapshot` 仅初始命名普通内容，
+不支持覆盖。发布成功后相关 Name 订阅同步；同步失败会报告非零和 stale，
+即使 HEAD 已经提交，也不能把订阅失败误报成 HEAD 未提交。
 
 ## App 开发（上层 Node profile）
 
-Node App 的 `ipab.resolvePin(name)` 提供只读宿主具名 pin 查询（名称最多 256
-字符）：ready 用户／内置 Bundle pin 返回准确 CID，不存在返回 undefined；
-旧非 Bundle
-pin、pending/deleting、损坏状态及 IPC 错误明确拒绝。它不读取旧 Alias、不联网、
-不保留内容，也不改写 App argv。需要此能力的 App 应使用新版宿主。
-Viewer 模板用它实现目录／具名 pin／CID 的单参数自动识别；目录仍优先，
-同名 pin 只解析一次，不自动跟随重命名或内容变化。
+Node App 的旧 `ipab.resolvePin` 和对应 IPC 操作已移除；按准确 CID 读取，
+共享引用使用现有 `inspectBundle`。Viewer 单参数只接受目录或准确 CID，
+不会通过本机别名解析；目录仍优先，CID 内容不自动更新。
 
 根 `init` 通过通用 Template Bundle 创建任意项目或内容，默认使用 Node App 模板；
 项目 `pnpm run build` 负责编译和打包；通用 `ipab build` 本身不编译。
@@ -410,7 +418,7 @@ ipab init custom-app --template my-template-pin --param enabled=true
 模板是 **Content Bundle 数据**，不是可执行 App Bundle。`node` 是离线内置默认
 Template Bundle；Node 与 Web App 模板在 CLI 构建时生成经过校验的 CAR，
 随 CLI 包交付，运行时直接读取，不依赖仓库源码或安装 hooks。
-本地合法 Bundle 目录、自足单根 CAR、准确内容 CID 和可用具名 pin
+本地合法 Bundle 目录、自足单根 CAR、准确内容 CID 和只读 builtin 引用
 使用同一完整类型与渲染契约。只有 CID／pin 来源读取当前 Store；本地目录、CAR
 及默认模板完全离线。init 从不执行 hooks、安装依赖、构建、运行 App 或自动 pin。
 成功 JSON 的 `templateCid` 是所选模板的准确内容 CID，kind 为 `project-init`。
@@ -702,7 +710,7 @@ App 身份。不加载 JS 配置、不执行 hooks。
 
 ```powershell
 pnpm run build
-ipab publish .\dist\app.car --name apps/hello
+ipab publish apps/hello .\dist\app.car
 ```
 
 启用时生成独立 Content Bundle CAR：默认 `dist/app.source.car`，显式输出
@@ -859,7 +867,7 @@ ipab --json bundle inspect .\my-note\dist\bundle.car
   上游 Gateway 不参与导入写入，不上传到上游。
   使用 Store put 保存原始 block 和准确 CID，不 pin／retain，重复导入安全；
   不保证外部 GC 后仍可用。
-  不执行 App、不创建具名 pin／register／执行历史，也不执行 GC。失败停止后续
+  不执行 App、不创建 pin／register／执行历史，也不执行 GC。失败停止后续
   写入，不删除共享 block 或已有保留，部分 block 可能已写入；存储／关闭失败不报告成功，
   可重试同一 CAR。`--json` 输出 kind=`bundle-import`、cid、schemaCid、
   source（输入绝对路径）、blocks（唯一 block 数）、bytes（CAR 文件字节数）

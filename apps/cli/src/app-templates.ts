@@ -396,7 +396,7 @@ export async function appTemplate(
   } catch (error) {
     if (nodeError(error, "ENOENT"))
       throw new HostError(
-        `Unknown template "${selector}". Use node, web-app, a valid Bundle directory, single-root CAR, exact CID or named pin.`,
+        `Unknown template "${selector}". Use node, web-app, a valid Bundle directory, single-root CAR, exact CID or packaged builtin reference. Local content aliases are unsupported.`,
       );
     throw error;
   }

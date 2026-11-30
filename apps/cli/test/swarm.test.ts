@@ -38,7 +38,7 @@ import {
 import { peerId, validateAddress } from "../src/kubo.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { contentCar } from "../src/content-provider.js";
-import { swarmStateType } from "../src/swarm-meta.js";
+import { legacySwarmStateType, swarmStateType } from "../src/swarm-meta.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
   it("shows verified approval identity, PeerID and old requestedAt without secrets or terminal injection", async () => {
@@ -93,172 +93,198 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
-  it("captures weak Artifact payload/history and App source links from every frozen publication before losing the old source", async () => {
-    const sender = IpfsStore.fromClient({
-      block: { get: () => Promise.reject(new Error("missing")) },
-    });
-    const noteType = {
-      contentType: "application/json",
-      schema: { type: "object" },
-    } as const;
-    const bytesByCid = new Map<string, Uint8Array>();
-    let oldSourceAvailable = true;
-    const receiver = IpfsStore.fromClient({
-      block: {
-        get: (cid) => {
-          const block = bytesByCid.get(cid);
-          if (!oldSourceAvailable || !block)
-            return Promise.reject(new Error("old source unavailable"));
-          return Promise.resolve(block);
+  it.each([legacySwarmStateType, swarmStateType])(
+    "captures weak Artifact payload/history and App source links from every frozen publication for known State type %#",
+    async (stateType) => {
+      const skillConfiguration =
+        stateType === swarmStateType ? { skillPath: "skills" } : {};
+      const sender = IpfsStore.fromClient({
+        block: { get: () => Promise.reject(new Error("missing")) },
+      });
+      const noteType = {
+        contentType: "application/json",
+        schema: { type: "object" },
+      } as const;
+      const bytesByCid = new Map<string, Uint8Array>();
+      let oldSourceAvailable = true;
+      const receiver = IpfsStore.fromClient({
+        block: {
+          get: (cid) => {
+            const block = bytesByCid.get(cid);
+            if (!oldSourceAvailable || !block)
+              return Promise.reject(new Error("old source unavailable"));
+            return Promise.resolve(block);
+          },
         },
-      },
-    });
-    const put = async (value: unknown) => {
-      const bytes = dagCbor.encode(value),
-        cid = CID.createV1(dagCbor.code, await sha256.digest(bytes));
-      await sender.put(cid, bytes);
-      return cid.toString();
-    };
-    try {
-      const source = await jsonBundle(sender, noteType, { source: true });
-      const payload = await jsonBundle(sender, appSchema, {
-        name: "App",
-        version: "1.0.0",
-        entry: "resources/app.cjs",
-        source: { cid: source },
       });
-      const priorPayload = await jsonBundle(sender, noteType, {
-        previous: true,
-      });
-      const historicPayload = await jsonBundle(sender, noteType, {
-        historical: true,
-      });
-      const first = await jsonBundle(sender, artifactType, {
-        value: priorPayload,
-        timestamp: new Date().toISOString(),
-      });
-      const latest = await jsonBundle(sender, artifactType, {
-        value: payload,
-        previous: first,
-        timestamp: new Date().toISOString(),
-      });
-      const historic = await jsonBundle(sender, artifactType, {
-        value: historicPayload,
-        timestamp: new Date().toISOString(),
-      });
-      const oldRoot = await put({
-        v: 1,
-        state: CID.parse(
-          await writeSnapshot(sender, {
-            v: 2,
-            names: { old: CID.parse(historic) },
-            stateBundle: {
-              cid: "",
-              meta: { templatePath: "templates", registryPath: "registry" },
-            },
-          }),
-        ),
-      });
-      const root = await put({
-        v: 1,
-        state: CID.parse(
-          await writeSnapshot(sender, {
-            v: 2,
-            names: { app: CID.parse(latest) },
-            stateBundle: {
-              cid: "",
-              meta: { templatePath: "templates", registryPath: "registry" },
-            },
-          }),
-        ),
-        previous: CID.parse(oldRoot),
-      });
-      const complete = [
-        root,
-        latest,
-        first,
-        historic,
-        payload,
-        priorPayload,
-        historicPayload,
-        source,
-      ];
-      const car = await CarBlockIterator.fromBytes(
-        await contentCar(sender, complete),
-      );
-      for await (const block of car)
-        bytesByCid.set(block.cid.toString(), block.bytes);
-      const closure = await frozenPublicationClosure(receiver, root);
-      expect(closure).toEqual(expect.arrayContaining(complete));
-      await contentCar(receiver, closure);
-      oldSourceAvailable = false;
-      const replay = await CarBlockIterator.fromBytes(
-        await contentCar(receiver, closure),
-      );
-      expect((await replay.getRoots()).map((cid) => cid.toString())).toEqual(
-        closure,
-      );
-      expect(await typedJson(receiver, source, noteType)).toEqual({
-        source: true,
-      });
-      expect(await typedJson(receiver, historicPayload, noteType)).toEqual({
-        historical: true,
-      });
-      const restored = await readSnapshot(receiver, root);
-      expect(
-        await typedJson(receiver, restored.stateBundle!.cid, swarmStateType),
-      ).toEqual({
-        v: 5,
-        templatePath: "templates",
-        registryPath: "registry",
-        names: { app: latest },
-      });
-      const updated = await writeSnapshot(receiver, {
-        ...restored,
-        names: { ...restored.names, ipab: CID.parse(source) },
-      });
-      const nextRoot = await put({ v: 1, state: CID.parse(updated) });
-      await receiver.put(CID.parse(nextRoot), await sender.block.get(nextRoot));
-      const next = await readSnapshot(receiver, nextRoot);
-      expect(next.stateBundle!.meta).toEqual(restored.stateBundle!.meta);
-      for (const entry of [
-        {
-          v: 5,
-          templatePath: "../outside",
-          registryPath: "registry",
-          names: {},
-        },
-        {
+      const put = async (value: unknown) => {
+        const bytes = dagCbor.encode(value),
+          cid = CID.createV1(dagCbor.code, await sha256.digest(bytes));
+        await sender.put(cid, bytes);
+        return cid.toString();
+      };
+      try {
+        const source = await jsonBundle(sender, noteType, { source: true });
+        const payload = await jsonBundle(sender, appSchema, {
+          name: "App",
+          version: "1.0.0",
+          entry: "resources/app.cjs",
+          source: { cid: source },
+        });
+        const priorPayload = await jsonBundle(sender, noteType, {
+          previous: true,
+        });
+        const historicPayload = await jsonBundle(sender, noteType, {
+          historical: true,
+        });
+        const first = await jsonBundle(sender, artifactType, {
+          value: priorPayload,
+          timestamp: new Date().toISOString(),
+        });
+        const latest = await jsonBundle(sender, artifactType, {
+          value: payload,
+          previous: first,
+          timestamp: new Date().toISOString(),
+        });
+        const historic = await jsonBundle(sender, artifactType, {
+          value: historicPayload,
+          timestamp: new Date().toISOString(),
+        });
+        const oldRoot = await put({
+          v: 1,
+          state: CID.parse(
+            await writeSnapshot(sender, {
+              v: 2,
+              names: { old: CID.parse(historic) },
+              stateBundle: {
+                cid: "",
+                meta: {
+                  templatePath: "templates",
+                  registryPath: "registry",
+                  ...skillConfiguration,
+                },
+              },
+            }),
+          ),
+        });
+        const root = await put({
+          v: 1,
+          state: CID.parse(
+            await writeSnapshot(sender, {
+              v: 2,
+              names: { app: CID.parse(latest) },
+              stateBundle: {
+                cid: "",
+                meta: {
+                  templatePath: "templates",
+                  registryPath: "registry",
+                  ...skillConfiguration,
+                },
+              },
+            }),
+          ),
+          previous: CID.parse(oldRoot),
+        });
+        const complete = [
+          root,
+          latest,
+          first,
+          historic,
+          payload,
+          priorPayload,
+          historicPayload,
+          source,
+        ];
+        const car = await CarBlockIterator.fromBytes(
+          await contentCar(sender, complete),
+        );
+        for await (const block of car)
+          bytesByCid.set(block.cid.toString(), block.bytes);
+        const closure = await frozenPublicationClosure(receiver, root);
+        expect(closure).toEqual(expect.arrayContaining(complete));
+        await contentCar(receiver, closure);
+        oldSourceAvailable = false;
+        const replay = await CarBlockIterator.fromBytes(
+          await contentCar(receiver, closure),
+        );
+        expect((await replay.getRoots()).map((cid) => cid.toString())).toEqual(
+          closure,
+        );
+        expect(await typedJson(receiver, source, noteType)).toEqual({
+          source: true,
+        });
+        expect(await typedJson(receiver, historicPayload, noteType)).toEqual({
+          historical: true,
+        });
+        const restored = await readSnapshot(receiver, root);
+        expect(
+          await typedJson(receiver, restored.stateBundle!.cid, stateType),
+        ).toEqual({
           v: 5,
           templatePath: "templates",
           registryPath: "registry",
-          names: { bad: "not-a-cid" },
-        },
-      ]) {
-        const invalid = await jsonBundle(receiver, swarmStateType, entry);
-        const invalidRoot = await put({ v: 1, state: CID.parse(invalid) });
+          ...skillConfiguration,
+          names: { app: latest },
+        });
+        const updated = await writeSnapshot(receiver, {
+          ...restored,
+          names: { ...restored.names, ipab: CID.parse(source) },
+        });
+        expect(await typedJson(receiver, updated, stateType)).toMatchObject({
+          v: 5,
+          templatePath: "templates",
+          registryPath: "registry",
+          ...skillConfiguration,
+        });
+        const nextRoot = await put({ v: 1, state: CID.parse(updated) });
         await receiver.put(
-          CID.parse(invalidRoot),
-          await sender.block.get(invalidRoot),
+          CID.parse(nextRoot),
+          await sender.block.get(nextRoot),
         );
-        await expect(readSnapshot(receiver, invalidRoot)).rejects.toThrow();
-      }
-      await expect(
-        writeSnapshot(receiver, {
-          ...next,
-          registrations: {
-            [appSchemaCid.toString()]: {
-              appCid: CID.parse(payload),
-              argv: ["--cid", "%"],
-            },
+        const next = await readSnapshot(receiver, nextRoot);
+        expect(next.stateBundle!.meta).toEqual(restored.stateBundle!.meta);
+        for (const entry of [
+          {
+            v: 5,
+            templatePath: "../outside",
+            registryPath: "registry",
+            names: {},
           },
-        }),
-      ).rejects.toThrow("legacy registrations");
-    } finally {
-      await receiver.close();
-      await sender.close();
-    }
-  });
+          {
+            v: 5,
+            templatePath: "templates",
+            registryPath: "registry",
+            names: { bad: "not-a-cid" },
+          },
+        ]) {
+          const invalid = await jsonBundle(receiver, stateType, {
+            ...entry,
+            ...skillConfiguration,
+          });
+          const invalidRoot = await put({ v: 1, state: CID.parse(invalid) });
+          await receiver.put(
+            CID.parse(invalidRoot),
+            await sender.block.get(invalidRoot),
+          );
+          await expect(readSnapshot(receiver, invalidRoot)).rejects.toThrow();
+        }
+        await expect(
+          writeSnapshot(receiver, {
+            ...next,
+            registrations: {
+              [appSchemaCid.toString()]: {
+                appCid: CID.parse(payload),
+                argv: ["--cid", "%"],
+              },
+            },
+          }),
+        ).rejects.toThrow("legacy registrations");
+      } finally {
+        await receiver.close();
+        await sender.close();
+      }
+    },
+  );
   it("accepts configuration URLs and encoded cross-device references without lowercasing identity", () => {
     const url = `https://service.example/v1/${uniqueResourceId()}/${uniqueResourceId()}`;
     expect(canonicalSwarmUrl(url)).toBe(url);

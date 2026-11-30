@@ -46,6 +46,7 @@ import {
   exportRequest,
   frozenPublicationClosure,
   jsonBundle,
+  typedJson,
   pointer,
   publish,
   removeMember,
@@ -66,6 +67,7 @@ import {
   swarmTemplates,
   setSwarmTemplate,
   removeSwarmTemplate,
+  swarmSkills,
   writeSnapshot,
   updateProfile,
   accountProfile,
@@ -75,15 +77,30 @@ import {
   updateSwarm,
   type SwarmContext,
 } from "../src/swarm.js";
-import { swarmMetaType, swarmStateSchema } from "../src/swarm-meta.js";
+import {
+  legacySwarmMetaType,
+  swarmMetaType,
+  swarmStateSchema,
+  swarmStateType,
+  legacySwarmStateType,
+  legacySwarmStateSchema,
+} from "../src/swarm-meta.js";
 import { object } from "../src/errors.js";
 import * as templateSources from "../src/template-source.js";
+import * as skillSources from "../src/skill-source.js";
+import { contentCar } from "../src/content-provider.js";
 import type { Association, SwarmProjection } from "../src/state.js";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import * as pinModule from "../src/pins.js";
 import { app as fixtureApp } from "./helpers.js";
+import {
+  encodeBundleCar,
+  memoryTree,
+  streamChunks,
+} from "@ipab/bundle-builder";
+import { skillType } from "../src/skill-definition.js";
 
 const ports = vi.hoisted(() => ({
   identities: new Map<string, Identity>(),
@@ -385,6 +402,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
   const credentials = (context: SwarmContext) =>
     join(context.stateDir, "swarm-credentials");
+  function mockSkillRetention() {
+    const registered = vi
+      .spyOn(store, "registerOwner")
+      .mockImplementation(() => {});
+    vi.spyOn(store, "retain").mockResolvedValue();
+    vi.spyOn(store, "confirmRetained").mockResolvedValue();
+    return registered;
+  }
   async function saved(context: SwarmContext, name = localName(url)) {
     return JSON.parse(
       await readFile(join(credentials(context), name), "utf8"),
@@ -660,6 +685,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(await swarmMeta(owner, initial)).toEqual({
       templatePath: "ipab/template",
       registryPath: "ipab/registry",
+      skillPath: "ipab/skills",
     });
     const seeded = ["node", "web-app", "check", "bundle-viewer"].map((name) =>
       initial.snapshot.names[`ipab/template/${name}`]!.toString(),
@@ -670,10 +696,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(vi.mocked(pinModule.pinCid).mock.lastCall?.[3]).toEqual(
       expect.arrayContaining([initial.stateCid, ...seeded]),
     );
+    expect(closure).toContain(
+      initial.snapshot.names["ipab/skills/ipab"]!.toString(),
+    );
     expect(await resolveTemplateSelector(owner, "node", url)).toBe(seeded[0]);
     const metaCid = await jsonBundle(store, swarmMetaType, {
       templatePath: "custom/templates",
       registryPath: "custom/apps",
+      skillPath: "custom/skills",
     });
     await publish(owner, seeded[0]!, {
       swarm: url,
@@ -980,6 +1010,257 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ).toBe(original.targetCid);
     },
   );
+  it.each([legacySwarmStateType, swarmStateType])(
+    "retains and provides weak Name dependencies when publishing a known State Bundle as ordinary content (%#)",
+    async (stateType) => {
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { detached: true },
+      );
+      const state = await jsonBundle(store, stateType, {
+        v: 5,
+        templatePath: "templates",
+        registryPath: "registry",
+        ...(stateType === swarmStateType ? { skillPath: "skills" } : {}),
+        names: { detached: payload },
+      });
+      await publish(owner, state, {
+        swarm: url,
+        name: "state-copies/detached",
+      });
+      expect(vi.mocked(pinModule.pinCid).mock.lastCall?.[3]).toEqual(
+        expect.arrayContaining([state, payload]),
+      );
+      expect(ports.provide.mock.lastCall?.[1]).toEqual(
+        expect.arrayContaining([state, payload]),
+      );
+      const header = await swarmHeader(owner, url, true);
+      expect(await frozenPublicationClosure(store, header.head.root)).toEqual(
+        expect.arrayContaining([state, payload]),
+      );
+      expect(
+        (
+          await openBundle(CID.parse(header.stateCid), {
+            resolveCid: (cid) => store.block.get(cid.toString()),
+          })
+        ).schemaKey,
+      ).toBe(swarmStateSchema.cid.toString());
+      expect(header.snapshot.stateBundle?.meta.skillPath).toBe("ipab/skills");
+    },
+  );
+  it("preserves the older exact v5 root on every ordinary write and rejects Skills without a root-config migration bypass", async () => {
+    mockSkillRetention();
+    const initial = await swarmHeader(owner, url, true);
+    await changeState({
+      ...initial.snapshot,
+      stateBundle: {
+        cid: initial.stateCid,
+        meta: { templatePath: "ipab/template", registryPath: "ipab/registry" },
+      },
+    });
+    const legacy = await swarmHeader(owner, url, true);
+    expect(
+      (
+        await openBundle(CID.parse(legacy.stateCid), {
+          resolveCid: (cid) => store.block.get(cid.toString()),
+        })
+      ).schemaKey,
+    ).toBe(legacySwarmStateSchema.cid.toString());
+    await expect(
+      swarmSkills(owner, url, ["ipab"], "test-skills"),
+    ).rejects.toThrow("new seeded Swarm");
+    const standalone = await jsonBundle(store, swarmMetaType, {
+      templatePath: "elsewhere",
+      registryPath: "elsewhere/apps",
+      skillPath: "elsewhere/skills",
+    });
+    await publish(owner, standalone, { swarm: url, name: "ipab" });
+    expect(await swarmMeta(owner, await swarmHeader(owner, url, true))).toEqual(
+      legacy.snapshot.stateBundle!.meta,
+    );
+    await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
+      "Publishing a user Name ipab never overrides",
+    );
+    const node = initial.snapshot.names["ipab/template/node"]!.toString();
+    const template = await setSwarmTemplate(owner, url, "compat/node", node);
+    await removeSwarmTemplate(owner, url, "compat/node", template.targetCid);
+    const type = (
+      await encodeSchema({ contentType: "application/json" })
+    ).cid.toString();
+    const app = await jsonBundle(store, appSchema, {
+      name: "Reader",
+      version: "1.0.0",
+      entry: "resources/app.cjs",
+    });
+    await setSwarmAssociation(owner, url, {
+      schemaCid: type,
+      appCid: app,
+      argv: ["%"],
+    });
+    await removeSwarmAssociation(owner, url, type);
+    await pinNameSubscription(owner, legacy.stateCid);
+    expect(vi.mocked(pinModule.pinCid).mock.lastCall?.[3]).toEqual(
+      expect.arrayContaining([
+        legacy.stateCid,
+        node,
+        initial.snapshot.names["ipab/skills/ipab"]!.toString(),
+      ]),
+    );
+    await publish(owner, legacy.stateCid, { swarm: url, name: "states/old" });
+    const next = await swarmHeader(owner, url, true);
+    expect(next.snapshot.stateBundle!.meta).toEqual(
+      legacy.snapshot.stateBundle!.meta,
+    );
+    const entry = await typedJson(store, next.stateCid, legacySwarmStateType);
+    expect(entry).not.toHaveProperty("skillPath");
+    await joined();
+    await swarmHeader(member, url);
+    const cached = await swarmHeader(member, url);
+    expect(cached.source).toBe("cache");
+    expect(cached.snapshot.stateBundle!.meta).toEqual(
+      legacy.snapshot.stateBundle!.meta,
+    );
+    await expect(
+      swarmSkills(member, url, ["ipab"], "test-skills"),
+    ).rejects.toThrow("no in-place root-configuration migration");
+  });
+  it("discovers exact Skill payloads and frontmatter identities from one selected verified snapshot", async () => {
+    const registered = mockSkillRetention();
+    const header = await swarmHeader(owner, url, true);
+    const cid = header.snapshot.names["ipab/skills/ipab"]!.toString();
+    expect(await swarmSkills(owner, url, [], "test-skills")).toEqual([
+      { name: "ipab/skills/ipab", cid, identity: "ipab" },
+    ]);
+    expect(await swarmSkills(owner, url, ["ipab"], "test-skills")).toEqual([
+      { name: "ipab/skills/ipab", cid, identity: "ipab" },
+    ]);
+    expect(registered).toHaveBeenCalledWith(
+      "test-skills",
+      expect.arrayContaining([cid]),
+    );
+    await expect(
+      swarmSkills(owner, url, ["ipab/skills/missing"], "test-skills"),
+    ).rejects.toThrow("not found");
+    const fetcher = vi.fn(owner.fetch);
+    owner.fetch = fetcher;
+    await expect(
+      swarmSkills(owner, url, ["missing-identity"], "test-skills"),
+    ).rejects.toThrow("missing-identity");
+    expect(
+      fetcher.mock.calls.some(([input, init]) =>
+        new Request(input, init).url.endsWith(`/${header.config.headId}`),
+      ),
+    ).toBe(true);
+  });
+  it("keeps the legacy exact Meta working for templates and registry but requires an explicit typed skills migration", async () => {
+    mockSkillRetention();
+    const header = await swarmHeader(owner, url, true);
+    await changeState({ v: 2, names: header.snapshot.names });
+    const legacy = await jsonBundle(store, legacySwarmMetaType, {
+      templatePath: "ipab/template",
+      registryPath: "ipab/registry",
+    });
+    await publish(owner, legacy, {
+      swarm: url,
+      name: "ipab",
+    });
+    expect(await resolveTemplateSelector(owner, "node", url)).toBe(
+      header.snapshot.names["ipab/template/node"]!.toString(),
+    );
+    expect(await swarmRegistrations(owner, url)).toEqual([]);
+    await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
+      `--expect ${legacy}`,
+    );
+    const migrated = await jsonBundle(store, swarmMetaType, {
+      templatePath: "ipab/template",
+      registryPath: "ipab/registry",
+      skillPath: "custom/skills",
+    });
+    await publish(owner, migrated, {
+      swarm: url,
+      name: "ipab",
+      expect: legacy,
+    });
+    expect(await swarmSkills(owner, url, [], "test-skills")).toEqual([]);
+    const cid = header.snapshot.names["ipab/skills/ipab"]!.toString();
+    const artifact = await publish(owner, cid, {
+      swarm: url,
+      name: "custom/skills/ipab",
+    });
+    expect(artifact).not.toBe(cid);
+    expect(
+      await swarmSkills(owner, url, ["custom/skills/ipab"], "test-skills"),
+    ).toEqual([{ name: "custom/skills/ipab", cid, identity: "ipab" }]);
+    expect(await swarmSkills(owner, url, ["ipab"], "test-skills")).toEqual([
+      { name: "custom/skills/ipab", cid, identity: "ipab" },
+    ]);
+  });
+  it("rejects duplicate install names, non-Skill types and a non-root SKILL.md without invoking any downloaded content", async () => {
+    mockSkillRetention();
+    const header = await swarmHeader(owner, url, true);
+    const cid = header.snapshot.names["ipab/skills/ipab"]!.toString();
+    await publish(owner, cid, { swarm: url, name: "ipab/skills/alias" });
+    await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
+      "Duplicate Skill",
+    );
+    const duplicate = (await swarmHeader(owner, url, true)).snapshot.names[
+      "ipab/skills/alias"
+    ]!.toString();
+    const wrong = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      {},
+    );
+    await publish(owner, wrong, {
+      swarm: url,
+      name: "ipab/skills/alias",
+      expect: duplicate,
+    });
+    await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
+      "not an exact Skill",
+    );
+    const markdownFiles = {
+      ".bundle.yaml": JSON.stringify({
+        title: "Nested Skill",
+        entry: "nested/SKILL.md",
+        type: ".bundle-type.yaml",
+      }),
+      ".bundle-type.yaml": JSON.stringify(skillType),
+      "nested/SKILL.md":
+        "---\nname: nested\ndescription: Invalid entry location\n---\nBody\n",
+    };
+    const encoded = await encodeBundleCar(
+      memoryTree(
+        new Map(
+          Object.entries(markdownFiles).map(([path, value]) => [
+            path,
+            new TextEncoder().encode(value),
+          ]),
+        ),
+      ),
+    );
+    const markdown = encoded.cid.toString();
+    try {
+      const blocks = await CarBlockIterator.fromIterable(
+        streamChunks(encoded.stream),
+      );
+      for await (const block of blocks) await store.put(block.cid, block.bytes);
+    } finally {
+      await encoded.close();
+    }
+    const occupied = (await swarmHeader(owner, url, true)).snapshot.names[
+      "ipab/skills/alias"
+    ]!.toString();
+    await publish(owner, markdown, {
+      swarm: url,
+      name: "ipab/skills/alias",
+      expect: occupied,
+    });
+    await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
+      "root SKILL.md",
+    );
+  });
   it("rejects invalid Meta without breaking ordinary publication or content resolution", async () => {
     const initial = await swarmHeader(owner, url, true);
     await changeState({ v: 2, names: initial.snapshot.names });
@@ -1210,44 +1491,81 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ).cid,
     ).toBe(plain);
   });
-  it("does not report a half-seeded creation as successful and resumes the exact persisted CAR after resources change", async () => {
-    const directory = credentials(owner);
-    const before = new Set(await readdir(directory));
-    ports.provide.mockRejectedValueOnce(new Error("seed upload interrupted"));
-    await expect(createSwarm(owner, { alias: "recover" })).rejects.toThrow(
-      "Swarm creation incomplete",
-    );
-    const name = (await readdir(directory)).find(
-      (name) => name.startsWith("creation-") && !before.has(name),
-    )!;
-    const record = await saved(owner, name);
-    const seed = object(record.seed, "seed");
-    expect(typeof seed.car).toBe("string");
-    const seeds = vi
-      .spyOn(templateSources, "seedTemplateSource")
-      .mockRejectedValue(new Error("new CLI resources unavailable"));
-    try {
-      const resumed = await createSwarm(owner, {
-        resume: name.slice("creation-".length, -".json".length),
-        alias: "recover",
-      });
-      expect(seeds).not.toHaveBeenCalled();
-      expect((await (await pointer(owner, resumed)).read()).root).toBe(
-        seed.root,
+  it.each([false, true])(
+    "does not report a half-seeded creation as successful and replays its exact CAR after resource changes (older root=%s)",
+    async (olderRoot) => {
+      const directory = credentials(owner);
+      const before = new Set(await readdir(directory));
+      ports.provide.mockRejectedValueOnce(new Error("seed upload interrupted"));
+      await expect(createSwarm(owner, { alias: "recover" })).rejects.toThrow(
+        "Swarm creation incomplete",
       );
-      expect(
-        Object.keys((await swarmHeader(owner, resumed, true)).snapshot.names),
-      ).toHaveLength(4);
-      const restored = await swarmHeader(owner, resumed, true);
-      expect(restored.snapshot.stateBundle!.cid).toBe(restored.stateCid);
-      expect(await swarmMeta(owner, restored)).toEqual({
-        templatePath: "ipab/template",
-        registryPath: "ipab/registry",
-      });
-    } finally {
-      seeds.mockRestore();
-    }
-  });
+      const name = (await readdir(directory)).find(
+        (name) => name.startsWith("creation-") && !before.has(name),
+      )!;
+      const record = await saved(owner, name);
+      let seed = object(record.seed, "seed");
+      if (olderRoot) {
+        const current = await swarmHeader(owner, url, true);
+        const names = Object.fromEntries(
+          Object.entries(current.snapshot.names)
+            .filter(([name]) => name.startsWith("ipab/template/"))
+            .map(([name, cid]) => [name, cid.toString()]),
+        );
+        const state = await jsonBundle(store, legacySwarmStateType, {
+          v: 5,
+          templatePath: "ipab/template",
+          registryPath: "ipab/registry",
+          names,
+        });
+        const data = dagCbor.encode({ v: 1, state: CID.parse(state) });
+        const root = CID.createV1(dagCbor.code, await sha256.digest(data));
+        await store.put(root, data);
+        const roots = await frozenPublicationClosure(store, root.toString());
+        seed = {
+          root: root.toString(),
+          roots,
+          car: Buffer.from(await contentCar(store, roots)).toString("base64"),
+        };
+        record.seed = seed;
+        await replace(owner, record, name);
+        const head = variables.get(String(record.headId))!;
+        head.value = { root: root.toString() };
+        head.cid = await valueCid(head.value);
+      }
+      expect(typeof seed.car).toBe("string");
+      const seeds = vi
+        .spyOn(templateSources, "seedTemplateSource")
+        .mockRejectedValue(new Error("new CLI resources unavailable"));
+      const skills = vi
+        .spyOn(skillSources, "seedSkillSource")
+        .mockRejectedValue(new Error("new Skill seed unavailable"));
+      try {
+        const resumed = await createSwarm(owner, {
+          resume: name.slice("creation-".length, -".json".length),
+          alias: "recover",
+        });
+        expect(seeds).not.toHaveBeenCalled();
+        expect(skills).not.toHaveBeenCalled();
+        expect((await (await pointer(owner, resumed)).read()).root).toBe(
+          seed.root,
+        );
+        expect(
+          Object.keys((await swarmHeader(owner, resumed, true)).snapshot.names),
+        ).toHaveLength(olderRoot ? 4 : 5);
+        const restored = await swarmHeader(owner, resumed, true);
+        expect(restored.snapshot.stateBundle!.cid).toBe(restored.stateCid);
+        expect(await swarmMeta(owner, restored)).toEqual({
+          templatePath: "ipab/template",
+          registryPath: "ipab/registry",
+          ...(olderRoot ? {} : { skillPath: "ipab/skills" }),
+        });
+      } finally {
+        seeds.mockRestore();
+        skills.mockRestore();
+      }
+    },
+  );
   it("rejects malformed templates and reports busy or unconfirmed registry writes without publishing a successful result", async () => {
     const schemaCid = (
       await encodeSchema({ contentType: "application/json" })
@@ -1290,6 +1608,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const header = await sharedSwarmStatus(owner, url);
     expect(header.config.name).toBe("Organization");
     expect(Object.keys(header.snapshot.names).sort()).toEqual([
+      "ipab/skills/ipab",
       "ipab/template/bundle-viewer",
       "ipab/template/check",
       "ipab/template/node",

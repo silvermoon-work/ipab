@@ -42,11 +42,23 @@ for (const name of names) {
         );
         if (pins.error) throw pins.error;
         assert.equal(pins.status, 0, pins.stderr);
-        assert.ok(
-          JSON.parse(pins.stdout).items.some(
-            (pin) => pin.name === "builtin:skill.ipab" && pin.builtin === true,
-          ),
+        assert.deepEqual(JSON.parse(pins.stdout).builtins, []);
+        const { readCar } = await import(
+          new URL(
+            "./dist/authoring.js",
+            new URL(`./node_modules/${name}/`, import.meta.url),
+          )
         );
+        const { openBundle } = await import("@ipab/bundle");
+        const seed = await readCar(
+          join("node_modules", name, "dist", "builtins", "skill.ipab.car"),
+          {},
+        );
+        const skill = await openBundle(seed.root, {
+          resolveCid: seed.resolveCid,
+        });
+        assert.equal(skill.manifest.entry, "SKILL.md");
+        assert.equal(skill.validation.status, "validated");
       } finally {
         await rm(stateDir, { recursive: true, force: true });
       }

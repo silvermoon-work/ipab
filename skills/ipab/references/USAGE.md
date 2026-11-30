@@ -136,17 +136,32 @@ App 更新后须显式替换。Open 仅查询内容 URI 的 Swarm，其次显式
 归档表，不再生效，
 不自动上传或删除；检查提示的归档位置后显式登记需要共享的条目。
 
-标准 Skill Bundle 包含 `SKILL.md` 和它引用的资源。Bash 中可先导出再复制安装：
+标准 Skill Bundle 包含根 `SKILL.md` 和它引用的资源。新 Swarm 的首个 HEAD
+包含普通 Name `ipab/skills/ipab`；包内 Skill 仅作创建 seed，没有运行时
+`builtin:skill.ipab`。准确 CID 已缓存时仍可离线 `get CID`。
 
-```bash
-folder=$(ipab get builtin:skill.ipab) &&
-  npx skills add "$folder" --global --agent github-copilot --copy
+```sh
+ipab --swarm work skills list
+ipab skills sync --dry-run
+ipab skills sync ipab --agent github-copilot --yes
 ```
 
-也可将引用替换为其他 Skill 的 CID 或共享名称。赋值和 `&&` 在获取失败时阻止
-安装；引号保留路径空格，`--copy` 避免安装依赖临时目录。
-IPAB 随 CLI 提供内置 Skill Bundle；安装到 Agent、发现及默认加载正文由 Agent
-的安装与配置机制决定，不由 Bundle 的 frontmatter 保证。
+Skills 从同一已验证 HEAD 根配置的 skillPath 发现（旧 v2/v3/v4 使用 Meta），显示准确 payload
+CID、
+frontmatter 安装名与状态。无 Name 同步全部；安装名（如 `ipab code-review`）
+或完整共享 Name（如 `ipab/skills/ipab`）均从同一已验证快照选择子集；
+重复 `--agent` 指定目标，省略时用官方 API 检测到的全局支持 Agents。
+一次只选一个 Swarm（全局 `--swarm` > 保存默认值），无 `--all`。
+需要 Node >=22.20.0；使用准确固定官方 npx skills@1.9.1 全局 `--copy` 安装。
+确认前显示来源、版本、目标路径和文件变更；dry-run 不调用 npx，
+非交互须 `--yes`，该选项不绕过本地编辑、未受管理安装、跨 Swarm
+与 symlink／junction 冲突保护。来源移除不自动卸载，部分失败非零并可重试。
+不执行 Skill hooks／scripts；installer 不是沙箱，禁用官方遥测和远程审计。
+旧 v5 根无 skillPath 时须新建已播种 Swarm并显式重发审查后的 Names，
+不能发布用户 Name ipab 覆盖根配置；仅旧 v2/v3/v4 Meta 可以显式发布含
+skillPath 的新准确类型并使用 `--expect`；
+升级和同步不会自动改写已有 Swarm。安装后的发现、默认加载仍由 Agent 配置决定，
+不由 Bundle 的 frontmatter 保证。
 
 管理和开发命令用 `--json` 获取结构化结果，检查退出码后再继续。
 按需查看 `ipab --help` 和具体叶子命令的 `--help`。

@@ -9,21 +9,46 @@
 
 2026-11-30 Root State Bundle 优先于旧 Meta Name 与下文旧内置模板和双索引记录：
 新建 State 根本身是普通有效 UnixFS Content Bundle，准确类型 JSON entry
-为 v:5、templatePath、registryPath、names（扁平 Name 到准确 canonical
+为 v:5、templatePath、registryPath、skillPath、names（扁平 Name 到准确 canonical
 CID 字符串）。
-前缀初值 ipab/template、ipab/registry；配置与 Names 在同一验证快照中，
+前缀初值 ipab/template、ipab/registry、ipab/skills；配置与 Names 在同一验证快照中，
 所有 Names CAS 写入保留根配置，普通用户 Name ipab 不覆盖根配置。
 不新增 viewer App、CLI 命令或外层授权／HEAD／publication 协议。
 JSON CID 字符串无原生 DAG link，seed／排除成员恢复闭包显式收集 Name、
 Artifact 历史和 App source；普通发布显式保留／提供各历史 State Name targets，
 保持旧原生 Names links 语义及当前 Artifact payload 仅由普通 CID pin 保护的约定。
 直接 pin State Bundle 包含当前 Name 依赖闭包。
+2026-11-30 Skills 与 Root State Bundle 兼容约定：准确 v5 State 类型增加必填
+skillPath；显式识别旧／新两个准确类型，旧 v5 的模板／Registry 仍可用，
+普通写入保留旧根配置和旧准确类型，不隐式增加 skillPath。旧 v5 的 Skills 操作
+明确要求新建已播种 Swarm 并显式重发审查后的 Names；没有根配置迁移命令，
+发布用户 Name ipab 不改变根配置。仅旧 v2/v3/v4 的 standalone Meta 可显式
+publish 新三字段准确 Meta --expect 准确旧 target CID；旧双字段类型继续可读。
+新 Swarm 首个 HEAD 同时播种普通 ipab/skills/ipab，完整 retain/provide 后成功；
+creation journal 固定准确 CAR/root，恢复不读取新 CLI seed。
+包内 Skill 是 seed-only，移除 builtin:skill.ipab 的运行时 pin/source/export。
+skills list/sync 单域选择（--swarm > 保存默认值，无 --all），同验证快照发现
+Meta.skillPath 下扁平、准确 Skill 类型、根 SKILL.md；frontmatter name 作为
+安装身份，重复身份错误。官方 skills@1.9.1 公开 API 检测 Agents／目录，
+通过精确版本 npx 全局 --copy 安装，重复 --agent，缺省检测全局支持目标。
+Skills 独立要求 Node >=22.20，不抬高普通 CLI 最低版本。确认前展示来源、
+准确 CID、文件变更、目标及 installer 版本；dry-run 不调用 npx，
+--yes 只跳过确认，不绕过冲突保护。HOME 级受保护 ledger 跨 state-dir 归属、
+指纹及 pending 恢复；保护 canonical/Agent 目录、symlink/junction、
+本地编辑和跨 Swarm 冲突，来源删除不自动卸载，部分失败返回非零。
+不执行 Skill scripts/hooks；明确授权的官方 installer 不是沙箱，
+子进程禁用官方 telemetry/audits 和 npm 生命周期脚本。
+
 Names 是扁平路径，ipab 不阻挡 ipab/template/node；禁止外域 URI 与递归 Meta。
-新建首个 HEAD 包含根配置和 node/web-app/check/bundle-viewer 全部模板；
+新建首个 HEAD 包含根配置和 node/web-app/check/bundle-viewer 全部模板及 IPAB
+Skill，
+共五个普通 Names，没有 bootstrap Meta Name；
 持久 creation journal 在分配远程 HEAD 前保存自足 seed CAR／root，重试不随
 CLI 资源改变，完整保留与提供成功才返回。包内模板 CAR 仅是创建 seed，
 不再有 builtin:template.* pin、运行时快捷分支或离线默认 fallback；
-builtin:skill.ipab 保留。Init 短选择器（缺省 node）按选定 Swarm Meta 解析，
+Skill
+seed-only 行为按上文 Skills 实施规则。Init 短选择器（缺省 node）按选定 Swarm
+Meta 解析，
 目录／CAR／可用准确 CID 离线可用，显式 IPAB URI 沿用 resolver。
 所有模板只使用声明参数，Web App dependency 不再由 CLI 隐式注入。
 Registry 只有 `${registryPath}/${exactTypeCid}` 到 App CID 的直接 Names 映射；
@@ -458,8 +483,7 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 - pin／publish 行为以本页 2026-11-30 内容命名／保留重设计和
   [命令参考](reference.md#pin-与共享名称) 为准。旧本机 names 不再生效；
   活动 CID／Name 订阅与原样归档 records 的 owner 都必须跳过临时执行／历史恢复。
-  安装包的 builtin:skill.ipab
-  继续计算／校验准确 Bundle CID，提供离线 block 源，不伪造用户 Store owner；
+  安装包 Skill 只作新 Swarm seed，不提供 runtime builtin block 源；
   独立内置类型 block 不伪装成 pin。
 - history list 使用逐条记录显示完整 CID，argv 仅 join 空格后转义控制字符，
   不截断或用 pin 替代 CID。exec --log APP / open --log CONTENT 是按次调试开关，

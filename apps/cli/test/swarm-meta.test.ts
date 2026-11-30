@@ -9,6 +9,17 @@ describe("Swarm Meta paths", { tags: ["unit"] }, () => {
         registryPath: "apps",
       }),
     ).toEqual({ templatePath: "custom/templates", registryPath: "apps" });
+    expect(
+      parseSwarmMeta({
+        templatePath: "templates",
+        registryPath: "apps",
+        skillPath: "custom/skills",
+      }),
+    ).toEqual({
+      templatePath: "templates",
+      registryPath: "apps",
+      skillPath: "custom/skills",
+    });
     for (const path of [
       "",
       "/absolute",
@@ -24,6 +35,13 @@ describe("Swarm Meta paths", { tags: ["unit"] }, () => {
       ).toThrow();
       expect(() =>
         parseSwarmMeta({ templatePath: "templates", registryPath: path }),
+      ).toThrow();
+      expect(() =>
+        parseSwarmMeta({
+          templatePath: "templates",
+          registryPath: "apps",
+          skillPath: path,
+        }),
       ).toThrow();
     }
     for (const value of [

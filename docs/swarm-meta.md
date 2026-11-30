@@ -1,4 +1,4 @@
-# Swarm State Bundle, templates and registry
+# Swarm State Bundle, templates, skills and registry
 
 Swarm Names are the only mutable naming authority. Names are flat paths: `ipab`
 and `ipab/template/node` coexist; neither is a directory lookup. New Swarms have
@@ -18,11 +18,12 @@ exact type is:
 contentType: application/json
 schema:
   type: object
-  required: [v, templatePath, registryPath, names]
+  required: [v, templatePath, registryPath, skillPath, names]
   properties:
     v: { const: 5 }
     templatePath: { type: string, minLength: 1, maxLength: 196 }
     registryPath: { type: string, minLength: 1, maxLength: 196 }
+    skillPath: { type: string, minLength: 1, maxLength: 196 }
     names:
       type: object
       additionalProperties: { type: string }
@@ -30,12 +31,14 @@ schema:
 ```
 
 The entry is
-`{ "v": 5, "templatePath": "ipab/template", "registryPath": "ipab/registry", "names": { "NAME": "EXACT_CANONICAL_CID" } }`.
+`{ "v": 5, "templatePath": "ipab/template", "registryPath": "ipab/registry", "skillPath": "ipab/skills", "names": { "NAME": "EXACT_CANONICAL_CID" } }`.
 Names remain flat and authoritative; configuration is not duplicated in a
-special Name. Every Names write preserves the root configuration. Template and
-registry operations read both from the same verified snapshot, including cache
-hits and CAS retries. The outer HEAD/publication/history protocol and
-authorization are unchanged.
+special Name. Every Names write preserves the root configuration and its known
+exact type. The earlier exact v5 type omitted skillPath; readers support both,
+and ordinary writes of that older root keep its original type and fields.
+Template and registry operations read both from the same verified snapshot,
+including cache hits and CAS retries. The outer HEAD/publication/history
+protocol and authorization are unchanged.
 
 JSON CID strings are not native DAG links. Creation CARs and frozen recovery
 closures explicitly include all Name, Artifact/history and App/source
@@ -55,35 +58,42 @@ not the title or MIME alone, identifies Meta:
 contentType: application/json
 schema:
   type: object
-  required: [templatePath, registryPath]
+  required: [templatePath, registryPath, skillPath]
   properties:
     templatePath: { type: string, minLength: 1, maxLength: 196 }
     registryPath: { type: string, minLength: 1, maxLength: 196 }
+    skillPath: { type: string, minLength: 1, maxLength: 196 }
   additionalProperties: false
 ```
 
 The JSON entry initially contains:
 
 ```json
-{ "templatePath": "ipab/template", "registryPath": "ipab/registry" }
+{
+  "templatePath": "ipab/template",
+  "registryPath": "ipab/registry",
+  "skillPath": "ipab/skills"
+}
 ```
 
-Both values are safe, relative current-Swarm Name prefixes: no empty, dot,
+All three values are safe, relative current-Swarm Name prefixes: no empty, dot,
 parent, backslash, absolute or URI segments. The length reserves space within
 the 256-character Name limit for `/` and a canonical type CID. For legacy
 v2/v3/v4 States only, the fixed Meta Name and exact type contract are bootstrap
-constants; the two paths are data, not additional local settings.
+constants; the paths are data, not additional local settings.
 
 ## Creation and templates
 
-New Swarms have root configuration and all four repository project-template
-Bundles in their **first HEAD**: `node`, `web-app`, `check`, `bundle-viewer`,
-under `ipab/template/`. Complete content is retained and provided before
-creation reports success. The protected creation journal saves the exact initial
-CAR and root before remote HEAD allocation; resume restores those bytes, not the
-currently installed CLI's resources. Existing creation operation IDs retain
-their idempotency; an old unseeded HEAD cannot be reported as a successful newly
-seeded creation.
+New Swarms have root configuration, ordinary `ipab/skills/ipab`, and all four
+repository project-template Bundles in their **first HEAD**: `node`, `web-app`,
+`check`, `bundle-viewer`, under `ipab/template/`. Complete content is retained
+and provided before creation reports success. The protected creation journal
+saves the exact initial CAR and root before remote HEAD allocation; resume
+restores those bytes, not the currently installed CLI's resources. Existing
+creation operation IDs retain their idempotency; an old unseeded HEAD cannot be
+reported as a successful newly seeded creation. There are five ordinary Names,
+no bootstrap Meta Name. Existing creation journals replay their exact saved
+CAR/root unchanged, including older root types and seeds.
 
 `init NAME` defaults to selector `node`; `--template node` resolves the selected
 Swarm's Meta and `${templatePath}/node` from one verified HEAD. Selection, HEAD
@@ -92,7 +102,56 @@ Swarm rules. Explicit local Bundle directories, self-contained CARs and
 available exact CIDs remain usable without a selected Swarm. Explicit IPAB URIs
 use the existing resolver, including their explicit Swarm priority. There is no
 `builtin:template.*` lookup or fallback. Packaged template CARs are only
-initialization seeds; the built-in IPAB Skill remains unchanged.
+initialization seeds. The packaged IPAB Skill CAR is likewise seed-only:
+`builtin:skill.ipab` is removed from runtime resolution, pin lists and export.
+Explicit cached `get CID` remains available offline.
+
+## Skills
+
+`skills list` and `skills sync [NAMES...]` use one selected Swarm and the same
+verified Meta/Names snapshot. They reuse ordinary force, TTL, missing-name
+refresh and lazy content acquisition. Only flat `${skillPath}/NAME` entries with
+the exact repository Skill type CID and a validated root `SKILL.md` qualify.
+Artifact wrappers resolve to the exact payload CID; the frontmatter `name` is
+the install identity, not the shared Name. Duplicate identities fail. Sync
+selectors accept short install identities (`ipab code-review`) as well as full
+shared Names (`ipab/skills/ipab`), resolved from that same snapshot. A missing
+selector refreshes a cached HEAD once before failing.
+
+The official, exactly pinned `skills@1.9.1` dependency supplies agent discovery
+and declared global directories through its public API. The version-specific
+adapter accounts for the two universal global-canonical opt-outs, Antigravity
+and Antigravity CLI. Installation always uses the actual official
+`npx --yes --package skills@1.9.1 skills add LOCAL --global --agent AGENT --skill NAME --copy --yes --json`.
+Each Skill/agent is invoked separately so receipts and partial failures are
+unambiguous. Node >=22.20.0 is required for Skills commands; the rest of IPAB
+retains its consumer minimum. This is trusted installer execution, not a
+sandbox. No Skill hooks or scripts run. The child disables official
+telemetry/remote audits (`DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`) and npm
+lifecycle scripts/audits.
+
+Before consent, sync reports source, exact version/CIDs, selected agents, actual
+paths and file additions/changes/removals. Dry-run never invokes npx. Non-TTY
+needs `--yes`; it skips IPAB confirmation only. Existing unowned content, local
+edits, other Swarm/source ownership and symlink/junction aliases block writes,
+including canonical and agent-specific directories. Checks repeat after consent.
+An account-wide protected `.ipab/skills/installations.json` records stable
+configuration URL, shared Name, payload CID, exact installed-byte fingerprints,
+actual paths and agents. Durable per-target pending records and retained
+payloads allow safe recovery of complete or partial interrupted copies. A
+pending copy is retryable only if every surviving byte belongs to the recorded
+old or expected new version; unrelated edits block recovery. Completed copies
+require official receipts or exact pending fingerprints. Removed sources are
+reported, never automatically deleted. Partial failure is nonzero and includes
+every target result. Store-specific retention receipts keep previous/new roots
+until the installation and attribution are confirmed and durable, then reconcile
+that Store's owner to the committed CID. Failed copies retain both versions.
+Other Stores' receipts and roots are untouched; syncing again with a previous
+Store safely updates and reconciles its receipt. Legacy untracked owners in
+other Stores are not silently released. Cancellation/overflow terminates the
+PID-specific process tree (Unix process group or Windows taskkill
+`/PID ... /T /F`) and awaits termination before releasing the local lock or
+staging directory.
 
 All templates use their declared parameters without runtime shortcuts, including
 literal `name` values rather than a special builtin npm-name gate. Choose a
@@ -183,6 +242,40 @@ publication. An existing Names-only Swarm can explicitly publish the typed Meta
 Bundle and the desired templates/Apps, checking occupied Names with `--expect`.
 Export the seed Bundles from a deliberately created Swarm with `get`, not a
 hidden runtime builtin.
+
+For an earlier **v5 State Bundle root without skillPath**, adding the field
+changes the exact State type CID (both types have v:5 and
+additionalProperties:false). Both known exact types remain readable and ordinary
+writes preserve their original configuration/type. Skills operations on the
+older root fail with an explicit migration message: create a new seeded Swarm
+and explicitly republish reviewed Names there. There is no in-place
+root-configuration setter or migration flag. Publishing a user Name `ipab`
+cannot override root configuration and is not a root migration. The following
+Meta replacement procedure applies **only to legacy v2/v3/v4 States**, never to
+v5 roots.
+
+The former exact Meta type had `required: [templatePath, registryPath]`, only
+those two properties and `additionalProperties: false`. Adding `skillPath`
+therefore creates a **different exact type CID**, not an optional extension to
+that old type. Readers explicitly recognize both known exact types for template
+and registry operations. Skills operations on the old type fail with an explicit
+migration message; there is no hardcoded skillPath fallback.
+
+To migrate a legacy v2/v3/v4 Names-only Swarm, export/review its current `ipab`
+Meta and record the exact Name target CID. Create an ordinary Meta Bundle using
+the complete new type above, preserve its existing templatePath and
+registryPath, and choose skillPath explicitly. Build it normally, then
+compare-and-swap it:
+
+```sh
+ipab --swarm work publish ipab ./reviewed-meta --expect EXACT_OLD_META_TARGET_CID
+ipab --swarm work publish ipab/skills/ipab ./reviewed-skill
+ipab --swarm work skills list --force
+```
+
+Use the chosen skillPath rather than the example prefix if different. Existing
+occupied Skill Names likewise require their exact old target CID via `--expect`.
+Neither upgrades nor sync publish/overwrite Meta or other shared Names.
 
 Old inline State v2 and linked State v3/v4 remain readable for content/history.
 An existing nonempty shared `registrations` index is retained unchanged for

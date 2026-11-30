@@ -99,13 +99,19 @@ import {
 import { memberPeers } from "./kubo-peering.js";
 import { seedTemplateNames, seedTemplateSource } from "./template-source.js";
 import { inspectTemplate, templatePublicationSource } from "./templates.js";
+import { seedSkillSource } from "./skill-source.js";
+import { skillIdentity, skillSchema } from "./skill-definition.js";
 import {
   parseSwarmMeta,
   swarmMetaType,
   swarmMetaSchema,
   swarmStateType,
-  swarmStateSchema,
+  legacySwarmStateType,
+  legacySwarmStateSchema,
+  isSwarmStateSchema,
   type SwarmMeta,
+  legacySwarmMetaType,
+  legacySwarmMetaSchema,
 } from "./swarm-meta.js";
 
 export interface Member {
@@ -1248,7 +1254,11 @@ async function writeStateBundle(
       cid.toString(),
     ]),
   );
-  return jsonBundle(store, swarmStateType, { v: 5, ...meta, names });
+  return jsonBundle(
+    store,
+    meta.skillPath === undefined ? legacySwarmStateType : swarmStateType,
+    { v: 5, ...meta, names },
+  );
 }
 export async function writeSnapshot(
   store: IpfsStore,
@@ -1274,18 +1284,29 @@ export async function writeSnapshot(
 }
 async function readState(store: IpfsStore, cid: CID): Promise<Snapshot> {
   if (cid.code !== dagCbor.code) {
+    const bundle = await openBundle(cid, {
+      resolveCid: (key) => store.block.get(key.toString()),
+    });
+    const type =
+      bundle.schemaKey === legacySwarmStateSchema.cid.toString()
+        ? legacySwarmStateType
+        : swarmStateType;
     const value = object(
-      await typedJson(store, cid.toString(), swarmStateType),
+      await typedJson(store, cid.toString(), type),
       "State Bundle",
     );
     if (
       value.v !== 5 ||
-      Object.keys(value).sort().join() !== "names,registryPath,templatePath,v"
+      Object.keys(value).sort().join() !==
+        (type === legacySwarmStateType
+          ? "names,registryPath,templatePath,v"
+          : "names,registryPath,skillPath,templatePath,v")
     )
       throw new HostError("Invalid State Bundle entry.");
     const meta = parseSwarmMeta({
       templatePath: value.templatePath,
       registryPath: value.registryPath,
+      ...(type === legacySwarmStateType ? {} : { skillPath: value.skillPath }),
     });
     const names = Object.fromEntries(
       Object.entries(object(value.names, "Names")).map(([name, target]) => {
@@ -1886,6 +1907,10 @@ export async function createSwarm(
             await context.store.put(CID.parse(cid), data);
           names[`ipab/template/${selector}`] = CID.parse(template.cid);
         }
+        const skill = await seedSkillSource();
+        for (const [cid, data] of skill.blocks)
+          await context.store.put(CID.parse(cid), data);
+        names["ipab/skills/ipab"] = CID.parse(skill.cid);
         const root = await publication(
           context.store,
           await writeStateBundle(
@@ -1893,6 +1918,7 @@ export async function createSwarm(
             {
               templatePath: "ipab/template",
               registryPath: "ipab/registry",
+              skillPath: "ipab/skills",
             },
             names,
           ),
@@ -2915,6 +2941,7 @@ export async function resolveReference(
 async function artifactValue(
   store: IpfsStore,
   targetCid: string,
+  protect?: (cid: string) => Promise<void>,
 ): Promise<string> {
   let cid = targetCid;
   const visited = new Set<string>();
@@ -2924,6 +2951,7 @@ async function artifactValue(
         "Artifact resolution exceeds limits or contains a cycle.",
       );
     visited.add(cid);
+    await protect?.(cid);
     const bundle = await openBundle(CID.parse(cid), {
       resolveCid: (cid) => store.block.get(cid.toString()),
     });
@@ -3101,7 +3129,7 @@ async function currentDependencies(
         throw new HostError("Invalid App source association.");
       await currentDependencies(store, source.cid, found);
     }
-  } else if (bundle.schemaKey === swarmStateSchema.cid.toString()) {
+  } else if (isSwarmStateSchema(bundle.schemaKey)) {
     const snapshot = await readState(store, CID.parse(root));
     for (const target of Object.values(snapshot.names))
       await currentDependencies(store, target.toString(), found);
@@ -3183,9 +3211,14 @@ export async function swarmMeta(
       'Swarm Meta Name "ipab" is missing. Create a new seeded Swarm or explicitly publish a typed Swarm Meta Bundle; existing Swarms are never automatically upgraded.',
     );
   try {
-    return parseSwarmMeta(
-      await typedJson(context.store, cid.toString(), swarmMetaType),
-    );
+    const bundle = await openBundle(cid, {
+      resolveCid: (key) => context.store.block.get(key.toString()),
+    });
+    const type =
+      bundle.schemaKey === legacySwarmMetaSchema.cid.toString()
+        ? legacySwarmMetaType
+        : swarmMetaType;
+    return parseSwarmMeta(await typedJson(context.store, cid.toString(), type));
   } catch (cause) {
     throw new HostError(
       `Invalid Swarm Meta at Name "ipab": ${message(cause)}. Publish a valid typed Meta Bundle explicitly; no builtin or legacy fallback is used.`,
@@ -3199,6 +3232,99 @@ function hasMeta(snapshot: Snapshot): boolean {
   return (
     snapshot.stateBundle !== undefined || Object.hasOwn(snapshot.names, "ipab")
   );
+}
+export interface SharedSkill {
+  name: string;
+  cid: string;
+  identity: string;
+}
+export async function swarmSkills(
+  context: SwarmContext,
+  configUrl: string,
+  requested: readonly string[],
+  owner: string,
+): Promise<SharedSkill[]> {
+  const warm = await localHeader(context, configUrl);
+  if (warm && !warm.header.localSourceReady)
+    await lazyPrivateSource(
+      context,
+      configUrl,
+      warm.account,
+      warm.header.config,
+    );
+  let header = warm?.header ?? (await swarmHeader(context, configUrl));
+  const roots = new Set<string>();
+  const protect = async (cid: string) => {
+    roots.add(cid);
+    const values = [...roots];
+    context.store.registerOwner(owner, values);
+    await context.store.retain(owner, values);
+    await context.store.confirmRetained(owner, values);
+  };
+  for (let attempt = 0; ; attempt++) {
+    if (!hasMeta(header.snapshot) && header.source === "cache" && !attempt) {
+      header = await swarmHeader(context, configUrl, true);
+      continue;
+    }
+    if (hasMeta(header.snapshot)) await protect(metaCid(header.snapshot));
+    const meta = await swarmMeta(context, header);
+    if (!meta.skillPath)
+      throw new HostError(
+        header.snapshot.stateBundle
+          ? "This Swarm uses the earlier exact State Bundle type without skillPath. There is no in-place root-configuration migration command. Create a new seeded Swarm and explicitly republish reviewed Names. Publishing a user Name ipab never overrides root configuration; upgrades never rewrite it."
+          : `This Swarm uses the legacy exact Meta type without skillPath. Explicitly build and publish a new typed Meta Bundle with templatePath and registryPath preserved and skillPath chosen, then run ipab publish ipab META_SOURCE --expect ${metaCid(header.snapshot)}. Upgrades never overwrite Meta.`,
+      );
+    const prefix = `${meta.skillPath}/`;
+    const entries = Object.entries(header.snapshot.names).filter(([name]) =>
+      name.startsWith(prefix),
+    );
+    for (const [, target] of entries) roots.add(target.toString());
+    context.store.registerOwner(owner, [...roots]);
+    const result: SharedSkill[] = [];
+    const identities = new Set<string>();
+    for (const [name, target] of entries.sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      if (name.slice(prefix.length).includes("/"))
+        throw new HostError(
+          `Skill Name "${name}" must be flat under ${meta.skillPath}.`,
+        );
+      const cid = await artifactValue(
+        context.store,
+        target.toString(),
+        protect,
+      );
+      const bundle = await openBundle(CID.parse(cid), {
+        resolveCid: (key) => context.store.block.get(key.toString()),
+      });
+      if (bundle.schemaKey !== skillSchema.cid.toString())
+        throw new HostError(
+          `Name "${name}" is not an exact Skill type Bundle.`,
+        );
+      const identity = await skillIdentity(bundle);
+      if (identities.has(identity))
+        throw new HostError(
+          `Duplicate Skill installation name "${identity}" in this Swarm.`,
+        );
+      identities.add(identity);
+      result.push({ name, cid, identity });
+    }
+    const missing = requested.filter(
+      (reference) =>
+        !result.some(
+          (skill) => skill.name === reference || skill.identity === reference,
+        ),
+    );
+    if (missing.length && !attempt && header.source === "cache") {
+      header = await swarmHeader(context, configUrl, true);
+      continue;
+    }
+    if (missing.length)
+      throw new HostError(
+        `Skill identities or shared Names not found under ${meta.skillPath}: ${missing.join(", ")}.`,
+      );
+    return result;
+  }
 }
 export async function resolveTemplateSelector(
   context: SwarmContext,
@@ -3648,7 +3774,7 @@ async function dependencies(
         throw new HostError("Invalid App source association.");
       await dependencies(store, source.cid, found);
     }
-  } else if (bundle.schemaKey === swarmStateSchema.cid.toString()) {
+  } else if (isSwarmStateSchema(bundle.schemaKey)) {
     const snapshot = await readState(store, CID.parse(root));
     for (const target of Object.values(snapshot.names))
       await dependencies(store, target.toString(), found);
@@ -3744,7 +3870,8 @@ async function publishContent(
   });
   const direct =
     contentBundle.schemaKey === appSchemaCid.toString() ||
-    contentBundle.schemaKey === swarmMetaSchema.cid.toString();
+    contentBundle.schemaKey === swarmMetaSchema.cid.toString() ||
+    contentBundle.schemaKey === legacySwarmMetaSchema.cid.toString();
   const candidate =
     options.snapshot || direct
       ? content

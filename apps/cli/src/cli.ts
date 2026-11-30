@@ -87,6 +87,7 @@ import { publicationSource } from "./publish-source.js";
 import { logFiles } from "./logs.js";
 import { builtinContent } from "./builtins.js";
 import { readSecretStream } from "./config-secret.js";
+import { manageSkills } from "./skills.js";
 
 export interface IO {
   out(text: string): void;
@@ -149,6 +150,9 @@ export const processIO: IO = {
   },
 };
 const commands: Record<string, string> = {
+  "skills list": "skills list [--force | --no-force]",
+  "skills sync":
+    "skills sync [NAMES...] [--agent AGENT]... [--dry-run] [--yes] [--force | --no-force]",
   doctor: "doctor [--fix [--yes]]",
   profile: "profile [--name NAME] [--description TEXT]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
@@ -199,6 +203,7 @@ const commands: Record<string, string> = {
     "history remove RUN_ID... [--yes]\n       ipab history remove FILTERS [--yes]",
 };
 const groups: Record<string, string> = {
+  skills: "Discover and explicitly synchronize selected Swarm Skills globally",
   swarm: "Create, authorize, select and manage personal swarms",
   bundle: "Create, inspect and import content bundles",
   pin: "Retain an exact CID or follow a shared Swarm Name",
@@ -270,6 +275,42 @@ const commandHelp: Record<
     ],
     notes: [
       "Missing Names are errors. Does not unpin, GC or delete content or history.",
+    ],
+  },
+  "skills list": {
+    summary: "List typed Skills and local installation status from one Swarm",
+    options: [
+      "--force / --no-force  Refresh HEAD now / reuse a valid verified snapshot.",
+      "Global --json  Emit machine-readable names, exact payload CIDs and status.",
+    ],
+    examples: ["ipab --swarm work skills list", "ipab --json skills list"],
+    notes: [
+      "Select one Swarm with global --swarm or swarm use; there is no --all.",
+      "Requires skillPath in the exact root State Bundle or legacy Meta type. Older v5 roots require a new seeded Swarm; only legacy v2/v3/v4 Meta can be explicitly replaced with --expect. No silent upgrades.",
+    ],
+  },
+  "skills sync": {
+    summary:
+      "Install reviewed Swarm Skills using the pinned official npx installer",
+    arguments: [
+      "NAMES  Install identities, e.g. ipab code-review, or full shared Names such as ipab/skills/ipab. Resolved from one verified snapshot; omit for all Skills.",
+    ],
+    options: [
+      "--agent AGENT  Repeatable globally supported agent ID; default is detected agents.",
+      "--dry-run  Preview without invoking npx or changing installed Skills.",
+      "--yes  Skip IPAB consent only; conflicts and local edits remain protected.",
+      "--force / --no-force  Refresh HEAD now / reuse a valid verified snapshot.",
+    ],
+    examples: [
+      "ipab --swarm work skills sync --dry-run",
+      "ipab skills sync ipab code-review --agent github-copilot --yes",
+    ],
+    notes: [
+      "Global installs only, through official skills@1.9.1 with --copy. Requires Node >=22.20.0.",
+      "Non-interactive execution requires --yes. Installer version, source, paths and agents are shown first.",
+      "No Skill hooks/scripts run. The trusted installer is not sandboxed. Telemetry and remote audits are disabled.",
+      "Non-IPAB installs, local edits, cross-Swarm collisions and symlink/junction aliases are never overwritten. Removed sources are reported, not deleted.",
+      "Partial failures report individual results, preserve pending attribution and exit nonzero; retry the same sync.",
     ],
   },
   profile: {
@@ -551,7 +592,7 @@ const commandHelp: Record<
       "ipab init hello --param description=Demo",
     ],
     notes: [
-      "Short selectors resolve through the selected Swarm's typed Meta Name ipab; no builtin fallback.",
+      "Short selectors resolve through the selected Swarm's typed root configuration (legacy v2/v3/v4 use Meta Name ipab); no builtin fallback.",
       "Explicit directory, CAR and available exact CID work offline without a Swarm.",
       "Does not install dependencies or execute template code.",
     ],
@@ -702,7 +743,7 @@ const commandHelp: Record<
   },
   "pin show": {
     summary: "Show saved retention and following status",
-    examples: ["ipab pin show APP_CID", "ipab pin show builtin:skill.ipab"],
+    examples: ["ipab pin show APP_CID"],
     notes: [
       "Reads local metadata; built-in pins do not claim user Store retention.",
     ],
@@ -848,6 +889,7 @@ Manage:
   doctor    ${commandHelp.doctor!.summary}
   profile   ${commandHelp.profile!.summary}
   swarm     ${groups.swarm}
+  skills    ${groups.skills}
   search    Search formal Names in the current swarm
   publish   ${commandHelp.publish!.summary}
   get       ${commandHelp.get!.summary}
@@ -1038,6 +1080,7 @@ interface Parsed {
   template?: string[];
   parameters?: string[];
   registrySwarms?: string[];
+  agents?: string[];
   help: boolean;
   version: boolean;
 }
@@ -1160,6 +1203,7 @@ export function parse(argv: readonly string[]): Parsed {
         "history",
         "store",
         "swarm",
+        "skills",
       ].includes(group)
     )
       syntax(
@@ -1177,6 +1221,10 @@ export function parse(argv: readonly string[]): Parsed {
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
   if (!commands[result.path]) syntax(`Unknown command "${result.path}".`);
+  if (group === "skills" && swarms.length > 1)
+    syntax(
+      "Skills operations select exactly one Swarm; repeated --swarm is not supported.",
+    );
   const separator = result.path === "register set" ? tokens.indexOf("--") : -1;
   if (separator >= 0) result.template = tokens.splice(separator + 1);
   if (separator >= 0) tokens.splice(separator);
@@ -1192,8 +1240,11 @@ export function parse(argv: readonly string[]): Parsed {
     syntax(
       "API key must be provided through '-' and piped stdin; never pass it in command arguments.",
     );
-  const booleans =
-    result.path === "doctor"
+  const booleans = result.path.startsWith("skills ")
+    ? result.path === "skills sync"
+      ? ["dry-run", "yes", "force", "no-force"]
+      : ["force", "no-force"]
+    : result.path === "doctor"
       ? ["fix", "yes"]
       : result.path === "bundle build"
         ? ["replace", "schema-only", "no-import"]
@@ -1271,6 +1322,12 @@ export function parse(argv: readonly string[]): Parsed {
       result.positional.push(value);
     } else if (value.startsWith("--") || value === "-o") {
       const option = value === "-o" ? "output" : value.slice(2);
+      if (result.path === "skills sync" && option === "agent") {
+        const input = tokens.shift();
+        if (!input || input.startsWith("-")) syntax("--agent needs a value.");
+        (result.agents ??= []).push(input);
+        continue;
+      }
       if (result.path.startsWith("register ") && option === "swarm") {
         const input = tokens.shift();
         if (!input || input.startsWith("-")) syntax("--swarm needs a value.");
@@ -1331,6 +1388,8 @@ export function parse(argv: readonly string[]): Parsed {
     );
   const counts: Record<string, [number, number]> = {
     doctor: [0, 0],
+    "skills list": [0, 0],
+    "skills sync": [0, Number.MAX_SAFE_INTEGER],
     profile: [0, 0],
     "swarm create": [0, 0],
     "swarm request": [1, 1],
@@ -1892,6 +1951,8 @@ async function performCli(
       case "swarm add":
       case "swarm update":
       case "search":
+      case "skills list":
+      case "skills sync":
       case "swarm create":
       case "swarm request":
       case "swarm approve":
@@ -1907,6 +1968,47 @@ async function performCli(
         store = new IpfsStore(await storeConfiguration(value("store.gateway")));
         const context = swarmContext();
         readContext = context;
+        if (parsed.path.startsWith("skills ")) {
+          const result = await manageSkills(context, requireSwarm(), {
+            sync: parsed.path === "skills sync",
+            names: parsed.positional,
+            agents: parsed.agents ?? [],
+            dryRun: Boolean(parsed.options["dry-run"]),
+            yes: Boolean(parsed.options.yes),
+            tty: io.tty,
+            confirm: (text) => io.confirm(text),
+            preview: (text) => {
+              io.err(text);
+            },
+          });
+          store = context.store;
+          emit(
+            result,
+            [
+              table(
+                ["NAME", "PAYLOAD CID", "INSTALL NAME", "STATUS"],
+                result.items.map((skill) => [
+                  skill.name,
+                  skill.cid,
+                  skill.identity,
+                  skill.status,
+                ]),
+                "No Skills.",
+              ),
+              ...result.items.flatMap((skill) => skill.problems),
+              ...result.orphaned.map(
+                (skill) =>
+                  `Source removed: ${skill.name} ${skill.cid} (${skill.path}); installation retained.`,
+              ),
+              ...result.results.map(
+                (entry) =>
+                  `${entry.name} / ${entry.agent}: ${entry.status}${entry.error ? `: ${entry.error}` : ""}`,
+              ),
+            ].join("\n"),
+          );
+          if (!result.ok) return 1;
+          break;
+        }
         if (parsed.path === "pin") {
           io.err("Fetching, verifying and retaining content...");
           const result = await pinNameSubscription(

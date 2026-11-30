@@ -301,10 +301,9 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       expect(rendered.files.get("package.json")).toBe('"moved"\n');
     }
   });
-  it("exposes complete read-only builtin pins and resolves their content without a Store", async () => {
+  it("keeps packaged seeds out of runtime builtin pins and rejects removed builtin references", async () => {
     const builtins = await builtinContent();
-    const names = ["builtin:skill.ipab"];
-    expect(builtins.pins.map((pin) => pin.name)).toEqual(names);
+    expect(builtins.pins).toEqual([]);
     const offline = ["--store-gateway", "http://127.0.0.1:1", "--json"];
     const listed = await cli(work.stateDir, [...offline, "pin", "list"]);
     expect(listed.code, listed.err).toBe(0);
@@ -313,48 +312,14 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       builtins: builtins.pins.map(pinDetails),
       archived: [],
     });
-    const state = new State(work.stateDir, builtins.pins);
-    try {
-      for (const pin of builtins.pins) {
-        expect(state.resolve(pin.name)).toBe(pin.cid);
-        const shown = await cli(work.stateDir, [
-          ...offline,
-          "pin",
-          "show",
-          pin.name,
-        ]);
-        expect(shown.code, shown.err).toBe(0);
-        expect(JSON.parse(shown.out) as unknown).toMatchObject({
-          name: pin.name,
-          cid: pin.cid,
-          builtin: true,
-        });
-        const inspected = await cli(work.stateDir, [
-          ...offline,
-          "bundle",
-          "inspect",
-          pin.cid,
-        ]);
-        expect(inspected.code, inspected.err).toBe(0);
-        expect(JSON.parse(inspected.out) as unknown).toMatchObject({
-          cid: pin.cid,
-          schemaCid: pin.metadata!.schemaCid,
-        });
-        expect(() => {
-          state.deletePin(pin.name);
-        }).toThrow("read-only");
-        for (const args of [
-          ["pin", pin.name],
-          ["unpin", pin.name],
-        ]) {
-          const result = await cli(work.stateDir, args);
-          expect(result.code).toBe(2);
-          expect(result.err).toContain("read-only");
-        }
-      }
-    } finally {
-      state.close();
-    }
+    for (const args of [
+      ["pin", "show", "builtin:skill.ipab"],
+      ["get", "builtin:skill.ipab"],
+      ["bundle", "inspect", "builtin:skill.ipab"],
+    ])
+      expect((await cli(work.stateDir, [...offline, ...args])).code).not.toBe(
+        0,
+      );
     const filtered = await cli(work.stateDir, [
       ...offline,
       "pin",

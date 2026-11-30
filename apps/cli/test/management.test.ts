@@ -21,10 +21,12 @@ import { pinName, exactCid, State, createAssociation } from "../src/state.js";
 import { appSchemaCid } from "../src/space.js";
 import { appBuiltinAlias } from "../src/app-definition.js";
 import { builtinContent } from "../src/builtins.js";
+import { seedSkillSource } from "../src/skill-source.js";
 import { pinDetails } from "../src/pins.js";
 import * as swarmModule from "../src/swarm.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import * as configSecret from "../src/config-secret.js";
+import * as skillsModule from "../src/skills.js";
 import {
   fixture,
   cli,
@@ -50,6 +52,70 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   });
   const schema = appSchemaCid.toString();
   const another = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
+  it("uses the current or explicitly selected Swarm and preserves Skills JSON on partial failure", async () => {
+    const current =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const explicit =
+      "https://pointer.example/v1/1111111111111111/3333333333333333";
+    const state = new State(work.stateDir);
+    state.setConfig("swarm.default", current);
+    state.close();
+    const managed = vi
+      .spyOn(skillsModule, "manageSkills")
+      .mockImplementation((_context, swarm, options) => {
+        options.preview("Pinned installer preview");
+        return Promise.resolve({
+          swarm,
+          installer: "skills@1.9.1",
+          agents: [...options.agents],
+          dryRun: options.dryRun,
+          items: [],
+          orphaned: [],
+          results: [],
+          ok: !options.sync,
+        });
+      });
+    const listed = await cli(work.stateDir, ["--json", "skills", "list"]);
+    expect(listed.code, listed.err).toBe(0);
+    expect(JSON.parse(listed.out)).toMatchObject({ swarm: current, ok: true });
+    const synced = await cli(work.stateDir, [
+      "--json",
+      "--swarm",
+      explicit,
+      "skills",
+      "sync",
+      "ipab",
+      "--agent",
+      "github-copilot",
+      "--dry-run",
+    ]);
+    expect(synced.code).toBe(1);
+    expect(JSON.parse(synced.out)).toMatchObject({
+      swarm: explicit,
+      agents: ["github-copilot"],
+      dryRun: true,
+      ok: false,
+    });
+    expect(synced.out).not.toContain("Pinned installer preview");
+    expect(synced.err).toContain("Pinned installer preview");
+    expect(managed.mock.calls[1]?.[2]).toMatchObject({
+      sync: true,
+      names: ["ipab"],
+      dryRun: true,
+      yes: false,
+    });
+  });
+
+  it("requires a selected Swarm before discovering or installing Skills", async () => {
+    const managed = vi.spyOn(skillsModule, "manageSkills");
+    for (const command of ["list", "sync"]) {
+      const response = await cli(work.stateDir, ["skills", command]);
+      expect(response.code).not.toBe(0);
+      expect(response.err).toContain("Select a Swarm");
+    }
+    expect(managed).not.toHaveBeenCalled();
+  });
 
   it("archives legacy User storage losslessly without publishing and leaves fresh state without a local registry", async () => {
     const state = new State(work.stateDir);
@@ -1021,7 +1087,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       state.close();
     }
   });
-  it("gets builtin Bundles offline by name and CID without importing their blocks", async () => {
+  it("gets an explicitly cached Skill CID offline without a runtime builtin source", async () => {
     const contentConfig = join(work.root, "get-store.json");
     await writeFile(
       contentConfig,
@@ -1034,31 +1100,30 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const fetcher = vi
       .spyOn(globalThis, "fetch")
       .mockRejectedValue(new Error("Network must not be used for builtin get"));
-    const builtins = await builtinContent();
-    for (const pin of builtins.pins) {
-      const output = join(work.root, pin.name.replaceAll(":", "-"));
-      const named = await cli(work.stateDir, ["get", pin.name, "-o", output]);
-      expect(named.code, named.err).toBe(0);
-      expect(named.out).toBe(output);
-      const manifest = await readFile(join(output, ".bundle.yaml"));
-      const byCid = await cli(work.stateDir, ["--json", "get", pin.cid]);
+    const seed = await seedSkillSource();
+    const cached = new IpfsStore({ dataDir: join(work.root, "get-blocks") });
+    try {
+      for (const [cid, data] of seed.blocks)
+        await cached.put(CID.parse(cid), data);
+    } finally {
+      await cached.close();
+    }
+    const removed = await cli(work.stateDir, ["get", "builtin:skill.ipab"]);
+    expect(removed.code).not.toBe(0);
+    {
+      const byCid = await cli(work.stateDir, ["--json", "get", seed.cid]);
       expect(byCid.code, byCid.err).toBe(0);
       const result = JSON.parse(byCid.out) as { directory: string };
       try {
         expect(JSON.parse(byCid.out)).toEqual({
-          cid: pin.cid,
-          targetCid: pin.cid,
+          cid: seed.cid,
+          targetCid: seed.cid,
           directory: result.directory,
         });
-        expect(await readFile(join(result.directory, ".bundle.yaml"))).toEqual(
-          manifest,
-        );
-        if (pin.name === "builtin:skill.ipab") {
-          for (const path of ["SKILL.md", join("references", "USAGE.md")])
-            expect(await readFile(join(result.directory, path))).toEqual(
-              await readFile(join("..", "..", "skills", "ipab", path)),
-            );
-        }
+        for (const path of ["SKILL.md", join("references", "USAGE.md")])
+          expect(await readFile(join(result.directory, path))).toEqual(
+            await readFile(join("..", "..", "skills", "ipab", path)),
+          );
         const rebuilt = await cli(work.stateDir, [
           "--json",
           "bundle",
@@ -1066,10 +1131,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           result.directory,
           "--no-import",
           "--output",
-          join(work.root, `${pin.name.replaceAll(":", "-")}.car`),
+          join(work.root, "skill.car"),
         ]);
         expect(rebuilt.code, rebuilt.err).toBe(0);
-        expect(JSON.parse(rebuilt.out)).toMatchObject({ cid: pin.cid });
+        expect(JSON.parse(rebuilt.out)).toMatchObject({ cid: seed.cid });
       } finally {
         await rm(result.directory, { recursive: true, force: true });
       }
@@ -1079,7 +1144,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       dataDir: join(work.root, "get-blocks"),
     });
     try {
-      expect(await store.usage()).toEqual({ cachedBytes: 0, pinnedBytes: 0 });
+      expect((await store.usage()).cachedBytes).toBeGreaterThan(0);
     } finally {
       await store.close();
     }
@@ -2051,13 +2116,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     reopened.close();
   });
 
-  it("builtin pins stay offline, are visible and cannot be changed", async () => {
+  it("runtime builtin Skill pins are removed while exact type aliases remain read-only", async () => {
     const listed = await cli(work.stateDir, ["pin", "list"]);
     expect(listed.code).toBe(0);
-    expect(listed.out).toContain("builtin:skill.ipab");
+    expect(listed.out).not.toContain("builtin:skill.ipab");
     expect(listed.out).not.toContain("builtin:template.");
     expect(listed.out).not.toContain(appBuiltinAlias);
-    expect(listed.out).toContain("read-only");
     const configured = new State(work.stateDir);
     configured.setConfig(
       "swarm.default",
@@ -2099,8 +2163,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "show",
       "builtin:skill.ipab",
     ]);
-    expect(shown.code).toBe(0);
-    expect(shown.out).toContain('"builtin": true');
+    expect(shown.code).not.toBe(0);
+    expect(shown.err).toContain("valid CID");
     expect(
       (await cli(work.stateDir, ["pin", "show", appBuiltinAlias])).code,
     ).toBe(2);

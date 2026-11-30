@@ -168,25 +168,48 @@ Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员
 
 ## 快速上手
 
-### 内置 IPAB Skill
+### Swarm Skills
 
-当前源码构建的 CLI 随包提供只读 `builtin:skill.ipab` Bundle，介绍人与多个
-Agents 的信息共享，以及 Swarm 内统一的内容共享和名称映射。正文简短，
-具体命令放在按需读取的参考文档中；可离线导出：
+新 Swarm 的首个 HEAD 包含普通 Name `ipab/skills/ipab`，与 State
+Bundle 根配置、四个模板一同
+完整保留和提供。包内 Skill 仅作创建 seed，不再支持运行时 `builtin:skill.ipab`；
+已有内容仍可通过已缓存的准确 CID 离线 `get CID`。升级不会改写已有 Swarm。
 
 ```sh
-ipab get builtin:skill.ipab
+ipab --swarm work skills list
+ipab --json skills list
+ipab skills sync --dry-run
+ipab skills sync ipab --agent github-copilot --yes
 ```
 
-需要安装到 Agent 时，可在 Bash 中组合：
+选择仅按全局 `--swarm`、保存的默认值决定，一次一个 Swarm，无 `--all`。
+`list`
+从同一已验证 HEAD 的根配置 skillPath（旧 v2/v3/v4 使用 Meta）发现准确 Skill 类型与根
+`SKILL.md`，
+显示共享 Name、准确 payload CID、frontmatter 安装名和安装状态。
+`sync` 不传 Name 同步全部；`ipab code-review` 等 frontmatter 安装名或完整共享
+Name（如 `ipab/skills/ipab`）选择子集，统一从同一已验证快照解析；`--agent`
+可重复，默认采用官方
+API 检测到的、支持全局安装的 Agents。需要 Node >=22.20.0，其他命令的最低环境不变。
+安装实际调用固定官方
+`npx --yes --package skills@1.9.1 skills add ... --global --copy`，
+Agent 路径通过其公开 API 和该准确版本的 canonical-read 规则确定，不假设所有 Agent
+读取同一目录。不同 Agent 的加载、始终加载设置仍由其自身决定。
 
-```bash
-folder=$(ipab get builtin:skill.ipab) &&
-  npx skills add "$folder" --global --agent github-copilot --copy
-```
-
-随 CLI 交付不等于自动安装到 Agent 或默认加载正文；发现、加载与始终加载配置由
-具体 Agent 决定。此内置 Skill 从已发布的 `0.1.0-rc.3` 开始提供。
+确认前显示源 Swarm、版本、目标 Agents／路径以及新增／变更／移除的文件；
+`--dry-run` 不调用 npx、不改已安装 Skills。非交互必须显式 `--yes`；
+该选项只跳过 IPAB 确认，不绕过非 IPAB 管理内容、本地编辑、跨 Swarm 冲突或
+symlink／junction 保护。不自动删除来源已移除的安装。
+不执行下载 Skill 的 hooks／scripts；明确授权的第三方 installer 有当前用户权限，
+**不是沙箱**。子进程设置官方 `DISABLE_TELEMETRY=1`／`DO_NOT_TRACK=1`，
+关闭遥测和远程审计；npm 生命周期脚本也禁用。
+HOME 下受保护的 `.ipab/skills`
+持久记录准确来源、CID、实际文件指纹、路径和 Agents；
+部分失败逐项报告并返回非零，可重试相同命令恢复。
+旧 v5 根无 skillPath 时须新建已播种 Swarm 并显式重发审查后的 Names，
+不能用发布用户 Name ipab 覆盖根配置；旧 v2/v3/v4 Meta 才可显式替换并核对
+`--expect`。两种迁移的完整步骤见
+[Swarm Meta](docs/swarm-meta.md#existing-swarms-and-migration)。
 
 ### 运行应用
 
@@ -284,7 +307,8 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 
 新 Swarm 的 State CID 本身是可用普通 Bundle 工具打开的 UnixFS Content Bundle，
 其准确类型 JSON entry 同时保存扁平 Names 与
-`templatePath: ipab/template`、`registryPath: ipab/registry` 根配置，
+`templatePath: ipab/template`、`registryPath: ipab/registry`、`skillPath: ipab/skills`
+根配置，
 不需要特殊 Name `ipab`；同名用户内容不会覆盖根配置。
 四个默认模板 node、web-app、check、bundle-viewer 都是该 Swarm 内的普通 Bundle，
 `init`

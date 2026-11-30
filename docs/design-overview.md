@@ -51,7 +51,7 @@ private Bundle Builder 支持 repeatable VFS、独立 Node 本地适配器和固
 UnixFS/CAR；不上传或 pin，已移除 Schema Bundle Builder。
 CLI 的 bundle build/inspect/import 覆盖两种 CAR 构建、检查和显式导入；bundle
 init 已移除，
-初始化只通过根 init 的通用 Template Bundle；
+初始化通过 `templates render TEMPLATE NAME [DIR]` 的通用 Template Bundle；
 build
 --schema-only 复用同一命令，输出 dist/schema.car，完整构建输出 dist/bundle.car。
 根 .bundle-ignore 默认 /dist/，不按 CAR 扩展名一概排除；源码不被覆盖，产物替换
@@ -63,7 +63,8 @@ build
 导入失败命令非零但保留 CAR，可显式重试。导入不执行 App、不自动启动 daemon，
 不切换后端或 GC，不删除共享 block／已有保留；未 pin 内容可能被外部 GC 回收。
 
-根 `ipab init NAME [DIR]` 使用通用 Template Bundle，根 `ipab build [DIR]`
+`ipab templates render TEMPLATE NAME [DIR]` 使用显式通用 Template Bundle，根
+`ipab build [DIR]`
 仍是 App-first 上层，不改变上述通用工具的编译自由。默认 Node 模板创建普通 private
 TypeScript npm 项目，
 默认 src/main.ts、严格 tsconfig 与注释式数据文件 ipab.yaml，无隐式安装。

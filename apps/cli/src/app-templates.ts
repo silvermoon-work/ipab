@@ -6,6 +6,7 @@ import {
   listTree,
   readBytes,
   type ReadonlyFileTree,
+  type TreeEntry,
 } from "@ipab/bundle-builder";
 import { filesystemTree } from "@ipab/bundle-builder/node";
 import { HostError, object } from "./errors.js";
@@ -16,6 +17,7 @@ import {
   templateParameters,
 } from "./template-definition.js";
 import { templateSource } from "./template-source.js";
+import { addTemplateOutputPath, templateOutputPath } from "./template-paths.js";
 import { nodeError } from "./authoring.js";
 
 function appName(name: string) {
@@ -254,7 +256,7 @@ export async function renderTemplate(
   );
   const values = templateParameters(definition, name, options.parameters);
   const files = new Map<string, string | Uint8Array>();
-  const paths = new Map<string, string>();
+  const paths = new Map<string, TreeEntry["kind"]>();
   let count = 0,
     total = 0;
   const collect = async (directory: string, depth: number): Promise<void> => {
@@ -264,35 +266,8 @@ export async function renderTemplate(
       if (++count > 256)
         throw new HostError("Template exceeds 256 project paths.");
       const source = `${directory}/${entry.name}`;
-      relativePath(source);
-      const original = source.slice("project/".length);
-      const rendered = entry.kind === "file" && original.endsWith(".liquid");
-      const target = relativePath(
-        rendered ? original.slice(0, -".liquid".length) : original,
-      );
-      if (
-        target
-          .split("/")
-          .some(
-            (part) =>
-              ["node_modules", ".git", "dist"].includes(part.toLowerCase()) ||
-              /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part),
-          )
-      )
-        throw new HostError(`Unsafe template output path: ${target}.`);
-      const key = target.toLowerCase();
-      if (
-        paths.has(key) ||
-        [...paths].some(
-          ([existing, kind]) =>
-            (kind === "file" && key.startsWith(`${existing}/`)) ||
-            (entry.kind === "file" && existing.startsWith(`${key}/`)),
-        )
-      )
-        throw new HostError(
-          `Duplicate or overlapping template output path: ${target}.`,
-        );
-      paths.set(key, entry.kind);
+      const { target, rendered } = templateOutputPath(source, entry.kind);
+      addTemplateOutputPath(paths, target, entry.kind);
       if (entry.kind === "directory") {
         await collect(source, depth + 1);
         continue;

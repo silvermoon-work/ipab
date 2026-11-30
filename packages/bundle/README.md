@@ -64,8 +64,9 @@ schema:
   Parser selection ignores case but does not strip MIME parameters;
   parameterized MIME is legal and currently reports `unsupported`.
 - Entry data is supplied by the author or a general Template Bundle. Schema
-  annotations such as `default` never generate or mutate it. Root `ipab init`
-  renders Template Bundles; `bundle init` has been removed.
+  annotations such as `default` never generate or mutate it.
+  `ipab templates render TEMPLATE NAME [DIR]` renders Template Bundles;
+  `bundle init` has been removed.
 
 The pure type object is directly encoded as canonical DAG-CBOR with a
 CIDv1/DAG-CBOR/SHA-256 identity. That CID is the Schema-to-App registration key.

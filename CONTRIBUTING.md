@@ -396,6 +396,18 @@ HTTP wire change 需要客户端和 Worker 协调升级，本轮不部署 Worker
   发布仍须最终准确候选提交的日常 CI 和三环境完整 Release validation，
   不以该基础 SHA 的 CI 或本地复验替代；本轮未推送、发布或部署。
 
+### rc.6 冻结分支例外
+
+用户已授权将 rc.6 业务范围锁定在 `7722dcc`，后续 main 的 Swarm Meta／模板管理
+改动留待下个 RC。`release/rc6` 仅在该快照上补充验证编排及本文说明，
+不引入其他功能。该分支的 push 运行相同日常 CI，显式 dispatch 运行相同的
+三环境完整 Release validation 及汇总检查，workflow 的 head SHA 必须与输入一致。
+发布提交仍须真实属于 main 历史；通过保留 main 当前文件内容的 ancestry-only
+merge 纳入，不回退 main，也不将其后续功能打入冻结包。
+仅在最终准确 SHA 的两个 workflow 全部成功且准确版本／提交另获授权后，
+按现有逐包 tag／Trusted Publishing 流程发布；不替换或跳过已安装的共享门禁。
+此例外仅允许准确 `release/rc6` 分支，不扩展到任意发布分支。
+
 发布 workflow 用 `publish-gate target --json` 选择唯一包，构建并 lint 所选包及
 构建依赖，然后使用 native pnpm 在包目录执行 `publish --no-git-checks`。
 pnpm 负责 workspace/catalog 转换和打包；不发布 tarball、不跳过生命周期。

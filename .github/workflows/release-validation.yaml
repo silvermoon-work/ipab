@@ -3,7 +3,8 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Exact main commit SHA to validate (dry-run only)
+        description:
+          Exact main or frozen release/rc6 SHA to validate (dry-run only)
         required: true
         type: string
 permissions:
@@ -14,14 +15,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require dispatch from main
+      - name: Require an authorized validation branch
         env:
           DISPATCH_REF: ${{ github.ref }}
           TARGET_SHA: ${{ inputs.sha }}
         run: |
-          test "$DISPATCH_REF" = refs/heads/main
+          case "$DISPATCH_REF" in
+            refs/heads/main|refs/heads/release/rc6) ;;
+            *) echo "::error::Validate main or the frozen release/rc6 branch only."; exit 1 ;;
+          esac
           if [ "$TARGET_SHA" != "$GITHUB_SHA" ]; then
-            echo "::error::Validate the exact main SHA selected by this dispatch; workflow head_sha must match."
+            echo "::error::Validate the exact branch SHA selected by this dispatch; workflow head_sha must match."
             exit 1
           fi
       - uses: actions/checkout@v7
@@ -29,7 +33,7 @@ jobs:
           ref: ${{ inputs.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Confirm checked-out main revision
+      - name: Confirm checked-out revision belongs to main history
         env:
           TARGET_SHA: ${{ inputs.sha }}
         run: |

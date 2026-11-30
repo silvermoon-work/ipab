@@ -175,7 +175,7 @@ const commands: Record<string, string> = {
   unpin: "unpin REF",
   "pin list": "pin list",
   "pin show": "pin show REF",
-  "register list": "register list [--swarm URL_OR_ALIAS]...",
+  "register list": "register list [--swarm URL_OR_ALIAS]",
   "register set":
     "register set SCHEMA APP [--swarm URL_OR_ALIAS]... [--replace]",
   "register remove": "register remove SCHEMA [--swarm URL_OR_ALIAS]...",
@@ -645,9 +645,9 @@ const commandHelp: Record<
     ],
   },
   "register list": {
-    summary: "List saved content-type associations",
+    summary: "List content-type associations in the current or selected Swarm",
     options: [
-      "--swarm URL_OR_ALIAS  Read this Swarm registry; repeat for multiple Swarms.",
+      "--swarm URL_OR_ALIAS  Read only this Swarm registry; specify at most once.",
     ],
     examples: ["ipab register list", "ipab register list --swarm work"],
     notes: [
@@ -1249,6 +1249,13 @@ export function parse(argv: readonly string[]): Parsed {
     (result.options.current || flags.swarm !== undefined)
   )
     syntax("--all is mutually exclusive with --current and --swarm.");
+  if (
+    result.path === "register list" &&
+    (result.registrySwarms?.length ?? 0) > 1
+  )
+    syntax(
+      "register list accepts --swarm at most once. Select one Swarm or omit it to use the current Swarm.",
+    );
   const counts: Record<string, [number, number]> = {
     doctor: [0, 0],
     profile: [0, 0],
@@ -1538,7 +1545,7 @@ async function performCli(
           : [];
       if (!references.length)
         throw new HostError(
-          "Register requires a selected Swarm. Pass --swarm URL_OR_ALIAS (repeat for multiple Swarms), or save a default with ipab swarm use URL_OR_ALIAS.",
+          "Register requires a selected Swarm. Pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS.",
         );
       const targets = [
         ...new Set(
@@ -1567,16 +1574,15 @@ async function performCli(
         try {
           if (parsed.path === "register list") {
             const items = await swarmRegistrations(context, configUrl);
+            const alias = state
+              .swarms()
+              .find((swarm) => swarm.cid === configUrl)?.alias;
             results.push({ items });
             human.push(
-              `${configUrl}\n${table(
-                ["SCHEMA CID", "APP CID", "ARGV"],
-                items.map((item) => [
-                  item.schemaCid,
-                  item.appCid,
-                  JSON.stringify(item.argv),
-                ]),
-                "No associations.",
+              `Swarm: ${alias ? printable(alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nAssociations: ${items.length}\n\n${table(
+                ["TYPE CID", "APP CID"],
+                items.map((item) => [item.schemaCid, item.appCid]),
+                "No associations registered in this Swarm.\nRegister an App: ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS",
               )}`,
             );
           } else if (parsed.path === "register set") {
@@ -1612,7 +1618,9 @@ async function performCli(
           completed.push(configUrl);
         } catch (cause) {
           throw new HostError(
-            `Registry operation failed for ${configUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
+            parsed.path === "register list"
+              ? `Cannot list associations for Swarm ${configUrl}: ${message(cause)}`
+              : `Registry operation failed for ${configUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
             cause instanceof HostError ? cause.exitCode : 1,
             cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
             "publication",

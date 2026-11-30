@@ -927,13 +927,16 @@ daemon pin，相关恢复／删除明确失败且保留元数据。请用新名�
 `%LOCALAPPDATA%\ipab`，其他平台 `$XDG_DATA_HOME/ipab` 或
 `~/.local/share/ipab`，不存为自定位配置键。
 请选择只供 IPAB 使用的新目录，不要指定 HOME、项目、共享目录或链接路径。
-即使没有 API key，Setup 和普通命令也会在打开 SQLite 前验证账号、路径类型及
-专用范围。POSIX 状态与 runtime 目录为 `0700`，数据库及其 WAL／SHM／journal
-为 `0600`；Windows 要求私有可继承的当前账号 ACL，而非模拟 mode 位。
+首次初始化和显式 `ipab setup --yes` 检查状态目录的账号、路径类型及专用范围；
 安全可识别的旧状态会保留登记和历史并收紧权限，不递归改写其他文件。
-状态目录不允许未知顶层文件或目录，包括手动保存的数据库备份；
+新建 POSIX 状态与 runtime 目录为 `0700`，数据库及其 WAL／SHM／journal
+为 `0600`；Windows 初始化私有可继承的当前账号 ACL，而非模拟 mode 位。
+普通命令复用已初始化状态，不扫描整个状态目录，不重新检查或修复已有文件的
+ACL／mode；身份与凭据按需读取，由操作系统的实际读写权限决定是否成功。
+仍校验必要的文件类型、数据格式、签名、CID 和节点身份，读写失败明确报错。
+初始化和 Setup 检查不允许未知顶层文件或目录，包括手动保存的数据库备份；
 遇到它们会明确显示 `Unexpected entry` 和准确名称。将备份移到状态目录之外
-保留即可，不必因此迁移数据库、删除 Swarm 或重置权限。检查不会自动移动或删除内容。
+保留即可，不必因此迁移数据库、删除 Swarm 或重置权限。普通命令不进行此全目录检查。
 若被拒绝，请停止使用该状态的 IPAB 进程并做好完整备份。用
 `ipab --state-dir NEW config get state-dir` 初始化不存在的专用目录，退出后将
 确认属于 IPAB 的数据库及配套文件一致地迁入，保留新目录的私有权限。
@@ -948,7 +951,9 @@ Get-Content -Raw .keys\api-key.txt | ipab config set pointers.apiKey -
 ```
 
 配置查询与保存确认的文本和 JSON 均隐藏 key。
-读取已存 key 和写入非空 key 时另行校验存储权限，失败不会降级为警告。
+读取已存 key 和写入非空 key 不额外启动 ACL 检查；实际操作失败直接报错。
+新建凭据仍设置私有权限；显式 `ipab setup --yes` 检查状态、HOME 身份和 Kubo
+安装权限。普通命令不检测已有凭据是否被放宽为其他账号可读，需要检查时运行 Setup。
 服务 key 只用于创建 Scope，也不赋予 owner/member 资格。私钥、Swarm Key 与
 证书明文不会进入公开组织配置；成员获得 Owner 签署的加密授权包。
 完整的新 Swarm 创建、Request/审批、懒接入、同步与成员移除恢复已经接入，

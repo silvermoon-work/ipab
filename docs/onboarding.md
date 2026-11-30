@@ -122,8 +122,9 @@ activation.
 
 Use `swarm status work --local` for the original full local diagnostic: validate
 membership, detect interrupted Owner switches, connect the managed node and
-update the account-specific HEAD cache. Related Windows ACL checks are batched
-without caching permission decisions across commands. Member profiles are
+update the account-specific HEAD cache. Existing credential reads rely on OS
+access errors; use `ipab setup --yes` for state and installation permission
+checks. New credentials still receive private permissions. Member profiles are
 fetched concurrently within the 16-member limit; all reads settle before node
 activation. Successful default status is not proof of local membership or a
 completed Owner switch.

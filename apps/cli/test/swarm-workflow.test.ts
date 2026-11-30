@@ -9,6 +9,7 @@ import {
   lstat,
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import * as dagCbor from "@ipld/dag-cbor";
 import { basename, join, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
@@ -64,6 +65,7 @@ import {
 } from "../src/swarm.js";
 import type { Association, SwarmProjection } from "../src/state.js";
 import type { CID } from "multiformats/cid";
+import { app as fixtureApp } from "./helpers.js";
 
 const ports = vi.hoisted(() => ({
   identities: new Map<string, Identity>(),
@@ -1196,6 +1198,52 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     delete ctx.finishRead;
     return ctx;
   }
+  it("reads warm Open associations locally and refreshes missing, expired, uncached or forced lookups", async () => {
+    const type = { contentType: "application/json" };
+    const schemaCid = (await encodeSchema(type)).cid.toString();
+    const appCid = await jsonBundle(store, appSchema, {
+      name: "Reader",
+      version: "1.0.0",
+      entry: "resources/app.cjs",
+    });
+    const association = { schemaCid, appCid, argv: ["%"] };
+    await setSwarmAssociation(owner, url, association);
+    await swarmHeader(owner, url, true);
+    const fetcher = vi.fn(owner.fetch);
+    const reader = { ...freshContext(owner), fetch: fetcher };
+    ports.start.mockClear();
+    expect(
+      await swarmAssociation(reader, url, schemaCid, "local-first"),
+    ).toEqual(association);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(ports.start).not.toHaveBeenCalled();
+    const missing = (
+      await encodeSchema({ contentType: "text/plain" })
+    ).cid.toString();
+    expect(
+      await swarmAssociation(reader, url, missing, "local-first"),
+    ).toBeUndefined();
+    expect(fetcher).toHaveBeenCalled();
+    expect(ports.start).toHaveBeenCalled();
+    for (const options of [
+      { cacheTtl: 0 },
+      { forceRefresh: true },
+      { state: new State(join(root, "uncached")) },
+    ]) {
+      fetcher.mockClear();
+      ports.start.mockClear();
+      expect(
+        await swarmAssociation(
+          { ...freshContext(owner), ...options, fetch: fetcher },
+          url,
+          schemaCid,
+          "local-first",
+        ),
+      ).toEqual(association);
+      expect(fetcher).toHaveBeenCalled();
+      expect(ports.start).toHaveBeenCalled();
+    }
+  });
   it("uses only the bound local account for warm search; expired, forced and missing-name reads still refresh", async () => {
     await swarmHeader(owner, url, true);
     const query = [{ cid: url, alias: "work" }];
@@ -1305,6 +1353,134 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect(ports.start).not.toHaveBeenCalled();
     }
   });
+  it(
+    "executes a cached shared App in an isolated CLI child without PowerShell or network reads",
+    { tags: ["release-e2e"], timeout: 20000 },
+    async () => {
+      const home = join(root, "isolated-home");
+      await mkdir(join(home, ".ipab", "identity"), { recursive: true });
+      const identity = ports.identities.get("owner")!;
+      ports.identities.set(home, identity);
+      await writeFile(
+        join(home, ".ipab", "identity", "key.json"),
+        JSON.stringify(identity),
+      );
+      const dataDir = join(root, "exec-blocks");
+      const stateDir = join(root, "exec-state");
+      const { State: RealState } =
+        await vi.importActual<typeof StateModule>("../src/state.js");
+      new RealState(stateDir).close();
+      ports.nodes.set(stateDir, ports.nodes.get(owner.stateDir)!);
+      const device = {
+        ...freshContext(owner, new IpfsStore({ dataDir })),
+        stateDir,
+        state: new State(stateDir),
+        env: { HOME: home },
+      };
+      try {
+        const target = await createSwarm(device, { alias: "warm" });
+        const appCid = await fixtureApp(
+          device.store,
+          "process.stdout.write('cached execution');",
+        );
+        await publish(device, appCid, {
+          swarm: target,
+          name: "apps/example",
+          snapshot: true,
+        });
+        await swarmHeader(device, target, true);
+        const state = new RealState(device.stateDir);
+        try {
+          state.registerSwarm(target, "warm");
+          state.saveSwarmHeader(
+            identity.publicKey,
+            target,
+            device.state.swarmHeader(identity.publicKey, target),
+          );
+        } finally {
+          state.close();
+        }
+        const config = join(root, "exec-store.json");
+        await writeFile(config, JSON.stringify(device.store.configuration));
+        const report = join(root, "exec-processes.json");
+        const preload = join(root, "exec-instrumentation.cjs");
+        await writeFile(
+          preload,
+          `const cp = require('node:child_process');
+const fs = require('node:fs');
+const calls = [];
+for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) {
+  const original = cp[name];
+  cp[name] = function(command, ...args) {
+    if (/(?:^|[\\\\/])(?:powershell|pwsh)(?:\\.exe)?$/i.test(command)) {
+      calls.push(String(command));
+      throw new Error('Unexpected PowerShell during cached execution');
+    }
+    return original.call(this, command, ...args);
+  };
+}
+require('node:module').syncBuiltinESMExports();
+globalThis.fetch = () => Promise.reject(new Error('Network disabled'));
+process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify(calls)));
+`,
+        );
+        const env = { ...process.env };
+        for (const key of Object.keys(env))
+          if (key.startsWith("IPAB_")) delete env[key];
+        const child = spawn(
+          process.execPath,
+          [
+            "--require",
+            preload,
+            resolve("dist", "main.js"),
+            "--state-dir",
+            device.stateDir,
+            "exec",
+            "ipab://warm/apps/example",
+          ],
+          {
+            env: {
+              ...env,
+              HOME: home,
+              USERPROFILE: home,
+              TASK_CONTENT_CONFIG: config,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+            shell: false,
+            signal: AbortSignal.timeout(15000),
+          },
+        );
+        const stdout: Buffer[] = [],
+          stderr: Buffer[] = [];
+        child.stdout.on("data", (bytes: Buffer) => stdout.push(bytes));
+        child.stderr.on("data", (bytes: Buffer) => stderr.push(bytes));
+        let spawnError: Error | undefined;
+        child.once("error", (error) => {
+          spawnError = error;
+        });
+        const code = await new Promise<number | null>((resolve) => {
+          child.once("close", resolve);
+        });
+        if (spawnError) throw spawnError;
+        expect(code, Buffer.concat(stderr).toString()).toBe(0);
+        expect(Buffer.concat(stdout).toString()).toBe("cached execution");
+        expect(JSON.parse(await readFile(report, "utf8"))).toEqual([]);
+        const reopened = new RealState(device.stateDir);
+        try {
+          expect(reopened.runs().at(-1)).toMatchObject({
+            appCid,
+            status: "succeeded",
+            appExitCode: 0,
+          });
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        await device.finishRead?.();
+        await device.store.close();
+      }
+    },
+  );
   it(
     "exports raw and dereferenced warm Artifacts with both transports disabled, then reauthorizes exactly once on an actual missing block",
     { tags: ["release-e2e"] },

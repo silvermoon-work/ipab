@@ -9,9 +9,14 @@ import {
 } from "../src/identity.js";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
 import * as protectedFiles from "@ipab/bundle/pointer/protected-files";
+import * as files from "node:fs/promises";
+
+vi.mock("node:fs/promises", async (original) => ({
+  ...(await original<typeof files>()),
+}));
 
 it(
-  "checks a group of regular credential paths in one ACL batch and propagates failures",
+  "checks credential file types without launching ACL preflights",
   { tags: ["mock"] },
   async () => {
     const base = resolve(".test-work");
@@ -27,8 +32,7 @@ it(
         { path: directory, directory: true },
         { path: file },
       ]);
-      expect(batch).toHaveBeenCalledExactlyOnceWith([directory, file]);
-      batch.mockClear();
+      expect(batch).not.toHaveBeenCalled();
       await expect(protectedPaths([{ path: directory }])).rejects.toThrow(
         "regular",
       );
@@ -36,12 +40,33 @@ it(
         protectedPaths([{ path: join(directory, "missing") }]),
       ).rejects.toMatchObject({ code: "ENOENT" });
       expect(batch).not.toHaveBeenCalled();
-      batch.mockRejectedValueOnce(new Error("untrusted ACL"));
-      await expect(protectedPaths([{ path: file }])).rejects.toThrow(
-        "untrusted ACL",
-      );
+      batch.mockRejectedValue(new Error("unexpected ACL preflight"));
+      await protectedPaths([{ path: file }]);
+      expect(batch).not.toHaveBeenCalled();
     } finally {
       batch.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
+  "propagates actual identity read failures rather than reporting malformed credentials",
+  { tags: ["mock"] },
+  async () => {
+    const base = resolve(".test-work");
+    await mkdir(base, { recursive: true });
+    const directory = await mkdtemp(join(base, "identity-read-"));
+    const file = join(directory, "key.json");
+    const denied = Object.assign(new Error("permission denied"), {
+      code: "EACCES",
+    });
+    await writeFile(file, "{}");
+    const read = vi.spyOn(files, "readFile").mockRejectedValueOnce(denied);
+    try {
+      await expect(readIdentityFile(file)).rejects.toBe(denied);
+    } finally {
+      read.mockRestore();
       await rm(directory, { recursive: true, force: true });
     }
   },
@@ -58,6 +83,19 @@ it(
     try {
       await expect(accountIdentity(env)).rejects.toThrow("No account identity");
       const first = await accountIdentity(env, true);
+      const permissions = vi
+        .spyOn(protectedFiles, "requireAccountOnlyMany")
+        .mockRejectedValue(new Error("not account-only"));
+      try {
+        expect((await accountIdentity(env)).publicKey).toBe(first.publicKey);
+        expect(permissions).not.toHaveBeenCalled();
+        await expect(accountIdentity(env, false, true)).rejects.toThrow(
+          "not account-only",
+        );
+        expect(permissions).toHaveBeenCalledOnce();
+      } finally {
+        permissions.mockRestore();
+      }
       const second = await accountIdentity(
         { ...env, IPAB_STATE_DIR: join(home, "other-state") },
         true,

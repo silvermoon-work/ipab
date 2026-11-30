@@ -3,7 +3,6 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   protectAccountOnly,
-  requireAccountOnly,
   requireAccountOnlyMany,
 } from "@ipab/bundle/pointer/protected-files";
 import {
@@ -26,7 +25,6 @@ export async function protectedPath(
   directory = false,
 ): Promise<void> {
   await regularPath(path, directory);
-  await requireAccountOnly(path);
 }
 
 export interface ProtectedPath {
@@ -39,7 +37,6 @@ export async function protectedPaths(
 ): Promise<void> {
   for (const entry of paths)
     await regularPath(entry.path, entry.directory ?? false);
-  await requireAccountOnlyMany(paths.map((entry) => entry.path));
 }
 
 async function regularPath(path: string, directory: boolean): Promise<void> {
@@ -66,14 +63,15 @@ export async function readIdentityFile(path: string): Promise<Identity> {
   return decodeIdentityFile(path);
 }
 async function decodeIdentityFile(path: string): Promise<Identity> {
+  const stat = await lstat(path);
+  if (stat.size > 16 * 1024)
+    throw new HostError(
+      "Invalid credential encoding. Restore the existing protected key file.",
+    );
+  const text = await readFile(path, "utf8");
   let value: Record<string, unknown>;
   try {
-    const stat = await lstat(path);
-    if (stat.size > 16 * 1024) throw new Error("oversized");
-    value = object(
-      JSON.parse(await readFile(path, "utf8")) as unknown,
-      "identity",
-    );
+    value = object(JSON.parse(text) as unknown, "identity");
   } catch {
     throw new HostError(
       "Invalid credential encoding. Restore the existing protected key file.",
@@ -102,6 +100,7 @@ async function decodeIdentityFile(path: string): Promise<Identity> {
 export async function accountIdentity(
   env: NodeJS.ProcessEnv,
   initialize = false,
+  verifyPermissions = false,
 ): Promise<Identity> {
   const home = resolve(env.HOME ?? env.USERPROFILE ?? homedir());
   const parent = join(home, ".ipab");
@@ -141,6 +140,7 @@ export async function accountIdentity(
   await regularPath(parent, true);
   await regularPath(directory, true);
   await regularPath(file, false);
-  await requireAccountOnlyMany([parent, directory, file]);
+  if (verifyPermissions)
+    await requireAccountOnlyMany([parent, directory, file]);
   return decodeIdentityFile(file);
 }

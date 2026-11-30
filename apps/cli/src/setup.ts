@@ -3,6 +3,8 @@ import { kuboBinary, KUBO_VERSION } from "./kubo.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import { prepareStateStorage } from "./state-storage.js";
 import { setupFailure, type InstallOptions } from "./kubo-install.js";
+import { requireAccountOnlyMany } from "@ipab/bundle/pointer/protected-files";
+import { dirname, join } from "node:path";
 
 export async function setupDevice(
   stateDir: string,
@@ -12,10 +14,19 @@ export async function setupDevice(
   options.signal?.throwIfAborted();
   prepareStateStorage(stateDir, env);
   const binary = await kuboBinary(stateDir, options);
+  let phase = "installation permission verification";
+  let source = "protected local installation";
   try {
     options.signal?.throwIfAborted();
+    await requireAccountOnlyMany([
+      dirname(binary),
+      binary,
+      join(dirname(binary), "installation.json"),
+    ]);
+    phase = "identity preparation";
+    source = "protected account identity";
     options.diagnostic?.("Preparing the protected HOME account identity...");
-    const identity = await accountIdentity(env, true);
+    const identity = await accountIdentity(env, true, true);
     options.signal?.throwIfAborted();
     return {
       kuboVersion: KUBO_VERSION,
@@ -25,10 +36,6 @@ export async function setupDevice(
     };
   } catch (cause) {
     options.signal?.throwIfAborted();
-    throw setupFailure(
-      "identity preparation",
-      "protected account identity",
-      cause,
-    );
+    throw setupFailure(phase, source, cause);
   }
 }

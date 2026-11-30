@@ -2410,8 +2410,12 @@ export async function swarmAssociation(
   context: SwarmContext,
   configUrl: string,
   schemaCid: string,
+  mode: "active" | "local-first" = "active",
 ): Promise<Association | undefined> {
-  let header = await swarmHeader(context, configUrl);
+  let header =
+    (mode === "local-first"
+      ? (await localHeader(context, configUrl))?.header
+      : undefined) ?? (await swarmHeader(context, configUrl));
   let association = withState(
     context,
     (state) =>

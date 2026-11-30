@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { rm, mkdir, symlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { resolve, join } from "node:path";
+import { resolve, join, dirname } from "node:path";
 import { processIO, runCli } from "../src/cli.js";
 import type { Identity } from "../src/identity.js";
 import type * as KuboModule from "../src/kubo.js";
 import type * as IdentityModule from "../src/identity.js";
 import type { InstallOptions } from "../src/kubo-install.js";
+import type * as ProtectedFilesModule from "@ipab/bundle/pointer/protected-files";
 
 const ports = vi.hoisted(() => ({
   binary:
@@ -18,6 +19,11 @@ const ports = vi.hoisted(() => ({
   prepare: vi.fn(),
   start: vi.fn(),
   stop: vi.fn(),
+  permissions: vi.fn<(paths: string[]) => Promise<void>>(),
+}));
+vi.mock("@ipab/bundle/pointer/protected-files", async (original) => ({
+  ...(await original<typeof ProtectedFilesModule>()),
+  requireAccountOnlyMany: ports.permissions,
 }));
 vi.mock("../src/kubo.js", async () => ({
   ...(await vi.importActual<typeof KuboModule>("../src/kubo.js")),
@@ -163,10 +169,37 @@ describe("device setup", { tags: ["mock"] }, () => {
       "Preparing the protected HOME account identity...",
     );
     expect(JSON.parse(output[0]!)).toMatchObject({ binary });
-    expect(ports.identity).toHaveBeenCalledWith(env, true);
+    expect(ports.identity).toHaveBeenCalledWith(env, true, true);
+    expect(ports.permissions).toHaveBeenCalledWith([
+      dirname(binary),
+      binary,
+      join(dirname(binary), "installation.json"),
+    ]);
     expect(ports.prepare).not.toHaveBeenCalled();
     expect(ports.start).not.toHaveBeenCalled();
     expect(ports.stop).not.toHaveBeenCalled();
+  });
+  it("reports installation permission failures only during explicit setup", async () => {
+    const stateDir = resolve(".test-work", `setup-${randomUUID()}`);
+    directories.push(stateDir);
+    ports.binary.mockResolvedValue(join(stateDir, "ipfs.exe"));
+    ports.permissions.mockRejectedValueOnce(new Error("permission denied"));
+    const errors: string[] = [];
+    const code = await runCli(
+      ["--state-dir", stateDir, "setup", "--yes"],
+      {
+        tty: false,
+        out: () => {},
+        err: (text) => {
+          errors.push(text);
+        },
+        confirm: () => Promise.resolve(false),
+      },
+      {},
+    );
+    expect(code).toBe(1);
+    expect(errors.join()).toContain("installation permission verification");
+    expect(ports.identity).not.toHaveBeenCalled();
   });
   it.each([
     ["SIGINT", 130],

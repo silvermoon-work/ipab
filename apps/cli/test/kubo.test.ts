@@ -933,8 +933,10 @@ describe(
         "--enable-gc=false",
         "--migrate=false",
       ]);
+      ports.secure.mockClear();
       await startNode(root, scope, "a".repeat(64), 1);
       expect(ports.spawn).toHaveBeenCalledOnce();
+      expect(ports.secure).not.toHaveBeenCalled();
       await writeFile(join(started.repo, "swarm.key"), "tampered");
       await expect(startNode(root, scope, "a".repeat(64), 1)).rejects.toThrow(
         "approved epoch",

@@ -311,7 +311,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       expect(described.out).toContain("  Description: Shared family notes\n");
       if (local) {
         expect(shared).not.toHaveBeenCalled();
-        expect(protect).toHaveBeenCalled();
+        expect(protect).not.toHaveBeenCalled();
       } else {
         expect(swarmModule.swarmHeader).not.toHaveBeenCalled();
         expect(protect).not.toHaveBeenCalled();

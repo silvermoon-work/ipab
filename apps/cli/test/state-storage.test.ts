@@ -20,7 +20,11 @@ const isWindows = process.platform === "win32";
 const sqlite = ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"];
 const url = "https://example.test/v1/0123456789abcdef/0123456789abcdef";
 const key = Buffer.alloc(32, 9).toString("base64url");
-function acl(paths: string[], script: string): string {
+function acl(
+  paths: string[],
+  script: string,
+  env: NodeJS.ProcessEnv = {},
+): string {
   return execFileSync(
     "powershell.exe",
     [
@@ -41,16 +45,22 @@ function acl(paths: string[], script: string): string {
           ),
         ),
         FIXTURE_PATHS: paths.join("|"),
+        ...env,
       },
     },
   ).trim();
 }
-function privatePaths(dirs: string[], files: string[]): void {
+function privatePaths(
+  dirs: string[],
+  files: string[],
+  unchanged?: { path: string; access: string | number },
+): void {
   if (isWindows) {
     expect(
       acl(
-        [...dirs, ...files],
+        [...dirs, ...files, ...(unchanged ? [unchanged.path] : [])],
         `
+      if ($path -eq $env:FIXTURE_UNCHANGED) { $acl.GetSecurityDescriptorSddlForm('Access'); continue }
       if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) {throw 'bad owner'}
       $rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
       if (!$rules.Count) {throw 'no rules'}
@@ -59,11 +69,14 @@ function privatePaths(dirs: string[], files: string[]): void {
       }
       if ([IO.Directory]::Exists($path) -and !($rules | Where-Object { [int]$_.InheritanceFlags -eq 3 })) {throw 'not inheritable'}
     `,
+        { FIXTURE_UNCHANGED: unchanged?.path },
       ),
-    ).toBe("");
+    ).toBe(unchanged?.access ?? "");
   } else {
     for (const dir of dirs) expect(lstatSync(dir).mode & 0o7777).toBe(0o700);
     for (const path of files) expect(lstatSync(path).mode & 0o7777).toBe(0o600);
+    if (unchanged)
+      expect(lstatSync(unchanged.path).mode).toBe(unchanged.access);
   }
 }
 describe(
@@ -328,24 +341,25 @@ describe(
             untouched = join(logs, "untouched");
           mkdirSync(logs);
           writeFileSync(untouched, "leave existing files alone");
+          let original: string | number;
           if (isWindows) {
-            acl(
-              [dir, runtime, ...paths],
+            original = acl(
+              [dir, runtime, ...paths, untouched],
               `
+          if ($path -eq $env:FIXTURE_UNCHANGED) { $acl.GetSecurityDescriptorSddlForm('Access'); continue }
           $everyone=[Security.Principal.SecurityIdentifier]::new('S-1-1-0')
           if ([IO.Directory]::Exists($path)) {
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone,'Read','ContainerInherit,ObjectInherit','None','Allow'))
           } else {$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone,'Read','Allow'))}
           if ([IO.Directory]::Exists($path)) { [IO.Directory]::SetAccessControl($path,$acl) } else { [IO.File]::SetAccessControl($path,$acl) }
         `,
+              { FIXTURE_UNCHANGED: untouched },
             );
           } else {
             for (const path of [dir, runtime]) chmodSync(path, 0o775);
             for (const path of paths) chmodSync(path, 0o664);
+            original = lstatSync(untouched).mode;
           }
-          const original = isWindows
-            ? acl([untouched], "$acl.GetSecurityDescriptorSddlForm('Access')")
-            : lstatSync(untouched).mode;
           const reopened = new State(dir);
           try {
             expect(reopened.swarms()).toEqual([{ cid: url, alias: "work" }]);
@@ -357,15 +371,10 @@ describe(
             expect(reopened.config()["pointers.apiKey"]).toBe(
               keySet ? key : undefined,
             );
-            privatePaths([dir, runtime], paths);
-            expect(
-              isWindows
-                ? acl(
-                    [untouched],
-                    "$acl.GetSecurityDescriptorSddlForm('Access')",
-                  )
-                : lstatSync(untouched).mode,
-            ).toBe(original);
+            privatePaths([dir, runtime], paths, {
+              path: untouched,
+              access: original,
+            });
             if (keySet) {
               if (isWindows)
                 acl(
@@ -375,7 +384,7 @@ describe(
             [IO.File]::SetAccessControl($path,$acl)`,
                 );
               else chmodSync(paths[0]!, 0o644);
-              expect(() => reopened.config()).toThrow("account-only");
+              expect(reopened.config()["pointers.apiKey"]).toBe(key);
             }
           } finally {
             reopened.close();
@@ -385,6 +394,38 @@ describe(
         }
       },
     );
+
+    it("reopens initialized state without scanning backups or repairing existing permissions", () => {
+      const first = new State(dir);
+      first.setConfig("pointers.apiKey", key);
+      first.close();
+      const database = join(dir, "state.sqlite");
+      if (isWindows)
+        acl(
+          [database],
+          `
+          $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),'Read','Allow'))
+          [IO.File]::SetAccessControl($path,$acl)
+        `,
+        );
+      else chmodSync(database, 0o644);
+      const permissions = () =>
+        isWindows
+          ? acl([database], "$acl.GetSecurityDescriptorSddlForm('Access')")
+          : lstatSync(database).mode;
+      const before = permissions();
+      const backup = join(dir, "manual-backup.sqlite");
+      writeFileSync(backup, "backup sentinel");
+      const reopened = new State(dir);
+      try {
+        expect(reopened.config()["pointers.apiKey"]).toBe(key);
+        reopened.setConfig("history.limit", 30);
+        expect(reopened.config()["history.limit"]).toBe(30);
+        expect(permissions()).toBe(before);
+      } finally {
+        reopened.close();
+      }
+    });
 
     it("recognizes an old database before its first WAL checkpoint", () => {
       const state = new State(dir);

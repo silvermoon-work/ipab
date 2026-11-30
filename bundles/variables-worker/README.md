@@ -24,6 +24,11 @@ request IDs, nonces and signing keys are unchanged.
 
 ## Local operator
 
+Variable results contain the verified `value` and `cid`; allocation also returns
+`id`. Successful deletion uses HTTP 204; the operator prints `{"deleted":[id]}`.
+Frozen resources remain publicly readable, but reject writes; deleted resources
+return HTTP 410.
+
 Use the workspace's exact Node/pnpm. Configure `POINTER_SERVICE` and the
 `POINTER_API_KEY_SHA256` secret in ignored `.dev.vars` for local development.
 Production deployment is always explicit. Logs/traces are enabled without

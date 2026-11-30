@@ -29,6 +29,7 @@ import type * as ChildModule from "node:child_process";
 import type * as OsModule from "node:os";
 import type * as FilesModule from "node:fs/promises";
 import type * as ReleaseModule from "../src/kubo-release.js";
+import type * as ProtectedFilesModule from "@ipab/bundle/pointer/protected-files";
 import { releaseDigests } from "../src/kubo-release.js";
 import { setupFailure } from "../src/kubo-install.js";
 import {
@@ -66,12 +67,18 @@ const ports = vi.hoisted(() => ({
   portMode: "normal",
   nextPort: 61000,
   failArchiveWrite: false,
+  programVersion: "0.43.2",
+  repoVersion: "18",
 }));
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
   protectedPath: ports.protect,
   protectedPaths: ports.batch,
   secureNew: ports.secure,
+}));
+vi.mock("@ipab/bundle/pointer/protected-files", async (original) => ({
+  ...(await original<typeof ProtectedFilesModule>()),
+  requireAccountOnlyMany: () => Promise.resolve(),
 }));
 vi.mock("node:sqlite", () => ({
   DatabaseSync: class {
@@ -183,6 +190,8 @@ describe(
       ports.portMode = "normal";
       ports.nextPort = 61000;
       ports.failArchiveWrite = false;
+      ports.programVersion = KUBO_VERSION;
+      ports.repoVersion = "18";
       originalProcess = process;
       vi.stubGlobal(
         "process",
@@ -217,6 +226,24 @@ describe(
       });
       ports.secure.mockResolvedValue();
       ports.run.mockImplementation(async (_file, args, options) => {
+        if (args[0] === "version" && args[1] === "--repo")
+          return { stdout: ports.repoVersion + "\n", stderr: "" };
+        if (args[0] === "commands")
+          return {
+            stdout: [
+              "id",
+              "swarm connect",
+              "swarm peering ls",
+              "dag import",
+              "dag export",
+              "pin add",
+              "block get",
+              "config",
+            ]
+              .map((name) => `ipfs ${name}`)
+              .join("\n"),
+            stderr: "",
+          };
         if (args[0] === "init") {
           const env = (options as { env: NodeJS.ProcessEnv }).env;
           await writeFile(
@@ -249,7 +276,7 @@ describe(
           );
         }
         return {
-          stdout: KUBO_VERSION + "\n",
+          stdout: ports.programVersion + "\n",
           stderr: "",
         };
       });
@@ -350,9 +377,21 @@ describe(
       await writeFile(path, JSON.stringify({ ...record, ...change }));
     }
     it("rejects changed or inaccessible cached executables without replacing them", async () => {
-      expect(await kuboBinary(root)).toBe(executable);
+      const diagnostic = vi.fn();
+      expect(await kuboBinary(root, { diagnostic })).toBe(executable);
+      expect(diagnostic).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "reusing the existing installation. No download or reinstall needed.",
+        ),
+      );
+      diagnostic.mockClear();
       await writeFile(executable, "tampered");
-      await expect(kuboBinary(root)).rejects.toThrow("integrity mismatch");
+      await expect(kuboBinary(root, { diagnostic })).rejects.toThrow(
+        "integrity mismatch",
+      );
+      expect(diagnostic).not.toHaveBeenCalledWith(
+        expect.stringContaining("reusing the existing installation"),
+      );
       ports.protect.mockRejectedValueOnce(
         new Error("account permission denied"),
       );
@@ -398,6 +437,112 @@ describe(
       ports.platform = "linux";
       await fresh();
       expect(await kuboBinary(root)).toBe(join(root, "kubo-bin", "ipfs"));
+    });
+    it("persists verified archives and reuses cache on a subsequent missing installation without network", async () => {
+      await fresh();
+      await kuboBinary(root);
+      const filename = `kubo_v${KUBO_VERSION}_windows-amd64.zip`;
+      expect(await readFile(join(root, "kubo-cache", filename), "utf8")).toBe(
+        `archive:${filename}`,
+      );
+      await fresh();
+      ports.fetch.mockClear();
+      ports.fetch.mockRejectedValue(new Error("network unavailable"));
+      expect(await kuboBinary(root)).toBe(executable);
+      expect(ports.fetch).not.toHaveBeenCalled();
+    });
+    it("healthy installation wins without cache checks; invalid cache blocks installation rather than redownload", async () => {
+      const cache = join(root, "kubo-cache");
+      await mkdir(cache);
+      await writeFile(
+        join(cache, `kubo_v${KUBO_VERSION}_windows-amd64.zip`),
+        "damaged",
+      );
+      expect(await kuboBinary(root)).toBe(executable);
+      await fresh();
+      await expect(kuboBinary(root)).rejects.toThrow("cache checksum mismatch");
+      expect(ports.fetch).not.toHaveBeenCalled();
+      expect(await readdir(join(root, "kubo-bin"))).not.toContain(
+        "installation.json",
+      );
+    });
+    it.each(["version", "repo", "commands"] as const)(
+      "retains a healthy installation when candidate %s runtime verification fails",
+      async (fault) => {
+        const filename = "kubo_v0.43.3_windows-amd64.zip";
+        const archive = join(root, "candidate.zip"),
+          bytes = Buffer.from(`archive:${filename}`);
+        await writeFile(archive, bytes);
+        const before = await readFile(
+          join(root, "kubo-bin", "installation.json"),
+          "utf8",
+        );
+        ports.programVersion = fault === "version" ? "0.44.0" : "0.43.3";
+        ports.repoVersion = fault === "repo" ? "19" : "18";
+        const runner = ports.run.getMockImplementation()!;
+        if (fault === "commands")
+          ports.run.mockImplementation((file, args, options) =>
+            args[0] === "commands"
+              ? Promise.resolve({ stdout: "ipfs version\n", stderr: "" })
+              : runner(file, args, options),
+          );
+        await expect(
+          kuboBinary(root, {
+            archive,
+            upgrade: true,
+            release: {
+              version: "0.43.3",
+              filename,
+              digest: digest(bytes),
+              size: bytes.length,
+              url: `https://github.com/ipfs/kubo/releases/download/v0.43.3/${filename}`,
+            },
+          }),
+        ).rejects.toThrow(/version mismatch|unsupported repo|required IPAB/);
+        expect(await readFile(executable, "utf8")).toBe("verified executable");
+        expect(
+          await readFile(join(root, "kubo-bin", "installation.json"), "utf8"),
+        ).toBe(before);
+        expect(await readdir(join(root, "kubo-bin"))).not.toContain(
+          "installing.json",
+        );
+      },
+    );
+    it("upgrades only after candidate verification and refuses a running-node switch", async () => {
+      const filename = "kubo_v0.43.3_windows-amd64.zip";
+      const archive = join(root, "candidate.zip"),
+        bytes = Buffer.from(`archive:${filename}`);
+      await writeFile(archive, bytes);
+      const options = {
+        archive,
+        upgrade: true,
+        release: {
+          version: "0.43.3",
+          filename,
+          digest: digest(bytes),
+          size: bytes.length,
+          url: `https://github.com/ipfs/kubo/releases/download/v0.43.3/${filename}`,
+        },
+      };
+      ports.programVersion = "0.43.3";
+      const scopeDir = join(root, "swarm-nodes", scope);
+      await mkdir(scopeDir, { recursive: true });
+      await writeFile(
+        join(scopeDir, "node.json"),
+        JSON.stringify({ pid: 10001 }),
+      );
+      ports.alive = true;
+      await expect(kuboBinary(root, options)).rejects.toThrow(
+        "upgrade is blocked",
+      );
+      ports.alive = false;
+      expect(await kuboBinary(root, options)).toBe(executable);
+      expect(
+        JSON.parse(
+          await readFile(join(root, "kubo-bin", "installation.json"), "utf8"),
+        ),
+      ).toMatchObject({ version: "0.43.3", archiveDigest: digest(bytes) });
+      expect(await readFile(join(root, "kubo-cache", filename))).toEqual(bytes);
     });
     it("reports stalled download progress every five seconds without a total deadline and verifies before extracting", async () => {
       await fresh();
@@ -933,8 +1078,10 @@ describe(
         "--enable-gc=false",
         "--migrate=false",
       ]);
+      ports.secure.mockClear();
       await startNode(root, scope, "a".repeat(64), 1);
       expect(ports.spawn).toHaveBeenCalledOnce();
+      expect(ports.secure).not.toHaveBeenCalled();
       await writeFile(join(started.repo, "swarm.key"), "tampered");
       await expect(startNode(root, scope, "a".repeat(64), 1)).rejects.toThrow(
         "approved epoch",

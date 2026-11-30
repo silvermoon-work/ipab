@@ -67,32 +67,43 @@ ipab config set store.gateway http://127.0.0.1:8080
 旧节点上的 pin 由你独立管理。
 
 共享 Name 使用 Scope / Variable 服务与独立私网 Kubo。IPAB 按需校验下载安装
-Kubo 0.43.2，每个 Swarm 独立受保护 repo、密钥和端口，后台节点随 CLI 退出
+Kubo（兼容范围
+`^0.43.2`），每个 Swarm 独立受保护 repo、密钥和端口，后台节点随 CLI 退出
 仍常驻；设备重启后下次使用恢复，不安装登录自启。服务部署仍由运营者明确完成。
 首版仅 LAN／可互访 VPN，无公共中继、内容托管或内容加密。
 完整流程和限制见 [Onboarding](docs/onboarding.md)。
-首次准备设备运行 `ipab setup --yes`：校验安装共享 Kubo 程序、准备受保护 HOME
-身份，重复运行幂等；不接触现有 daemon，不创建 Swarm repo 或登录自启。
+当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
+缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份
+不会被覆盖；归档缓存自动保存在选定状态目录。检查不修改原状态、锁、数据库或缓存；
+SQLite 使用受保护临时副本读取已提交 WAL 数据，完成后清理副本，
+不启动或联系 daemon，不创建 Swarm repo 或登录自启。旧 `setup`
+返回错误并指引 doctor。
+已有程序来源未确认时，`--fix`
+可经授权下载同版本官方归档比较字节；一致则复用原程序，
+不重装、不停止节点，不一致则报错并保留原程序。
 独立 CID／具名 pin 的本机操作仍不要求 Kubo。
 
 ### 多 swarm 与名称缓存
 
 Owner 创建 Swarm，分享返回的公开配置 URL，并通过可信第二渠道提供 status
-显示的 Owner 指纹。成员生成自包含 Request 文件，Owner 人工核对并审批后，
+显示的 Owner 指纹。成员生成自包含 Request 文件，核对生成时显示的 Owner 指纹后
+手工将文件发送给 Owner；Owner 人工核对并审批后，
 成员下一次正常使用自动取得加密授权包并启动自己的私网节点；没有 Invite、
 Response 文件或 Join 步骤。Request 可原样重导出，无自动到期。
 
 ```sh
 ipab swarm create --name Team --alias work
-ipab swarm status work
+ipab --swarm work swarm status
 # 在成员设备上：
-ipab swarm request <config-url> --owner-fingerprint <trusted-fingerprint> --alias work --output request.json
+ipab swarm request <config-url> --alias work --output request.json
+# 核对输出的 Owner 指纹后，手工将 request.json 发给 Owner。
 # Owner 核对身份后：
 ipab swarm approve request.json --yes
 # 成员正常使用，自动接入：
 ipab swarm list
 ipab swarm use work
-ipab swarm profile work --name "Wei"
+ipab profile --name "Wei"
+ipab --swarm work swarm members
 ipab search hello
 ipab get --force ipab://work/apps/hello
 ipab get ipab:///apps/hello
@@ -114,20 +125,36 @@ ipab get ipab:///apps/hello
 `swarm use` 不需要设置环境变量；`swarm remove work` 只移除本机登记，
 不删除证书、内容或远程成员资格。
 `swarm update` 只有 Owner 可修改公开组织名称和描述；成员只能改自己的资料。
-`swarm status work` 默认查询公开配置、Scope、HEAD 并验证 State；内容已可获取时
+`ipab profile`
+查看账号唯一的个人姓名和描述，`ipab profile --name NAME --description TEXT`
+只更新指定字段；空描述清除。修改先按公钥受保护地保存到 HOME，
+再同步所有已登记 Swarm，保留各自网络地址。部分失败会逐项报告并返回非零；
+重试相同修改或正常激活失败的成员资格即可同步。以后创建／加入的 Swarm
+也使用这份资料，`swarm create --name` 仍只设置组织名。旧资料仅在各 Swarm
+的字段一致时沿用，冲突字段须显式选择，不自动挑选某个 Swarm。
+`swarm members`
+通过公开 HTTP 列出包括 Owner 的所有成员及完整公钥，不需本机身份或节点。
+已有 Swarm 的操作统一用全局 `--swarm`，否则使用保存的默认值；
+不再接受 status、update、resume、export、profile 的目标位置参数。
+`ipab --swarm work swarm status`
+默认查询公开配置、Scope、HEAD 并验证 State；内容已可获取时
 不读取本机身份或启动节点，也不更新账号级 HEAD 缓存。内容缺失时才按需接入已登记
 Swarm 的私网源，并明确提示。查看本机 PeerID、地址、成员授权及 Owner 操作中断，
-使用 `swarm status work --local`；JSON 的 `peerId`／`addresses`
+使用 `ipab --swarm work swarm status --local`；JSON 的 `peerId`／`addresses`
 也仅在此模式返回。
 所有存活 Variable 均公开读，只鉴权写，Owner 证书准确绑定 HEAD／本人资料 ID，
 不设过期。HEAD 用内容 CID CAS（允许 ABA），不是历史 revision。
 Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员：
 原子 freeze 旧 HEAD 后保留最后确认发布，换 HEAD/key/epoch 与剩余包，同配置 URL
-发布，并删除旧 HEAD／离开者资料。中断须 Owner `swarm resume work`，永不解冻。
+发布，并删除旧 HEAD／离开者资料。中断须 Owner
+`ipab --swarm work swarm resume`，永不解冻。
 离线切换窗口、公开元数据及陈旧节点未提交上传风险是明确接受的限制。
 
 `exec`、`open`、`get` 的共享名称解析默认复用 5 分钟内的已验证 swarm HEAD；
-有效缓存找不到名称时刷新一次。`--force` 要求立即刷新；`exec` 的该参数必须
+缓存有效且内容已在本机时，不接入私网节点或读取远程成员资料；
+`open` 的共享关联查询也优先使用该缓存。有效缓存找不到名称或关联时刷新一次，
+内容缺失时才重新校验成员授权并按需接入私网源。`--force` 要求立即刷新；`exec`
+的该参数必须
 放在 App 引用之前，App 引用之后的参数仍全部透传。
 `search` 默认按名称关键字检索所有已登记 swarm，缓存有效时只读本地信息，
 缺失或过期时更新；`--current` 或显式 swarm 选择可缩小范围。详情见

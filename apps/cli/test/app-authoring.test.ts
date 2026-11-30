@@ -706,6 +706,20 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     async () => {
       await initApp("hello", project);
       await projectTools(project);
+      // The unchanged entry only uses console; the schema variants need no Node ambient types.
+      await writeFile(
+        join(project, "tsconfig.json"),
+        JSON.stringify({
+          compilerOptions: {
+            target: "ES2022",
+            module: "NodeNext",
+            strict: true,
+            lib: ["ES2022", "DOM"],
+            types: [],
+          },
+          files: ["src/main.ts"],
+        }),
+      );
       const emptyBuild = await buildApp(project);
       const emptyBundle = await loadCar(emptyBuild.output);
       expect(

@@ -3,9 +3,17 @@
 Node subprocess App host for IPAB (InterPlanetary Artifact Bundle). **Not a
 sandbox**: only execute Apps you trust.
 
-`ipab setup --yes` verifies/installs the shared Kubo program and prepares the
-protected HOME identity without contacting or starting a daemon. It is
-idempotent; independent CID/local Store use still does not require Kubo.
+Current source replaces `setup` with `ipab doctor`: read-only inspection of
+state/configuration, managed Kubo, HOME identity, local Swarm registration and
+compatible updates. `ipab doctor --fix --yes` authorizes only safe missing
+components and compatible stable Kubo upgrades within `^0.43.2`. Healthy current
+components require neither prompting nor download; archives are automatically
+verified and cached in the protected state directory. No daemon is contacted,
+started or stopped, and damaged credentials/installations are never replaced.
+For existing unverified Kubo, authorized repair downloads/caches the
+same-version official archive and compares bytes without executing or
+reinstalling the program. Matching bytes are reused; a mismatch is an error and
+never overwritten. Independent CID/local Store use still does not require Kubo.
 
 `0.1.0-rc.5` is published, with Kubo installation progress and cancellation,
 protected state storage, Scope request retries and local alias references in
@@ -45,7 +53,7 @@ the migration from legacy creation/membership records.
 The current source implements
 [Scope / Variable onboarding](../../docs/onboarding.md): signed Request files,
 trusted Owner fingerprints, encrypted nonexpiring exact-ID certificates, lazy
-membership activation and checksum-verified managed Kubo 0.43.2 nodes. Each
+membership activation and checksum-verified managed Kubo within `^0.43.2`. Each
 Swarm uses a separate protected repo, key and ports; daemons start on demand and
 survive CLI exit. No Invite/Response/Join or old Swarm CID protocol fallback
 exists.
@@ -60,8 +68,17 @@ supported; remove the variable and use `--swarm` or `swarm use`.
 
 Owner uses `swarm update` for organization information and `swarm exclude` /
 `swarm resume` for irreversible, resumable member removal. Members change only
-their own public profile using `swarm profile`. HEAD uses content-CID CAS, not a
-history revision.
+their account-wide personal name/description using `ipab profile`, independently
+of Swarm selection. Updates save protected public-key-bound HOME data first,
+then synchronize all registered memberships, preserving each Swarm's addresses.
+Partial failures exit nonzero with per-Swarm results; retry the update or
+activate the failed membership normally. Future memberships adopt the same
+profile. Legacy fields are reused only when unanimous; conflicts require
+explicit choices. `swarm profile --address` is network-only. `swarm members`
+publicly lists all members, including Owner, with full public keys; no identity
+or node is needed. Existing Swarm operations use global `--swarm URL_OR_ALIAS`
+or the saved default, never target positionals. `swarm create --name` still sets
+the organization name. HEAD uses content-CID CAS, not a history revision.
 
 Current-source protocol updates (not in rc.5) keep Variable JSON bodies raw and
 use content-CID ETags for CAS. Config v2 supports 256 members through compact

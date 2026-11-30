@@ -1,0 +1,602 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { join, resolve } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { doctorDevice } from "../src/doctor.js";
+import { processIO, runCli } from "../src/cli.js";
+import type * as Installer from "../src/kubo-install.js";
+import type * as Identities from "../src/identity.js";
+import type * as StateStorage from "../src/state-storage.js";
+import type * as Release from "../src/kubo-release.js";
+import type * as Protection from "@ipab/bundle/pointer/protected-files";
+
+const ports = vi.hoisted(() => ({
+  installed: false,
+  version: "0.43.2",
+  target: "0.43.2",
+  provenance: true,
+  inspect: vi.fn(),
+  install: vi.fn(),
+  identity: vi.fn(),
+  latest: vi.fn(),
+  verify: vi.fn(),
+  prepare: vi.fn(),
+  running: vi.fn(),
+  sameVersion: vi.fn(),
+  verifyArchive: vi.fn(),
+}));
+vi.mock("../src/kubo-install.js", async (original) => ({
+  ...(await original<typeof Installer>()),
+  inspectKubo: ports.inspect,
+  kuboBinary: ports.install,
+  runningManagedNodes: ports.running,
+  verifyExistingKuboArchive: ports.verifyArchive,
+}));
+vi.mock("../src/kubo-release.js", async (original) => ({
+  ...(await original<typeof Release>()),
+  latestKuboRelease: ports.latest,
+  sameVersionKuboArchive: ports.sameVersion,
+}));
+vi.mock("../src/identity.js", async (original) => ({
+  ...(await original<typeof Identities>()),
+  accountIdentity: ports.identity,
+}));
+vi.mock("../src/state-storage.js", async (original) => ({
+  ...(await original<typeof StateStorage>()),
+  verifyStateStorage: ports.verify,
+  prepareStateStorage: ports.prepare,
+}));
+vi.mock("@ipab/bundle/pointer/protected-files", async (original) => ({
+  ...(await original<typeof Protection>()),
+  requireAccountOnlyMany: () => Promise.resolve(),
+}));
+describe("doctor command", { tags: ["mock"] }, () => {
+  let root: string, state: string, home: string;
+  const confirm =
+    vi.fn<(text: string, signal?: AbortSignal) => Promise<boolean>>();
+  const diagnostic = vi.fn();
+  beforeEach(async () => {
+    vi.resetAllMocks();
+    root = resolve(".test-work", `doctor-${randomUUID()}`);
+    state = join(root, "state");
+    home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    ports.installed = false;
+    ports.version = "0.43.2";
+    ports.target = "0.43.2";
+    ports.provenance = true;
+    ports.inspect.mockImplementation(() =>
+      Promise.resolve(
+        ports.installed
+          ? {
+              version: ports.version,
+              hash: "verified",
+              provenance: ports.provenance,
+            }
+          : undefined,
+      ),
+    );
+    ports.install.mockImplementation(() => {
+      ports.installed = true;
+      ports.version = ports.target;
+      return Promise.resolve(join(state, "kubo-bin", "ipfs"));
+    });
+    ports.latest.mockImplementation(() =>
+      Promise.resolve({
+        version: ports.target,
+        digest: "a".repeat(64),
+        filename: "official.zip",
+        url: "https://github.com/ipfs/kubo/releases/download/v0.43.2/official.zip",
+        size: 12,
+      }),
+    );
+    ports.running.mockResolvedValue(false);
+    ports.sameVersion.mockImplementation(
+      (version: string, selected?: Release.KuboRelease) =>
+        Promise.resolve(selected?.version === version ? selected : undefined),
+    );
+    ports.verifyArchive.mockImplementation(() => {
+      ports.provenance = true;
+      return Promise.resolve(join(state, "kubo-bin", "ipfs"));
+    });
+    ports.identity.mockImplementation(async (_env, initialize: boolean) => {
+      if (initialize) {
+        await mkdir(join(home, ".ipab", "identity"), { recursive: true });
+        await writeFile(join(home, ".ipab", "identity", "key.json"), "fixture");
+      }
+      return { publicKey: "A".repeat(43), privateKey: "NEVER-OUTPUT" };
+    });
+    ports.prepare.mockImplementation((path: string) => {
+      mkdirSync(path, { recursive: true });
+      writeFileSync(join(path, "state.sqlite"), "");
+      return join(path, "state.sqlite");
+    });
+    confirm.mockResolvedValue(true);
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+  const options = () => ({ tty: false, confirm, diagnostic });
+  async function healthy() {
+    ports.prepare(state);
+    ports.prepare.mockClear();
+    ports.installed = true;
+    await mkdir(join(home, ".ipab", "identity"), { recursive: true });
+  }
+  it("inspects all missing resources without creating state, locks, cache or HOME credentials", async () => {
+    const before = await readdir(root);
+    const report = await doctorDevice(state, { HOME: home }, options());
+    expect(report.ready).toBe(false);
+    expect(report.checks.map((item) => item.id)).toEqual([
+      "state",
+      "kubo",
+      "identity",
+      "swarm-registry",
+      "kubo-update",
+    ]);
+    expect(report.checks.slice(0, 3).map((item) => item.status)).toEqual([
+      "missing",
+      "missing",
+      "missing",
+    ]);
+    expect(await readdir(root)).toEqual(before);
+    expect(await readdir(home)).toEqual([]);
+    expect(ports.prepare).not.toHaveBeenCalled();
+    expect(ports.install).not.toHaveBeenCalled();
+    expect(ports.identity).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+  it.each([false, true])(
+    "healthy current components need no prompt, repair or download (fix=%s)",
+    async (fix) => {
+      await healthy();
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        { ...options(), fix },
+      );
+      expect(report.ready).toBe(true);
+      expect(report.repairs).toEqual([]);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(ports.install).not.toHaveBeenCalled();
+      expect(ports.prepare).not.toHaveBeenCalled();
+      expect(ports.identity).toHaveBeenCalledWith({ HOME: home }, false, true);
+    },
+  );
+  it("reports optional sharing absence without failing local readiness", async () => {
+    ports.prepare(state);
+    const report = await doctorDevice(state, { HOME: home }, options());
+    expect(report.ready).toBe(true);
+    expect(report.checks.find((item) => item.id === "identity")?.required).toBe(
+      false,
+    );
+  });
+  it("does not claim current updates or install an unverified target after metadata failure", async () => {
+    await healthy();
+    ports.latest.mockRejectedValue(new Error("private-source-error"));
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(true);
+    expect(
+      report.checks.find((item) => item.id === "kubo-update")?.status,
+    ).toBe("not-checked");
+    expect(JSON.stringify(report)).not.toContain("private-source-error");
+    expect(ports.install).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+  it("prompts only after inspection, and decline/non-TTY refuses actual repairs", async () => {
+    for (const tty of [false, true]) {
+      confirm.mockImplementation(() => {
+        expect(ports.inspect).toHaveBeenCalled();
+        expect(ports.latest).toHaveBeenCalled();
+        return Promise.resolve(false);
+      });
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        { ...options(), fix: true, tty },
+      );
+      expect(report.ready).toBe(false);
+      expect(report.repairs.every((item) => item.status === "skipped")).toBe(
+        true,
+      );
+      expect(ports.install).not.toHaveBeenCalled();
+      expect(ports.prepare).not.toHaveBeenCalled();
+    }
+    expect(confirm).toHaveBeenCalledTimes(1);
+  });
+  it("repairs incrementally, rechecks and reuses the installation for missing identity", async () => {
+    ports.prepare(state);
+    ports.prepare.mockClear();
+    ports.installed = true;
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(true);
+    expect(report.repairs).toEqual([
+      {
+        id: "identity",
+        action: "Create missing protected HOME account identity",
+        status: "completed",
+      },
+    ]);
+    expect(ports.install).not.toHaveBeenCalled();
+    expect(ports.prepare).not.toHaveBeenCalled();
+    expect(ports.identity).toHaveBeenCalledWith({ HOME: home }, true, true);
+  });
+  it("fails installation without creating dependent identity, and reports independent invalid state", async () => {
+    ports.install.mockRejectedValue(new Error("private failure"));
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(false);
+    expect(report.repairs.find((item) => item.id === "kubo")?.status).toBe(
+      "failed",
+    );
+    expect(ports.identity).not.toHaveBeenCalled();
+    ports.verify.mockImplementation(() => {
+      throw new Error("invalid");
+    });
+    ports.inspect.mockRejectedValue(new Error("invalid"));
+    const broken = await doctorDevice(state, { HOME: home }, options());
+    expect(broken.checks.find((item) => item.id === "state")?.status).toBe(
+      "invalid",
+    );
+    expect(broken.checks.find((item) => item.id === "kubo")?.status).toBe(
+      "invalid",
+    );
+  });
+  it("offers compatible updates and blocks upgrades without contacting or stopping nodes", async () => {
+    await healthy();
+    ports.target = "0.43.3";
+    const report = await doctorDevice(state, { HOME: home }, options());
+    expect(
+      report.checks.find((item) => item.id === "kubo-update")?.status,
+    ).toBe("update-available");
+    expect(report.ready).toBe(true);
+    ports.running.mockResolvedValue(true);
+    const blocked = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(
+      blocked.checks.find((item) => item.id === "kubo-update")?.status,
+    ).toBe("blocked");
+    expect(ports.install).not.toHaveBeenCalled();
+    ports.running.mockResolvedValue(false);
+    const updated = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(updated.repairs[0]?.status).toBe("completed");
+    expect(
+      updated.checks.find((item) => item.id === "kubo")?.message,
+    ).toContain("0.43.3");
+  });
+  it("preserves failure for a blocked upgrade even after independently creating the missing identity", async () => {
+    ports.prepare(state);
+    ports.installed = true;
+    ports.target = "0.43.3";
+    ports.running.mockResolvedValue(true);
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(false);
+    expect(report.checks.find((item) => item.id === "identity")?.status).toBe(
+      "ok",
+    );
+    expect(
+      report.checks.find((item) => item.id === "kubo-update")?.status,
+    ).toBe("blocked");
+    expect(report.repairs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "identity", status: "completed" }),
+        expect.objectContaining({ id: "kubo-update", status: "skipped" }),
+      ]),
+    );
+    expect(ports.install).not.toHaveBeenCalled();
+  });
+  it("explicitly blocks dependent identity repair when the installed Kubo provenance is unavailable", async () => {
+    ports.inspect.mockResolvedValue({
+      version: "0.43.3",
+      hash: "local-receipt",
+      provenance: false,
+    });
+    ports.target = "0.43.3";
+    ports.latest.mockRejectedValue(new Error("metadata unavailable"));
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(false);
+    expect(report.checks.find((item) => item.id === "state")?.status).toBe(
+      "ok",
+    );
+    expect(report.checks.find((item) => item.id === "identity")?.status).toBe(
+      "blocked",
+    );
+    expect(report.repairs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "state", status: "completed" }),
+        expect.objectContaining({ id: "identity", status: "skipped" }),
+      ]),
+    );
+    expect(ports.identity).not.toHaveBeenCalled();
+    expect(ports.install).not.toHaveBeenCalled();
+    expect(diagnostic.mock.calls.flat().join()).toContain("Repair blocked");
+  });
+  it("does not offer an upgrade solely for differing SemVer build metadata", async () => {
+    await healthy();
+    ports.version = "0.43.3+build.1";
+    ports.target = "0.43.3+build.2";
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true },
+    );
+    expect(report.ready).toBe(true);
+    expect(
+      report.checks.find((item) => item.id === "kubo-update")?.status,
+    ).toBe("ok");
+    expect(report.repairs).toEqual([]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(ports.install).not.toHaveBeenCalled();
+  });
+  it("authorizes concrete same-version archive verification, rechecks it, then creates the dependent identity without reinstalling", async () => {
+    ports.prepare(state);
+    ports.installed = true;
+    ports.provenance = false;
+    confirm.mockImplementation(() => {
+      expect(ports.verifyArchive).not.toHaveBeenCalled();
+      expect(diagnostic.mock.calls.flat().join()).toContain(
+        "official Kubo 0.43.2 archive",
+      );
+      expect(diagnostic.mock.calls.flat().join()).toContain("no reinstall");
+      return Promise.resolve(true);
+    });
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, tty: true },
+    );
+    expect(report.ready).toBe(true);
+    expect(report.checks.find((item) => item.id === "kubo")?.status).toBe("ok");
+    expect(report.repairs.map((item) => [item.id, item.status])).toEqual([
+      ["kubo", "completed"],
+      ["identity", "completed"],
+    ]);
+    expect(ports.verifyArchive).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringMatching(/official Kubo 0\.43\.2 archive.*no reinstall/s),
+    );
+    expect(ports.identity).toHaveBeenCalledWith({ HOME: home }, true, true);
+    expect(ports.install).not.toHaveBeenCalled();
+  });
+  it("plans latest upgrade separately after current-version verification and never substitutes latest archive for verifying the old executable", async () => {
+    await healthy();
+    ports.provenance = false;
+    ports.target = "0.43.3";
+    ports.sameVersion.mockResolvedValue({
+      version: "0.43.2",
+      filename: "official-old.zip",
+      digest: "a".repeat(64),
+      url: "https://github.com/ipfs/kubo/releases/download/v0.43.2/official-old.zip",
+      size: 12,
+    });
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(true);
+    expect(ports.verifyArchive).toHaveBeenCalledWith(
+      state,
+      expect.objectContaining({ version: "0.43.2" }),
+      expect.any(Object),
+    );
+    expect(ports.install).toHaveBeenCalledWith(
+      state,
+      expect.objectContaining({
+        upgrade: true,
+        release: expect.objectContaining({ version: "0.43.3" }) as unknown,
+      }),
+    );
+    expect(report.repairs.map((item) => [item.id, item.status])).toEqual([
+      ["kubo", "completed"],
+      ["kubo-update", "completed"],
+    ]);
+  });
+  it("skips dependent repair and upgrade after a same-version byte-verification failure", async () => {
+    ports.prepare(state);
+    ports.installed = true;
+    ports.provenance = false;
+    ports.target = "0.43.3";
+    ports.sameVersion.mockResolvedValue({
+      version: "0.43.2",
+      filename: "official-old.zip",
+      digest: "a".repeat(64),
+      url: "https://github.com/ipfs/kubo/releases/download/v0.43.2/official-old.zip",
+      size: 12,
+    });
+    ports.verifyArchive.mockRejectedValue(new Error("mismatch"));
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(false);
+    expect(report.repairs.map((item) => [item.id, item.status])).toEqual([
+      ["kubo", "failed"],
+      ["identity", "skipped"],
+      ["kubo-update", "skipped"],
+    ]);
+    expect(ports.identity).not.toHaveBeenCalled();
+    expect(ports.install).not.toHaveBeenCalled();
+  });
+  it("never repairs damaged credentials or exposes key material", async () => {
+    await healthy();
+    ports.identity.mockRejectedValue(new Error("NEVER-OUTPUT"));
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(false);
+    expect(report.checks.find((item) => item.id === "identity")?.status).toBe(
+      "invalid",
+    );
+    expect(report.repairs).toEqual([]);
+    expect(JSON.stringify(report)).not.toContain("NEVER-OUTPUT");
+  });
+  it("reports invalid target cache before prompting and leaves it untouched", async () => {
+    ports.prepare(state);
+    const cache = join(state, "kubo-cache");
+    await mkdir(cache);
+    const filename = `kubo_v0.43.2_${process.platform === "win32" ? "windows" : process.platform}-${process.arch === "x64" ? "amd64" : "arm64"}.${process.platform === "win32" ? "zip" : "tar.gz"}`;
+    await writeFile(join(cache, filename), "damaged");
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, tty: true },
+    );
+    expect(report.checks.find((item) => item.id === "kubo")?.status).toBe(
+      "blocked",
+    );
+    expect(report.ready).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(ports.install).not.toHaveBeenCalled();
+    expect(await readdir(cache)).toEqual([filename]);
+  });
+  it("does not initialize sharing with an unverified target when release metadata fails", async () => {
+    ports.prepare(state);
+    ports.latest.mockRejectedValue(new Error("offline"));
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(false);
+    expect(ports.install).not.toHaveBeenCalled();
+    expect(ports.identity).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+  it("cancels a pending repair prompt promptly without invoking repairs", async () => {
+    const controller = new AbortController();
+    const cancelled = new Error("cancelled");
+    confirm.mockImplementation(() => {
+      controller.abort(cancelled);
+      return new Promise<boolean>(() => {});
+    });
+    await expect(
+      doctorDevice(
+        state,
+        { HOME: home },
+        { ...options(), fix: true, tty: true, signal: controller.signal },
+      ),
+    ).rejects.toBe(cancelled);
+    expect(ports.install).not.toHaveBeenCalled();
+  });
+  it.each([
+    { argv: ["setup"] },
+    { argv: ["doctor", "--yes"] },
+    { argv: ["doctor", "--scope", "base"] },
+    { argv: ["doctor", "--kubo-archive", "fixture.zip"] },
+  ])(
+    "rejects removed or invalid invocation $argv with exit 2 and no inspection",
+    async ({ argv }) => {
+      const err = vi.fn();
+      expect(
+        await runCli(
+          argv,
+          { tty: false, out: () => {}, err, confirm },
+          { HOME: home },
+        ),
+      ).toBe(2);
+      if (argv[0] === "setup")
+        expect(err.mock.calls.flat().join()).toContain("doctor");
+      expect(ports.inspect).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ] as const)(
+    "cancels on %s and removes signal listeners",
+    async (signal, code) => {
+      const count = process.listenerCount(signal);
+      ports.latest.mockImplementation(() => {
+        process.emit(signal);
+        return Promise.reject(new Error("interrupted"));
+      });
+      const out = vi.fn();
+      expect(
+        await runCli(
+          ["--state-dir", state, "doctor", "--fix", "--yes"],
+          { tty: false, out, err: () => {}, confirm },
+          { HOME: home },
+        ),
+      ).toBe(code);
+      expect(out).not.toHaveBeenCalled();
+      expect(ports.install).not.toHaveBeenCalled();
+      expect(process.listenerCount(signal)).toBe(count);
+    },
+  );
+  it("writes one stable JSON report and only diagnostics to stderr", async () => {
+    await healthy();
+    const out = vi.fn(),
+      err = vi.fn();
+    expect(
+      await runCli(
+        ["--json", "--state-dir", state, "doctor"],
+        { tty: false, out, err, confirm },
+        { HOME: home },
+      ),
+    ).toBe(0);
+    expect(out).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(out.mock.calls[0]?.[0]))).toMatchObject({
+      ready: true,
+      checks: expect.any(Array) as unknown,
+      repairs: [],
+    });
+  });
+  it.each([
+    [true, 80],
+    [true, 12],
+    [true, 0],
+    [false, 80],
+  ] as const)("renders stderr progress on TTY=%s width=%s", (tty, columns) => {
+    const original = process,
+      write = vi.fn();
+    vi.stubGlobal(
+      "process",
+      new Proxy(original, {
+        get(target, property, receiver) {
+          if (property === "stderr") return { isTTY: tty, columns, write };
+          return Reflect.get(target, property, receiver) as unknown;
+        },
+      }),
+    );
+    try {
+      processIO.err("Kubo: 1.0/2.0 MiB (50.0%); ETA ~1s", true);
+      processIO.err("Verifying checksum...");
+      const output = write.mock.calls.map((call) => String(call[0]));
+      expect(output[0]?.startsWith("\r\x1b[2K")).toBe(tty);
+      expect(output[1]).toBe(`${tty ? "\n" : ""}Verifying checksum...\n`);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

@@ -31,6 +31,7 @@ const directories = [
   "runtime",
   "logs",
   "kubo-bin",
+  "kubo-cache",
   "swarm-nodes",
   "swarm-credentials",
 ];
@@ -328,13 +329,47 @@ export function prepareStateStorage(
   }
 }
 
-export function verifyStateStorage(directory: string): void {
+export function openStateStorage(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  directory = resolve(directory);
+  const markerInfo = lstatSync(join(directory, marker), {
+    throwIfNoEntry: false,
+  });
+  if (!markerInfo) return prepareStateStorage(directory, env);
+  const root = lstatSync(directory);
+  if (
+    !root.isDirectory() ||
+    !markerInfo.isFile() ||
+    markerInfo.nlink !== 1 ||
+    markerInfo.size !== 0
+  )
+    unsafe();
+  const path = join(directory, database);
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return prepareStateStorage(directory, env);
+  if (!info.isFile() || info.nlink !== 1) unsafe();
+  return path;
+}
+
+export function verifyStateStorage(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
   try {
-    checkLocation(resolve(directory), process.env);
+    checkLocation(resolve(directory), env);
     access(directory, false);
   } catch (cause) {
     if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
       throw cause;
     unsafe();
   }
+}
+
+export function verifyStateLocation(
+  directory: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  checkLocation(resolve(directory), env);
 }

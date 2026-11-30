@@ -10,7 +10,6 @@ import { ContextServer } from "./ipc.js";
 import { loadApp, OutputSpace } from "./space.js";
 import type { RunRecord, State } from "./state.js";
 import { ExecutionLogs } from "./logs.js";
-import { verifyStateStorage } from "./state-storage.js";
 import type { BundleInspection } from "./context.js";
 
 export interface Invocation {
@@ -122,7 +121,6 @@ export async function execute(
       );
     phase = "startup";
     const runtime = join(state.directory, "runtime");
-    verifyStateStorage(state.directory);
     await mkdir(runtime, { recursive: true, mode: 0o700 });
     await mkdir(directory, { mode: 0o700 });
     directoryCreated = true;

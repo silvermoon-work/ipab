@@ -1,4 +1,6 @@
-import { lstat, open, readFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { stringify } from "yaml";
 import { CarBlockIterator } from "@ipld/car/iterator";
@@ -35,7 +37,13 @@ import {
   verifyEd25519,
 } from "@ipab/bundle/pointer/crypto";
 import { HostError, object, message } from "./errors.js";
-import { accountIdentity, type Identity } from "./identity.js";
+import {
+  accountIdentity,
+  protectedPath,
+  secureNew,
+  type Identity,
+} from "./identity.js";
+import { nodeError } from "./authoring.js";
 import { swarmUrl as canonicalSwarmUrl } from "./config.js";
 import { bundleJson, provideContent } from "./content-provider.js";
 import { bytes, relativePath } from "./space.js";
@@ -45,6 +53,7 @@ import {
   createAssociation,
   exactCid,
   type Association,
+  type SwarmProjection,
 } from "./state.js";
 import {
   privateDirectory,
@@ -61,6 +70,7 @@ import {
   type EnvelopeBinding,
   type MembershipSecret,
   parseEnvelope,
+  validateEncryptionIdentity,
 } from "./swarm-envelope.js";
 import {
   checkCachedNode,
@@ -97,8 +107,15 @@ export interface Organization {
 }
 export interface Profile {
   name: string;
+  description?: string;
   addresses: string[];
   updatedAt: string;
+}
+export interface AccountProfile {
+  publicKey: string;
+  name: string;
+  description: string;
+  updatedAt: string | null;
 }
 export interface Snapshot {
   v: 2;
@@ -152,6 +169,67 @@ interface LocalMembership {
   request?: MembershipRequest;
   config?: Organization;
   secret?: MembershipSecret;
+}
+export async function inspectLocalMembership(
+  input: unknown,
+  account: string | undefined,
+) {
+  const value = object(input, "local membership");
+  if (
+    typeof value.configUrl !== "string" ||
+    !isCanonicalPublicKey(value.owner) ||
+    !isCanonicalPublicKey(value.account) ||
+    value.account !== account
+  )
+    throw new HostError(
+      "Stored membership is inconsistent with HOME identity.",
+    );
+  const configUrl = canonicalSwarmUrl(value.configUrl);
+  if (configUrl !== value.configUrl)
+    throw new HostError("Noncanonical membership URL.");
+  const encryption = object(value.encryption, "encryption identity");
+  if (
+    typeof encryption.privateKey !== "string" ||
+    typeof encryption.publicKey !== "string"
+  )
+    throw new HostError("Invalid encryption identity.");
+  validateEncryptionIdentity({
+    privateKey: encryption.privateKey,
+    publicKey: encryption.publicKey,
+  });
+  const request =
+    value.request === undefined
+      ? undefined
+      : await verifyRequest(value.request);
+  if (
+    request &&
+    (request.configUrl !== configUrl ||
+      request.member !== account ||
+      request.owner !== value.owner ||
+      request.encryptionKey !== encryption.publicKey)
+  )
+    throw new HostError("Stored Request binding mismatch.");
+  const config =
+    value.config === undefined
+      ? undefined
+      : parseOrganization(value.config, configUrl);
+  if (config && config.owner !== value.owner)
+    throw new HostError("Stored Owner binding mismatch.");
+  let peer = request?.peerId;
+  if (value.secret !== undefined) {
+    if (!config)
+      throw new HostError("Stored secret has no configuration binding.");
+    const member = config.members.find(
+      (member) => member.publicKey === account,
+    );
+    if (!member)
+      throw new HostError("Stored membership lacks its member binding.");
+    const record = value as unknown as LocalMembership;
+    await validateMembershipSecret(record, config, member);
+    peer = member.peerId;
+  }
+  const c = coordinates(configUrl);
+  return { configUrl, scope: nodeScope(c.service, c.scopeId), peer };
 }
 const cidField = { type: "string", minLength: 1, maxLength: 128 } as const;
 export const artifactType: BundleType = {
@@ -347,9 +425,15 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
 function parseProfile(value: unknown, expectedPeer: string): Profile {
   const data = object(value, "member profile");
   if (
-    Object.keys(data).sort().join() !== "addresses,name,updatedAt" ||
+    ![
+      "addresses,name,updatedAt",
+      "addresses,description,name,updatedAt",
+    ].includes(Object.keys(data).sort().join()) ||
     typeof data.name !== "string" ||
     data.name.length > 256 ||
+    (data.description !== undefined &&
+      (typeof data.description !== "string" ||
+        data.description.length > 2048)) ||
     typeof data.updatedAt !== "string" ||
     !Number.isFinite(Date.parse(data.updatedAt)) ||
     !Array.isArray(data.addresses) ||
@@ -363,7 +447,245 @@ function parseProfile(value: unknown, expectedPeer: string): Profile {
     validateAddress(address, expectedPeer);
     addresses.push(address);
   }
-  return { name: data.name, addresses, updatedAt: data.updatedAt };
+  return {
+    name: data.name,
+    ...(typeof data.description === "string"
+      ? { description: data.description }
+      : {}),
+    addresses,
+    updatedAt: data.updatedAt,
+  };
+}
+export async function swarmMembers(context: SwarmContext, url: string) {
+  const { config } = await fetchConfig(context, canonicalSwarmUrl(url));
+  const c = coordinates(url),
+    api = client(context, c.service);
+  const members = await boundedMap(config.members, async (member) => {
+    const profile = parseProfile(
+      (await api.read(c.scopeId, member.profileId)).value,
+      member.peerId,
+    );
+    return {
+      publicKey: member.publicKey,
+      role: member.publicKey === config.owner ? "owner" : "member",
+      name: profile.name,
+      description: profile.description ?? "",
+    };
+  });
+  return { configUrl: url, members };
+}
+
+function accountProfileLocation(context: SwarmContext, publicKey: string) {
+  return {
+    parent: join(
+      resolve(context.env.HOME ?? context.env.USERPROFILE ?? homedir()),
+      ".ipab",
+    ),
+    name: `${createHash("sha256").update(publicKey).digest("hex")}.json`,
+  };
+}
+async function storedAccountProfile(
+  context: SwarmContext,
+): Promise<AccountProfile | undefined> {
+  const identity = await contextIdentity(context);
+  const { parent, name } = accountProfileLocation(context, identity.publicKey);
+  try {
+    await lstat(join(parent, "profiles"));
+  } catch (cause) {
+    if (nodeError(cause, "ENOENT")) return undefined;
+    throw cause;
+  }
+  await protectedPath(parent, true);
+  await protectedPath(join(parent, "profiles"), true);
+  const value = await readPrivate<unknown>(join(parent, "profiles"), name);
+  if (value === undefined) return undefined;
+  const data = object(value, "account profile");
+  if (
+    Object.keys(data).sort().join() !==
+      "description,name,publicKey,updatedAt" ||
+    data.publicKey !== identity.publicKey ||
+    typeof data.name !== "string" ||
+    data.name.length > 256 ||
+    typeof data.description !== "string" ||
+    data.description.length > 2048 ||
+    typeof data.updatedAt !== "string" ||
+    !Number.isFinite(Date.parse(data.updatedAt))
+  )
+    throw new HostError(
+      "Invalid protected account profile; restore the existing profile file.",
+    );
+  return {
+    publicKey: identity.publicKey,
+    name: data.name,
+    description: data.description,
+    updatedAt: data.updatedAt,
+  };
+}
+async function accountProfileDirectory(
+  context: SwarmContext,
+  publicKey: string,
+) {
+  const { parent } = accountProfileLocation(context, publicKey);
+  try {
+    await lstat(parent);
+  } catch (cause) {
+    if (!nodeError(cause, "ENOENT")) throw cause;
+    await mkdir(parent, { mode: 0o700 });
+    await secureNew(parent, true);
+  }
+  await protectedPath(parent, true);
+  return privateDirectory(parent, "profiles");
+}
+async function initialAccountProfile(
+  context: SwarmContext,
+  changes: { name?: string; description?: string } = {},
+): Promise<AccountProfile> {
+  const identity = await contextIdentity(context);
+  if (changes.name !== undefined && changes.description !== undefined)
+    return {
+      publicKey: identity.publicKey,
+      name: changes.name,
+      description: changes.description,
+      updatedAt: null,
+    };
+  const legacy: Profile[] = [];
+  for (const entry of withState(context, (state) => state.swarms())) {
+    const { config } = await fetchConfig(context, entry.cid);
+    const self = config.members.find(
+      (member) => member.publicKey === identity.publicKey,
+    );
+    if (!self) continue; // Pending requests have no public profile yet.
+    const c = coordinates(entry.cid);
+    legacy.push(
+      parseProfile(
+        (await client(context, c.service).read(c.scopeId, self.profileId))
+          .value,
+        self.peerId,
+      ),
+    );
+  }
+  const field = (key: "name" | "description") => {
+    if (changes[key] !== undefined) return changes[key];
+    const values = new Set(legacy.map((profile) => profile[key] ?? ""));
+    if (values.size > 1)
+      throw new HostError(
+        `Legacy Swarm profiles disagree on ${key}. Run ipab profile --${key} TEXT to choose your account-wide value; no profile has been saved.`,
+      );
+    return values.values().next().value ?? "";
+  };
+  return {
+    publicKey: identity.publicKey,
+    name: field("name"),
+    description: field("description"),
+    updatedAt: null,
+  };
+}
+export async function accountProfile(
+  context: SwarmContext,
+): Promise<AccountProfile> {
+  return (
+    (await storedAccountProfile(context)) ??
+    (await initialAccountProfile(context))
+  );
+}
+async function ensureAccountProfile(
+  context: SwarmContext,
+  changes: { name?: string; description?: string } = {},
+) {
+  const identity = await contextIdentity(context);
+  const dir = await accountProfileDirectory(context, identity.publicKey);
+  return withPrivateLock(dir, async () => {
+    const existing = await storedAccountProfile(context);
+    if (
+      existing &&
+      changes.name === undefined &&
+      changes.description === undefined
+    )
+      return existing;
+    const profile = {
+      ...(existing ?? (await initialAccountProfile(context, changes))),
+      ...changes,
+      updatedAt: new Date().toISOString(),
+    };
+    await writePrivate(
+      dir,
+      accountProfileLocation(context, identity.publicKey).name,
+      profile,
+    );
+    return profile;
+  });
+}
+async function syncAccountProfile(
+  context: SwarmContext,
+  record: LocalMembership,
+  personal: AccountProfile,
+  fetched?: { profile: Profile; cid: string },
+): Promise<Profile> {
+  const identity = await contextIdentity(context),
+    c = coordinates(record.configUrl);
+  const self = record.config!.members.find(
+    (member) => member.publicKey === identity.publicKey,
+  )!;
+  const api = client(
+    context,
+    c.service,
+    identity,
+    identity.publicKey === record.owner ? undefined : record.secret,
+  );
+  let existing = fetched;
+  if (!existing) {
+    const variable = await api.read(c.scopeId, self.profileId);
+    existing = {
+      profile: parseProfile(variable.value, self.peerId),
+      cid: variable.cid,
+    };
+  }
+  const old = existing.profile;
+  if (old.name === personal.name && old.description === personal.description)
+    return old;
+  const profile = {
+    ...old,
+    name: personal.name,
+    description: personal.description,
+    updatedAt: new Date().toISOString(),
+  };
+  await api.write(c.scopeId, self.profileId, profile, existing.cid, uniqueId());
+  return profile;
+}
+export async function updateAccountProfile(
+  context: SwarmContext,
+  changes: { name?: string; description?: string },
+) {
+  if (
+    (changes.name?.length ?? 0) > 256 ||
+    (changes.description?.length ?? 0) > 2048
+  )
+    throw new HostError("Profile name/description limit exceeded.");
+  await contextIdentity(context, true);
+  let profile: AccountProfile;
+  try {
+    profile = await ensureAccountProfile(context, changes);
+  } catch (cause) {
+    throw new HostError(
+      `Personal profile local persistence failed: ${message(cause)}. No Swarm synchronization was attempted.`,
+    );
+  }
+  const swarms: { configUrl: string; synchronized: boolean; error?: string }[] =
+    [];
+  for (const entry of withState(context, (state) => state.swarms())) {
+    try {
+      const record = await approvedMembership(context, entry.cid);
+      await syncAccountProfile(context, record, profile);
+      swarms.push({ configUrl: entry.cid, synchronized: true });
+    } catch (cause) {
+      swarms.push({
+        configUrl: entry.cid,
+        synchronized: false,
+        error: message(cause),
+      });
+    }
+  }
+  return { profile, localPersisted: true, swarms };
 }
 async function fetchConfig(
   context: SwarmContext,
@@ -558,6 +880,7 @@ async function privateSource(
       identity.publicKey,
     );
   }
+  const personal = await storedAccountProfile(context);
   const addresses = new Map<string, readonly string[]>();
   const api = client(context, c.service);
   let selfProfile: { profile: Profile; cid: string } | undefined;
@@ -570,6 +893,15 @@ async function privateSource(
     if (member.publicKey === identity.publicKey)
       selfProfile = { profile: value, cid: profile.cid };
     addresses.set(member.peerId, value.addresses);
+  }
+  if (personal && selfProfile) {
+    selfProfile.profile = await syncAccountProfile(
+      context,
+      record,
+      personal,
+      selfProfile,
+    );
+    selfProfile.cid = await valueCid(selfProfile.profile);
   }
   const desired = memberPeers(self.peerId, addresses, config.bootstrap);
   signal?.throwIfAborted();
@@ -729,6 +1061,9 @@ async function readyMembership(
         return refresh(context, configUrl);
       throw cause;
     }
+  } else {
+    const personal = await storedAccountProfile(context);
+    if (personal) await syncAccountProfile(context, record, personal);
   }
   return record;
 }
@@ -973,6 +1308,13 @@ export async function readSnapshot(
   const publication = await readPublication(store, root);
   return readState(store, publication.state);
 }
+async function readHeaderSnapshot(store: IpfsStore, root: string) {
+  const publication = await readPublication(store, root);
+  return {
+    snapshot: await readState(store, publication.state),
+    stateCid: publication.state.toString(),
+  };
+}
 async function readPublication(
   store: IpfsStore,
   root: string,
@@ -1019,6 +1361,8 @@ export interface SwarmHeader {
   config: Organization;
   source: "cache" | "network";
   verifiedAt: string;
+  stateCid: string;
+  projection?: SwarmProjection;
 }
 export async function sharedSwarmStatus(
   context: SwarmContext,
@@ -1029,9 +1373,9 @@ export async function sharedSwarmStatus(
   const head = headValue(
     await client(context, c.service).read(c.scopeId, config.headId),
   );
-  let snapshot: Snapshot;
+  let content: Awaited<ReturnType<typeof readHeaderSnapshot>>;
   try {
-    snapshot = await readSnapshot(context.store, head.root);
+    content = await readHeaderSnapshot(context.store, head.root);
   } catch (cause) {
     if (!(cause instanceof ContentError) || cause.code !== "missing_block")
       throw cause;
@@ -1046,7 +1390,7 @@ export async function sharedSwarmStatus(
   }
   return {
     head,
-    snapshot,
+    ...content,
     config,
     source: "network",
     verifiedAt: new Date().toISOString(),
@@ -1061,40 +1405,48 @@ export async function swarmHeader(
   let record = force
     ? await refresh(context, configUrl)
     : await readyMembership(context, configUrl);
-  const cached = !force && cachedHeader(context, record);
-  if (cached) return cached;
+  const cached = !force && (await cachedHeader(context, record));
+  if (cached) {
+    projectHeader(context, record, cached);
+    return cached;
+  }
   let head = await (await boundPointer(context, configUrl, record)).read();
-  let snapshot: Snapshot;
+  let content: Awaited<ReturnType<typeof readHeaderSnapshot>>;
   try {
-    snapshot = await readSnapshot(context.store, head.root);
+    content = await readHeaderSnapshot(context.store, head.root);
   } catch {
     record = await refresh(context, configUrl);
     head = await (await boundPointer(context, configUrl, record)).read();
-    snapshot = await readSnapshot(context.store, head.root);
+    content = await readHeaderSnapshot(context.store, head.root);
   }
   const current = await local(context, configUrl),
     verifiedAt = Date.now();
   withState(context, (state) => {
     state.saveSwarmHeader(record.account, configUrl, {
       head,
-      snapshot: Buffer.from(dagCbor.encode(snapshot)).toString("base64"),
+      snapshot: Buffer.from(dagCbor.encode(content.snapshot)).toString(
+        "base64",
+      ),
+      stateCid: content.stateCid,
       verifiedAt,
       headId: current.config!.headId,
       epoch: current.config!.epoch,
     });
   });
-  return {
+  const header: SwarmHeader = {
     head,
-    snapshot,
+    ...content,
     config: current.config!,
     source: "network",
     verifiedAt: new Date(verifiedAt).toISOString(),
   };
+  projectHeader(context, current, header);
+  return header;
 }
-function cachedHeader(
+async function cachedHeader(
   context: SwarmContext,
   record: LocalMembership,
-): SwarmHeader | undefined {
+): Promise<SwarmHeader | undefined> {
   const config = record.config;
   if (!config || !record.secret) return;
   const cached = withState(context, (state) =>
@@ -1106,6 +1458,7 @@ function cachedHeader(
         verifiedAt: number;
         headId: string;
         epoch?: number;
+        stateCid?: string;
       }
     | undefined;
   const age = cached ? Date.now() - cached.verifiedAt : NaN;
@@ -1116,19 +1469,68 @@ function cachedHeader(
     !(age >= 0 && age < (context.cacheTtl ?? 300) * 1000)
   )
     return;
+  const snapshot = decodeSnapshot(Buffer.from(cached.snapshot, "base64"));
+  let stateCid = cached.stateCid;
+  if (!stateCid) {
+    try {
+      stateCid = (
+        await readPublication(context.store, headValue(cached.head).root)
+      ).state.toString();
+    } catch (cause) {
+      if (cause instanceof ContentError && cause.code === "missing_block")
+        return;
+      throw cause;
+    }
+  }
   return {
     head: headValue(cached.head),
-    snapshot: decodeSnapshot(Buffer.from(cached.snapshot, "base64")),
+    snapshot,
+    stateCid,
     config,
     source: "cache",
     verifiedAt: new Date(cached.verifiedAt).toISOString(),
   };
 }
+function projectHeader(
+  context: SwarmContext,
+  record: LocalMembership,
+  header: SwarmHeader,
+): void {
+  const member = header.config.members.find(
+    (item) => item.publicKey === record.account,
+  );
+  if (!member || record.owner !== header.config.owner)
+    throw new HostError(
+      "Projection membership does not match the verified account.",
+    );
+  const binding: SwarmProjection = {
+    account: record.account,
+    swarm: record.configUrl,
+    stateCid: header.stateCid,
+    root: header.head.root,
+    valueCid: header.head.cid,
+    verifiedAt: Date.parse(header.verifiedAt),
+    headId: header.config.headId,
+    epoch: header.config.epoch,
+    membership: JSON.stringify({ owner: record.owner, member }),
+  };
+  withState(context, (state) => {
+    state.projectSwarm(binding, header.snapshot.names, () =>
+      snapshotAssociations(header.snapshot),
+    );
+  });
+  header.projection = binding;
+}
+function headerProjection(header: SwarmHeader): SwarmProjection {
+  if (!header.projection)
+    throw new HostError("A verified account projection is required.");
+  return header.projection;
+}
 async function localHeader(context: SwarmContext, url: string) {
   if (context.forceRefresh) return;
   canonicalSwarmUrl(url);
   const record = await localForRead(context, url);
-  const header = cachedHeader(context, record);
+  const header = await cachedHeader(context, record);
   if (!header) return;
   const config = parseOrganization(header.config, url);
   const member = config.members.find(
@@ -1154,6 +1556,7 @@ async function localHeader(context: SwarmContext, url: string) {
     config.epoch,
     member.peerId,
   );
+  projectHeader(context, record, header);
   return { header, account: record.account };
 }
 
@@ -1228,6 +1631,8 @@ interface Creation {
   name: string;
   description: string;
   createdAt: string;
+  personal?: { name: string; description: string };
+  profile?: Profile;
   scopeId?: string;
   headId?: string;
   profileId?: string;
@@ -1263,6 +1668,7 @@ export async function createSwarm(
   const identity = await contextIdentity(context, true),
     op = options.resume ?? uniqueId(),
     dir = await directory(context);
+  const personal = await ensureAccountProfile(context);
   if (!POINTER_ID_PATTERN.test(op))
     throw new HostError("Invalid creation resume ID.");
   return withPrivateLock(dir, async () => {
@@ -1286,6 +1692,7 @@ export async function createSwarm(
         name: options.properties?.name ?? "",
         description: options.properties?.description ?? "",
         createdAt: new Date().toISOString(),
+        personal: { name: personal.name, description: personal.description },
       };
       await writePrivate(dir, `creation-${op}.json`, record);
     }
@@ -1314,14 +1721,19 @@ export async function createSwarm(
         await save();
       }
       if (!record.profileId) {
-        const addresses = options.addresses ?? node.addresses;
-        for (const address of addresses) validateAddress(address, node.peerId);
+        if (!record.profile) {
+          const addresses = options.addresses ?? node.addresses;
+          for (const address of addresses)
+            validateAddress(address, node.peerId);
+          record.profile = {
+            ...(record.personal ?? { name: record.name }),
+            addresses,
+            updatedAt: record.createdAt,
+          };
+          await save();
+        }
         record.profileId = (
-          await api.create(
-            record.scopeId,
-            { name: record.name, addresses, updatedAt: record.createdAt },
-            `${op}.profile`,
-          )
+          await api.create(record.scopeId, record.profile, `${op}.profile`)
         ).id;
         await save();
       }
@@ -1425,21 +1837,18 @@ export async function requestMembership(
   context: SwarmContext,
   url: string,
   options: {
-    ownerFingerprint: string;
-    name?: string;
     alias?: string;
     output?: string;
   },
-): Promise<string> {
-  if ((options.name?.length ?? 0) > 256)
-    throw new HostError("Request name exceeds 256 characters.");
+): Promise<{ requestId: string; ownerFingerprint: string }> {
+  if ("name" in options)
+    throw new HostError(
+      "Set your account-wide name with ipab profile --name NAME before requesting membership.",
+    );
   canonicalSwarmUrl(url);
   const identity = await contextIdentity(context, true);
   const { config } = await fetchConfig(context, url);
-  if (options.ownerFingerprint !== (await keyId(config.owner)))
-    throw new HostError(
-      `Trusted Owner fingerprint required; observed ${await keyId(config.owner)}. Verify through an independent trusted channel.`,
-    );
+  const personal = await ensureAccountProfile(context);
   const dir = await directory(context);
   await withPrivateLock(dir, async () => {
     if (options.alias !== undefined)
@@ -1473,7 +1882,7 @@ export async function requestMembership(
       configUrl: url,
       scopeId: config.scopeId,
       owner: config.owner,
-      name: options.name ?? "",
+      name: personal.name,
       member: identity.publicKey,
       encryptionKey: encryption.publicKey,
       peerId: node.peerId,
@@ -1500,7 +1909,11 @@ export async function requestMembership(
     withState(context, (state) => state.registerSwarm(url, options.alias));
   });
   if (options.output) await exportRequest(context, url, options.output);
-  return (await local(context, url)).request!.id;
+  const record = await local(context, url);
+  return {
+    requestId: record.request!.id,
+    ownerFingerprint: await keyId(record.owner),
+  };
 }
 export async function verifiedRequest(
   path: string,
@@ -1709,6 +2122,7 @@ export async function approveMembership(
             c.scopeId,
             {
               name: request.name,
+              description: "",
               addresses: [],
               updatedAt: operation.createdAt,
             },
@@ -1826,12 +2240,18 @@ export async function updateSwarm(
 export async function updateProfile(
   context: SwarmContext,
   url: string,
-  changes: { name?: string; addresses?: string[] },
+  changes: { addresses?: string[] },
 ): Promise<Profile> {
-  if (changes.name !== undefined && changes.name.length > 256)
-    throw new HostError("Profile name exceeds 256 characters.");
+  if ("name" in changes || "description" in changes)
+    throw new HostError(
+      "Use ipab profile --name NAME --description TEXT for personal data; swarm profile configures network addresses only.",
+    );
   if ((changes.addresses?.length ?? 0) > 16)
     throw new HostError("Profile address limit is 16.");
+  if (changes.addresses === undefined)
+    throw new HostError(
+      "swarm profile requires --address MULTIADDR; use ipab profile to read personal data.",
+    );
   const record = await readyMembership(context, url),
     identity = await contextIdentity(context),
     c = coordinates(url);
@@ -2306,15 +2726,16 @@ export async function searchNames(
       valueCid: header.head.cid,
       verifiedAt: header.verifiedAt,
     });
-    for (const name of Object.keys(header.snapshot.names).sort())
-      if (name.toLowerCase().includes(query.toLowerCase()))
-        matches.push({
-          swarm: swarm.cid,
-          alias: swarm.alias,
-          name,
-          reference: formatNameReference(swarm.cid, name),
-          targetCid: header.snapshot.names[name]!.toString(),
-        });
+    for (const { name, targetCid } of withState(context, (state) =>
+      state.searchSwarmNames(headerProjection(header), query),
+    ))
+      matches.push({
+        swarm: swarm.cid,
+        alias: swarm.alias,
+        name,
+        reference: formatNameReference(swarm.cid, name),
+        targetCid,
+      });
   }
   return { matches, swarms: searched };
 }
@@ -2331,21 +2752,35 @@ export async function swarmRegistrations(
   context: SwarmContext,
   configUrl: string,
 ): Promise<Association[]> {
-  return snapshotAssociations((await swarmHeader(context, configUrl)).snapshot);
+  const header = await swarmHeader(context, configUrl);
+  return withState(context, (state) =>
+    state.projectedSwarmRegistrations(headerProjection(header)),
+  );
 }
 export async function swarmAssociation(
   context: SwarmContext,
   configUrl: string,
   schemaCid: string,
+  mode: "active" | "local-first" = "active",
 ): Promise<Association | undefined> {
-  let header = await swarmHeader(context, configUrl);
-  let association = snapshotAssociations(header.snapshot).find(
-    (item) => item.schemaCid === schemaCid,
+  let header =
+    (mode === "local-first"
+      ? (await localHeader(context, configUrl))?.header
+      : undefined) ?? (await swarmHeader(context, configUrl));
+  let association = withState(
+    context,
+    (state) =>
+      state.projectedSwarmRegistrations(headerProjection(header), schemaCid)[0],
   );
   if (!association && header.source === "cache") {
     header = await swarmHeader(context, configUrl, true);
-    association = snapshotAssociations(header.snapshot).find(
-      (item) => item.schemaCid === schemaCid,
+    association = withState(
+      context,
+      (state) =>
+        state.projectedSwarmRegistrations(
+          headerProjection(header),
+          schemaCid,
+        )[0],
     );
   }
   return association;

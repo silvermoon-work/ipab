@@ -140,13 +140,13 @@ successes. Publication does not edit, compile, execute or install.
 
 The local registry and header cache live in the selected CLI state directory,
 alongside the existing swarm membership scope. The account identity remains in
-HOME. `swarm create` and `swarm join` register successful swarms automatically;
-both accept `--alias ALIAS`. A local alias is unique, case-sensitive, follows
-the same short-name rules as pins, and is not the shared swarm display name.
-Existing owner/member access can be registered using:
+HOME. `swarm create` and approved membership requests register successful swarms
+automatically; both accept `--alias ALIAS`. A local alias is unique,
+case-sensitive, follows the same short-name rules as pins, and is not the shared
+swarm display name. Existing owner/member access can be registered using:
 
 ```sh
-ipab swarm add SWARM_CID --alias work
+ipab swarm add CONFIG_URL --alias work
 ipab swarm list
 ipab swarm use work
 ipab swarm remove work
@@ -154,24 +154,44 @@ ipab swarm remove work
 
 `add` authenticates against the service; it does not grant membership. The first
 registration becomes `swarm.default` only if no saved default exists. `use`
-changes this saved CID without a network request. Global selection precedence is
-explicit `--swarm`, then `swarm.default`; `--swarm` also accepts local aliases.
-An explicit swarm in an IPAB URI overrides this selection for that reference.
-`list` shows the saved and effective selections and their source without
-claiming that membership is currently authorized. `remove` only forgets the
-registry entry, preserving credentials, content, cached headers and remote
-membership. Removing the saved current swarm clears the default atomically
-without silently selecting another swarm. Legacy credentials are not
-automatically enumerated as registrations; use `add`.
+changes this saved configuration URL without a network request. Global selection
+precedence is explicit `--swarm`, then `swarm.default`; `--swarm` also accepts
+local aliases. An explicit swarm in an IPAB URI overrides this selection for
+that reference. `list` shows the saved and effective selections and their source
+without claiming that membership is currently authorized. `remove` only forgets
+the registry entry, preserving credentials, content and remote membership.
+Removing the saved current swarm clears the default atomically and deletes its
+account-scoped headers and projections without silently selecting another swarm.
+Legacy credentials are not automatically enumerated as registrations; use `add`.
 
 Shared IPAB URI resolution in `exec`, `open` and `get` reuses an authenticated
 header and locally validated Names snapshot for **300 seconds by default**. An
 age of exactly 300 seconds is expired. The cache persists between commands, is
-bound to the account public key and canonical Swarm CID, and retains the
-immutable descriptor and snapshot so valid cache reads need no content Gateway
-or pointer-service request. Local certificate validity and binding are still
+bound to the account public key and stable canonical configuration URL, and
+retains the verified snapshot so valid cache reads need no content Gateway or
+pointer-service request. Local certificate validity and binding are still
 checked on every cache hit; remote revocation may only be detected on refresh,
 so a cached header is not proof of fresh service authorization.
+
+Name search and shared registration reads use a versioned SQLite projection of
+that verified State. Names and registrations are separate relations, so an App
+association does not require a Name. A per-account/configuration-URL checkpoint
+binds both relations to the actual State CID from the Publication, HEAD
+root/value CID, verification time, membership identity, head ID and epoch.
+Changed State replaces only that Swarm's mappings and checkpoint in one
+transaction; an unchanged State only updates provenance, even when its
+Publication changes. Old projection formats rebuild lazily. Legacy verified
+headers acquire their State CID from the locally verified Publication and
+bootstrap the projection; missing content uses the normal refresh path, never an
+unverified or stale fallback. Removal and header invalidation also remove all
+related projections.
+
+Search applies JavaScript `toLowerCase()` to stored names and the query, then
+SQLite `instr` for literal substring matching (not SQL wildcard matching).
+Results retain JavaScript name ordering and stable configuration-URL JSON
+references. No Bundle metadata or payload is automatically downloaded for
+indexing. The shared DAG remains authoritative; publication writes still read
+fresh State and use HEAD CAS, never projection-derived truth.
 
 An absent or expired cache is refreshed. A Name missing from a valid cached
 snapshot triggers one refresh and retry; a Name missing from a just-refreshed
@@ -205,20 +225,31 @@ never use cached HEAD.
 
 ### Update shared swarm information
 
-Any authenticated owner or member can update the swarm display name and
-description using the same HEAD write authorization as shared Names:
+Only the Owner can update the organization display name and description using
+Owner authorization and Config content-CID CAS:
 
 ```sh
-ipab swarm update work --name "Team" --description "Shared workspace"
+ipab --swarm work swarm update --name "Team" --description "Shared workspace"
 ipab swarm update --description ""
-ipab --json swarm status work
+ipab --json --swarm work swarm status
 ```
 
-The optional positional argument accepts a Swarm CID or local alias and
-otherwise uses the effective current swarm. At least one of `--name` and
-`--description` is required; an empty string clears that field. Unspecified
-fields and the current Names mapping are preserved. A shared name change does
-not alter local aliases or registry selection.
+Existing Swarm operations select only through global `--swarm URL_OR_ALIAS` or
+the saved default; removed target positionals return a replacement hint. At
+least one of `--name` and `--description` is required; an empty string clears
+that field. Unspecified fields and the current Names mapping are preserved. A
+shared name change does not alter local aliases or registry selection.
+
+Personal data instead uses account-wide
+`ipab profile --name NAME --description TEXT`. Updates preserve unspecified
+fields and each Swarm's network addresses, save locally by public key, then
+synchronize registered memberships; partial failures exit nonzero and can be
+retried by the same update or normal activation. New memberships reuse this
+profile. Legacy conflicting fields require explicit selection, not an arbitrary
+Swarm winner. `swarm profile --address` remains network-only. `swarm members`
+reads all public members including Owner without identity or node activation.
+See
+[onboarding](onboarding.md#account-wide-personal-profile-and-member-directory).
 
 The user-facing policy is last successful write wins for each specified field:
 no `--expect` or revision input is accepted, and stale client data does not

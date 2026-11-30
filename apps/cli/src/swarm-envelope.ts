@@ -25,6 +25,20 @@ export interface EncryptionIdentity {
   publicKey: string;
   privateKey: string;
 }
+export function validateEncryptionIdentity(value: EncryptionIdentity): void {
+  const privateKey = createPrivateKey({
+    key: Buffer.from(value.privateKey, "base64url"),
+    type: "pkcs8",
+    format: "der",
+  });
+  if (
+    privateKey.asymmetricKeyType !== "x25519" ||
+    createPublicKey(privateKey)
+      .export({ type: "spki", format: "der" })
+      .toString("base64url") !== value.publicKey
+  )
+    throw new HostError("Stored encryption identity is inconsistent.");
+}
 export function encryptionIdentity(): EncryptionIdentity {
   const keys = generateKeyPairSync("x25519");
   return {

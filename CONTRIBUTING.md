@@ -212,7 +212,15 @@ CAR 替换失败保护、Viewer 三种输入和跨账号发布仍在完整测试
 成员需要增加跨包测试输入时，在成员 `turbo.json` 继承根任务，
 用 Turbo 的 `--dry=json` 确认 `dependsOn`、`VITEST_MAX_WORKERS` 和
 `coverage/**` 没有丢失。Check Viewer 的完整测试还依赖仓库 Check 示例；
-CLI 构建只依赖两种内置模板，完整测试另依赖 React Viewer 模板。
+CLI 构建保留两种内置模板和 Skill 源码，不读取 `apps/cli/test/`；
+只改 CLI 测试或夹具会使测试缓存失效，但不需要重建 CLI。
+CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageManager`。
+
+CLI 的 `test/onboarding.test.ts` 在收集时动态导入 variables-worker 的
+`test/mvp.test.ts`。三个测试任务都将该模块、两个本地 helper、Worker 服务源码、
+包配置和 Vitest 别名指向的 `test/cloudflare-workers.ts` 纳入缓存键。
+`test-ci` 需要收集这些模块，但标签过滤不会执行真实 Kubo 旅程；只有 `test` 和
+`test-coverage` 执行它，并继承 `IPAB_TEST_KUBO_ARCHIVE`。
 
 ### 发布前完整验证（只读）
 
@@ -230,7 +238,8 @@ CLI 构建只依赖两种内置模板，完整测试另依赖 React Viewer 模�
    最后五包 tarball 安装、JS 入口加载和 CLI 版本 smoke。
    workflow 先从官方 GitHub release 下载当前 CLI 固定版本／架构的 Kubo
    archive，按随 CLI 交付的 SHA-256 校验，再通过 `IPAB_TEST_KUBO_ARCHIVE`
-   交给真实 setup／中断恢复测试。setup 仍复核 checksum、解包和执行程序；
+   交给内部安装夹具／中断恢复测试。安装器仍复核 checksum、解包、程序版本、
+   repo 格式与所需命令；CLI 不提供归档来源 flag；
    不依赖共享 runner 的匿名 release API 配额，不降低生产安装验证或改用 mock。
 3. 只有目标检查与全部完整矩阵成功，才产生 `Release verification (v2)`。
    旧 `Release verification (v1)` 及新的日常汇总均不能单独作为完整发布证据。

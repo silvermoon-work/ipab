@@ -7,6 +7,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   lstat,
   rm,
   writeFile,
@@ -26,6 +27,14 @@ import {
   type OwnedNode,
 } from "./owned-nodes.ts";
 import { createScopeService, API_KEY } from "./helpers.ts";
+import { doctorDevice } from "../../../apps/cli/dist/doctor.js";
+import { accountIdentity } from "../../../apps/cli/dist/identity.js";
+import {
+  assetName,
+  KUBO_VERSION,
+  releaseDigests,
+} from "../../../apps/cli/dist/kubo-release.js";
+import { keyId } from "@ipab/bundle/pointer/crypto";
 
 interface Result {
   code: number;
@@ -413,7 +422,7 @@ test(
       // fresh state directory per run would repeat that every time, and the
       // unauthenticated API allows only 60 requests per hour, so repeated runs
       // fail with HTTP 403 or a download timeout and the test cannot be
-      // automated. Reuse the checksum-installed program instead; setup still
+      // automated. Reuse the checksum-installed program instead; doctor still
       // re-verifies the executable hash. No identity, repo, PSK, Store block,
       // port or daemon state is reused.
       for (const who of ["a", "b", "c"] as const)
@@ -432,7 +441,7 @@ test(
           "ipab-test-kubo-program",
           `${runtime.process.platform}-${runtime.process.arch}`,
         );
-      const cached = (
+      let cached = (
         await Promise.all(
           programFiles.map((file) =>
             lstat(join(programCache, file)).then(
@@ -450,25 +459,74 @@ test(
           await copyFile(join(programCache, file), join(directory, file));
           await protectAccountOnly(join(directory, file));
         }
+        try {
+          for (const file of await readdir(join(programCache, "archives"))) {
+            const cache = join(states[0]!, "kubo-cache");
+            await mkdir(cache, { recursive: true });
+            await protectAccountOnly(cache);
+            await copyFile(
+              join(programCache, "archives", file),
+              join(cache, file),
+            );
+            await protectAccountOnly(join(cache, file));
+          }
+        } catch (cause) {
+          if (!(
+            cause instanceof Error &&
+            "code" in cause &&
+            cause.code === "ENOENT"
+          ))
+            throw cause;
+        }
         if (runtime.process.platform !== "win32")
           await chmod(join(directory, executable), 0o700);
       };
       if (cached) {
         await seed();
         console.log(
-          "Reusing only the prior checksum-installed program; setup verifies its executable hash. New identities, stores and repos remain isolated.",
+          "Reusing only the prior checksum-installed program; doctor verifies its executable hash. New identities, stores and repos remain isolated.",
         );
       }
-      const runSetup = async () =>
-        json<{ publicKey: string; fingerprint: string }>(
-          await cli("a", [
-            "setup",
-            "--yes",
-            ...(runtime.process.env.IPAB_TEST_KUBO_ARCHIVE
-              ? ["--kubo-archive", runtime.process.env.IPAB_TEST_KUBO_ARCHIVE]
-              : []),
-          ]),
-        );
+      const runSetup = async () => {
+        const env = {
+          ...runtime.process.env,
+          HOME: homes.a,
+          USERPROFILE: homes.a,
+        };
+        const filename = assetName(KUBO_VERSION);
+        const report = await doctorDevice(states[0]!, env, {
+          fix: true,
+          yes: true,
+          tty: false,
+          confirm: () => Promise.resolve(false),
+          diagnostic: console.log,
+          signal,
+          ...(runtime.process.env.IPAB_TEST_KUBO_ARCHIVE
+            ? {
+                archive: runtime.process.env.IPAB_TEST_KUBO_ARCHIVE,
+                release: {
+                  version: KUBO_VERSION,
+                  filename,
+                  digest: releaseDigests[filename]!,
+                  url: `https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${filename}`,
+                  size: 1,
+                },
+              }
+            : {}),
+        });
+        expect(report.ready, JSON.stringify(report)).toBe(true);
+        const identity = await accountIdentity(env);
+        const installation = JSON.parse(
+          await readFile(
+            join(states[0]!, "kubo-bin", "installation.json"),
+            "utf8",
+          ),
+        ) as { version: string };
+        return {
+          fingerprint: await keyId(identity.publicKey),
+          kuboVersion: installation.version,
+        };
+      };
       let setup;
       try {
         setup = await runSetup();
@@ -477,6 +535,15 @@ test(
         // check; discard it once and install the pinned release instead.
         if (!cached) throw cause;
         await rm(programCache, { recursive: true, force: true });
+        await rm(join(states[0]!, "kubo-bin"), {
+          recursive: true,
+          force: true,
+        });
+        await rm(join(states[0]!, "kubo-cache"), {
+          recursive: true,
+          force: true,
+        });
+        cached = false;
         setup = await runSetup();
       }
       if (!cached) {
@@ -486,6 +553,20 @@ test(
             join(states[0]!, "kubo-bin", file),
             join(programCache, file),
           );
+        const archiveName = assetName(setup.kuboVersion);
+        const cache = join(states[0]!, "kubo-cache", archiveName);
+        try {
+          await lstat(cache);
+          await mkdir(join(programCache, "archives"), { recursive: true });
+          await copyFile(cache, join(programCache, "archives", archiveName));
+        } catch (cause) {
+          if (!(
+            cause instanceof Error &&
+            "code" in cause &&
+            cause.code === "ENOENT"
+          ))
+            throw cause;
+        }
       }
       await cli("a", ["config", "set", "pointers.service", origin]);
       await cli("a", ["config", "set", "pointers.apiKey", "-"]);
@@ -503,7 +584,7 @@ test(
         ownerFingerprint: string;
         owner: string;
         peerId: string;
-      }>(await cli("a", ["swarm", "status", "work", "--local"]));
+      }>(await cli("a", ["--swarm", "work", "swarm", "status", "--local"]));
       expect(ownerStatus.ownerFingerprint).toBe(setup.fingerprint);
       console.log("Device setup and CLI-owned detached node ready.");
       // Reuse only the installed executable on this physical test device, not
@@ -523,31 +604,29 @@ test(
           await chmod(join(binary, executable), 0o700);
       }
       const requestFile = join(work, "request.json");
+      await cli("b", ["profile", "--name", "B"]);
       await cli("b", [
         "swarm",
         "request",
         url,
-        "--owner-fingerprint",
-        ownerStatus.ownerFingerprint,
         "--alias",
         "work",
-        "--name",
-        "B",
         "--output",
         requestFile,
       ]);
       const exactRequest = await readFile(requestFile, "utf8");
       await cli("b", [
+        "--swarm",
+        "work",
         "swarm",
         "export",
-        "work",
         "--output",
         join(work, "request-again.json"),
       ]);
       expect(await readFile(join(work, "request-again.json"), "utf8")).toBe(
         exactRequest,
       );
-      await cli("b", ["swarm", "status", "work", "--local"], 1);
+      await cli("b", ["--swarm", "work", "swarm", "status", "--local"], 1);
       const approval = await cli("a", [
         "swarm",
         "approve",
@@ -585,11 +664,22 @@ test(
         "--snapshot",
       ]);
       const memberStatus = json<{ peerId: string }>(
-        await cli("b", ["swarm", "status", "work", "--local"]),
+        await cli("b", ["--swarm", "work", "swarm", "status", "--local"]),
       );
-      await cli("b", ["swarm", "update", "work", "--name", "NotOwner"], 1);
-      await cli("a", ["swarm", "update", "work", "--name", "Renamed"]);
-      await cli("b", ["swarm", "profile", "work", "--name", "Team"]);
+      await cli(
+        "b",
+        ["--swarm", "work", "swarm", "update", "--name", "NotOwner"],
+        1,
+      );
+      await cli("a", [
+        "--swarm",
+        "work",
+        "swarm",
+        "update",
+        "--name",
+        "Renamed",
+      ]);
+      await cli("b", ["profile", "--name", "Team"]);
       expect(memberStatus.peerId).not.toBe(ownerStatus.peerId);
       const nodesA = await nodeRecords(states[0]!),
         nodesB = await nodeRecords(states[1]!);
@@ -704,9 +794,10 @@ test(
             [
               resolvePath("apps", "cli", "dist", "main.js"),
               "--json",
+              "--swarm",
+              "work",
               "swarm",
               "status",
-              "work",
               "--local",
             ],
             {
@@ -729,21 +820,18 @@ test(
       expect(childResult).toBe(0);
       expect((await rpc(a.api, "id")).ok).toBe(true);
       const requestC = join(work, "request-c.json");
+      await cli("c", ["profile", "--name", "C"]);
       await cli("c", [
         "swarm",
         "request",
         url,
-        "--owner-fingerprint",
-        ownerStatus.ownerFingerprint,
         "--alias",
         "work",
-        "--name",
-        "C",
         "--output",
         requestC,
       ]);
       await cli("a", ["swarm", "approve", requestC, "--yes"]);
-      await cli("c", ["swarm", "status", "work", "--local"]);
+      await cli("c", ["--swarm", "work", "swarm", "status", "--local"]);
       const c = (await nodeRecords(states[2]!))[0]!;
       await shutdownOwned(c);
       const secondUrl = json<{ configUrl: string }>(
@@ -763,7 +851,7 @@ test(
           join(states[0]!, "kubo-bin", "installation.json"),
           "utf8",
         ),
-      ).toContain("0.43.2");
+      ).toContain(setup.kuboVersion);
       const connect = await rpc(
         other.api,
         `swarm/connect?arg=${encodeURIComponent(`/ip4/127.0.0.1/tcp/${a.swarm}/p2p/${a.peerId}`)}`,
@@ -841,10 +929,10 @@ test(
       expect(frozen).not.toHaveProperty("status");
       console.log("Old HEAD frozen; allocation interruption persisted.");
       rejectHeadAllocation = false;
-      await cli("a", ["swarm", "resume", "work"]);
+      await cli("a", ["--swarm", "work", "swarm", "resume"]);
       expect((await fetch(oldHeadUrl)).status).toBe(410);
       const final = json<{ epoch: number; root: string }>(
-        await cli("a", ["swarm", "status", "work"]),
+        await cli("a", ["--swarm", "work", "swarm", "status"]),
       );
       expect(final.epoch).toBe(2);
       expect(final.root).toBe(frozen.root);
@@ -917,7 +1005,7 @@ test(
       ]);
       await cli("b", ["--swarm", "work", "search", "new", "--force"], 1);
       const returnedC = json<{ epoch: number; peerId: string }>(
-        await cli("c", ["swarm", "status", "work", "--local"]),
+        await cli("c", ["--swarm", "work", "swarm", "status", "--local"]),
       );
       expect(returnedC.epoch).toBe(2);
       expect(returnedC.peerId).toBe(c.peerId);
@@ -943,10 +1031,10 @@ test(
       ]);
       // Explicit reapproval of the same old non-expiring Request is allowed.
       await cli("a", ["swarm", "approve", requestFile, "--yes", "--again"]);
-      await cli("b", ["swarm", "status", "work", "--local"]);
+      await cli("b", ["--swarm", "work", "swarm", "status", "--local"]);
       expect((await nodeRecords(states[1]!))[0]!.epoch).toBe(2);
       console.log(
-        `Kubo ${"0.43.2"}: A->B ${first.cid}, B->A ${second.cid}; both receiver refs/local inventory misses verified before fetch; separate 2 Scope repos/PeerIDs/keys/ports; CLI child exit retained daemon; uncached last pre-freeze publication preserved; interruption resumed to epoch 2, old HEAD/profile 410, old Request reapproved.`,
+        `Kubo ${setup.kuboVersion}: A->B ${first.cid}, B->A ${second.cid}; both receiver refs/local inventory misses verified before fetch; separate 2 Scope repos/PeerIDs/keys/ports; CLI child exit retained daemon; uncached last pre-freeze publication preserved; interruption resumed to epoch 2, old HEAD/profile 410, old Request reapproved.`,
       );
     } catch (cause) {
       primaryFailure =

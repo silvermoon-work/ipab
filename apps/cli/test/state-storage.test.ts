@@ -11,15 +11,20 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { CID } from "multiformats/cid";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { State } from "../src/state.js";
+import { State, type SwarmProjection } from "../src/state.js";
 
 const isWindows = process.platform === "win32";
 const sqlite = ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"];
 const url = "https://example.test/v1/0123456789abcdef/0123456789abcdef";
 const key = Buffer.alloc(32, 9).toString("base64url");
-function acl(paths: string[], script: string): string {
+function acl(
+  paths: string[],
+  script: string,
+  env: NodeJS.ProcessEnv = {},
+): string {
   return execFileSync(
     "powershell.exe",
     [
@@ -40,16 +45,22 @@ function acl(paths: string[], script: string): string {
           ),
         ),
         FIXTURE_PATHS: paths.join("|"),
+        ...env,
       },
     },
   ).trim();
 }
-function privatePaths(dirs: string[], files: string[]): void {
+function privatePaths(
+  dirs: string[],
+  files: string[],
+  unchanged?: { path: string; access: string | number },
+): void {
   if (isWindows) {
     expect(
       acl(
-        [...dirs, ...files],
+        [...dirs, ...files, ...(unchanged ? [unchanged.path] : [])],
         `
+      if ($path -eq $env:FIXTURE_UNCHANGED) { $acl.GetSecurityDescriptorSddlForm('Access'); continue }
       if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) {throw 'bad owner'}
       $rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
       if (!$rules.Count) {throw 'no rules'}
@@ -58,11 +69,14 @@ function privatePaths(dirs: string[], files: string[]): void {
       }
       if ([IO.Directory]::Exists($path) -and !($rules | Where-Object { [int]$_.InheritanceFlags -eq 3 })) {throw 'not inheritable'}
     `,
+        { FIXTURE_UNCHANGED: unchanged?.path },
       ),
-    ).toBe("");
+    ).toBe(unchanged?.access ?? "");
   } else {
     for (const dir of dirs) expect(lstatSync(dir).mode & 0o7777).toBe(0o700);
     for (const path of files) expect(lstatSync(path).mode & 0o7777).toBe(0o600);
+    if (unchanged)
+      expect(lstatSync(unchanged.path).mode).toBe(unchanged.access);
   }
 }
 describe(
@@ -78,6 +92,203 @@ describe(
     });
     afterEach(() => {
       rmSync(base, { recursive: true, force: true });
+    });
+    const target = CID.parse(
+      "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+    );
+    const typeCid =
+      "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
+    function binding(
+      overrides: Partial<SwarmProjection> = {},
+    ): SwarmProjection {
+      return {
+        account: key,
+        swarm: url,
+        stateCid: "state-one",
+        root: "publication-one",
+        valueCid: "head-one",
+        verifiedAt: 1000,
+        headId: "head",
+        epoch: 1,
+        membership: "owner/member/peer/request",
+        ...overrides,
+      };
+    }
+    function saveHeader(state: State, value: SwarmProjection) {
+      state.saveSwarmHeader(value.account, value.swarm, {
+        head: { root: value.root, cid: value.valueCid },
+        stateCid: value.stateCid,
+        verifiedAt: value.verifiedAt,
+        headId: value.headId,
+        epoch: value.epoch,
+      });
+    }
+    it("projects literal Unicode names and unnamed registrations, skips unchanged State and rebuilds changed mappings", () => {
+      const state = new State(dir);
+      try {
+        const first = binding();
+        const registration = {
+          schemaCid: typeCid,
+          appCid: target.toString(),
+          argv: ["--input", "%"],
+        };
+        saveHeader(state, first);
+        const legacy = state.swarmHeader(first.account, first.swarm) as Record<
+          string,
+          unknown
+        >;
+        delete legacy.stateCid;
+        state.saveSwarmHeader(first.account, first.swarm, legacy);
+        state.projectSwarm(
+          first,
+          { "notes/A_%": target, "notes/İΣ": target, "notes/😀": target },
+          () => [registration],
+        );
+        expect(
+          (
+            state.swarmHeader(first.account, first.swarm) as {
+              stateCid: string;
+            }
+          ).stateCid,
+        ).toBe(first.stateCid);
+        expect(
+          state.searchSwarmNames(first, "notes").map((item) => item.name),
+        ).toEqual(["notes/A_%", "notes/İΣ", "notes/😀"].sort());
+        expect(
+          state.searchSwarmNames(first, "_%").map((item) => item.name),
+        ).toEqual(["notes/A_%"]);
+        expect(state.searchSwarmNames(first, "i\u0307")).toEqual([
+          { name: "notes/İΣ", targetCid: target.toString() },
+        ]);
+        expect(state.searchSwarmNames(first, "%")).toHaveLength(1);
+        expect(state.projectedSwarmRegistrations(first)).toEqual([
+          registration,
+        ]);
+        state.db.exec(
+          "CREATE TRIGGER no_name_rewrites BEFORE DELETE ON swarm_projection_names BEGIN SELECT RAISE(ABORT,'rewrote unchanged names'); END; CREATE TRIGGER no_registration_rewrites BEFORE DELETE ON swarm_projection_registrations BEGIN SELECT RAISE(ABORT,'rewrote unchanged registrations'); END;",
+        );
+        const next = binding({
+          root: "publication-two",
+          valueCid: "head-two",
+          verifiedAt: 2000,
+        });
+        saveHeader(state, next);
+        state.projectSwarm(next, {}, () => {
+          throw new Error("decoded unchanged registrations");
+        });
+        expect(state.searchSwarmNames(next, "notes")).toHaveLength(3);
+        expect(state.projectedSwarmRegistrations(next)).toEqual([registration]);
+        expect(() => state.searchSwarmNames(first, "notes")).toThrow(
+          "header changed",
+        );
+        state.db.exec(
+          "DROP TRIGGER no_name_rewrites; DROP TRIGGER no_registration_rewrites",
+        );
+        const changed = { ...next, stateCid: "state-two" };
+        saveHeader(state, changed);
+        state.projectSwarm(changed, { "new/Name": target }, () => [
+          { ...registration, argv: ["%"] },
+        ]);
+        expect(state.searchSwarmNames(changed, "notes")).toEqual([]);
+        expect(state.searchSwarmNames(changed, "new")).toHaveLength(1);
+        expect(state.projectedSwarmRegistrations(changed)[0]?.argv).toEqual([
+          "%",
+        ]);
+        const empty = { ...changed, stateCid: "state-three" };
+        saveHeader(state, empty);
+        state.projectSwarm(empty, {}, () => []);
+        expect(state.searchSwarmNames(empty, "new")).toEqual([]);
+        expect(state.projectedSwarmRegistrations(empty)).toEqual([]);
+      } finally {
+        state.close();
+      }
+    });
+    it("isolates accounts and Swarms, rebuilds old formats, and invalidates projections on removal", () => {
+      const state = new State(dir);
+      try {
+        const secondUrl =
+          "https://example.test/v1/1111111111111111/2222222222222222";
+        const bindings = [
+          binding(),
+          binding({ account: "another-account" }),
+          binding({ swarm: secondUrl }),
+        ];
+        bindings.forEach((value, index) => {
+          state.registerSwarm(value.swarm);
+          saveHeader(state, value);
+          state.projectSwarm(value, { [`name/${index}`]: target }, () => []);
+        });
+        bindings.forEach((value, index) => {
+          expect(
+            state.searchSwarmNames(value, "name").map((item) => item.name),
+          ).toEqual([`name/${index}`]);
+        });
+        state.db
+          .prepare(
+            "UPDATE swarm_projection_checkpoints SET version=0 WHERE account=? AND swarm=?",
+          )
+          .run(key, url);
+        expect(() => state.searchSwarmNames(bindings[0]!, "name")).toThrow(
+          "projection changed",
+        );
+        state.projectSwarm(bindings[0]!, { rebuilt: target }, () => []);
+        expect(state.searchSwarmNames(bindings[0]!, "rebuilt")).toHaveLength(1);
+        state.removeSwarm(url);
+        expect(() => state.searchSwarmNames(bindings[0]!, "rebuilt")).toThrow(
+          "header changed",
+        );
+        expect(() => state.searchSwarmNames(bindings[1]!, "name")).toThrow(
+          "header changed",
+        );
+        expect(state.searchSwarmNames(bindings[2]!, "name")).toHaveLength(1);
+        state.invalidateSwarmHeader(secondUrl);
+        expect(() => state.searchSwarmNames(bindings[2]!, "name")).toThrow(
+          "header changed",
+        );
+      } finally {
+        state.close();
+      }
+    });
+    it("rolls back names, registrations and checkpoint together when a replacement fails", () => {
+      const state = new State(dir);
+      try {
+        const first = binding();
+        const item = {
+          schemaCid: typeCid,
+          appCid: target.toString(),
+          argv: ["%"],
+        };
+        saveHeader(state, first);
+        state.projectSwarm(first, { original: target }, () => [item]);
+        state.db.exec(
+          "CREATE TRIGGER fail_registration BEFORE INSERT ON swarm_projection_registrations BEGIN SELECT RAISE(ABORT,'injected projection failure'); END;",
+        );
+        const changed = binding({ stateCid: "changed" });
+        saveHeader(state, changed);
+        expect(() => {
+          state.projectSwarm(changed, { replacement: target }, () => [item]);
+        }).toThrow("injected projection failure");
+        expect(
+          state.db
+            .prepare("SELECT state_cid FROM swarm_projection_checkpoints")
+            .get()?.state_cid,
+        ).toBe(first.stateCid);
+        expect(
+          state.db.prepare("SELECT name FROM swarm_projection_names").all(),
+        ).toEqual([{ name: "original" }]);
+        expect(
+          state.db
+            .prepare("SELECT schema_cid FROM swarm_projection_registrations")
+            .all(),
+        ).toEqual([{ schema_cid: typeCid }]);
+        expect(() => state.searchSwarmNames(changed, "original")).toThrow(
+          "projection changed",
+        );
+        saveHeader(state, first);
+        expect(state.searchSwarmNames(first, "original")).toHaveLength(1);
+      } finally {
+        state.close();
+      }
     });
 
     it("does not adopt or modify an ambiguous existing shared directory", () => {
@@ -130,24 +341,25 @@ describe(
             untouched = join(logs, "untouched");
           mkdirSync(logs);
           writeFileSync(untouched, "leave existing files alone");
+          let original: string | number;
           if (isWindows) {
-            acl(
-              [dir, runtime, ...paths],
+            original = acl(
+              [dir, runtime, ...paths, untouched],
               `
+          if ($path -eq $env:FIXTURE_UNCHANGED) { $acl.GetSecurityDescriptorSddlForm('Access'); continue }
           $everyone=[Security.Principal.SecurityIdentifier]::new('S-1-1-0')
           if ([IO.Directory]::Exists($path)) {
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone,'Read','ContainerInherit,ObjectInherit','None','Allow'))
           } else {$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone,'Read','Allow'))}
           if ([IO.Directory]::Exists($path)) { [IO.Directory]::SetAccessControl($path,$acl) } else { [IO.File]::SetAccessControl($path,$acl) }
         `,
+              { FIXTURE_UNCHANGED: untouched },
             );
           } else {
             for (const path of [dir, runtime]) chmodSync(path, 0o775);
             for (const path of paths) chmodSync(path, 0o664);
+            original = lstatSync(untouched).mode;
           }
-          const original = isWindows
-            ? acl([untouched], "$acl.GetSecurityDescriptorSddlForm('Access')")
-            : lstatSync(untouched).mode;
           const reopened = new State(dir);
           try {
             expect(reopened.swarms()).toEqual([{ cid: url, alias: "work" }]);
@@ -159,15 +371,10 @@ describe(
             expect(reopened.config()["pointers.apiKey"]).toBe(
               keySet ? key : undefined,
             );
-            privatePaths([dir, runtime], paths);
-            expect(
-              isWindows
-                ? acl(
-                    [untouched],
-                    "$acl.GetSecurityDescriptorSddlForm('Access')",
-                  )
-                : lstatSync(untouched).mode,
-            ).toBe(original);
+            privatePaths([dir, runtime], paths, {
+              path: untouched,
+              access: original,
+            });
             if (keySet) {
               if (isWindows)
                 acl(
@@ -177,7 +384,7 @@ describe(
             [IO.File]::SetAccessControl($path,$acl)`,
                 );
               else chmodSync(paths[0]!, 0o644);
-              expect(() => reopened.config()).toThrow("account-only");
+              expect(reopened.config()["pointers.apiKey"]).toBe(key);
             }
           } finally {
             reopened.close();
@@ -187,6 +394,38 @@ describe(
         }
       },
     );
+
+    it("reopens initialized state without scanning backups or repairing existing permissions", () => {
+      const first = new State(dir);
+      first.setConfig("pointers.apiKey", key);
+      first.close();
+      const database = join(dir, "state.sqlite");
+      if (isWindows)
+        acl(
+          [database],
+          `
+          $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),'Read','Allow'))
+          [IO.File]::SetAccessControl($path,$acl)
+        `,
+        );
+      else chmodSync(database, 0o644);
+      const permissions = () =>
+        isWindows
+          ? acl([database], "$acl.GetSecurityDescriptorSddlForm('Access')")
+          : lstatSync(database).mode;
+      const before = permissions();
+      const backup = join(dir, "manual-backup.sqlite");
+      writeFileSync(backup, "backup sentinel");
+      const reopened = new State(dir);
+      try {
+        expect(reopened.config()["pointers.apiKey"]).toBe(key);
+        reopened.setConfig("history.limit", 30);
+        expect(reopened.config()["history.limit"]).toBe(30);
+        expect(permissions()).toBe(before);
+      } finally {
+        reopened.close();
+      }
+    });
 
     it("recognizes an old database before its first WAL checkpoint", () => {
       const state = new State(dir);

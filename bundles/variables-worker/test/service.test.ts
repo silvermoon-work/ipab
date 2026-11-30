@@ -243,6 +243,10 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
       w.client.delete(w.scope.id, w.variable.id, uniqueId()),
     ).rejects.toMatchObject({ status: 409 });
     const final = await w.client.freeze(w.scope.id, w.variable.id, uniqueId());
+    expect(final).toMatchObject({
+      value: w.variable.value,
+      cid: w.variable.cid,
+    });
     expect(final).not.toHaveProperty("status");
     expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual(final);
     await expect(

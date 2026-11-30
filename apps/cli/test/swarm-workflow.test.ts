@@ -9,6 +9,7 @@ import {
   lstat,
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import * as dagCbor from "@ipld/dag-cbor";
 import { basename, join, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
@@ -59,9 +60,15 @@ import {
   setSwarmAssociation,
   removeSwarmAssociation,
   updateProfile,
+  accountProfile,
+  updateAccountProfile,
+  swarmMembers,
   updateSwarm,
   type SwarmContext,
 } from "../src/swarm.js";
+import type { Association, SwarmProjection } from "../src/state.js";
+import type { CID } from "multiformats/cid";
+import { app as fixtureApp } from "./helpers.js";
 
 const ports = vi.hoisted(() => ({
   identities: new Map<string, Identity>(),
@@ -121,9 +128,26 @@ vi.mock("node:sqlite", async (importOriginal) => {
 });
 vi.mock("../src/state.js", async (importOriginal) => ({
   ...(await importOriginal<typeof StateModule>()),
-  State: class {
+  State: class MockState {
+    static stores = new Map<string, MockState>();
     aliases = new Map<string, string>();
     headers = new Map<string, unknown>();
+    projections = new Map<
+      string,
+      {
+        binding: SwarmProjection;
+        names: Record<string, CID>;
+        registrations: readonly Association[];
+      }
+    >();
+    constructor(directory: string) {
+      const previous = MockState.stores.get(directory);
+      if (previous) {
+        this.aliases = previous.aliases;
+        this.headers = previous.headers;
+        this.projections = previous.projections;
+      } else MockState.stores.set(directory, this);
+    }
     close() {}
     checkSwarmAlias(alias: string, url?: string) {
       if (this.aliases.has(alias) && this.aliases.get(alias) !== url)
@@ -150,6 +174,42 @@ vi.mock("../src/state.js", async (importOriginal) => ({
     invalidateSwarmHeader(url: string) {
       for (const key of this.headers.keys())
         if (key.endsWith(url)) this.headers.delete(key);
+      for (const key of this.projections.keys())
+        if (key.endsWith(url)) this.projections.delete(key);
+    }
+    projectSwarm(
+      binding: SwarmProjection,
+      names: Record<string, CID>,
+      registrations: () => readonly Association[],
+    ) {
+      const key = `${binding.account}:${binding.swarm}`;
+      const cached = this.headers.get(key) as Record<string, unknown>;
+      if (cached.stateCid === undefined)
+        this.headers.set(key, { ...cached, stateCid: binding.stateCid });
+      const previous = this.projections.get(key);
+      this.projections.set(
+        key,
+        previous?.binding.stateCid === binding.stateCid
+          ? { ...previous, binding }
+          : { binding, names, registrations: registrations() },
+      );
+    }
+    searchSwarmNames(binding: SwarmProjection, query: string) {
+      return Object.entries(
+        this.projections.get(`${binding.account}:${binding.swarm}`)!.names,
+      )
+        .filter(([name]) => name.toLowerCase().includes(query.toLowerCase()))
+        .map(([name, cid]) => ({ name, targetCid: cid.toString() }))
+        .sort((left, right) =>
+          left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+        );
+    }
+    projectedSwarmRegistrations(binding: SwarmProjection, schemaCid?: string) {
+      return this.projections
+        .get(`${binding.account}:${binding.swarm}`)!
+        .registrations.filter(
+          (item) => schemaCid === undefined || schemaCid === item.schemaCid,
+        );
     }
   },
 }));
@@ -167,7 +227,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     url: string,
     configId: string;
   let variables: Map<string, Resource>;
-  let fail: ((request: Request) => Response | Error | undefined) | undefined;
+  let fail:
+    | ((
+        request: Request,
+      ) => Response | Error | undefined | Promise<Response | Error | undefined>)
+    | undefined;
   let scopeOwner: string;
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -189,7 +253,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     variables = new Map();
     const fetcher: typeof fetch = async (input, init) => {
       const request = new Request(input, init),
-        fault = fail?.(request);
+        fault = await fail?.(request);
       if (fault instanceof Error) throw fault;
       if (fault) return fault;
       const parts = new URL(request.url).pathname.split("/").filter(Boolean);
@@ -256,10 +320,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       await mkdir(stateDir);
       const identity = await generateKeyPair(),
         nodeKey = await generateKeyPair();
-      ports.identities.set(name, {
+      const account = {
         publicKey: identity.publicRaw,
         privateKey: identity.privatePkcs8,
-      });
+      };
+      ports.identities.set(name, account);
+      ports.identities.set(stateDir, account);
       const { peerId } =
         await vi.importActual<typeof KuboModule>("../src/kubo.js");
       const node: KuboNode = {
@@ -274,7 +340,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       return {
         store,
         stateDir,
-        env: { HOME: name },
+        env: { HOME: stateDir },
         state: new State(stateDir),
         pointerService: "https://scope.example",
         pointerApiKey: uniqueId(),
@@ -310,14 +376,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await writeFile(join(credentials(context), name), JSON.stringify(value));
   }
   async function request() {
-    const identity = ports.identities.get("owner")!,
-      { keyId } = await import("@ipab/bundle/pointer/crypto");
     const path = join(root, "request.json");
+    await updateAccountProfile(member, { name: "Member" });
     await requestMembership(member, url, {
-      ownerFingerprint: await keyId(identity.publicKey),
       output: path,
       alias: "work",
-      name: "Member",
     });
     return path;
   }
@@ -478,7 +541,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       extraNodeKey = await generateKeyPair();
     const extraState = join(root, "extra");
     await mkdir(extraState);
-    ports.identities.set("extra", {
+    ports.identities.set(extraState, {
       publicKey: extraKeys.publicRaw,
       privateKey: extraKeys.privatePkcs8,
     });
@@ -493,15 +556,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const extra: SwarmContext = {
       ...member,
       stateDir: extraState,
-      env: { HOME: "extra" },
+      env: { HOME: extraState },
       state: new State(extraState),
     };
     delete extra.identity;
     delete extra.node;
     const extraPath = join(root, "extra-request.json");
-    const { keyId } = await import("@ipab/bundle/pointer/crypto");
     await requestMembership(extra, url, {
-      ownerFingerprint: await keyId(identity.publicKey),
       output: extraPath,
     });
     await expect(approveMembership(owner, extraPath)).rejects.toThrow(
@@ -702,6 +763,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   );
   it("does not use private credentials for unregistered Swarms and validates the public Scope Owner", async () => {
     owner.state = new State(owner.stateDir);
+    vi.spyOn(owner.state, "swarms").mockReturnValue([]);
     const missing = new ContentError("missing_block", "missing State");
     vi.spyOn(store.block, "get").mockRejectedValueOnce(missing);
     ports.start.mockClear();
@@ -796,20 +858,25 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       }
     },
   );
-  it("requires trusted Owner confirmation, preserves the exact saved Request and rejects another identity or target", async () => {
-    await expect(
-      requestMembership(member, url, { ownerFingerprint: "wrong" }),
-    ).rejects.toThrow("fingerprint");
+  it("returns the Owner fingerprint without prior confirmation, preserves the exact saved Request and rejects another identity or Owner", async () => {
     const path = await request(),
       first = await readFile(path, "utf8");
     const out = join(root, "again.json");
     const { keyId } = await import("@ipab/bundle/pointer/crypto");
-    await requestMembership(member, url, {
-      ownerFingerprint: await keyId(ports.identities.get("owner")!.publicKey),
+    const result = await requestMembership(member, url, {
       output: out,
+    });
+    expect(result).toEqual({
+      requestId: (JSON.parse(first) as { id: string }).id,
+      ownerFingerprint: await keyId(ports.identities.get("owner")!.publicKey),
     });
     expect(await readFile(out, "utf8")).toBe(first);
     const record = await saved(member);
+    await replace(member, {
+      ...record,
+      owner: ports.identities.get("member")!.publicKey,
+    });
+    await expect(request()).rejects.toThrow("pinned Owner");
     await replace(member, {
       ...record,
       account: ports.identities.get("owner")!.publicKey,
@@ -837,12 +904,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         expect(membership.secret).toHaveProperty("certificate");
         const oldConfig = structuredClone(config());
         const other = await createSwarm(owner, { alias: "other" });
-        const { keyId } = await import("@ipab/bundle/pointer/crypto");
         const options = {
           alias: "work",
-          ownerFingerprint: await keyId(
-            ports.identities.get("owner")!.publicKey,
-          ),
         };
         const reads = vi.fn(member.fetch);
         member.fetch = reads;
@@ -902,8 +965,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(
       removeMember(member, url, ports.identities.get("owner")!.publicKey),
     ).rejects.toThrow("Only");
+    await updateAccountProfile(member, { name: "Renamed" });
     const profile = await updateProfile(member, url, {
-      name: "Renamed",
       addresses: [`/ip4/172.20.1.1/tcp/4001/p2p/${member.node!.peerId}`],
     });
     expect(profile.name).toBe("Renamed");
@@ -920,6 +983,248 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       "Unknown member",
     );
     await expect(resumeRemoval(member, url)).rejects.toThrow("No resumable");
+  });
+  it("lists all public members including Owner without local identity or node activation and rejects failed profile reads", async () => {
+    await joined();
+    await updateAccountProfile(member, { description: "Developer" });
+    const starts = ports.start.mock.calls.length;
+    const anonymous = { ...owner, env: { HOME: join(root, "no-account") } };
+    delete anonymous.identity;
+    const listed = await swarmMembers(anonymous, url);
+    expect(listed.members).toEqual([
+      {
+        publicKey: ports.identities.get("owner")!.publicKey,
+        role: "owner",
+        name: "",
+        description: "",
+      },
+      {
+        publicKey: ports.identities.get("member")!.publicKey,
+        role: "member",
+        name: "Member",
+        description: "Developer",
+      },
+    ]);
+    expect(ports.start.mock.calls.length).toBe(starts);
+    const self = (
+      config().value as { members: { publicKey: string; profileId: string }[] }
+    ).members[1]!;
+    fail = (request) =>
+      request.url.endsWith(self.profileId)
+        ? new Error("profile unavailable")
+        : undefined;
+    await expect(swarmMembers(anonymous, url)).rejects.toThrow(
+      "transport failure",
+    );
+  });
+  it("persists personal fields by public key across state directories and keeps each Swarm's addresses and organization name", async () => {
+    await updateAccountProfile(owner, {
+      name: "Owner",
+      description: "Personal",
+    });
+    const second = await createSwarm(owner, {
+      alias: "second",
+      properties: {
+        name: "Another organization",
+        description: "Organization text",
+      },
+    });
+    const firstAddress = `/ip4/172.20.1.1/tcp/4001/p2p/${owner.node!.peerId}`;
+    const secondAddress = `/ip4/172.20.1.2/tcp/4002/p2p/${owner.node!.peerId}`;
+    await updateProfile(owner, url, { addresses: [firstAddress] });
+    await updateProfile(owner, second, { addresses: [secondAddress] });
+    const result = await updateAccountProfile(owner, { description: "" });
+    expect(result.localPersisted).toBe(true);
+    expect(result.swarms.every((entry) => entry.synchronized)).toBe(true);
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Owner",
+      description: "",
+    });
+    const firstMembers = await swarmMembers(owner, url);
+    const secondMembers = await swarmMembers(owner, second);
+    expect(firstMembers.members[0]).toMatchObject({
+      name: "Owner",
+      description: "",
+    });
+    expect(secondMembers.members[0]).toMatchObject({
+      name: "Owner",
+      description: "",
+    });
+    const firstSelf = (config().value as { members: { profileId: string }[] })
+      .members[0]!;
+    const secondRaw = variables.get(second.split("/").at(-1)!)!.value as {
+      name: string;
+      members: { memberId: string }[];
+    };
+    const secondSelf = variables.get(secondRaw.members[0]!.memberId)!.value as {
+      profileId: string;
+    };
+    expect(variables.get(firstSelf.profileId)!.value).toMatchObject({
+      addresses: [firstAddress],
+    });
+    expect(variables.get(secondSelf.profileId)!.value).toMatchObject({
+      addresses: [secondAddress],
+    });
+    expect(secondRaw.name).toBe("Another organization");
+    expect((config().value as { name: string }).name).toBe("Organization");
+    const elsewhere = { ...owner, stateDir: join(root, "elsewhere") };
+    delete elsewhere.state;
+    expect(await accountProfile(elsewhere)).toMatchObject({
+      name: "Owner",
+      description: "",
+    });
+    const anotherAccount = {
+      ...owner,
+      identity: ports.identities.get("member")!,
+    };
+    expect(await accountProfile(anotherAccount)).toMatchObject({
+      publicKey: anotherAccount.identity.publicKey,
+      name: "",
+      description: "",
+      updatedAt: null,
+    });
+    await updateAccountProfile(anotherAccount, { name: "Separate identity" });
+    expect(await accountProfile(owner)).toMatchObject({ name: "Owner" });
+    expect(await accountProfile(anotherAccount)).toMatchObject({
+      name: "Separate identity",
+    });
+  });
+  it("reports partial profile propagation, retains the saved profile and retries through normal activation and later memberships", async () => {
+    await joined();
+    const second = await createSwarm(owner, { alias: "second" });
+    const firstSelf = (config().value as { members: { profileId: string }[] })
+      .members[0]!;
+    fail = (request) =>
+      request.method === "PUT" && request.url.endsWith(firstSelf.profileId)
+        ? Response.json(
+            {
+              error: { code: "unavailable", message: "profile write refused" },
+            },
+            { status: 503 },
+          )
+        : undefined;
+    const result = await updateAccountProfile(owner, {
+      name: "Latest",
+      description: "Across Swarms",
+    });
+    expect(result).toMatchObject({
+      localPersisted: true,
+      profile: { name: "Latest", description: "Across Swarms" },
+      swarms: [
+        {
+          configUrl: url,
+          synchronized: false,
+        },
+        { configUrl: second, synchronized: true },
+      ],
+    });
+    expect(result.swarms[0]!.error).toContain("HTTP 503");
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Latest",
+      description: "Across Swarms",
+    });
+    fail = undefined;
+    await swarmHeader(owner, url, true);
+    expect((await swarmMembers(owner, url)).members[0]).toMatchObject({
+      name: "Latest",
+      description: "Across Swarms",
+    });
+    const future = await createSwarm(owner, {
+      alias: "future",
+      properties: { name: "Future organization", description: "" },
+    });
+    expect((await swarmMembers(owner, future)).members[0]).toMatchObject({
+      name: "Latest",
+      description: "Across Swarms",
+    });
+    await updateAccountProfile(member, {
+      name: "New name",
+      description: "Member description",
+    });
+    expect((await swarmMembers(owner, url)).members[1]).toMatchObject({
+      name: "New name",
+      description: "Member description",
+    });
+    const path = join(root, "future-member-request.json");
+    await requestMembership(member, second, {
+      alias: "second",
+      output: path,
+    });
+    await approveMembership(owner, path);
+    await swarmHeader(member, second, true);
+    expect((await swarmMembers(owner, second)).members[1]).toMatchObject({
+      name: "New name",
+      description: "Member description",
+    });
+  });
+  it("reads legacy personal profiles without writing or activation, preserves unanimous fields and requires explicit conflict resolution", async () => {
+    const second = await createSwarm(owner, { alias: "second" });
+    const self = (config().value as { members: { profileId: string }[] })
+      .members[0]!;
+    const secondDirectory = variables.get(second.split("/").at(-1)!)!.value as {
+      members: { memberId: string }[];
+    };
+    const secondSelf = variables.get(secondDirectory.members[0]!.memberId)!
+      .value as { profileId: string };
+    const address = `/ip4/172.20.1.1/tcp/4001/p2p/${owner.node!.peerId}`;
+    const legacy = {
+      name: "Legacy",
+      addresses: [address],
+      updatedAt: new Date().toISOString(),
+    };
+    for (const id of [self.profileId, secondSelf.profileId]) {
+      const resource = variables.get(id)!;
+      resource.value = legacy;
+      resource.cid = await valueCid(legacy);
+    }
+    await rm(join(owner.env.HOME!, ".ipab", "profiles"), { recursive: true });
+    const starts = ports.start.mock.calls.length;
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Legacy",
+      description: "",
+      updatedAt: null,
+    });
+    await expect(
+      lstat(join(owner.env.HOME!, ".ipab", "profiles")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(ports.start.mock.calls.length).toBe(starts);
+    const changed = { ...legacy, name: "Different" };
+    variables.get(secondSelf.profileId)!.value = changed;
+    variables.get(secondSelf.profileId)!.cid = await valueCid(changed);
+    await expect(accountProfile(owner)).rejects.toThrow("disagree on name");
+    const result = await updateAccountProfile(owner, { name: "Chosen" });
+    expect(result.swarms.every((entry) => entry.synchronized)).toBe(true);
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Chosen",
+      description: "",
+    });
+    expect(variables.get(self.profileId)!.value).toMatchObject({
+      addresses: [address],
+      description: "",
+    });
+  });
+  it("never guesses legacy fields on failed reads but allows explicit full initialization and reports unsynchronized memberships", async () => {
+    await rm(join(owner.env.HOME!, ".ipab", "profiles"), { recursive: true });
+    const starts = ports.start.mock.calls.length;
+    fail = (request) =>
+      request.method === "GET" ? new Error("offline") : undefined;
+    await expect(accountProfile(owner)).rejects.toThrow("transport failure");
+    await expect(
+      updateAccountProfile(owner, { name: "Explicit" }),
+    ).rejects.toThrow("local persistence failed");
+    const result = await updateAccountProfile(owner, {
+      name: "Explicit",
+      description: "Complete personal data",
+    });
+    expect(result.localPersisted).toBe(true);
+    expect(result.swarms).toHaveLength(1);
+    expect(result.swarms[0]!.synchronized).toBe(false);
+    expect(result.swarms[0]!.error).toContain("transport failure");
+    expect(await accountProfile(owner)).toMatchObject({
+      name: "Explicit",
+      description: "Complete personal data",
+    });
+    expect(ports.start.mock.calls.length).toBe(starts);
   });
   it("recovers approval retries, gives only a duplicate hint and refuses a fresh intent while one is unconfirmed", async () => {
     const path = await request();
@@ -1013,9 +1318,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       }
       return undefined;
     };
-    expect((await head.write(current.root, current.cid, uniqueId())).cid).toBe(
-      current.cid,
-    );
+    expect(
+      await head.write(current.root, current.cid, uniqueId()),
+    ).toMatchObject({
+      value: { root: current.root },
+      cid: current.cid,
+    });
     expect(configReads).toBe(1);
     configReads = 0;
     fail = (request) => {
@@ -1044,11 +1352,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const head = await pointer(member, url),
       current = await head.read();
     let rejected = false;
-    fail = (request) => {
+    fail = async (request) => {
       if (request.method === "PUT" && !rejected) {
         rejected = true;
-        const data = variables.get(configId)!.value as Record<string, unknown>;
-        data.headId = uniqueResourceId();
+        const data = config().value as Record<string, unknown>;
+        await changeConfig({ ...data, headId: uniqueResourceId() });
         return Response.json(
           { error: { code: "frozen", message: "frozen" } },
           { status: 423 },
@@ -1096,8 +1404,31 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const data = config().value as Record<string, unknown>,
       id = data.headId as string;
     variables.get(id)!.value = { wrong: true };
-    variables.get(id)!.cid = await valueCid({ wrong: true });
+    variables.get(id)!.cid = await valueCid(variables.get(id)!.value);
     await expect(swarmHeader(owner, url, true)).rejects.toThrow("HEAD");
+  });
+  it("bootstraps legacy verified headers from the Publication State CID without refreshing or re-encoding State", async () => {
+    const first = await swarmHeader(owner, url, true);
+    const binding = first.projection!;
+    const cached = owner.state!.swarmHeader(binding.account, url) as Record<
+      string,
+      unknown
+    >;
+    delete cached.stateCid;
+    owner.state!.saveSwarmHeader(binding.account, url, cached);
+    const fetcher = vi.fn(owner.fetch);
+    const reader = { ...freshContext(owner), fetch: fetcher };
+    const project = vi.spyOn(owner.state!, "projectSwarm");
+    const result = await searchNames(reader, "absent", [
+      { cid: url, alias: "work" },
+    ]);
+    expect(result.swarms[0]?.source).toBe("cache");
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(project.mock.calls[0]?.[0].stateCid).toBe(first.stateCid);
+    expect(
+      (owner.state!.swarmHeader(binding.account, url) as { stateCid: string })
+        .stateCid,
+    ).toBe(first.stateCid);
   });
   function freshContext(
     source: SwarmContext,
@@ -1110,6 +1441,52 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     delete ctx.finishRead;
     return ctx;
   }
+  it("reads warm Open associations locally and refreshes missing, expired, uncached or forced lookups", async () => {
+    const type = { contentType: "application/json" };
+    const schemaCid = (await encodeSchema(type)).cid.toString();
+    const appCid = await jsonBundle(store, appSchema, {
+      name: "Reader",
+      version: "1.0.0",
+      entry: "resources/app.cjs",
+    });
+    const association = { schemaCid, appCid, argv: ["%"] };
+    await setSwarmAssociation(owner, url, association);
+    await swarmHeader(owner, url, true);
+    const fetcher = vi.fn(owner.fetch);
+    const reader = { ...freshContext(owner), fetch: fetcher };
+    ports.start.mockClear();
+    expect(
+      await swarmAssociation(reader, url, schemaCid, "local-first"),
+    ).toEqual(association);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(ports.start).not.toHaveBeenCalled();
+    const missing = (
+      await encodeSchema({ contentType: "text/plain" })
+    ).cid.toString();
+    expect(
+      await swarmAssociation(reader, url, missing, "local-first"),
+    ).toBeUndefined();
+    expect(fetcher).toHaveBeenCalled();
+    expect(ports.start).toHaveBeenCalled();
+    for (const options of [
+      { cacheTtl: 0 },
+      { forceRefresh: true },
+      { state: new State(join(root, "uncached")) },
+    ]) {
+      fetcher.mockClear();
+      ports.start.mockClear();
+      expect(
+        await swarmAssociation(
+          { ...freshContext(owner), ...options, fetch: fetcher },
+          url,
+          schemaCid,
+          "local-first",
+        ),
+      ).toEqual(association);
+      expect(fetcher).toHaveBeenCalled();
+      expect(ports.start).toHaveBeenCalled();
+    }
+  });
   it("uses only the bound local account for warm search; expired, forced and missing-name reads still refresh", async () => {
     await swarmHeader(owner, url, true);
     const query = [{ cid: url, alias: "work" }];
@@ -1219,6 +1596,134 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect(ports.start).not.toHaveBeenCalled();
     }
   });
+  it(
+    "executes a cached shared App in an isolated CLI child without PowerShell or network reads",
+    { tags: ["release-e2e"], timeout: 20000 },
+    async () => {
+      const home = join(root, "isolated-home");
+      await mkdir(join(home, ".ipab", "identity"), { recursive: true });
+      const identity = ports.identities.get("owner")!;
+      ports.identities.set(home, identity);
+      await writeFile(
+        join(home, ".ipab", "identity", "key.json"),
+        JSON.stringify(identity),
+      );
+      const dataDir = join(root, "exec-blocks");
+      const stateDir = join(root, "exec-state");
+      const { State: RealState } =
+        await vi.importActual<typeof StateModule>("../src/state.js");
+      new RealState(stateDir).close();
+      ports.nodes.set(stateDir, ports.nodes.get(owner.stateDir)!);
+      const device = {
+        ...freshContext(owner, new IpfsStore({ dataDir })),
+        stateDir,
+        state: new State(stateDir),
+        env: { HOME: home },
+      };
+      try {
+        const target = await createSwarm(device, { alias: "warm" });
+        const appCid = await fixtureApp(
+          device.store,
+          "process.stdout.write('cached execution');",
+        );
+        await publish(device, appCid, {
+          swarm: target,
+          name: "apps/example",
+          snapshot: true,
+        });
+        await swarmHeader(device, target, true);
+        const state = new RealState(device.stateDir);
+        try {
+          state.registerSwarm(target, "warm");
+          state.saveSwarmHeader(
+            identity.publicKey,
+            target,
+            device.state.swarmHeader(identity.publicKey, target),
+          );
+        } finally {
+          state.close();
+        }
+        const config = join(root, "exec-store.json");
+        await writeFile(config, JSON.stringify(device.store.configuration));
+        const report = join(root, "exec-processes.json");
+        const preload = join(root, "exec-instrumentation.cjs");
+        await writeFile(
+          preload,
+          `const cp = require('node:child_process');
+const fs = require('node:fs');
+const calls = [];
+for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) {
+  const original = cp[name];
+  cp[name] = function(command, ...args) {
+    if (/(?:^|[\\\\/])(?:powershell|pwsh)(?:\\.exe)?$/i.test(command)) {
+      calls.push(String(command));
+      throw new Error('Unexpected PowerShell during cached execution');
+    }
+    return original.call(this, command, ...args);
+  };
+}
+require('node:module').syncBuiltinESMExports();
+globalThis.fetch = () => Promise.reject(new Error('Network disabled'));
+process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify(calls)));
+`,
+        );
+        const env = { ...process.env };
+        for (const key of Object.keys(env))
+          if (key.startsWith("IPAB_")) delete env[key];
+        const child = spawn(
+          process.execPath,
+          [
+            "--require",
+            preload,
+            resolve("dist", "main.js"),
+            "--state-dir",
+            device.stateDir,
+            "exec",
+            "ipab://warm/apps/example",
+          ],
+          {
+            env: {
+              ...env,
+              HOME: home,
+              USERPROFILE: home,
+              TASK_CONTENT_CONFIG: config,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+            shell: false,
+            signal: AbortSignal.timeout(15000),
+          },
+        );
+        const stdout: Buffer[] = [],
+          stderr: Buffer[] = [];
+        child.stdout.on("data", (bytes: Buffer) => stdout.push(bytes));
+        child.stderr.on("data", (bytes: Buffer) => stderr.push(bytes));
+        let spawnError: Error | undefined;
+        child.once("error", (error) => {
+          spawnError = error;
+        });
+        const code = await new Promise<number | null>((resolve) => {
+          child.once("close", resolve);
+        });
+        if (spawnError) throw spawnError;
+        expect(code, Buffer.concat(stderr).toString()).toBe(0);
+        expect(Buffer.concat(stdout).toString()).toBe("cached execution");
+        expect(JSON.parse(await readFile(report, "utf8"))).toEqual([]);
+        const reopened = new RealState(device.stateDir);
+        try {
+          expect(reopened.runs().at(-1)).toMatchObject({
+            appCid,
+            status: "succeeded",
+            appExitCode: 0,
+          });
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        await device.finishRead?.();
+        await device.store.close();
+      }
+    },
+  );
   it(
     "exports raw and dereferenced warm Artifacts with both transports disabled, then reauthorizes exactly once on an actual missing block",
     { tags: ["release-e2e"] },
@@ -1427,8 +1932,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       updateSwarm(owner, url, { name: "x".repeat(257) }),
     ).rejects.toThrow("limit");
     await expect(
-      updateProfile(owner, url, { name: "x".repeat(257) }),
-    ).rejects.toThrow("256");
+      updateAccountProfile(owner, { name: "x".repeat(257) }),
+    ).rejects.toThrow("limit");
     await expect(
       updateProfile(owner, url, { addresses: Array<string>(17).fill("bad") }),
     ).rejects.toThrow("16");
@@ -1436,12 +1941,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       updateProfile(owner, url, { addresses: ["invalid"] }),
     ).rejects.toThrow("multiaddr");
     await expect(searchNames(owner, "\u0000", [])).rejects.toThrow("controls");
-    await expect(
-      requestMembership(member, url, {
-        ownerFingerprint: "",
-        name: "x".repeat(257),
-      }),
-    ).rejects.toThrow("256");
     await expect(frozenPublicationClosure(store, uniqueId())).rejects.toThrow();
   });
   it("rejects damaged organization/member/bootstrap records rather than silently replacing its pinned trust root", async () => {
@@ -1450,6 +1949,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const first = members[0]!;
     for (const value of [
       { ...original, v: 3 },
+      { ...original, v: "1" },
+      { ...original, v: "2" },
+      { ...original, v: true },
+      { ...original, v: [1] },
       { ...original, extra: true },
       { ...original, scopeId: uniqueResourceId() },
       { ...original, owner: "invalid" },
@@ -1490,6 +1993,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const profile = variables.get(first.profileId as string)!,
       original = profile.value;
     for (const value of [
+      {
+        name: "Profile",
+        description: 123,
+        addresses: [],
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        name: "Profile",
+        description: "x".repeat(2049),
+        addresses: [],
+        updatedAt: new Date().toISOString(),
+      },
       { name: "Profile", addresses: [], updatedAt: "invalid" },
       {
         name: "Profile",
@@ -1509,9 +2024,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       },
     ]) {
       profile.value = value;
+      profile.cid = await valueCid(value);
       await expect(swarmHeader(owner, url, true)).rejects.toThrow();
     }
     profile.value = original;
+    profile.cid = await valueCid(original);
     const node = ports.nodes.get(owner.stateDir)!.node;
     ports.start.mockResolvedValueOnce({ ...node, peerId: "wrong" });
     await expect(swarmHeader(owner, url, true)).rejects.toThrow(

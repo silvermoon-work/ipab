@@ -33,10 +33,18 @@ Config v2 只含组织资料、HEAD/epoch 和 {publicKey,memberId} 目录，成�
 v1 可读，Owner 审批／成员移除时通过持久 journal 分配成员记录并升级；
 授权包生成须先持久化，再分配新记录，最后发布目录，避免重试随机密文变化或混合 epoch。
 仍保留 64 KiB value 和 Scope 的 4096 次生命周期分配限制，不自动部署或提高门槛。
+共享 State 的本机 SQLite 查询投影按账号与稳定配置 URL 隔离，Names 与共享
+registrations 分表，并绑定已验证 State CID、HEAD、成员身份及 epoch。
+State 未变化时只更新来源记录；变化时同事务替换该 Swarm 的映射与 checkpoint。
+查询沿用 HEAD 缓存 TTL／强制刷新与验证规则，不成为发布写入的真值来源；
+名称仍按 JavaScript 小写后的字面子串检索，不下载 Bundle metadata 或正文。
 Request 是本机持久自包含签名文件，独立 X25519 key 与 Kubo PeerID 持钥绑定；
-Owner 指纹须第二可信渠道确认，无 Invite/Response/Join。`ipab setup --yes`
-校验安装
-程序并准备 HOME 身份，不接触 daemon；正常使用按 Swarm 懒接入独立节点和内容源。
+创建 Request 不要求输入或预先校验 Owner 指纹；输出指纹供用户通过第二可信渠道
+核对后手工发送文件，既有 Request 仍绑定原 Owner。无 Invite/Response/Join。
+`ipab doctor` 固定只读
+诊断全部设备资源；`ipab doctor --fix --yes` 授权补齐缺失程序／HOME 身份及
+健康 Kubo 的 `^0.43.2` 稳定兼容升级，不接触 daemon，官方归档自动缓存。
+不提供 setup 兼容执行、归档来源或诊断范围配置；正常使用按 Swarm 懒接入独立节点和内容源。
 Kubo
 0.43.2 使用受保护 repo/key/ports、后台常驻；仅 LAN/VPN，不部署、不登录自启，
 绝不管理既有共享 daemon。成员减少先 freeze，收集最终 State 和历史发布中的
@@ -151,6 +159,12 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 该 Node runtime 不是沙箱，不宣称隔离不可信程序。
 
 ## Engineering
+
+- 普通命令对已初始化状态和既有身份／凭据按需读写，不做全目录扫描或
+  ACL／mode 权限预检；操作系统拒绝访问时明确报错。保留必要的文件类型、
+  格式、签名、CID 和节点身份校验。新建状态与凭据仍设置私有权限；
+  全量状态及安装权限检查由首次初始化和显式 `ipab doctor` 执行，
+  不把每个子命令当作设备诊断命令。
 
 - `@ipab/open-sdk` and `bundles/open-note` are optional private prototypes, not
   npm deliverables. `@ipab/bundle/open` owns the versioned runtime-validated
@@ -422,7 +436,7 @@ test-ci 直接调用 Turbo。成员直接运行 tsc、Vitest、publint；
 这也是对标准中根 check 全量验证位置的项目特定差异，不修改标准 AGENTS.md。
 
 2026-11-28 实测确认 Windows 防火墙为每个**非回环**监听程序新建入站规则
-（接受提示为 Allow，拒绝为 Block），因此每次 setup 拷到新 `kubo-bin` 路径的
+（接受提示为 Allow，拒绝为 Block），因此每次安装拷到新 `kubo-bin` 路径的
 `ipfs.exe` 都会再问一次并阻塞无人值守运行；只绑 `127.0.0.1` 完全不建规则。
 `swarm.listen`（`IPAB_SWARM_LISTEN`）因此区分 `lan`（默认，绑 `0.0.0.0`，
 供其他设备接入）与 `loopback`（只绑回环，仅广播回环地址）。同机多节点

@@ -1007,6 +1007,17 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
     });
 
     it("the source CLI dispatches exec/open through the same runtime and reports Store-close failure", async () => {
+      const resolve = vi
+        .mocked(swarmModule.resolveReference)
+        .getMockImplementation()!;
+      const finishRead = vi.fn<() => Promise<void>>().mockResolvedValue();
+      vi.spyOn(swarmModule, "resolveReference").mockImplementation(
+        async (...args) => {
+          expect(args[5]).toBe("local-first");
+          args[0].finishRead = finishRead;
+          return resolve(...args);
+        },
+      );
       const input = await content(work.store);
       const schema = await encodeSchema(input.definition);
       const root = await app(
@@ -1023,8 +1034,10 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "--",
       ]);
       expect(explicit.code, explicit.err).toBe(0);
+      expect(finishRead).toHaveBeenCalledTimes(1);
       const opened = await cli(work.stateDir, ["open", input.root]);
       expect(opened.code, opened.err).toBe(0);
+      expect(finishRead).toHaveBeenCalledTimes(2);
       expect(state.runs().find((run) => run.origin === "open")?.argv).toEqual([
         input.root,
         "--cid=%",
@@ -1033,6 +1046,9 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect((await cli(work.stateDir, ["open", input.root])).err).toContain(
         "No App registered",
       );
+      expect(finishRead).toHaveBeenCalledTimes(3);
+      expect((await cli(work.stateDir, ["exec", "unknown"])).code).toBe(1);
+      expect(finishRead).toHaveBeenCalledTimes(4);
       const originalClose = Object.getOwnPropertyDescriptor(
         IpfsStore.prototype,
         "close",
@@ -1052,6 +1068,60 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect(failure.err).toContain("Store cleanup failed");
       vi.restoreAllMocks();
     }, 20000);
+
+    it.each([false, true])(
+      "finishes nested local-first reads before closing their Store on resolution failure=%s",
+      async (failure) => {
+        const root = await app(work.store, "process.exitCode = 0;");
+        const events: string[] = [];
+        const stores = new Map<IpfsStore, string>();
+        const close = Object.getOwnPropertyDescriptor(
+          IpfsStore.prototype,
+          "close",
+        )!.value as (this: IpfsStore) => Promise<void>;
+        vi.spyOn(IpfsStore.prototype, "close").mockImplementation(
+          async function (this: IpfsStore) {
+            const label = stores.get(this);
+            if (label) events.push(`close:${label}`);
+            await close.call(this);
+          },
+        );
+        vi.spyOn(swarmModule, "resolveReference").mockImplementation(
+          (context, reference, _swarm, _local, _raw, mode) => {
+            expect(mode).toBe("local-first");
+            const label = reference === root ? "main" : "nested";
+            stores.set(context.store, label);
+            context.finishRead = () => {
+              events.push(`finish:${label}`);
+              return Promise.resolve();
+            };
+            if (label === "nested" && failure)
+              return Promise.reject(new Error("nested resolution failed"));
+            return Promise.resolve({ cid: root, targetCid: root });
+          },
+        );
+        vi.spyOn(runtimeModule, "execute").mockImplementation(
+          async (_state, _store, _invocation, options) => {
+            await options.resolveBundleReference!(
+              "ipab:///notes/example",
+              new AbortController().signal,
+            );
+            throw new Error("fixture execution stopped");
+          },
+        );
+        const result = await cli(work.stateDir, ["exec", root]);
+        expect(result.code).toBe(1);
+        expect(result.err).toContain(
+          failure ? "nested resolution failed" : "fixture execution stopped",
+        );
+        expect(events).toEqual([
+          "finish:nested",
+          "close:nested",
+          "finish:main",
+          "close:main",
+        ]);
+      },
+    );
 
     it("ignores archived User associations and runs only the content URI's Swarm App", async () => {
       const input = await content(work.store);
@@ -1109,6 +1179,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         expect.anything(),
         second,
         input.schema,
+        "local-first",
       );
       const opened = state.runs().find((run) => run.appCid === swarmApp);
       expect(opened?.argv).toEqual(["--cid", input.root, "--cid=%"]);
@@ -1170,6 +1241,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         expect.anything(),
         first,
         input.schema,
+        "local-first",
       );
       lookup.mockClear();
       expect(

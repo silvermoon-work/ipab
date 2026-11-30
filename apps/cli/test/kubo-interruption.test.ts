@@ -11,7 +11,7 @@ import {
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { it, expect, vi } from "vitest";
-import { setupDevice } from "../src/setup.js";
+import { kuboBinary } from "../src/kubo-install.js";
 import { prepareStateStorage } from "../src/state-storage.js";
 
 it(
@@ -39,10 +39,10 @@ it(
     import {kuboBinary} from ${JSON.stringify(path("kubo-install.js"))};
     import {KUBO_VERSION as version,releaseDigests} from ${JSON.stringify(path("kubo-release.js"))};
     const tag_name = 'v'+version;
-    globalThis.fetch = async (url) => url.includes('/releases/tags/') ? Response.json({
+    globalThis.fetch = async (url) => url.includes('/releases?') ? Response.json([{
       tag_name, draft:false, prerelease:false,
       assets:Object.entries(releaseDigests).map(([name,digest])=>({name,digest:'sha256:'+digest,size:8192,browser_download_url:'https://github.com/ipfs/kubo/releases/download/'+tag_name+'/'+name}))
-    }) : new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(8192));}}));
+    }]) : new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(8192));}}));
     setInterval(()=>{},1000);
     await kuboBinary(process.env.IPAB_STATE_DIR);
   `,
@@ -84,9 +84,9 @@ it(
         .spyOn(globalThis, "fetch")
         .mockRejectedValue(new Error("network disabled"));
       try {
-        await expect(
-          setupDevice(state, env, { archive: legacy }),
-        ).rejects.toThrow("archive checksum mismatch");
+        await expect(kuboBinary(state, { archive: legacy })).rejects.toThrow(
+          "archive checksum mismatch",
+        );
         const leftovers = await readdir(directory);
         expect(leftovers).not.toContain(stage);
         expect(leftovers).not.toContain("installation.json");
@@ -97,8 +97,8 @@ it(
         // An operator-supplied test fixture still must match the shipped release digest.
         if (process.env.IPAB_TEST_KUBO_ARCHIVE) {
           const options = { archive: process.env.IPAB_TEST_KUBO_ARCHIVE };
-          const installed = await setupDevice(state, env, options);
-          expect(await setupDevice(state, env, options)).toEqual(installed);
+          const installed = await kuboBinary(state, options);
+          expect(await kuboBinary(state, options)).toEqual(installed);
         }
         expect(network).not.toHaveBeenCalled();
       } finally {

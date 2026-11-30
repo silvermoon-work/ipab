@@ -217,7 +217,7 @@ ipab bundle import ./app.car
 ```sh
 ipab --swarm work publish apps/reader ./app.car
 ipab --swarm work publish notes/readme ./README.md
-ipab --swarm work publish apps/reader NEXT_APP_CID --expect OLD_ARTIFACT_CID
+ipab --swarm work publish apps/reader NEXT_APP_CID --expect OLD_APP_CID
 ipab pin ipab://work/apps/reader
 ipab pin show ipab://work/apps/reader
 ipab unpin ipab://work/apps/reader
@@ -228,7 +228,8 @@ ipab unpin ipab://work/apps/reader
 无 manifest 的普通项目沿用 package.json 源码快照默认；独立
 `.json/.yaml/.yml/.md/.txt` 文件按后缀包装，其他类型须明确 manifest／类型。
 发布自动建立本机 `pin CONTENT_CID` 保护，并在 Kubo 提供确认后提交 HEAD。
-已有 Name 必须显式提供准确旧 Artifact CID，不能自动覆盖。
+已有 Name 必须显式提供准确旧 target CID（Artifact 或直接 Bundle
+CID），不能自动覆盖。
 Name pin 保存规范 Swarm 配置 URL 与准确 Name，在相关 HEAD 读取／同步时更新，
 不是持续后台监视。新版本校验保留成功后才释放订阅旧版本；
 失败保留最后版本并显示 stale，名称删除显示 missing，不自动删内容。
@@ -251,8 +252,8 @@ ipab register set <schema-cid> <app-cid>
 ipab open <content-cid>
 ```
 
-默认把内容 CID 作为一个参数传给应用；应用需要其他参数时，参见
-[关联与参数模板](docs/reference.md#本机命令与上游-gateway)。
+固定把内容 CID 作为唯一参数传给应用；不支持关联自定义 argv，
+需要其他参数时使用 `exec APP_CID ARGS`。
 IPAB 不会自动选择应用；关联的类型必须与应用声明支持的准确类型 CID 匹配。
 
 当前源码仅支持 Swarm 注册表（尚未随 rc.5 发布）。
@@ -279,7 +280,18 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 共享写入需要 HEAD 写权限；多个 Swarm 逐个提交，不保证跨 Swarm 原子性，
 失败会报告已完成的目标。App 仍拥有当前用户权限，注册不代表安全运行保证。
 
-当前源码还将 State 拆为独立 Names／registrations 两个 CID roots，并通过
+新 Swarm 的首个 HEAD 已包含固定 Name `ipab` 指向的准确类型 Meta Bundle，
+声明 `templatePath: ipab/template` 和 `registryPath: ipab/registry`。
+四个默认模板 node、web-app、check、bundle-viewer 都是该 Swarm 内的普通 Bundle，
+`init`
+的短选择器（默认 node）通过 Meta 解析；显式目录／CAR／可用 CID 仍支持离线。
+注册表只是 `${registryPath}/${exactTypeCid}` 到准确 App CID 的 Names 映射，
+与 Meta 使用同一已验证 HEAD，不存在平行注册索引或 builtin 模板回退。
+升级不改写已有 Swarm；缺失／无效 Meta 对依赖操作明确报错，旧共享注册表
+仅为恢复保留，不再参与 Open。迁移与完整 Meta 类型见
+[Swarm Meta](docs/swarm-meta.md)。
+
+新 State 使用 Names-only v4，并通过
 Config 成员目录与 Owner 管理的 Member Variables 支持 256 位成员（含 Owner）；
 成员本人可写的 Profile 保持独立。Variable HTTP 正文直接返回 value，
 内容 CID 放入 ETag，CAS 仍使用 If-Match。此协议变更尚未发布或部署，

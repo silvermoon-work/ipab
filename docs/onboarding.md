@@ -413,26 +413,35 @@ generation-specific records consume it even after deletion, especially with
 large membership rotations.
 
 HEAD value is `{root:PUBLICATION_CID}`; publication links a DAG-CBOR State and
-optional previous publication. State v3 is the small
-`{v:3,names:CID-link,registrations:CID-link}` root. The Names block maps names
-to CID links; the registry block maps exact type CID keys to
-`{appCid:CID-link,argv:string[]}`. Changing one index preserves the other root
-CID. Existing inline State v2 remains readable, including names-only snapshots,
-and subsequent publications write v3. State has no organization metadata,
-profiles or node addresses. Registry changes share the same HEAD CAS,
-publication history and content retention as Names; member removal also
-preserves registered App/source dependencies from every historical publication.
-Artifact Bundles retain their exact Bundle type and optional previous Artifact
-link. This is a first semantic split, not a sharded/lazy index: the current
-reader still loads both roots and caches the hydrated snapshot. Publication
-history, CAR memory budgets and single-index block limits remain unchanged.
+optional previous publication. New State v4 is the Names-only
+`{v:4,names:CID-link}` root. The Names block maps flat paths to CID links. Fixed
+Name `ipab` directly identifies a typed Meta Bundle with current-Swarm
+`templatePath` and `registryPath` prefixes. New Swarms seed Meta and all four
+default template Bundles in their first HEAD; persistent creation recovery
+reuses the exact saved seed CAR, even after CLI resources change. Registry Names
+`${registryPath}/${exactTypeCid}` directly identify App Bundle CIDs; Open passes
+only the content CID, without per-association argv. Existing inline State v2 and
+linked State v3 remain readable for content and history. Nonempty old shared
+registrations remain inert recovery data and explicitly block registry
+operations; ordinary publication preserves that index without making it
+authoritative. Missing/invalid Meta blocks only dependent operations; upgrades
+never overwrite existing Swarms. See the exact type and safe migration in
+[Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
+node addresses. Registry changes share the same Names HEAD CAS, publication
+history and content retention as Names; member removal also preserves registered
+App/source dependencies from every historical publication. Artifact Bundles
+retain their exact Bundle type and optional previous Artifact link. This is a
+first semantic split, not a sharded/lazy index: the current reader still loads
+the Names root and caches the hydrated snapshot. Publication history, CAR memory
+budgets and single-index block limits remain unchanged.
 
 Verified State also feeds a versioned, account/configuration-URL-scoped SQLite
-query projection for Names and shared registrations. Its checkpoint binds the
-actual State CID and selected HEAD/membership provenance; unchanged State reuses
-mapping rows, while changed State replaces mappings and checkpoint atomically.
-Reads retain existing cache freshness and verification rules, and publication
-writes still read fresh shared State with HEAD CAS. See
+query projection for Names. Registry reads derive only from Names and Meta in
+one verified snapshot; no old registration projection is authoritative. Its
+checkpoint binds the actual State CID and selected HEAD/membership provenance;
+unchanged State reuses mapping rows, while changed State replaces mappings and
+checkpoint atomically. Reads retain existing cache freshness and verification
+rules, and publication writes still read fresh shared State with HEAD CAS. See
 [the local query implementation](mvp-implementation.md#swarm-registry-and-header-cache).
 
 The raw-value/ETag HTTP format requires a coordinated client/Worker upgrade; the

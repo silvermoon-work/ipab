@@ -14,7 +14,8 @@ Node／Store 决定取代下文历史草案的单 CID 输入、apps 命令及临
 指定 npm/pnpm script，从本次 `IPAB_BUILD_DIR` 取得自包含 Node 程序和明确资源，
 再校验、组装 CAR。默认 Node 编译流程不变；两种编译策略互斥，不根据脚本存在猜测。
 脚本模式执行可信项目代码，禁止隐式安装及额外 lifecycle hooks，并检测同项目递归。
-内置 `node`／`web-app` 及数据式本地模板仅负责 Init 脚手架，不改变 App 协议。
+Swarm 内 `node`／`web-app`
+等普通模板及显式本地模板只负责 Init 脚手架，不改变 App 协议。
 private `@ipab/web-app` 在 App 子进程内提供本机 HTTP、宿主页／opaque iframe、
 受限业务 RPC、事件及连接生命周期；不把 Node context 暴露给浏览器，也不是沙箱。
 完整构建契约、模板扩展和使用方式见 [命令与应用开发参考](reference.md)
@@ -105,13 +106,14 @@ owner。
 本机内容别名不再恢复。register 和历史保存准确 CID，
 不随 pin 改名重写。
 
-内置 Schema 和预制模板以只读 built-in pin 合并到 list/show：
-`builtin:node-app.v1`、`builtin:project-template.v1`、
-`builtin:template.node`、`builtin:template.web-app`。
-安装内容按相同协议计算并验证 CID，内置 block 源支持离线检查／模板读取；
+内置 `builtin:skill.ipab` 以只读 built-in pin 合并到 list/show。
+App／Template 的准确类型 alias 仍用于类型检查，不是可运行 Bundle pin。
+默认模板 CAR 仅是新 Swarm 的初始化 seed，模板没有 builtin pin 或运行时回退。
+安装内容按相同协议计算并验证 CID，Skill 的内置 block 源支持离线读取；
 不在用户 SQLite 伪造 Store owner，也不联网确认 Kubo pin。
 SOURCE 与 JSON `builtin:true` 区分其来源；保留 builtin 命名空间，
 add/delete/rename 均拒绝修改。普通用户 pin 的 retain／恢复规则不变。
+Meta、模板与单一 Names 注册表契约见 [Swarm Meta](swarm-meta.md)。
 
 <a id="node-app-profile"></a>
 

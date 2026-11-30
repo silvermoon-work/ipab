@@ -1,10 +1,5 @@
 import { builtinAppSchema } from "./app-definition.js";
-import {
-  builtinTemplateSchema,
-  templateSchemaCid,
-} from "./template-definition.js";
-import { builtinTemplateNames } from "./app-templates.js";
-import { builtinTemplateSource } from "./template-source.js";
+import { builtinTemplateSchema } from "./template-definition.js";
 import { openBundle } from "@ipab/bundle";
 import { fileURLToPath } from "node:url";
 import { readCar } from "./authoring.js";
@@ -32,15 +27,6 @@ async function loadBuiltins(): Promise<{
   ]) {
     const cid = schema.cid.toString();
     blocks.set(cid, schema.bytes);
-  }
-  for (const [name, selector] of builtinTemplateNames) {
-    const template = await builtinTemplateSource(selector);
-    for (const [cid, bytes] of template.blocks) blocks.set(cid, bytes);
-    add(name, template.cid, {
-      kind: "bundle",
-      title: template.manifest.title,
-      schemaCid: templateSchemaCid.toString(),
-    });
   }
   const skill = await readCar(
     fileURLToPath(new URL("../dist/builtins/skill.ipab.car", import.meta.url)),

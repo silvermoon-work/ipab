@@ -1,6 +1,5 @@
-import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
-import { lstat, readFile } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { Liquid, type Template } from "liquidjs";
 import { parseBundleManifest } from "@ipab/bundle";
 import {
@@ -16,13 +15,8 @@ import {
   templateDefinition,
   templateParameters,
 } from "./template-definition.js";
-import { builtinTemplateSource, templateSource } from "./template-source.js";
+import { templateSource } from "./template-source.js";
 import { nodeError } from "./authoring.js";
-
-export const builtinTemplateNames = new Map([
-  ["builtin:template.node", "node"],
-  ["builtin:template.web-app", "web-app"],
-] as const);
 
 function appName(name: string) {
   if (
@@ -333,39 +327,6 @@ export async function appTemplate(
   options: AuthoringOptions & { parameters?: readonly string[] },
 ): Promise<{ files: Map<string, string | Uint8Array>; cid: string | null }> {
   options.signal?.throwIfAborted();
-  for (const [alias, name] of builtinTemplateNames)
-    if (selector === alias) selector = name;
-  if (selector === "node" || selector === "web-app") {
-    appName(name);
-    const loaded = await builtinTemplateSource(selector, options);
-    const parameters = [...(options.parameters ?? [])];
-    if (
-      selector === "web-app" &&
-      !parameters.some((value) => value.startsWith("webAppDependency="))
-    ) {
-      const framework = object(
-        JSON.parse(
-          await readFile(
-            fileURLToPath(import.meta.resolve("@ipab/web-app/package.json")),
-            "utf8",
-          ),
-        ) as unknown,
-        "Web App framework package",
-      );
-      if (typeof framework.version !== "string" || !framework.version.trim())
-        throw new HostError(
-          "Web App framework package is missing its version.",
-        );
-      parameters.push(`webAppDependency=${framework.version}`);
-    }
-    return {
-      files: await renderTemplate(loaded.tree, name, {
-        ...options,
-        parameters,
-      }),
-      cid: loaded.cid,
-    };
-  }
   let legacy = false;
   try {
     await lstat(resolve(selector, ".bundle.yaml"));
@@ -396,7 +357,7 @@ export async function appTemplate(
   } catch (error) {
     if (nodeError(error, "ENOENT"))
       throw new HostError(
-        `Unknown template "${selector}". Use node, web-app, a valid Bundle directory, single-root CAR, exact CID or packaged builtin reference. Local content aliases are unsupported.`,
+        `Unknown template "${selector}". Use a Swarm template selector, valid Bundle directory, single-root CAR, exact CID or IPAB URI. Builtin templates and local aliases are unsupported.`,
       );
     throw error;
   }

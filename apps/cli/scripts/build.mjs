@@ -15,16 +15,16 @@ if (compilation.error) throw compilation.error;
 process.exitCode = compilation.status ?? 1;
 if (process.exitCode === 0) {
   const { buildBundle } = await import("../dist/authoring.js");
-  const { builtinTemplateSource } = await import("../dist/template-source.js");
-  const { builtinTemplateNames, renderTemplate } =
-    await import("../dist/app-templates.js");
+  const { seedTemplateSource, seedTemplateNames } =
+    await import("../dist/template-source.js");
+  const { renderTemplate } = await import("../dist/app-templates.js");
   const framework = JSON.parse(
     readFileSync(
       fileURLToPath(import.meta.resolve("@ipab/web-app/package.json")),
       "utf8",
     ),
   );
-  for (const selector of builtinTemplateNames.values()) {
+  for (const selector of seedTemplateNames) {
     const built = await buildBundle(
       fileURLToPath(
         new URL(`../../../templates/${selector}/`, import.meta.url),
@@ -36,12 +36,18 @@ if (process.exitCode === 0) {
         replace: true,
       },
     );
-    const template = await builtinTemplateSource(selector);
+    const template = await seedTemplateSource(selector);
     if (template.cid !== built.cid)
       throw new Error(`Built-in ${selector} template CID does not match.`);
     await renderTemplate(template.tree, "template-check", {
       parameters:
-        selector === "web-app" ? [`webAppDependency=${framework.version}`] : [],
+        selector === "web-app"
+          ? [`webAppDependency=${framework.version}`]
+          : selector === "check"
+            ? ["checkSdkDependency=workspace:*"]
+            : selector === "bundle-viewer"
+              ? ["bundleViewerDependency=workspace:*"]
+              : [],
     });
   }
   const skill = await buildBundle(

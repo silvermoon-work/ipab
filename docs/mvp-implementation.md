@@ -128,7 +128,8 @@ Bash example.
 
 Named publication creates an Artifact unless `--snapshot` explicitly names
 ordinary content. Initial names must be unoccupied; ordinary snapshots cannot
-replace an occupied Name. Iteration requires the exact old Artifact node.
+replace an occupied Name. Iteration requires its exact old target CID: an
+Artifact node for ordinary content, or a direct Bundle CID for Apps/Meta.
 Different-name global CAS conflicts refresh the snapshot, preserve all other
 Names, rebuild a candidate and retry (at most eight attempts). Same-name changes
 return edit conflict/exit 3 with retained candidate/content CIDs. Non-CAS
@@ -172,18 +173,19 @@ pointer-service request. Local certificate validity and binding are still
 checked on every cache hit; remote revocation may only be detected on refresh,
 so a cached header is not proof of fresh service authorization.
 
-Name search and shared registration reads use a versioned SQLite projection of
-that verified State. Names and registrations are separate relations, so an App
-association does not require a Name. A per-account/configuration-URL checkpoint
-binds both relations to the actual State CID from the Publication, HEAD
-root/value CID, verification time, membership identity, head ID and epoch.
-Changed State replaces only that Swarm's mappings and checkpoint in one
-transaction; an unchanged State only updates provenance, even when its
-Publication changes. Old projection formats rebuild lazily. Legacy verified
-headers acquire their State CID from the locally verified Publication and
-bootstrap the projection; missing content uses the normal refresh path, never an
-unverified or stale fallback. Removal and header invalidation also remove all
-related projections.
+Name search uses a versioned SQLite projection of that verified State. Registry
+reads derive direct App CID mappings from Names under the prefix declared by the
+typed `ipab` Meta Bundle, using that same verified snapshot. Legacy registration
+projections are not authoritative and rebuild empty. A
+per-account/configuration-URL checkpoint binds Name mappings to the actual State
+CID from the Publication, HEAD root/value CID, verification time, membership
+identity, head ID and epoch. Changed State replaces only that Swarm's mappings
+and checkpoint in one transaction; an unchanged State only updates provenance,
+even when its Publication changes. Old projection formats rebuild lazily. Legacy
+verified headers acquire their State CID from the locally verified Publication
+and bootstrap the projection; missing content uses the normal refresh path,
+never an unverified or stale fallback. Removal and header invalidation also
+remove all related projections.
 
 Search applies JavaScript `toLowerCase()` to stored names and the query, then
 SQLite `instr` for literal substring matching (not SQL wildcard matching).

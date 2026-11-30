@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { parse, stringify } from "yaml";
 import { CID } from "multiformats/cid";
 import { CarWriter } from "@ipld/car/writer";
@@ -22,14 +24,12 @@ import {
   templateSchema,
   templateBuiltinAlias,
 } from "../src/template-definition.js";
-import {
-  builtinTemplateSource,
-  templateSource,
-} from "../src/template-source.js";
+import { seedTemplateSource, templateSource } from "../src/template-source.js";
 import { object } from "../src/errors.js";
 import { State } from "../src/state.js";
 import { builtinContent } from "../src/builtins.js";
 import { pinDetails } from "../src/pins.js";
+import * as swarm from "../src/swarm.js";
 import { cli, fixture } from "./helpers.js";
 
 const encode = (value: string) => new TextEncoder().encode(value);
@@ -82,7 +82,42 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     vi.unstubAllEnvs();
     await work.cleanup();
   });
-  it("delivers the official Web App as the same extensible Bundle through builtin, CAR and CID", async () => {
+  it("uses an existing relative template directory offline instead of treating it as a Swarm selector", async () => {
+    const directory = join(work.root, "local-template");
+    await scaffoldFiles(
+      directory,
+      new Map([
+        [
+          ".bundle.yaml",
+          stringify({
+            title: "Local template",
+            entry: "template.yaml",
+            type: ".bundle-type.yaml",
+          }),
+        ],
+        [".bundle-type.yaml", stringify(templateSchema)],
+        ["template.yaml", stringify(definition)],
+        ["project/hello.txt", "offline"],
+      ]),
+    );
+    await promisify(execFile)(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../dist/main.js", import.meta.url)),
+        "--state-dir",
+        work.stateDir,
+        "init",
+        "demo",
+        "--template",
+        "local-template",
+      ],
+      { cwd: work.root },
+    );
+    expect(await readFile(join(work.root, "demo", "hello.txt"), "utf8")).toBe(
+      "offline",
+    );
+  });
+  it("delivers the official Web App as the same extensible Bundle through directory, CAR and CID", async () => {
     const source = fileURLToPath(
       new URL("../../../templates/web-app/", import.meta.url),
     );
@@ -94,7 +129,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     const built = await buildBundle(source, {
       output: join(work.root, "web-template.car"),
     });
-    const expected = await appTemplate("web-app", "web-demo", { parameters });
+    const expected = await appTemplate(source, "web-demo", { parameters });
     expect(expected.cid).toBe(built.cid);
     const local = await appTemplate(source, "web-demo", { parameters });
     const car = await appTemplate(built.output, "web-demo", { parameters });
@@ -128,7 +163,9 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       ) as unknown,
       "Framework package",
     );
-    const builtin = await appTemplate("web-app", "web-demo", {});
+    const builtin = await appTemplate(source, "web-demo", {
+      parameters: [`webAppDependency=${String(framework.version)}`],
+    });
     expect(
       JSON.parse(String(builtin.files.get("package.json"))) as unknown,
     ).toMatchObject({
@@ -139,11 +176,16 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     expect(expected.files.has(".bundle.yaml")).toBe(true);
   });
   it("ships both templates as deterministic CARs identical to their source directories", async () => {
-    for (const selector of ["node", "web-app"] as const) {
+    for (const selector of [
+      "node",
+      "web-app",
+      "check",
+      "bundle-viewer",
+    ] as const) {
       const source = fileURLToPath(
         new URL(`../../../templates/${selector}/`, import.meta.url),
       );
-      const bundled = await builtinTemplateSource(selector);
+      const bundled = await seedTemplateSource(selector);
       const local = await templateSource(source, {});
       const rebuilt = await encodeBundleCar(local.tree);
       try {
@@ -160,7 +202,13 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
           ),
         ).toEqual(Buffer.from(bytes));
         const parameters =
-          selector === "web-app" ? ["webAppDependency=0.1.0-rc.0"] : [];
+          selector === "web-app"
+            ? ["webAppDependency=0.1.0-rc.0"]
+            : selector === "check"
+              ? ["checkSdkDependency=workspace:*"]
+              : selector === "bundle-viewer"
+                ? ["bundleViewerDependency=workspace:*"]
+                : [];
         expect(
           await renderTemplate(bundled.tree, "offline-demo", { parameters }),
         ).toEqual(
@@ -198,7 +246,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     );
     return root;
   }
-  it("has one dedicated complete schema identity and creates the default Node project offline", async () => {
+  it("has one dedicated complete schema identity and creates an explicit Node template offline", async () => {
     expect(
       (await builtinTemplateSchema()).cid.equals(
         (await encodeSchema(templateSchema)).cid,
@@ -206,6 +254,9 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     ).toBe(true);
     const project = join(work.root, "node");
     const created = await initApp("demo", project, {
+      template: fileURLToPath(
+        new URL("../../../templates/node/", import.meta.url),
+      ),
       parameters: ['description=<tag> "quoted"'],
     });
     expect(CID.parse(created.templateCid!).version).toBe(1);
@@ -252,11 +303,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
   });
   it("exposes complete read-only builtin pins and resolves their content without a Store", async () => {
     const builtins = await builtinContent();
-    const names = [
-      "builtin:template.node",
-      "builtin:template.web-app",
-      "builtin:skill.ipab",
-    ];
+    const names = ["builtin:skill.ipab"];
     expect(builtins.pins.map((pin) => pin.name)).toEqual(names);
     const offline = ["--store-gateway", "http://127.0.0.1:1", "--json"];
     const listed = await cli(work.stateDir, [...offline, "pin", "list"]);
@@ -322,7 +369,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       "inspect",
       "builtin:template.web-app",
     ]);
-    expect(inspected.code, inspected.err).toBe(0);
+    expect(inspected.code).not.toBe(0);
     const project = join(work.root, "builtin-web");
     const created = await cli(work.stateDir, [
       ...offline,
@@ -332,10 +379,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       "--template",
       "builtin:template.web-app",
     ]);
-    expect(created.code, created.err).toBe(0);
-    expect(await readFile(join(project, "package.json"), "utf8")).not.toContain(
-      "file:",
-    );
+    expect(created.code).not.toBe(0);
     const reopened = new State(work.stateDir);
     expect(reopened.pins()).toEqual([]);
     expect(reopened.holds()).toEqual([]);
@@ -492,10 +536,61 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       "pending-template",
     ]);
     expect(pending.code).toBe(1);
-    expect(pending.err).toContain("aliases");
+    expect(pending.err).toContain("require a selected Swarm");
     expect(
       (await cli(work.stateDir, ["init", "demo", "--param", "invalid"])).code,
     ).toBe(2);
+  });
+  it("resolves default and named selectors through the selected Swarm and propagates missing Meta without fallback", async () => {
+    const source = await bundle();
+    const built = await buildBundle(source);
+    expect(
+      (await cli(work.stateDir, ["bundle", "import", built.output])).code,
+    ).toBe(0);
+    const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const resolve = vi
+      .spyOn(swarm, "resolveTemplateSelector")
+      .mockResolvedValue(built.cid);
+    try {
+      for (const [index, selector] of [undefined, "custom"].entries()) {
+        const target = join(work.root, `swarm-init-${index}`);
+        const created = await cli(work.stateDir, [
+          "--swarm",
+          url,
+          "--json",
+          "init",
+          "demo",
+          target,
+          "--force",
+          ...(selector ? ["--template", selector] : []),
+        ]);
+        expect(created.code, created.err).toBe(0);
+        expect(JSON.parse(created.out)).toMatchObject({
+          templateCid: built.cid,
+        });
+        expect(resolve).toHaveBeenLastCalledWith(
+          expect.objectContaining({ forceRefresh: true }),
+          selector ?? "node",
+          url,
+        );
+      }
+      resolve.mockRejectedValue(
+        new Error('Swarm Meta Name "ipab" is missing.'),
+      );
+      const target = join(work.root, "no-fallback");
+      const missing = await cli(work.stateDir, [
+        "--swarm",
+        url,
+        "init",
+        "demo",
+        target,
+      ]);
+      expect(missing.code).toBe(1);
+      expect(missing.err).toContain('Meta Name "ipab" is missing');
+      await expect(readFile(join(target, "package.json"))).rejects.toThrow();
+    } finally {
+      resolve.mockRestore();
+    }
     expect((await cli(work.stateDir, ["init", "--help"])).out).toContain(
       "--param",
     );

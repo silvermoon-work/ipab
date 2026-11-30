@@ -10,8 +10,10 @@ edits need no build, import or pin. See the
 [folder contract](../../packages/bundle-viewer).
 
 This is a standard **data-only Project Template Bundle**, selectable through the
-existing explicit directory/CAR/CID template interface. It is not yet an
-installed `builtin:template.*` shortcut. Init runs no code and installs nothing.
+existing explicit directory/CAR/CID template interface. There is no runtime
+`builtin:template.*` shortcut. New Swarms seed this ordinary Bundle under their
+Meta templatePath as `bundle-viewer`; select it with `--template bundle-viewer`
+in that Swarm. Init runs no code and installs nothing.
 
 From this repository, after `pnpm build`, use the local private framework:
 

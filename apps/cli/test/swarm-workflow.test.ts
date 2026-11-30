@@ -61,6 +61,9 @@ import {
   swarmAssociation,
   setSwarmAssociation,
   removeSwarmAssociation,
+  resolveTemplateSelector,
+  swarmMeta,
+  writeSnapshot,
   updateProfile,
   accountProfile,
   updateAccountProfile,
@@ -69,8 +72,12 @@ import {
   updateSwarm,
   type SwarmContext,
 } from "../src/swarm.js";
+import { swarmMetaType } from "../src/swarm-meta.js";
+import { object } from "../src/errors.js";
+import * as templateSources from "../src/template-source.js";
 import type { Association, SwarmProjection } from "../src/state.js";
-import type { CID } from "multiformats/cid";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import * as pinModule from "../src/pins.js";
 import { app as fixtureApp } from "./helpers.js";
@@ -627,6 +634,99 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       2,
     );
   });
+  it("seeds all templates and typed Meta in the first HEAD, keeps names flat, and resolves changed Meta and registry Names together", async () => {
+    const initial = await swarmHeader(owner, url, true);
+    expect(await swarmMeta(owner, initial)).toEqual({
+      templatePath: "ipab/template",
+      registryPath: "ipab/registry",
+    });
+    const seeded = ["node", "web-app", "check", "bundle-viewer"].map((name) =>
+      initial.snapshot.names[`ipab/template/${name}`]!.toString(),
+    );
+    const closure = await frozenPublicationClosure(store, initial.head.root);
+    expect(closure).toEqual(expect.arrayContaining(seeded));
+    expect(await resolveTemplateSelector(owner, "node", url)).toBe(seeded[0]);
+    const metaCid = await jsonBundle(store, swarmMetaType, {
+      templatePath: "custom/templates",
+      registryPath: "custom/apps",
+    });
+    await publish(owner, seeded[0]!, {
+      swarm: url,
+      name: "custom/templates/node",
+      snapshot: true,
+    });
+    const schemaCid = (
+      await encodeSchema({ contentType: "application/json" })
+    ).cid.toString();
+    const appCid = await jsonBundle(store, appSchema, {
+      name: "Reader",
+      version: "1.0.0",
+      entry: "resources/app.cjs",
+    });
+    expect(
+      await publish(owner, appCid, {
+        swarm: url,
+        name: `custom/apps/${schemaCid}`,
+      }),
+    ).toBe(appCid);
+    expect(
+      await publish(owner, metaCid, {
+        swarm: url,
+        name: "ipab",
+        expect: initial.snapshot.names.ipab!.toString(),
+      }),
+    ).toBe(metaCid);
+    expect(await resolveTemplateSelector(owner, "node", url)).toBe(seeded[0]);
+    expect(await swarmAssociation(owner, url, schemaCid)).toEqual({
+      schemaCid,
+      appCid,
+      argv: ["%"],
+    });
+    const next = await swarmHeader(owner, url, true);
+    expect(next.snapshot.names.ipab!.toString()).toBe(metaCid);
+    expect(next.snapshot.names["ipab/template/node"]!.toString()).toBe(
+      seeded[0],
+    );
+    expect(next.snapshot.registrations).toBeUndefined();
+  });
+  it("rejects invalid Meta without breaking ordinary publication or content resolution", async () => {
+    const initial = await swarmHeader(owner, url, true);
+    const wrong = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { templatePath: "ipab/template", registryPath: "ipab/registry" },
+    );
+    await publish(owner, wrong, {
+      swarm: url,
+      name: "ipab",
+      expect: initial.snapshot.names.ipab!.toString(),
+    });
+    await expect(resolveTemplateSelector(owner, "node", url)).rejects.toThrow(
+      "Invalid Swarm Meta",
+    );
+    await expect(swarmRegistrations(owner, url)).rejects.toThrow(
+      "Invalid Swarm Meta",
+    );
+    const ordinary = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { ordinary: true },
+    );
+    await publish(owner, ordinary, { swarm: url, name: "notes/ordinary" });
+    expect(
+      (
+        await resolveReference(
+          owner,
+          formatNameReference(url, "notes/ordinary"),
+          undefined,
+          (value) => value,
+        )
+      ).cid,
+    ).toBe(ordinary);
+    await expect(
+      swarmMeta(owner, { snapshot: { v: 2, names: {} } }),
+    ).rejects.toThrow('Meta Name "ipab" is missing');
+  });
   it("shares exact associations with members, preserves Names during CAS retries, and retains registered App sources through removal", async () => {
     await joined();
     const type = {
@@ -642,7 +742,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       source: { cid: source },
     });
     const named = await jsonBundle(store, type, { named: true });
-    const value = { schemaCid, appCid, argv: ["--cid", "%"] };
+    const value = { schemaCid, appCid, argv: ["%"] };
     await swarmHeader(member, url);
     ports.provide.mockImplementationOnce(async () => {
       await publish(member, named, {
@@ -654,9 +754,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(await setSwarmAssociation(owner, url, value)).toEqual(value);
     const header = await swarmHeader(owner, url, true);
     expect(header.snapshot.names["notes/shared"]?.toString()).toBe(named);
-    expect(header.snapshot.registrations?.[schemaCid]?.appCid.toString()).toBe(
-      appCid,
-    );
+    expect(
+      header.snapshot.names[`ipab/registry/${schemaCid}`]?.toString(),
+    ).toBe(appCid);
     expect(await swarmAssociation(member, url, schemaCid)).toEqual(value);
     expect(await swarmRegistrations(member, url)).toEqual([value]);
     expect(await frozenPublicationClosure(store, header.head.root)).toEqual(
@@ -678,11 +778,24 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       headCid,
     );
     await expect(
-      setSwarmAssociation(member, url, { ...value, argv: ["%"] }),
+      setSwarmAssociation(member, url, { ...value, argv: ["--cid", "%"] }),
+    ).rejects.toThrow("Custom per-association argv");
+    const replacement = await jsonBundle(store, appSchema, {
+      name: "Reader next",
+      version: "1.0.0",
+      entry: "resources/app.cjs",
+    });
+    await expect(
+      setSwarmAssociation(member, url, { ...value, appCid: replacement }),
     ).rejects.toThrow("--replace");
-    await setSwarmAssociation(member, url, { ...value, argv: ["%"] }, true);
+    await setSwarmAssociation(
+      member,
+      url,
+      { ...value, appCid: replacement },
+      true,
+    );
     expect(await swarmRegistrations(member, url)).toEqual([
-      { ...value, argv: ["%"] },
+      { ...value, appCid: replacement },
     ]);
     await removeSwarmAssociation(member, url, schemaCid);
     expect(await swarmRegistrations(member, url)).toEqual([]);
@@ -695,19 +808,162 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect.arrayContaining([appCid, source]),
     );
   });
+  it("connects the selected Swarm source before reading an exact App CID and rejects non-App registry targets", async () => {
+    const schemaCid = (
+      await encodeSchema({ contentType: "application/json" })
+    ).cid.toString();
+    const appCid = await jsonBundle(store, appSchema, {
+      name: "Reader",
+      version: "1.0.0",
+      entry: "resources/app.cjs",
+    });
+    delete owner.node;
+    const read = store.block.get.bind(store.block);
+    const get = vi
+      .spyOn(store.block, "get")
+      .mockImplementation((cid, options) => {
+        if (cid === appCid && !owner.node)
+          throw new Error(
+            "App is unavailable until its Swarm source is connected.",
+          );
+        return read(cid, options);
+      });
+    try {
+      const association = { schemaCid, appCid, argv: ["%"] };
+      await expect(
+        setSwarmAssociation(owner, url, association),
+      ).resolves.toEqual(association);
+      const nonApp = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        {},
+      );
+      await expect(
+        setSwarmAssociation(
+          owner,
+          url,
+          { ...association, appCid: nonApp },
+          true,
+        ),
+      ).rejects.toThrow("directly reference an App Bundle CID");
+      expect(await swarmAssociation(owner, url, schemaCid)).toEqual(
+        association,
+      );
+    } finally {
+      get.mockRestore();
+    }
+  });
+  it("uses coherent cached Meta and Names until forced refresh, and rejects legacy registries explicitly without dropping argv", async () => {
+    await joined();
+    const warm = await swarmHeader(member, url);
+    const original = warm.snapshot.names["ipab/template/node"]!.toString();
+    const replacement =
+      warm.snapshot.names["ipab/template/web-app"]!.toString();
+    const nextMeta = await jsonBundle(store, swarmMetaType, {
+      templatePath: "custom",
+      registryPath: "custom-registry",
+    });
+    await publish(owner, replacement, {
+      swarm: url,
+      name: "custom/node",
+      snapshot: true,
+    });
+    await publish(owner, nextMeta, {
+      swarm: url,
+      name: "ipab",
+      expect: warm.snapshot.names.ipab!.toString(),
+    });
+    expect(await resolveTemplateSelector(member, "node", url)).toBe(original);
+    member.forceRefresh = true;
+    expect(await resolveTemplateSelector(member, "node", url)).toBe(
+      replacement,
+    );
+    const latest = await swarmHeader(owner, url, true);
+    const schemaCid = (
+      await encodeSchema({ contentType: "application/json" })
+    ).cid.toString();
+    const stateCid = await writeSnapshot(store, {
+      ...latest.snapshot,
+      registrations: {
+        [schemaCid]: { appCid: CID.parse(original), argv: ["--cid", "%"] },
+      },
+    });
+    const data = dagCbor.encode({
+      v: 1,
+      state: CID.parse(stateCid),
+      previous: CID.parse(latest.head.root),
+    });
+    const rootCid = CID.createV1(dagCbor.code, await sha256.digest(data));
+    await store.put(rootCid, data);
+    await (
+      await pointer(owner, url)
+    ).write(rootCid.toString(), latest.head.cid, uniqueId());
+    owner.forceRefresh = true;
+    await expect(swarmRegistrations(owner, url)).rejects.toThrow(
+      "per-association argv is unsupported",
+    );
+    const plain = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { readable: true },
+    );
+    await publish(owner, plain, { swarm: url, name: "notes/legacy" });
+    expect(
+      (
+        await resolveReference(
+          owner,
+          formatNameReference(url, "notes/legacy"),
+          undefined,
+          (value) => value,
+        )
+      ).cid,
+    ).toBe(plain);
+  });
+  it("does not report a half-seeded creation as successful and resumes the exact persisted CAR after resources change", async () => {
+    const directory = credentials(owner);
+    const before = new Set(await readdir(directory));
+    ports.provide.mockRejectedValueOnce(new Error("seed upload interrupted"));
+    await expect(createSwarm(owner, { alias: "recover" })).rejects.toThrow(
+      "Swarm creation incomplete",
+    );
+    const name = (await readdir(directory)).find(
+      (name) => name.startsWith("creation-") && !before.has(name),
+    )!;
+    const record = await saved(owner, name);
+    const seed = object(record.seed, "seed");
+    expect(typeof seed.car).toBe("string");
+    const seeds = vi
+      .spyOn(templateSources, "seedTemplateSource")
+      .mockRejectedValue(new Error("new CLI resources unavailable"));
+    try {
+      const resumed = await createSwarm(owner, {
+        resume: name.slice("creation-".length, -".json".length),
+        alias: "recover",
+      });
+      expect(seeds).not.toHaveBeenCalled();
+      expect((await (await pointer(owner, resumed)).read()).root).toBe(
+        seed.root,
+      );
+      expect(
+        Object.keys((await swarmHeader(owner, resumed, true)).snapshot.names),
+      ).toHaveLength(5);
+    } finally {
+      seeds.mockRestore();
+    }
+  });
   it("rejects malformed templates and reports busy or unconfirmed registry writes without publishing a successful result", async () => {
     const schemaCid = (
       await encodeSchema({ contentType: "application/json" })
     ).cid.toString();
-    const appCid = await jsonBundle(
-      store,
-      { contentType: "application/json" },
-      {},
-    );
+    const appCid = await jsonBundle(store, appSchema, {
+      name: "Reader",
+      version: "1.0.0",
+      entry: "resources/app.cjs",
+    });
     const value = { schemaCid, appCid, argv: ["%"] };
     await expect(
       setSwarmAssociation(owner, url, { ...value, argv: ["--cid=%"] }),
-    ).rejects.toThrow('whole "%"');
+    ).rejects.toThrow("Custom per-association argv");
     fail = (request) =>
       request.method === "PUT"
         ? Response.json(
@@ -736,7 +992,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ports.start.mockClear();
     const header = await sharedSwarmStatus(owner, url);
     expect(header.config.name).toBe("Organization");
-    expect(header.snapshot).toEqual({ v: 2, names: {}, registrations: {} });
+    expect(Object.keys(header.snapshot.names).sort()).toEqual([
+      "ipab",
+      "ipab/template/bundle-viewer",
+      "ipab/template/check",
+      "ipab/template/node",
+      "ipab/template/web-app",
+    ]);
+    expect(header.snapshot.registrations).toBeUndefined();
     expect(fetcher).toHaveBeenCalledTimes(4);
     for (const [input, init] of fetcher.mock.calls) {
       const request = new Request(input, init);
@@ -1976,7 +2239,19 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       )!;
     const op = name.slice("creation-".length, -".json".length),
       record = await saved(owner, name);
-    expect(await createSwarm(owner, { resume: op })).toBe(url);
+    const originalHead = await (await pointer(owner, url)).read();
+    const seeds = vi
+      .spyOn(templateSources, "seedTemplateSource")
+      .mockRejectedValue(new Error("packaged resources changed"));
+    try {
+      expect(await createSwarm(owner, { resume: op })).toBe(url);
+      expect(seeds).not.toHaveBeenCalled();
+      expect((await (await pointer(owner, url)).read()).root).toBe(
+        originalHead.root,
+      );
+    } finally {
+      seeds.mockRestore();
+    }
     await replace(owner, { ...record, owner: uniqueId() }, name);
     await expect(createSwarm(owner, { resume: op })).rejects.toThrow(
       "another Owner",
@@ -2545,7 +2820,7 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     );
     await expect(
       publish(owner, plain, { swarm: url, name: "update", expect: plain }),
-    ).rejects.toThrow("Bundle type");
+    ).rejects.toThrow("Edit conflict");
     await expect(searchNames(owner, "", [])).rejects.toThrow("1..256");
   });
 });

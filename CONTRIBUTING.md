@@ -83,9 +83,12 @@ Builder 的各测试任务将 Skill 示例
 定向重新解析，再执行 `pnpm install --frozen-lockfile` 和 `pnpm check`。
 不要将设备专用 registry／代理地址写入共享锁文件。
 
-`pnpm build` 将 `templates/node` 与 `templates/web-app` 构建为
-`apps/cli/dist/builtins/template.{node,web-app}.car`，检查准确模板类型、CAR 完整性
+`pnpm build` 将 `templates/{node,web-app,check,bundle-viewer}` 构建为
+`apps/cli/dist/builtins/template.{node,web-app,check,bundle-viewer}.car`，检查准确模板类型、CAR 完整性
 和实际渲染；失败阻止 CLI 构建成功。CLI 交付清单包含这些 CAR，
+这些 CAR 仅用于新 Swarm 首个 HEAD 的初始化 seed，不提供 builtin
+pin 或运行时回退。
+创建 journal 保存准确 CAR 字节及 root；恢复不依赖后来安装的 CLI 资源。
 运行时不重建模板，也不读取仓库模板目录。Turbo 将模板源码纳入 CLI 构建缓存键，
 CLI 的 test 与 test-coverage 先构建自身以准备资源。
 
@@ -212,7 +215,7 @@ CAR 替换失败保护、Viewer 三种输入和跨账号发布仍在完整测试
 成员需要增加跨包测试输入时，在成员 `turbo.json` 继承根任务，
 用 Turbo 的 `--dry=json` 确认 `dependsOn`、`VITEST_MAX_WORKERS` 和
 `coverage/**` 没有丢失。Check Viewer 的完整测试还依赖仓库 Check 示例；
-CLI 构建保留两种内置模板和 Skill 源码，不读取 `apps/cli/test/`；
+CLI 构建保留四种 Swarm seed 模板和 Skill 源码，不读取 `apps/cli/test/`；
 只改 CLI 测试或夹具会使测试缓存失效，但不需要重建 CLI。
 CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageManager`。
 

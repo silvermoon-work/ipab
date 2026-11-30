@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { stringify } from "yaml";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import {
@@ -1027,6 +1027,8 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         "init",
         "cancelled",
         target,
+        "--template",
+        resolve("..", "..", "templates", "node"),
       ]);
       expect(response.code, response.err).toBe(exitCode);
       expect(response.out).toBe("");

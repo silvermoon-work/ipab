@@ -333,7 +333,8 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         names: CID;
         registrations: CID;
       }>(await store.block.get(state));
-      expect(firstState.v).toBe(3);
+      expect(firstState.v).toBe(4);
+      expect(Object.keys(firstState).sort()).toEqual(["names", "v"]);
       const registrationChanged = await writeSnapshot(store, {
         v: 2,
         names: { "apps/hello": target },
@@ -345,9 +346,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         await store.block.get(registrationChanged),
       );
       expect(secondState.names.equals(firstState.names)).toBe(true);
-      expect(secondState.registrations.equals(firstState.registrations)).toBe(
-        false,
-      );
+      expect(secondState.registrations).toBeDefined();
       const nameChanged = await writeSnapshot(store, {
         v: 2,
         names: { "apps/other": target },

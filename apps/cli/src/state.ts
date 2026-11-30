@@ -47,7 +47,7 @@ export interface SwarmProjection {
   epoch: number;
   membership: string;
 }
-const projectionVersion = 1;
+const projectionVersion = 2;
 export function swarmAlias(value: string): void {
   pinName(value);
 }

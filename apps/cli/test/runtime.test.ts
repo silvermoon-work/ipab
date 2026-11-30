@@ -470,7 +470,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       }
     });
 
-    it("open validates Content Bundle, expands whole tokens and uses saved exact association", async () => {
+    it("open validates Content Bundle, rejects custom argv and passes one CID using its saved exact association", async () => {
       const input = await content(work.store);
       const schema = await encodeSchema(input.definition);
       const root = await app(
@@ -486,9 +486,14 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         "--literal=%",
         "%",
       ]);
+      const unsupported = await cli(work.stateDir, ["open", input.root]);
+      expect(unsupported.code).toBe(1);
+      expect(unsupported.err).toContain("Custom per-association argv");
+      expect(state.runs()).toEqual([]);
+      lookup.mockResolvedValue(createAssociation(input.schema, root, ["%"]));
       const result = await cli(work.stateDir, ["open", "--log", input.root]);
       expect(result.code, result.err).toBe(0);
-      const actual = ["--cid", input.root, "--literal=%", input.root];
+      const actual = [input.root];
       expect(state.runs()[0]?.argv).toEqual(actual);
       expect(state.runs()[0]?.origin).toBe("open");
       const logs = await logFiles(work.stateDir, state.runs()[0]!.id);
@@ -538,7 +543,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         source,
         schemaCar([other.cid, supported.cid], [supported, other]),
       );
-      registration(input.schema, multi, ["--cid", "%"]);
+      registration(input.schema, multi, ["%"]);
       const opened = await cli(work.stateDir, ["open", "--log", input.root]);
       expect(opened.code, opened.err).toBe(0);
       const logs = await logFiles(
@@ -546,7 +551,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         state.runs().find((run) => run.appCid === multi)!.id,
       );
       expect(await readFile(logs.stdout!, "utf8")).toBe(
-        JSON.stringify(["--cid", input.root]),
+        JSON.stringify([input.root]),
       );
       const argv = ["--help", "--json", "--", "%", "--cid=unrelated"];
       state.resetConfig("swarm.default");
@@ -1026,7 +1031,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         schemaCar([schema.cid], [schema]),
       );
       await pinCid(state, root, work.store);
-      const lookup = registration(input.schema, root, ["%", "--cid=%"]);
+      const lookup = registration(input.schema, root, ["%"]);
       const explicit = await cli(work.stateDir, ["exec", root, "--help", "--"]);
       expect(explicit.code, explicit.err).toBe(0);
       expect(finishRead).toHaveBeenCalledTimes(1);
@@ -1035,7 +1040,6 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect(finishRead).toHaveBeenCalledTimes(2);
       expect(state.runs().find((run) => run.origin === "open")?.argv).toEqual([
         input.root,
-        "--cid=%",
       ]);
       lookup.mockResolvedValue(undefined);
       expect((await cli(work.stateDir, ["open", input.root])).err).toContain(
@@ -1148,7 +1152,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         .mockResolvedValue({
           schemaCid: input.schema,
           appCid: swarmApp,
-          argv: ["--cid", "%", "--cid=%"],
+          argv: ["%"],
         });
       state.db.exec(
         "CREATE TABLE registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -1177,7 +1181,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "local-first",
       );
       const opened = state.runs().find((run) => run.appCid === swarmApp);
-      expect(opened?.argv).toEqual(["--cid", input.root, "--cid=%"]);
+      expect(opened?.argv).toEqual([input.root]);
       lookup.mockResolvedValue(undefined);
       const missing = await cli(work.stateDir, ["open", input.root]);
       expect(missing.code).toBe(1);

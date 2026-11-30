@@ -117,6 +117,13 @@ ipab open CONTENT_CID --swarm work
 
 `exec` 将 App 引用之后的参数原样传给 App。`open` 使用已保存的准确类型到
 App 的关联，要求 App 声明支持该类型；不是自动选择应用。
+关联是所选 Swarm 的准确类型 Meta Name `ipab` 声明的 registryPath 下的
+普通 Name，直接指向 App CID。Open 固定只传一个内容 CID 参数；
+旧自定义 argv 不支持，需要其他参数请用 `exec`。
+`init` 的短模板选择器（默认 node）同样通过 Meta.templatePath 解析；
+新建 Swarm 首个 HEAD 包含全部默认模板，包内模板不提供 builtin fallback。
+显式目录／CAR／可用 CID 仍可离线初始化。升级不自动改写已有 Swarm；
+缺失／无效 Meta 或旧共享注册表会明确报错，须显式迁移。
 `register` 仅操作 Swarm；省略显式 `--swarm` 时使用保存的默认 Swarm，
 未选择则报错，需传入 `--swarm` 或执行
 `ipab swarm use`。显式指定时操作对应 Swarm，

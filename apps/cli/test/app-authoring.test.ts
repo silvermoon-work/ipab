@@ -18,7 +18,11 @@ import type { CID } from "multiformats/cid";
 import { encodeSchema, openBundle, parseData } from "@ipab/bundle";
 import { stringify } from "yaml";
 import { readSupportedSchemas } from "../src/supported-schemas.js";
-import { buildApp, initApp, prepareApp } from "../src/app-authoring.js";
+import {
+  buildApp,
+  initApp as initFromTemplate,
+  prepareApp,
+} from "../src/app-authoring.js";
 import { appSchema, appSchemaCid } from "../src/space.js";
 import { appDescription, schemaAlias } from "../src/app-definition.js";
 import { object } from "../src/errors.js";
@@ -30,6 +34,9 @@ import { message } from "../src/errors.js";
 import { templateSchema } from "../src/template-definition.js";
 
 const require = createRequire(import.meta.url);
+const nodeTemplate = resolve("..", "..", "templates", "node");
+const initApp: typeof initFromTemplate = (name, directory, options = {}) =>
+  initFromTemplate(name, directory, { template: nodeTemplate, ...options });
 const appData = {
   name: "Untitled App",
   version: "0.0.0",
@@ -262,6 +269,8 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       "init",
       "hello",
       project,
+      "--template",
+      nodeTemplate,
     ]);
     expect(response.code, response.err).toBe(0);
     expect(result(response.out)).toMatchObject({
@@ -320,6 +329,8 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         "--json",
         "init",
         "default-app",
+        "--template",
+        nodeTemplate,
       ],
       { cwd: work.root },
     );
@@ -329,7 +340,11 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     expect(await initApp("hello", project).catch(String)).toContain(
       "not empty",
     );
-    expect(await initApp("Bad Name", project).catch(String)).toContain("npm");
+    const literalName = join(work.root, "literal-name");
+    await initApp("Literal Name", literalName);
+    expect(
+      JSON.parse(await readFile(join(literalName, "package.json"), "utf8")),
+    ).toHaveProperty("name", "Literal Name");
     const missing = await cli(work.stateDir, ["build", project]);
     expect(missing.code).toBe(1);
     expect(missing.err).toContain("Legacy App build configuration");
@@ -358,7 +373,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     ).toBe(0);
     expect(await readdir(work.root)).not.toContain("hello");
   });
-  it("registers the exact builtin identity offline without treating it as an executable App", async () => {
+  it("resolves the exact builtin type offline but requires a Swarm for registration and never executes the type", async () => {
     const registered = await cli(work.stateDir, [
       "--json",
       "--store-gateway",
@@ -368,12 +383,9 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       "builtin:node-app.v1",
       appSchemaCid.toString(),
     ]);
-    expect(registered.code, registered.err).toBe(0);
-    expect(result(registered.out).schemaCid).toBe(appSchemaCid.toString());
-    expect(
-      (await cli(work.stateDir, ["register", "remove", "builtin:node-app.v1"]))
-        .code,
-    ).toBe(0);
+    expect(registered.code).toBe(1);
+    expect(registered.err).toContain("Register requires a selected Swarm");
+    expect(schemaAlias("builtin:node-app.v1")).toBe(appSchemaCid.toString());
     expect(schemaAlias(appSchemaCid.toString())).toBe(appSchemaCid.toString());
     expect(() => schemaAlias("builtin:unknown")).toThrow("Unknown builtin");
     expect(
@@ -529,7 +541,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     ])
       await expect(bundle.readFile(path)).rejects.toThrow();
   }, 60_000);
-  it("executes a built App before and after renaming its independent pin", async () => {
+  it("executes a built App by exact CID before and after releasing its independent pin", async () => {
     await initApp("hello", project);
     await projectTools(project);
     const response = await projectToolBuild(work.stateDir, project);
@@ -537,29 +549,26 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     const storeConfig = join(work.root, "store.json");
     expect(work.store.pins()).toEqual([]);
     const cid = String(result(response.out).cid);
-    const pinned = await cli(work.stateDir, ["pin", "add", "reader", cid]);
+    const pinned = await cli(work.stateDir, ["pin", cid]);
     expect(pinned.code, pinned.err).toBe(0);
     const executed = await subprocess(
-      ["--state-dir", work.stateDir, "exec", "reader"],
+      ["--state-dir", work.stateDir, "exec", cid],
       storeConfig,
     );
     expect(executed.code, executed.stderr).toBe(0);
     expect(executed.stdout.toString().trim()).toBe("Hello from your IPAB App.");
-    expect(
-      (await cli(work.stateDir, ["pin", "rename", "reader", "my-reader"])).code,
-    ).toBe(0);
+    expect((await cli(work.stateDir, ["unpin", cid])).code).toBe(0);
     const again = await subprocess(
-      ["--state-dir", work.stateDir, "exec", "my-reader"],
+      ["--state-dir", work.stateDir, "exec", cid],
       storeConfig,
     );
     expect(again.code, again.stderr).toBe(0);
     expect(again.stdout.toString().trim()).toBe("Hello from your IPAB App.");
     const state = new State(work.stateDir);
+    expect(state.runs()).toHaveLength(2);
     expect(state.runs().every((run) => run.appCid === cid)).toBe(true);
+    expect(state.contentPins()).toEqual([]);
     state.close();
-    expect(
-      (await cli(work.stateDir, ["pin", "delete", "my-reader"])).code,
-    ).toBe(0);
   }, 60_000);
   it(
     "rebuilds deterministic CARs from cwd and preserves outputs after typecheck failure",
@@ -995,7 +1004,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     expect(
       (await cli(work.stateDir, ["init", "unknown", "--template", "unknown"]))
         .err,
-    ).toContain("Unknown template");
+    ).toContain("require a selected Swarm");
     const legacy = join(work.root, "legacy-template");
     await mkdir(legacy);
     await writeFile(
@@ -1124,7 +1133,8 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     { tags: ["release-e2e"], timeout: 120_000 },
     async () => {
       const initialized = await initApp("web-demo", project, {
-        template: "web-app",
+        template: resolve("..", "..", "templates", "web-app"),
+        parameters: ["webAppDependency=workspace:*"],
       });
       expect(initialized.templateCid).toMatch(/^bafy/);
       await projectTools(project);
@@ -1144,7 +1154,13 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         JSON.parse(await readFile(pkgPath, "utf8")) as unknown,
         "package",
       );
-      expect(pkg.packageManager).toBeUndefined();
+      const workspace = object(
+        JSON.parse(
+          await readFile(resolve("..", "..", "package.json"), "utf8"),
+        ) as unknown,
+        "workspace",
+      );
+      expect(pkg.packageManager).toBe(workspace.packageManager);
       const scripts = object(pkg.scripts, "scripts");
       await writeFile(
         pkgPath,

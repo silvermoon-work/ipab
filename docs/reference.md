@@ -86,7 +86,7 @@ CID 占位符应替换为真实的 CID：
 ```sh
 ipab pin <app-cid>
 ipab exec <app-cid> --cid <content-cid>
-ipab register set <schema-cid> <app-cid> --swarm work -- --cid %
+ipab register set <schema-cid> <app-cid> --swarm work
 ipab open <content-cid> --swarm work
 ipab --json history list --status succeeded
 ipab history remove --status failed --until 2026-11-01T00:00:00Z --yes
@@ -133,8 +133,8 @@ folder=$(ipab get <skill-bundle-cid>) &&
 用户 Store，也不联网获取内置内容：
 
 ```sh
-ipab get builtin:template.node --output node-template
-ipab get builtin:template.web-app
+ipab get builtin:skill.ipab
+ipab get ipab://work/ipab/template/node --output node-template
 ```
 
 ### 本机命令与上游 Gateway
@@ -165,12 +165,8 @@ ipab config get store.gateway
 从上游获取，校验后原子落盘。输出、pin、统计与 GC 不访问上游管理接口，
 不上传 block、不启动 daemon。pin 完整获取 DAG 后可离线使用；
 未 pin 的缓存经本地 GC 删除后，重新获取仍需要可用上游。
-PowerShell 调用 `ipab` 时，argv 模板分隔符应写成引号包裹的 `'--'`，
-避免 PowerShell 吞掉它：
-
-```powershell
-ipab register set <schema-cid> <app-cid> '--' '--cid' '%'
-```
+Open 固定将内容 CID 作为唯一参数。旧关联 argv／`-- TEMPLATE...` 明确报错；
+需要其他参数时使用 `ipab exec APP_CID ARGS`，不能静默丢弃旧模板。
 
 - 全局 `--state-dir PATH`、`--store-gateway URL`、`--json` 必须在子命令之前。
   `--json` 适用于管理／开发命令的结果元数据，不能包装 exec/open 的应用 stdout。
@@ -181,7 +177,8 @@ ipab register set <schema-cid> <app-cid> '--' '--cid' '%'
 - `open CONTENT`
   校验存储完整性、路径、纯类型定义和入口数据，从 `.bundle.yaml` 引用的类型文件
   计算准确类型 CID，使用保存的
-  Schema → App + argv 关联。没有 `--app` 或临时模板覆盖，也不自动选择应用。
+  Meta.registryPath 下准确 Schema CID → App CID 的 Names 映射。
+  没有 `--app` 或临时模板覆盖，也不自动选择应用。
   只查询所选 Swarm 注册表，不查询本机 User 关联。
   目标 URI 的 Swarm 优先于 `--swarm` 和保存的默认 Swarm；裸 CID／pin 使用
   后两者，没有所选 Swarm 时明确报错，需传入 `--swarm URL_OR_ALIAS` 或执行
@@ -191,8 +188,8 @@ ipab register set <schema-cid> <app-cid> '--' '--cid' '%'
   启动子进程前还要求所选 App 的 supportedSchemas CAR roots 包含输入的准确
   类型 CID；省略声明意味着不支持任何 open 类型，不是通配符。关联本身不证明支持。
   不匹配须重建 App 并显式更新 pin/register，或使用普通 `exec`；不会成功回退。
-  `register set` 省略模板保存 `["%"]`；显式模板必须包含整个参数 `%`，
-  只替换整个参数，不展开 shell 字符串。其他资源与子 Bundle 不接受宿主的业务校验，
+  Open 固定仅传一个内容 CID 参数，不接受自定义关联 argv。
+  其他资源与子 Bundle 不接受宿主的业务校验，
   引用格式、依赖读取与验证由 App 自行处理。
 - `register set` 的 Schema 必须是 CIDv1/DAG-CBOR/SHA-256 block CID；
   也接受离线内置类型 alias
@@ -227,15 +224,15 @@ ipab register set <schema-cid> <app-cid> '--' '--cid' '%'
   stdout 的 JSON 不受影响。停止使用该数据库的 CLI 后，通过 SQLite 工具只读查询
   `SELECT schema_cid, value FROM legacy_user_registrations ORDER BY schema_cid;`。
   审查旧 App CID、argv 及共享权限后，显式运行
-  `ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS -- TEMPLATE...`，
+  `ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS`，
   仅发布需要成为 Swarm 公共消费语义的条目；归档仍保留。若两个表同时存在，
   CLI 拒绝迁移，需备份并手动处理表名冲突，不会合并或覆盖用户数据。
 
-- 用户短名由具名 Bundle pin 提供；内置模板也以只读 built-in pin
-  出现在 `pin list` 中，用户不能占用、删除或改名；其离线解析能力不变。
+- Swarm Names 是唯一可修改命名权威；模板是 Swarm 普通 Bundle，
+  不再有本机短名或 builtin 模板 pin。
   `register list/set/remove` 保存解析后的准确 CID。改变已有关联需要
   `--replace`；
-  相同值幂等成功。pin 改名／删除不影响关联或历史保存的准确 CID。
+  相同值幂等成功。pin 的释放不影响关联或历史保存的准确 CID。
 - 根及分组无参数显示帮助；所有节点支持 `-h/--help`。缺少叶子参数退出 2，
   不交互补参。管理操作成功 0、操作失败 1、语法失败 2；应用非零退出码保留。
 - 帮助按命令分层：根及分组只提供导航，不展示示例；叶子命令只展示自身的参数、
@@ -289,7 +286,7 @@ ipab pin list
 ipab pin show ipab://work/apps/reader
 ipab unpin ipab://work/apps/reader
 ipab unpin APP_CID
-ipab pin show builtin:template.web-app
+ipab pin show builtin:skill.ipab
 ```
 
 `pin REF` 获取、校验完整 Bundle 并建立本机持久保留，不执行 App。
@@ -329,7 +326,7 @@ pin 仍须独立管理。
 旧 User 注册表也继续原样保存在 `legacy_user_registrations`。
 
 安装包的
-`builtin:template.node`、`builtin:template.web-app`、`builtin:skill.ipab`
+`builtin:skill.ipab`
 仍是明确只读离线 Bundle 引用，list/show 另标记 `builtin: true`；
 不是可修改本机别名，也不虚构用户 Store owner。
 
@@ -337,7 +334,7 @@ pin 仍须独立管理。
 
 ```sh
 ipab --swarm work publish apps/reader app.car
-ipab --swarm work publish apps/reader NEXT_APP_CID --expect OLD_ARTIFACT_CID
+ipab --swarm work publish apps/reader NEXT_APP_CID --expect OLD_APP_CID
 ipab --swarm work publish notes/readme ./README.md
 ipab --swarm work publish source/project ./project
 ```
@@ -355,7 +352,8 @@ SOURCE 接受准确 Bundle CID、自足单根 CAR、普通文件或目录。
 
 发布先建立等价 `pin CONTENT_CID`
 的本机保护，再确认私网 Kubo 提供内容，最后提交 HEAD。
-普通 stdout 仍返回共享 target CID（默认是 Artifact），JSON 另含 `contentCid`，
+普通 stdout 返回共享 target CID，App／Meta Bundle 为直接内容 CID，
+其他普通内容默认是 Artifact；JSON 另含 `contentCid`，
 stderr 明示实际受保护 payload CID 及相应 unpin 命令；两者不可混淆。
 `unpin CONTENT_CID` 只解除普通 CID pin owner，不能保证发布内容可被 GC。
 默认 Artifact 的 value／previous 是字符串 CID，不是递归 DAG 链接；
@@ -367,7 +365,9 @@ stderr 明示实际受保护 payload CID 及相应 unpin 命令；两者不可�
 这些 owner 不由普通 unpin 移除；目前没有释放 publication 历史的 CLI。
 因此 snapshot 发布后 unpin 的实际作用仅为释放普通 CID pin 及其本机登记，
 不是撤销发布、释放所有历史保护或解除 Kubo 的可用性 pin。
-默认创建 Artifact；occupied Name 必须显式 `--expect EXACT_OLD_ARTIFACT_CID`，
+App／Meta 类型直接写入 Names；其他普通内容默认创建 Artifact。
+occupied Name 必须显式
+`--expect EXACT_OLD_CID`（实际 target，Artifact 或直接 Bundle CID），
 同名冲突返回 exit 3，不自动选择替换基线。`--snapshot` 仅初始命名普通内容，
 不支持覆盖。发布成功后相关 Name 订阅同步；同步失败会报告非零和 stale，
 即使 HEAD 已经提交，也不能把订阅失败误报成 HEAD 未提交。
@@ -396,9 +396,9 @@ pnpm run build --no-import
 ipab bundle import .\dist\app.car
 ```
 
-`init NAME [DIR]` 默认创建普通 private TypeScript npm package；内置 Node／Web
-App
-模板要求 NAME 为不带 scope 的小写 npm 包名，通用模板不施加 npm 包名规则。
+`init NAME [DIR]` 默认创建普通 private TypeScript npm package；所有 Template
+Bundle 均使用自身声明的参数规则，不再有内置模板专用的 npm 包名校验。
+生成需要安装的 Node／Web App 项目时，应自行选择合法 npm 包名。
 省略 DIR 时创建 NAME 目录。目标必须不存在或为空，没有覆盖
 源码的 force 选项。默认 Node 模板生成 `package.json`、严格
 `tsconfig.json`、`src/main.ts`、
@@ -421,18 +421,20 @@ App
 
 ```powershell
 ipab init hello
-ipab init my-web-app --template web-app
+ipab init my-web-app --template web-app --param webAppDependency=0.1.0-rc.2
 ipab init custom-app --template .\my-template
 ipab init custom-app --template .\template.car --param description="My project"
-ipab init custom-app --template my-template-pin --param enabled=true
+ipab init custom-app --template ipab://work/templates/custom --param enabled=true
 ```
 
-模板是 **Content Bundle 数据**，不是可执行 App Bundle。`node` 是离线内置默认
-Template Bundle；Node 与 Web App 模板在 CLI 构建时生成经过校验的 CAR，
-随 CLI 包交付，运行时直接读取，不依赖仓库源码或安装 hooks。
-本地合法 Bundle 目录、自足单根 CAR、准确内容 CID 和只读 builtin 引用
-使用同一完整类型与渲染契约。只有 CID／pin 来源读取当前 Store；本地目录、CAR
-及默认模板完全离线。init 从不执行 hooks、安装依赖、构建、运行 App 或自动 pin。
+模板是 **Content Bundle 数据**，不是可执行 App Bundle。`node` 是默认短选择器，
+通过所选 Swarm 的准确类型 Meta Name `ipab` 声明的 templatePath 解析。
+创建 Swarm 的首个 HEAD 包含全部四个仓库默认模板，包内 CAR 仅用于初始化，
+不是运行时 builtin lookup 或 fallback。目录、自足单根 CAR、可用准确 CID
+无需 Swarm；IPAB URI 沿用显式域优先规则。
+缺失／无效 Meta 对依赖操作报错，升级不自动改写已有 Swarm。
+准确 Meta 类型与安全迁移见 [Swarm Meta](swarm-meta.md)。
+init 从不执行 hooks、安装依赖、构建、运行 App 或自动 pin。
 成功 JSON 的 `templateCid` 是所选模板的准确内容 CID，kind 为 `project-init`。
 不返回生成内容的 `schemaCid`：通用模板的输出不一定是 App 或 Bundle。
 未固化目录由同一确定性 Builder 计算身份，不写 CAR 或 Store。
@@ -497,14 +499,12 @@ date 及任意自定义 JavaScript filter 不支持。未带后缀的普通文�
 模板源码分别位于 [templates/node](../templates/node) 和
 [templates/web-app](../templates/web-app)。`web-app` 是真实 Liquid Template
 Bundle，包含 Vite + 原生 TypeScript 前端、自包含 Node 后端和
-`ipab.yaml`。`node`／`web-app` 是对应 built-in 模板 pin 的 Init 简写。
-内置 pin、快捷名与目录／CAR／CID 使用相同校验及展开协议，
+`ipab.yaml`。`node`／`web-app` 是所选 Swarm 模板前缀下的普通 Names。
+短选择器与目录／CAR／CID 使用相同校验及展开协议，
 `templateCid` 报告准确内容身份。
-内置 Web 模板默认引用 CLI 所安装 `@ipab/web-app` 的准确版本，本轮继续使用
-已发布的 `0.1.0-rc.1`，生成项目可直接从 registry 安装。
-不再自动写入设备专用的绝对 `file:` 路径。本地开发或未发布时须显式使用
-`--param webAppDependency=file:...`。目录／CAR／CID 分发必须明确提供
-`webAppDependency` 参数，内置快捷名也允许覆盖该参数。
+Web App 模板的所有来源均须显式提供 `webAppDependency`，例如已发布
+`0.1.0-rc.2` 或本地开发时的 `file:...`，不隐式引用 CLI 所安装版本。
+Check／Bundle Viewer 的私有 SDK 参数也须显式提供本地依赖路径。
 
 ```powershell
 ipab init dashboard --template web-app `

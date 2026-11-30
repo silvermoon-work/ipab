@@ -51,7 +51,7 @@ import {
 } from "./identity.js";
 import { nodeError } from "./authoring.js";
 import { swarmUrl as canonicalSwarmUrl } from "./config.js";
-import { bundleJson, provideContent } from "./content-provider.js";
+import { bundleJson, contentCar, provideContent } from "./content-provider.js";
 import {
   failedPin,
   pinCid,
@@ -97,6 +97,12 @@ import {
   type ListenMode,
 } from "./kubo.js";
 import { memberPeers } from "./kubo-peering.js";
+import { seedTemplateNames, seedTemplateSource } from "./template-source.js";
+import {
+  parseSwarmMeta,
+  swarmMetaType,
+  swarmMetaSchema,
+} from "./swarm-meta.js";
 
 export interface Member {
   memberId?: string;
@@ -1236,12 +1242,26 @@ export async function writeSnapshot(
     return cid;
   };
   const names = await put(snapshot.names);
-  const registrations = await put(snapshot.registrations ?? {});
-  return (await put({ v: 3, names, registrations })).toString();
+  if (Object.keys(snapshot.registrations ?? {}).length) {
+    const registrations = await put(snapshot.registrations);
+    return (await put({ v: 3, names, registrations })).toString();
+  }
+  return (await put({ v: 4, names })).toString();
 }
 async function readState(store: IpfsStore, cid: CID): Promise<Snapshot> {
   const data = await store.block.get(cid.toString());
   const root = object(dagCbor.decode(data), "State");
+  if (root.v === 4) {
+    const names = CID.asCID(root.names);
+    if (!names || Object.keys(root).sort().join() !== "names,v")
+      throw new HostError("Invalid State Names root.");
+    return decodeSnapshot(
+      dagCbor.encode({
+        v: 2,
+        names: dagCbor.decode(await store.block.get(names.toString())),
+      }),
+    );
+  }
   if (root.v !== 3) return decodeSnapshot(data);
   const names = CID.asCID(root.names),
     registrations = CID.asCID(root.registrations);
@@ -1582,9 +1602,7 @@ function projectHeader(
     membership: JSON.stringify({ owner: record.owner, member }),
   };
   withState(context, (state) => {
-    state.projectSwarm(binding, header.snapshot.names, () =>
-      snapshotAssociations(header.snapshot),
-    );
+    state.projectSwarm(binding, header.snapshot.names, () => []);
   });
   header.projection = binding;
 }
@@ -1719,6 +1737,7 @@ interface Creation {
   profileId?: string;
   configId?: string;
   config?: Organization;
+  seed?: { root: string; car: string; roots: string[] };
 }
 export async function createSwarm(
   context: SwarmContext,
@@ -1782,6 +1801,44 @@ export async function createSwarm(
     const save = () => writePrivate(dir, `creation-${op}.json`, record);
     const api = client(context, service, identity);
     try {
+      if (!record.seed) {
+        if (record.headId)
+          throw new HostError(
+            "Legacy creation has an unseeded HEAD. Preserve this recovery record and explicitly migrate the Swarm; it cannot complete as a newly seeded Swarm.",
+          );
+        const names: Record<string, CID> = {};
+        for (const selector of seedTemplateNames) {
+          const template = await seedTemplateSource(selector);
+          for (const [cid, data] of template.blocks)
+            await context.store.put(CID.parse(cid), data);
+          names[`ipab/template/${selector}`] = CID.parse(template.cid);
+        }
+        names.ipab = CID.parse(
+          await jsonBundle(context.store, swarmMetaType, {
+            templatePath: "ipab/template",
+            registryPath: "ipab/registry",
+          }),
+        );
+        const root = await publication(
+          context.store,
+          await writeSnapshot(context.store, { v: 2, names }),
+        );
+        const roots = await frozenPublicationClosure(context.store, root);
+        record.seed = {
+          root,
+          roots,
+          car: Buffer.from(await contentCar(context.store, roots)).toString(
+            "base64",
+          ),
+        };
+        await save();
+      }
+      const seedBytes = Buffer.from(record.seed.car, "base64");
+      const seed = await CarBlockIterator.fromIterable(
+        streamChunks(new Blob([seedBytes]).stream()),
+      );
+      for await (const block of seed)
+        await context.store.put(block.cid, block.bytes);
       if (!record.scopeId) {
         record.scopeId = (await api.createScope(`${op}.scope`)).id;
         await save();
@@ -1792,12 +1849,12 @@ export async function createSwarm(
         context.listen,
       );
       if (!record.headId) {
-        const root = await publication(
-          context.store,
-          await writeSnapshot(context.store, { v: 2, names: {} }),
-        );
         record.headId = (
-          await api.create(record.scopeId, { root }, `${op}.head`)
+          await api.create(
+            record.scopeId,
+            { root: record.seed.root },
+            `${op}.head`,
+          )
         ).id;
         await save();
       }
@@ -1879,7 +1936,7 @@ export async function createSwarm(
       const head = await api.read(record.scopeId, record.headId);
       await provideContent(
         context.store,
-        [headValue(head).root],
+        [...new Set([headValue(head).root, ...record.seed.roots])],
         context.node!.api,
         context.fetch,
         context.node!.auth,
@@ -3043,23 +3100,95 @@ export async function searchNames(
   }
   return { matches, swarms: searched };
 }
-function snapshotAssociations(snapshot: Snapshot): Association[] {
-  return Object.entries(snapshot.registrations ?? {})
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([schemaCid, item]) => ({
-      schemaCid,
-      appCid: item.appCid.toString(),
-      argv: [...item.argv],
-    }));
+function assertNamesRegistry(snapshot: Snapshot): void {
+  if (Object.keys(snapshot.registrations ?? {}).length)
+    throw new HostError(
+      "Legacy shared registrations are inactive; per-association argv is unsupported and has not been dropped or migrated. Create a new seeded Swarm and explicitly register intended Apps there. Old Swarm content and history remain readable.",
+    );
+}
+export async function swarmMeta(
+  context: SwarmContext,
+  header: Pick<SwarmHeader, "snapshot">,
+) {
+  const cid = header.snapshot.names.ipab;
+  if (!cid)
+    throw new HostError(
+      'Swarm Meta Name "ipab" is missing. Create a new seeded Swarm or explicitly publish a typed Swarm Meta Bundle; existing Swarms are never automatically upgraded.',
+    );
+  try {
+    return parseSwarmMeta(
+      await typedJson(context.store, cid.toString(), swarmMetaType),
+    );
+  } catch (cause) {
+    throw new HostError(
+      `Invalid Swarm Meta at Name "ipab": ${message(cause)}. Publish a valid typed Meta Bundle explicitly; no builtin or legacy fallback is used.`,
+    );
+  }
+}
+export async function resolveTemplateSelector(
+  context: SwarmContext,
+  selector: string,
+  configUrl: string,
+): Promise<string> {
+  formalName(selector);
+  const warm = await localHeader(context, configUrl);
+  if (warm && !warm.header.localSourceReady)
+    await lazyPrivateSource(
+      context,
+      configUrl,
+      warm.account,
+      warm.header.config,
+    );
+  let header = warm?.header ?? (await swarmHeader(context, configUrl));
+  if (
+    !Object.hasOwn(header.snapshot.names, "ipab") &&
+    header.source === "cache"
+  )
+    header = await swarmHeader(context, configUrl, true);
+  for (let attempt = 0; ; attempt++) {
+    const meta = await swarmMeta(context, header);
+    const name = formalName(`${meta.templatePath}/${selector}`);
+    const target = header.snapshot.names[name];
+    if (target) return artifactValue(context.store, target.toString());
+    if (attempt || header.source !== "cache")
+      throw new HostError(
+        `Template Name "${name}" was not found after refreshing HEAD.`,
+      );
+    header = await swarmHeader(context, configUrl, true);
+  }
+}
+async function registryAssociations(
+  context: SwarmContext,
+  header: SwarmHeader,
+): Promise<Association[]> {
+  assertNamesRegistry(header.snapshot);
+  const meta = await swarmMeta(context, header);
+  const prefix = `${meta.registryPath}/`;
+  const result: Association[] = [];
+  for (const [name, cid] of Object.entries(header.snapshot.names)) {
+    if (!name.startsWith(prefix)) continue;
+    const schemaCid = name.slice(prefix.length);
+    if (exactCid(schemaCid, true) !== schemaCid)
+      throw new HostError(
+        `Registry Name "${name}" must end in an exact canonical type CID.`,
+      );
+    result.push(createAssociation(schemaCid, cid.toString(), ["%"]));
+  }
+  return result.sort((left, right) =>
+    left.schemaCid.localeCompare(right.schemaCid),
+  );
 }
 export async function swarmRegistrations(
   context: SwarmContext,
   configUrl: string,
 ): Promise<Association[]> {
-  const header = await swarmHeader(context, configUrl);
-  return withState(context, (state) =>
-    state.projectedSwarmRegistrations(headerProjection(header)),
-  );
+  let header = await swarmHeader(context, configUrl);
+  if (
+    !Object.hasOwn(header.snapshot.names, "ipab") &&
+    header.source === "cache"
+  )
+    header = await swarmHeader(context, configUrl, true);
+  return registryAssociations(context, header);
 }
 export async function swarmAssociation(
   context: SwarmContext,
@@ -3067,27 +3196,58 @@ export async function swarmAssociation(
   schemaCid: string,
   mode: "active" | "local-first" = "active",
 ): Promise<Association | undefined> {
-  let header =
-    (mode === "local-first"
-      ? (await localHeader(context, configUrl))?.header
-      : undefined) ?? (await swarmHeader(context, configUrl));
-  let association = withState(
-    context,
-    (state) =>
-      state.projectedSwarmRegistrations(headerProjection(header), schemaCid)[0],
+  const warm =
+    mode === "local-first" ? await localHeader(context, configUrl) : undefined;
+  if (warm && !warm.header.localSourceReady)
+    await lazyPrivateSource(
+      context,
+      configUrl,
+      warm.account,
+      warm.header.config,
+    );
+  let header = warm?.header ?? (await swarmHeader(context, configUrl));
+  if (
+    !Object.hasOwn(header.snapshot.names, "ipab") &&
+    header.source === "cache"
+  )
+    header = await swarmHeader(context, configUrl, true);
+  let association = (await registryAssociations(context, header)).find(
+    (item) => item.schemaCid === schemaCid,
   );
   if (!association && header.source === "cache") {
     header = await swarmHeader(context, configUrl, true);
-    association = withState(
-      context,
-      (state) =>
-        state.projectedSwarmRegistrations(
-          headerProjection(header),
-          schemaCid,
-        )[0],
+    association = (await registryAssociations(context, header)).find(
+      (item) => item.schemaCid === schemaCid,
     );
   }
   return association;
+}
+async function prepareNamesPublication(
+  context: SwarmContext,
+  configUrl: string,
+  previousRoot: string,
+  current: Snapshot,
+  names: Record<string, CID>,
+  roots: Iterable<string>,
+  retainedRoots?: Iterable<string>,
+) {
+  const next = await publication(
+    context.store,
+    await writeSnapshot(context.store, { ...current, names }),
+    previousRoot,
+  );
+  await provideContent(
+    context.store,
+    [next, ...roots],
+    context.node!.api,
+    context.fetch,
+    context.node!.auth,
+    retainedRoots ? [next, ...retainedRoots] : undefined,
+  );
+  withState(context, (state) => {
+    state.invalidateSwarmHeader(configUrl);
+  });
+  return next;
 }
 async function editSwarmAssociation(
   context: SwarmContext,
@@ -3097,53 +3257,45 @@ async function editSwarmAssociation(
   replace: boolean,
 ): Promise<void> {
   const head = await pointer(context, configUrl);
+  if (association) {
+    const app = await openBundle(CID.parse(association.appCid), {
+      resolveCid: (cid) => context.store.block.get(cid.toString()),
+    });
+    if (app.schemaKey !== appSchemaCid.toString())
+      throw new HostError(
+        "Registry Names must directly reference an App Bundle CID, not an Artifact or another content type.",
+      );
+  }
   const roots = association
     ? await dependencies(context.store, association.appCid)
     : new Set<string>();
   for (let attempt = 0; attempt < 8; attempt++) {
     const currentHead = await head.read();
     const current = await readSnapshot(context.store, currentHead.root);
-    const old = snapshotAssociations(current).find(
-      (item) => item.schemaCid === schemaCid,
-    );
+    assertNamesRegistry(current);
+    const meta = await swarmMeta(context, { snapshot: current });
+    const name = formalName(`${meta.registryPath}/${schemaCid}`);
+    const oldCid = current.names[name]?.toString();
     if (association) {
-      if (
-        old &&
-        old.appCid === association.appCid &&
-        JSON.stringify(old.argv) === JSON.stringify(association.argv)
-      )
-        return;
-      if (old && !replace)
-        throw new HostError(
-          "Schema has another association; use --replace before --.",
-        );
-    } else if (!old) {
+      if (oldCid === association.appCid) return;
+      if (oldCid && !replace)
+        throw new HostError("Schema has another association; use --replace.");
+    } else if (!oldCid) {
       throw new HostError(
         "No association exists for this Schema. Run ipab register list --swarm URL_OR_ALIAS.",
       );
     }
-    const registrations = { ...current.registrations };
-    if (association)
-      registrations[schemaCid] = {
-        appCid: CID.parse(association.appCid),
-        argv: association.argv,
-      };
-    else delete registrations[schemaCid];
-    const next = await publication(
-      context.store,
-      await writeSnapshot(context.store, { ...current, registrations }),
+    const names = { ...current.names };
+    if (association) names[name] = CID.parse(association.appCid);
+    else delete names[name];
+    const next = await prepareNamesPublication(
+      context,
+      configUrl,
       currentHead.root,
+      current,
+      names,
+      roots,
     );
-    await provideContent(
-      context.store,
-      [next, ...roots],
-      context.node!.api,
-      context.fetch,
-      context.node!.auth,
-    );
-    withState(context, (state) => {
-      state.invalidateSwarmHeader(configUrl);
-    });
     try {
       await head.write(next, currentHead.cid, uniqueId());
       return;
@@ -3168,6 +3320,10 @@ export async function setSwarmAssociation(
   value: Association,
   replace = false,
 ): Promise<Association> {
+  if (value.argv.length !== 1 || value.argv[0] !== "%")
+    throw new HostError(
+      'Custom per-association argv is unsupported. Apps opened through the registry receive only the content CID (whole "%" argument); adapt the App or use ipab exec APP_CID ARGS.',
+    );
   const association = createAssociation(
     value.schemaCid,
     value.appCid,
@@ -3279,15 +3435,20 @@ export async function publish(
   const expected = options.expect
     ? CID.parse(options.expect).toV1().toString()
     : undefined;
-  if (expected)
-    parseArtifact(await typedJson(context.store, expected, artifactType));
-  const candidate = options.snapshot
-    ? content
-    : await jsonBundle(context.store, artifactType, {
-        value: content,
-        ...(expected ? { previous: expected } : {}),
-        timestamp: new Date().toISOString(),
-      });
+  const contentBundle = await openBundle(CID.parse(content), {
+    resolveCid: (cid) => context.store.block.get(cid.toString()),
+  });
+  const direct =
+    contentBundle.schemaKey === appSchemaCid.toString() ||
+    contentBundle.schemaKey === swarmMetaSchema.cid.toString();
+  const candidate =
+    options.snapshot || direct
+      ? content
+      : await jsonBundle(context.store, artifactType, {
+          value: content,
+          ...(expected ? { previous: expected } : {}),
+          timestamp: new Date().toISOString(),
+        });
   roots.add(candidate);
   if (expected)
     for (const root of await dependencies(context.store, expected))
@@ -3301,30 +3462,20 @@ export async function publish(
         : undefined) !== expected
     )
       throw new HostError(
-        `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_ARTIFACT_CID; inspect the current Name before retrying.`,
+        `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_CID (the old Artifact CID when applicable); inspect the current Name before retrying.`,
         3,
         "EDIT_CONFLICT",
         "publication",
       );
-    const next = await publication(
-      context.store,
-      await writeSnapshot(context.store, {
-        ...current,
-        names: { ...current.names, [name]: CID.parse(candidate) },
-      }),
+    const next = await prepareNamesPublication(
+      context,
+      options.swarm,
       currentHead.root,
+      current,
+      { ...current.names, [name]: CID.parse(candidate) },
+      roots,
+      expected ? await dependencies(context.store, expected) : [],
     );
-    await provideContent(
-      context.store,
-      [next, ...roots],
-      context.node!.api,
-      context.fetch,
-      context.node!.auth,
-      [next, ...(expected ? await dependencies(context.store, expected) : [])],
-    );
-    withState(context, (state) => {
-      state.invalidateSwarmHeader(options.swarm!);
-    });
     try {
       await head.write(next, currentHead.cid, uniqueId());
     } catch (cause) {

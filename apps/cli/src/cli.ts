@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline/promises";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
 import { ContentBundleError } from "@ipab/bundle";
 import { randomUUID } from "node:crypto";
@@ -33,7 +33,12 @@ import {
   type Association,
   type RunRecord,
 } from "./state.js";
-import { buildBundle, inspectBundle, importBundle } from "./authoring.js";
+import {
+  buildBundle,
+  inspectBundle,
+  importBundle,
+  nodeError,
+} from "./authoring.js";
 import { initApp } from "./app-authoring.js";
 import { assembleBundle } from "./assembly.js";
 import { getBundle } from "./get.js";
@@ -69,6 +74,7 @@ import {
   swarmAssociation,
   setSwarmAssociation,
   removeSwarmAssociation,
+  resolveTemplateSelector,
   type SwarmContext,
 } from "./swarm.js";
 import { schemaAlias } from "./app-definition.js";
@@ -155,7 +161,7 @@ const commands: Record<string, string> = {
   "swarm use": "swarm use URL_OR_ALIAS",
   "swarm remove": "swarm remove URL_OR_ALIAS",
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
-  publish: "publish NAME SOURCE [--expect OLD_ARTIFACT_CID | --snapshot]",
+  publish: "publish NAME SOURCE [--expect OLD_CID | --snapshot]",
   get: "get REF [--raw] [--force | --no-force] [-o DIRECTORY]",
   search: "search QUERY [--all | --current] [--force | --no-force]",
   init: "init NAME [DIR] [OPTIONS]",
@@ -171,7 +177,7 @@ const commands: Record<string, string> = {
   "pin show": "pin show REF",
   "register list": "register list [--swarm URL_OR_ALIAS]...",
   "register set":
-    "register set SCHEMA APP [--swarm URL_OR_ALIAS]... [--replace] [-- TEMPLATE...]",
+    "register set SCHEMA APP [--swarm URL_OR_ALIAS]... [--replace]",
   "register remove": "register remove SCHEMA [--swarm URL_OR_ALIAS]...",
   "config get": "config get [KEY]",
   "config set":
@@ -413,18 +419,18 @@ const commandHelp: Record<
   publish: {
     summary: "Protect content locally and publish a shared Swarm Name",
     options: [
-      "--expect CID  Exact old Artifact node, required for iteration.",
+      "--expect CID  Exact old Name target CID, required for iteration.",
       "--snapshot  Name ordinary content without an Artifact; initial only.",
     ],
     examples: [
       "ipab --swarm work publish apps/hello app.car",
-      "ipab publish apps/hello APP_CID --expect OLD_ARTIFACT_CID",
+      "ipab publish apps/hello APP_CID --expect OLD_APP_CID",
       "ipab publish notes/readme ./README.md",
     ],
     notes: [
       "SOURCE is an exact Bundle CID, CAR, regular file or directory. No compiler, hooks, install or App execution.",
       "Directories require .bundle.yaml/type, or a package.json source snapshot. Standalone .json/.yaml/.yml/.md/.txt entries get a standard Bundle; other file types require explicit metadata.",
-      "Occupied Names require --expect EXACT_OLD_ARTIFACT_CID. Published payloads are local CID pins; unpin CID releases that current protection, not legitimate history holders.",
+      "App and Meta Bundles publish direct CID links; other content uses Artifact records. Occupied Names require --expect EXACT_OLD_CID (the old Artifact CID when applicable). Published payloads are local CID pins; unpin CID releases that protection, not history holders.",
       "Different-name CAS contention is rebased; same-name edits conflict (exit 3).",
       "Kubo pin confirmation precedes HEAD; it does not prove a remote device is online.",
     ],
@@ -471,16 +477,21 @@ const commandHelp: Record<
     summary: "Create files from a Template Bundle (default: Node App project)",
     arguments: ["NAME  Project name; DIR defaults to NAME (new/empty only)."],
     options: [
-      "--template TEMPLATE  node (default), web-app, directory, CAR, CID or pin.",
+      "--template TEMPLATE  Swarm selector (default: node), directory, CAR, exact CID or IPAB URI.",
+      "--force / --no-force  Refresh Swarm HEAD now / allow its valid cached snapshot.",
       "--param KEY=VALUE    Template parameter; repeatable. Strings are literal;",
       "                     other parameter types use JSON.",
     ],
     examples: [
       "ipab init hello",
-      "ipab init dashboard --template web-app",
+      "ipab init dashboard --template web-app --param webAppDependency=0.1.0-rc.2",
       "ipab init hello --param description=Demo",
     ],
-    notes: ["Does not install dependencies or execute template code."],
+    notes: [
+      "Short selectors resolve through the selected Swarm's typed Meta Name ipab; no builtin fallback.",
+      "Explicit directory, CAR and available exact CID work offline without a Swarm.",
+      "Does not install dependencies or execute template code.",
+    ],
   },
   build: {
     summary: "Assemble any Bundle using ipab.build.yaml (no compilation)",
@@ -628,7 +639,7 @@ const commandHelp: Record<
   },
   "pin show": {
     summary: "Show saved retention and following status",
-    examples: ["ipab pin show APP_CID", "ipab pin show builtin:template.node"],
+    examples: ["ipab pin show APP_CID", "ipab pin show builtin:skill.ipab"],
     notes: [
       "Reads local metadata; built-in pins do not claim user Store retention.",
     ],
@@ -649,19 +660,18 @@ const commandHelp: Record<
     arguments: [
       "SCHEMA    Exact type CID or builtin:node-app.v1.",
       "APP       App CID or Swarm IPAB URI; the exact CID is saved.",
-      "TEMPLATE  App argv after --; must contain a whole argument % (default: %).",
     ],
     options: [
       "--replace  Allow changing an existing association.",
       "--swarm URL_OR_ALIAS  Write this Swarm registry; repeat for multiple Swarms.",
     ],
     examples: [
-      "ipab register set SCHEMA_CID reader",
-      "ipab register set SCHEMA_CID reader '--' '--cid' '%'",
+      "ipab register set SCHEMA_CID APP_CID",
       "ipab register set SCHEMA_CID ipab:///apps/reader --swarm work --swarm team",
     ],
     notes: [
-      "Replaces only the whole % argument with the content CID; no shell expansion.",
+      "Writes the Name META.registryPath/TYPE_CID directly to the App CID. Open passes only the content CID.",
+      "Custom per-association argv is unsupported; adapt the App or use ipab exec APP_CID ARGS.",
       "Does not verify App type support; open checks it before execution.",
       "Without explicit --swarm, writes the saved default Swarm. Swarm writes require HEAD write access.",
       "Multiple Swarms commit sequentially, not atomically; failures report completed targets.",
@@ -1124,8 +1134,10 @@ export function parse(argv: readonly string[]): Parsed {
           ? ["replace", "no-import"]
           : result.path === "publish"
             ? ["snapshot"]
-            : result.path === "get"
-              ? ["raw", "force", "no-force"]
+            : result.path === "get" || result.path === "init"
+              ? result.path === "init"
+                ? ["force", "no-force"]
+                : ["raw", "force", "no-force"]
               : result.path === "search"
                 ? ["all", "current", "force", "no-force"]
                 : result.path === "swarm approve"
@@ -1300,11 +1312,10 @@ export function parse(argv: readonly string[]): Parsed {
     );
   if (result.positional.length < minimum || result.positional.length > maximum)
     syntax(`Invalid arguments.\n${help(result.path)}`);
-  if (
-    result.template &&
-    (!result.template.length || !result.template.includes("%"))
-  )
-    syntax('Argument template must contain a whole "%" token.');
+  if (result.template)
+    syntax(
+      'Custom per-association argv is unsupported. Remove "-- TEMPLATE..."; open passes only the content CID. Adapt the App or use ipab exec APP_CID ARGS.',
+    );
   if (result.path === "history remove") {
     const selected = values.some((value) =>
       Object.hasOwn(result.options, value),
@@ -1512,7 +1523,7 @@ async function performCli(
     if (parsed.path === "open" || parsed.path.startsWith("register ")) {
       if (state.legacyRegistrationCount)
         io.err(
-          `Legacy User registrations are inactive. ${state.legacyRegistrationCount} entries are preserved in legacy_user_registrations in the state database under ${state.directory}; nothing was uploaded or deleted. Review the archived values and explicitly run ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS [-- TEMPLATE...] to publish only intended associations.`,
+          `Legacy User registrations are inactive. ${state.legacyRegistrationCount} entries are preserved in legacy_user_registrations in the state database under ${state.directory}; nothing was uploaded or deleted. Custom per-association argv is unsupported. Review the archived values and explicitly run ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS to publish only intended associations.`,
         );
     }
     if (state.legacyPinCount)
@@ -2128,7 +2139,10 @@ async function performCli(
               options.signal?.throwIfAborted();
               const builtin = builtins.blocks.get(cid.toV1().toString());
               if (builtin) return builtin.slice();
-              return (await getStore()).block.get(cid.toString(), options);
+              return (store ?? (await getStore())).block.get(
+                cid.toString(),
+                options,
+              );
             },
           };
           const builtinSource = first ? state.pin(first) : undefined;
@@ -2136,6 +2150,66 @@ async function performCli(
             builtinSource?.builtin && builtinSource.metadata?.kind === "bundle"
               ? builtinSource.cid
               : first;
+          let selectedTemplate: string | undefined;
+          if (parsed.path === "init") {
+            const selector =
+              typeof parsed.options.template === "string"
+                ? parsed.options.template
+                : "node";
+            selectedTemplate = selector;
+            if (parseNameReference(selector)) {
+              await getStore();
+              const context = swarmContext();
+              readContext = context;
+              selectedTemplate = (
+                await resolveReference(
+                  context,
+                  selector,
+                  selectedSwarm,
+                  (reference) => state!.resolve(reference),
+                  false,
+                  "local-first",
+                )
+              ).cid;
+              store = context.store;
+            } else {
+              let explicit = false;
+              try {
+                CID.parse(selector);
+                explicit = true;
+              } catch {
+                /* Not a CID. */
+              }
+              explicit ||= selector.toLowerCase().endsWith(".car");
+              if (!explicit) {
+                try {
+                  await lstat(selector);
+                  explicit = true;
+                } catch (cause) {
+                  if (
+                    !nodeError(cause, "ENOENT") &&
+                    !nodeError(cause, "ENOTDIR")
+                  )
+                    throw cause;
+                }
+              }
+              if (!explicit && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(selector)) {
+                if (!selectedSwarm)
+                  throw new HostError(
+                    "Template selectors require a selected Swarm. Use --swarm or swarm use, or supply an explicit Bundle directory, CAR, exact CID or IPAB URI.",
+                  );
+                await getStore();
+                const context = swarmContext();
+                readContext = context;
+                selectedTemplate = await resolveTemplateSelector(
+                  context,
+                  selector,
+                  selectedSwarm,
+                );
+                store = context.store;
+              }
+            }
+          }
           if (parsed.path === "bundle build" || parsed.path === "build")
             io.err(
               parsed.path === "build"
@@ -2148,15 +2222,7 @@ async function performCli(
             parsed.path === "init"
               ? await initApp(first!, second, {
                   ...request,
-                  ...(typeof parsed.options.template === "string"
-                    ? {
-                        template: state.pin(parsed.options.template)?.builtin
-                          ? parsed.options.template
-                          : state.pin(parsed.options.template)
-                            ? state.resolve(parsed.options.template)
-                            : parsed.options.template,
-                      }
-                    : {}),
+                  ...(selectedTemplate ? { template: selectedTemplate } : {}),
                   ...(parsed.parameters
                     ? { parameters: parsed.parameters }
                     : {}),
@@ -2574,9 +2640,11 @@ async function performCli(
                 `No App registered for Schema ${schema} in Swarm ${registrySwarm}. Use ipab register set ${schema} APP_CID --swarm ${registrySwarm} or ipab exec.`,
               );
             appCid = association.appCid;
-            appArgv = association.argv.map((argument) =>
-              argument === "%" ? root : argument,
-            );
+            if (association.argv.length !== 1 || association.argv[0] !== "%")
+              throw new HostError(
+                "Custom per-association argv is unsupported; adapt the App to accept only the content CID or use ipab exec APP_CID ARGS.",
+              );
+            appArgv = [root];
             // execute owns the App/input context before this validation owner's eventual release.
             const result = await execute(
               state,

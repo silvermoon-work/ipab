@@ -381,7 +381,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(partial.err).toContain("Retry");
   });
 
-  it("uses the saved default registry and targets explicit Swarms once each without consuming argv flags", async () => {
+  it("uses the saved default registry and targets explicit Swarms once each, rejecting custom argv before writes", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
     const second =
@@ -394,7 +394,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const value = {
       schemaCid: schema,
       appCid: another,
-      argv: ["%", "--swarm", "app-value"],
+      argv: ["%"],
     };
     const set = vi
       .spyOn(swarmModule, "setSwarmAssociation")
@@ -438,6 +438,19 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     set.mockClear();
     list.mockClear();
     remove.mockClear();
+    const custom = await cli(work.stateDir, [
+      "register",
+      "set",
+      schema,
+      another,
+      "--",
+      "%",
+      "--swarm",
+      "app-value",
+    ]);
+    expect(custom.code).toBe(2);
+    expect(custom.err).toContain("Custom per-association argv");
+    expect(set).not.toHaveBeenCalled();
     const shared = await cli(work.stateDir, [
       "--json",
       "--swarm",
@@ -450,8 +463,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "team",
       "--swarm",
       first,
-      "--",
-      ...value.argv,
     ]);
     expect(shared.code, shared.err).toBe(0);
     expect(JSON.parse(shared.out)).toEqual({
@@ -1769,11 +1780,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(existsSync(work.stateDir)).toBe(false);
   });
 
-  it("exec tail is wholly opaque, register separator differs", () => {
+  it("exec tail is wholly opaque, register custom argv is rejected", () => {
     expect(
       parse(["exec", another, "--help", "--cid", "--", "--json"]).positional,
     ).toEqual([another, "--help", "--cid", "--", "--json"]);
-    expect(
+    expect(() =>
       parse([
         "register",
         "set",
@@ -1783,8 +1794,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         "--",
         "--replace",
         "%",
-      ]).template,
-    ).toEqual(["--replace", "%"]);
+      ]),
+    ).toThrow("Custom per-association argv");
     expect(() => help("unknown")).toThrow("Unknown command");
   });
 
@@ -1854,7 +1865,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   it("builtin pins stay offline, are visible and cannot be changed", async () => {
     const listed = await cli(work.stateDir, ["pin", "list"]);
     expect(listed.code).toBe(0);
-    expect(listed.out).toContain("builtin:template.node");
+    expect(listed.out).toContain("builtin:skill.ipab");
+    expect(listed.out).not.toContain("builtin:template.");
     expect(listed.out).not.toContain(appBuiltinAlias);
     expect(listed.out).toContain("read-only");
     const configured = new State(work.stateDir);
@@ -1896,7 +1908,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const shown = await cli(work.stateDir, [
       "pin",
       "show",
-      "builtin:template.node",
+      "builtin:skill.ipab",
     ]);
     expect(shown.code).toBe(0);
     expect(shown.out).toContain('"builtin": true');

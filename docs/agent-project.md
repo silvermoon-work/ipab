@@ -2,6 +2,29 @@
 
 ## Scope
 
+2026-11-30 Meta／模板／Registry 重设计优先于下文旧内置模板和双索引记录：
+固定 Name `ipab` 直接指向准确类型 Swarm Meta Bundle，JSON 仅声明当前域普通
+Name 前缀 templatePath、registryPath，初值 ipab/template、ipab/registry。
+Names 是扁平路径，ipab 不阻挡 ipab/template/node；禁止外域 URI 与递归 Meta。
+新建首个 HEAD 包含 Meta 和 node/web-app/check/bundle-viewer 全部模板；
+持久 creation journal 在分配远程 HEAD 前保存自足 seed CAR／root，重试不随
+CLI 资源改变，完整保留与提供成功才返回。包内模板 CAR 仅是创建 seed，
+不再有 builtin:template.* pin、运行时快捷分支或离线默认 fallback；
+builtin:skill.ipab 保留。Init 短选择器（缺省 node）按选定 Swarm Meta 解析，
+目录／CAR／可用准确 CID 离线可用，显式 IPAB URI 沿用 resolver。
+所有模板只使用声明参数，Web App dependency 不再由 CLI 隐式注入。
+Registry 只有 `${registryPath}/${exactTypeCid}` 到 App CID 的直接 Names 映射；
+register 是同一 Names CAS publication 的便利读写，Open 同一验证快照读 Meta
+与映射，准确 supportedSchemas 验证后固定仅传内容 CID，拒绝旧自定义 argv。
+App／Meta 的普通 publish 写直接 link，其他发布保持 Artifact；
+--expect 可核对旧直接 CID 或 Artifact CID，--snapshot 仍初始-only。
+新 Names-only State v4；旧 v2/v3 内容与完整历史可读，非空旧共享 registrations
+只原样保留恢复，绝不作为索引回退，并明确阻止依赖 registry 的操作；
+安全迁移为明确新建 Swarm、审查并重登记预期关联，不转换／覆盖旧数据。
+普通读写不依赖 Meta；已有 Names-only Swarm 可显式发布准确 Meta／模板。
+SQLite 仍投影验证后的 Names，旧注册投影不作为解析权威。
+完整准确类型、路径限制、迁移策略见 [Swarm Meta](swarm-meta.md)。
+
 2026-11-30 Search 默认仅检索当前 Swarm（显式 `--swarm` > 保存的默认值），
 无选择时明确报错，不自动扩大范围；`--all` 才搜索所有已登记 Swarm，
 与 `--swarm`／`--current` 互斥。`--current` 保留为默认范围的显式写法。
@@ -349,7 +372,8 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   不查询本机关联或其他 Swarm，已登记关联失败绝不回退。
   旧本机 registrations 表原样改名为 legacy_user_registrations 并提示归档位置，
   不自动上传／删除、不作为活动关联；用户审查后显式 register set 到目标 Swarm。
-  注册表保存准确 App CID + argv，关联不证明声明。Names 发布和成员移除保留
+  注册表是 Meta.registryPath 下到准确 App CID 的 Names 映射，固定内容 CID argv，
+  不接受自定义关联 argv，关联不证明声明。Names 发布和成员移除保留
   共享注册表及其 App/source 历史依赖闭包。
   新 App 纯类型 CID 为 bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm，
   builtin 指向新身份，不静默接受旧身份；须重建并显式更新 pin/register。
@@ -392,11 +416,10 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   入口必须为有效 UTF-8 Node CJS，只解析不执行，不将 ESM 原文冒充 CJS；
   Bundle 仍只有 resources/app.cjs 一个 Node 运行入口，资源从明确选中的产物路径收集。
   流错误、诊断抛错或取消须停止本次钩子进程树并等待关闭，失败不替换旧 CAR。
-  模板源码位于 templates/node 与 templates/web-app，CLI 构建时输出经过准确类型、
-  完整性和渲染校验的 dist/builtins/template.{node,web-app}.car，随 CLI 包交付；
-  运行时只读 CAR，不重建或读取仓库模板源码，不执行安装 hooks。
-  内置 Web 快捷名默认提供所安装框架包的准确版本；本地未发布开发须显式覆盖
-  webAppDependency=file:...，目录／CAR／CID 使用时始终显式提供参数。
+  模板源码位于 templates/{node,web-app,check,bundle-viewer}，CLI 构建输出经过准确类型、
+  完整性和渲染校验的四种 seed CAR，随包交付，仅用于新建 Swarm 首个 HEAD；
+  运行时从 Swarm 读取普通模板，不重建或读取仓库源码，不执行安装 hooks。
+  Web App 的全部来源始终显式提供 webAppDependency，私有 SDK 模板也显式提供依赖。
   Vite 只在项目构建期执行。
   框架提供宿主页／opaque iframe、显式方法及事件；不是 Node 安全沙箱，
   服务就绪后默认打开系统浏览器，openBrowser:false 关闭；
@@ -406,8 +429,9 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   用 encodeSchema 编码，离线类型 alias builtin:project-template.v1 对应
   bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u；
   入口由 manifest.entry 指定，数据固定 version:1/root:project/render.suffix:.liquid。
-  默认 node 是离线预构建 CAR Bundle；init 的 --template 接受同类型本地目录、
-  自足单根 CAR、准确 CID 或只读 builtin 引用，templateCid 返回准确内容身份。
+  默认 node 通过所选 Swarm
+  Meta.templatePath 解析；init 的 --template 接受同类型本地目录、
+  自足单根 CAR、准确 CID 或 IPAB URI，templateCid 返回准确内容身份。
   project/ 是输出布局，LiquidJS 渲染 .liquid 后去后缀，其他文件原字节复制，
   包括 binary/dotfiles；不做 HTML autoescape，json filter 负责 JSON 引号。
   name 为 init NAME 提供的 required string，description 为 string/default:""；
@@ -420,7 +444,7 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 - pin／publish 行为以本页 2026-11-30 内容命名／保留重设计和
   [命令参考](reference.md#pin-与共享名称) 为准。旧本机 names 不再生效；
   活动 CID／Name 订阅与原样归档 records 的 owner 都必须跳过临时执行／历史恢复。
-  安装包的 builtin:template.node、builtin:template.web-app、builtin:skill.ipab
+  安装包的 builtin:skill.ipab
   继续计算／校验准确 Bundle CID，提供离线 block 源，不伪造用户 Store owner；
   独立内置类型 block 不伪装成 pin。
 - history list 使用逐条记录显示完整 CID，argv 仅 join 空格后转义控制字符，

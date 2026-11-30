@@ -291,6 +291,22 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 仅为恢复保留，不再参与 Open。迁移与完整 Meta 类型见
 [Swarm Meta](docs/swarm-meta.md)。
 
+通过独立命令管理当前 Swarm 的模板：
+
+```sh
+ipab --swarm work templates list
+ipab --swarm work templates show node --force
+ipab --swarm work templates set team/node ./template.car
+ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
+```
+
+`set` 支持准确 Template CID、自足 CAR 或显式 manifest 目录，不执行构建／hooks。
+替换已有模板须 `--expect` 准确旧 Name target
+CID（有 Artifact 包装时用包装 CID）。
+`remove` 只移除 Name，不 unpin、不 GC、不删内容或历史。只选一个 Swarm，
+全局 `--swarm`／`--json` 放在命令前，省略目标时用保存的默认值，无回退。
+路径由同一验证快照的 Meta `templatePath` 决定；嵌套模板名受完整 Name 限制。
+
 新 State 使用 Names-only v4，并通过
 Config 成员目录与 Owner 管理的 Member Variables 支持 256 位成员（含 Owner）；
 成员本人可写的 Profile 保持独立。Variable HTTP 正文直接返回 value，

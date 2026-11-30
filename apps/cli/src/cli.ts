@@ -75,6 +75,10 @@ import {
   setSwarmAssociation,
   removeSwarmAssociation,
   resolveTemplateSelector,
+  templateName,
+  swarmTemplates,
+  setSwarmTemplate,
+  removeSwarmTemplate,
   type SwarmContext,
 } from "./swarm.js";
 import { schemaAlias } from "./app-definition.js";
@@ -179,6 +183,10 @@ const commands: Record<string, string> = {
   "register set":
     "register set SCHEMA APP [--swarm URL_OR_ALIAS]... [--replace]",
   "register remove": "register remove SCHEMA [--swarm URL_OR_ALIAS]...",
+  "templates list": "templates list [--force | --no-force]",
+  "templates show": "templates show NAME [--force | --no-force]",
+  "templates set": "templates set NAME SOURCE [--expect OLD_TARGET_CID]",
+  "templates remove": "templates remove NAME --expect OLD_TARGET_CID",
   "config get": "config get [KEY]",
   "config set":
     "config set KEY VALUE\n       ipab config set pointers.apiKey - < protected-key-file",
@@ -195,6 +203,7 @@ const groups: Record<string, string> = {
   bundle: "Create, inspect and import content bundles",
   pin: "Retain an exact CID or follow a shared Swarm Name",
   register: "Associate content types with Apps",
+  templates: "Manage Template Bundles in the selected Swarm",
   config: "Manage local configuration",
   store: "Query local storage and collect unreferenced blocks",
   history: "View and remove execution history",
@@ -209,6 +218,60 @@ const commandHelp: Record<
     notes?: string[];
   }
 > = {
+  "templates list": {
+    summary: "List templates under the selected Swarm Meta templatePath",
+    options: [
+      "--force / --no-force  Refresh HEAD now / allow a valid cached snapshot.",
+    ],
+    examples: [
+      "ipab --swarm work templates list",
+      "ipab --json templates list",
+    ],
+    notes: [
+      "Uses only global --swarm (once, before the command), otherwise the saved default. No builtin or other Swarm fallback.",
+    ],
+  },
+  "templates show": {
+    summary: "Show one template, its exact targets and declared parameters",
+    arguments: [
+      "NAME  Safe relative template Name; nested names are supported.",
+    ],
+    options: [
+      "--force / --no-force  Refresh HEAD now / allow a valid cached snapshot.",
+    ],
+    examples: ["ipab --swarm work templates show node"],
+  },
+  "templates set": {
+    summary:
+      "Publish one validated Template Bundle with exact Name conflict checks",
+    arguments: [
+      "NAME  Safe relative template Name.",
+      "SOURCE  Exact Template CID, self-contained CAR or explicit manifest directory; no URI, build or hooks.",
+    ],
+    options: [
+      "--expect OLD_TARGET_CID  Required to replace an occupied Name; use its exact target CID, including an Artifact wrapper.",
+    ],
+    examples: [
+      "ipab --swarm work templates set team/node ./template.car",
+      "ipab templates set node TEMPLATE_CID --expect OLD_TARGET_CID",
+    ],
+    notes: [
+      "Publishes an ordinary Artifact and preserves publication history and content retention.",
+    ],
+  },
+  "templates remove": {
+    summary: "Remove only one template Name, without deleting content",
+    arguments: ["NAME  Safe relative template Name."],
+    options: [
+      "--expect OLD_TARGET_CID  Required exact current Name target CID.",
+    ],
+    examples: [
+      "ipab --swarm work templates remove team/node --expect OLD_TARGET_CID",
+    ],
+    notes: [
+      "Missing Names are errors. Does not unpin, GC or delete content or history.",
+    ],
+  },
   profile: {
     summary: "Read or update your account-wide public name and description",
     examples: [
@@ -791,6 +854,7 @@ Manage:
   pin       ${groups.pin}
   unpin     ${commandHelp.unpin!.summary}
   register  ${groups.register}
+  templates ${groups.templates}
   config    ${groups.config}
   store     ${groups.store}
   history   ${groups.history}
@@ -1042,6 +1106,8 @@ export function parse(argv: readonly string[]): Parsed {
     } else syntax(`Unknown global option "${flag}".`);
   }
   const group = tokens.shift() ?? "";
+  if (group === "templates" && swarms.length > 1)
+    syntax("Templates accepts only one global --swarm, before the command.");
   const result: Parsed = {
     flags,
     path: group,
@@ -1089,6 +1155,7 @@ export function parse(argv: readonly string[]): Parsed {
         "bundle",
         "pin",
         "register",
+        "templates",
         "config",
         "history",
         "store",
@@ -1134,10 +1201,14 @@ export function parse(argv: readonly string[]): Parsed {
           ? ["replace", "no-import"]
           : result.path === "publish"
             ? ["snapshot"]
-            : result.path === "get" || result.path === "init"
+            : ["get", "init", "templates list", "templates show"].includes(
+                  result.path,
+                )
               ? result.path === "init"
                 ? ["force", "no-force"]
-                : ["raw", "force", "no-force"]
+                : result.path === "get"
+                  ? ["raw", "force", "no-force"]
+                  : ["force", "no-force"]
               : result.path === "search"
                 ? ["all", "current", "force", "no-force"]
                 : result.path === "swarm approve"
@@ -1168,7 +1239,9 @@ export function parse(argv: readonly string[]): Parsed {
                 ? ["name", "description"]
                 : result.path === "swarm approve"
                   ? []
-                  : result.path === "publish"
+                  : ["publish", "templates set", "templates remove"].includes(
+                        result.path,
+                      )
                     ? ["expect"]
                     : result.path === "get"
                       ? ["output"]
@@ -1282,6 +1355,10 @@ export function parse(argv: readonly string[]): Parsed {
     "register list": [0, 0],
     "register set": [2, 2],
     "register remove": [1, 1],
+    "templates list": [0, 0],
+    "templates show": [1, 1],
+    "templates set": [2, 2],
+    "templates remove": [1, 1],
     "config get": [0, 1],
     "config set": [2, 2],
     "config reset": [1, 1],
@@ -1347,6 +1424,13 @@ export function parse(argv: readonly string[]): Parsed {
       syntax(
         "--snapshot is initial-only and cannot be combined with --expect.",
       );
+  }
+  if (result.path.startsWith("templates ")) {
+    if (result.positional[0] !== undefined) templateName(result.positional[0]);
+    if (typeof result.options.expect === "string")
+      exactCid(result.options.expect);
+    if (result.path === "templates remove" && !result.options.expect)
+      syntax("templates remove requires --expect OLD_TARGET_CID.");
   }
   if (result.path.startsWith("config ") && result.positional[0]) {
     if (
@@ -1530,6 +1614,80 @@ async function performCli(
       io.err(
         `Legacy local pin names are inactive: ${state.legacyPinCount} records are preserved in legacy_named_pins under ${state.directory}. Retention and original Store owners are unchanged; inspect ipab pin list and release intended archived holders with ipab unpin EXACT_CID.`,
       );
+    if (parsed.path.startsWith("templates ")) {
+      const configUrl = requireSwarm();
+      store = new IpfsStore(await storeConfiguration(value("store.gateway")));
+      const context = swarmContext();
+      const expected =
+        typeof parsed.options.expect === "string"
+          ? parsed.options.expect
+          : undefined;
+      try {
+        if (parsed.path === "templates list") {
+          const items = await swarmTemplates(context, configUrl);
+          const alias = state
+            .swarms()
+            .find((swarm) => swarm.cid === configUrl)?.alias;
+          emit(
+            { items },
+            `Swarm: ${alias ? printable(alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nTemplates: ${items.length}\n\n${table(
+              ["NAME", "TITLE", "TARGET CID", "TEMPLATE CID"],
+              items.map((item) => [
+                item.selector,
+                item.title,
+                item.targetCid,
+                item.templateCid,
+              ]),
+              "No templates registered in this Swarm.\nAdd a template: ipab templates set NAME SOURCE",
+            )}`,
+          );
+        } else if (parsed.path === "templates show") {
+          const item = (await swarmTemplates(context, configUrl, first))[0]!;
+          emit(
+            item,
+            [
+              `${printable(item.title)}${item.description ? ` — ${printable(item.description)}` : ""}`,
+              `Name: ${item.name}`,
+              `Reference: ${item.reference}`,
+              `Swarm: ${item.swarm}`,
+              `Meta CID: ${item.metaCid}`,
+              `Template path: ${item.templatePath}`,
+              `Target CID: ${item.targetCid}`,
+              `Template CID: ${item.templateCid}`,
+              `Type CID: ${item.typeCid}`,
+              `Definition: ${JSON.stringify(item.definition, null, 2)}`,
+              `Parameters: ${JSON.stringify(item.parameters, null, 2)}`,
+            ].join("\n"),
+          );
+        } else if (parsed.path === "templates set") {
+          const item = await setSwarmTemplate(
+            context,
+            configUrl,
+            first!,
+            second!,
+            expected,
+          );
+          emit(
+            item,
+            `${item.reference} → ${item.targetCid} (Template ${item.templateCid})`,
+          );
+        } else {
+          const item = await removeSwarmTemplate(
+            context,
+            configUrl,
+            first!,
+            expected!,
+          );
+          emit(
+            { removed: item },
+            `Removed ${item.reference}; content and history are retained.`,
+          );
+        }
+      } finally {
+        await context.finishRead?.();
+      }
+      return 0;
+    }
     if (parsed.path.startsWith("register ")) {
       const references = parsed.registrySwarms?.length
         ? parsed.registrySwarms

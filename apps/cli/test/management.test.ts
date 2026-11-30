@@ -381,6 +381,117 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(partial.err).toContain("Retry");
   });
 
+  it("selects only the saved or explicit template Swarm and emits consistent item metadata", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const second =
+      "https://pointer.example/v1/3333333333333333/4444444444444444";
+    const list = vi.spyOn(swarmModule, "swarmTemplates");
+    const missing = await cli(work.stateDir, ["templates", "list"]);
+    expect(missing.code).not.toBe(0);
+    expect(missing.err).toContain("Select a Swarm");
+    expect(list).not.toHaveBeenCalled();
+    const state = new State(work.stateDir);
+    state.registerSwarm(first, "work");
+    state.registerSwarm(second, "team");
+    state.setConfig("swarm.default", second);
+    state.close();
+    const item = {
+      swarm: second,
+      templatePath: "custom/templates",
+      metaCid: another,
+      name: "custom/templates/team/node",
+      selector: "team/node",
+      reference: swarmModule.formatNameReference(
+        second,
+        "custom/templates/team/node",
+      ),
+      targetCid: another,
+      templateCid: another,
+      typeCid: another,
+      title: "Test Template",
+      description: "Template metadata",
+      definition: {
+        version: 1 as const,
+        root: "project" as const,
+        render: { suffix: ".liquid" as const },
+        parameters: {},
+      },
+      parameters: {},
+    };
+    list.mockResolvedValue([item]);
+    const result = await cli(work.stateDir, [
+      "--json",
+      "templates",
+      "list",
+      "--no-force",
+    ]);
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toEqual({ items: [item] });
+    expect(list).toHaveBeenLastCalledWith(
+      expect.objectContaining({ forceRefresh: false }),
+      second,
+    );
+    const text = await cli(work.stateDir, ["templates", "list"]);
+    expect(text.code, text.err).toBe(0);
+    for (const value of ["Swarm: team", second, "Templates: 1", item.selector])
+      expect(text.out).toContain(value);
+    list.mockResolvedValueOnce([]);
+    const empty = await cli(work.stateDir, ["templates", "list"]);
+    expect(empty.code, empty.err).toBe(0);
+    expect(empty.out).toContain("Templates: 0");
+    expect(empty.out).toContain("ipab templates set NAME SOURCE");
+    const shown = await cli(work.stateDir, [
+      "--swarm",
+      "work",
+      "templates",
+      "show",
+      "team/node",
+      "--force",
+    ]);
+    expect(shown.code, shown.err).toBe(0);
+    expect(list).toHaveBeenLastCalledWith(
+      expect.objectContaining({ forceRefresh: true }),
+      first,
+      "team/node",
+    );
+    for (const text of [
+      item.title,
+      item.description,
+      item.name,
+      "Parameters:",
+      "Definition:",
+    ])
+      expect(shown.out).toContain(text);
+    const removed = {
+      swarm: second,
+      templatePath: item.templatePath,
+      metaCid: item.metaCid,
+      selector: item.selector,
+      name: item.name,
+      reference: item.reference,
+      targetCid: item.targetCid,
+    };
+    const remove = vi
+      .spyOn(swarmModule, "removeSwarmTemplate")
+      .mockResolvedValue(removed);
+    const removal = await cli(work.stateDir, [
+      "--json",
+      "templates",
+      "remove",
+      item.selector,
+      "--expect",
+      another,
+    ]);
+    expect(removal.code, removal.err).toBe(0);
+    expect(JSON.parse(removal.out)).toEqual({ removed });
+    expect(remove).toHaveBeenCalledWith(
+      expect.anything(),
+      second,
+      item.selector,
+      another,
+    );
+  });
   it("uses the saved default registry and targets explicit Swarms once each, rejecting custom argv before writes", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";

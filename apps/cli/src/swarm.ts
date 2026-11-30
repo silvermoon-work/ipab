@@ -98,6 +98,7 @@ import {
 } from "./kubo.js";
 import { memberPeers } from "./kubo-peering.js";
 import { seedTemplateNames, seedTemplateSource } from "./template-source.js";
+import { inspectTemplate, templatePublicationSource } from "./templates.js";
 import {
   parseSwarmMeta,
   swarmMetaType,
@@ -3157,6 +3158,209 @@ export async function resolveTemplateSelector(
     header = await swarmHeader(context, configUrl, true);
   }
 }
+export function templateName(name: string): string {
+  if (name.includes(":"))
+    throw new HostError(
+      "Template NAME must be a safe relative Name, not a URI.",
+    );
+  return formalName(name);
+}
+async function templateEntry(
+  context: SwarmContext,
+  configUrl: string,
+  header: Pick<SwarmHeader, "snapshot">,
+  selector: string,
+) {
+  const meta = await swarmMeta(context, header);
+  const name = formalName(`${meta.templatePath}/${templateName(selector)}`);
+  const target = header.snapshot.names[name];
+  if (!target)
+    throw new HostError(
+      `Template Name "${name}" was not found after refreshing HEAD.`,
+    );
+  const targetCid = target.toString();
+  return {
+    swarm: configUrl,
+    templatePath: meta.templatePath,
+    metaCid: header.snapshot.names.ipab!.toString(),
+    name,
+    selector,
+    reference: formatNameReference(configUrl, name),
+    targetCid,
+    ...(await inspectTemplate(
+      context.store,
+      await artifactValue(context.store, targetCid),
+    )),
+  };
+}
+export async function swarmTemplates(
+  context: SwarmContext,
+  configUrl: string,
+  selector?: string,
+) {
+  if (selector !== undefined) templateName(selector);
+  const warm = await localHeader(context, configUrl);
+  if (warm && !warm.header.localSourceReady)
+    await lazyPrivateSource(
+      context,
+      configUrl,
+      warm.account,
+      warm.header.config,
+    );
+  let header =
+    warm?.header ??
+    (await swarmHeader(context, configUrl, undefined, "local-first"));
+  for (let attempt = 0; ; attempt++) {
+    if (!header.snapshot.names.ipab && header.source === "cache" && !attempt) {
+      header = await swarmHeader(context, configUrl, true, "local-first");
+      continue;
+    }
+    const meta = await swarmMeta(context, header);
+    const name =
+      selector === undefined
+        ? undefined
+        : formalName(`${meta.templatePath}/${selector}`);
+    if (
+      name &&
+      !header.snapshot.names[name] &&
+      header.source === "cache" &&
+      !attempt
+    ) {
+      header = await swarmHeader(context, configUrl, true, "local-first");
+      continue;
+    }
+    const selectors =
+      selector === undefined
+        ? Object.keys(header.snapshot.names)
+            .filter((key) => key.startsWith(`${meta.templatePath}/`))
+            .map((key) => key.slice(meta.templatePath.length + 1))
+            .sort((a, b) => a.localeCompare(b))
+        : [selector];
+    const items = [];
+    for (const item of selectors)
+      items.push(await templateEntry(context, configUrl, header, item));
+    return items;
+  }
+}
+export async function setSwarmTemplate(
+  context: SwarmContext,
+  configUrl: string,
+  selector: string,
+  source: string,
+  expect?: string,
+) {
+  templateName(selector);
+  await pointer(context, configUrl);
+  const content = await templatePublicationSource(source, context.store);
+  const details = await inspectTemplate(context.store, content);
+  let location:
+    { name: string; templatePath: string; metaCid: string } | undefined;
+  const targetCid = await publishContent(
+    context,
+    content,
+    {
+      swarm: configUrl,
+      name: selector,
+      ...(expect === undefined ? {} : { expect }),
+    },
+    async (current) => {
+      const meta = await swarmMeta(context, { snapshot: current });
+      const name = formalName(`${meta.templatePath}/${selector}`);
+      location = {
+        name,
+        templatePath: meta.templatePath,
+        metaCid: current.names.ipab!.toString(),
+      };
+      return name;
+    },
+  );
+  return {
+    swarm: configUrl,
+    ...location!,
+    selector,
+    reference: formatNameReference(configUrl, location!.name),
+    targetCid,
+    ...details,
+  };
+}
+export async function removeSwarmTemplate(
+  context: SwarmContext,
+  configUrl: string,
+  selector: string,
+  expect: string,
+) {
+  templateName(selector);
+  const expected = exactCid(expect);
+  const head = await pointer(context, configUrl);
+  let basis: string | undefined;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const currentHead = await head.read();
+    const current = await readSnapshot(context.store, currentHead.root);
+    const meta = await swarmMeta(context, { snapshot: current });
+    const name = formalName(`${meta.templatePath}/${selector}`);
+    if (basis !== undefined && basis !== name)
+      throw new HostError(
+        "Template Meta path changed during removal; inspect and retry.",
+        3,
+        "EDIT_CONFLICT",
+        "publication",
+      );
+    basis = name;
+    const old = current.names[name]?.toString();
+    if (!old)
+      throw new HostError(
+        `Template Name "${name}" is missing; nothing was removed.`,
+      );
+    if (old !== expected)
+      throw new HostError(
+        `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
+        3,
+        "EDIT_CONFLICT",
+        "publication",
+      );
+    const names = { ...current.names };
+    delete names[name];
+    const next = await prepareNamesPublication(
+      context,
+      configUrl,
+      currentHead.root,
+      current,
+      names,
+      [],
+    );
+    try {
+      await head.write(next, currentHead.cid, uniqueId());
+    } catch (cause) {
+      if (cause instanceof ScopeApiError && cause.status === 412) continue;
+      throw new HostError(
+        `Template removal unconfirmed: ${message(cause)}. Inspect HEAD before retry.`,
+        1,
+        "HEAD_UNCONFIRMED",
+        "publication",
+      );
+    }
+    try {
+      await swarmHeader(context, configUrl, true);
+    } catch (cause) {
+      throw new HostError(
+        `Template removal committed, but HEAD/subscription refresh failed: ${message(cause)}. No content was deleted.`,
+        1,
+        "PIN_STALE",
+        "publication",
+      );
+    }
+    return {
+      swarm: configUrl,
+      templatePath: meta.templatePath,
+      metaCid: current.names.ipab!.toString(),
+      selector,
+      name,
+      reference: formatNameReference(configUrl, name),
+      targetCid: old,
+    };
+  }
+  throw new HostError("HEAD is busy; retry the template removal.");
+}
 async function registryAssociations(
   context: SwarmContext,
   header: SwarmHeader,
@@ -3419,6 +3623,19 @@ export async function publish(
     snapshot?: boolean;
   },
 ): Promise<string> {
+  return publishContent(context, content, options);
+}
+async function publishContent(
+  context: SwarmContext,
+  content: string,
+  options: {
+    swarm?: string;
+    name: string;
+    expect?: string;
+    snapshot?: boolean;
+  },
+  nameForSnapshot?: (current: Snapshot) => Promise<string>,
+): Promise<string> {
   if (!options.swarm)
     throw new HostError(
       "Publication requires a selected Swarm configuration URL or alias.",
@@ -3429,7 +3646,8 @@ export async function publish(
   await withStateAsync(context, (state) =>
     pinCid(state, content, context.store, currentRoots),
   );
-  const name = formalName(options.name);
+  let name = formalName(options.name);
+  let resolvedName: string | undefined;
   if (options.snapshot && options.expect)
     throw new HostError("Snapshots cannot replace an occupied Name.");
   const expected = options.expect
@@ -3456,6 +3674,17 @@ export async function publish(
   for (let attempt = 0; attempt < 8; attempt++) {
     const currentHead = await head.read(),
       current = await readSnapshot(context.store, currentHead.root);
+    if (nameForSnapshot) {
+      name = await nameForSnapshot(current);
+      if (resolvedName !== undefined && resolvedName !== name)
+        throw new HostError(
+          "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
+          3,
+          "EDIT_CONFLICT",
+          "publication",
+        );
+      resolvedName = name;
+    }
     if (
       (Object.hasOwn(current.names, name)
         ? current.names[name]?.toString()

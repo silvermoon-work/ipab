@@ -92,6 +92,38 @@ ipab --json history list --status succeeded
 ipab history remove --status failed --until 2026-11-01T00:00:00Z --yes
 ```
 
+### 模板管理
+
+```sh
+ipab --swarm work templates list --no-force
+ipab --swarm work --json templates show node --force
+ipab --swarm work templates set team/node ./explicit-template-directory
+ipab --swarm work templates set team/node ./template.car --expect OLD_TARGET_CID
+ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
+```
+
+裸 `templates` 显示帮助。只操作一个 Swarm／一个模板；`list` 返回该 Swarm Meta 的
+`templatePath` 下的模板。全局 `--swarm`（不可重复）与 `--json`
+必须在命令前；省略 Swarm 时只用保存的默认值，无选择则报错，不回退其他 Swarm
+或 builtin。`list`／`show` 的 `--force`／`--no-force` 放在命令后，
+沿用 HEAD TTL、缺失 Name 刷新一次与缺块时的懒接入规则。
+
+`NAME` 是安全相对模板名，可嵌套；拼接 Meta 实际路径后仍须符合完整 Name
+的 256 字符限制。`set` 仅接受准确 Template Bundle CID、自足单根 CAR、
+或显式 `.bundle.yaml` 目录，校验准确模板类型与参数声明语义，不接受 URI、
+不执行构建／hooks／安装。正常发布生成 Artifact；覆盖必须提供准确旧
+Name target CID，而非解包后的 Template CID。`remove` 必须带 `--expect`，
+缺失时报错，仅移除 Name，不 unpin、不 GC、不删内容／历史。
+Meta 与 Names 从同一验证快照读取，写入时按实际变更快照解析 Meta，
+并发路径变更明确冲突。
+
+JSON `list` 为 `{items:[...]}`；`show`／`set` 返回模板项，包含 `selector`、
+完整 `name`、稳定 `reference`、`swarm`、`metaCid`、`templatePath`、
+`targetCid`、`templateCid`、`typeCid`、`title`、`description`、
+`definition` 与 `parameters`。`remove` 为 `{removed:{...}}`，
+携带已移除 Name 的位置与 target 标识。完整契约见
+[Swarm Meta](swarm-meta.md#managing-templates)。
+
 ### 获取 Bundle 与命令组合
 
 `swarm list` 用 `*` 标记本次有效 Swarm，默认不重复显示保存值和有效值。

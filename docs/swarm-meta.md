@@ -62,6 +62,52 @@ requires `--param webAppDependency=VERSION`; Check and Bundle Viewer require
 SDKs are currently private: use an explicit local dependency when developing,
 rather than inventing an unavailable public npm version.
 
+### Managing templates
+
+```sh
+ipab --swarm work templates list
+ipab --swarm work --json templates show team/node --force
+ipab --swarm work templates set team/node ./template.car
+ipab --swarm work templates set team/node TEMPLATE_CID --expect OLD_TARGET_CID
+ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
+```
+
+Bare `templates` shows help. These commands select exactly one Swarm: a single
+global `--swarm` before the command, otherwise the saved default; missing
+selection is an error. Repeated `--swarm`, command-local `--swarm`/`--json`,
+multiple Names and cross-Swarm fallback are not supported. `list`/`show` accept
+command-local `--force`/`--no-force`, using normal verified HEAD caching,
+missing-Name refresh and lazy private content retrieval. Meta and template Names
+come from the same verified snapshot; there is no hardcoded prefix or builtin
+fallback.
+
+`NAME` is relative to Meta's actual `templatePath`; nested Names are allowed,
+subject to the normal safe Name rules and the complete 256-character path limit.
+`set` accepts an exact Template Bundle CID, a self-contained single-root CAR or
+a directory with an explicit `.bundle.yaml`. It validates the exact template
+type and parameter declaration semantics, never accepts a URI, and never runs
+builds, hooks or dependency installation. Like ordinary template publication, it
+creates an Artifact wrapper, not a direct template link. Replacing an occupied
+Name requires its exact old **target CID** (the Artifact CID when wrapped), not
+the unwrapped Template CID. Adding with `--expect` also requires that exact
+existing target; it is not an upsert bypass.
+
+`remove` requires `--expect` and reports a missing Name explicitly. It removes
+only that Name, never unpins, garbage-collects or deletes content, publication
+history or App source dependencies. Writes resolve Meta from the actual mutation
+snapshot; a concurrent Meta path change causes a conflict rather than a retry
+under an obsolete path. Ordinary HEAD contention retries with exact target
+checks.
+
+Text list output identifies the Swarm alias, configuration URL and template
+count, followed by selector, title and target/template CIDs; an empty list
+includes guidance for adding a template. JSON list uses `{ "items": [...] }`;
+`show` and `set` return a single item with `selector`, full `name`, stable
+`reference`, `swarm`, `metaCid`, `templatePath`, `targetCid`, `templateCid`,
+`typeCid`, `title`, `description`, `definition` and `parameters`. Remove JSON is
+`{ "removed": { ... } }` with the removed Name's location and target
+identifiers.
+
 ## Registry and publishing
 
 The Name `${registryPath}/${exactTypeCid}` directly links the chosen App Bundle

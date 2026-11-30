@@ -63,6 +63,9 @@ import {
   removeSwarmAssociation,
   resolveTemplateSelector,
   swarmMeta,
+  swarmTemplates,
+  setSwarmTemplate,
+  removeSwarmTemplate,
   writeSnapshot,
   updateProfile,
   accountProfile,
@@ -689,6 +692,250 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     );
     expect(next.snapshot.registrations).toBeUndefined();
   });
+  it("manages nested templates with Artifact targets, exact conflicts and Name-only removal retaining history", async () => {
+    const initial = await swarmHeader(owner, url, true);
+    const content = initial.snapshot.names["ipab/template/node"]!.toString();
+    const item = await setSwarmTemplate(owner, url, "team/node", content);
+    expect(item).toMatchObject({
+      swarm: url,
+      templatePath: "ipab/template",
+      selector: "team/node",
+      name: "ipab/template/team/node",
+      templateCid: content,
+      parameters: { name: { type: "string", required: true } },
+    });
+    expect(item.targetCid).not.toBe(content);
+    expect(
+      (await swarmTemplates(owner, url)).map((item) => item.selector),
+    ).toContain("team/node");
+    expect(await swarmTemplates(owner, url, "team/node")).toEqual([item]);
+    await expect(
+      setSwarmTemplate(owner, url, "team/node", content),
+    ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+    await expect(
+      setSwarmTemplate(owner, url, "team/node", content, content),
+    ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+    const next = await setSwarmTemplate(
+      owner,
+      url,
+      "team/node",
+      content,
+      item.targetCid,
+    );
+    await expect(
+      removeSwarmTemplate(owner, url, "team/node", item.targetCid),
+    ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+    const unpin = vi.spyOn(store, "unpin");
+    const removed = await removeSwarmTemplate(
+      owner,
+      url,
+      "team/node",
+      next.targetCid,
+    );
+    expect(removed.targetCid).toBe(next.targetCid);
+    expect(unpin).not.toHaveBeenCalled();
+    expect(
+      (await swarmHeader(owner, url, true)).snapshot.names[removed.name],
+    ).toBeUndefined();
+    const closure = await frozenPublicationClosure(
+      store,
+      (await swarmHeader(owner, url)).head.root,
+    );
+    expect(closure).toEqual(
+      expect.arrayContaining([content, item.targetCid, next.targetCid]),
+    );
+    await expect(
+      removeSwarmTemplate(owner, url, "team/node", next.targetCid),
+    ).rejects.toThrow("missing");
+    await expect(swarmTemplates(owner, url, "team/node")).rejects.toThrow(
+      "not found",
+    );
+    await expect(
+      setSwarmTemplate(owner, url, "x".repeat(250), content),
+    ).rejects.toThrow("Name");
+  });
+  it("reads custom template paths and Names from a coherent cached snapshot, refreshing missing and forced reads", async () => {
+    await joined();
+    const original = (await swarmTemplates(member, url, "node"))[0]!;
+    const meta = await jsonBundle(store, swarmMetaType, {
+      templatePath: "custom/templates",
+      registryPath: "custom/apps",
+    });
+    await publish(owner, meta, {
+      swarm: url,
+      name: "ipab",
+      expect: original.metaCid,
+    });
+    const custom = await setSwarmTemplate(
+      owner,
+      url,
+      "node",
+      original.templateCid,
+    );
+    const fetcher = member.fetch!;
+    member.fetch = vi.fn(() =>
+      Promise.reject(new Error("unexpected network read")),
+    );
+    expect((await swarmTemplates(member, url, "node"))[0]!.name).toBe(
+      original.name,
+    );
+    expect(member.fetch).not.toHaveBeenCalled();
+    member.fetch = fetcher;
+    member.forceRefresh = true;
+    expect((await swarmTemplates(member, url, "node"))[0]).toEqual(custom);
+    member.forceRefresh = false;
+    const nested = await setSwarmTemplate(
+      owner,
+      url,
+      "team/node",
+      original.templateCid,
+    );
+    expect((await swarmTemplates(member, url, "team/node"))[0]).toEqual(nested);
+    expect(
+      (await swarmTemplates(member, url)).every((item) =>
+        item.name.startsWith("custom/templates/"),
+      ),
+    ).toBe(true);
+  });
+  it("rejects exact-type impostors and semantically invalid template parameters without publishing", async () => {
+    const { templateSchema } = await import("../src/template-definition.js");
+    const badType = await jsonBundle(
+      store,
+      { contentType: "application/yaml" },
+      { version: 1 },
+    );
+    await expect(
+      setSwarmTemplate(owner, url, "wrong", badType),
+    ).rejects.toThrow("exact project-template type");
+    const badDeclaration = await jsonBundle(store, templateSchema, {
+      version: 1,
+      root: "project",
+      render: { suffix: ".liquid" },
+      parameters: {
+        name: { type: "string", required: true },
+        description: { type: "string", default: "" },
+        count: { type: "number", default: "not a number" },
+      },
+    });
+    await expect(
+      setSwarmTemplate(owner, url, "wrong", badDeclaration),
+    ).rejects.toThrow("must be number");
+    expect(
+      (await swarmHeader(owner, url, true)).snapshot.names[
+        "ipab/template/wrong"
+      ],
+    ).toBeUndefined();
+  });
+  it.each(["set", "remove"] as const)(
+    "conflicts instead of writing to an obsolete Meta path when HEAD changes during %s",
+    async (operation) => {
+      const original = (await swarmTemplates(owner, url, "node"))[0]!;
+      const meta = await jsonBundle(store, swarmMetaType, {
+        templatePath: "moved/templates",
+        registryPath: "ipab/registry",
+      });
+      const initial = await swarmHeader(owner, url, true);
+      const state = await writeSnapshot(store, {
+        ...initial.snapshot,
+        names: { ...initial.snapshot.names, ipab: CID.parse(meta) },
+      });
+      const bytes = dagCbor.encode({
+        v: 1,
+        state: CID.parse(state),
+        previous: CID.parse(initial.head.root),
+      });
+      const rootCid = CID.createV1(dagCbor.code, await sha256.digest(bytes));
+      await store.put(rootCid, bytes);
+      let raced = false;
+      const headId = String((config().value as Record<string, unknown>).headId);
+      fail = async (request) => {
+        if (
+          !raced &&
+          request.method === "PUT" &&
+          request.url.endsWith(`/${headId}`)
+        ) {
+          raced = true;
+          const head = variables.get(headId)!;
+          head.value = { root: rootCid.toString() };
+          head.cid = await valueCid(head.value);
+          return Response.json(
+            { error: { code: "cas_conflict", message: "changed Meta" } },
+            { status: 412 },
+          );
+        }
+        return undefined;
+      };
+      const edit =
+        operation === "set"
+          ? setSwarmTemplate(
+              owner,
+              url,
+              "node",
+              original.templateCid,
+              original.targetCid,
+            )
+          : removeSwarmTemplate(owner, url, "node", original.targetCid);
+      await expect(edit).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+      expect(raced).toBe(true);
+      expect(variables.get(headId)!.value).toEqual({
+        root: rootCid.toString(),
+      });
+    },
+  );
+  it("retries unrelated HEAD contention with exact template removal checks", async () => {
+    const original = (await swarmTemplates(owner, url, "node"))[0]!;
+    let writes = 0;
+    const headId = String((config().value as Record<string, unknown>).headId);
+    fail = (request) => {
+      if (
+        request.method === "PUT" &&
+        request.url.endsWith(`/${headId}`) &&
+        writes++ === 0
+      )
+        return Response.json(
+          { error: { code: "cas_conflict", message: "retry" } },
+          { status: 412 },
+        );
+      return undefined;
+    };
+    await removeSwarmTemplate(owner, url, "node", original.targetCid);
+    expect(writes).toBe(2);
+  });
+  it.each(["set", "remove"] as const)(
+    "preserves the template Name when HEAD permissions reject %s",
+    async (operation) => {
+      const original = (await swarmTemplates(owner, url, "node"))[0]!;
+      const headId = String((config().value as Record<string, unknown>).headId);
+      fail = (request) =>
+        request.method === "PUT" && request.url.endsWith(`/${headId}`)
+          ? Response.json(
+              {
+                error: {
+                  code: "forbidden",
+                  message: "no HEAD write permission",
+                },
+              },
+              { status: 403 },
+            )
+          : undefined;
+      await expect(
+        operation === "set"
+          ? setSwarmTemplate(
+              owner,
+              url,
+              "node",
+              original.templateCid,
+              original.targetCid,
+            )
+          : removeSwarmTemplate(owner, url, "node", original.targetCid),
+      ).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED" });
+      expect(
+        (await swarmHeader(owner, url, true)).snapshot.names[
+          original.name
+        ]!.toString(),
+      ).toBe(original.targetCid);
+    },
+  );
   it("rejects invalid Meta without breaking ordinary publication or content resolution", async () => {
     const initial = await swarmHeader(owner, url, true);
     const wrong = await jsonBundle(

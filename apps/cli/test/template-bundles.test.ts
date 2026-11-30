@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stringify } from "yaml";
+import { parse, stringify } from "yaml";
 import { CID } from "multiformats/cid";
 import { CarWriter } from "@ipld/car/writer";
 import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
@@ -566,6 +566,28 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
 });
 
 describe("Template rendering", { tags: ["unit"] }, () => {
+  it("renders a Node project with its local build tools and only esbuild install scripts approved", async () => {
+    const source = await templateSource(
+      fileURLToPath(new URL("../../../templates/node/", import.meta.url)),
+      {},
+    );
+    const files = await renderTemplate(source.tree, "node-demo", {});
+    expect(JSON.parse(String(files.get("package.json")))).toMatchObject({
+      packageManager: "pnpm@11.28.12",
+      devDependencies: {
+        "@ipab/cli": "0.1.0-rc.5",
+        esbuild: "0.28.2",
+      },
+    });
+    const workspace = files.get("pnpm-workspace.yaml");
+    const configuration =
+      typeof workspace === "string"
+        ? workspace
+        : new TextDecoder().decode(workspace);
+    expect(parse(configuration)).toEqual({
+      allowBuilds: { esbuild: true },
+    });
+  });
   it("renders real Liquid conditions, loops, filters and JSON without HTML escaping", async () => {
     const entry = {
       ...definition,

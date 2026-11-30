@@ -365,12 +365,12 @@ Viewer 模板用它实现目录／具名 pin／CID 的单参数自动识别；�
 
 根 `init` 通过通用 Template Bundle 创建任意项目或内容，默认使用 Node App 模板；
 项目 `pnpm run build` 负责编译和打包；通用 `ipab build` 本身不编译。
-使用已构建并链接到全局的本地 `ipab`（首轮 RC 尚未发布到 npm）：
+使用已安装的 `ipab`：
 
 ```powershell
 ipab init hello
 Set-Location .\hello
-# 先将 @ipab/cli 开发依赖链接到本机源码中的 apps/cli 目录
+pnpm install
 pnpm run build
 ipab exec <app-cid>
 # 修改后重新构建已有产物：
@@ -387,12 +387,17 @@ App
 省略 DIR 时创建 NAME 目录。目标必须不存在或为空，没有覆盖
 源码的 force 选项。默认 Node 模板生成 `package.json`、严格
 `tsconfig.json`、`src/main.ts`、
-`ipab.yaml`、源码 manifest `.bundle.yaml`、纯类型 `.bundle-type.yaml` 和
+`ipab.yaml`、`pnpm-workspace.yaml`、源码 manifest `.bundle.yaml`、纯类型
+`.bundle-type.yaml` 和
 `.gitignore`；**不安装依赖**。脚本为普通
-`tsc --noEmit` 与项目准备后调用通用打包器的 `build`，不声明不存在的 registry
-`@ipab/cli` 版本。
-项目声明准确稳定的 TypeScript `6.0.3` 和 `@types/node` `26.6.6`；
-编译由本地 CLI 的 esbuild `0.28.2` 提供，不要求项目另装 bundler。
+`tsc --noEmit` 与项目准备后调用通用打包器的 `build`。
+项目开发依赖包含已发布的 `@ipab/cli` `0.1.0-rc.5`、TypeScript `6.0.3`、
+`@types/node` `26.6.6` 和 esbuild `0.28.2`；执行 `pnpm install` 后即可
+`pnpm build`，无需全局 CLI 或手动链接开发依赖。
+`pnpm-workspace.yaml` 仅通过 `allowBuilds` 允许 esbuild 安装脚本，
+无需交互执行 `pnpm approve-builds`，不全局开放其他依赖的生命周期脚本。
+项目声明 `packageManager: pnpm@11.28.12`，避免旧 pnpm 忽略 `allowBuilds`。
+开发未发布 CLI 时仍可显式将项目中的 CLI 依赖替换为本地链接。
 
 ### 模板与扩展
 

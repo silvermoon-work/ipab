@@ -10,7 +10,12 @@ import {
   retainPin,
   unpin,
 } from "../src/pins.js";
-import { State } from "../src/state.js";
+import {
+  State,
+  bundlePinMetadata,
+  pinName,
+  type NamedPin,
+} from "../src/state.js";
 import { parse } from "../src/cli.js";
 import { publicationSource } from "../src/publish-source.js";
 import {
@@ -29,6 +34,34 @@ import * as swarmModule from "../src/swarm.js";
 
 describe("pin input contract", { tags: ["unit"] }, () => {
   const cid = "bafyreid3qonq3i2rjekgz7mtarpu4zbfmgg4uhtcjtpijdgrrhdke5opzq";
+  it("does not execute incomplete or non-Bundle packaged references", () => {
+    const builtin: NamedPin = {
+      name: "builtin:test",
+      owner: "package",
+      cid,
+      status: "ready",
+      metadata: { kind: "bundle", title: "Test", schemaCid: cid },
+    };
+    for (const status of ["pending", "deleting"] as const)
+      expect(() => bundlePinMetadata({ ...builtin, status })).toThrow(
+        "reinstall",
+      );
+    expect(() => bundlePinMetadata({ ...builtin, metadata: null })).toThrow(
+      "reinstall",
+    );
+    expect(() =>
+      bundlePinMetadata({
+        ...builtin,
+        metadata: { kind: "schema", title: "Schema", schemaCid: cid },
+      }),
+    ).toThrow("not a Bundle");
+    expect(() => {
+      pinName("builtin:valid", true);
+    }).not.toThrow();
+    expect(() => {
+      pinName("builtin:invalid/name", true);
+    }).toThrow("read-only");
+  });
   it("requires a Name and SOURCE and rejects unnamed/old pin aliases before state access", () => {
     expect(parse(["publish", "apps/demo", cid]).positional).toEqual([
       "apps/demo",
@@ -116,6 +149,165 @@ describe(
         await store.close();
       }
     }
+    it("preserves conflicting legacy pin tables and refuses malformed cached headers", () => {
+      state.db.exec("CREATE TABLE named_pins(name TEXT,owner TEXT,value TEXT)");
+      expect(() => new State(work.stateDir)).toThrow(
+        "Both named_pins and legacy_named_pins",
+      );
+      expect(
+        state.db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE name IN ('named_pins','legacy_named_pins')",
+          )
+          .all(),
+      ).toHaveLength(2);
+      state.db
+        .prepare("INSERT INTO swarm_headers VALUES(?,?,?)")
+        .run("account", url, "not-json");
+      expect(() => state.swarmHeader("account", url)).toThrow(
+        "Malformed persisted",
+      );
+      expect(() => state.registeredSwarm(url)).toThrow("not registered");
+    });
+    it("blocks recovery from corrupt archived pin metadata without deleting the original record", () => {
+      const cid = "bafyreid3qonq3i2rjekgz7mtarpu4zbfmgg4uhtcjtpijdgrrhdke5opzq";
+      const base = {
+        name: "legacy",
+        owner: "legacy-owner",
+        cid,
+        status: "ready",
+        metadata: { kind: "bundle", title: "Legacy", schemaCid: cid },
+      };
+      const write = (value: unknown) =>
+        state.db
+          .prepare(
+            "INSERT OR REPLACE INTO legacy_named_pins(name,owner,value) VALUES (?,?,?)",
+          )
+          .run(base.name, base.owner, JSON.stringify(value));
+      for (const changes of [
+        { name: "other" },
+        { owner: "other" },
+        { cid: 1 },
+        { status: "unknown" },
+        { metadata: { kind: "content", title: "not-null", schemaCid: null } },
+        { metadata: { kind: "content", title: null, schemaCid: cid } },
+        { metadata: { kind: "unknown", title: "Legacy", schemaCid: cid } },
+        { metadata: { kind: "bundle", title: 1, schemaCid: cid } },
+        { metadata: { kind: "bundle", title: " ", schemaCid: cid } },
+        { metadata: { kind: "schema", title: "Legacy", schemaCid: 1 } },
+        { metadata: null },
+      ]) {
+        write({ ...base, ...changes });
+        expect(() => state.archivedPins()).toThrow();
+        expect(
+          state.db.prepare("SELECT count(*) AS n FROM legacy_named_pins").get()
+            ?.n,
+        ).toBe(1);
+      }
+      for (const metadata of [
+        { kind: "bundle", title: "Legacy", schemaCid: cid },
+        { kind: "schema", title: "Legacy", schemaCid: cid },
+        { kind: "content", title: null, schemaCid: null },
+      ]) {
+        write({ ...base, metadata });
+        expect(state.archivedPins()[0]?.metadata).toEqual(metadata);
+      }
+    });
+    it("blocks corrupt content-pin identity, version and reference bindings before recovery can release content", async () => {
+      const cid = (await content(work.store)).root;
+      const base = {
+        reference: cid,
+        owner: "content-owner",
+        cid,
+        targetCid: cid,
+        swarm: null,
+        name: null,
+        status: "ready",
+        freshness: "current",
+        error: null,
+      };
+      const write = (value: unknown) =>
+        state.db
+          .prepare("INSERT OR REPLACE INTO content_pins VALUES(?,?,?)")
+          .run(cid, base.owner, JSON.stringify(value));
+      for (const changes of [
+        { reference: "other" },
+        { owner: "other" },
+        { status: "other" },
+        { freshness: "other" },
+        { error: 1 },
+        { cid: 1 },
+        { targetCid: 1 },
+        { swarm: 1 },
+        { name: 1 },
+        { name: "partial" },
+        { swarm: url },
+        { cid: null },
+        { targetCid: null },
+        { cid: "bafyreid3qonq3i2rjekgz7mtarpu4zbfmgg4uhtcjtpijdgrrhdke5opzq" },
+        { swarm: url, name: "" },
+        { swarm: url, name: "valid" },
+      ]) {
+        write({ ...base, ...changes });
+        expect(() => state.contentPins()).toThrow("persisted");
+        expect(
+          state.db.prepare("SELECT count(*) AS n FROM content_pins").get()?.n,
+        ).toBe(1);
+      }
+      write(base);
+      expect(state.contentPins()).toEqual([base]);
+      state.db.prepare("DELETE FROM content_pins").run();
+      const following = {
+        ...base,
+        reference,
+        status: "pending" as const,
+        freshness: "missing" as const,
+        swarm: url,
+        name,
+        cid: null,
+        targetCid: null,
+      };
+      state.saveContentPin(following);
+      expect(state.contentPins()).toEqual([following]);
+      expect(() => {
+        state.saveContentPin({ ...following, owner: "other" });
+      }).toThrow("occupied");
+    });
+    it("refuses malformed retention ownership and process metadata rather than cleaning up another holder", async () => {
+      const cid = (await content(work.store)).root;
+      const base = {
+        owner: "retained-owner",
+        backend: work.store.configuration,
+        roots: [cid],
+        pid: null,
+        session: null,
+        recordId: null,
+      };
+      const write = (value: unknown) =>
+        state.db
+          .prepare("INSERT OR REPLACE INTO holds VALUES(?,?)")
+          .run(base.owner, JSON.stringify(value));
+      for (const changes of [
+        { owner: "other" },
+        { roots: {} },
+        { roots: [1] },
+        { roots: ["invalid-cid"] },
+        { pid: 0 },
+        { pid: 1.5 },
+        { pid: "1" },
+        { session: 1 },
+        { recordId: 1 },
+      ]) {
+        write({ ...base, ...changes });
+        expect(() => state.hold(base.owner)).toThrow("cleanup is blocked");
+      }
+      write({ ...base, backend: { backend: "kubo" } });
+      expect(() => state.holds()).toThrow("removed Kubo RPC Store");
+      write({ ...base, pid: 1, session: "active", recordId: "record" });
+      expect(state.holds()).toEqual([
+        { ...base, pid: 1, session: "active", recordId: "record" },
+      ]);
+    });
     it.each([false, true])(
       "finalizes the CLI pin content source before closing its actual Store, including failure=%s",
       async (failure) => {

@@ -10,7 +10,8 @@ const ACL_CHECK = `
 $ErrorActionPreference = 'Stop'
 $path = $env:IPAB_SECRET_PATH
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$acl = Get-Acl -LiteralPath $path
+if ([IO.Directory]::Exists($path)) { $acl = [IO.Directory]::GetAccessControl($path) }
+else { $acl = [IO.File]::GetAccessControl($path) }
 $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
 foreach ($rule in $rules) {
   if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -ne $sid) {
@@ -22,16 +23,17 @@ const ACL_PROTECT = `
 $ErrorActionPreference = 'Stop'
 $path = $env:IPAB_SECRET_PATH
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-if ((Get-Item -LiteralPath $path).PSIsContainer) {
-  $acl = New-Object System.Security.AccessControl.DirectorySecurity
-  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+$directory = [IO.Directory]::Exists($path)
+if ($directory) {
+  $acl = [Security.AccessControl.DirectorySecurity]::new()
+  $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
 } else {
-  $acl = New-Object System.Security.AccessControl.FileSecurity
-  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')
+  $acl = [Security.AccessControl.FileSecurity]::new()
+  $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow')
 }
 $acl.SetAccessRuleProtection($true, $false)
 $acl.AddAccessRule($rule)
-if ((Get-Item -LiteralPath $path).PSIsContainer) {
+if ($directory) {
   [System.IO.Directory]::SetAccessControl($path, $acl)
 } else {
   [System.IO.File]::SetAccessControl($path, $acl)

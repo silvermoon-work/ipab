@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -73,7 +73,9 @@ async function stopApp(cliPid: number): Promise<void> {
 
 describe("Worker Bundle execution", { tags: ["release-e2e"] }, () => {
   it("self-installs, starts the actual local Worker and dry-runs the same CID", async () => {
-    const temp = await mkdtemp(join(tmpdir(), "ipab-cf-smoke-"));
+    const temp = await realpath(
+      await mkdtemp(join(tmpdir(), "ipab-cf-smoke-")),
+    );
     const state = join(temp, "state");
     const env = {
       ...process.env,

@@ -43,7 +43,7 @@ for (const name of names) {
         if (pins.error) throw pins.error;
         assert.equal(pins.status, 0, pins.stderr);
         assert.ok(
-          JSON.parse(pins.stdout).items.some(
+          JSON.parse(pins.stdout).builtins.some(
             (pin) => pin.name === "builtin:skill.ipab" && pin.builtin === true,
           ),
         );

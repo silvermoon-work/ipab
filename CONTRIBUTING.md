@@ -278,6 +278,124 @@ Store 交付源码未变化，仍复用 rc.2。
 和三环境完整验证均通过，再按 Bundle → Builder → Web App → CLI 顺序发布。
 四个包均使用 `rc` dist-tag。
 
+### rc.6 候选准备（尚未发布）
+
+本轮候选从 `4c9c066488ca2e077c3668eaec4f5216b97ea06d` 准备，
+后续快进整合 main `e042876ca9777aa8d7a95259a06ed765d97172a2`：
+
+| 包                     | 候选版本     | 原因                                             |
+| ---------------------- | ------------ | ------------------------------------------------ |
+| `@ipab/bundle`         | `0.1.0-rc.6` | raw Variable value、验证 ETag、204 delete 合约   |
+| `@ipab/bundle-builder` | `0.1.0-rc.6` | 绑定新版 Bundle，无额外 Builder 源码变更         |
+| `@ipab/web-app`        | `0.1.0-rc.3` | 移除 App context 的 `resolvePin`                 |
+| `@ipab/cli`            | `0.1.0-rc.6` | publish/pin 重设计、Swarm-only registry 与新协议 |
+| `@ipab/ipfs-store`     | `0.1.0-rc.2` | 复用已发布版本，交付源码未变化                   |
+
+内部依赖保持 `workspace:*`，由 native pnpm 打包为准确版本：
+Bundle → Store rc.2；Builder → Bundle rc.6；
+CLI → Bundle/Builder rc.6、Web App rc.3、Store rc.2。
+锁文件继续记录 workspace links，单独修改 workspace 自身版本无需制造 lockfile
+diff。
+后续如获发布授权，逐包顺序为 Bundle → Builder → Web App → CLI，
+每一步仍须确认其准确 runtime/peer 依赖已可从 registry 获取；不递归发布。
+所有 private App/SDK/工具继续 private，Variables Worker 不属于 npm 交付项。
+
+候选包含 Request 流、doctor、账号／成员管理、Config v2／State v3、
+Swarm-only Register/Open 和统一 publish／跟随 pin。迁移细节见
+[README](README.md#rc6-候选尚未发布) 和 [命令参考](docs/reference.md)。
+HTTP wire change 需要客户端和 Worker 协调升级，本轮不部署 Worker、不更新设备。
+旧本机关联／named pins 保持归档，unpin 不清理共享名称、历史链接或旧 Kubo pin。
+
+`4c9c066` 的日常 main-push CI 成功不代表候选提交的发布资格：
+版本／文档／smoke 修改后的最终准确 main SHA 必须另有最新成功的日常 CI 和
+三环境完整 Release validation（含 `Release verification (v2)`）。
+先前私网 Kubo E2E 有 cached-miss recovery 失败和 360 秒超时记录；
+不得以定向测试、本地 check 或旧 SHA 的成功代替完整发布证据。
+
+首轮本地候选验证记录（2026-11-30，未提交工作区）：
+
+- 根 `check` 和五包真实 tarball 安装 smoke 通过；另核对四个候选 tarball 的
+  版本与准确内部依赖，frozen install 通过，锁文件无需变化。
+- Store 独立完整 coverage 为 43/43 通过，四项覆盖率门槛均通过；
+  首次完整 `check-release` 在 Store Gateway 用例的 5 秒 timeout 处失败。
+- 完整 `check-release` 重跑仍失败：CLI 为 529 passed、8 failed、1 skipped。
+  两个 App authoring 用例仍假设无 Swarm 注册及旧 `pin add/rename/delete`；
+  其余失败为 doctor storage、runtime、legacy state 和 Swarm workflow 的
+  5 秒 timeout，部分伴随 SQLite `EBUSY` 清理错误。未修改测试或放宽门槛。
+- 此次 CLI 隔离真实 Kubo onboarding 旅程通过（约 274 秒），覆盖双向未缓存
+  内容、私网隔离及成员移除恢复；单次旅程成功不代表完整 release gate 通过。
+  后续包级 coverage／汇总未全部完成，最终准确 SHA 的远端完整矩阵仍缺失。
+
+后续修复及复验（2026-11-30，仍未提交）：
+
+- App authoring 测试改用选定 Swarm 的注册输出及 `pin CID`／`unpin CID`，
+  不恢复已移除的本机注册或 pin alias。
+- Windows credential ACL 使用与 State preflight 相同的 .NET 文件系统 API，
+  避免反复加载 PowerShell ACL cmdlet；真实文件／目录保护及拒绝宽泛 ACL
+  有集成回归验证，权限边界不变。
+- 将独立集成场景拆成独立用例，夹具初始化放入 setup；
+  Gateway cancellation mock 隔离全部未使用的 Helia 构造器，
+  真实 HTTP 场景在 setup 加载依赖，lazy import 仍单独验证。
+  SQLite 清理前等待本用例的在途操作结束；未调整 timeout、排除测试或降低门槛。
+- 11 个定向 CLI 用例、Store 全部 43 个 coverage 用例及根 `check` 通过。
+  修复后独立执行的五包真实 tarball 安装 smoke 亦通过，但不替代完整 gate。
+  完整 `check-release` 中 CLI 为 540 passed、1 skipped，32 个测试文件全部通过；
+  Variables Worker 53/53 通过，两个隔离真实 Kubo 旅程均通过。
+- 完整 gate 仍未通过：CLI 全局分支覆盖率为 **86.99%**，低于 **90%**
+  门槛；statements／functions／lines 分别为 91.89%／95.6%／92.38%。
+  缺口分布在既有 Swarm、CLI、Kubo 安装及 doctor 等源码；本轮未修改 CLI
+  runtime 源码，也未为凑覆盖率添加无关测试。剩余成员完整覆盖率汇总及
+  gate 内安装 smoke 未全部完成，不能声明候选具备发布资格。
+
+本轮只准备本地候选，不提交／推送、触发远端 workflow、创建 release tag、
+修改 dist-tag、发布 npm 或上传远端产物。准确版本与最终提交仍需单独发布授权。
+
+覆盖缺口补测及完整复验（2026-11-30，仍未提交）：
+
+- 新增 56 个回归用例，覆盖保存的 Membership／签名 Request 绑定、
+  doctor 注册表／节点资源一致性、只读快照预算与修复竞态、
+  Kubo journal 恢复／归档来源验证，以及损坏的 pin／retention 持久记录。
+  未调整四项 90% 门槛、timeout 或源码排除，也未修改 CLI runtime 源码。
+- 四个定向测试文件共 153 个用例通过，类型检查与 type-aware lint 通过。
+  定向 coverage 报告仅用于分析缺口，不作为全局 gate 成功证据。
+- 完整 `check-release` 中 CLI 的 32 个文件全部通过：
+  **596 passed、1 skipped**。statements／branches／functions／lines 为
+  **94.46%／90.18%／96.27%／94.95%**，四项均达标。
+  CLI 和 Worker 的隔离真实 Kubo 旅程均通过，Worker 仍为 53/53 通过。
+- 首次完整 gate 在后续 Check SDK 的生成模板集成测试失败：子 CLI 报
+  account-only state storage 校验失败；独立重跑该包 coverage 为
+  39 passed、1 failed，此次在生成模板的 prebuild 报输出必须位于项目内。
+  根因是本机 TEMP 使用 Windows 8.3 短路径，子进程返回规范长路径。
+  Check SDK、Reader、Check Viewer 和 cf-tools 的相关临时夹具在创建后
+  通过 `realpath` 统一路径；未放宽生产路径／ACL 校验。
+- 下游 Check Viewer 改用 `pin CID`；Open Note 不再创建旧 User register，
+  Open 路由在选定 Swarm 的解析／注册查询 seam 上提供受控响应，仍执行真实
+  App 子进程、Web 和官方 MCP 客户端，断言准确 Swarm／Schema／argv，
+  并验证无 Swarm 的 Open 被拒绝。记录 stdio 并在取消后等待实际运行结束。
+  Reader mock 测试在 setup 预载 SSR 依赖，实际启动及取消断言仍保留原 timeout。
+- 修复后 **本地完整 `check-release` 通过**：所有 workspace coverage 门槛、
+  构建／类型／lint、包检查以及 gate 内五包真实 tarball 安装 smoke 均通过。
+  完整编排正常复用 Turbo 的成功缓存；上述 CLI 与隔离 Kubo 结果来自本轮
+  实际完整执行，不以定向报告代替。仍须最终准确提交的远端 CI／完整矩阵证据，
+  本地成功不构成发布授权。
+
+整合最新 main 后复验（2026-11-30，仍未提交）：
+
+- 保留 rc.6 候选及既有修复，main 从 `4c9c066` 快进至 `e042876`，
+  整合 Search 默认当前 Swarm／显式 `--all`、公开 HEAD 刷新按需私网接入，
+  以及 Node／Web App 模板的安装与构建修复。候选包版本及内部依赖范围不变；
+  模板的 CLI 开发依赖保持已发布 rc.5，不引用尚未发布的候选。
+- 更新 Web App 集成测试的旧 packageManager 断言；发布／跟随 Name pin 与
+  snapshot 的独立保留场景分开测试，夹具初始化移入 setup，清理前等待在途工作。
+  原有行为断言、5 秒预算、四项覆盖率门槛及源码范围均保留。
+- 整合后的完整 `check-release` 通过：CLI **601 passed、1 skipped**，
+  statements／branches／functions／lines 为
+  **94.51%／90.24%／96.27%／95%**；两个隔离 Kubo 旅程通过，
+  gate 内五包真实 tarball 安装 smoke 通过。完整编排复用未失效的成功缓存。
+- `e042876` 的 main-push 日常 CI 已成功，但它不包含本机未提交候选。
+  发布仍须最终准确候选提交的日常 CI 和三环境完整 Release validation，
+  不以该基础 SHA 的 CI 或本地复验替代；本轮未推送、发布或部署。
+
 发布 workflow 用 `publish-gate target --json` 选择唯一包，构建并 lint 所选包及
 构建依赖，然后使用 native pnpm 在包目录执行 `publish --no-git-checks`。
 pnpm 负责 workspace/catalog 转换和打包；不发布 tarball、不跳过生命周期。

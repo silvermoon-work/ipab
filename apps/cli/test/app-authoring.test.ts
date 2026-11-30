@@ -28,6 +28,7 @@ import { buildChain, projectBuild, runPrebuild } from "../src/app-prebuild.js";
 import { readCar } from "../src/authoring.js";
 import { message } from "../src/errors.js";
 import { templateSchema } from "../src/template-definition.js";
+import * as swarm from "../src/swarm.js";
 
 const require = createRequire(import.meta.url);
 const appData = {
@@ -358,9 +359,20 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     ).toBe(0);
     expect(await readdir(work.root)).not.toContain("hello");
   });
-  it("registers the exact builtin identity offline without treating it as an executable App", async () => {
+  it("registers the exact builtin identity in the selected Swarm without treating it as an executable App", async () => {
+    const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const set = vi
+      .spyOn(swarm, "setSwarmAssociation")
+      .mockImplementation((_context, _url, association) =>
+        Promise.resolve(association),
+      );
+    const remove = vi
+      .spyOn(swarm, "removeSwarmAssociation")
+      .mockImplementation((_context, _url, schema) => Promise.resolve(schema));
     const registered = await cli(work.stateDir, [
       "--json",
+      "--swarm",
+      url,
       "--store-gateway",
       "http://127.0.0.1:1",
       "register",
@@ -369,11 +381,42 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       appSchemaCid.toString(),
     ]);
     expect(registered.code, registered.err).toBe(0);
-    expect(result(registered.out).schemaCid).toBe(appSchemaCid.toString());
+    expect(result(registered.out).swarms).toEqual([
+      {
+        configUrl: url,
+        association: {
+          schemaCid: appSchemaCid.toString(),
+          appCid: appSchemaCid.toString(),
+          argv: ["%"],
+        },
+      },
+    ]);
+    expect(set).toHaveBeenCalledWith(
+      expect.anything(),
+      url,
+      {
+        schemaCid: appSchemaCid.toString(),
+        appCid: appSchemaCid.toString(),
+        argv: ["%"],
+      },
+      false,
+    );
     expect(
-      (await cli(work.stateDir, ["register", "remove", "builtin:node-app.v1"]))
-        .code,
+      (
+        await cli(work.stateDir, [
+          "--swarm",
+          url,
+          "register",
+          "remove",
+          "builtin:node-app.v1",
+        ])
+      ).code,
     ).toBe(0);
+    expect(remove).toHaveBeenCalledWith(
+      expect.anything(),
+      url,
+      appSchemaCid.toString(),
+    );
     expect(schemaAlias(appSchemaCid.toString())).toBe(appSchemaCid.toString());
     expect(() => schemaAlias("builtin:unknown")).toThrow("Unknown builtin");
     expect(
@@ -529,7 +572,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     ])
       await expect(bundle.readFile(path)).rejects.toThrow();
   }, 60_000);
-  it("executes a built App before and after renaming its independent pin", async () => {
+  it("executes a built App by exact CID before and after releasing its independent pin", async () => {
     await initApp("hello", project);
     await projectTools(project);
     const response = await projectToolBuild(work.stateDir, project);
@@ -537,29 +580,29 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     const storeConfig = join(work.root, "store.json");
     expect(work.store.pins()).toEqual([]);
     const cid = String(result(response.out).cid);
-    const pinned = await cli(work.stateDir, ["pin", "add", "reader", cid]);
+    const pinned = await cli(work.stateDir, ["pin", cid]);
     expect(pinned.code, pinned.err).toBe(0);
     const executed = await subprocess(
-      ["--state-dir", work.stateDir, "exec", "reader"],
+      ["--state-dir", work.stateDir, "exec", cid],
       storeConfig,
     );
     expect(executed.code, executed.stderr).toBe(0);
     expect(executed.stdout.toString().trim()).toBe("Hello from your IPAB App.");
-    expect(
-      (await cli(work.stateDir, ["pin", "rename", "reader", "my-reader"])).code,
-    ).toBe(0);
+    expect((await cli(work.stateDir, ["unpin", cid])).code).toBe(0);
     const again = await subprocess(
-      ["--state-dir", work.stateDir, "exec", "my-reader"],
+      ["--state-dir", work.stateDir, "exec", cid],
       storeConfig,
     );
     expect(again.code, again.stderr).toBe(0);
     expect(again.stdout.toString().trim()).toBe("Hello from your IPAB App.");
     const state = new State(work.stateDir);
-    expect(state.runs().every((run) => run.appCid === cid)).toBe(true);
-    state.close();
-    expect(
-      (await cli(work.stateDir, ["pin", "delete", "my-reader"])).code,
-    ).toBe(0);
+    try {
+      expect(state.runs()).toHaveLength(2);
+      expect(state.runs().every((run) => run.appCid === cid)).toBe(true);
+      expect(state.contentPin(cid)).toBeUndefined();
+    } finally {
+      state.close();
+    }
   }, 60_000);
   it(
     "rebuilds deterministic CARs from cwd and preserves outputs after typecheck failure",
@@ -1144,7 +1187,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         JSON.parse(await readFile(pkgPath, "utf8")) as unknown,
         "package",
       );
-      expect(pkg.packageManager).toBeUndefined();
+      expect(pkg.packageManager).toBe("pnpm@11.28.12");
       const scripts = object(pkg.scripts, "scripts");
       await writeFile(
         pkgPath,

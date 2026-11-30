@@ -6,13 +6,17 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { parseOpenDescriptor } from "@ipab/bundle/open";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { runCli } from "../../../apps/cli/dist/cli.js";
+import * as runtime from "../../../apps/cli/dist/runtime.js";
+import * as swarm from "../../../apps/cli/dist/swarm.js";
 
 describe("real Open App CAR", { tags: ["release-e2e"] }, () => {
-  it.each(["exec", "open"])(
+  it.for(["exec", "open"])(
     "shares exact target content through Web and official MCP using ipab %s",
-    async (mode) => {
+    { timeout: 30000 },
+    async (mode, { signal }) => {
       const base = join(process.cwd(), ".test-work");
       await mkdir(base, { recursive: true });
       const work = await mkdtemp(join(base, "open-note-"));
@@ -34,6 +38,17 @@ describe("real Open App CAR", { tags: ["release-e2e"] }, () => {
         });
       let child: ReturnType<typeof spawn> | undefined;
       let closed: Promise<number | null> | undefined;
+      let opened: Promise<number> | undefined;
+      const controller = new AbortController();
+      signal.addEventListener(
+        "abort",
+        () => {
+          controller.abort();
+        },
+        {
+          once: true,
+        },
+      );
       const client = new Client({ name: "open-note-trial", version: "1" });
       let webUrl: string | undefined;
       let mcpUrl: string | undefined;
@@ -59,25 +74,9 @@ describe("real Open App CAR", { tags: ["release-e2e"] }, () => {
               (await command(["bundle", "inspect", bundleCid])).stdout,
             ) as unknown,
           );
-        await command([
-          "register",
-          "set",
-          inspected.schemaCid,
-          appCid,
-          "--",
-          "%",
-          "--no-open",
-        ]);
-        await expect(command(["exec", appCid, bundleCid])).rejects.toThrow();
-        const args =
-          mode === "exec"
-            ? ["exec", appCid, bundleCid, "--no-open"]
-            : ["open", bundleCid];
-        child = spawn(process.execPath, [...prefix, ...args], {
-          env,
-          stdio: ["ignore", "pipe", "pipe"],
-          shell: false,
-        });
+        await expect(command(["exec", appCid, bundleCid])).rejects.toThrow(
+          "--json",
+        );
         let output = "";
         let diagnostic = "";
         let readyResolve!: (line: string) => void;
@@ -86,23 +85,115 @@ describe("real Open App CAR", { tags: ["release-e2e"] }, () => {
           readyResolve = resolve;
           readyReject = reject;
         });
-        child.stdout!.on("data", (chunk: Buffer) => {
-          output += chunk.toString();
+        const stdout = (chunk: string | Uint8Array) => {
+          output +=
+            typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
           if (output.includes("\n")) readyResolve(output.split("\n")[0]!);
-        });
-        child.stderr!.on("data", (chunk: Buffer) => {
-          diagnostic += chunk.toString();
-        });
-        closed = new Promise((resolve, reject) => {
-          child!.once("error", (error) => {
-            readyReject(error);
-            reject(error);
+        };
+        if (mode === "exec") {
+          child = spawn(
+            process.execPath,
+            [...prefix, "exec", appCid, bundleCid, "--no-open"],
+            {
+              env,
+              stdio: ["ignore", "pipe", "pipe"],
+              shell: false,
+            },
+          );
+          child.stdout!.on("data", stdout);
+          child.stderr!.on("data", (chunk: Buffer) => {
+            diagnostic += chunk.toString();
           });
-          child!.once("close", (code) => {
+          closed = new Promise((resolve, reject) => {
+            child!.once("error", (error) => {
+              readyReject(error);
+              reject(error);
+            });
+            child!.once("close", (code) => {
+              readyReject(new Error(`App exited ${code}: ${diagnostic}`));
+              resolve(code);
+            });
+          });
+        } else {
+          await expect(
+            promisify(execFile)(
+              process.execPath,
+              [...prefix, "open", bundleCid],
+              { env },
+            ),
+          ).rejects.toThrow("selected Swarm");
+          const url =
+            "https://pointer.example/v1/1111111111111111/2222222222222222";
+          vi.stubEnv("TASK_CONTENT_CONFIG", env.TASK_CONTENT_CONFIG);
+          vi.spyOn(swarm, "resolveReference").mockImplementation(
+            (_context, reference) => {
+              expect(reference).toBe(bundleCid);
+              return Promise.resolve({ cid: bundleCid, targetCid: bundleCid });
+            },
+          );
+          const lookup = vi.spyOn(swarm, "swarmAssociation").mockResolvedValue({
+            schemaCid: inspected.schemaCid,
+            appCid,
+            argv: ["%", "--no-open"],
+          });
+          const execute = runtime.execute;
+          vi.spyOn(runtime, "execute").mockImplementation(
+            (state, store, invocation, options) => {
+              expect(invocation).toEqual({
+                origin: "open",
+                appCid,
+                argv: [bundleCid, "--no-open"],
+              });
+              expect(lookup).toHaveBeenCalledWith(
+                expect.anything(),
+                url,
+                inspected.schemaCid,
+                "local-first",
+              );
+              return execute(state, store, invocation, {
+                ...options,
+                signal: controller.signal,
+              });
+            },
+          );
+          const capture =
+            (write: (text: string) => void) =>
+            (
+              chunk: string | Uint8Array,
+              encoding?: BufferEncoding | ((error?: Error | null) => void),
+              callback?: (error?: Error | null) => void,
+            ) => {
+              write(
+                typeof chunk === "string"
+                  ? chunk
+                  : Buffer.from(chunk).toString(),
+              );
+              if (typeof encoding === "function") encoding();
+              else callback?.();
+              return true;
+            };
+          vi.spyOn(process.stdout, "write").mockImplementation(capture(stdout));
+          vi.spyOn(process.stderr, "write").mockImplementation(
+            capture((text) => {
+              diagnostic += text;
+            }),
+          );
+          opened = runCli(
+            [...prefix.slice(1), "--swarm", url, "open", bundleCid, "--log"],
+            {
+              out: stdout,
+              tty: false,
+              confirm: () => Promise.resolve(false),
+              err: (text) => {
+                diagnostic += text + "\n";
+              },
+            },
+            env,
+          );
+          void opened.then((code) => {
             readyReject(new Error(`App exited ${code}: ${diagnostic}`));
-            resolve(code);
-          });
-        });
+          }, readyReject);
+        }
         const descriptor = parseOpenDescriptor(
           JSON.parse(await ready) as unknown,
         );
@@ -156,6 +247,10 @@ describe("real Open App CAR", { tags: ["release-e2e"] }, () => {
         ).toBe("Hello, Open");
       } finally {
         await client.close();
+        controller.abort();
+        await opened;
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
         if (
           child?.pid &&
           child.exitCode === null &&
@@ -176,6 +271,5 @@ describe("real Open App CAR", { tags: ["release-e2e"] }, () => {
       if (webUrl) await expect(fetch(webUrl)).rejects.toThrow();
       if (mcpUrl) await expect(fetch(mcpUrl)).rejects.toThrow();
     },
-    30000,
   );
 });

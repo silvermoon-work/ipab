@@ -36,6 +36,36 @@ Bundle、Builder、CLI 的 `0.1.0-rc.5` 和 Web App 的
 Scope 请求重试、搜索本机别名输出及可选 Open 接口的服务生命周期支持。
 Store 保持 `0.1.0-rc.2`。
 
+### rc.6 候选（尚未发布）
+
+当前源码准备 Bundle、Builder、CLI `0.1.0-rc.6` 和 Web App
+`0.1.0-rc.3`；Store 复用 `0.1.0-rc.2`。上面的安装命令仍指向已发布版本。
+
+- `publish NAME SOURCE` 统一共享命名，接受 Bundle CID、自足 CAR、支持的文件、
+  Bundle 或项目目录，不执行编译或 hooks；覆盖已有 Name 仍须 `--expect`。
+- `pin CID` 保留固定版本，`pin ipab://SWARM/NAME` 跟随共享名称；相关 HEAD
+  读取时先验证并保留新版，再释放旧版。失败或名称删除保留最后成功版本。
+  `unpin REF` 只释放本机保存责任，不修改共享名称、不自动 GC。
+- Register/Open 只使用选定 Swarm；旧本机关联和 named pins 无损归档为
+  inactive 数据，不再解析本机内容短名。App/IPC/Web App 的 `resolvePin` 已移除。
+- Variable HTTP 返回 raw value 和经校验的内容 CID ETag，保留 If-Match CAS；
+  Config v2 用 Owner-only Member Variables 支持 256 成员，State v3
+  使用独立 Names/registrations CID roots。客户端与 Worker 必须协调升级，
+  准备候选包不会自动部署 Worker。
+- 包含只读 doctor／显式修复、账号资料与成员管理，以及 Request stdin/stdout。
+- Search 默认仅检索当前 Swarm，`--all` 才跨全部登记域检索；
+  公开配置／HEAD 刷新不预先启动私网，内容缺失时才按需接入。
+- Node／Web App 模板声明已发布的准确 CLI 开发依赖和 pnpm，
+  仅允许 esbuild 安装脚本；未发布候选仍可显式替换为本地链接。
+
+候选版本不是发布授权。最终准确 main 提交仍须通过日常 CI 和三环境完整
+Release validation；本地检查不能替代远端 exact-SHA 证据。本地 CLI 和 Worker 的
+隔离 Kubo 旅程已复验通过；整合 main `e042876` 后 CLI 分支覆盖率为 90.24%，
+四项 90% 门槛均通过。修复下游测试夹具后，本地完整 `check-release`
+（含五包安装 smoke）已通过；这不替代最终提交的远端发布资格证据。
+已有 `--snapshot` 和 genuine CID 历史链接仍独立保护内容；`unpin`
+不承诺清理历史保留或旧 Kubo availability pin。
+
 使用当前源码：
 请先安装 Git、[指定版本的 Node](.node-version) 和
 [packageManager 指定版本的 pnpm](package.json)，然后执行：

@@ -1,7 +1,11 @@
 # @ipab/web-app
 
-`0.1.0-rc.1` is published. Current source additionally provides explicit
-service-ownership hooks for the private Open SDK; these are not a new release.
+`0.1.0-rc.2` is published, including explicit service-ownership hooks for the
+private Open SDK. The current candidate is `0.1.0-rc.3`, not yet published. It
+removes the optional `resolvePin` method from `WebAppContext`, matching the CLI
+rc.6 removal of local content aliases and the App/IPC method. Pass exact content
+CIDs or resolve shared Names through the CLI; do not rely on local pin names.
+This package has its own continuous RC sequence, independent of CLI.
 
 A small local browser bridge for **trusted Node IPAB Apps**. This is not a Node
 sandbox and does not make an untrusted application safe. The browser author page

@@ -28,6 +28,7 @@ import {
   frozenPublicationClosure,
   verifiedRequest,
   membershipRequestSummary,
+  inspectLocalMembership,
 } from "../src/swarm.js";
 import {
   encryptionIdentity,
@@ -40,6 +41,144 @@ import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { contentCar } from "../src/content-provider.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
+  it("validates saved membership identity, encryption and signed Request bindings before diagnostic use", async () => {
+    const owner = await generateKeyPair();
+    const member = await generateKeyPair();
+    const node = await generateKeyPair();
+    const encryption = encryptionIdentity();
+    const configUrl = `https://service.example/v1/${"a".repeat(16)}/${"b".repeat(16)}`;
+    const saved = {
+      configUrl,
+      owner: owner.publicRaw,
+      account: member.publicRaw,
+      encryption,
+    };
+    expect(await inspectLocalMembership(saved, member.publicRaw)).toMatchObject(
+      {
+        configUrl,
+        peer: undefined,
+      },
+    );
+    for (const changes of [
+      { configUrl: 1 },
+      { owner: "invalid" },
+      { account: "invalid" },
+      { account: owner.publicRaw },
+      { configUrl: configUrl.replace("service.example", "SERVICE.example") },
+      { encryption: { ...encryption, privateKey: 1 } },
+      { encryption: { ...encryption, publicKey: 1 } },
+      {
+        encryption: {
+          ...encryption,
+          publicKey: encryptionIdentity().publicKey,
+        },
+      },
+      { secret: { swarmKey: "a".repeat(64) } },
+    ]) {
+      await expect(
+        inspectLocalMembership({ ...saved, ...changes }, member.publicRaw),
+      ).rejects.toThrow();
+    }
+    await expect(inspectLocalMembership(saved, undefined)).rejects.toThrow(
+      "HOME identity",
+    );
+    const body = {
+      v: 1 as const,
+      id: uniqueId(),
+      requestedAt: new Date().toISOString(),
+      configUrl,
+      scopeId: "a".repeat(16),
+      owner: owner.publicRaw,
+      name: "Member",
+      member: member.publicRaw,
+      encryptionKey: encryption.publicKey,
+      peerId: peerId(node.publicRaw),
+      peerPublicKey: node.publicRaw,
+    };
+    const request = async (changes: Partial<typeof body> = {}) => {
+      const value = { ...body, ...changes };
+      const peerSignature = await signEd25519(
+        node.privateKey,
+        JSON.stringify(["IPAB-REQUEST/1", value]),
+      );
+      return {
+        ...value,
+        peerSignature,
+        signature: await signEd25519(
+          member.privateKey,
+          JSON.stringify(["IPAB-REQUEST-MEMBER/1", value, peerSignature]),
+        ),
+      };
+    };
+    expect(
+      await inspectLocalMembership(
+        { ...saved, request: await request() },
+        member.publicRaw,
+      ),
+    ).toMatchObject({ peer: body.peerId });
+    for (const changes of [
+      { configUrl: configUrl.replace("b".repeat(16), "c".repeat(16)) },
+      { owner: member.publicRaw },
+      { encryptionKey: encryptionIdentity().publicKey },
+    ]) {
+      await expect(
+        inspectLocalMembership(
+          { ...saved, request: await request(changes) },
+          member.publicRaw,
+        ),
+      ).rejects.toThrow("Request binding");
+    }
+    const self = {
+      publicKey: owner.publicRaw,
+      encryptionKey: encryption.publicKey,
+      peerId: body.peerId,
+      profileId: "c".repeat(16),
+      requestId: uniqueId(),
+      approval: null,
+    };
+    const config = {
+      v: 1,
+      scopeId: body.scopeId,
+      owner: owner.publicRaw,
+      name: "Organization",
+      description: "",
+      headId: "d".repeat(16),
+      epoch: 1,
+      bootstrap: [],
+      members: [self],
+    };
+    const approved = {
+      ...saved,
+      account: owner.publicRaw,
+      config,
+      secret: { swarmKey: "a".repeat(64) },
+    };
+    expect(
+      await inspectLocalMembership(approved, owner.publicRaw),
+    ).toMatchObject({
+      peer: body.peerId,
+    });
+    await expect(
+      inspectLocalMembership({ ...saved, config }, member.publicRaw),
+    ).resolves.toMatchObject({ peer: undefined });
+    await expect(
+      inspectLocalMembership(
+        { ...saved, config, secret: approved.secret },
+        member.publicRaw,
+      ),
+    ).rejects.toThrow("member binding");
+    for (const secret of [null, {}, { swarmKey: 1 }, { swarmKey: "invalid" }]) {
+      await expect(
+        inspectLocalMembership({ ...approved, secret }, owner.publicRaw),
+      ).rejects.toThrow("Swarm key");
+    }
+    await expect(
+      inspectLocalMembership(
+        { ...approved, owner: member.publicRaw },
+        owner.publicRaw,
+      ),
+    ).rejects.toThrow("Owner binding");
+  });
   it("shows verified approval identity, PeerID and old requestedAt without secrets or terminal injection", async () => {
     const owner = await generateKeyPair(),
       member = await generateKeyPair(),

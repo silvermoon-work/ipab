@@ -25,6 +25,25 @@ ipab --version
 ipab --help
 ```
 
+The current candidate is `0.1.0-rc.6`, not yet published. It depends on Bundle
+and Builder `0.1.0-rc.6`, Web App `0.1.0-rc.3` and the unchanged Store
+`0.1.0-rc.2`. The install command above deliberately uses the published RC.
+Candidate preparation does not update installed CLIs or deploy the Worker.
+
+The candidate replaces local named pins with fixed-version `pin CID` and
+canonical Swarm/name subscriptions via `pin ipab://SWARM/NAME`. Related HEAD
+reads verify and retain the new version before releasing the old one; failures
+or deleted Names preserve the last successful content. `unpin REF` releases only
+local retention, never edits shared Names or runs GC. Existing named pins are
+archived intact in `legacy_named_pins`; exact-CID unpin can release their saved
+holders. Snapshot/history links and old Kubo availability pins remain
+independent. Local content aliases and App/IPC `resolvePin` are removed.
+
+Use `publish NAME SOURCE` for shared naming: exact Bundle CID, self-contained
+CAR, supported file, Bundle directory or source project directory, without
+compilation or hooks. An occupied Name still requires `--expect` with its exact
+previous Artifact CID. See the command reference for migration and limitations.
+
 Node.js 22.15.0 or newer is required. Built-in Node and Web App project
 templates are validated CAR assets shipped in this package; initialization works
 offline and does not install dependencies or run hooks.
@@ -41,9 +60,10 @@ See the [user guide](https://github.com/silvermoon-work/ipab#readme) and
 for Store configuration, execution, pins, templates and App development.
 
 The current CLI removes the Kubo RPC backend and legacy alias state. Use the
-Local Store and `store.gateway`; reset old `store.rpc` configuration and rebuild
-local named pins. Remote Kubo pins and retention are not automatically migrated
-or released. This is an intentional prerelease compatibility change.
+Local Store and `store.gateway`; reset old `store.rpc` configuration and
+explicitly pin intended Bundle CIDs or shared Names. Remote Kubo pins and
+retention are not automatically migrated or released. This is an intentional
+prerelease compatibility change.
 
 The rc.2 release adds shared swarm Names, authenticated five-minute HEAD
 caching, local swarm registration/selection and named search. See the

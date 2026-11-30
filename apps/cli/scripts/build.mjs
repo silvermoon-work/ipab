@@ -59,13 +59,9 @@ if (process.exitCode === 0) {
       replace: true,
     },
   );
-  const { builtinContent } = await import("../dist/builtins.js");
-  const builtins = await builtinContent();
-  if (
-    builtins.pins.find((pin) => pin.name === "builtin:skill.ipab")?.cid !==
-    skill.cid
-  )
-    throw new Error("Built-in IPAB Skill CID does not match.");
+  const { seedSkillSource } = await import("../dist/skill-source.js");
+  if ((await seedSkillSource()).cid !== skill.cid)
+    throw new Error("IPAB Skill seed CID does not match.");
   if (process.platform !== "win32") {
     const entry = fileURLToPath(new URL("../dist/main.js", import.meta.url));
     chmodSync(entry, statSync(entry).mode | 0o111);

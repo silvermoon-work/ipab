@@ -177,11 +177,11 @@ folder=$(ipab get <skill-bundle-cid>) &&
 `--copy` 避免安装结果依赖临时目录。Bundle 必须包含 Skills CLI 可发现的标准
 `SKILL.md`；`get` 不改写任意入口文件名，也不负责安装或信任 Skill。
 
-内置 Bundle 同样可以直接导出，支持只读 pin 名称或其准确内容 CID，无需先导入
-用户 Store，也不联网获取内置内容：
+Swarm 内的普通 Skill／模板通过共享 Name 导出；准确 CID 已在本机缓存时可离线获取，
+不再提供运行时 builtin Skill／模板来源：
 
 ```sh
-ipab get builtin:skill.ipab
+ipab get ipab://work/ipab/skills/ipab
 ipab get ipab://work/ipab/template/node --output node-template
 ```
 
@@ -338,7 +338,7 @@ ipab pin list
 ipab pin show ipab://work/apps/reader
 ipab unpin ipab://work/apps/reader
 ipab unpin APP_CID
-ipab pin show builtin:skill.ipab
+ipab pin show ipab://work/ipab/skills/ipab
 ```
 
 `pin REF` 获取、校验完整 Bundle 并建立本机持久保留，不执行 App。
@@ -377,10 +377,8 @@ list 显示归档名字和准确 CID，并在 stderr 提示迁移。
 pin 仍须独立管理。
 旧 User 注册表也继续原样保存在 `legacy_user_registrations`。
 
-安装包的
-`builtin:skill.ipab`
-仍是明确只读离线 Bundle 引用，list/show 另标记 `builtin: true`；
-不是可修改本机别名，也不虚构用户 Store owner。
+安装包中的 Skill／模板 CAR 仅是创建 seed，不提供运行时 builtin pin。
+`builtin:skill.ipab` 已移除；准确 CID 的普通离线读取不变。
 
 ### 发布内容
 
@@ -960,16 +958,51 @@ ipab --json bundle inspect .\my-note\dist\bundle.car
 
 ### Agent Skill Bundle
 
-当前源码构建的 CLI 交付内置 `builtin:skill.ipab`，源码在
+当前源码构建的 CLI 交付 seed-only IPAB Skill，源码在
 [skills/ipab](../skills/ipab)，构建时生成经过校验的
 `dist/builtins/skill.ipab.car`。
 它使用下面同一份 Agent Skill 类型契约，以 `SKILL.md` 为入口，
 附带 `references/USAGE.md`；frontmatter 介绍用途与 Swarm，简短正文说明信息共享、
-成果贡献和协作迭代。运行时只读取交付的 CAR，不读取仓库 Skill 目录。
+成果贡献和协作迭代。仅创建新 Swarm 时读取 CAR，将普通 `ipab/skills/ipab`
+与根 State Bundle 配置、四模板放入首个 HEAD（五个普通 Names，没有 bootstrap Meta
+Name）；不读取仓库 Skill 目录，不自动修改已有 Swarm。
 
-可通过 `pin list/show` 发现，通过名称或准确 CID 检查和导出。
-`ipab get builtin:skill.ipab` 不要求预先导入或联网；Bundle 的安装与 Agent
-正文加载是独立步骤，示例见[命令组合](#获取-bundle-与命令组合)。没有通用
+通过 `skills list` 发现所选 Swarm 的共享 Name、准确 payload CID、frontmatter
+安装名和本机状态；全局 `--json` 返回结构化信息。
+`skills sync [NAMES...]` 无 Name 同步所有发现的 Skills；指定 `ipab code-review`
+等 frontmatter 安装名或完整共享 Name（`ipab/skills/ipab`）时，从同一已验证
+快照选择子集；重复身份错误，缺失选择器按普通名称缓存规则刷新一次。
+重复 `--agent AGENT` 选择目标；省略时使用固定官方 skills@1.9.1 API 检测的、
+支持全局安装的 Agents。一次只操作 `--swarm` 或保存默认值选出的一个 Swarm，
+无默认时错误，无 `--all`。`--force`／`--no-force` 沿用名称缓存规则。
+
+```sh
+ipab --swarm work skills list
+ipab --json skills sync --dry-run
+ipab skills sync ipab --agent github-copilot --yes
+```
+
+Skills 子命令需要 Node >=22.20.0；其他 CLI 命令最低环境不变。
+真实安装调用精确固定的
+`npx --yes --package skills@1.9.1 skills add LOCAL --global --agent AGENT --skill NAME --copy --yes --json`；
+不自行安装、不假设 canonical 目录对所有 Agents 有效。确认前显示源、准确版本、
+CID、文件变更与目标目录；`--dry-run` 不调用 npx、不改全局 Skills。
+非交互安装需要 `--yes`，仅跳过 IPAB 确认，不跳过任何冲突保护。
+canonical 和 Agent 专用目录中的非 IPAB 管理内容、本地编辑、跨 Swarm 冲突、
+symlink／junction 一律保护；来源移除不会自动删除本地安装。
+HOME 下受保护 `.ipab/skills` 保存来源配置 URL／Name／CID、文件指纹、
+实际路径／Agents 与 pending 恢复信息；部分失败逐项报告并非零，可重试。
+不会执行 Skill hooks／scripts；明确授权的第三方 installer 有用户权限，
+并非沙箱。子进程设置官方 `DISABLE_TELEMETRY=1`／`DO_NOT_TRACK=1`
+禁用遥测和远程审计，并禁用 npm 生命周期脚本与审计。
+
+旧准确 State／Meta 类型的 templatePath／registryPath 功能保留，但缺少 skillPath
+会明确阻止 Skills 操作。旧 v5 根配置没有就地迁移命令：必须新建已播种 Swarm，
+显式重发审查后的 Names；发布用户 Name ipab 不改变根配置。仅旧 v2/v3/v4 的
+standalone Meta 可显式发布新类型并核对 `--expect`。按
+[分类型迁移](swarm-meta.md#existing-swarms-and-migration)
+操作，不使用硬编码 fallback。
+Bundle 的安装与 Agent 正文加载是独立步骤，没有通用
 `default: true` frontmatter 或安装后自动修改 Agent 配置的行为。
 
 [示例目录](../examples/agent-skill)提供可复用的完整

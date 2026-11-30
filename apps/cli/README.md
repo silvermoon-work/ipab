@@ -25,16 +25,33 @@ ipab --version
 ipab --help
 ```
 
-Node.js 22.15.0 or newer is required. Built-in Node and Web App project
-templates are validated CAR assets shipped in this package; initialization works
-offline and does not install dependencies or run hooks.
+Node.js 22.15.0 or newer is required for ordinary commands. Shipped template and
+IPAB Skill CARs are creation seeds only: new Swarms include typed root State
+configuration, all four templates and ordinary `ipab/skills/ipab` in their first
+HEAD. Runtime `builtin:skill.ipab` is removed; cached exact CIDs remain usable
+offline. Upgrades never overwrite existing Swarms.
 
-The current source also ships `builtin:skill.ipab`, a validated Markdown Skill
-Bundle about sharing information and Artifacts between people and Agents within
-a Swarm. Export it offline with `ipab get builtin:skill.ipab`; its concise
-`SKILL.md` links bundled usage references. It is included starting with the rc.3
-release. Shipping the Bundle does not install it into Agent directories or
-configure automatic loading.
+`ipab skills list` discovers the selected Swarm's exact typed Skills via root
+skillPath (legacy v2/v3/v4 use Meta.skillPath) and reports shared Names, payload
+CIDs and installation status. `ipab skills sync [NAMES...]` uses the pinned
+official `npx skills@1.9.1` installer; NAMES accept install identities
+(`ipab code-review`) or full shared Names (`ipab/skills/ipab`), resolved against
+the same verified snapshot. The installer runs globally with `--copy`; repeat
+`--agent AGENT`, or use detected global agents. Skills operations require
+Node >=22.20.0. There is one selected Swarm per invocation and no `--all`.
+`--dry-run` previews source, installer version, agents, paths and file changes
+without npx. Noninteractive installation needs `--yes`, which skips IPAB consent
+only, never ownership/local-edit/cross-Swarm or symlink/junction protections.
+Removed sources are not automatically uninstalled. Account-wide attribution and
+pending recovery preserve partial successes, which are reported with nonzero
+status. Skill scripts/hooks do not run; the trusted installer is not a sandbox.
+Its telemetry, remote audits and npm lifecycle scripts are disabled. Shipping or
+installing a Skill does not configure automatic Agent loading. Old v5 State
+roots without skillPath retain their exact type/configuration on ordinary writes
+and require a new seeded Swarm with explicitly republished reviewed Names before
+Skills operations. A user Name ipab never overrides root configuration. Only
+legacy v2/v3/v4 standalone Meta can migrate by explicit new typed Meta
+publication with `--expect`; both known standalone Meta types remain readable.
 
 See the [user guide](https://github.com/silvermoon-work/ipab#readme) and
 [command reference](https://github.com/silvermoon-work/ipab/blob/main/docs/reference.md)

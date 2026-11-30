@@ -30,6 +30,7 @@ export async function readPrivate<T>(
   directory: string,
   name: string,
   additionalPaths: readonly ProtectedPath[] = [],
+  maximumBytes = 2 * 1024 * 1024,
 ): Promise<T | undefined> {
   const path = join(directory, name);
   if (additionalPaths.length) {
@@ -48,7 +49,7 @@ export async function readPrivate<T>(
       throw cause;
     }
   }
-  if ((await lstat(path)).size > 2 * 1024 * 1024)
+  if ((await lstat(path)).size > maximumBytes)
     throw new HostError("Protected state is oversized.");
   return JSON.parse(await readFile(path, "utf8")) as T;
 }

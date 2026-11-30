@@ -1,0 +1,593 @@
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest";
+import { cp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { join, resolve } from "node:path";
+import type { AgentInfo } from "skills";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import type { SwarmContext, SharedSkill } from "../src/swarm.js";
+import {
+  manageSkills,
+  requireSkillsNode,
+  skillFingerprint,
+  parseSkillsLedger,
+  type SkillsOptions,
+  type SkillsPort,
+} from "../src/skills.js";
+const payload1 = CID.createV1(
+  0x55,
+  await sha256.digest(new TextEncoder().encode("first")),
+).toString();
+const payload2 = CID.createV1(
+  0x55,
+  await sha256.digest(new TextEncoder().encode("second")),
+).toString();
+
+const mocks = vi.hoisted(() => ({
+  discovered: [] as SharedSkill[],
+  sources: new Map<string, string>(),
+  discovery: vi.fn(),
+}));
+vi.mock("../src/swarm.js", () => ({
+  swarmSkills: (...args: unknown[]) => {
+    mocks.discovery(...args);
+    return Promise.resolve(mocks.discovered);
+  },
+}));
+vi.mock("../src/get.js", () => ({
+  getBundle: async (_store: unknown, cid: string, output: string) => {
+    await cp(mocks.sources.get(cid)!, output, { recursive: true });
+    return output;
+  },
+}));
+
+describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
+  let root: string;
+  let home: string;
+  let context: SwarmContext;
+  let port: SkillsPort;
+  let supported: AgentInfo[];
+  let options: SkillsOptions;
+  let retained: Mock<SwarmContext["store"]["retain"]>;
+  const swarm = "https://example.test/v1/1111111111111111/2222222222222222";
+  const savedLedger = async () =>
+    parseSkillsLedger(
+      JSON.parse(
+        await readFile(
+          join(home, ".ipab", "skills", "installations.json"),
+          "utf8",
+        ),
+      ) as unknown,
+    );
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    root = resolve(".test-work", randomUUID());
+    home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    mocks.discovered = [
+      { name: "ipab/skills/hello", identity: "hello", cid: payload1 },
+    ];
+    mocks.sources.clear();
+    const source = join(root, "source");
+    await mkdir(source);
+    await writeFile(
+      join(source, "SKILL.md"),
+      "---\nname: hello\ndescription: Hello\n---\nContent\n",
+    );
+    await writeFile(
+      join(source, "tool.js"),
+      "throw new Error('never execute a Skill script');\n",
+    );
+    mocks.sources.set(payload1, source);
+    const agent = (
+      id: string,
+      universal: boolean,
+      directory: string | null,
+    ): AgentInfo => ({
+      id,
+      name: id === "github-copilot" ? "GitHub Copilot" : id,
+      projectSkillsDir: `.${id}/skills`,
+      globalSkillsDir: directory,
+      universal,
+    });
+    supported = [
+      agent("github-copilot", true, join(home, ".copilot", "skills")),
+      agent("claude-code", false, join(home, ".claude", "skills")),
+      agent(
+        "antigravity",
+        true,
+        join(home, ".gemini", "antigravity", "skills"),
+      ),
+      agent("unsupported", false, null),
+    ];
+    retained = vi.fn<SwarmContext["store"]["retain"]>().mockResolvedValue();
+    context = {
+      stateDir: join(root, "state"),
+      env: { ...process.env },
+      store: {
+        configuration: { backend: "local", dataDir: join(root, "blocks") },
+        registerOwner: vi.fn(),
+        retain: retained,
+        confirmRetained: vi.fn().mockResolvedValue(undefined),
+        recoverOwner: vi.fn().mockResolvedValue(undefined),
+        reconcile: vi.fn().mockResolvedValue(0),
+      } as unknown as SwarmContext["store"],
+    };
+    port = {
+      home,
+      catalog: () => Promise.resolve({ supported, detected: [supported[0]!] }),
+      install: vi.fn<SkillsPort["install"]>(async (source, identity, id) => {
+        const info = supported.find((agent) => agent.id === id)!;
+        const base =
+          info.universal && id !== "antigravity"
+            ? join(home, ".agents", "skills")
+            : info.globalSkillsDir!;
+        const path = join(base, identity);
+        await rm(path, { recursive: true, force: true });
+        await cp(source, path, { recursive: true });
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            {
+              name: identity,
+              status: "installed",
+              scope: "global",
+              path,
+              agents: [info.name],
+              mode: "copy",
+            },
+          ]),
+          stderr: "",
+        };
+      }),
+    };
+    options = {
+      sync: true,
+      names: [],
+      agents: [],
+      dryRun: false,
+      yes: true,
+      tty: false,
+      confirm: vi.fn().mockResolvedValue(false),
+      preview: vi.fn(),
+    };
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+  it("previews exact source, changes, installer and agents without invoking npx or installing files", async () => {
+    const result = await manageSkills(
+      context,
+      swarm,
+      { ...options, dryRun: true, yes: false },
+      port,
+    );
+    expect(result.items[0]).toMatchObject({
+      name: "ipab/skills/hello",
+      cid: payload1,
+      identity: "hello",
+      status: "not installed",
+    });
+    expect(options.preview).toHaveBeenCalledWith(
+      expect.stringContaining("skills@1.9.1"),
+    );
+    expect(options.preview).toHaveBeenCalledWith(
+      expect.stringContaining(swarm),
+    );
+    expect(port.install).not.toHaveBeenCalled();
+    expect(
+      await skillFingerprint(join(home, ".agents", "skills", "hello")),
+    ).toBeNull();
+  });
+  it("requires non-TTY consent and detects globally supported agents by default", async () => {
+    await expect(
+      manageSkills(context, swarm, { ...options, yes: false }, port),
+    ).rejects.toThrow("requires --yes");
+    expect(port.install).not.toHaveBeenCalled();
+    const result = await manageSkills(context, swarm, options, port);
+    expect(result.ok).toBe(true);
+    expect(result.agents).toEqual(["github-copilot"]);
+    expect(result.results[0]?.status).toBe("installed");
+    expect(result.items[0]?.status).toBe("current");
+    expect(
+      await readFile(
+        join(home, ".agents", "skills", "hello", "tool.js"),
+        "utf8",
+      ),
+    ).toContain("never execute");
+    expect(retained).toHaveBeenCalledWith(
+      expect.stringContaining("skills-install:"),
+      [payload1],
+    );
+    expect(options.confirm).not.toHaveBeenCalled();
+    await manageSkills(context, swarm, options, port);
+    expect(port.install).toHaveBeenCalledTimes(1);
+    const listed = await manageSkills(
+      context,
+      swarm,
+      { ...options, sync: false },
+      port,
+    );
+    expect(listed.items[0]?.status).toBe("current");
+  });
+  it("uses explicit agent directories, including canonical-read exceptions, and synchronizes only named Skills", async () => {
+    mocks.discovered.push({
+      name: "ipab/skills/other",
+      identity: "other",
+      cid: payload2,
+    });
+    const result = await manageSkills(
+      context,
+      swarm,
+      {
+        ...options,
+        agents: ["claude-code", "antigravity"],
+        names: ["hello"],
+      },
+      port,
+    );
+    expect(result.results.map((entry) => entry.agent)).toEqual([
+      "claude-code",
+      "antigravity",
+    ]);
+    expect(port.install).toHaveBeenCalledTimes(2);
+    expect(
+      await skillFingerprint(join(home, ".agents", "skills", "hello")),
+    ).toBeNull();
+    expect(
+      await skillFingerprint(
+        join(home, ".gemini", "antigravity", "skills", "hello"),
+      ),
+    ).not.toBeNull();
+    await expect(
+      manageSkills(
+        context,
+        swarm,
+        { ...options, agents: ["unsupported"] },
+        port,
+      ),
+    ).rejects.toThrow("not globally supported");
+  });
+  it("previews file-level changes for an updated CID and reinstalls an entirely absent managed copy safely", async () => {
+    await manageSkills(context, swarm, options, port);
+    const source = join(root, "next-source");
+    await mkdir(source);
+    await writeFile(
+      join(source, "SKILL.md"),
+      "---\nname: hello\ndescription: Hello v2\n---\nUpdated\n",
+    );
+    await writeFile(join(source, "README.md"), "New reference\n");
+    mocks.sources.set(payload2, source);
+    mocks.discovered[0]!.cid = payload2;
+    const preview = await manageSkills(
+      context,
+      swarm,
+      { ...options, dryRun: true },
+      port,
+    );
+    expect(preview.items[0]?.agents[0]).toMatchObject({
+      previousCid: payload1,
+      changes: {
+        added: ["README.md"],
+        updated: ["SKILL.md"],
+        removed: ["tool.js"],
+      },
+    });
+    expect(port.install).toHaveBeenCalledTimes(1);
+    const updated = await manageSkills(context, swarm, options, port);
+    expect(updated.items[0]?.status).toBe("current");
+    const path = join(home, ".agents", "skills", "hello");
+    await rm(path, { recursive: true });
+    const missing = await manageSkills(
+      context,
+      swarm,
+      { ...options, sync: false },
+      port,
+    );
+    expect(missing.items[0]?.status).toBe("not installed");
+    expect((await manageSkills(context, swarm, options, port)).ok).toBe(true);
+    expect(await readFile(join(path, "README.md"), "utf8")).toBe(
+      "New reference\n",
+    );
+  });
+  it("never overwrites unowned canonical or agent-specific installs, even with --yes", async () => {
+    for (const base of [
+      join(home, ".agents", "skills"),
+      supported[1]!.globalSkillsDir!,
+    ]) {
+      const path = join(base, "hello");
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "SKILL.md"), "Private local Skill");
+      const result = await manageSkills(context, swarm, options, port);
+      expect(result.ok).toBe(false);
+      expect(result.items[0]?.problems.join()).toContain("Non-IPAB-managed");
+      expect(await readFile(join(path, "SKILL.md"), "utf8")).toBe(
+        "Private local Skill",
+      );
+      await rm(path, { recursive: true });
+    }
+    expect(port.install).not.toHaveBeenCalled();
+  });
+  it("preserves local edits and cross-Swarm ownership and reports removed sources without deleting", async () => {
+    await manageSkills(context, swarm, options, port);
+    const extra = join(home, ".agents", "skills", "hello", "__proto__");
+    await writeFile(extra, "Local extra file");
+    expect((await manageSkills(context, swarm, options, port)).ok).toBe(false);
+    await rm(extra);
+    const path = join(home, ".agents", "skills", "hello", "SKILL.md");
+    await writeFile(path, "My local edits");
+    expect((await manageSkills(context, swarm, options, port)).ok).toBe(false);
+    expect(
+      (
+        await manageSkills(context, "https://other.test/v1/a/b", options, port)
+      ).items[0]?.problems.join(),
+    ).toContain("Cross-source collision");
+    mocks.discovered = [];
+    const removed = await manageSkills(
+      context,
+      swarm,
+      { ...options, sync: false },
+      port,
+    );
+    expect(removed.orphaned[0]?.name).toBe("ipab/skills/hello");
+    expect(await readFile(path, "utf8")).toBe("My local edits");
+    expect(port.install).toHaveBeenCalledTimes(1);
+  });
+  it("rejects junction/symlink aliases instead of writing through them", async () => {
+    const external = join(root, "external");
+    await mkdir(external);
+    await mkdir(join(home, ".agents"), { recursive: true });
+    await symlink(
+      external,
+      join(home, ".agents", "skills"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const result = await manageSkills(context, swarm, options, port);
+    expect(result.ok).toBe(false);
+    expect(result.items[0]?.problems.join()).toContain("symlink");
+    expect(port.install).not.toHaveBeenCalled();
+  });
+  it("reports partial successes and recovers a completed interrupted install without reinstalling it", async () => {
+    const install = port.install;
+    port.install = vi.fn<SkillsPort["install"]>(
+      async (source, identity, agent, env) => {
+        const result = await install(source, identity, agent, env);
+        return agent === "claude-code"
+          ? {
+              ...result,
+              code: 1,
+              stdout: '[{"status":"failed"}]',
+              stderr: "interrupted",
+            }
+          : result;
+      },
+    );
+    const first = await manageSkills(
+      context,
+      swarm,
+      { ...options, agents: ["github-copilot", "claude-code"] },
+      port,
+    );
+    expect(first.ok).toBe(false);
+    expect(first.results.map((entry) => entry.status)).toEqual([
+      "installed",
+      "failed",
+    ]);
+    const retried = await manageSkills(
+      context,
+      swarm,
+      { ...options, agents: ["github-copilot", "claude-code"] },
+      port,
+    );
+    expect(retried.ok).toBe(true);
+    expect(retried.results.map((entry) => entry.status)).toEqual(["recovered"]);
+    expect(port.install).toHaveBeenCalledTimes(2);
+  });
+  it("rejects edits after preview and before the destructive installer boundary", async () => {
+    options.yes = false;
+    options.tty = true;
+    options.confirm = async () => {
+      const path = join(home, ".agents", "skills", "hello");
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "SKILL.md"), "Created during consent");
+      return true;
+    };
+    const result = await manageSkills(context, swarm, options, port);
+    expect(result.ok).toBe(false);
+    expect(result.results[0]?.error).toContain("changed since preview");
+    expect(port.install).not.toHaveBeenCalled();
+  });
+  it("keeps previous/new roots through failure and prunes only after durable successful recovery", async () => {
+    const install = port.install;
+    let fail = false;
+    const events: string[] = [];
+    const recovery = vi
+      .spyOn(context.store, "recoverOwner")
+      .mockImplementation(async (owner, roots) => {
+        if (!owner.startsWith("skills-install:")) return;
+        const installation = Object.values(
+          (await savedLedger()).installations,
+        )[0]!;
+        expect(installation.pending).toBeUndefined();
+        expect(roots).toEqual([installation.cid]);
+        expect(installation.retentions?.[0]?.roots).toEqual([installation.cid]);
+        events.push(`pruned:${installation.cid}`);
+      });
+    port.install = vi.fn<SkillsPort["install"]>(
+      async (source, identity, agent, env) => {
+        const installation = Object.values(
+          (await savedLedger()).installations,
+        )[0]!;
+        expect(installation.pending).toBeDefined();
+        expect(installation.retentions?.[0]?.roots).toEqual(
+          installation.cid === payload1 ? [payload1] : [payload1, payload2],
+        );
+        events.push(`installing:${installation.cid}`);
+        const result = await install(source, identity, agent, env);
+        return fail
+          ? { ...result, code: 1, stdout: '[{"status":"failed"}]' }
+          : result;
+      },
+    );
+    await manageSkills(context, swarm, options, port);
+    const source = mocks.sources.get(payload1)!;
+    await writeFile(
+      join(source, "SKILL.md"),
+      "---\nname: hello\ndescription: Hello v2\n---\nUpdated\n",
+    );
+    mocks.sources.set(payload2, source);
+    mocks.discovered[0]!.cid = payload2;
+    fail = true;
+    expect((await manageSkills(context, swarm, options, port)).ok).toBe(false);
+    const pending = Object.values((await savedLedger()).installations)[0]!;
+    expect(pending.pending).toBeDefined();
+    expect(pending.retentions?.[0]?.roots).toEqual([payload1, payload2]);
+    expect(
+      recovery.mock.calls.filter(([owner]) =>
+        owner.startsWith("skills-install:"),
+      ),
+    ).toHaveLength(1);
+    const retried = await manageSkills(context, swarm, options, port);
+    expect(retried.results.map((entry) => entry.status)).toEqual(["recovered"]);
+    expect(events).toEqual([
+      `installing:${payload1}`,
+      `pruned:${payload1}`,
+      `installing:${payload2}`,
+      `pruned:${payload2}`,
+    ]);
+    expect(port.install).toHaveBeenCalledTimes(2);
+  });
+  it("preserves receipts in other Stores and reconciles each only when explicitly used again", async () => {
+    const original = context.store;
+    const originalRecovery = vi.spyOn(original, "recoverOwner");
+    await manageSkills(context, swarm, options, port);
+    const source = mocks.sources.get(payload1)!;
+    await writeFile(
+      join(source, "SKILL.md"),
+      "---\nname: hello\ndescription: Hello v2\n---\nUpdated\n",
+    );
+    mocks.sources.set(payload2, source);
+    mocks.discovered[0]!.cid = payload2;
+    const otherRecovery = vi
+      .fn<SwarmContext["store"]["recoverOwner"]>()
+      .mockResolvedValue();
+    context.store = {
+      ...original,
+      configuration: { backend: "local", dataDir: join(root, "other-store") },
+      recoverOwner: otherRecovery,
+      reconcile: vi.fn().mockResolvedValue(0),
+    } as unknown as SwarmContext["store"];
+    await manageSkills(context, swarm, options, port);
+    expect(
+      Object.values((await savedLedger()).installations)[0]?.retentions?.map(
+        (receipt) => receipt.roots,
+      ),
+    ).toEqual([[payload1], [payload2]]);
+    expect(
+      originalRecovery.mock.calls.filter(([owner]) =>
+        owner.startsWith("skills-install:"),
+      ),
+    ).toHaveLength(1);
+    expect(otherRecovery.mock.calls).toContainEqual([
+      expect.stringContaining("skills-install:"),
+      [payload2],
+    ]);
+    context.store = original;
+    await manageSkills(context, swarm, options, port);
+    expect(
+      Object.values((await savedLedger()).installations)[0]?.retentions?.map(
+        (receipt) => receipt.roots,
+      ),
+    ).toEqual([[payload2], [payload2]]);
+    expect(port.install).toHaveBeenCalledTimes(2);
+    expect(
+      originalRecovery.mock.calls.filter(([owner]) =>
+        owner.startsWith("skills-install:"),
+      ),
+    ).toHaveLength(2);
+  });
+  it("reports an old identity as source removed when its shared Name now publishes a different identity", async () => {
+    await manageSkills(context, swarm, options, port);
+    mocks.discovered[0] = {
+      name: "ipab/skills/hello",
+      identity: "replacement",
+      cid: payload2,
+    };
+    const listed = await manageSkills(
+      context,
+      swarm,
+      { ...options, sync: false },
+      port,
+    );
+    expect(listed.orphaned[0]).toMatchObject({
+      name: "ipab/skills/hello",
+      identity: "hello",
+      status: "source removed",
+    });
+    expect(
+      await readFile(
+        join(home, ".agents", "skills", "hello", "SKILL.md"),
+        "utf8",
+      ),
+    ).toContain("name: hello");
+  });
+  it("constructs validated ledger records and rejects malformed fingerprints, arrays, pending paths and Store receipts", () => {
+    const path = join(home, ".agents", "skills", "hello");
+    const key = process.platform === "win32" ? path.toLowerCase() : path;
+    const entry = {
+      name: "ipab/skills/hello",
+      identity: "hello",
+      cid: payload1,
+      swarm,
+      path,
+      agents: ["github-copilot"],
+      files: { "SKILL.md": "a".repeat(64) },
+    };
+    const parseEntry = (value: unknown) =>
+      parseSkillsLedger({ v: 1, installations: { [key]: value } });
+    expect(parseEntry(entry).installations[key]).toEqual(entry);
+    for (const invalid of [
+      { ...entry, path: "../hello" },
+      { ...entry, identity: "another" },
+      { ...entry, cid: "not-a-cid" },
+      { ...entry, agents: ["github-copilot", "github-copilot"] },
+      { ...entry, agents: [4] },
+      { ...entry, files: { "SKILL.md": 7 } },
+      { ...entry, files: { "nested/file": "a".repeat(64) } },
+      {
+        ...entry,
+        pending: { before: null, expected: { "../outside": "a".repeat(64) } },
+      },
+      { ...entry, pending: { before: [], expected: entry.files } },
+      { ...entry, pending: { before: null, expected: {} } },
+      { ...entry, retentions: [{ store: "bad", roots: [payload1] }] },
+      { ...entry, retentions: [{ store: "a".repeat(64), roots: ["invalid"] }] },
+    ])
+      expect(() => parseEntry(invalid)).toThrow();
+    expect(
+      parseEntry({
+        ...entry,
+        pending: { before: entry.files, expected: entry.files },
+      }).installations[key]?.pending,
+    ).toEqual({ before: entry.files, expected: entry.files });
+  });
+  it("keeps the existing CLI consumer minimum separate from the installer's runtime", () => {
+    expect(() => {
+      requireSkillsNode("22.15.0");
+    }).toThrow(">=22.20.0");
+    expect(() => {
+      requireSkillsNode("22.20.0");
+    }).not.toThrow();
+    expect(() => {
+      requireSkillsNode("24.11.1");
+    }).not.toThrow();
+  });
+});

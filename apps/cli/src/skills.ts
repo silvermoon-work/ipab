@@ -1,0 +1,1005 @@
+import { createHash, randomUUID } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { lstat, mkdir, readFile, readdir, rm } from "node:fs/promises";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  resolve,
+  delimiter,
+} from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { CID } from "multiformats/cid";
+import { relativePath } from "./space.js";
+import { swarmUrl } from "./config.js";
+import type { AgentInfo } from "skills";
+import { HostError, message, object } from "./errors.js";
+import { nodeError } from "./authoring.js";
+import { getBundle } from "./get.js";
+import {
+  privateDirectory,
+  readPrivate,
+  withPrivateLock,
+  writePrivate,
+} from "./swarm-files.js";
+import { swarmSkills, type SharedSkill, type SwarmContext } from "./swarm.js";
+
+export const skillsInstaller = "skills@1.9.1";
+type Fingerprint = Record<string, string>;
+interface Installation extends SharedSkill {
+  swarm: string;
+  path: string;
+  agents: string[];
+  files: Fingerprint;
+  pending?: { before: Fingerprint | null; expected: Fingerprint };
+  retentions?: { store: string; roots: string[] }[];
+}
+interface Ledger {
+  v: 1;
+  installations: Record<string, Installation>;
+}
+const ledgerBytes = 64 * 1024 * 1024;
+async function saveLedger(directory: string, ledger: Ledger): Promise<void> {
+  if (Buffer.byteLength(JSON.stringify(ledger)) > ledgerBytes)
+    throw new HostError(
+      "Skills attribution exceeds its 64 MiB limit; preserve the existing ledger and installations.",
+    );
+  await writePrivate(directory, "installations.json", ledger);
+}
+export interface SkillsPort {
+  home: string;
+  catalog: () => Promise<{
+    supported: readonly AgentInfo[];
+    detected: readonly AgentInfo[];
+  }>;
+  install: (
+    source: string,
+    identity: string,
+    agent: string,
+    env: NodeJS.ProcessEnv,
+  ) => Promise<{ code: number; stdout: string; stderr: string }>;
+}
+export function requireSkillsNode(version = process.versions.node): void {
+  const [major = 0, minor = 0] = version.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 20))
+    throw new HostError(
+      "Skills operations require Node >=22.20.0 for the pinned official skills@1.9.1 installer. Other IPAB commands retain their existing Node minimum.",
+    );
+}
+async function npxCommand(): Promise<{ command: string; prefix: string[] }> {
+  if (process.platform !== "win32") return { command: "npx", prefix: [] };
+  // Avoid cmd.exe interpolation of local paths; use npm's actual npx entry.
+  for (const directory of [
+    dirname(process.execPath),
+    ...(process.env.PATH ?? "").split(delimiter),
+  ]) {
+    const entry = join(directory, "node_modules", "npm", "bin", "npx-cli.js");
+    try {
+      if ((await lstat(entry)).isFile())
+        return { command: process.execPath, prefix: [entry] };
+    } catch (cause) {
+      if (!nodeError(cause, "ENOENT")) throw cause;
+    }
+  }
+  throw new HostError(
+    "Cannot locate npm's npx-cli.js. Install npm alongside Node before synchronizing Skills.",
+  );
+}
+export const officialSkillsPort: SkillsPort = {
+  home: homedir(),
+  async catalog() {
+    requireSkillsNode();
+    const api = await import("skills");
+    return {
+      supported: api.getSupportedAgents(),
+      detected: (await api.detectAgents({ cwd: process.cwd() })).agents,
+    };
+  },
+  async install(source, identity, agent, env) {
+    requireSkillsNode();
+    const { command, prefix } = await npxCommand();
+    return new Promise((accept, reject) => {
+      const child = spawn(
+        command,
+        [
+          ...prefix,
+          "--yes",
+          "--package",
+          skillsInstaller,
+          "skills",
+          "add",
+          source,
+          "--global",
+          "--agent",
+          agent,
+          "--skill",
+          identity,
+          "--copy",
+          "--yes",
+          "--json",
+        ],
+        {
+          shell: false,
+          cwd: fileURLToPath(new URL("..", import.meta.url)),
+          windowsHide: true,
+          detached: process.platform !== "win32",
+          env: {
+            ...env,
+            DISABLE_TELEMETRY: "1",
+            DO_NOT_TRACK: "1",
+            npm_config_ignore_scripts: "true",
+            NPM_CONFIG_IGNORE_SCRIPTS: "true",
+            npm_config_audit: "false",
+            NPM_CONFIG_AUDIT: "false",
+            npm_config_fund: "false",
+            NPM_CONFIG_FUND: "false",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      let excessive = false;
+      let interrupted = 0;
+      let failure: Error | undefined;
+      let stopping: Promise<void> | undefined;
+      const stop = () => {
+        if (!child.pid || stopping) return;
+        const pid = child.pid;
+        stopping = (async () => {
+          if (process.platform === "win32") {
+            try {
+              await promisify(execFile)(
+                join(
+                  process.env.SystemRoot ?? "C:\\Windows",
+                  "System32",
+                  "taskkill.exe",
+                ),
+                ["/PID", String(pid), "/T", "/F"],
+              );
+            } catch (cause) {
+              if (child.exitCode === null && child.signalCode === null)
+                throw cause;
+            }
+          } else {
+            try {
+              process.kill(-pid, "SIGKILL");
+            } catch (cause) {
+              if (!nodeError(cause, "ESRCH")) throw cause;
+            }
+          }
+        })();
+        void stopping.catch((cause: unknown) => {
+          failure =
+            cause instanceof Error
+              ? cause
+              : new Error("Cannot stop Skills installer process tree.", {
+                  cause,
+                });
+        });
+      };
+      const fail = (cause: unknown) => {
+        failure ??=
+          cause instanceof Error
+            ? cause
+            : new Error("Skills installer failed.", { cause });
+        stop();
+      };
+      const interrupt = () => {
+        interrupted = 130;
+        stop();
+      };
+      const terminate = () => {
+        interrupted = 143;
+        stop();
+      };
+      const cleanup = () => {
+        process.removeListener("SIGINT", interrupt);
+        process.removeListener("SIGTERM", terminate);
+      };
+      process.once("SIGINT", interrupt);
+      process.once("SIGTERM", terminate);
+      const collect = (chunk: Buffer, error: boolean) => {
+        if (stdout.length + stderr.length + chunk.length > 1024 * 1024) {
+          excessive = true;
+          stop();
+        } else if (error) stderr += chunk.toString();
+        else stdout += chunk.toString();
+      };
+      child.stdout.on("data", (chunk: Buffer) => {
+        collect(chunk, false);
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        collect(chunk, true);
+      });
+      child.stdout.once("error", fail);
+      child.stderr.once("error", fail);
+      child.once("error", fail);
+      child.once("close", (code) => {
+        cleanup();
+        void (async () => {
+          await stopping;
+          if (failure) throw failure;
+          if (excessive)
+            throw new HostError(
+              "Skills installer output exceeded its limit; pending attribution was preserved.",
+            );
+          accept({ code: interrupted || (code ?? 1), stdout, stderr });
+        })().catch(reject);
+      });
+    });
+  },
+};
+function pathKey(path: string): string {
+  const absolute = resolve(path);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+}
+async function safeAncestors(path: string): Promise<void> {
+  for (let current = resolve(path); ; current = dirname(current)) {
+    try {
+      const stat = await lstat(current);
+      if (stat.isSymbolicLink() || !stat.isDirectory())
+        throw new HostError(
+          `Protected Skill path crosses a symlink, junction or file: ${current}`,
+        );
+    } catch (cause) {
+      if (!nodeError(cause, "ENOENT")) throw cause;
+    }
+    if (current === dirname(current)) return;
+  }
+}
+function hash(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+export async function skillFingerprint(
+  path: string,
+): Promise<Fingerprint | null> {
+  await safeAncestors(path);
+  try {
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink() || !stat.isDirectory())
+      throw new HostError(
+        `Protected Skill path is not a regular directory: ${path}`,
+      );
+  } catch (cause) {
+    if (nodeError(cause, "ENOENT")) return null;
+    throw cause;
+  }
+  const files = new Map<string, string>();
+  let total = 0;
+  const visit = async (
+    directory: string,
+    prefix: string,
+    depth: number,
+  ): Promise<void> => {
+    if (depth > 64) throw new HostError("Installed Skill exceeds depth limit.");
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const name = prefix + entry.name;
+      if (files.size >= 4096)
+        throw new HostError("Installed Skill exceeds file limit.");
+      if (entry.isSymbolicLink())
+        throw new HostError(
+          `Protected Skill contains a symlink/junction: ${join(directory, entry.name)}`,
+        );
+      if (entry.isDirectory()) {
+        files.set(`${name}/`, "directory");
+        await visit(join(directory, entry.name), `${name}/`, depth + 1);
+      } else if (entry.isFile()) {
+        if (
+          (await lstat(join(directory, entry.name))).size + total >
+          64 * 1024 * 1024
+        )
+          throw new HostError("Installed Skill exceeds byte limit.");
+        const data = await readFile(join(directory, entry.name));
+        total += data.length;
+        if (total > 64 * 1024 * 1024)
+          throw new HostError("Installed Skill exceeds byte limit.");
+        files.set(name, hash(data));
+      } else
+        throw new HostError(`Protected Skill contains a special file: ${name}`);
+    }
+  };
+  await visit(path, "", 0);
+  return Object.fromEntries(files);
+}
+function equal(left: Fingerprint | null, right: Fingerprint | null): boolean {
+  if (!left || !right) return left === right;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => left[key] === right[key])
+  );
+}
+// Version-specific prediction is only for interruption/conflict checks. The
+// official installer alone writes agent destinations.
+async function expectedFiles(source: string): Promise<Fingerprint> {
+  const files = (await skillFingerprint(source))!;
+  for (const path of Object.keys(files)) {
+    const parts = path.replace(/\/$/, "").split("/");
+    if (
+      parts.some(
+        (part, index) =>
+          part === "metadata.json" ||
+          ((index < parts.length - 1 || path.endsWith("/")) &&
+            [".git", "__pycache__", "__pypackages__"].includes(part)),
+      )
+    )
+      delete files[path];
+  }
+  return files;
+}
+function recoverable(
+  files: Fingerprint | null,
+  installation: Installation,
+): boolean {
+  const pending = installation.pending;
+  return Boolean(
+    pending &&
+    (!files ||
+      Object.entries(files).every(
+        ([path, value]) =>
+          value === pending.expected[path] || value === pending.before?.[path],
+      )),
+  );
+}
+function targetPath(agent: AgentInfo, identity: string, home: string): string {
+  // Pinned v1.9.1 API exposes declared directories; these two universal agents
+  // explicitly opt out of global canonical reads in that exact installer.
+  const canonical =
+    agent.universal && !["antigravity", "antigravity-cli"].includes(agent.id);
+  return join(
+    canonical ? join(home, ".agents", "skills") : agent.globalSkillsDir!,
+    identity,
+  );
+}
+function locations(
+  supported: readonly AgentInfo[],
+  home: string,
+  identity: string,
+): string[] {
+  return [
+    ...new Map(
+      [
+        join(home, ".agents", "skills", identity),
+        ...supported
+          .filter((agent) => agent.globalSkillsDir)
+          .flatMap((agent) => [
+            join(agent.globalSkillsDir!, identity),
+            targetPath(agent, identity, home),
+          ]),
+      ].map((path) => [pathKey(path), path]),
+    ).values(),
+  ];
+}
+function ledgerString(value: unknown, label: string, maximum = 4096): string {
+  if (
+    typeof value !== "string" ||
+    !value ||
+    value.length > maximum ||
+    [...value].some(
+      (character) =>
+        character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
+    )
+  )
+    throw new HostError(`Invalid ${label} in Skills attribution ledger.`);
+  return value;
+}
+function ledgerStrings(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || !value.length || value.length > 4096)
+    throw new HostError(`Invalid ${label} in Skills attribution ledger.`);
+  const values = value.map((item: unknown) => ledgerString(item, label));
+  if (new Set(values).size !== values.length)
+    throw new HostError(`Duplicate ${label} in Skills attribution ledger.`);
+  return values;
+}
+function ledgerCid(value: unknown): string {
+  const cid = ledgerString(value, "payload CID", 128);
+  try {
+    CID.parse(cid);
+  } catch {
+    throw new HostError("Invalid payload CID in Skills attribution ledger.");
+  }
+  return cid;
+}
+function ledgerFingerprint(value: unknown, label: string): Fingerprint {
+  const data = object(value, label);
+  if (Object.keys(data).length > 4096)
+    throw new HostError(`Oversized ${label}.`);
+  const entries = Object.entries(data).map(
+    ([path, digest]): [string, string] => {
+      relativePath(path.endsWith("/") ? path.slice(0, -1) : path);
+      if (
+        typeof digest !== "string" ||
+        (path.endsWith("/")
+          ? digest !== "directory"
+          : !/^[a-f0-9]{64}$/u.test(digest))
+      )
+        throw new HostError(`Invalid ${label} entry "${path}".`);
+      return [path, digest];
+    },
+  );
+  const files = Object.fromEntries(entries);
+  for (const [path] of entries) {
+    const parts = path.replace(/\/$/u, "").split("/");
+    for (let count = 1; count < parts.length; count++)
+      if (files[`${parts.slice(0, count).join("/")}/`] !== "directory")
+        throw new HostError(`Invalid ${label} parent directory.`);
+  }
+  return files;
+}
+export function parseSkillsLedger(value: unknown): Ledger {
+  if (value === undefined) return { v: 1, installations: {} };
+  const data = object(value, "Skills attribution ledger");
+  if (data.v !== 1)
+    throw new HostError(
+      "Unsupported Skills attribution ledger; preserve it before recovery.",
+    );
+  const installations: Record<string, Installation> = {};
+  for (const [key, value] of Object.entries(
+    object(data.installations, "Skills installations"),
+  )) {
+    const item = object(value, "Skill installation");
+    const path = ledgerString(item.path, "installation path");
+    const identity = ledgerString(item.identity, "installation identity", 64);
+    if (
+      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(identity) ||
+      !isAbsolute(path) ||
+      basename(path) !== identity ||
+      key !== pathKey(path)
+    )
+      throw new HostError(
+        "Invalid Skills attribution identity/path; refusing to overwrite installs.",
+      );
+    const installation: Installation = {
+      swarm: swarmUrl(ledgerString(item.swarm, "Swarm URL")),
+      path,
+      identity,
+      name: relativePath(ledgerString(item.name, "shared Name", 256)),
+      cid: ledgerCid(item.cid),
+      agents: ledgerStrings(item.agents, "agent IDs"),
+      files: ledgerFingerprint(item.files, "Installed Skill fingerprint"),
+    };
+    if (
+      installation.agents.some(
+        (agent) => !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(agent),
+      )
+    )
+      throw new HostError("Invalid agent ID in Skills attribution ledger.");
+    if (item.pending !== undefined) {
+      const pending = object(item.pending, "Pending Skill installation");
+      installation.pending = {
+        before:
+          pending.before === null
+            ? null
+            : ledgerFingerprint(pending.before, "Previous Skill fingerprint"),
+        expected: ledgerFingerprint(
+          pending.expected,
+          "Expected Skill fingerprint",
+        ),
+      };
+      if (
+        !/^[a-f0-9]{64}$/u.test(installation.pending.expected["SKILL.md"] ?? "")
+      )
+        throw new HostError(
+          "Expected Skill fingerprint requires a regular root SKILL.md.",
+        );
+    } else if (!/^[a-f0-9]{64}$/u.test(installation.files["SKILL.md"] ?? ""))
+      throw new HostError(
+        "Installed Skill fingerprint requires a regular root SKILL.md.",
+      );
+    if (item.retentions !== undefined) {
+      if (!Array.isArray(item.retentions))
+        throw new HostError("Invalid Skill Store retentions.");
+      const stores = new Set<string>();
+      installation.retentions = item.retentions.map((value: unknown) => {
+        const receipt = object(value, "Skill Store retention");
+        const store = ledgerString(receipt.store, "Store identity", 64);
+        if (!/^[a-f0-9]{64}$/u.test(store) || stores.has(store))
+          throw new HostError("Invalid or duplicate Skill Store identity.");
+        stores.add(store);
+        return {
+          store,
+          roots: ledgerStrings(receipt.roots, "retained roots").map(ledgerCid),
+        };
+      });
+    }
+    installations[key] = installation;
+  }
+  return { v: 1, installations };
+}
+export interface SkillsOptions {
+  sync: boolean;
+  names: readonly string[];
+  agents: readonly string[];
+  dryRun: boolean;
+  yes: boolean;
+  tty: boolean;
+  confirm: (text: string) => Promise<boolean>;
+  preview: (text: string) => void;
+}
+function installRetention(path: string): string {
+  return `skills-install:${hash(Buffer.from(pathKey(path)))}`;
+}
+function storeIdentity(context: SwarmContext): string {
+  const configuration = context.store.configuration;
+  return hash(
+    Buffer.from(
+      JSON.stringify([
+        pathKey(configuration.dataDir),
+        pathKey(
+          configuration.coordinationDir ??
+            join(configuration.dataDir, "retention"),
+        ),
+      ]),
+    ),
+  );
+}
+function recordRetention(
+  installation: Installation,
+  store: string,
+  roots: readonly string[],
+): void {
+  installation.retentions = [
+    ...(installation.retentions ?? []).filter(
+      (receipt) => receipt.store !== store,
+    ),
+    { store, roots: [...new Set(roots)] },
+  ];
+}
+export interface SkillStatus extends SharedSkill {
+  status: string;
+  agents: {
+    id: string;
+    path: string;
+    status: string;
+    previousCid?: string;
+    changes?: { added: string[]; updated: string[]; removed: string[] };
+  }[];
+  problems: string[];
+}
+export interface SkillsResult {
+  swarm: string;
+  installer: string;
+  agents: string[];
+  dryRun: boolean;
+  items: SkillStatus[];
+  orphaned: (Installation & { status: "source removed" })[];
+  results: {
+    name: string;
+    agent: string;
+    status: string;
+    path: string;
+    error?: string;
+  }[];
+  ok: boolean;
+}
+export async function manageSkills(
+  context: SwarmContext,
+  swarm: string,
+  options: SkillsOptions,
+  port: SkillsPort = officialSkillsPort,
+): Promise<SkillsResult> {
+  const catalog = await port.catalog();
+  const supported = catalog.supported.filter(
+    (agent) => agent.globalSkillsDir !== null,
+  );
+  const ids = [
+    ...new Set(
+      options.agents.length
+        ? options.agents
+        : catalog.detected
+            .filter((agent) => agent.globalSkillsDir !== null)
+            .map((agent) => agent.id),
+    ),
+  ];
+  const agents = ids.map((id) => {
+    const agent = supported.find((agent) => agent.id === id);
+    if (!agent)
+      throw new HostError(
+        `Agent "${id}" is not globally supported by ${skillsInstaller}.`,
+      );
+    return agent;
+  });
+  if (options.sync && !agents.length)
+    throw new HostError(
+      "No globally supported agents detected. Select a target with repeatable --agent AGENT.",
+    );
+  const parent = await privateDirectory(port.home, ".ipab");
+  const directory = await privateDirectory(parent, "skills");
+  await safeAncestors(directory);
+  return withPrivateLock(directory, async () => {
+    const ledger = parseSkillsLedger(
+      await readPrivate<unknown>(
+        directory,
+        "installations.json",
+        [],
+        ledgerBytes,
+      ),
+    );
+    const currentStore = storeIdentity(context);
+    const retainInstallation = async (installation: Installation) => {
+      const owner = installRetention(installation.path);
+      context.store.registerOwner(owner, [installation.cid]);
+      await context.store.retain(owner, [installation.cid]);
+      await context.store.confirmRetained(owner, [installation.cid]);
+    };
+    const commitInstallation = async (
+      installation: Installation,
+      files: Fingerprint,
+    ) => {
+      await retainInstallation(installation);
+      installation.files = files;
+      delete installation.pending;
+      recordRetention(installation, currentStore, [installation.cid]);
+      await saveLedger(directory, ledger);
+      const owner = installRetention(installation.path);
+      await context.store.recoverOwner(owner, [installation.cid]);
+      await context.store.reconcile(owner, [installation.cid]);
+    };
+    const owner = `skills-discovery:${hash(Buffer.from(swarm))}`;
+    let staging: string | undefined;
+    try {
+      await context.store.recoverOwner(owner, []);
+      const discovered = await swarmSkills(
+        context,
+        swarm,
+        options.names,
+        owner,
+      );
+      const items: SkillStatus[] = [];
+      for (const skill of discovered) {
+        const problems: string[] = [];
+        for (const saved of Object.values(ledger.installations).filter(
+          (entry) => entry.identity === skill.identity,
+        ))
+          if (saved.swarm !== swarm || saved.name !== skill.name)
+            problems.push(
+              `Cross-source collision with ${saved.swarm} / ${saved.name} at ${saved.path}`,
+            );
+        const paths = [
+          ...new Set([
+            ...locations(supported, port.home, skill.identity),
+            ...Object.values(ledger.installations)
+              .filter((entry) => entry.identity === skill.identity)
+              .map((entry) => entry.path),
+          ]),
+        ];
+        const current = new Map<string, Fingerprint | null>();
+        for (const path of paths) {
+          try {
+            const files = await skillFingerprint(path);
+            current.set(pathKey(path), files);
+            const saved = ledger.installations[pathKey(path)];
+            if (files && !saved)
+              problems.push(`Non-IPAB-managed installation: ${path}`);
+            if (
+              saved &&
+              files &&
+              !equal(files, saved.files) &&
+              !recoverable(files, saved)
+            )
+              problems.push(
+                `Local edits or removed managed installation: ${path}`,
+              );
+          } catch (cause) {
+            problems.push(message(cause));
+          }
+        }
+        const statuses = agents.map((agent) => {
+          const path = targetPath(agent, skill.identity, port.home);
+          const saved = ledger.installations[pathKey(path)];
+          const files = current.get(pathKey(path)) ?? null;
+          return {
+            id: agent.id,
+            path,
+            ...(saved ? { previousCid: saved.cid } : {}),
+            status: saved?.pending
+              ? "pending"
+              : !files
+                ? "not installed"
+                : saved?.cid === skill.cid && saved.agents.includes(agent.id)
+                  ? "current"
+                  : "update",
+          };
+        });
+        const own = Object.values(ledger.installations).filter(
+          (entry) =>
+            entry.swarm === swarm &&
+            entry.name === skill.name &&
+            current.get(pathKey(entry.path)) !== null,
+        );
+        items.push({
+          ...skill,
+          agents: statuses,
+          problems,
+          status: problems.length
+            ? "conflict / local edits"
+            : statuses.length
+              ? statuses.every((agent) => agent.status === "current")
+                ? "current"
+                : statuses.some(
+                      (agent) =>
+                        agent.status === "update" || agent.status === "pending",
+                    )
+                  ? "update"
+                  : "not installed"
+              : own.length
+                ? own.every(
+                    (entry) => entry.cid === skill.cid && !entry.pending,
+                  )
+                  ? "current"
+                  : "update"
+                : "not installed",
+        });
+      }
+      const result: SkillsResult = {
+        swarm,
+        installer: skillsInstaller,
+        agents: ids,
+        dryRun: options.dryRun,
+        items,
+        orphaned: Object.values(ledger.installations)
+          .filter(
+            (entry) =>
+              entry.swarm === swarm &&
+              !discovered.some(
+                (skill) =>
+                  skill.name === entry.name &&
+                  skill.identity === entry.identity,
+              ),
+          )
+          .map((installation) => ({
+            ...installation,
+            status: "source removed",
+          })),
+        results: [],
+        ok: true,
+      };
+      if (!options.sync) return result;
+      const selected = items.filter(
+        (skill) =>
+          !options.names.length ||
+          options.names.includes(skill.name) ||
+          options.names.includes(skill.identity),
+      );
+      staging = join(directory, `source-${randomUUID()}`);
+      await mkdir(staging, { mode: 0o700 });
+      const sources = new Map<string, string>();
+      for (const skill of selected) {
+        const source = await getBundle(
+          context.store,
+          skill.cid,
+          join(staging, skill.identity),
+        );
+        sources.set(skill.identity, source);
+        for (const agent of skill.agents) {
+          if (agent.status === "current" || skill.problems.length) continue;
+          const before = (await skillFingerprint(agent.path)) ?? {};
+          const after = await expectedFiles(source);
+          agent.changes = {
+            added: Object.keys(after).filter(
+              (path) => !Object.hasOwn(before, path),
+            ),
+            updated: Object.keys(after).filter(
+              (path) =>
+                Object.hasOwn(before, path) && before[path] !== after[path],
+            ),
+            removed: Object.keys(before).filter(
+              (path) => !Object.hasOwn(after, path),
+            ),
+          };
+        }
+      }
+      const changes = selected.flatMap((skill) =>
+        skill.agents
+          .filter((agent) => agent.status !== "current")
+          .map(
+            (agent) =>
+              `${skill.name} ${agent.previousCid ?? "(none)"} → ${skill.cid}: ${agent.status} → ${agent.id} (${agent.path})${agent.changes ? `\n  add: ${agent.changes.added.join(", ") || "(none)"}; change: ${agent.changes.updated.join(", ") || "(none)"}; remove: ${agent.changes.removed.join(", ") || "(none)"}` : ""}`,
+          ),
+      );
+      options.preview(
+        [
+          `Source Swarm: ${swarm}`,
+          `Official installer: npx --yes --package ${skillsInstaller} skills add LOCAL --global --copy --yes --json`,
+          `Agents: ${ids.join(", ")}`,
+          ...changes,
+          ...selected.flatMap((skill) =>
+            skill.problems.map(
+              (problem) => `CONFLICT ${skill.name}: ${problem}`,
+            ),
+          ),
+          "Downloaded Skill hooks/scripts are not executed. The authorized third-party installer runs with your permissions; IPAB is not a sandbox.",
+        ].join("\n"),
+      );
+      if (selected.some((skill) => skill.problems.length)) {
+        result.ok = false;
+        return result;
+      }
+      if (options.dryRun) return result;
+      if (
+        changes.length &&
+        !options.yes &&
+        (!options.tty ||
+          !(await options.confirm(
+            `Authorize ${skillsInstaller} and the changes above?`,
+          )))
+      )
+        throw new HostError(
+          "Skill sync requires --yes or interactive consent. --yes authorizes only this preview, never overwriting conflicts.",
+        );
+      for (const skill of selected) {
+        const source = sources.get(skill.identity)!;
+        for (const agent of skill.agents) {
+          const key = pathKey(agent.path);
+          try {
+            await safeAncestors(agent.path);
+            let before = await skillFingerprint(agent.path);
+            const old = ledger.installations[key];
+            if (agent.status === "current") {
+              if (!old || !before || !equal(before, old.files))
+                throw new HostError(
+                  `Installation changed since preview: ${agent.path}`,
+                );
+              await commitInstallation(old, before);
+              continue;
+            }
+            const expected = await expectedFiles(source);
+            if (
+              old?.pending &&
+              equal(before, old.pending.expected) &&
+              old.cid === skill.cid &&
+              old.swarm === swarm &&
+              old.name === skill.name
+            ) {
+              old.agents = [...new Set([...old.agents, agent.id])];
+              await commitInstallation(old, before!);
+              agent.status = "current";
+              skill.status = skill.agents.every(
+                (entry) => entry.status === "current",
+              )
+                ? "current"
+                : "update";
+              result.results.push({
+                name: skill.name,
+                agent: agent.id,
+                status: "recovered",
+                path: agent.path,
+              });
+              continue;
+            }
+            if (
+              before &&
+              (!old ||
+                old.swarm !== swarm ||
+                old.name !== skill.name ||
+                (!equal(before, old.files) && !recoverable(before, old)))
+            )
+              throw new HostError(
+                `Installation changed since preview: ${agent.path}`,
+              );
+            // Recheck every alias/collateral location immediately before invoking
+            // the overwriting installer, not merely before the consent prompt.
+            for (const path of locations(
+              supported,
+              port.home,
+              skill.identity,
+            )) {
+              const files = await skillFingerprint(path);
+              const saved = ledger.installations[pathKey(path)];
+              if (
+                files &&
+                (!saved ||
+                  saved.swarm !== swarm ||
+                  saved.name !== skill.name ||
+                  (!equal(files, saved.files) && !recoverable(files, saved)))
+              )
+                throw new HostError(
+                  `Protected installation changed since preview: ${path}`,
+                );
+            }
+            before = await skillFingerprint(agent.path);
+            const pending: Installation = {
+              name: skill.name,
+              cid: skill.cid,
+              identity: skill.identity,
+              swarm,
+              path: agent.path,
+              agents: [...new Set([...(old?.agents ?? []), agent.id])],
+              files: old?.files ?? {},
+              pending: { before, expected },
+              retentions: (old?.retentions ?? []).map((receipt) => ({
+                store: receipt.store,
+                roots: [...receipt.roots],
+              })),
+            };
+            const previousRoots =
+              pending.retentions?.find(
+                (receipt) => receipt.store === currentStore,
+              )?.roots ?? [];
+            recordRetention(pending, currentStore, [
+              ...previousRoots,
+              skill.cid,
+            ]);
+            ledger.installations[key] = pending;
+            await retainInstallation(pending);
+            await saveLedger(directory, ledger);
+            const installed = await port.install(
+              source,
+              skill.identity,
+              agent.id,
+              context.env,
+            );
+            const actual = await skillFingerprint(agent.path);
+            if ([130, 143].includes(installed.code))
+              throw new HostError(
+                "Skill sync interrupted; pending attribution and source content were preserved. Retry the same sync.",
+                installed.code,
+                "ABORTED",
+              );
+            const receipts: unknown = JSON.parse(installed.stdout);
+            if (!Array.isArray(receipts) || receipts.length !== 1)
+              throw new HostError(
+                "Official installer returned an invalid receipt; pending attribution preserved.",
+              );
+            const receipt = object(receipts[0], "Official installer receipt");
+            if (
+              installed.code !== 0 ||
+              receipt.status !== "installed" ||
+              receipt.name !== skill.identity ||
+              typeof receipt.path !== "string" ||
+              pathKey(receipt.path) !== key ||
+              !Array.isArray(receipt.agents) ||
+              !receipt.agents.includes(
+                supported.find((entry) => entry.id === agent.id)!.name,
+              ) ||
+              !actual ||
+              !equal(actual, expected)
+            )
+              throw new HostError(
+                `Official installer did not confirm the expected installation (exit ${installed.code}). Pending attribution preserved. ${installed.stderr.slice(-1000)}`,
+              );
+            await commitInstallation(pending, actual);
+            agent.status = "current";
+            skill.status = skill.agents.every(
+              (entry) => entry.status === "current",
+            )
+              ? "current"
+              : "update";
+            result.results.push({
+              name: skill.name,
+              agent: agent.id,
+              status: "installed",
+              path: agent.path,
+            });
+          } catch (cause) {
+            result.ok = false;
+            agent.status = "failed";
+            skill.status = skill.agents.some(
+              (entry) => entry.status === "current",
+            )
+              ? "partial / failed"
+              : "failed";
+            result.results.push({
+              name: skill.name,
+              agent: agent.id,
+              status: "failed",
+              path: agent.path,
+              error: message(cause),
+            });
+            if (cause instanceof HostError && cause.code === "ABORTED")
+              return result;
+          }
+        }
+      }
+      return result;
+    } finally {
+      if (staging) await rm(staging, { recursive: true, force: true });
+      await context.store.recoverOwner(owner, []);
+      await context.store.reconcile(owner, []);
+    }
+  });
+}

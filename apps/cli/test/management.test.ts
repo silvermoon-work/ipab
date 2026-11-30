@@ -718,6 +718,65 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "Use ipab swarm use <alias>",
     );
   });
+  it("searches only the current or explicitly selected Swarm unless --all is requested", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const second =
+      "https://pointer.example/v1/3333333333333333/4444444444444444";
+    const state = new State(work.stateDir);
+    state.registerSwarm(first, "family");
+    state.registerSwarm(second, "work");
+    state.close();
+    const search = vi
+      .spyOn(swarmModule, "searchNames")
+      .mockImplementation((_context, _query, scope) => {
+        if (scope.some((entry) => entry.cid === second))
+          throw new Error("work is offline");
+        return Promise.resolve({ matches: [], swarms: [] });
+      });
+    for (const flags of [[], ["--current"]]) {
+      const result = await cli(work.stateDir, [
+        "--json",
+        "search",
+        "template",
+        ...flags,
+      ]);
+      expect(result.code, result.err).toBe(0);
+      expect(search.mock.lastCall?.[2]).toEqual([
+        { cid: first, alias: "family" },
+      ]);
+    }
+    const selected = await cli(work.stateDir, [
+      "--swarm",
+      "work",
+      "search",
+      "template",
+    ]);
+    expect(selected.code).toBe(1);
+    expect(selected.err).toContain("work is offline");
+    expect(search.mock.lastCall?.[2]).toEqual([{ cid: second, alias: "work" }]);
+    const all = await cli(work.stateDir, ["search", "template", "--all"]);
+    expect(all.code).toBe(1);
+    expect(all.out).toBe("");
+    expect(all.err).toContain("work is offline");
+    expect(search.mock.lastCall?.[2]).toEqual([
+      { cid: first, alias: "family" },
+      { cid: second, alias: "work" },
+    ]);
+    const reopened = new State(work.stateDir);
+    reopened.resetConfig("swarm.default");
+    reopened.close();
+    search.mockClear();
+    const missing = await cli(work.stateDir, ["search", "template"]);
+    expect(missing.code).not.toBe(0);
+    expect(missing.err).toContain("ipab swarm use");
+    expect(search).not.toHaveBeenCalled();
+    search.mockResolvedValue({ matches: [], swarms: [] });
+    expect(
+      (await cli(work.stateDir, ["search", "template", "--all"])).code,
+    ).toBe(0);
+    expect(search.mock.lastCall?.[2]).toHaveLength(2);
+  });
   it("reports URI and local alias errors on stderr without fetching a Swarm", async () => {
     const config = join(work.root, "content.json");
     await writeFile(

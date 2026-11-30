@@ -277,15 +277,22 @@ query must be 1..256 characters without control characters.
 
 ```sh
 ipab search hello
-ipab search hello --current
+ipab search hello --all
 ipab --swarm work search hello --force
 ipab --json search hello
 ```
 
-By default it searches every local registration. `--current` selects the
-effective current swarm; explicit `--swarm` also narrows the scope to one swarm.
-`--current` conflicts with `--swarm`. Valid caches are searched entirely
-locally; only absent/expired headers refresh unless `--force` is requested. Zero
+By default it searches only the effective current Swarm (`--swarm`, then the
+saved `swarm.default`). Missing selection is an error with selection guidance;
+it never silently expands the scope. `--all` explicitly searches every local
+registration and conflicts with both `--swarm` and `--current`. `--current`
+remains an explicit spelling of the default scope and conflicts with `--swarm`.
+Valid caches are searched entirely locally; only absent/expired headers refresh
+unless `--force` is requested. Refresh verifies the public configuration,
+membership and HEAD without fetching member Profiles or activating Kubo. The
+private content source is authorized and activated only if a State block is
+missing or Name pin synchronization needs missing content. Non-missing content
+errors propagate without activating or retrying through that source. Zero
 matches is success (exit 0) and does not refresh valid caches. Any unavailable
 swarm fails the entire search (exit 1), rather than outputting an incomplete
 success. Invalid queries/options exit 2.
@@ -305,7 +312,7 @@ or `open` on another authorized device without a separate swarm flag.
 Progress/errors use stderr. Search never downloads every Artifact or its payload
 just to list names.
 
-Swarm flows require a prepared private Kubo network. `store.gateway` stays
+Content exchange requires a prepared private Kubo network. `store.gateway` stays
 read-only; it does not upload. `swarm.provider` (default local port 5001) is an
 explicit **CAR import bridge**, not a restored `store.rpc` backend. It POSTs
 multipart CAR to `/api/v0/dag/import?pin-roots=true`, verifies every returned

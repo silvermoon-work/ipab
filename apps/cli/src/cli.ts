@@ -157,7 +157,7 @@ const commands: Record<string, string> = {
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
   publish: "publish NAME SOURCE [--expect OLD_ARTIFACT_CID | --snapshot]",
   get: "get REF [--raw] [--force | --no-force] [-o DIRECTORY]",
-  search: "search QUERY [--current] [--force | --no-force]",
+  search: "search QUERY [--all | --current] [--force | --no-force]",
   init: "init NAME [DIR] [OPTIONS]",
   build: "build [SOURCE] [OPTIONS]",
   "bundle build": "bundle build SOURCE [OPTIONS]",
@@ -387,19 +387,25 @@ const commandHelp: Record<
     ],
   },
   search: {
-    summary: "Search formal Names across registered swarms",
+    summary: "Search formal Names in the current swarm",
     arguments: [
       "QUERY  Case-insensitive literal name substring, 1..256 characters.",
     ],
     options: [
-      "--current  Search only the effective current swarm; conflicts with --swarm.",
+      "--all  Search all registered swarms; conflicts with --current and --swarm.",
+      "--current  Explicitly select the default search scope; conflicts with --swarm.",
       "--force  Refresh HEAD for every swarm in the search scope.",
       "--no-force  Override swarm.forceRefresh and use valid cached headers.",
     ],
-    examples: ["ipab search hello", "ipab --swarm work search hello --force"],
+    examples: [
+      "ipab search hello",
+      "ipab search hello --all",
+      "ipab --swarm work search hello --force",
+    ],
     notes: [
-      "Searches all registered swarms unless --current or --swarm selects one.",
+      "Searches only --swarm or the saved current swarm by default. Use --all to search every registration.",
       "Valid caches use local Names; absent/expired caches refresh. Active Name pins may synchronize content.",
+      "Refresh reads public configuration and HEAD; private networking is activated only for missing content.",
       "No matches is success, not a reason to refresh valid caches. Any failed swarm fails the whole search.",
       "Text uses local alias URIs when available; JSON references use full configuration URLs for cross-device sharing.",
     ],
@@ -769,7 +775,7 @@ Manage:
   doctor    ${commandHelp.doctor!.summary}
   profile   ${commandHelp.profile!.summary}
   swarm     ${groups.swarm}
-  search    Search formal Names across registered swarms
+  search    Search formal Names in the current swarm
   publish   ${commandHelp.publish!.summary}
   get       ${commandHelp.get!.summary}
   pin       ${groups.pin}
@@ -1121,7 +1127,7 @@ export function parse(argv: readonly string[]): Parsed {
             : result.path === "get"
               ? ["raw", "force", "no-force"]
               : result.path === "search"
-                ? ["current", "force", "no-force"]
+                ? ["all", "current", "force", "no-force"]
                 : result.path === "swarm approve"
                   ? ["yes", "again"]
                   : result.path === "swarm status"
@@ -1225,6 +1231,12 @@ export function parse(argv: readonly string[]): Parsed {
     flags.swarm !== undefined
   )
     syntax("--current and --swarm are mutually exclusive.");
+  if (
+    result.path === "search" &&
+    result.options.all &&
+    (result.options.current || flags.swarm !== undefined)
+  )
+    syntax("--all is mutually exclusive with --current and --swarm.");
   const counts: Record<string, [number, number]> = {
     doctor: [0, 0],
     profile: [0, 0],
@@ -1826,25 +1838,17 @@ async function performCli(
           break;
         }
         if (parsed.path === "search") {
-          const source = items.find(
-            (item) => item.key === "swarm.default",
-          )!.source;
-          const limited = parsed.options.current || source === "flag";
-          if (limited && !selectedSwarm)
-            syntax(
-              "Search of the current swarm requires --swarm or swarm.default.",
-            );
           const registrations = state.swarms();
-          const scope = limited
-            ? [
+          const scope = parsed.options.all
+            ? registrations
+            : [
                 {
-                  cid: selectedSwarm!,
+                  cid: requireSwarm(),
                   alias:
                     registrations.find((entry) => entry.cid === selectedSwarm)
                       ?.alias ?? null,
                 },
-              ]
-            : registrations;
+              ];
           const result = await searchNames(context, first!, scope);
           emit(result, formatSearchResults(result.matches));
           break;

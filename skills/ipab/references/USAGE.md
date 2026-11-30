@@ -11,10 +11,13 @@ ipab --version
 ipab swarm list
 ipab swarm use work
 ipab --swarm work search hello
-ipab --json search hello --current
+ipab --json search hello
+ipab search hello --all
 ```
 
-`search` 按名称关键字检索已登记 Swarm，不是全文搜索；`--current` 限定当前域。
+`search` 默认按名称关键字检索当前 Swarm，不是全文搜索，也不检索内置模板；
+`--all` 才检索所有已登记 Swarm，不能与 `--swarm` 或 `--current` 同用。
+未选择当前域时用 `swarm use` 保存默认值，或显式传入 `--swarm`，不自动扩大范围。
 `ipab://work/notes/hello` 使用本机别名，`ipab:///notes/hello` 使用显式 `--swarm`
 或保存的默认 Swarm。跨设备传递引用时使用搜索返回的完整 URI，其 authority
 编码稳定的配置 URL，不使用本机别名或旧 Swarm CID。

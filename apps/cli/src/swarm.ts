@@ -1426,9 +1426,10 @@ export async function swarmHeader(
   context: SwarmContext,
   configUrl: string,
   force = context.forceRefresh ?? false,
+  mode: "active" | "local-first" = "active",
 ): Promise<SwarmHeader> {
   try {
-    return await readSwarmHeader(context, configUrl, force);
+    return await readSwarmHeader(context, configUrl, force, mode);
   } catch (cause) {
     withState(context, (state) => {
       for (const pin of state.contentPins())
@@ -1446,22 +1447,40 @@ async function readSwarmHeader(
   context: SwarmContext,
   configUrl: string,
   force = context.forceRefresh ?? false,
+  mode: "active" | "local-first" = "active",
 ): Promise<SwarmHeader> {
   canonicalSwarmUrl(configUrl);
-  let record = force
-    ? await refresh(context, configUrl)
-    : await readyMembership(context, configUrl);
+  let record =
+    mode === "local-first"
+      ? await approvedMembership(context, configUrl)
+      : force
+        ? await refresh(context, configUrl)
+        : await readyMembership(context, configUrl);
   const cached = !force && (await cachedHeader(context, record));
   if (cached) {
     projectHeader(context, record, cached);
     await refreshNamePins(context, configUrl, cached);
     return cached;
   }
-  let head = await (await boundPointer(context, configUrl, record)).read();
+  if (mode === "local-first") {
+    await saveLocal(context, record);
+    await lazyPrivateSource(context, configUrl, record.account, record.config!);
+  }
+  const c = coordinates(configUrl);
+  let head =
+    mode === "local-first"
+      ? headValue(
+          await client(context, c.service).read(
+            c.scopeId,
+            record.config!.headId,
+          ),
+        )
+      : await (await boundPointer(context, configUrl, record)).read();
   let content: Awaited<ReturnType<typeof readHeaderSnapshot>>;
   try {
     content = await readHeaderSnapshot(context.store, head.root);
-  } catch {
+  } catch (cause) {
+    if (mode === "local-first") throw cause;
     record = await refresh(context, configUrl);
     head = await (await boundPointer(context, configUrl, record)).read();
     content = await readHeaderSnapshot(context.store, head.root);
@@ -2998,7 +3017,12 @@ export async function searchNames(
   for (const swarm of swarms) {
     const header =
       (await localHeader(context, swarm.cid))?.header ??
-      (await swarmHeader(context, swarm.cid));
+      (await swarmHeader(
+        context,
+        swarm.cid,
+        context.forceRefresh,
+        "local-first",
+      ));
     searched.push({
       configUrl: swarm.cid,
       source: header.source,

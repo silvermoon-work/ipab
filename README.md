@@ -160,8 +160,10 @@ Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员
 内容缺失时才重新校验成员授权并按需接入私网源。`--force` 要求立即刷新；`exec`
 的该参数必须
 放在 App 引用之前，App 引用之后的参数仍全部透传。
-`search` 默认按名称关键字检索所有已登记 swarm，缓存有效时只读本地信息，
-缺失或过期时更新；`--current` 或显式 swarm 选择可缩小范围。详情见
+`search` 默认只按名称关键字检索当前 Swarm，显式 `--swarm` 可选择其他域，
+`--all` 才检索所有已登记 Swarm；未选择当前域时明确报错，不自动扩大范围。
+缓存有效时只读本地信息，缺失或过期时读取公开配置与 HEAD；
+只有内容缺失或 Name pin 同步需要获取缺失内容时才接入私网。详情见
 [swarm 与名称缓存](docs/mvp-implementation.md#swarm-registry-and-header-cache)。
 
 ## 快速上手

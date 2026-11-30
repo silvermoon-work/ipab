@@ -1568,7 +1568,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect(ports.start).toHaveBeenCalled();
     }
   });
-  it("uses only the bound local account for warm search; expired, forced and missing-name reads still refresh", async () => {
+  it("uses only the bound local account for warm search and refreshes expired or forced searches without profiles or node activation", async () => {
     await swarmHeader(owner, url, true);
     const query = [{ cid: url, alias: "work" }];
     const warm = freshContext(owner);
@@ -1588,7 +1588,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ),
     ).rejects.toThrow("HOME identity");
     expect(fetcher).not.toHaveBeenCalled();
-    for (const options of [{ cacheTtl: 0 }, { forceRefresh: true }]) {
+    for (const options of [
+      { cacheTtl: 0 },
+      { forceRefresh: true },
+      { state: new State(join(root, "uncached-search")) },
+    ]) {
+      ports.start.mockClear();
       expect(
         (
           await searchNames(
@@ -1598,7 +1603,17 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
           )
         ).swarms[0]?.source,
       ).toBe("network");
-      expect(fetcher).toHaveBeenCalled();
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      for (const [input, init] of fetcher.mock.calls) {
+        const request = new Request(input, init);
+        const id = new URL(request.url).pathname.split("/").at(-1)!;
+        const value = variables.get(id)?.value;
+        expect(
+          value && typeof value === "object" && "addresses" in value,
+        ).not.toBe(true);
+        expect(request.method).toBe("GET");
+      }
+      expect(ports.start).not.toHaveBeenCalled();
       fetcher.mockClear();
     }
     await expect(
@@ -1616,6 +1631,41 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(
       searchNames(freshContext(owner), "absent", query),
     ).rejects.toThrow("swarm resume");
+  });
+  it("activates private search content only after a missing block and propagates other content errors", async () => {
+    const header = await swarmHeader(owner, url, true);
+    const bytes = await store.block.get(header.head.root);
+    const reader = freshContext(owner);
+    reader.forceRefresh = true;
+    const query = [{ cid: url, alias: "work" }];
+    const mount = vi.spyOn(store, "withLocalSource");
+    const privateRpc = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(Uint8Array.from(bytes)));
+    ports.start.mockClear();
+    vi.spyOn(store.block, "get").mockImplementationOnce(async (cid) => {
+      const source = mount.mock.lastCall![0];
+      return source.block.get(cid);
+    });
+    expect((await searchNames(reader, "absent", query)).swarms[0]?.source).toBe(
+      "network",
+    );
+    expect(ports.start).toHaveBeenCalledOnce();
+    expect(privateRpc).toHaveBeenCalledOnce();
+    await reader.finishRead?.();
+    privateRpc.mockClear();
+    for (const failure of [
+      new ContentError("capacity_exceeded", "oversized State"),
+      new Error("corrupt State"),
+    ]) {
+      const invalid = { ...freshContext(owner), forceRefresh: true };
+      ports.start.mockClear();
+      vi.mocked(store.block.get).mockRejectedValueOnce(failure);
+      await expect(searchNames(invalid, "absent", query)).rejects.toBe(failure);
+      expect(ports.start).not.toHaveBeenCalled();
+      expect(privateRpc).not.toHaveBeenCalled();
+      await invalid.finishRead?.();
+    }
   });
   it("does not start private content work after a cancelled authorization or a changed epoch", async () => {
     const value = await jsonBundle(

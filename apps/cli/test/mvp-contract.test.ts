@@ -185,6 +185,15 @@ describe(
       expect(() =>
         parse(["--swarm", "work", "search", "--current", "hello"]),
       ).toThrow("mutually exclusive");
+      expect(parse(["search", "hello", "--all", "--force"]).options).toEqual({
+        all: true,
+        force: true,
+      });
+      for (const args of [
+        ["search", "hello", "--all", "--current"],
+        ["--swarm", "work", "search", "hello", "--all"],
+      ])
+        expect(() => parse(args)).toThrow("mutually exclusive");
       expect(
         parse(["swarm", "add", cid, "--alias", "work"]).options.alias,
       ).toBe("work");

@@ -66,6 +66,15 @@ JSON `reference` fields always use full configuration-URL-based URIs for sharing
 across devices. Legacy `name:PATH` references and `IPAB_SWARM` are no longer
 supported; remove the variable and use `--swarm` or `swarm use`.
 
+`search QUERY` searches only the current Swarm by default (`--swarm`, then the
+saved default); missing selection is an error. Use `search QUERY --all` to
+search every registered Swarm. `--all` conflicts with `--swarm` and `--current`;
+`--current` remains an explicit spelling of the default scope. Valid caches
+require no network requests. Expired or forced searches read public
+configuration and HEAD without member Profile reads or Kubo activation; private
+networking is activated only to obtain missing State or Name pin content. Search
+matches shared Names, not built-in templates or Bundle metadata.
+
 Owner uses `swarm update` for organization information and `swarm exclude` /
 `swarm resume` for irreversible, resumable member removal. Members change only
 their account-wide personal name/description using `ipab profile`, independently

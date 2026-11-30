@@ -2,6 +2,14 @@
 
 ## Scope
 
+2026-11-30 Search 默认仅检索当前 Swarm（显式 `--swarm` > 保存的默认值），
+无选择时明确报错，不自动扩大范围；`--all` 才搜索所有已登记 Swarm，
+与 `--swarm`／`--current` 互斥。`--current` 保留为默认范围的显式写法。
+有效缓存仍纯本地查询；过期／强制刷新先验证公开配置、成员授权与 HEAD，
+不预先读取成员 Profile 或启动 Kubo；只有 State／Name pin 同步的缺失内容
+才通过既有 lazy source 重新授权并接入私网。损坏、超限等非缺块错误直接传播。
+搜索仍只匹配共享 Name，不包含 builtin／模板目录／Bundle metadata。
+
 2026-11-30 内容命名／保留重设计：`publish NAME SOURCE` 是唯一共享命名动作，
 NAME 和 SOURCE 必填；Swarm Names 是唯一可修改用户内容命名权威。
 SOURCE 接受准确 Bundle CID、自足 CAR、普通文件或目录，复用通用 Bundle 作者工具，

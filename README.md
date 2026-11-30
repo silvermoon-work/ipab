@@ -410,9 +410,12 @@ ipab --help
   App 模板与构建。
 - [React Bundle Viewer](templates/bundle-viewer)：用一个同构组件封装内容查看器，
   提供真实内容 SSR 与浏览器 hydration。
-- [可选 Open SDK](packages/open-sdk)：以一个目标 Bundle 提供 Web UI 和官方 MCP
-  消费接口；[Open Note 完整示例](bundles/open-note) 包含真实 App／Content CAR、
-  隔离 Store 的 `open`／`exec` 试用命令和 MCP 客户端。
+- [标准 Open App 协议](docs/open-app.md) 与
+  [Open SDK](packages/open-sdk)：以一个
+  准确 Bundle CID 创建隔离编辑 Session，Web／官方 MCP 共享领域 Actions，支持
+  保留原格式的 Checkpoint 和显式最终 Bundle 提交；
+  [Open Note 双格式示例](bundles/open-note) 包含可编辑 UI、Agent 工具、真实
+  App／Content CAR 及隔离 Store 的试用说明。
 - [Check Spec 查看器](bundles/check-viewer)：查看有序检查定义，长 Instructions
   拆成 Bundle 内的 Markdown 文件；[示例](examples/check-spec)。
 - [Markdown Reader](bundles/markdown-reader)：用本地 Web App 只读查看 Issues、

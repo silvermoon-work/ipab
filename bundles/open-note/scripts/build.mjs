@@ -1,13 +1,30 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { prepareApp } from "@ipab/cli/devtools";
+import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-await prepareApp(root, { replace: true });
 const work = mkdtempSync(join(root, ".ipab-open-build-"));
 try {
+  const definition = join(work, "definition.mjs");
+  await build({
+    entryPoints: [join(root, "src", "app.ts")],
+    outfile: definition,
+    bundle: true,
+    packages: "external",
+    platform: "node",
+    format: "esm",
+    target: "node22.15",
+  });
+  const { noteApp, supportedTypes } = await import(
+    pathToFileURL(definition).href
+  );
+  await prepareApp(root, {
+    replace: true,
+    supportedTypes: (await supportedTypes(noteApp)).map((item) => item.type),
+  });
   const cli = fileURLToPath(
     new URL("../../../apps/cli/dist/main.js", import.meta.url),
   );
@@ -21,6 +38,11 @@ try {
       ["bundle", "build"],
       join(root, "content"),
       join(root, "dist", "note.car"),
+    ],
+    [
+      ["bundle", "build"],
+      join(root, "content-v2"),
+      join(root, "dist", "note-v2.car"),
     ],
   ]) {
     const result = spawnSync(

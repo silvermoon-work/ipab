@@ -1,7 +1,6 @@
 entry: app.cjs
-resources: []
-supportedSchemas:
-  - schemas/note.json
+resources:
+  - web
 build:
   includeSource: true
   strategy: ipab-prebuild

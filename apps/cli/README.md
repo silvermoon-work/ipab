@@ -3,6 +3,48 @@
 Node subprocess App host for IPAB (InterPlanetary Artifact Bundle). **Not a
 sandbox**: only execute Apps you trust.
 
+## Explicit Bundle results (current source)
+
+Apps may opt into the context's Bundle lifecycle without changing stdout:
+
+```ts
+await ipab.beginOpenSession(inputCid, { supportedTypes: exactTypeCids });
+const checkpoint = await ipab.deriveBundle(inputCid, {
+  "note.md": new TextEncoder().encode(updatedMarkdown),
+});
+await ipab.submitBundleResult(checkpoint);
+```
+
+All four lifecycle methods (`beginOpenSession`, `deriveBundle`,
+`submitBundleResult`, `cancelOpenSession`) accept an optional `{ signal }`. The
+host validates the actual input Bundle and its exact type against the App's
+`supportedSchemas`. An optional `supportedTypes` array must have no duplicates
+and match the App declaration's entire set, not just the input type.
+`deriveBundle` accepts safe relative file paths and byte-array replacements,
+keeps every untouched file's exact UnixFS CID, validates the resulting Bundle,
+and rejects type changes. Replacements can add files but do not delete files;
+they are limited to 4096 paths and 64 MiB total per call, with normal Bundle
+validation limits also applying. Bytes travel over the existing advanced IPC
+serialization, not stdout or a JSON result directory.
+
+Checkpoints are protected against GC by the execution owner until execution
+ends. Each derivation stages under its own recoverable temporary import owner,
+then retains/confirms the checkpoint for the execution before releasing that
+temporary owner. A failed save or transient result validation/retention failure
+can be retried; it never creates a successful result by itself. Submission
+selects the exact existing Bundle CID, not an enclosing output directory. Only a
+zero-exit, uncancelled execution commits it as the history `outputCid`. History
+retention takes ownership before execution ownership is released; ordinary
+explicit pins remain independent holders. With history or its retention
+disabled, checkpoints/results have no implicit permanent pin after execution.
+
+An opted-in session that exits without submission, or calls
+`cancelOpenSession()`, is cancelled with no output CID. An exception, nonzero
+exit or process cancellation also prevents submission from becoming a successful
+result. Ordinary output Space writes cannot be mixed with explicit Bundle
+results. Apps that never opt in or submit keep their existing output Space and
+stdio behavior. Stdout text is never interpreted as a result CID.
+
 Current source replaces `setup` with `ipab doctor`: read-only inspection of
 state/configuration, managed Kubo, HOME identity, local Swarm registration and
 compatible updates. `ipab doctor --fix --yes` authorizes only safe missing

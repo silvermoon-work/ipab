@@ -5,8 +5,10 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { openBundle, type ContentBundle } from "@ipab/bundle";
-import { HostError, message } from "./errors.js";
-import type { Ownership } from "./history.js";
+import { HostError, message, object } from "./errors.js";
+import { Ownership } from "./history.js";
+import { randomUUID } from "node:crypto";
+import { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { appDescription, appSchemaCid } from "./app-definition.js";
 import { readSupportedSchemas } from "./supported-schemas.js";
 export { appSchema, appSchemaCid } from "./app-definition.js";
@@ -42,7 +44,7 @@ export function relativePath(path: string): string {
 }
 
 export async function bytes(
-  stream: ReadableStream<Uint8Array>,
+  stream: ReadableStream<Uint8Array> | NodeReadableStream<Uint8Array>,
   limit: number,
 ): Promise<Uint8Array> {
   const reader = stream.getReader();
@@ -157,6 +159,75 @@ export async function loadApp(
   };
 }
 
+/** Checkpoints are owned by the execution, not pins; only the final result is handed to history. */
+export async function deriveBundle(
+  inputCid: string,
+  replacements: unknown,
+  store: IpfsStore,
+  owner: Ownership,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const changes = Object.entries(object(replacements, "Bundle replacements"));
+  if (changes.length > MAX_PATHS)
+    throw new HostError("Bundle replacement path limit exceeded.");
+  let total = 0;
+  for (const [path, value] of changes) {
+    relativePath(path);
+    if (!(value instanceof Uint8Array))
+      throw new HostError("Bundle replacements must contain byte arrays.");
+    total += value.byteLength;
+    if (total > OUTPUT_BYTES)
+      throw new HostError("Bundle replacement byte limit exceeded.");
+  }
+  const input = CID.parse(inputCid).toV1().toString();
+  const original = await validatedBundle(input, store, owner, signal);
+  const id = randomUUID();
+  const session = `ipab-derive:${owner.state.identity}:${id}`;
+  const temporary = await Ownership.create(
+    owner.state,
+    store,
+    `derive:${id}`,
+    session,
+  );
+  try {
+    const output = new OutputSpace(store, temporary, session, signal);
+    const replaced = new Set(changes.map(([path]) => path));
+    for (const path of original.files) {
+      signal?.throwIfAborted();
+      if (replaced.has(path)) continue;
+      const file = await store.read(
+        `${input}/${path}`,
+        signal ? { signal } : {},
+      );
+      await output.link(path, file.cid.toString(), signal);
+    }
+    for (const [path, value] of changes) {
+      const content = value as Uint8Array;
+      const chunks = async function* () {
+        for (let offset = 0; offset < content.length; offset += CHUNK_BYTES) {
+          signal?.throwIfAborted();
+          yield await Promise.resolve(
+            content.subarray(offset, offset + CHUNK_BYTES),
+          );
+        }
+      };
+      await output.write(path, chunks(), signal);
+    }
+    const result = await output.finalize();
+    const derived = await validatedBundle(result, store, temporary, signal);
+    if (derived.schemaKey !== original.schemaKey)
+      throw new HostError(
+        "Derived Bundle must preserve the input's exact type CID.",
+      );
+    await owner.retain([result], signal);
+    signal?.throwIfAborted();
+    return result;
+  } finally {
+    await temporary.release();
+  }
+}
+
 interface Entry {
   cid: CID;
   size: bigint;
@@ -175,6 +246,11 @@ export class OutputSpace {
   private readonly pending = new Set<string>();
   private totalBytes = 0;
   private fault: Error | undefined;
+  private bundleMode = false;
+  private bundleSchema: string | undefined;
+  private submittedBundle: string | undefined;
+  private selectingBundle = false;
+  private sessionStarted = false;
   constructor(
     readonly store: IpfsStore,
     readonly owner: Ownership,
@@ -184,6 +260,10 @@ export class OutputSpace {
     this.session = session;
   }
   private claim(path: string): void {
+    if (this.bundleMode)
+      throw new HostError(
+        "Explicit Bundle results cannot be mixed with output Space writes.",
+      );
     relativePath(path);
     if (this.claimed.size >= MAX_PATHS)
       throw new HostError("Output path limit exceeded.");
@@ -199,7 +279,125 @@ export class OutputSpace {
     this.pending.add(path);
   }
   fail(error: unknown): void {
-    this.fault ??= new HostError(message(error));
+    this.fault ??=
+      error instanceof HostError ? error : new HostError(message(error));
+  }
+  private selectBundleMode(): void {
+    if (this.fault) throw this.fault;
+    if (this.claimed.size)
+      throw new HostError(
+        "Explicit Bundle results cannot be mixed with output Space writes.",
+      );
+    if (this.selectingBundle)
+      throw new HostError(
+        "Concurrent Bundle result selection is not supported.",
+      );
+    this.bundleMode = true;
+  }
+  async beginOpenSession(
+    inputCid: string,
+    signal?: AbortSignal,
+    supportedTypes?: ReadonlySet<string>,
+    expectedTypes?: unknown,
+  ): Promise<void> {
+    try {
+      this.selectBundleMode();
+      if (this.sessionStarted || this.submittedBundle)
+        throw new HostError(
+          "Open session has already started or submitted a result.",
+        );
+      this.sessionStarted = true;
+      this.selectingBundle = true;
+      if (expectedTypes !== undefined) {
+        if (
+          !Array.isArray(expectedTypes) ||
+          expectedTypes.length > MAX_PATHS ||
+          !expectedTypes.every(
+            (cid: unknown) =>
+              typeof cid === "string" &&
+              CID.parse(cid).toV1().toString() === cid,
+          )
+        )
+          throw new HostError(
+            "Open supportedTypes must be exact canonical CID strings.",
+          );
+        const expected = new Set<string>(expectedTypes as string[]);
+        if (expected.size !== expectedTypes.length)
+          throw new HostError(
+            "Open supportedTypes must not contain duplicate CIDs.",
+          );
+        if (
+          !supportedTypes ||
+          expected.size !== supportedTypes.size ||
+          [...expected].some((cid) => !supportedTypes.has(cid))
+        )
+          throw new HostError(
+            "Open supportedTypes must exactly match the App supportedSchemas declaration.",
+          );
+      }
+      const bundle = await validatedBundle(
+        inputCid,
+        this.store,
+        this.owner,
+        signal,
+      );
+      signal?.throwIfAborted();
+      if (supportedTypes && !supportedTypes.has(bundle.schemaKey))
+        throw new HostError(
+          "App does not declare support for the Open input's exact type CID.",
+        );
+      this.bundleSchema = bundle.schemaKey;
+    } catch (error) {
+      this.fail(error);
+      throw error;
+    } finally {
+      this.selectingBundle = false;
+    }
+  }
+  cancelOpenSession(): void {
+    this.bundleMode = true;
+    this.fail(
+      new HostError(
+        "Open session cancelled without a committed Bundle result.",
+        130,
+        "CANCELLED",
+        "execution",
+      ),
+    );
+  }
+  discardBundleResult(): void {
+    this.submittedBundle = undefined;
+  }
+  async submitBundleResult(root: string, signal?: AbortSignal): Promise<void> {
+    try {
+      this.selectBundleMode();
+    } catch (error) {
+      this.fail(error);
+      throw error;
+    }
+    this.selectingBundle = true;
+    try {
+      const cid = CID.parse(root).toV1().toString();
+      if (this.submittedBundle && this.submittedBundle !== cid) {
+        const error = new HostError(
+          "A different Bundle result has already been submitted.",
+        );
+        this.fail(error);
+        throw error;
+      }
+      signal?.throwIfAborted();
+      if (this.submittedBundle === cid) return;
+      const bundle = await validatedBundle(cid, this.store, this.owner, signal);
+      signal?.throwIfAborted();
+      if (this.bundleSchema && bundle.schemaKey !== this.bundleSchema)
+        throw new HostError(
+          "Bundle result must preserve the Open session's exact type CID.",
+        );
+      this.submittedBundle = cid;
+    } finally {
+      // Validation/storage failures leave the explicit session open for retry, never a Space result.
+      this.selectingBundle = false;
+    }
   }
   async write(
     path: string,
@@ -235,7 +433,7 @@ export class OutputSpace {
               block instanceof Uint8Array
                 ? block
                 : await bytes(
-                    ReadableStream.from(block),
+                    NodeReadableStream.from(block),
                     this.store.limits.blockBytes,
                   );
             await this.store.stageBlock(
@@ -312,7 +510,18 @@ export class OutputSpace {
     }
   }
   async finalize(): Promise<string> {
+    this.signal?.throwIfAborted();
     if (this.fault) throw this.fault;
+    if (this.bundleMode) {
+      if (this.selectingBundle || !this.submittedBundle)
+        throw new HostError(
+          "Open session ended without submitting a Bundle result.",
+          130,
+          "CANCELLED",
+          "commit",
+        );
+      return this.submittedBundle;
+    }
     if (this.pending.size)
       throw new HostError(
         "Output has unfinished stream writes.",

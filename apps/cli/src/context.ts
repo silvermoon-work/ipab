@@ -6,6 +6,23 @@ export type { BundleInspection } from "./context-types.js";
 
 export interface AppContext {
   readonly appCid: string;
+  /** Opt into explicit Bundle results; exiting without submission cancels the session. */
+  beginOpenSession(
+    inputCid: string,
+    options?: { signal?: AbortSignal; supportedTypes?: readonly string[] },
+  ): Promise<void>;
+  cancelOpenSession(options?: { signal?: AbortSignal }): Promise<void>;
+  /** Retained until execution ends; unchanged files retain their exact UnixFS CIDs. */
+  deriveBundle(
+    inputCid: string,
+    replacements: Record<string, Uint8Array>,
+    options?: { signal?: AbortSignal },
+  ): Promise<string>;
+  /** Select an existing valid Bundle; only a successful process exit commits it. */
+  submitBundleResult(
+    cid: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
   inspectBundle(
     reference: string,
     options?: { signal?: AbortSignal; swarm?: string },
@@ -133,6 +150,34 @@ export function createContext(port: Port): {
     }
   };
   const context: AppContext = {
+    async beginOpenSession(inputCid, options = {}) {
+      await rpc(
+        "beginOpenSession",
+        {
+          inputCid,
+          ...(options.supportedTypes === undefined
+            ? {}
+            : { supportedTypes: options.supportedTypes }),
+        },
+        options.signal,
+      );
+    },
+    async cancelOpenSession(options = {}) {
+      await rpc("cancelOpenSession", null, options.signal);
+    },
+    async deriveBundle(inputCid, replacements, options = {}) {
+      const result = await rpc(
+        "deriveBundle",
+        { inputCid, replacements },
+        options.signal,
+      );
+      if (typeof result !== "string" || !result)
+        throw new HostError("Invalid derived Bundle response.");
+      return result;
+    },
+    async submitBundleResult(cid, options = {}) {
+      await rpc("submitBundleResult", { cid }, options.signal);
+    },
     async inspectBundle(reference, options = {}) {
       if (!reference || reference.length > 2048)
         throw new HostError(

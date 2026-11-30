@@ -818,6 +818,21 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       );
       expect((await buildApp(project, { replace: true })).cid).toBe(first.cid);
       expect(await readFile(first.output)).toEqual(firstBytes);
+      await expect(
+        prepareApp(project, { replace: true, supportedTypes: [definition] }),
+      ).rejects.toThrow("either supportedTypes");
+      await writeFile(
+        yamlPath,
+        stringify({ ...selected, supportedSchemas: [] }),
+      );
+      expect(
+        (
+          await buildApp(project, {
+            replace: true,
+            supportedTypes: [second, definition],
+          })
+        ).cid,
+      ).toBe(first.cid);
       await unlink(yamlPath);
       await writeFile(join(project, "ipab.json"), JSON.stringify(selected));
       expect((await buildApp(project, { replace: true })).cid).toBe(first.cid);

@@ -11,3 +11,11 @@ await build({
   target: "node22.15",
   bundle: true,
 });
+await build({
+  entryPoints: ["src/browser.ts"],
+  outfile: join(output, "web", "note.js"),
+  platform: "browser",
+  format: "iife",
+  target: "es2022",
+  bundle: true,
+});

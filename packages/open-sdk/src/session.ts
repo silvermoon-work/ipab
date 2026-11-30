@@ -1,0 +1,362 @@
+import { isDeepStrictEqual } from "node:util";
+import { encodeSchema, safePath } from "@ipab/bundle/data";
+import {
+  supportedTypes,
+  type ActionInput,
+  type ActionOutput,
+  type AppAction,
+  type AppActionName,
+  type AppModel,
+  type OpenAction,
+  type OpenAppDefinition,
+  type OpenBundleReader,
+  type OpenEditor,
+  type OpenFilePatch,
+  type OpenFormat,
+  type OpenOperationOptions,
+} from "./declarations.js";
+
+/** Ports implemented by a host adapter; the session never accesses a CLI or Store. */
+export interface OpenStorage {
+  open(
+    bundleCid: string,
+    options: OpenOperationOptions,
+  ): Promise<OpenBundleReader>;
+  /** Derive from baseCid, preserving every file absent from the patch; retain before resolving. */
+  save(
+    options: OpenOperationOptions & {
+      readonly baseCid: string;
+      readonly files: OpenFilePatch;
+    },
+  ): Promise<string>;
+  /** Confirm checkpoint retention (including identity checkpoints) before resolving. */
+  checkpoint(
+    bundleCid: string,
+    options: OpenOperationOptions & { readonly revision: number },
+  ): Promise<void>;
+  /** Authoritative host result submission, not an ordinary output file write. */
+  submit(bundleCid: string, options: OpenOperationOptions): Promise<void>;
+}
+export interface OpenSnapshot<Model> {
+  readonly model: Model;
+  readonly revision: number;
+}
+export interface OpenSavedSnapshot {
+  readonly bundleCid: string;
+  readonly revision: number;
+}
+export type OpenSessionOutcome =
+  | ({ readonly status: "finished" } & OpenSavedSnapshot)
+  | { readonly status: "cancelled" | "closed" };
+export interface OpenSaveOptions extends OpenOperationOptions {
+  /** Only the original exact type CID is supported; migration is explicitly rejected. */
+  readonly format?: string;
+}
+export interface OpenSession<
+  Model = unknown,
+  Actions extends Readonly<Record<string, OpenAction>> = Readonly<
+    Record<string, OpenAction>
+  >,
+> {
+  readonly editor: OpenEditor;
+  readonly format: OpenFormat;
+  readonly bundle: OpenBundleReader;
+  readonly model: Model;
+  readonly revision: number;
+  readonly readOnly: boolean;
+  readonly status: "open" | "finishing" | "finished" | "cancelled" | "closed";
+  readonly closed: Promise<OpenSessionOutcome>;
+  snapshot(): OpenSnapshot<Model>;
+  invoke<Name extends keyof Actions & string>(
+    name: Name,
+    input: ActionInput<Actions[Name]>,
+    signal?: AbortSignal,
+  ): Promise<ActionOutput<Actions[Name]>>;
+  subscribe(listener: (snapshot: OpenSnapshot<Model>) => void): () => void;
+  save(options?: OpenSaveOptions): Promise<OpenSavedSnapshot>;
+  checkpoint(options?: OpenSaveOptions): Promise<OpenSavedSnapshot>;
+  finish(options?: OpenSaveOptions): Promise<OpenSessionOutcome>;
+  cancel(): Promise<OpenSessionOutcome>;
+  close(): Promise<OpenSessionOutcome>;
+}
+export interface CreateOpenSessionOptions<App extends OpenAppDefinition> {
+  readonly app: App;
+  readonly bundleCid: string;
+  readonly storage: OpenStorage;
+  readonly readOnly?: boolean;
+  readonly signal?: AbortSignal;
+}
+export type SessionFor<App extends OpenAppDefinition> = OpenSession<
+  AppModel<App>,
+  { readonly [Name in AppActionName<App>]: AppAction<App, Name> }
+>;
+
+/** One queue linearizes all accepted actions, saves and checkpoints. */
+export async function createOpenSession<App extends OpenAppDefinition>(
+  options: CreateOpenSessionOptions<App>,
+): Promise<SessionFor<App>> {
+  options.signal?.throwIfAborted();
+  const types = await supportedTypes(options.app);
+  const source = await options.storage.open(options.bundleCid, {
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (source.cid !== options.bundleCid)
+    throw new Error("Storage returned a different input Bundle CID");
+  const actualType = (await encodeSchema(source.type)).cid.toString();
+  if (actualType !== source.typeCid)
+    throw new Error("Bundle exact type CID does not match its full definition");
+  const selected = types.findIndex((type) => type.typeCid === actualType);
+  if (selected < 0) throw new Error(`Unsupported exact type: ${actualType}`);
+  const formats = options.app.editors.flatMap((editor) =>
+    editor.formats.map((format) => ({ editor, format })),
+  );
+  const { editor, format } = formats[selected]!;
+  const bundle: OpenBundleReader = Object.freeze({
+    cid: source.cid,
+    typeCid: source.typeCid,
+    get type() {
+      return structuredClone(source.type);
+    },
+    manifest: Object.freeze({ ...source.manifest }),
+    files: Object.freeze([...source.files]),
+    readFile: (path: string, readOptions?: OpenOperationOptions) =>
+      source.readFile(path, readOptions),
+  });
+  let model = structuredClone(
+    editor.model.parse(
+      await format.load(bundle, {
+        ...(options.signal ? { signal: options.signal } : {}),
+      }),
+    ),
+  );
+  options.signal?.throwIfAborted();
+  const originalModel = structuredClone(model);
+  let savedModel = structuredClone(model);
+  let savedCid = bundle.cid;
+  let revision = 0;
+  let status: OpenSession["status"] = "open";
+  let queue: Promise<void> = Promise.resolve();
+  let finishing: Promise<OpenSessionOutcome> | undefined;
+  let ending: Promise<OpenSessionOutcome> | undefined;
+  let outcome: OpenSessionOutcome | undefined;
+  const lifetime = new AbortController();
+  const listeners = new Set<(value: OpenSnapshot<unknown>) => void>();
+  let resolveClosed!: (value: OpenSessionOutcome) => void;
+  const closed = new Promise<OpenSessionOutcome>((resolve) => {
+    resolveClosed = resolve;
+  });
+  function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const task = queue.then(operation);
+    queue = task.then(
+      () => {},
+      () => {},
+    );
+    return task;
+  }
+  function operationSignal(signal?: AbortSignal): AbortSignal {
+    return signal
+      ? AbortSignal.any([lifetime.signal, signal])
+      : lifetime.signal;
+  }
+  function assertOpen(): void {
+    if (status !== "open") throw new Error(`Open session is ${status}`);
+  }
+  function snapshot(): OpenSnapshot<unknown> {
+    return { model: structuredClone(model), revision };
+  }
+  function publish(): void {
+    for (const listener of listeners) {
+      // Observers cannot roll back a committed write or mutate another observer's snapshot.
+      try {
+        listener(snapshot());
+      } catch {
+        /* Observer errors do not affect actions. */
+      }
+    }
+  }
+  function complete(value: OpenSessionOutcome): OpenSessionOutcome {
+    outcome = Object.freeze(value);
+    status = value.status;
+    options.signal?.removeEventListener("abort", abort);
+    listeners.clear();
+    resolveClosed(outcome);
+    return outcome;
+  }
+  async function saveSnapshot(
+    request: OpenSaveOptions,
+  ): Promise<OpenSavedSnapshot> {
+    const signal = operationSignal(request.signal);
+    signal.throwIfAborted();
+    if (request.format !== undefined && request.format !== actualType)
+      throw new Error(
+        "Format migration is not supported; save uses the original exact type",
+      );
+    const value = structuredClone(editor.model.parse(structuredClone(model)));
+    const savedRevision = revision;
+    if (isDeepStrictEqual(value, originalModel))
+      return { bundleCid: bundle.cid, revision: savedRevision };
+    if (isDeepStrictEqual(value, savedModel))
+      return { bundleCid: savedCid, revision: savedRevision };
+    if (!format.save) throw new Error("Read-only format has no serializer");
+    const patch = await format.save(structuredClone(value), { bundle, signal });
+    signal.throwIfAborted();
+    const files: Record<string, Uint8Array> = {};
+    for (const [path, bytes] of Object.entries(patch)) {
+      safePath(path);
+      if (path === ".bundle.yaml" || path === bundle.manifest.type)
+        throw new Error(
+          "Format save must not replace Bundle metadata or type definition",
+        );
+      if (!(bytes instanceof Uint8Array))
+        throw new Error("Format save must return byte file patches");
+      Object.defineProperty(files, path, {
+        value: new Uint8Array(bytes),
+        enumerable: true,
+      });
+    }
+    const bundleCid = await options.storage.save({
+      baseCid: bundle.cid,
+      files,
+      signal,
+    });
+    signal.throwIfAborted();
+    const derived = await options.storage.open(bundleCid, { signal });
+    if (
+      derived.cid !== bundleCid ||
+      derived.typeCid !== actualType ||
+      (await encodeSchema(derived.type)).cid.toString() !== actualType
+    )
+      throw new Error("Saved Bundle must retain the original exact type");
+    const roundtrip = editor.model.parse(
+      await format.load(derived, { signal }),
+    );
+    signal.throwIfAborted();
+    if (!isDeepStrictEqual(roundtrip, value))
+      throw new Error(
+        "Original format cannot preserve the complete model; explicit migration is required",
+      );
+    savedModel = value;
+    savedCid = bundleCid;
+    return { bundleCid, revision: savedRevision };
+  }
+  function end(status: "cancelled" | "closed"): Promise<OpenSessionOutcome> {
+    if (outcome) return Promise.resolve(outcome);
+    if (ending) return ending;
+    lifetime.abort(new Error(`Open session ${status}`));
+    // Stop acceptance synchronously, then drain callbacks already using isolated drafts.
+    sessionStatus(status);
+    ending = enqueue(() => Promise.resolve(complete({ status })));
+    return ending;
+  }
+  function sessionStatus(value: OpenSession["status"]): void {
+    status = value;
+  }
+  function abort(): void {
+    lifetime.abort(options.signal?.reason);
+    void end("cancelled");
+  }
+  options.signal?.addEventListener("abort", abort, { once: true });
+  if (options.signal?.aborted) abort();
+  const session: OpenSession = {
+    editor,
+    format,
+    bundle,
+    get model() {
+      return structuredClone(model);
+    },
+    get revision() {
+      return revision;
+    },
+    get status() {
+      return status;
+    },
+    readOnly: Boolean(options.readOnly || !format.save),
+    closed,
+    snapshot,
+    async invoke(name, input, signal) {
+      assertOpen();
+      if (!Object.hasOwn(editor.actions, name))
+        throw new Error(`Unknown action: ${name}`);
+      const action = editor.actions[name]!;
+      if (session.readOnly && action.kind === "write")
+        throw new Error("Read-only session prohibits write actions");
+      const parsedInput = structuredClone(
+        action.input.parse(structuredClone(input)),
+      );
+      const activeSignal = operationSignal(signal);
+      activeSignal.throwIfAborted();
+      return enqueue(async () => {
+        activeSignal.throwIfAborted();
+        const draft = structuredClone(
+          editor.model.parse(structuredClone(model)),
+        );
+        const result = await action.execute(draft, parsedInput, activeSignal);
+        const output = structuredClone(
+          action.output.parse(structuredClone(result)),
+        );
+        activeSignal.throwIfAborted();
+        if (action.kind === "write") {
+          const next = structuredClone(editor.model.parse(draft));
+          activeSignal.throwIfAborted();
+          if (!isDeepStrictEqual(model, next)) {
+            model = next;
+            revision++;
+            publish();
+          }
+        }
+        return output;
+      });
+    },
+    subscribe(listener) {
+      assertOpen();
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    async save(request = {}) {
+      assertOpen();
+      return enqueue(() => saveSnapshot(request));
+    },
+    async checkpoint(request = {}) {
+      assertOpen();
+      return enqueue(async () => {
+        const saved = await saveSnapshot(request);
+        const signal = operationSignal(request.signal);
+        await options.storage.checkpoint(saved.bundleCid, {
+          revision: saved.revision,
+          signal,
+        });
+        signal.throwIfAborted();
+        return saved;
+      });
+    },
+    finish(request = {}) {
+      if (outcome)
+        return outcome.status === "finished"
+          ? Promise.resolve(outcome)
+          : Promise.reject(new Error(`Open session is ${outcome.status}`));
+      if (finishing) return finishing;
+      if (status !== "open" && status !== "finishing")
+        return Promise.reject(new Error(`Open session is ${status}`));
+      status = "finishing";
+      finishing = enqueue(async () => {
+        const saved = await saveSnapshot(request);
+        const signal = operationSignal(request.signal);
+        signal.throwIfAborted();
+        await options.storage.submit(saved.bundleCid, { signal });
+        signal.throwIfAborted();
+        return complete({ status: "finished", ...saved });
+      }).catch((error: unknown) => {
+        finishing = undefined;
+        if (lifetime.signal.aborted) void end("cancelled");
+        else status = "open";
+        throw error;
+      });
+      return finishing;
+    },
+    cancel: () => end("cancelled"),
+    close: () => end("closed"),
+  };
+  return session as SessionFor<App>;
+}

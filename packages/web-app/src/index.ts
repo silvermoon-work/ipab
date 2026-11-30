@@ -65,6 +65,8 @@ export interface RunWebAppOptions {
   /** Explicit service ownership for apps that also expose non-browser interfaces. */
   closeOnLastDisconnect?: boolean;
   handleSignals?: boolean;
+  /** Stop admission, flush accepted method replies, then close without cancellation. */
+  gracefulSignal?: AbortSignal;
   onListening?: (url: string) => void;
 }
 
@@ -146,6 +148,8 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
   let origin = "";
   let host = "";
   let closing = false;
+  let draining = false;
+  const replies = new Set<Promise<void>>();
   let reconnect: ReturnType<typeof setTimeout> | undefined;
   let resolveClosed!: () => void;
   let rejectClosed!: (error: Error) => void;
@@ -180,6 +184,13 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     }, 30_000);
   };
   const server = createServer((request, response) => {
+    if (request.url === "/call" && !draining) {
+      const done = new Promise<void>((resolve) =>
+        response.once("close", resolve),
+      );
+      replies.add(done);
+      void done.then(() => replies.delete(done));
+    }
     void serve(request, response).catch(() => {
       if (response.headersSent) response.destroy();
       else
@@ -197,6 +208,7 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     process.removeListener("SIGINT", interrupted);
     process.removeListener("SIGTERM", interrupted);
     options.signal?.removeEventListener("abort", interrupted);
+    options.gracefulSignal?.removeEventListener("abort", drain);
     for (const id of sessions.keys()) drop(id);
     for (const controller of assets) controller.abort();
     server.close((failure) => {
@@ -215,13 +227,20 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     });
     server.closeAllConnections();
   }
+  function drain() {
+    if (draining || closing) return;
+    draining = true;
+    void Promise.all(replies).then(() => {
+      stop();
+    });
+  }
   function interrupted() {
     stop(new DOMException("Web App cancelled", "AbortError"));
   }
   async function serve(request: IncomingMessage, response: ServerResponse) {
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
-    if (request.headers.host !== host || closing) {
+    if (request.headers.host !== host || closing || draining) {
       reply(response, {}, 403);
       return;
     }
@@ -459,6 +478,8 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
       }
     } else reply(response, {}, 404);
   }
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 10_000;
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -473,6 +494,8 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     process.on("SIGTERM", interrupted);
   }
   options.signal?.addEventListener("abort", interrupted, { once: true });
+  options.gracefulSignal?.addEventListener("abort", drain, { once: true });
+  if (options.gracefulSignal?.aborted) drain();
   if (options.signal?.aborted) interrupted();
   else {
     try {

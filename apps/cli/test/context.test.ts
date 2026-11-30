@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
+import { IpfsStore } from "@ipab/ipfs-store";
 import {
   createContext,
   requestFrame,
@@ -169,6 +170,181 @@ describe(
         "Unknown reference",
       );
     });
+    it("derives validated checkpoints, preserves untouched CIDs, and submits the exact root over IPC", async () => {
+      const source = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Note",
+          entry: "note.md",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({ contentType: "text/markdown" }),
+        "note.md": "# Before",
+        "assets/untouched.bin": new Uint8Array(CHUNK_BYTES * 2).fill(17),
+      });
+      await client.context.beginOpenSession(source);
+      const derived = await client.context.deriveBundle(source, {
+        "note.md": new TextEncoder().encode("# After"),
+      });
+      expect(derived).not.toBe(source);
+      expect(
+        (
+          await work.store.read(`${derived}/assets/untouched.bin`)
+        ).cid.toString(),
+      ).toBe(
+        (
+          await work.store.read(`${source}/assets/untouched.bin`)
+        ).cid.toString(),
+      );
+      expect(
+        await new Response(
+          await client.context.readFile(derived, "note.md"),
+        ).text(),
+      ).toBe("# After");
+      expect(state.hold(owner.owner)?.roots).toContain(derived);
+      expect(
+        state.holds().filter((hold) => hold.owner.includes(":derive:")),
+      ).toEqual([]);
+      await work.store.gc();
+      await expect(work.store.read(derived)).resolves.toMatchObject({
+        type: "directory",
+      });
+      await client.context.submitBundleResult(derived);
+      await client.context.submitBundleResult(derived);
+      expect(await output.finalize()).toBe(derived);
+      await owner.release();
+      await work.store.gc();
+      const fresh = new IpfsStore(work.store.configuration);
+      try {
+        await expect(fresh.block.get(derived)).rejects.toThrow();
+      } finally {
+        await fresh.close();
+      }
+    }, 20000);
+    it("rejects unsafe, invalid, and type-changing derivations without destroying the active session", async () => {
+      const source = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "JSON",
+          entry: "data.json",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({
+          contentType: "application/json",
+          schema: { type: "object" },
+        }),
+        "data.json": "{}",
+      });
+      await client.context.beginOpenSession(source);
+      await expect(
+        client.context.deriveBundle(source, { "../outside": new Uint8Array() }),
+      ).rejects.toThrow("Unsafe");
+      await expect(
+        client.context.deriveBundle(source, {
+          "data.json": new TextEncoder().encode("not json"),
+        }),
+      ).rejects.toThrow();
+      await expect(
+        client.context.deriveBundle(source, {
+          ".bundle-type.yaml": new TextEncoder().encode(
+            '{"contentType":"text/plain"}',
+          ),
+        }),
+      ).rejects.toThrow("exact type CID");
+      expect(
+        (
+          await raw(transport, 900, "deriveBundle", {
+            inputCid: source,
+            replacements: { "data.json": [1, 2] },
+          })
+        ).error,
+      ).toContain("byte arrays");
+      await client.context.submitBundleResult(source);
+      expect(await output.finalize()).toBe(source);
+      expect(
+        state.holds().filter((hold) => hold.owner.includes(":derive:")),
+      ).toEqual([]);
+    }, 20000);
+    it("cleans failed or cancelled checkpoint imports without changing the last valid Bundle", async () => {
+      const source = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Note",
+          entry: "note.md",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({ contentType: "text/markdown" }),
+        "note.md": "# Original",
+      });
+      await client.context.beginOpenSession(source);
+      const stage = vi
+        .spyOn(work.store, "stageBlock")
+        .mockRejectedValueOnce(new Error("save denied"));
+      await expect(
+        client.context.deriveBundle(source, {
+          "note.md": new TextEncoder().encode("# Save"),
+        }),
+      ).rejects.toThrow("save denied");
+      stage.mockRestore();
+      const controller = new AbortController();
+      const write = work.store.stageBlock.bind(work.store);
+      const cancelling = vi
+        .spyOn(work.store, "stageBlock")
+        .mockImplementation(async (...args) => {
+          await write(...args);
+          controller.abort();
+        });
+      await expect(
+        client.context.deriveBundle(
+          source,
+          { "note.md": new TextEncoder().encode("# Cancel") },
+          { signal: controller.signal },
+        ),
+      ).rejects.toThrow();
+      cancelling.mockRestore();
+      expect(
+        state.holds().filter((hold) => hold.owner.includes(":derive:")),
+      ).toEqual([]);
+      const retain = vi
+        .spyOn(owner, "retain")
+        .mockRejectedValueOnce(new Error("temporary retention failure"));
+      await expect(client.context.submitBundleResult(source)).rejects.toThrow(
+        "temporary retention failure",
+      );
+      await expect(output.finalize()).rejects.toMatchObject({
+        code: "CANCELLED",
+      });
+      retain.mockRestore();
+      await client.context.submitBundleResult(source);
+      expect(await output.finalize()).toBe(source);
+    }, 20000);
+    it("does not turn an unsubmitted or explicitly cancelled Open session into an empty output directory", async () => {
+      const source = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Note",
+          entry: "note.md",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({ contentType: "text/markdown" }),
+        "note.md": "# Note",
+      });
+      await client.context.beginOpenSession(source);
+      await expect(output.finalize()).rejects.toMatchObject({
+        code: "CANCELLED",
+      });
+      await client.context.cancelOpenSession();
+      await expect(client.context.submitBundleResult(source)).rejects.toThrow(
+        "cancelled",
+      );
+      await expect(output.finalize()).rejects.toMatchObject({
+        code: "CANCELLED",
+      });
+    });
+    it("rejects non-Bundles and mixing explicit results with ordinary output", async () => {
+      const source = await importFiles(work.store, {
+        "file.txt": "not a Bundle",
+      });
+      await expect(client.context.submitBundleResult(source)).rejects.toThrow();
+      await expect(output.finalize()).rejects.toThrow();
+    });
+
     it("supports read backpressure, streamed writes and UnixFS links without Bundle validation", async () => {
       expect(() => client.context.appCid).toThrow("not initialized");
       await client.initialize();

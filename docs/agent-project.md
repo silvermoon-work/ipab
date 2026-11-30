@@ -255,23 +255,35 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   全量状态及安装权限检查由首次初始化和显式 `ipab doctor` 执行，
   不把每个子命令当作设备诊断命令。
 
-- `@ipab/open-sdk` and `bundles/open-note` are optional private prototypes, not
-  npm deliverables. `@ipab/bundle/open` owns the versioned runtime-validated
-  endpoint descriptor independently of the SDK. Only opted-in Apps write the
-  single stdout descriptor after all endpoints listen; preserve legacy exec/open
-  stdio and CLI `--json` rejection. Reuse Web App's opaque frame and typed
-  handler contract. Open services bind loopback/random ports and are
-  process/signal-owned: closing the last tab must not kill MCP. The official SDK
-  runs stateless Streamable HTTP POST requests with bounded JSON/concurrency and
-  per-request servers; await the actual response lifetime for asynchronous
-  handlers and cancel in-flight calls on disconnect/shutdown. Open Note builds
-  App/source/content CARs using explicit trusted prebuild and `--no-import`,
-  declares an exact note type and reads only bounded target control files/entry
-  through context. Keep its own `.gitignore` excluding `.turbo`, coverage and
-  test/build state from source snapshots. Actual HTTP and App exec/open tests
-  remain release-e2e; unit/mock alone enter daily CI. Trial commands must
-  isolate both CLI state and TASK_CONTENT_CONFIG, not just `--state-dir`, and
-  clean only created paths/processes.
+- Standard Open App v1 is defined in [Open App](open-app.md); the optional
+  private `@ipab/open-sdk` and `bundles/open-note` are not npm deliverables. App
+  → Editors → Formats share model definitions and Actions but isolate each
+  Session. Dispatch uses exact complete type CIDs; duplicate matches fail.
+  Generate App support declarations from Format definitions through explicit
+  `prepareApp({ supportedTypes })`, exclusive with config supportedSchemas
+  paths; runtime startup verifies equality against the App's actual type
+  declaration. Preserve input format, metadata and unchanged UnixFS file links.
+  Read-only Formats reject writes; migration is not implied by supporting
+  multiple types. Checkpoints preserve ordered snapshots and are execution-owner
+  retained until process end; final history takes ownership before temporary
+  release. No history means no durable result promise; explicit pin is
+  independent. No automatic publish, Name write or GC. `beginOpenSession` opts
+  into explicit IPC `submitBundleResult`; no Finish, cancellation or abnormal
+  exit has no successful output. Ordinary App output/stdio and lower
+  startOpenApp remain compatible. `@ipab/bundle/open` owns the independent
+  versioned Descriptor; it is discovery, not the result. All requested
+  interfaces must listen before emission. Reuse Web App's opaque frame and typed
+  handler contract; bind loopback/random ports, enforce Host/Origin checks and
+  explicit MCP exposure. Stateless official MCP request servers share the
+  Session, not model instances per request. Await real response lifetime; Finish
+  flushes the initiating reply before service cleanup. Signal/Close is not
+  Finish; closing a tab does not stop MCP. Open Note builds
+  App/source/two-format content CARs without import or publication, shares
+  Actions across editable Web/MCP, and includes explicit
+  Checkpoint/Finish/Cancel. Keep `.gitignore` protecting build/test state from
+  source snapshots. Actual HTTP and App execution tests remain release-e2e;
+  unit/mock alone enter daily CI. Trial commands isolate both CLI state and
+  TASK_CONTENT_CONFIG and clean only created paths/processes.
 
 - private `bundles/cf-tools` builds two ordinary Node App CARs,
   cf-local/cf-deploy. Their shared bootstrap installs the embedded locked pnpm

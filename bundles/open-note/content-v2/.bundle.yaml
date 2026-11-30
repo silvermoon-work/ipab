@@ -1,0 +1,4 @@
+title: Open Note v2
+description: Shared editable note using the explicit v2 format.
+entry: note.json
+type: .bundle-type.yaml

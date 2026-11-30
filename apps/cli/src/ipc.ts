@@ -4,7 +4,12 @@ import { openBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
 import { requestFrame, type BundleInspection, type Reply } from "./context.js";
-import { CHUNK_BYTES, type OutputSpace, relativePath } from "./space.js";
+import {
+  CHUNK_BYTES,
+  deriveBundle,
+  type OutputSpace,
+  relativePath,
+} from "./space.js";
 import type { Ownership } from "./history.js";
 
 class ByteQueue implements AsyncIterable<Uint8Array> {
@@ -81,6 +86,7 @@ export class ContextServer {
       signal: AbortSignal,
       swarm?: string,
     ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>,
+    readonly supportedTypes?: ReadonlySet<string>,
   ) {
     child.on("message", this.receive);
   }
@@ -122,8 +128,14 @@ export class ContextServer {
         if (controller.signal.aborted) {
           if (frame.operation === "read")
             await this.cancelRead(Number(result), controller.signal.reason);
-          if (frame.operation === "link")
+          if (
+            ["link", "beginOpenSession", "cancelOpenSession"].includes(
+              frame.operation,
+            )
+          )
             this.output.fail(controller.signal.reason);
+          if (frame.operation === "submitBundleResult")
+            this.output.discardBundleResult();
           controller.signal.throwIfAborted();
         }
         return result;
@@ -159,6 +171,55 @@ export class ContextServer {
   ): Promise<unknown> {
     signal.throwIfAborted();
     if (operation === "identity") return this.appCid;
+    if (operation === "deriveBundle") {
+      const data = object(args, "Bundle derivation request");
+      if (typeof data.inputCid !== "string")
+        throw new HostError("Bundle derivation requires an exact input CID.");
+      return deriveBundle(
+        data.inputCid,
+        data.replacements,
+        this.store,
+        this.owner,
+        signal,
+      );
+    }
+    if (
+      ["beginOpenSession", "submitBundleResult", "cancelOpenSession"].includes(
+        operation,
+      )
+    ) {
+      let validSubmission = false;
+      try {
+        if (operation === "cancelOpenSession") this.output.cancelOpenSession();
+        else {
+          const data = object(args, "Bundle result request");
+          const cid =
+            operation === "beginOpenSession" ? data.inputCid : data.cid;
+          if (typeof cid !== "string") {
+            const error = new HostError("Bundle result requires an exact CID.");
+            this.output.fail(error);
+            throw error;
+          }
+          if (operation === "beginOpenSession")
+            await this.output.beginOpenSession(
+              cid,
+              signal,
+              this.supportedTypes,
+              data.supportedTypes,
+            );
+          else {
+            validSubmission = true;
+            await this.output.submitBundleResult(cid, signal);
+          }
+        }
+        signal.throwIfAborted();
+        return null;
+      } catch (error) {
+        if (!validSubmission) this.output.fail(error);
+        else if (signal.aborted) this.output.discardBundleResult();
+        throw error;
+      }
+    }
     if (operation === "inspectBundle") {
       const request = object(args, "Bundle inspection request");
       if (

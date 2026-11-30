@@ -1,114 +1,199 @@
-# Optional Open SDK (private prototype)
+# Open SDK (private)
 
-Open provides **consumption interfaces for an exact target Bundle**. It is not
-just a browser launcher. `@ipab/open-sdk` is optional; legacy Apps keep
-arbitrary argv/stdin/stdout/stderr and the CLI still rejects `--json` for
-exec/open. No publication, default registration or global service manager is
-introduced.
+Recommended implementation of [Standard Open App v1](../../docs/open-app.md).
+The protocol is independent of this SDK. Existing Apps and lower-level
+`startOpenApp` remain compatible; opting into `runOpenApp` adds explicit Session
+and final-result semantics. Nothing is published or registered automatically.
 
-## Author interface
+## Author model: App → Editors → Formats
 
 ```ts
-import { startOpenApp } from "@ipab/open-sdk";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import {
+  defineAction,
+  defineEditor,
+  defineFormat,
+  defineOpenApp,
+  runOpenApp,
+  readOpenFile,
+  supportedTypes,
+} from "@ipab/open-sdk";
 
-const service = await startOpenApp({
-  context: ipab,
-  bundleCid: targetCid,
-  web: {
-    frontendRoot: "resources/web",
-    handlers: {}, // use defineWebAppMethod for explicitly exposed typed methods
-    renderFrontend: async () => renderYourAlreadyLoadedTarget(),
+const model = z.object({ text: z.string() }).strict();
+const format = defineFormat({
+  model,
+  type: {
+    contentType: "application/json",
+    schema: {
+      type: "object",
+      required: ["text"],
+      additionalProperties: false,
+      properties: { text: { type: "string" } },
+    },
   },
-  mcp: () => {
-    const server = new McpServer({ name: "your-app", version: "0.0.0" });
-    // Register official SDK resources/tools over the same loaded business data.
-    return server;
+  async load(bundle, { signal }) {
+    const bytes = await readOpenFile(
+      await bundle.readFile(bundle.manifest.entry, { signal }),
+      1024 * 1024,
+      signal,
+    );
+    return model.parse(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+    );
+  },
+  save(value, { bundle }) {
+    return {
+      [bundle.manifest.entry]: new TextEncoder().encode(JSON.stringify(value)),
+    };
   },
 });
-await service.closed;
+const replace = defineAction({
+  kind: "write",
+  model,
+  input: model,
+  output: model,
+  run({ model: draft, input }) {
+    draft.text = input.text;
+    return draft;
+  },
+});
+const editor = defineEditor({
+  id: "text",
+  model,
+  formats: [format],
+  actions: { replace },
+});
+const app = defineOpenApp({ editors: [editor] });
+
+// Explicit trusted build script, not runtime:
+// await prepareApp(project, {
+//   supportedTypes: (await supportedTypes(app)).map(item => item.type),
+// });
+// Do not also maintain supportedSchemas paths in ipab.yaml.
+
+const running = await runOpenApp({
+  app,
+  context: ipab,
+  // Default argv parsing accepts exactly one CID, plus runtime --no-open.
+  // Alternatively supply bundleCid explicitly when embedding.
+  web: (session) => makeYourWebInterface(session),
+  mcp: (session) => makeYourOfficialMcpServer(session),
+});
+const outcome = await running.closed;
+// finished / cancelled / closed are distinct; only Finish submits a result.
 ```
 
-At least one of `web`/`mcp` is required. The MCP factory must return a **fresh,
-identically configured** server per stateless HTTP request, not a shared
-connected instance. Async tools/resources are supported; cooperate with the
-official handler's cancellation signal. There are at most 32 concurrent MCP
-requests; request JSON is bounded to 1 MiB. v1 has no persistent MCP sessions,
-unsolicited GET event stream, resumability or stdio transport. Official clients
-receive SSE responses on POST. GET/DELETE return 405.
+[Open Note](../../bundles/open-note/README.md) supplies the complete runnable
+Web/MCP mappings, two exact Note formats, browser bridge and App CAR build. The
+SDK does not require a frontend framework. UI and explicitly selected MCP
+resources/tools call `session.invoke(name, input, signal?)`; input, output and
+model validation and domain behavior are shared. Do not register all Actions by
+default or expose arbitrary host/filesystem capabilities.
 
-After **all requested endpoints are listening**, the default publisher writes
-exactly one JSON line to stdout:
+### Exact types, models and transactions
+
+`defineFormat` takes a **complete Bundle type**, not a Schema fragment,
+extension or version guess. The type CID includes its MIME and distinguishes
+absent Schema from `true`. `supportedTypes(app)` derives identities and rejects
+duplicate matches, including duplicates across Editors. Each Editor's Formats
+and Actions must share one model parser, while different Editors can use
+different models. A Format without a save function is read-only and writes are
+rejected.
+
+Each `createOpenSession` loads fresh model state. Queries run on isolated
+copies; mutations run in acceptance order on isolated drafts and commit only
+after all runtime validation succeeds. Failure or cancellation leaves the old
+model and revision intact. Model getters return copies. `subscribe` notifies
+changes; Web can also poll a read Action, as the Note example does. Model
+transactions do not roll back external side effects in author code: keep Actions
+domain-local.
+
+### Saving and completion
+
+- `checkpoint()` returns `{ bundleCid, revision }` for a consistent ordered
+  snapshot. Later accepted edits wait in the same queue and cannot enter that
+  snapshot.
+- `finish()` stops new writes, drains accepted operations, saves, validates and
+  calls the host's explicit `submitBundleResult`. Save/submission failure is
+  retryable and does not finish. The runner flushes the reply then closes
+  services.
+- `cancel()` does not submit a final result. `close()` is a distinct abandoned
+  Session outcome, not Finish. Both release service resources.
+- The original Bundle CID stays fixed. Untouched or reverted models return it.
+  Saved patches preserve all unedited files and metadata; output retains the
+  opened exact type and must validate. No implicit upgrade or cross-format
+  conversion is provided. Selecting another save format is explicitly rejected.
+  Save/load roundtrip validation protects the complete current model; authors
+  must preserve any entry information their own loader/parser intentionally
+  omits.
+
+`OpenStorage` is injectable for embedding/testing. Its lazy Bundle reader avoids
+loading all file bytes; `save` derives from the input, `checkpoint` establishes
+retention, and `submit` hands a valid Bundle to the host. A custom adapter must
+implement and document retention before returning success. The standard
+`createHostStorage` uses narrow context IPC, not ambient Store configuration.
+
+**Retention:** Checkpoints are protected by the running execution owner only.
+Finish hands the final result to enabled history before releasing that owner.
+History disabled means no permanent final protection. Cancel/Close release
+Checkpoint ownership; independent `ipab pin CID` survives cleanup. Pin a
+Checkpoint before process exit if it must remain available. No Name update,
+publication or GC is automatic. A CID alone is not proof of durable retention.
+
+## Web/MCP discovery and security
+
+The default runner starts the requested Web and official MCP interfaces over one
+Session. At least one must be explicitly supplied. Single-interface Apps are
+allowed; Note starts both. MCP factories return a fresh server per stateless
+request, never a fresh business model. Request JSON is bounded to 1 MiB and at
+most 32 requests are active. Official Streamable HTTP clients receive POST/SSE
+replies; GET/DELETE are not a persistent event stream.
+
+Only after all requested listeners are ready does stdout receive one Descriptor:
 
 ```json
 {
   "version": 1,
-  "appCid": "<executing-app-cid>",
-  "bundleCid": "<exact-input-bundle-cid>",
+  "appCid": "<exact App CID>",
+  "bundleCid": "<exact input Bundle CID>",
   "interfaces": {
+    "web": { "url": "http://127.0.0.1:23456/" },
     "mcp": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:12345/mcp"
-    },
-    "web": { "url": "http://127.0.0.1:23456/" }
+    }
   }
 }
 ```
 
-The independent `@ipab/bundle/open` protocol exports `OpenDescriptor` and
-`parseOpenDescriptor(unknown)`. Consumers need not install this SDK. Validation
-rejects unknown fields, unsupported versions/transports, missing interfaces,
-invalid CIDs and non-HTTP/credential-bearing/fragment URLs. The descriptor is
-discovery, not a Bundle file, receipt, retention claim or hydration guarantee.
-Endpoints expire on shutdown; do not persist them as durable content addresses.
+`@ipab/bundle/open` owns independent `OpenDescriptor` / `parseOpenDescriptor`.
+The Descriptor is temporary access information, not a result or persistence
+receipt. Printing a CID is never final-result submission. `onDescriptor` lets an
+embedding host consume discovery without stdout; diagnostics default to stderr.
 
-`onDescriptor` replaces stdout publication for embedding/testing; app authors
-must keep additional stdout output off the discovery channel. Diagnostics
-default to stderr. Descriptor URLs contain no web bridge secret; no environment,
-identity or Store settings are emitted.
+Both listeners bind loopback/random ports. Web reuses `@ipab/web-app`'s opaque
+iframe, explicit typed handlers and Host/Origin checks; MCP validates Host and
+Origin too. No environment, identity, Store settings or generic host tools are
+exported. Local clients share the user's trust boundary; trusted Node Apps are
+**not sandboxed**, and this is not remote authentication.
 
-Both services bind **127.0.0.1 on OS-assigned ports**. Web reuses
-`@ipab/web-app`'s opaque iframe, host/origin checks and explicitly typed
-handlers. MCP validates Host and browser Origin (no cross-origin access). There
-is no remote authentication: local clients share the user's trust boundary.
-Trusted Node Apps are **not sandboxed**. Read only the intended target with
-bounded context access; do not expose general filesystem/Store/environment
-tools.
+SIGINT/SIGTERM and optional runtime cancellation close the Session without a
+successful result. Closing a tab leaves MCP alive. A forced kill can lose memory
+changes. Browser auto-launch is a runtime option (`openBrowser:false` or
+`--no-open`); listener readiness does not mean browser hydration.
 
-The SDK owns SIGINT/SIGTERM and optional `signal` cancellation.
-`service.close()` is idempotent and awaits HTTP/web cleanup; `service.closed`
-completes when stopped. Closing the last web tab **does not stop either
-service**, including MCP. Use Ctrl+C/the owning process or explicit
-cancellation; there is no daemon. Web's default browser auto-launch can be
-disabled by `web.openBrowser: false` or the App's `--no-open` argument. Listener
-readiness is not browser hydration. Shutdown failures are reported on stderr and
-`close()` rejects.
-
-## Real example and validation
-
-[Open Note](../../bundles/open-note/README.md) builds a self-contained App CAR
-plus a Content CAR, declares the exact note type, reads only the target's
-manifest/type/ entry and shares one loaded note between its Web UI and official
-MCP resources and `read_entry` tool. It includes isolated exec/open trial
-commands.
+## Validation and compatibility
 
 ```sh
 pnpm exec turbo run build typecheck test --filter=@ipab/open-note --filter=@ipab/open-sdk
 pnpm --filter @ipab/open-sdk test-coverage
 pnpm --filter @ipab/open-note test-coverage
+pnpm check
 ```
 
-Real HTTP/official-client/cancellation and App CAR exec/open tests are tagged
-`release-e2e`; unit/mock tests alone enter daily CI. Both private members use
-the existing strict TS, type-aware lint, Turbo and unchanged four 90% coverage
-gates.
-
-Runtime dependency evidence (2026-11-29, active device registry, no registry
-override): official `@modelcontextprotocol/sdk@1.32.2` requires Node `>=18`; its
-required Zod peer is `^3.25 || ^4.0`, satisfied by catalog `zod@4.6.7`.
-`@cfworker/json-schema@^4.1.1` is an optional peer (not needed here).
-`pnpm install` with `pnpm@11.28.12`, engineStrict and strictPeerDependencies
-passes. All workspace minimums remain `22.15.0`; no development tools were
-upgraded. The transport follows the official SDK's shipped
-`dist/esm/examples/server/simpleStatelessStreamableHttp.js` and
-`server/streamableHttp.d.ts`, rather than an invented JSON-RPC implementation.
+Unit/mock tests exercise dispatch, isolation, snapshots, rollback and retry;
+real HTTP, App CAR, host submission and signal tests are `release-e2e`. Existing
+strict TypeScript, type-aware lint, root checks and four 90% coverage gates are
+unchanged. These packages remain private, not npm delivery opt-ins. The official
+MCP/Zod catalog dependencies are unchanged. Minimum Node remains 22.15.0;
+development uses the root-pinned toolchain.

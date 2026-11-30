@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "title": "Hello, Open v2",
+  "body": {
+    "text": "Web and MCP edit the same model. Saving preserves this v2 format and the companion file."
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "contentType": "application/json",
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["version", "title", "body"],
+    "properties": {
+      "version": { "const": 2 },
+      "title": { "type": "string" },
+      "body": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text"],
+        "properties": { "text": { "type": "string" } }
+      }
+    }
+  }
+}

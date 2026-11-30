@@ -1,0 +1,159 @@
+# Standard Open App v1
+
+Open App is a protocol, not an SDK monopoly. Any trusted App implementing it can
+be registered for an exact Bundle type. The recommended private
+[`@ipab/open-sdk`](../packages/open-sdk/README.md) implementation builds on the
+existing Node App context, Web bridge and official MCP SDK.
+
+## Input and registration
+
+The sole business input is one **exact content Bundle CID**. IPAB resolves a
+Name or shared URI before invoking the App. Browser preferences and cancellation
+signals are runtime controls, not additional business inputs. Registration stays
+`exact type CID → App Bundle CID`, in the selected Swarm's normal registry. One
+App may support several exact types. No extension, version number or similar
+Schema implies compatibility.
+
+App authors declare **App → Editors → Formats**. Each Editor owns a model
+parser, shared read/write Actions and its interfaces. Each Format declares its
+complete Bundle type and loading logic; optional saving logic makes it writable.
+Formats of one Editor share the model definition, never a global mutable model
+instance. Each Session loads its own model. Duplicate type matches and
+unsupported input are errors. The App's `supportedSchemas` CAR is generated from
+the same Format definitions via `prepareApp({ supportedTypes })`, not a second
+hand-maintained list. SDK startup also checks the actual App declaration against
+these exact identities.
+
+## Session semantics
+
+The input Bundle and original CID stay immutable. A Session keeps an isolated
+working model and a monotonic revision; Bundle files remain lazily readable.
+Read Actions receive isolated snapshots. Write Actions execute in acceptance
+order on isolated drafts; input, output and resulting model are
+runtime-validated before commit. Failed or cancelled writes do not leak partial
+model changes. External side effects in author Actions cannot be rolled back by
+the SDK and must not be treated as part of this model transaction.
+
+Web and MCP invoke these same Actions. MCP exposure is opt-in: no automatic
+filesystem, environment, identity, Store or host-tool proxy. A per-request MCP
+server is a transport instance, not a document Session. UI can subscribe to
+revision changes or poll a shared read Action; the Note example polls and warns
+about remote edits while the user's local form is dirty.
+
+A Format without `save` is read-only. By default the opened Format is also the
+saved Format. Old-type load into a modern model does **not** upgrade content.
+Formats must reject unrepresentable edits instead of silently losing fields. The
+current SDK provides no migration operation and rejects selecting another Format
+for save; supporting both types alone is not a migration declaration. A future
+migration must declare its direction, describe loss and obtain explicit
+confirmation before a lossy operation.
+
+## Checkpoint and retention
+
+Checkpoint captures one ordered revision, derives a normal Bundle and returns
+`{ bundleCid, revision }` only after successful save and target-type validation.
+Concurrent edits cannot enter that snapshot. Save failure leaves the Session's
+working model and revision available for retry. Checkpoint does not finish,
+update a Swarm Name or publish anything.
+
+Saving patches preserves untouched files by their original UnixFS links,
+including control files and metadata; it never wraps just the entry in an
+unrelated output directory. An unchanged model returns the original Bundle CID
+(also after edits are reverted). The output is checked against the exact target
+type.
+
+**A CID is not a retention promise.** The standard IPAB adapter retains
+successful Checkpoint Bundles under the execution owner until the App process
+ends. On Finish, the final Bundle transfers to execution history retention if
+history is enabled before temporary ownership is released. With history disabled
+there is no durable final-result retention promise. Cancel/Close release
+execution-owned Checkpoints; their blocks can remain as unprotected cache until
+explicit GC. Use an independent ordinary `ipab pin CID` while the Session is
+live if a Checkpoint must outlive cancellation, history deletion or disabled
+history. Pin ownership is not removed by Session cleanup. No automatic GC runs
+here. A custom storage adapter must document its retention/release policy and
+complete retention before reporting a Checkpoint. Checkpoints restore document
+content, not cursor positions, tabs or a suspended process image.
+
+## Two separate host protocols
+
+### Discovery
+
+After **all requested interfaces** are listening, emit one v1 Open Descriptor:
+
+```json
+{
+  "version": 1,
+  "appCid": "<exact App Bundle CID>",
+  "bundleCid": "<exact input content Bundle CID>",
+  "interfaces": {
+    "web": { "url": "http://127.0.0.1:<port>/" },
+    "mcp": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:<port>/mcp"
+    }
+  }
+}
+```
+
+The independent `@ipab/bundle/open` parser validates the Descriptor. It is an
+expiring Session entrance, not a final result, content address, persistence
+claim or browser-hydration guarantee. An explicitly single-interface App is
+permitted; the standard Note App starts both. Diagnostics go to stderr.
+
+### Final result
+
+The Node host context provides these explicit IPC operations:
+
+- `beginOpenSession(inputCid, { supportedTypes?, signal? })`: opt into explicit
+  completion, validate input and (when supplied) equality with declared types.
+- `deriveBundle(inputCid, replacements, { signal? })`: save byte replacements,
+  retain untouched links, validate exact type and retain the result for this
+  run.
+- `submitBundleResult(cid, { signal? })`: select an actual valid result Bundle;
+  it may be the original input. It is **not** stdout parsing or output wrapping.
+- `cancelOpenSession()`: explicitly abandon successful completion.
+
+The host commits a selected result only after a normal successful process exit.
+A submitted candidate followed by an exception, nonzero exit, signal or caller
+cancellation is not a successful result. Once opted in, exiting without Finish
+is cancellation rather than an empty output-directory result. Different repeated
+result submissions and mixing the final-Bundle protocol with ordinary output
+writes are rejected. Ordinary Apps that do not opt in retain existing arbitrary
+argv/stdin/stdout and output-space behavior; lower-level `startOpenApp` remains
+available without silently changing that contract.
+
+## Lifecycle and network boundary
+
+Finish stops admitting writes, drains accepted operations, saves and validates,
+submits the exact Bundle CID, flushes the initiating HTTP reply and closes both
+interfaces. Save or submission failure is not completion: state remains
+retryable. Cancel and Close have distinct non-success Session outcomes; neither
+submits a result. Closing a browser tab does not finish or stop MCP.
+SIGINT/SIGTERM, startup failures and exceptional exit never imply Finish. Forced
+termination may lose uncheckpointed memory edits.
+
+Listeners bind random loopback ports. Web uses the existing opaque iframe
+bridge, strict typed handlers and Host/Origin checks. MCP uses the official
+stateless Streamable HTTP transport with fresh request handlers, bounded request
+bodies and concurrency, Host/Origin protection and disconnect cancellation. No
+remote identity/authentication system is implied; local clients share the user's
+trust boundary. IPAB Node Apps are **not a sandbox**: only run trusted Apps.
+
+## Example and verification
+
+[Open Note](../bundles/open-note/README.md) is a runnable two-format Editor with
+Web edits, Agent edits, Checkpoint, Finish and Cancel. Its build produces App,
+source and both Note Content CARs, without importing, registering or publishing.
+SDK unit tests cover exact dispatch, duplicate rejection, isolated Sessions,
+transaction ordering, consistent snapshots, read-only formats and retry. Real
+HTTP and App Bundle tests exercise shared actions, result selection and cleanup;
+these are `release-e2e`, not disguised as daily unit tests.
+
+```sh
+pnpm exec turbo run build typecheck test --filter=@ipab/open-sdk --filter=@ipab/open-note
+pnpm check
+```
+
+Root daily checks preserve the existing unit/mock scope; full coverage and real
+integration checks remain explicit development/release verification.

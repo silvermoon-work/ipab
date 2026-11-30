@@ -40,8 +40,10 @@ Open SDK 与 Open Note App 同样是 private 成员，通过现有 workspace/Tur
 build、typecheck、test、test-ci 和完整覆盖率门禁，不加入 npm 交付清单。
 `@ipab/bundle/open` 独立定义并校验 v1 Descriptor；SDK 显式选择回环 Web／官方 MCP
 Streamable HTTP 服务，stdout 单行发现、stderr 诊断，tab 关闭不结束 MCP。
-真实 HTTP handshake/list/read/tool、在途取消及 App CAR
-exec/open 是 release-e2e；
+标准 App/Editor/Format、隔离 Session、原格式 Checkpoint 和显式 IPC 最终
+Bundle 协议见 [Open App](docs/open-app.md)。声明支持类型从适配器生成，不维护
+平行列表；普通 App 输出空间保持兼容。真实 HTTP handshake/list/read/tool、
+共享编辑、Finish 响应排空、在途取消及 App CAR exec/open 是 release-e2e；
 日常 CI 仅运行其 unit/mock。试用与定向验证见 [Open Note](bundles/open-note)。
 它们的日常测试包括有界 Markdown 引用、静态校验器、移动／桌面 hydration，
 以及真实 App CAR 读取示例 Content Bundle 后的内容 SSR 与关闭行为。

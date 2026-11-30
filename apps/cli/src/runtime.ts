@@ -170,6 +170,7 @@ export async function execute(
       },
       invocation.appCid,
       options.resolveBundleReference,
+      app.supportedSchemas,
     );
     const result = await new Promise<{
       code: number | null;
@@ -217,7 +218,9 @@ export async function execute(
         "execution",
       );
     phase = "commit";
-    record.outputCid = await output.finalize();
+    const outputCid = await output.finalize();
+    controller.signal.throwIfAborted();
+    record.outputCid = outputCid;
     record.status = "succeeded";
     exitCode = 0;
   } catch (error) {
@@ -225,7 +228,8 @@ export async function execute(
       error instanceof HostError
         ? error
         : new HostError(message(error), 1, "EXECUTION_FAILED", phase);
-    record.status = cancellation ? "cancelled" : "failed";
+    record.status =
+      cancellation || failure.code === "CANCELLED" ? "cancelled" : "failed";
     record.error = {
       phase: failure.phase === "state" ? phase : failure.phase,
       code: failure.code,

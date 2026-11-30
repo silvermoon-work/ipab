@@ -1,99 +1,20 @@
-import {
-  encodeSchema,
-  parseBundleManifest,
-  parseBundleType,
-} from "@ipab/bundle/data";
-import type { WebAppContext } from "@ipab/web-app";
-import { parseOpenDescriptor } from "@ipab/bundle/open";
+import { defineWebAppMethod } from "@ipab/web-app";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import definition from "../schemas/note.json" with { type: "json" };
+import { noteSchema } from "./model.js";
+import type { OpenSession } from "@ipab/open-sdk";
 
-const noteSchema = z.object({ title: z.string(), text: z.string() }).strict();
-export interface Note {
-  bundleCid: string;
-  title: string;
-  description: string;
-  entry: string;
-  schemaKey: string;
-  contentType: string;
-  entryText: string;
-  note: z.infer<typeof noteSchema>;
-}
-
-async function read(
-  context: WebAppContext,
-  cid: string,
-  path: string,
-  limit: number,
-  signal?: AbortSignal,
-): Promise<Uint8Array> {
-  signal?.throwIfAborted();
-  const stream = await context.readFile(cid, path, signal ? { signal } : {});
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      signal?.throwIfAborted();
-      const next = await reader.read();
-      if (next.done) break;
-      size += next.value.length;
-      if (size > limit) throw new Error(`Bundle file exceeds ${limit} bytes`);
-      chunks.push(next.value);
-    }
-    return Buffer.concat(chunks);
-  } finally {
-    await reader.cancel();
-    reader.releaseLock();
-  }
-}
-
-export async function loadNote(
-  context: WebAppContext,
-  bundleCid: string,
-  signal?: AbortSignal,
-): Promise<Note> {
-  parseOpenDescriptor({
-    version: 1,
-    appCid: context.appCid,
-    bundleCid,
-    interfaces: { web: { url: "http://127.0.0.1/" } },
-  });
-  const manifest = parseBundleManifest(
-    await read(context, bundleCid, ".bundle.yaml", 64 * 1024, signal),
-  );
-  const type = parseBundleType(
-    await read(context, bundleCid, manifest.type, 64 * 1024, signal),
-  );
-  const schemaKey = (await encodeSchema(type)).cid.toString();
-  if (schemaKey !== (await encodeSchema(definition)).cid.toString())
-    throw new Error("Open Note requires its exact supported Bundle type");
-  const entryText = new TextDecoder("utf-8", { fatal: true }).decode(
-    await read(context, bundleCid, manifest.entry, 1024 * 1024, signal),
-  );
-  const note = noteSchema.parse(JSON.parse(entryText) as unknown);
+export function metadata(session: OpenSession<unknown>) {
+  const { bundle } = session;
   return {
-    bundleCid,
-    ...manifest,
-    schemaKey,
-    contentType: type.contentType,
-    entryText,
-    note,
+    bundleCid: bundle.cid,
+    title: bundle.manifest.title,
+    description: bundle.manifest.description,
+    entry: bundle.manifest.entry,
+    typeCid: bundle.typeCid,
+    contentType: bundle.type.contentType,
   };
 }
-
-export function metadata(note: Note) {
-  return {
-    bundleCid: note.bundleCid,
-    title: note.title,
-    description: note.description,
-    entry: note.entry,
-    schemaKey: note.schemaKey,
-    contentType: note.contentType,
-  };
-}
-
 function escape(value: string): string {
   return value.replace(
     /[&<>"']/g,
@@ -103,14 +24,66 @@ function escape(value: string): string {
       ]!,
   );
 }
+export function renderNote(session: OpenSession<unknown>): string {
+  const model = noteSchema.parse(session.model);
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escape(model.title)}</title></head><body><main><h1>Open Note</h1><p>Shared revision <span id="revision">${session.revision}</span></p><form id="note"><p><label>Title <input id="title" name="title" value="${escape(model.title)}"></label></p><p><label>Text <textarea id="text" name="text" rows="16" cols="70">${escape(model.text)}</textarea></label></p><button type="submit">Apply draft</button><button type="button" id="reload">Reload shared note</button></form><p><button id="checkpoint">Checkpoint</button> <button id="finish">Finish</button> <button id="cancel">Cancel</button></p><p id="status" role="status">Connecting to shared session…</p><h2>Input Bundle</h2><pre>${escape(JSON.stringify(metadata(session), null, 2))}</pre><p>Apply shares your draft with MCP. Checkpoint saves and continues; finish saves and closes. Closing this tab leaves MCP alive.</p></main><script src="note.js" defer></script></body></html>`;
+}
+const empty = z.object({}).strict();
+const snapshotSchema = z
+  .object({ model: noteSchema, revision: z.number().int().nonnegative() })
+  .strict();
+const jsonResult = (value: unknown) => JSON.stringify(value);
 
-export function renderNote(note: Note): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escape(note.note.title)}</title></head><body><main><h1>${escape(note.note.title)}</h1><p style="white-space:pre-wrap">${escape(note.note.text)}</p><h2>Bundle</h2><pre>${escape(JSON.stringify(metadata(note), null, 2))}</pre><p>This immutable note is also exposed through MCP. Close the owning IPAB process to stop both interfaces.</p></main></body></html>`;
+export function noteWeb(session: OpenSession<unknown>) {
+  return {
+    frontendRoot: "resources/web",
+    openBrowser: false,
+    handlers: {
+      read_entry: defineWebAppMethod({
+        request: z.null(),
+        response: snapshotSchema,
+        async handle(_input, { signal }) {
+          await session.invoke("read_entry", {}, signal);
+          return {
+            model: noteSchema.parse(session.model),
+            revision: session.revision,
+          };
+        },
+      }),
+      update_note: defineWebAppMethod({
+        request: noteSchema,
+        response: noteSchema,
+        async handle(input, { signal }) {
+          return noteSchema.parse(
+            await session.invoke("update_note", input, signal),
+          );
+        },
+      }),
+      checkpoint: defineWebAppMethod({
+        request: z.null(),
+        response: z.string(),
+        handle: async (_input, { signal }) =>
+          jsonResult(await session.checkpoint({ signal })),
+      }),
+      finish: defineWebAppMethod({
+        request: z.null(),
+        response: z.string(),
+        handle: async (_input, { signal }) =>
+          jsonResult(await session.finish({ signal })),
+      }),
+      cancel: defineWebAppMethod({
+        request: z.null(),
+        response: z.string(),
+        handle: async () => jsonResult(await session.cancel()),
+      }),
+    },
+    renderFrontend: () => Promise.resolve(renderNote(session)),
+  };
 }
 
-export function noteMcp(note: Note): McpServer {
+export function noteMcp(session: OpenSession<unknown>): McpServer {
   const server = new McpServer({ name: "ipab-open-note", version: "0.0.0" });
-  const base = `ipab://bundle/${note.bundleCid}`;
+  const base = `ipab://bundle/${session.bundle.cid}`;
   server.registerResource(
     "metadata",
     `${base}/metadata`,
@@ -123,7 +96,7 @@ export function noteMcp(note: Note): McpServer {
         {
           uri: `${base}/metadata`,
           mimeType: "application/json",
-          text: JSON.stringify(metadata(note)),
+          text: JSON.stringify(metadata(session)),
         },
       ],
     }),
@@ -132,15 +105,15 @@ export function noteMcp(note: Note): McpServer {
     "entry",
     `${base}/entry`,
     {
-      mimeType: note.contentType,
-      description: "Original bounded Bundle entry bytes as UTF-8",
+      mimeType: "application/json",
+      description: "Current shared Note model (not original encoded entry)",
     },
-    () => ({
+    async () => ({
       contents: [
         {
           uri: `${base}/entry`,
-          mimeType: note.contentType,
-          text: note.entryText,
+          mimeType: "application/json",
+          text: jsonResult(await session.invoke("read_entry", {})),
         },
       ],
     }),
@@ -149,8 +122,8 @@ export function noteMcp(note: Note): McpServer {
     "read_entry",
     {
       description:
-        "Read the exact input Bundle's note. No other CID or file is accessible.",
-      inputSchema: z.object({}).strict(),
+        "Read the current shared note. No other CID or path is accessible.",
+      inputSchema: empty,
       outputSchema: noteSchema,
       annotations: {
         readOnlyHint: true,
@@ -159,10 +132,71 @@ export function noteMcp(note: Note): McpServer {
         openWorldHint: false,
       },
     },
-    () => ({
-      content: [{ type: "text", text: note.entryText }],
-      structuredContent: note.note,
-    }),
+    async (_input, { signal }) => {
+      const note = noteSchema.parse(
+        await session.invoke("read_entry", {}, signal),
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(note) }],
+        structuredContent: note,
+      };
+    },
   );
+  server.registerTool(
+    "update_note",
+    {
+      description:
+        "Replace the shared validated note model. Does not persist until checkpoint or finish.",
+      inputSchema: noteSchema,
+      outputSchema: noteSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (input, { signal }) => {
+      const note = noteSchema.parse(
+        await session.invoke("update_note", input, signal),
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(note) }],
+        structuredContent: note,
+      };
+    },
+  );
+  for (const name of ["checkpoint", "finish", "cancel"] as const) {
+    server.registerTool(
+      name,
+      {
+        description:
+          name === "checkpoint"
+            ? "Save an immutable Bundle snapshot and continue editing."
+            : name === "finish"
+              ? "Save the final Bundle and close both interfaces after this response."
+              : "Cancel without a final result. Checkpoints are retained only until process exit; pin their CIDs for durable retention.",
+        inputSchema: empty,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: name === "cancel",
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      async (_input, { signal }) => ({
+        content: [
+          {
+            type: "text",
+            text: jsonResult(
+              await (name === "cancel"
+                ? session.cancel()
+                : session[name]({ signal })),
+            ),
+          },
+        ],
+      }),
+    );
+  }
   return server;
 }

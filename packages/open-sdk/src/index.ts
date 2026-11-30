@@ -1,3 +1,8 @@
+export * from "./declarations.js";
+export * from "./session.js";
+export * from "./host.js";
+export * from "./run.js";
+
 import {
   createServer,
   type IncomingMessage,
@@ -24,12 +29,14 @@ export interface OpenAppOptions {
   signal?: AbortSignal;
   onDescriptor?: (descriptor: OpenDescriptor) => void;
   onDiagnostic?: (message: string) => void;
+  /** Unexpected service failure, distinct from an explicit close or signal. */
+  onFailure?: (error: Error) => void;
 }
 
 export interface OpenApp {
   readonly descriptor: OpenDescriptor;
   readonly closed: Promise<void>;
-  close(): Promise<void>;
+  close(this: void, options?: { drain?: boolean }): Promise<void>;
 }
 
 async function body(request: IncomingMessage): Promise<unknown> {
@@ -56,6 +63,8 @@ export async function startOpenApp(options: OpenAppOptions): Promise<OpenApp> {
   });
   options.signal?.throwIfAborted();
   const controller = new AbortController();
+  const graceful = new AbortController();
+  let draining = false;
   const diagnostic = options.onDiagnostic ?? console.error;
   const active = new Set<McpServer>();
   const requests = new Set<Promise<void>>();
@@ -73,7 +82,7 @@ export async function startOpenApp(options: OpenAppOptions): Promise<OpenApp> {
     ? createServer((request, response) => {
         const task = serve(request, response).catch(() => {
           diagnostic("MCP request cleanup failed");
-          interrupted();
+          interrupted(new Error("MCP request cleanup failed"));
         });
         requests.add(task);
         void task.finally(() => requests.delete(task));
@@ -88,6 +97,7 @@ export async function startOpenApp(options: OpenAppOptions): Promise<OpenApp> {
     response.setHeader("X-Content-Type-Options", "nosniff");
     if (
       controller.signal.aborted ||
+      draining ||
       request.headers.host !== host ||
       (request.headers.origin && request.headers.origin !== `http://${host}`)
     ) {
@@ -145,8 +155,13 @@ export async function startOpenApp(options: OpenAppOptions): Promise<OpenApp> {
     }
   }
 
-  function close(): Promise<void> {
+  function close(closeOptions: { drain?: boolean } = {}): Promise<void> {
     closing ??= (async () => {
+      draining = true;
+      if (closeOptions.drain) {
+        graceful.abort();
+        await Promise.all([...requests, webTask]);
+      }
       controller.abort();
       process.removeListener("SIGINT", interrupted);
       process.removeListener("SIGTERM", interrupted);
@@ -178,7 +193,15 @@ export async function startOpenApp(options: OpenAppOptions): Promise<OpenApp> {
     })();
     return closing;
   }
-  function interrupted(): void {
+  function interrupted(reason?: unknown): void {
+    if (reason instanceof Error) options.onFailure?.(reason);
+    controller.abort();
+    // A signal must interrupt even a graceful drain waiting on a client reply.
+    http?.closeAllConnections();
+    for (const mcp of active)
+      void mcp.close().catch(() => {
+        diagnostic("MCP cancellation failed");
+      });
     void close().catch(() => {
       diagnostic("Open service shutdown failed");
     });
@@ -188,6 +211,8 @@ export async function startOpenApp(options: OpenAppOptions): Promise<OpenApp> {
   options.signal?.addEventListener("abort", interrupted, { once: true });
   try {
     if (http) {
+      http.requestTimeout = 30_000;
+      http.headersTimeout = 10_000;
       httpListening = new Promise<void>((resolve, reject) => {
         http.once("error", reject);
         http.listen(0, "127.0.0.1", resolve);
@@ -207,6 +232,7 @@ export async function startOpenApp(options: OpenAppOptions): Promise<OpenApp> {
           ...web,
           context: options.context,
           signal: controller.signal,
+          gracefulSignal: graceful.signal,
           handleSignals: false,
           closeOnLastDisconnect: false,
           onDiagnostic: diagnostic,
@@ -219,7 +245,11 @@ export async function startOpenApp(options: OpenAppOptions): Promise<OpenApp> {
             error instanceof Error ? error : new Error("Web interface failed"),
           );
           if (!controller.signal.aborted) {
-            interrupted();
+            interrupted(
+              error instanceof Error
+                ? error
+                : new Error("Web interface failed"),
+            );
           }
         });
       });

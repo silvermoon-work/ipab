@@ -13,7 +13,7 @@ import {
 import { StringDecoder } from "node:string_decoder";
 import { compileFunction } from "node:vm";
 import { stringify } from "yaml";
-import { parseData } from "@ipab/bundle";
+import { parseData, type BundleType } from "@ipab/bundle";
 import { filesystemTree } from "@ipab/bundle-builder/node";
 import { encodeBundleCar, memoryTree, readBytes } from "@ipab/bundle-builder";
 import {
@@ -199,6 +199,8 @@ export async function buildApp(
     outputDir?: string;
     replace?: boolean;
     includeSource?: boolean;
+    /** Exact types from an author's Open App definition; exclusive with config paths. */
+    supportedTypes?: readonly BundleType[];
     preparedDirectory?: string;
   } = {},
 ): Promise<
@@ -340,7 +342,19 @@ export async function buildApp(
     throw new HostError(
       "App metadata cannot override the generated source declaration.",
     );
-  const supportedSchemas = await buildSupportedSchemas(tree, schemas, options);
+  if (options.supportedTypes && schemas.size)
+    throw new HostError(
+      "Use either supportedTypes or supportedSchemas paths, not both.",
+    );
+  const declared = options.supportedTypes?.map(
+    (type, index) =>
+      [`schemas/${index}.json`, new TextEncoder().encode(json(type))] as const,
+  );
+  const supportedSchemas = await buildSupportedSchemas(
+    declared ? memoryTree(new Map(declared)) : tree,
+    declared ? new Set(declared.map(([path]) => path)) : schemas,
+    options,
+  );
   const description = appDescription({
     ...defaults,
     ...overrides,
@@ -727,6 +741,8 @@ export async function prepareApp(
   options: AuthoringOptions & {
     replace?: boolean;
     includeSource?: boolean;
+    /** Exact types from an author's Open App definition; exclusive with config paths. */
+    supportedTypes?: readonly BundleType[];
   } = {},
 ) {
   const root = resolve(directory);

@@ -323,7 +323,7 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   builtin 外置；默认模式不安装依赖或执行 npm
   hooks／JS 配置／App，显式 ipab-prebuild 的可信项目执行规则见下，不 pin。
   CLI 默认将构建 CAR 导入当前 Store，
-  --no-import 关闭导入；Node 模板声明已发布的准确 @ipab/cli 开发依赖，
+  --no-import 关闭导入；Node／Web App 模板声明已发布的准确 @ipab/cli 开发依赖，
   pnpm-workspace.yaml 仅允许 esbuild 安装脚本，安装后可直接构建；
   未发布 CLI 开发仍可显式替换为本地链接。输出限项目 dist/ 内或项目外，不穿过符号链接。
   builtin:node-app.v1 离线解析完整 appSchema；register

@@ -519,6 +519,7 @@ export interface SkillsOptions {
   sync: boolean;
   names: readonly string[];
   agents: readonly string[];
+  overrideExisting: boolean;
   dryRun: boolean;
   yes: boolean;
   tty: boolean;
@@ -675,13 +676,7 @@ export async function manageSkills(
     (agent) => agent.globalSkillsDir !== null,
   );
   const ids = [
-    ...new Set(
-      options.agents.length
-        ? options.agents
-        : catalog.detected
-            .filter((agent) => agent.globalSkillsDir !== null)
-            .map((agent) => agent.id),
-    ),
+    ...new Set(options.agents.length ? options.agents : ["universal"]),
   ];
   const agents = ids.map((id) => {
     const agent = supported.find((agent) => agent.id === id);
@@ -691,10 +686,6 @@ export async function manageSkills(
       );
     return agent;
   });
-  if (options.sync && !agents.length)
-    throw new HostError(
-      "No globally supported agents detected. Select a target with repeatable --agent AGENT.",
-    );
   const parent = await privateDirectory(port.home, ".ipab");
   const directory = await privateDirectory(parent, "skills");
   await safeAncestors(directory);
@@ -741,8 +732,18 @@ export async function manageSkills(
           ? [{ name: "ipab", identity: "ipab", cid: context.bundledSkill.cid }]
           : await swarmSkills(context, swarm, options.names, owner);
       const items: SkillStatus[] = [];
+      const snapshots = new Map<string, Fingerprint | null>();
       for (const skill of discovered) {
         const problems: string[] = [];
+        const targets = new Set(
+          agents.map((agent) =>
+            pathKey(targetPath(agent, skill.identity, port.home)),
+          ),
+        );
+        const canOverride = (path: string) =>
+          options.sync &&
+          options.overrideExisting &&
+          targets.has(pathKey(path));
         for (const saved of Object.values(ledger.installations).filter(
           (entry) => entry.identity === skill.identity,
         ))
@@ -763,12 +764,14 @@ export async function manageSkills(
           try {
             const files = await skillFingerprint(path);
             current.set(pathKey(path), files);
+            snapshots.set(pathKey(path), files);
             const saved = ledger.installations[pathKey(path)];
-            if (files && !saved)
+            if (files && !saved && !canOverride(path))
               problems.push(`Non-IPAB-managed installation: ${path}`);
             if (
               saved &&
               files &&
+              !canOverride(path) &&
               !equal(files, saved.files) &&
               !recoverable(files, saved)
             )
@@ -787,13 +790,17 @@ export async function manageSkills(
             id: agent.id,
             path,
             ...(saved ? { previousCid: saved.cid } : {}),
-            status: saved?.pending
-              ? "pending"
-              : !files
-                ? "not installed"
-                : saved?.cid === skill.cid && saved.agents.includes(agent.id)
-                  ? "current"
-                  : "update",
+            status: !files
+              ? "not installed"
+              : canOverride(path) &&
+                  (!saved ||
+                    (!equal(files, saved.files) && !recoverable(files, saved)))
+                ? "overwrite"
+                : saved?.pending
+                  ? "pending"
+                  : saved?.cid === skill.cid && saved.agents.includes(agent.id)
+                    ? "current"
+                    : "update",
           };
         });
         const own = Object.values(ledger.installations).filter(
@@ -813,7 +820,9 @@ export async function manageSkills(
                 ? "current"
                 : statuses.some(
                       (agent) =>
-                        agent.status === "update" || agent.status === "pending",
+                        agent.status === "update" ||
+                        agent.status === "pending" ||
+                        agent.status === "overwrite",
                     )
                   ? "update"
                   : "not installed"
@@ -926,16 +935,28 @@ export async function manageSkills(
           )))
       )
         throw new HostError(
-          "Skill sync requires --yes or interactive consent. --yes authorizes only this preview, never overwriting conflicts.",
+          "Skill sync requires --yes or interactive consent. Use --override-existing to authorize replacing existing Skills; source and link conflicts remain protected.",
         );
       for (const skill of selected) {
         const source = sources.get(skill.identity)!;
+        const targets = new Set(
+          skill.agents.map((agent) => pathKey(agent.path)),
+        );
+        const canOverride = (path: string) =>
+          options.overrideExisting && targets.has(pathKey(path));
         for (const agent of skill.agents) {
           const key = pathKey(agent.path);
           try {
             await safeAncestors(agent.path);
             let before = await skillFingerprint(agent.path);
             const old = ledger.installations[key];
+            if (
+              canOverride(agent.path) &&
+              !equal(before, snapshots.get(key) ?? null)
+            )
+              throw new HostError(
+                `Installation changed since preview: ${agent.path}`,
+              );
             if (agent.status === "current") {
               if (!old || !before || !equal(before, old.files))
                 throw new HostError(
@@ -970,10 +991,13 @@ export async function manageSkills(
             }
             if (
               before &&
-              (!old ||
-                old.swarm !== swarm ||
-                old.name !== skill.name ||
-                (!equal(before, old.files) && !recoverable(before, old)))
+              ((!old && !canOverride(agent.path)) ||
+                (old &&
+                  (old.swarm !== swarm ||
+                    old.name !== skill.name ||
+                    (!canOverride(agent.path) &&
+                      !equal(before, old.files) &&
+                      !recoverable(before, old)))))
             )
               throw new HostError(
                 `Installation changed since preview: ${agent.path}`,
@@ -988,17 +1012,34 @@ export async function manageSkills(
               const files = await skillFingerprint(path);
               const saved = ledger.installations[pathKey(path)];
               if (
+                canOverride(path) &&
+                !equal(files, snapshots.get(pathKey(path)) ?? null)
+              )
+                throw new HostError(
+                  `Protected installation changed since preview: ${path}`,
+                );
+              if (
                 files &&
-                (!saved ||
-                  saved.swarm !== swarm ||
-                  saved.name !== skill.name ||
-                  (!equal(files, saved.files) && !recoverable(files, saved)))
+                ((!saved && !canOverride(path)) ||
+                  (saved &&
+                    (saved.swarm !== swarm ||
+                      saved.name !== skill.name ||
+                      (!canOverride(path) &&
+                        !equal(files, saved.files) &&
+                        !recoverable(files, saved)))))
               )
                 throw new HostError(
                   `Protected installation changed since preview: ${path}`,
                 );
             }
             before = await skillFingerprint(agent.path);
+            if (
+              canOverride(agent.path) &&
+              !equal(before, snapshots.get(key) ?? null)
+            )
+              throw new HostError(
+                `Installation changed since preview: ${agent.path}`,
+              );
             const pending: Installation = {
               name: skill.name,
               cid: skill.cid,
@@ -1061,6 +1102,7 @@ export async function manageSkills(
                 `Official installer did not confirm the expected installation (exit ${installed.code}). Pending attribution preserved. ${installed.stderr.slice(-1000)}`,
               );
             await commitInstallation(pending, actual);
+            snapshots.set(key, actual);
             agent.status = "current";
             skill.status = skill.agents.every(
               (entry) => entry.status === "current",

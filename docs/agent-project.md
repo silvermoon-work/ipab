@@ -79,11 +79,14 @@ creation journal 固定准确 CAR/root，恢复不读取新 CLI seed。
 skills list/sync 单域选择（--swarm > 保存默认值，无 --all），同验证快照发现
 Meta.skillPath 下扁平、准确 Skill 类型、根 SKILL.md；frontmatter name 作为
 安装身份，重复身份错误。官方 skills@1.9.1 公开 API 检测 Agents／目录，
-通过精确版本 npx 全局 --copy 安装，重复 --agent，缺省检测全局支持目标。
+通过精确版本 npx 全局 --copy 安装，重复 --agent，缺省仅选择 universal
+（~/.agents/skills），不按检测结果扩展安装目标。--override-existing 显式允许
+覆盖所选目标的非 IPAB 管理同名 Skill 和 IPAB 管理内容的本地修改；
+仍保护跨来源归属、symlink/junction、未选目录和预览后的并发修改。
 经用户确认，所有代码包及生成模板最低 Node 统一为 >=22.20.0，
 包括普通 CLI 与 Skills；CI 和完整发布矩阵同时验证该最低版本。确认前展示来源、
 准确 CID、文件变更、目标及 installer 版本；dry-run 不调用 npx，
---yes 只跳过确认，不绕过冲突保护。HOME 级受保护 ledger 跨 state-dir 归属、
+--yes 只跳过确认，不隐含 --override-existing。HOME 级受保护 ledger 跨 state-dir 归属、
 指纹及 pending 恢复；保护 canonical/Agent 目录、symlink/junction、
 本地编辑和跨 Swarm 冲突，来源删除不自动卸载，部分失败返回非零。
 不执行 Skill scripts/hooks；明确授权的官方 installer 不是沙箱，

@@ -355,6 +355,10 @@ describe(
         await mkdir(source);
         const identity = "ipab-offline-test";
         const markdown = `---\nname: ${identity}\ndescription: Public isolated installer test\n---\nNo private data.\n`;
+        const existing = join(home, ".agents", "skills", identity);
+        await mkdir(existing, { recursive: true });
+        await writeFile(join(existing, "SKILL.md"), "Existing local Skill");
+        await writeFile(join(existing, "obsolete.txt"), "Old content");
         await writeFile(join(source, "SKILL.md"), markdown);
         await writeFile(
           join(source, "package.json"),
@@ -471,7 +475,7 @@ describe(
         const { getSupportedAgents } = await import("skills");
         const supported = getSupportedAgents();
         const results = [];
-        for (const agent of ["github-copilot", "claude-code"]) {
+        for (const agent of ["universal", "github-copilot", "claude-code"]) {
           const result = await officialSkillsPort.install(${JSON.stringify(source)}, ${JSON.stringify(identity)}, agent, process.env);
           assert.equal(result.code, 0, result.stderr);
           results.push({ agent, displayName: supported.find((item) => item.id === agent).name, receipts: JSON.parse(result.stdout) });
@@ -516,11 +520,11 @@ describe(
         if (runtimeUnsupported)
           expect(result).toEqual({ runtimeUnsupported: true });
         else {
-          expect(result.results?.length).toBe(2);
+          expect(result.results?.length).toBe(3);
           for (const { agent, displayName, receipts } of result.results ?? []) {
             const path = join(
               home,
-              agent === "github-copilot" ? ".agents" : ".claude",
+              agent === "claude-code" ? ".claude" : ".agents",
               "skills",
               identity,
             );
@@ -540,6 +544,11 @@ describe(
               "IPAB_SKILLS_TEST_MARKER",
             );
           }
+          await expect(
+            lstat(join(existing, "obsolete.txt")),
+          ).rejects.toMatchObject({
+            code: "ENOENT",
+          });
         }
         await expect(lstat(marker)).rejects.toMatchObject({ code: "ENOENT" });
       } finally {

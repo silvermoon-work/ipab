@@ -1,16 +1,13 @@
 import { spawn, execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { swarmStateType } from "@ipab/bundle/swarm-state";
 
 export async function explorerFixture() {
-  const root = fileURLToPath(new URL("../", import.meta.url));
+  const root = resolve(import.meta.dirname, "..");
   const work = await mkdtemp(join(root, ".ipab-explorer-fixture-"));
-  const cli = fileURLToPath(
-    new URL("../../../apps/cli/dist/main.js", import.meta.url),
-  );
+  const cli = resolve(root, "..", "..", "apps", "cli", "dist", "main.js");
   const env = {
     ...process.env,
     HOME: join(work, "home"),

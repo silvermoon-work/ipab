@@ -121,6 +121,24 @@ describe("bounded State reads and exact types", { tags: ["unit"] }, () => {
       );
     },
   );
+  it("requires a canonical direct State CID rather than a mutable reference or Artifact", async () => {
+    const ctx = context();
+    await expect(loadSnapshot(ctx, "ipab:///state", signal)).rejects.toThrow();
+    await expect(
+      loadSnapshot(
+        ctx,
+        CID.createV0(await sha256.digest(new Uint8Array())).toString(),
+        signal,
+      ),
+    ).rejects.toThrow("canonical");
+    expect(ctx.inspectBundle).not.toHaveBeenCalled();
+    const bundle = await ctx.inspectBundle(cid);
+    ctx.inspectBundle.mockResolvedValue({ ...bundle, cid: other });
+    await expect(loadSnapshot(ctx, cid, signal)).rejects.toThrow(
+      "direct Bundle",
+    );
+    expect(ctx.readFile).not.toHaveBeenCalled();
+  });
   it("rejects unsupported types, mismatched exact types, oversized and invalid UTF-8 data", async () => {
     const ctx = context();
     const bundle = await ctx.inspectBundle(cid);
@@ -291,6 +309,46 @@ describe(
         fetcher.mockRejectedValue(new Error("Offline"));
         await expect(methods.check.invoke(null, call)).rejects.toThrow();
         await expect(methods.view.invoke(cid, call)).rejects.toThrow("Check");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+    it("does not commit an aborted navigation and rejects oversized navigation without changing Names", async () => {
+      const ctx = context();
+      vi.stubGlobal("fetch", service());
+      try {
+        const methods = explorerMethods(ctx, snapshot);
+        await methods.check.invoke(null, call);
+        const names = Object.fromEntries(
+          Array.from({ length: 700 }, (_, index) => [`notes/${index}`, other]),
+        );
+        ctx.readFile.mockImplementation(() =>
+          Promise.resolve(
+            new Response(JSON.stringify({ ...snapshot.state, names })).body!,
+          ),
+        );
+        await expect(methods.view.invoke(cid, call)).rejects.toThrow(
+          "too large for navigation",
+        );
+        await expect(methods.inspect.invoke("notes/0", call)).rejects.toThrow(
+          "does not exist",
+        );
+
+        const controller = new AbortController();
+        ctx.readFile.mockImplementation(() => {
+          controller.abort();
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ ...snapshot.state, names: { changed: other } }),
+            ).body!,
+          );
+        });
+        await expect(
+          methods.view.invoke(cid, { ...call, signal: controller.signal }),
+        ).rejects.toThrow();
+        await expect(methods.inspect.invoke("changed", call)).rejects.toThrow(
+          "does not exist",
+        );
       } finally {
         vi.unstubAllGlobals();
       }

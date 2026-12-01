@@ -66,7 +66,12 @@ export async function loadSnapshot(
   reference: string,
   signal: AbortSignal,
 ): Promise<Snapshot> {
+  const requested = CID.parse(reference);
+  if (requested.toV1().toString() !== reference)
+    throw new Error("Expected an exact canonical State Bundle CID");
   const bundle = await context.inspectBundle(reference, { signal });
+  if (bundle.cid !== reference || bundle.targetCid !== reference)
+    throw new Error("State must be a direct Bundle, not an Artifact payload");
   const exactTypes = await schemas;
   if (!exactTypes.includes(bundle.schemaCid))
     throw new Error("Bundle is not a supported exact Swarm State type");
@@ -155,6 +160,7 @@ export async function checkCurrent(
     throw new Error("Invalid Publication record");
   // Inspect validates both the referenced Bundle and its exact State type.
   const current = await loadSnapshot(context, state.toString(), signal);
+  signal.throwIfAborted();
   if (current.state.configUrl !== snapshot.state.configUrl)
     throw new Error("Current State does not bind the same Config URL");
   return {
@@ -205,6 +211,7 @@ export function explorerMethods(
             snapshot,
             AbortSignal.any([signal, timeout]),
           );
+          signal.throwIfAborted();
           verifiedCurrent = current.stateCid;
           return current;
         } finally {
@@ -221,12 +228,12 @@ export function explorerMethods(
         const next = await loadSnapshot(context, cid, signal);
         if (next.state.configUrl !== snapshot.state.configUrl)
           throw new Error("State origin changed");
-        // Large snapshots use the same bounded host protocol chunks as initial SSR.
         const serialized = JSON.stringify(next);
         if (Buffer.byteLength(serialized) > 48 * 1024)
           throw new Error(
             "Current State is too large for navigation; open its CID with the CLI",
           );
+        signal.throwIfAborted();
         snapshot = next;
         return serialized;
       },

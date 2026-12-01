@@ -399,9 +399,20 @@ export function Explorer({
             )}
           </section>
           {pending && (
-            <p className="activity" role="status">
-              {pending}…
-            </p>
+            <div className="activity">
+              <p role="status">{pending}…</p>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => {
+                  request.current?.abort();
+                  request.current = null;
+                  setPending("");
+                }}
+              >
+                Cancel request
+              </button>
+            </div>
           )}
           {error && (
             <p className="error" role="alert">

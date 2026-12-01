@@ -1133,20 +1133,20 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       headId: initial.config.headId,
       epoch: initial.config.epoch,
     });
-    it("preserves the older exact v5 root on every ordinary write and rejects Skills without a root-config migration bypass", async () => {
-      mockSkillRetention();
-      const initial = await swarmHeader(owner, url, true);
-      await changeState({
-        ...initial.snapshot,
-        stateBundle: {
-          cid: initial.stateCid,
-          meta: {
-            templatePath: "ipab/template",
-            registryPath: "ipab/registry",
-          },
+    await expect(swarmHeader(owner, url)).rejects.toThrow("does not match");
+  });
+  it("preserves the older exact v5 root on every ordinary write and rejects Skills without a root-config migration bypass", async () => {
+    mockSkillRetention();
+    const initial = await swarmHeader(owner, url, true);
+    await changeState({
+      ...initial.snapshot,
+      stateBundle: {
+        cid: initial.stateCid,
+        meta: {
+          templatePath: "ipab/template",
+          registryPath: "ipab/registry",
         },
-      });
-      await expect(swarmHeader(owner, url)).rejects.toThrow("does not match");
+      },
     });
     const legacy = await swarmHeader(owner, url, true);
     expect(

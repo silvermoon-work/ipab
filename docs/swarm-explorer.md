@@ -274,6 +274,9 @@ Owner 指纹或已建立的本机信任。第一版持续显示来源尚未由�
 - 当前原型中，切换 State 的序列化结果最多为 48 KiB；超过时明确提示通过 CLI
   打开该准确 CID，不静默截断。分块导航是后续可改进项，不宣称本版已支持。
 - 页面关闭、操作取消和服务退出应终止在途工作；测试与预览使用隔离 HOME／Store。
+- 在途操作显示 `Cancel request`；取消后保留所查看快照，迟到结果不得更新页面或
+  后端导航基线。State 输入必须是准确 canonical Bundle CID，不接受共享 URI、
+  CIDv0 或由 Artifact 隐式解包得到的 State。
 - App 仍拥有运行用户的 Node 权限，IPAB 不是安全沙箱。
 
 底层接口见 [App 开发参考](reference.md#app-开发上层-node-profile) 和
@@ -330,5 +333,9 @@ Owner 指纹或已建立的本机信任。第一版持续显示来源尚未由�
 - typecheck、lint、format-check、相关测试、适用的包检查及根 `pnpm check`
   全部通过；新增源码保留共享覆盖率范围和四项 90% 门槛。
 
-当前工作树已有第一版实现草稿，但尚未完成全部质量门禁验收。本设计记录产品和
-协议决策，不代表上述验收项已经全部通过，也不授权自动发布、迁移或写入现有 Swarm。
+第一版只读实现、构建产物、显式运行与隔离预览命令见
+[Swarm Explorer](../bundles/swarm-explorer/README.md)。
+成员 `test-coverage` 验证全部测试（包括真实 CAR 启动／SSR hydration）及共享四项
+90% 门槛；根 `pnpm check` 验证日常静态检查、unit/mock 与交付包。
+真实浏览器还需核验搜索、显式目标检查、窄屏布局及关闭清理。
+这些本地检查不代替发布前完整矩阵，也不授权自动发布、迁移或写入现有 Swarm。

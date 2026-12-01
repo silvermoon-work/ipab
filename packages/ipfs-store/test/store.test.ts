@@ -24,6 +24,63 @@ async function bytes(store: IpfsStore, cid: string, signal?: AbortSignal) {
 }
 
 test(
+  "retention metadata commits atomically before acquisition and preserves failed acquisition intents",
+  { tags: ["release-e2e"] },
+  async (t) => {
+    const directory = resolve(".cache", `atomic-retention-${randomUUID()}`);
+    const root = CID.createV1(
+      0x55,
+      await sha256.digest(Buffer.from("root")),
+    ).toString();
+    let prepared = 0;
+    const retention = new Retention(directory, {
+      prepare: () => {
+        prepared++;
+        assert.deepEqual(
+          db.prepare("SELECT roots FROM owners WHERE id='owner'").get()?.roots,
+          JSON.stringify([root]),
+        );
+        assert.equal(
+          db.prepare("SELECT count FROM intents WHERE id='owner'").get()?.count,
+          1,
+        );
+        return Promise.reject(new Error("acquisition failed"));
+      },
+    });
+    const db = new DatabaseSync(join(directory, "retention.sqlite"));
+    t.onTestFinished(async () => {
+      db.close();
+      await retention.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    db.exec(
+      "CREATE TRIGGER refuse_intent BEFORE INSERT ON intents BEGIN SELECT RAISE(FAIL,'injected metadata failure'); END",
+    );
+    await assert.rejects(retention.retain("owner", [root]), {
+      code: "retention_unfinished",
+    });
+    assert.equal(prepared, 0);
+    assert.equal(db.prepare("SELECT * FROM owners").all().length, 0);
+    assert.equal(db.prepare("SELECT * FROM intents").all().length, 0);
+    db.exec("DROP TRIGGER refuse_intent");
+    await assert.rejects(retention.retain("owner", [root]), {
+      code: "retention_unfinished",
+    });
+    assert.equal(prepared, 1);
+    assert.equal(
+      db.prepare("SELECT count FROM intents WHERE id='owner'").get()?.count,
+      1,
+    );
+    assert.equal(
+      db.prepare("SELECT phase FROM pins WHERE cid=?").get(root)?.phase,
+      "pin-pending",
+    );
+    await retention.recover("owner", []);
+    assert.equal(db.prepare("SELECT * FROM intents").all().length, 0);
+  },
+);
+
+test(
   "usage counts mixed recursive pin closures once and GC collects only unprotected block bytes",
   { tags: ["release-e2e"] },
   async (t) => {

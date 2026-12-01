@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { isBuiltin } from "node:module";
 import {
   basename,
   dirname,
@@ -11,7 +10,6 @@ import {
   sep,
 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { compileFunction } from "node:vm";
 import { stringify } from "yaml";
 import { parseData, type BundleType } from "@ipab/bundle";
 import { filesystemTree } from "@ipab/bundle-builder/node";
@@ -37,7 +35,12 @@ import {
   builtinAppSchema,
 } from "./app-definition.js";
 import { appTemplate } from "./app-templates.js";
-import { buildChain, projectBuild, runPrebuild } from "./app-prebuild.js";
+import {
+  buildChain,
+  compileAppProgram,
+  projectBuild,
+  runPrebuild,
+} from "./app-prebuild.js";
 import { captureSource, sourceFingerprint } from "./source-bundle.js";
 export { appSchema } from "./app-definition.js";
 
@@ -439,7 +442,6 @@ export async function buildApp(
   options.signal?.throwIfAborted();
   const stage = await mkdtemp(join(root, ".ipab-app-"));
   try {
-    const { build } = await import("esbuild");
     const bundleStage = join(stage, "bundle");
     const input = prebuild ? join(stage, "input") : root;
     if (prebuild) {
@@ -450,56 +452,13 @@ export async function buildApp(
     const prebuiltSource = prebuild
       ? await readBytes(inputTree, entry, 8 * 1024 * 1024, options)
       : undefined;
-    if (prebuiltSource) {
-      try {
-        const source = new TextDecoder("utf-8", { fatal: true }).decode(
-          prebuiltSource,
-        );
-        compileFunction(source.replace(/^#![^\r\n]*/, ""), [
-          "exports",
-          "require",
-          "module",
-          "__filename",
-          "__dirname",
-        ]);
-      } catch (cause) {
-        const error = new HostError(
-          "Prebuilt App entry must be valid Node CommonJS; it is packaged without transformation.",
-        );
-        error.cause = cause;
-        throw error;
-      }
-    }
     await mkdir(join(bundleStage, "resources"), { recursive: true });
-    const program = await build({
-      absWorkingDir: input,
-      entryPoints: [entry],
-      outfile: join(bundleStage, "resources", "app.cjs"),
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      target: "node22.15",
-      packages: prebuild ? "external" : "bundle",
-      metafile: true,
-      write: false,
-      logLevel: "silent",
-      logOverride: {
-        "unsupported-dynamic-import": "error",
-        "unsupported-require-call": "error",
-        "indirect-require": "error",
-      },
-    });
-    if (
-      program.outputFiles.length !== 1 ||
-      program.outputFiles[0]!.contents.length > 8 * 1024 * 1024 ||
-      (prebuild && Object.keys(program.metafile.inputs).length !== 1) ||
-      Object.values(program.metafile.outputs).some((file) =>
-        file.imports.some((item) => item.external && !isBuiltin(item.path)),
-      )
-    )
-      throw new HostError(
-        "App must bundle into one self-contained .cjs of at most 8 MiB; only Node builtins may remain external.",
-      );
+    const program = await compileAppProgram(
+      input,
+      entry,
+      join(bundleStage, "resources", "app.cjs"),
+      prebuiltSource,
+    );
     if (sourceFiles && !prebuild)
       for (const path of Object.keys(program.metafile.inputs))
         if (

@@ -33,7 +33,9 @@ Unpinned cache can be collected and then needs an available source to reacquire.
 Local-only use does not load the Helia HTTP gateway transport. Its modules load
 on the first read that uses that transport, within the existing read and
 per-attempt timeout budgets. Later reads in the same process reuse the modules,
-not a running gateway node.
+not a running gateway node. Configuration-only imports from `./node` do not load
+the Store/UnixFS runtime; `createConfiguredContent` loads that implementation
+only when creating a Store.
 
 `read(cidOrCidPath, { signal? })` returns a discriminated `UnixfsNode`: files
 (`type: "file" | "raw"`) expose `content()` as an async byte stream; directories
@@ -103,6 +105,14 @@ including CAR parents before children. `finishImport(session, root, owner?)`
 verifies and recursively pins the complete DAG before dropping staging
 responsibility. `discardImport` drops that session's responsibility. Interrupted
 imports retain retry metadata and never claim a complete root.
+
+Synchronous metadata updates within one retention phase commit atomically. Owner
+references and intents are durable before acquisition, and staged block
+responsibility is durable before publication; no transaction spans an awaited
+block operation. SQLite remains in FULL synchronous mode. Republishing an
+already present block verifies both the submitted bytes and the on-disk block
+before reusing it without a new temporary write/fsync; corruption is never
+repaired silently.
 
 ## Usage and explicit GC
 

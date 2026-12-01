@@ -75,6 +75,15 @@ Builder 的各测试任务将 Skill 示例
 | `pnpm check-release` | 静态检查、全部测试及覆盖率、包检查、安装 smoke，失败即停 |
 | `pnpm clean`         | 清理根和直接成员的 dist、coverage、Turbo 输出            |
 
+`format-check` 使用 Prettier 的内容缓存，缓存保存在忽略的
+`node_modules/.cache/` 中，不依赖文件时间戳。
+`lint` 通过 Turbo 的根任务 `lint-workspace` 执行同一条全仓库 type-aware
+ESLint 命令。缓存输入包含整个仓库的非忽略文件和所有代码成员构建后的
+`dist/**/*.d.{ts,cts,mts}`，以及 Node 路径和影响解析的 Node 环境变量；
+跨包源码、类型声明、依赖锁文件或 lint/TypeScript 配置变化都会重新检查。
+不使用可能漏掉跨文件类型变化的 ESLint 单文件缓存。
+需要绕过任务缓存时可直接执行 `pnpm lint-workspace`。
+
 ## 依赖安装与集成验证
 
 若脚本启动前报告 `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` 且提示
@@ -211,6 +220,31 @@ unit/mock 标签，避免被错误双标的测试进入日常验证。
 完整执行使用 `pnpm check-release`；开发时可以显式用 `pnpm test` 或
 `pnpm test-coverage` 调试完整测试，它们不是日常 CI 入口。
 相关构建保留取消信号，清理前等待在途子进程关闭；不访问共享 daemon 管理接口。
+
+CLI 集成夹具拥有其启动的 CLI／App 进程树，绑定当前测试的取消信号，
+超时或清理时先终止并等待进程关闭，再关闭 Store 和删除状态目录。
+同进程调用 `execute` 也由夹具跟踪；先调用 `work.stop()` 等待执行及恢复写入结束，
+再关闭 State，不能在超时后让执行继续访问已关闭的数据库或删除的文件。
+通用 CLI 集成夹具和 Swarm workflow 使用 `realpath(tmpdir())` 下各自新建的
+独立目录，不把临时 Store／SQLite 的同步写入固定到源码工作区卷；
+Windows 短路径或 junction 先规范化，权限检查和 FULL durability 保持不变，
+完成后只清理本次分配的目录。
+独立的空输出成功与失败不提交输出各自验证，不共用一个超时预算。
+App 程序的动态依赖及非法预编译 CJS 矩阵直接调用构建使用的同一验证函数，
+仍运行真实 esbuild；代表性完整严格 tsc／hook／CAR 构建和失败不覆盖旧产物
+断言保留在完整集成测试中。Markdown Reader 的真实 React 模块和 Gateway
+deadline 测试的 HTTP 依赖在测试模块收集时导入，不将冷转换成本放进
+行为测试的 beforeAll hook；生产路径的懒加载与 HTTP deadline 断言保持不变。
+Swarm workflow 夹具使用真实编码、准确类型、四个不同模板与一个 Skill 的精简
+seed Bundle，并在用例间清空 mock State 表；不为测试关联／缓存／pin 反复写入
+完整交付模板。真实默认 seed 的完整资源仍由模板、Skill、打包和 Kubo 旅程验证。
+App 子进程的 IPC client 和独立 State 入口使用轻量错误／参数守卫；
+IPC client 不通过路径／分块辅助函数导入宿主的 Bundle／Store 模块图，
+State 配置读取也不实例化或导入 Store
+runtime。宿主仍执行完整内容、类型和权限校验。独立 Node 进程的
+导入限制回归保护这个启动边界，原路径校验和分块上限不变。
+Swarm workflow 每例重置一次性故障注入；清理时等待在途 workflow／setup 完成，
+再还原 mocks、关闭实际分配的 State／Store 并删除夹具，避免超时后污染下一例。
 
 Turbo 为 `test-ci` 单独缓存，依赖成员自身 `build`，确保导入当前构建资源；
 测试源码、成员脚本与共享 Vitest 配置参与缓存失效。

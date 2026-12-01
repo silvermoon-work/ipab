@@ -60,8 +60,23 @@ export class Retention {
       replace ? roots : [...this.readOwner(owner), ...roots],
     );
     this.db
-      .prepare("INSERT OR REPLACE INTO owners VALUES (?,?)")
+      .prepare(
+        `INSERT INTO owners VALUES (?,?)
+        ON CONFLICT(id) DO UPDATE SET roots=excluded.roots
+        WHERE owners.roots<>excluded.roots`,
+      )
       .run(owner, JSON.stringify(values));
+  }
+  private transaction<T>(action: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = action();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   private begin(mutex: DatabaseSync): void {
     if (this.closed) throw new Error("Retention coordinator is closed.");
@@ -168,8 +183,10 @@ export class Retention {
     signal?: AbortSignal,
   ): Promise<void> {
     return this.locked(signal, async () => {
-      this.publish(owner, roots);
-      for (const root of this.roots(roots)) this.intent(owner, root);
+      this.transaction(() => {
+        this.publish(owner, roots);
+        for (const root of this.roots(roots)) this.intent(owner, root);
+      });
       for (const root of this.roots(roots)) await this.ensure(root, signal);
     });
   }
@@ -179,20 +196,22 @@ export class Retention {
     signal?: AbortSignal,
   ): Promise<void> {
     return this.locked(signal, () => {
-      this.publish(owner, roots);
-      for (const root of this.roots(roots)) {
-        const row = this.db
-          .prepare("SELECT count FROM intents WHERE id=? AND cid=?")
-          .get(owner, root);
-        if (row && Number(row.count) > 1)
-          this.db
-            .prepare("UPDATE intents SET count=count-1 WHERE id=? AND cid=?")
-            .run(owner, root);
-        else
-          this.db
-            .prepare("DELETE FROM intents WHERE id=? AND cid=?")
-            .run(owner, root);
-      }
+      this.transaction(() => {
+        this.publish(owner, roots);
+        for (const root of this.roots(roots)) {
+          const row = this.db
+            .prepare("SELECT count FROM intents WHERE id=? AND cid=?")
+            .get(owner, root);
+          if (row && Number(row.count) > 1)
+            this.db
+              .prepare("UPDATE intents SET count=count-1 WHERE id=? AND cid=?")
+              .run(owner, root);
+          else
+            this.db
+              .prepare("DELETE FROM intents WHERE id=? AND cid=?")
+              .run(owner, root);
+        }
+      });
     });
   }
   private intent(owner: string, root: string): void {
@@ -216,11 +235,21 @@ export class Retention {
   ): Promise<void> {
     return this.locked(signal, () => {
       if (isIdle && !isIdle()) return;
-      this.publish(owner, typeof roots === "function" ? roots() : roots, true);
-      this.db.prepare("DELETE FROM intents WHERE id=?").run(owner);
-      for (const row of this.db.prepare("SELECT DISTINCT id FROM stages").all())
-        if (String(row.id).startsWith(`${owner}/`))
-          this.db.prepare("DELETE FROM stages WHERE id=?").run(String(row.id));
+      this.transaction(() => {
+        this.publish(
+          owner,
+          typeof roots === "function" ? roots() : roots,
+          true,
+        );
+        this.db.prepare("DELETE FROM intents WHERE id=?").run(owner);
+        for (const row of this.db
+          .prepare("SELECT DISTINCT id FROM stages")
+          .all())
+          if (String(row.id).startsWith(`${owner}/`))
+            this.db
+              .prepare("DELETE FROM stages WHERE id=?")
+              .run(String(row.id));
+      });
     });
   }
   stage(
@@ -231,13 +260,15 @@ export class Retention {
   ): Promise<void> {
     root = this.roots([root])[0]!;
     return this.locked(signal, async () => {
-      this.db
-        .prepare("INSERT OR IGNORE INTO stages VALUES (?,?)")
-        .run(session, root);
       const alreadyPinned =
         this.db.prepare("SELECT phase FROM pins WHERE cid=?").get(root)
           ?.phase === "pinned";
-      this.phase(root, "stage-pending");
+      this.transaction(() => {
+        this.db
+          .prepare("INSERT OR IGNORE INTO stages VALUES (?,?)")
+          .run(session, root);
+        this.phase(root, "stage-pending");
+      });
       await write();
       this.phase(root, alreadyPinned ? "pinned" : "staged");
     });
@@ -251,8 +282,10 @@ export class Retention {
     root = this.roots([root])[0]!;
     return this.locked(signal, async () => {
       if (owner) {
-        this.publish(owner, [root]);
-        this.intent(owner, root);
+        this.transaction(() => {
+          this.publish(owner, [root]);
+          this.intent(owner, root);
+        });
       }
       await this.ensure(root, signal);
       this.db.prepare("DELETE FROM stages WHERE id=?").run(session);

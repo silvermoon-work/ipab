@@ -3,9 +3,70 @@ import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
+import { isBuiltin } from "node:module";
+import { compileFunction } from "node:vm";
 import { HostError, object } from "./errors.js";
 import { nodeError, type AuthoringOptions } from "./authoring.js";
 import { relativePath } from "./space.js";
+
+export async function compileAppProgram(
+  input: string,
+  entry: string,
+  outfile: string,
+  prebuiltSource?: Uint8Array,
+) {
+  if (prebuiltSource) {
+    try {
+      const source = new TextDecoder("utf-8", { fatal: true }).decode(
+        prebuiltSource,
+      );
+      compileFunction(source.replace(/^#![^\r\n]*/, ""), [
+        "exports",
+        "require",
+        "module",
+        "__filename",
+        "__dirname",
+      ]);
+    } catch (cause) {
+      const error = new HostError(
+        "Prebuilt App entry must be valid Node CommonJS; it is packaged without transformation.",
+      );
+      error.cause = cause;
+      throw error;
+    }
+  }
+  const { build } = await import("esbuild");
+  const program = await build({
+    absWorkingDir: input,
+    entryPoints: [entry],
+    outfile,
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node22.15",
+    packages: prebuiltSource ? "external" : "bundle",
+    metafile: true,
+    write: false,
+    logLevel: "silent",
+    logOverride: {
+      "unsupported-dynamic-import": "error",
+      "unsupported-require-call": "error",
+      "indirect-require": "error",
+    },
+  });
+  if (
+    program.outputFiles.length !== 1 ||
+    program.outputFiles[0]!.contents.length > 8 * 1024 * 1024 ||
+    (prebuiltSource && Object.keys(program.metafile.inputs).length !== 1) ||
+    Object.values(program.metafile.outputs).some((file) =>
+      file.imports.some((item) => item.external && !isBuiltin(item.path)),
+    )
+  )
+    throw new HostError(
+      "App must bundle into one self-contained .cjs of at most 8 MiB; only Node builtins may remain external.",
+    );
+  return program;
+}
 
 export interface ProjectBuild {
   strategy: "ipab-prebuild";

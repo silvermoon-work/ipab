@@ -471,7 +471,9 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     ]);
     expect(human.code, human.err).toBe(0);
     expect(human.out).toContain(`Template CID: ${built.cid}`);
-    expect(human.out).not.toContain("App");
+    expect(human.out).toBe(
+      `Created project: ${join(work.root, "human-document")}\nTemplate CID: ${built.cid}`,
+    );
     expect(human.out).not.toContain("Schema CID");
   });
   it("resolves fixed template CIDs and provides repeatable parameters without local aliases", async () => {

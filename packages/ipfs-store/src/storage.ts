@@ -157,6 +157,15 @@ export class SharedContent implements GatewayClient {
     const metadata = await lstat(directory);
     if (!metadata.isDirectory() || metadata.isSymbolicLink())
       throw new Error("Invalid shared content directory.");
+    let existing = false;
+    try {
+      await this.local(cid);
+      existing = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    signal.throwIfAborted();
+    if (existing) return;
     const temporary = join(directory, `.pending-${randomUUID()}`);
     const destination = join(directory, cid.toV1().toString());
     let owned = false;

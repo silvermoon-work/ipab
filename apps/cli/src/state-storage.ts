@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { HostError } from "./errors.js";
+import { HostError } from "./host-error.js";
 import { windowsStateAccess } from "./state-storage-windows.js";
 
 // Written only after the existing layout/owner checks, before the first DB

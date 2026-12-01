@@ -10,7 +10,7 @@ import {
   type ConfigKey,
   type ConfigValue,
 } from "./config.js";
-import { HostError, object, syntax } from "./errors.js";
+import { HostError, object, syntax } from "./host-error.js";
 import { openStateStorage } from "./state-storage.js";
 
 export interface Association {

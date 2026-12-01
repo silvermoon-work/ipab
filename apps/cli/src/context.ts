@@ -1,5 +1,5 @@
-import { HostError } from "./errors.js";
-import { CHUNK_BYTES, relativePath } from "./space.js";
+import { HostError } from "./host-error.js";
+import { CHUNK_BYTES, relativePath } from "./space-path.js";
 
 import type { BundleInspection } from "./context-types.js";
 export type { BundleInspection } from "./context-types.js";

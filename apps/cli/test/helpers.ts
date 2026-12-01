@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
   encodeSchema,
@@ -20,24 +22,72 @@ import type { CID } from "multiformats/cid";
 import { appSchema, appSchemaCid } from "../src/space.js";
 import type { RunRecord, State } from "../src/state.js";
 import { runCli, type IO } from "../src/cli.js";
+import {
+  execute,
+  type ExecutionOptions,
+  type Invocation,
+} from "../src/runtime.js";
 
-export async function fixture(): Promise<{
+export async function fixture(signal?: AbortSignal): Promise<{
   root: string;
   stateDir: string;
   store: IpfsStore;
+  subprocess: (
+    args: string[],
+    config: string,
+    input?: Uint8Array,
+  ) => ReturnType<typeof subprocess>;
+  execute: (
+    state: State,
+    invocation: Invocation,
+    options: ExecutionOptions,
+  ) => ReturnType<typeof execute>;
+  stop: () => Promise<void>;
   cleanup: () => Promise<void>;
 }> {
-  const root = resolve(".test-work", randomUUID());
-  await mkdir(root, { recursive: true });
+  const root = await mkdtemp(join(await realpath(tmpdir()), "ipab-test-"));
   const store = new IpfsStore({
     backend: "local",
     dataDir: join(root, "blocks"),
   });
+  const controller = new AbortController();
+  const lifetime = signal
+    ? AbortSignal.any([signal, controller.signal])
+    : controller.signal;
+  const pending = new Set<Promise<unknown>>();
+  function track<T>(operation: Promise<T>): Promise<T> {
+    pending.add(operation);
+    void operation.then(
+      () => pending.delete(operation),
+      () => pending.delete(operation),
+    );
+    return operation;
+  }
+  const stop = async () => {
+    controller.abort();
+    await Promise.allSettled(pending);
+  };
   return {
     root,
     store,
     stateDir: join(root, "state"),
+    subprocess(args, config, input) {
+      return track(subprocess(args, config, input, lifetime));
+    },
+    async execute(state, invocation, options) {
+      lifetime.throwIfAborted();
+      return track(
+        execute(state, store, invocation, {
+          ...options,
+          signal: options.signal
+            ? AbortSignal.any([lifetime, options.signal])
+            : lifetime,
+        }),
+      );
+    },
+    stop,
     async cleanup() {
+      await stop();
       await store.close();
       await rm(root, { recursive: true, force: true });
     },
@@ -214,11 +264,13 @@ export async function cli(
   return { code, out: out.join("\n"), err: err.join("\n") };
 }
 
-export async function subprocess(
+async function subprocess(
   args: string[],
   config: string,
   input: Uint8Array = new Uint8Array(),
+  signal: AbortSignal,
 ): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
+  signal.throwIfAborted();
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     TASK_CONTENT_CONFIG: config,
@@ -238,7 +290,56 @@ export async function subprocess(
     env,
     stdio: ["pipe", "pipe", "pipe"],
     shell: false,
+    detached: process.platform !== "win32",
   });
+  let failure: Error | undefined;
+  let stopping: Promise<void> | undefined;
+  const abort = () => {
+    if (!child.pid || stopping || child.exitCode !== null || child.signalCode)
+      return;
+    const pid = child.pid;
+    stopping = (async () => {
+      if (process.platform === "win32") {
+        try {
+          await promisify(execFile)(
+            join(
+              process.env.SystemRoot ?? "C:\\Windows",
+              "System32",
+              "taskkill.exe",
+            ),
+            ["/PID", String(pid), "/T", "/F"],
+          );
+        } catch (error) {
+          if (child.exitCode === null && child.signalCode === null) throw error;
+        }
+      } else {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch (error) {
+          if (!(
+            error instanceof Error &&
+            "code" in error &&
+            error.code === "ESRCH"
+          ))
+            throw error;
+        }
+      }
+    })();
+    void stopping.catch((error: unknown) => {
+      failure =
+        error instanceof Error
+          ? error
+          : new Error("Could not stop test CLI subprocess.", { cause: error });
+    });
+  };
+  signal.addEventListener("abort", abort, { once: true });
+  const fail = (error: Error) => {
+    failure ??= error;
+    abort();
+  };
+  child.once("error", fail);
+  for (const stream of [child.stdin, child.stdout, child.stderr])
+    stream.once("error", fail);
   const stdout: Buffer[] = [],
     stderr: Buffer[] = [];
   child.stdout.on("data", (bytes: Buffer) => {
@@ -249,9 +350,14 @@ export async function subprocess(
   });
   child.stdin.end(input);
   const code = await new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
     child.once("close", (code) => {
-      resolve(code);
+      signal.removeEventListener("abort", abort);
+      void (async () => {
+        await stopping;
+        if (failure) throw failure;
+        signal.throwIfAborted();
+        resolve(code);
+      })().catch(reject);
     });
   });
   return {

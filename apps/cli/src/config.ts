@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import { readContentConfiguration } from "@ipab/ipfs-store/node";
 import type { StoreConfiguration } from "@ipab/ipfs-store";
-import { HostError, object, syntax } from "./errors.js";
+import { HostError, object, syntax } from "./host-error.js";
 
 export type ConfigKey =
   | "swarm.default"

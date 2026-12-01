@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   mkdir,
   mkdtemp,
@@ -7,14 +15,16 @@ import {
   rm,
   writeFile,
   lstat,
+  realpath,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import * as dagCbor from "@ipld/dag-cbor";
 import { basename, join, relative, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
-import { encodeSchema, openBundle } from "@ipab/bundle";
+import { encodeSchema, openBundle, type BundleType } from "@ipab/bundle";
 import { appSchema } from "../src/app-definition.js";
 import {
   generateKeyPair,
@@ -101,8 +111,10 @@ import {
   streamChunks,
 } from "@ipab/bundle-builder";
 import { skillType } from "../src/skill-definition.js";
+import { templateSchema } from "../src/template-definition.js";
 
 const ports = vi.hoisted(() => ({
+  resetStates: () => {},
   identities: new Map<string, Identity>(),
   nodes: new Map<string, { node: KuboNode; key: KeyPair }>(),
   provide:
@@ -166,6 +178,11 @@ vi.mock("../src/state.js", async (importOriginal) => ({
   ...(await importOriginal<typeof StateModule>()),
   State: class MockState {
     static stores = new Map<string, MockState>();
+    static {
+      ports.resetStates = () => {
+        this.stores.clear();
+      };
+    }
     aliases = new Map<string, string>();
     headers = new Map<string, unknown>();
     projections = new Map<
@@ -258,7 +275,70 @@ interface Resource extends Variable {
 }
 const localName = (url: string) =>
   `${createHash("sha256").update(url).digest("hex")}.json`;
+async function seedFixture(
+  title: string,
+  entry: string,
+  definition: BundleType,
+  value: string,
+  resources: Record<string, string> = {},
+) {
+  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
+  const tree = memoryTree(
+    new Map(
+      Object.entries({
+        ".bundle.yaml": JSON.stringify(manifest),
+        ".bundle-type.yaml": JSON.stringify(definition),
+        [entry]: value,
+        ...resources,
+      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
+    ),
+  );
+  const encoded = await encodeBundleCar(tree);
+  try {
+    const blocks = new Map<string, Uint8Array>();
+    const iterator = await CarBlockIterator.fromIterable(
+      streamChunks(encoded.stream),
+    );
+    for await (const block of iterator)
+      blocks.set(block.cid.toString(), block.bytes);
+    return { cid: encoded.cid.toString(), tree, manifest, blocks };
+  } finally {
+    await encoded.close();
+  }
+}
 describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
+  const templates = new Map<
+    (typeof templateSources.seedTemplateNames)[number],
+    Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
+  >();
+  let skill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
+  beforeAll(async () => {
+    for (const selector of templateSources.seedTemplateNames)
+      templates.set(
+        selector,
+        await seedFixture(
+          `Workflow ${selector}`,
+          "template.json",
+          templateSchema,
+          JSON.stringify({
+            version: 1,
+            root: "project",
+            render: { suffix: ".liquid" },
+            parameters: {
+              name: { type: "string", required: true },
+              description: { type: "string", default: "" },
+            },
+          }),
+          { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
+        ),
+      );
+    skill = await seedFixture(
+      "Workflow Skill",
+      "SKILL.md",
+      skillType,
+      "---\nname: ipab\ndescription: Workflow test skill\n---\nFixture\n",
+    );
+  });
   let root: string,
     store: IpfsStore,
     owner: SwarmContext,
@@ -273,13 +353,23 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     | undefined;
   let scopeOwner: string;
   beforeEach(async () => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    ports.resetStates();
+    vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
+      (selector) => {
+        const source = templates.get(selector);
+        if (!source)
+          return Promise.reject(new Error("Missing workflow template fixture"));
+        return Promise.resolve(source);
+      },
+    );
+    vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(skill);
     ports.identities.clear();
     ports.nodes.clear();
     fail = undefined;
-    const base = resolve(".test-work");
-    await mkdir(base, { recursive: true });
-    root = await mkdtemp(join(base, "swarm-workflow-"));
+    root = await mkdtemp(
+      join(await realpath(tmpdir()), "ipab-swarm-workflow-"),
+    );
     store = IpfsStore.fromClient({
       block: { get: () => Promise.reject(new Error("missing block")) },
     });
@@ -395,10 +485,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     configId = url.split("/").at(-1)!;
   });
-  let pendingRetention: Promise<void> | undefined;
+  let pendingWorkflow: Promise<void> | undefined;
+  function workflow(action: () => Promise<void>): Promise<void> {
+    pendingWorkflow = action();
+    return pendingWorkflow;
+  }
   afterEach(async () => {
-    if (pendingRetention) await Promise.allSettled([pendingRetention]);
-    pendingRetention = undefined;
+    if (pendingWorkflow) await Promise.allSettled([pendingWorkflow]);
+    pendingWorkflow = undefined;
     vi.restoreAllMocks();
     await store.close();
     await rm(root, { recursive: true, force: true });
@@ -1539,10 +1633,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect(typeof seed.car).toBe("string");
       const seeds = vi
         .spyOn(templateSources, "seedTemplateSource")
-        .mockRejectedValue(new Error("new CLI resources unavailable"));
+        .mockRejectedValue(new Error("new CLI resources unavailable"))
+        .mockClear();
       const skills = vi
         .spyOn(skillSources, "seedSkillSource")
-        .mockRejectedValue(new Error("new Skill seed unavailable"));
+        .mockRejectedValue(new Error("new Skill seed unavailable"))
+        .mockClear();
       try {
         const resumed = await createSwarm(owner, {
           resume: name.slice("creation-".length, -".json".length),
@@ -1869,49 +1965,53 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it(
     "keeps alias conflicts local and preserves membership after explicit removal and retry",
     { tags: ["release-e2e"] },
-    async () => {
-      const { State: Registry } =
-        await vi.importActual<typeof StateModule>("../src/state.js");
-      const registry = new Registry(join(root, "member-registry"));
-      member.state = registry;
-      try {
-        const path = await joined();
-        const originalRequest = await readFile(path, "utf8");
-        const membership = await saved(member);
-        expect(membership.secret).toHaveProperty("certificate");
-        const oldConfig = structuredClone(config());
-        const other = await createSwarm(owner, { alias: "other" });
-        const options = {
-          alias: "work",
-        };
-        const reads = vi.fn(member.fetch);
-        member.fetch = reads;
-        const conflict = requestMembership(member, other, options);
-        await expect(conflict).rejects.toThrow(url);
-        await expect(conflict).rejects.toThrow("different --alias");
-        await expect(conflict).rejects.toThrow("ipab swarm remove work");
-        expect(registry.swarms()).toEqual([{ cid: url, alias: "work" }]);
-        expect(registry.config()["swarm.default"]).toBe(url);
-        expect(
-          reads.mock.calls.map(([input]) => new Request(input).url),
-        ).not.toContain(url);
+    () =>
+      workflow(async () => {
+        const { State: Registry } =
+          await vi.importActual<typeof StateModule>("../src/state.js");
+        const registry = new Registry(join(root, "member-registry"));
+        member.state = registry;
+        try {
+          const path = await joined();
+          const originalRequest = await readFile(path, "utf8");
+          const membership = await saved(member);
+          expect(membership.secret).toHaveProperty("certificate");
+          const oldConfig = structuredClone(config());
+          const other = await createSwarm(owner, { alias: "other" });
+          const options = {
+            alias: "work",
+          };
+          const reads = vi.fn(member.fetch);
+          member.fetch = reads;
+          const conflict = requestMembership(member, other, options);
+          await expect(conflict).rejects.toThrow(url);
+          await expect(conflict).rejects.toThrow("different --alias");
+          await expect(conflict).rejects.toThrow("ipab swarm remove work");
+          expect(registry.swarms()).toEqual([{ cid: url, alias: "work" }]);
+          expect(registry.config()["swarm.default"]).toBe(url);
+          expect(
+            reads.mock.calls.map(([input]) => new Request(input).url),
+          ).not.toContain(url);
 
-        const output = join(root, "repeat.json");
-        await requestMembership(member, url, { ...options, output });
-        expect(await readFile(output, "utf8")).toBe(originalRequest);
-        await requestMembership(member, other, { ...options, alias: "second" });
-        expect(registry.resolveSwarm("second")).toBe(other);
-        expect(registry.resolveSwarm("work")).toBe(url);
-        registry.removeSwarm("work");
-        expect(registry.config()["swarm.default"]).toBeUndefined();
-        await requestMembership(member, other, options);
-        expect(registry.resolveSwarm("work")).toBe(other);
-        expect(await saved(member)).toEqual(membership);
-        expect(config()).toEqual(oldConfig);
-      } finally {
-        registry.close();
-      }
-    },
+          const output = join(root, "repeat.json");
+          await requestMembership(member, url, { ...options, output });
+          expect(await readFile(output, "utf8")).toBe(originalRequest);
+          await requestMembership(member, other, {
+            ...options,
+            alias: "second",
+          });
+          expect(registry.resolveSwarm("second")).toBe(other);
+          expect(registry.resolveSwarm("work")).toBe(url);
+          registry.removeSwarm("work");
+          expect(registry.config()["swarm.default"]).toBeUndefined();
+          await requestMembership(member, other, options);
+          expect(registry.resolveSwarm("work")).toBe(other);
+          expect(await saved(member)).toEqual(membership);
+          expect(config()).toEqual(oldConfig);
+        } finally {
+          registry.close();
+        }
+      }),
   );
   it("rejects malformed, oversized and tampered Request proofs before approval", async () => {
     const path = await request(),
@@ -2626,57 +2726,58 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it(
     "executes a cached shared App in an isolated CLI child without PowerShell or network reads",
     { tags: ["release-e2e"], timeout: 20000 },
-    async () => {
-      const home = join(root, "isolated-home");
-      await mkdir(join(home, ".ipab", "identity"), { recursive: true });
-      const identity = ports.identities.get("owner")!;
-      ports.identities.set(home, identity);
-      await writeFile(
-        join(home, ".ipab", "identity", "key.json"),
-        JSON.stringify(identity),
-      );
-      const dataDir = join(root, "exec-blocks");
-      const stateDir = join(root, "exec-state");
-      const { State: RealState } =
-        await vi.importActual<typeof StateModule>("../src/state.js");
-      new RealState(stateDir).close();
-      ports.nodes.set(stateDir, ports.nodes.get(owner.stateDir)!);
-      const device = {
-        ...freshContext(owner, new IpfsStore({ dataDir })),
-        stateDir,
-        state: new State(stateDir),
-        env: { HOME: home },
-      };
-      try {
-        const target = await createSwarm(device, { alias: "warm" });
-        const appCid = await fixtureApp(
-          device.store,
-          "process.stdout.write('cached execution');",
-        );
-        await publish(device, appCid, {
-          swarm: target,
-          name: "apps/example",
-          snapshot: true,
-        });
-        await swarmHeader(device, target, true);
-        const state = new RealState(device.stateDir);
-        try {
-          state.registerSwarm(target, "warm");
-          state.saveSwarmHeader(
-            identity.publicKey,
-            target,
-            device.state.swarmHeader(identity.publicKey, target),
-          );
-        } finally {
-          state.close();
-        }
-        const config = join(root, "exec-store.json");
-        await writeFile(config, JSON.stringify(device.store.configuration));
-        const report = join(root, "exec-processes.json");
-        const preload = join(root, "exec-instrumentation.cjs");
+    () =>
+      workflow(async () => {
+        const home = join(root, "isolated-home");
+        await mkdir(join(home, ".ipab", "identity"), { recursive: true });
+        const identity = ports.identities.get("owner")!;
+        ports.identities.set(home, identity);
         await writeFile(
-          preload,
-          `const cp = require('node:child_process');
+          join(home, ".ipab", "identity", "key.json"),
+          JSON.stringify(identity),
+        );
+        const dataDir = join(root, "exec-blocks");
+        const stateDir = join(root, "exec-state");
+        const { State: RealState } =
+          await vi.importActual<typeof StateModule>("../src/state.js");
+        new RealState(stateDir).close();
+        ports.nodes.set(stateDir, ports.nodes.get(owner.stateDir)!);
+        const device = {
+          ...freshContext(owner, new IpfsStore({ dataDir })),
+          stateDir,
+          state: new State(stateDir),
+          env: { HOME: home },
+        };
+        try {
+          const target = await createSwarm(device, { alias: "warm" });
+          const appCid = await fixtureApp(
+            device.store,
+            "process.stdout.write('cached execution');",
+          );
+          await publish(device, appCid, {
+            swarm: target,
+            name: "apps/example",
+            snapshot: true,
+          });
+          await swarmHeader(device, target, true);
+          const state = new RealState(device.stateDir);
+          try {
+            state.registerSwarm(target, "warm");
+            state.saveSwarmHeader(
+              identity.publicKey,
+              target,
+              device.state.swarmHeader(identity.publicKey, target),
+            );
+          } finally {
+            state.close();
+          }
+          const config = join(root, "exec-store.json");
+          await writeFile(config, JSON.stringify(device.store.configuration));
+          const report = join(root, "exec-processes.json");
+          const preload = join(root, "exec-instrumentation.cjs");
+          await writeFile(
+            preload,
+            `const cp = require('node:child_process');
 const fs = require('node:fs');
 const calls = [];
 for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) {
@@ -2693,174 +2794,177 @@ require('node:module').syncBuiltinESMExports();
 globalThis.fetch = () => Promise.reject(new Error('Network disabled'));
 process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify(calls)));
 `,
-        );
-        const env = { ...process.env };
-        for (const key of Object.keys(env))
-          if (key.startsWith("IPAB_")) delete env[key];
-        const child = spawn(
-          process.execPath,
-          [
-            "--require",
-            preload,
-            resolve("dist", "main.js"),
-            "--state-dir",
-            device.stateDir,
-            "exec",
-            "ipab://warm/apps/example",
-          ],
-          {
-            env: {
-              ...env,
-              HOME: home,
-              USERPROFILE: home,
-              TASK_CONTENT_CONFIG: config,
+          );
+          const env = { ...process.env };
+          for (const key of Object.keys(env))
+            if (key.startsWith("IPAB_")) delete env[key];
+          const child = spawn(
+            process.execPath,
+            [
+              "--require",
+              preload,
+              resolve("dist", "main.js"),
+              "--state-dir",
+              device.stateDir,
+              "exec",
+              "ipab://warm/apps/example",
+            ],
+            {
+              env: {
+                ...env,
+                HOME: home,
+                USERPROFILE: home,
+                TASK_CONTENT_CONFIG: config,
+              },
+              stdio: ["ignore", "pipe", "pipe"],
+              shell: false,
+              signal: AbortSignal.timeout(15000),
             },
-            stdio: ["ignore", "pipe", "pipe"],
-            shell: false,
-            signal: AbortSignal.timeout(15000),
-          },
-        );
-        const stdout: Buffer[] = [],
-          stderr: Buffer[] = [];
-        child.stdout.on("data", (bytes: Buffer) => stdout.push(bytes));
-        child.stderr.on("data", (bytes: Buffer) => stderr.push(bytes));
-        let spawnError: Error | undefined;
-        child.once("error", (error) => {
-          spawnError = error;
-        });
-        const code = await new Promise<number | null>((resolve) => {
-          child.once("close", resolve);
-        });
-        if (spawnError) throw spawnError;
-        expect(code, Buffer.concat(stderr).toString()).toBe(0);
-        expect(Buffer.concat(stdout).toString()).toBe("cached execution");
-        expect(JSON.parse(await readFile(report, "utf8"))).toEqual([]);
-        const reopened = new RealState(device.stateDir);
-        try {
-          expect(reopened.runs().at(-1)).toMatchObject({
-            appCid,
-            status: "succeeded",
-            appExitCode: 0,
+          );
+          const stdout: Buffer[] = [],
+            stderr: Buffer[] = [];
+          child.stdout.on("data", (bytes: Buffer) => stdout.push(bytes));
+          child.stderr.on("data", (bytes: Buffer) => stderr.push(bytes));
+          let spawnError: Error | undefined;
+          child.once("error", (error) => {
+            spawnError = error;
           });
+          const code = await new Promise<number | null>((resolve) => {
+            child.once("close", resolve);
+          });
+          if (spawnError) throw spawnError;
+          expect(code, Buffer.concat(stderr).toString()).toBe(0);
+          expect(Buffer.concat(stdout).toString()).toBe("cached execution");
+          expect(JSON.parse(await readFile(report, "utf8"))).toEqual([]);
+          const reopened = new RealState(device.stateDir);
+          try {
+            expect(reopened.runs().at(-1)).toMatchObject({
+              appCid,
+              status: "succeeded",
+              appExitCode: 0,
+            });
+          } finally {
+            reopened.close();
+          }
         } finally {
-          reopened.close();
+          await device.finishRead?.();
+          await device.store.close();
         }
-      } finally {
-        await device.finishRead?.();
-        await device.store.close();
-      }
-    },
+      }),
   );
   it(
     "exports raw and dereferenced warm Artifacts with both transports disabled, then reauthorizes exactly once on an actual missing block",
     { tags: ["release-e2e"] },
-    async () => {
-      const dataDir = join(root, "isolated-blocks");
-      const device = freshContext(owner, new IpfsStore({ dataDir }));
-      const contexts = [device];
-      const name = "ipab://warm/example";
-      try {
-        const target = await createSwarm(device, { alias: "warm" });
-        const value = await jsonBundle(
-          device.store,
-          { contentType: "application/json" },
-          { hello: "warm" },
-        );
-        const artifact = await publish(device, value, {
-          swarm: target,
-          name: "example",
-        });
-        await swarmHeader(device, target, true);
-        const privateRpc = vi
-          .spyOn(globalThis, "fetch")
-          .mockRejectedValue(new Error("Kubo disabled"));
-        const newReader = () => {
-          const reader = freshContext(device, new IpfsStore({ dataDir }));
-          contexts.push(reader);
-          return reader;
-        };
-        const pointerReads = vi.fn(device.fetch);
-        for (const raw of [true, false]) {
+    () =>
+      workflow(async () => {
+        const dataDir = join(root, "isolated-blocks");
+        const device = freshContext(owner, new IpfsStore({ dataDir }));
+        const contexts = [device];
+        const name = "ipab://warm/example";
+        try {
+          const target = await createSwarm(device, { alias: "warm" });
+          const value = await jsonBundle(
+            device.store,
+            { contentType: "application/json" },
+            { hello: "warm" },
+          );
+          const artifact = await publish(device, value, {
+            swarm: target,
+            name: "example",
+          });
+          await swarmHeader(device, target, true);
+          const privateRpc = vi
+            .spyOn(globalThis, "fetch")
+            .mockRejectedValue(new Error("Kubo disabled"));
+          const newReader = () => {
+            const reader = freshContext(device, new IpfsStore({ dataDir }));
+            contexts.push(reader);
+            return reader;
+          };
+          const pointerReads = vi.fn(device.fetch);
+          for (const raw of [true, false]) {
+            const reader = newReader();
+            reader.fetch = vi
+              .fn<typeof fetch>()
+              .mockRejectedValue(new Error("Scope disabled"));
+            ports.start.mockClear();
+            const result = await resolveReference(
+              reader,
+              name,
+              target,
+              () => "",
+              raw,
+              "local-first",
+            );
+            expect(result).toEqual({
+              targetCid: artifact,
+              cid: raw ? artifact : value,
+            });
+            const out = await getBundle(
+              reader.store,
+              result.cid,
+              join(root, raw ? "raw" : "ordinary"),
+            );
+            expect(
+              JSON.parse(await readFile(join(out, "entry.json"), "utf8")),
+            ).toMatchObject(raw ? { value } : { hello: "warm" });
+            expect(reader.fetch).not.toHaveBeenCalled();
+            expect(ports.start).not.toHaveBeenCalled();
+            expect(privateRpc).not.toHaveBeenCalled();
+          }
+          const missing = join(dataDir, "blocks", artifact),
+            bytes = await readFile(missing);
+          const corrupt = newReader();
+          corrupt.fetch = pointerReads;
+          await writeFile(missing, "corrupt");
+          await resolveReference(
+            corrupt,
+            name,
+            target,
+            () => "",
+            true,
+            "local-first",
+          );
+          await expect(corrupt.store.block.get(artifact)).rejects.toThrow(
+            /hash verification/,
+          );
+          expect(pointerReads).not.toHaveBeenCalled();
+          expect(ports.start).not.toHaveBeenCalled();
+          await rm(missing);
           const reader = newReader();
-          reader.fetch = vi
-            .fn<typeof fetch>()
-            .mockRejectedValue(new Error("Scope disabled"));
-          ports.start.mockClear();
+          reader.fetch = pointerReads;
           const result = await resolveReference(
             reader,
             name,
             target,
             () => "",
-            raw,
+            true,
             "local-first",
           );
-          expect(result).toEqual({
-            targetCid: artifact,
-            cid: raw ? artifact : value,
-          });
+          expect(pointerReads).not.toHaveBeenCalled();
+          expect(ports.start).not.toHaveBeenCalled();
+          privateRpc.mockResolvedValueOnce(
+            new Response(Uint8Array.from(bytes)),
+          );
           const out = await getBundle(
             reader.store,
             result.cid,
-            join(root, raw ? "raw" : "ordinary"),
+            join(root, "recovered"),
           );
           expect(
             JSON.parse(await readFile(join(out, "entry.json"), "utf8")),
-          ).toMatchObject(raw ? { value } : { hello: "warm" });
-          expect(reader.fetch).not.toHaveBeenCalled();
-          expect(ports.start).not.toHaveBeenCalled();
-          expect(privateRpc).not.toHaveBeenCalled();
+          ).toMatchObject({ value });
+          expect(ports.start).toHaveBeenCalledOnce();
+          expect(pointerReads).toHaveBeenCalled();
+          expect(privateRpc).toHaveBeenCalledOnce();
+          expect(await readFile(missing)).toEqual(bytes);
+        } finally {
+          for (const context of contexts) {
+            await context.finishRead?.();
+            await context.store.close();
+          }
         }
-        const missing = join(dataDir, "blocks", artifact),
-          bytes = await readFile(missing);
-        const corrupt = newReader();
-        corrupt.fetch = pointerReads;
-        await writeFile(missing, "corrupt");
-        await resolveReference(
-          corrupt,
-          name,
-          target,
-          () => "",
-          true,
-          "local-first",
-        );
-        await expect(corrupt.store.block.get(artifact)).rejects.toThrow(
-          /hash verification/,
-        );
-        expect(pointerReads).not.toHaveBeenCalled();
-        expect(ports.start).not.toHaveBeenCalled();
-        await rm(missing);
-        const reader = newReader();
-        reader.fetch = pointerReads;
-        const result = await resolveReference(
-          reader,
-          name,
-          target,
-          () => "",
-          true,
-          "local-first",
-        );
-        expect(pointerReads).not.toHaveBeenCalled();
-        expect(ports.start).not.toHaveBeenCalled();
-        privateRpc.mockResolvedValueOnce(new Response(Uint8Array.from(bytes)));
-        const out = await getBundle(
-          reader.store,
-          result.cid,
-          join(root, "recovered"),
-        );
-        expect(
-          JSON.parse(await readFile(join(out, "entry.json"), "utf8")),
-        ).toMatchObject({ value });
-        expect(ports.start).toHaveBeenCalledOnce();
-        expect(pointerReads).toHaveBeenCalled();
-        expect(privateRpc).toHaveBeenCalledOnce();
-        expect(await readFile(missing)).toEqual(bytes);
-      } finally {
-        for (const context of contexts) {
-          await context.finishRead?.();
-          await context.store.close();
-        }
-      }
-    },
+      }),
   );
   it("persists creation recovery, binds it to this Owner/service, and never allocates a replacement for unknown recovery", async () => {
     await expect(createSwarm(owner, { resume: uniqueId() })).rejects.toThrow(
@@ -2875,7 +2979,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     const originalHead = await (await pointer(owner, url)).read();
     const seeds = vi
       .spyOn(templateSources, "seedTemplateSource")
-      .mockRejectedValue(new Error("packaged resources changed"));
+      .mockRejectedValue(new Error("packaged resources changed"))
+      .mockClear();
     try {
       expect(await createSwarm(owner, { resume: op })).toBe(url);
       expect(seeds).not.toHaveBeenCalled();
@@ -2965,73 +3070,76 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
   it(
     "pins fixed CIDs through the private source, reuses verified local content and rejects corruption",
     { tags: ["release-e2e"] },
-    async () => {
-      const actualState =
-        await vi.importActual<typeof StateModule>("../src/state.js");
-      const actualPins =
-        await vi.importActual<typeof pinModule>("../src/pins.js");
-      const payload = await jsonBundle(
-        store,
-        { contentType: "application/json" },
-        { fixed: true },
-      );
-      const dataDir = join(root, "fixed-cid-source");
-      const device = freshContext(owner, new IpfsStore({ dataDir }));
-      const state = new actualState.State(join(root, "fixed-cid-state"));
-      device.state = state;
-      state.registerSwarm(url, "work");
-      const rpc = vi
-        .spyOn(globalThis, "fetch")
-        .mockImplementation(async (input) => {
-          const address = new URL(
-            input instanceof Request ? input.url : input.toString(),
-          );
-          const cid = address.searchParams.get("arg");
-          if (!address.pathname.endsWith("/block/get") || !cid)
-            throw new Error("Unexpected private-source request");
-          return new Response(Uint8Array.from(await store.block.get(cid)));
-        });
-      try {
-        vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
-        await pinNameSubscription(device, payload, url);
-        expect(rpc).toHaveBeenCalled();
-        expect(state.contentPin(payload)).toMatchObject({
-          cid: payload,
-          swarm: null,
-        });
-        const cached = freshContext(device, new IpfsStore({ dataDir }));
-        cached.state = state;
-        const started = ports.start.mock.calls.length;
-        rpc.mockClear();
+    () =>
+      workflow(async () => {
+        const actualState =
+          await vi.importActual<typeof StateModule>("../src/state.js");
+        const actualPins =
+          await vi.importActual<typeof pinModule>("../src/pins.js");
+        const payload = await jsonBundle(
+          store,
+          { contentType: "application/json" },
+          { fixed: true },
+        );
+        const dataDir = join(root, "fixed-cid-source");
+        const device = freshContext(owner, new IpfsStore({ dataDir }));
+        const state = new actualState.State(join(root, "fixed-cid-state"));
+        device.state = state;
+        state.registerSwarm(url, "work");
+        const rpc = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementation(async (input) => {
+            const address = new URL(
+              input instanceof Request ? input.url : input.toString(),
+            );
+            const cid = address.searchParams.get("arg");
+            if (!address.pathname.endsWith("/block/get") || !cid)
+              throw new Error("Unexpected private-source request");
+            return new Response(Uint8Array.from(await store.block.get(cid)));
+          });
         try {
           vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
-          await pinNameSubscription(cached, payload, url);
-          expect(rpc).not.toHaveBeenCalled();
-          expect(ports.start.mock.calls).toHaveLength(started);
+          await pinNameSubscription(device, payload, url);
+          expect(rpc).toHaveBeenCalled();
+          expect(state.contentPin(payload)).toMatchObject({
+            cid: payload,
+            swarm: null,
+          });
+          const cached = freshContext(device, new IpfsStore({ dataDir }));
+          cached.state = state;
+          const started = ports.start.mock.calls.length;
+          rpc.mockClear();
+          try {
+            vi.mocked(pinModule.pinCid).mockImplementationOnce(
+              actualPins.pinCid,
+            );
+            await pinNameSubscription(cached, payload, url);
+            expect(rpc).not.toHaveBeenCalled();
+            expect(ports.start.mock.calls).toHaveLength(started);
+          } finally {
+            await cached.finishRead?.();
+            await cached.store.close();
+          }
+          await writeFile(join(dataDir, "blocks", payload), "corrupt");
+          const corrupt = freshContext(device, new IpfsStore({ dataDir }));
+          corrupt.state = state;
+          try {
+            await expect(
+              pinNameSubscription(corrupt, payload, url),
+            ).rejects.toThrow("Cannot read or verify bundle content");
+            expect(rpc).not.toHaveBeenCalled();
+            expect(ports.start.mock.calls).toHaveLength(started);
+          } finally {
+            await corrupt.finishRead?.();
+            await corrupt.store.close();
+          }
         } finally {
-          await cached.finishRead?.();
-          await cached.store.close();
+          await device.finishRead?.();
+          await device.store.close();
+          state.close();
+          rpc.mockRestore();
         }
-        await writeFile(join(dataDir, "blocks", payload), "corrupt");
-        const corrupt = freshContext(device, new IpfsStore({ dataDir }));
-        corrupt.state = state;
-        try {
-          await expect(
-            pinNameSubscription(corrupt, payload, url),
-          ).rejects.toThrow("Cannot read or verify bundle content");
-          expect(rpc).not.toHaveBeenCalled();
-          expect(ports.start.mock.calls).toHaveLength(started);
-        } finally {
-          await corrupt.finishRead?.();
-          await corrupt.store.close();
-        }
-      } finally {
-        await device.finishRead?.();
-        await device.store.close();
-        state.close();
-        rpc.mockRestore();
-      }
-    },
+      }),
   );
   describe("publication pin retention", { tags: ["release-e2e"] }, () => {
     let device: SwarmContext;
@@ -3040,50 +3148,63 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     let actualPins: typeof pinModule;
     let provider: typeof ProviderModule;
     let dataDir: string;
-    beforeEach(async () => {
-      const actualState =
-        await vi.importActual<typeof StateModule>("../src/state.js");
-      actualPins = await vi.importActual<typeof pinModule>("../src/pins.js");
-      provider = await vi.importActual<typeof ProviderModule>(
-        "../src/content-provider.js",
-      );
-      dataDir = join(root, "publication-pins");
-      device = freshContext(owner, new IpfsStore({ dataDir }));
-      target = await createSwarm(device);
-      state = new actualState.State(join(root, "publication-state"));
-      device.state = state;
-      state.registerSwarm(target, "work");
-      const scopeFetch = device.fetch!;
-      device.fetch = async (input, init) => {
-        const url = input instanceof Request ? input.url : input.toString();
-        if (url.includes("/api/v0/dag/import")) {
-          const body = init?.body;
-          if (!(body instanceof FormData))
-            throw new Error("Expected CAR FormData");
-          const file = body.get("file");
-          if (!(file instanceof Blob)) throw new Error("Expected CAR Blob");
-          const car = await CarBlockIterator.fromBytes(
-            new Uint8Array(await file.arrayBuffer()),
-          );
-          return new Response(
-            (await car.getRoots())
-              .map((cid) =>
-                JSON.stringify({ Root: { Cid: { "/": cid.toString() } } }),
-              )
-              .join("\n"),
-          );
-        }
-        return scopeFetch(input, init);
-      };
+    let pendingSetup: Promise<void> | undefined;
+    let deviceOpened = false;
+    let stateOpened = false;
+    beforeEach(() => {
+      deviceOpened = false;
+      stateOpened = false;
+      pendingSetup = (async () => {
+        const actualState =
+          await vi.importActual<typeof StateModule>("../src/state.js");
+        actualPins = await vi.importActual<typeof pinModule>("../src/pins.js");
+        provider = await vi.importActual<typeof ProviderModule>(
+          "../src/content-provider.js",
+        );
+        dataDir = join(root, "publication-pins");
+        device = freshContext(owner, new IpfsStore({ dataDir }));
+        deviceOpened = true;
+        target = await createSwarm(device);
+        state = new actualState.State(join(root, "publication-state"));
+        stateOpened = true;
+        device.state = state;
+        state.registerSwarm(target, "work");
+        const scopeFetch = device.fetch!;
+        device.fetch = async (input, init) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          if (url.includes("/api/v0/dag/import")) {
+            const body = init?.body;
+            if (!(body instanceof FormData))
+              throw new Error("Expected CAR FormData");
+            const file = body.get("file");
+            if (!(file instanceof Blob)) throw new Error("Expected CAR Blob");
+            const car = await CarBlockIterator.fromBytes(
+              new Uint8Array(await file.arrayBuffer()),
+            );
+            return new Response(
+              (await car.getRoots())
+                .map((cid) =>
+                  JSON.stringify({ Root: { Cid: { "/": cid.toString() } } }),
+                )
+                .join("\n"),
+            );
+          }
+          return scopeFetch(input, init);
+        };
+      })();
+      return pendingSetup;
     });
     afterEach(async () => {
-      if (pendingRetention) await Promise.allSettled([pendingRetention]);
-      await device.finishRead?.();
-      await device.store.close();
-      state.close();
+      if (pendingSetup) await Promise.allSettled([pendingSetup]);
+      if (pendingWorkflow) await Promise.allSettled([pendingWorkflow]);
+      if (deviceOpened) {
+        await device.finishRead?.();
+        await device.store.close();
+      }
+      if (stateOpened) state.close();
     });
     it("protects publication payloads with ordinary CID pins and safely advances following Names without hidden duplicate current-payload owners", async () => {
-      pendingRetention = (async () => {
+      pendingWorkflow = (async () => {
         const first = await jsonBundle(
           device.store,
           { contentType: "application/json" },
@@ -3131,10 +3252,10 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
           await reader.close();
         }
       })();
-      await pendingRetention;
+      await pendingWorkflow;
     });
     it("keeps explicitly snapshotted publication payloads after releasing their ordinary CID pins", async () => {
-      pendingRetention = (async () => {
+      pendingWorkflow = (async () => {
         const snapshot = await jsonBundle(
           device.store,
           { contentType: "application/json" },
@@ -3159,7 +3280,7 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
           await snapshotReader.close();
         }
       })();
-      await pendingRetention;
+      await pendingWorkflow;
     });
   });
   it("reports an already committed publication distinctly when the following HEAD refresh fails", async () => {

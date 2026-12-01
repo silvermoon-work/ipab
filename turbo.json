@@ -2,6 +2,14 @@
   "$schema": "https://turborepo.com/schema.json",
   "globalDependencies": [".node-version", "tsconfig.json", "vitest.config.ts"],
   "tasks": {
+    "//#lint-workspace": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "{apps,bundles,packages}/*/dist/**/*.d.{ts,cts,mts}"
+      ],
+      "env": ["NODE_OPTIONS", "NODE_PATH", "npm_node_execpath"],
+      "outputs": []
+    },
     "build": {
       "dependsOn": ["^build"],
       "outputs": ["dist/**"]

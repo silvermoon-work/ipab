@@ -2,6 +2,17 @@
 
 ## Scope
 
+2026-12-01 setup 补充约定：不安装系统服务／登录自启。仅实际 Swarm 网络激活
+按需启动后台 IPAB daemon，state-dir 单例，串行化并发拉起并有界验证回环鉴权就绪；
+启动失败明确报错，日志在 state-dir/swarm-daemon/daemon.log。
+help/version、doctor、本地命令及 status/members 检查不触发；父命令退出后继续运行，
+重启后首次网络使用前不自动在线。显式前台 daemon 仍可用，但不启动第二个管理器。
+包内 IPAB Skill 不再只作 seed：doctor 只读检查已检测到 Agents 的安装，
+doctor --fix 经授权后复用固定官方 skills 安装器与同一 HOME
+ledger 全局安装／更新，
+无需 Swarm；来源为 bundled:ipab，与 Swarm 来源互斥，不覆盖非托管内容、本地编辑或
+symlink/junction。未检测到 Agents 明确报告未检查。此补充优先于下文 seed-only 旧记录。
+
 2026-12-01 检查命令约定：`swarm members/status` 默认优先使用受保护的公开检查缓存
 及安全绑定的 daemon 观测；无缓存自动拉取公开 Variables 并保存完整快照，
 已有过期缓存仍复用，损坏缓存明确报错；不读 HOME 身份。

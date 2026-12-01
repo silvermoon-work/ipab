@@ -17,7 +17,8 @@ import { relativePath } from "./space.js";
 import { swarmUrl } from "./config.js";
 import type { AgentInfo } from "skills";
 import { HostError, message, object } from "./errors.js";
-import { nodeError } from "./authoring.js";
+import { nodeError, scaffoldFiles } from "./authoring.js";
+import type { bundledSkillSource } from "./skill-source.js";
 import { getBundle } from "./get.js";
 import {
   privateDirectory,
@@ -28,6 +29,7 @@ import {
 import { swarmSkills, type SharedSkill, type SwarmContext } from "./swarm.js";
 
 export const skillsInstaller = "skills@1.9.1";
+export const bundledSkillOrigin = "bundled:ipab";
 type Fingerprint = Record<string, string>;
 interface Installation extends SharedSkill {
   swarm: string;
@@ -454,7 +456,10 @@ export function parseSkillsLedger(value: unknown): Ledger {
         "Invalid Skills attribution identity/path; refusing to overwrite installs.",
       );
     const installation: Installation = {
-      swarm: swarmUrl(ledgerString(item.swarm, "Swarm URL")),
+      swarm:
+        item.swarm === bundledSkillOrigin
+          ? bundledSkillOrigin
+          : swarmUrl(ledgerString(item.swarm, "Swarm URL")),
       path,
       identity,
       name: relativePath(ledgerString(item.name, "shared Name", 256)),
@@ -576,8 +581,91 @@ export interface SkillsResult {
   }[];
   ok: boolean;
 }
+export async function inspectBundledSkill(
+  source: Awaited<ReturnType<typeof bundledSkillSource>>,
+  port: SkillsPort,
+) {
+  const catalog = await port.catalog();
+  const supported = catalog.supported.filter(
+    (agent) => agent.globalSkillsDir !== null,
+  );
+  const agents = catalog.detected.filter((agent) =>
+    supported.some((entry) => entry.id === agent.id),
+  );
+  if (!agents.length)
+    return {
+      status: "not-checked" as const,
+      repairable: false,
+      message:
+        "No globally supported Agents detected for the bundled IPAB Skill.",
+      guidance: "Install an Agent, then run ipab doctor --fix.",
+    };
+  const directory = join(port.home, ".ipab", "skills");
+  await safeAncestors(directory);
+  const ledger = parseSkillsLedger(
+    await readPrivate<unknown>(
+      directory,
+      "installations.json",
+      [],
+      ledgerBytes,
+    ),
+  );
+  const current = new Map<string, Fingerprint | null>();
+  const problems: string[] = [];
+  for (const saved of Object.values(ledger.installations))
+    if (saved.identity === "ipab" && saved.swarm !== bundledSkillOrigin)
+      problems.push(
+        `IPAB Skill belongs to ${saved.swarm}; use skills sync for that source.`,
+      );
+  for (const path of locations(supported, port.home, "ipab")) {
+    const files = await skillFingerprint(path);
+    current.set(pathKey(path), files);
+    const saved = ledger.installations[pathKey(path)];
+    if (
+      files &&
+      (!saved || (!equal(files, saved.files) && !recoverable(files, saved)))
+    )
+      problems.push(`Custom or locally edited IPAB Skill: ${path}`);
+  }
+  const targets = agents.map((agent) => {
+    const path = targetPath(agent, "ipab", port.home);
+    const saved = ledger.installations[pathKey(path)];
+    return {
+      path,
+      id: agent.id,
+      current: Boolean(
+        current.get(pathKey(path)) &&
+        saved?.cid === source.cid &&
+        saved.agents.includes(agent.id) &&
+        !saved.pending,
+      ),
+    };
+  });
+  const description = targets
+    .map((target) => `${target.id} (${target.path})`)
+    .join(", ");
+  return {
+    status: problems.length
+      ? ("invalid" as const)
+      : targets.every((target) => target.current)
+        ? ("ok" as const)
+        : ("missing" as const),
+    repairable: !problems.length && targets.some((target) => !target.current),
+    message: `Bundled IPAB Skill ${source.cid}, installer ${skillsInstaller}: ${description}.${problems.length ? ` ${problems.join(" ")}` : ""}`,
+    guidance: problems.length
+      ? "Preserve the existing installation; resolve its ownership or local edits before retrying. --yes never overrides conflicts."
+      : targets.every((target) => target.current)
+        ? ""
+        : "Run ipab doctor --fix to install/update the CLI-bundled Skill globally for these Agents (no Swarm required; hooks/scripts are not executed).",
+  };
+}
 export async function manageSkills(
-  context: SwarmContext,
+  context:
+    | SwarmContext
+    | {
+        env: NodeJS.ProcessEnv;
+        bundledSkill: Awaited<ReturnType<typeof bundledSkillSource>>;
+      },
   swarm: string,
   options: SkillsOptions,
   port: SkillsPort = officialSkillsPort,
@@ -619,8 +707,10 @@ export async function manageSkills(
         ledgerBytes,
       ),
     );
-    const currentStore = storeIdentity(context);
+    const currentStore =
+      "bundledSkill" in context ? undefined : storeIdentity(context);
     const retainInstallation = async (installation: Installation) => {
+      if ("bundledSkill" in context) return;
       const owner = installRetention(installation.path);
       context.store.registerOwner(owner, [installation.cid]);
       await context.store.retain(owner, [installation.cid]);
@@ -633,8 +723,10 @@ export async function manageSkills(
       await retainInstallation(installation);
       installation.files = files;
       delete installation.pending;
-      recordRetention(installation, currentStore, [installation.cid]);
+      if (currentStore)
+        recordRetention(installation, currentStore, [installation.cid]);
       await saveLedger(directory, ledger);
+      if ("bundledSkill" in context) return;
       const owner = installRetention(installation.path);
       await context.store.recoverOwner(owner, [installation.cid]);
       await context.store.reconcile(owner, [installation.cid]);
@@ -642,13 +734,12 @@ export async function manageSkills(
     const owner = `skills-discovery:${hash(Buffer.from(swarm))}`;
     let staging: string | undefined;
     try {
-      await context.store.recoverOwner(owner, []);
-      const discovered = await swarmSkills(
-        context,
-        swarm,
-        options.names,
-        owner,
-      );
+      if (!("bundledSkill" in context))
+        await context.store.recoverOwner(owner, []);
+      const discovered =
+        "bundledSkill" in context
+          ? [{ name: "ipab", identity: "ipab", cid: context.bundledSkill.cid }]
+          : await swarmSkills(context, swarm, options.names, owner);
       const items: SkillStatus[] = [];
       for (const skill of discovered) {
         const problems: string[] = [];
@@ -769,11 +860,17 @@ export async function manageSkills(
       await mkdir(staging, { mode: 0o700 });
       const sources = new Map<string, string>();
       for (const skill of selected) {
-        const source = await getBundle(
-          context.store,
-          skill.cid,
-          join(staging, skill.identity),
-        );
+        const source =
+          "bundledSkill" in context
+            ? await scaffoldFiles(
+                join(staging, skill.identity),
+                context.bundledSkill.files,
+              )
+            : await getBundle(
+                context.store,
+                skill.cid,
+                join(staging, skill.identity),
+              );
         sources.set(skill.identity, source);
         for (const agent of skill.agents) {
           if (agent.status === "current" || skill.problems.length) continue;
@@ -803,7 +900,7 @@ export async function manageSkills(
       );
       options.preview(
         [
-          `Source Swarm: ${swarm}`,
+          `Source ${swarm === bundledSkillOrigin ? "CLI" : "Swarm"}: ${swarm}`,
           `Official installer: npx --yes --package ${skillsInstaller} skills add LOCAL --global --copy --yes --json`,
           `Agents: ${ids.join(", ")}`,
           ...changes,
@@ -920,10 +1017,11 @@ export async function manageSkills(
               pending.retentions?.find(
                 (receipt) => receipt.store === currentStore,
               )?.roots ?? [];
-            recordRetention(pending, currentStore, [
-              ...previousRoots,
-              skill.cid,
-            ]);
+            if (currentStore)
+              recordRetention(pending, currentStore, [
+                ...previousRoots,
+                skill.cid,
+              ]);
             ledger.installations[key] = pending;
             await retainInstallation(pending);
             await saveLedger(directory, ledger);
@@ -998,8 +1096,10 @@ export async function manageSkills(
       return result;
     } finally {
       if (staging) await rm(staging, { recursive: true, force: true });
-      await context.store.recoverOwner(owner, []);
-      await context.store.reconcile(owner, []);
+      if (!("bundledSkill" in context)) {
+        await context.store.recoverOwner(owner, []);
+        await context.store.reconcile(owner, []);
+      }
     }
   });
 }

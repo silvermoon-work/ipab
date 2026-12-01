@@ -977,12 +977,16 @@ ipab --json bundle inspect .\my-note\dist\bundle.car
 
 ### Agent Skill Bundle
 
-当前源码构建的 CLI 交付 seed-only IPAB Skill，源码在
+当前源码构建的 CLI 交付 IPAB Skill，源码在
 [skills/ipab](../skills/ipab)，构建时生成经过校验的
 `dist/builtins/skill.ipab.car`。
 它使用下面同一份 Agent Skill 类型契约，以 `SKILL.md` 为入口，
 附带 `references/USAGE.md`；frontmatter 介绍用途与 Swarm，简短正文说明信息共享、
-成果贡献和协作迭代。仅创建新 Swarm 时读取 CAR，将普通 `ipab/skills/ipab`
+成果贡献和协作迭代。doctor 只读检查检测到的 Agents 是否已安装此随包版本；
+`doctor --fix` 经授权后调用固定官方安装器全局安装／更新，不需要 Swarm。
+来源在同一受保护 ledger 中标为 `bundled:ipab`；不覆盖自定义内容、本地编辑或
+Swarm 来源的安装，也不静默转换归属。未检测到 Agent 时明确报告未检查。
+创建新 Swarm 时也读取 CAR，将普通 `ipab/skills/ipab`
 与根 State Bundle 配置、四模板放入首个 HEAD（五个普通 Names，没有 bootstrap Meta
 Name）；不读取仓库 Skill 目录，不自动修改已有 Swarm。
 
@@ -1061,6 +1065,16 @@ Bundle 生成实际 SKILL.md，自行补充指令和可选
 当前 Bundle 仍要求完整 `entry`；无入口资源类型尚未引入。
 
 ## 前台私网管理 daemon
+
+实际激活 Swarm 私网节点／获取缺失内容时，CLI 按需在后台拉起 IPAB daemon，
+每个 state-dir 单例，串行化并发拉起并等待受保护的回环鉴权就绪响应。
+启动失败明确报错，日志在状态目录
+`swarm-daemon/daemon.log`；父命令退出后继续运行。
+不配置系统服务或登录自启；设备重启后要等首次网络操作才能恢复在线。
+help／version、doctor、本地操作及 status／members 检查不拉起 daemon。
+以下前台命令仍可在没有后台管理器时显式使用；已有管理器持锁时不会启动第二个。
+若已有前台管理器使用 `--swarm` 限定范围，自动拉起会明确要求先停止它，
+不会把单域管理器误报为全域管理器，也不会擅自扩大它的范围。
 
 ```sh
 ipab config set swarm.pivot true

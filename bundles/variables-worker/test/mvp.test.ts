@@ -530,6 +530,14 @@ test(
           confirm: () => Promise.resolve(false),
           diagnostic: console.log,
           signal,
+          skillsPort: {
+            home: homes.a,
+            catalog: () => Promise.resolve({ supported: [], detected: [] }),
+            install: () =>
+              Promise.reject(
+                new Error("No Agents exist in this isolated Kubo fixture."),
+              ),
+          },
           ...(runtime.process.env.IPAB_TEST_KUBO_ARCHIVE
             ? {
                 archive: runtime.process.env.IPAB_TEST_KUBO_ARCHIVE,

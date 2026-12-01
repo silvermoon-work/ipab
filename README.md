@@ -123,7 +123,11 @@ ipab config set store.gateway http://127.0.0.1:8080
 共享 Name 使用 Scope / Variable 服务与独立私网 Kubo。IPAB 按需校验下载安装
 Kubo（兼容范围
 `^0.43.2`），每个 Swarm 独立受保护 repo、密钥和端口，后台节点随 CLI 退出
-仍常驻；设备重启后下次使用恢复，不安装登录自启。服务部署仍由运营者明确完成。
+仍常驻；实际 Swarm 网络操作按需拉起后台 IPAB
+daemon，按 state-dir 单例并验证就绪。
+设备重启后首次网络使用恢复，不安装系统服务或登录自启；首次使用前不会自动在线。
+help／version、doctor、本地操作及 status／members 检查不拉起 daemon。
+后台日志在状态目录 `swarm-daemon/daemon.log`。服务部署仍由运营者明确完成。
 私有网络保留 `swarm.key`，不加入公共 IPFS。可自行部署 Pivot 提供私网
 DHT／中继控制通道；普通节点不再自动公布接口地址或与全体成员 Peering。
 Pivot 是节点自行声明的角色，不由 Owner 分配：
@@ -145,7 +149,9 @@ Kubo 0.43.2 的受限 circuit-v2 连接不能保证 Bitswap 内容流可用：
 完整流程和限制见 [Onboarding](docs/onboarding.md)。
 当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
 缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份
-不会被覆盖；归档缓存自动保存在选定状态目录。检查不修改原状态、锁、数据库或缓存；
+不会被覆盖；同时检测 Agents 的随包 IPAB Skill，修复时经授权全局安装／更新，
+不需要先加入 Swarm，不覆盖自定义或 Swarm 管理的 Skill。
+归档缓存自动保存在选定状态目录。检查不修改原状态、锁、数据库或缓存；
 SQLite 使用受保护临时副本读取已提交 WAL 数据，完成后清理副本，
 不启动或联系 daemon，不创建 Swarm repo 或登录自启。旧 `setup`
 返回错误并指引 doctor。
@@ -268,10 +274,14 @@ Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员
 
 新 Swarm 的首个 HEAD 包含普通 Name `ipab/skills/ipab`，与 State
 Bundle 根配置、四个模板一同
-完整保留和提供。包内 Skill 仅作创建 seed，不再支持运行时 `builtin:skill.ipab`；
+完整保留和提供。包内 Skill 同时用于 doctor 的 Agent 引导安装，
+不支持运行时 `builtin:skill.ipab`；
 已有内容仍可通过已缓存的准确 CID 离线 `get CID`。升级不会改写已有 Swarm。
 
 ```sh
+ipab doctor
+ipab doctor --fix --yes
+# 以下为加入 Swarm 后的独立共享 Skill 同步：
 ipab --swarm work skills list
 ipab --json skills list
 ipab skills sync --dry-run
@@ -301,6 +311,7 @@ symlink／junction 保护。不自动删除来源已移除的安装。
 关闭遥测和远程审计；npm 生命周期脚本也禁用。
 HOME 下受保护的 `.ipab/skills`
 持久记录准确来源、CID、实际文件指纹、路径和 Agents；
+doctor 的来源标记为 `bundled:ipab`，与 Swarm 来源互斥，不静默接管彼此的安装。
 部分失败逐项报告并返回非零，可重试相同命令恢复。
 旧 v5 根无 skillPath 时须新建已播种 Swarm 并显式重发审查后的 Names，
 不能用发布用户 Name ipab 覆盖根配置；旧 v2/v3/v4 Meta 才可显式替换并核对

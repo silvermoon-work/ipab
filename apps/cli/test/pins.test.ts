@@ -121,10 +121,45 @@ describe(
       return { payload, target };
     }
     const head = (target?: string) => ({
+      stateCid:
+        target ?? "bafyreid3qonq3i2rjekgz7mtarpu4zbfmgg4uhtcjtpijdgrrhdke5opzq",
       snapshot: {
         v: 2 as const,
         names: target ? { [name]: CID.parse(target) } : {},
       },
+    });
+    it("follows the reserved empty Name to the exact State CID and persists its retention", async () => {
+      state.registerSwarm(url, "work");
+      const rootReference = formatNameReference(url, "");
+      expect(pinReference(state, "ipab://work/")).toEqual({
+        reference: rootReference,
+        swarm: url,
+        name: "",
+      });
+      const first = (await content(work.store)).root;
+      const saved = reservePin(state, rootReference, work.store.configuration, {
+        swarm: url,
+        name: "",
+      });
+      state.saveHold({ ...state.hold(saved.owner)!, pid: null });
+      await refreshNamePins(context, url, head(first));
+      expect(state.contentPin(rootReference)).toMatchObject({
+        cid: first,
+        targetCid: first,
+        name: "",
+        freshness: "current",
+      });
+      const next = (await content(work.store, { next: true })).root;
+      await refreshNamePins(context, url, head(next));
+      expect(state.contentPin(rootReference)).toMatchObject({
+        cid: next,
+        targetCid: next,
+        name: "",
+        freshness: "current",
+      });
+      expect(state.hold(saved.owner)!.roots).not.toContain(first);
+      await unpin(state, rootReference);
+      expect(state.contentPin(rootReference)).toBeUndefined();
     });
     async function subscribe(target: string) {
       reservePin(state, reference, work.store.configuration, {

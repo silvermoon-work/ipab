@@ -333,11 +333,11 @@ describe(
       });
       expect(parseNameReference(cid)).toBeUndefined();
       expect(parseNameReference("reader")).toBeUndefined();
+      expect(parseNameReference("ipab:///")).toEqual({ name: "" });
       for (const reference of [
         "name:apps/hello",
         "ipab:apps/hello",
         "ipab://work",
-        "ipab:///",
         "ipab://work/a?query",
         "ipab://work/a#fragment",
         "ipab://user@work/a",

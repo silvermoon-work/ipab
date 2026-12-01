@@ -585,7 +585,12 @@ Bitswap 不保证有限 circuit-v2 流，不能宣称纯中继或跨 NAT 内容�
 禁止用零／巨额 relay
 limits 假装修复。真实同机测试只绑 loopback 并清理自己的 PID。
 
-2026-11-23 搭建时读取官方 index 与 release schedule，选择 LTS `26.13.1`。
+2026-12-01 rc.8 准备时重新读取
+[官方 index](https://nodejs.org/dist/index.json) 与
+[release schedule](https://raw.githubusercontent.com/nodejs/Release/main/schedule.json)，
+选择最高稳定 LTS `26.14.0`（Lithium，v26 支持至 2029-04-30）。
+同轮从官方 `v26.14.0/SHASUMS256.txt` 核对独立验证运行时，消费者最低环境仍为
+22.20.0，不随开发 Node 升级。
 更新 Node 时重新获取不超过一小时的新鲜证据；禁止用旧文档代替。
 根兼容范围和 CI 矩阵参考原工程，不自动推导尚不存在的 code package 最低版本。
 

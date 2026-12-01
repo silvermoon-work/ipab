@@ -1,5 +1,8 @@
 # Bundle builder
 
+`0.1.0-rc.8` is being prepared, not published, to bind Bundle rc.8. CAR
+construction semantics and the Node >=22.20.0 minimum remain unchanged.
+
 Deterministic CAR construction; no Store upload or pinning. `0.1.0-rc.7` is
 published and requires Node >=22.20.0 and binds Bundle rc.7, with unchanged CAR
 construction semantics.

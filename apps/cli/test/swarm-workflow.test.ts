@@ -406,7 +406,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     pendingRetention = undefined;
     vi.restoreAllMocks();
     await store.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
   });
   const credentials = (context: SwarmContext) =>
     join(context.stateDir, "swarm-credentials");

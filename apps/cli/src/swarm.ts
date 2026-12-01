@@ -2212,15 +2212,10 @@ async function readPublication(
     throw new HostError("Invalid publication record.");
   return { state, ...(previous ? { previous } : {}) };
 }
-async function publication(
-  store: IpfsStore,
-  state: string,
-  previous?: string,
-): Promise<string> {
+async function publication(store: IpfsStore, state: string): Promise<string> {
   const data = dagCbor.encode({
     v: 1,
     state: CID.parse(state),
-    ...(previous ? { previous: CID.parse(previous) } : {}),
   });
   const cid = CID.createV1(dagCbor.code, await sha256.digest(data));
   await store.put(cid, data);
@@ -4363,7 +4358,6 @@ export async function removeSwarmTemplate(
     const next = await prepareNamesPublication(
       context,
       configUrl,
-      currentHead.root,
       current,
       names,
       [],
@@ -4463,7 +4457,6 @@ export async function swarmAssociation(
 async function prepareNamesPublication(
   context: SwarmContext,
   configUrl: string,
-  previousRoot: string,
   current: Snapshot,
   names: Record<string, CID>,
   roots: Iterable<string>,
@@ -4472,7 +4465,6 @@ async function prepareNamesPublication(
   const next = await publication(
     context.store,
     await writeSnapshot(context.store, { ...current, names }, configUrl),
-    previousRoot,
   );
   const closure = await publicationClosure(context.store, next, false);
   await provideContent(
@@ -4534,7 +4526,6 @@ async function editSwarmAssociation(
     const next = await prepareNamesPublication(
       context,
       configUrl,
-      currentHead.root,
       current,
       names,
       roots,
@@ -4763,7 +4754,6 @@ async function publishContent(
     const next = await prepareNamesPublication(
       context,
       options.swarm,
-      currentHead.root,
       current,
       { ...current.names, [name]: CID.parse(candidate) },
       roots,

@@ -128,8 +128,13 @@ export class PivotCandidates {
       if (candidate.failures >= 3)
         candidate.retryAt =
           now +
-          Math.min(900_000, 60_000 * 2 ** Math.min(candidate.failures - 3, 4)) *
-            (0.8 + random * 0.4);
+          Math.ceil(
+            Math.min(
+              900_000,
+              60_000 * 2 ** Math.min(candidate.failures - 3, 4),
+            ) *
+              (0.8 + random * 0.4),
+          );
     }
   }
 }

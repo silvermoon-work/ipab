@@ -1,5 +1,14 @@
 # Project Guidelines
 
+2026-12-01 Publication 历史解耦：新 Publication 只写 `{v:1,state:CID}`，
+不写 previous；普通 publish、模板和 Registry 写入只提供当前 State／Names
+所需闭包，仍以准确旧 HEAD value CID 做 CAS，不绕过同名冲突检查。
+读取兼容已有 previous；显式旧根／旧 creation journal／冻结恢复仍按原始 DAG
+处理，不重写既有块。下文“普通发布保留历史 State targets”约定由本条取代。
+Artifact 自身 value／previous 版本链及当前 payload 普通 CID pin 语义不变。
+更新不主动解除已有 Store owners／Kubo pins，不执行 GC；切断新 HEAD 的历史
+链接不代表旧独立保留已被释放。
+
 ## Scope
 
 2026-12-01 检查命令约定：`swarm members/status` 默认优先使用受保护的公开检查缓存

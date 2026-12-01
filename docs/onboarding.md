@@ -449,8 +449,12 @@ existing 4096-Variable lifetime allocation limit still applies:
 generation-specific records consume it even after deletion, especially with
 large membership rotations.
 
-HEAD value is `{root:PUBLICATION_CID}`; publication links a State and optional
-previous publication. New State is an ordinary UnixFS Content Bundle with an
+HEAD value is `{root:PUBLICATION_CID}`; new publications contain
+`{v:1,state:STATE_CID}` without a previous-publication link. A normal Name,
+template or registry mutation reads the current State and CAS-updates HEAD,
+without fetching superseded publications. Legacy publications with `previous`
+remain readable; explicit legacy-root retention and frozen recovery still follow
+their original DAG links. New State is an ordinary UnixFS Content Bundle with an
 exact-type JSON entry containing `v:6`, canonical stable Config Variable
 `configUrl`, current-Swarm `templatePath`, `registryPath` and `skillPath`
 prefixes, and `names` mapping flat paths to canonical CID strings. Configuration
@@ -480,16 +484,20 @@ publication preserves that index without making it authoritative.
 Missing/invalid Meta blocks only dependent operations; upgrades never overwrite
 existing Swarms. See the exact type and safe migration in
 [Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
-node addresses. Registry changes share the same Names HEAD CAS, publication
-history and content retention as Names; member removal also preserves registered
-App/source dependencies from every historical publication. Artifact Bundles
-retain their exact Bundle type and optional previous Artifact link. This is a
-first semantic split, not a sharded/lazy index: the current reader still loads
-the complete Names map and caches the hydrated snapshot. JSON CID references
-require explicit retention/provision: seed and frozen recovery CARs include the
-complete content/history/source closure; normal publication explicitly includes
-State Name targets while preserving ordinary current-payload pin semantics.
-Publication history and CAR memory budgets remain enforced.
+node addresses. Registry changes share the same Names HEAD CAS and
+current-snapshot content retention as Names. New HEADs do not retain superseded
+State snapshots; member removal preserves registered App/source dependencies
+from the final snapshot (and any history linked by a legacy frozen root).
+Artifact Bundles retain their exact Bundle type and optional previous Artifact
+link. This is a first semantic split, not a sharded/lazy index: the current
+reader still loads the complete Names map and caches the hydrated snapshot. JSON
+CID references require explicit retention/provision: seed and frozen recovery
+CARs include the complete reachable content/Artifact-history/source closure;
+normal publication explicitly includes current State Name targets while
+preserving ordinary current-payload pin semantics. Existing Store owners and
+Kubo pins are not automatically released, and no GC runs during publication.
+Removing the publication-history link does not release those independent
+protections. Legacy publication history and CAR memory budgets remain enforced.
 
 Verified State also feeds a versioned, account/configuration-URL-scoped SQLite
 query projection for Names. Registry reads derive only from Names and Meta in
@@ -626,13 +634,14 @@ Every 30–45 seconds the daemon dials candidates to verify connectivity
 (disconnected alone is not failure), counting PeerIDs rather than addresses.
 Failed dials trigger profile rediscovery; three unchanged-address failures
 remove that local Bootstrap/relay candidate for an exponentially increasing,
-jittered 1–15 minute cooldown. Changed addresses reset failure state, and
-unchanged addresses become retryable after cooldown. Profiles refresh at most
-every two minutes with healthy peers and every tick when no pivot is healthy.
-Variables failures retain last-known candidates only for still-approved members
-and emit explicit stderr errors. Membership/epoch checks precede rediscovery;
-removal is never repaired by trusting a stale profile. The daemon never edits
-another member's Variables.
+jittered 1–15 minute cooldown. Jittered delays are rounded up to whole
+milliseconds so cooldown observations remain valid when persisted. Changed
+addresses reset failure state, and unchanged addresses become retryable after
+cooldown. Profiles refresh at most every two minutes with healthy peers and
+every tick when no pivot is healthy. Variables failures retain last-known
+candidates only for still-approved members and emit explicit stderr errors.
+Membership/epoch checks precede rediscovery; removal is never repaired by
+trusting a stale profile. The daemon never edits another member's Variables.
 
 Node readiness does not await peer dials. Kubo maintains connections and
 reconnects in the background with backoff. On a Store miss the CLI checks Kubo's

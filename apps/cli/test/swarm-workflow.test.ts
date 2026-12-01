@@ -694,12 +694,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     expect(initial.snapshot.names.ipab).toBeUndefined();
     expect(await swarmMeta(owner, initial)).toEqual({
-      templatePath: "ipab/template",
+      templatePath: "ipab/templates",
       registryPath: "ipab/registry",
       skillPath: "ipab/skills",
     });
     const seeded = ["node", "web-app", "check", "bundle-viewer"].map((name) =>
-      initial.snapshot.names[`ipab/template/${name}`]!.toString(),
+      initial.snapshot.names[`ipab/templates/${name}`]!.toString(),
     );
     const closure = await frozenPublicationClosure(store, initial.head.root);
     expect(closure).toEqual(expect.arrayContaining(seeded));
@@ -718,7 +718,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     await publish(owner, seeded[0]!, {
       swarm: url,
-      name: "ipab/template/custom/node",
+      name: "ipab/templates/custom/node",
       snapshot: true,
     });
     const schemaCid = (
@@ -750,7 +750,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const next = await swarmHeader(owner, url, true);
     expect(next.snapshot.stateBundle?.configUrl).toBe(url);
     expect(next.snapshot.names.ipab!.toString()).toBe(metaCid);
-    expect(next.snapshot.names["ipab/template/node"]!.toString()).toBe(
+    expect(next.snapshot.names["ipab/templates/node"]!.toString()).toBe(
       seeded[0],
     );
     expect(next.snapshot.registrations).toBeUndefined();
@@ -768,13 +768,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
   it("manages nested templates with Artifact targets, exact conflicts and Name-only removal retaining history", async () => {
     const initial = await swarmHeader(owner, url, true);
-    const content = initial.snapshot.names["ipab/template/node"]!.toString();
+    const content = initial.snapshot.names["ipab/templates/node"]!.toString();
     const item = await setSwarmTemplate(owner, url, "team/node", content);
     expect(item).toMatchObject({
       swarm: url,
-      templatePath: "ipab/template",
+      templatePath: "ipab/templates",
       selector: "team/node",
-      name: "ipab/template/team/node",
+      name: "ipab/templates/team/node",
       templateCid: content,
       parameters: { name: { type: "string", required: true } },
     });
@@ -906,7 +906,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ).rejects.toThrow("must be number");
     expect(
       (await swarmHeader(owner, url, true)).snapshot.names[
-        "ipab/template/wrong"
+        "ipab/templates/wrong"
       ],
     ).toBeUndefined();
   });
@@ -1142,7 +1142,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       stateBundle: {
         cid: initial.stateCid,
         meta: {
-          templatePath: "ipab/template",
+          templatePath: "ipab/templates",
           registryPath: "ipab/registry",
         },
       },
@@ -1170,7 +1170,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
       "Publishing a user Name ipab never overrides",
     );
-    const node = initial.snapshot.names["ipab/template/node"]!.toString();
+    const node = initial.snapshot.names["ipab/templates/node"]!.toString();
     const template = await setSwarmTemplate(owner, url, "compat/node", node);
     await removeSwarmTemplate(owner, url, "compat/node", template.targetCid);
     const type = (
@@ -1246,7 +1246,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const header = await swarmHeader(owner, url, true);
     await changeState({ v: 2, names: header.snapshot.names });
     const legacy = await jsonBundle(store, legacySwarmMetaType, {
-      templatePath: "ipab/template",
+      templatePath: "ipab/templates",
       registryPath: "ipab/registry",
     });
     await publish(owner, legacy, {
@@ -1254,14 +1254,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       name: "ipab",
     });
     expect(await resolveTemplateSelector(owner, "node", url)).toBe(
-      header.snapshot.names["ipab/template/node"]!.toString(),
+      header.snapshot.names["ipab/templates/node"]!.toString(),
     );
     expect(await swarmRegistrations(owner, url)).toEqual([]);
     await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
       `--expect ${legacy}`,
     );
     const migrated = await jsonBundle(store, swarmMetaType, {
-      templatePath: "ipab/template",
+      templatePath: "ipab/templates",
       registryPath: "ipab/registry",
       skillPath: "custom/skills",
     });
@@ -1355,7 +1355,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const wrong = await jsonBundle(
       store,
       { contentType: "application/json" },
-      { templatePath: "ipab/template", registryPath: "ipab/registry" },
+      { templatePath: "ipab/templates", registryPath: "ipab/registry" },
     );
     await publish(owner, wrong, {
       swarm: url,
@@ -1517,9 +1517,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it("uses coherent cached Meta and Names until forced refresh, and rejects legacy registries explicitly without dropping argv", async () => {
     await joined();
     const warm = await swarmHeader(member, url);
-    const original = warm.snapshot.names["ipab/template/node"]!.toString();
+    const original = warm.snapshot.names["ipab/templates/node"]!.toString();
     const replacement =
-      warm.snapshot.names["ipab/template/web-app"]!.toString();
+      warm.snapshot.names["ipab/templates/web-app"]!.toString();
     await publish(owner, replacement, {
       swarm: url,
       name: "custom/node",
@@ -1598,8 +1598,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         const current = await swarmHeader(owner, url, true);
         const names = Object.fromEntries(
           Object.entries(current.snapshot.names)
-            .filter(([name]) => name.startsWith("ipab/template/"))
-            .map(([name, cid]) => [name, cid.toString()]),
+            .filter(([name]) => name.startsWith("ipab/templates/"))
+            .map(([name, cid]) => [
+              name.replace("ipab/templates/", "ipab/template/"),
+              cid.toString(),
+            ]),
         );
         const state = await jsonBundle(store, legacySwarmStateType, {
           v: 5,
@@ -1648,10 +1651,15 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         const restored = await swarmHeader(owner, resumed, true);
         expect(restored.snapshot.stateBundle!.cid).toBe(restored.stateCid);
         expect(await swarmMeta(owner, restored)).toEqual({
-          templatePath: "ipab/template",
+          templatePath: olderRoot ? "ipab/template" : "ipab/templates",
           registryPath: "ipab/registry",
           ...(olderRoot ? {} : { skillPath: "ipab/skills" }),
         });
+        expect(await resolveTemplateSelector(owner, "node", resumed)).toBe(
+          restored.snapshot.names[
+            olderRoot ? "ipab/template/node" : "ipab/templates/node"
+          ]!.toString(),
+        );
       } finally {
         seeds.mockRestore();
         skills.mockRestore();
@@ -1804,10 +1812,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(header.config.name).toBe("Organization");
     expect(Object.keys(header.snapshot.names).sort()).toEqual([
       "ipab/skills/ipab",
-      "ipab/template/bundle-viewer",
-      "ipab/template/check",
-      "ipab/template/node",
-      "ipab/template/web-app",
+      "ipab/templates/bundle-viewer",
+      "ipab/templates/check",
+      "ipab/templates/node",
+      "ipab/templates/web-app",
     ]);
     expect(header.snapshot.registrations).toBeUndefined();
     expect(fetcher).toHaveBeenCalledTimes(4);

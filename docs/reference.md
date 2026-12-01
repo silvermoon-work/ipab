@@ -191,7 +191,7 @@ Swarm 内的普通 Skill／模板通过共享 Name 导出；准确 CID 已在本
 
 ```sh
 ipab get ipab://work/ipab/skills/ipab
-ipab get ipab://work/ipab/template/node --output node-template
+ipab get ipab://work/ipab/templates/node --output node-template
 ```
 
 ### 本机命令与上游 Gateway

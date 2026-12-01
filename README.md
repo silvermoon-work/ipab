@@ -341,7 +341,7 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 
 新 Swarm 的 State CID 本身是可用普通 Bundle 工具打开的 UnixFS Content Bundle，
 其准确类型 JSON entry 同时保存扁平 Names 与
-`templatePath: ipab/template`、`registryPath: ipab/registry`、`skillPath: ipab/skills`
+`templatePath: ipab/templates`、`registryPath: ipab/registry`、`skillPath: ipab/skills`
 根配置，
 不需要特殊 Name `ipab`；同名用户内容不会覆盖根配置。
 四个默认模板 node、web-app、check、bundle-viewer 都是该 Swarm 内的普通 Bundle，

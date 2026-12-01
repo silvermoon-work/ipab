@@ -34,7 +34,7 @@ initializing，最终应答丢失按准确已提交 Config CID 恢复，其他�
 新建 State 根本身是普通有效 UnixFS Content Bundle，准确类型 JSON entry
 为 v:5、templatePath、registryPath、skillPath、names（扁平 Name 到准确 canonical
 CID 字符串）。
-前缀初值 ipab/template、ipab/registry、ipab/skills；配置与 Names 在同一验证快照中，
+前缀初值 ipab/templates、ipab/registry、ipab/skills；配置与 Names 在同一验证快照中，
 所有 Names CAS 写入保留根配置，普通用户 Name ipab 不覆盖根配置。
 不新增 viewer App、CLI 命令或外层授权／HEAD／publication 协议。
 JSON CID 字符串无原生 DAG link，seed／排除成员恢复闭包显式收集 Name、
@@ -63,7 +63,7 @@ Meta.skillPath 下扁平、准确 Skill 类型、根 SKILL.md；frontmatter name
 不执行 Skill scripts/hooks；明确授权的官方 installer 不是沙箱，
 子进程禁用官方 telemetry/audits 和 npm 生命周期脚本。
 
-Names 是扁平路径，ipab 不阻挡 ipab/template/node；禁止外域 URI 与递归 Meta。
+Names 是扁平路径，ipab 不阻挡 ipab/templates/node；禁止外域 URI 与递归 Meta。
 新建首个 HEAD 包含根配置和 node/web-app/check/bundle-viewer 全部模板及 IPAB
 Skill，
 共五个普通 Names，没有 bootstrap Meta Name；

@@ -13,42 +13,61 @@ Kubo 0.43.2 边界。
 
 ```sh
 ipab --swarm work swarm members
-ipab --swarm work swarm members --local
-ipab --json --swarm work swarm status --local
+ipab --swarm work swarm members --refresh
+ipab --json --swarm work swarm status --refresh
 ```
 
-Default `members` remains an entirely public HTTP directory read: no HOME
-identity access, local membership or node activation. Its single human `PIVOT`
-column is `candidate` for `profile.pivot === true`, otherwise `-`.
-`members --local` only reads an existing identity and protected local snapshot;
-it never initializes identity, activates a node, calls a peer or scans
-connectivity. Explicit global Swarm selection/default rules and full public keys
-are unchanged.
+Both inspection commands default to protected local caches only. Missing cache
+is an actionable error requiring `--refresh`, never an empty directory or an
+implicit HTTP read. The default does not fetch Variables, read HOME identity,
+activate a node, query Kubo, reconcile topology or probe peers. `--local` is a
+deprecated no-op; local daemon observations are always included when safely
+bound. Explicit global Swarm selection/default rules and full public keys
+remain.
+
+`--refresh` freshly validates public Config, immutable Scope Owner, approved
+Member records, Profiles and HEAD, then rechecks Config/member bindings before
+atomically publishing a complete inspection snapshot. Any failure exits nonzero
+and leaves the last good snapshot intact. Refresh does not write Profiles,
+activate nodes or obtain new connectivity evidence. It does not retrieve or
+verify State content: status explicitly reports `state.status: "unavailable"`
+with an explanation; use `get ipab:///` for content. Shared status identity,
+organization and HEAD fields remain, with `scopeId` and `headId` added. Live
+`peerId`/`addresses` fields from the former activating mode are no longer
+claimed.
+
+Inspection snapshots under `swarm-inspections/<sha256(configUrl)>.json` contain
+bounded public directory/Profile declarations and HEAD, no approval envelopes,
+private keys or PSK. Both commands return
+`cache: {source: "cache" | "network", updatedAt: ISO string, freshness: "current" | "stale"}`.
+Directory freshness uses `swarm.cacheTtl` (default 300 seconds); stale snapshots
+stay readable and labeled, without automatic refresh. Profiles retain their own
+`updatedAt` timestamps. This public cache needs no account identity; local
+evidence additionally binds an account to its approved PeerID and applied node
+topology.
 
 Members JSON retains `configUrl` and each member's `publicKey`, `role`, `name`,
 `description`, adding:
 
 - `pivot: boolean`: public declaration, never a health or selection boolean.
 - `localStatus: null | "selected" | "cooldown" | "unknown" | "self" | "candidate"`:
-  null without `--local`, and always null for ordinary members. `selected` means
-  included in successfully applied local Bootstrap/StaticRelays, **not**
-  successful dialing. `cooldown` means the daemon's failure threshold/backoff is
-  active. `self` identifies this account's declared Pivot. `candidate` is a
-  known Pivot not selected/cooling (for example one with no usable addresses).
-  `unknown` means local evidence is absent, stale, mismatched or cannot prove
-  application.
-- With `--local`, top-level `local` is `{status, updatedAt, verifiedAt, error}`.
-  Status is `"current" | "stale" | "unavailable"`; timestamps are ISO strings or
-  null, error is a string or null. Failure to inspect local state is explicit
+  always null for ordinary members. `selected` means included in successfully
+  applied local Bootstrap/StaticRelays, **not** successful dialing. `cooldown`
+  means the daemon's failure threshold/backoff is active. `self` identifies this
+  account's declared Pivot. `candidate` is a known Pivot not selected/cooling
+  (for example one with no usable addresses). `unknown` means local evidence is
+  absent, stale, mismatched or cannot prove application.
+- Top-level `local` is `{status, updatedAt, verifiedAt, error}`. Status is
+  `"current" | "stale" | "unavailable"`; timestamps are ISO strings or null,
+  error is a string or null. Failure to inspect local state is explicit
   here/stderr, not an assertion that the member is offline.
 
-`status --local` retains its existing membership authentication, node activation
-and HEAD/cache behavior. It additionally returns `networking` (absent by
-default):
+`status` always returns `networking`:
 
 - `daemon`: the same local observation summary.
-- `connections: {observedAt, error, peers}`: a read-only authenticated owned
-  Kubo `id` check followed by `swarm/peers`. Each peer is
+- `connections: {observedAt, error, peers, freshness}`: the daemon's saved
+  read-only authenticated owned Kubo `id` check followed by `swarm/peers`, never
+  an inspection-time RPC. Each peer is
   `{peerId, address, transport: "direct" | "relay"}`. This is a point-in-time
   observation, not a probe, reservation guarantee or content test.
 - `pivots`: declared Pivots with `publicKey`, `name`, `peerId`, `pivot: true`,
@@ -56,10 +75,11 @@ default):
   `failures: number | null`, `retryAt: ISO string | null`;
   `probe: {result: "success" | "failure" | "unknown", at: ISO string | null, error: string | null, freshness: "current" | "stale" | "unavailable"}`;
   and
-  `connection: {status: "direct" | "relay" | "disconnected" | "unknown" | "self", observedAt, error, addresses}`.
+  `connection: {status: "direct" | "relay" | "disconnected" | "unknown" | "self", observedAt, error, addresses, freshness}`.
   `selected: null` means unproven, not false. Both transports may occur; the
   summary prefers direct. A successful empty peer query means disconnected; a
-  failed query means unknown.
+  failed, absent or stale query means unknown. Historical peer arrays retain
+  their timestamp/freshness and are never described as current connections.
 
 The foreground daemon atomically publishes one bounded, versioned, protected
 `swarm-observations/<sha256(configUrl)>.json` per observed registration, under
@@ -73,9 +93,12 @@ match before trusting selection, and compare the existing protected
 Bootstrap/StaticRelays configuration with the snapshot. The applied digest is
 invalidated before a topology change; a later activation with different topology
 invalidates old selection. Normal activation honors a current, fully bound
-daemon cooldown so that the existing `status --local` activation does not undo
-that cooldown merely to inspect it. Missing/stale observations are never used as
-health evidence.
+daemon cooldown. Missing/stale observations are never used as health evidence.
+The daemon samples its own authenticated connections during its existing
+management cycle; sampling itself performs no dials or reconfiguration. Older
+snapshots without account/connection metadata report unavailable until a new
+daemon observation is collected. Public cache reading never initializes or reads
+HOME identity.
 
 Exit/removal marks observations stopped. Crash detection checks the daemon PID;
 missing liveness, snapshots older than 90 seconds, or control-plane validation
@@ -83,11 +106,12 @@ older than 180 seconds are stale. A control-plane error retains last-known
 observations **with an explicit error and stale status**, not current health.
 Last probes older than 90 seconds are separately stale; unprobed candidates stay
 unknown even if selected. Epoch/membership/account mismatches do not expose old
-probe records. Diagnostics add no probes or topology changes beyond the existing
-`status --local` activation. There is no global online guarantee, per-member
-scan, active probe command or content-transfer test. Pivot/relay connectivity
-does not guarantee content availability, especially the limited circuit-v2
-Bitswap case documented below and in `apps/cli/test/kubo-pivot-e2e.test.ts`.
+probe records. Diagnostics never activate, probe or change topology, including
+`--refresh` and the deprecated `--local` alias. There is no global online
+guarantee, per-member scan, active probe command or content-transfer test.
+Pivot/relay connectivity does not guarantee content availability, especially the
+limited circuit-v2 Bitswap case documented below and in
+`apps/cli/test/kubo-pivot-e2e.test.ts`.
 
 ---
 

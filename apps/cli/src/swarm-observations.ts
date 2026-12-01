@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { object, HostError } from "./errors.js";
 import { readPrivate, writePrivate, privateDirectory } from "./swarm-files.js";
-import { nodeRecord, validateAddress } from "./kubo.js";
+import { nodeRecord, validateAddress, type PeerConnection } from "./kubo.js";
+import { isCanonicalPublicKey } from "@ipab/bundle/pointer/protocol";
 import type { PivotCandidate } from "./kubo-topology.js";
 import type { Organization } from "./swarm.js";
 
@@ -23,6 +24,12 @@ export interface NetworkingSnapshot {
   error: string | null;
   topology: string | null;
   pivots: PivotObservation[];
+  account?: string;
+  connections?: {
+    observedAt: number | null;
+    error: string | null;
+    peers: PeerConnection[];
+  };
 }
 export interface LocalObservations {
   status: "current" | "stale" | "unavailable";
@@ -63,7 +70,10 @@ export function networkingBinding(
 const fileName = (url: string) =>
   `${createHash("sha256").update(url).digest("hex")}.json`;
 const timestamp = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  typeof value === "number" &&
+  Number.isSafeInteger(value) &&
+  value >= 0 &&
+  value <= 8_640_000_000_000_000;
 const nullableError = (value: unknown): value is string | null =>
   value === null || (typeof value === "string" && value.length <= 2048);
 function sameAddresses(value: unknown, expected: readonly string[]): boolean {
@@ -141,6 +151,44 @@ function parseSnapshot(input: unknown): NetworkingSnapshot {
   });
   if (new Set(pivots.map(({ peerId }) => peerId)).size !== pivots.length)
     throw new HostError("Duplicate local Pivot observation.");
+  if (data.account !== undefined && !isCanonicalPublicKey(data.account))
+    throw new HostError("Invalid observation account.");
+  let connections: NetworkingSnapshot["connections"];
+  if (data.connections !== undefined) {
+    const saved = object(data.connections, "connection observation");
+    if (
+      !(saved.observedAt === null || timestamp(saved.observedAt)) ||
+      (typeof saved.observedAt === "number" && saved.observedAt > updatedAt) ||
+      !nullableError(saved.error) ||
+      !Array.isArray(saved.peers) ||
+      saved.peers.length > 4096 ||
+      (saved.observedAt === null && saved.peers.length !== 0)
+    )
+      throw new HostError("Invalid connection observation.");
+    connections = {
+      observedAt: saved.observedAt,
+      error: saved.error,
+      peers: saved.peers.map((input: unknown) => {
+        const peer = object(input, "connection peer");
+        if (
+          typeof peer.peerId !== "string" ||
+          !/^[A-Za-z0-9]{32,128}$/.test(peer.peerId) ||
+          typeof peer.address !== "string" ||
+          peer.address.length > 2048 ||
+          !peer.address.startsWith("/") ||
+          [...peer.address].some((char) => char.charCodeAt(0) <= 32) ||
+          !["direct", "relay"].includes(String(peer.transport)) ||
+          (peer.transport === "relay") !== peer.address.includes("/p2p-circuit")
+        )
+          throw new HostError("Invalid connection peer.");
+        return {
+          peerId: peer.peerId,
+          address: peer.address,
+          transport: peer.transport as PeerConnection["transport"],
+        };
+      }),
+    };
+  }
   return {
     v: 1,
     binding: data.binding,
@@ -151,7 +199,20 @@ function parseSnapshot(input: unknown): NetworkingSnapshot {
     error: data.error,
     topology: data.topology,
     pivots,
+    ...(typeof data.account === "string" ? { account: data.account } : {}),
+    ...(connections ? { connections } : {}),
   };
+}
+export async function networkingAccount(
+  stateDir: string,
+  url: string,
+): Promise<string | undefined> {
+  const saved = await readPrivate<unknown>(
+    join(stateDir, "swarm-observations"),
+    fileName(url),
+    [{ path: join(stateDir, "swarm-observations"), directory: true }],
+  );
+  return saved === undefined ? undefined : parseSnapshot(saved).account;
 }
 export async function writeNetworkingSnapshot(
   stateDir: string,

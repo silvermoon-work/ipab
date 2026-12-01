@@ -166,7 +166,7 @@ export async function checkCachedNode(
   const node = nodeRecord(saved, scope);
   if (node.peerId !== peer || (node.epoch !== undefined && node.epoch > epoch))
     throw new HostError(
-      "Cached membership does not match the recorded node identity or epoch; retry with --force.",
+      "Cached membership does not match the recorded node identity or epoch; retry with --refresh.",
     );
 }
 async function prepareWithBinary(

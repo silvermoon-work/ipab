@@ -58,12 +58,10 @@ import {
   accountProfile,
   updateAccountProfile,
   swarmMembers,
-  swarmNetworking,
+  inspectSwarmStatus,
   verifiedRequest,
   verifiedRequestStream,
   membershipRequestSummary,
-  swarmHeader,
-  sharedSwarmStatus,
   updateSwarm,
   searchNames,
   formatNameReference,
@@ -159,9 +157,9 @@ export const processIO: IO = {
 };
 const commands: Record<string, string> = {
   daemon: "daemon [--swarm URL_OR_ALIAS]",
-  "skills list": "skills list [--force | --no-force]",
+  "skills list": "skills list [--refresh | --no-refresh]",
   "skills sync":
-    "skills sync [NAMES...] [--agent AGENT]... [--dry-run] [--yes] [--force | --no-force]",
+    "skills sync [NAMES...] [--agent AGENT]... [--dry-run] [--yes] [--refresh | --no-refresh]",
   doctor: "doctor [--fix [--yes]]",
   profile: "profile [--name NAME] [--description TEXT]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
@@ -171,24 +169,24 @@ const commands: Record<string, string> = {
   "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
   "swarm resume": "swarm resume",
   "swarm profile": "swarm profile --address MULTIADDR",
-  "swarm status": "swarm status [--local]",
-  "swarm members": "swarm members [--local]",
+  "swarm status": "swarm status [--refresh | --no-refresh]",
+  "swarm members": "swarm members [--refresh | --no-refresh]",
   "swarm list": "swarm list",
   "swarm set": "swarm set ALIAS CONFIG_URL [--yes]",
   "swarm use": "swarm use URL_OR_ALIAS",
   "swarm remove": "swarm remove URL_OR_ALIAS",
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
   publish: "publish NAME SOURCE [--expect OLD_CID | --snapshot]",
-  get: "get REF [--raw] [--force | --no-force] [-o DIRECTORY]",
-  search: "search QUERY [--all | --current] [--force | --no-force]",
+  get: "get REF [--raw] [--refresh | --no-refresh] [-o DIRECTORY]",
+  search: "search QUERY [--all | --current] [--refresh | --no-refresh]",
   "templates render": "templates render TEMPLATE NAME [DIR] [OPTIONS]",
   build: "build [SOURCE] [OPTIONS]",
   "bundle build": "bundle build SOURCE [OPTIONS]",
   "bundle inspect": "bundle inspect SOURCE",
   "bundle import": "bundle import FILE.car",
-  exec: "exec [--log] [--force | --no-force] APP [APP_ARGS...]",
-  open: "open [--log] [--raw] [--force | --no-force] CONTENT",
-  pin: "pin REF",
+  exec: "exec [--log] [--refresh | --no-refresh] APP [APP_ARGS...]",
+  open: "open [--log] [--raw] [--refresh | --no-refresh] CONTENT",
+  pin: "pin REF [--refresh | --no-refresh]",
   unpin: "unpin REF",
   "pin list": "pin list",
   "pin show": "pin show REF",
@@ -196,8 +194,8 @@ const commands: Record<string, string> = {
   "register set":
     "register set SCHEMA APP [--swarm URL_OR_ALIAS]... [--replace]",
   "register remove": "register remove SCHEMA [--swarm URL_OR_ALIAS]...",
-  "templates list": "templates list [--force | --no-force]",
-  "templates show": "templates show NAME [--force | --no-force]",
+  "templates list": "templates list [--refresh | --no-refresh]",
+  "templates show": "templates show NAME [--refresh | --no-refresh]",
   "templates set": "templates set NAME SOURCE [--expect OLD_TARGET_CID]",
   "templates remove": "templates remove NAME --expect OLD_TARGET_CID",
   "config get": "config get [KEY]",
@@ -245,7 +243,7 @@ const commandHelp: Record<
   "templates list": {
     summary: "List templates under the selected Swarm Meta templatePath",
     options: [
-      "--force / --no-force  Refresh HEAD now / allow a valid cached snapshot.",
+      "--refresh / --no-refresh  Refresh HEAD now / allow a valid cached snapshot.",
     ],
     examples: [
       "ipab --swarm work templates list",
@@ -261,7 +259,7 @@ const commandHelp: Record<
       "NAME  Safe relative template Name; nested names are supported.",
     ],
     options: [
-      "--force / --no-force  Refresh HEAD now / allow a valid cached snapshot.",
+      "--refresh / --no-refresh  Refresh HEAD now / allow a valid cached snapshot.",
     ],
     examples: ["ipab --swarm work templates show node"],
   },
@@ -299,7 +297,7 @@ const commandHelp: Record<
   "skills list": {
     summary: "List typed Skills and local installation status from one Swarm",
     options: [
-      "--force / --no-force  Refresh HEAD now / reuse a valid verified snapshot.",
+      "--refresh / --no-refresh  Refresh HEAD now / reuse a valid verified snapshot.",
       "Global --json  Emit machine-readable names, exact payload CIDs and status.",
     ],
     examples: ["ipab --swarm work skills list", "ipab --json skills list"],
@@ -318,7 +316,7 @@ const commandHelp: Record<
       "--agent AGENT  Repeatable globally supported agent ID; default is detected agents.",
       "--dry-run  Preview without invoking npx or changing installed Skills.",
       "--yes  Skip IPAB consent only; conflicts and local edits remain protected.",
-      "--force / --no-force  Refresh HEAD now / reuse a valid verified snapshot.",
+      "--refresh / --no-refresh  Refresh HEAD now / reuse a valid verified snapshot.",
     ],
     examples: [
       "ipab --swarm work skills sync --dry-run",
@@ -452,31 +450,33 @@ const commandHelp: Record<
   "swarm members": {
     summary: "List every public member, including the Owner",
     options: [
-      "--local  Refine the PIVOT column using existing local daemon observations; never activates a node.",
+      "--refresh / --no-refresh  Fetch public Variables now / use only the saved inspection.",
+      "--local  Deprecated no-op; local daemon observations are always included.",
     ],
     examples: [
       "ipab --swarm work swarm members",
-      "ipab --json swarm members --local",
+      "ipab --json swarm members --refresh",
     ],
     notes: [
-      "Default: public HTTP reads only; no local identity access or node activation. Failed public reads fail the command, never omit members.",
-      "PIVOT: candidate or - by default; --local adds selected, cooldown, unknown and self. Selected means applied Bootstrap/StaticRelays configuration, not connectivity.",
+      "Default: cache only, including Pivot declarations and existing daemon observations. Missing cache requires --refresh; no HOME identity access, node activation or probes.",
+      "PIVOT: - for ordinary members; selected, cooldown, unknown, self or candidate for declared Pivots. Selected means applied configuration, not connectivity.",
     ],
   },
   "swarm status": {
-    summary: "Read the current shared Swarm state",
+    summary: "Inspect cached Swarm directory, HEAD and local networking",
     options: [
-      "--local  Also authenticate local membership, connect the node and diagnose interrupted Owner operations.",
+      "--refresh / --no-refresh  Fetch public Variables now / use only the saved inspection.",
+      "--local  Deprecated no-op; never activates a node.",
     ],
     examples: [
       "ipab swarm status",
       "ipab --swarm work swarm status",
-      "ipab --swarm work swarm status --local",
+      "ipab --swarm work swarm status --refresh",
     ],
     notes: [
-      "Always read public configuration, Scope and HEAD, and verify the State. Local content needs no HOME identity or node activation.",
-      "Missing local content may require the registered Swarm's private source. --local preserves the full local diagnostic and header-cache update.",
-      "--local also shows daemon freshness, Pivot selection, last probes/cooldown and separate current direct/relay connections. Observation is read-only: no extra probes or topology changes.",
+      "Default: cache only. Missing cache requires --refresh. Refresh verifies Config, Scope, members, Profiles and HEAD, not connectivity or State content.",
+      "Always shows daemon freshness, Pivot selection, probes/cooldown and separately timestamped daemon connection snapshots. Never contacts Kubo, initializes HOME identity, changes remote profiles or activates a node.",
+      "State content is explicitly unavailable in inspection; use get ipab:/// to obtain the State Bundle.",
       "Local connectivity is not global availability; a relay connection does not guarantee content transfer.",
     ],
   },
@@ -537,13 +537,13 @@ const commandHelp: Record<
     options: [
       "--all  Search all registered swarms; conflicts with --current and --swarm.",
       "--current  Explicitly select the default search scope; conflicts with --swarm.",
-      "--force  Refresh HEAD for every swarm in the search scope.",
-      "--no-force  Override swarm.forceRefresh and use valid cached headers.",
+      "--refresh  Refresh HEAD for every swarm in the search scope.",
+      "--no-refresh  Override swarm.forceRefresh and use valid cached headers.",
     ],
     examples: [
       "ipab search hello",
       "ipab search hello --all",
-      "ipab --swarm work search hello --force",
+      "ipab --swarm work search hello --refresh",
     ],
     notes: [
       "Searches only --swarm or the saved current swarm by default. Use --all to search every registration.",
@@ -576,8 +576,8 @@ const commandHelp: Record<
     summary: "Verify and unpack Bundle content without executing it",
     options: [
       "--raw  Select the Artifact node instead of its value.",
-      "--force  Refresh the shared Name's swarm HEAD.",
-      "--no-force  Override swarm.forceRefresh and use valid cached headers.",
+      "--refresh  Refresh the shared Name's swarm HEAD.",
+      "--no-refresh  Override swarm.forceRefresh and use valid cached headers.",
       "-o, --output DIRECTORY  New or empty directory; defaults to a unique temporary directory.",
     ],
     examples: [
@@ -618,7 +618,7 @@ const commandHelp: Record<
     ],
     options: [
       "--description TEXT   Set the declared description parameter.",
-      "--force / --no-force  Refresh Swarm HEAD now / allow its valid cached snapshot.",
+      "--refresh / --no-refresh  Refresh Swarm HEAD now / allow its valid cached snapshot.",
       "--param KEY=VALUE    Template parameter; repeatable. Strings are literal;",
       "                     other parameter types use JSON.",
     ],
@@ -697,8 +697,8 @@ const commandHelp: Record<
     ],
     options: [
       "--log  Record stdout/stderr; must precede APP. Requires history enabled.",
-      "--force  Refresh the shared Name's swarm HEAD; must precede APP.",
-      "--no-force  Override swarm.forceRefresh; must precede APP.",
+      "--refresh  Refresh the shared Name's swarm HEAD; must precede APP.",
+      "--no-refresh  Override swarm.forceRefresh; must precede APP.",
     ],
     examples: [
       "ipab exec reader",
@@ -721,13 +721,12 @@ const commandHelp: Record<
     options: [
       "--log  Record stdout/stderr; requires history enabled.",
       "--raw  Open the Artifact node rather than its value.",
-      "--force  Refresh the shared Name's swarm HEAD.",
-      "--no-force  Override swarm.forceRefresh and use valid cached headers.",
+      "--refresh  Refresh the shared Name's swarm HEAD.",
+      "--no-refresh  Override swarm.forceRefresh and use valid cached headers.",
     ],
     examples: [
       "ipab open CONTENT_CID",
-      "ipab open --log my-note",
-      "ipab open ipab:///documents/readme",
+      "ipab open --log --refresh ipab:///documents/readme",
       "ipab open ipab:///",
     ],
     notes: [
@@ -746,6 +745,9 @@ const commandHelp: Record<
     summary: "Retain an immutable CID or follow a shared Swarm Name",
     arguments: [
       "REF  Exact Bundle CID or ipab://SWARM/NAME; no local content aliases.",
+    ],
+    options: [
+      "--refresh / --no-refresh  Refresh shared HEAD now / allow its valid cached snapshot.",
     ],
     examples: [
       "ipab pin APP_CID",
@@ -953,7 +955,18 @@ ${footer}`;
     return [
       `${topic.summary}.\n\nUsage: ipab [GLOBAL_OPTIONS] ${usage}`,
       ...(topic.arguments ? [section("Arguments", topic.arguments)] : []),
-      ...(topic.options ? [section("Options", topic.options)] : []),
+      ...(topic.options
+        ? [
+            section(
+              "Options",
+              topic.options.map((line) =>
+                line.startsWith("--refresh")
+                  ? `${line} Legacy aliases: --force/--no-force.`
+                  : line,
+              ),
+            ),
+          ]
+        : []),
       section("Examples", topic.examples),
       ...([
         "swarm status",
@@ -1125,6 +1138,12 @@ interface Parsed {
   help: boolean;
   version: boolean;
 }
+function validateRefreshOptions(options: Parsed["options"]): void {
+  const positive = ["refresh", "force"].find((key) => options[key]);
+  const negative = ["no-refresh", "no-force"].find((key) => options[key]);
+  if (positive && negative)
+    syntax(`--${positive} and --${negative} are mutually exclusive.`);
+}
 
 async function closeStore(
   store: IpfsStore | undefined,
@@ -1208,14 +1227,17 @@ export function parse(argv: readonly string[]): Parsed {
   if (!group) return result;
   if (group === "exec") {
     if (flags.json) syntax("--json is not supported for exec/open.");
-    while (["--log", "--force", "--no-force"].includes(tokens[0] ?? "")) {
+    while (
+      ["--log", "--force", "--no-force", "--refresh", "--no-refresh"].includes(
+        tokens[0] ?? "",
+      )
+    ) {
       const option = tokens.shift()!.slice(2);
       if (Object.hasOwn(result.options, option))
         syntax(`Duplicate option --${option}.`);
       result.options[option] = true;
     }
-    if (result.options.force && result.options["no-force"])
-      syntax("--force and --no-force are mutually exclusive.");
+    validateRefreshOptions(result.options);
     if (tokens[0] === "-h" || tokens[0] === "--help") {
       result.help = true;
       return result;
@@ -1317,7 +1339,7 @@ export function parse(argv: readonly string[]): Parsed {
                 : result.path === "swarm approve"
                   ? ["yes", "again"]
                   : ["swarm status", "swarm members"].includes(result.path)
-                    ? ["local"]
+                    ? ["local", "force", "no-force"]
                     : ["swarm exclude", "swarm set"].includes(result.path)
                       ? ["yes"]
                       : result.path === "register set"
@@ -1326,7 +1348,10 @@ export function parse(argv: readonly string[]): Parsed {
                           ? ["yes"]
                           : result.path === "open"
                             ? ["log", "raw", "force", "no-force"]
-                            : [];
+                            : result.path === "pin"
+                              ? ["force", "no-force"]
+                              : [];
+  if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
     result.path === "swarm create"
       ? ["service", "resume", "name", "description", "alias"]
@@ -1434,8 +1459,7 @@ export function parse(argv: readonly string[]): Parsed {
       else syntax(`Unknown option "${value}".`);
     } else result.positional.push(value);
   }
-  if (result.options.force && result.options["no-force"])
-    syntax("--force and --no-force are mutually exclusive.");
+  validateRefreshOptions(result.options);
   if (
     result.path === "search" &&
     result.options.current &&
@@ -1677,10 +1701,12 @@ async function performCli(
     }
     const items = effectiveConfig(
       state.config({
-        includeSecrets:
-          !["swarm members", "profile", "swarm status", "swarm set"].includes(
-            parsed.path,
-          ) || Boolean(parsed.options.local),
+        includeSecrets: ![
+          "swarm members",
+          "profile",
+          "swarm status",
+          "swarm set",
+        ].includes(parsed.path),
       }),
       parsed.flags,
       env,
@@ -1716,11 +1742,12 @@ async function performCli(
       cacheTtl: Number(value("swarm.cacheTtl")),
       listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
       pivot: Boolean(value("swarm.pivot")),
-      forceRefresh: parsed.options.force
-        ? true
-        : parsed.options["no-force"]
-          ? false
-          : Boolean(value("swarm.forceRefresh")),
+      forceRefresh:
+        parsed.options.refresh || parsed.options.force
+          ? true
+          : parsed.options["no-refresh"] || parsed.options["no-force"]
+            ? false
+            : Boolean(value("swarm.forceRefresh")),
       diagnostic: (text) => {
         io.err(text);
       },
@@ -2201,23 +2228,27 @@ async function performCli(
           const result = await swarmMembers(
             context,
             requireSwarm(),
-            Boolean(parsed.options.local),
+            Boolean(parsed.options.refresh || parsed.options.force),
           );
           emit(
             result,
-            table(
-              ["NAME", "DESCRIPTION", "ROLE", "PIVOT", "PUBLIC KEY"],
-              result.members.map((member) => [
-                member.name,
-                member.description,
-                member.role,
-                member.pivot ? (member.localStatus ?? "candidate") : "-",
-                member.publicKey,
-              ]),
-              "No members.",
-            ),
+            [
+              `Directory: ${result.cache.source} (${result.cache.freshness}), observed ${result.cache.updatedAt}`,
+              `Daemon: ${result.local.status}, observed ${result.local.updatedAt ?? "unknown"}; control-plane verified ${result.local.verifiedAt ?? "unknown"}`,
+              table(
+                ["NAME", "DESCRIPTION", "ROLE", "PIVOT", "PUBLIC KEY"],
+                result.members.map((member) => [
+                  member.name,
+                  member.description,
+                  member.role,
+                  member.pivot ? (member.localStatus ?? "candidate") : "-",
+                  member.publicKey,
+                ]),
+                "No members.",
+              ),
+            ].join("\n"),
           );
-          if (result.local?.error)
+          if (result.local.error)
             io.err(
               `Local Pivot observations (${result.local.status}): ${printable(result.local.error)}`,
             );
@@ -2295,14 +2326,18 @@ async function performCli(
         }
         if (parsed.path === "swarm status") {
           const cid = requireSwarm();
-          const local = Boolean(parsed.options.local);
-          const { head, config } = local
-            ? await swarmHeader(context, cid, true)
-            : await sharedSwarmStatus(context, cid);
+          const {
+            head,
+            config,
+            networking,
+            cache,
+            state: contentState,
+          } = await inspectSwarmStatus(
+            context,
+            cid,
+            Boolean(parsed.options.refresh || parsed.options.force),
+          );
           const fingerprint = await keyId(config.owner);
-          const networking = local
-            ? await swarmNetworking(context, cid, config)
-            : undefined;
           store = context.store;
           emit(
             {
@@ -2310,13 +2345,11 @@ async function performCli(
               owner: config.owner,
               ownerFingerprint: fingerprint,
               epoch: config.epoch,
-              ...(local
-                ? {
-                    peerId: context.node!.peerId,
-                    addresses: context.node!.addresses,
-                    networking,
-                  }
-                : {}),
+              scopeId: config.scopeId,
+              headId: config.headId,
+              cache,
+              state: contentState,
+              networking,
               root: head.root,
               valueCid: head.cid,
               properties: {
@@ -2326,6 +2359,7 @@ async function performCli(
             },
             [
               "Swarm",
+              `  Directory: ${cache.source} (${cache.freshness}), observed ${cache.updatedAt}`,
               `  Name: ${printable(config.name)}`,
               `  Description: ${config.description ? printable(config.description) : "(none)"}`,
               "  Config URL:",
@@ -2334,25 +2368,14 @@ async function performCli(
               "Identity",
               "  Owner fingerprint:",
               `    ${fingerprint}`,
-              ...(local
-                ? [
-                    "  PeerID:",
-                    `    ${context.node!.peerId}`,
-                    "",
-                    "Local addresses",
-                    ...context.node!.addresses.map(
-                      (address) => `  ${printable(address)}`,
-                    ),
-                  ]
-                : []),
               "",
               "Content",
               "  HEAD (publication root):",
               `    ${head.root}`,
               "  Content CID (HEAD value):",
               `    ${head.cid}`,
-              ...(networking
-                ? [
+              `  State: ${contentState.status}. ${contentState.error}`,
+              ...[
                     "",
                     "Local networking",
                     `  Daemon observations: ${networking.daemon.status}`,
@@ -2361,9 +2384,8 @@ async function performCli(
                     ...(networking.daemon.error
                       ? [
                           `  Observation error: ${printable(networking.daemon.error)}`,
-                        ]
-                      : []),
-                    `  Connections observed: ${networking.connections.observedAt ?? "unknown"}`,
+                        ],
+                    `  Connections observed: ${networking.connections.observedAt ?? "unknown"} (${networking.connections.freshness})`,
                     ...(networking.connections.error
                       ? [
                           `  Connection error: ${printable(networking.connections.error)}`,
@@ -2407,7 +2429,7 @@ async function performCli(
                               peer.transport,
                               peer.address,
                             ]),
-                            "No current peer connections.",
+                            "No observed peer connections.",
                           ),
                         ]),
                     "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",

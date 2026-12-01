@@ -129,7 +129,7 @@ Response 文件或 Join 步骤。Request 可原样重导出，无自动到期。
 
 ```sh
 ipab swarm create --name Team --alias work
-ipab --swarm work swarm status
+ipab --swarm work swarm status --refresh
 # 在成员设备上：
 ipab swarm set work <config-url>
 ipab swarm request work > request.json
@@ -144,9 +144,9 @@ Get-Content -Raw request.json | ipab --swarm work swarm approve - --yes
 ipab swarm list
 ipab swarm use work
 ipab profile --name "Wei"
-ipab --swarm work swarm members
+ipab --swarm work swarm members --refresh
 ipab search hello
-ipab get --force ipab://work/apps/hello
+ipab get --refresh ipab://work/apps/hello
 ipab get ipab:///apps/hello
 ```
 
@@ -186,22 +186,22 @@ ipab get ipab:///apps/hello
 重试相同修改或正常激活失败的成员资格即可同步。以后创建／加入的 Swarm
 也使用这份资料，`swarm create --name` 仍只设置组织名。旧资料仅在各 Swarm
 的字段一致时沿用，冲突字段须显式选择，不自动挑选某个 Swarm。
-`swarm members`
-通过公开 HTTP 列出包括 Owner 的所有成员及完整公钥，不需本机身份或节点。
-唯一的 PIVOT 列默认显示 `candidate`（Profile 自声明）或 `-`（普通成员）；
-`swarm members --local` 只读既有本机身份与 daemon 快照，可细分为
-`selected`、`cooldown`、`unknown`、`self`、`candidate`，不启动节点、不探测成员。
+`swarm members` 和 `swarm status` 默认只读带时间戳和新鲜度的本机检查缓存，
+不联网、不读取或初始化 HOME 身份、不启动节点。没有缓存时明确要求 `--refresh`。
+刷新公开 Config／Scope／Member／Profile／HEAD Variables 后才原子保存完整快照；
+失败返回非零并保留上次成功缓存。刷新 Variables 不代表新探测或新连接观测。
+`swarm members` 列出包括 Owner 的所有成员及完整公钥；唯一 PIVOT 列显示
+`selected`、`cooldown`、`unknown`、`self`、`candidate` 或 `-`（普通成员）。
 `selected` 仅表示已应用的本机 Bootstrap／StaticRelays 选择，不表示连接成功。
 已有 Swarm 的操作统一用全局 `--swarm`，否则使用保存的默认值；
 不再接受 status、update、resume、export、profile 的目标位置参数。
-`ipab --swarm work swarm status`
-默认查询公开配置、Scope、HEAD 并验证 State；内容已可获取时
-不读取本机身份或启动节点，也不更新账号级 HEAD 缓存。内容缺失时才按需接入已登记
-Swarm 的私网源，并明确提示。查看本机 PeerID、地址、成员授权及 Owner 操作中断，
-使用 `ipab --swarm work swarm status --local`；JSON 的 `peerId`／`addresses`
-也仅在此模式返回。此模式保留既有接入行为，并增加 daemon 观测新鲜度、
-Pivot 选择／最近探测／失败计数／冷却，以及独立的当前 direct／relay／disconnected
-连接观测；诊断本身不另行拨号或改变拓扑。过期／不可用本机快照为 unknown，
+`ipab --swarm work swarm status` 保留组织／Owner／HEAD 信息，默认包含 daemon
+新鲜度、Pivot 选择／最近探测／失败计数／冷却和独立连接快照。
+连接只来自 daemon 对自己受控节点的鉴权采样，不由检查命令实时查询 Kubo。
+State 内容不下载或验证，明确显示 unavailable；需要内容时用 `get ipab:///`。
+即使 `--refresh` 也不激活节点、写远程 Profile、协调拓扑或拨号。
+`--local` 保留为已弃用的无操作别名，不再触发旧激活行为；不再报告实时本机地址。
+过期／不可用本机快照为 unknown，
 不是离线证明；Pivot 可连接也不保证内容可用。JSON 契约见
 [本机 Pivot 可见性](docs/swarm-networking.md#local-pivot-visibility)。
 所有存活 Variable 均公开读，只鉴权写，Owner 证书准确绑定 HEAD／本人资料 ID，
@@ -215,9 +215,12 @@ Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员
 `exec`、`open`、`get` 的共享名称解析默认复用 5 分钟内的已验证 swarm HEAD；
 缓存有效且内容已在本机时，不接入私网节点或读取远程成员资料；
 `open` 的共享关联查询也优先使用该缓存。有效缓存找不到名称或关联时刷新一次，
-内容缺失时才重新校验成员授权并按需接入私网源。`--force` 要求立即刷新；`exec`
+内容缺失时才重新校验成员授权并按需接入私网源。`--refresh` 要求立即刷新；`exec`
 的该参数必须
 放在 App 引用之前，App 引用之后的参数仍全部透传。
+`--no-refresh` 覆盖既有 `swarm.forceRefresh`／`IPAB_SWARM_FORCE_REFRESH` 设置；
+旧 `--force`／`--no-force` 保留兼容。除 members/status 始终默认纯缓存外，
+其他命令的 TTL、缺失时获取和自动刷新策略不变。
 `search` 默认只按名称关键字检索当前 Swarm，显式 `--swarm` 可选择其他域，
 `--all` 才检索所有已登记 Swarm；未选择当前域时明确报错，不自动扩大范围。
 缓存有效时只读本地信息，缺失或过期时读取公开配置与 HEAD；
@@ -382,7 +385,7 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 
 ```sh
 ipab --swarm work templates list
-ipab --swarm work templates show node --force
+ipab --swarm work templates show node --refresh
 ipab --swarm work templates render node my-app
 ipab --swarm work templates set team/node ./template.car
 ipab --swarm work templates remove team/node --expect OLD_TARGET_CID

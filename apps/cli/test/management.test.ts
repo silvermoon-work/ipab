@@ -339,6 +339,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         role: "owner",
         pivot: true,
         localStatus: null,
+        peerId: "peer-owner",
+        updatedAt: "2026-12-01T00:00:00Z",
       },
       {
         publicKey: "B".repeat(43),
@@ -347,12 +349,25 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         role: "member",
         pivot: false,
         localStatus: null,
+        peerId: "peer-member",
+        updatedAt: "2026-12-01T00:00:00Z",
       },
     ];
+    const cache = {
+      source: "cache" as const,
+      freshness: "current" as const,
+      updatedAt: "2026-12-01T00:00:00Z",
+    };
+    const local = {
+      status: "unavailable" as const,
+      updatedAt: null,
+      verifiedAt: null,
+      error: null,
+    };
     const listing = vi
       .spyOn(swarmModule, "swarmMembers")
       .mockImplementation((_context, url) =>
-        Promise.resolve({ configUrl: url, members }),
+        Promise.resolve({ configUrl: url, members, cache, local }),
       );
     const normal = await cli(work.stateDir, ["swarm", "members"]);
     expect(normal.code, normal.err).toBe(0);
@@ -370,10 +385,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "members",
     ]);
     expect(override.code, override.err).toBe(0);
-    expect(JSON.parse(override.out)).toEqual({ configUrl: second, members });
+    expect(JSON.parse(override.out)).toEqual({
+      configUrl: second,
+      members,
+      cache,
+      local,
+    });
     listing.mockImplementation((_context, url) =>
       Promise.resolve({
         configUrl: url,
+        cache,
+        local,
         members: members.map((member) => ({
           ...member,
           localStatus: member.pivot ? ("selected" as const) : null,
@@ -386,7 +408,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "--local",
     ]);
     expect(localMembers.code, localMembers.err).toBe(0);
-    expect(listing.mock.lastCall?.[2]).toBe(true);
+    expect(listing.mock.lastCall?.[2]).toBe(false);
     expect(localMembers.out).toContain("selected");
     expect(localMembers.out.match(/PIVOT/g)).toHaveLength(1);
     const update = vi
@@ -939,7 +961,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(result.err).toContain("not atomic");
   });
   it.each([false, true])(
-    "groups shared status and gates local diagnostics and JSON fields behind --local (local=%s)",
+    "always includes cache and daemon diagnostics without activation (--local=%s)",
     async (local) => {
       const url =
         "https://pointer.example/v1/1111111111111111/2222222222222222";
@@ -984,9 +1006,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         };
         return Promise.resolve(header);
       });
-      const shared = vi
-        .spyOn(swarmModule, "sharedSwarmStatus")
-        .mockResolvedValue(header);
+      const shared = vi.spyOn(swarmModule, "sharedSwarmStatus");
       const networking: Awaited<
         ReturnType<typeof swarmModule.swarmNetworking>
       > = {
@@ -1000,12 +1020,27 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           observedAt: null,
           error: "Owned Kubo API is unavailable.",
           peers: [],
+          freshness: "unavailable",
         },
         pivots: [],
       };
+      const cache = {
+        source: "cache" as const,
+        freshness: "stale" as const,
+        updatedAt: "2026-12-01T00:00:00Z",
+      };
+      const contentState = {
+        status: "unavailable" as const,
+        error: "State not fetched.",
+      };
       const inspect = vi
-        .spyOn(swarmModule, "swarmNetworking")
-        .mockResolvedValue(networking);
+        .spyOn(swarmModule, "inspectSwarmStatus")
+        .mockResolvedValue({
+          ...header,
+          cache,
+          state: contentState,
+          networking,
+        });
       const protect = vi
         .spyOn(configSecret, "secureConfigurationStorage")
         .mockImplementation(() => {});
@@ -1014,6 +1049,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         "pointers.apiKey",
         Buffer.alloc(32).toString("base64url"),
       );
+      state.setConfig("swarm.forceRefresh", true);
       state.close();
       protect.mockClear();
       const localOptions = local ? ["--local"] : [];
@@ -1029,6 +1065,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       expect(result.out).toBe(
         [
           "Swarm",
+          `  Directory: cache (stale), observed ${cache.updatedAt}`,
           "  Name: Family\\nContent",
           "  Description: (none)",
           "  Config URL:",
@@ -1037,35 +1074,23 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           "Identity",
           "  Owner fingerprint:",
           `    ${fingerprint}`,
-          ...(local
-            ? [
-                "  PeerID:",
-                `    ${peerId}`,
-                "",
-                "Local addresses",
-                ...addresses.map((address) => `  ${address}`),
-              ]
-            : []),
           "",
           "Content",
           "  HEAD (publication root):",
           `    ${another}`,
           "  Content CID (HEAD value):",
           `    ${schema}`,
-          ...(local
-            ? [
-                "",
-                "Local networking",
-                "  Daemon observations: unavailable",
-                "  Updated: unknown",
-                "  Control-plane verified: unknown",
-                "  Observation error: No daemon observations.",
-                "  Connections observed: unknown",
-                "  Connection error: Owned Kubo API is unavailable.",
-                "No declared Pivots.",
-                "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
-              ]
-            : []),
+          "  State: unavailable. State not fetched.",
+          "",
+          "Local networking",
+          "  Daemon observations: unavailable",
+          "  Updated: unknown",
+          "  Control-plane verified: unknown",
+          "  Observation error: No daemon observations.",
+          "  Connections observed: unknown (unavailable)",
+          "  Connection error: Owned Kubo API is unavailable.",
+          "No declared Pivots.",
+          "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
         ].join("\n"),
       );
       const json = await cli(work.stateDir, [
@@ -1082,7 +1107,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         owner,
         ownerFingerprint: fingerprint,
         epoch: 1,
-        ...(local ? { peerId, addresses, networking } : {}),
+        scopeId: header.config.scopeId,
+        headId: header.config.headId,
+        networking,
+        cache,
+        state: contentState,
         root: another,
         valueCid: schema,
         properties: { name: "Family\nContent", description: "" },
@@ -1097,15 +1126,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       ]);
       expect(described.code, described.err).toBe(0);
       expect(described.out).toContain("  Description: Shared family notes\n");
-      if (local) {
-        expect(shared).not.toHaveBeenCalled();
-        expect(protect).not.toHaveBeenCalled();
-      } else {
-        expect(swarmModule.swarmHeader).not.toHaveBeenCalled();
-        expect(protect).not.toHaveBeenCalled();
-        expect(shared.mock.calls[0]![0].pointerApiKey).toBeUndefined();
-        expect(inspect).not.toHaveBeenCalled();
-      }
+      expect(swarmModule.swarmHeader).not.toHaveBeenCalled();
+      expect(shared).not.toHaveBeenCalled();
+      expect(protect).not.toHaveBeenCalled();
+      expect(inspect.mock.calls[0]![0].pointerApiKey).toBeUndefined();
+      expect(inspect.mock.calls[0]![2]).toBe(false);
     },
   );
 
@@ -2248,7 +2273,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         .split("\n\n")[0]!
         .split("\n");
       expect(examples.length).toBeGreaterThanOrEqual(1);
-      expect(examples.length).toBeLessThanOrEqual(3);
+      expect(examples.length, path).toBeLessThanOrEqual(3);
       for (const example of examples) {
         expect(example.trim()).toMatch(new RegExp(`^ipab ${path}(?: |$)`));
       }

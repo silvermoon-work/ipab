@@ -22,7 +22,7 @@ HEAD 快照的准确 root State CID，不是 publication CID，也不在 Names �
 `ipab open ipab:///` 通过该 State 的准确类型查找同域 Registry；
 `ipab get ipab:///` 导出快照，`ipab pin ipab:///` 跟随根 State，
 相关 HEAD 同步后才更新保留版本，`unpin` 只释放本机订阅，不修改根绑定。
-缓存 TTL、`--force`、授权和内容缺失时的惰性获取规则与普通 Name 相同；
+缓存 TTL、`--refresh`、授权和内容缺失时的惰性获取规则与普通 Name 相同；
 旧 v2/v3/v4 的非 Bundle State 不会因此自动转成可打开的 Bundle。
 旧 `name:<path>` 与 `IPAB_SWARM` 已移除；移除该环境变量，改用
 `--swarm` 或 `ipab swarm use`。`ipab search` 的普通输出优先使用本机别名，
@@ -36,7 +36,7 @@ Name 中的空格、`#` 等按路径段编码，段间保留 `/`，不能用
 `swarm.default`）；未选择时明确报错。`--all` 显式检索所有已登记 Swarm，
 不能与 `--swarm` 或 `--current` 同用。`--current` 保留为默认范围的显式写法。
 搜索只匹配共享名称，不检索内置模板、Bundle 标题或正文。有效缓存不联网；
-过期或 `--force` 刷新只读取必要公开配置与 HEAD，缺失内容才触发私网接入，
+过期或 `--refresh` 刷新只读取必要公开配置与 HEAD，缺失内容才触发私网接入，
 包括 Name pin 同步所需的缺失内容。
 
 IPAB 以普通 Node 子进程执行 App Bundle，保留应用的 argv 与 stdin/stdout/stderr，
@@ -104,8 +104,8 @@ ipab history remove --status failed --until 2026-11-01T00:00:00Z --yes
 ### 模板管理
 
 ```sh
-ipab --swarm work templates list --no-force
-ipab --swarm work --json templates show node --force
+ipab --swarm work templates list --no-refresh
+ipab --swarm work --json templates show node --refresh
 ipab --swarm work templates set team/node ./explicit-template-directory
 ipab --swarm work templates set team/node ./template.car --expect OLD_TARGET_CID
 ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
@@ -114,7 +114,7 @@ ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
 裸 `templates` 显示帮助。只操作一个 Swarm／一个模板；`list` 返回该 Swarm Meta 的
 `templatePath` 下的模板。全局 `--swarm`（不可重复）与 `--json`
 必须在命令前；省略 Swarm 时只用保存的默认值，无选择则报错，不回退其他 Swarm
-或 builtin。`list`／`show` 的 `--force`／`--no-force` 放在命令后，
+或 builtin。`list`／`show` 的 `--refresh`／`--no-refresh` 放在命令后，
 沿用 HEAD TTL、缺失 Name 刷新一次与缺块时的懒接入规则。
 
 `show`
@@ -365,7 +365,8 @@ ipab pin show ipab://work/ipab/skills/ipab
 更换／移除本机 Swarm 别名不会改变已有订阅的身份。
 
 订阅在相关 Swarm 的正常 HEAD 读取／同步时刷新，不新增持续后台监视 daemon。
-HEAD 缓存 TTL 和 `--force` 规则不变；即使复用缓存，也比较保存的准确 target CID。
+HEAD 缓存 TTL 和 `--refresh` 规则不变；即使复用缓存，也比较保存的准确 target
+CID。
 仅当新内容下载、完整校验、retain 与 confirm 都成功后，才减少该订阅旧版本的
 保留责任。失败返回非零，保存 `stale` 和错误，仍保护最后成功版本；
 Name 被删除时保存 `missing`，保留最后版本而不自动删除。
@@ -992,7 +993,7 @@ Name）；不读取仓库 Skill 目录，不自动修改已有 Swarm。
 快照选择子集；重复身份错误，缺失选择器按普通名称缓存规则刷新一次。
 重复 `--agent AGENT` 选择目标；省略时使用固定官方 skills@1.9.1 API 检测的、
 支持全局安装的 Agents。一次只操作 `--swarm` 或保存默认值选出的一个 Swarm，
-无默认时错误，无 `--all`。`--force`／`--no-force` 沿用名称缓存规则。
+无默认时错误，无 `--all`。`--refresh`／`--no-refresh` 沿用名称缓存规则。
 
 ```sh
 ipab --swarm work skills list
@@ -1082,18 +1083,33 @@ daemon 没有 `--swarm` 时管理全部已登记 Swarm，不使用保存的默�
 Variables 失败保留仍获批准成员的本地候选，明确报告错误，不修改远端成员资料。
 Ctrl-C／TERM 取消并排空操作、释放锁，但不停止 Kubo；可自行配置 supervisor。
 
-`swarm members` 默认只读公开目录，保留完整公钥；唯一 PIVOT 列显示
-`candidate`（显式声明）或 `-`（普通成员），不访问 HOME 身份／启动节点。
-`swarm members --local` 只读既有本机身份和 daemon 快照，在同一列细分
-`selected`／`cooldown`／`unknown`／`self`／`candidate`，不激活节点或逐成员探测。
+`swarm members` 与 `swarm status` 默认只读受保护检查缓存与既有 daemon 观测，
+无缓存明确要求 `--refresh`；从不访问 HOME 身份、隐式联网或启动节点。
+两者的 `--refresh` 重新验证公开 Config／Scope／Member／Profile／HEAD，
+复核成员绑定后才原子保存完整检查快照；失败非零并保留旧缓存。
+`--no-refresh` 显式选择默认缓存行为，`--local` 为弃用的 no-op。
+JSON `cache` 显示 source、updatedAt、freshness；过期不自动获取。
+成员保留完整公钥与 Profile updatedAt，唯一 PIVOT 列为普通成员显示 `-`，
+为声明的 Pivot 显示 `selected`／`cooldown`／`unknown`／`self`／`candidate`。
 `selected` 是已成功应用到 Bootstrap／StaticRelays 的本机选择，不是连接成功；
 普通成员始终 `-`。JSON `pivot` 为 boolean、`localStatus` 为 string 或 null。
-`swarm status --local` 保留既有成员接入行为，另显示 daemon 状态／新鲜度、
+`swarm status` 默认显示 daemon 状态／新鲜度、
 Pivot 选择、最近探测结果／时间／错误／失败计数／冷却重试时间，以及独立的
-当前 direct／relay／disconnected 连接观测。只读鉴权 RPC 验证受控节点归属后查询
-连接；诊断不额外探测、重启或改变拓扑。快照不可用／过期显示 unknown，不推断离线。
+direct／relay／disconnected 连接观测。连接来自 daemon 既有管理周期内对自己
+受控节点的只读鉴权采样，不由检查命令实时 RPC。刷新 Variables 不刷新连接。
+State 内容不下载／验证，明确为 unavailable；获取内容使用 `get ipab:///`。
+即使刷新也不写远程 Profile、探测、激活、重启或改变拓扑；
+不再声称旧激活模式的实时本机 peerId／addresses。快照不可用／过期显示 unknown，不推断离线。
 完整 JSON 与过期规则见
 [本机 Pivot 可见性](swarm-networking.md#local-pivot-visibility)。
+
+刷新选项规范名统一为 `--refresh`／`--no-refresh`（get／exec／open／search／
+templates／skills／pin）；旧 `--force`／`--no-force`
+保留兼容，正反混用同样互斥。
+`swarm.forceRefresh`／`IPAB_SWARM_FORCE_REFRESH` 不改名，仍作用于其他命令；
+members/status 忽略其默认刷新要求，只有显式选项刷新。
+其他命令原 TTL、缓存 miss／过期获取策略不变；exec 的选项必须在 APP 前，
+APP 后所有参数（包括新旧刷新拼写）都原样交给 App。
 
 角色、DHT 和 relay 候选改变须验证本机 PeerID 后重启同一 repo，
 不是仅调用 config RPC 假设热加载；不变的轮询不重启。私网仍由 swarm.key

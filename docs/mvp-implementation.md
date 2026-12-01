@@ -213,16 +213,16 @@ fresh State and use HEAD CAS, never projection-derived truth.
 An absent or expired cache is refreshed. A Name missing from a valid cached
 snapshot triggers one refresh and retry; a Name missing from a just-refreshed
 snapshot fails without another refresh. Content fetch/execution failures do not
-trigger header retries. `--force` refreshes immediately; `--no-force` overrides
-a reusable force preference. They conflict. For `exec`, both flags must precede
-APP; all flags after APP are still forwarded verbatim. Bare CID and local pin
-resolution do not request a swarm header.
+trigger header retries. `--refresh` refreshes immediately; `--no-refresh`
+overrides a reusable force preference. They conflict. For `exec`, both flags
+must precede APP; all flags after APP are still forwarded verbatim. Bare CID and
+local pin resolution do not request a swarm header.
 
 ```sh
 ipab config set swarm.cacheTtl 300
 ipab config set swarm.forceRefresh false
-ipab exec --force ipab://work/apps/hello --help
-ipab --swarm work get --force ipab:///documents/readme -o readme
+ipab exec --refresh ipab://work/apps/hello --help
+ipab --swarm work get --refresh ipab:///documents/readme -o readme
 ipab config reset swarm.cacheTtl
 ```
 
@@ -230,15 +230,18 @@ ipab config reset swarm.cacheTtl
 reuse. `swarm.forceRefresh` defaults to false. Their environment overrides are
 `IPAB_SWARM_CACHE_TTL` and `IPAB_SWARM_FORCE_REFRESH`. Failed refreshes do not
 extend cache lifetime or fall back to stale data. Malformed cache data fails
-explicitly and can be replaced with `--force`. Default `swarm status` reads
-public configuration, Scope and HEAD online and verifies State content, without
-updating the account-specific cache or loading local identity when content is
-available. `swarm status --local` preserves membership/node diagnostics and
-refreshes that cache. Missing State content may require the registered Swarm's
-private source; this is reported explicitly. Creation/join populate the cache; a
-named publication invalidates it before attempting the remote write, including
-unknown write outcomes. Publication CAS baselines and membership authorization
-never use cached HEAD.
+explicitly and can be replaced with `--refresh`. Compatibility aliases
+`--force`/`--no-force` and the existing configuration/environment names remain.
+The separate inspection cache for `swarm members/status` is always cache-only by
+default, regardless of `swarm.forceRefresh`; missing inspection cache requires
+an explicit `--refresh`. These commands never activate nodes, probe peers, query
+Kubo or write remote Profiles. Status reports State content unavailable rather
+than fetching it; networking comes from timestamped, bound daemon observations.
+`--local` is a deprecated no-op. See
+[networking](swarm-networking.md#local-pivot-visibility). Creation/join populate
+the content HEAD cache; a named publication invalidates it before attempting the
+remote write, including unknown write outcomes. Publication CAS baselines and
+membership authorization never use cached HEAD.
 
 ### Update shared swarm information
 
@@ -296,7 +299,7 @@ query must be 1..256 characters without control characters.
 ```sh
 ipab search hello
 ipab search hello --all
-ipab --swarm work search hello --force
+ipab --swarm work search hello --refresh
 ipab --json search hello
 ```
 
@@ -306,7 +309,7 @@ it never silently expands the scope. `--all` explicitly searches every local
 registration and conflicts with both `--swarm` and `--current`. `--current`
 remains an explicit spelling of the default scope and conflicts with `--swarm`.
 Valid caches are searched entirely locally; only absent/expired headers refresh
-unless `--force` is requested. Refresh verifies the public configuration,
+unless `--refresh` is requested. Refresh verifies the public configuration,
 membership and HEAD without fetching member Profiles or activating Kubo. The
 private content source is authorized and activated only if a State block is
 missing or Name pin synchronization needs missing content. Non-missing content

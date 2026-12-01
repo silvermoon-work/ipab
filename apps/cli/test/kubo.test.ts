@@ -1472,7 +1472,7 @@ describe(
       await mutateRecord({ epoch: 3 });
       await expect(
         checkCachedNode(root, scope, 2, prepared.peerId),
-      ).rejects.toThrow("retry with --force");
+      ).rejects.toThrow("retry with --refresh");
       await expect(
         checkCachedNode(root, scope, 3, "different"),
       ).rejects.toThrow("identity or epoch");

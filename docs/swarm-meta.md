@@ -206,7 +206,7 @@ rather than inventing an unavailable public npm version.
 
 ```sh
 ipab --swarm work templates list
-ipab --swarm work --json templates show team/node --force
+ipab --swarm work --json templates show team/node --refresh
 ipab --swarm work templates set team/node ./template.car
 ipab --swarm work templates set team/node TEMPLATE_CID --expect OLD_TARGET_CID
 ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
@@ -216,10 +216,10 @@ Bare `templates` shows help. These commands select exactly one Swarm: a single
 global `--swarm` before the command, otherwise the saved default; missing
 selection is an error. Repeated `--swarm`, command-local `--swarm`/`--json`,
 multiple Names and cross-Swarm fallback are not supported. `list`/`show` accept
-command-local `--force`/`--no-force`, using normal verified HEAD caching,
-missing-Name refresh and lazy private content retrieval. Meta and template Names
-come from the same verified snapshot; there is no hardcoded prefix or builtin
-fallback.
+command-local `--refresh`/`--no-refresh` (legacy `--force`/`--no-force`
+aliases), using normal verified HEAD caching, missing-Name refresh and lazy
+private content retrieval. Meta and template Names come from the same verified
+snapshot; there is no hardcoded prefix or builtin fallback.
 
 `NAME` is relative to Meta's actual `templatePath`; nested Names are allowed,
 subject to the normal safe Name rules and the complete 256-character path limit.
@@ -334,7 +334,7 @@ compare-and-swap it:
 ```sh
 ipab --swarm work publish ipab ./reviewed-meta --expect EXACT_OLD_META_TARGET_CID
 ipab --swarm work publish ipab/skills/ipab ./reviewed-skill
-ipab --swarm work skills list --force
+ipab --swarm work skills list --refresh
 ```
 
 Use the chosen skillPath rather than the example prefix if different. Existing

@@ -122,7 +122,7 @@ Owner configures an HTTPS Scope service and its origin-bound creation API key:
 ipab config set pointers.service https://service.example
 ipab config set pointers.apiKey -
 ipab swarm create --name Team --alias work
-ipab --swarm work swarm status
+ipab --swarm work swarm status --refresh
 ```
 
 Pipe the API key through stdin; never put it in arguments. The key permits Scope
@@ -202,47 +202,42 @@ verifies exact Request/Owner/identity/resource bindings, decrypts, configures
 its private Kubo node and continues:
 
 ```sh
-ipab --swarm work swarm status --local
+ipab --swarm work swarm status --refresh
 ipab get ipab://work/notes/hello
 ipab --swarm work publish notes/new CONTENT_CID --snapshot
 ipab profile --name Wei --description "Developer"
-ipab --swarm work swarm members
+ipab --swarm work swarm members --refresh
 ipab --swarm work swarm profile --address /ip4/192.168.1.12/tcp/PORT/p2p/PEER_ID
 ```
 
-Default `swarm status` reads public configuration, the immutable Scope Owner and
-HEAD online, and verifies the publication and State from the content Store. It
-does not load HOME identity, check local membership, fetch member profiles or
-activate a node when content is already available. It does not read the saved
-creation API key or update the account-specific HEAD cache. A missing local
-block may trigger the registered Swarm's private content source, with an
-explicit diagnostic; unregistered URLs and corrupt content do not trigger node
-activation.
-
-Use `ipab --swarm work swarm status --local` for the full local diagnostic:
-validate membership, detect interrupted Owner switches, connect the managed node
-and update the account-specific HEAD cache. Existing credential reads rely on OS
-access errors; use `ipab doctor` for state and installation permission checks.
-New credentials still receive private permissions. Member profiles are fetched
-concurrently within the 16-member limit; all reads settle before node
-activation. Successful default status is not proof of local membership or a
-completed Owner switch.
+`swarm status` and `swarm members` default to protected inspection caches, with
+timestamps and freshness. No cache is an explicit error telling you to use
+`--refresh`. Neither command reads or initializes HOME identity, activates a
+node, contacts Kubo, probes peers or changes topology, even with `--refresh`.
+Refresh validates public Config, immutable Scope Owner, Member records, Profiles
+and HEAD, then rechecks Config/member bindings before saving one complete
+snapshot. A failed refresh exits nonzero and preserves the last good cache. It
+never changes remote Profiles or the account-specific content HEAD cache.
+Member/Profile reads retain the 16-request concurrency bound. Successful status
+is not proof of local membership, connectivity or a completed Owner switch.
+`--local` remains a deprecated no-op, not the former activating diagnostic.
 
 Status groups organization details, Owner fingerprint and content, with `(none)`
-for an empty description. `--local` additionally shows the device's actual
-PeerID and each full local address on its own line. JSON retains shared fields
-`configUrl`, `owner`, `ownerFingerprint`, `epoch`, `root`, `valueCid` and
-`properties`; `peerId` and `addresses` are returned only with `--local`, even if
-the default query needed private content. The HEAD is the publication root; the
-Content CID identifies the HEAD value. IPv4 TCP candidate addresses must end in
-the approved PeerID; several addresses still represent one member. Only nodes
-with local `swarm.pivot=true` (`IPAB_SWARM_PIVOT=true`) automatically publish
-interface snapshots, including public IPv4 and CGNAT/VPN interfaces, excluding
-internal, link-local, multicast and known container bridges. These are IP
-snapshots, not verified reachability claims. Ordinary nodes publish no automatic
-address snapshots. Legacy profiles without `pivot:true` are not relay opt-ins. A
-LAN listener does not advertise loopback as a substitute for a missing
-interface. Check `ipab --swarm work swarm status --local`; use
+for an empty description. JSON retains shared fields `configUrl`, `owner`,
+`ownerFingerprint`, `epoch`, `root`, `valueCid` and `properties`, adding
+`scopeId`, `headId`, `cache`, `state` and `networking`. Live
+`peerId`/`addresses` are no longer claimed. State is explicitly unavailable:
+inspection does not download or verify content; use `get ipab:///` to obtain the
+State Bundle. The HEAD is the publication root; the Content CID identifies the
+HEAD value. IPv4 TCP candidate addresses must end in the approved PeerID;
+several addresses still represent one member. Only nodes with local
+`swarm.pivot=true` (`IPAB_SWARM_PIVOT=true`) automatically publish interface
+snapshots, including public IPv4 and CGNAT/VPN interfaces, excluding internal,
+link-local, multicast and known container bridges. These are IP snapshots, not
+verified reachability claims. Ordinary nodes publish no automatic address
+snapshots. Legacy profiles without `pivot:true` are not relay opt-ins. A LAN
+listener does not advertise loopback as a substitute for a missing interface.
+Check `ipab --swarm work swarm status --refresh`; use
 `ipab --swarm work swarm profile --address MULTIADDR` to replace **your own**
 manual hints with the candidate IP, swarm port and approved PeerID. Explicit
 addresses are retained locally and merged with a pivot's current snapshot; old
@@ -291,21 +286,21 @@ name, not the Owner's personal name. The old `swarm request --name` and
 `ipab --swarm work swarm members` lists every member including the Owner, with
 name, description, owner/member role, one PIVOT column, and full public key for
 `swarm exclude`. JSON is
-`{configUrl, members: [{publicKey, role, name, description, pivot, localStatus}]}`
+`{configUrl, cache, local, members: [{publicKey, role, name, description, pivot, localStatus, peerId, updatedAt}]}`
 in Config directory order. Config/Member/Profile reads use batches of at most 16
 and fail the command on any invalid/unavailable record, after in-flight reads
-settle. Default listing uses public HTTP only, without local membership,
-identity or Kubo. `pivot` is a declaration boolean; `localStatus` is null by
-default. Human output shows `candidate` for an explicit Pivot and `-` for an
-ordinary member. `swarm members --local` reads only existing local
-identity/state, without creating an identity, activating Kubo or probing
-members. It refines that same column to `selected`, `cooldown`, `unknown`,
-`self` or `candidate`; ordinary members stay `-`. Selection means successfully
-applied Bootstrap/StaticRelays, not connection success. Missing/stale
-observations mean unknown, never offline. `swarm status --local` retains its
-existing activation and adds daemon freshness, last Pivot probes/cooldown and
-separate authenticated current direct/relay connections. The observation code
-does not probe or reconfigure. See the exact
+settle on `--refresh`; the default only reads saved directory declarations.
+`pivot` is a declaration boolean, not selection. Bound daemon observations
+refine the PIVOT column to `selected`, `cooldown`, `unknown`, `self` or
+`candidate`; ordinary members stay `-` with null `localStatus`. Selection means
+successfully applied Bootstrap/StaticRelays, not connection success.
+Missing/stale observations mean unknown, never offline. `swarm status` always
+adds daemon freshness, last Pivot probes/cooldown and separate saved
+direct/relay connection observations. Only the daemon samples its authenticated
+owned node, during its existing cycle; inspection never makes a live connection
+query. Fresh Variables do not make connections or probes fresh. Stopped, crashed
+or stale daemon data is labeled and never asserted as current connectivity. See
+the exact
 [local diagnostics contract](swarm-networking.md#local-pivot-visibility).
 
 All operations selecting an existing Swarm use the global `--swarm URL_OR_ALIAS`
@@ -524,13 +519,13 @@ unexpired HEAD from an earlier CLI process. It checks the protected local
 account and membership, known epoch and any pending Owner transition. With all
 requested blocks in the local Store, it neither reads remote profiles nor starts
 or waits for Kubo. This is a cached read, not proof of current remote
-membership. `--force`, expired HEADs and exact Names absent from a cached HEAD
+membership. `--refresh`, expired HEADs and exact Names absent from a cached HEAD
 still refresh. Search returns matches from its selected snapshot.
 
 On the first missing block, `get` rechecks live membership and the cached
 epoch/HEAD identity before attaching the approved private source; an epoch
-switch requires a new `--force` resolution. Corrupt local blocks do not cause a
-network fallback. Explicit local node diagnostics, publication and its
+switch requires a new `--refresh` resolution. Corrupt local blocks do not cause
+a network fallback. Explicit local node diagnostics, publication and its
 provide/pin-before-HEAD semantics are unchanged.
 
 ## Member removal and interruption

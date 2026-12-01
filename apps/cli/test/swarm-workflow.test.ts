@@ -75,6 +75,7 @@ import {
   updateAccountProfile,
   swarmMembers,
   swarmNetworking,
+  inspectSwarmStatus,
   verifiedRequestStream,
   updateSwarm,
   type SwarmContext,
@@ -304,6 +305,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ports.start.mockImplementation((state) =>
       Promise.resolve(ports.nodes.get(state)!.node),
     );
+    ports.connections.mockResolvedValue([]);
     variables = new Map();
     const fetcher: typeof fetch = async (input, init) => {
       const request = new Request(input, init),
@@ -598,9 +600,21 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await mkdir(managed, { recursive: true });
     await writeFile(join(managed, "node.json"), "{}");
     const controller = new AbortController();
-    ports.probe.mockImplementation(() => {
+    ports.probe.mockResolvedValue(true);
+    ports.connections.mockImplementation(() => {
       controller.abort();
-      return Promise.resolve(true);
+      return Promise.resolve([
+        {
+          peerId: pivot.peerId,
+          address: "/ip4/8.8.8.8/tcp/4001",
+          transport: "direct",
+        },
+        {
+          peerId: pivot.peerId,
+          address: `/ip4/9.9.9.9/tcp/4001/p2p/${owner.node!.peerId}/p2p-circuit`,
+          transport: "relay",
+        },
+      ]);
     });
     await expect(
       swarmDaemon(owner, url, controller.signal),
@@ -616,9 +630,66 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(snapshot).toMatchObject({
       running: false,
       pivots: [{ peerId: pivot.peerId, probe: "success", failures: 0 }],
+      account: ports.identities.get("owner")!.publicKey,
+      connections: {
+        error: null,
+        peers: [
+          { peerId: pivot.peerId, transport: "direct" },
+          { peerId: pivot.peerId, transport: "relay" },
+        ],
+      },
     });
+    expect(snapshot.connections!.observedAt).toBeGreaterThanOrEqual(
+      snapshot.verifiedAt!,
+    );
+    expect(snapshot.connections!.observedAt).toBeLessThanOrEqual(
+      snapshot.updatedAt,
+    );
+    expect(ports.connections).toHaveBeenCalledWith(
+      owner.node,
+      controller.signal,
+    );
     const secret = (await saved(owner)).secret as { swarmKey: string };
     expect(JSON.stringify(snapshot)).not.toContain(secret.swarmKey);
+  });
+
+  it("persists failed daemon connection sampling as unavailable, without probing ordinary members", async () => {
+    const parsed = new URL(url);
+    const scope = createHash("sha256")
+      .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+      .digest("hex");
+    const managed = join(owner.stateDir, "swarm-nodes", scope);
+    await mkdir(managed, { recursive: true });
+    await writeFile(join(managed, "node.json"), "{}");
+    ports.connections.mockRejectedValue(
+      new Error("connection sampling failed"),
+    );
+    const controller = new AbortController();
+    const completed = swarmDaemon(owner, url, controller.signal).catch(
+      (cause: unknown) => cause,
+    );
+    const read = async () =>
+      JSON.parse(
+        await readFile(
+          join(owner.stateDir, "swarm-observations", localName(url)),
+          "utf8",
+        ),
+      ) as NetworkingSnapshot;
+    try {
+      await vi.waitFor(async () => {
+        expect((await read()).connections).toEqual({
+          observedAt: null,
+          error: "connection sampling failed",
+          peers: [],
+        });
+      });
+    } finally {
+      controller.abort();
+      expect(await completed).toMatchObject({ name: "AbortError" });
+    }
+    expect((await read()).running).toBe(false);
+    expect(ports.connections).toHaveBeenCalledOnce();
+    expect(ports.probe).not.toHaveBeenCalled();
   });
 
   it("fits 256 members with maximum organization text and bootstrap into 64 KiB and bounds member/profile reads", async () => {
@@ -2277,11 +2348,16 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it("lists all public members including Owner without local identity or node activation and rejects failed profile reads", async () => {
     await joined();
     await updateAccountProfile(member, { description: "Developer" });
+    const identityRead = vi.spyOn(
+      await import("../src/identity.js"),
+      "accountIdentity",
+    );
     const starts = ports.start.mock.calls.length;
     const anonymous = { ...owner, env: { HOME: join(root, "no-account") } };
     delete anonymous.identity;
-    const listed = await swarmMembers(anonymous, url);
-    expect(listed.members).toEqual([
+    await expect(swarmMembers(anonymous, url)).rejects.toThrow("--refresh");
+    const listed = await swarmMembers(anonymous, url, true);
+    expect(listed.members).toMatchObject([
       {
         publicKey: ports.identities.get("owner")!.publicKey,
         role: "owner",
@@ -2300,6 +2376,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       },
     ]);
     expect(ports.start.mock.calls.length).toBe(starts);
+    expect(identityRead).not.toHaveBeenCalled();
     expect(ports.probe).not.toHaveBeenCalled();
     expect(ports.connections).not.toHaveBeenCalled();
     await expect(lstat(join(root, "no-account"))).rejects.toMatchObject({
@@ -2312,9 +2389,45 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       request.url.endsWith(self.profileId)
         ? new Error("profile unavailable")
         : undefined;
-    await expect(swarmMembers(anonymous, url)).rejects.toThrow(
+    await expect(swarmMembers(anonymous, url, true)).rejects.toThrow(
       "transport failure",
     );
+    const retained = await swarmMembers(anonymous, url);
+    expect(retained.members).toEqual(listed.members);
+    expect(retained.cache.updatedAt).toBe(listed.cache.updatedAt);
+    expect((await inspectSwarmStatus(anonymous, url)).cache.source).toBe(
+      "cache",
+    );
+    fail = () => new Error("No inspection network allowed");
+    expect((await swarmMembers(anonymous, url)).members).toEqual(
+      listed.members,
+    );
+    const status = await inspectSwarmStatus(anonymous, url);
+    expect(status).toMatchObject({
+      cache: { source: "cache", freshness: "current" },
+      state: { status: "unavailable" },
+      networking: { connections: { freshness: "unavailable", peers: [] } },
+    });
+    expect(status.head.root).toBe(
+      (variables.get(status.config.headId)!.value as { root: string }).root,
+    );
+    expect(ports.connections).not.toHaveBeenCalled();
+    expect(ports.probe).not.toHaveBeenCalled();
+    expect(ports.start.mock.calls.length).toBe(starts);
+    expect(identityRead).not.toHaveBeenCalled();
+    expect(
+      (await inspectSwarmStatus({ ...anonymous, cacheTtl: 0 }, url)).cache,
+    ).toMatchObject({ source: "cache", freshness: "stale" });
+    fail = undefined;
+    const reduced = structuredClone(config().value) as unknown as Organization;
+    reduced.members = reduced.members.slice(0, 1);
+    await changeConfig(reduced);
+    const refreshed = await inspectSwarmStatus(anonymous, url, true);
+    expect(refreshed.config.members).toHaveLength(1);
+    expect(refreshed.cache.source).toBe("network");
+    fail = () => new Error("Must not resurrect removed members");
+    expect((await swarmMembers(anonymous, url)).members).toHaveLength(1);
+    expect(identityRead).not.toHaveBeenCalled();
   });
   it("merges read-only local Pivot state with the public declaration and keeps connection observations separate", async () => {
     await joined();
@@ -2328,9 +2441,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       addresses: [address],
     };
     resource.cid = await valueCid(resource.value);
-    expect((await swarmMembers(member, url)).members[0]).toMatchObject({
+    expect((await swarmMembers(member, url, true)).members[0]).toMatchObject({
       pivot: true,
-      localStatus: null,
+      localStatus: "unknown",
     });
     expect(
       (await swarmMembers(member, url, true)).members.map(
@@ -2345,8 +2458,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         { pivot: true, localStatus: "unknown" },
         { pivot: false, localStatus: null },
       ],
-      local: { status: "unavailable", error: "missing identity" },
+      local: {
+        status: "unavailable",
+      },
     });
+    expect(anonymousMembers.local.error).toContain("No bound local daemon");
     await expect(lstat(join(root, "no-account"))).rejects.toMatchObject({
       code: "ENOENT",
     });
@@ -2397,6 +2513,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       verifiedAt: now,
       error: null,
       topology: node.topology,
+      account: organization.members[1]!.publicKey,
+      connections: { observedAt: now, error: null, peers: [] },
       pivots: [
         {
           peerId: pivot.peerId,
@@ -2415,10 +2533,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(
       (await swarmMembers(member, url, true)).members[0]!.localStatus,
     ).toBe("selected");
-    ports.connections.mockResolvedValue([]);
     let diagnostics = await swarmNetworking(member, url, organization);
     expect(diagnostics).toMatchObject({
       daemon: { status: "current" },
+      connections: {
+        observedAt: new Date(now).toISOString(),
+        freshness: "current",
+      },
       pivots: [
         {
           selected: true,
@@ -2448,13 +2569,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(
       (await swarmMembers(member, url, true)).members[0]!.localStatus,
     ).toBe("cooldown");
-    ports.connections.mockResolvedValue([
-      {
-        peerId: pivot.peerId,
-        address: "/ip4/8.8.4.4/tcp/4001/p2p/relay/p2p-circuit",
-        transport: "relay",
-      },
-    ]);
+    snapshot.connections = {
+      observedAt: now,
+      error: null,
+      peers: [
+        {
+          peerId: pivot.peerId,
+          address: "/ip4/8.8.4.4/tcp/4001/p2p/relay/p2p-circuit",
+          transport: "relay",
+        },
+      ],
+    };
+    await writeNetworkingSnapshot(member.stateDir, url, snapshot);
     diagnostics = await swarmNetworking(member, url, organization);
     expect(diagnostics.pivots[0]).toMatchObject({
       selected: false,
@@ -2475,6 +2601,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(
       (await swarmNetworking(member, url, organization)).pivots[0]!.probe,
     ).toMatchObject({ result: "failure", freshness: "stale" });
+    expect(
+      (await swarmNetworking(member, url, organization)).pivots[0]!.connection,
+    ).toMatchObject({ status: "unknown", freshness: "stale" });
     snapshot.error = null;
     for (const binding of [
       networkingBinding(url, organization.members[0]!.publicKey, organization),
@@ -2522,6 +2651,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ).toBe("unknown");
     expect(ports.start.mock.calls.length).toBe(starts + 1);
     expect(ports.probe).not.toHaveBeenCalled();
+    expect(ports.connections).not.toHaveBeenCalled();
   });
   it("persists personal fields by public key across state directories and keeps each Swarm's addresses and organization name", async () => {
     await updateAccountProfile(owner, {
@@ -2546,8 +2676,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       name: "Owner",
       description: "",
     });
-    const firstMembers = await swarmMembers(owner, url);
-    const secondMembers = await swarmMembers(owner, second);
+    const firstMembers = await swarmMembers(owner, url, true);
+    const secondMembers = await swarmMembers(owner, second, true);
     expect(firstMembers.members[0]).toMatchObject({
       name: "Owner",
       description: "",
@@ -2631,7 +2761,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     fail = undefined;
     await swarmHeader(owner, url, true);
-    expect((await swarmMembers(owner, url)).members[0]).toMatchObject({
+    expect((await swarmMembers(owner, url, true)).members[0]).toMatchObject({
       name: "Latest",
       description: "Across Swarms",
     });
@@ -2639,7 +2769,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       alias: "future",
       properties: { name: "Future organization", description: "" },
     });
-    expect((await swarmMembers(owner, future)).members[0]).toMatchObject({
+    expect((await swarmMembers(owner, future, true)).members[0]).toMatchObject({
       name: "Latest",
       description: "Across Swarms",
     });
@@ -2647,7 +2777,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       name: "New name",
       description: "Member description",
     });
-    expect((await swarmMembers(owner, url)).members[1]).toMatchObject({
+    expect((await swarmMembers(owner, url, true)).members[1]).toMatchObject({
       name: "New name",
       description: "Member description",
     });
@@ -2658,7 +2788,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     await approveMembership(owner, path);
     await swarmHeader(member, second, true);
-    expect((await swarmMembers(owner, second)).members[1]).toMatchObject({
+    expect((await swarmMembers(owner, second, true)).members[1]).toMatchObject({
       name: "New name",
       description: "Member description",
     });
@@ -3187,7 +3317,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       const pending = expect(
         port.block.get(value, { signal: controller.signal }),
       ).rejects.toThrow(
-        scenario === "epoch" ? "retry with --force" : "cached read cancelled",
+        scenario === "epoch" ? "retry with --refresh" : "cached read cancelled",
       );
       if (scenario === "cancel") {
         await requestSeen;

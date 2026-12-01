@@ -107,6 +107,7 @@ import {
   pivotLocalStatus,
   readNetworkingSnapshot,
   writeNetworkingSnapshot,
+  networkingAccount,
   type LocalObservations,
   type NetworkingSnapshot,
 } from "./swarm-observations.js";
@@ -534,18 +535,21 @@ async function localObservations(
   config: Organization,
 ) {
   try {
-    const identity = await contextIdentity(context);
-    const self = config.members.find(
-      (member) => member.publicKey === identity.publicKey,
-    );
-    if (!self) throw new HostError("Local account is not an approved member.");
+    const account =
+      context.identity?.publicKey ??
+      (await networkingAccount(context.stateDir, url));
+    const self = config.members.find((member) => member.publicKey === account);
+    if (!self || !account)
+      throw new HostError(
+        "No bound local daemon observations; run ipab daemon after normal membership activation.",
+      );
     const c = coordinates(url);
     return {
-      account: identity.publicKey,
+      account,
       local: await readNetworkingSnapshot(
         context.stateDir,
         url,
-        networkingBinding(url, identity.publicKey, config),
+        networkingBinding(url, account, config),
         nodeScope(c.service, config.scopeId),
         config.epoch,
         self.peerId,
@@ -572,36 +576,172 @@ function observationSummary(local: LocalObservations) {
     error: local.error,
   };
 }
+interface InspectionSnapshot {
+  v: 1;
+  configUrl: string;
+  updatedAt: number;
+  config: Organization;
+  directory: Awaited<ReturnType<typeof memberDirectory>>;
+  head: { root: string; cid: string };
+}
+function parseInspection(input: unknown, url: string): InspectionSnapshot {
+  const data = object(input, "Swarm inspection cache");
+  if (
+    Object.keys(data).sort().join() !==
+      "config,configUrl,directory,head,updatedAt,v" ||
+    data.v !== 1 ||
+    data.configUrl !== url ||
+    typeof data.updatedAt !== "number" ||
+    !Number.isSafeInteger(data.updatedAt) ||
+    data.updatedAt < 0 ||
+    data.updatedAt > 8_640_000_000_000_000 ||
+    !Array.isArray(data.directory) ||
+    data.directory.length > 256
+  )
+    throw new HostError(
+      "Invalid Swarm inspection cache; retry with --refresh.",
+    );
+  const config = parseOrganization(data.config, url);
+  if (
+    config.members.some(
+      (member) => !/^[A-Za-z0-9]{32,128}$/.test(member.peerId),
+    )
+  )
+    throw new HostError("Invalid cached member PeerID; use --refresh.");
+  if (data.directory.length !== config.members.length)
+    throw new HostError(
+      "Incomplete Swarm inspection directory; use --refresh.",
+    );
+  const directory = data.directory.map((input: unknown, index) => {
+    const entry = object(input, "cached directory entry");
+    const member = config.members[index]!;
+    if (
+      Object.keys(entry).sort().join() !== "member,profile" ||
+      JSON.stringify(entry.member) !== JSON.stringify(member)
+    )
+      throw new HostError("Cached member binding mismatch; use --refresh.");
+    return { member, profile: parseProfile(entry.profile, member.peerId) };
+  });
+  const head = object(data.head, "cached HEAD");
+  if (
+    Object.keys(head).sort().join() !== "cid,root" ||
+    typeof head.root !== "string" ||
+    typeof head.cid !== "string" ||
+    exactCid(head.root) !== head.root ||
+    exactCid(head.cid) !== head.cid
+  )
+    throw new HostError("Invalid cached HEAD; use --refresh.");
+  return {
+    v: 1,
+    configUrl: url,
+    updatedAt: data.updatedAt,
+    config,
+    directory,
+    head: { root: head.root, cid: head.cid },
+  };
+}
+async function inspection(context: SwarmContext, url: string, refresh = false) {
+  canonicalSwarmUrl(url);
+  const parent = join(context.stateDir, "swarm-inspections");
+  const name = `${createHash("sha256").update(url).digest("hex")}.json`;
+  let snapshot: InspectionSnapshot;
+  if (refresh) {
+    snapshot = await withPrivateLock(
+      await privateDirectory(context.stateDir, "swarm-inspections"),
+      async () => {
+        const { config, variable } = await fetchConfig(context, url);
+        const directory = await memberDirectory(context, url, config);
+        const c = coordinates(url);
+        const head = headValue(
+          await client(context, c.service).read(c.scopeId, config.headId),
+        );
+        const confirmed = await fetchConfig(context, url);
+        if (
+          variable.cid !== confirmed.variable.cid ||
+          JSON.stringify(config) !== JSON.stringify(confirmed.config)
+        )
+          throw new HostError(
+            "Swarm configuration changed during inspection; retry --refresh.",
+          );
+        // Inspection persists only public declarations, never approval envelopes.
+        const publicConfig = {
+          ...config,
+          members: config.members.map((member) => ({
+            ...member,
+            approval: null,
+          })),
+        };
+        const fresh = parseInspection(
+          {
+            v: 1,
+            configUrl: url,
+            updatedAt: Date.now(),
+            config: publicConfig,
+            directory: directory.map(({ profile }, index) => ({
+              member: publicConfig.members[index],
+              profile,
+            })),
+            head: { root: head.root, cid: head.cid },
+          },
+          url,
+        );
+        if (Buffer.byteLength(JSON.stringify(fresh)) > 2 * 1024 * 1024)
+          throw new HostError("Swarm inspection snapshot is oversized.");
+        await writePrivate(parent, name, fresh);
+        return fresh;
+      },
+    );
+  } else {
+    const saved = await readPrivate<unknown>(parent, name, [
+      { path: parent, directory: true },
+    ]);
+    if (saved === undefined)
+      throw new HostError(
+        "No cached Swarm inspection. Run ipab --swarm CONFIG_URL_OR_ALIAS swarm members --refresh (or swarm status --refresh).",
+      );
+    snapshot = parseInspection(saved, url);
+  }
+  const age = Date.now() - snapshot.updatedAt;
+  return {
+    ...snapshot,
+    cache: {
+      source: refresh ? ("network" as const) : ("cache" as const),
+      updatedAt: new Date(snapshot.updatedAt).toISOString(),
+      freshness:
+        age >= 0 && age < (context.cacheTtl ?? 300) * 1000
+          ? ("current" as const)
+          : ("stale" as const),
+    },
+  };
+}
 export async function swarmMembers(
   context: SwarmContext,
   url: string,
-  local = false,
+  refresh = false,
 ) {
-  const { config } = await fetchConfig(context, canonicalSwarmUrl(url));
-  const directory = await memberDirectory(context, url, config);
-  const observations = local
-    ? await localObservations(context, url, config)
-    : undefined;
+  const { config, directory, cache } = await inspection(context, url, refresh);
+  const observations = await localObservations(context, url, config);
   const members = directory.map(({ member, profile }) => ({
     publicKey: member.publicKey,
     role: member.publicKey === config.owner ? "owner" : "member",
     name: profile.name,
     description: profile.description ?? "",
     pivot: profile.pivot === true,
-    localStatus: observations
-      ? pivotLocalStatus(
-          profile.pivot === true,
-          member.publicKey === observations.account,
-          profile.addresses,
-          member.peerId,
-          observations.local,
-        )
-      : null,
+    localStatus: pivotLocalStatus(
+      profile.pivot === true,
+      member.publicKey === observations.account,
+      profile.addresses,
+      member.peerId,
+      observations.local,
+    ),
+    peerId: member.peerId,
+    updatedAt: profile.updatedAt,
   }));
   return {
     configUrl: url,
     members,
-    ...(observations ? { local: observationSummary(observations.local) } : {}),
+    cache,
+    local: observationSummary(observations.local),
   };
 }
 
@@ -609,22 +749,37 @@ export async function swarmNetworking(
   context: SwarmContext,
   url: string,
   config: Organization,
+  directory?: Awaited<ReturnType<typeof memberDirectory>>,
 ) {
-  const directory = await memberDirectory(context, url, config);
+  directory ??= (await inspection(context, url)).directory;
   const { account, local } = await localObservations(context, url, config);
-  let connections: Awaited<ReturnType<typeof nodeConnections>> = [];
-  let connectionError: string | null = null;
-  let observedAt: string | null = null;
-  try {
-    if (!context.node) throw new HostError("No active owned local node.");
-    connections = await nodeConnections(context.node);
-    observedAt = new Date().toISOString();
-  } catch (cause) {
-    connectionError = message(cause);
-  }
+  const saved = local.snapshot?.connections;
+  const observedAt =
+    saved?.observedAt == null ? null : new Date(saved.observedAt).toISOString();
+  const connectionError =
+    local.status !== "current"
+      ? (local.error ?? "Daemon observations are not current.")
+      : saved === undefined || saved.observedAt === null
+        ? "No daemon connection snapshot; run ipab daemon."
+        : saved.error;
+  const connections = saved?.peers ?? [];
+  const freshness =
+    connectionError || !saved?.observedAt
+      ? observedAt
+        ? ("stale" as const)
+        : ("unavailable" as const)
+      : Date.now() - saved.observedAt > 90_000
+        ? ("stale" as const)
+        : ("current" as const);
+  const currentConnections = freshness === "current";
   return {
     daemon: observationSummary(local),
-    connections: { observedAt, error: connectionError, peers: connections },
+    connections: {
+      observedAt,
+      error: connectionError,
+      peers: connections,
+      freshness,
+    },
     pivots: directory
       .filter(({ profile }) => profile.pivot === true)
       .map(({ member, profile }) => {
@@ -656,7 +811,7 @@ export async function swarmNetworking(
           "self" | "unknown" | "direct" | "relay" | "disconnected" =
           member.publicKey === account
             ? "self"
-            : connectionError
+            : !currentConnections
               ? "unknown"
               : actual.some((entry) => entry.transport === "direct")
                 ? "direct"
@@ -690,10 +845,33 @@ export async function swarmNetworking(
             status: connectionStatus,
             observedAt,
             error: connectionError,
+            freshness,
             addresses: actual.map((entry) => entry.address),
           },
         };
       }),
+  };
+}
+export async function inspectSwarmStatus(
+  context: SwarmContext,
+  url: string,
+  refresh = false,
+) {
+  const { config, directory, head, cache } = await inspection(
+    context,
+    url,
+    refresh,
+  );
+  return {
+    config,
+    head,
+    cache,
+    state: {
+      status: "unavailable" as const,
+      error:
+        "State content is not fetched or verified by inspection; use get ipab:/// to obtain the State Bundle.",
+    },
+    networking: await swarmNetworking(context, url, config, directory),
   };
 }
 
@@ -1295,6 +1473,7 @@ export async function swarmDaemon(
           selected: Set<string>;
           verifiedAt: number | null;
           error: string | null;
+          connections?: NetworkingSnapshot["connections"];
         }
       >();
       context.diagnostic?.(
@@ -1334,6 +1513,17 @@ export async function swarmDaemon(
               error: redact(value.error),
             }),
           ),
+          account: record.account,
+          connections: session.connections
+            ? {
+                ...session.connections,
+                error: redact(session.connections.error),
+              }
+            : {
+                observedAt: null,
+                error: "No connection snapshot collected.",
+                peers: [],
+              },
         };
         await writeNetworkingSnapshot(context.stateDir, url, snapshot);
       };
@@ -1396,6 +1586,7 @@ export async function swarmDaemon(
                   session.candidates.reconcile(new Map());
                   session.selected.clear();
                   session.verifiedAt = null;
+                  delete session.connections;
                   delete session.node;
                 }
                 session.record = record;
@@ -1478,6 +1669,20 @@ export async function swarmDaemon(
                 },
               );
               session.selected = new Set(desired.map(({ ID }) => ID));
+              try {
+                session.connections = {
+                  observedAt: Date.now(),
+                  error: null,
+                  peers: await nodeConnections(session.node, signal),
+                };
+              } catch (cause) {
+                signal.throwIfAborted();
+                session.connections = {
+                  observedAt: null,
+                  error: message(cause).slice(0, 2048),
+                  peers: [],
+                };
+              }
             } catch (cause) {
               if (signal.aborted) return;
               session.error = message(cause);
@@ -2357,7 +2562,7 @@ async function lazyPrivateSource(
         record.config!.headId !== basis.headId
       )
         throw new HostError(
-          "Swarm membership changed since this cached HEAD; retry with --force.",
+          "Swarm membership changed since this cached HEAD; retry with --refresh.",
         );
       return (await privateSource(scoped, record, signal)).source;
     };

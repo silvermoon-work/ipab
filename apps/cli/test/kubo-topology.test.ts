@@ -178,7 +178,72 @@ describe("private pivot topology", { tags: ["unit"] }, () => {
     expect(parse(["daemon", "--help"]).help).toBe(true);
     expect(help("daemon")).toContain("foreground");
     expect(parse(["swarm", "members", "--local"]).options.local).toBe(true);
-    expect(help("swarm members")).toContain("never activates");
+    expect(help("swarm members")).toContain(
+      "no HOME identity access, node activation or probes",
+    );
     expect(() => parse(["daemon", "extra"])).toThrow("Invalid arguments");
+  });
+
+  it.each([
+    ["get", "ipab:///notes/hello"],
+    ["open", "ipab:///notes/hello"],
+    ["search", "hello"],
+    ["templates", "list"],
+    ["templates", "show", "node"],
+    ["templates", "render", "node", "app"],
+    ["skills", "list"],
+    ["skills", "sync", "ipab"],
+    ["pin", "ipab:///notes/hello"],
+    ["swarm", "members"],
+    ["swarm", "status"],
+  ])("accepts refresh names and compatibility aliases on %j", (...command) => {
+    for (const flag of ["refresh", "no-refresh", "force", "no-force"]) {
+      expect(parse([...command, `--${flag}`]).options[flag]).toBe(true);
+    }
+    for (const positive of ["refresh", "force"])
+      for (const negative of ["no-refresh", "no-force"])
+        expect(() =>
+          parse([...command, `--${positive}`, `--${negative}`]),
+        ).toThrow("mutually exclusive");
+    expect(
+      help(
+        command
+          .slice(
+            0,
+            command[0] === "swarm" ||
+              command[0] === "templates" ||
+              command[0] === "skills"
+              ? 2
+              : 1,
+          )
+          .join(" "),
+      ),
+    ).toContain("--refresh");
+  });
+
+  it("preserves every refresh spelling in the opaque exec tail", () => {
+    for (const flag of ["--refresh", "--no-refresh", "--force", "--no-force"]) {
+      const parsed = parse([
+        "exec",
+        flag,
+        "APP",
+        "--refresh",
+        "--no-force",
+        "--help",
+      ]);
+      expect(parsed.options[flag.slice(2)]).toBe(true);
+      expect(parsed.positional).toEqual([
+        "APP",
+        "--refresh",
+        "--no-force",
+        "--help",
+      ]);
+      expect(parsed.help).toBe(false);
+    }
+    for (const positive of ["--refresh", "--force"])
+      for (const negative of ["--no-refresh", "--no-force"])
+        expect(() => parse(["exec", positive, negative, "APP"])).toThrow(
+          "mutually exclusive",
+        );
   });
 });

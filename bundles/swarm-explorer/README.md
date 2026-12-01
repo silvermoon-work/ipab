@@ -32,7 +32,11 @@ The State and any inspected content must be available to the selected Store or
 its content source. The Node application runs with your permissions; IPAB is not
 a sandbox. To use `open`, explicitly associate each desired exact State type
 with this App through the existing `register set TYPE_CID APP_CID` command in
-your chosen Swarm. Neither building nor running creates those associations.
+your chosen Swarm. Neither building nor running creates those associations. With
+a CLI supporting root references and those associations installed, use
+`ipab open ipab:///` for the selected Swarm or `ipab open ipab://ALIAS/` for an
+explicit Swarm. The empty Name resolves to its exact root State, not the
+publication, and cannot be overwritten by publishing a Name.
 
 Current-State checks require a v6 Config URL and host `readBlock` support.
 Verify the full URL, consent, then select **Check current State**. A different

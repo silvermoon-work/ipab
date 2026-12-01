@@ -748,7 +748,9 @@ export class State {
             (exactCid(pin.reference) !== pin.reference ||
               (pin.cid !== null && pin.cid !== pin.reference))) ||
           (pin.swarm !== null &&
-            (!pin.name || !pin.reference.startsWith("ipab://"))) ||
+            (!pin.reference.startsWith("ipab://") ||
+              (pin.name === "" &&
+                !/^ipab:\/\/[^/]+\/$/u.test(pin.reference)))) ||
           (pin.status === "ready" && (!pin.cid || !pin.targetCid))
         )
           throw new HostError(

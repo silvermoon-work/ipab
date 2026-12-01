@@ -468,6 +468,16 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     expect(parseNameReference("ipab:///apps/hello")).toEqual({
       name: "apps/hello",
     });
+    expect(parseNameReference("ipab:///")).toEqual({ name: "" });
+    expect(parseNameReference("ipab://Work/")).toEqual({
+      swarm: "Work",
+      name: "",
+    });
+    expect(parseNameReference(`ipab://${encodeURIComponent(url)}/`)).toEqual({
+      swarm: url,
+      name: "",
+    });
+    expect(() => formalName("")).toThrow();
     expect(
       parseNameReference(
         "bafyreid3qonq3i2rjekgz7mtarpu4zbfmgg4uhtcjtpijdgrrhdke5opzq",
@@ -478,6 +488,9 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       "ipab://work/a%2Fb",
       "ipab://work/../hello",
       "ipab://work/name?query",
+      "ipab://work//",
+      "ipab://work/%2F",
+      "ipab://work/apps/",
     ])
       expect(() => parseNameReference(invalid)).toThrow();
     for (const invalid of [

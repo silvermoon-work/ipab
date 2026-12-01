@@ -2549,6 +2549,52 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         await resolveReference(owner, reference, selected, (value) => value),
       ).toEqual({ cid: content, targetCid: content });
   });
+  it("binds empty URI Names to the selected snapshot State, never its publication or a user Name", async () => {
+    mockSkillRetention();
+    const initial = await swarmHeader(owner, url, true);
+    owner.state!.registerSwarm(url, "Work");
+    for (const [reference, selected] of [
+      ["ipab:///", url],
+      ["ipab://Work/", undefined],
+      [`ipab://${encodeURIComponent(url)}/`, undefined],
+    ] as const)
+      expect(
+        await resolveReference(
+          owner,
+          reference,
+          selected,
+          (value) => value,
+          false,
+          "local-first",
+        ),
+      ).toEqual({ cid: initial.stateCid, targetCid: initial.stateCid });
+    await expect(
+      resolveReference(owner, "ipab:///", undefined, (value) => value),
+    ).rejects.toThrow("Select");
+    expect(initial.stateCid).not.toBe(initial.head.root);
+    const content = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      {},
+    );
+    await expect(
+      publish(owner, content, { swarm: url, name: "" }),
+    ).rejects.toThrow();
+    await publish(owner, content, { swarm: url, name: "ipab", snapshot: true });
+    const next = await swarmHeader(owner, url, true);
+    expect(next.stateCid).not.toBe(initial.stateCid);
+    expect(
+      await resolveReference(
+        owner,
+        "ipab://Work/",
+        undefined,
+        (value) => value,
+        true,
+        "local-first",
+      ),
+    ).toEqual({ cid: next.stateCid, targetCid: next.stateCid });
+    expect(Object.hasOwn(next.snapshot.names, "")).toBe(false);
+  });
   it("reuses valid caches, refreshes a missing Name once, and diagnoses malformed HEAD/State reads", async () => {
     const first = await swarmHeader(owner, url),
       second = await swarmHeader(owner, url);

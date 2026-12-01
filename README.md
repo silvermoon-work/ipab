@@ -17,6 +17,26 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
+### rc.8 准备中（尚未发布）
+
+CLI／Bundle／Builder 拟发布 `0.1.0-rc.8`；Store 复用已发布的
+`0.1.0-rc.3`，Web App 复用 `0.1.0-rc.4`，最低 Node 仍为 22.20.0。
+Builder 随 Bundle 依赖更新，CAR 构建语义不变。新增内容包括：
+
+- 私网 Pivot 自声明、私有 DHT／中继候选和显式 `ipab daemon`，取代全员 Peering。
+- State v6 绑定 Config URL、共享 State 类型契约与只读 Swarm Explorer；
+  Explorer 保持 private Bundle App，不随 npm 发布自动登记或发布到 Swarm。
+- 根 `ipab:///` 引用读取／打开／跟随 pin 当前 State；
+  新建 Swarm 模板前缀为 `ipab/templates`，不改写既有 State 或 Names。
+- 本机 `swarm set/list/remove/use` 别名管理与成员授权分离，以及普通列表列对齐。
+
+**组网升级须协调全部成员客户端。** rc.7 及更旧客户端拒绝新增的 Profile `pivot`
+字段；即使普通节点写入 `pivot:false`，也会影响旧客户端读取成员资料。
+先在所有设备升级客户端，再启动新组网或 daemon；旧地址记录不自动成为 Pivot。
+已有身份、密钥、repo 和监听端口保留，启动期拓扑变化会受控重启对应 Kubo。
+新建 v6 State 不兼容旧客户端；旧 State／creation journal 保持原类型与字节，
+没有隐式升级。尚未完成准确发布提交的完整验证或 npm 发布，以下仍为已发布 rc.7：
+
 rc.7 统一要求 Node >=22.20.0（含普通 CLI 和 Skills），
 不改变历史 rc.6 的原有环境要求。
 
@@ -105,7 +125,8 @@ ipab daemon --swarm work
 探测候选、刷新成员资料、冷却失败地址并重试；Ctrl-C 释放管理锁，Kubo 保持运行。
 Pivot 公布接口 IPv4 快照（包括公网 IPv4）及手动地址提示，不保证这些地址可达。
 Kubo 0.43.2 的受限 circuit-v2 连接不能保证 Bitswap 内容流可用：
-内容仍需直接可达或成功打洞升级。此实现不宣称跨 NAT／纯中继内容传输已获实网验证，
+内容仍需直接可达或成功打洞升级。已完成一次用户确认的多设备新内容获取试验，
+但未取得该次实际传输路径证据，不宣称跨 NAT 打洞／纯中继内容传输已获实网验证，
 也不提供公共中继、内容托管或内容加密。详见 [网络说明](docs/onboarding.md)。
 完整流程和限制见 [Onboarding](docs/onboarding.md)。
 当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐

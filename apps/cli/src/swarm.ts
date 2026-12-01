@@ -2386,15 +2386,6 @@ async function lazyPrivateSource(
     await pending?.catch(() => {});
   };
 }
-export async function addSwarm(
-  context: SwarmContext,
-  url: string,
-  alias?: string,
-): Promise<void> {
-  canonicalSwarmUrl(url);
-  await readyMembership(context, url);
-  withState(context, (state) => state.registerSwarm(url, alias));
-}
 interface Creation {
   stateVersion?: 6;
   configReservationCid?: string;
@@ -2707,7 +2698,6 @@ export async function requestMembership(
   context: SwarmContext,
   url: string,
   options: {
-    alias?: string;
     output?: string;
   },
 ): Promise<{
@@ -2726,10 +2716,6 @@ export async function requestMembership(
   const personal = await ensureAccountProfile(context);
   const dir = await directory(context);
   await withPrivateLock(dir, async () => {
-    if (options.alias !== undefined)
-      withState(context, (state) => {
-        state.checkSwarmAlias(options.alias!, url);
-      });
     const existing = await readPrivate<LocalMembership>(dir, localName(url));
     if (existing) {
       if (
@@ -2741,7 +2727,6 @@ export async function requestMembership(
         );
       if (!existing.request)
         throw new HostError("This identity is already the Owner.");
-      withState(context, (state) => state.registerSwarm(url, options.alias));
       return;
     }
     const node = await prepareNode(
@@ -2781,7 +2766,6 @@ export async function requestMembership(
       encryption,
       request,
     });
-    withState(context, (state) => state.registerSwarm(url, options.alias));
   });
   const file =
     options.output === undefined ? undefined : resolve(options.output);

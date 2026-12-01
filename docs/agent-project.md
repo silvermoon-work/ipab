@@ -2,6 +2,14 @@
 
 ## Scope
 
+本机 Swarm 命名使用 `swarm set ALIAS CONFIG_URL [--yes]`，纯本机、
+不检查身份或成员审批。相同映射幂等，每 URL 保留一个 alias；重定向已有 alias
+须确认／--yes，并在事务内核对确认前目标。旧 URL 保留无 alias 登记，凭据、
+缓存及保存的默认 URL 不变；首次登记仅在默认缺失时设置默认值。
+`swarm request URL_OR_ALIAS [--output FILE]` 不再登记目标或修改 alias／默认值；
+可直接 URL 申请，重复申请重导出同一 Request。旧 add 和 request --alias
+只返回迁移指引。swarm create 的自动登记和可选 --alias 保持不变。
+
 2026-12-01 State v6 取代新建 v5：必填 configUrl 是 canonical HTTPS（或 HTTP
 loopback）
 `/v1/{scopeId}/{configId}` 稳定 Config Variable URL，不是 HEAD。

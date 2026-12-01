@@ -40,7 +40,6 @@ import { State } from "../src/state.js";
 import { encryptionIdentity, sealApproval } from "../src/swarm-envelope.js";
 import { getBundle } from "../src/get.js";
 import {
-  addSwarm,
   approveMembership,
   createSwarm,
   swarmDaemon,
@@ -444,9 +443,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   async function request() {
     const path = join(root, "request.json");
     await updateAccountProfile(member, { name: "Member" });
+    member.state!.registerSwarm(url, "work");
     await requestMembership(member, url, {
       output: path,
-      alias: "work",
     });
     return path;
   }
@@ -523,7 +522,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const activate = async () => {
       const fresh = { ...owner };
       delete fresh.node;
-      await addSwarm(fresh, url);
+      await swarmHeader(fresh, url, true);
     };
     await activate();
     expect(profile().addresses).toEqual([]);
@@ -560,7 +559,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const activate = async () => {
       const fresh = { ...member };
       delete fresh.node;
-      await addSwarm(fresh, url);
+      await swarmHeader(fresh, url, true);
     };
     await activate();
     expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([]);
@@ -2094,7 +2093,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     },
   );
   it("returns a verifiable Request without exporting a file and preserves its exact bytes on retry", async () => {
-    const first = await requestMembership(member, url, { alias: "work" });
+    const first = await requestMembership(member, url, {});
+    expect(member.state!.swarms()).toEqual([]);
     expect(first.file).toBeUndefined();
     const original = JSON.stringify(first.request);
     const bytes = Buffer.from(`\uFEFF${original}`);
@@ -2111,6 +2111,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(again.requestId).toBe(first.requestId);
     expect(again.ownerFingerprint).toBe(first.ownerFingerprint);
     expect(JSON.stringify(again.request)).toBe(original);
+    expect(member.state!.swarms()).toEqual([]);
     await approveMembership(owner, verified);
     expect(config().value).toHaveProperty("members");
   });
@@ -2194,7 +2195,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ).rejects.toThrow("no Request");
   });
   it(
-    "keeps alias conflicts local and preserves membership after explicit removal and retry",
+    "keeps requests independent of local aliases and preserves membership when an alias is retargeted",
     { tags: ["release-e2e"] },
     async () => {
       const { State: Registry } =
@@ -2208,31 +2209,16 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         expect(membership.secret).toHaveProperty("certificate");
         const oldConfig = structuredClone(config());
         const other = await createSwarm(owner, { alias: "other" });
-        const options = {
-          alias: "work",
-        };
-        const reads = vi.fn(member.fetch);
-        member.fetch = reads;
-        const conflict = requestMembership(member, other, options);
-        await expect(conflict).rejects.toThrow(url);
-        await expect(conflict).rejects.toThrow("different --alias");
-        await expect(conflict).rejects.toThrow("ipab swarm remove work");
+        await requestMembership(member, other, {});
         expect(registry.swarms()).toEqual([{ cid: url, alias: "work" }]);
         expect(registry.config()["swarm.default"]).toBe(url);
-        expect(
-          reads.mock.calls.map(([input]) => new Request(input).url),
-        ).not.toContain(url);
-
         const output = join(root, "repeat.json");
-        await requestMembership(member, url, { ...options, output });
+        await requestMembership(member, url, { output });
         expect(await readFile(output, "utf8")).toBe(originalRequest);
-        await requestMembership(member, other, { ...options, alias: "second" });
-        expect(registry.resolveSwarm("second")).toBe(other);
-        expect(registry.resolveSwarm("work")).toBe(url);
-        registry.removeSwarm("work");
-        expect(registry.config()["swarm.default"]).toBeUndefined();
-        await requestMembership(member, other, options);
+        registry.setSwarm("work", other, url);
+        await requestMembership(member, other, {});
         expect(registry.resolveSwarm("work")).toBe(other);
+        expect(registry.config()["swarm.default"]).toBe(url);
         expect(await saved(member)).toEqual(membership);
         expect(config()).toEqual(oldConfig);
       } finally {
@@ -2666,8 +2652,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       description: "Member description",
     });
     const path = join(root, "future-member-request.json");
+    member.state!.registerSwarm(second, "second");
     await requestMembership(member, second, {
-      alias: "second",
       output: path,
     });
     await approveMembership(owner, path);
@@ -3487,9 +3473,7 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     await expect(createSwarm(owner, { resume: "invalid" })).rejects.toThrow(
       "resume",
     );
-    await expect(addSwarm(member, url, "work")).rejects.toThrow(
-      "No local Request",
-    );
+    await expect(swarmHeader(member, url)).rejects.toThrow("No local Request");
   });
   it("blocks normal Owner changes while a switch is incomplete and validates its closure before retirement", async () => {
     const record = {

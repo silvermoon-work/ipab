@@ -227,6 +227,10 @@ Open 固定将内容 CID 作为唯一参数。旧关联 argv／`-- TEMPLATE...` 
 
 - 全局 `--state-dir PATH`、`--store-gateway URL`、`--json` 必须在子命令之前。
   `--json` 适用于管理／开发命令的结果元数据，不能包装 exec/open 的应用 stdout。
+- 多列列表（包括 `swarm list`、`search`、pin、关联、模板、Skills、成员和配置）
+  的普通输出按终端显示宽度对齐，支持中文和 emoji，保留完整 URL／CID。
+  `swarm list` 保留当前项的 `*`，`search` 保留每项的获取命令；
+  自动化请使用 `--json`，其结果结构不受对齐影响。
 - `exec APP` 后的所有参数原样传入，包括 `--help`、`--json` 和 `--`。
   `exec --help` 是宿主帮助；`exec APP --help` 是应用参数。
   可用 `exec --log APP [APP_ARGS...]` 或 `open --log CONTENT` 按次记录

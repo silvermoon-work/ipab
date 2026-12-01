@@ -1,9 +1,9 @@
 # Swarm State Bundle, templates, skills and registry
 
 Swarm Names are the only mutable naming authority. Names are flat paths: `ipab`
-and `ipab/template/node` coexist; neither is a directory lookup. New Swarms have
-no bootstrap Name: their State CID is an ordinary UnixFS Content Bundle that
-ordinary Bundle inspection/export tooling can open. Its typed JSON entry
+and `ipab/templates/node` coexist; neither is a directory lookup. New Swarms
+have no bootstrap Name: their State CID is an ordinary UnixFS Content Bundle
+that ordinary Bundle inspection/export tooling can open. Its typed JSON entry
 contains configuration and the complete Names mapping together. A user Name
 `ipab`, even when it points to a legacy Meta Bundle, never overrides this
 configuration. There is no recursive Meta lookup, external prefix URI or
@@ -31,7 +31,7 @@ schema:
 ```
 
 The entry is
-`{ "v": 5, "templatePath": "ipab/template", "registryPath": "ipab/registry", "skillPath": "ipab/skills", "names": { "NAME": "EXACT_CANONICAL_CID" } }`.
+`{ "v": 5, "templatePath": "ipab/templates", "registryPath": "ipab/registry", "skillPath": "ipab/skills", "names": { "NAME": "EXACT_CANONICAL_CID" } }`.
 Names remain flat and authoritative; configuration is not duplicated in a
 special Name. Every Names write preserves the root configuration and its known
 exact type. The earlier exact v5 type omitted skillPath; readers support both,
@@ -70,7 +70,7 @@ The JSON entry initially contains:
 
 ```json
 {
-  "templatePath": "ipab/template",
+  "templatePath": "ipab/templates",
   "registryPath": "ipab/registry",
   "skillPath": "ipab/skills"
 }
@@ -86,7 +86,7 @@ constants; the paths are data, not additional local settings.
 
 New Swarms have root configuration, ordinary `ipab/skills/ipab`, and all four
 repository project-template Bundles in their **first HEAD**: `node`, `web-app`,
-`check`, `bundle-viewer`, under `ipab/template/`. Complete content is retained
+`check`, `bundle-viewer`, under `ipab/templates/`. Complete content is retained
 and provided before creation reports success. The protected creation journal
 saves the exact initial CAR and root before remote HEAD allocation; resume
 restores those bytes, not the currently installed CLI's resources. Existing
@@ -94,6 +94,10 @@ creation operation IDs retain their idempotency; an old unseeded HEAD cannot be
 reported as a successful newly seeded creation. There are five ordinary Names,
 no bootstrap Meta Name. Existing creation journals replay their exact saved
 CAR/root unchanged, including older root types and seeds.
+
+The plural `ipab/templates` prefix is the default for new Swarms only. Existing
+State/Meta configuration and saved creation seeds keep their chosen prefix,
+including the earlier `ipab/template`; upgrades never rename existing Names.
 
 `templates render TEMPLATE NAME [DIR]` requires an explicit template; `node`
 resolves the selected Swarm's Meta and `${templatePath}/node` from one verified

@@ -1905,7 +1905,7 @@ export async function createSwarm(
           const template = await seedTemplateSource(selector);
           for (const [cid, data] of template.blocks)
             await context.store.put(CID.parse(cid), data);
-          names[`ipab/template/${selector}`] = CID.parse(template.cid);
+          names[`ipab/templates/${selector}`] = CID.parse(template.cid);
         }
         const skill = await seedSkillSource();
         for (const [cid, data] of skill.blocks)
@@ -1916,7 +1916,7 @@ export async function createSwarm(
           await writeStateBundle(
             context.store,
             {
-              templatePath: "ipab/template",
+              templatePath: "ipab/templates",
               registryPath: "ipab/registry",
               skillPath: "ipab/skills",
             },

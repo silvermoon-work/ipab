@@ -131,9 +131,10 @@ Response 文件或 Join 步骤。Request 可原样重导出，无自动到期。
 ipab swarm create --name Team --alias work
 ipab --swarm work swarm status
 # 在成员设备上：
-ipab swarm request <config-url> --alias work > request.json
+ipab swarm set work <config-url>
+ipab swarm request work > request.json
 # 默认 stdout 输出完整签名 Request JSON；也可直接指定文件：
-ipab swarm request <config-url> --alias work --output request.json
+ipab swarm request work --output request.json
 # 核对输出的 Owner 指纹后，手工将 request.json 发给 Owner。
 # Owner 核对身份后：
 ipab swarm approve request.json --yes
@@ -167,6 +168,16 @@ ipab get ipab:///apps/hello
 [获取 Bundle](docs/reference.md#获取-bundle-与命令组合)。
 `swarm use` 不需要设置环境变量；`swarm remove work` 只移除本机登记，
 不删除证书、内容或远程成员资格。
+`ipab swarm set work CONFIG_URL` 仅保存本机登记与短名；无需联网、本机身份
+或成员审批，不会申请或授予成员资格。同一映射重复设置无副作用；每个 URL
+保留一个 alias，设置新 alias 会替换该 URL 的旧 alias。将已有 alias 改指向
+另一个 URL 时须交互确认或显式 `--yes`；旧 URL 仍登记、仅失去该 alias，
+已有凭据、缓存和默认 URL 不变。
+实际需要成员授权的操作仍检查权限。首次登记仅在没有默认 Swarm 时设为默认值。
+`ipab swarm request work` 只生成并保存申请，不修改本机登记、alias 或默认值；
+也可直接使用 `ipab swarm request CONFIG_URL`，无需先设置 alias。未登记的
+目标后续须使用显式配置 URL；需要本机列表／默认选择时另行 `swarm set`。
+旧 `swarm add` 和 `swarm request --alias` 已移除，错误提示给出新命令。
 `swarm update` 只有 Owner 可修改公开组织名称和描述；成员只能改自己的资料。
 `ipab profile`
 查看账号唯一的个人姓名和描述，`ipab profile --name NAME --description TEXT`

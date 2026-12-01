@@ -428,6 +428,11 @@ Node App 的旧 `ipab.resolvePin` 和对应 IPC 操作已移除；按准确 CID 
 共享引用使用现有 `inspectBundle`。Viewer 单参数只接受目录或准确 CID，
 不会通过本机别名解析；目录仍优先，CID 内容不自动更新。
 
+`ipab.readBlock(cid, { signal, maxBytes })` 读取准确 canonical CID 的原始
+block，不解析 Bundle、不执行内容或建立 pin。默认和最大返回值均为 65536
+字节；调用者可指定更小的正整数上限，超限或取消明确失败。Swarm Explorer
+用它校验公开 HEAD 引用的 publication，再通过 `inspectBundle` 读取 State。
+
 `templates render TEMPLATE NAME [DIR]` 通过通用 Template
 Bundle 创建任意项目或内容，必须显式选择模板；
 项目 `pnpm run build` 负责编译和打包；通用 `ipab build` 本身不编译。

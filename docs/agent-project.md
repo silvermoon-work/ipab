@@ -2,6 +2,21 @@
 
 ## Scope
 
+2026-12-01 State v6 取代新建 v5：必填 configUrl 是 canonical HTTPS（或 HTTP
+loopback）
+`/v1/{scopeId}/{configId}` 稳定 Config Variable URL，不是 HEAD。
+共享浏览器契约位于 `@ipab/bundle/swarm-state`，提供新 v6、previous v5
+（含 skillPath）、legacy v5（无 skillPath）的准确类型／Schema 和语义 parser；
+`/swarm-state/contract` 提供无 top-level await 的同一 parser／类型描述。
+普通写入、CAS 重试与 Owner rotation 保留根 configUrl，带 Swarm 上下文时拒绝
+跨域错配；旧准确类型和 creation journals 不隐式升级。
+新 journal 先以明确的 `ipab-config-reservation` 普通 Variable 预约 Config ID，
+持久保存其准确 value CID；随后组装含最终 URL 的准确 seed CAR/root 并在 HEAD
+分配前持久保存。首个 HEAD 直接指向最终 seed，无临时 HEAD／部分有效 Config。
+依赖记录齐备后，以准确 reservation CID CAS 最后发布完整 Config；中断读明确为
+initializing，最终应答丢失按准确已提交 Config CID 恢复，其他变更明确失败。
+此约定不扩展 Worker API；旧 journals 保持原分配顺序和 seed 原字节。
+
 `register list` 只读当前或单个显式选择的 Swarm，命令前后累计重复
 `--swarm` 均为语法错误，不去重后批量查询。普通输出包含本机别名、配置 URL、
 关联数量及 TYPE CID／APP CID，空列表提示 register set；JSON 形状不变。

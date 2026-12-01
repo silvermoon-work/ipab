@@ -447,6 +447,11 @@ ipab --help
 - [Markdown Reader](bundles/markdown-reader)：用本地 Web App 只读查看 Issues、
   Work Items 和其他 Markdown
   Bundle，支持 IPAB/IPFS 链接、Bundle 内相对路径与历史导航。
+- [Swarm Explorer](bundles/swarm-explorer)：只读浏览 State Bundle 中的 Names、
+  模板、Registry 与 Skills；通过快照记录的 Config
+  Variable 地址显式检查当前状态。
+  快照中的地址不是身份或写权限证明，检查失败不代表已是当前版本。
+  具体范围、协议和后续写操作见[需求与设计](docs/swarm-explorer.md)。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；

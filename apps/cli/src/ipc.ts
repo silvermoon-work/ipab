@@ -171,6 +171,25 @@ export class ContextServer {
   ): Promise<unknown> {
     signal.throwIfAborted();
     if (operation === "identity") return this.appCid;
+    if (operation === "readBlock") {
+      const data = object(args, "block read request");
+      if (
+        typeof data.cid !== "string" ||
+        typeof data.maxBytes !== "number" ||
+        !Number.isSafeInteger(data.maxBytes) ||
+        data.maxBytes < 1 ||
+        data.maxBytes > 65536
+      )
+        throw new HostError("Block read limit must be 1..65536 bytes.");
+      const cid = CID.parse(data.cid);
+      if (cid.toV1().toString() !== data.cid)
+        throw new HostError("Block reads require an exact canonical CID.");
+      const bytes = await this.store.block.get(data.cid, { signal });
+      signal.throwIfAborted();
+      if (bytes.byteLength > data.maxBytes)
+        throw new HostError("Block exceeds the requested read limit.");
+      return bytes;
+    }
     if (operation === "deriveBundle") {
       const data = object(args, "Bundle derivation request");
       if (typeof data.inputCid !== "string")

@@ -20,6 +20,10 @@ Web App 已发布 `0.1.0-rc.4`。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
 Markdown Reader 也是 private App；构建只生成 CAR，运行需要当前 CLI 的
 `context.inspectBundle`。它不自动注册、发布或执行链接目标。
+Swarm Explorer 同样为 private Bundle
+App，使用共享 State 类型契约，只读浏览快照；
+构建不导入设备 Store、不注册关联或发布到 Swarm。当前状态查询由用户显式触发，
+不因打开 Bundle 自动访问其声明的 Config Variable 地址。
 private `@ipab/variables-worker` 是 Scope / Variable 服务（Cloudflare Worker），
 不属于 npm 交付项；CLI 已接入其授权与共享 Name/HEAD 同步。
 portable Scope 协议在 Bundle 包复用；创建 Scope 使用受保护、origin-bound API
@@ -131,7 +135,7 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
 - 新建成员按交付方式分类，不仅按是否可执行或是否 private 分类：
   - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
     用于显式发布到 Swarm；包括 App、Worker 和其他 Bundle 产物。
-    当前成员为 cf-tools、check-viewer、markdown-reader、open-note、
+    当前成员为 cf-tools、check-viewer、markdown-reader、open-note、swarm-explorer、
     variables-worker。构建不得自动导入设备 Store、发布到 Swarm 或 npm。
   - `packages/`：可复用代码库、SDK 和开发工具，无论是否 private。
     被 Bundle 引用、使用 esbuild 编译 JS 或名称含 bundle 都不是迁入

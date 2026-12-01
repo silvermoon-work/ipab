@@ -1,0 +1,96 @@
+import { parseSwarmState } from "@ipab/bundle/swarm-state/contract";
+
+export type State = ReturnType<typeof parseSwarmState>;
+export interface Snapshot {
+  cid: string;
+  state: State;
+  canInspect: boolean;
+  canCheck: boolean;
+}
+export const categories = [
+  "All",
+  "Content",
+  "Templates",
+  "Apps registry",
+  "Skills",
+] as const;
+export type Category = (typeof categories)[number];
+
+export function categoryFor(name: string, state: State): Category {
+  const prefixes: [string | undefined, Category][] = [
+    [state.templatePath, "Templates"],
+    [state.registryPath, "Apps registry"],
+    [state.skillPath, "Skills"],
+  ];
+  // Longest prefix wins; equal prefixes keep Templates, registry, Skills order.
+  const matches = prefixes
+    .filter(
+      (item): item is [string, Category] =>
+        item[0] !== undefined &&
+        (name === item[0] || name.startsWith(`${item[0]}/`)),
+    )
+    .sort((a, b) => b[0].length - a[0].length);
+  return matches[0]?.[1] ?? "Content";
+}
+
+export function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Expected an object");
+  return value as Record<string, unknown>;
+}
+export function text(value: unknown, maximum = 4096): string {
+  if (typeof value !== "string" || value.length > maximum)
+    throw new Error("Invalid text response");
+  return value;
+}
+export function parseSnapshot(value: unknown): Snapshot {
+  const data = record(value);
+  if (
+    typeof data.canInspect !== "boolean" ||
+    typeof data.canCheck !== "boolean"
+  )
+    throw new Error("Invalid Explorer capabilities");
+  return {
+    cid: text(data.cid, 256),
+    state: parseSwarmState(data.state),
+    canInspect: data.canInspect,
+    canCheck: data.canCheck,
+  };
+}
+export type Inspection = {
+  targetCid: string;
+  cid: string;
+  title: string;
+  contentType: string;
+  schemaCid: string;
+  entry: string;
+};
+export function parseInspection(value: unknown): Inspection {
+  const data = record(value);
+  return {
+    targetCid: text(data.targetCid, 256),
+    cid: text(data.cid, 256),
+    title: text(data.title),
+    contentType: text(data.contentType),
+    schemaCid: text(data.schemaCid, 256),
+    entry: text(data.entry),
+  };
+}
+export type Current = {
+  stateCid: string;
+  publicationCid: string;
+  owner: string;
+};
+export function parseCurrent(value: unknown): Current {
+  const data = record(value);
+  return {
+    stateCid: text(data.stateCid, 256),
+    publicationCid: text(data.publicationCid, 256),
+    owner: text(data.owner, 256),
+  };
+}
+export interface Actions {
+  inspect: (name: string, signal: AbortSignal) => Promise<Inspection>;
+  check: (signal: AbortSignal) => Promise<Current>;
+  view: (cid: string, signal: AbortSignal) => Promise<Snapshot>;
+}

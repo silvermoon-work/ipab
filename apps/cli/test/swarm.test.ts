@@ -39,7 +39,11 @@ import {
 import { peerId, validateAddress } from "../src/kubo.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { contentCar } from "../src/content-provider.js";
-import { legacySwarmStateType, swarmStateType } from "../src/swarm-meta.js";
+import {
+  legacySwarmStateType,
+  previousSwarmStateType,
+  swarmStateType,
+} from "../src/swarm-meta.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
   it("validates saved membership identity, encryption and signed Request bindings before diagnostic use", async () => {
@@ -232,11 +236,17 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
-  it.each([legacySwarmStateType, swarmStateType])(
+  it.each([legacySwarmStateType, previousSwarmStateType, swarmStateType])(
     "captures weak Artifact payload/history and App source links from every frozen publication for known State type %#",
     async (stateType) => {
       const skillConfiguration =
-        stateType === swarmStateType ? { skillPath: "skills" } : {};
+        stateType === legacySwarmStateType ? {} : { skillPath: "skills" };
+      const configUrl =
+        stateType === swarmStateType
+          ? "https://scope.example/v1/0123456789abcdef/fedcba9876543210"
+          : undefined;
+      const origin = configUrl === undefined ? {} : { configUrl };
+      const version = configUrl === undefined ? 5 : 6;
       const sender = IpfsStore.fromClient({
         block: { get: () => Promise.reject(new Error("missing")) },
       });
@@ -297,6 +307,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
               names: { old: CID.parse(historic) },
               stateBundle: {
                 cid: "",
+                ...origin,
                 meta: {
                   templatePath: "templates",
                   registryPath: "registry",
@@ -314,6 +325,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
               names: { app: CID.parse(latest) },
               stateBundle: {
                 cid: "",
+                ...origin,
                 meta: {
                   templatePath: "templates",
                   registryPath: "registry",
@@ -359,7 +371,8 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         expect(
           await typedJson(receiver, restored.stateBundle!.cid, stateType),
         ).toEqual({
-          v: 5,
+          v: version,
+          ...origin,
           templatePath: "templates",
           registryPath: "registry",
           ...skillConfiguration,
@@ -370,7 +383,8 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
           names: { ...restored.names, ipab: CID.parse(source) },
         });
         expect(await typedJson(receiver, updated, stateType)).toMatchObject({
-          v: 5,
+          v: version,
+          ...origin,
           templatePath: "templates",
           registryPath: "registry",
           ...skillConfiguration,
@@ -382,6 +396,19 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         );
         const next = await readSnapshot(receiver, nextRoot);
         expect(next.stateBundle!.meta).toEqual(restored.stateBundle!.meta);
+        expect(next.stateBundle!.configUrl).toBe(configUrl);
+        if (configUrl !== undefined) {
+          const other = configUrl.replace(
+            "fedcba9876543210",
+            "1111111111111111",
+          );
+          await expect(readSnapshot(receiver, nextRoot, other)).rejects.toThrow(
+            "does not match",
+          );
+          await expect(writeSnapshot(receiver, next, other)).rejects.toThrow(
+            "does not match",
+          );
+        }
         for (const entry of [
           {
             v: 5,
@@ -398,6 +425,8 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         ]) {
           const invalid = await jsonBundle(receiver, stateType, {
             ...entry,
+            v: version,
+            ...origin,
             ...skillConfiguration,
           });
           const invalidRoot = await put({ v: 1, state: CID.parse(invalid) });

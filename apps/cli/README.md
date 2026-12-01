@@ -3,7 +3,7 @@
 Node subprocess App host for IPAB (InterPlanetary Artifact Bundle). **Not a
 sandbox**: only execute Apps you trust.
 
-`0.1.0-rc.8` is being prepared, not published. It adds private Pivot networking
+`0.1.0-rc.8` is published on the `rc` channel. It adds private Pivot networking
 and a foreground coordinator, State v6/root-State references, local Swarm alias
 management and aligned human-readable lists. Upgrade every Swarm client before
 activating the new networking: rc.7 rejects the new Profile `pivot` field,

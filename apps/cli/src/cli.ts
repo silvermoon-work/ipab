@@ -12,6 +12,7 @@ import {
   publicUrl,
   stateLocation,
   storeConfiguration,
+  swarmUrl,
   visibleConfig,
   type GlobalOptions,
 } from "./config.js";
@@ -29,6 +30,7 @@ import { validatedBundle } from "./space.js";
 import {
   createAssociation,
   exactCid,
+  swarmAlias,
   State,
   type Association,
   type RunRecord,
@@ -46,6 +48,7 @@ import { doctorDevice, doctorText } from "./doctor.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import {
   createSwarm,
+  swarmDaemon,
   requestMembership,
   approveMembership,
   exportRequest,
@@ -55,12 +58,12 @@ import {
   accountProfile,
   updateAccountProfile,
   swarmMembers,
+  swarmNetworking,
   verifiedRequest,
   verifiedRequestStream,
   membershipRequestSummary,
   swarmHeader,
   sharedSwarmStatus,
-  addSwarm,
   updateSwarm,
   searchNames,
   formatNameReference,
@@ -155,22 +158,23 @@ export const processIO: IO = {
   },
 };
 const commands: Record<string, string> = {
+  daemon: "daemon [--swarm URL_OR_ALIAS]",
   "skills list": "skills list [--force | --no-force]",
   "skills sync":
     "skills sync [NAMES...] [--agent AGENT]... [--dry-run] [--yes] [--force | --no-force]",
   doctor: "doctor [--fix [--yes]]",
   profile: "profile [--name NAME] [--description TEXT]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
-  "swarm request": "swarm request CONFIG_URL [--output FILE] [--alias ALIAS]",
+  "swarm request": "swarm request URL_OR_ALIAS [--output FILE]",
   "swarm export": "swarm export --output FILE",
   "swarm approve": "swarm approve REQUEST_FILE [--again] --yes",
   "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
   "swarm resume": "swarm resume",
   "swarm profile": "swarm profile --address MULTIADDR",
   "swarm status": "swarm status [--local]",
-  "swarm members": "swarm members",
+  "swarm members": "swarm members [--local]",
   "swarm list": "swarm list",
-  "swarm add": "swarm add CONFIG_URL [--alias ALIAS]",
+  "swarm set": "swarm set ALIAS CONFIG_URL [--yes]",
   "swarm use": "swarm use URL_OR_ALIAS",
   "swarm remove": "swarm remove URL_OR_ALIAS",
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
@@ -228,6 +232,16 @@ const commandHelp: Record<
     notes?: string[];
   }
 > = {
+  daemon: {
+    summary: "Manage existing private Swarm nodes in the foreground",
+    examples: ["ipab daemon", "ipab daemon --swarm work"],
+    notes: [
+      "Manages all registered Swarms independently, or only the explicitly selected --swarm; ignores the saved default.",
+      "Probes pivot candidates, refreshes approved profiles and retries with cooldown. Diagnostics go to stderr.",
+      "Ctrl-C / TERM drains operations and releases the device/state-dir lock; Kubo stays running. Run under your own supervisor if desired.",
+      "Role and relay candidate changes restart only the verified managed Kubo node.",
+    ],
+  },
   "templates list": {
     summary: "List templates under the selected Swarm Meta templatePath",
     options: [
@@ -380,11 +394,10 @@ const commandHelp: Record<
   "swarm request": {
     summary: "Save and export a signed self-contained membership Request",
     examples: [
-      "ipab swarm request CONFIG_URL --alias work",
-      "ipab swarm request CONFIG_URL --output request.json --alias work",
+      "ipab swarm request work",
+      "ipab swarm request CONFIG_URL --output request.json",
     ],
     options: [
-      "--alias ALIAS  Pre-register the target for lazy onboarding.",
       "--output FILE  Export to a new file instead of stdout; never overwrites.",
     ],
     notes: [
@@ -394,7 +407,7 @@ const commandHelp: Record<
       "Retries export the exact saved Request without expiry or a new PeerID.",
       "No Invite, Response file, password or Join. Next normal use fetches and decrypts the approved package.",
       "Set your account-wide personal name with ipab profile --name NAME before requesting membership.",
-      "If the alias is taken, choose another to keep both Swarms. If you mean to replace only the local registration, run ipab swarm remove ALIAS and retry.",
+      "Accepts a local alias or a configuration URL. Never changes local registrations, aliases or the saved default; use ipab swarm set ALIAS CONFIG_URL separately.",
     ],
   },
   "swarm approve": {
@@ -438,9 +451,16 @@ const commandHelp: Record<
   },
   "swarm members": {
     summary: "List every public member, including the Owner",
-    examples: ["ipab --swarm work swarm members", "ipab --json swarm members"],
+    options: [
+      "--local  Refine the PIVOT column using existing local daemon observations; never activates a node.",
+    ],
+    examples: [
+      "ipab --swarm work swarm members",
+      "ipab --json swarm members --local",
+    ],
     notes: [
-      "Public HTTP reads only; no local membership, identity creation or node activation. Failed reads fail the command, never omit members.",
+      "Default: public HTTP reads only; no local identity access or node activation. Failed public reads fail the command, never omit members.",
+      "PIVOT: candidate or - by default; --local adds selected, cooldown, unknown and self. Selected means applied Bootstrap/StaticRelays configuration, not connectivity.",
     ],
   },
   "swarm status": {
@@ -456,6 +476,8 @@ const commandHelp: Record<
     notes: [
       "Always read public configuration, Scope and HEAD, and verify the State. Local content needs no HOME identity or node activation.",
       "Missing local content may require the registered Swarm's private source. --local preserves the full local diagnostic and header-cache update.",
+      "--local also shows daemon freshness, Pivot selection, last probes/cooldown and separate current direct/relay connections. Observation is read-only: no extra probes or topology changes.",
+      "Local connectivity is not global availability; a relay connection does not guarantee content transfer.",
     ],
   },
   "swarm list": {
@@ -463,13 +485,19 @@ const commandHelp: Record<
     examples: ["ipab swarm list", "ipab --json swarm list"],
     notes: ["Local only; does not verify remote membership or refresh HEAD."],
   },
-  "swarm add": {
-    summary: "Authenticate and register a swarm you already have access to",
+  "swarm set": {
+    summary: "Set a local alias for a swarm configuration URL",
     options: [
-      "--alias ALIAS  Unique local alias; does not rename the shared swarm.",
+      "--yes  Authorize retargeting an existing alias without prompting.",
     ],
-    examples: ["ipab swarm add CONFIG_URL --alias work"],
+    examples: [
+      "ipab swarm set work CONFIG_URL",
+      "ipab swarm set work OTHER_CONFIG_URL --yes",
+    ],
     notes: [
+      "Local only; no network, account identity or approved membership required.",
+      "Setting the same mapping is idempotent. One alias per URL; a new alias for that URL replaces its old alias.",
+      "Retargeting an alias requires confirmation or --yes. Keeps the old URL registered without that alias; credentials, caches and the saved default URL are unchanged.",
       "Not a membership grant. The first registration becomes the saved default only if none exists.",
     ],
   },
@@ -700,9 +728,11 @@ const commandHelp: Record<
       "ipab open CONTENT_CID",
       "ipab open --log my-note",
       "ipab open ipab:///documents/readme",
+      "ipab open ipab:///",
     ],
     notes: [
       "Requires a saved registration and App support for the exact content type.",
+      "An empty URI Name (ipab:/// or ipab://ALIAS/) resolves to that Swarm's verified root State CID, not its publication CID. The root binding cannot be overwritten.",
       "Uses only the content URI's Swarm, otherwise --swarm, otherwise swarm.default. A selected Swarm is required.",
       "A registered App's retrieval, compatibility or execution failure never triggers fallback.",
       "Legacy User registrations are inactive and preserved in the state database's legacy_user_registrations table; review them before explicit Swarm registration.",
@@ -976,11 +1006,17 @@ export function formatSearchResults(
   matches: Awaited<ReturnType<typeof searchNames>>["matches"],
 ): string {
   return matches.length
-    ? matches
-        .map(
-          (match) =>
-            `${printable(match.alias ?? match.swarm)}  ${printable(match.name)}  ${match.targetCid}\n  ipab get ${formatNameReference(match.alias ?? match.swarm, match.name)}`,
-        )
+    ? alignedRows(
+        matches.map((match) => [
+          match.alias ?? match.swarm,
+          match.name,
+          match.targetCid,
+        ]),
+      )
+        .map((row, index) => {
+          const match = matches[index]!;
+          return `${row}\n  ipab get ${formatNameReference(match.alias ?? match.swarm, match.name)}`;
+        })
         .join("\n")
     : "No matching Names.";
 }
@@ -1027,26 +1063,24 @@ function storageBytes(bytes: number): string {
     : `${scaled.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${units[unit]} (${exact} bytes)`;
 }
 
-function table(headers: string[], rows: string[][], empty: string): string {
-  if (!rows.length) return empty;
+function alignedRows(rows: string[][]): string[] {
   const cells = rows.map((row) => row.map(printable));
-  const widths = headers.map((header, column) =>
-    cells.reduce(
-      (width, row) => Math.max(width, stringWidth(row[column]!)),
-      stringWidth(header),
-    ),
+  const widths = (cells[0] ?? []).map((_, column) =>
+    cells.reduce((width, row) => Math.max(width, stringWidth(row[column]!)), 0),
   );
-  return [headers, ...cells]
-    .map((row) =>
-      row
-        .map((cell, column) =>
-          column === headers.length - 1
-            ? cell
-            : cell.padEnd(cell.length + widths[column]! - stringWidth(cell)),
-        )
-        .join("  "),
-    )
-    .join("\n");
+  return cells.map((row) =>
+    row
+      .map((cell, column) =>
+        column === widths.length - 1
+          ? cell
+          : cell.padEnd(cell.length + widths[column]! - stringWidth(cell)),
+      )
+      .join("  "),
+  );
+}
+
+function table(headers: string[], rows: string[][], empty: string): string {
+  return rows.length ? alignedRows([headers, ...rows]).join("\n") : empty;
 }
 
 function runDetails(record: RunRecord): string {
@@ -1199,6 +1233,7 @@ export function parse(argv: readonly string[]): Parsed {
       "get",
       "search",
       "doctor",
+      "daemon",
       "profile",
       "unpin",
     ].includes(group)
@@ -1230,6 +1265,10 @@ export function parse(argv: readonly string[]): Parsed {
     } else result.path = `${group} ${tokens.shift()!}`;
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
+  if (result.path === "swarm add")
+    syntax(
+      "swarm add was removed. Use ipab swarm set ALIAS CONFIG_URL for local naming, then ipab swarm request ALIAS to request membership.",
+    );
   if (!commands[result.path]) syntax(`Unknown command "${result.path}".`);
   if (group === "skills" && swarms.length > 1)
     syntax(
@@ -1277,9 +1316,9 @@ export function parse(argv: readonly string[]): Parsed {
                 ? ["all", "current", "force", "no-force"]
                 : result.path === "swarm approve"
                   ? ["yes", "again"]
-                  : result.path === "swarm status"
+                  : ["swarm status", "swarm members"].includes(result.path)
                     ? ["local"]
-                    : result.path === "swarm exclude"
+                    : ["swarm exclude", "swarm set"].includes(result.path)
                       ? ["yes"]
                       : result.path === "register set"
                         ? ["replace"]
@@ -1291,41 +1330,39 @@ export function parse(argv: readonly string[]): Parsed {
   const values =
     result.path === "swarm create"
       ? ["service", "resume", "name", "description", "alias"]
-      : result.path === "swarm add"
-        ? ["alias"]
-        : result.path === "swarm request"
-          ? ["alias", "output"]
-          : result.path === "swarm export"
-            ? ["output"]
-            : result.path === "swarm profile"
-              ? ["address"]
-              : result.path === "swarm update" || result.path === "profile"
-                ? ["name", "description"]
-                : result.path === "swarm approve"
-                  ? []
-                  : ["publish", "templates set", "templates remove"].includes(
-                        result.path,
-                      )
-                    ? ["expect"]
-                    : result.path === "get"
-                      ? ["output"]
-                      : result.path === "templates render"
-                        ? ["description"]
-                        : result.path === "bundle build" ||
-                            result.path === "build"
-                          ? ["output"]
-                          : result.path === "history list"
-                            ? [
-                                "app",
-                                "status",
-                                "since",
-                                "until",
-                                "limit",
-                                "before",
-                              ]
-                            : result.path === "history remove"
-                              ? ["app", "status", "since", "until"]
-                              : [];
+      : result.path === "swarm request"
+        ? ["output"]
+        : result.path === "swarm export"
+          ? ["output"]
+          : result.path === "swarm profile"
+            ? ["address"]
+            : result.path === "swarm update" || result.path === "profile"
+              ? ["name", "description"]
+              : result.path === "swarm approve"
+                ? []
+                : ["publish", "templates set", "templates remove"].includes(
+                      result.path,
+                    )
+                  ? ["expect"]
+                  : result.path === "get"
+                    ? ["output"]
+                    : result.path === "templates render"
+                      ? ["description"]
+                      : result.path === "bundle build" ||
+                          result.path === "build"
+                        ? ["output"]
+                        : result.path === "history list"
+                          ? [
+                              "app",
+                              "status",
+                              "since",
+                              "until",
+                              "limit",
+                              "before",
+                            ]
+                          : result.path === "history remove"
+                            ? ["app", "status", "since", "until"]
+                            : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1335,6 +1372,14 @@ export function parse(argv: readonly string[]): Parsed {
       result.positional.push(value);
     } else if (value.startsWith("--") || value === "-o") {
       const option = value === "-o" ? "output" : value.slice(2);
+      if (result.path === "daemon" && option === "swarm") {
+        const input = tokens.shift();
+        if (!input || input.startsWith("-")) syntax("--swarm needs a value.");
+        if (flags.swarm !== undefined)
+          syntax("daemon accepts --swarm at most once.");
+        flags.swarm = input;
+        continue;
+      }
       if (result.path === "skills sync" && option === "agent") {
         const input = tokens.shift();
         if (!input || input.startsWith("-")) syntax("--agent needs a value.");
@@ -1359,6 +1404,10 @@ export function parse(argv: readonly string[]): Parsed {
         (result.parameters ??= []).push(input);
         continue;
       }
+      if (result.path === "swarm request" && option === "alias")
+        syntax(
+          "swarm request --alias was removed. First run ipab swarm set ALIAS CONFIG_URL, then ipab swarm request ALIAS.",
+        );
       if (Object.hasOwn(result.options, option))
         syntax(`Duplicate option ${value}.`);
       if (booleans.includes(option)) result.options[option] = true;
@@ -1407,6 +1456,7 @@ export function parse(argv: readonly string[]): Parsed {
       "register list accepts --swarm at most once. Select one Swarm or omit it to use the current Swarm.",
     );
   const counts: Record<string, [number, number]> = {
+    daemon: [0, 0],
     doctor: [0, 0],
     "skills list": [0, 0],
     "skills sync": [0, Number.MAX_SAFE_INTEGER],
@@ -1421,7 +1471,7 @@ export function parse(argv: readonly string[]): Parsed {
     "swarm status": [0, 0],
     "swarm members": [0, 0],
     "swarm list": [0, 0],
-    "swarm add": [1, 1],
+    "swarm set": [2, 2],
     "swarm use": [1, 1],
     "swarm remove": [1, 1],
     "swarm update": [0, 0],
@@ -1628,8 +1678,9 @@ async function performCli(
     const items = effectiveConfig(
       state.config({
         includeSecrets:
-          !["swarm members", "profile", "swarm status"].includes(parsed.path) ||
-          Boolean(parsed.options.local),
+          !["swarm members", "profile", "swarm status", "swarm set"].includes(
+            parsed.path,
+          ) || Boolean(parsed.options.local),
       }),
       parsed.flags,
       env,
@@ -1664,6 +1715,7 @@ async function performCli(
       stateDir: stateLocation(parsed.flags, env).path,
       cacheTtl: Number(value("swarm.cacheTtl")),
       listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
+      pivot: Boolean(value("swarm.pivot")),
       forceRefresh: parsed.options.force
         ? true
         : parsed.options["no-force"]
@@ -1975,9 +2027,11 @@ async function performCli(
             })),
           },
           [
-            ...result.swarms.map(
-              (entry) =>
-                `${entry.cid === result.effectiveCurrent ? "*" : " "} ${printable(entry.alias ?? entry.cid)}  ${entry.cid}`,
+            ...alignedRows(
+              result.swarms.map((entry) => [
+                `${entry.cid === result.effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}`,
+                entry.cid,
+              ]),
             ),
             ...(result.swarms.length ? [] : ["No registered Swarms."]),
             ...(result.effectiveCurrent === null
@@ -2014,7 +2068,61 @@ async function performCli(
         );
         break;
       }
-      case "swarm add":
+      case "swarm set": {
+        swarmAlias(first!);
+        const cid = swarmUrl(second!);
+        const previous = state.swarms().find((entry) => entry.alias === first);
+        if (previous && previous.cid !== cid) {
+          io.err(`Swarm alias ${first}: ${previous.cid} -> ${cid}`);
+          if (
+            !parsed.options.yes &&
+            (!io.tty ||
+              !(await io.confirm(
+                `Retarget local Swarm alias "${first}" from ${previous.cid} to ${cid}?`,
+              )))
+          )
+            throw new HostError(
+              "Alias unchanged. Retargeting requires --yes or interactive confirmation.",
+            );
+        }
+        const entry = state.setSwarm(first!, cid, previous?.cid ?? null);
+        emit(
+          {
+            configUrl: entry.cid,
+            alias: entry.alias,
+            savedCurrent:
+              state.config({ includeSecrets: false })["swarm.default"] ?? null,
+          },
+          `Set local swarm alias ${entry.alias} (${cid}).`,
+        );
+        break;
+      }
+      case "daemon": {
+        if (parsed.flags.json)
+          syntax(
+            "--json is not supported for daemon; diagnostics are written to stderr.",
+          );
+        store = new IpfsStore(await storeConfiguration(value("store.gateway")));
+        const controller = new AbortController();
+        const interrupt = () => {
+          controller.abort();
+        };
+        process.once("SIGINT", interrupt);
+        process.once("SIGTERM", interrupt);
+        try {
+          await swarmDaemon(
+            swarmContext(),
+            parsed.flags.swarm === undefined ? undefined : requireSwarm(),
+            controller.signal,
+          );
+        } catch (cause) {
+          if (!controller.signal.aborted) throw cause;
+        } finally {
+          process.removeListener("SIGINT", interrupt);
+          process.removeListener("SIGTERM", interrupt);
+        }
+        break;
+      }
       case "swarm update":
       case "search":
       case "skills list":
@@ -2090,20 +2198,29 @@ async function performCli(
           break;
         }
         if (parsed.path === "swarm members") {
-          const result = await swarmMembers(context, requireSwarm());
+          const result = await swarmMembers(
+            context,
+            requireSwarm(),
+            Boolean(parsed.options.local),
+          );
           emit(
             result,
             table(
-              ["NAME", "DESCRIPTION", "ROLE", "PUBLIC KEY"],
+              ["NAME", "DESCRIPTION", "ROLE", "PIVOT", "PUBLIC KEY"],
               result.members.map((member) => [
                 member.name,
                 member.description,
                 member.role,
+                member.pivot ? (member.localStatus ?? "candidate") : "-",
                 member.publicKey,
               ]),
               "No members.",
             ),
           );
+          if (result.local?.error)
+            io.err(
+              `Local Pivot observations (${result.local.status}): ${printable(result.local.error)}`,
+            );
           break;
         }
         if (parsed.path === "swarm export") {
@@ -2160,28 +2277,6 @@ async function performCli(
           );
           break;
         }
-        if (parsed.path === "swarm add") {
-          const cid = state.resolveSwarm(first!);
-          await addSwarm(
-            context,
-            cid,
-            typeof parsed.options.alias === "string"
-              ? parsed.options.alias
-              : undefined,
-          );
-          const entry = state.registeredSwarm(cid);
-          emit(
-            {
-              configUrl: entry.cid,
-              alias: entry.alias,
-              savedCurrent:
-                state.config({ includeSecrets: false })["swarm.default"] ??
-                null,
-            },
-            `Registered swarm ${entry.alias ?? cid} (${cid}).`,
-          );
-          break;
-        }
         if (parsed.path === "search") {
           const registrations = state.swarms();
           const scope = parsed.options.all
@@ -2205,6 +2300,9 @@ async function performCli(
             ? await swarmHeader(context, cid, true)
             : await sharedSwarmStatus(context, cid);
           const fingerprint = await keyId(config.owner);
+          const networking = local
+            ? await swarmNetworking(context, cid, config)
+            : undefined;
           store = context.store;
           emit(
             {
@@ -2216,6 +2314,7 @@ async function performCli(
                 ? {
                     peerId: context.node!.peerId,
                     addresses: context.node!.addresses,
+                    networking,
                   }
                 : {}),
               root: head.root,
@@ -2252,6 +2351,68 @@ async function performCli(
               `    ${head.root}`,
               "  Content CID (HEAD value):",
               `    ${head.cid}`,
+              ...(networking
+                ? [
+                    "",
+                    "Local networking",
+                    `  Daemon observations: ${networking.daemon.status}`,
+                    `  Updated: ${networking.daemon.updatedAt ?? "unknown"}`,
+                    `  Control-plane verified: ${networking.daemon.verifiedAt ?? "unknown"}`,
+                    ...(networking.daemon.error
+                      ? [
+                          `  Observation error: ${printable(networking.daemon.error)}`,
+                        ]
+                      : []),
+                    `  Connections observed: ${networking.connections.observedAt ?? "unknown"}`,
+                    ...(networking.connections.error
+                      ? [
+                          `  Connection error: ${printable(networking.connections.error)}`,
+                        ]
+                      : []),
+                    table(
+                      [
+                        "PIVOT PEER ID",
+                        "LOCAL",
+                        "PROBE",
+                        "PROBED AT",
+                        "FAILURES",
+                        "RETRY AT",
+                        "CONNECTION",
+                      ],
+                      networking.pivots.map((pivot) => [
+                        pivot.peerId,
+                        pivot.localStatus ?? "unknown",
+                        `${pivot.probe.result} (${pivot.probe.freshness})`,
+                        pivot.probe.at ?? "-",
+                        pivot.failures === null ? "-" : String(pivot.failures),
+                        pivot.retryAt ?? "-",
+                        pivot.connection.status,
+                      ]),
+                      "No declared Pivots.",
+                    ),
+                    ...networking.pivots.flatMap((pivot) =>
+                      pivot.probe.error
+                        ? [
+                            `  ${pivot.peerId} probe error: ${printable(pivot.probe.error)}`,
+                          ]
+                        : [],
+                    ),
+                    ...(networking.connections.error
+                      ? []
+                      : [
+                          table(
+                            ["CONNECTED PEER ID", "TRANSPORT", "ADDRESS"],
+                            networking.connections.peers.map((peer) => [
+                              peer.peerId,
+                              peer.transport,
+                              peer.address,
+                            ]),
+                            "No current peer connections.",
+                          ),
+                        ]),
+                    "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
+                  ]
+                : []),
             ].join("\n"),
           );
           break;
@@ -2332,14 +2493,15 @@ async function performCli(
               : {}),
           });
         } else if (parsed.path === "swarm request") {
-          const result = await requestMembership(context, first!, {
-            ...(typeof parsed.options.alias === "string"
-              ? { alias: parsed.options.alias }
-              : {}),
-            ...(typeof parsed.options.output === "string"
-              ? { output: parsed.options.output }
-              : {}),
-          });
+          const result = await requestMembership(
+            context,
+            state.resolveSwarm(first!),
+            {
+              ...(typeof parsed.options.output === "string"
+                ? { output: parsed.options.output }
+                : {}),
+            },
+          );
           store = context.store;
           io.err(
             `Owner fingerprint: ${result.ownerFingerprint}\nVerify this fingerprint through an independent trusted channel before manually sending the Request file to the Owner.`,

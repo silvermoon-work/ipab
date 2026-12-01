@@ -139,6 +139,30 @@ describe(
       expect(invalid.error).toContain("Unknown");
       expect(client.context).not.toHaveProperty("resolvePin");
     });
+    it("reads exact blocks with cancellation and enforced IPC byte limits", async () => {
+      const source = await importFiles(work.store, {
+        "entry.txt": "Block read",
+      });
+      const expected = await work.store.block.get(source);
+      expect(await client.context.readBlock(source)).toEqual(expected);
+      await expect(
+        client.context.readBlock(source, { maxBytes: 1 }),
+      ).rejects.toThrow("read limit");
+      await expect(
+        client.context.readBlock(source, { maxBytes: 65537 }),
+      ).rejects.toThrow("1..65536");
+      expect(
+        (
+          await raw(transport, 902, "readBlock", {
+            cid: source,
+            maxBytes: 65537,
+          })
+        ).error,
+      ).toContain("1..65536");
+      await expect(
+        client.context.readBlock(source, { signal: AbortSignal.abort() }),
+      ).rejects.toThrow();
+    });
     it("inspects a resolved Bundle through IPC and retains its exact content", async () => {
       const source = await importFiles(work.store, {
         ".bundle.yaml": JSON.stringify({

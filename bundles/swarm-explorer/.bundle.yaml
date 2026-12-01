@@ -1,0 +1,4 @@
+title: Swarm Explorer Source
+description: Read-only content-addressed Swarm State browser source.
+entry: package.json
+type: .bundle-type.yaml

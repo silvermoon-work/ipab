@@ -134,9 +134,10 @@ Member creates a self-contained Request without needing private-network access:
 
 ```sh
 ipab profile --name Wei
-ipab swarm request CONFIG_URL --alias work > request.json
+ipab swarm set work CONFIG_URL
+ipab swarm request work > request.json
 # Or write directly to a new file:
-ipab swarm request CONFIG_URL --alias work --output request.json
+ipab swarm request work --output request.json
 ipab --swarm work swarm export --output request-again.json
 ```
 
@@ -152,13 +153,29 @@ independent channel before manually sending the file to the Owner. Creation does
 not send the Request or grant membership.
 
 The exact signed Request, X25519 encryption identity and Kubo PeerID association
-are saved locally. Re-export does not rotate identity, node or Request ID. If
-`work` already points to another configuration URL, the error shows that URL.
-Check `ipab swarm list`. To keep both Swarms, retry with a different `--alias`.
-If you intend to replace only the local registration, run
-`ipab swarm remove work`, then retry the Request. Removal clears a matching
-default but leaves credentials, content and remote membership intact. A failed
-request never reassigns a conflicting alias, even if its old target is offline.
+are saved locally. Re-export does not rotate identity, node or Request ID.
+`request` accepts an alias or a configuration URL and never changes local
+registrations, aliases or the saved default, including on retries and failures.
+You may use `ipab swarm request CONFIG_URL` without first setting an alias. For
+unregistered targets, use the explicit configuration URL for subsequent
+operations; use `swarm set` separately to include them in local lists and
+default selection.
+
+Local registration is independent of membership. Use
+`ipab swarm set work CONFIG_URL` to save a local alias, even before requesting
+membership or receiving approval. This command requires no network or account
+identity, does not start a node, and does not request or grant membership.
+Operations requiring membership still check authorization. The first
+registration becomes the saved default only when no default exists. Setting the
+same mapping is idempotent. Each URL has at most one alias; setting a different
+alias for that URL replaces its previous alias. Retargeting an existing alias to
+another URL shows both URLs and requires interactive confirmation or explicit
+`--yes` in scripts. The old URL remains registered without that alias;
+credentials, caches and the saved default URL are preserved. Concurrent changes
+during confirmation fail instead of being overwritten. Use another alias to keep
+both short names. The old `swarm add` and `swarm request --alias` interfaces
+return migration errors: use `swarm set ALIAS CONFIG_URL`, then
+`swarm request ALIAS`.
 
 Requests have a signed file ID and application time, not expiry. Owner must
 confirm the applicant's real identity, using IM or an in-person second channel:
@@ -217,18 +234,24 @@ PeerID and each full local address on its own line. JSON retains shared fields
 `configUrl`, `owner`, `ownerFingerprint`, `epoch`, `root`, `valueCid` and
 `properties`; `peerId` and `addresses` are returned only with `--local`, even if
 the default query needed private content. The HEAD is the publication root; the
-Content CID identifies the HEAD value. IPv4 TCP LAN/VPN addresses must end in
-the approved PeerID; several addresses still represent one member. Initial
-addresses come from non-internal private LAN/VPN IPv4 interfaces (including
-CGNAT VPNs), skipping known container bridges. A LAN listener does not advertise
-loopback as a substitute for a missing routed interface. Check
-`ipab --swarm work swarm status --local`; use
+Content CID identifies the HEAD value. IPv4 TCP candidate addresses must end in
+the approved PeerID; several addresses still represent one member. Only nodes
+with local `swarm.pivot=true` (`IPAB_SWARM_PIVOT=true`) automatically publish
+interface snapshots, including public IPv4 and CGNAT/VPN interfaces, excluding
+internal, link-local, multicast and known container bridges. These are IP
+snapshots, not verified reachability claims. Ordinary nodes publish no automatic
+address snapshots. Legacy profiles without `pivot:true` are not relay opt-ins. A
+LAN listener does not advertise loopback as a substitute for a missing
+interface. Check `ipab --swarm work swarm status --local`; use
 `ipab --swarm work swarm profile --address MULTIADDR` to replace **your own**
-stale or manual list with the reachable IP, swarm port and approved PeerID.
-Nonempty profiles and existing bootstrap entries are never automatically
-rewritten. Address updates do not rebind node identity. Owner alone changes
-organization name/description using `swarm update`. Members may share display
-names.
+manual hints with the candidate IP, swarm port and approved PeerID. Explicit
+addresses are retained locally and merged with a pivot's current snapshot; old
+snapshots are replaced when interfaces change. Existing profile addresses are
+preserved as manual hints on first pivot activation for backwards compatibility.
+Manual addresses on ordinary profiles do not enable relay discovery. Updates
+write only when the role or address set changes, never a heartbeat. Address
+updates do not rebind node identity. Owner alone changes organization
+name/description using `swarm update`. Members may share display names.
 
 ### Account-wide personal profile and member directory
 
@@ -266,11 +289,24 @@ name, not the Owner's personal name. The old `swarm request --name` and
 `swarm profile --address` is network-only.
 
 `ipab --swarm work swarm members` lists every member including the Owner, with
-name, description, owner/member role, and full public key for `swarm exclude`.
-JSON is `{configUrl, members: [{publicKey, role, name, description}]}` in Config
-directory order. Config/Member/Profile reads use batches of at most 16 and fail
-the command on any invalid/unavailable record, after in-flight reads settle.
-Listing uses public HTTP only, without local membership, identity or Kubo.
+name, description, owner/member role, one PIVOT column, and full public key for
+`swarm exclude`. JSON is
+`{configUrl, members: [{publicKey, role, name, description, pivot, localStatus}]}`
+in Config directory order. Config/Member/Profile reads use batches of at most 16
+and fail the command on any invalid/unavailable record, after in-flight reads
+settle. Default listing uses public HTTP only, without local membership,
+identity or Kubo. `pivot` is a declaration boolean; `localStatus` is null by
+default. Human output shows `candidate` for an explicit Pivot and `-` for an
+ordinary member. `swarm members --local` reads only existing local
+identity/state, without creating an identity, activating Kubo or probing
+members. It refines that same column to `selected`, `cooldown`, `unknown`,
+`self` or `candidate`; ordinary members stay `-`. Selection means successfully
+applied Bootstrap/StaticRelays, not connection success. Missing/stale
+observations mean unknown, never offline. `swarm status --local` retains its
+existing activation and adds daemon freshness, last Pivot probes/cooldown and
+separate authenticated current direct/relay connections. The observation code
+does not probe or reconfigure. See the exact
+[local diagnostics contract](swarm-networking.md#local-pivot-visibility).
 
 All operations selecting an existing Swarm use the global `--swarm URL_OR_ALIAS`
 before the command, otherwise the saved `swarm.default`; neither means an error.
@@ -414,21 +450,35 @@ large membership rotations.
 
 HEAD value is `{root:PUBLICATION_CID}`; publication links a State and optional
 previous publication. New State is an ordinary UnixFS Content Bundle with an
-exact-type JSON entry containing `v:5`, current-Swarm `templatePath` and
-`registryPath` prefixes, and `names` mapping flat paths to canonical CID
-strings. Configuration and Names are one immutable snapshot; an ordinary Name
-`ipab` never overrides root configuration. New Swarms seed root configuration
-and all four default template Bundles in their first HEAD; persistent creation
-recovery reuses the exact saved seed CAR, even after CLI resources change.
-Registry Names `${registryPath}/${exactTypeCid}` directly identify App Bundle
-CIDs; Open passes only the content CID, without per-association argv. Existing
-inline State v2 and linked DAG-CBOR State v3/v4 remain readable for content and
-history, keeping their typed `ipab` Meta configuration and old write format.
-Nonempty old shared registrations remain inert recovery data and explicitly
-block registry operations; ordinary publication preserves that index without
-making it authoritative. Missing/invalid Meta blocks only dependent operations;
-upgrades never overwrite existing Swarms. See the exact type and safe migration
-in [Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
+exact-type JSON entry containing `v:6`, canonical stable Config Variable
+`configUrl`, current-Swarm `templatePath`, `registryPath` and `skillPath`
+prefixes, and `names` mapping flat paths to canonical CID strings. Configuration
+and Names are one immutable snapshot; an ordinary Name `ipab` never overrides
+root configuration. New Swarms seed root configuration and all four default
+template Bundles in their first HEAD; persistent creation recovery reuses the
+exact saved seed CAR, even after CLI resources change. New creation first
+allocates a typed `ipab-config-reservation` Variable, not a Config or a
+provisional HEAD. Its server-assigned opaque ID fixes configUrl; the journal
+persists that ID/value CID, then the complete final seed CAR/root before HEAD
+allocation. The first HEAD already points to the correctly addressed seed. Only
+after dependent records exist does exact reservation-CID CAS publish the
+complete Config. Reservation reads explicitly report initialization; failed or
+interrupted creation never reports success. Recovery recognizes a committed
+final Config after acknowledgement loss and never overwrites unrelated values.
+Old journals retain their exact seed and original allocation order. This uses
+the existing generic Variable API. Normal writes and HEAD/key/epoch rotation
+preserve configUrl; contextual State reads and writes reject a cross-Swarm URL.
+Both exact v5 Bundle types remain readable/writable without adding configUrl or
+changing their type identity. Registry Names `${registryPath}/${exactTypeCid}`
+directly identify App Bundle CIDs; Open passes only the content CID, without
+per-association argv. Existing inline State v2 and linked DAG-CBOR State v3/v4
+remain readable for content and history, keeping their typed `ipab` Meta
+configuration and old write format. Nonempty old shared registrations remain
+inert recovery data and explicitly block registry operations; ordinary
+publication preserves that index without making it authoritative.
+Missing/invalid Meta blocks only dependent operations; upgrades never overwrite
+existing Swarms. See the exact type and safe migration in
+[Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
 node addresses. Registry changes share the same Names HEAD CAS, publication
 history and content retention as Names; member removal also preserves registered
 App/source dependencies from every historical publication. Artifact Bundles
@@ -532,10 +582,19 @@ PSK, daemon log and API/Gateway/TCP ports. Repo identity uses the full
 service-origin + Scope ID, preventing cross- service ID collisions. API/Gateway
 bind loopback; admin RPC also requires a separate protected random Bearer
 secret, never published in configuration or approval packages. The server
-profile's private-address dial filters are cleared for LAN/VPN. Public
-bootstrap, mDNS, AutoConf, AutoTLS, NAT port mapping, hole punching, relays and
-public DHT routing are off; `LIBP2P_FORCE_PNET=1` prevents accidental public
-networking.
+profile's private-address dial filters are cleared. Public bootstrap, mDNS,
+AutoConf, AutoTLS, NAT port mapping and delegated HTTP routing/publishing are
+off; `LIBP2P_FORCE_PNET=1` prevents accidental public networking. Kubo's private
+peer/content routing is enabled: pivots use `dhtserver`, ordinary nodes
+`dhtclient`, with dual WAN/LAN routing to accommodate public and private IPs.
+All DHT transport still requires this Swarm's PSK. Hole punching and relay
+clients are enabled; only pivots enable the circuit-v2 relay service.
+
+Kubo only activates the hop service when libp2p classifies the host public.
+Because private swarms disable public AutoNAT, IPAB deliberately sets
+`Internal.Libp2pForceReachability=public` on self-declared pivots to activate
+it, and `private` on ordinary clients to obtain reservations. This is a declared
+role, **not** a claim that a private/loopback address is Internet reachable.
 
 CLI starts an owned daemon only on demand, verifies readiness and PeerID and
 leaves it running after CLI exits. Device restart needs no login service: next
@@ -545,25 +604,45 @@ remains local; `withLocalSource()` supplies an isolated verified read-through
 block source. Publication explicitly imports/pins CAR roots into the selected
 node before CAS. No Store RPC backend or shared-daemon management is restored.
 
-On activation IPAB reconciles the managed repo's `Peering.Peers` and the live
-daemon's peering set from the approved roster. A nonempty member profile takes
-precedence over that PeerID's bootstrap hints; self and nonmembers are never
-added. The complete address set is replaced together. Only the authenticated,
-PeerID-verified local daemon is controlled. IPAB persists changes first and
-repairs runtime differences on the next activation if interrupted. Removing a
-peering target stops automatic reconnects; it does not forcibly disconnect an
-open socket or replace the PSK rotation required for member exclusion.
+On activation IPAB clears all-member `Peering.Peers` and replaces Bootstrap and
+RelayClient.StaticRelays with other approved members whose Profile Variable
+explicitly declares `pivot:true`. Address PeerIDs are validated against the
+approved roster; legacy organization bootstrap hints cannot opt a member into
+relay service. No reservation addresses are published to Variables. Startup
+options (relay service/client, DHT, bootstrap candidates) are not assumed to hot
+reload: changes stop only the authenticated, PeerID-verified local node and
+restart the same protected repo. Unchanged polls do not restart it. Epoch
+rotation still replaces the PSK; local candidate removal is not revocation.
+
+Run `ipab daemon` explicitly in the foreground to manage all registered Swarms
+independently, or `ipab daemon --swarm work` for one. It manages existing local
+nodes only, ignoring the saved default when no `--swarm` is supplied. One safe
+state-dir lock prevents duplicate managers; no OS service or hidden worker is
+installed. Ctrl-C/TERM cancels/drains work and releases locks, leaving Kubo up.
+Use your own supervisor for unattended operation.
+
+Every 30–45 seconds the daemon dials candidates to verify connectivity
+(disconnected alone is not failure), counting PeerIDs rather than addresses.
+Failed dials trigger profile rediscovery; three unchanged-address failures
+remove that local Bootstrap/relay candidate for an exponentially increasing,
+jittered 1–15 minute cooldown. Changed addresses reset failure state, and
+unchanged addresses become retryable after cooldown. Profiles refresh at most
+every two minutes with healthy peers and every tick when no pivot is healthy.
+Variables failures retain last-known candidates only for still-approved members
+and emit explicit stderr errors. Membership/epoch checks precede rediscovery;
+removal is never repaired by trusting a stale profile. The daemon never edits
+another member's Variables.
 
 Node readiness does not await peer dials. Kubo maintains connections and
 reconnects in the background with backoff. On a Store miss the CLI checks Kubo's
 local block cache offline; a hit never triggers a supplemental dial. After a
-confirmed miss, Bitswap gets the first chance. To avoid waiting out peering
-backoff, at most once per content source the CLI may supplement a slow read with
-one bounded connect per **disconnected** approved peer, grouping all its
-addresses. A connected non-provider does not exclude other candidates.
-Unfinished supplemental RPCs are cancelled when the read ends. Failed reads
-report a peer count; `IPAB_SWARM_DIAL_DEBUG=1` opts into address-level stderr
-diagnostics. Publishing confirms the local managed node's pin, not a replica.
+confirmed miss, Bitswap gets the first chance. At most once per content source
+the CLI may supplement a slow read with one bounded connect per **disconnected**
+approved pivot, grouping all its addresses. A connected non-provider does not
+exclude other candidates. Unfinished supplemental RPCs are cancelled when the
+read ends. Failed reads report a peer count; `IPAB_SWARM_DIAL_DEBUG=1` opts into
+address-level stderr diagnostics. Publishing confirms the local managed node's
+pin, not a replica.
 
 `swarm.listen` (default `lan`) selects the swarm listener binding. `lan` binds
 `0.0.0.0` so other devices dial this node. `loopback` binds `127.0.0.1` and
@@ -577,10 +656,34 @@ keeps the binding it was created with; changing the mode for an existing repo
 fails instead of silently rebinding it. API/Gateway always bind loopback
 regardless of this setting.
 
-First release supports reachable LAN/VPN only; it does not provision a public
-relay, content host or NAT traversal service. Public metadata privacy is
-accepted. PSK is not a PeerID allowlist and private networking is **not content
-encryption**. Rotation accepts temporary write interruption, offline clients'
-switch windows and stale old-network uploads of uncommitted content. Old blocks
-and caches are not erased, and old-key holders can still exchange old data among
-themselves. Only switched managed nodes stop their old connections.
+### Stock Kubo relay boundary
+
+Circuit-v2 reservations and relayed control connections do not imply content
+availability. Kubo 0.43.2 / Boxo Bitswap does not opt its outgoing streams into
+libp2p limited relay connections. A direct connection or successful DCUtR
+upgrade is needed for reliable content transfer; pure-relay Bitswap is not a
+supported guarantee. Relay resource limits are retained, not zeroed or inflated
+to conceal this restriction. Same-host isolated tests exercise real private DHT
+and direct content discovery plus the limited-circuit boundary; they do not
+prove cross-NAT traversal. Deploy reachable pivots, permit their TCP listener,
+and verify actual device-to-device content transfer on your network.
+
+libp2p AutoRelay additionally suppresses non-public relay addresses when
+building automatic circuit advertisements. A LAN/VPN/loopback pivot may accept
+reservations and explicit circuit dials without clients advertising that path.
+Publicly addressable pivots avoid that address-filter limitation, but still do
+not remove the limited Bitswap-stream restriction. IPAB does not invent a public
+address or write reservation addresses to Variables to conceal it. Bootstrap
+supplies every candidate address; StaticRelays carries one entry per PeerID to
+avoid libp2p counting duplicate-address entries as extra candidates. On cold
+start/restart IPAB clears only Kubo 0.43.2's `/local/temp_bootstrap_peers`
+fallback key through the offline diagnostic CLI, so saved stale/public backup
+bootstrap peers cannot override the approved set. Identity, blockstore and other
+datastore keys are preserved.
+
+IPAB does not provision a public relay or content host. Public metadata privacy
+is accepted. PSK is not a PeerID allowlist and private networking is **not
+content encryption**. Rotation accepts temporary write interruption, offline
+clients' switch windows and stale old-network uploads of uncommitted content.
+Old blocks and caches are not erased, and old-key holders can still exchange old
+data among themselves. Only switched managed nodes stop their old connections.

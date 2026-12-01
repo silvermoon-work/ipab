@@ -39,7 +39,7 @@ describe(
       ];
       const json = JSON.stringify({ matches });
       expect(formatSearchResults(matches)).toBe(
-        `Work  ${name}  ${cid}\n  ipab get ipab://Work/${path}\n` +
+        `Work${" ".repeat(url.length - 4 + 2)}${name}  ${cid}\n  ipab get ipab://Work/${path}\n` +
           `${url}  ${name}  ${cid}\n  ipab get ${reference}`,
       );
       expect(JSON.stringify({ matches })).toBe(json);
@@ -49,6 +49,29 @@ describe(
         ),
       ).toEqual({ swarm: "Work", name });
       expect(formatSearchResults([])).toBe("No matching Names.");
+    });
+    it("aligns search columns by display width after escaping control characters", () => {
+      const matches = [
+        { alias: "team", name: "long-name" },
+        { alias: "\u56e2\u961f", name: "e\u0301" },
+        { alias: "\u{1f600}", name: "a\nb" },
+      ].map((entry) => ({
+        ...entry,
+        swarm: url,
+        reference: "unchanged",
+        targetCid: cid,
+      }));
+      const rows = formatSearchResults(matches).split("\n");
+      expect(rows[0]).toBe(`team  long-name  ${cid}`);
+      expect(rows[2]).toBe(`\u56e2\u961f  e\u0301          ${cid}`);
+      expect(rows[4]).toBe(`\u{1f600}    a\\nb       ${cid}`);
+      expect(rows).toHaveLength(6);
+      expect(rows.filter((_, index) => index % 2 === 1)).toEqual(
+        matches.map(
+          (match) =>
+            `  ipab get ipab://${encodeURIComponent(match.alias)}/${encodeURIComponent(match.name)}`,
+        ),
+      );
     });
     it("parses explicit shared references/raw modes without leaking exec flags to the host", () => {
       expect(
@@ -142,7 +165,17 @@ describe(
         parse(["swarm", "approve", "request.json", "--yes"]).positional,
       ).toEqual(["request.json"]);
       expect(parse(["swarm", "request", url]).positional).toEqual([url]);
-      for (const command of ["add", "use", "remove"])
+      expect(parse(["swarm", "set", "work", url, "--yes"]).options).toEqual({
+        yes: true,
+      });
+      expect(parse(["swarm", "request", "work"]).positional).toEqual(["work"]);
+      expect(() => parse(["swarm", "add", url])).toThrow(
+        "ipab swarm set ALIAS CONFIG_URL",
+      );
+      expect(() => parse(["swarm", "request", url, "--alias", "work"])).toThrow(
+        "First run ipab swarm set",
+      );
+      for (const command of ["use", "remove"])
         expect(parse(["swarm", command, url]).positional).toEqual([url]);
     });
     it("keeps force options before exec's App boundary and parses swarm management/search", () => {
@@ -194,12 +227,21 @@ describe(
         ["--swarm", "work", "search", "hello", "--all"],
       ])
         expect(() => parse(args)).toThrow("mutually exclusive");
-      expect(
-        parse(["swarm", "add", cid, "--alias", "work"]).options.alias,
-      ).toBe("work");
+      expect(parse(["swarm", "set", "work", url]).positional).toEqual([
+        "work",
+        url,
+      ]);
+      for (const flag of ["-h", "--help"])
+        expect(parse(["swarm", "set", flag]).help).toBe(true);
+      expect(() => parse(["swarm", "set"])).toThrow(
+        "swarm set ALIAS CONFIG_URL",
+      );
+      expect(() => parse(["swarm", "set", "work"])).toThrow(
+        "swarm set ALIAS CONFIG_URL",
+      );
       for (const path of [
         "swarm list",
-        "swarm add",
+        "swarm set",
         "swarm use",
         "swarm remove",
         "search",
@@ -333,11 +375,11 @@ describe(
       });
       expect(parseNameReference(cid)).toBeUndefined();
       expect(parseNameReference("reader")).toBeUndefined();
+      expect(parseNameReference("ipab:///")).toEqual({ name: "" });
       for (const reference of [
         "name:apps/hello",
         "ipab:apps/hello",
         "ipab://work",
-        "ipab:///",
         "ipab://work/a?query",
         "ipab://work/a#fragment",
         "ipab://user@work/a",

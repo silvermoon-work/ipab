@@ -22,6 +22,15 @@ credential/fragment/non-HTTP URLs. This is endpoint discovery, not a new Bundle
 type or CLI JSON mode. See [Open SDK](../open-sdk) and
 [real App example](../../bundles/open-note).
 
+`@ipab/bundle/swarm-state` shares exact v6 State Bundle types, both unchanged v5
+types, their encoded schemas and `parseSwarmState(unknown)` with CLI and browser
+consumers. The parser validates stable canonical Config URLs (HTTPS or HTTP
+loopback, matching the Scope service protocol), safe Name/prefix paths and exact
+canonical CID strings. The `@ipab/bundle/swarm-state/contract` subpath provides
+the same parser, interfaces and type descriptors without top-level await for CJS
+bundlers. v5 has no configUrl and is never implicitly upgraded. See
+[Swarm State](../../docs/swarm-meta.md).
+
 ## Instance manifest and pure type
 
 The root `.bundle.yaml` describes one instance. JSON-style YAML is legal:

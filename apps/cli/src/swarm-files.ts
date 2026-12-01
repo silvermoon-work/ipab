@@ -78,6 +78,7 @@ export async function withPrivateLock<T>(
   directory: string,
   operation: () => Promise<T>,
   signal?: AbortSignal,
+  attempts = 300,
 ): Promise<T> {
   signal?.throwIfAborted();
   const path = join(directory, "operation.sqlite");
@@ -93,7 +94,7 @@ export async function withPrivateLock<T>(
   let locked = false;
   try {
     db.exec("PRAGMA busy_timeout=0");
-    for (let attempt = 0; attempt < 300; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
       signal?.throwIfAborted();
       try {
         db.exec("BEGIN IMMEDIATE");

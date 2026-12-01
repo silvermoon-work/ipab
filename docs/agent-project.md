@@ -2,6 +2,29 @@
 
 ## Scope
 
+本机 Swarm 命名使用 `swarm set ALIAS CONFIG_URL [--yes]`，纯本机、
+不检查身份或成员审批。相同映射幂等，每 URL 保留一个 alias；重定向已有 alias
+须确认／--yes，并在事务内核对确认前目标。旧 URL 保留无 alias 登记，凭据、
+缓存及保存的默认 URL 不变；首次登记仅在默认缺失时设置默认值。
+`swarm request URL_OR_ALIAS [--output FILE]` 不再登记目标或修改 alias／默认值；
+可直接 URL 申请，重复申请重导出同一 Request。旧 add 和 request --alias
+只返回迁移指引。swarm create 的自动登记和可选 --alias 保持不变。
+
+2026-12-01 State v6 取代新建 v5：必填 configUrl 是 canonical HTTPS（或 HTTP
+loopback）
+`/v1/{scopeId}/{configId}` 稳定 Config Variable URL，不是 HEAD。
+共享浏览器契约位于 `@ipab/bundle/swarm-state`，提供新 v6、previous v5
+（含 skillPath）、legacy v5（无 skillPath）的准确类型／Schema 和语义 parser；
+`/swarm-state/contract` 提供无 top-level await 的同一 parser／类型描述。
+普通写入、CAS 重试与 Owner rotation 保留根 configUrl，带 Swarm 上下文时拒绝
+跨域错配；旧准确类型和 creation journals 不隐式升级。
+新 journal 先以明确的 `ipab-config-reservation` 普通 Variable 预约 Config ID，
+持久保存其准确 value CID；随后组装含最终 URL 的准确 seed CAR/root 并在 HEAD
+分配前持久保存。首个 HEAD 直接指向最终 seed，无临时 HEAD／部分有效 Config。
+依赖记录齐备后，以准确 reservation CID CAS 最后发布完整 Config；中断读明确为
+initializing，最终应答丢失按准确已提交 Config CID 恢复，其他变更明确失败。
+此约定不扩展 Worker API；旧 journals 保持原分配顺序和 seed 原字节。
+
 `register list` 只读当前或单个显式选择的 Swarm，命令前后累计重复
 `--swarm` 均为语法错误，不去重后批量查询。普通输出包含本机别名、配置 URL、
 关联数量及 TYPE CID／APP CID，空列表提示 register set；JSON 形状不变。
@@ -11,7 +34,7 @@
 新建 State 根本身是普通有效 UnixFS Content Bundle，准确类型 JSON entry
 为 v:5、templatePath、registryPath、skillPath、names（扁平 Name 到准确 canonical
 CID 字符串）。
-前缀初值 ipab/template、ipab/registry、ipab/skills；配置与 Names 在同一验证快照中，
+前缀初值 ipab/templates、ipab/registry、ipab/skills；配置与 Names 在同一验证快照中，
 所有 Names CAS 写入保留根配置，普通用户 Name ipab 不覆盖根配置。
 不新增 viewer App、CLI 命令或外层授权／HEAD／publication 协议。
 JSON CID 字符串无原生 DAG link，seed／排除成员恢复闭包显式收集 Name、
@@ -40,7 +63,7 @@ Meta.skillPath 下扁平、准确 Skill 类型、根 SKILL.md；frontmatter name
 不执行 Skill scripts/hooks；明确授权的官方 installer 不是沙箱，
 子进程禁用官方 telemetry/audits 和 npm 生命周期脚本。
 
-Names 是扁平路径，ipab 不阻挡 ipab/template/node；禁止外域 URI 与递归 Meta。
+Names 是扁平路径，ipab 不阻挡 ipab/templates/node；禁止外域 URI 与递归 Meta。
 新建首个 HEAD 包含根配置和 node/web-app/check/bundle-viewer 全部模板及 IPAB
 Skill，
 共五个普通 Names，没有 bootstrap Meta Name；
@@ -138,7 +161,7 @@ Request 是本机持久自包含签名文件，独立 X25519 key 与 Kubo PeerID
 健康 Kubo 的 `^0.43.2` 稳定兼容升级，不接触 daemon，官方归档自动缓存。
 不提供 setup 兼容执行、归档来源或诊断范围配置；正常使用按 Swarm 懒接入独立节点和内容源。
 Kubo
-0.43.2 使用受保护 repo/key/ports、后台常驻；仅 LAN/VPN，不部署、不登录自启，
+0.43.2 使用受保护 repo/key/ports、后台常驻；私网 Pivot 网络，不部署、不登录自启，
 绝不管理既有共享 daemon。成员减少先 freeze，收集最终 State 和历史发布中的
 Artifact value/previous、App source 字符串依赖闭包，在旧网下载/保留并持久记录，
 再新 HEAD/key/epoch 与剩余包，同 URL 发布配置、删除旧 profile/HEAD 及替换的 Member 记录。
@@ -181,6 +204,10 @@ bridge 只提供／pin 内容，
 共享 Name 引用使用
 `ipab://ENCODED_CONFIG_URL_OR_ALIAS/PATH`，authority 保持大小写，
 显式 URI swarm 优先；`ipab:///PATH` 按 `--swarm`、`swarm.default` 选择。
+空 URI Name 保留并恒定绑定同一验证 HEAD 快照的 root State CID（不是
+publication CID），支持 `ipab:///` 与显式域根 URI；不写入 Names 表，
+publish 仍要求非空合法 Name。根 pin 按空 Name 持久跟随 State，复用普通
+订阅的保留／刷新／unpin 语义；旧非 Bundle State 不隐式升级。
 不再支持 `name:PATH` 或 `IPAB_SWARM`。搜索普通输出优先使用本机别名，
 无别名时使用完整配置 URL；JSON reference 始终使用稳定配置 URL 和
 按段编码路径的完整 URI，不使用本机别名生成跨设备引用。
@@ -545,6 +572,22 @@ release-e2e 必须用 `loopback`；已有 repo 保持创建时的绑定，不静
 声明式协议、端口分配和重置规则不变。
 
 ## Node selection
+
+2026-12-01 私网 Pivot 取代全成员 Peering 与 Routing.Type=none：
+`swarm.pivot` / `IPAB_SWARM_PIVOT` 默认 false，本机自声明，不由 Owner 分配。
+只有明确 `pivot:true` 的已批准 Profile 才进入 Bootstrap/StaticRelays；
+旧地址记录不隐式升级为 relay。Pivot 发布当前 IPv4 快照及手动提示，普通节点
+不自动发布接口或 reservation 地址。保留 swarm.key、FORCE_PNET 和回环管理 API。
+使用 Kubo dual dhtserver/client；禁止公共 AutoConf/bootstrap/HTTP routing。
+私网 AutoNAT 关闭，显式 public/private
+reachability 是角色声明，不是公网可达证明。
+relay/DHT/Bootstrap 属于启动参数，变更须验证身份后重启同一 repo；不重复轮询重启。
+显式前台 `ipab daemon [--swarm URL_OR_ALIAS]` 管理已有节点，按 state-dir 单例，
+定时拨号、成员校验、地址更新、失败冷却与恢复；取消释放锁但保留 Kubo。
+Kubo 0.43.2
+Bitswap 不保证有限 circuit-v2 流，不能宣称纯中继或跨 NAT 内容传输成功；
+禁止用零／巨额 relay
+limits 假装修复。真实同机测试只绑 loopback 并清理自己的 PID。
 
 2026-11-23 搭建时读取官方 index 与 release schedule，选择 LTS `26.13.1`。
 更新 Node 时重新获取不超过一小时的新鲜证据；禁止用旧文档代替。

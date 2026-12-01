@@ -15,6 +15,15 @@ build 使用。
 `ipab://<完整编码的配置 URL 或本机别名>/<path>`，URI 内的 swarm
 优先；`ipab:///<path>` 按 `--swarm`、保存的 `swarm.default` 选择。
 `exec`、`open`、`get` 均支持此格式，也接受准确 CID；本机内容别名已移除。
+空 Name 是保留的根引用：`ipab:///` 使用所选 Swarm，
+`ipab://ALIAS/` 或编码配置 URL 的根 URI 显式选择域。它恒定解析为同一已验证
+HEAD 快照的准确 root State CID，不是 publication CID，也不在 Names 表中。
+不能 publish 覆盖或删除这条根绑定；非空 Name 仍禁止空路径段和尾斜杠。
+`ipab open ipab:///` 通过该 State 的准确类型查找同域 Registry；
+`ipab get ipab:///` 导出快照，`ipab pin ipab:///` 跟随根 State，
+相关 HEAD 同步后才更新保留版本，`unpin` 只释放本机订阅，不修改根绑定。
+缓存 TTL、`--force`、授权和内容缺失时的惰性获取规则与普通 Name 相同；
+旧 v2/v3/v4 的非 Bundle State 不会因此自动转成可打开的 Bundle。
 旧 `name:<path>` 与 `IPAB_SWARM` 已移除；移除该环境变量，改用
 `--swarm` 或 `ipab swarm use`。`ipab search` 的普通输出优先使用本机别名，
 无别名时使用配置 URL；跨设备分享请复制 `ipab --json search` 中的 `reference`。
@@ -182,7 +191,7 @@ Swarm 内的普通 Skill／模板通过共享 Name 导出；准确 CID 已在本
 
 ```sh
 ipab get ipab://work/ipab/skills/ipab
-ipab get ipab://work/ipab/template/node --output node-template
+ipab get ipab://work/ipab/templates/node --output node-template
 ```
 
 ### 本机命令与上游 Gateway
@@ -218,6 +227,10 @@ Open 固定将内容 CID 作为唯一参数。旧关联 argv／`-- TEMPLATE...` 
 
 - 全局 `--state-dir PATH`、`--store-gateway URL`、`--json` 必须在子命令之前。
   `--json` 适用于管理／开发命令的结果元数据，不能包装 exec/open 的应用 stdout。
+- 多列列表（包括 `swarm list`、`search`、pin、关联、模板、Skills、成员和配置）
+  的普通输出按终端显示宽度对齐，支持中文和 emoji，保留完整 URL／CID。
+  `swarm list` 保留当前项的 `*`，`search` 保留每项的获取命令；
+  自动化请使用 `--json`，其结果结构不受对齐影响。
 - `exec APP` 后的所有参数原样传入，包括 `--help`、`--json` 和 `--`。
   `exec --help` 是宿主帮助；`exec APP --help` 是应用参数。
   可用 `exec --log APP [APP_ARGS...]` 或 `open --log CONTENT` 按次记录
@@ -427,6 +440,11 @@ occupied Name 必须显式
 Node App 的旧 `ipab.resolvePin` 和对应 IPC 操作已移除；按准确 CID 读取，
 共享引用使用现有 `inspectBundle`。Viewer 单参数只接受目录或准确 CID，
 不会通过本机别名解析；目录仍优先，CID 内容不自动更新。
+
+`ipab.readBlock(cid, { signal, maxBytes })` 读取准确 canonical CID 的原始
+block，不解析 Bundle、不执行内容或建立 pin。默认和最大返回值均为 65536
+字节；调用者可指定更小的正整数上限，超限或取消明确失败。Swarm Explorer
+用它校验公开 HEAD 引用的 publication，再通过 `inspectBundle` 读取 State。
 
 `templates render TEMPLATE NAME [DIR]` 通过通用 Template
 Bundle 创建任意项目或内容，必须显式选择模板；
@@ -1041,6 +1059,52 @@ Bundle 生成实际 SKILL.md，自行补充指令和可选
 `SKILL.md` 的元数据、正文和资源。
 当前 Bundle 仍要求完整 `entry`；无入口资源类型尚未引入。
 
+## 前台私网管理 daemon
+
+```sh
+ipab config set swarm.pivot true
+ipab daemon
+ipab daemon --swarm work
+```
+
+`swarm.pivot` 默认 false，是本机自声明角色；Owner 不替成员指定 Pivot。
+普通节点不自动公开接口地址；只有明确 `pivot:true` 的已批准成员进入
+Bootstrap 和 StaticRelays，旧 Profile 地址不隐式升级为 relay。
+`swarm profile --address MULTIADDR` 保存自己的手动提示，与当前 Pivot IPv4
+快照合并（最多 16 个，手动优先）；快照改变才写 Variables，不写心跳。
+修改本机角色后重新运行 daemon／激活成员，使配置生效。
+
+daemon 没有 `--swarm` 时管理全部已登记 Swarm，不使用保存的默认选择；
+指定时仅管理该 Swarm 的既有 managed node。每个 state-dir 只允许一个管理器。
+日志与错误只去 stderr，不支持 `--json`。30–45 秒周期有界拨号，
+失败刷新成员资料，连续三次同址失败后本地移除候选并指数退避／抖动冷却；
+冷却后同址可重试。正常每两分钟重发现，无健康 Pivot 时每周期重发现。
+Variables 失败保留仍获批准成员的本地候选，明确报告错误，不修改远端成员资料。
+Ctrl-C／TERM 取消并排空操作、释放锁，但不停止 Kubo；可自行配置 supervisor。
+
+`swarm members` 默认只读公开目录，保留完整公钥；唯一 PIVOT 列显示
+`candidate`（显式声明）或 `-`（普通成员），不访问 HOME 身份／启动节点。
+`swarm members --local` 只读既有本机身份和 daemon 快照，在同一列细分
+`selected`／`cooldown`／`unknown`／`self`／`candidate`，不激活节点或逐成员探测。
+`selected` 是已成功应用到 Bootstrap／StaticRelays 的本机选择，不是连接成功；
+普通成员始终 `-`。JSON `pivot` 为 boolean、`localStatus` 为 string 或 null。
+`swarm status --local` 保留既有成员接入行为，另显示 daemon 状态／新鲜度、
+Pivot 选择、最近探测结果／时间／错误／失败计数／冷却重试时间，以及独立的
+当前 direct／relay／disconnected 连接观测。只读鉴权 RPC 验证受控节点归属后查询
+连接；诊断不额外探测、重启或改变拓扑。快照不可用／过期显示 unknown，不推断离线。
+完整 JSON 与过期规则见
+[本机 Pivot 可见性](swarm-networking.md#local-pivot-visibility)。
+
+角色、DHT 和 relay 候选改变须验证本机 PeerID 后重启同一 repo，
+不是仅调用 config RPC 假设热加载；不变的轮询不重启。私网仍由 swarm.key
+隔离，不使用公共 bootstrap／HTTP routing。只有 Pivot 提供 relay service／DHT
+server。
+内部 public/private reachability 是角色声明，不是公网可达证明。
+Kubo
+0.43.2 不自动广告非公网 Pivot 的 circuit 地址，且 Bitswap 不保证有限中继流，
+内容可靠传输仍需直接路径或成功打洞升级。详见
+[网络边界](onboarding.md#stock-kubo-relay-boundary)。
+
 ## Store、配置与结果
 
 读写及保留使用本地 `@ipab/ipfs-store`；Content Bundle
@@ -1069,6 +1133,7 @@ daemon pin，相关恢复／删除明确失败且保留元数据。请用新名�
 | 配置键             | 默认      | 值域／环境变量                                                           |
 | ------------------ | --------- | ------------------------------------------------------------------------ |
 | `swarm.listen`     | `lan`     | `lan/loopback`；`IPAB_SWARM_LISTEN`                                      |
+| `swarm.pivot`      | `false`   | 本机自声明 Pivot；`IPAB_SWARM_PIVOT=true/false`；不由 Owner 指派         |
 | `store.gateway`    | `null`    | 公共 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`              |
 | `history.enabled`  | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                     |
 | `history.limit`    | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`，只用于查询，不清理记录               |

@@ -90,7 +90,23 @@ ipab config set store.gateway http://127.0.0.1:8080
 Kubo（兼容范围
 `^0.43.2`），每个 Swarm 独立受保护 repo、密钥和端口，后台节点随 CLI 退出
 仍常驻；设备重启后下次使用恢复，不安装登录自启。服务部署仍由运营者明确完成。
-首版仅 LAN／可互访 VPN，无公共中继、内容托管或内容加密。
+私有网络保留 `swarm.key`，不加入公共 IPFS。可自行部署 Pivot 提供私网
+DHT／中继控制通道；普通节点不再自动公布接口地址或与全体成员 Peering。
+Pivot 是节点自行声明的角色，不由 Owner 分配：
+
+```sh
+ipab config set swarm.pivot true
+ipab daemon
+# 或只管理一个已登记 Swarm
+ipab daemon --swarm work
+```
+
+`swarm.pivot` 默认 false（环境变量 `IPAB_SWARM_PIVOT`）。前台 daemon
+探测候选、刷新成员资料、冷却失败地址并重试；Ctrl-C 释放管理锁，Kubo 保持运行。
+Pivot 公布接口 IPv4 快照（包括公网 IPv4）及手动地址提示，不保证这些地址可达。
+Kubo 0.43.2 的受限 circuit-v2 连接不能保证 Bitswap 内容流可用：
+内容仍需直接可达或成功打洞升级。此实现不宣称跨 NAT／纯中继内容传输已获实网验证，
+也不提供公共中继、内容托管或内容加密。详见 [网络说明](docs/onboarding.md)。
 完整流程和限制见 [Onboarding](docs/onboarding.md)。
 当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
 缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份
@@ -115,9 +131,10 @@ Response 文件或 Join 步骤。Request 可原样重导出，无自动到期。
 ipab swarm create --name Team --alias work
 ipab --swarm work swarm status
 # 在成员设备上：
-ipab swarm request <config-url> --alias work > request.json
+ipab swarm set work <config-url>
+ipab swarm request work > request.json
 # 默认 stdout 输出完整签名 Request JSON；也可直接指定文件：
-ipab swarm request <config-url> --alias work --output request.json
+ipab swarm request work --output request.json
 # 核对输出的 Owner 指纹后，手工将 request.json 发给 Owner。
 # Owner 核对身份后：
 ipab swarm approve request.json --yes
@@ -137,6 +154,9 @@ ipab get ipab:///apps/hello
 `ipab://<本机别名或百分号编码的配置URL>/<path>`；URI 中的 swarm 优先，
 省略时用 `ipab:///<path>`，按 `--swarm 配置URL或别名`、保存的 `swarm.default`
 选择。搜索的普通输出优先使用本机别名 URI；无别名时使用完整配置 URL。
+空 Name 恒定指向该 Swarm 的 root State：`ipab open ipab:///` 打开当前域快照，
+`ipab open ipab://work/` 显式选择域（须登记准确 State 类型对应的查看 App）。
+根绑定不在 Names 表中，不能被 publish 覆盖；仍遵循 HEAD 缓存和强制刷新规则。
 `ipab --json search` 的 `reference` 始终使用稳定配置 URL，适合跨设备分享，
 不使用本机别名或旧 descriptor CID。
 旧 `name:<path>` 已移除；`IPAB_SWARM` 不再支持，需移除该环境变量并改用
@@ -148,6 +168,16 @@ ipab get ipab:///apps/hello
 [获取 Bundle](docs/reference.md#获取-bundle-与命令组合)。
 `swarm use` 不需要设置环境变量；`swarm remove work` 只移除本机登记，
 不删除证书、内容或远程成员资格。
+`ipab swarm set work CONFIG_URL` 仅保存本机登记与短名；无需联网、本机身份
+或成员审批，不会申请或授予成员资格。同一映射重复设置无副作用；每个 URL
+保留一个 alias，设置新 alias 会替换该 URL 的旧 alias。将已有 alias 改指向
+另一个 URL 时须交互确认或显式 `--yes`；旧 URL 仍登记、仅失去该 alias，
+已有凭据、缓存和默认 URL 不变。
+实际需要成员授权的操作仍检查权限。首次登记仅在没有默认 Swarm 时设为默认值。
+`ipab swarm request work` 只生成并保存申请，不修改本机登记、alias 或默认值；
+也可直接使用 `ipab swarm request CONFIG_URL`，无需先设置 alias。未登记的
+目标后续须使用显式配置 URL；需要本机列表／默认选择时另行 `swarm set`。
+旧 `swarm add` 和 `swarm request --alias` 已移除，错误提示给出新命令。
 `swarm update` 只有 Owner 可修改公开组织名称和描述；成员只能改自己的资料。
 `ipab profile`
 查看账号唯一的个人姓名和描述，`ipab profile --name NAME --description TEXT`
@@ -158,6 +188,10 @@ ipab get ipab:///apps/hello
 的字段一致时沿用，冲突字段须显式选择，不自动挑选某个 Swarm。
 `swarm members`
 通过公开 HTTP 列出包括 Owner 的所有成员及完整公钥，不需本机身份或节点。
+唯一的 PIVOT 列默认显示 `candidate`（Profile 自声明）或 `-`（普通成员）；
+`swarm members --local` 只读既有本机身份与 daemon 快照，可细分为
+`selected`、`cooldown`、`unknown`、`self`、`candidate`，不启动节点、不探测成员。
+`selected` 仅表示已应用的本机 Bootstrap／StaticRelays 选择，不表示连接成功。
 已有 Swarm 的操作统一用全局 `--swarm`，否则使用保存的默认值；
 不再接受 status、update、resume、export、profile 的目标位置参数。
 `ipab --swarm work swarm status`
@@ -165,7 +199,11 @@ ipab get ipab:///apps/hello
 不读取本机身份或启动节点，也不更新账号级 HEAD 缓存。内容缺失时才按需接入已登记
 Swarm 的私网源，并明确提示。查看本机 PeerID、地址、成员授权及 Owner 操作中断，
 使用 `ipab --swarm work swarm status --local`；JSON 的 `peerId`／`addresses`
-也仅在此模式返回。
+也仅在此模式返回。此模式保留既有接入行为，并增加 daemon 观测新鲜度、
+Pivot 选择／最近探测／失败计数／冷却，以及独立的当前 direct／relay／disconnected
+连接观测；诊断本身不另行拨号或改变拓扑。过期／不可用本机快照为 unknown，
+不是离线证明；Pivot 可连接也不保证内容可用。JSON 契约见
+[本机 Pivot 可见性](docs/swarm-networking.md#local-pivot-visibility)。
 所有存活 Variable 均公开读，只鉴权写，Owner 证书准确绑定 HEAD／本人资料 ID，
 不设过期。HEAD 用内容 CID CAS（允许 ABA），不是历史 revision。
 Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员：
@@ -327,7 +365,7 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 
 新 Swarm 的 State CID 本身是可用普通 Bundle 工具打开的 UnixFS Content Bundle，
 其准确类型 JSON entry 同时保存扁平 Names 与
-`templatePath: ipab/template`、`registryPath: ipab/registry`、`skillPath: ipab/skills`
+`templatePath: ipab/templates`、`registryPath: ipab/registry`、`skillPath: ipab/skills`
 根配置，
 不需要特殊 Name `ipab`；同名用户内容不会覆盖根配置。
 四个默认模板 node、web-app、check、bundle-viewer 都是该 Swarm 内的普通 Bundle，
@@ -431,6 +469,11 @@ ipab --help
 - [Markdown Reader](bundles/markdown-reader)：用本地 Web App 只读查看 Issues、
   Work Items 和其他 Markdown
   Bundle，支持 IPAB/IPFS 链接、Bundle 内相对路径与历史导航。
+- [Swarm Explorer](bundles/swarm-explorer)：只读浏览 State Bundle 中的 Names、
+  模板、Registry 与 Skills；通过快照记录的 Config
+  Variable 地址显式检查当前状态。
+  快照中的地址不是身份或写权限证明，检查失败不代表已是当前版本。
+  具体范围、协议和后续写操作见[需求与设计](docs/swarm-explorer.md)。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；

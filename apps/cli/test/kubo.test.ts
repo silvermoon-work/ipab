@@ -54,6 +54,7 @@ import {
   KUBO_VERSION,
   type KuboNode,
   nodeRecord,
+  nodeConnections,
 } from "../src/kubo.js";
 
 const ports = vi.hoisted(() => ({
@@ -254,7 +255,7 @@ describe(
             stdout: [
               "id",
               "swarm connect",
-              "swarm peering ls",
+              "diag datastore put",
               "dag import",
               "dag export",
               "pin add",
@@ -1506,6 +1507,66 @@ describe(
         peerProof({ ...prepared, peerId: "foreign" }, "proof"),
       ).rejects.toThrow("mismatch");
     });
+    it("observes direct and relay connections with authenticated ownership checks and never dials or reconfigures", async () => {
+      const node: KuboNode = {
+        repo: root,
+        peerId: peerId(key.publicRaw),
+        api: "http://127.0.0.1:61000",
+        gateway: "http://127.0.0.1:61001",
+        auth: "local-secret",
+        addresses: [],
+      };
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: node.peerId }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Peers: [
+            { Peer: "direct-peer", Addr: "/ip4/127.0.0.1/tcp/4001" },
+            {
+              Peer: "relayed-peer",
+              Addr: "/ip4/127.0.0.1/tcp/4002/p2p/relay/p2p-circuit",
+            },
+          ],
+        }),
+      );
+      expect(await nodeConnections(node)).toEqual([
+        {
+          peerId: "direct-peer",
+          address: "/ip4/127.0.0.1/tcp/4001",
+          transport: "direct",
+        },
+        {
+          peerId: "relayed-peer",
+          address: "/ip4/127.0.0.1/tcp/4002/p2p/relay/p2p-circuit",
+          transport: "relay",
+        },
+      ]);
+      expect(ports.fetch.mock.calls.map(([url]) => urlOf(url))).toEqual([
+        `${node.api}/api/v0/id`,
+        `${node.api}/api/v0/swarm/peers`,
+      ]);
+      for (const [, init] of ports.fetch.mock.calls)
+        expect(init).toMatchObject({
+          method: "POST",
+          headers: { authorization: "Bearer local-secret" },
+          redirect: "error",
+        });
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: "foreign-peer" }));
+      await expect(nodeConnections(node)).rejects.toThrow("another node");
+      expect(ports.fetch).toHaveBeenCalledOnce();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+      await expect(nodeConnections(node)).rejects.toThrow(
+        "authorization failed",
+      );
+      expect(ports.fetch).toHaveBeenCalledOnce();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: node.peerId }));
+      ports.fetch.mockResolvedValueOnce(Response.json({ Peers: null }));
+      expect(await nodeConnections(node)).toEqual([]);
+    });
+
     it("rejects invalid PSKs, foreign API identities and authorization failures before controlling a node", async () => {
       await expect(startNode(root, scope, "bad", 1)).rejects.toThrow(
         "Swarm key",
@@ -1754,7 +1815,7 @@ describe(
         ).message,
       ).toContain("operation failed");
     });
-    it("persists cold-start desired peers, reconciles runtime drift and changed members without waiting for dials, refuses epoch rollback", async () => {
+    it("restarts verified nodes only when pivot startup candidates or role change, clears peering and refuses epoch rollback", async () => {
       const prepared = await node(),
         file = join(prepared.repo, "config"),
         self = prepared.peerId;
@@ -1763,63 +1824,48 @@ describe(
           ...peer,
           Addrs: [...peer.Addrs, "/ip4/127.0.0.1/tcp/4002"],
         };
-      const original = ports.fetch.getMockImplementation()!;
-      let actual: PeeringPeer[] = [],
-        failure = false;
-      const updates: string[] = [];
-      ports.fetch.mockImplementation(async (input, init) => {
-        const url = new URL(urlOf(input)),
-          args = url.searchParams.getAll("arg");
-        if (url.pathname.endsWith("/config")) {
-          expect(args[0]).toBe("Peering.Peers");
-          const value = JSON.parse(await readFile(file, "utf8")) as Record<
-            string,
-            unknown
-          >;
-          await writeFile(
-            file,
-            JSON.stringify({
-              ...value,
-              Peering: { Peers: JSON.parse(args[1]!) as unknown },
-            }),
-          );
-          updates.push("persist");
-        } else if (url.pathname.endsWith("/peering/ls"))
-          return Response.json({ Peers: actual });
-        else if (url.pathname.endsWith("/peering/add")) {
-          if (failure) return new Response(null, { status: 503 });
-          expect(args.every((addr) => addr.endsWith("/p2p/Other"))).toBe(true);
-          actual = [
-            { ID: "Other", Addrs: args.map((addr) => addr.split("/p2p/")[0]!) },
-          ];
-          updates.push("add");
-        } else if (url.pathname.endsWith("/peering/rm")) {
-          actual = actual.filter((peer) => peer.ID !== args[0]);
-          updates.push("rm");
-        } else return original(input, init);
-        return Response.json({});
+      const start = (peers: PeeringPeer[], epoch = 1, pivot = false) =>
+        startNode(root, scope, "c".repeat(64), epoch, "lan", {
+          self,
+          peers,
+          pivot,
+        });
+      const applied = await start([peer]);
+      const recordFile = join(root, "swarm-nodes", scope, "node.json");
+      const appliedRecord = JSON.parse(await readFile(recordFile, "utf8")) as {
+        topology?: string;
+      };
+      expect(appliedRecord.topology).toMatch(/^[a-f0-9]{64}$/);
+      expect(applied.topology).toBe(appliedRecord.topology);
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+        Peering: { Peers: [] },
+        Bootstrap: ["/ip4/10.0.0.1/tcp/4001/p2p/Other"],
+        Swarm: {
+          RelayClient: { StaticRelays: ["/ip4/10.0.0.1/tcp/4001/p2p/Other"] },
+        },
       });
-      const start = (peers: PeeringPeer[], epoch = 1) =>
-        startNode(root, scope, "c".repeat(64), epoch, "lan", { self, peers });
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
       await start([peer]);
-      expect(
-        (
-          JSON.parse(await readFile(file, "utf8")) as {
-            Peering: { Peers: PeeringPeer[] };
-          }
-        ).Peering.Peers,
-      ).toEqual([peer]);
-      expect(updates.splice(0)).toEqual(["add"]);
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
+      const reordered = JSON.parse(await readFile(file, "utf8")) as {
+        Routing: Record<string, unknown>;
+      };
+      reordered.Routing = Object.fromEntries(
+        Object.entries(reordered.Routing).reverse(),
+      );
+      await writeFile(file, JSON.stringify(reordered));
       await start([peer]);
-      expect(updates).toEqual([]);
-      failure = true;
-      await expect(start([changed])).rejects.toThrow("HTTP 503");
-      failure = false;
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
       await start([changed]);
-      expect(actual).toEqual([changed]);
-      expect(updates.splice(0)).toEqual(["persist", "add"]);
+      expect(ports.spawn).toHaveBeenCalledTimes(2);
       await start([]);
-      expect(updates.splice(0)).toEqual(["persist", "rm"]);
+      expect(ports.spawn).toHaveBeenCalledTimes(3);
+      await start([], 1, true);
+      expect(ports.spawn).toHaveBeenCalledTimes(4);
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+        Routing: { Type: "dhtserver" },
+        Swarm: { RelayService: { Enabled: true } },
+      });
       await start([peer], 2);
       await expect(start([peer], 1)).rejects.toThrow("older Swarm epoch");
       expect(
@@ -1827,6 +1873,18 @@ describe(
           urlOf(url).includes("swarm/connect"),
         ),
       ).toBe(false);
+      const run = ports.run.getMockImplementation()!;
+      ports.run.mockImplementation((file, args, options) =>
+        args[0] === "diag"
+          ? Promise.reject(new Error("offline datastore failure"))
+          : run(file, args, options),
+      );
+      await expect(start([changed], 2)).rejects.toThrow(
+        "offline datastore failure",
+      );
+      expect(JSON.parse(await readFile(recordFile, "utf8"))).not.toHaveProperty(
+        "topology",
+      );
     });
     it("completes local hits without dialing and a remote miss in 100ms despite dead addresses and a connected non-provider", async () => {
       const source = kuboSource(await node(), [

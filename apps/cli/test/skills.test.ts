@@ -707,4 +707,49 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       ),
     ).toBe("concurrent local content");
   });
+  it("reports managed receipts without detected Agents and distinguishes stale source versions from absent installs", async () => {
+    await manageSkills(context, swarm, options, port);
+    port.catalog = () => Promise.resolve({ supported, detected: [] });
+    const list = () =>
+      manageSkills(context, swarm, { ...options, sync: false }, port);
+    expect((await list()).items[0]?.status).toBe("current");
+    mocks.discovered[0] = { ...mocks.discovered[0]!, cid: payload2 };
+    expect((await list()).items[0]?.status).toBe("update");
+    const ledger = await savedLedger();
+    const record = Object.values(ledger.installations)[0]!;
+    record.pending = { before: record.files, expected: record.files };
+    record.cid = payload2;
+    await writeFile(
+      join(home, ".ipab", "skills", "installations.json"),
+      JSON.stringify(ledger),
+    );
+    expect((await list()).items[0]?.status).toBe("update");
+    await rm(record.path, { recursive: true });
+    expect((await list()).items[0]?.status).toBe("not installed");
+  });
+  it("rejects synchronization when detection only finds project-only Agents without creating state", async () => {
+    port.catalog = () =>
+      Promise.resolve({ supported, detected: [supported[3]!] });
+    await expect(manageSkills(context, swarm, options, port)).rejects.toThrow(
+      "No globally supported agents",
+    );
+    expect(port.install).not.toHaveBeenCalled();
+    expect(mocks.discovery).not.toHaveBeenCalled();
+  });
+  describe("installed Skill file budget", () => {
+    let path: string;
+    beforeEach(async () => {
+      path = join(root, "many-files");
+      await mkdir(path);
+      for (let offset = 0; offset < 4097; offset += 64)
+        await Promise.all(
+          Array.from({ length: Math.min(64, 4097 - offset) }, (_, index) =>
+            writeFile(join(path, `f${offset + index}`), ""),
+          ),
+        );
+    });
+    it("refuses an oversized file inventory instead of returning a partial ownership fingerprint", async () => {
+      await expect(skillFingerprint(path)).rejects.toThrow("file limit");
+    });
+  });
 });

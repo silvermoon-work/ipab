@@ -26,10 +26,16 @@ export async function daemonResponsive(
   stateDir: string,
   requireAll = false,
 ): Promise<boolean> {
-  const raw = await readPrivate<unknown>(
-    join(stateDir, "swarm-daemon"),
-    "endpoint.json",
-  );
+  let raw: unknown;
+  try {
+    raw = await readPrivate<unknown>(
+      join(stateDir, "swarm-daemon"),
+      "endpoint.json",
+    );
+  } catch (cause) {
+    if (nodeError(cause, "ENOENT")) return false;
+    throw cause;
+  }
   if (raw === undefined) return false;
   const endpoint = object(raw, "daemon endpoint");
   if (
@@ -177,7 +183,7 @@ export async function ensureDaemon(
     const child = spawn(
       process.execPath,
       [
-        fileURLToPath(new URL("./main.js", import.meta.url)),
+        fileURLToPath(new URL("../dist/main.js", import.meta.url)),
         "--state-dir",
         resolve(stateDir),
         "daemon",

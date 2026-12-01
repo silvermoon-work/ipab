@@ -11,6 +11,7 @@ import {
   writePrivate,
 } from "../src/swarm-files.js";
 import type * as Identity from "../src/identity.js";
+import * as privateFiles from "../src/swarm-files.js";
 
 const mocks = vi.hoisted(() => ({ spawn: vi.fn<typeof ChildProcess.spawn>() }));
 vi.mock("node:child_process", async (original) => ({
@@ -81,6 +82,19 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       "Invalid daemon endpoint",
     );
     expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+  it("tolerates a readiness record removed during shutdown, but propagates other read errors", async () => {
+    const read = vi.spyOn(privateFiles, "readPrivate");
+    read.mockRejectedValueOnce(
+      Object.assign(new Error("removed during read"), { code: "ENOENT" }),
+    );
+    expect(await daemonResponsive(stateDir)).toBe(false);
+    read.mockRejectedValueOnce(
+      Object.assign(new Error("permission denied"), { code: "EACCES" }),
+    );
+    await expect(daemonResponsive(stateDir)).rejects.toThrow(
+      "permission denied",
+    );
   });
   it("does not mistake a single-Swarm foreground manager for an all-Swarm background manager", async () => {
     close = await serveDaemon(

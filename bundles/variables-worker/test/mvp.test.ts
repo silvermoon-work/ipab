@@ -24,11 +24,15 @@ import {
   ownedNodes,
   shutdownOwned,
   nodeRuntime,
+  waitOwnedPid,
+  terminateOwnedPid,
   type OwnedNode,
 } from "./owned-nodes.ts";
 import { createScopeService, API_KEY } from "./helpers.ts";
 import { doctorDevice } from "../../../apps/cli/dist/doctor.js";
 import { accountIdentity } from "../../../apps/cli/dist/identity.js";
+import { daemonResponsive } from "../../../apps/cli/dist/daemon.js";
+import { readPrivate } from "../../../apps/cli/dist/swarm-files.js";
 import {
   swarmHeader,
   type SwarmContext,
@@ -136,6 +140,20 @@ test(
       );
     }
     let activeOperation: Promise<number> | undefined;
+    const stopManager = async (state: string) => {
+      if (!(await daemonResponsive(state))) return;
+      const endpoint = await readPrivate<{ pid: number }>(
+        join(state, "swarm-daemon"),
+        "endpoint.json",
+      );
+      if (!endpoint)
+        throw new Error("Owned daemon disappeared before shutdown.");
+      terminateOwnedPid(endpoint.pid);
+      await waitOwnedPid(endpoint.pid);
+    };
+    const stopManagers = async () => {
+      for (const state of states) await stopManager(state);
+    };
     const cli = async (
       who: "a" | "b" | "c",
       args: string[],
@@ -175,6 +193,21 @@ test(
       const code = await activeOperation;
       activeOperation = undefined;
       signal.throwIfAborted();
+      if (code !== expected) {
+        try {
+          err += await readFile(
+            join(homes[who], "state", "swarm-daemon", "daemon.log"),
+            "utf8",
+          );
+        } catch (cause) {
+          if (!(
+            cause instanceof Error &&
+            "code" in cause &&
+            cause.code === "ENOENT"
+          ))
+            throw cause;
+        }
+      }
       expect(code, `${who}: ${args.join(" ")}\n${out}\n${err}`).toBe(expected);
       return { code, out, err };
     };
@@ -408,6 +441,7 @@ test(
         vi.unstubAllEnvs();
         for (const state of states) {
           try {
+            await stopManager(state);
             await nodeRecords(state);
           } catch (cause) {
             cleanupErrors.push(cause);
@@ -736,6 +770,7 @@ test(
       console.log(`A->B uncached Store/Kubo transfer PASS: ${first.cid}`);
       // Separate real CLI processes, with the verified test daemon stopped
       // and the Scope server rejecting every request during both commands.
+      await stopManagers();
       await shutdownOwned(b);
       const beforeWarm = scopeCalls;
       forbidScope = true;
@@ -855,6 +890,7 @@ test(
       await activateSwarm("c", url);
       await cli("c", ["--swarm", "work", "swarm", "status", "--refresh"]);
       const c = (await nodeRecords(states[2]!))[0]!;
+      await stopManager(states[2]!);
       await shutdownOwned(c);
       const secondUrl = json<{ configUrl: string }>(
         await cli("a", ["swarm", "create", "--alias", "other"]),

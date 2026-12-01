@@ -544,16 +544,18 @@ async function localObservations(
         "No bound local daemon observations; run ipab daemon after normal membership activation.",
       );
     const c = coordinates(url);
+    const local = await readNetworkingSnapshot(
+      context.stateDir,
+      url,
+      networkingBinding(url, account, config),
+      nodeScope(c.service, config.scopeId),
+      config.epoch,
+      self.peerId,
+    );
     return {
-      account,
-      local: await readNetworkingSnapshot(
-        context.stateDir,
-        url,
-        networkingBinding(url, account, config),
-        nodeScope(c.service, config.scopeId),
-        config.epoch,
-        self.peerId,
-      ),
+      account:
+        context.identity?.publicKey ?? (local.snapshot ? account : undefined),
+      local,
     };
   } catch (cause) {
     return {
@@ -1670,17 +1672,18 @@ export async function swarmDaemon(
               );
               session.selected = new Set(desired.map(({ ID }) => ID));
               try {
+                const peers = await nodeConnections(session.node, signal);
                 session.connections = {
                   observedAt: Date.now(),
                   error: null,
-                  peers: await nodeConnections(session.node, signal),
+                  peers,
                 };
               } catch (cause) {
                 signal.throwIfAborted();
                 session.connections = {
-                  observedAt: null,
+                  observedAt: session.connections?.observedAt ?? null,
                   error: message(cause).slice(0, 2048),
-                  peers: [],
+                  peers: session.connections?.peers ?? [],
                 };
               }
             } catch (cause) {

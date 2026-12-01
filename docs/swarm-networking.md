@@ -79,7 +79,10 @@ Members JSON retains `configUrl` and each member's `publicKey`, `role`, `name`,
   `selected: null` means unproven, not false. Both transports may occur; the
   summary prefers direct. A successful empty peer query means disconnected; a
   failed, absent or stale query means unknown. Historical peer arrays retain
-  their timestamp/freshness and are never described as current connections.
+  their timestamp/freshness and are never described as current connections. A
+  sampling failure preserves the last successful peer array and its original
+  completion time, adds an error and marks it stale; without a successful
+  sample, the observation is unavailable.
 
 The foreground daemon atomically publishes one bounded, versioned, protected
 `swarm-observations/<sha256(configUrl)>.json` per observed registration, under
@@ -87,18 +90,19 @@ its existing exclusive state-dir lock. No server, remote observation writes,
 credentials or PSK are added. Snapshots bind the canonical URL/service/Scope,
 account, Owner, HEAD, epoch and complete approved member
 identity/Profile/Request bindings. Candidate addresses must still match current
-validated public profiles. Successful topology application records a digest in
-the managed node record; readers require that digest, epoch and self PeerID to
-match before trusting selection, and compare the existing protected
-Bootstrap/StaticRelays configuration with the snapshot. The applied digest is
-invalidated before a topology change; a later activation with different topology
-invalidates old selection. Normal activation honors a current, fully bound
-daemon cooldown. Missing/stale observations are never used as health evidence.
-The daemon samples its own authenticated connections during its existing
-management cycle; sampling itself performs no dials or reconfiguration. Older
-snapshots without account/connection metadata report unavailable until a new
-daemon observation is collected. Public cache reading never initializes or reads
-HOME identity.
+validated public profiles. An account inferred from a daemon snapshot is not
+used to label a Pivot as self if that snapshot's binding no longer matches.
+Successful topology application records a digest in the managed node record;
+readers require that digest, epoch and self PeerID to match before trusting
+selection, and compare the existing protected Bootstrap/StaticRelays
+configuration with the snapshot. The applied digest is invalidated before a
+topology change; a later activation with different topology invalidates old
+selection. Normal activation honors a current, fully bound daemon cooldown.
+Missing/stale observations are never used as health evidence. The daemon samples
+its own authenticated connections during its existing management cycle; sampling
+itself performs no dials or reconfiguration. Older snapshots without
+account/connection metadata report unavailable until a new daemon observation is
+collected. Public cache reading never initializes or reads HOME identity.
 
 Exit/removal marks observations stopped. Crash detection checks the daemon PID;
 missing liveness, snapshots older than 90 seconds, or control-plane validation

@@ -330,6 +330,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const state = new State(work.stateDir);
     state.registerSwarm(first, "work");
     state.registerSwarm(second, "team");
+    state.setConfig("swarm.forceRefresh", true);
     state.close();
     const members = [
       {
@@ -377,6 +378,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(normal.out).toContain("PIVOT");
     expect(normal.out).toContain("candidate");
     expect(normal.out).not.toContain("SELECTED");
+    expect(listing.mock.lastCall?.[2]).toBe(false);
+    for (const flag of ["refresh", "force", "no-refresh", "no-force"]) {
+      const result = await cli(work.stateDir, [
+        "--json",
+        "swarm",
+        "members",
+        `--${flag}`,
+      ]);
+      expect(result.code, result.err).toBe(0);
+      expect(listing.mock.lastCall?.[2]).toBe(!flag.startsWith("no-"));
+    }
     const override = await cli(work.stateDir, [
       "--json",
       "--swarm",
@@ -1126,11 +1138,40 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       ]);
       expect(described.code, described.err).toBe(0);
       expect(described.out).toContain("  Description: Shared family notes\n");
+      networking.connections.error = null;
+      networking.connections.freshness = "current";
+      networking.connections.peers = [
+        { peerId, address: addresses[0]!, transport: "direct" },
+      ];
+      const connected = await cli(work.stateDir, [
+        "--swarm",
+        url,
+        "swarm",
+        "status",
+      ]);
+      expect(connected.code, connected.err).toBe(0);
+      expect(connected.out).toContain("No declared Pivots.");
+      expect(connected.out).toContain("CONNECTED PEER ID");
+      expect(connected.out).toContain(addresses[0]);
+      expect(connected.out).toContain("Selected is configuration");
+      expect(connected.out).not.toContain("Connection error:");
       expect(swarmModule.swarmHeader).not.toHaveBeenCalled();
       expect(shared).not.toHaveBeenCalled();
       expect(protect).not.toHaveBeenCalled();
       expect(inspect.mock.calls[0]![0].pointerApiKey).toBeUndefined();
       expect(inspect.mock.calls[0]![2]).toBe(false);
+      for (const flag of ["refresh", "force", "no-refresh", "no-force"]) {
+        const response = await cli(work.stateDir, [
+          "--json",
+          "--swarm",
+          url,
+          "swarm",
+          "status",
+          `--${flag}`,
+        ]);
+        expect(response.code, response.err).toBe(0);
+        expect(inspect.mock.lastCall?.[2]).toBe(!flag.startsWith("no-"));
+      }
     },
   );
 

@@ -10,6 +10,8 @@ import {
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import type * as TimersModule from "node:timers/promises";
 import * as dagCbor from "@ipld/dag-cbor";
 import { basename, join, relative, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
@@ -168,6 +170,10 @@ vi.mock("../src/pins.js", async (importOriginal) => ({
   ...(await importOriginal<typeof pinModule>()),
   pinCid: vi.fn(() => Promise.resolve()),
 }));
+vi.mock("node:timers/promises", async (importOriginal) => {
+  const timers = await importOriginal<typeof TimersModule>();
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) };
+});
 vi.mock("node:sqlite", async (importOriginal) => {
   const { DatabaseSync } = await importOriginal<typeof Sqlite>();
   return {
@@ -417,6 +423,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     if (pendingRetention) await Promise.allSettled([pendingRetention]);
     pendingRetention = undefined;
     vi.restoreAllMocks();
+    vi.mocked(delay).mockReset();
     await store.close();
     await rm(root, { recursive: true, force: true });
   });
@@ -665,9 +672,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       new Error("connection sampling failed"),
     );
     const controller = new AbortController();
-    const completed = swarmDaemon(owner, url, controller.signal).catch(
-      (cause: unknown) => cause,
-    );
     const read = async () =>
       JSON.parse(
         await readFile(
@@ -675,21 +679,74 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
           "utf8",
         ),
       ) as NetworkingSnapshot;
-    try {
-      await vi.waitFor(async () => {
-        expect((await read()).connections).toEqual({
-          observedAt: null,
-          error: "connection sampling failed",
-          peers: [],
-        });
-      });
-    } finally {
+    vi.mocked(delay).mockImplementationOnce(() => {
+      const stopped = new DOMException("Test stopped", "AbortError");
       controller.abort();
-      expect(await completed).toMatchObject({ name: "AbortError" });
-    }
+      return Promise.reject(stopped);
+    });
+    await expect(
+      swarmDaemon(owner, url, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect((await read()).connections).toEqual({
+      observedAt: null,
+      error: "connection sampling failed",
+      peers: [],
+    });
     expect((await read()).running).toBe(false);
     expect(ports.connections).toHaveBeenCalledOnce();
     expect(ports.probe).not.toHaveBeenCalled();
+  });
+
+  it("retains the last successful connection sample and its timestamp when a later sample fails", async () => {
+    const parsed = new URL(url);
+    const scope = createHash("sha256")
+      .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+      .digest("hex");
+    const managed = join(owner.stateDir, "swarm-nodes", scope);
+    await mkdir(managed, { recursive: true });
+    await writeFile(join(managed, "node.json"), "{}");
+    const peers: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+      {
+        peerId: owner.node!.peerId,
+        address: "/ip4/8.8.8.8/tcp/4001",
+        transport: "direct",
+      },
+    ];
+    ports.connections
+      .mockResolvedValueOnce(peers)
+      .mockRejectedValueOnce(new Error("later sampling failed"));
+    const controller = new AbortController();
+    let observedAt: number | null | undefined;
+    const read = async () =>
+      JSON.parse(
+        await readFile(
+          join(owner.stateDir, "swarm-observations", localName(url)),
+          "utf8",
+        ),
+      ) as NetworkingSnapshot;
+    vi.mocked(delay)
+      .mockImplementationOnce(async () => {
+        observedAt = (await read()).connections!.observedAt;
+      })
+      .mockImplementationOnce(async () => {
+        expect((await read()).connections).toEqual({
+          observedAt,
+          error: "later sampling failed",
+          peers,
+        });
+        controller.abort();
+        controller.signal.throwIfAborted();
+      });
+    await expect(
+      swarmDaemon(owner, url, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(observedAt).toEqual(expect.any(Number));
+    expect(ports.connections).toHaveBeenCalledTimes(2);
+    expect((await read()).connections).toEqual({
+      observedAt,
+      error: "later sampling failed",
+      peers,
+    });
   });
 
   it("fits 256 members with maximum organization text and bootstrap into 64 KiB and bounds member/profile reads", async () => {
@@ -2548,6 +2605,17 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         },
       ],
     });
+    const withoutIdentity = { ...member };
+    delete withoutIdentity.identity;
+    const selfProfile = variables.get(organization.members[1]!.profileId)!;
+    selfProfile.value = {
+      ...(selfProfile.value as Record<string, Variable["value"]>),
+      pivot: true,
+    };
+    selfProfile.cid = await valueCid(selfProfile.value);
+    expect(
+      (await swarmMembers(withoutIdentity, url, true)).members[1]!.localStatus,
+    ).toBe("self");
     snapshot.pivots[0] = {
       ...snapshot.pivots[0]!,
       selected: false,
@@ -2605,6 +2673,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       (await swarmNetworking(member, url, organization)).pivots[0]!.connection,
     ).toMatchObject({ status: "unknown", freshness: "stale" });
     snapshot.error = null;
+    selfProfile.value = {
+      ...(selfProfile.value as Record<string, Variable["value"]>),
+      pivot: true,
+    };
+    selfProfile.cid = await valueCid(selfProfile.value);
+    await swarmMembers(withoutIdentity, url, true);
     for (const binding of [
       networkingBinding(url, organization.members[0]!.publicKey, organization),
       networkingBinding(url, organization.members[1]!.publicKey, {
@@ -2635,6 +2709,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         node.peerId,
       );
       expect(local).toMatchObject({ status: "stale", snapshot: null });
+      const listing = await swarmMembers(withoutIdentity, url);
+      expect(listing.members[1]!.localStatus).toBe("unknown");
+      expect(
+        (await inspectSwarmStatus(withoutIdentity, url)).networking.pivots.find(
+          (entry) => entry.peerId === node.peerId,
+        )!.connection.status,
+      ).toBe("unknown");
     }
     await writeNetworkingSnapshot(member.stateDir, url, snapshot);
     await applied(true);

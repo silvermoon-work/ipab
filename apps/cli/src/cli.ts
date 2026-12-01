@@ -2375,66 +2375,62 @@ async function performCli(
               "  Content CID (HEAD value):",
               `    ${head.cid}`,
               `  State: ${contentState.status}. ${contentState.error}`,
-              ...[
-                    "",
-                    "Local networking",
-                    `  Daemon observations: ${networking.daemon.status}`,
-                    `  Updated: ${networking.daemon.updatedAt ?? "unknown"}`,
-                    `  Control-plane verified: ${networking.daemon.verifiedAt ?? "unknown"}`,
-                    ...(networking.daemon.error
-                      ? [
-                          `  Observation error: ${printable(networking.daemon.error)}`,
-                        ],
-                    `  Connections observed: ${networking.connections.observedAt ?? "unknown"} (${networking.connections.freshness})`,
-                    ...(networking.connections.error
-                      ? [
-                          `  Connection error: ${printable(networking.connections.error)}`,
-                        ]
-                      : []),
-                    table(
-                      [
-                        "PIVOT PEER ID",
-                        "LOCAL",
-                        "PROBE",
-                        "PROBED AT",
-                        "FAILURES",
-                        "RETRY AT",
-                        "CONNECTION",
-                      ],
-                      networking.pivots.map((pivot) => [
-                        pivot.peerId,
-                        pivot.localStatus ?? "unknown",
-                        `${pivot.probe.result} (${pivot.probe.freshness})`,
-                        pivot.probe.at ?? "-",
-                        pivot.failures === null ? "-" : String(pivot.failures),
-                        pivot.retryAt ?? "-",
-                        pivot.connection.status,
-                      ]),
-                      "No declared Pivots.",
-                    ),
-                    ...networking.pivots.flatMap((pivot) =>
-                      pivot.probe.error
-                        ? [
-                            `  ${pivot.peerId} probe error: ${printable(pivot.probe.error)}`,
-                          ]
-                        : [],
-                    ),
-                    ...(networking.connections.error
-                      ? []
-                      : [
-                          table(
-                            ["CONNECTED PEER ID", "TRANSPORT", "ADDRESS"],
-                            networking.connections.peers.map((peer) => [
-                              peer.peerId,
-                              peer.transport,
-                              peer.address,
-                            ]),
-                            "No observed peer connections.",
-                          ),
-                        ]),
-                    "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
+              "",
+              "Local networking",
+              `  Daemon observations: ${networking.daemon.status}`,
+              `  Updated: ${networking.daemon.updatedAt ?? "unknown"}`,
+              `  Control-plane verified: ${networking.daemon.verifiedAt ?? "unknown"}`,
+              ...(networking.daemon.error
+                ? [`  Observation error: ${printable(networking.daemon.error)}`]
+                : []),
+              `  Connections observed: ${networking.connections.observedAt ?? "unknown"} (${networking.connections.freshness})`,
+              ...(networking.connections.error
+                ? [
+                    `  Connection error: ${printable(networking.connections.error)}`,
                   ]
                 : []),
+              table(
+                [
+                  "PIVOT PEER ID",
+                  "LOCAL",
+                  "PROBE",
+                  "PROBED AT",
+                  "FAILURES",
+                  "RETRY AT",
+                  "CONNECTION",
+                ],
+                networking.pivots.map((pivot) => [
+                  pivot.peerId,
+                  pivot.localStatus ?? "unknown",
+                  `${pivot.probe.result} (${pivot.probe.freshness})`,
+                  pivot.probe.at ?? "-",
+                  pivot.failures === null ? "-" : String(pivot.failures),
+                  pivot.retryAt ?? "-",
+                  pivot.connection.status,
+                ]),
+                "No declared Pivots.",
+              ),
+              ...networking.pivots.flatMap((pivot) =>
+                pivot.probe.error
+                  ? [
+                      `  ${pivot.peerId} probe error: ${printable(pivot.probe.error)}`,
+                    ]
+                  : [],
+              ),
+              ...(networking.connections.error
+                ? []
+                : [
+                    table(
+                      ["CONNECTED PEER ID", "TRANSPORT", "ADDRESS"],
+                      networking.connections.peers.map((peer) => [
+                        peer.peerId,
+                        peer.transport,
+                        peer.address,
+                      ]),
+                      "No observed peer connections.",
+                    ),
+                  ]),
+              "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
             ].join("\n"),
           );
           break;

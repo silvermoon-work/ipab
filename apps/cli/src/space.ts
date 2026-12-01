@@ -12,36 +12,10 @@ import { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { appDescription, appSchemaCid } from "./app-definition.js";
 import { readSupportedSchemas } from "./supported-schemas.js";
 export { appSchema, appSchemaCid } from "./app-definition.js";
-export const CHUNK_BYTES = 64 * 1024;
+import { CHUNK_BYTES, relativePath } from "./space-path.js";
+export { CHUNK_BYTES, relativePath } from "./space-path.js";
 export const OUTPUT_BYTES = 64 * 1024 * 1024;
 export const MAX_PATHS = 4096;
-
-export function relativePath(path: string): string {
-  if (
-    path.length > 1024 ||
-    !path ||
-    path.includes("\\") ||
-    path.includes("%") ||
-    [...path].some(
-      (char) =>
-        char.charCodeAt(0) < 32 ||
-        char.charCodeAt(0) === 127 ||
-        ':*?"<>|'.includes(char),
-    ) ||
-    path
-      .split("/")
-      .some(
-        (part) => !part || part === "." || part === ".." || /[. ]$/.test(part),
-      )
-  )
-    throw new HostError(
-      "Unsafe Space path; use an unambiguous directory-relative / path.",
-      1,
-      "PATH_INVALID",
-      "execution",
-    );
-  return path;
-}
 
 export async function bytes(
   stream: ReadableStream<Uint8Array> | NodeReadableStream<Uint8Array>,

@@ -354,6 +354,10 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 - 根包 private，五个 code 成员是单包 npm 交付项，声明 deliverable.yaml 和
   真实 lint-package；验证执行实际业务源码／测试和全部 tarball 安装。
 - 沿用参考工程的 Turbo 依赖顺序与缓存，根目录统一执行 ESLint/Prettier。
+- 根 lint 的 Turbo 单任务必须包含全仓库输入和所有 code 成员的构建声明，
+  不用 ESLint 单文件缓存绕过跨文件类型依赖；format-check 使用内容缓存。
+  CLI 测试夹具先取消并等待自身进程树及同进程 execute 结束，再关闭 State、
+  释放 Store／删除状态。
 - .gitattributes 固定文本文件以 LF 检出，与 Prettier 一致；不依赖本机 core.autocrlf。
 - TypeScript strict 与 type-aware lint 覆盖所有成员源码和测试。
 - 根 typecheck 显式检查共享 TypeScript 配置；成员必须声明自己的 typecheck。

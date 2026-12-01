@@ -5,11 +5,13 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import { promisify } from "node:util";
@@ -90,9 +92,10 @@ describe(
     let base: string, dir: string;
     let pendingChildren: Promise<unknown> | undefined;
     beforeEach(() => {
-      const work = resolve(".test-work");
-      mkdirSync(work, { recursive: true, mode: 0o700 });
-      base = mkdtempSync(join(work, "sqlite-privacy-"));
+      // Expand Windows 8.3 temp aliases before the state path security checks.
+      base = mkdtempSync(
+        join(realpathSync.native(tmpdir()), "ipab-sqlite-privacy-"),
+      );
       dir = join(base, "state");
     });
     afterEach(async () => {

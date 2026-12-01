@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { beforeAll, test, type TestContext } from "vitest";
+import { test, type TestContext } from "vitest";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import {
@@ -13,13 +13,11 @@ import {
 const bytes = Buffer.from("verified content, independent of source");
 const cid = CID.createV1(0x55, await sha256.digest(bytes)).toString();
 // Lazy loading is covered separately; HTTP deadlines must not include module transforms.
-beforeAll(async () => {
-  await Promise.all([
-    import("@helia/http"),
-    import("@helia/block-brokers"),
-    import("@helia/routers"),
-  ]);
-});
+await Promise.all([
+  import("@helia/http"),
+  import("@helia/block-brokers"),
+  import("@helia/routers"),
+]);
 async function source(
   t: TestContext,
   name: string,

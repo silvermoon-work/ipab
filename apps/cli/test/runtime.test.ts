@@ -20,7 +20,6 @@ import {
   CHUNK_BYTES,
 } from "../src/space.js";
 import { Ownership } from "../src/history.js";
-import { execute } from "../src/runtime.js";
 import * as runtimeModule from "../src/runtime.js";
 import { pinCid } from "../src/pins.js";
 import { ExecutionLogs, logFiles } from "../src/logs.js";
@@ -32,7 +31,6 @@ import {
   content,
   fixture,
   importFiles,
-  subprocess,
   schemaCar,
   record,
 } from "./helpers.js";
@@ -81,6 +79,52 @@ describe("App metadata validation", { tags: ["unit"] }, () => {
   );
 });
 
+it(
+  "stops fixture-owned CLI and App processes before removing their state",
+  { tags: ["release-e2e"], timeout: 30000 },
+  async ({ signal }) => {
+    const work = await fixture(signal);
+    const config = join(work.root, "store.json");
+    const ready = join(work.root, "ready");
+    let failure: unknown;
+    let pid: number | undefined;
+    let execution: Promise<void> | undefined;
+    try {
+      await writeFile(config, JSON.stringify(work.store.configuration));
+      const cid = await app(
+        work.store,
+        `require("node:fs").writeFileSync(${JSON.stringify(ready)}, String(process.pid)); setInterval(() => {}, 1000);`,
+      );
+      execution = work
+        .subprocess(["--state-dir", work.stateDir, "exec", cid], config)
+        .then(
+          () => {},
+          (error: unknown) => {
+            failure = error;
+          },
+        );
+      await vi.waitFor(
+        async () => {
+          pid = Number(await readFile(ready, "utf8"));
+          expect(pid).toBeGreaterThan(0);
+        },
+        { timeout: 10000 },
+      );
+    } finally {
+      await work.cleanup();
+    }
+    await execution;
+    expect(failure).toMatchObject({ name: "AbortError" });
+    await vi.waitFor(() => {
+      expect(() => process.kill(pid!, 0)).toThrow();
+    });
+    await expect(access(work.root)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(work.subprocess(["--version"], config)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+  },
+);
+
 describe(
   "real UnixFS and Node subprocess runtime",
   { tags: ["release-e2e"] },
@@ -88,7 +132,6 @@ describe(
     let work: Awaited<ReturnType<typeof fixture>>;
     let state: State;
     let config: string;
-    let pendingExecution: ReturnType<typeof execute> | undefined;
     const registryUrl =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
     function registration(schema: string, app: string, argv: string[]) {
@@ -102,8 +145,8 @@ describe(
         .spyOn(swarmModule, "swarmAssociation")
         .mockResolvedValue(association);
     }
-    beforeEach(async () => {
-      work = await fixture();
+    beforeEach(async ({ signal }) => {
+      work = await fixture(signal);
       state = new State(work.stateDir);
       config = join(work.root, "store.json");
       await writeFile(config, JSON.stringify(work.store.configuration));
@@ -117,8 +160,7 @@ describe(
       );
     });
     afterEach(async () => {
-      if (pendingExecution) await Promise.allSettled([pendingExecution]);
-      pendingExecution = undefined;
+      await work.stop();
       state.close();
       await work.cleanup();
       vi.restoreAllMocks();
@@ -196,22 +238,12 @@ describe(
     }) => {
       const root = await app(
         work.store,
-        `const fs = require('node:fs'), path = require('node:path');
-if (process.platform === 'win32') {
-  const check = "$ErrorActionPreference='Stop'; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; foreach ($p in $env:FIXTURE_PATHS.Split('|')) { if ([IO.Directory]::Exists($p)) {$acl=[IO.Directory]::GetAccessControl($p)} else {$acl=[IO.File]::GetAccessControl($p)}; foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) { if ($rule.IdentityReference -ne $sid) {throw 'foreign runtime ACE'} } }";
-  require('node:child_process').execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(check,'utf16le').toString('base64')], {env:{...process.env,FIXTURE_PATHS:[__filename,__dirname,path.dirname(__dirname)].join('|')}});
-} else {
-  for (const dir of [__dirname, path.dirname(__dirname)]) {
-    if ((fs.statSync(dir).mode & 0o777) !== 0o700) throw Error('runtime directory is not private');
-  }
-}
-process.stdout.write('moved descriptor');`,
+        "process.stdout.write('moved descriptor');",
         undefined,
         "metadata/description.json",
       );
-      pendingExecution = execute(
+      const result = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: [] },
         {
           history: true,
@@ -221,10 +253,30 @@ process.stdout.write('moved descriptor');`,
           diagnostic: () => {},
         },
       );
-      const result = await pendingExecution;
       expect(result.exitCode, result.record.error?.message).toBe(0);
       const files = await logFiles(work.stateDir, result.record.id);
       expect(await readFile(files.stdout!, "utf8")).toBe("moved descriptor");
+    });
+
+    it("keeps the actual runtime entry and directories private to the account", async () => {
+      const root = await app(
+        work.store,
+        `const fs = require('node:fs'), path = require('node:path');
+if (process.platform === 'win32') {
+  const check = "$ErrorActionPreference='Stop'; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; foreach ($p in $env:FIXTURE_PATHS.Split('|')) { if ([IO.Directory]::Exists($p)) {$acl=[IO.Directory]::GetAccessControl($p)} else {$acl=[IO.File]::GetAccessControl($p)}; foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) { if ($rule.IdentityReference -ne $sid) {throw 'foreign runtime ACE'} } }";
+  require('node:child_process').execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(check,'utf16le').toString('base64')], {env:{...process.env,FIXTURE_PATHS:[__filename,__dirname,path.dirname(__dirname)].join('|')}});
+} else {
+  for (const dir of [__dirname, path.dirname(__dirname)]) {
+    if ((fs.statSync(dir).mode & 0o777) !== 0o700) throw Error('runtime directory is not private');
+  }
+}`,
+      );
+      const result = await work.execute(
+        state,
+        { origin: "exec", appCid: root, argv: [] },
+        { history: false, retain: false, diagnostic: () => {} },
+      );
+      expect(result.exitCode, result.record.error?.message).toBe(0);
     });
 
     it.each([false, true])(
@@ -241,7 +293,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         const root = await app(work.store, source);
         const argv = ["--help", "--cid", "--", "--json", "a b", "%", "☃"];
         const input = Buffer.from([0, 255, 1, 2, 13, 10]);
-        const result = await subprocess(
+        const result = await work.subprocess(
           [
             "--state-dir",
             work.stateDir,
@@ -331,7 +383,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         "throw new Error('must not execute');",
       );
       state.setConfig("history.enabled", false);
-      const result = await subprocess(
+      const result = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", "--log", root],
         config,
       );
@@ -345,7 +397,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         work.store,
         "console.log('debug'); console.error('failure'); process.exitCode = 7;",
       );
-      const result = await subprocess(
+      const result = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", "--log", root],
         config,
       );
@@ -369,9 +421,8 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       vi.spyOn(ExecutionLogs.prototype, "forward").mockRejectedValue(
         new Error("disk full"),
       );
-      const execution = await execute(
+      const execution = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: [] },
         {
           history: true,
@@ -400,7 +451,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
   await ipab.output.link("linked-file", process.argv[3]);
 })().catch(e => { console.error(e); process.exitCode = 7; });`;
       const root = await app(work.store, source);
-      const result = await subprocess(
+      const result = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", root, space, file],
         config,
       );
@@ -436,7 +487,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         work.store,
         `(async()=>{try {await ipab.output.link("not-unixfs", process.argv[2]);} catch(e) {console.error(e.message);}})();`,
       );
-      const bad = await subprocess(
+      const bad = await work.subprocess(
         [
           "--state-dir",
           work.stateDir,
@@ -570,7 +621,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       );
       const argv = ["--help", "--json", "--", "%", "--cid=unrelated"];
       state.resetConfig("swarm.default");
-      const explicit = await subprocess(
+      const explicit = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", mismatch, ...argv],
         config,
       );
@@ -713,7 +764,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         "process.stdout.write('must not execute');",
         Uint8Array.of(1),
       );
-      const result = await subprocess(
+      const result = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", corrupt, "--help"],
         config,
       );
@@ -795,7 +846,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       } finally {
         await owner.release();
       }
-      const run = await subprocess(
+      const run = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", root],
         config,
       );
@@ -831,9 +882,9 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       },
       30000,
     );
-    it("empty success finalizes an empty UnixFS directory; failed app preserves its exit without partial output", async () => {
+    it("empty success finalizes an empty UnixFS directory", async () => {
       const empty = await app(work.store, "process.stdout.write('plain');");
-      const good = await subprocess(
+      const good = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", empty],
         config,
       );
@@ -846,13 +897,16 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         for await (const item of directory.entries()) entries.push(item);
         expect(entries).toEqual([]);
       }
+    }, 20000);
+
+    it("failed app preserves its exit without partial output", async () => {
       const failed = await app(
         work.store,
         `(async()=> {
 await ipab.output.writeFile("partial",new ReadableStream({start(c){c.enqueue(Buffer.from("partial"));c.close();}}));
 process.exitCode=23; })();`,
       );
-      const bad = await subprocess(
+      const bad = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", failed],
         config,
       );
@@ -865,26 +919,34 @@ process.exitCode=23; })();`,
       expect(record.error?.phase).toBe("execution");
     }, 20000);
 
-    it("unfinished/caught failed writes cannot become fake successes", async () => {
+    it("unfinished writes cannot become fake successes", async () => {
       const pending = await app(
         work.store,
         `(async()=> {
 await ipab.output.writeFile("pending", new ReadableStream({pull(){return new Promise(()=>{});}}));
 })();`,
       );
-      const result = await subprocess(
+      const result = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", pending],
         config,
       );
       expect(result.code, result.stderr).toBe(1);
       expect(result.stderr).toContain("unfinished output");
+      expect(
+        state
+          .runs()
+          .every((run) => run.outputCid === null && run.status === "failed"),
+      ).toBe(true);
+    }, 20000);
+
+    it("caught failed writes cannot become fake successes", async () => {
       const broken = await app(
         work.store,
         `(async()=> {
 try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(new Error("stream broke"));}}));} catch(e) {}
 })();`,
       );
-      const failed = await subprocess(
+      const failed = await work.subprocess(
         ["--state-dir", work.stateDir, "exec", broken],
         config,
       );
@@ -904,9 +966,8 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       const stage = vi.spyOn(work.store, "stageBlock");
       const put = vi.spyOn(work.store, "put");
       const diagnostics: string[] = [];
-      const result = await execute(
+      const result = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: [] },
         {
           history: true,
@@ -922,9 +983,8 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       const finish = vi
         .spyOn(work.store, "finishImport")
         .mockRejectedValueOnce(new Error("commit failed"));
-      const failure = await execute(
+      const failure = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: [] },
         {
           history: true,
@@ -942,9 +1002,8 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       const discard = vi
         .spyOn(work.store, "discardImport")
         .mockRejectedValueOnce(new Error("cleanup failed"));
-      const cleanup = await execute(
+      const cleanup = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: [] },
         {
           history: true,
@@ -963,9 +1022,8 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
     it("history-off and no-retention modes do not capture stdio or create hidden permanent pins", async () => {
       const root = await app(work.store, "process.stdout.write('hello');");
       const diagnostics: string[] = [];
-      const result = await execute(
+      const result = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: ["sensitive-arg"] },
         {
           history: false,
@@ -979,9 +1037,8 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect(state.runs()).toEqual([]);
       expect(diagnostics.join("\n")).toContain("no history-owned retention");
       expect(work.store.pins()).not.toContain(result.record.outputCid);
-      const unretained = await execute(
+      const unretained = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: [] },
         {
           history: true,
@@ -1000,9 +1057,8 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       const input = await content(work.store, { arbitrary: true });
       const cancelled = new AbortController();
       cancelled.abort();
-      const result = await execute(
+      const result = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: input.root, argv: [] },
         {
           history: true,
@@ -1014,9 +1070,8 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect(result.exitCode).toBe(130);
       expect(result.record.status).toBe("cancelled");
       expect(result.record.appExitCode).toBeNull();
-      const invalid = await execute(
+      const invalid = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: input.root, argv: [] },
         { history: true, retain: true, diagnostic: () => {} },
       );
@@ -1375,9 +1430,8 @@ require("node:fs").writeFileSync(process.argv[2],"ready"); setInterval(()=>{},10
         }
         throw new Error("App did not create its readiness marker.");
       })();
-      const stopping = execute(
+      const stopping = work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: [marker] },
         {
           history: true,
@@ -1404,11 +1458,10 @@ require("node:fs").writeFileSync(process.argv[2],"ready"); setInterval(()=>{},10
       expect(state.run(result.record.id).status).toBe("cancelled");
     }, 15000);
 
-    it("JavaScript startup errors and history commit failures are explicit execution failures", async () => {
+    it("JavaScript startup errors are explicit execution failures", async () => {
       const bad = await app(work.store, "throw new Error('startup broke');");
-      const result = await execute(
+      const result = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: bad, argv: [] },
         {
           history: true,
@@ -1418,13 +1471,15 @@ require("node:fs").writeFileSync(process.argv[2],"ready"); setInterval(()=>{},10
       );
       expect(result.exitCode).toBe(1);
       expect(result.record.appExitCode).toBe(1);
+    }, 15000);
+
+    it("history commit failures are explicit execution failures", async () => {
       const root = await app(work.store, "process.exitCode = 0;");
       const save = vi.spyOn(state, "saveRun").mockImplementationOnce(() => {
         throw new Error("metadata commit failed");
       });
-      const failed = await execute(
+      const failed = await work.execute(
         state,
-        work.store,
         { origin: "exec", appCid: root, argv: [] },
         {
           history: true,

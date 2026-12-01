@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import * as filesystem from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -16,6 +25,87 @@ import {
 } from "../src/node.js";
 import { abortError } from "../src/errors.js";
 import { validateConfiguration } from "../src/configuration.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof filesystem>();
+  return { ...original, link: vi.fn(original.link) };
+});
+
+test(
+  "configuration-only consumers never load the Store or UnixFS runtime",
+  { tags: ["release-e2e"] },
+  async (t) => {
+    const directory = resolve(".cache", `configuration-only-${randomUUID()}`);
+    await mkdir(directory, { recursive: true });
+    t.onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const config = join(directory, "config.json");
+    await writeFile(config, JSON.stringify({ dataDir: directory }));
+    const source = `
+import { registerHooks } from 'node:module';
+registerHooks({resolve(specifier, context, next) {
+  if (specifier === './store.js' || specifier === '@helia/unixfs')
+    throw new Error('Configuration loaded the Store runtime');
+  return next(specifier, context);
+}});
+const { readContentConfiguration } = await import(${JSON.stringify(new URL("../dist/node.js", import.meta.url).href)});
+console.log(JSON.stringify(await readContentConfiguration({}, process.argv[1])));
+`;
+    const result = await promisify(execFile)(process.execPath, [
+      "--input-type=module",
+      "-e",
+      source,
+      config,
+    ]);
+    assert.equal(
+      (JSON.parse(result.stdout) as { dataDir: string }).dataDir,
+      directory,
+    );
+  },
+);
+
+test(
+  "verified existing publications are reused without new writes and never conceal invalid bytes",
+  { tags: ["release-e2e"] },
+  async (t) => {
+    const directory = resolve(".cache", `reuse-${randomUUID()}`);
+    const store = new SharedContent(directory);
+    t.onTestFinished(async () => {
+      await store.close();
+      vi.mocked(filesystem.link).mockClear();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const bytes = Buffer.from("immutable publication");
+    const cid = CID.createV1(0x55, await sha256.digest(bytes));
+    const path = join(directory, "blocks", cid.toString());
+    vi.mocked(filesystem.link).mockClear();
+    await store.put(cid, bytes);
+    assert.equal(vi.mocked(filesystem.link).mock.calls.length, 1);
+    await store.put(cid, bytes);
+    assert.equal(vi.mocked(filesystem.link).mock.calls.length, 1);
+    await assert.rejects(
+      store.put(cid, Buffer.from("invalid input")),
+      /verification/,
+    );
+    await writeFile(path, "damaged publication");
+    await assert.rejects(store.put(cid, bytes), /verification/);
+    assert.equal(vi.mocked(filesystem.link).mock.calls.length, 1);
+    await rm(path);
+    await store.put(cid, bytes);
+    assert.equal(vi.mocked(filesystem.link).mock.calls.length, 2);
+    assert.deepEqual(await readFile(path), bytes);
+    const saved = join(directory, "saved");
+    await rename(join(directory, "blocks"), saved);
+    await symlink(
+      saved,
+      join(directory, "blocks"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await assert.rejects(
+      store.put(cid, bytes),
+      /Invalid shared content directory/,
+    );
+  },
+);
 
 test(
   "configured stores resolve the selected file and reject malformed lower layers",

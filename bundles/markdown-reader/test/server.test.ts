@@ -1,15 +1,10 @@
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runWebApp } from "@ipab/web-app";
 import type * as WebApp from "@ipab/web-app";
 import type { ReaderContext } from "../src/server/reader.js";
+import "react-dom/server";
+import "../src/shared/Reader.js";
+import "../src/server/reader.js";
 
 vi.mock("@ipab/web-app", async (original) => ({
   ...(await original<typeof WebApp>()),
@@ -19,13 +14,6 @@ const argv = process.argv;
 const exitCode = process.exitCode;
 const inspect = vi.fn<ReaderContext["inspectBundle"]>();
 const read = vi.fn<ReaderContext["readFile"]>();
-beforeAll(async () => {
-  await Promise.all([
-    import("react-dom/server"),
-    import("../src/shared/Reader.js"),
-    import("../src/server/reader.js"),
-  ]);
-});
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();

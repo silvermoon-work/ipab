@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import type { ChildProcess } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
   createContext,
@@ -15,6 +16,30 @@ import { appSchemaCid, bytes, CHUNK_BYTES, OutputSpace } from "../src/space.js";
 import { State } from "../src/state.js";
 import { fixture, importFiles } from "./helpers.js";
 import { builtinContent } from "../src/builtins.js";
+
+it.each(["context", "state"])(
+  "loads the %s entry point without host Bundle or Store modules",
+  { tags: ["release-e2e"] },
+  async (entry) => {
+    const source = `
+import { registerHooks } from 'node:module';
+registerHooks({resolve(specifier, context, next) {
+  if (['./space.js', './store.js', '@helia/unixfs', '@ipab/bundle', '@ipab/ipfs-store'].includes(specifier))
+    throw new Error('Light entry point loaded host module: ' + specifier);
+  return next(specifier, context);
+}});
+const module = await import(${JSON.stringify(new URL(`../dist/${entry}.js`, import.meta.url).href)});
+${entry === "context" ? "const client = module.createContext({send() {}, on() {}, off() {}}); client.close();" : ""}
+console.log('light-entry');
+`;
+    const result = await promisify(execFile)(process.execPath, [
+      "--input-type=module",
+      "-e",
+      source,
+    ]);
+    expect(result.stdout.trim()).toBe("light-entry");
+  },
+);
 
 class Transport extends EventEmitter {
   connected = true;

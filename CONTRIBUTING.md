@@ -15,6 +15,19 @@ check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smo
 五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
 `0.1.0-rc.7`，Store 已发布 `0.1.0-rc.3`，
 Web App 已发布 `0.1.0-rc.4`。
+rc.8 准备仅更新 CLI／Bundle／Builder 至 `0.1.0-rc.8`，尚未发布；
+Store／Web App 保留上述已发布版本。Builder 随 Bundle 的 workspace runtime
+依赖重新交付，CAR 语义不变。Swarm Explorer 仍为 private Bundle App。
+开发 Node 固定为官方当前稳定 LTS 26.14.0，消费者最低版本仍为 22.20.0。
+发布顺序为 Bundle → Builder → CLI；冻结提交后须取得该准确 main SHA 的
+日常 CI、三环境完整 Release validation 及各聚合检查成功，不能复用 rc.7 证据。
+目前本机曾遇到 Store／Windows SQLite 集成测试的原 5 秒时限失败，
+完整门禁未通过，不能将定向重跑、局部覆盖率或真实设备试验视为替代证据。
+本轮候选使用 Node 26.14.0／准确 pnpm 11.28.12 完成冻结安装、根 `check`
+及五包独立安装 smoke；workspace 链接的 lockfile importers 重算后无差异。
+收束时修正 `open --help` 超过三条例子的回归，并为 Windows Swarm 测试清理增加
+有界文件占用重试，未调整任何测试时限或覆盖率门槛。完整覆盖率／E2E、
+最终准确 SHA 的三环境 CI 和 registry 发布资格仍待验证，当前不得发版。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。

@@ -726,8 +726,7 @@ const commandHelp: Record<
     ],
     examples: [
       "ipab open CONTENT_CID",
-      "ipab open --log my-note",
-      "ipab open ipab:///documents/readme",
+      "ipab open --log ipab:///documents/readme",
       "ipab open ipab:///",
     ],
     notes: [

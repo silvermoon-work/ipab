@@ -1,5 +1,10 @@
 # Bundle runtime
 
+`0.1.0-rc.8` is being prepared, not published. It adds the browser-safe
+`swarm-state/contract` and encoded `swarm-state` exports for State v6 and both
+existing v5 types. Runtime requirements remain Node >=22.20.0. State v6 is not
+readable by old clients; existing State roots are not implicitly upgraded.
+
 `0.1.0-rc.7` is published and requires Node >=22.20.0 and retains the separate
 instance manifests, pure type definitions and portable Scope protocol.
 

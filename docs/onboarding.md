@@ -7,6 +7,12 @@ and unrelated Kubo daemons are never cleared.
 
 ## Device journey
 
+Before activating rc.8 networking in an existing Swarm, upgrade every member
+client first. rc.7 rejects the new Profile `pivot` field even when false;
+upgrading only the Pivot is insufficient. New clients still accept old Profiles
+as ordinary nodes. This does not migrate State or reset identities, keys or
+listeners. See [coordinated upgrades](swarm-networking.md#rc8-协调升级前提).
+
 Prepare the device explicitly before Swarm onboarding:
 
 ```sh

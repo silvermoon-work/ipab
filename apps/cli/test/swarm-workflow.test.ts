@@ -848,6 +848,192 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
   });
 
+  async function daemonObservation() {
+    const parsed = new URL(url);
+    const scope = createHash("sha256")
+      .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+      .digest("hex");
+    const managed = join(owner.stateDir, "swarm-nodes", scope);
+    await mkdir(managed, { recursive: true });
+    await writeFile(join(managed, "node.json"), "{}");
+    const path = join(owner.stateDir, "swarm-observations", localName(url));
+    return async () =>
+      JSON.parse(await readFile(path, "utf8")) as NetworkingSnapshot;
+  }
+
+  it("retains the successful connection sample and verification time across a control-plane outage", async () => {
+    const read = await daemonObservation();
+    const controller = new AbortController();
+    const peers: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+      {
+        peerId: owner.node!.peerId,
+        address: "/ip4/8.8.8.8/tcp/4001",
+        transport: "direct",
+      },
+    ];
+    ports.connections.mockResolvedValue(peers);
+    let before: NetworkingSnapshot | undefined;
+    let stale: NetworkingSnapshot | undefined;
+    vi.mocked(delay)
+      .mockImplementationOnce(async () => {
+        before = await read();
+        fail = (request) =>
+          request.url.endsWith(configId)
+            ? Response.json(
+                {
+                  error: {
+                    code: "unavailable",
+                    message: "Control plane offline",
+                  },
+                },
+                { status: 503 },
+              )
+            : undefined;
+      })
+      .mockImplementationOnce(async () => {
+        stale = await read();
+        controller.abort();
+        controller.signal.throwIfAborted();
+      });
+    await expect(
+      swarmDaemon(owner, url, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(stale!.running).toBe(true);
+    expect(stale!.error).toContain("HTTP 503");
+    expect(stale!.connections).toEqual(before!.connections);
+    expect(stale!.verifiedAt).toBe(before!.verifiedAt);
+    const stopped = await read();
+    expect(stopped.running).toBe(false);
+    expect(stopped.connections!.peers).toEqual(peers);
+    expect(stopped.error).toContain("HTTP 503");
+    expect(ports.connections).toHaveBeenCalledOnce();
+  });
+
+  it("discards another membership binding's connections before sampling and recovers after a failed first sample", async () => {
+    const read = await daemonObservation();
+    const controller = new AbortController();
+    const previous: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+      {
+        peerId: owner.node!.peerId,
+        address: "/ip4/8.8.8.8/tcp/4001",
+        transport: "direct",
+      },
+    ];
+    const recovered: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+      { ...previous[0]!, address: "/ip4/1.1.1.1/tcp/4001" },
+    ];
+    ports.connections
+      .mockResolvedValueOnce(previous)
+      .mockRejectedValueOnce(new Error("New binding sampling unavailable"))
+      .mockResolvedValueOnce(recovered);
+    let initialBinding: string | undefined;
+    let changed: NetworkingSnapshot | undefined;
+    let current: NetworkingSnapshot | undefined;
+    vi.mocked(delay)
+      .mockImplementationOnce(async () => {
+        initialBinding = (await read()).binding;
+        await joined();
+      })
+      .mockImplementationOnce(async () => {
+        changed = await read();
+      })
+      .mockImplementationOnce(async () => {
+        current = await read();
+        controller.abort();
+        controller.signal.throwIfAborted();
+      });
+    await expect(
+      swarmDaemon(owner, url, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(changed!.binding).not.toBe(initialBinding);
+    expect(changed!.error).toBeNull();
+    expect(changed!.connections).toEqual({
+      observedAt: null,
+      error: "New binding sampling unavailable",
+      peers: [],
+    });
+    expect(current!.connections!.observedAt).toEqual(expect.any(Number));
+    expect(current!.connections!.error).toBeNull();
+    expect(current!.connections!.peers).toEqual(recovered);
+    expect(ports.connections).toHaveBeenCalledTimes(3);
+    expect((await read()).connections!.peers).toEqual(recovered);
+  });
+
+  it("redacts failed probes, retains approved pivots through profile failure and drains cancelled connection sampling", async () => {
+    await joined();
+    const organization = config().value as unknown as Organization;
+    const pivot = organization.members[1]!;
+    const profile = variables.get(pivot.profileId)!;
+    const address = `/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`;
+    profile.value = {
+      ...(profile.value as Record<string, Variable["value"]>),
+      pivot: true,
+      addresses: [address],
+    };
+    profile.cid = await valueCid(profile.value);
+    const read = await daemonObservation();
+    const controller = new AbortController();
+    const secret = (await saved(owner)).secret as { swarmKey: string };
+    const secrets = [
+      secret.swarmKey,
+      owner.node!.auth,
+      ports.identities.get("owner")!.privateKey,
+    ];
+    ports.probe
+      .mockRejectedValueOnce(new Error(`Dial failed: ${secrets.join(" ")}`))
+      .mockResolvedValueOnce(true);
+    const peers: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+      { peerId: pivot.peerId, address, transport: "direct" },
+    ];
+    ports.connections
+      .mockResolvedValueOnce(peers)
+      .mockImplementationOnce(() => {
+        controller.abort();
+        return Promise.reject(controller.signal.reason as Error);
+      });
+    let failed: NetworkingSnapshot | undefined;
+    vi.mocked(delay).mockImplementationOnce(async () => {
+      failed = await read();
+      fail = (request) =>
+        request.url.endsWith(pivot.profileId)
+          ? Response.json(
+              { error: { code: "unavailable", message: "Profile offline" } },
+              { status: 503 },
+            )
+          : undefined;
+    });
+    await expect(
+      swarmDaemon(owner, url, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(failed!.pivots[0]).toMatchObject({
+      peerId: pivot.peerId,
+      probe: "failure",
+      failures: 1,
+      error: "Dial failed: [redacted] [redacted] [redacted]",
+    });
+    for (const value of secrets)
+      expect(JSON.stringify(failed)).not.toContain(value);
+    const stopped = await read();
+    expect(stopped.running).toBe(false);
+    expect(stopped.error).toContain(`Profile ${pivot.peerId}:`);
+    expect(stopped.error).toContain("HTTP 503");
+    expect(stopped.pivots[0]).toMatchObject({
+      peerId: pivot.peerId,
+      addresses: [address],
+      selected: true,
+      probe: "success",
+      failures: 0,
+      error: null,
+    });
+    expect(stopped.connections).toEqual({
+      observedAt: failed!.connections!.observedAt,
+      error: null,
+      peers,
+    });
+    expect(ports.probe).toHaveBeenCalledTimes(2);
+    expect(ports.connections).toHaveBeenCalledTimes(2);
+  });
+
   it("fits 256 members with maximum organization text and bootstrap into 64 KiB and bounds member/profile reads", async () => {
     const path = await request();
     const original = config().value as Record<string, unknown>;

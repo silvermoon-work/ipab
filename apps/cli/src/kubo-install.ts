@@ -847,7 +847,7 @@ export async function kuboBinary(
           [
             "id",
             "swarm connect",
-            "swarm peering ls",
+            "diag datastore put",
             "dag import",
             "dag export",
             "pin add",

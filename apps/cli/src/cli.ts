@@ -46,6 +46,7 @@ import { doctorDevice, doctorText } from "./doctor.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import {
   createSwarm,
+  swarmDaemon,
   requestMembership,
   approveMembership,
   exportRequest,
@@ -155,6 +156,7 @@ export const processIO: IO = {
   },
 };
 const commands: Record<string, string> = {
+  daemon: "daemon [--swarm URL_OR_ALIAS]",
   "skills list": "skills list [--force | --no-force]",
   "skills sync":
     "skills sync [NAMES...] [--agent AGENT]... [--dry-run] [--yes] [--force | --no-force]",
@@ -228,6 +230,16 @@ const commandHelp: Record<
     notes?: string[];
   }
 > = {
+  daemon: {
+    summary: "Manage existing private Swarm nodes in the foreground",
+    examples: ["ipab daemon", "ipab daemon --swarm work"],
+    notes: [
+      "Manages all registered Swarms independently, or only the explicitly selected --swarm; ignores the saved default.",
+      "Probes pivot candidates, refreshes approved profiles and retries with cooldown. Diagnostics go to stderr.",
+      "Ctrl-C / TERM drains operations and releases the device/state-dir lock; Kubo stays running. Run under your own supervisor if desired.",
+      "Role and relay candidate changes restart only the verified managed Kubo node.",
+    ],
+  },
   "templates list": {
     summary: "List templates under the selected Swarm Meta templatePath",
     options: [
@@ -1199,6 +1211,7 @@ export function parse(argv: readonly string[]): Parsed {
       "get",
       "search",
       "doctor",
+      "daemon",
       "profile",
       "unpin",
     ].includes(group)
@@ -1335,6 +1348,14 @@ export function parse(argv: readonly string[]): Parsed {
       result.positional.push(value);
     } else if (value.startsWith("--") || value === "-o") {
       const option = value === "-o" ? "output" : value.slice(2);
+      if (result.path === "daemon" && option === "swarm") {
+        const input = tokens.shift();
+        if (!input || input.startsWith("-")) syntax("--swarm needs a value.");
+        if (flags.swarm !== undefined)
+          syntax("daemon accepts --swarm at most once.");
+        flags.swarm = input;
+        continue;
+      }
       if (result.path === "skills sync" && option === "agent") {
         const input = tokens.shift();
         if (!input || input.startsWith("-")) syntax("--agent needs a value.");
@@ -1407,6 +1428,7 @@ export function parse(argv: readonly string[]): Parsed {
       "register list accepts --swarm at most once. Select one Swarm or omit it to use the current Swarm.",
     );
   const counts: Record<string, [number, number]> = {
+    daemon: [0, 0],
     doctor: [0, 0],
     "skills list": [0, 0],
     "skills sync": [0, Number.MAX_SAFE_INTEGER],
@@ -1664,6 +1686,7 @@ async function performCli(
       stateDir: stateLocation(parsed.flags, env).path,
       cacheTtl: Number(value("swarm.cacheTtl")),
       listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
+      pivot: Boolean(value("swarm.pivot")),
       forceRefresh: parsed.options.force
         ? true
         : parsed.options["no-force"]
@@ -2012,6 +2035,32 @@ async function performCli(
           },
           `Removed registration ${removed}. Credentials, content and remote membership are unchanged.`,
         );
+        break;
+      }
+      case "daemon": {
+        if (parsed.flags.json)
+          syntax(
+            "--json is not supported for daemon; diagnostics are written to stderr.",
+          );
+        store = new IpfsStore(await storeConfiguration(value("store.gateway")));
+        const controller = new AbortController();
+        const interrupt = () => {
+          controller.abort();
+        };
+        process.once("SIGINT", interrupt);
+        process.once("SIGTERM", interrupt);
+        try {
+          await swarmDaemon(
+            swarmContext(),
+            parsed.flags.swarm === undefined ? undefined : requireSwarm(),
+            controller.signal,
+          );
+        } catch (cause) {
+          if (!controller.signal.aborted) throw cause;
+        } finally {
+          process.removeListener("SIGINT", interrupt);
+          process.removeListener("SIGTERM", interrupt);
+        }
         break;
       }
       case "swarm add":

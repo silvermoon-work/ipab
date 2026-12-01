@@ -20,12 +20,8 @@ import {
 } from "./swarm-files.js";
 import { HostError, object } from "./errors.js";
 import { nodeError } from "./authoring.js";
-import {
-  peerArguments,
-  persistPeers,
-  reconcilePeers,
-  type PeeringPeer,
-} from "./kubo-peering.js";
+import { peerArguments, type PeeringPeer } from "./kubo-peering.js";
+import { topologyConfig } from "./kubo-topology.js";
 
 import { kuboBinary, withKuboProgram } from "./kubo-install.js";
 export { kuboBinary };
@@ -405,6 +401,7 @@ export async function startNode(
   membership?: {
     self: string;
     peers: readonly PeeringPeer[];
+    pivot?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<KuboNode> {
@@ -438,7 +435,7 @@ export async function startNode(
           );
         if (record.epoch !== undefined && record.epoch !== epoch)
           await stopNode(node);
-        const online = await ready(node, signal);
+        let online = await ready(node, signal);
         if (!online && record.pid !== undefined) {
           try {
             process.kill(record.pid, 0);
@@ -449,13 +446,26 @@ export async function startNode(
             if (!nodeError(cause, "ESRCH")) throw cause;
           }
         }
-        const call = (command: string, budget: AbortSignal) =>
-          rpc(
-            node,
-            command,
-            signal ? AbortSignal.any([signal, budget]) : budget,
-          );
         const desired = membership?.peers ?? [];
+        const config = await readPrivate<Record<string, unknown>>(
+          node.repo,
+          "config",
+        );
+        if (!config)
+          throw new HostError("Missing protected Kubo configuration.");
+        const nextConfig = topologyConfig(
+          config,
+          membership?.pivot ?? false,
+          desired,
+          listen === "loopback",
+        );
+        if (JSON.stringify(config) !== JSON.stringify(nextConfig)) {
+          if (online) {
+            await stopNode(node);
+            online = false;
+          }
+          await writePrivate(node.repo, "config", nextConfig);
+        }
         const keyPath = join(node.repo, "swarm.key");
         if (record.epoch === epoch) {
           await protectedPath(keyPath);
@@ -467,7 +477,6 @@ export async function startNode(
               "Swarm key file does not match approved epoch.",
             );
         } else {
-          await persistPeers(node.repo, desired, online ? call : undefined);
           await writeFile(
             keyPath,
             `/key/swarm/psk/1.0.0/\n/base16/\n${key}\n`,
@@ -477,10 +486,25 @@ export async function startNode(
           );
           await secureNew(keyPath);
         }
-        if (record.epoch === epoch)
-          await persistPeers(node.repo, desired, online ? call : undefined);
         if (!online) {
           signal?.throwIfAborted();
+          // Kubo's bootstrap fallback is persisted independently of config.
+          // Clear only its version-pinned backup key while the owned repo is
+          // offline, so removed candidates cannot reappear after a restart.
+          await run(
+            binary,
+            ["diag", "datastore", "put", "/local/temp_bootstrap_peers", "[]"],
+            {
+              env: {
+                ...process.env,
+                IPFS_PATH: node.repo,
+                LIBP2P_FORCE_PNET: "1",
+              },
+              signal,
+              timeout: 30_000,
+              windowsHide: true,
+            },
+          );
           const logfile = join(directory, "daemon.log");
           const log = await open(logfile, "a", 0o600);
           await secureNew(logfile);
@@ -542,7 +566,6 @@ export async function startNode(
           record.epoch = epoch;
           await writePrivate(directory, "node.json", record);
         }
-        await reconcilePeers(call, desired);
         return node;
       };
       return withPrivateLock(directory, start, signal);
@@ -562,8 +585,25 @@ export function validateAddress(address: string, expectedPeer?: string): void {
     (expectedPeer && match[3] !== expectedPeer)
   )
     throw new HostError(
-      "LAN/VPN profile requires IPv4 TCP multiaddr bound to its PeerID.",
+      "Pivot profile requires IPv4 TCP multiaddr bound to its PeerID.",
     );
+}
+export async function probePeer(
+  node: KuboNode,
+  id: string,
+  addresses: readonly string[],
+  signal?: AbortSignal,
+): Promise<boolean> {
+  for (const address of addresses) validateAddress(address, id);
+  if (!addresses.length) return false;
+  const response = await rpc(
+    node,
+    `swarm/connect?${addresses.map((address) => `arg=${encodeURIComponent(address)}`).join("&")}`,
+    signal,
+    8_000,
+  );
+  const body = await boundedText(response);
+  return response.ok && !body.includes('"Error"');
 }
 export function kuboSource(
   node: KuboNode,

@@ -138,7 +138,7 @@ Request 是本机持久自包含签名文件，独立 X25519 key 与 Kubo PeerID
 健康 Kubo 的 `^0.43.2` 稳定兼容升级，不接触 daemon，官方归档自动缓存。
 不提供 setup 兼容执行、归档来源或诊断范围配置；正常使用按 Swarm 懒接入独立节点和内容源。
 Kubo
-0.43.2 使用受保护 repo/key/ports、后台常驻；仅 LAN/VPN，不部署、不登录自启，
+0.43.2 使用受保护 repo/key/ports、后台常驻；私网 Pivot 网络，不部署、不登录自启，
 绝不管理既有共享 daemon。成员减少先 freeze，收集最终 State 和历史发布中的
 Artifact value/previous、App source 字符串依赖闭包，在旧网下载/保留并持久记录，
 再新 HEAD/key/epoch 与剩余包，同 URL 发布配置、删除旧 profile/HEAD 及替换的 Member 记录。
@@ -541,6 +541,22 @@ release-e2e 必须用 `loopback`；已有 repo 保持创建时的绑定，不静
 声明式协议、端口分配和重置规则不变。
 
 ## Node selection
+
+2026-12-01 私网 Pivot 取代全成员 Peering 与 Routing.Type=none：
+`swarm.pivot` / `IPAB_SWARM_PIVOT` 默认 false，本机自声明，不由 Owner 分配。
+只有明确 `pivot:true` 的已批准 Profile 才进入 Bootstrap/StaticRelays；
+旧地址记录不隐式升级为 relay。Pivot 发布当前 IPv4 快照及手动提示，普通节点
+不自动发布接口或 reservation 地址。保留 swarm.key、FORCE_PNET 和回环管理 API。
+使用 Kubo dual dhtserver/client；禁止公共 AutoConf/bootstrap/HTTP routing。
+私网 AutoNAT 关闭，显式 public/private
+reachability 是角色声明，不是公网可达证明。
+relay/DHT/Bootstrap 属于启动参数，变更须验证身份后重启同一 repo；不重复轮询重启。
+显式前台 `ipab daemon [--swarm URL_OR_ALIAS]` 管理已有节点，按 state-dir 单例，
+定时拨号、成员校验、地址更新、失败冷却与恢复；取消释放锁但保留 Kubo。
+Kubo 0.43.2
+Bitswap 不保证有限 circuit-v2 流，不能宣称纯中继或跨 NAT 内容传输成功；
+禁止用零／巨额 relay
+limits 假装修复。真实同机测试只绑 loopback 并清理自己的 PID。
 
 2026-11-23 搭建时读取官方 index 与 release schedule，选择 LTS `26.13.1`。
 更新 Node 时重新获取不超过一小时的新鲜证据；禁止用旧文档代替。

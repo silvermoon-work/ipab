@@ -90,7 +90,23 @@ ipab config set store.gateway http://127.0.0.1:8080
 Kubo（兼容范围
 `^0.43.2`），每个 Swarm 独立受保护 repo、密钥和端口，后台节点随 CLI 退出
 仍常驻；设备重启后下次使用恢复，不安装登录自启。服务部署仍由运营者明确完成。
-首版仅 LAN／可互访 VPN，无公共中继、内容托管或内容加密。
+私有网络保留 `swarm.key`，不加入公共 IPFS。可自行部署 Pivot 提供私网
+DHT／中继控制通道；普通节点不再自动公布接口地址或与全体成员 Peering。
+Pivot 是节点自行声明的角色，不由 Owner 分配：
+
+```sh
+ipab config set swarm.pivot true
+ipab daemon
+# 或只管理一个已登记 Swarm
+ipab daemon --swarm work
+```
+
+`swarm.pivot` 默认 false（环境变量 `IPAB_SWARM_PIVOT`）。前台 daemon
+探测候选、刷新成员资料、冷却失败地址并重试；Ctrl-C 释放管理锁，Kubo 保持运行。
+Pivot 公布接口 IPv4 快照（包括公网 IPv4）及手动地址提示，不保证这些地址可达。
+Kubo 0.43.2 的受限 circuit-v2 连接不能保证 Bitswap 内容流可用：
+内容仍需直接可达或成功打洞升级。此实现不宣称跨 NAT／纯中继内容传输已获实网验证，
+也不提供公共中继、内容托管或内容加密。详见 [网络说明](docs/onboarding.md)。
 完整流程和限制见 [Onboarding](docs/onboarding.md)。
 当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
 缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份

@@ -254,7 +254,7 @@ describe(
             stdout: [
               "id",
               "swarm connect",
-              "swarm peering ls",
+              "diag datastore put",
               "dag import",
               "dag export",
               "pin add",
@@ -1754,7 +1754,7 @@ describe(
         ).message,
       ).toContain("operation failed");
     });
-    it("persists cold-start desired peers, reconciles runtime drift and changed members without waiting for dials, refuses epoch rollback", async () => {
+    it("restarts verified nodes only when pivot startup candidates or role change, clears peering and refuses epoch rollback", async () => {
       const prepared = await node(),
         file = join(prepared.repo, "config"),
         self = prepared.peerId;
@@ -1763,63 +1763,33 @@ describe(
           ...peer,
           Addrs: [...peer.Addrs, "/ip4/127.0.0.1/tcp/4002"],
         };
-      const original = ports.fetch.getMockImplementation()!;
-      let actual: PeeringPeer[] = [],
-        failure = false;
-      const updates: string[] = [];
-      ports.fetch.mockImplementation(async (input, init) => {
-        const url = new URL(urlOf(input)),
-          args = url.searchParams.getAll("arg");
-        if (url.pathname.endsWith("/config")) {
-          expect(args[0]).toBe("Peering.Peers");
-          const value = JSON.parse(await readFile(file, "utf8")) as Record<
-            string,
-            unknown
-          >;
-          await writeFile(
-            file,
-            JSON.stringify({
-              ...value,
-              Peering: { Peers: JSON.parse(args[1]!) as unknown },
-            }),
-          );
-          updates.push("persist");
-        } else if (url.pathname.endsWith("/peering/ls"))
-          return Response.json({ Peers: actual });
-        else if (url.pathname.endsWith("/peering/add")) {
-          if (failure) return new Response(null, { status: 503 });
-          expect(args.every((addr) => addr.endsWith("/p2p/Other"))).toBe(true);
-          actual = [
-            { ID: "Other", Addrs: args.map((addr) => addr.split("/p2p/")[0]!) },
-          ];
-          updates.push("add");
-        } else if (url.pathname.endsWith("/peering/rm")) {
-          actual = actual.filter((peer) => peer.ID !== args[0]);
-          updates.push("rm");
-        } else return original(input, init);
-        return Response.json({});
+      const start = (peers: PeeringPeer[], epoch = 1, pivot = false) =>
+        startNode(root, scope, "c".repeat(64), epoch, "lan", {
+          self,
+          peers,
+          pivot,
+        });
+      await start([peer]);
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+        Peering: { Peers: [] },
+        Bootstrap: ["/ip4/10.0.0.1/tcp/4001/p2p/Other"],
+        Swarm: {
+          RelayClient: { StaticRelays: ["/ip4/10.0.0.1/tcp/4001/p2p/Other"] },
+        },
       });
-      const start = (peers: PeeringPeer[], epoch = 1) =>
-        startNode(root, scope, "c".repeat(64), epoch, "lan", { self, peers });
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
       await start([peer]);
-      expect(
-        (
-          JSON.parse(await readFile(file, "utf8")) as {
-            Peering: { Peers: PeeringPeer[] };
-          }
-        ).Peering.Peers,
-      ).toEqual([peer]);
-      expect(updates.splice(0)).toEqual(["add"]);
-      await start([peer]);
-      expect(updates).toEqual([]);
-      failure = true;
-      await expect(start([changed])).rejects.toThrow("HTTP 503");
-      failure = false;
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
       await start([changed]);
-      expect(actual).toEqual([changed]);
-      expect(updates.splice(0)).toEqual(["persist", "add"]);
+      expect(ports.spawn).toHaveBeenCalledTimes(2);
       await start([]);
-      expect(updates.splice(0)).toEqual(["persist", "rm"]);
+      expect(ports.spawn).toHaveBeenCalledTimes(3);
+      await start([], 1, true);
+      expect(ports.spawn).toHaveBeenCalledTimes(4);
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+        Routing: { Type: "dhtserver" },
+        Swarm: { RelayService: { Enabled: true } },
+      });
       await start([peer], 2);
       await expect(start([peer], 1)).rejects.toThrow("older Swarm epoch");
       expect(

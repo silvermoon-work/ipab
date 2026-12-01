@@ -165,6 +165,7 @@ test(
           // runs. Every node here is on this machine and reaches the others
           // over a loopback-only listener.
           IPAB_SWARM_LISTEN: "loopback",
+          IPAB_SWARM_PIVOT: who === "a" ? "true" : "false",
         },
       );
       const code = await activeOperation;
@@ -199,6 +200,7 @@ test(
               IPAB_STATE_DIR: join(homes[who], "state"),
               TASK_CONTENT_CONFIG: join(homes[who], "content.json"),
               IPAB_SWARM_LISTEN: "loopback",
+              IPAB_SWARM_PIVOT: who === "a" ? "true" : "false",
             },
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true,

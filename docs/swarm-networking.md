@@ -17,13 +17,14 @@ ipab --swarm work swarm members --refresh
 ipab --json --swarm work swarm status --refresh
 ```
 
-Both inspection commands default to protected local caches only. Missing cache
-is an actionable error requiring `--refresh`, never an empty directory or an
-implicit HTTP read. The default does not fetch Variables, read HOME identity,
-activate a node, query Kubo, reconcile topology or probe peers. `--local` is a
-deprecated no-op; local daemon observations are always included when safely
-bound. Explicit global Swarm selection/default rules and full public keys
-remain.
+Both inspection commands prefer protected local caches, including stale
+snapshots. A missing cache fetches and verifies public Variables, then saves a
+complete snapshot; a failed fetch or corrupt cache is an explicit error.
+`--no-refresh` also allows fetching a missing snapshot. Warm-cache queries do
+not fetch Variables. Neither path reads HOME identity, activates a node, queries
+Kubo, reconciles topology or probes peers. `--local` is a deprecated no-op;
+local daemon observations are always included when safely bound. Explicit global
+Swarm selection/default rules and full public keys remain.
 
 `--refresh` freshly validates public Config, immutable Scope Owner, approved
 Member records, Profiles and HEAD, then rechecks Config/member bindings before

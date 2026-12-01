@@ -2827,6 +2827,70 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(ports.connections).not.toHaveBeenCalled();
     expect(ports.probe).not.toHaveBeenCalled();
   });
+  it("keeps public inspection usable when an unbound daemon snapshot has an invalid envelope", async () => {
+    const anonymous = { ...owner, env: { HOME: join(root, "no-account") } };
+    delete anonymous.identity;
+    const baseline = await inspectSwarmStatus(anonymous, url);
+    const now = Date.now();
+    const snapshot: NetworkingSnapshot = {
+      v: 1,
+      binding: networkingBinding(url, baseline.config.owner, baseline.config),
+      pid: process.pid,
+      running: true,
+      updatedAt: now,
+      verifiedAt: now,
+      error: null,
+      topology: null,
+      account: baseline.config.owner,
+      pivots: [],
+    };
+    await writeNetworkingSnapshot(owner.stateDir, url, snapshot);
+    const path = join(owner.stateDir, "swarm-observations", localName(url));
+    const network = vi.fn(() => new Error("Warm inspection must stay offline"));
+    fail = network;
+    const identityRead = vi.spyOn(
+      await import("../src/identity.js"),
+      "accountIdentity",
+    );
+    const starts = ports.start.mock.calls.length;
+    for (const change of [
+      { v: 2 },
+      { binding: null },
+      { binding: "not-a-binding" },
+      { pid: 0 },
+      { running: "true" },
+      { updatedAt: Number.MAX_SAFE_INTEGER + 1 },
+      { verifiedAt: -1 },
+      { error: "x".repeat(2049) },
+      { topology: 1 },
+      { topology: "not-a-topology" },
+      { pivots: {} },
+      { pivots: Array.from({ length: 257 }, () => ({})) },
+    ]) {
+      await writeFile(path, JSON.stringify({ ...snapshot, ...change }));
+      const inspected = await inspectSwarmStatus(anonymous, url);
+      expect(inspected.config).toEqual(baseline.config);
+      expect(inspected.head).toEqual(baseline.head);
+      expect(inspected.cache.source).toBe("cache");
+      expect(inspected.networking.daemon).toMatchObject({
+        status: "unavailable",
+        error: "Invalid local networking snapshot.",
+      });
+      expect(inspected.networking.connections).toMatchObject({
+        observedAt: null,
+        freshness: "unavailable",
+        peers: [],
+      });
+    }
+    expect(network).not.toHaveBeenCalled();
+    expect(identityRead).not.toHaveBeenCalled();
+    expect(ports.start.mock.calls.length).toBe(starts);
+    expect(ports.connections).not.toHaveBeenCalled();
+    expect(ports.probe).not.toHaveBeenCalled();
+    await expect(lstat(join(root, "no-account"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
   it("merges read-only local Pivot state with the public declaration and keeps connection observations separate", async () => {
     await joined();
     const organization = config().value as unknown as Organization;

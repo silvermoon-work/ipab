@@ -30,7 +30,7 @@ Store 候选已通过本机全部 46 项测试及四项 90% 覆盖率门槛；
 收束时修正 `open --help` 超过三条例子的回归，并为 Windows Swarm 测试清理增加
 有界文件占用重试，未调整任何测试时限或覆盖率门槛。完整覆盖率／E2E、
 最终准确 SHA 的三环境 CI 和 registry 发布资格仍待验证，当前不得发版。
-接续验证中已适配纯缓存 status 的真实 onboarding 测试，并让 Pivot E2E
+接续验证中已适配不再激活节点的 status 的真实 onboarding 测试，并让 Pivot E2E
 复用工作流下载的准确 checksum Kubo 归档，避免额外 release API 配额依赖。
 `d111d3f` 的三环境日常 CI 成功、CLI 全部 762 项测试通过，但三环境完整验证均因
 CLI 分支覆盖率 89.64% 未达到 90% 而失败；须补齐新增检查缓存的行为回归，

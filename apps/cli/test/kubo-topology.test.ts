@@ -160,6 +160,48 @@ describe("private pivot topology", { tags: ["unit"] }, () => {
     }
   });
 
+  it("does not treat an unverified, future-dated or inaccessible daemon as current", () => {
+    const now = Date.now();
+    const snapshot: NetworkingSnapshot = {
+      v: 1,
+      binding: "a".repeat(64),
+      pid: process.pid,
+      running: true,
+      updatedAt: now,
+      verifiedAt: now,
+      error: null,
+      topology: null,
+      pivots: [],
+    };
+    for (const change of [
+      { updatedAt: now + 1 },
+      { verifiedAt: null },
+      { verifiedAt: now + 1 },
+      { verifiedAt: now - 180_001 },
+    ]) {
+      expect(
+        snapshotFreshness({ ...snapshot, ...change }, snapshot.binding, now),
+      ).toBe("Daemon observations are stale.");
+    }
+    expect(
+      snapshotFreshness(
+        { ...snapshot, verifiedAt: now - 180_000 },
+        snapshot.binding,
+        now,
+      ),
+    ).toBeNull();
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("Access denied"), { code: "EPERM" });
+    });
+    try {
+      expect(snapshotFreshness(snapshot, snapshot.binding, now)).toBe(
+        "Daemon liveness could not be verified.",
+      );
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
   it("makes pivot opt-in and exposes foreground daemon help and selection", () => {
     expect(parseValue("swarm.pivot", "true", true)).toBe(true);
     expect(parseValue("swarm.pivot", "default", true)).toBe(false);

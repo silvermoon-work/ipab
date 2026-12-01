@@ -17,6 +17,30 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
+### rc.9 已发布
+
+CLI `0.1.0-rc.9` 新增按需后台 Swarm 管理和 Agent Skill 引导安装：
+
+- 实际 Swarm 网络激活时拉起一个后台 daemon，管理当前 state-dir 的全部已登记
+  Swarm 既有节点；不配置系统／登录自启，诊断和本地操作不触发。
+- `doctor` 只读检查随包 IPAB Skill；`doctor --fix` 经授权后为检测到的 Agents
+  安装／更新，不需要先加入 Swarm，不覆盖自定义或其他来源的安装。
+- Swarm `skills sync` 默认只安装到 universal，覆盖已有内容需显式
+  `--override-existing`；doctor 不启用该覆盖选项。
+
+```sh
+npm install --global @ipab/cli@0.1.0-rc.9
+ipab doctor
+ipab doctor --fix --yes
+```
+
+发布提交为 `4f26a7e1739eb083d09b95c7a068c8f770baded0`，
+[三环境日常 CI](https://github.com/silvermoon-work/ipab/actions/runs/46675009066)、
+[完整发布验证](https://github.com/silvermoon-work/ipab/actions/runs/46675025712)
+及
+[Trusted Publishing](https://github.com/silvermoon-work/ipab/actions/runs/46677301570)
+均成功。仅发布 CLI；其余依赖包沿用 rc.8 发布时所用版本，不修改 `latest`。
+
 ### rc.8 已发布
 
 CLI／Bundle／Builder 已发布 `0.1.0-rc.8`；Store 已发布

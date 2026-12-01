@@ -13,7 +13,7 @@ pnpm check
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
 五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
-`0.1.0-rc.8`，Store 已发布 `0.1.0-rc.4`，
+`0.1.0-rc.8`，CLI 随后发布 `0.1.0-rc.9`，Store 已发布 `0.1.0-rc.4`，
 Web App 已发布 `0.1.0-rc.4`。
 rc.8 已交付 CLI／Bundle／Builder `0.1.0-rc.8`、Store `0.1.0-rc.4`；Web
 App 保留上述已发布版本。Store 交付近期运行时
@@ -353,6 +353,32 @@ Store 交付源码未变化，仍复用 rc.2。
 发布提交为 `22117dda782d740627b4c20fe7c4aed5d0a49704`，准确 SHA 的日常 CI
 和三环境完整验证均通过，再按 Bundle → Builder → Web App → CLI 顺序发布。
 四个包均使用 `rc` dist-tag。
+
+### rc.9 发布结果
+
+仅 `@ipab/cli@0.1.0-rc.9` 发布到 `rc`，准确提交为
+`4f26a7e1739eb083d09b95c7a068c8f770baded0`。
+该提交的
+[日常 CI](https://github.com/silvermoon-work/ipab/actions/runs/46675009066)
+和
+[完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/46675025712)
+均通过默认 Node、22.20.0、24.11.1 及全部 v2 聚合检查。
+默认环境 CLI 全部 798 项测试通过，statements／branches／functions／lines 为
+93.79%／90.06%／95.63%／94.28%；全部 workspace 门槛、真实 Kubo 旅程和五包隔离
+安装 smoke 均通过。
+
+[单包 dry-run](https://github.com/silvermoon-work/ipab/actions/runs/46677000522)
+成功后，创建唯一映射到上述提交的 `@ipab/cli@0.1.0-rc.9` tag，
+[Trusted Publishing](https://github.com/silvermoon-work/ipab/actions/runs/46677301570)
+通过安装的生命周期 gate 并完成实际发布（非 dry-run）。
+Bundle／Builder 复用已发布 rc.8，Store／Web App 复用已发布 rc.4；
+未重复发布依赖、移动已有 tag、修改 `latest`、更新设备或部署 Worker。
+
+本轮修复包括后台就绪记录删除／读取竞态和源码／交付入口一致性。
+真实 Kubo 夹具显式停止自己启动的 IPAB 管理器后再关闭所属 Kubo，
+离线缓存断言前也排空这些管理器；不读取或控制开发者已有进程。
+Windows 完整并行测试曾触发既有 5 秒用例超时，完整发布证据以上述准确 SHA 的
+远端三环境结果为准；未调整既有超时、排除代码或降低覆盖率门槛。
 
 ### rc.8 发布结果
 

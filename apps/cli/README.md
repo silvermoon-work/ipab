@@ -67,12 +67,11 @@ archive and compares bytes without executing or reinstalling the program.
 Matching bytes are reused; a mismatch is an error and never overwritten.
 Independent CID/local Store use still does not require Kubo.
 
-`0.1.0-rc.5` is published, with Kubo installation progress and cancellation,
-protected state storage, Scope request retries and local alias references in
-search text output. Install this RC:
+`0.1.0-rc.9` is published, with on-demand background Swarm management and
+CLI-bundled IPAB Skill bootstrap through doctor. Install this RC:
 
 ```sh
-npm install --global @ipab/cli@0.1.0-rc.7
+npm install --global @ipab/cli@0.1.0-rc.9
 ipab --version
 ipab --help
 ```

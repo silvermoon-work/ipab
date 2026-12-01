@@ -1,6 +1,20 @@
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { HostError, object } from "./errors.js";
 import { relativePath } from "./space.js";
+import {
+  swarmStateSchema,
+  previousSwarmStateSchema,
+  legacySwarmStateSchema,
+} from "@ipab/bundle/swarm-state";
+export {
+  swarmStateType,
+  swarmStateSchema,
+  previousSwarmStateType,
+  previousSwarmStateSchema,
+  legacySwarmStateType,
+  legacySwarmStateSchema,
+  parseSwarmState,
+} from "@ipab/bundle/swarm-state";
 
 export const legacySwarmMetaType: BundleType = {
   contentType: "application/json",
@@ -34,43 +48,10 @@ export interface SwarmMeta {
   registryPath: string;
   skillPath?: string;
 }
-export const legacySwarmStateType: BundleType = {
-  contentType: "application/json",
-  schema: {
-    type: "object",
-    required: ["v", "templatePath", "registryPath", "names"],
-    properties: {
-      v: { const: 5 },
-      templatePath: { type: "string", minLength: 1, maxLength: 196 },
-      registryPath: { type: "string", minLength: 1, maxLength: 196 },
-      names: {
-        type: "object",
-        additionalProperties: { type: "string" },
-      },
-    },
-    additionalProperties: false,
-  },
-};
-export const swarmStateType: BundleType = {
-  contentType: "application/json",
-  schema: {
-    type: "object",
-    required: ["v", "templatePath", "registryPath", "skillPath", "names"],
-    properties: {
-      v: { const: 5 },
-      templatePath: { type: "string", minLength: 1, maxLength: 196 },
-      registryPath: { type: "string", minLength: 1, maxLength: 196 },
-      skillPath: { type: "string", minLength: 1, maxLength: 196 },
-      names: { type: "object", additionalProperties: { type: "string" } },
-    },
-    additionalProperties: false,
-  },
-};
-export const swarmStateSchema = await encodeSchema(swarmStateType);
-export const legacySwarmStateSchema = await encodeSchema(legacySwarmStateType);
 export function isSwarmStateSchema(cid: string): boolean {
   return (
     cid === swarmStateSchema.cid.toString() ||
+    cid === previousSwarmStateSchema.cid.toString() ||
     cid === legacySwarmStateSchema.cid.toString()
   );
 }

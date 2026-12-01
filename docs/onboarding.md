@@ -414,21 +414,35 @@ large membership rotations.
 
 HEAD value is `{root:PUBLICATION_CID}`; publication links a State and optional
 previous publication. New State is an ordinary UnixFS Content Bundle with an
-exact-type JSON entry containing `v:5`, current-Swarm `templatePath` and
-`registryPath` prefixes, and `names` mapping flat paths to canonical CID
-strings. Configuration and Names are one immutable snapshot; an ordinary Name
-`ipab` never overrides root configuration. New Swarms seed root configuration
-and all four default template Bundles in their first HEAD; persistent creation
-recovery reuses the exact saved seed CAR, even after CLI resources change.
-Registry Names `${registryPath}/${exactTypeCid}` directly identify App Bundle
-CIDs; Open passes only the content CID, without per-association argv. Existing
-inline State v2 and linked DAG-CBOR State v3/v4 remain readable for content and
-history, keeping their typed `ipab` Meta configuration and old write format.
-Nonempty old shared registrations remain inert recovery data and explicitly
-block registry operations; ordinary publication preserves that index without
-making it authoritative. Missing/invalid Meta blocks only dependent operations;
-upgrades never overwrite existing Swarms. See the exact type and safe migration
-in [Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
+exact-type JSON entry containing `v:6`, canonical stable Config Variable
+`configUrl`, current-Swarm `templatePath`, `registryPath` and `skillPath`
+prefixes, and `names` mapping flat paths to canonical CID strings. Configuration
+and Names are one immutable snapshot; an ordinary Name `ipab` never overrides
+root configuration. New Swarms seed root configuration and all four default
+template Bundles in their first HEAD; persistent creation recovery reuses the
+exact saved seed CAR, even after CLI resources change. New creation first
+allocates a typed `ipab-config-reservation` Variable, not a Config or a
+provisional HEAD. Its server-assigned opaque ID fixes configUrl; the journal
+persists that ID/value CID, then the complete final seed CAR/root before HEAD
+allocation. The first HEAD already points to the correctly addressed seed. Only
+after dependent records exist does exact reservation-CID CAS publish the
+complete Config. Reservation reads explicitly report initialization; failed or
+interrupted creation never reports success. Recovery recognizes a committed
+final Config after acknowledgement loss and never overwrites unrelated values.
+Old journals retain their exact seed and original allocation order. This uses
+the existing generic Variable API. Normal writes and HEAD/key/epoch rotation
+preserve configUrl; contextual State reads and writes reject a cross-Swarm URL.
+Both exact v5 Bundle types remain readable/writable without adding configUrl or
+changing their type identity. Registry Names `${registryPath}/${exactTypeCid}`
+directly identify App Bundle CIDs; Open passes only the content CID, without
+per-association argv. Existing inline State v2 and linked DAG-CBOR State v3/v4
+remain readable for content and history, keeping their typed `ipab` Meta
+configuration and old write format. Nonempty old shared registrations remain
+inert recovery data and explicitly block registry operations; ordinary
+publication preserves that index without making it authoritative.
+Missing/invalid Meta blocks only dependent operations; upgrades never overwrite
+existing Swarms. See the exact type and safe migration in
+[Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
 node addresses. Registry changes share the same Names HEAD CAS, publication
 history and content retention as Names; member removal also preserves registered
 App/source dependencies from every historical publication. Artifact Bundles

@@ -106,6 +106,9 @@ import {
   swarmMetaType,
   swarmMetaSchema,
   swarmStateType,
+  previousSwarmStateType,
+  previousSwarmStateSchema,
+  parseSwarmState,
   legacySwarmStateType,
   legacySwarmStateSchema,
   isSwarmStateSchema,
@@ -150,7 +153,7 @@ export interface Snapshot {
   v: 2;
   names: Record<string, CID>;
   registrations?: Record<string, { appCid: CID; argv: string[] }>;
-  stateBundle?: { meta: SwarmMeta; cid: string };
+  stateBundle?: { meta: SwarmMeta; cid: string; configUrl?: string };
 }
 export interface MembershipRequest {
   v: 1;
@@ -360,6 +363,10 @@ function client(
 }
 function parseOrganization(value: unknown, configUrl: string): Organization {
   const data = object(value, "organization configuration");
+  if (data.kind === "ipab-config-reservation")
+    throw new HostError(
+      "Swarm creation is initializing; the Owner must resume the saved creation operation.",
+    );
   const { scopeId } = coordinates(configUrl);
   if (
     Object.keys(data).sort().join() !==
@@ -1246,6 +1253,7 @@ async function writeStateBundle(
   store: IpfsStore,
   configuration: SwarmMeta,
   targets: Record<string, CID>,
+  configUrl?: string,
 ): Promise<string> {
   const meta = parseSwarmMeta(configuration);
   const names = Object.fromEntries(
@@ -1254,20 +1262,37 @@ async function writeStateBundle(
       cid.toString(),
     ]),
   );
+  const value = parseSwarmState({
+    v: configUrl === undefined ? 5 : 6,
+    ...(configUrl === undefined ? {} : { configUrl }),
+    ...meta,
+    names,
+  });
   return jsonBundle(
     store,
-    meta.skillPath === undefined ? legacySwarmStateType : swarmStateType,
-    { v: 5, ...meta, names },
+    configUrl !== undefined
+      ? swarmStateType
+      : meta.skillPath === undefined
+        ? legacySwarmStateType
+        : previousSwarmStateType,
+    value,
   );
 }
 export async function writeSnapshot(
   store: IpfsStore,
   snapshot: Snapshot,
+  configUrl?: string,
 ): Promise<string> {
   if (snapshot.stateBundle) {
     if (Object.keys(snapshot.registrations ?? {}).length)
       throw new HostError("State Bundles cannot contain legacy registrations.");
-    return writeStateBundle(store, snapshot.stateBundle.meta, snapshot.names);
+    checkStateOrigin(snapshot, configUrl);
+    return writeStateBundle(
+      store,
+      snapshot.stateBundle.meta,
+      snapshot.names,
+      snapshot.stateBundle.configUrl,
+    );
   }
   const put = async (value: unknown) => {
     const encoded = dagCbor.encode(value);
@@ -1290,23 +1315,14 @@ async function readState(store: IpfsStore, cid: CID): Promise<Snapshot> {
     const type =
       bundle.schemaKey === legacySwarmStateSchema.cid.toString()
         ? legacySwarmStateType
-        : swarmStateType;
-    const value = object(
-      await typedJson(store, cid.toString(), type),
-      "State Bundle",
-    );
-    if (
-      value.v !== 5 ||
-      Object.keys(value).sort().join() !==
-        (type === legacySwarmStateType
-          ? "names,registryPath,templatePath,v"
-          : "names,registryPath,skillPath,templatePath,v")
-    )
-      throw new HostError("Invalid State Bundle entry.");
+        : bundle.schemaKey === previousSwarmStateSchema.cid.toString()
+          ? previousSwarmStateType
+          : swarmStateType;
+    const value = parseSwarmState(await typedJson(store, cid.toString(), type));
     const meta = parseSwarmMeta({
       templatePath: value.templatePath,
       registryPath: value.registryPath,
-      ...(type === legacySwarmStateType ? {} : { skillPath: value.skillPath }),
+      ...(value.skillPath === undefined ? {} : { skillPath: value.skillPath }),
     });
     const names = Object.fromEntries(
       Object.entries(object(value.names, "Names")).map(([name, target]) => {
@@ -1316,7 +1332,17 @@ async function readState(store: IpfsStore, cid: CID): Promise<Snapshot> {
         return [name, CID.parse(target)];
       }),
     );
-    return { v: 2, names, stateBundle: { meta, cid: cid.toString() } };
+    return {
+      v: 2,
+      names,
+      stateBundle: {
+        meta,
+        cid: cid.toString(),
+        ...(value.configUrl === undefined
+          ? {}
+          : { configUrl: value.configUrl }),
+      },
+    };
   }
   const data = await store.block.get(cid.toString());
   const root = object(dagCbor.decode(data), "State");
@@ -1406,14 +1432,33 @@ function decodeSnapshot(data: Uint8Array): Snapshot {
 export async function readSnapshot(
   store: IpfsStore,
   root: string,
+  configUrl?: string,
 ): Promise<Snapshot> {
   const publication = await readPublication(store, root);
-  return readState(store, publication.state);
+  const snapshot = await readState(store, publication.state);
+  checkStateOrigin(snapshot, configUrl);
+  return snapshot;
 }
-async function readHeaderSnapshot(store: IpfsStore, root: string) {
+function checkStateOrigin(snapshot: Snapshot, configUrl?: string): void {
+  if (
+    configUrl !== undefined &&
+    snapshot.stateBundle?.configUrl !== undefined &&
+    snapshot.stateBundle.configUrl !== configUrl
+  )
+    throw new HostError(
+      "State Bundle Config URL does not match the selected Swarm.",
+    );
+}
+async function readHeaderSnapshot(
+  store: IpfsStore,
+  root: string,
+  configUrl: string,
+) {
   const publication = await readPublication(store, root);
+  const snapshot = await readState(store, publication.state);
+  checkStateOrigin(snapshot, configUrl);
   return {
-    snapshot: await readState(store, publication.state),
+    snapshot,
     stateCid: publication.state.toString(),
   };
 }
@@ -1488,7 +1533,7 @@ export async function sharedSwarmStatus(
   );
   let content: Awaited<ReturnType<typeof readHeaderSnapshot>>;
   try {
-    content = await readHeaderSnapshot(context.store, head.root);
+    content = await readHeaderSnapshot(context.store, head.root, configUrl);
   } catch (cause) {
     if (!missingContent(cause)) throw cause;
     const registered = withState(context, (state) =>
@@ -1576,12 +1621,12 @@ async function readSwarmHeader(
       : await (await boundPointer(context, configUrl, record)).read();
   let content: Awaited<ReturnType<typeof readHeaderSnapshot>>;
   try {
-    content = await readHeaderSnapshot(context.store, head.root);
+    content = await readHeaderSnapshot(context.store, head.root, configUrl);
   } catch (cause) {
     if (mode === "local-first") throw cause;
     record = await refresh(context, configUrl);
     head = await (await boundPointer(context, configUrl, record)).read();
-    content = await readHeaderSnapshot(context.store, head.root);
+    content = await readHeaderSnapshot(context.store, head.root, configUrl);
   }
   const current = await local(context, configUrl),
     verifiedAt = Date.now();
@@ -1643,13 +1688,29 @@ async function cachedHeader(
   if (stateBundle !== undefined) {
     const data = object(stateBundle, "cached State Bundle");
     if (
-      Object.keys(data).sort().join() !== "cid,meta" ||
+      !["cid,meta", "cid,configUrl,meta"].includes(
+        Object.keys(data).sort().join(),
+      ) ||
       typeof data.cid !== "string" ||
       exactCid(data.cid) !== data.cid ||
       (cached.stateCid !== undefined && data.cid !== cached.stateCid)
     )
       throw new HostError("Invalid cached State Bundle.");
-    snapshot.stateBundle = { meta: parseSwarmMeta(data.meta), cid: data.cid };
+    const meta = parseSwarmMeta(data.meta);
+    const parsed = parseSwarmState({
+      v: data.configUrl === undefined ? 5 : 6,
+      ...meta,
+      ...(data.configUrl === undefined ? {} : { configUrl: data.configUrl }),
+      names: {},
+    });
+    snapshot.stateBundle = {
+      meta,
+      cid: data.cid,
+      ...(parsed.configUrl === undefined
+        ? {}
+        : { configUrl: parsed.configUrl }),
+    };
+    checkStateOrigin(snapshot, record.configUrl);
   }
   let stateCid = cached.stateCid;
   if (!stateCid) {
@@ -1817,6 +1878,9 @@ export async function addSwarm(
   withState(context, (state) => state.registerSwarm(url, alias));
 }
 interface Creation {
+  stateVersion?: 6;
+  configReservationCid?: string;
+  configPublished?: boolean;
   owner: string;
   service: string;
   encryption: EncryptionIdentity;
@@ -1879,6 +1943,7 @@ export async function createSwarm(
     if (!record) {
       if (options.resume) throw new HostError("Unknown creation operation.");
       record = {
+        stateVersion: 6,
         owner: identity.publicKey,
         service,
         encryption: encryptionIdentity(),
@@ -1895,6 +1960,28 @@ export async function createSwarm(
     const save = () => writePrivate(dir, `creation-${op}.json`, record);
     const api = client(context, service, identity);
     try {
+      if (record.stateVersion === 6) {
+        if (!record.scopeId) {
+          record.scopeId = (await api.createScope(`${op}.scope`)).id;
+          await save();
+        }
+        if (!record.configId) {
+          // Reserve the Config address, not a Config or a temporary HEAD.
+          const reservation = await api.create(
+            record.scopeId,
+            {
+              v: 1,
+              kind: "ipab-config-reservation",
+              owner: record.owner,
+              operation: op,
+            },
+            `${op}.config-reserve`,
+          );
+          record.configId = reservation.id;
+          record.configReservationCid = reservation.cid;
+          await save();
+        }
+      }
       if (!record.seed) {
         if (record.headId)
           throw new HostError(
@@ -1921,6 +2008,9 @@ export async function createSwarm(
               skillPath: "ipab/skills",
             },
             names,
+            record.stateVersion === 6
+              ? `${service}/v1/${record.scopeId!}/${record.configId!}`
+              : undefined,
           ),
         );
         const roots = await frozenPublicationClosure(context.store, root);
@@ -2010,6 +2100,29 @@ export async function createSwarm(
             `${op}.config`,
           )
         ).id;
+        await save();
+      }
+      if (record.stateVersion === 6 && !record.configPublished) {
+        if (!record.configReservationCid)
+          throw new HostError(
+            "Creation Config reservation checkpoint is missing.",
+          );
+        const value = configValue(record.config);
+        const current = await api.read(record.scopeId, record.configId);
+        if (current.cid !== (await valueCid(value))) {
+          if (current.cid !== record.configReservationCid)
+            throw new HostError(
+              "Creation Config reservation was changed; refusing to overwrite it.",
+            );
+          await api.write(
+            record.scopeId,
+            record.configId,
+            value,
+            record.configReservationCid,
+            `${op}.config`,
+          );
+        }
+        record.configPublished = true;
         await save();
       }
       const configUrl = `${service}/v1/${record.scopeId}/${record.configId}`;
@@ -2629,6 +2742,11 @@ export async function resumeRemoval(
         membershipBeforeSwitch.config = record.oldConfig;
         membershipBeforeSwitch.secret!.swarmKey = record.oldKey;
         await activate(context, membershipBeforeSwitch);
+        await readSnapshot(
+          context.store,
+          headValue(record.finalHead).root,
+          url,
+        );
         if (!record.finalClosureRoots) {
           record.finalClosureRoots = await frozenPublicationClosure(
             context.store,
@@ -3492,7 +3610,11 @@ export async function removeSwarmTemplate(
   let basis: string | undefined;
   for (let attempt = 0; attempt < 8; attempt++) {
     const currentHead = await head.read();
-    const current = await readSnapshot(context.store, currentHead.root);
+    const current = await readSnapshot(
+      context.store,
+      currentHead.root,
+      configUrl,
+    );
     const meta = await swarmMeta(context, { snapshot: current });
     const name = formalName(`${meta.templatePath}/${selector}`);
     if (basis !== undefined && basis !== name)
@@ -3628,7 +3750,7 @@ async function prepareNamesPublication(
 ) {
   const next = await publication(
     context.store,
-    await writeSnapshot(context.store, { ...current, names }),
+    await writeSnapshot(context.store, { ...current, names }, configUrl),
     previousRoot,
   );
   const closure = await publicationClosure(context.store, next, false);
@@ -3667,7 +3789,11 @@ async function editSwarmAssociation(
     : new Set<string>();
   for (let attempt = 0; attempt < 8; attempt++) {
     const currentHead = await head.read();
-    const current = await readSnapshot(context.store, currentHead.root);
+    const current = await readSnapshot(
+      context.store,
+      currentHead.root,
+      configUrl,
+    );
     assertNamesRegistry(current);
     const meta = await swarmMeta(context, { snapshot: current });
     const name = formalName(`${meta.registryPath}/${schemaCid}`);
@@ -3886,7 +4012,11 @@ async function publishContent(
       roots.add(root);
   for (let attempt = 0; attempt < 8; attempt++) {
     const currentHead = await head.read(),
-      current = await readSnapshot(context.store, currentHead.root);
+      current = await readSnapshot(
+        context.store,
+        currentHead.root,
+        options.swarm,
+      );
     if (nameForSnapshot) {
       name = await nameForSnapshot(current);
       if (resolvedName !== undefined && resolvedName !== name)

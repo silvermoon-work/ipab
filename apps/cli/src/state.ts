@@ -375,7 +375,7 @@ export class State {
     const entry = this.swarms().find((entry) => entry.cid === cid);
     if (!entry)
       throw new HostError(
-        `Swarm "${reference}" is not registered. Run ipab swarm add ${cid}.`,
+        `Swarm "${reference}" is not registered. Run ipab swarm set ALIAS ${cid}.`,
       );
     return entry;
   }
@@ -384,22 +384,45 @@ export class State {
     const existing = this.swarms().find((entry) => entry.alias === alias);
     if (existing && existing.cid !== cid)
       throw new HostError(
-        `Swarm alias "${alias}" is already assigned to "${existing.cid}". To keep both Swarms, retry with a different --alias. To replace only this local registration, run ipab swarm remove ${alias} and retry. Removal clears a matching default but preserves credentials and remote membership.`,
+        `Swarm alias "${alias}" is already assigned to "${existing.cid}". Choose a different alias, or explicitly retarget it with ipab swarm set ${alias} CONFIG_URL.`,
       );
   }
   registerSwarm(cid: string, alias?: string): RegisteredSwarm {
     cid = swarmUrl(cid);
     return this.transaction(() => {
       if (alias !== undefined) this.checkSwarmAlias(alias, cid);
-      const previous = this.swarms().find((entry) => entry.cid === cid);
-      const entry = { cid, alias: alias ?? previous?.alias ?? null };
-      this.db
-        .prepare("INSERT OR REPLACE INTO swarms VALUES (?,?)")
-        .run(cid, entry.alias);
-      if (this.config({ includeSecrets: false })["swarm.default"] == null)
-        this.setConfig("swarm.default", cid);
-      return entry;
+      return this.saveSwarmRegistration(cid, alias);
     });
+  }
+  setSwarm(
+    alias: string,
+    url: string,
+    expectedTarget: string | null,
+  ): RegisteredSwarm {
+    swarmAlias(alias);
+    url = swarmUrl(url);
+    return this.transaction(() => {
+      const current = this.swarms().find((entry) => entry.alias === alias);
+      if ((current?.cid ?? null) !== expectedTarget)
+        throw new HostError(
+          `Swarm alias "${alias}" changed while setting it. Run ipab swarm list and retry.`,
+        );
+      if (current && current.cid !== url)
+        this.db
+          .prepare("UPDATE swarms SET alias=NULL WHERE cid=?")
+          .run(current.cid);
+      return this.saveSwarmRegistration(url, alias);
+    });
+  }
+  private saveSwarmRegistration(cid: string, alias?: string): RegisteredSwarm {
+    const previous = this.swarms().find((entry) => entry.cid === cid);
+    const entry = { cid, alias: alias ?? previous?.alias ?? null };
+    this.db
+      .prepare("INSERT OR REPLACE INTO swarms VALUES (?,?)")
+      .run(cid, entry.alias);
+    if (this.config({ includeSecrets: false })["swarm.default"] == null)
+      this.setConfig("swarm.default", cid);
+    return entry;
   }
   useSwarm(reference: string): string {
     return this.transaction(() => {

@@ -12,6 +12,7 @@ import {
   publicUrl,
   stateLocation,
   storeConfiguration,
+  swarmUrl,
   visibleConfig,
   type GlobalOptions,
 } from "./config.js";
@@ -29,6 +30,7 @@ import { validatedBundle } from "./space.js";
 import {
   createAssociation,
   exactCid,
+  swarmAlias,
   State,
   type Association,
   type RunRecord,
@@ -60,7 +62,6 @@ import {
   membershipRequestSummary,
   swarmHeader,
   sharedSwarmStatus,
-  addSwarm,
   updateSwarm,
   searchNames,
   formatNameReference,
@@ -161,7 +162,7 @@ const commands: Record<string, string> = {
   doctor: "doctor [--fix [--yes]]",
   profile: "profile [--name NAME] [--description TEXT]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
-  "swarm request": "swarm request CONFIG_URL [--output FILE] [--alias ALIAS]",
+  "swarm request": "swarm request URL_OR_ALIAS [--output FILE]",
   "swarm export": "swarm export --output FILE",
   "swarm approve": "swarm approve REQUEST_FILE [--again] --yes",
   "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
@@ -170,7 +171,7 @@ const commands: Record<string, string> = {
   "swarm status": "swarm status [--local]",
   "swarm members": "swarm members",
   "swarm list": "swarm list",
-  "swarm add": "swarm add CONFIG_URL [--alias ALIAS]",
+  "swarm set": "swarm set ALIAS CONFIG_URL [--yes]",
   "swarm use": "swarm use URL_OR_ALIAS",
   "swarm remove": "swarm remove URL_OR_ALIAS",
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
@@ -380,11 +381,10 @@ const commandHelp: Record<
   "swarm request": {
     summary: "Save and export a signed self-contained membership Request",
     examples: [
-      "ipab swarm request CONFIG_URL --alias work",
-      "ipab swarm request CONFIG_URL --output request.json --alias work",
+      "ipab swarm request work",
+      "ipab swarm request CONFIG_URL --output request.json",
     ],
     options: [
-      "--alias ALIAS  Pre-register the target for lazy onboarding.",
       "--output FILE  Export to a new file instead of stdout; never overwrites.",
     ],
     notes: [
@@ -394,7 +394,7 @@ const commandHelp: Record<
       "Retries export the exact saved Request without expiry or a new PeerID.",
       "No Invite, Response file, password or Join. Next normal use fetches and decrypts the approved package.",
       "Set your account-wide personal name with ipab profile --name NAME before requesting membership.",
-      "If the alias is taken, choose another to keep both Swarms. If you mean to replace only the local registration, run ipab swarm remove ALIAS and retry.",
+      "Accepts a local alias or a configuration URL. Never changes local registrations, aliases or the saved default; use ipab swarm set ALIAS CONFIG_URL separately.",
     ],
   },
   "swarm approve": {
@@ -463,13 +463,19 @@ const commandHelp: Record<
     examples: ["ipab swarm list", "ipab --json swarm list"],
     notes: ["Local only; does not verify remote membership or refresh HEAD."],
   },
-  "swarm add": {
-    summary: "Authenticate and register a swarm you already have access to",
+  "swarm set": {
+    summary: "Set a local alias for a swarm configuration URL",
     options: [
-      "--alias ALIAS  Unique local alias; does not rename the shared swarm.",
+      "--yes  Authorize retargeting an existing alias without prompting.",
     ],
-    examples: ["ipab swarm add CONFIG_URL --alias work"],
+    examples: [
+      "ipab swarm set work CONFIG_URL",
+      "ipab swarm set work OTHER_CONFIG_URL --yes",
+    ],
     notes: [
+      "Local only; no network, account identity or approved membership required.",
+      "Setting the same mapping is idempotent. One alias per URL; a new alias for that URL replaces its old alias.",
+      "Retargeting an alias requires confirmation or --yes. Keeps the old URL registered without that alias; credentials, caches and the saved default URL are unchanged.",
       "Not a membership grant. The first registration becomes the saved default only if none exists.",
     ],
   },
@@ -1230,6 +1236,10 @@ export function parse(argv: readonly string[]): Parsed {
     } else result.path = `${group} ${tokens.shift()!}`;
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
+  if (result.path === "swarm add")
+    syntax(
+      "swarm add was removed. Use ipab swarm set ALIAS CONFIG_URL for local naming, then ipab swarm request ALIAS to request membership.",
+    );
   if (!commands[result.path]) syntax(`Unknown command "${result.path}".`);
   if (group === "skills" && swarms.length > 1)
     syntax(
@@ -1279,7 +1289,7 @@ export function parse(argv: readonly string[]): Parsed {
                   ? ["yes", "again"]
                   : result.path === "swarm status"
                     ? ["local"]
-                    : result.path === "swarm exclude"
+                    : ["swarm exclude", "swarm set"].includes(result.path)
                       ? ["yes"]
                       : result.path === "register set"
                         ? ["replace"]
@@ -1291,41 +1301,39 @@ export function parse(argv: readonly string[]): Parsed {
   const values =
     result.path === "swarm create"
       ? ["service", "resume", "name", "description", "alias"]
-      : result.path === "swarm add"
-        ? ["alias"]
-        : result.path === "swarm request"
-          ? ["alias", "output"]
-          : result.path === "swarm export"
-            ? ["output"]
-            : result.path === "swarm profile"
-              ? ["address"]
-              : result.path === "swarm update" || result.path === "profile"
-                ? ["name", "description"]
-                : result.path === "swarm approve"
-                  ? []
-                  : ["publish", "templates set", "templates remove"].includes(
-                        result.path,
-                      )
-                    ? ["expect"]
-                    : result.path === "get"
-                      ? ["output"]
-                      : result.path === "templates render"
-                        ? ["description"]
-                        : result.path === "bundle build" ||
-                            result.path === "build"
-                          ? ["output"]
-                          : result.path === "history list"
-                            ? [
-                                "app",
-                                "status",
-                                "since",
-                                "until",
-                                "limit",
-                                "before",
-                              ]
-                            : result.path === "history remove"
-                              ? ["app", "status", "since", "until"]
-                              : [];
+      : result.path === "swarm request"
+        ? ["output"]
+        : result.path === "swarm export"
+          ? ["output"]
+          : result.path === "swarm profile"
+            ? ["address"]
+            : result.path === "swarm update" || result.path === "profile"
+              ? ["name", "description"]
+              : result.path === "swarm approve"
+                ? []
+                : ["publish", "templates set", "templates remove"].includes(
+                      result.path,
+                    )
+                  ? ["expect"]
+                  : result.path === "get"
+                    ? ["output"]
+                    : result.path === "templates render"
+                      ? ["description"]
+                      : result.path === "bundle build" ||
+                          result.path === "build"
+                        ? ["output"]
+                        : result.path === "history list"
+                          ? [
+                              "app",
+                              "status",
+                              "since",
+                              "until",
+                              "limit",
+                              "before",
+                            ]
+                          : result.path === "history remove"
+                            ? ["app", "status", "since", "until"]
+                            : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1359,6 +1367,10 @@ export function parse(argv: readonly string[]): Parsed {
         (result.parameters ??= []).push(input);
         continue;
       }
+      if (result.path === "swarm request" && option === "alias")
+        syntax(
+          "swarm request --alias was removed. First run ipab swarm set ALIAS CONFIG_URL, then ipab swarm request ALIAS.",
+        );
       if (Object.hasOwn(result.options, option))
         syntax(`Duplicate option ${value}.`);
       if (booleans.includes(option)) result.options[option] = true;
@@ -1421,7 +1433,7 @@ export function parse(argv: readonly string[]): Parsed {
     "swarm status": [0, 0],
     "swarm members": [0, 0],
     "swarm list": [0, 0],
-    "swarm add": [1, 1],
+    "swarm set": [2, 2],
     "swarm use": [1, 1],
     "swarm remove": [1, 1],
     "swarm update": [0, 0],
@@ -1628,8 +1640,9 @@ async function performCli(
     const items = effectiveConfig(
       state.config({
         includeSecrets:
-          !["swarm members", "profile", "swarm status"].includes(parsed.path) ||
-          Boolean(parsed.options.local),
+          !["swarm members", "profile", "swarm status", "swarm set"].includes(
+            parsed.path,
+          ) || Boolean(parsed.options.local),
       }),
       parsed.flags,
       env,
@@ -2014,7 +2027,35 @@ async function performCli(
         );
         break;
       }
-      case "swarm add":
+      case "swarm set": {
+        swarmAlias(first!);
+        const cid = swarmUrl(second!);
+        const previous = state.swarms().find((entry) => entry.alias === first);
+        if (previous && previous.cid !== cid) {
+          io.err(`Swarm alias ${first}: ${previous.cid} -> ${cid}`);
+          if (
+            !parsed.options.yes &&
+            (!io.tty ||
+              !(await io.confirm(
+                `Retarget local Swarm alias "${first}" from ${previous.cid} to ${cid}?`,
+              )))
+          )
+            throw new HostError(
+              "Alias unchanged. Retargeting requires --yes or interactive confirmation.",
+            );
+        }
+        const entry = state.setSwarm(first!, cid, previous?.cid ?? null);
+        emit(
+          {
+            configUrl: entry.cid,
+            alias: entry.alias,
+            savedCurrent:
+              state.config({ includeSecrets: false })["swarm.default"] ?? null,
+          },
+          `Set local swarm alias ${entry.alias} (${cid}).`,
+        );
+        break;
+      }
       case "swarm update":
       case "search":
       case "skills list":
@@ -2157,28 +2198,6 @@ async function performCli(
           emit(
             result,
             `Swarm: ${result.configUrl}\nName: ${printable(result.properties.name)}\nDescription: ${printable(result.properties.description)}\nHEAD ID: ${result.headId}\nConfig content CID: ${result.valueCid}`,
-          );
-          break;
-        }
-        if (parsed.path === "swarm add") {
-          const cid = state.resolveSwarm(first!);
-          await addSwarm(
-            context,
-            cid,
-            typeof parsed.options.alias === "string"
-              ? parsed.options.alias
-              : undefined,
-          );
-          const entry = state.registeredSwarm(cid);
-          emit(
-            {
-              configUrl: entry.cid,
-              alias: entry.alias,
-              savedCurrent:
-                state.config({ includeSecrets: false })["swarm.default"] ??
-                null,
-            },
-            `Registered swarm ${entry.alias ?? cid} (${cid}).`,
           );
           break;
         }
@@ -2332,14 +2351,15 @@ async function performCli(
               : {}),
           });
         } else if (parsed.path === "swarm request") {
-          const result = await requestMembership(context, first!, {
-            ...(typeof parsed.options.alias === "string"
-              ? { alias: parsed.options.alias }
-              : {}),
-            ...(typeof parsed.options.output === "string"
-              ? { output: parsed.options.output }
-              : {}),
-          });
+          const result = await requestMembership(
+            context,
+            state.resolveSwarm(first!),
+            {
+              ...(typeof parsed.options.output === "string"
+                ? { output: parsed.options.output }
+                : {}),
+            },
+          );
           store = context.store;
           io.err(
             `Owner fingerprint: ${result.ownerFingerprint}\nVerify this fingerprint through an independent trusted channel before manually sending the Request file to the Owner.`,

@@ -605,15 +605,8 @@ test(
       }
       const requestFile = join(work, "request.json");
       await cli("b", ["profile", "--name", "B"]);
-      await cli("b", [
-        "swarm",
-        "request",
-        url,
-        "--alias",
-        "work",
-        "--output",
-        requestFile,
-      ]);
+      await cli("b", ["swarm", "set", "work", url]);
+      await cli("b", ["swarm", "request", "work", "--output", requestFile]);
       const exactRequest = await readFile(requestFile, "utf8");
       await cli("b", [
         "--swarm",
@@ -819,15 +812,8 @@ test(
       expect((await rpc(a.api, "id")).ok).toBe(true);
       const requestC = join(work, "request-c.json");
       await cli("c", ["profile", "--name", "C"]);
-      await cli("c", [
-        "swarm",
-        "request",
-        url,
-        "--alias",
-        "work",
-        "--output",
-        requestC,
-      ]);
+      await cli("c", ["swarm", "set", "work", url]);
+      await cli("c", ["swarm", "request", "work", "--output", requestC]);
       await cli("a", ["swarm", "approve", requestC, "--yes"]);
       await cli("c", ["--swarm", "work", "swarm", "status", "--local"]);
       const c = (await nodeRecords(states[2]!))[0]!;

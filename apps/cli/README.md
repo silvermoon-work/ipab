@@ -117,6 +117,22 @@ Swarm uses a separate protected repo, key and ports; daemons start on demand and
 survive CLI exit. No Invite/Response/Join or old Swarm CID protocol fallback
 exists.
 
+Local naming and membership requests are separate:
+
+```sh
+ipab swarm set work CONFIG_URL
+ipab swarm request work --output request.json
+```
+
+`set ALIAS CONFIG_URL` is offline and requires no identity or membership.
+Retargeting an existing alias requires confirmation or `--yes`; the previous URL
+remains registered without that alias, preserving credentials, caches and the
+saved default URL. Each URL keeps at most one alias. Repeating the same mapping
+is idempotent; the first registration sets the default only if none exists.
+`request URL_OR_ALIAS` never changes registrations or aliases and can use a full
+URL without prior `set`. The old `swarm add` and `request --alias` interfaces
+return migration guidance.
+
 Shared references use `ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH`; `ipab:///PATH`
 selects `--swarm` or the saved `swarm.default`, in that order. URI swarm
 authorities take precedence and local aliases are case-sensitive. Search text

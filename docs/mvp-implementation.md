@@ -140,29 +140,43 @@ successes. Publication does not edit, compile, execute or install.
 
 The local registry and header cache live in the selected CLI state directory,
 alongside the existing swarm membership scope. The account identity remains in
-HOME. `swarm create` and approved membership requests register successful swarms
-automatically; both accept `--alias ALIAS`. A local alias is unique,
-case-sensitive, follows the same short-name rules as pins, and is not the shared
-swarm display name. Existing owner/member access can be registered using:
+HOME. `swarm create` registers its new Swarm and accepts `--alias ALIAS`.
+Membership requests never modify the registry or saved default. A local alias is
+unique, case-sensitive, follows the same short-name rules as pins, and is not
+the shared swarm display name. A configuration URL can be registered before
+requesting membership or receiving approval:
 
 ```sh
-ipab swarm add CONFIG_URL --alias work
+ipab swarm set work CONFIG_URL
+ipab swarm request work --output request.json
 ipab swarm list
 ipab swarm use work
 ipab swarm remove work
 ```
 
-`add` authenticates against the service; it does not grant membership. The first
-registration becomes `swarm.default` only if no saved default exists. `use`
-changes this saved configuration URL without a network request. Global selection
-precedence is explicit `--swarm`, then `swarm.default`; `--swarm` also accepts
-local aliases. An explicit swarm in an IPAB URI overrides this selection for
-that reference. `list` shows the saved and effective selections and their source
-without claiming that membership is currently authorized. `remove` only forgets
-the registry entry, preserving credentials, content and remote membership.
-Removing the saved current swarm clears the default atomically and deletes its
-account-scoped headers and projections without silently selecting another swarm.
-Legacy credentials are not automatically enumerated as registrations; use `add`.
+`set ALIAS CONFIG_URL` only saves the local URL/alias mapping. It requires no
+network, identity or approved membership, does not start a node, and does not
+request or grant membership. Operations requiring membership still check
+authorization. The first registration becomes `swarm.default` only if no saved
+default exists. Setting the same mapping is idempotent. Each URL has at most one
+alias; assigning a new alias to a registered URL replaces its old alias.
+Retargeting an existing alias requires interactive confirmation or `--yes`, with
+an atomic expected-target check to reject races. The previous URL remains
+registered without that alias; its credentials, caches and saved default URL are
+not changed. `request URL_OR_ALIAS` only generates or re-exports the signed
+Request, without registering the URL or changing aliases. It accepts a full URL
+without prior `set`; subsequent unregistered-target operations need that
+explicit URL. Old `add` and `request --alias` fail with migration guidance.
+`use` changes this saved configuration URL without a network request. Global
+selection precedence is explicit `--swarm`, then `swarm.default`; `--swarm` also
+accepts local aliases. An explicit swarm in an IPAB URI overrides this selection
+for that reference. `list` shows the saved and effective selections and their
+source without claiming that membership is currently authorized. `remove` only
+forgets the registry entry, preserving credentials, content and remote
+membership. Removing the saved current swarm clears the default atomically and
+deletes its account-scoped headers and projections without silently selecting
+another swarm. Legacy credentials are not automatically enumerated as
+registrations; use `set`.
 
 Shared IPAB URI resolution in `exec`, `open` and `get` reuses an authenticated
 header and locally validated Names snapshot for **300 seconds by default**. An

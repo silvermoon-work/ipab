@@ -142,7 +142,17 @@ describe(
         parse(["swarm", "approve", "request.json", "--yes"]).positional,
       ).toEqual(["request.json"]);
       expect(parse(["swarm", "request", url]).positional).toEqual([url]);
-      for (const command of ["add", "use", "remove"])
+      expect(parse(["swarm", "set", "work", url, "--yes"]).options).toEqual({
+        yes: true,
+      });
+      expect(parse(["swarm", "request", "work"]).positional).toEqual(["work"]);
+      expect(() => parse(["swarm", "add", url])).toThrow(
+        "ipab swarm set ALIAS CONFIG_URL",
+      );
+      expect(() => parse(["swarm", "request", url, "--alias", "work"])).toThrow(
+        "First run ipab swarm set",
+      );
+      for (const command of ["use", "remove"])
         expect(parse(["swarm", command, url]).positional).toEqual([url]);
     });
     it("keeps force options before exec's App boundary and parses swarm management/search", () => {
@@ -194,12 +204,21 @@ describe(
         ["--swarm", "work", "search", "hello", "--all"],
       ])
         expect(() => parse(args)).toThrow("mutually exclusive");
-      expect(
-        parse(["swarm", "add", cid, "--alias", "work"]).options.alias,
-      ).toBe("work");
+      expect(parse(["swarm", "set", "work", url]).positional).toEqual([
+        "work",
+        url,
+      ]);
+      for (const flag of ["-h", "--help"])
+        expect(parse(["swarm", "set", flag]).help).toBe(true);
+      expect(() => parse(["swarm", "set"])).toThrow(
+        "swarm set ALIAS CONFIG_URL",
+      );
+      expect(() => parse(["swarm", "set", "work"])).toThrow(
+        "swarm set ALIAS CONFIG_URL",
+      );
       for (const path of [
         "swarm list",
-        "swarm add",
+        "swarm set",
         "swarm use",
         "swarm remove",
         "search",

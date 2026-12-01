@@ -24,6 +24,10 @@ ipab search hello --all
 
 已有 Swarm 的设备接入通过 `swarm request` 和 Owner 的 `swarm approve` 完成；
 不是 `join`。具体参数按需查看 `ipab swarm request --help`。
+本机短名用 `ipab swarm set work CONFIG_URL` 设置，不联网、不检查成员身份。
+`ipab swarm request work` 生成申请，不修改短名或登记；也可直接传配置 URL。
+改指向已有短名需确认或 `--yes`；旧 URL 的登记、凭据和默认 URL 保留。
+旧 `swarm add` 和 `swarm request --alias` 已移除。
 
 已有 Swarm 的操作只用全局 `--swarm URL_OR_ALIAS` 或保存的默认值选目标，
 例如 `ipab --swarm work swarm status`、`ipab --swarm work swarm members`；

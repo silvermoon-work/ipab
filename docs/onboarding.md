@@ -134,9 +134,10 @@ Member creates a self-contained Request without needing private-network access:
 
 ```sh
 ipab profile --name Wei
-ipab swarm request CONFIG_URL --alias work > request.json
+ipab swarm set work CONFIG_URL
+ipab swarm request work > request.json
 # Or write directly to a new file:
-ipab swarm request CONFIG_URL --alias work --output request.json
+ipab swarm request work --output request.json
 ipab --swarm work swarm export --output request-again.json
 ```
 
@@ -152,13 +153,29 @@ independent channel before manually sending the file to the Owner. Creation does
 not send the Request or grant membership.
 
 The exact signed Request, X25519 encryption identity and Kubo PeerID association
-are saved locally. Re-export does not rotate identity, node or Request ID. If
-`work` already points to another configuration URL, the error shows that URL.
-Check `ipab swarm list`. To keep both Swarms, retry with a different `--alias`.
-If you intend to replace only the local registration, run
-`ipab swarm remove work`, then retry the Request. Removal clears a matching
-default but leaves credentials, content and remote membership intact. A failed
-request never reassigns a conflicting alias, even if its old target is offline.
+are saved locally. Re-export does not rotate identity, node or Request ID.
+`request` accepts an alias or a configuration URL and never changes local
+registrations, aliases or the saved default, including on retries and failures.
+You may use `ipab swarm request CONFIG_URL` without first setting an alias. For
+unregistered targets, use the explicit configuration URL for subsequent
+operations; use `swarm set` separately to include them in local lists and
+default selection.
+
+Local registration is independent of membership. Use
+`ipab swarm set work CONFIG_URL` to save a local alias, even before requesting
+membership or receiving approval. This command requires no network or account
+identity, does not start a node, and does not request or grant membership.
+Operations requiring membership still check authorization. The first
+registration becomes the saved default only when no default exists. Setting the
+same mapping is idempotent. Each URL has at most one alias; setting a different
+alias for that URL replaces its previous alias. Retargeting an existing alias to
+another URL shows both URLs and requires interactive confirmation or explicit
+`--yes` in scripts. The old URL remains registered without that alias;
+credentials, caches and the saved default URL are preserved. Concurrent changes
+during confirmation fail instead of being overwritten. Use another alias to keep
+both short names. The old `swarm add` and `swarm request --alias` interfaces
+return migration errors: use `swarm set ALIAS CONFIG_URL`, then
+`swarm request ALIAS`.
 
 Requests have a signed file ID and application time, not expiry. Owner must
 confirm the applicant's real identity, using IM or an in-person second channel:

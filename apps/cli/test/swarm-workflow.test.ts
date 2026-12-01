@@ -42,6 +42,7 @@ import { getBundle } from "../src/get.js";
 import {
   approveMembership,
   createSwarm,
+  swarmDaemon,
   exportRequest,
   frozenPublicationClosure,
   jsonBundle,
@@ -115,7 +116,8 @@ const ports = vi.hoisted(() => ({
         endpoint: string,
       ) => Promise<void>
     >(),
-  start: vi.fn<(state: string) => Promise<KuboNode>>(),
+  start: vi.fn<typeof KuboModule.startNode>(),
+  probe: vi.fn<typeof KuboModule.probePeer>(),
 }));
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
@@ -134,6 +136,7 @@ vi.mock("../src/kubo.js", async () => ({
   ...(await vi.importActual<typeof KuboModule>("../src/kubo.js")),
   prepareNode: (state: string) => Promise.resolve(ports.nodes.get(state)!.node),
   startNode: ports.start,
+  probePeer: ports.probe,
   peerProof: (node: KuboNode, message: string) => {
     const record = [...ports.nodes.values()].find(
       (record) => record.node === node,
@@ -495,6 +498,107 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     resource.value = data as Variable["value"];
     resource.cid = await valueCid(data);
   }
+  it("publishes only pivot snapshots on changes and preserves explicit manual hints", async () => {
+    const self = (config().value as { members: { profileId: string }[] })
+      .members[0]!;
+    const profile = () =>
+      variables.get(self.profileId)!.value as {
+        pivot?: boolean;
+        addresses: string[];
+        updatedAt: string;
+      };
+    const snapshot = `/ip4/8.8.8.8/tcp/4001/p2p/${owner.node!.peerId}`;
+    owner.node!.addresses = [snapshot];
+    const activate = async () => {
+      const fresh = { ...owner };
+      delete fresh.node;
+      await addSwarm(fresh, url);
+    };
+    await activate();
+    expect(profile().addresses).toEqual([]);
+    expect(profile().pivot).toBe(false);
+    owner.pivot = true;
+    await activate();
+    expect(profile()).toMatchObject({ pivot: true, addresses: [snapshot] });
+    const unchanged = structuredClone(profile());
+    await activate();
+    expect(profile()).toEqual(unchanged);
+    const manual = `/ip4/9.9.9.9/tcp/4001/p2p/${owner.node!.peerId}`;
+    await updateProfile(owner, url, { addresses: [manual] });
+    await activate();
+    expect(profile().addresses).toEqual([snapshot, manual].sort());
+    const replacement = snapshot.replace("8.8.8.8", "1.1.1.1");
+    owner.node!.addresses = [replacement];
+    await activate();
+    expect(profile().addresses).toEqual([replacement, manual].sort());
+  });
+
+  it("discovers only approved explicit pivots, never legacy address records", async () => {
+    await joined();
+    const members = (
+      config().value as { members: { profileId: string; peerId: string }[] }
+    ).members;
+    const pivot = members[0]!;
+    const resource = variables.get(pivot.profileId)!;
+    const address = `/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`;
+    resource.value = {
+      ...(resource.value as Record<string, Variable["value"]>),
+      addresses: [address],
+    };
+    resource.cid = await valueCid(resource.value);
+    const activate = async () => {
+      const fresh = { ...member };
+      delete fresh.node;
+      await addSwarm(fresh, url);
+    };
+    await activate();
+    expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([]);
+    resource.value = {
+      ...(resource.value as Record<string, Variable["value"]>),
+      pivot: true,
+    };
+    resource.cid = await valueCid(resource.value);
+    await activate();
+    expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([
+      {
+        ID: pivot.peerId,
+        Addrs: ["/ip4/8.8.8.8/tcp/4001"],
+      },
+    ]);
+  });
+
+  it("foreground daemon probes an existing node and drains cancellation without editing the pivot profile", async () => {
+    await joined();
+    const pivot = (
+      config().value as { members: { profileId: string; peerId: string }[] }
+    ).members[1]!;
+    const resource = variables.get(pivot.profileId)!;
+    resource.value = {
+      ...(resource.value as Record<string, Variable["value"]>),
+      pivot: true,
+      addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`],
+    };
+    resource.cid = await valueCid(resource.value);
+    const original = structuredClone(resource);
+    const parsed = new URL(url);
+    const scope = createHash("sha256")
+      .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+      .digest("hex");
+    const managed = join(owner.stateDir, "swarm-nodes", scope);
+    await mkdir(managed, { recursive: true });
+    await writeFile(join(managed, "node.json"), "{}");
+    const controller = new AbortController();
+    ports.probe.mockImplementation(() => {
+      controller.abort();
+      return Promise.resolve(true);
+    });
+    await expect(
+      swarmDaemon(owner, url, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(ports.probe).toHaveBeenCalledOnce();
+    expect(resource).toEqual(original);
+  });
+
   it("fits 256 members with maximum organization text and bootstrap into 64 KiB and bounds member/profile reads", async () => {
     const path = await request();
     const original = config().value as Record<string, unknown>;

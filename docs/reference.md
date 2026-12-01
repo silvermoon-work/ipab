@@ -1055,6 +1055,39 @@ Bundle 生成实际 SKILL.md，自行补充指令和可选
 `SKILL.md` 的元数据、正文和资源。
 当前 Bundle 仍要求完整 `entry`；无入口资源类型尚未引入。
 
+## 前台私网管理 daemon
+
+```sh
+ipab config set swarm.pivot true
+ipab daemon
+ipab daemon --swarm work
+```
+
+`swarm.pivot` 默认 false，是本机自声明角色；Owner 不替成员指定 Pivot。
+普通节点不自动公开接口地址；只有明确 `pivot:true` 的已批准成员进入
+Bootstrap 和 StaticRelays，旧 Profile 地址不隐式升级为 relay。
+`swarm profile --address MULTIADDR` 保存自己的手动提示，与当前 Pivot IPv4
+快照合并（最多 16 个，手动优先）；快照改变才写 Variables，不写心跳。
+修改本机角色后重新运行 daemon／激活成员，使配置生效。
+
+daemon 没有 `--swarm` 时管理全部已登记 Swarm，不使用保存的默认选择；
+指定时仅管理该 Swarm 的既有 managed node。每个 state-dir 只允许一个管理器。
+日志与错误只去 stderr，不支持 `--json`。30–45 秒周期有界拨号，
+失败刷新成员资料，连续三次同址失败后本地移除候选并指数退避／抖动冷却；
+冷却后同址可重试。正常每两分钟重发现，无健康 Pivot 时每周期重发现。
+Variables 失败保留仍获批准成员的本地候选，明确报告错误，不修改远端成员资料。
+Ctrl-C／TERM 取消并排空操作、释放锁，但不停止 Kubo；可自行配置 supervisor。
+
+角色、DHT 和 relay 候选改变须验证本机 PeerID 后重启同一 repo，
+不是仅调用 config RPC 假设热加载；不变的轮询不重启。私网仍由 swarm.key
+隔离，不使用公共 bootstrap／HTTP routing。只有 Pivot 提供 relay service／DHT
+server。
+内部 public/private reachability 是角色声明，不是公网可达证明。
+Kubo
+0.43.2 不自动广告非公网 Pivot 的 circuit 地址，且 Bitswap 不保证有限中继流，
+内容可靠传输仍需直接路径或成功打洞升级。详见
+[网络边界](onboarding.md#stock-kubo-relay-boundary)。
+
 ## Store、配置与结果
 
 读写及保留使用本地 `@ipab/ipfs-store`；Content Bundle
@@ -1083,6 +1116,7 @@ daemon pin，相关恢复／删除明确失败且保留元数据。请用新名�
 | 配置键             | 默认      | 值域／环境变量                                                           |
 | ------------------ | --------- | ------------------------------------------------------------------------ |
 | `swarm.listen`     | `lan`     | `lan/loopback`；`IPAB_SWARM_LISTEN`                                      |
+| `swarm.pivot`      | `false`   | 本机自声明 Pivot；`IPAB_SWARM_PIVOT=true/false`；不由 Owner 指派         |
 | `store.gateway`    | `null`    | 公共 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`              |
 | `history.enabled`  | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                     |
 | `history.limit`    | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`，只用于查询，不清理记录               |

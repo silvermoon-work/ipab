@@ -1,0 +1,358 @@
+# IPAB 私网跨 NAT 组网需求与设计方案
+
+本文档记录 IPAB 私有 Swarm 从“全员常驻 Peering（仅 LAN/VPN）”演进为“Pivot
+自声明 + 私网路由 + IPAB 协调守护进程”组网模型的详细需求、技术设计与已确认的
+Kubo 0.43.2 边界。
+
+相关文档：[Swarm onboarding](onboarding.md)、[Swarm authorization](swarm-authorization.md)、
+[命令参考](reference.md)。
+
+---
+
+## 1. 背景与问题
+
+第一版 IPAB 私网采用全员 Peering 模型：
+
+- 每个节点将所有已批准成员的地址写入 `Peering.Peers`，趋向全连接拓扑。
+- Kubo 明确关闭了 DHT（`Routing.Type = "none"`）、Relay Client/Service、
+  Hole Punching 与 AutoNAT。
+- 每个节点激活时都会把本机所有私网 IPv4 网卡地址写入自己的 Profile Variable。
+
+该模型存在三个根本局限：
+
+1. **连接模型不可扩展**：成员增多时，每个节点持续向全员维持重连与退避，产生大量
+   无效拨号与连接负担。
+2. **无法跨 NAT 组网**：NAT 后节点无法被其他网络直连，仅靠成员地址列表和全员
+   Peering 无法建立跨 NAT 路径。
+3. **无持续协调**：Kubo 在 CLI 退出后常驻，但节点 IP 变化、入口下线或新入口上线
+   时，没有协调进程刷新控制面与本地连接配置。
+
+---
+
+## 2. 设计原则与边界
+
+1. **保留 `swarm.key` 私网隔离**
+   继续使用每 Swarm 独立的 PSK 与 `LIBP2P_FORCE_PNET=1`；关闭公共 Bootstrap、
+   AutoConf、AutoTLS、mDNS 与公共 HTTP Delegated Routing/Publishing。
+2. **去中心化 Pivot 自声明**
+   不需要 Owner 中心化指派谁是 Bootstrap 或 Relay。任何已批准节点均可按本机配置
+   自主声明自己为 **Pivot（支点节点）**，同时提供私网引导与中继服务。
+3. **IPAB 是控制面协调层，IPFS/libp2p 是数据面**
+   Variables 承载成员授权与 Pivot 候选声明；IPAB 守护进程负责发现、探活、降级与
+   Kubo 配置协调；节点间发现、中继 reservation、打洞升级与 Bitswap 数据传输交给
+   Kubo。
+4. **成员不等于常驻连接**
+   取消全员 `Peering.Peers`；普通节点只通过少量健康 Pivot 接入私网，按需连接内容
+   提供者。
+5. **发布候选快照，不承诺全网可达**
+   节点自身无法可靠证明某个地址在所有外部网络均可入站。Pivot 发布当前监听地址快
+   照，连通性由调用方通过实际拨号判断。
+6. **职责边界清晰**
+   - **中继不等于内容存储**：Pivot 不默认 pin 或托管其他成员的内容；发布成功仍以
+     本机确认 pin 为准。
+   - **打洞是优化，不是必通兜底**：不能假定任意 NAT 组合（如双对称 NAT）都能直连
+     打洞成功。
+   - **Variables 公开可读**：只存公开元数据与候选 multiaddr，严禁写入 PSK、管理
+     凭据或高频心跳。
+
+---
+
+## 3. 详细需求
+
+### 3.1 节点角色与配置
+
+- 新增本机配置项 `swarm.pivot`（环境变量 `IPAB_SWARM_PIVOT`），布尔值，默认
+  `false`。
+- **Pivot 节点（`swarm.pivot = true`）**：
+  - 在自己的 Member Profile Variable 中显式声明 `pivot: true`。
+  - 发布当前候选 IPv4 TCP multiaddr（格式
+    `/ip4/<ip>/tcp/<port>/p2p/<peerId>`）。
+  - 本机网络接口地址快照发生变化时，更新自己的 Profile Variable；无变化时不写入
+    （不做远端心跳）。
+  - 停止作为 Pivot 时撤回声明，不再作为其他节点的 Relay 候选。
+- **普通节点（`swarm.pivot = false`）**：
+  - 不自动登记本机网卡 IP 到 Profile Variable。
+  - 不向 Variables 写入中继 reservation 地址；成员间可达性由私网路由承担。
+- **向后兼容**：
+  - 旧 Profile 不包含 `pivot` 字段时，一律视为非 Pivot，不得因存在历史
+    `addresses`
+    而被隐式升级为 Relay/Bootstrap 候选。
+  - 保留
+    `ipab --swarm <name> swarm profile --address <MULTIADDR>`，允许用户维护手
+    动候选地址（例如固定公网 IP、端口映射地址或专线地址），与 Pivot 的自动 IP 快
+    照合并；手动地址在普通节点上不会触发 Relay 发现。
+
+### 3.2 Pivot 发现与地址快照
+
+- 节点通过 Variables 读取已批准成员列表及其 Profile Variable（遵循既有分批并发与
+  Owner/epoch/成员绑定校验）。
+- 仅筛选满足以下全部条件的其他成员作为 Pivot 候选：
+  - 仍在当前已验证成员名册中（排除自身与已移除成员）。
+  - Profile 显式声明 `pivot: true`。
+  - 地址均符合 IPv4 TCP multiaddr 格式且末尾 PeerID 与该成员已批准 PeerID 一致。
+- Pivot 自动地址快照收集本机非回环、非 link-local（`169.254.0.0/16`）、非
+  `0.0.0.0/8`、非组播/保留段（首字节 `< 224`）且排除常见容器网桥的 IPv4 地址
+  （包含公网 IPv4、私网 LAN 与 CGNAT/VPN）；`swarm.listen = loopback` 模式下保持
+  仅 `127.0.0.1` 以支持同机测试且避免 Windows 防火墙弹窗。
+- 发现到的健康 Pivot 地址同时用于配置 Kubo 的 `Bootstrap` 与
+  `Swarm.RelayClient.StaticRelays`。
+
+### 3.3 IPAB 协调守护进程
+
+- 提供显式前台命令 `ipab daemon`（可选 `--swarm <URL_OR_ALIAS>` 限定单个 Swarm；
+  省略时管理本机已登记的全部 Swarm，不套用默认 Swarm 选择）。
+- 不自动安装操作系统登录服务，也不隐式拉起不可见的后台协调进程；需要无人值守时
+  由用户使用自己的 supervisor 运行。
+- 同一 `state-dir` 同时只允许一个守护进程实例运行（使用受保护文件锁互斥）。
+- 守护进程内部按 Swarm 隔离：每个 Swarm 独立维护其 Kubo 节点、PSK/epoch 状态与
+  Pivot 候选健康表；只管理既有受控节点，不接管外部共享 daemon。
+- 周期性巡检与重发现逻辑：
+  1. **有界拨号探活**：每 30–45 秒巡检当前活跃的 Pivot 候选。未处于已连接状态并
+     不直接等于失败，需执行带超时的 `swarm/connect` 验证连通性。
+  2. **单节点刷新**：拨号失败时，先重新拉取该成员的 Profile Variable；若地址已变
+     化，则立即替换候选并重置失败计数。
+  3. **本地降级与冷却**：若地址未变化且连续失败达到阈值（3 次），将该 Pivot 从本
+     机活跃 `Bootstrap` 与 `StaticRelays` 中移除并进入指数退避加抖动冷却（1–15
+     分钟）。不修改远端任何其他成员的 Variable。
+  4. **按 PeerID 计数**：健康 Pivot 数量按 PeerID 统计，同一 PeerID 的多个地址不
+     重复计为多个 Pivot。
+  5. **周期与低健康重发现**：存在健康 Pivot 时，按较长周期（如 2 分钟）重新扫描全
+     体成员的 Pivot 声明；无健康 Pivot 时，每个巡检周期触发重发现。冷却到期后，即
+     便旧地址未变也允许重新探测（覆盖节点关机后原 IP 重新上线的场景）。
+  6. **控制面异常降级**：Variables 暂时不可达时，保留仍属已批准成员的最近已知候
+     选并向 `stderr` 输出明确错误，不得把拉取失败当作“候选为空”清空配置。
+  7. **成员移除与 epoch 轮换**：重发现前先校验成员资格与 epoch，绝不从陈旧缓存复
+     活已排除成员。
+- 退出与取消：收到 `SIGINT` / `SIGTERM` 时取消在途请求、排空操作并释放锁，但不
+  强制关闭正在运行的 Kubo daemon。
+
+---
+
+## 4. 技术设计方案
+
+### 4.1 控制面数据模型（Profile Variable）
+
+Member Profile Variable 在既有结构上增加可选布尔字段 `pivot`：
+
+```json
+{
+  "name": "Alice",
+  "description": "",
+  "pivot": true,
+  "addresses": ["/ip4/203.0.113.10/tcp/4001/p2p/12D3KooW..."],
+  "updatedAt": "2026-12-01T05:00:00.000Z"
+}
+```
+
+约束与兼容规则：
+
+- `pivot` 省略或为 `false` 均表示普通节点；仅 `pivot === true` 参与 Pivot 发现。
+- `addresses` 上限保持 16 条，每条必须通过 PeerID 绑定校验。
+- 手动地址与自动快照合并策略：
+  - 用户通过 `swarm profile --address`
+    设置的地址保存在本机受保护元数据中作为手动
+    提示。
+  - Pivot 同步时将“手动提示 + 当前接口快照”去重合并（手动提示优先，总计最多 16
+    条）；接口变化时仅替换快照部分，不丢失手动提示。
+  - 已有节点首次开启 Pivot 时，将远端 Profile 中原有地址保留为手动提示，避免静默
+    丢弃既有人工配置。
+  - 仅当计算出的 `pivot` 或 `addresses` 与远端当前值不同时，才执行 CAS 写回。
+
+### 4.2 Kubo 0.43.2 数据面配置映射
+
+对受控 Kubo repo 的 `config` 进行统一收敛，保留 `Identity` 与监听/API/Gateway 端
+口不变（不重绑已有节点身份与监听模式）：
+
+| Kubo 配置项                           | Pivot 节点                    | 普通节点                      | 说明                                                          |
+| ------------------------------------- | ----------------------------- | ----------------------------- | ------------------------------------------------------------- |
+| `Peering.Peers`                       | `[]`                          | `[]`                          | 取消全员常驻 Peering                                          |
+| `Bootstrap`                           | 其他健康 Pivot 的全部候选地址 | 其他健康 Pivot 的全部候选地址 | 排除自身，地址按字典序稳定排序                                |
+| `Routing.Type`                        | `"dhtserver"`                 | `"dhtclient"`                 | 启用私网双栈 WAN/LAN DHT（传输仍受 `swarm.key` PSK 保护）     |
+| `Routing.DelegatedRouters`            | `[]`                          | `[]`                          | 禁用公共 HTTP 路由                                            |
+| `Routing.LoopbackAddressesOnLanDHT`   | `listen === "loopback"`       | `listen === "loopback"`       | 仅回环测试模式开启，支持同机多节点私网路由                    |
+| `Ipns.DelegatedPublishers`            | `[]`                          | `[]`                          | 禁用公共 IPNS 委派发布                                        |
+| `AutoConf.Enabled`                    | `false`                       | `false`                       | 禁用公网自动配置                                              |
+| `AutoTLS.Enabled`                     | `false`                       | `false`                       | 禁用公共 AutoTLS                                              |
+| `AutoNAT.ServiceMode`                 | `"disabled"`                  | `"disabled"`                  | 禁用公共 AutoNAT 服务                                         |
+| `Discovery.MDNS.Enabled`              | `false`                       | `false`                       | 保持显式私网发现，不依赖局域网广播                            |
+| `Internal.Libp2pForceReachability`    | `"public"`                    | `"private"`                   | 角色声明（见第 5.1 节），非公网可达证明                       |
+| `Internal.NonPublicAddrPublishing`    | `true`                        | `true`                        | 允许私网/非公网地址留在签名 peer record 中                    |
+| `Swarm.EnableHolePunching`            | `true`                        | `true`                        | 允许通过中继协调 DCUtR 直连打洞                               |
+| `Swarm.RelayClient.Enabled`           | `true`                        | `true`                        | 启用中继客户端                                                |
+| `Swarm.RelayClient.StaticRelays`      | 每个健康 Pivot 取首条候选地址 | 每个健康 Pivot 取首条候选地址 | 见第 5.2 节；完整多地址由 `Bootstrap` 注入同一 peerstore      |
+| `Swarm.RelayService.Enabled`          | `true`                        | `false`                       | 仅 Pivot 开启 circuit-v2 中继服务（保留默认资源限制，不归零） |
+| `Addresses.API` / `Addresses.Gateway` | 回环 + Bearer 鉴权            | 回环 + Bearer 鉴权            | 与既有隔离边界完全一致                                        |
+
+### 4.3 启动期配置生效与受控重启
+
+在 Kubo 0.43.2 中，`Routing.Type`、`RelayService`、`RelayClient.StaticRelays`、
+`Internal.Libp2pForceReachability` 均在 libp2p host 启动时构造，不能假定通过
+`config` RPC 即可热生效。因此节点协调遵循以下规则：
+
+1. 将当前 repo `config` 与目标配置做结构化比较，忽略 JSON 对象键顺序。
+   Kubo 的配置 RPC 会重新序列化配置；仅键顺序变化不构成拓扑变化，不应触发重启。
+2. **完全一致时绝不重启**：日常巡检无变更时不打断现有连接和 Bitswap 传输。
+3. **存在配置变更或 epoch 切换时**：
+   - 先验证目标本地 API 的 Bearer 鉴权与 `PeerID` 归属。
+   - 仅停止该受控节点，原子写入新 `config`（及轮换后的 `swarm.key`）。
+   - 在 repo 离线状态下通过
+     `ipfs diag datastore put /local/temp_bootstrap_peers []`
+     清空 Kubo 的历史 bootstrap 备份键，避免已移除或旧的备份节点在重启后重新进入
+     拨号列表（不影响身份、blockstore 与其他 datastore 键）。
+   - 携带 `LIBP2P_FORCE_PNET=1` 重新启动同一受保护 repo 并等待就绪校验。
+
+### 4.4 候选状态机（`PivotCandidates`）
+
+每个 Swarm 在内存中维护一份 `PeerID -> { addresses, failures, retryAt }`
+状态表：
+
+- `reconcile(profiles)`：
+  - 删除已不在已批准 Pivot 集合中的 PeerID。
+  - 若某 PeerID 的规范化地址集合发生变化，直接替换地址并重置 `failures = 0`、
+    `retryAt = 0`（立即恢复探测）。
+  - 若地址未变化，保留其既有失败计数与冷却截止时间。
+- `active(now)`：返回 `addresses.length > 0 && retryAt <= now` 的所有 PeerID。
+- `result(id, healthy, now, random)`：
+  - `healthy = true`：清零 `failures` 与 `retryAt`。
+  - `healthy = false`：`failures++`；当 `failures >= 3` 时计算冷却时间：
+    `min(900_000, 60_000 * 2^min(failures - 3, 4)) * (0.8 + random * 0.4)`（1 分钟起
+    步、15 分钟封顶，带 ±20% 抖动）。
+
+### 4.5 内容读取补充拨号
+
+本地 Store 未命中块时，保留既有逻辑：
+
+1. 先离线检查 Kubo 本地块缓存，命中时不触发网络拨号。
+2. 确认未命中后先给 Bitswap 机会通过既有连接或私网 DHT 获取。
+3. 若仍未及时返回，单次内容源最多执行一次有界补充拨号，但拨号目标收敛为**当前未
+   连接的已批准 Pivot**（而非全员所有成员）。
+
+### 4.6 CLI 接口契约
+
+- 配置 Pivot 角色：
+  ```sh
+  ipab config set swarm.pivot true
+  ipab config set swarm.pivot false
+  ```
+- 运行前景协调守护进程：
+  ```sh
+  ipab daemon
+  ipab daemon --swarm work
+  ```
+- 管理本机手动地址提示：
+  ```sh
+  ipab --swarm work swarm profile --address /ip4/203.0.113.10/tcp/4001/p2p/PEER_ID
+  ```
+- 流与退出码约定：
+  - `ipab daemon` 不支持 `--json`；运行期日志、探活降级与远端读取错误均输出至
+    `stderr`，避免污染脚本 `stdout`。
+  - 锁冲突、参数非法或未登记目标 Swarm 时返回非零退出码并给出可操作提示。
+
+---
+
+## 5. 已验证的 Kubo 0.43.2 / libp2p 技术边界
+
+通过阅读 Kubo `v0.43.2`、go-libp2p `v0.52.0` 与 Boxo `v0.43.0` 源码及真实 Kubo
+实测，已确认以下关键行为边界，设计和文档必须诚实反映、不得掩盖：
+
+### 5.1 私网下 Hop Relay 服务依赖 Reachability 声明
+
+go-libp2p `relaysvc.RelayManager` 仅在收到 `ReachabilityPublic` 事件时才启动
+circuit-v2 hop 服务。私网环境禁用了公共 AutoNAT，若不设置
+`Internal.Libp2pForceReachability = "public"`，Pivot 即使配置
+`RelayService.Enabled = true` 也不会开启中继服务。同理，普通节点设置 `"private"`
+可确定性触发 AutoRelay 申请 reservation。**这只是本机角色声明，不代表节点具备公网
+可达性。**
+
+### 5.2 `StaticRelays` 按条目计数
+
+libp2p `EnableAutoRelayWithStaticRelays` 按 `StaticRelays` 数组元素计数而非先按
+PeerID 去重。如果把同一 Pivot 的多个地址全部放入
+`StaticRelays`，重复条目会占用候
+选配额并触发长时间等待。因此 `StaticRelays`
+对每个健康 Pivot 只放一条地址，完整多
+地址仍通过 `Bootstrap` 写入同一 peerstore。
+
+### 5.3 原生 Kubo Bitswap 不保证纯有限中继传输（重要边界）
+
+- Kubo 0.43.2 的 `RelayService` 始终为 circuit-v2 施加非空 `Limit`（时间与字节上
+  限）；将数值设为 `0` 并非“无限制”，而是立即触达 0 字节/0 秒限制。
+- Boxo `v0.43.0` 的 Bitswap（`bsnet/ipfs_impl.go`）在调用 `host.NewStream`
+  时未传
+  入
+  `network.WithAllowLimitedConn`，因此在**仅有有限中继连接且未能打洞升级为直连**
+  的情况下，Bitswap 块传输会超时失败。
+- IPAB **不会**通过伪造超大配额或绕过资源限制来掩盖这一问题。在原生 Kubo 路线
+  下，Pivot 与中继负责建立控制面可达与协调 DCUtR 打洞；可靠的内容传输仍要求至少
+  存在直连路径或打洞升级成功。若两个节点处于无法打洞的严格 NAT 后（如双对称
+  NAT），需要采用能建立直连的覆盖网络/VPN，或由可直达节点承担内容副本/Gateway。
+
+### 5.4 AutoRelay 对非公网中继地址的过滤
+
+go-libp2p circuit-v2 `makeReservationMsg` 默认使用 `manet.IsPublicAddr`
+过滤中继返
+回的 reservation 地址。因此仅监听 LAN/VPN/回环地址的 Pivot 可以接受 reservation 与
+显式 circuit 拨号，但普通客户端不会自动通过 AutoRelay 对外广播非公网中继地址。部
+署在公网可达地址上的 Pivot 可避免此过滤，但仍受第 5.3 节 Bitswap 有限流边界约束。
+
+### 5.5 受限中继连接的显式断开
+
+Kubo 0.43.2 的 `swarm/disconnect /p2p/<peerId>` 对仅有受限中继连接的节点会返回
+`failure: swarm not connected`，但命令响应仍可为 HTTP 200。需要断开该连接时，
+应传入完整的 `/ip4/.../tcp/.../p2p/<pivot>/p2p-circuit/p2p/<peerId>` 地址，
+并检查命令结果而不只检查 HTTP 状态。集成测试随后检查实际直连地址与内容字节，
+不能将仍停留在中继上的重试当作直连恢复。
+
+---
+
+## 6. 验证策略与当前状态
+
+### 6.1 分层验证要求
+
+- **Unit（`unit` 标签）**：
+  - `topologyConfig` 配置迁移（清空旧 `Peering.Peers`、禁用公共路由/AutoConf、保
+    留 `Identity` 与监听端口、幂等性）。
+  - `PivotCandidates` 状态机（按 PeerID 计次、3 次同址失败冷却、指数退避与抖动、
+    地址变化立即重置、冷却到期同址可重试、已移除成员不复活）。
+  - `swarm.pivot` / `IPAB_SWARM_PIVOT` 配置解析与 `ipab daemon`
+    CLI 参数/帮助解析。
+- **Mock（`mock` 标签）**：
+  - `startNode` 配置变更受控重启、配置不变时不重启、离线清理
+    `/local/temp_bootstrap_peers`。
+  - Profile 解析兼容（旧 Profile 不隐式开启 Pivot）、手动地址与快照合并、仅变更时
+    写回、守护进程锁互斥与取消排空。
+- **真实 Kubo 集成测试（`release-e2e` 标签，使用 `loopback` 监听）**：
+  - 稀疏拓扑下两个普通节点仅经由 Pivot 与私网 DHT 完成相互发现与直连内容获取。
+  - 显式验证 circuit-v2 有限中继连接与 Bitswap 超时边界。
+  - 验证无公共网络泄漏与变更重启恢复。
+- **跨真实 NAT 验证（手工实验，不以同机测试冒充）**：
+  - 在两台位于不同真实 NAT 后的设备与一台公网 Pivot 之间，实测 Pivot 发现、
+    reservation、DCUtR 打洞升级、内容传输以及 Pivot 断线/换 IP 后的守护进程自愈。
+
+### 6.2 2026-12-01 接续验证结果与未决事项
+
+本轮已完成 CLI、Swarm 协调逻辑及 Pivot 集成测试的直接审查，并修复两项问题：
+
+1. 集成测试按完整 circuit 地址断开受限中继连接，检查命令结果、实际直连地址，
+   并逐字节验证原先超时块的恢复；受限中继阶段只接受明确的超时错误。
+2. Kubo 配置改用结构化比较，避免配置 RPC 仅改变 JSON 键顺序时误触发重启；
+   mock 回归及真实 Kubo PID 不变断言共同覆盖该行为。
+
+真实 Kubo 测试还覆盖停止后重启同一 repo、保留身份与管理地址，以及重启后从另一
+普通节点获取此前不存在于本机的新块。所有测试节点仅监听 loopback，完成后停止
+本次创建的节点并清理临时目录；Windows 删除短暂占用文件使用有界重试。
+
+验证记录：
+
+- Pivot/Kubo 定向测试：3 个文件、76 项通过，含真实 Kubo E2E。
+- 根 `pnpm check` 通过。
+- 完整 `pnpm check-release` 已运行，但**未通过**：CLI 阶段 711 项通过、
+  1 项失败、1 项按既有配置跳过。失败是未修改的
+  `state-storage.test.ts` 中旧存储恢复用例超过原有 5 秒时限；按原时限单独重跑
+  两个旧存储恢复场景均通过，但这不替代完整发布验证。
+- 未修改测试时限或覆盖率门槛。由于完整门禁在 CLI 测试阶段停止，不能宣称完整
+  覆盖率门禁、后续全部包检查或安装 smoke 已通过，也未推送 `origin/main`。
+
+仍需在完整发布门禁通过后，在两台不同真实 NAT 后的设备和公网 Pivot 上执行
+第 6.1 节的手工验证。本机回环测试不替代真实 NAT／DCUtR 验证；原生 Kubo
+有限中继的 Bitswap 限制仍然存在。

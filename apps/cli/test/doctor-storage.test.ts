@@ -71,7 +71,7 @@ vi.mock("node:child_process", async (original) => {
               ? [
                   "id",
                   "swarm connect",
-                  "swarm peering ls",
+                  "diag datastore put",
                   "dag import",
                   "dag export",
                   "pin add",

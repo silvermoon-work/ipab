@@ -22,9 +22,8 @@ export function advertisedIps(
       if (
         !item.internal &&
         item.family === "IPv4" &&
-        /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(
-          item.address,
-        )
+        !/^(?:0\.|127\.|169\.254\.)/.test(item.address) &&
+        Number(item.address.split(".")[0]) < 224
       )
         ips.add(item.address);
   }

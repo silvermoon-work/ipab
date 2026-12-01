@@ -45,6 +45,7 @@ import {
   exportRequest,
   frozenPublicationClosure,
   jsonBundle,
+  readSnapshot,
   typedJson,
   pointer,
   publish,
@@ -81,6 +82,8 @@ import {
   swarmMetaType,
   swarmStateSchema,
   swarmStateType,
+  previousSwarmStateType,
+  previousSwarmStateSchema,
   legacySwarmStateType,
   legacySwarmStateSchema,
 } from "../src/swarm-meta.js";
@@ -683,6 +686,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       resolveCid: (cid) => store.block.get(cid.toString()),
     });
     expect(bundle.schemaKey).toBe(swarmStateSchema.cid.toString());
+    expect(
+      await typedJson(store, initial.stateCid, swarmStateType),
+    ).toMatchObject({
+      v: 6,
+      configUrl: url,
+    });
     expect(initial.snapshot.names.ipab).toBeUndefined();
     expect(await swarmMeta(owner, initial)).toEqual({
       templatePath: "ipab/template",
@@ -739,6 +748,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       argv: ["%"],
     });
     const next = await swarmHeader(owner, url, true);
+    expect(next.snapshot.stateBundle?.configUrl).toBe(url);
     expect(next.snapshot.names.ipab!.toString()).toBe(metaCid);
     expect(next.snapshot.names["ipab/template/node"]!.toString()).toBe(
       seeded[0],
@@ -1012,7 +1022,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ).toBe(original.targetCid);
     },
   );
-  it.each([legacySwarmStateType, swarmStateType])(
+  it.each([legacySwarmStateType, previousSwarmStateType, swarmStateType])(
     "retains and provides weak Name dependencies when publishing a known State Bundle as ordinary content (%#)",
     async (stateType) => {
       const payload = await jsonBundle(
@@ -1021,10 +1031,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         { detached: true },
       );
       const state = await jsonBundle(store, stateType, {
-        v: 5,
+        v: stateType === swarmStateType ? 6 : 5,
+        ...(stateType === swarmStateType ? { configUrl: url } : {}),
         templatePath: "templates",
         registryPath: "registry",
-        ...(stateType === swarmStateType ? { skillPath: "skills" } : {}),
+        ...(stateType === legacySwarmStateType ? {} : { skillPath: "skills" }),
         names: { detached: payload },
       });
       await publish(owner, state, {
@@ -1051,6 +1062,78 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect(header.snapshot.stateBundle?.meta.skillPath).toBe("ipab/skills");
     },
   );
+  it("keeps the previous exact v5 skill-capable root on contextual publication without inventing configUrl", async () => {
+    const initial = await swarmHeader(owner, url, true);
+    await changeState({
+      ...initial.snapshot,
+      stateBundle: {
+        cid: initial.stateCid,
+        meta: initial.snapshot.stateBundle!.meta,
+      },
+    });
+    const content = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      {},
+    );
+    await publish(owner, content, {
+      swarm: url,
+      name: "notes/compat",
+      snapshot: true,
+    });
+    const next = await swarmHeader(owner, url, true);
+    const bundle = await openBundle(CID.parse(next.stateCid), {
+      resolveCid: (cid) => store.block.get(cid.toString()),
+    });
+    expect(bundle.schemaKey).toBe(previousSwarmStateSchema.cid.toString());
+    expect(
+      await typedJson(store, next.stateCid, previousSwarmStateType),
+    ).toMatchObject({
+      v: 5,
+      skillPath: "ipab/skills",
+    });
+    expect(next.snapshot.stateBundle?.configUrl).toBeUndefined();
+  });
+  it("rejects cross-Swarm v6 roots in public, active, cached and publication contexts", async () => {
+    const initial = await swarmHeader(owner, url, true);
+    const other = url.replace(/\/[a-f0-9]{16}$/u, "/1111111111111111");
+    const foreign = {
+      ...initial.snapshot,
+      stateBundle: { ...initial.snapshot.stateBundle!, configUrl: other },
+    };
+    await expect(writeSnapshot(store, foreign, url)).rejects.toThrow(
+      "does not match",
+    );
+    await expect(changeState(foreign)).rejects.toThrow("does not match");
+    await expect(sharedSwarmStatus(owner, url)).rejects.toThrow(
+      "does not match",
+    );
+    await expect(swarmHeader(owner, url, true)).rejects.toThrow(
+      "does not match",
+    );
+    const content = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      {},
+    );
+    await expect(
+      publish(owner, content, {
+        swarm: url,
+        name: "notes/foreign",
+        snapshot: true,
+      }),
+    ).rejects.toThrow("does not match");
+    const state = owner.state!;
+    state.saveSwarmHeader(ports.identities.get("owner")!.publicKey, url, {
+      head: initial.head,
+      snapshot: Buffer.from(dagCbor.encode(foreign)).toString("base64"),
+      stateCid: initial.stateCid,
+      verifiedAt: Date.now(),
+      headId: initial.config.headId,
+      epoch: initial.config.epoch,
+    });
+    await expect(swarmHeader(owner, url)).rejects.toThrow("does not match");
+  });
   it("preserves the older exact v5 root on every ordinary write and rejects Skills without a root-config migration bypass", async () => {
     mockSkillRetention();
     const initial = await swarmHeader(owner, url, true);
@@ -1058,7 +1141,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ...initial.snapshot,
       stateBundle: {
         cid: initial.stateCid,
-        meta: { templatePath: "ipab/template", registryPath: "ipab/registry" },
+        meta: {
+          templatePath: "ipab/template",
+          registryPath: "ipab/registry",
+        },
       },
     });
     const legacy = await swarmHeader(owner, url, true);
@@ -1328,6 +1414,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(await setSwarmAssociation(owner, url, value)).toEqual(value);
     const header = await swarmHeader(owner, url, true);
     expect(header.snapshot.names["notes/shared"]?.toString()).toBe(named);
+    expect(header.snapshot.stateBundle?.configUrl).toBe(url);
     expect(
       header.snapshot.names[`ipab/registry/${schemaCid}`]?.toString(),
     ).toBe(appCid);
@@ -1530,6 +1617,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
           car: Buffer.from(await contentCar(store, roots)).toString("base64"),
         };
         record.seed = seed;
+        delete record.stateVersion;
+        delete record.configReservationCid;
+        delete record.configPublished;
         await replace(owner, record, name);
         const head = variables.get(String(record.headId))!;
         head.value = { root: root.toString() };
@@ -1568,6 +1658,109 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       }
     },
   );
+  it("reserves Config before persisting the final seed and allocates only its correctly addressed initial HEAD", async () => {
+    const before = new Set(await readdir(credentials(owner)));
+    const api = new ScopeClient({
+      service: owner.pointerService!,
+      signer: ports.identities.get("owner")!,
+      fetch: owner.fetch!,
+    });
+    const create = api.create.bind(api);
+    const allocate = vi
+      .spyOn(ScopeClient.prototype, "create")
+      .mockImplementation(async (scope, value, key) => {
+        if (key.endsWith(".head"))
+          throw new Error("HEAD allocation interrupted");
+        return create(scope, value, key);
+      });
+    await expect(createSwarm(owner, { alias: "reserved" })).rejects.toThrow(
+      "HEAD allocation interrupted",
+    );
+    allocate.mockRestore();
+    const name = (await readdir(credentials(owner))).find(
+      (name) => name.startsWith("creation-") && !before.has(name),
+    )!;
+    const record = await saved(owner, name);
+    expect(record.headId).toBeUndefined();
+    const configUrl = `${owner.pointerService!}/v1/${String(record.scopeId)}/${String(record.configId)}`;
+    expect(variables.get(String(record.configId))!.value).toMatchObject({
+      kind: "ipab-config-reservation",
+    });
+    await expect(sharedSwarmStatus(owner, configUrl)).rejects.toThrow(
+      "initializing",
+    );
+    const seed = object(record.seed, "seed");
+    expect(
+      (await readSnapshot(store, String(seed.root), configUrl)).stateBundle
+        ?.configUrl,
+    ).toBe(configUrl);
+    const checkpoint = String(seed.car);
+    const seeds = vi
+      .spyOn(templateSources, "seedTemplateSource")
+      .mockRejectedValue(new Error("changed CLI seed"));
+    const headAllocation = vi
+      .spyOn(ScopeClient.prototype, "create")
+      .mockImplementation(async (scope, value, key) => {
+        if (key.endsWith(".head")) {
+          expect(value).toEqual({ root: seed.root });
+          expect((await saved(owner, name)).seed).toEqual(seed);
+          await readSnapshot(store, String(seed.root), configUrl);
+        }
+        return create(scope, value, key);
+      });
+    try {
+      expect(
+        await createSwarm(owner, {
+          resume: name.slice("creation-".length, -".json".length),
+          alias: "reserved",
+        }),
+      ).toBe(configUrl);
+      expect(seeds).not.toHaveBeenCalled();
+      expect(object((await saved(owner, name)).seed, "seed").car).toBe(
+        checkpoint,
+      );
+      expect(
+        (await swarmHeader(owner, configUrl, true)).snapshot.stateBundle
+          ?.configUrl,
+      ).toBe(configUrl);
+    } finally {
+      seeds.mockRestore();
+      headAllocation.mockRestore();
+    }
+  });
+  it("recovers final Config CAS acknowledgement loss without reallocating or changing saved seed bytes", async () => {
+    const before = new Set(await readdir(credentials(owner)));
+    const api = new ScopeClient({
+      service: owner.pointerService!,
+      signer: ports.identities.get("owner")!,
+      fetch: owner.fetch!,
+    });
+    const write = api.write.bind(api);
+    const lost = vi
+      .spyOn(ScopeClient.prototype, "write")
+      .mockImplementation(async (...args) => {
+        const result = await write(...args);
+        if (args[4].endsWith(".config"))
+          throw new Error("Config acknowledgement lost");
+        return result;
+      });
+    await expect(createSwarm(owner)).rejects.toThrow("acknowledgement lost");
+    lost.mockRestore();
+    const name = (await readdir(credentials(owner))).find(
+      (name) => name.startsWith("creation-") && !before.has(name),
+    )!;
+    const record = await saved(owner, name);
+    expect(record.configPublished).toBeUndefined();
+    const count = variables.size;
+    const resumed = await createSwarm(owner, {
+      resume: name.slice("creation-".length, -".json".length),
+    });
+    expect(variables.size).toBe(count);
+    expect((await saved(owner, name)).seed).toEqual(record.seed);
+    expect(
+      (await swarmHeader(owner, resumed, true)).snapshot.stateBundle?.configUrl,
+    ).toBe(resumed);
+  });
   it("rejects malformed templates and reports busy or unconfirmed registry writes without publishing a successful result", async () => {
     const schemaCid = (
       await encodeSchema({ contentType: "application/json" })
@@ -3381,6 +3574,9 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         : undefined;
     await resumeRemoval(owner, url);
     expect((await saved(owner, name)).completed).toBe(true);
+    expect(
+      (await swarmHeader(owner, url, true)).snapshot.stateBundle?.configUrl,
+    ).toBe(url);
   });
   it("keeps network failures in profile retirement resumable rather than reporting them as successful cleanup", async () => {
     await joined();

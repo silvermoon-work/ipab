@@ -27,6 +27,10 @@ export interface AppContext {
     reference: string,
     options?: { signal?: AbortSignal; swarm?: string },
   ): Promise<BundleInspection>;
+  readBlock(
+    cid: string,
+    options?: { signal?: AbortSignal; maxBytes?: number },
+  ): Promise<Uint8Array>;
   readFile(
     rootCid: string,
     path: string,
@@ -210,6 +214,15 @@ export function createContext(port: Port): {
       )
         throw new HostError("Invalid Bundle inspection response.");
       return data as BundleInspection;
+    },
+    async readBlock(cid, options = {}) {
+      const maxBytes = options.maxBytes ?? 65536;
+      if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 65536)
+        throw new HostError("Block read limit must be 1..65536 bytes.");
+      const result = await rpc("readBlock", { cid, maxBytes }, options.signal);
+      if (!(result instanceof Uint8Array) || result.byteLength > maxBytes)
+        throw new HostError("Invalid bounded block response.");
+      return result;
     },
     get appCid() {
       if (!appCid)

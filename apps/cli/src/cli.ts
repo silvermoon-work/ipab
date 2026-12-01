@@ -990,11 +990,17 @@ export function formatSearchResults(
   matches: Awaited<ReturnType<typeof searchNames>>["matches"],
 ): string {
   return matches.length
-    ? matches
-        .map(
-          (match) =>
-            `${printable(match.alias ?? match.swarm)}  ${printable(match.name)}  ${match.targetCid}\n  ipab get ${formatNameReference(match.alias ?? match.swarm, match.name)}`,
-        )
+    ? alignedRows(
+        matches.map((match) => [
+          match.alias ?? match.swarm,
+          match.name,
+          match.targetCid,
+        ]),
+      )
+        .map((row, index) => {
+          const match = matches[index]!;
+          return `${row}\n  ipab get ${formatNameReference(match.alias ?? match.swarm, match.name)}`;
+        })
         .join("\n")
     : "No matching Names.";
 }
@@ -1041,26 +1047,24 @@ function storageBytes(bytes: number): string {
     : `${scaled.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${units[unit]} (${exact} bytes)`;
 }
 
-function table(headers: string[], rows: string[][], empty: string): string {
-  if (!rows.length) return empty;
+function alignedRows(rows: string[][]): string[] {
   const cells = rows.map((row) => row.map(printable));
-  const widths = headers.map((header, column) =>
-    cells.reduce(
-      (width, row) => Math.max(width, stringWidth(row[column]!)),
-      stringWidth(header),
-    ),
+  const widths = (cells[0] ?? []).map((_, column) =>
+    cells.reduce((width, row) => Math.max(width, stringWidth(row[column]!)), 0),
   );
-  return [headers, ...cells]
-    .map((row) =>
-      row
-        .map((cell, column) =>
-          column === headers.length - 1
-            ? cell
-            : cell.padEnd(cell.length + widths[column]! - stringWidth(cell)),
-        )
-        .join("  "),
-    )
-    .join("\n");
+  return cells.map((row) =>
+    row
+      .map((cell, column) =>
+        column === widths.length - 1
+          ? cell
+          : cell.padEnd(cell.length + widths[column]! - stringWidth(cell)),
+      )
+      .join("  "),
+  );
+}
+
+function table(headers: string[], rows: string[][], empty: string): string {
+  return rows.length ? alignedRows([headers, ...rows]).join("\n") : empty;
 }
 
 function runDetails(record: RunRecord): string {
@@ -2000,9 +2004,11 @@ async function performCli(
             })),
           },
           [
-            ...result.swarms.map(
-              (entry) =>
-                `${entry.cid === result.effectiveCurrent ? "*" : " "} ${printable(entry.alias ?? entry.cid)}  ${entry.cid}`,
+            ...alignedRows(
+              result.swarms.map((entry) => [
+                `${entry.cid === result.effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}`,
+                entry.cid,
+              ]),
             ),
             ...(result.swarms.length ? [] : ["No registered Swarms."]),
             ...(result.effectiveCurrent === null

@@ -39,7 +39,7 @@ describe(
       ];
       const json = JSON.stringify({ matches });
       expect(formatSearchResults(matches)).toBe(
-        `Work  ${name}  ${cid}\n  ipab get ipab://Work/${path}\n` +
+        `Work${" ".repeat(url.length - 4 + 2)}${name}  ${cid}\n  ipab get ipab://Work/${path}\n` +
           `${url}  ${name}  ${cid}\n  ipab get ${reference}`,
       );
       expect(JSON.stringify({ matches })).toBe(json);
@@ -49,6 +49,29 @@ describe(
         ),
       ).toEqual({ swarm: "Work", name });
       expect(formatSearchResults([])).toBe("No matching Names.");
+    });
+    it("aligns search columns by display width after escaping control characters", () => {
+      const matches = [
+        { alias: "team", name: "long-name" },
+        { alias: "\u56e2\u961f", name: "e\u0301" },
+        { alias: "\u{1f600}", name: "a\nb" },
+      ].map((entry) => ({
+        ...entry,
+        swarm: url,
+        reference: "unchanged",
+        targetCid: cid,
+      }));
+      const rows = formatSearchResults(matches).split("\n");
+      expect(rows[0]).toBe(`team  long-name  ${cid}`);
+      expect(rows[2]).toBe(`\u56e2\u961f  e\u0301          ${cid}`);
+      expect(rows[4]).toBe(`\u{1f600}    a\\nb       ${cid}`);
+      expect(rows).toHaveLength(6);
+      expect(rows.filter((_, index) => index % 2 === 1)).toEqual(
+        matches.map(
+          (match) =>
+            `  ipab get ipab://${encodeURIComponent(match.alias)}/${encodeURIComponent(match.name)}`,
+        ),
+      );
     });
     it("parses explicit shared references/raw modes without leaking exec flags to the host", () => {
       expect(

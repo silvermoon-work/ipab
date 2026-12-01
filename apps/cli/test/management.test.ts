@@ -1061,7 +1061,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.close();
     const listed = await cli(work.stateDir, ["swarm", "list"]);
     expect(listed.code, listed.err).toBe(0);
-    expect(listed.out).toBe(`* family  ${first}\n  work  ${second}`);
+    expect(listed.out).toBe(`* family  ${first}\n  work    ${second}`);
     const override = await cli(work.stateDir, [
       "--swarm",
       "work",
@@ -1069,7 +1069,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "list",
     ]);
     expect(override.out).toBe(
-      `  family  ${first}\n* work  ${second}\nSelected via --swarm: work; saved default: family.`,
+      `  family  ${first}\n* work    ${second}\nSelected via --swarm: work; saved default: family.`,
     );
     const json = await cli(work.stateDir, [
       "--json",
@@ -1090,6 +1090,29 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect((await cli(work.stateDir, ["swarm", "list"])).out).toContain(
       "Use ipab swarm use <alias>",
     );
+  });
+  it("aligns Swarm URLs when a later registration has no local alias", async () => {
+    const first =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const second =
+      "https://pointer.example/v1/3333333333333333/4444444444444444";
+    const state = new State(work.stateDir);
+    state.registerSwarm(first, "work");
+    state.registerSwarm(second);
+    state.close();
+    const listed = await cli(work.stateDir, ["swarm", "list"]);
+    expect(listed.code, listed.err).toBe(0);
+    expect(listed.out).toBe(
+      `* work${" ".repeat(second.length - 4 + 2)}${first}\n  ${second}  ${second}`,
+    );
+    const machine = await cli(work.stateDir, ["--json", "swarm", "list"]);
+    expect(JSON.parse(machine.out)).toMatchObject({
+      swarms: [
+        { configUrl: first, alias: "work" },
+        { configUrl: second, alias: null },
+      ],
+      effectiveCurrent: first,
+    });
   });
   it("searches only the current or explicitly selected Swarm unless --all is requested", async () => {
     const first =

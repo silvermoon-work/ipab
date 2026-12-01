@@ -123,6 +123,7 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
         join(home, ".gemini", "antigravity", "skills"),
       ),
       agent("unsupported", false, null),
+      agent("universal", true, join(home, ".config", "agents", "skills")),
     ];
     retained = vi.fn<SwarmContext["store"]["retain"]>().mockResolvedValue();
     context = {
@@ -169,6 +170,7 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       sync: true,
       names: [],
       agents: [],
+      overrideExisting: false,
       dryRun: false,
       yes: true,
       tty: false,
@@ -203,14 +205,15 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       await skillFingerprint(join(home, ".agents", "skills", "hello")),
     ).toBeNull();
   });
-  it("requires non-TTY consent and detects globally supported agents by default", async () => {
+  it("requires non-TTY consent and defaults to the universal directory regardless of detected agents", async () => {
+    port.catalog = () => Promise.resolve({ supported, detected: supported });
     await expect(
       manageSkills(context, swarm, { ...options, yes: false }, port),
     ).rejects.toThrow("requires --yes");
     expect(port.install).not.toHaveBeenCalled();
     const result = await manageSkills(context, swarm, options, port);
     expect(result.ok).toBe(true);
-    expect(result.agents).toEqual(["github-copilot"]);
+    expect(result.agents).toEqual(["universal"]);
     expect(result.results[0]?.status).toBe("installed");
     expect(result.items[0]?.status).toBe("current");
     expect(
@@ -332,6 +335,123 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     }
     expect(port.install).not.toHaveBeenCalled();
   });
+  it.each(["universal", "claude-code"])(
+    "previews and explicitly overwrites an unowned %s installation, then tracks it normally",
+    async (agent) => {
+      options.agents = [agent];
+      options.overrideExisting = true;
+      const path = join(
+        home,
+        agent === "universal" ? ".agents" : ".claude",
+        "skills",
+        "hello",
+      );
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "SKILL.md"), "Private local Skill");
+      await writeFile(join(path, "local.txt"), "Obsolete file");
+      const preview = await manageSkills(
+        context,
+        swarm,
+        { ...options, dryRun: true },
+        port,
+      );
+      expect(preview.ok).toBe(true);
+      expect(preview.items[0]?.agents[0]).toMatchObject({
+        status: "overwrite",
+        changes: {
+          added: ["tool.js"],
+          updated: ["SKILL.md"],
+          removed: ["local.txt"],
+        },
+      });
+      expect(port.install).not.toHaveBeenCalled();
+      expect(await readFile(join(path, "SKILL.md"), "utf8")).toBe(
+        "Private local Skill",
+      );
+      const result = await manageSkills(context, swarm, options, port);
+      expect(result.ok).toBe(true);
+      expect(result.results[0]?.status).toBe("installed");
+      expect(await skillFingerprint(path)).toEqual(
+        await skillFingerprint(mocks.sources.get(payload1)!),
+      );
+      expect(
+        Object.values((await savedLedger()).installations)[0],
+      ).toMatchObject({
+        path,
+        swarm,
+        cid: payload1,
+        agents: [agent],
+      });
+      await manageSkills(
+        context,
+        swarm,
+        { ...options, overrideExisting: false },
+        port,
+      );
+      expect(port.install).toHaveBeenCalledOnce();
+    },
+  );
+  it("requires consent for override and refuses changes made to existing content after the preview", async () => {
+    options.overrideExisting = true;
+    options.yes = false;
+    const path = join(home, ".agents", "skills", "hello");
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "SKILL.md"), "Existing local Skill");
+    await expect(manageSkills(context, swarm, options, port)).rejects.toThrow(
+      "requires --yes",
+    );
+    options.tty = true;
+    options.confirm = async () => {
+      await writeFile(join(path, "SKILL.md"), "Edited during consent");
+      return true;
+    };
+    const result = await manageSkills(context, swarm, options, port);
+    expect(result.ok).toBe(false);
+    expect(result.results[0]?.error).toContain("changed since preview");
+    expect(port.install).not.toHaveBeenCalled();
+    expect(await readFile(join(path, "SKILL.md"), "utf8")).toBe(
+      "Edited during consent",
+    );
+  });
+  it("overrides managed local edits even at the same CID without allowing cross-source replacement", async () => {
+    await manageSkills(context, swarm, options, port);
+    const path = join(home, ".agents", "skills", "hello", "SKILL.md");
+    await writeFile(path, "Local edits");
+    options.overrideExisting = true;
+    const preview = await manageSkills(
+      context,
+      swarm,
+      { ...options, dryRun: true },
+      port,
+    );
+    expect(preview.items[0]?.agents[0]?.status).toBe("overwrite");
+    expect(
+      (
+        await manageSkills(context, "https://other.test/v1/a/b", options, port)
+      ).items[0]?.problems.join(),
+    ).toContain("Cross-source collision");
+    expect(port.install).toHaveBeenCalledTimes(1);
+    expect((await manageSkills(context, swarm, options, port)).ok).toBe(true);
+    expect(await readFile(path, "utf8")).toContain("name: hello");
+    expect(port.install).toHaveBeenCalledTimes(2);
+  });
+  it("does not override an unselected Agent directory", async () => {
+    const path = join(home, ".claude", "skills", "hello");
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "SKILL.md"), "Private Agent-specific Skill");
+    const result = await manageSkills(
+      context,
+      swarm,
+      { ...options, overrideExisting: true },
+      port,
+    );
+    expect(result.ok).toBe(false);
+    expect(result.items[0]?.problems.join()).toContain("Non-IPAB-managed");
+    expect(port.install).not.toHaveBeenCalled();
+    expect(await readFile(join(path, "SKILL.md"), "utf8")).toBe(
+      "Private Agent-specific Skill",
+    );
+  });
   it("preserves local edits and cross-Swarm ownership and reports removed sources without deleting", async () => {
     await manageSkills(context, swarm, options, port);
     const extra = join(home, ".agents", "skills", "hello", "__proto__");
@@ -366,7 +486,12 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       join(home, ".agents", "skills"),
       process.platform === "win32" ? "junction" : "dir",
     );
-    const result = await manageSkills(context, swarm, options, port);
+    const result = await manageSkills(
+      context,
+      swarm,
+      { ...options, overrideExisting: true },
+      port,
+    );
     expect(result.ok).toBe(false);
     expect(result.items[0]?.problems.join()).toContain("symlink");
     expect(port.install).not.toHaveBeenCalled();
@@ -727,15 +852,23 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     await rm(record.path, { recursive: true });
     expect((await list()).items[0]?.status).toBe("not installed");
   });
-  it("rejects synchronization when detection only finds project-only Agents without creating state", async () => {
-    port.catalog = () =>
-      Promise.resolve({ supported, detected: [supported[3]!] });
-    await expect(manageSkills(context, swarm, options, port)).rejects.toThrow(
-      "No globally supported agents",
-    );
-    expect(port.install).not.toHaveBeenCalled();
-    expect(mocks.discovery).not.toHaveBeenCalled();
-  });
+  it.each([{ indices: [] }, { indices: [3] }])(
+    "installs the universal target even when detection has no global Agents (%j)",
+    async ({ indices }) => {
+      port.catalog = () =>
+        Promise.resolve({
+          supported,
+          detected: indices.map((index) => supported[index]!),
+        });
+      const result = await manageSkills(context, swarm, options, port);
+      expect(result.ok).toBe(true);
+      expect(result.agents).toEqual(["universal"]);
+      expect(result.results[0]?.path).toBe(
+        join(home, ".agents", "skills", "hello"),
+      );
+      expect(port.install).toHaveBeenCalledOnce();
+    },
+  );
   describe("installed Skill file budget", () => {
     let path: string;
     beforeEach(async () => {

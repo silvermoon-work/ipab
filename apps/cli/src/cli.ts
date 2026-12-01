@@ -159,7 +159,7 @@ const commands: Record<string, string> = {
   daemon: "daemon [--swarm URL_OR_ALIAS]",
   "skills list": "skills list [--refresh | --no-refresh]",
   "skills sync":
-    "skills sync [NAMES...] [--agent AGENT]... [--dry-run] [--yes] [--refresh | --no-refresh]",
+    "skills sync [NAMES...] [--agent AGENT]... [--override-existing] [--dry-run] [--yes] [--refresh | --no-refresh]",
   doctor: "doctor [--fix [--yes]]",
   profile: "profile [--name NAME] [--description TEXT]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
@@ -313,9 +313,10 @@ const commandHelp: Record<
       "NAMES  Install identities, e.g. ipab code-review, or full shared Names such as ipab/skills/ipab. Resolved from one verified snapshot; omit for all Skills.",
     ],
     options: [
-      "--agent AGENT  Repeatable globally supported agent ID; default is detected agents.",
+      "--agent AGENT  Repeatable globally supported agent ID; default is universal (~/.agents/skills).",
+      "--override-existing  Replace non-IPAB-managed Skills and local edits at selected targets.",
       "--dry-run  Preview without invoking npx or changing installed Skills.",
-      "--yes  Skip IPAB consent only; conflicts and local edits remain protected.",
+      "--yes  Skip IPAB consent only; does not imply --override-existing.",
       "--refresh / --no-refresh  Refresh HEAD now / reuse a valid verified snapshot.",
     ],
     examples: [
@@ -326,7 +327,7 @@ const commandHelp: Record<
       "Global installs only, through official skills@1.9.1 with --copy. Requires Node >=22.20.0.",
       "Non-interactive execution requires --yes. Installer version, source, paths and agents are shown first.",
       "No Skill hooks/scripts run. The trusted installer is not sandboxed. Telemetry and remote audits are disabled.",
-      "Non-IPAB installs, local edits, cross-Swarm collisions and symlink/junction aliases are never overwritten. Removed sources are reported, not deleted.",
+      "Non-IPAB installs and local edits require --override-existing. Cross-Swarm collisions and symlink/junction aliases remain protected. Removed sources are reported, not deleted.",
       "Partial failures report individual results, preserve pending attribution and exit nonzero; retry the same sync.",
     ],
   },
@@ -1313,7 +1314,7 @@ export function parse(argv: readonly string[]): Parsed {
     );
   const booleans = result.path.startsWith("skills ")
     ? result.path === "skills sync"
-      ? ["dry-run", "yes", "force", "no-force"]
+      ? ["dry-run", "yes", "override-existing", "force", "no-force"]
       : ["force", "no-force"]
     : result.path === "doctor"
       ? ["fix", "yes"]
@@ -2174,6 +2175,7 @@ async function performCli(
             sync: parsed.path === "skills sync",
             names: parsed.positional,
             agents: parsed.agents ?? [],
+            overrideExisting: Boolean(parsed.options["override-existing"]),
             dryRun: Boolean(parsed.options["dry-run"]),
             yes: Boolean(parsed.options.yes),
             tty: io.tty,

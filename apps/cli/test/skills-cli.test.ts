@@ -16,6 +16,7 @@ describe("Skills CLI grammar", { tags: ["unit"] }, () => {
         "--agent",
         "claude-code",
         "--dry-run",
+        "--override-existing",
         "--yes",
         "--no-force",
       ]),
@@ -24,7 +25,12 @@ describe("Skills CLI grammar", { tags: ["unit"] }, () => {
       flags: { json: true, swarm: "work" },
       positional: ["ipab/skills/ipab"],
       agents: ["github-copilot", "claude-code"],
-      options: { "dry-run": true, yes: true, "no-force": true },
+      options: {
+        "dry-run": true,
+        "override-existing": true,
+        yes: true,
+        "no-force": true,
+      },
     });
     expect(parse(["skills", "list", "--force"])).toMatchObject({
       path: "skills list",
@@ -35,6 +41,8 @@ describe("Skills CLI grammar", { tags: ["unit"] }, () => {
       ["skills", "sync", "--agent"],
       ["skills", "list", "unexpected"],
       ["skills", "list", "--agent", "github-copilot"],
+      ["skills", "list", "--override-existing"],
+      ["skills", "sync", "--override-existing", "--override-existing"],
       ["--swarm", "one", "--swarm", "two", "skills", "list"],
       ["skills", "sync", "--swarm", "work"],
       ["skills", "list", "--force", "--no-force"],
@@ -45,6 +53,8 @@ describe("Skills CLI grammar", { tags: ["unit"] }, () => {
     expect(help()).toContain("skills");
     expect(help("skills")).toContain("list");
     expect(help("skills sync")).toContain("--dry-run");
+    expect(help("skills sync")).toContain("--override-existing");
+    expect(help("skills sync")).toContain("~/.agents/skills");
     expect(help("skills sync")).toContain("skills@1.9.1");
     expect(help("skills sync")).toContain("Node >=22.20.0");
     expect(help("skills list")).toContain("no --all");

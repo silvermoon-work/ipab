@@ -265,6 +265,7 @@ ipab --swarm work skills list
 ipab --json skills list
 ipab skills sync --dry-run
 ipab skills sync ipab --agent github-copilot --yes
+ipab skills sync ipab --override-existing --yes
 ```
 
 选择仅按全局 `--swarm`、保存的默认值决定，一次一个 Swarm，无 `--all`。
@@ -274,8 +275,9 @@ ipab skills sync ipab --agent github-copilot --yes
 显示共享 Name、准确 payload CID、frontmatter 安装名和安装状态。
 `sync` 不传 Name 同步全部；`ipab code-review` 等 frontmatter 安装名或完整共享
 Name（如 `ipab/skills/ipab`）选择子集，统一从同一已验证快照解析；`--agent`
-可重复，默认采用官方
-API 检测到的、支持全局安装的 Agents。需要 Node >=22.20.0，其他命令的最低环境不变。
+可重复，默认仅使用 `universal` 目标，安装到 `~/.agents/skills`，
+不按检测结果安装到其他 Agent 专属目录；其他目标须显式指定 `--agent`。
+需要 Node >=22.20.0，其他命令的最低环境不变。
 安装实际调用固定官方
 `npx --yes --package skills@1.9.1 skills add ... --global --copy`，
 Agent 路径通过其公开 API 和该准确版本的 canonical-read 规则确定，不假设所有 Agent
@@ -283,8 +285,11 @@ Agent 路径通过其公开 API 和该准确版本的 canonical-read 规则确�
 
 确认前显示源 Swarm、版本、目标 Agents／路径以及新增／变更／移除的文件；
 `--dry-run` 不调用 npx、不改已安装 Skills。非交互必须显式 `--yes`；
-该选项只跳过 IPAB 确认，不绕过非 IPAB 管理内容、本地编辑、跨 Swarm 冲突或
-symlink／junction 保护。不自动删除来源已移除的安装。
+该选项只跳过 IPAB 确认，不隐含覆盖授权。`--override-existing` 显式允许覆盖
+所选安装目标中非 IPAB 管理的同名 Skill 和 IPAB 管理内容的本地修改；
+预览显示覆盖及文件变更，`--dry-run` 仍不安装。不绕过跨 Swarm／来源冲突、
+symlink／junction 或预览后的并发修改保护，也不覆盖其他未选目录。
+不自动删除来源已移除的安装。
 不执行下载 Skill 的 hooks／scripts；明确授权的第三方 installer 有当前用户权限，
 **不是沙箱**。子进程设置官方 `DISABLE_TELEMETRY=1`／`DO_NOT_TRACK=1`，
 关闭遥测和远程审计；npm 生命周期脚本也禁用。

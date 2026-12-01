@@ -37,7 +37,8 @@ CLI 分支覆盖率 89.64% 未达到 90% 而失败；须补齐新增检查缓存
 不降低门槛，不用旧 SHA 的成功代替新提交验证。
 Windows 的离线 Skills E2E 使用隔离的 npm 风格 bin shim 调用真实 Skills CLI；
 不复用 pnpm 的 CMD shim，避免新版 npm 转义命令名后错误解析相对目录。
-仍执行真实离线 npx、两个 Agent 安装及 hooks 不执行断言，不改变生产安装器或测试时限。
+仍执行真实离线 npx、通用目标及两个显式 Agent 安装和 hooks 不执行断言，
+不改变生产安装器或测试时限。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。

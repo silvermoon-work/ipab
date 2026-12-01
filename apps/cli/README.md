@@ -54,15 +54,18 @@ stdio behavior. Stdout text is never interpreted as a result CID.
 
 Current source replaces `setup` with `ipab doctor`: read-only inspection of
 state/configuration, managed Kubo, HOME identity, local Swarm registration and
-compatible updates. `ipab doctor --fix --yes` authorizes only safe missing
-components and compatible stable Kubo upgrades within `^0.43.2`. Healthy current
-components require neither prompting nor download; archives are automatically
-verified and cached in the protected state directory. No daemon is contacted,
-started or stopped, and damaged credentials/installations are never replaced.
-For existing unverified Kubo, authorized repair downloads/caches the
-same-version official archive and compares bytes without executing or
-reinstalling the program. Matching bytes are reused; a mismatch is an error and
-never overwritten. Independent CID/local Store use still does not require Kubo.
+compatible updates, plus the bundled IPAB Skill for detected global Agents.
+`ipab doctor --fix --yes` also authorizes bundled Skill installation/updates,
+without requiring a Swarm; custom edits and Swarm-managed installations are
+protected. It otherwise authorizes only safe missing components and compatible
+stable Kubo upgrades within `^0.43.2`. Healthy current components require
+neither prompting nor download; archives are automatically verified and cached
+in the protected state directory. No daemon is contacted, started or stopped,
+and damaged credentials/installations are never replaced. For existing
+unverified Kubo, authorized repair downloads/caches the same-version official
+archive and compares bytes without executing or reinstalling the program.
+Matching bytes are reused; a mismatch is an error and never overwritten.
+Independent CID/local Store use still does not require Kubo.
 
 `0.1.0-rc.5` is published, with Kubo installation progress and cancellation,
 protected state storage, Scope request retries and local alias references in
@@ -74,11 +77,21 @@ ipab --version
 ipab --help
 ```
 
-Node.js 22.20.0 or newer is required for all commands. Shipped template and IPAB
-Skill CARs are creation seeds only: new Swarms include typed root State
-configuration, all four templates and ordinary `ipab/skills/ipab` in their first
-HEAD. Runtime `builtin:skill.ipab` is removed; cached exact CIDs remain usable
-offline. Upgrades never overwrite existing Swarms.
+Node.js 22.20.0 or newer is required for all commands. Shipped template CARs are
+creation seeds; the Skill CAR also supports doctor bootstrap: new Swarms include
+typed root State configuration, all four templates and ordinary
+`ipab/skills/ipab` in their first HEAD. Runtime `builtin:skill.ipab` is removed;
+cached exact CIDs remain usable offline. Upgrades never overwrite existing
+Swarms.
+
+Actual Swarm network activation starts a background IPAB daemon on demand, one
+per state directory, and waits for authenticated loopback readiness. Concurrent
+commands reuse it; launch failures are explicit. Logs are in
+`swarm-daemon/daemon.log`. No OS service or login task is registered; after a
+reboot, the device stays offline until its next network operation. Help/version,
+doctor, local operations and status/members inspections do not start the
+manager. `ipab daemon` remains a foreground alternative when no manager already
+owns the state directory.
 
 `ipab skills list` discovers the selected Swarm's exact typed Skills via root
 skillPath (legacy v2/v3/v4 use Meta.skillPath) and reports shared Names, payload
@@ -86,21 +99,25 @@ CIDs and installation status. `ipab skills sync [NAMES...]` uses the pinned
 official `npx skills@1.9.1` installer; NAMES accept install identities
 (`ipab code-review`) or full shared Names (`ipab/skills/ipab`), resolved against
 the same verified snapshot. The installer runs globally with `--copy`; repeat
-`--agent AGENT`, or use detected global agents. Skills operations require
-Node >=22.20.0. There is one selected Swarm per invocation and no `--all`.
-`--dry-run` previews source, installer version, agents, paths and file changes
-without npx. Noninteractive installation needs `--yes`, which skips IPAB consent
-only, never ownership/local-edit/cross-Swarm or symlink/junction protections.
-Removed sources are not automatically uninstalled. Account-wide attribution and
-pending recovery preserve partial successes, which are reported with nonzero
-status. Skill scripts/hooks do not run; the trusted installer is not a sandbox.
-Its telemetry, remote audits and npm lifecycle scripts are disabled. Shipping or
-installing a Skill does not configure automatic Agent loading. Old v5 State
-roots without skillPath retain their exact type/configuration on ordinary writes
-and require a new seeded Swarm with explicitly republished reviewed Names before
-Skills operations. A user Name ipab never overrides root configuration. Only
-legacy v2/v3/v4 standalone Meta can migrate by explicit new typed Meta
-publication with `--expect`; both known standalone Meta types remain readable.
+`--agent AGENT`, or default to `universal` (`~/.agents/skills`). Doctor
+bootstrap separately targets detected global Agents and never enables overrides.
+Skills operations require Node >=22.20.0. There is one selected Swarm per
+invocation and no `--all`. `--dry-run` previews source, installer version,
+agents, paths and file changes without npx. Noninteractive installation needs
+`--yes`, which skips IPAB consent only. Explicit `--override-existing` permits
+replacement of unmanaged content and local edits at selected targets;
+cross-source ownership, unselected paths, concurrent changes and
+symlink/junction protections remain enforced. Removed sources are not
+automatically uninstalled. Account-wide attribution and pending recovery
+preserve partial successes, which are reported with nonzero status. Skill
+scripts/hooks do not run; the trusted installer is not a sandbox. Its telemetry,
+remote audits and npm lifecycle scripts are disabled. Shipping or installing a
+Skill does not configure automatic Agent loading. Old v5 State roots without
+skillPath retain their exact type/configuration on ordinary writes and require a
+new seeded Swarm with explicitly republished reviewed Names before Skills
+operations. A user Name ipab never overrides root configuration. Only legacy
+v2/v3/v4 standalone Meta can migrate by explicit new typed Meta publication with
+`--expect`; both known standalone Meta types remain readable.
 
 See the [user guide](https://github.com/silvermoon-work/ipab#readme) and
 [command reference](https://github.com/silvermoon-work/ipab/blob/main/docs/reference.md)

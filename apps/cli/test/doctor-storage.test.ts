@@ -24,6 +24,16 @@ import {
   releaseDigests,
   officialDownloadUrl,
 } from "../src/kubo-release.js";
+vi.mock("../src/bundled-skills.js", () => ({
+  inspectBundledSkills: () =>
+    Promise.resolve({
+      status: "not-checked",
+      repairable: false,
+      message: "No fixture Agents.",
+      guidance: "",
+    }),
+  installBundledSkills: vi.fn(),
+}));
 const processes = vi.hoisted(() => ({
   archiveMember:
     vi.fn<

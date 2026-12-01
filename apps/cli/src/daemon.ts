@@ -1,0 +1,237 @@
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { open, unlink } from "node:fs/promises";
+import { createServer } from "node:http";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { nodeError } from "./authoring.js";
+import { HostError, object } from "./errors.js";
+import { protectedPath, secureNew } from "./identity.js";
+import {
+  privateDirectory,
+  readPrivate,
+  withPrivateLock,
+  writePrivate,
+} from "./swarm-files.js";
+
+interface Endpoint {
+  pid: number;
+  port: number;
+  token: string;
+  swarm: string | null;
+}
+
+export async function daemonResponsive(
+  stateDir: string,
+  requireAll = false,
+): Promise<boolean> {
+  let raw: unknown;
+  try {
+    raw = await readPrivate<unknown>(
+      join(stateDir, "swarm-daemon"),
+      "endpoint.json",
+    );
+  } catch (cause) {
+    if (nodeError(cause, "ENOENT")) return false;
+    throw cause;
+  }
+  if (raw === undefined) return false;
+  const endpoint = object(raw, "daemon endpoint");
+  if (
+    !Number.isSafeInteger(endpoint.pid) ||
+    Number(endpoint.pid) < 1 ||
+    !Number.isSafeInteger(endpoint.port) ||
+    Number(endpoint.port) < 1 ||
+    Number(endpoint.port) > 65535 ||
+    typeof endpoint.token !== "string" ||
+    !/^[a-f0-9]{64}$/.test(endpoint.token) ||
+    (endpoint.swarm !== null && typeof endpoint.swarm !== "string")
+  )
+    throw new HostError(
+      "Invalid daemon endpoint; inspect the protected swarm-daemon/endpoint.json before retrying.",
+    );
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${Number(endpoint.port)}/health`,
+      {
+        headers: { authorization: `Bearer ${endpoint.token}` },
+        signal: AbortSignal.timeout(750),
+        redirect: "error",
+      },
+    );
+    if (!response.ok) return false;
+    const responsive =
+      (await response.text()) ===
+      JSON.stringify({
+        pid: endpoint.pid,
+        stateDir: resolve(stateDir),
+        swarm: endpoint.swarm,
+      });
+    if (responsive && requireAll && endpoint.swarm !== null)
+      throw new HostError(
+        "The existing foreground daemon manages only one Swarm. Stop it and run ipab daemon without --swarm, or retry this network command to start the all-Swarm background manager.",
+      );
+    return responsive;
+  } catch (cause) {
+    if (
+      cause instanceof TypeError ||
+      (cause instanceof Error &&
+        ["TimeoutError", "AbortError"].includes(cause.name))
+    )
+      return false;
+    throw cause;
+  }
+}
+
+// Called only after acquiring the daemon's lifetime lock, before network work.
+export async function serveDaemon(
+  stateDir: string,
+  selected?: string,
+): Promise<() => Promise<void>> {
+  const directory = await privateDirectory(stateDir, "swarm-daemon");
+  const token = randomBytes(32).toString("hex");
+  const server = createServer((request, response) => {
+    if (
+      request.method !== "GET" ||
+      request.url !== "/health" ||
+      request.headers.authorization !== `Bearer ${token}`
+    ) {
+      response.writeHead(403).end();
+      return;
+    }
+    response.setHeader("content-type", "application/json");
+    response.end(
+      JSON.stringify({
+        pid: process.pid,
+        stateDir: resolve(stateDir),
+        swarm: selected ?? null,
+      }),
+    );
+  });
+  server.requestTimeout = 1000;
+  server.headersTimeout = 1000;
+  server.maxConnections = 16;
+  const close = () =>
+    new Promise<void>((accept, reject) => {
+      server.close((error) => {
+        if (error) reject(error);
+        else accept();
+      });
+      server.closeAllConnections();
+    });
+  try {
+    await new Promise<void>((accept, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.removeListener("error", reject);
+        accept();
+      });
+    });
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new HostError(
+        "Daemon did not bind its loopback readiness endpoint.",
+      );
+    const endpoint: Endpoint = {
+      pid: process.pid,
+      port: address.port,
+      token,
+      swarm: selected ?? null,
+    };
+    await writePrivate(directory, "endpoint.json", endpoint);
+  } catch (cause) {
+    if (server.listening) await close();
+    throw cause;
+  }
+  return async () => {
+    try {
+      await unlink(join(directory, "endpoint.json"));
+    } finally {
+      await close();
+    }
+  };
+}
+
+export async function ensureDaemon(
+  stateDir: string,
+  env: NodeJS.ProcessEnv,
+  diagnostic?: (text: string) => void,
+): Promise<void> {
+  if (await daemonResponsive(stateDir, true)) return;
+  const directory = await privateDirectory(stateDir, "swarm-daemon");
+  const launch = await privateDirectory(directory, "launch");
+  await withPrivateLock(launch, async () => {
+    if (await daemonResponsive(stateDir, true)) return;
+    const logfile = join(directory, "daemon.log");
+    let log;
+    let created = false;
+    try {
+      log = await open(logfile, "ax", 0o600);
+      created = true;
+    } catch (cause) {
+      if (!nodeError(cause, "EEXIST")) throw cause;
+      await protectedPath(logfile);
+      log = await open(logfile, "a");
+    }
+    try {
+      if (created) await secureNew(logfile);
+    } catch (cause) {
+      await log.close();
+      throw cause;
+    }
+    const child = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../dist/main.js", import.meta.url)),
+        "--state-dir",
+        resolve(stateDir),
+        "daemon",
+      ],
+      {
+        env,
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        detached: true,
+        windowsHide: true,
+        shell: false,
+        stdio: ["ignore", log.fd, log.fd],
+      },
+    );
+    child.unref();
+    let failure: Error | undefined;
+    const onError = (error: Error) => {
+      failure = error;
+    };
+    const onExit = (code: number | null) => {
+      failure = new HostError(
+        `Daemon exited before readiness (exit ${code ?? "signal"}).`,
+      );
+    };
+    child.once("error", onError);
+    child.once("exit", onExit);
+    try {
+      const deadline = Date.now() + 15_000;
+      do {
+        if (await daemonResponsive(stateDir, true)) {
+          diagnostic?.(
+            `IPAB daemon is running in the background. Log: ${logfile}`,
+          );
+          return;
+        }
+        if (failure) throw failure;
+        await delay(100);
+      } while (Date.now() < deadline);
+      throw new HostError("Timed out waiting for daemon readiness.");
+    } catch (cause) {
+      if (child.pid && child.exitCode === null && child.signalCode === null)
+        child.kill();
+      throw new HostError(
+        `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    } finally {
+      child.removeListener("error", onError);
+      child.removeListener("exit", onExit);
+      await log.close();
+    }
+  });
+}

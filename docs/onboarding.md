@@ -21,27 +21,30 @@ ipab doctor --fix --yes
 ```
 
 Doctor always checks state/configuration, managed Kubo, HOME identity and local
-Swarm registration, plus official compatible release metadata. Inspection is
-read-only: no directories, locks, SQLite sidecars, credentials or cache writes.
-Missing optional sharing components do not fail basic local readiness; existing
-damaged configuration does. It does not create a Swarm repo, contact/start/stop
-daemons, deploy services or install login startup. The archive is trusted only
-after its official release URL and SHA-256 digest are verified. Only `--fix`
-authorizes safe missing-component repair and upgrades of healthy managed Kubo
-within `^0.43.2` (>=0.43.2, <0.44.0). Draft/prerelease releases are excluded,
-all official release pages are inspected and versions are compared by SemVer
-precedence. Build metadata is accepted but does not make a version newer;
-equivalent-build ties are selected deterministically. Metadata failures
-explicitly leave updates unchecked; they never establish that the installed
-program is latest. Repair extracts the verified archive directly and checks the
-executable version, the supported repo format (18) and required command surface;
-SemVer alone is not runtime proof. The isolated onboarding test also exercises
-real private-network RPC, content transfer, identity isolation and
-interruption/recovery. Doctor reports installation stages and download progress
-on stderr, including with `--yes` or `--json`; stdout retains only the final
-result. The local installation lock wait and release metadata request each have
-a 30-second limit. The GitHub archive download has no fixed total timeout: every
-five seconds stderr reports received/total MiB, percentage and estimated
+Swarm registration, official compatible release metadata and the CLI-bundled
+IPAB Skill for detected global Agents. Authorized `--fix` installs/updates that
+Skill using the pinned official installer, without joining a Swarm. It preserves
+custom installations/local edits and refuses to take over Swarm-managed Skills.
+Inspection is read-only: no directories, locks, SQLite sidecars, credentials or
+cache writes. Missing optional sharing components do not fail basic local
+readiness; existing damaged configuration does. It does not create a Swarm repo,
+contact/start/stop daemons, deploy services or install login startup. The
+archive is trusted only after its official release URL and SHA-256 digest are
+verified. Only `--fix` authorizes safe missing-component repair and upgrades of
+healthy managed Kubo within `^0.43.2` (>=0.43.2, <0.44.0). Draft/prerelease
+releases are excluded, all official release pages are inspected and versions are
+compared by SemVer precedence. Build metadata is accepted but does not make a
+version newer; equivalent-build ties are selected deterministically. Metadata
+failures explicitly leave updates unchecked; they never establish that the
+installed program is latest. Repair extracts the verified archive directly and
+checks the executable version, the supported repo format (18) and required
+command surface; SemVer alone is not runtime proof. The isolated onboarding test
+also exercises real private-network RPC, content transfer, identity isolation
+and interruption/recovery. Doctor reports installation stages and download
+progress on stderr, including with `--yes` or `--json`; stdout retains only the
+final result. The local installation lock wait and release metadata request each
+have a 30-second limit. The GitHub archive download has no fixed total timeout:
+every five seconds stderr reports received/total MiB, percentage and estimated
 remaining time. The total comes from official GitHub release metadata; ETA uses
 average transfer speed since the response arrived and is unavailable before data
 or during a stall. TTY stderr updates one line in place; redirected output
@@ -626,9 +629,19 @@ rotation still replaces the PSK; local candidate removal is not revocation.
 Run `ipab daemon` explicitly in the foreground to manage all registered Swarms
 independently, or `ipab daemon --swarm work` for one. It manages existing local
 nodes only, ignoring the saved default when no `--swarm` is supplied. One safe
-state-dir lock prevents duplicate managers; no OS service or hidden worker is
-installed. Ctrl-C/TERM cancels/drains work and releases locks, leaving Kubo up.
-Use your own supervisor for unattended operation.
+state-dir lock prevents duplicate managers. Actual Swarm network activation
+automatically starts this manager in the background for all registered Swarms,
+serialized across concurrent launches and verified through an authenticated
+loopback readiness endpoint before the parent proceeds. Launch errors fail the
+command explicitly; diagnostics go to `swarm-daemon/daemon.log` in the state
+directory. The manager continues after the invoking command exits. No OS service
+or login startup is installed, so a reboot requires the next network operation
+before this device is online again. Help/version, doctor, local-only commands
+and status/members inspections never start it. The explicit foreground command
+is an alternative only when no background manager owns the lock. An existing
+`--swarm` foreground manager is not silently treated as an all-Swarm manager:
+on-demand startup asks you to stop it first rather than changing its scope.
+Ctrl-C/TERM cancels/drains foreground work and releases locks, leaving Kubo up.
 
 Every 30–45 seconds the daemon dials candidates to verify connectivity
 (disconnected alone is not failure), counting PeerIDs rather than addresses.

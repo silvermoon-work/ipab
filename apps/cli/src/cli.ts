@@ -45,6 +45,7 @@ import { initApp } from "./app-authoring.js";
 import { assembleBundle } from "./assembly.js";
 import { getBundle } from "./get.js";
 import { doctorDevice, doctorText } from "./doctor.js";
+import { ensureDaemon, serveDaemon } from "./daemon.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import {
   createSwarm,
@@ -236,7 +237,8 @@ const commandHelp: Record<
     notes: [
       "Manages all registered Swarms independently, or only the explicitly selected --swarm; ignores the saved default.",
       "Probes pivot candidates, refreshes approved profiles and retries with cooldown. Diagnostics go to stderr.",
-      "Ctrl-C / TERM drains operations and releases the device/state-dir lock; Kubo stays running. Run under your own supervisor if desired.",
+      "Swarm network operations start one background daemon on demand per state-dir; local commands, doctor and status/members inspections do not. No OS startup service is installed.",
+      "Ctrl-C / TERM drains foreground operations and releases the device/state-dir lock; Kubo stays running. An existing background daemon already owns this lock.",
       "Role and relay candidate changes restart only the verified managed Kubo node.",
     ],
   },
@@ -363,7 +365,8 @@ const commandHelp: Record<
       "--yes  Authorize planned repairs without prompting; requires --fix.",
     ],
     notes: [
-      "Always checks local state/configuration, managed Kubo, HOME identity, local Swarm registry and compatible updates.",
+      "Always checks local state/configuration, managed Kubo, HOME identity, local Swarm registry, compatible updates and the CLI-bundled IPAB Skill for detected Agents.",
+      "--fix also installs/updates the bundled IPAB Skill globally using the pinned official installer, without joining a Swarm. Custom content and Swarm-managed Skills are never overwritten.",
       "Inspection never creates state, locks, credentials or caches. Official release metadata may be queried; unavailable updates are not claimed current.",
       "Healthy current components are reused without download or confirmation. Fixed protected archive cache is automatic.",
       "Unverified existing Kubo: --fix may download/cache its exact-version official archive for byte comparison only; never execute it to authenticate itself or overwrite a mismatch.",
@@ -1743,6 +1746,24 @@ async function performCli(
       cacheTtl: Number(value("swarm.cacheTtl")),
       listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
       pivot: Boolean(value("swarm.pivot")),
+      ...(parsed.path === "daemon"
+        ? {
+            daemonReady: () =>
+              serveDaemon(
+                stateLocation(parsed.flags, env).path,
+                parsed.flags.swarm === undefined ? undefined : requireSwarm(),
+              ),
+          }
+        : {
+            ensureDaemon: () =>
+              ensureDaemon(
+                stateLocation(parsed.flags, env).path,
+                env,
+                (text) => {
+                  io.err(text);
+                },
+              ),
+          }),
       forceRefresh:
         parsed.options.refresh || parsed.options.force
           ? true

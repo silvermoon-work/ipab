@@ -686,6 +686,23 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ]);
   });
 
+  it("starts a manager only after actual network activation, not public inspections", async () => {
+    await joined();
+    const ensureDaemon = vi.fn<() => Promise<void>>().mockResolvedValue();
+    const fresh = { ...member, ensureDaemon };
+    delete fresh.node;
+    await swarmMembers(fresh, url);
+    await inspectSwarmStatus(fresh, url);
+    expect(ensureDaemon).not.toHaveBeenCalled();
+    await swarmHeader(fresh, url, true);
+    expect(ensureDaemon).toHaveBeenCalled();
+    ensureDaemon.mockRejectedValue(new Error("daemon startup failed"));
+    delete fresh.node;
+    await expect(swarmHeader(fresh, url, true)).rejects.toThrow(
+      "daemon startup failed",
+    );
+  });
+
   it("foreground daemon probes an existing node and drains cancellation without editing the pivot profile", async () => {
     await joined();
     const pivot = (
@@ -707,6 +724,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await mkdir(managed, { recursive: true });
     await writeFile(join(managed, "node.json"), "{}");
     const controller = new AbortController();
+    const closeReadiness = vi.fn<() => Promise<void>>().mockResolvedValue();
+    owner.daemonReady = vi.fn().mockResolvedValue(closeReadiness);
     ports.probe.mockResolvedValue(true);
     ports.connections.mockImplementation(() => {
       controller.abort();
@@ -727,6 +746,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       swarmDaemon(owner, url, controller.signal),
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(ports.probe).toHaveBeenCalledOnce();
+    expect(owner.daemonReady).toHaveBeenCalledOnce();
+    expect(closeReadiness).toHaveBeenCalledOnce();
     expect(resource).toEqual(original);
     const snapshot = JSON.parse(
       await readFile(

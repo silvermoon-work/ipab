@@ -186,6 +186,8 @@ export interface MembershipRequest {
   signature: string;
 }
 export interface SwarmContext {
+  ensureDaemon?: () => Promise<void>;
+  daemonReady?: () => Promise<() => Promise<void>>;
   store: IpfsStore;
   env: NodeJS.ProcessEnv;
   stateDir: string;
@@ -1461,6 +1463,7 @@ export async function swarmDaemon(
   await withPrivateLock(
     lock,
     async () => {
+      const closeReadiness = await context.daemonReady?.();
       const sessions = new Map<
         string,
         {
@@ -1714,8 +1717,12 @@ export async function swarmDaemon(
           }
         }
       } finally {
-        for (const [url, session] of sessions)
-          await persist(url, session, false);
+        try {
+          for (const [url, session] of sessions)
+            await persist(url, session, false);
+        } finally {
+          await closeReadiness?.();
+        }
       }
     },
     signal,
@@ -1735,6 +1742,7 @@ async function activate(context: SwarmContext, record: LocalMembership) {
     context.sourcePeers = peers;
   }
   context.node = node;
+  await context.ensureDaemon?.();
 }
 async function localForRead(
   context: SwarmContext,
@@ -2560,7 +2568,9 @@ async function lazyPrivateSource(
         throw new HostError(
           "Swarm membership changed since this cached HEAD; retry with --refresh.",
         );
-      return (await privateSource(scoped, record, signal)).source;
+      const { source } = await privateSource(scoped, record, signal);
+      await context.ensureDaemon?.();
+      return source;
     };
     // Same lock order as Owner rotation: credentials first, then the node.
     return withPrivateLock(await directory(scoped), authorize, signal);

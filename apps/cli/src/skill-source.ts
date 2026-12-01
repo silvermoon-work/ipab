@@ -1,9 +1,10 @@
 import { fileURLToPath } from "node:url";
+import { buffer } from "node:stream/consumers";
 import { openBundle } from "@ipab/bundle";
 import { readCar } from "./authoring.js";
 import { skillIdentity } from "./skill-definition.js";
 
-export async function seedSkillSource() {
+async function loadSkill() {
   const car = await readCar(
     fileURLToPath(new URL("../dist/builtins/skill.ipab.car", import.meta.url)),
     {},
@@ -11,5 +12,18 @@ export async function seedSkillSource() {
   const bundle = await openBundle(car.root, { resolveCid: car.resolveCid });
   if ((await skillIdentity(bundle)) !== "ipab")
     throw new Error("IPAB Skill seed identity must be ipab.");
-  return { cid: car.root.toString(), blocks: car.blocks };
+  return { cid: car.root.toString(), blocks: car.blocks, bundle };
+}
+
+export async function seedSkillSource() {
+  const { cid, blocks } = await loadSkill();
+  return { cid, blocks };
+}
+
+export async function bundledSkillSource() {
+  const { cid, bundle } = await loadSkill();
+  const files = new Map<string, Uint8Array>();
+  for (const path of bundle.files)
+    files.set(path, await buffer(await bundle.readFile(path)));
+  return { cid, files };
 }

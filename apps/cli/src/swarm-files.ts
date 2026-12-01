@@ -20,8 +20,12 @@ export async function privateDirectory(
     await lstat(path);
   } catch (cause) {
     if (!nodeError(cause, "ENOENT")) throw cause;
-    await mkdir(path, { mode: 0o700 });
-    await secureNew(path, true);
+    try {
+      await mkdir(path, { mode: 0o700 });
+      await secureNew(path, true);
+    } catch (error) {
+      if (!nodeError(error, "EEXIST")) throw error;
+    }
   }
   await protectedPath(path, true);
   return path;

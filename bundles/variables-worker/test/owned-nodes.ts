@@ -119,6 +119,13 @@ export function pidAlive(pid: number): boolean {
     throw cause;
   }
 }
+export function terminateOwnedPid(pid: number): void {
+  const process = processObject(),
+    kill = process.kill;
+  if (typeof kill !== "function")
+    throw new Error("Node PID termination is unavailable");
+  Reflect.apply(kill, process, [pid, "SIGTERM"]);
+}
 export async function waitOwnedPid(pid: number): Promise<void> {
   for (let attempt = 0; attempt < 150; attempt++) {
     if (!pidAlive(pid)) return;

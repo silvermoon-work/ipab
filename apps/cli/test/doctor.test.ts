@@ -21,6 +21,12 @@ import type * as Protection from "@ipab/bundle/pointer/protected-files";
 import * as membership from "../src/swarm.js";
 import { HostError } from "../src/errors.js";
 import { assetName } from "../src/kubo-release.js";
+import type * as BundledSkills from "../src/bundled-skills.js";
+
+vi.mock("../src/bundled-skills.js", () => ({
+  inspectBundledSkills: ports.inspectSkill,
+  installBundledSkills: ports.installSkill,
+}));
 
 const ports = vi.hoisted(() => ({
   installed: false,
@@ -36,6 +42,8 @@ const ports = vi.hoisted(() => ({
   running: vi.fn(),
   sameVersion: vi.fn(),
   verifyArchive: vi.fn(),
+  inspectSkill: vi.fn<typeof BundledSkills.inspectBundledSkills>(),
+  installSkill: vi.fn<typeof BundledSkills.installBundledSkills>(),
 }));
 vi.mock("../src/kubo-install.js", async (original) => ({
   ...(await original<typeof Installer>()),
@@ -69,6 +77,12 @@ describe("doctor command", { tags: ["mock"] }, () => {
   const diagnostic = vi.fn();
   beforeEach(async () => {
     vi.resetAllMocks();
+    ports.inspectSkill.mockResolvedValue({
+      status: "not-checked",
+      repairable: false,
+      message: "No fixture Agents.",
+      guidance: "",
+    });
     root = resolve(".test-work", `doctor-${randomUUID()}`);
     state = join(root, "state");
     home = join(root, "home");
@@ -135,6 +149,80 @@ describe("doctor command", { tags: ["mock"] }, () => {
     ports.installed = true;
     await mkdir(join(home, ".ipab", "identity"), { recursive: true });
   }
+  it("checks bundled Skills without installation and repairs only after consent", async () => {
+    await healthy();
+    const missing = {
+      status: "missing" as const,
+      repairable: true,
+      message: "IPAB Skill CID -> Agent path; skills@1.9.1",
+      guidance: "Run ipab doctor --fix.",
+    };
+    ports.inspectSkill.mockResolvedValue(missing);
+    await doctorDevice(state, { HOME: home }, options());
+    expect(ports.installSkill).not.toHaveBeenCalled();
+    const denied = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true },
+    );
+    expect(denied.repairs).toContainEqual(
+      expect.objectContaining({ id: "ipab-skill", status: "skipped" }),
+    );
+    ports.installSkill.mockImplementation(() => {
+      ports.inspectSkill.mockResolvedValue({
+        ...missing,
+        status: "ok",
+        repairable: false,
+      });
+      return Promise.resolve();
+    });
+    const result = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(result.repairs).toContainEqual(
+      expect.objectContaining({ id: "ipab-skill", status: "completed" }),
+    );
+    expect(ports.installSkill).toHaveBeenCalledTimes(1);
+    expect(diagnostic).toHaveBeenCalledWith(
+      expect.stringContaining("IPAB Skill CID -> Agent path"),
+    );
+  });
+  it("surfaces Skill inspection and installer failures without claiming readiness", async () => {
+    await healthy();
+    ports.inspectSkill.mockRejectedValue(new Error("unsafe Agent symlink"));
+    const invalid = await doctorDevice(state, { HOME: home }, options());
+    expect(invalid.checks).toContainEqual(
+      expect.objectContaining({
+        id: "ipab-skill",
+        status: "invalid",
+      }),
+    );
+    expect(
+      invalid.checks.find((item) => item.id === "ipab-skill")?.message,
+    ).toContain("unsafe Agent symlink");
+    expect(invalid.ready).toBe(false);
+    ports.inspectSkill.mockResolvedValue({
+      status: "missing",
+      repairable: true,
+      message: "Bundled IPAB Skill",
+      guidance: "",
+    });
+    ports.installSkill.mockRejectedValue(new Error("installer failed"));
+    const failed = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(failed.repairs).toContainEqual(
+      expect.objectContaining({ id: "ipab-skill", status: "failed" }),
+    );
+    expect(failed.ready).toBe(false);
+    expect(diagnostic).toHaveBeenCalledWith(
+      expect.stringContaining("installer failed"),
+    );
+  });
   it("renders readiness, actionable guidance and actual repair outcomes", async () => {
     const missing = await doctorDevice(state, { HOME: home }, options());
     expect(doctorText(missing)).toContain("Run ipab doctor --fix.");
@@ -495,6 +583,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
       "identity",
       "swarm-registry",
       "kubo-update",
+      "ipab-skill",
     ]);
     expect(report.checks.slice(0, 3).map((item) => item.status)).toEqual([
       "missing",

@@ -43,7 +43,12 @@ import {
   type KuboArchive,
   type KuboRelease,
 } from "./kubo-release.js";
-import { HostError } from "./errors.js";
+import { HostError, message } from "./errors.js";
+import {
+  inspectBundledSkills,
+  installBundledSkills,
+} from "./bundled-skills.js";
+import type { SkillsPort } from "./skills.js";
 import { inspectLocalMembership } from "./swarm.js";
 import { nodeRecord } from "./kubo.js";
 import { readPrivate } from "./swarm-files.js";
@@ -70,6 +75,7 @@ export interface DoctorReport {
   }[];
 }
 export interface DoctorOptions extends InstallOptions {
+  skillsPort?: SkillsPort;
   fix?: boolean;
   yes?: boolean;
   tty: boolean;
@@ -193,7 +199,7 @@ function check(
 ): DoctorCheck {
   return {
     id,
-    capability: id === "state" ? "base" : "swarm",
+    capability: id === "state" || id === "ipab-skill" ? "base" : "swarm",
     required: id === "state",
     status,
     message,
@@ -295,7 +301,7 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
 async function inspect(
   stateDir: string,
   env: NodeJS.ProcessEnv,
-  options: InstallOptions,
+  options: InstallOptions & Pick<DoctorOptions, "skillsPort">,
   verificationFact?: KuboArchive,
 ): Promise<{
   report: DoctorReport;
@@ -680,6 +686,29 @@ async function inspect(
         `Latest verified compatible stable Kubo is ${release.version} (${KUBO_RANGE}); installed ${installed?.version ?? "none"}.`,
       ),
     );
+  try {
+    const skill = await inspectBundledSkills(options.skillsPort);
+    checks.push(
+      check(
+        "ipab-skill",
+        skill.status,
+        skill.message,
+        skill.repairable,
+        skill.guidance,
+      ),
+    );
+  } catch (cause) {
+    options.signal?.throwIfAborted();
+    checks.push(
+      check(
+        "ipab-skill",
+        "invalid",
+        `Could not inspect bundled IPAB Skill: ${message(cause)}`,
+        false,
+        "Inspect Agent directories and the protected Skills ledger; no Skill files were changed.",
+      ),
+    );
+  }
   report.ready = ready(report);
   options.signal?.throwIfAborted();
   return {
@@ -763,7 +792,9 @@ export async function doctorDevice(
               : `${kubo.status === "blocked" ? "Recover journaled installation using verified managed Kubo" : "Install verified managed Kubo"} ${release!.version}`
             : item.id === "identity"
               ? "Create missing protected HOME account identity"
-              : "Create missing protected local state",
+              : item.id === "ipab-skill"
+                ? `Install/update bundled IPAB Skill: ${item.message}`
+                : "Create missing protected local state",
     }));
   if (!actions.length) {
     report.repairs = blockedRepairs;
@@ -833,6 +864,12 @@ export async function doctorDevice(
         )
           throw new Error("Kubo dependency is unavailable.");
         await accountIdentity(env, true, true);
+      } else if (action.id === "ipab-skill") {
+        await installBundledSkills(
+          env,
+          (text) => options.diagnostic?.(text),
+          options.skillsPort,
+        );
       } else if (action.id === "kubo" && verification)
         await verifyExistingKuboArchive(stateDir, verification, {
           ...options,
@@ -848,7 +885,7 @@ export async function doctorDevice(
     } catch (cause) {
       options.signal?.throwIfAborted();
       options.diagnostic?.(
-        `Repair failed: ${action.action}. ${cause instanceof HostError && cause.code === "KUBO_SETUP_FAILED" ? cause.message : "Existing resources were not replaced; inspect the protected installation/cache and retry."}`,
+        `Repair failed: ${action.action}. ${message(cause)} Existing resources were not replaced; inspect the protected installation/cache and retry.`,
       );
       repairs.push({ ...action, status: "failed" });
       if (action.id === "kubo" || action.id === "kubo-update")

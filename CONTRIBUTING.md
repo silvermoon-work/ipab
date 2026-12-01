@@ -134,7 +134,8 @@ CLI 的 test 与 test-coverage 先构建自身以准备资源。
 CLI 同时将 `skills/ipab` 构建为 `dist/builtins/skill.ipab.car`，校验 Markdown
 入口、准确 Skill 类型及 seed 加载器 CID。Skill 源码参与 CLI
 build 的 Turbo 缓存键，
-仅在新 Swarm 首个 HEAD 播种，不提供运行时 builtin pin／source／export；
+用于新 Swarm 首个 HEAD 播种和 doctor 的 Agent 引导安装，
+不提供运行时 builtin pin／source／export；
 运行时不读取仓库源码。`skills list/sync` 通过所选 Swarm 根 State Bundle 的
 skillPath 发现（旧 v2/v3/v4 使用 Meta），
 明确授权后调用固定官方 npx skills@1.9.1 全局安装；不执行 Skill 脚本。

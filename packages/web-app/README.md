@@ -1,8 +1,8 @@
 # @ipab/web-app
 
-`0.1.0-rc.3` is published. The `0.1.0-rc.4` candidate requires Node >=22.20.0
-and adds graceful draining of accepted replies for editable Open App completion.
-Explicit service ownership remains available to the private Open SDK.
+`0.1.0-rc.4` is published and requires Node >=22.20.0 and adds graceful draining
+of accepted replies for editable Open App completion. Explicit service ownership
+remains available to the private Open SDK.
 
 A small local browser bridge for **trusted Node IPAB Apps**. This is not a Node
 sandbox and does not make an untrusted application safe. The browser author page

@@ -13,8 +13,8 @@ pnpm check
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
 五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
-`0.1.0-rc.6`，Store 已发布 `0.1.0-rc.2`，
-Web App 已发布 `0.1.0-rc.3`。
+`0.1.0-rc.7`，Store 已发布 `0.1.0-rc.3`，
+Web App 已发布 `0.1.0-rc.4`。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
@@ -316,6 +316,32 @@ Skills mock 用例的 secureNew 仅保留真实路径类型校验，避免在事
 安装器错误与进程退出清理测试，不调整四项 90% 门槛或测试 timeout。
 完整 workspace coverage、真实隔离 Kubo 旅程和五包 tarball 安装 smoke 均通过；
 该本地结果不替代最终提交的远端矩阵证据。
+
+### rc.7 发布结果
+
+最终发布 SHA 为 `59a25791bcfcd59ac2c5c0ff86ca565b00ae57a1`。
+首次候选 `ba3e41d` 的日常 CI 成功，但 Linux 完整矩阵的 CLI 分支覆盖率
+89.92% 使发布被阻断；随后补充不依赖 Windows 的 Skills 无 Agent 状态、
+pending／缺失副本和文件数量预算回归，不降低任何门槛。
+最终准确 SHA 的
+[日常 CI](https://github.com/silvermoon-work/ipab/actions/runs/46570260659)
+及
+[完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/46570260466)
+均成功，包括默认 Node、22.20.0、24.11.1 和两个 v2 汇总检查。
+三环境 CLI 的四项覆盖率为 94.23%／90.07%／95.98%／94.66%，
+所有 workspace 门槛、真实隔离 E2E 和五包安装 smoke 均通过。
+
+| 包                     | 准确版本     | 成功发布证据                                                                    |
+| ---------------------- | ------------ | ------------------------------------------------------------------------------- |
+| `@ipab/ipfs-store`     | `0.1.0-rc.3` | [46571653266](https://github.com/silvermoon-work/ipab/actions/runs/46571653266) |
+| `@ipab/bundle`         | `0.1.0-rc.7` | [46571923882](https://github.com/silvermoon-work/ipab/actions/runs/46571923882) |
+| `@ipab/bundle-builder` | `0.1.0-rc.7` | [46572416509](https://github.com/silvermoon-work/ipab/actions/runs/46572416509) |
+| `@ipab/web-app`        | `0.1.0-rc.4` | [46572529139](https://github.com/silvermoon-work/ipab/actions/runs/46572529139) |
+| `@ipab/cli`            | `0.1.0-rc.7` | [46572808350](https://github.com/silvermoon-work/ipab/actions/runs/46572808350) |
+
+五个 tag 均指向同一准确 SHA，依照依赖顺序逐包 Trusted Publishing 到 `rc`；
+等待元数据传播后才继续下一个包，未移动 tag、关闭生命周期或修改 `latest`。
+private SDK／App 不发布 npm，设备与 Worker 部署未变更。
 
 ### rc.6 冻结发布记录
 

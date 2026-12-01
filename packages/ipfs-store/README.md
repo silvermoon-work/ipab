@@ -1,11 +1,11 @@
 # @ipab/ipfs-store
 
 Verified local IPFS/UnixFS storage with optional read-only upstream HTTP
-gateways. `0.1.0-rc.2` is published. Source was migrated from
+gateways. `0.1.0-rc.3` is published. Source was migrated from
 `silvermoon-work/task-engine`; the original MIT license and CID/protocol
 contracts are preserved. Kubo RPC storage is no longer supported. The
-`0.1.0-rc.3` candidate raises the minimum Node runtime to 22.20.0 without
-changing Store behavior.
+`0.1.0-rc.3` release raises the minimum Node runtime to 22.20.0 without changing
+Store behavior.
 
 Run `pnpm check` from the repository root. Source and tests use strict
 TypeScript, type-aware lint and the shared Vitest configuration.

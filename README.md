@@ -17,20 +17,21 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
-下一 RC 的源码统一要求 Node >=22.20.0（含普通 CLI 和 Skills），
-不改变已发布 rc.6 的原有环境要求。
+rc.7 统一要求 Node >=22.20.0（含普通 CLI 和 Skills），
+不改变历史 rc.6 的原有环境要求。
 
-rc.7 候选准备中：CLI／Bundle／Builder `0.1.0-rc.7`、
+rc.7 已发布：CLI／Bundle／Builder `0.1.0-rc.7`、
 Web App `0.1.0-rc.4`、Store `0.1.0-rc.3`。包括 Root State Bundle、
 Swarm 模板／Registry／Skills 与标准可编辑 Open App 会话。
-所有代码包和生成模板的最低 Node 统一提高至 22.20.0；
-候选版本尚未发布，上面的已发布版本历史与下面的安装命令仍对应 rc.6。
+所有代码包和生成模板的最低 Node 统一提高至 22.20.0。
+发布提交 `59a25791bcfcd59ac2c5c0ff86ca565b00ae57a1` 的准确 SHA 日常 CI、
+三环境完整验证及五包 Trusted Publishing 均成功。
 
-已发布 `0.1.0-rc.6`。支持 Windows、
+已发布 `0.1.0-rc.7`。支持 Windows、
 macOS 和 Linux。安装现有 RC：
 
 ```sh
-npm install --global @ipab/cli@0.1.0-rc.6
+npm install --global @ipab/cli@0.1.0-rc.7
 ```
 
 `0.1.0-rc.3` 包含拆分的 Bundle 类型协议、
@@ -52,7 +53,7 @@ Swarm-only Register/Open、raw Variable／验证 ETag、Config v2／State v3、
 doctor／账号管理及 Search 默认当前 Swarm。
 准确 SHA 的日常 CI、三环境完整验证及逐包 Trusted Publishing 均成功。
 后续 main 的 Root State Bundle／Swarm Meta、模板管理和 Skills 同步等改动
-**不在 rc.6 中**，留待下个 RC；下文源码功能说明可能包含这些未发布能力。
+**不在 rc.6 中**，已在 rc.7 中交付；它们不自动迁移旧 Swarm。
 本轮未更新设备或部署 Variables Worker；HTTP 协议变化仍须协调客户端／服务升级。
 
 使用当前源码：

@@ -1,8 +1,7 @@
 # Bundle runtime
 
-`0.1.0-rc.6` is published. The `0.1.0-rc.7` candidate requires Node >=22.20.0
-and retains the separate instance manifests, pure type definitions and portable
-Scope protocol.
+`0.1.0-rc.7` is published and requires Node >=22.20.0 and retains the separate
+instance manifests, pure type definitions and portable Scope protocol.
 
 `@ipab/bundle` validates immutable UnixFS Content Bundles and their complete
 single-block type definitions. Callers own the block resolver/Store. There is no

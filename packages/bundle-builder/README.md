@@ -1,8 +1,8 @@
 # Bundle builder
 
-Deterministic CAR construction; no Store upload or pinning. `0.1.0-rc.6` is
-published. The `0.1.0-rc.7` candidate requires Node >=22.20.0 and binds Bundle
-rc.7, with unchanged CAR construction semantics.
+Deterministic CAR construction; no Store upload or pinning. `0.1.0-rc.7` is
+published and requires Node >=22.20.0 and binds Bundle rc.7, with unchanged CAR
+construction semantics.
 
 `encodeBundleCar(tree, { signal?, limits? })` fully consumes and validates a
 repeatable `ReadonlyFileTree` before returning

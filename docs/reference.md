@@ -995,8 +995,9 @@ Name）；不读取仓库 Skill 目录，不自动修改已有 Swarm。
 `skills sync [NAMES...]` 无 Name 同步所有发现的 Skills；指定 `ipab code-review`
 等 frontmatter 安装名或完整共享 Name（`ipab/skills/ipab`）时，从同一已验证
 快照选择子集；重复身份错误，缺失选择器按普通名称缓存规则刷新一次。
-重复 `--agent AGENT` 选择目标；省略时使用固定官方 skills@1.9.1 API 检测的、
-支持全局安装的 Agents。一次只操作 `--swarm` 或保存默认值选出的一个 Swarm，
+重复 `--agent AGENT` 选择目标；省略时仅安装到 universal（`~/.agents/skills`），
+不自动按检测结果扩展。doctor 的随包引导安装则显式选择检测到的全局 Agents，
+不启用覆盖。一次只操作 `--swarm` 或保存默认值选出的一个 Swarm，
 无默认时错误，无 `--all`。`--refresh`／`--no-refresh` 沿用名称缓存规则。
 
 ```sh
@@ -1010,9 +1011,10 @@ Skills 子命令需要 Node >=22.20.0；其他 CLI 命令最低环境不变。
 `npx --yes --package skills@1.9.1 skills add LOCAL --global --agent AGENT --skill NAME --copy --yes --json`；
 不自行安装、不假设 canonical 目录对所有 Agents 有效。确认前显示源、准确版本、
 CID、文件变更与目标目录；`--dry-run` 不调用 npx、不改全局 Skills。
-非交互安装需要 `--yes`，仅跳过 IPAB 确认，不跳过任何冲突保护。
-canonical 和 Agent 专用目录中的非 IPAB 管理内容、本地编辑、跨 Swarm 冲突、
-symlink／junction 一律保护；来源移除不会自动删除本地安装。
+非交互安装需要 `--yes`，仅跳过 IPAB 确认，不隐含覆盖授权。
+`skills sync --override-existing` 可显式覆盖选中目录的非托管内容和本地编辑；
+跨来源归属、未选目录、预览后的并发修改及 symlink／junction 仍受保护。
+来源移除不会自动删除本地安装。
 HOME 下受保护 `.ipab/skills` 保存来源配置 URL／Name／CID、文件指纹、
 实际路径／Agents 与 pending 恢复信息；部分失败逐项报告并非零，可重试。
 不会执行 Skill hooks／scripts；明确授权的第三方 installer 有用户权限，

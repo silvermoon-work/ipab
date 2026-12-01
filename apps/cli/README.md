@@ -99,21 +99,25 @@ CIDs and installation status. `ipab skills sync [NAMES...]` uses the pinned
 official `npx skills@1.9.1` installer; NAMES accept install identities
 (`ipab code-review`) or full shared Names (`ipab/skills/ipab`), resolved against
 the same verified snapshot. The installer runs globally with `--copy`; repeat
-`--agent AGENT`, or use detected global agents. Skills operations require
-Node >=22.20.0. There is one selected Swarm per invocation and no `--all`.
-`--dry-run` previews source, installer version, agents, paths and file changes
-without npx. Noninteractive installation needs `--yes`, which skips IPAB consent
-only, never ownership/local-edit/cross-Swarm or symlink/junction protections.
-Removed sources are not automatically uninstalled. Account-wide attribution and
-pending recovery preserve partial successes, which are reported with nonzero
-status. Skill scripts/hooks do not run; the trusted installer is not a sandbox.
-Its telemetry, remote audits and npm lifecycle scripts are disabled. Shipping or
-installing a Skill does not configure automatic Agent loading. Old v5 State
-roots without skillPath retain their exact type/configuration on ordinary writes
-and require a new seeded Swarm with explicitly republished reviewed Names before
-Skills operations. A user Name ipab never overrides root configuration. Only
-legacy v2/v3/v4 standalone Meta can migrate by explicit new typed Meta
-publication with `--expect`; both known standalone Meta types remain readable.
+`--agent AGENT`, or default to `universal` (`~/.agents/skills`). Doctor
+bootstrap separately targets detected global Agents and never enables overrides.
+Skills operations require Node >=22.20.0. There is one selected Swarm per
+invocation and no `--all`. `--dry-run` previews source, installer version,
+agents, paths and file changes without npx. Noninteractive installation needs
+`--yes`, which skips IPAB consent only. Explicit `--override-existing` permits
+replacement of unmanaged content and local edits at selected targets;
+cross-source ownership, unselected paths, concurrent changes and
+symlink/junction protections remain enforced. Removed sources are not
+automatically uninstalled. Account-wide attribution and pending recovery
+preserve partial successes, which are reported with nonzero status. Skill
+scripts/hooks do not run; the trusted installer is not a sandbox. Its telemetry,
+remote audits and npm lifecycle scripts are disabled. Shipping or installing a
+Skill does not configure automatic Agent loading. Old v5 State roots without
+skillPath retain their exact type/configuration on ordinary writes and require a
+new seeded Swarm with explicitly republished reviewed Names before Skills
+operations. A user Name ipab never overrides root configuration. Only legacy
+v2/v3/v4 standalone Meta can migrate by explicit new typed Meta publication with
+`--expect`; both known standalone Meta types remain readable.
 
 See the [user guide](https://github.com/silvermoon-work/ipab#readme) and
 [command reference](https://github.com/silvermoon-work/ipab/blob/main/docs/reference.md)

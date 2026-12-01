@@ -20,13 +20,26 @@ export async function installBundledSkills(
   preview: (text: string) => void,
   port: SkillsPort = officialSkillsPort,
 ) {
+  const catalog = await port.catalog();
+  const agents = catalog.detected
+    .filter((agent) =>
+      catalog.supported.some(
+        (entry) => entry.id === agent.id && entry.globalSkillsDir !== null,
+      ),
+    )
+    .map((agent) => agent.id);
+  if (!agents.length)
+    throw new HostError(
+      "No globally supported agents detected. Install an Agent, then retry ipab doctor --fix.",
+    );
   const result = await manageSkills(
     { env, bundledSkill: await bundledSkillSource() },
     bundledSkillOrigin,
     {
       sync: true,
       names: [],
-      agents: [],
+      agents,
+      overrideExisting: false,
       dryRun: false,
       yes: true,
       tty: false,

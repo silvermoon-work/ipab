@@ -88,14 +88,25 @@ describe(
   { tags: ["release-e2e"] },
   () => {
     let base: string, dir: string;
+    let pendingChildren: Promise<unknown> | undefined;
     beforeEach(() => {
       const work = resolve(".test-work");
       mkdirSync(work, { recursive: true, mode: 0o700 });
       base = mkdtempSync(join(work, "sqlite-privacy-"));
       dir = join(base, "state");
     });
-    afterEach(() => {
-      rmSync(base, { recursive: true, force: true });
+    afterEach(async () => {
+      try {
+        await pendingChildren;
+      } finally {
+        pendingChildren = undefined;
+        rmSync(base, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        });
+      }
     });
     describe("credential ACLs", () => {
       let file: string;
@@ -508,7 +519,7 @@ describe(
         console.log(state.identity);
       } finally {state.close()}
     `;
-        const results = await Promise.allSettled(
+        const children = Promise.allSettled(
           [1, 2, 3, 4].map((i) =>
             promisify(execFile)(process.execPath, [
               "--input-type=module",
@@ -519,6 +530,8 @@ describe(
             ]),
           ),
         );
+        pendingChildren = children;
+        const results = await children;
         const ids = results.map((r) => {
           if (r.status === "rejected") throw r.reason;
           return r.value.stdout.trim();

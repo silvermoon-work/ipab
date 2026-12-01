@@ -7,9 +7,10 @@ contracts are preserved. Kubo RPC storage is no longer supported. The
 `0.1.0-rc.3` release raises the minimum Node runtime to 22.20.0 without changing
 Store behavior.
 
-The `0.1.0-rc.4` candidate batches retention metadata updates transactionally,
-avoids rewriting already verified blocks and loads the Store runtime lazily from
-the configuration entry point. It is not yet published.
+The published `0.1.0-rc.4` release batches retention metadata updates
+transactionally, avoids rewriting already verified blocks and loads the Store
+runtime lazily from the configuration entry point. It is available on the `rc`
+channel.
 
 Run `pnpm check` from the repository root. Source and tests use strict
 TypeScript, type-aware lint and the shared Vitest configuration.

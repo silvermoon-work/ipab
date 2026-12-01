@@ -13,10 +13,10 @@ pnpm check
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
 五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
-`0.1.0-rc.7`，Store 已发布 `0.1.0-rc.3`，
+`0.1.0-rc.8`，Store 已发布 `0.1.0-rc.4`，
 Web App 已发布 `0.1.0-rc.4`。
-rc.8 准备更新 CLI／Bundle／Builder 至 `0.1.0-rc.8`，Store 至
-`0.1.0-rc.4`，尚未发布；Web App 保留上述已发布版本。Store 交付近期运行时
+rc.8 已交付 CLI／Bundle／Builder `0.1.0-rc.8`、Store `0.1.0-rc.4`；Web
+App 保留上述已发布版本。Store 交付近期运行时
 保留事务、block 写入及懒加载优化，不能复用旧 rc.3。Builder 随 Bundle 的 workspace
 runtime
 依赖重新交付，CAR 语义不变。Swarm Explorer 仍为 private Bundle App。
@@ -28,13 +28,13 @@ Store 候选已通过本机全部 46 项测试及四项 90% 覆盖率门槛；
 本轮候选使用 Node 26.14.0／准确 pnpm 11.28.12 完成冻结安装、根 `check`
 及五包独立安装 smoke；workspace 链接的 lockfile importers 重算后无差异。
 收束时修正 `open --help` 超过三条例子的回归，并为 Windows Swarm 测试清理增加
-有界文件占用重试，未调整任何测试时限或覆盖率门槛。完整覆盖率／E2E、
-最终准确 SHA 的三环境 CI 和 registry 发布资格仍待验证，当前不得发版。
+有界文件占用重试，未调整任何测试时限或覆盖率门槛。最终准确 SHA 的三环境
+CI、完整覆盖率／E2E、安装 smoke 和逐包 registry 发布资格均已通过，见下文发布结果。
 接续验证中已适配不再激活节点的 status 的真实 onboarding 测试，并让 Pivot E2E
 复用工作流下载的准确 checksum Kubo 归档，避免额外 release API 配额依赖。
 `d111d3f` 的三环境日常 CI 成功、CLI 全部 762 项测试通过，但三环境完整验证均因
-CLI 分支覆盖率 89.64% 未达到 90% 而失败；须补齐新增检查缓存的行为回归，
-不降低门槛，不用旧 SHA 的成功代替新提交验证。
+CLI 分支覆盖率 89.64% 未达到 90% 而失败；随后补齐新增检查缓存及 daemon
+状态转换的行为回归，不降低门槛，不用旧 SHA 的成功代替新提交验证。
 Windows 的离线 Skills E2E 使用隔离的 npm 风格 bin shim 调用真实 Skills CLI；
 不复用 pnpm 的 CMD shim，避免新版 npm 转义命令名后错误解析相对目录。
 仍执行真实离线 npx、两个 Agent 安装及 hooks 不执行断言，不改变生产安装器或测试时限。
@@ -351,6 +351,31 @@ Store 交付源码未变化，仍复用 rc.2。
 发布提交为 `22117dda782d740627b4c20fe7c4aed5d0a49704`，准确 SHA 的日常 CI
 和三环境完整验证均通过，再按 Bundle → Builder → Web App → CLI 顺序发布。
 四个包均使用 `rc` dist-tag。
+
+### rc.8 发布结果
+
+最终发布 SHA 为 `2eebac149aa77d3b48b4a0c736a6189f59163b2e`，包含缓存缺失
+自动拉取的 bug fix。该准确 SHA 的
+[日常 CI](https://github.com/silvermoon-work/ipab/actions/runs/46643657629) 和
+[完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/46643656858)
+均通过默认 Node、22.20.0、24.11.1 及两个 v2 汇总检查。
+三环境 CLI 全部 772 项测试通过；statements／branches／functions／lines 为
+93.87%／90.12%／95.93%／94.34%。所有 workspace 门槛、真实 Kubo E2E
+及五包隔离安装 smoke 均通过。
+
+| 包                     | 准确版本     | 成功发布证据                                                                    |
+| ---------------------- | ------------ | ------------------------------------------------------------------------------- |
+| `@ipab/ipfs-store`     | `0.1.0-rc.4` | [46645363578](https://github.com/silvermoon-work/ipab/actions/runs/46645363578) |
+| `@ipab/bundle`         | `0.1.0-rc.8` | [46646315460](https://github.com/silvermoon-work/ipab/actions/runs/46646315460) |
+| `@ipab/bundle-builder` | `0.1.0-rc.8` | [46646934141](https://github.com/silvermoon-work/ipab/actions/runs/46646934141) |
+| `@ipab/cli`            | `0.1.0-rc.8` | [46647653030](https://github.com/silvermoon-work/ipab/actions/runs/46647653030) |
+
+四个 tag 映射同一准确 SHA，依照依赖顺序逐包 Trusted Publishing 到 `rc`；
+Bundle 首次 dry-run 因刚发布 Store 的元数据传播延迟被阻断，等待传播后原 run
+第二次检查成功，再创建 Bundle release tag。没有重复发布、移动 tag、跳过生命周期
+或修改 `latest`。Web App 没有运行时代码变化，继续复用已发布 rc.4；
+private SDK／App 不发布 npm，也未更新设备或部署 Worker。
+本机保持 NRM 选择的 Tencent registry；镜像索引暂不可见不代表正式发布失败。
 
 ### rc.7 候选与兼容性收口
 

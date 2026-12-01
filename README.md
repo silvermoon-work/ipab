@@ -17,9 +17,9 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
-### rc.8 准备中（尚未发布）
+### rc.8 已发布
 
-CLI／Bundle／Builder 拟发布 `0.1.0-rc.8`；Store 拟发布
+CLI／Bundle／Builder 已发布 `0.1.0-rc.8`；Store 已发布
 `0.1.0-rc.4`，Web App 复用已发布的 `0.1.0-rc.4`，最低 Node 仍为 22.20.0。
 Builder 随 Bundle 依赖更新，CAR 构建语义不变。新增内容包括：
 
@@ -38,7 +38,18 @@ Builder 随 Bundle 依赖更新，CAR 构建语义不变。新增内容包括：
 先在所有设备升级客户端，再启动新组网或 daemon；旧地址记录不自动成为 Pivot。
 已有身份、密钥、repo 和监听端口保留，启动期拓扑变化会受控重启对应 Kubo。
 新建 v6 State 不兼容旧客户端；旧 State／creation journal 保持原类型与字节，
-没有隐式升级。尚未完成准确发布提交的完整验证或 npm 发布，以下仍为已发布 rc.7：
+没有隐式升级。
+
+发布提交为 `2eebac149aa77d3b48b4a0c736a6189f59163b2e`，准确 SHA 的三环境
+[日常 CI](https://github.com/silvermoon-work/ipab/actions/runs/46643657629)
+和[完整验证](https://github.com/silvermoon-work/ipab/actions/runs/46643656858)均通过。
+四包按依赖顺序 Trusted Publishing 到 `rc`，未修改 `latest` 或部署 Worker。
+
+```sh
+npm install --global @ipab/cli@0.1.0-rc.8
+```
+
+本机镜像元数据可能晚于正式 registry 同步。以下保留 rc.7 及更早版本的发布记录：
 
 rc.7 统一要求 Node >=22.20.0（含普通 CLI 和 Skills），
 不改变历史 rc.6 的原有环境要求。

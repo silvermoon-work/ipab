@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Read-only local Markdown Bundle browser.",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

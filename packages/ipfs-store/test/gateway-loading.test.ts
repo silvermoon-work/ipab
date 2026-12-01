@@ -13,6 +13,8 @@ vi.mock("@helia/http", () => {
   onLoad();
   return { createHeliaHTTP: createNode };
 });
+vi.mock("@helia/block-brokers", () => ({ trustlessGateway: createNode }));
+vi.mock("@helia/routers", () => ({ httpGatewayRouting: createNode }));
 
 test(
   "loads the gateway on demand and honors cancellation during import",

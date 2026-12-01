@@ -3,6 +3,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -22,7 +23,7 @@ import { IpfsStore } from "../../ipfs-store/dist/index.js";
 
 const require = createRequire(import.meta.url);
 async function project() {
-  const work = await mkdtemp(join(tmpdir(), "ipab-check-sdk-"));
+  const work = await realpath(await mkdtemp(join(tmpdir(), "ipab-check-sdk-")));
   const root = join(work, "project");
   await initApp("greeting-check", root, {
     template: fileURLToPath(

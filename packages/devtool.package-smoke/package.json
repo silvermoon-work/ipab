@@ -6,7 +6,7 @@
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "bin": {
     "package-smoke": "dist/bin.js"

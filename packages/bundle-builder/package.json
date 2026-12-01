@@ -1,6 +1,6 @@
 {
   "name": "@ipab/bundle-builder",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.7",
   "private": false,
   "description": "Deterministic bounded UnixFS Bundle CAR construction from repeatable file trees.",
   "type": "module",
@@ -23,7 +23,7 @@
     "access": "public"
   },
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "exports": {
     ".": {

@@ -1,15 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+  open,
+} from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { doctorDevice } from "../src/doctor.js";
+import { doctorDevice, doctorText } from "../src/doctor.js";
 import { processIO, runCli } from "../src/cli.js";
 import type * as Installer from "../src/kubo-install.js";
 import type * as Identities from "../src/identity.js";
 import type * as StateStorage from "../src/state-storage.js";
 import type * as Release from "../src/kubo-release.js";
 import type * as Protection from "@ipab/bundle/pointer/protected-files";
+import * as membership from "../src/swarm.js";
+import { HostError } from "../src/errors.js";
+import { assetName } from "../src/kubo-release.js";
 
 const ports = vi.hoisted(() => ({
   installed: false,
@@ -124,6 +135,356 @@ describe("doctor command", { tags: ["mock"] }, () => {
     ports.installed = true;
     await mkdir(join(home, ".ipab", "identity"), { recursive: true });
   }
+  it("renders readiness, actionable guidance and actual repair outcomes", async () => {
+    const missing = await doctorDevice(state, { HOME: home }, options());
+    expect(doctorText(missing)).toContain("Run ipab doctor --fix.");
+    expect(doctorText(missing)).toContain("Not ready");
+    const repaired = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(doctorText(repaired)).toContain("COMPLETED");
+    expect(doctorText(repaired)).toContain("Local operations are ready");
+    ports.inspect.mockRejectedValue(
+      new HostError("Invalid archive cache", 1, "KUBO_CACHE_INVALID"),
+    );
+    const invalid = await doctorDevice(state, { HOME: home }, options());
+    expect(doctorText(invalid)).toContain("Not ready");
+    expect(doctorText(invalid)).toContain("Invalid archive cache");
+  });
+  it.each(["schema", "config", "budget"] as const)(
+    "preserves an unreadable %s snapshot and reports why diagnosis is blocked",
+    async (scenario) => {
+      await healthy();
+      const file = join(state, "state.sqlite");
+      await rm(file);
+      const db = new DatabaseSync(file);
+      try {
+        db.exec("CREATE TABLE config(key,value)");
+        if (scenario !== "schema") db.exec("CREATE TABLE swarms(cid,alias)");
+        if (scenario === "config")
+          db.prepare("INSERT INTO config VALUES(?,?)").run("swarm.default", 1);
+      } finally {
+        db.close();
+      }
+      if (scenario === "budget") {
+        const handle = await open(file, "r+");
+        try {
+          await handle.truncate(256 * 1024 * 1024 + 1);
+        } finally {
+          await handle.close();
+        }
+      }
+      const report = await doctorDevice(state, { HOME: home }, options());
+      const check = report.checks.find((item) => item.id === "state");
+      expect(check?.status).toBe(scenario === "budget" ? "blocked" : "invalid");
+      if (scenario === "budget") expect(check?.message).toContain("256 MiB");
+      expect(report.repairs).toEqual([]);
+      expect(ports.prepare).not.toHaveBeenCalled();
+    },
+  );
+  it.each([false, true])(
+    "repairs state but blocks Kubo-dependent repairs when trusted metadata is unavailable (installed=%s)",
+    async (installed) => {
+      ports.installed = installed;
+      ports.provenance = !installed;
+      ports.latest.mockRejectedValue(new Error("metadata offline"));
+      ports.sameVersion.mockResolvedValue(undefined);
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        { ...options(), fix: true, yes: true },
+      );
+      expect(report.ready).toBe(false);
+      expect(report.repairs).toContainEqual(
+        expect.objectContaining({ id: "state", status: "completed" }),
+      );
+      if (installed)
+        expect(report.repairs).toContainEqual(
+          expect.objectContaining({ id: "identity", status: "skipped" }),
+        );
+      expect(report.checks.find((item) => item.id === "kubo")?.status).toBe(
+        installed ? "not-checked" : "blocked",
+      );
+      expect(ports.install).not.toHaveBeenCalled();
+      expect(ports.identity).not.toHaveBeenCalledWith(
+        expect.anything(),
+        true,
+        true,
+      );
+    },
+  );
+  const registryUrl =
+    "https://service.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb";
+  const otherRegistryUrl = registryUrl.replace("b".repeat(16), "c".repeat(16));
+  it.each([
+    [[], [], "missing"],
+    [[[registryUrl, null]], [], "ok"],
+    [
+      [[registryUrl, "work"]],
+      [["swarm.default", JSON.stringify(registryUrl)]],
+      "ok",
+    ],
+    [[[1, null]], [], "invalid"],
+    [[[registryUrl, 1]], [], "invalid"],
+    [[[registryUrl.toUpperCase(), null]], [], "invalid"],
+    [
+      [
+        [registryUrl, null],
+        [registryUrl, "work"],
+      ],
+      [],
+      "invalid",
+    ],
+    [
+      [
+        [registryUrl, "work"],
+        [otherRegistryUrl, "work"],
+      ],
+      [],
+      "invalid",
+    ],
+    [[[registryUrl, "invalid alias"]], [], "invalid"],
+    [
+      [[registryUrl, null]],
+      [["swarm.default", JSON.stringify(otherRegistryUrl)]],
+      "invalid",
+    ],
+  ] as const)(
+    "diagnoses registry rows %j without changing the snapshot",
+    async (rows, config, expected) => {
+      await healthy();
+      const file = join(state, "state.sqlite");
+      await rm(file);
+      const db = new DatabaseSync(file);
+      try {
+        db.exec(
+          "CREATE TABLE config(key,value); CREATE TABLE swarms(cid,alias)",
+        );
+        for (const [cid, alias] of rows)
+          db.prepare("INSERT INTO swarms VALUES(?,?)").run(cid, alias);
+        for (const [key, value] of config)
+          db.prepare("INSERT INTO config VALUES(?,?)").run(key, value);
+      } finally {
+        db.close();
+      }
+      const original = await readFile(file);
+      const report = await doctorDevice(state, { HOME: home }, options());
+      expect(
+        report.checks.find((item) => item.id === "swarm-registry")?.status,
+      ).toBe(expected);
+      expect(await readFile(file)).toEqual(original);
+      expect(report.repairs).toEqual([]);
+      expect(ports.install).not.toHaveBeenCalled();
+    },
+  );
+  it("blocks an upgrade rather than replacing an invalid official archive cache", async () => {
+    await healthy();
+    ports.target = "0.43.3";
+    const directory = join(state, "kubo-cache");
+    await mkdir(directory);
+    const file = join(directory, assetName(ports.target));
+    await writeFile(file, "corrupt archive");
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(
+      report.checks.find((item) => item.id === "kubo-update")?.message,
+    ).toContain("cache is invalid");
+    expect(ports.install).not.toHaveBeenCalled();
+    expect(await readFile(file, "utf8")).toBe("corrupt archive");
+  });
+  it("checks saved membership filenames, peer bindings and managed repo/key consistency without starting nodes", async () => {
+    await healthy();
+    const scope = "a".repeat(64);
+    const configUrl =
+      "https://service.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb";
+    const peer = "P".repeat(46);
+    const credentials = join(state, "swarm-credentials");
+    const nodes = join(state, "swarm-nodes");
+    const directory = join(nodes, scope);
+    const repo = join(directory, "repo");
+    await mkdir(credentials);
+    await mkdir(repo, { recursive: true });
+    const filename = `${createHash("sha256").update(configUrl).digest("hex")}.json`;
+    const file = join(credentials, filename);
+    await writeFile(file, "{}");
+    await writeFile(join(credentials, "unrelated.txt"), "preserve");
+    const inspect = vi
+      .spyOn(membership, "inspectLocalMembership")
+      .mockResolvedValue({
+        configUrl,
+        scope,
+        peer,
+      });
+    const record = {
+      scope,
+      peerId: peer,
+      api: 51001,
+      gateway: 51002,
+      swarm: 51003,
+      auth: "A".repeat(43),
+      epoch: 1,
+    };
+    const reset = async () => {
+      await writeFile(join(directory, "node.json"), JSON.stringify(record));
+      await writeFile(
+        join(repo, "config"),
+        JSON.stringify({ Identity: { PeerID: peer } }),
+      );
+      await writeFile(join(repo, "version"), "18\n");
+      await writeFile(
+        join(repo, "swarm.key"),
+        `/key/swarm/psk/1.0.0/\n/base16/\n${"a".repeat(64)}\n`,
+      );
+    };
+    const status = async () => {
+      const report = await doctorDevice(state, { HOME: home }, options());
+      return report.checks.find((item) => item.id === "swarm-registry")?.status;
+    };
+    try {
+      await reset();
+      expect(await status()).toBe("missing");
+      for (const [file, text] of [
+        [
+          join(repo, "config"),
+          JSON.stringify({ Identity: { PeerID: "different" } }),
+        ],
+        [join(repo, "config"), "{}"],
+        [join(repo, "version"), "19"],
+        [join(repo, "swarm.key"), "invalid"],
+        [join(repo, "swarm.key"), "a".repeat(129)],
+      ]) {
+        await writeFile(file!, text!);
+        expect(await status()).toBe("invalid");
+        await reset();
+      }
+      await rm(join(repo, "swarm.key"));
+      expect(await status()).toBe("invalid");
+      await writeFile(
+        join(directory, "node.json"),
+        JSON.stringify({ ...record, epoch: undefined }),
+      );
+      expect(await status()).toBe("missing");
+      await reset();
+      inspect.mockResolvedValue({ configUrl, scope, peer: "different" });
+      expect(await status()).toBe("invalid");
+      inspect.mockResolvedValue({ configUrl, scope, peer: undefined });
+      expect(await status()).toBe("missing");
+      inspect.mockResolvedValue({ configUrl: configUrl + "/bad", scope, peer });
+      expect(await status()).toBe("invalid");
+      inspect.mockResolvedValue({ configUrl, scope, peer });
+      const secondUrl = configUrl.replace("b".repeat(16), "c".repeat(16));
+      const secondFile = join(
+        credentials,
+        `${createHash("sha256").update(secondUrl).digest("hex")}.json`,
+      );
+      await writeFile(secondFile, "{}");
+      inspect
+        .mockResolvedValueOnce({ configUrl, scope, peer })
+        .mockResolvedValueOnce({
+          configUrl: secondUrl,
+          scope,
+          peer: "different",
+        });
+      expect(await status()).toBe("invalid");
+      await rm(secondFile);
+      await mkdir(join(nodes, "invalid-scope"));
+      expect(await status()).toBe("invalid");
+      expect(ports.install).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+      expect(await readdir(credentials)).toContain("unrelated.txt");
+    } finally {
+      inspect.mockRestore();
+    }
+  });
+  it.each(["resolved", "unsafe", "state", "identity", "setup-error"] as const)(
+    "rechecks repair safety and reports concurrent %s changes",
+    async (scenario) => {
+      ports.prepare(state);
+      ports.prepare.mockClear();
+      if (scenario === "identity") ports.installed = true;
+      if (scenario === "state")
+        ports.verify
+          .mockImplementationOnce(() => {})
+          .mockImplementation(() => {
+            throw new Error("changed state");
+          });
+      let first = true;
+      ports.inspect.mockImplementation(() => {
+        if (first) {
+          first = false;
+          return Promise.resolve(
+            scenario === "identity"
+              ? { version: "0.43.2", provenance: true }
+              : undefined,
+          );
+        }
+        if (scenario === "resolved")
+          return Promise.resolve({ version: "0.43.2", provenance: true });
+        if (scenario === "unsafe")
+          return Promise.reject(new Error("damaged receipt"));
+        return Promise.resolve(undefined);
+      });
+      if (scenario === "setup-error")
+        ports.install.mockRejectedValue(
+          new HostError("Safe setup diagnosis", 1, "KUBO_SETUP_FAILED"),
+        );
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        { ...options(), fix: true, yes: true },
+      );
+      expect(report.repairs).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: scenario === "identity" ? "identity" : "kubo",
+            status: scenario === "resolved" ? "skipped" : "failed",
+          }),
+        ]),
+      );
+      if (scenario !== "setup-error")
+        expect(ports.install).not.toHaveBeenCalled();
+      else
+        expect(diagnostic.mock.calls.flat().join()).toContain(
+          "Safe setup diagnosis",
+        );
+    },
+  );
+  it("blocks an update when running-node inspection itself fails", async () => {
+    await healthy();
+    ports.target = "0.43.3";
+    ports.running.mockRejectedValue(new Error("private node failure"));
+    const report = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fix: true, yes: true },
+    );
+    expect(report.ready).toBe(false);
+    expect(
+      report.checks.find((item) => item.id === "kubo-update")?.message,
+    ).toContain("cannot be verified");
+    expect(JSON.stringify(report)).not.toContain("private node failure");
+    expect(ports.install).not.toHaveBeenCalled();
+  });
+  it("rejects cancellation with a non-Error reason while awaiting authorization", async () => {
+    const controller = new AbortController();
+    confirm.mockImplementation(() => {
+      controller.abort("cancel");
+      return new Promise<boolean>(() => {});
+    });
+    await expect(
+      doctorDevice(
+        state,
+        { HOME: home },
+        { ...options(), fix: true, tty: true, signal: controller.signal },
+      ),
+    ).rejects.toThrow("Doctor cancelled");
+    expect(ports.install).not.toHaveBeenCalled();
+  });
   it("inspects all missing resources without creating state, locks, cache or HOME credentials", async () => {
     const before = await readdir(root);
     const report = await doctorDevice(state, { HOME: home }, options());

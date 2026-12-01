@@ -67,8 +67,8 @@ ipab --version
 ipab --help
 ```
 
-Node.js 22.15.0 or newer is required for ordinary commands. Shipped template and
-IPAB Skill CARs are creation seeds only: new Swarms include typed root State
+Node.js 22.20.0 or newer is required for all commands. Shipped template and IPAB
+Skill CARs are creation seeds only: new Swarms include typed root State
 configuration, all four templates and ordinary `ipab/skills/ipab` in their first
 HEAD. Runtime `builtin:skill.ipab` is removed; cached exact CIDs remain usable
 offline. Upgrades never overwrite existing Swarms.

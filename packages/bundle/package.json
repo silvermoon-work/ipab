@@ -1,6 +1,6 @@
 {
   "name": "@ipab/bundle",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.7",
   "private": false,
   "description": "Validated UnixFS Content Bundles and single-block DAG-CBOR schemas.",
   "type": "module",
@@ -19,7 +19,7 @@
     "access": "public"
   },
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

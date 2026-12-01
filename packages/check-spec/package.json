@@ -6,7 +6,7 @@
   "description": "Check definition views and bounded Markdown resource loading.",
   "license": "MIT",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "imports": {
     "#check-shape": {

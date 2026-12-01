@@ -1,7 +1,8 @@
 # Bundle runtime
 
-`0.1.0-rc.3` is published, with separate instance manifests and pure type
-definitions, Markdown entry validation and the portable Scope protocol.
+`0.1.0-rc.6` is published. The `0.1.0-rc.7` candidate requires Node >=22.20.0
+and retains the separate instance manifests, pure type definitions and portable
+Scope protocol.
 
 `@ipab/bundle` validates immutable UnixFS Content Bundles and their complete
 single-block type definitions. Callers own the block resolver/Store. There is no
@@ -11,7 +12,7 @@ The current source's Scope client consumes raw Variable JSON bodies plus a
 verified content-CID ETag, keeping `{value,cid}` internally for CAS. Creation
 also validates the Location header; delete resolves without a value on HTTP 204.
 Missing/mismatched ETags fail explicitly. This wire change requires the matching
-Variables Worker; it is not in the existing published release.
+Variables Worker; this wire contract was delivered in rc.6.
 
 The independent `@ipab/bundle/open` subpath exports the optional Open
 consumption protocol: `OpenDescriptor` and runtime

@@ -395,7 +395,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     configId = url.split("/").at(-1)!;
   });
+  let pendingRetention: Promise<void> | undefined;
   afterEach(async () => {
+    if (pendingRetention) await Promise.allSettled([pendingRetention]);
+    pendingRetention = undefined;
     vi.restoreAllMocks();
     await store.close();
     await rm(root, { recursive: true, force: true });
@@ -2960,90 +2963,94 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     ).rejects.toThrow("busy");
   });
   it(
-    "protects publication payloads with ordinary CID pins and safely advances following Names without hidden duplicate current-payload owners",
+    "pins fixed CIDs through the private source, reuses verified local content and rejects corruption",
     { tags: ["release-e2e"] },
     async () => {
       const actualState =
         await vi.importActual<typeof StateModule>("../src/state.js");
       const actualPins =
         await vi.importActual<typeof pinModule>("../src/pins.js");
-      const provider = await vi.importActual<typeof ProviderModule>(
-        "../src/content-provider.js",
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { fixed: true },
       );
-      const verifyFixedCidSource = async () => {
-        const actualState =
-          await vi.importActual<typeof StateModule>("../src/state.js");
-        const actualPins =
-          await vi.importActual<typeof pinModule>("../src/pins.js");
-        const payload = await jsonBundle(
-          store,
-          { contentType: "application/json" },
-          { fixed: true },
-        );
-        const dataDir = join(root, "fixed-cid-source");
-        const device = freshContext(owner, new IpfsStore({ dataDir }));
-        const state = new actualState.State(join(root, "fixed-cid-state"));
-        device.state = state;
-        state.registerSwarm(url, "work");
-        const rpc = vi
-          .spyOn(globalThis, "fetch")
-          .mockImplementation(async (input) => {
-            const address = new URL(
-              input instanceof Request ? input.url : input.toString(),
-            );
-            const cid = address.searchParams.get("arg");
-            if (!address.pathname.endsWith("/block/get") || !cid)
-              throw new Error("Unexpected private-source request");
-            return new Response(Uint8Array.from(await store.block.get(cid)));
-          });
+      const dataDir = join(root, "fixed-cid-source");
+      const device = freshContext(owner, new IpfsStore({ dataDir }));
+      const state = new actualState.State(join(root, "fixed-cid-state"));
+      device.state = state;
+      state.registerSwarm(url, "work");
+      const rpc = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async (input) => {
+          const address = new URL(
+            input instanceof Request ? input.url : input.toString(),
+          );
+          const cid = address.searchParams.get("arg");
+          if (!address.pathname.endsWith("/block/get") || !cid)
+            throw new Error("Unexpected private-source request");
+          return new Response(Uint8Array.from(await store.block.get(cid)));
+        });
+      try {
+        vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
+        await pinNameSubscription(device, payload, url);
+        expect(rpc).toHaveBeenCalled();
+        expect(state.contentPin(payload)).toMatchObject({
+          cid: payload,
+          swarm: null,
+        });
+        const cached = freshContext(device, new IpfsStore({ dataDir }));
+        cached.state = state;
+        const started = ports.start.mock.calls.length;
+        rpc.mockClear();
         try {
           vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
-          await pinNameSubscription(device, payload, url);
-          expect(rpc).toHaveBeenCalled();
-          expect(state.contentPin(payload)).toMatchObject({
-            cid: payload,
-            swarm: null,
-          });
-          const cached = freshContext(device, new IpfsStore({ dataDir }));
-          cached.state = state;
-          const started = ports.start.mock.calls.length;
-          rpc.mockClear();
-          try {
-            vi.mocked(pinModule.pinCid).mockImplementationOnce(
-              actualPins.pinCid,
-            );
-            await pinNameSubscription(cached, payload, url);
-            expect(rpc).not.toHaveBeenCalled();
-            expect(ports.start.mock.calls).toHaveLength(started);
-          } finally {
-            await cached.finishRead?.();
-            await cached.store.close();
-          }
-          await writeFile(join(dataDir, "blocks", payload), "corrupt");
-          const corrupt = freshContext(device, new IpfsStore({ dataDir }));
-          corrupt.state = state;
-          try {
-            await expect(
-              pinNameSubscription(corrupt, payload, url),
-            ).rejects.toThrow("Cannot read or verify bundle content");
-            expect(rpc).not.toHaveBeenCalled();
-            expect(ports.start.mock.calls).toHaveLength(started);
-          } finally {
-            await corrupt.finishRead?.();
-            await corrupt.store.close();
-          }
+          await pinNameSubscription(cached, payload, url);
+          expect(rpc).not.toHaveBeenCalled();
+          expect(ports.start.mock.calls).toHaveLength(started);
         } finally {
-          await device.finishRead?.();
-          await device.store.close();
-          state.close();
-          rpc.mockRestore();
+          await cached.finishRead?.();
+          await cached.store.close();
         }
-      };
-      await verifyFixedCidSource();
-      const dataDir = join(root, "publication-pins");
-      const device = freshContext(owner, new IpfsStore({ dataDir }));
-      const target = await createSwarm(device);
-      const state = new actualState.State(join(root, "publication-state"));
+        await writeFile(join(dataDir, "blocks", payload), "corrupt");
+        const corrupt = freshContext(device, new IpfsStore({ dataDir }));
+        corrupt.state = state;
+        try {
+          await expect(
+            pinNameSubscription(corrupt, payload, url),
+          ).rejects.toThrow("Cannot read or verify bundle content");
+          expect(rpc).not.toHaveBeenCalled();
+          expect(ports.start.mock.calls).toHaveLength(started);
+        } finally {
+          await corrupt.finishRead?.();
+          await corrupt.store.close();
+        }
+      } finally {
+        await device.finishRead?.();
+        await device.store.close();
+        state.close();
+        rpc.mockRestore();
+      }
+    },
+  );
+  describe("publication pin retention", { tags: ["release-e2e"] }, () => {
+    let device: SwarmContext;
+    let target: string;
+    let state: StateModule.State;
+    let actualPins: typeof pinModule;
+    let provider: typeof ProviderModule;
+    let dataDir: string;
+    beforeEach(async () => {
+      const actualState =
+        await vi.importActual<typeof StateModule>("../src/state.js");
+      actualPins = await vi.importActual<typeof pinModule>("../src/pins.js");
+      provider = await vi.importActual<typeof ProviderModule>(
+        "../src/content-provider.js",
+      );
+      dataDir = join(root, "publication-pins");
+      device = freshContext(owner, new IpfsStore({ dataDir }));
+      target = await createSwarm(device);
+      state = new actualState.State(join(root, "publication-state"));
       device.state = state;
       state.registerSwarm(target, "work");
       const scopeFetch = device.fetch!;
@@ -3068,7 +3075,15 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         }
         return scopeFetch(input, init);
       };
-      try {
+    });
+    afterEach(async () => {
+      if (pendingRetention) await Promise.allSettled([pendingRetention]);
+      await device.finishRead?.();
+      await device.store.close();
+      state.close();
+    });
+    it("protects publication payloads with ordinary CID pins and safely advances following Names without hidden duplicate current-payload owners", async () => {
+      pendingRetention = (async () => {
         const first = await jsonBundle(
           device.store,
           { contentType: "application/json" },
@@ -3115,6 +3130,11 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         } finally {
           await reader.close();
         }
+      })();
+      await pendingRetention;
+    });
+    it("keeps explicitly snapshotted publication payloads after releasing their ordinary CID pins", async () => {
+      pendingRetention = (async () => {
         const snapshot = await jsonBundle(
           device.store,
           { contentType: "application/json" },
@@ -3138,13 +3158,10 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         } finally {
           await snapshotReader.close();
         }
-      } finally {
-        await device.finishRead?.();
-        await device.store.close();
-        state.close();
-      }
-    },
-  );
+      })();
+      await pendingRetention;
+    });
+  });
   it("reports an already committed publication distinctly when the following HEAD refresh fails", async () => {
     const content = await jsonBundle(
       store,

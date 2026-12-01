@@ -7,10 +7,19 @@ import {
   vi,
   type Mock,
 } from "vitest";
-import { cp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  open,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { AgentInfo } from "skills";
+import type * as Identity from "../src/identity.js";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { SwarmContext, SharedSkill } from "../src/swarm.js";
@@ -48,6 +57,13 @@ vi.mock("../src/get.js", () => ({
     return output;
   },
 }));
+vi.mock("../src/identity.js", async (original) => {
+  const identity = await original<typeof Identity>();
+  return {
+    ...identity,
+    secureNew: identity.protectedPath,
+  };
+});
 
 describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
   let root: string;
@@ -555,12 +571,31 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       parseSkillsLedger({ v: 1, installations: { [key]: value } });
     expect(parseEntry(entry).installations[key]).toEqual(entry);
     for (const invalid of [
+      { ...entry, path: 1 },
+      { ...entry, identity: "" },
+      { ...entry, identity: "a".repeat(65) },
+      { ...entry, identity: "Hello" },
+      { ...entry, name: "bad\u007f" },
+      { ...entry, name: "a".repeat(257) },
       { ...entry, path: "../hello" },
       { ...entry, identity: "another" },
       { ...entry, cid: "not-a-cid" },
       { ...entry, agents: ["github-copilot", "github-copilot"] },
       { ...entry, agents: [4] },
+      { ...entry, agents: [] },
+      { ...entry, agents: "github-copilot" },
+      { ...entry, agents: Array<string>(4097).fill("github-copilot") },
+      { ...entry, agents: ["invalid agent"] },
+      { ...entry, files: {} },
       { ...entry, files: { "SKILL.md": 7 } },
+      { ...entry, files: { "SKILL.md": "invalid" } },
+      { ...entry, files: { "folder/": "invalid" } },
+      {
+        ...entry,
+        files: Object.fromEntries(
+          Array.from({ length: 4097 }, (_, i) => [`file${i}`, "a".repeat(64)]),
+        ),
+      },
       { ...entry, files: { "nested/file": "a".repeat(64) } },
       {
         ...entry,
@@ -569,6 +604,15 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       { ...entry, pending: { before: [], expected: entry.files } },
       { ...entry, pending: { before: null, expected: {} } },
       { ...entry, retentions: [{ store: "bad", roots: [payload1] }] },
+      { ...entry, retentions: {} },
+      { ...entry, retentions: [{ store: "a".repeat(64), roots: [] }] },
+      {
+        ...entry,
+        retentions: [
+          { store: "a".repeat(64), roots: [payload1] },
+          { store: "a".repeat(64), roots: [payload2] },
+        ],
+      },
       { ...entry, retentions: [{ store: "a".repeat(64), roots: ["invalid"] }] },
     ])
       expect(() => parseEntry(invalid)).toThrow();
@@ -578,8 +622,27 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
         pending: { before: entry.files, expected: entry.files },
       }).installations[key]?.pending,
     ).toEqual({ before: entry.files, expected: entry.files });
+    expect(parseSkillsLedger(undefined)).toEqual({ v: 1, installations: {} });
+    expect(() => parseSkillsLedger({ v: 2, installations: {} })).toThrow(
+      "Unsupported",
+    );
+    const files = {
+      "SKILL.md": "a".repeat(64),
+      "nested/": "directory",
+      "nested/file": "b".repeat(64),
+    };
+    const retentions = [{ store: "a".repeat(64), roots: [payload1, payload2] }];
+    expect(
+      parseEntry({ ...entry, files, retentions }).installations[key],
+    ).toEqual({ ...entry, files, retentions });
+    expect(() =>
+      parseSkillsLedger({ v: 1, installations: { incorrect: entry } }),
+    ).toThrow("identity/path");
   });
-  it("keeps the existing CLI consumer minimum separate from the installer's runtime", () => {
+  it("rejects older runtimes and accepts the unified minimum and newer supported versions", () => {
+    expect(() => {
+      requireSkillsNode("20.19.0");
+    }).toThrow(">=22.20.0");
     expect(() => {
       requireSkillsNode("22.15.0");
     }).toThrow(">=22.20.0");
@@ -589,5 +652,59 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     expect(() => {
       requireSkillsNode("24.11.1");
     }).not.toThrow();
+  });
+  it("bounds installed Skill fingerprint depth and bytes and refuses linked content", async () => {
+    const path = join(root, "fingerprint");
+    await mkdir(path);
+    await mkdir(join(path, "nested"));
+    await writeFile(join(path, "nested", "file"), "retained");
+    const fingerprint = await skillFingerprint(path);
+    expect(fingerprint?.["nested/"]).toBe("directory");
+    expect(fingerprint?.["nested/file"]).toMatch(/^[a-f0-9]{64}$/);
+    await symlink(
+      mocks.sources.get(payload1)!,
+      join(path, "linked"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await expect(skillFingerprint(path)).rejects.toThrow("symlink");
+    await rm(join(path, "linked"));
+    const oversized = join(path, "oversized");
+    const handle = await open(oversized, "w");
+    try {
+      await handle.truncate(64 * 1024 * 1024 + 1);
+    } finally {
+      await handle.close();
+    }
+    await expect(skillFingerprint(path)).rejects.toThrow("byte limit");
+    await rm(oversized);
+    let current = path;
+    for (let i = 0; i < 65; i++) {
+      current = join(current, "d");
+      await mkdir(current);
+    }
+    await expect(skillFingerprint(path)).rejects.toThrow("depth limit");
+    await expect(
+      skillFingerprint(join(path, "nested", "file")),
+    ).rejects.toThrow("symlink, junction or file");
+  });
+  it("rechecks the destination after consent and refuses a concurrent unmanaged installation", async () => {
+    options.yes = false;
+    options.tty = true;
+    options.confirm = async () => {
+      const path = join(home, ".agents", "skills", "hello");
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "SKILL.md"), "concurrent local content");
+      return true;
+    };
+    const result = await manageSkills(context, swarm, options, port);
+    expect(result.ok).toBe(false);
+    expect(result.results[0]?.error).toContain("changed since preview");
+    expect(port.install).not.toHaveBeenCalled();
+    expect(
+      await readFile(
+        join(home, ".agents", "skills", "hello", "SKILL.md"),
+        "utf8",
+      ),
+    ).toBe("concurrent local content");
   });
 });

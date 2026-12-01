@@ -6,7 +6,7 @@
   "description": "Typed sequential Checks and linked IPAB result bundles.",
   "license": "MIT",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "exports": {
     ".": {

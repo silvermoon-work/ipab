@@ -195,5 +195,5 @@ Unit/mock tests exercise dispatch, isolation, snapshots, rollback and retry;
 real HTTP, App CAR, host submission and signal tests are `release-e2e`. Existing
 strict TypeScript, type-aware lint, root checks and four 90% coverage gates are
 unchanged. These packages remain private, not npm delivery opt-ins. The official
-MCP/Zod catalog dependencies are unchanged. Minimum Node remains 22.15.0;
-development uses the root-pinned toolchain.
+MCP/Zod catalog dependencies are unchanged. Minimum Node is 22.20.0; development
+uses the root-pinned toolchain.

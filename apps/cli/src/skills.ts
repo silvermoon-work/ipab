@@ -66,7 +66,7 @@ export function requireSkillsNode(version = process.versions.node): void {
   const [major = 0, minor = 0] = version.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 20))
     throw new HostError(
-      "Skills operations require Node >=22.20.0 for the pinned official skills@1.9.1 installer. Other IPAB commands retain their existing Node minimum.",
+      "Skills operations require Node >=22.20.0, the minimum supported IPAB runtime, for the pinned official skills@1.9.1 installer.",
     );
 }
 async function npxCommand(): Promise<{ command: string; prefix: string[] }> {

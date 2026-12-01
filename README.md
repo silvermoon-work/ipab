@@ -17,6 +17,15 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
+下一 RC 的源码统一要求 Node >=22.20.0（含普通 CLI 和 Skills），
+不改变已发布 rc.6 的原有环境要求。
+
+rc.7 候选准备中：CLI／Bundle／Builder `0.1.0-rc.7`、
+Web App `0.1.0-rc.4`、Store `0.1.0-rc.3`。包括 Root State Bundle、
+Swarm 模板／Registry／Skills 与标准可编辑 Open App 会话。
+所有代码包和生成模板的最低 Node 统一提高至 22.20.0；
+候选版本尚未发布，上面的已发布版本历史与下面的安装命令仍对应 rc.6。
+
 已发布 `0.1.0-rc.6`。支持 Windows、
 macOS 和 Linux。安装现有 RC：
 

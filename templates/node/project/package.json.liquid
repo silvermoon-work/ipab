@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": {{ description | json }},
-  "engines": { "node": ">=22.15.0" },
+  "engines": { "node": ">=22.20.0" },
   "packageManager": "pnpm@11.28.12",
   "scripts": { "typecheck": "tsc --noEmit", "prepare-app": "node scripts/prepare.mjs", "build": "node scripts/prepare.mjs && node node_modules/@ipab/cli/dist/main.js build dist/prepared-app --output dist/app.car --replace" },
   "devDependencies": { "@ipab/cli": "0.1.0-rc.5", "@types/node": "26.6.6", "typescript": "6.0.3", "esbuild": "0.28.2" }

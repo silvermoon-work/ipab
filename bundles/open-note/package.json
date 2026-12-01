@@ -6,7 +6,7 @@
   "description": "A real Open App Bundle sharing a note between Web UI and MCP.",
   "license": "MIT",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

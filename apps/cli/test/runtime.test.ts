@@ -88,6 +88,7 @@ describe(
     let work: Awaited<ReturnType<typeof fixture>>;
     let state: State;
     let config: string;
+    let pendingExecution: ReturnType<typeof execute> | undefined;
     const registryUrl =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
     function registration(schema: string, app: string, argv: string[]) {
@@ -116,6 +117,8 @@ describe(
       );
     });
     afterEach(async () => {
+      if (pendingExecution) await Promise.allSettled([pendingExecution]);
+      pendingExecution = undefined;
       state.close();
       await work.cleanup();
       vi.restoreAllMocks();
@@ -188,7 +191,9 @@ describe(
       }
       expect(state.hold(owner.owner)).toBeUndefined();
     });
-    it("executes an App whose descriptor was moved without changing its type identity", async () => {
+    it("executes an App whose descriptor was moved without changing its type identity", async ({
+      signal,
+    }) => {
       const root = await app(
         work.store,
         `const fs = require('node:fs'), path = require('node:path');
@@ -204,12 +209,22 @@ process.stdout.write('moved descriptor');`,
         undefined,
         "metadata/description.json",
       );
-      const result = await subprocess(
-        ["--state-dir", work.stateDir, "exec", root],
-        config,
+      pendingExecution = execute(
+        state,
+        work.store,
+        { origin: "exec", appCid: root, argv: [] },
+        {
+          history: true,
+          retain: true,
+          log: true,
+          signal,
+          diagnostic: () => {},
+        },
       );
-      expect(result.code, result.stderr).toBe(0);
-      expect(result.stdout.toString()).toBe("moved descriptor");
+      const result = await pendingExecution;
+      expect(result.exitCode, result.record.error?.message).toBe(0);
+      const files = await logFiles(work.stateDir, result.record.id);
+      expect(await readFile(files.stdout!, "utf8")).toBe("moved descriptor");
     });
 
     it.each([false, true])(

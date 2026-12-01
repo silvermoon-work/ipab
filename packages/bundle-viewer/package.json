@@ -6,7 +6,7 @@
   "description": "Isomorphic React Content Bundle viewers for IPAB Web Apps.",
   "license": "MIT",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "exports": {
     ".": {

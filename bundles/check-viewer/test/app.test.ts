@@ -3,6 +3,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   writeFile,
   rename,
@@ -61,7 +62,9 @@ describe("built Check viewer App", { tags: ["release-e2e"] }, () => {
   it.each(["cid", "folder", "pin"])(
     "executes the actual App CAR and resolves Markdown from %s before SSR",
     async (mode) => {
-      const work = await mkdtemp(join(tmpdir(), "ipab-check-viewer-"));
+      const work = await realpath(
+        await mkdtemp(join(tmpdir(), "ipab-check-viewer-")),
+      );
       const cli = fileURLToPath(
         new URL("../../../apps/cli/dist/main.js", import.meta.url),
       );
@@ -150,10 +153,9 @@ describe("built Check viewer App", { tags: ["release-e2e"] }, () => {
           ]);
           source = content.cid;
           if (mode === "pin") {
-            source = "my-check";
             await promisify(execFile)(
               process.execPath,
-              [cli, ...args, "pin", "add", source, content.cid],
+              [cli, ...args, "pin", content.cid],
               { env },
             );
           }

@@ -1,12 +1,14 @@
 import { spawn, execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 export async function readerFixture() {
-  const work = await mkdtemp(join(tmpdir(), "ipab-reader-test-"));
+  const work = await realpath(
+    await mkdtemp(join(tmpdir(), "ipab-reader-test-")),
+  );
   const cli = fileURLToPath(
     new URL("../../../apps/cli/dist/main.js", import.meta.url),
   );

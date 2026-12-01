@@ -101,8 +101,9 @@ build 的 Turbo 缓存键，
 运行时不读取仓库源码。`skills list/sync` 通过所选 Swarm 根 State Bundle 的
 skillPath 发现（旧 v2/v3/v4 使用 Meta），
 明确授权后调用固定官方 npx skills@1.9.1 全局安装；不执行 Skill 脚本。
-公开 Agent API 与 installer 要求 Node >=22.20.0，普通 CLI 命令仍支持最低
-22.15.0；测试使用可注入进程边界及隔离 HOME，不触碰开发者全局 Skills。
+公开 Agent API 与 installer 要求 Node >=22.20.0；经用户确认，所有代码包和
+生成模板的最低 Node 统一为 22.20.0。测试使用可注入进程边界及隔离 HOME，
+不触碰开发者全局 Skills。
 
 `pnpm build` 后执行 `pnpm test-package-smoke` 只做 npm 交付安装 smoke：
 从 `deliverable.yaml` 发现五个非 private 交付包，分别打包为 tarball，
@@ -167,7 +168,7 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
   不保留纯转发文件。根 scripts 只保留 link-cli 与项目 package-smoke 验证；
   成员中生成 CAR／AJV 等实际构建逻辑保留，使用标准 Node 子进程调用本地 tsc。
   此命令优先约定及与标准脚本接口的差异见项目指导。
-- 所有适用成员 minimum engines.node 保持 22.15.0；修改最低消费环境需明确决定。
+- 所有适用成员 minimum engines.node 保持 22.20.0；修改最低消费环境需明确决定。
 
 对单个成员执行依赖感知验证：
 
@@ -186,7 +187,7 @@ pnpm exec turbo run test --filter=<package-name>
 ### 日常快速验证
 
 所有 PR 和 main push 执行冻结安装与 `pnpm check-ci`，保留默认 Node、
-22.15.0、24.11.1 三个环境及全部格式、构建、严格类型、type-aware lint
+22.20.0、24.11.1 三个环境及全部格式、构建、严格类型、type-aware lint
 与包检查。`CI verification (v2)` 要求全部 job/matrix 成功，不是完整发布证据。
 本地 `pnpm check` 使用同一日常范围，不再运行 E2E 或完整覆盖率。
 
@@ -244,7 +245,7 @@ CLI 的 `test/onboarding.test.ts` 在收集时动态导入 variables-worker 的
 1. 先核对 dispatch 的准确 main SHA、checkout SHA 和 main ancestry。
    完整验证不重新实现日常 CI 证据门禁；两个 workflow 的最新执行结果
    在实际发布生命周期中由固定已发布的 publish-gate 统一检查。
-2. 冻结安装，在默认 Node、22.15.0、24.11.1 上执行真实
+2. 冻结安装，在默认 Node、22.20.0、24.11.1 上执行真实
    `pnpm check-release`：格式、构建、类型、lint、完整 test-coverage
    （不带 tag filter，所有测试及四项 90% 覆盖率门槛）、包检查，
    最后五包 tarball 安装、JS 入口加载和 CLI 版本 smoke。
@@ -289,6 +290,32 @@ Store 交付源码未变化，仍复用 rc.2。
 发布提交为 `22117dda782d740627b4c20fe7c4aed5d0a49704`，准确 SHA 的日常 CI
 和三环境完整验证均通过，再按 Bundle → Builder → Web App → CLI 顺序发布。
 四个包均使用 `rc` dist-tag。
+
+### rc.7 候选与兼容性收口
+
+候选版本为 CLI／Bundle／Builder `0.1.0-rc.7`、Web App `0.1.0-rc.4`、
+Store `0.1.0-rc.3`，private SDK 和 App 不新增 npm 交付项。
+用户已明确批准全部代码包最低 Node 统一提高至 22.20.0，以满足直接依赖
+`skills@1.9.1` 的安装约束；不关闭 engineStrict，不只提高 CI 而保留错误消费声明。
+生成模板和 cf-tools
+payload 同步该最低版本；开发 Node 仍由根 .node-version 指定。
+因此 Store 虽无交付源码行为变化，也因消费者最低环境变更准备新版本。
+内部依赖保持 workspace 语义，native pnpm 打包为候选准确版本；
+发布顺序为 Store → Bundle → Builder → Web App → CLI，逐包确认依赖可用。
+
+候选选择性补回冻结 rc.6 的 Windows ACL 优化、只读诊断／安装恢复和
+持久 pin 边界回归，以及真实集成夹具修复；保留新 Swarm／模板／Open App 行为。
+Skills mock 用例的 secureNew 仅保留真实路径类型校验，避免在事务行为测试中
+反复启动 PowerShell；真实 ACL 仍由 state-storage 集成回归检查，门槛不变。
+发布必须最终准确提交的日常 CI、三环境完整 Release validation 及汇总全部成功，
+不以本地或旧提交的通过替代；候选版本本身不表示已发布。
+
+本地收口验证已通过完整 `check-release`：CLI 40 个文件、
+702 passed／1 skipped，statements／branches／functions／lines 为
+94.23%／90.02%／95.69%／94.71%。新增 Skills ledger／指纹预算／确认竞态、
+安装器错误与进程退出清理测试，不调整四项 90% 门槛或测试 timeout。
+完整 workspace coverage、真实隔离 Kubo 旅程和五包 tarball 安装 smoke 均通过；
+该本地结果不替代最终提交的远端矩阵证据。
 
 ### rc.6 冻结发布记录
 

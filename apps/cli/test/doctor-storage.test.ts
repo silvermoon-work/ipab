@@ -269,32 +269,39 @@ describe("snapshot doctor state inspection", { tags: ["release-e2e"] }, () => {
       },
     };
   }
-  it("does not claim baseline cryptographic provenance without a vetted archive and does not create one during inspection", async () => {
-    await installation(KUBO_VERSION, Buffer.from("protected legacy bytes"));
-    const before = await snapshot();
-    const report = await doctorDevice(stateDir, env, options());
-    expect(report.checks.find((item) => item.id === "kubo")?.status).toBe(
-      "not-checked",
-    );
-    expect(
-      report.checks.find((item) => item.id === "kubo-update")?.status,
-    ).toBe("not-checked");
-    expect(processes.archiveMember).not.toHaveBeenCalled();
-    expect(await snapshot()).toEqual(before);
-    const network = vi
-      .fn<typeof fetch>()
-      .mockRejectedValue(new Error("unexpected download"));
-    vi.stubGlobal("fetch", network);
-    const repair = await doctorDevice(stateDir, env, {
-      ...options(),
-      fix: true,
+  describe("unverified baseline installation", () => {
+    beforeEach(async () => {
+      await installation(KUBO_VERSION, Buffer.from("protected legacy bytes"));
     });
-    expect(repair.ready).toBe(false);
-    expect(repair.repairs.every((item) => item.status === "skipped")).toBe(
-      true,
-    );
-    expect(network).not.toHaveBeenCalled();
-    expect(await snapshot()).toEqual(before);
+    it("does not claim baseline cryptographic provenance without a vetted archive and does not create one during inspection", async () => {
+      const before = await snapshot();
+      const report = await doctorDevice(stateDir, env, options());
+      expect(report.checks.find((item) => item.id === "kubo")?.status).toBe(
+        "not-checked",
+      );
+      expect(
+        report.checks.find((item) => item.id === "kubo-update")?.status,
+      ).toBe("not-checked");
+      expect(processes.archiveMember).not.toHaveBeenCalled();
+      expect(await snapshot()).toEqual(before);
+    });
+    it("does not download a verification archive when repairs are not authorized", async () => {
+      const before = await snapshot();
+      const network = vi
+        .fn<typeof fetch>()
+        .mockRejectedValue(new Error("unexpected download"));
+      vi.stubGlobal("fetch", network);
+      const repair = await doctorDevice(stateDir, env, {
+        ...options(),
+        fix: true,
+      });
+      expect(repair.ready).toBe(false);
+      expect(repair.repairs.every((item) => item.status === "skipped")).toBe(
+        true,
+      );
+      expect(network).not.toHaveBeenCalled();
+      expect(await snapshot()).toEqual(before);
+    });
   });
   it("revalidates newer provenance from existing trusted archive bytes in memory without downloads, filesystem extraction or lock writes", async () => {
     const binary = Buffer.from("verified official executable");
@@ -345,27 +352,32 @@ describe("snapshot doctor state inspection", { tags: ["release-e2e"] }, () => {
     );
     expect(await snapshot()).toEqual(before);
   });
-  it("reports an invalid existing provenance cache explicitly without replacing or redownloading it", async () => {
-    const installed = await installation(
-      "0.43.3",
-      Buffer.from("official executable"),
-      Buffer.from("official cached archive fixture"),
-    );
-    await writeFile(
-      join(stateDir, "kubo-cache", installed.release.filename),
-      "damaged cache",
-    );
-    const before = await snapshot();
-    const report = await doctorDevice(stateDir, env, {
-      ...options(),
-      release: installed.release,
+  describe("damaged provenance cache", () => {
+    let installed: Awaited<ReturnType<typeof installation>>;
+    beforeEach(async () => {
+      installed = await installation(
+        "0.43.3",
+        Buffer.from("official executable"),
+        Buffer.from("official cached archive fixture"),
+      );
+      await writeFile(
+        join(stateDir, "kubo-cache", installed.release.filename),
+        "damaged cache",
+      );
     });
-    expect(report.checks.find((item) => item.id === "kubo")?.message).toContain(
-      "cache checksum mismatch",
-    );
-    expect(report.ready).toBe(false);
-    expect(processes.archiveMember).not.toHaveBeenCalled();
-    expect(await snapshot()).toEqual(before);
+    it("reports an invalid existing provenance cache explicitly without replacing or redownloading it", async () => {
+      const before = await snapshot();
+      const report = await doctorDevice(stateDir, env, {
+        ...options(),
+        release: installed.release,
+      });
+      expect(
+        report.checks.find((item) => item.id === "kubo")?.message,
+      ).toContain("cache checksum mismatch");
+      expect(report.ready).toBe(false);
+      expect(processes.archiveMember).not.toHaveBeenCalled();
+      expect(await snapshot()).toEqual(before);
+    });
   });
   it("selects verified latest compatible for an ordinary missing install before attempting its download", async () => {
     processes.privateFixtureAcl = true;

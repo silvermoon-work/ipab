@@ -15,6 +15,10 @@ import { CID } from "multiformats/cid";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { State, type SwarmProjection } from "../src/state.js";
+import {
+  protectAccountOnly,
+  requireAccountOnlyMany,
+} from "@ipab/bundle/pointer/protected-files";
 
 const isWindows = process.platform === "win32";
 const sqlite = ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"];
@@ -92,6 +96,31 @@ describe(
     });
     afterEach(() => {
       rmSync(base, { recursive: true, force: true });
+    });
+    describe("credential ACLs", () => {
+      let file: string;
+      beforeEach(async () => {
+        mkdirSync(dir);
+        await protectAccountOnly(dir);
+        file = join(dir, "credential.json");
+        writeFileSync(file, "private", { mode: 0o600 });
+        await protectAccountOnly(file);
+      });
+      it("protects new credential paths and rejects a broadened ACL without repairing it", async () => {
+        await requireAccountOnlyMany([dir, file]);
+        privatePaths([dir], [file]);
+        if (isWindows)
+          acl(
+            [file],
+            `
+          $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),'Read','Allow'))
+          [IO.File]::SetAccessControl($path,$acl)
+        `,
+          );
+        else chmodSync(file, 0o644);
+        await expect(requireAccountOnlyMany([dir, file])).rejects.toThrow();
+        await expect(requireAccountOnlyMany([file])).rejects.toThrow();
+      });
     });
     const target = CID.parse(
       "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
@@ -312,9 +341,13 @@ describe(
       expect(readdirSync(dir)).toEqual([]);
     });
 
-    it.each([false, true])(
-      "reopens recognizable legacy storage without losing history or registrations (key=%s)",
-      (keySet) => {
+    describe.each([false, true])("legacy storage (key=%s)", (keySet) => {
+      let old: DatabaseSync;
+      let original: string | number;
+      const runtimePath = () => join(dir, "runtime");
+      const paths = () => sqlite.map((name) => join(dir, name));
+      const untouchedPath = () => join(dir, "logs", "untouched");
+      beforeEach(() => {
         const first = new State(dir);
         try {
           first.registerSwarm(url, "work");
@@ -329,11 +362,13 @@ describe(
         } finally {
           first.close();
         }
+      });
+      beforeEach(() => {
         // Model an rc.4 directory without the marker, with a live WAL reader/writer.
         unlinkSync(join(dir, ".ipab-state-v1"));
         const runtime = join(dir, "runtime");
         mkdirSync(runtime);
-        const old = new DatabaseSync(join(dir, "state.sqlite"));
+        old = new DatabaseSync(join(dir, "state.sqlite"));
         try {
           old.prepare("SELECT * FROM runs").all();
           const paths = sqlite.map((name) => join(dir, name));
@@ -341,7 +376,6 @@ describe(
             untouched = join(logs, "untouched");
           mkdirSync(logs);
           writeFileSync(untouched, "leave existing files alone");
-          let original: string | number;
           if (isWindows) {
             original = acl(
               [dir, runtime, ...paths, untouched],
@@ -360,40 +394,52 @@ describe(
             for (const path of paths) chmodSync(path, 0o664);
             original = lstatSync(untouched).mode;
           }
+        } catch (cause) {
+          old.close();
+          throw cause;
+        }
+      });
+      afterEach(() => {
+        old.close();
+      });
+      it("reopens recognizable legacy storage without losing history or registrations", () => {
+        const reopened = new State(dir);
+        try {
+          expect(reopened.swarms()).toEqual([{ cid: url, alias: "work" }]);
+          expect(
+            reopened.db
+              .prepare("SELECT value FROM runs WHERE id='old-run'")
+              .get()?.value,
+          ).toBe("history-sentinel");
+          expect(reopened.config()["pointers.apiKey"]).toBe(
+            keySet ? key : undefined,
+          );
+          privatePaths([dir, runtimePath()], paths(), {
+            path: untouchedPath(),
+            access: original,
+          });
+        } finally {
+          reopened.close();
+        }
+      });
+      if (keySet)
+        it("reads a saved key after unrelated SQLite file permissions change", () => {
           const reopened = new State(dir);
           try {
-            expect(reopened.swarms()).toEqual([{ cid: url, alias: "work" }]);
-            expect(
-              reopened.db
-                .prepare("SELECT value FROM runs WHERE id='old-run'")
-                .get()?.value,
-            ).toBe("history-sentinel");
-            expect(reopened.config()["pointers.apiKey"]).toBe(
-              keySet ? key : undefined,
-            );
-            privatePaths([dir, runtime], paths, {
-              path: untouched,
-              access: original,
-            });
-            if (keySet) {
-              if (isWindows)
-                acl(
-                  [paths[0]!],
-                  `
+            if (isWindows)
+              acl(
+                [paths()[0]!],
+                `
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),'Read','Allow'))
             [IO.File]::SetAccessControl($path,$acl)`,
-                );
-              else chmodSync(paths[0]!, 0o644);
-              expect(reopened.config()["pointers.apiKey"]).toBe(key);
-            }
+              );
+            else chmodSync(paths()[0]!, 0o644);
+            expect(reopened.config()["pointers.apiKey"]).toBe(key);
           } finally {
             reopened.close();
           }
-        } finally {
-          old.close();
-        }
-      },
-    );
+        });
+    });
 
     it("reopens initialized state without scanning backups or repairing existing permissions", () => {
       const first = new State(dir);

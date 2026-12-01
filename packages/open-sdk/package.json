@@ -6,7 +6,7 @@
   "description": "Optional local Web UI and official MCP interfaces for IPAB Open apps.",
   "license": "MIT",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "exports": {
     ".": {

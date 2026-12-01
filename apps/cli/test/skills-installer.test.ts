@@ -203,6 +203,136 @@ describe("Official Skills installer boundary", { tags: ["mock"] }, () => {
   );
 });
 
+describe("Skills installer failure cleanup", { tags: ["mock"] }, () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  it.each(["process", "stdout", "stderr"] as const)(
+    "preserves %s errors and releases signal listeners only after the child closes",
+    async (source) => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        exitCode: null,
+        signalCode: null,
+      });
+      const before = process.listenerCount("SIGINT");
+      mocks.spawn.mockReturnValue(
+        child as unknown as ChildProcess.ChildProcess,
+      );
+      const outcome = officialSkillsPort.install(
+        "local",
+        "hello",
+        "github-copilot",
+        {},
+      );
+      const check = expect(outcome).rejects.toThrow("installer channel broke");
+      await vi.waitFor(() => {
+        expect(mocks.spawn).toHaveBeenCalledOnce();
+      });
+      const emitter = source === "process" ? child : child[source];
+      emitter.emit("error", new Error("installer channel broke"));
+      expect(process.listenerCount("SIGINT")).toBe(before + 1);
+      child.emit("close", 1);
+      await check;
+      expect(process.listenerCount("SIGINT")).toBe(before);
+    },
+  );
+  it("reports a missing process exit code as failure and preserves stderr", async () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+    });
+    mocks.spawn.mockImplementation(() => {
+      setImmediate(() => {
+        child.stderr.emit("data", Buffer.from("installer failed"));
+        child.emit("close", null);
+      });
+      return child as unknown as ChildProcess.ChildProcess;
+    });
+    expect(
+      await officialSkillsPort.install("local", "hello", "github-copilot", {}),
+    ).toEqual({ code: 1, stdout: "", stderr: "installer failed" });
+  });
+  it.each([false, true])(
+    "surfaces descendant-termination failure unless the child already exited (%s)",
+    async (exited) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 424242,
+        exitCode: exited ? 1 : null,
+        signalCode: null,
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+      });
+      mocks.spawn.mockReturnValue(
+        child as unknown as ChildProcess.ChildProcess,
+      );
+      const failure = new Error("descendant termination failed");
+      mocks.terminate.mockRejectedValue(failure);
+      vi.spyOn(process, "kill").mockImplementation(() => {
+        throw Object.assign(failure, { code: exited ? "ESRCH" : "EPERM" });
+      });
+      const signals = vi.spyOn(process, "once");
+      const outcome = officialSkillsPort.install(
+        "local",
+        "hello",
+        "github-copilot",
+        {},
+      );
+      const checked = exited
+        ? expect(outcome).resolves.toMatchObject({ code: 130 })
+        : expect(outcome).rejects.toThrow("descendant termination failed");
+      await vi.waitFor(() => {
+        expect(mocks.spawn).toHaveBeenCalledOnce();
+      });
+      const handler = signals.mock.calls.find(
+        ([name]) => name === "SIGINT",
+      )?.[1];
+      if (!handler) throw new Error("Missing installer signal handler");
+      handler();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      child.emit("close", 1);
+      await checked;
+    },
+  );
+  it("does not hide unexpected npx filesystem errors", async () => {
+    if (process.platform !== "win32") return;
+    vi.mocked(lstat).mockRejectedValueOnce(
+      Object.assign(new Error("npx access denied"), { code: "EACCES" }),
+    );
+    await expect(
+      officialSkillsPort.install("local", "hello", "github-copilot", {}),
+    ).rejects.toThrow("npx access denied");
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+  it("normalizes non-Error stream failures and preserves their cause", async () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+    });
+    mocks.spawn.mockReturnValue(child as unknown as ChildProcess.ChildProcess);
+    const result = officialSkillsPort.install(
+      "local",
+      "hello",
+      "github-copilot",
+      {},
+    );
+    const checked = expect(result).rejects.toMatchObject({
+      message: "Skills installer failed.",
+      cause: "broken transport",
+    });
+    await vi.waitFor(() => {
+      expect(mocks.spawn).toHaveBeenCalledOnce();
+    });
+    child.stdout.emit("error", "broken transport");
+    child.emit("close", 1);
+    await checked;
+  });
+});
+
 describe(
   "Isolated official Skills installation",
   { tags: ["release-e2e"] },

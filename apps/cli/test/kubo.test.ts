@@ -34,7 +34,14 @@ import {
   officialDownloadUrl,
   releaseDigests,
 } from "../src/kubo-release.js";
-import { setupFailure } from "../src/kubo-install.js";
+import {
+  setupFailure,
+  digest as fileDigest,
+  inspectKubo,
+  recoverableInstallation,
+  runningManagedNodes,
+  verifyExistingKuboArchive,
+} from "../src/kubo-install.js";
 import {
   checkCachedNode,
   kuboBinary,
@@ -46,6 +53,7 @@ import {
   stopNode,
   KUBO_VERSION,
   type KuboNode,
+  nodeRecord,
 } from "../src/kubo.js";
 
 const ports = vi.hoisted(() => ({
@@ -54,7 +62,7 @@ const ports = vi.hoisted(() => ({
       file: string,
       args: readonly string[],
       options?: unknown,
-    ) => Promise<{ stdout: string; stderr: string }>
+    ) => Promise<{ stdout: string | Buffer; stderr: string }>
   >(),
   fetch: vi.fn<typeof fetch>(),
   spawn: vi.fn(),
@@ -65,6 +73,7 @@ const ports = vi.hoisted(() => ({
   platform: "win32",
   architecture: "x64",
   alive: false,
+  killError: "",
   started: false,
   spawnError: false,
   portMode: "normal",
@@ -209,6 +218,10 @@ describe(
             if (property === "arch") return ports.architecture;
             if (property === "kill")
               return () => {
+                if (ports.killError)
+                  throw Object.assign(new Error(ports.killError), {
+                    code: ports.killError,
+                  });
                 if (!ports.alive)
                   throw Object.assign(new Error("not running"), {
                     code: "ESRCH",
@@ -297,6 +310,7 @@ describe(
         if (url.includes("/shutdown")) {
           ports.started = false;
           ports.alive = false;
+          ports.killError = "";
           return Promise.resolve(Response.json({}));
         }
         if (url.includes("/swarm/connect"))
@@ -374,6 +388,407 @@ describe(
       );
       return binary;
     }
+    it("rejects invalid protected node fields instead of adopting ambiguous process or port bindings", () => {
+      const base = {
+        scope,
+        peerId: peerId(key.publicRaw),
+        api: 51001,
+        gateway: 51002,
+        swarm: 51003,
+        auth: "a".repeat(43),
+      };
+      expect(
+        nodeRecord({ ...base, pid: 1, epoch: 1, listen: "loopback" }, scope),
+      ).toEqual({ ...base, pid: 1, epoch: 1, listen: "loopback" });
+      expect(nodeRecord({ ...base, listen: "lan" }, scope).listen).toBe("lan");
+      for (const changes of [
+        { extra: true },
+        { scope: "wrong" },
+        { peerId: 1 },
+        { peerId: "invalid" },
+        { api: "51001" },
+        { gateway: "51002" },
+        { swarm: "51003" },
+        { api: 0 },
+        { gateway: 65536 },
+        { swarm: 1.5 },
+        { gateway: 51001 },
+        { auth: 1 },
+        { auth: "invalid" },
+        { pid: "1" },
+        { pid: 0 },
+        { pid: 1.5 },
+        { epoch: "1" },
+        { epoch: 0 },
+        { epoch: 1.5 },
+        { listen: "public" },
+      ])
+        expect(() => nodeRecord({ ...base, ...changes }, scope)).toThrow(
+          "managed-node record",
+        );
+    });
+    it("inspects interrupted installation receipts without adopting missing or inconsistent programs", async () => {
+      const directory = join(root, "kubo-bin");
+      const stageName = "install-11111111-2222-3333-4444-555555555555";
+      const stage = join(directory, stageName);
+      const journal = join(directory, "installing.json");
+      expect(await recoverableInstallation(root)).toBe(false);
+      await writeFile(journal, JSON.stringify({ stage: "../outside" }));
+      expect(await recoverableInstallation(root)).toBe(false);
+      await mkdir(stage);
+      await writeFile(journal, JSON.stringify({ stage: stageName }));
+      const original = JSON.parse(
+        await readFile(join(directory, "installation.json"), "utf8"),
+      ) as unknown;
+      expect(await recoverableInstallation(root)).toBe(true);
+      await writeFile(join(stage, "original"), await readFile(executable));
+      await writeFile(join(stage, "original.json"), JSON.stringify(original));
+      expect(await recoverableInstallation(root)).toBe(true);
+      await rm(join(directory, "installation.json"));
+      expect(await recoverableInstallation(root)).toBe(false);
+      await rm(join(stage, "original.json"));
+      expect(await recoverableInstallation(root)).toBe(false);
+      await writeFile(
+        join(stage, "installation.json"),
+        JSON.stringify(original),
+      );
+      expect(await recoverableInstallation(root)).toBe(true);
+      await rm(executable);
+      expect(await recoverableInstallation(root)).toBe(true);
+      await rm(directory, { recursive: true });
+      expect(await recoverableInstallation(root)).toBe(false);
+    });
+    it("treats live, uncertain and locked managed nodes as upgrade blockers, but not dead recorded processes", async () => {
+      expect(await runningManagedNodes(root)).toBe(false);
+      const directory = join(root, "swarm-nodes", scope);
+      await mkdir(join(directory, "repo"), { recursive: true });
+      const file = join(directory, "node.json");
+      for (const pid of [0, -1, 1.5, "1", null]) {
+        await writeFile(file, JSON.stringify({ pid }));
+        await expect(runningManagedNodes(root)).rejects.toThrow(
+          "process record",
+        );
+      }
+      await writeFile(file, JSON.stringify({ pid: 10001 }));
+      expect(await runningManagedNodes(root)).toBe(false);
+      ports.alive = true;
+      expect(await runningManagedNodes(root)).toBe(true);
+      ports.alive = false;
+      ports.killError = "EPERM";
+      expect(await runningManagedNodes(root)).toBe(true);
+      ports.killError = "";
+      await writeFile(file, "{}");
+      expect(await runningManagedNodes(root)).toBe(false);
+      await writeFile(join(directory, "repo", "repo.lock"), "locked");
+      expect(await runningManagedNodes(root)).toBe(true);
+    });
+    it("refuses non-files and oversized inputs before hashing or adopting an installation", async () => {
+      await expect(fileDigest(join(root, "kubo-bin"), 100)).rejects.toThrow(
+        "regular file",
+      );
+      await expect(fileDigest(executable, 1)).rejects.toThrow("exceeds limit");
+      const directory = join(root, "kubo-bin");
+      await rm(join(directory, "installation.json"));
+      await expect(inspectKubo(root)).rejects.toThrow("Unrecorded");
+      await rm(executable);
+      expect(await inspectKubo(root)).toBeUndefined();
+      await writeFile(join(directory, "operation.sqlite"), "");
+      expect(await inspectKubo(root)).toBeUndefined();
+      await writeFile(join(directory, "installing.json"), "{}");
+      await expect(inspectKubo(root)).rejects.toThrow("interrupted");
+    });
+    it("requires official same-version verification metadata before acquiring a lock or downloading", async () => {
+      const source = baselineRelease();
+      const variants = [
+        { ...source, version: "0.44.0" },
+        { ...source, filename: "other.zip" },
+        { ...source, url: "https://untrusted.example/program.zip" },
+        { ...source, digest: "invalid" },
+        { ...source, size: 0 },
+        { ...source, size: 1.5 },
+        { ...source, size: 151 * 1024 * 1024 },
+        { ...source, digest: "a".repeat(64) },
+        {
+          version: "0.43.3",
+          filename: assetName("0.43.3"),
+          url: officialDownloadUrl("0.43.3", assetName("0.43.3")),
+          digest: source.digest,
+        },
+      ];
+      for (const variant of variants) {
+        await expect(
+          verifyExistingKuboArchive(root, variant),
+        ).rejects.toMatchObject({
+          code: "KUBO_SETUP_FAILED",
+          phase: "same-version archive verification",
+        });
+      }
+      expect(ports.fetch).not.toHaveBeenCalled();
+      expect(await readdir(join(root, "kubo-bin"))).not.toContain(
+        "operation.sqlite",
+      );
+    });
+    it("verifies receipt provenance against the official archive member without executing an installed binary", async () => {
+      const directory = join(root, "kubo-bin");
+      const receipt = join(directory, "installation.json");
+      const saved = JSON.parse(await readFile(receipt, "utf8")) as {
+        version: string;
+        hash: string;
+      };
+      await writeFile(
+        receipt,
+        JSON.stringify({ ...saved, archiveDigest: "a".repeat(64) }),
+      );
+      await expect(inspectKubo(root)).rejects.toThrow("conflicts");
+      await writeFile(receipt, JSON.stringify(saved));
+      const cache = join(root, "kubo-cache");
+      await mkdir(cache);
+      await writeFile(
+        join(cache, assetName(KUBO_VERSION)),
+        Buffer.from(`archive:${assetName(KUBO_VERSION)}`),
+      );
+      const run = ports.run.getMockImplementation()!;
+      for (const [member, error] of [
+        [Buffer.alloc(0), "nonempty"],
+        [Buffer.from("different executable"), "does not match"],
+      ] as const) {
+        ports.run.mockImplementation((file, args, options) =>
+          file === "tar" && args[0] === "-xOf"
+            ? Promise.resolve({ stdout: member, stderr: "" })
+            : run(file, args, options),
+        );
+        await expect(inspectKubo(root)).rejects.toThrow(error);
+      }
+      const member = await readFile(executable);
+      ports.run.mockImplementation((file, args, options) =>
+        file === "tar" && args[0] === "-xOf"
+          ? Promise.resolve({ stdout: member, stderr: "" })
+          : run(file, args, options),
+      );
+      expect(await inspectKubo(root)).toMatchObject({ provenance: true });
+      expect(ports.run.mock.calls.every(([file]) => file === "tar")).toBe(true);
+      const controller = new AbortController();
+      controller.abort(new Error("cancel provenance inspection"));
+      await expect(
+        inspectKubo(root, undefined, controller.signal),
+      ).rejects.toThrow("cancel provenance");
+    });
+    it("validates a changed installation as well as its original backup when diagnosing recovery", async () => {
+      const directory = join(root, "kubo-bin");
+      const stageName = "install-11111111-2222-3333-4444-555555555555";
+      const stage = join(directory, stageName);
+      await writeFile(
+        join(directory, "installing.json"),
+        JSON.stringify({ stage: 1 }),
+      );
+      expect(await recoverableInstallation(root)).toBe(false);
+      await mkdir(stage);
+      await writeFile(
+        join(directory, "installing.json"),
+        JSON.stringify({ stage: stageName }),
+      );
+      const receipt = join(directory, "installation.json");
+      const original = JSON.parse(await readFile(receipt, "utf8")) as {
+        version: string;
+        hash: string;
+      };
+      await writeFile(join(stage, "original"), await readFile(executable));
+      await writeFile(join(stage, "original.json"), JSON.stringify(original));
+      await writeFile(executable, "verified replacement");
+      await writeFile(
+        receipt,
+        JSON.stringify({
+          ...original,
+          hash: digest(Buffer.from("verified replacement")),
+        }),
+      );
+      expect(await recoverableInstallation(root)).toBe(true);
+      await writeFile(
+        receipt,
+        JSON.stringify({
+          ...original,
+          version: "0.43.3",
+          hash: digest(Buffer.from("verified replacement")),
+        }),
+      );
+      expect(await recoverableInstallation(root)).toBe(true);
+      await writeFile(executable, "corrupt replacement");
+      await expect(recoverableInstallation(root)).rejects.toThrow(
+        "integrity mismatch",
+      );
+      expect(await readFile(join(stage, "original"), "utf8")).toBe(
+        "verified executable",
+      );
+    });
+    it.each([
+      "http",
+      "empty",
+      "size",
+      "journal-null",
+      "journal-extra",
+      "journal-stage",
+      "journal-path",
+      "recover-stage",
+      "recover-absent",
+    ] as const)(
+      "retains installed bytes when same-version archive verification encounters %s",
+      async (scenario) => {
+        const before = await readFile(executable);
+        const source = baselineRelease();
+        const cache = join(root, "kubo-cache");
+        await mkdir(cache);
+        const journal = join(cache, "verification.json");
+        const stageName = "verify-11111111-2222-3333-4444-555555555555";
+        const values: Record<string, unknown> = {
+          "journal-null": null,
+          "journal-extra": { stage: stageName, extra: true },
+          "journal-stage": { stage: 1 },
+          "journal-path": { stage: "../outside" },
+          "recover-stage": { stage: stageName },
+          "recover-absent": { stage: stageName },
+        };
+        if (scenario in values)
+          await writeFile(journal, JSON.stringify(values[scenario]));
+        if (scenario === "recover-stage") {
+          await mkdir(join(cache, stageName));
+          await writeFile(join(cache, stageName, "temporary"), "incomplete");
+        }
+        await mkdir(join(cache, "preserve-untracked"));
+        ports.fetch.mockResolvedValue(
+          scenario === "http"
+            ? new Response("denied", { status: 403 })
+            : scenario === "empty"
+              ? new Response(null, { status: 204 })
+              : new Response(
+                  scenario === "size"
+                    ? Buffer.from("short")
+                    : Buffer.from(`archive:${source.filename}`),
+                ),
+        );
+        if (scenario.startsWith("recover")) {
+          const run = ports.run.getMockImplementation()!;
+          ports.run.mockImplementation((file, args, options) =>
+            file === "tar" && args[0] === "-xOf"
+              ? Promise.resolve({ stdout: before, stderr: "" })
+              : run(file, args, options),
+          );
+          expect(await verifyExistingKuboArchive(root, source)).toBe(
+            executable,
+          );
+          expect(await inspectKubo(root)).toMatchObject({ provenance: true });
+          expect(await readdir(cache)).not.toContain(stageName);
+          expect(await readdir(cache)).not.toContain("verification.json");
+        } else {
+          await expect(
+            verifyExistingKuboArchive(root, source),
+          ).rejects.toMatchObject({ code: "KUBO_SETUP_FAILED" });
+          expect(await readdir(cache)).not.toContain(source.filename);
+        }
+        expect(await readdir(cache)).toContain("preserve-untracked");
+        expect(await readFile(executable)).toEqual(before);
+      },
+    );
+    it.each([
+      "original",
+      "candidate",
+      "missing-receipt",
+      "pending",
+      "unrecorded",
+      "null",
+      "no-stage",
+      "invalid-stage",
+    ] as const)(
+      "recovers only verified bytes from an interrupted installation with %s state",
+      async (scenario) => {
+        const directory = join(root, "kubo-bin");
+        const receipt = join(directory, "installation.json");
+        const stageName = "install-11111111-2222-3333-4444-555555555555";
+        const stage = join(directory, stageName);
+        const original = JSON.parse(await readFile(receipt, "utf8")) as {
+          version: string;
+          hash: string;
+        };
+        const bytes = await readFile(executable);
+        await mkdir(stage);
+        const intent =
+          scenario === "null"
+            ? null
+            : scenario === "no-stage"
+              ? {}
+              : scenario === "invalid-stage"
+                ? { stage: 1 }
+                : { stage: stageName };
+        await writeFile(
+          join(directory, "installing.json"),
+          JSON.stringify(intent),
+        );
+        if (["original", "candidate", "missing-receipt"].includes(scenario)) {
+          await writeFile(join(stage, "original"), bytes);
+          await writeFile(
+            join(stage, "original.json"),
+            JSON.stringify(original),
+          );
+          if (scenario === "candidate") {
+            const replacement = Buffer.from("verified replacement");
+            await writeFile(executable, replacement);
+            await writeFile(
+              receipt,
+              JSON.stringify({ ...original, hash: digest(replacement) }),
+            );
+          } else if (scenario === "missing-receipt") await rm(receipt);
+          else await writeFile(executable, "partially switched executable");
+        } else if (["pending", "unrecorded"].includes(scenario)) {
+          await rm(receipt);
+          if (scenario === "pending")
+            await writeFile(
+              join(stage, "installation.json"),
+              JSON.stringify(original),
+            );
+        }
+        if (["original", "candidate", "pending"].includes(scenario)) {
+          expect(await kuboBinary(root)).toBe(executable);
+          expect(await readFile(executable)).toEqual(
+            scenario === "candidate"
+              ? Buffer.from("verified replacement")
+              : bytes,
+          );
+          expect(await readdir(directory)).not.toContain("installing.json");
+          expect(await readdir(directory)).not.toContain(stageName);
+          expect(await inspectKubo(root)).toMatchObject({
+            version: KUBO_VERSION,
+          });
+        } else {
+          await expect(kuboBinary(root)).rejects.toMatchObject({
+            code: "KUBO_SETUP_FAILED",
+            phase: "installation",
+          });
+          expect(await readdir(directory)).toContain("installing.json");
+          expect(await readFile(executable)).toEqual(bytes);
+        }
+        expect(ports.fetch).not.toHaveBeenCalled();
+        expect(ports.run).not.toHaveBeenCalled();
+      },
+    );
+    it("does not verify a stale authorization against a changed or removed installed version", async () => {
+      const source = baselineRelease();
+      const receipt = join(root, "kubo-bin", "installation.json");
+      const saved = JSON.parse(await readFile(receipt, "utf8")) as {
+        hash: string;
+      };
+      await writeFile(receipt, JSON.stringify({ ...saved, version: "0.43.3" }));
+      await expect(verifyExistingKuboArchive(root, source)).rejects.toThrow(
+        "changed since authorization",
+      );
+      await rm(receipt);
+      await rm(executable);
+      expect(await readdir(join(root, "kubo-bin"))).toEqual([
+        "operation.sqlite",
+      ]);
+      await expect(verifyExistingKuboArchive(root, source)).rejects.toThrow(
+        "changed since authorization",
+      );
+      expect(ports.fetch).not.toHaveBeenCalled();
+    });
     async function fresh() {
       await rm(join(root, "kubo-bin"), { recursive: true, force: true });
     }

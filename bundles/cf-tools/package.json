@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Self-installing local and deployment Apps for Worker Bundles.",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.20.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

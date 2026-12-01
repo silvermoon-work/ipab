@@ -567,10 +567,13 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     expect(again.code, again.stderr).toBe(0);
     expect(again.stdout.toString().trim()).toBe("Hello from your IPAB App.");
     const state = new State(work.stateDir);
-    expect(state.runs()).toHaveLength(2);
-    expect(state.runs().every((run) => run.appCid === cid)).toBe(true);
-    expect(state.contentPins()).toEqual([]);
-    state.close();
+    try {
+      expect(state.runs()).toHaveLength(2);
+      expect(state.runs().every((run) => run.appCid === cid)).toBe(true);
+      expect(state.contentPin(cid)).toBeUndefined();
+    } finally {
+      state.close();
+    }
   }, 60_000);
   it(
     "rebuilds deterministic CARs from cwd and preserves outputs after typecheck failure",

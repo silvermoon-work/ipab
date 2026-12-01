@@ -31,7 +31,8 @@ skills list/sync 单域选择（--swarm > 保存默认值，无 --all），同�
 Meta.skillPath 下扁平、准确 Skill 类型、根 SKILL.md；frontmatter name 作为
 安装身份，重复身份错误。官方 skills@1.9.1 公开 API 检测 Agents／目录，
 通过精确版本 npx 全局 --copy 安装，重复 --agent，缺省检测全局支持目标。
-Skills 独立要求 Node >=22.20，不抬高普通 CLI 最低版本。确认前展示来源、
+经用户确认，所有代码包及生成模板最低 Node 统一为 >=22.20.0，
+包括普通 CLI 与 Skills；CI 和完整发布矩阵同时验证该最低版本。确认前展示来源、
 准确 CID、文件变更、目标及 installer 版本；dry-run 不调用 npx，
 --yes 只跳过确认，不绕过冲突保护。HOME 级受保护 ledger 跨 state-dir 归属、
 指纹及 pending 恢复；保护 canonical/Agent 目录、symlink/junction、
@@ -334,7 +335,7 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   不提交个人域名、线上实例地址或 `.dev.vars`／`.keys` 私钥材料。
 - 只在实际交付成员声明 `lint-package: publint --strict`，根通过 Turbo 调用。
 - 不复制参考工程的业务包、历史生命周期记录、发布授权或个人配置。
-- 新成员 minimum engines.node 为 22.15.0，所有适用成员保持同一 minimum；
+- 新成员 minimum engines.node 为 22.20.0，所有适用成员保持同一 minimum；
   不自动提高消费者最低环境。
 - 迁入包保留原 MIT LICENSE、CID／协议与存储协调标识。private workspace
   使用统一的开发最低环境，旧发布包的消费者最低环境不变。

@@ -1083,8 +1083,8 @@ daemon 没有 `--swarm` 时管理全部已登记 Swarm，不使用保存的默�
 Variables 失败保留仍获批准成员的本地候选，明确报告错误，不修改远端成员资料。
 Ctrl-C／TERM 取消并排空操作、释放锁，但不停止 Kubo；可自行配置 supervisor。
 
-`swarm members` 与 `swarm status` 默认只读受保护检查缓存与既有 daemon 观测，
-无缓存明确要求 `--refresh`；从不访问 HOME 身份、隐式联网或启动节点。
+`swarm members` 与 `swarm status` 默认优先读取受保护检查缓存与既有 daemon 观测，
+无缓存自动拉取公开 Variables；从不访问 HOME 身份或启动节点。
 两者的 `--refresh` 重新验证公开 Config／Scope／Member／Profile／HEAD，
 复核成员绑定后才原子保存完整检查快照；失败非零并保留旧缓存。
 `--no-refresh` 显式选择默认缓存行为，`--local` 为弃用的 no-op。
@@ -1107,7 +1107,7 @@ State 内容不下载／验证，明确为 unavailable；获取内容使用 `get
 templates／skills／pin）；旧 `--force`／`--no-force`
 保留兼容，正反混用同样互斥。
 `swarm.forceRefresh`／`IPAB_SWARM_FORCE_REFRESH` 不改名，仍作用于其他命令；
-members/status 忽略其默认刷新要求，只有显式选项刷新。
+members/status 忽略其默认刷新要求，缓存缺失或显式要求时拉取。
 其他命令原 TTL、缓存 miss／过期获取策略不变；exec 的选项必须在 APP 前，
 APP 后所有参数（包括新旧刷新拼写）都原样交给 App。
 

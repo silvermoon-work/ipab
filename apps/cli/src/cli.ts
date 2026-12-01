@@ -450,7 +450,7 @@ const commandHelp: Record<
   "swarm members": {
     summary: "List every public member, including the Owner",
     options: [
-      "--refresh / --no-refresh  Fetch public Variables now / use only the saved inspection.",
+      "--refresh / --no-refresh  Fetch public Variables now / reuse the saved inspection, fetching if missing.",
       "--local  Deprecated no-op; local daemon observations are always included.",
     ],
     examples: [
@@ -458,14 +458,14 @@ const commandHelp: Record<
       "ipab --json swarm members --refresh",
     ],
     notes: [
-      "Default: cache only, including Pivot declarations and existing daemon observations. Missing cache requires --refresh; no HOME identity access, node activation or probes.",
+      "Default: reuse the inspection cache, fetching public Variables if missing. Includes Pivot declarations and existing daemon observations; no HOME identity access, node activation or probes.",
       "PIVOT: - for ordinary members; selected, cooldown, unknown, self or candidate for declared Pivots. Selected means applied configuration, not connectivity.",
     ],
   },
   "swarm status": {
     summary: "Inspect cached Swarm directory, HEAD and local networking",
     options: [
-      "--refresh / --no-refresh  Fetch public Variables now / use only the saved inspection.",
+      "--refresh / --no-refresh  Fetch public Variables now / reuse the saved inspection, fetching if missing.",
       "--local  Deprecated no-op; never activates a node.",
     ],
     examples: [
@@ -474,7 +474,7 @@ const commandHelp: Record<
       "ipab --swarm work swarm status --refresh",
     ],
     notes: [
-      "Default: cache only. Missing cache requires --refresh. Refresh verifies Config, Scope, members, Profiles and HEAD, not connectivity or State content.",
+      "Default: reuse the inspection cache, fetching public Variables if missing. Refresh verifies Config, Scope, members, Profiles and HEAD, not connectivity or State content.",
       "Always shows daemon freshness, Pivot selection, probes/cooldown and separately timestamped daemon connection snapshots. Never contacts Kubo, initializes HOME identity, changes remote profiles or activates a node.",
       "State content is explicitly unavailable in inspection; use get ipab:/// to obtain the State Bundle.",
       "Local connectivity is not global availability; a relay connection does not guarantee content transfer.",

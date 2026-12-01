@@ -29,7 +29,8 @@ Builder 随 Bundle 依赖更新，CAR 构建语义不变。新增内容包括：
 - 根 `ipab:///` 引用读取／打开／跟随 pin 当前 State；
   新建 Swarm 模板前缀为 `ipab/templates`，不改写既有 State 或 Names。
 - 本机 `swarm set/list/remove/use` 别名管理与成员授权分离，以及普通列表列对齐。
-- members/status 默认只读检查缓存；`--refresh` 刷新公开 Variables，
+- members/status 默认优先读检查缓存，缺失时自动拉取；`--refresh`
+  强制刷新公开 Variables，
   不激活节点。Store 包含事务式保留更新、已有 block 写入优化及配置入口懒加载。
 
 **组网升级须协调全部成员客户端。** rc.7 及更旧客户端拒绝新增的 Profile `pivot`
@@ -209,8 +210,8 @@ ipab get ipab:///apps/hello
 重试相同修改或正常激活失败的成员资格即可同步。以后创建／加入的 Swarm
 也使用这份资料，`swarm create --name` 仍只设置组织名。旧资料仅在各 Swarm
 的字段一致时沿用，冲突字段须显式选择，不自动挑选某个 Swarm。
-`swarm members` 和 `swarm status` 默认只读带时间戳和新鲜度的本机检查缓存，
-不联网、不读取或初始化 HOME 身份、不启动节点。没有缓存时明确要求 `--refresh`。
+`swarm members` 和 `swarm status` 默认优先读取带时间戳和新鲜度的本机检查缓存，
+已有缓存时不联网；没有缓存时自动拉取公开 Variables。不读取或初始化 HOME 身份、不启动节点。
 刷新公开 Config／Scope／Member／Profile／HEAD Variables 后才原子保存完整快照；
 失败返回非零并保留上次成功缓存。刷新 Variables 不代表新探测或新连接观测。
 `swarm members` 列出包括 Owner 的所有成员及完整公钥；唯一 PIVOT 列显示
@@ -242,7 +243,7 @@ Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员
 的该参数必须
 放在 App 引用之前，App 引用之后的参数仍全部透传。
 `--no-refresh` 覆盖既有 `swarm.forceRefresh`／`IPAB_SWARM_FORCE_REFRESH` 设置；
-旧 `--force`／`--no-force` 保留兼容。除 members/status 始终默认纯缓存外，
+旧 `--force`／`--no-force` 保留兼容。members/status 默认缓存优先、缺失时拉取；
 其他命令的 TTL、缺失时获取和自动刷新策略不变。
 `search` 默认只按名称关键字检索当前 Swarm，显式 `--swarm` 可选择其他域，
 `--all` 才检索所有已登记 Swarm；未选择当前域时明确报错，不自动扩大范围。

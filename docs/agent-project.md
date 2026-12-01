@@ -2,9 +2,9 @@
 
 ## Scope
 
-2026-12-01 检查命令约定：`swarm members/status` 默认仅用受保护的公开检查缓存
-及安全绑定的 daemon 观测；无缓存明确要求
-`--refresh`，绝不隐式联网或读 HOME 身份。
+2026-12-01 检查命令约定：`swarm members/status` 默认优先使用受保护的公开检查缓存
+及安全绑定的 daemon 观测；无缓存自动拉取公开 Variables 并保存完整快照，
+已有过期缓存仍复用，损坏缓存明确报错；不读 HOME 身份。
 `--refresh`
 重新验证 Config／Scope／Member／Profile／HEAD，完整成功后原子替换缓存，
 失败保留旧快照并返回非零；不激活节点、不写 Profile、不协调拓扑或拨号。
@@ -14,8 +14,8 @@ daemon 在既有周期中鉴权采样自己的连接并持久化时间戳，检�
 是弃用的 no-op。
 刷新选项规范名为 `--refresh/--no-refresh`，旧 `--force/--no-force` 兼容别名；
 配置／环境变量 `swarm.forceRefresh`／`IPAB_SWARM_FORCE_REFRESH` 不改名，
-但不改变这两个检查命令的纯缓存默认。其他命令原 TTL／缓存策略及 exec opaque
-tail 不变。
+但不改变这两个检查命令的缓存优先、缺失时拉取默认。其他命令原 TTL／缓存策略及 exec
+opaque tail 不变。
 
 本机 Swarm 命名使用 `swarm set ALIAS CONFIG_URL [--yes]`，纯本机、
 不检查身份或成员审批。相同映射幂等，每 URL 保留一个 alias；重定向已有 alias

@@ -646,8 +646,13 @@ async function inspection(context: SwarmContext, url: string, refresh = false) {
   canonicalSwarmUrl(url);
   const parent = join(context.stateDir, "swarm-inspections");
   const name = `${createHash("sha256").update(url).digest("hex")}.json`;
+  const saved = refresh
+    ? undefined
+    : await readPrivate<unknown>(parent, name, [
+        { path: parent, directory: true },
+      ]);
   let snapshot: InspectionSnapshot;
-  if (refresh) {
+  if (saved === undefined) {
     snapshot = await withPrivateLock(
       await privateDirectory(context.stateDir, "swarm-inspections"),
       async () => {
@@ -694,20 +699,13 @@ async function inspection(context: SwarmContext, url: string, refresh = false) {
       },
     );
   } else {
-    const saved = await readPrivate<unknown>(parent, name, [
-      { path: parent, directory: true },
-    ]);
-    if (saved === undefined)
-      throw new HostError(
-        "No cached Swarm inspection. Run ipab --swarm CONFIG_URL_OR_ALIAS swarm members --refresh (or swarm status --refresh).",
-      );
     snapshot = parseInspection(saved, url);
   }
   const age = Date.now() - snapshot.updatedAt;
   return {
     ...snapshot,
     cache: {
-      source: refresh ? ("network" as const) : ("cache" as const),
+      source: saved === undefined ? ("network" as const) : ("cache" as const),
       updatedAt: new Date(snapshot.updatedAt).toISOString(),
       freshness:
         age >= 0 && age < (context.cacheTtl ?? 300) * 1000

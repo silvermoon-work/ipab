@@ -2515,8 +2515,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const starts = ports.start.mock.calls.length;
     const anonymous = { ...owner, env: { HOME: join(root, "no-account") } };
     delete anonymous.identity;
-    await expect(swarmMembers(anonymous, url)).rejects.toThrow("--refresh");
-    const listed = await swarmMembers(anonymous, url, true);
+    const listed = await swarmMembers(anonymous, url);
+    expect(listed.cache.source).toBe("network");
     expect(listed.members).toMatchObject([
       {
         publicKey: ports.identities.get("owner")!.publicKey,
@@ -2589,6 +2589,43 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect((await swarmMembers(anonymous, url)).members).toHaveLength(1);
     expect(identityRead).not.toHaveBeenCalled();
   });
+  it.each([
+    ["members", swarmMembers],
+    ["status", inspectSwarmStatus],
+  ] as const)(
+    "fetches and persists a missing %s inspection and surfaces fetch failures",
+    async (_command, inspect) => {
+      const anonymous = { ...owner, env: { HOME: join(root, "no-account") } };
+      delete anonymous.identity;
+      const identityRead = vi.spyOn(
+        await import("../src/identity.js"),
+        "accountIdentity",
+      );
+      const starts = ports.start.mock.calls.length;
+      fail = () => new Error("Inspection unavailable");
+      await expect(inspect(anonymous, url)).rejects.toThrow(
+        "transport failure",
+      );
+      fail = undefined;
+      const fetched = await inspect(anonymous, url);
+      expect(fetched.cache).toMatchObject({
+        source: "network",
+        freshness: "current",
+      });
+      fail = () => new Error("Cached inspection must not fetch");
+      expect((await inspect(anonymous, url, false)).cache).toEqual({
+        ...fetched.cache,
+        source: "cache",
+      });
+      expect(ports.start.mock.calls.length).toBe(starts);
+      expect(ports.probe).not.toHaveBeenCalled();
+      expect(ports.connections).not.toHaveBeenCalled();
+      expect(identityRead).not.toHaveBeenCalled();
+      await expect(lstat(join(root, "no-account"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    },
+  );
   it("merges read-only local Pivot state with the public declaration and keeps connection observations separate", async () => {
     await joined();
     const organization = config().value as unknown as Organization;

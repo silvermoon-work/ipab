@@ -232,12 +232,12 @@ reuse. `swarm.forceRefresh` defaults to false. Their environment overrides are
 extend cache lifetime or fall back to stale data. Malformed cache data fails
 explicitly and can be replaced with `--refresh`. Compatibility aliases
 `--force`/`--no-force` and the existing configuration/environment names remain.
-The separate inspection cache for `swarm members/status` is always cache-only by
-default, regardless of `swarm.forceRefresh`; missing inspection cache requires
-an explicit `--refresh`. These commands never activate nodes, probe peers, query
-Kubo or write remote Profiles. Status reports State content unavailable rather
-than fetching it; networking comes from timestamped, bound daemon observations.
-`--local` is a deprecated no-op. See
+The separate inspection cache for `swarm members/status` is cache-first by
+default, regardless of `swarm.forceRefresh`; missing inspection cache is fetched
+automatically, while `--refresh` forces a fetch. These commands never activate
+nodes, probe peers, query Kubo or write remote Profiles. Status reports State
+content unavailable rather than fetching it; networking comes from timestamped,
+bound daemon observations. `--local` is a deprecated no-op. See
 [networking](swarm-networking.md#local-pivot-visibility). Creation/join populate
 the content HEAD cache; a named publication invalidates it before attempting the
 remote write, including unknown write outcomes. Publication CAS baselines and

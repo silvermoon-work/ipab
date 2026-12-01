@@ -23,13 +23,21 @@ runtime
 开发 Node 固定为官方当前稳定 LTS 26.14.0，消费者最低版本仍为 22.20.0。
 发布顺序为 Store → Bundle → Builder → CLI；冻结提交后须取得该准确 main SHA 的
 日常 CI、三环境完整 Release validation 及各聚合检查成功，不能复用 rc.7 证据。
-目前本机曾遇到 Store／Windows SQLite 集成测试的原 5 秒时限失败，
-完整门禁未通过，不能将定向重跑、局部覆盖率或真实设备试验视为替代证据。
+Store 候选已通过本机全部 46 项测试及四项 90% 覆盖率门槛；
+不能将定向重跑、局部覆盖率或真实设备试验视为最终准确 SHA 的远端证据。
 本轮候选使用 Node 26.14.0／准确 pnpm 11.28.12 完成冻结安装、根 `check`
 及五包独立安装 smoke；workspace 链接的 lockfile importers 重算后无差异。
 收束时修正 `open --help` 超过三条例子的回归，并为 Windows Swarm 测试清理增加
 有界文件占用重试，未调整任何测试时限或覆盖率门槛。完整覆盖率／E2E、
 最终准确 SHA 的三环境 CI 和 registry 发布资格仍待验证，当前不得发版。
+接续验证中已适配纯缓存 status 的真实 onboarding 测试，并让 Pivot E2E
+复用工作流下载的准确 checksum Kubo 归档，避免额外 release API 配额依赖。
+`d111d3f` 的三环境日常 CI 成功、CLI 全部 762 项测试通过，但三环境完整验证均因
+CLI 分支覆盖率 89.64% 未达到 90% 而失败；须补齐新增检查缓存的行为回归，
+不降低门槛，不用旧 SHA 的成功代替新提交验证。
+Windows 的离线 Skills E2E 使用隔离的 npm 风格 bin shim 调用真实 Skills CLI；
+不复用 pnpm 的 CMD shim，避免新版 npm 转义命令名后错误解析相对目录。
+仍执行真实离线 npx、两个 Agent 安装及 hooks 不执行断言，不改变生产安装器或测试时限。
 根 workspace 保持 private。每个交付包都有 `deliverable.yaml`、`files` 清单和
 真实 `publint --strict` 检查，不把零任务当作发布验证。
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。

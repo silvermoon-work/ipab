@@ -512,7 +512,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const activate = async () => {
       const fresh = { ...owner };
       delete fresh.node;
-      await addSwarm(fresh, url);
+      await swarmHeader(fresh, url, true);
     };
     await activate();
     expect(profile().addresses).toEqual([]);
@@ -549,7 +549,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const activate = async () => {
       const fresh = { ...member };
       delete fresh.node;
-      await addSwarm(fresh, url);
+      await swarmHeader(fresh, url, true);
     };
     await activate();
     expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([]);

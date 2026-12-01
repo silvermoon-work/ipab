@@ -53,6 +53,7 @@ import { encryptionIdentity, sealApproval } from "../src/swarm-envelope.js";
 import { getBundle } from "../src/get.js";
 import {
   approveMembership,
+  artifactType,
   createSwarm,
   swarmDaemon,
   exportRequest,
@@ -882,6 +883,56 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       JSON.parse(await readFile(path, "utf8")) as NetworkingSnapshot;
   }
 
+  it("persists jittered Pivot cooldown and continues managing after three failed probes", async () => {
+    await joined();
+    const organization = config().value as unknown as Organization;
+    const pivot = organization.members[1]!;
+    const profile = variables.get(pivot.profileId)!;
+    profile.value = {
+      ...(profile.value as Record<string, Variable["value"]>),
+      pivot: true,
+      addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`],
+    };
+    profile.cid = await valueCid(profile.value);
+    const read = await daemonObservation();
+    const controller = new AbortController();
+    ports.probe.mockRejectedValue(
+      new DOMException("Dial timed out", "TimeoutError"),
+    );
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.123456789);
+    let ticks = 0;
+    vi.mocked(delay).mockImplementation(async () => {
+      ticks++;
+      if (ticks < 3) return;
+      const snapshot = await read();
+      expect(snapshot.running).toBe(true);
+      expect(snapshot.error).toBeNull();
+      expect(snapshot.pivots[0]).toMatchObject({
+        peerId: pivot.peerId,
+        failures: 3,
+        probe: "failure",
+        selected: false,
+        error: "Dial timed out",
+      });
+      expect(Number.isSafeInteger(snapshot.pivots[0]!.retryAt)).toBe(true);
+      expect(snapshot.pivots[0]!.retryAt).toBeGreaterThan(snapshot.updatedAt);
+      if (ticks === 4) {
+        controller.abort();
+        controller.signal.throwIfAborted();
+      }
+    });
+    try {
+      await expect(
+        swarmDaemon(owner, url, controller.signal),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(ticks).toBe(4);
+      expect(ports.probe).toHaveBeenCalledTimes(3);
+      expect((await read()).running).toBe(false);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
   it("retains the successful connection sample and verification time across a control-plane outage", async () => {
     const read = await daemonObservation();
     const controller = new AbortController();
@@ -1326,7 +1377,115 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       initial.snapshot.stateBundle!.meta,
     );
   });
-  it("manages nested templates with Artifact targets, exact conflicts and Name-only removal retaining history", async () => {
+  it.each(["publish", "register", "remove-template"] as const)(
+    "writes a current-only Publication when %s follows a legacy HEAD with unavailable history",
+    async (operation) => {
+      const initial = await swarmHeader(owner, url, true);
+      const template =
+        initial.snapshot.names["ipab/templates/node"]!.toString();
+      const removable = await setSwarmTemplate(
+        owner,
+        url,
+        "temporary",
+        template,
+      );
+      const before = await swarmHeader(owner, url, true);
+      await changeState(before.snapshot);
+      const legacy = await swarmHeader(owner, url, true);
+      expect(
+        dagCbor
+          .decode<{ previous: CID }>(await store.block.get(legacy.head.root))
+          .previous.toString(),
+      ).toBe(before.head.root);
+      const app = await jsonBundle(store, appSchema, {
+        name: "Reader",
+        version: "1.0.0",
+        entry: "resources/app.cjs",
+      });
+      const schemaCid = (
+        await encodeSchema({ contentType: "application/json" })
+      ).cid.toString();
+      const read = store.block.get.bind(store.block);
+      const get = vi
+        .spyOn(store.block, "get")
+        .mockImplementation((cid, options) => {
+          if (cid === before.head.root)
+            return Promise.reject(new Error("Legacy publication unavailable"));
+          return read(cid, options);
+        });
+      ports.provide.mockImplementationOnce(async (store, roots) => {
+        await contentCar(store, roots);
+      });
+      try {
+        if (operation === "publish")
+          await publish(owner, app, { swarm: url, name: "apps/reader" });
+        else if (operation === "register")
+          await setSwarmAssociation(owner, url, {
+            schemaCid,
+            appCid: app,
+            argv: ["%"],
+          });
+        else
+          await removeSwarmTemplate(
+            owner,
+            url,
+            "temporary",
+            removable.targetCid,
+          );
+        const latest = await swarmHeader(owner, url, true);
+        expect(dagCbor.decode(await read(latest.head.root))).toEqual({
+          v: 1,
+          state: CID.parse(latest.stateCid),
+        });
+        expect(latest.snapshot.stateBundle?.configUrl).toBe(url);
+        expect(latest.snapshot.names["ipab/templates/node"]!.toString()).toBe(
+          template,
+        );
+        expect(get.mock.calls.some(([cid]) => cid === before.head.root)).toBe(
+          false,
+        );
+        const provided = ports.provide.mock.lastCall![1];
+        expect(provided).not.toContain(legacy.head.root);
+        expect(provided).not.toContain(before.head.root);
+      } finally {
+        get.mockRestore();
+      }
+    },
+  );
+  it("keeps Artifact version history while excluding superseded Publications from the current closure", async () => {
+    const first = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { version: 1 },
+    );
+    const baseline = await publish(owner, first, {
+      swarm: url,
+      name: "notes/versioned",
+    });
+    const before = await swarmHeader(owner, url, true);
+    const second = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { version: 2 },
+    );
+    const target = await publish(owner, second, {
+      swarm: url,
+      name: "notes/versioned",
+      expect: baseline,
+    });
+    expect(await typedJson(store, target, artifactType)).toMatchObject({
+      value: second,
+      previous: baseline,
+    });
+    const latest = await swarmHeader(owner, url, true);
+    const closure = await frozenPublicationClosure(store, latest.head.root);
+    expect(closure).toEqual(
+      expect.arrayContaining([target, second, baseline, first]),
+    );
+    expect(closure).not.toContain(before.head.root);
+    expect(closure).not.toContain(before.stateCid);
+  });
+  it("manages nested templates with Artifact targets, exact conflicts and Name-only removal", async () => {
     const initial = await swarmHeader(owner, url, true);
     const content = initial.snapshot.names["ipab/templates/node"]!.toString();
     const item = await setSwarmTemplate(owner, url, "team/node", content);
@@ -1377,9 +1536,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       store,
       (await swarmHeader(owner, url)).head.root,
     );
-    expect(closure).toEqual(
-      expect.arrayContaining([content, item.targetCid, next.targetCid]),
-    );
+    expect(closure).toContain(content);
+    expect(closure).not.toContain(item.targetCid);
+    expect(closure).not.toContain(next.targetCid);
+    expect(await store.block.get(item.targetCid)).toBeInstanceOf(Uint8Array);
+    expect(await store.block.get(next.targetCid)).toBeInstanceOf(Uint8Array);
     await expect(
       removeSwarmTemplate(owner, url, "team/node", next.targetCid),
     ).rejects.toThrow("missing");
@@ -2025,9 +2186,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ).rejects.toThrow("No association");
     const final = await swarmHeader(owner, url, true);
     expect(final.snapshot.names["notes/shared"]?.toString()).toBe(named);
-    expect(await frozenPublicationClosure(store, final.head.root)).toEqual(
-      expect.arrayContaining([appCid, source]),
-    );
+    const finalClosure = await frozenPublicationClosure(store, final.head.root);
+    expect(finalClosure).not.toContain(appCid);
+    expect(finalClosure).not.toContain(source);
+    expect(await store.block.get(appCid)).toBeInstanceOf(Uint8Array);
+    expect(await store.block.get(source)).toBeInstanceOf(Uint8Array);
   });
   it("connects the selected Swarm source before reading an exact App CID and rejects non-App registry targets", async () => {
     const schemaCid = (

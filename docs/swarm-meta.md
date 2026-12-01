@@ -48,8 +48,9 @@ configuration and its known exact type. Both earlier exact v5 types remain
 supported: one has skillPath, the earliest omits it. Ordinary writes keep each
 original type and fields, without adding configUrl or skillPath. No automatic
 migration occurs. Template and registry operations read both from the same
-verified snapshot, including cache hits and CAS retries. The outer
-HEAD/publication/history protocol and authorization are unchanged.
+verified snapshot, including cache hits and CAS retries. The outer HEAD
+authorization and CAS are unchanged. New publications link only their current
+State, not the previous publication; legacy roots remain readable.
 
 The browser-compatible shared contract is `@ipab/bundle/swarm-state`:
 `swarmStateType`/`swarmStateSchema` identify v6,
@@ -63,11 +64,12 @@ encode descriptors with the ordinary `encodeSchema` API.
 
 JSON CID strings are not native DAG links. Creation CARs and frozen recovery
 closures explicitly include all Name, Artifact/history and App/source
-dependencies. Ordinary publication explicitly provides/retains historical State
-Name targets, preserving the old native-Name-link semantics; current Artifact
-payload protection still uses the ordinary content pin, without a hidden
-duplicate current-payload owner. Pinning a State Bundle explicitly includes its
-current Name dependency closure.
+dependencies reachable from that root. Ordinary publication explicitly
+provides/retains only current State Name targets, without linking superseded
+publications or reading their snapshots; current Artifact payload protection
+still uses the ordinary content pin, without a hidden duplicate current-payload
+owner. Pinning a State Bundle explicitly includes its current Name dependency
+closure.
 
 ## Legacy exact Meta Bundle type
 
@@ -285,8 +287,9 @@ Generic `publish NAME SOURCE` remains the naming operation. App and Meta Bundles
 publish direct CID links, including outside these prefixes; other ordinary
 publications keep their Artifact records. Replacing a direct link uses
 `--expect EXACT_OLD_CID`; Artifact links use their exact old Artifact CID.
-`--snapshot` remains initial-only. Publication history and App source dependency
-retention are preserved.
+`--snapshot` remains initial-only. Artifact version chains and current App
+source dependencies are preserved. Superseded State snapshots are not linked by
+new HEADs; existing independent Store owners and Kubo pins remain untouched.
 
 Open resolves Meta and the registry Name from the same verified snapshot, using
 the content URI's Swarm, then explicit `--swarm`, then the saved default. It

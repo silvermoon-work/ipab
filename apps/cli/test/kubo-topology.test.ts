@@ -83,6 +83,22 @@ describe("private pivot topology", { tags: ["unit"] }, () => {
     expect(candidates.active().size).toBe(0);
   });
 
+  it.each([0, 0.123456789, 0.5, 0.999999999])(
+    "keeps jittered cooldown deadlines integral and retries at the deadline (%s)",
+    (random) => {
+      const candidates = new PivotCandidates();
+      candidates.reconcile(new Map([["pivot", ["address"]]]));
+      for (let failure = 0; failure < 3; failure++)
+        candidates.result("pivot", false, 1_000, random);
+      const deadline = candidates.observations().get("pivot")!.retryAt;
+      expect(Number.isSafeInteger(deadline)).toBe(true);
+      expect(deadline).toBeGreaterThanOrEqual(49_000);
+      expect(deadline).toBeLessThanOrEqual(73_000);
+      expect(candidates.active(deadline - 1).has("pivot")).toBe(false);
+      expect(candidates.active(deadline).has("pivot")).toBe(true);
+    },
+  );
+
   it("keeps declaration, applied selection, probes and cooldown distinct and refuses stale observations", () => {
     const now = Date.now();
     const snapshot: NetworkingSnapshot = {

@@ -423,10 +423,14 @@ stderr 明示实际受保护 payload CID 及相应 unpin 命令；两者不可�
 默认 Artifact 的 value／previous 是字符串 CID，不是递归 DAG 链接；
 发布元数据 owner 不因当前 Artifact 的 value 字符串重复保留当前 payload，
 但显式提供的旧 Artifact／payload 历史闭包仍保留。
-`--snapshot` 则把 payload 作为 Names 的真实 CID 链接直接写入 publication，
-递归 publication owner 会永久保护该 payload，previous publication 的真实链接也
-保护整个发布快照历史。其他 Name／注册表的真实链接同样可能独立保护相同内容。
-这些 owner 不由普通 unpin 移除；目前没有释放 publication 历史的 CLI。
+新 Publication 只包含 `{v:1,state:STATE_CID}`，不再通过 previous 链接旧
+Publication；普通发布／模板／Registry 写入无需读取旧发布快照。
+已有 previous 的旧 Publication 仍可读取，显式保留旧根仍遵循其原始 DAG。
+Artifact 自身的 previous 版本链不变。
+`--snapshot` 将 payload 直接写入 Names；发布 owner 会保护该 payload。
+其他 Name／注册表及独立 owners 同样可能保护相同内容。
+此变更不主动解除旧 Store owners／Kubo pins，也不执行 GC；
+这些 owner 不由普通 unpin 移除，目前没有统一释放旧发布保留的 CLI。
 因此 snapshot 发布后 unpin 的实际作用仅为释放普通 CID pin 及其本机登记，
 不是撤销发布、释放所有历史保护或解除 Kubo 的可用性 pin。
 App／Meta 类型直接写入 Names；其他普通内容默认创建 Artifact。

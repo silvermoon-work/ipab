@@ -56,6 +56,7 @@ import {
   accountProfile,
   updateAccountProfile,
   swarmMembers,
+  swarmNetworking,
   verifiedRequest,
   verifiedRequestStream,
   membershipRequestSummary,
@@ -170,7 +171,7 @@ const commands: Record<string, string> = {
   "swarm resume": "swarm resume",
   "swarm profile": "swarm profile --address MULTIADDR",
   "swarm status": "swarm status [--local]",
-  "swarm members": "swarm members",
+  "swarm members": "swarm members [--local]",
   "swarm list": "swarm list",
   "swarm add": "swarm add CONFIG_URL [--alias ALIAS]",
   "swarm use": "swarm use URL_OR_ALIAS",
@@ -450,9 +451,16 @@ const commandHelp: Record<
   },
   "swarm members": {
     summary: "List every public member, including the Owner",
-    examples: ["ipab --swarm work swarm members", "ipab --json swarm members"],
+    options: [
+      "--local  Refine the PIVOT column using existing local daemon observations; never activates a node.",
+    ],
+    examples: [
+      "ipab --swarm work swarm members",
+      "ipab --json swarm members --local",
+    ],
     notes: [
-      "Public HTTP reads only; no local membership, identity creation or node activation. Failed reads fail the command, never omit members.",
+      "Default: public HTTP reads only; no local identity access or node activation. Failed public reads fail the command, never omit members.",
+      "PIVOT: candidate or - by default; --local adds selected, cooldown, unknown and self. Selected means applied Bootstrap/StaticRelays configuration, not connectivity.",
     ],
   },
   "swarm status": {
@@ -468,6 +476,8 @@ const commandHelp: Record<
     notes: [
       "Always read public configuration, Scope and HEAD, and verify the State. Local content needs no HOME identity or node activation.",
       "Missing local content may require the registered Swarm's private source. --local preserves the full local diagnostic and header-cache update.",
+      "--local also shows daemon freshness, Pivot selection, last probes/cooldown and separate current direct/relay connections. Observation is read-only: no extra probes or topology changes.",
+      "Local connectivity is not global availability; a relay connection does not guarantee content transfer.",
     ],
   },
   "swarm list": {
@@ -1292,7 +1302,7 @@ export function parse(argv: readonly string[]): Parsed {
                 ? ["all", "current", "force", "no-force"]
                 : result.path === "swarm approve"
                   ? ["yes", "again"]
-                  : result.path === "swarm status"
+                  : ["swarm status", "swarm members"].includes(result.path)
                     ? ["local"]
                     : result.path === "swarm exclude"
                       ? ["yes"]
@@ -2141,20 +2151,29 @@ async function performCli(
           break;
         }
         if (parsed.path === "swarm members") {
-          const result = await swarmMembers(context, requireSwarm());
+          const result = await swarmMembers(
+            context,
+            requireSwarm(),
+            Boolean(parsed.options.local),
+          );
           emit(
             result,
             table(
-              ["NAME", "DESCRIPTION", "ROLE", "PUBLIC KEY"],
+              ["NAME", "DESCRIPTION", "ROLE", "PIVOT", "PUBLIC KEY"],
               result.members.map((member) => [
                 member.name,
                 member.description,
                 member.role,
+                member.pivot ? (member.localStatus ?? "candidate") : "-",
                 member.publicKey,
               ]),
               "No members.",
             ),
           );
+          if (result.local?.error)
+            io.err(
+              `Local Pivot observations (${result.local.status}): ${printable(result.local.error)}`,
+            );
           break;
         }
         if (parsed.path === "swarm export") {
@@ -2256,6 +2275,9 @@ async function performCli(
             ? await swarmHeader(context, cid, true)
             : await sharedSwarmStatus(context, cid);
           const fingerprint = await keyId(config.owner);
+          const networking = local
+            ? await swarmNetworking(context, cid, config)
+            : undefined;
           store = context.store;
           emit(
             {
@@ -2267,6 +2289,7 @@ async function performCli(
                 ? {
                     peerId: context.node!.peerId,
                     addresses: context.node!.addresses,
+                    networking,
                   }
                 : {}),
               root: head.root,
@@ -2303,6 +2326,68 @@ async function performCli(
               `    ${head.root}`,
               "  Content CID (HEAD value):",
               `    ${head.cid}`,
+              ...(networking
+                ? [
+                    "",
+                    "Local networking",
+                    `  Daemon observations: ${networking.daemon.status}`,
+                    `  Updated: ${networking.daemon.updatedAt ?? "unknown"}`,
+                    `  Control-plane verified: ${networking.daemon.verifiedAt ?? "unknown"}`,
+                    ...(networking.daemon.error
+                      ? [
+                          `  Observation error: ${printable(networking.daemon.error)}`,
+                        ]
+                      : []),
+                    `  Connections observed: ${networking.connections.observedAt ?? "unknown"}`,
+                    ...(networking.connections.error
+                      ? [
+                          `  Connection error: ${printable(networking.connections.error)}`,
+                        ]
+                      : []),
+                    table(
+                      [
+                        "PIVOT PEER ID",
+                        "LOCAL",
+                        "PROBE",
+                        "PROBED AT",
+                        "FAILURES",
+                        "RETRY AT",
+                        "CONNECTION",
+                      ],
+                      networking.pivots.map((pivot) => [
+                        pivot.peerId,
+                        pivot.localStatus ?? "unknown",
+                        `${pivot.probe.result} (${pivot.probe.freshness})`,
+                        pivot.probe.at ?? "-",
+                        pivot.failures === null ? "-" : String(pivot.failures),
+                        pivot.retryAt ?? "-",
+                        pivot.connection.status,
+                      ]),
+                      "No declared Pivots.",
+                    ),
+                    ...networking.pivots.flatMap((pivot) =>
+                      pivot.probe.error
+                        ? [
+                            `  ${pivot.peerId} probe error: ${printable(pivot.probe.error)}`,
+                          ]
+                        : [],
+                    ),
+                    ...(networking.connections.error
+                      ? []
+                      : [
+                          table(
+                            ["CONNECTED PEER ID", "TRANSPORT", "ADDRESS"],
+                            networking.connections.peers.map((peer) => [
+                              peer.peerId,
+                              peer.transport,
+                              peer.address,
+                            ]),
+                            "No current peer connections.",
+                          ),
+                        ]),
+                    "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
+                  ]
+                : []),
             ].join("\n"),
           );
           break;

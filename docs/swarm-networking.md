@@ -9,6 +9,88 @@ Kubo 0.43.2 边界。
 
 ---
 
+## Local Pivot visibility
+
+```sh
+ipab --swarm work swarm members
+ipab --swarm work swarm members --local
+ipab --json --swarm work swarm status --local
+```
+
+Default `members` remains an entirely public HTTP directory read: no HOME
+identity access, local membership or node activation. Its single human `PIVOT`
+column is `candidate` for `profile.pivot === true`, otherwise `-`.
+`members --local` only reads an existing identity and protected local snapshot;
+it never initializes identity, activates a node, calls a peer or scans
+connectivity. Explicit global Swarm selection/default rules and full public keys
+are unchanged.
+
+Members JSON retains `configUrl` and each member's `publicKey`, `role`, `name`,
+`description`, adding:
+
+- `pivot: boolean`: public declaration, never a health or selection boolean.
+- `localStatus: null | "selected" | "cooldown" | "unknown" | "self" | "candidate"`:
+  null without `--local`, and always null for ordinary members. `selected` means
+  included in successfully applied local Bootstrap/StaticRelays, **not**
+  successful dialing. `cooldown` means the daemon's failure threshold/backoff is
+  active. `self` identifies this account's declared Pivot. `candidate` is a
+  known Pivot not selected/cooling (for example one with no usable addresses).
+  `unknown` means local evidence is absent, stale, mismatched or cannot prove
+  application.
+- With `--local`, top-level `local` is `{status, updatedAt, verifiedAt, error}`.
+  Status is `"current" | "stale" | "unavailable"`; timestamps are ISO strings or
+  null, error is a string or null. Failure to inspect local state is explicit
+  here/stderr, not an assertion that the member is offline.
+
+`status --local` retains its existing membership authentication, node activation
+and HEAD/cache behavior. It additionally returns `networking` (absent by
+default):
+
+- `daemon`: the same local observation summary.
+- `connections: {observedAt, error, peers}`: a read-only authenticated owned
+  Kubo `id` check followed by `swarm/peers`. Each peer is
+  `{peerId, address, transport: "direct" | "relay"}`. This is a point-in-time
+  observation, not a probe, reservation guarantee or content test.
+- `pivots`: declared Pivots with `publicKey`, `name`, `peerId`, `pivot: true`,
+  `addresses`, `localStatus`, `selected: boolean | null`,
+  `failures: number | null`, `retryAt: ISO string | null`;
+  `probe: {result: "success" | "failure" | "unknown", at: ISO string | null, error: string | null, freshness: "current" | "stale" | "unavailable"}`;
+  and
+  `connection: {status: "direct" | "relay" | "disconnected" | "unknown" | "self", observedAt, error, addresses}`.
+  `selected: null` means unproven, not false. Both transports may occur; the
+  summary prefers direct. A successful empty peer query means disconnected; a
+  failed query means unknown.
+
+The foreground daemon atomically publishes one bounded, versioned, protected
+`swarm-observations/<sha256(configUrl)>.json` per observed registration, under
+its existing exclusive state-dir lock. No server, remote observation writes,
+credentials or PSK are added. Snapshots bind the canonical URL/service/Scope,
+account, Owner, HEAD, epoch and complete approved member
+identity/Profile/Request bindings. Candidate addresses must still match current
+validated public profiles. Successful topology application records a digest in
+the managed node record; readers require that digest, epoch and self PeerID to
+match before trusting selection, and compare the existing protected
+Bootstrap/StaticRelays configuration with the snapshot. The applied digest is
+invalidated before a topology change; a later activation with different topology
+invalidates old selection. Normal activation honors a current, fully bound
+daemon cooldown so that the existing `status --local` activation does not undo
+that cooldown merely to inspect it. Missing/stale observations are never used as
+health evidence.
+
+Exit/removal marks observations stopped. Crash detection checks the daemon PID;
+missing liveness, snapshots older than 90 seconds, or control-plane validation
+older than 180 seconds are stale. A control-plane error retains last-known
+observations **with an explicit error and stale status**, not current health.
+Last probes older than 90 seconds are separately stale; unprobed candidates stay
+unknown even if selected. Epoch/membership/account mismatches do not expose old
+probe records. Diagnostics add no probes or topology changes beyond the existing
+`status --local` activation. There is no global online guarantee, per-member
+scan, active probe command or content-transfer test. Pivot/relay connectivity
+does not guarantee content availability, especially the limited circuit-v2
+Bitswap case documented below and in `apps/cli/test/kubo-pivot-e2e.test.ts`.
+
+---
+
 ## 1. 背景与问题
 
 第一版 IPAB 私网采用全员 Peering 模型：

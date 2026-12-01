@@ -75,10 +75,18 @@ import {
   accountProfile,
   updateAccountProfile,
   swarmMembers,
+  swarmNetworking,
   verifiedRequestStream,
   updateSwarm,
   type SwarmContext,
+  type Organization,
 } from "../src/swarm.js";
+import {
+  networkingBinding,
+  writeNetworkingSnapshot,
+  readNetworkingSnapshot,
+  type NetworkingSnapshot,
+} from "../src/swarm-observations.js";
 import {
   legacySwarmMetaType,
   swarmMetaType,
@@ -119,6 +127,7 @@ const ports = vi.hoisted(() => ({
     >(),
   start: vi.fn<typeof KuboModule.startNode>(),
   probe: vi.fn<typeof KuboModule.probePeer>(),
+  connections: vi.fn<typeof KuboModule.nodeConnections>(),
 }));
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
@@ -138,6 +147,7 @@ vi.mock("../src/kubo.js", async () => ({
   prepareNode: (state: string) => Promise.resolve(ports.nodes.get(state)!.node),
   startNode: ports.start,
   probePeer: ports.probe,
+  nodeConnections: ports.connections,
   peerProof: (node: KuboNode, message: string) => {
     const record = [...ports.nodes.values()].find(
       (record) => record.node === node,
@@ -598,6 +608,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(ports.probe).toHaveBeenCalledOnce();
     expect(resource).toEqual(original);
+    const snapshot = JSON.parse(
+      await readFile(
+        join(owner.stateDir, "swarm-observations", localName(url)),
+        "utf8",
+      ),
+    ) as NetworkingSnapshot;
+    expect(snapshot).toMatchObject({
+      running: false,
+      pivots: [{ peerId: pivot.peerId, probe: "success", failures: 0 }],
+    });
+    const secret = (await saved(owner)).secret as { swarmKey: string };
+    expect(JSON.stringify(snapshot)).not.toContain(secret.swarmKey);
   });
 
   it("fits 256 members with maximum organization text and bootstrap into 64 KiB and bounds member/profile reads", async () => {
@@ -2279,15 +2301,24 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         role: "owner",
         name: "",
         description: "",
+        pivot: false,
+        localStatus: null,
       },
       {
         publicKey: ports.identities.get("member")!.publicKey,
         role: "member",
         name: "Member",
         description: "Developer",
+        pivot: false,
+        localStatus: null,
       },
     ]);
     expect(ports.start.mock.calls.length).toBe(starts);
+    expect(ports.probe).not.toHaveBeenCalled();
+    expect(ports.connections).not.toHaveBeenCalled();
+    await expect(lstat(join(root, "no-account"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
     const self = (
       config().value as { members: { publicKey: string; profileId: string }[] }
     ).members[1]!;
@@ -2298,6 +2329,213 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(swarmMembers(anonymous, url)).rejects.toThrow(
       "transport failure",
     );
+  });
+  it("merges read-only local Pivot state with the public declaration and keeps connection observations separate", async () => {
+    await joined();
+    const organization = config().value as unknown as Organization;
+    const pivot = organization.members[0]!;
+    const resource = variables.get(pivot.profileId)!;
+    const address = `/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`;
+    resource.value = {
+      ...(resource.value as Record<string, Variable["value"]>),
+      pivot: true,
+      addresses: [address],
+    };
+    resource.cid = await valueCid(resource.value);
+    expect((await swarmMembers(member, url)).members[0]).toMatchObject({
+      pivot: true,
+      localStatus: null,
+    });
+    expect(
+      (await swarmMembers(member, url, true)).members.map(
+        (entry) => entry.localStatus,
+      ),
+    ).toEqual(["unknown", null]);
+    const anonymous = { ...member, env: { HOME: join(root, "no-account") } };
+    delete anonymous.identity;
+    const anonymousMembers = await swarmMembers(anonymous, url, true);
+    expect(anonymousMembers).toMatchObject({
+      members: [
+        { pivot: true, localStatus: "unknown" },
+        { pivot: false, localStatus: null },
+      ],
+      local: { status: "unavailable", error: "missing identity" },
+    });
+    await expect(lstat(join(root, "no-account"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect((await swarmMembers(owner, url, true)).members[0]!.localStatus).toBe(
+      "self",
+    );
+    const c = new URL(url);
+    const scope = createHash("sha256")
+      .update(`${c.origin}/v1/${organization.scopeId}`)
+      .digest("hex");
+    const managed = join(member.stateDir, "swarm-nodes", scope);
+    await mkdir(managed, { recursive: true });
+    const node = {
+      scope,
+      peerId: organization.members[1]!.peerId,
+      api: 61001,
+      gateway: 61002,
+      swarm: 61003,
+      auth: "a".repeat(43),
+      epoch: organization.epoch,
+      topology: "b".repeat(64),
+    };
+    await writeFile(join(managed, "node.json"), JSON.stringify(node));
+    const repo = join(managed, "repo");
+    await mkdir(repo);
+    const applied = async (selected: boolean) => {
+      await writeFile(
+        join(repo, "config"),
+        JSON.stringify({
+          Identity: { PeerID: node.peerId },
+          Bootstrap: selected ? [address] : [],
+          Swarm: { RelayClient: { StaticRelays: selected ? [address] : [] } },
+        }),
+      );
+    };
+    await applied(true);
+    const now = Date.now();
+    const snapshot: NetworkingSnapshot = {
+      v: 1,
+      binding: networkingBinding(
+        url,
+        organization.members[1]!.publicKey,
+        organization,
+      ),
+      pid: process.pid,
+      running: true,
+      updatedAt: now,
+      verifiedAt: now,
+      error: null,
+      topology: node.topology,
+      pivots: [
+        {
+          peerId: pivot.peerId,
+          addresses: [address],
+          selected: true,
+          failures: 0,
+          retryAt: 0,
+          probe: "unknown",
+          probedAt: null,
+          error: null,
+        },
+      ],
+    };
+    await writeNetworkingSnapshot(member.stateDir, url, snapshot);
+    const starts = ports.start.mock.calls.length;
+    expect(
+      (await swarmMembers(member, url, true)).members[0]!.localStatus,
+    ).toBe("selected");
+    ports.connections.mockResolvedValue([]);
+    let diagnostics = await swarmNetworking(member, url, organization);
+    expect(diagnostics).toMatchObject({
+      daemon: { status: "current" },
+      pivots: [
+        {
+          selected: true,
+          probe: { result: "unknown", at: null },
+          connection: { status: "disconnected" },
+        },
+      ],
+    });
+    snapshot.pivots[0] = {
+      ...snapshot.pivots[0]!,
+      selected: false,
+      failures: 3,
+      retryAt: now + 60_000,
+      probe: "failure",
+      probedAt: now,
+      error: "dial timeout",
+    };
+    await applied(false);
+    await writeNetworkingSnapshot(member.stateDir, url, snapshot);
+    expect(
+      (await swarmMembers(member, url, true)).members[0]!.localStatus,
+    ).toBe("cooldown");
+    const fresh = { ...member };
+    delete fresh.node;
+    await swarmHeader(fresh, url, true);
+    expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([]);
+    expect(
+      (await swarmMembers(member, url, true)).members[0]!.localStatus,
+    ).toBe("cooldown");
+    ports.connections.mockResolvedValue([
+      {
+        peerId: pivot.peerId,
+        address: "/ip4/8.8.4.4/tcp/4001/p2p/relay/p2p-circuit",
+        transport: "relay",
+      },
+    ]);
+    diagnostics = await swarmNetworking(member, url, organization);
+    expect(diagnostics.pivots[0]).toMatchObject({
+      selected: false,
+      failures: 3,
+      retryAt: new Date(now + 60_000).toISOString(),
+      probe: {
+        result: "failure",
+        at: new Date(now).toISOString(),
+        error: "dial timeout",
+      },
+      connection: { status: "relay" },
+    });
+    snapshot.error = "Profile refresh failed";
+    await writeNetworkingSnapshot(member.stateDir, url, snapshot);
+    expect(
+      (await swarmMembers(member, url, true)).members[0]!.localStatus,
+    ).toBe("unknown");
+    expect(
+      (await swarmNetworking(member, url, organization)).pivots[0]!.probe,
+    ).toMatchObject({ result: "failure", freshness: "stale" });
+    snapshot.error = null;
+    for (const binding of [
+      networkingBinding(url, organization.members[0]!.publicKey, organization),
+      networkingBinding(url, organization.members[1]!.publicKey, {
+        ...organization,
+        epoch: organization.epoch + 1,
+      }),
+      networkingBinding(url, organization.members[1]!.publicKey, {
+        ...organization,
+        members: organization.members.slice(1),
+      }),
+      networkingBinding(url, organization.members[1]!.publicKey, {
+        ...organization,
+        members: organization.members.map((entry, index) =>
+          index === 0 ? { ...entry, peerId: `${entry.peerId}x` } : entry,
+        ),
+      }),
+    ]) {
+      await writeNetworkingSnapshot(member.stateDir, url, {
+        ...snapshot,
+        binding,
+      });
+      const local = await readNetworkingSnapshot(
+        member.stateDir,
+        url,
+        snapshot.binding,
+        scope,
+        organization.epoch,
+        node.peerId,
+      );
+      expect(local).toMatchObject({ status: "stale", snapshot: null });
+    }
+    await writeNetworkingSnapshot(member.stateDir, url, snapshot);
+    await applied(true);
+    expect(
+      (await swarmMembers(member, url, true)).members[0]!.localStatus,
+    ).toBe("unknown");
+    await applied(false);
+    await writeFile(
+      join(managed, "node.json"),
+      JSON.stringify({ ...node, topology: "c".repeat(64) }),
+    );
+    expect(
+      (await swarmMembers(member, url, true)).members[0]!.localStatus,
+    ).toBe("unknown");
+    expect(ports.start.mock.calls.length).toBe(starts + 1);
+    expect(ports.probe).not.toHaveBeenCalled();
   });
   it("persists personal fields by public key across state directories and keeps each Swarm's addresses and organization name", async () => {
     await updateAccountProfile(owner, {

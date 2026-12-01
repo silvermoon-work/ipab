@@ -61,6 +61,9 @@ export interface PivotCandidate {
   addresses: string[];
   failures: number;
   retryAt: number;
+  probe: "success" | "failure" | "unknown";
+  probedAt: number | null;
+  error: string | null;
 }
 
 export class PivotCandidates {
@@ -73,12 +76,28 @@ export class PivotCandidates {
       const addresses = [...new Set(values)].sort();
       const current = this.candidates.get(id);
       if (JSON.stringify(current?.addresses) !== JSON.stringify(addresses))
-        this.candidates.set(id, { addresses, failures: 0, retryAt: 0 });
+        this.candidates.set(id, {
+          addresses,
+          failures: 0,
+          retryAt: 0,
+          probe: "unknown",
+          probedAt: null,
+          error: null,
+        });
     }
   }
 
   known(id: string): readonly string[] | undefined {
     return this.candidates.get(id)?.addresses;
+  }
+
+  observations(): Map<string, PivotCandidate> {
+    return new Map(
+      [...this.candidates].map(([id, value]) => [
+        id,
+        { ...value, addresses: [...value.addresses] },
+      ]),
+    );
   }
 
   active(now = Date.now()): Map<string, readonly string[]> {
@@ -94,9 +113,13 @@ export class PivotCandidates {
     healthy: boolean,
     now = Date.now(),
     random = Math.random(),
+    error: string | null = null,
   ) {
     const candidate = this.candidates.get(id);
     if (!candidate) return;
+    candidate.probe = healthy ? "success" : "failure";
+    candidate.probedAt = now;
+    candidate.error = error;
     if (healthy) {
       candidate.failures = 0;
       candidate.retryAt = 0;

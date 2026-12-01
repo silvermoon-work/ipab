@@ -272,11 +272,24 @@ name, not the Owner's personal name. The old `swarm request --name` and
 `swarm profile --address` is network-only.
 
 `ipab --swarm work swarm members` lists every member including the Owner, with
-name, description, owner/member role, and full public key for `swarm exclude`.
-JSON is `{configUrl, members: [{publicKey, role, name, description}]}` in Config
-directory order. Config/Member/Profile reads use batches of at most 16 and fail
-the command on any invalid/unavailable record, after in-flight reads settle.
-Listing uses public HTTP only, without local membership, identity or Kubo.
+name, description, owner/member role, one PIVOT column, and full public key for
+`swarm exclude`. JSON is
+`{configUrl, members: [{publicKey, role, name, description, pivot, localStatus}]}`
+in Config directory order. Config/Member/Profile reads use batches of at most 16
+and fail the command on any invalid/unavailable record, after in-flight reads
+settle. Default listing uses public HTTP only, without local membership,
+identity or Kubo. `pivot` is a declaration boolean; `localStatus` is null by
+default. Human output shows `candidate` for an explicit Pivot and `-` for an
+ordinary member. `swarm members --local` reads only existing local
+identity/state, without creating an identity, activating Kubo or probing
+members. It refines that same column to `selected`, `cooldown`, `unknown`,
+`self` or `candidate`; ordinary members stay `-`. Selection means successfully
+applied Bootstrap/StaticRelays, not connection success. Missing/stale
+observations mean unknown, never offline. `swarm status --local` retains its
+existing activation and adds daemon freshness, last Pivot probes/cooldown and
+separate authenticated current direct/relay connections. The observation code
+does not probe or reconfigure. See the exact
+[local diagnostics contract](swarm-networking.md#local-pivot-visibility).
 
 All operations selecting an existing Swarm use the global `--swarm URL_OR_ALIAS`
 before the command, otherwise the saved `swarm.default`; neither means an error.

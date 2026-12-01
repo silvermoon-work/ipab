@@ -177,6 +177,10 @@ ipab get ipab:///apps/hello
 的字段一致时沿用，冲突字段须显式选择，不自动挑选某个 Swarm。
 `swarm members`
 通过公开 HTTP 列出包括 Owner 的所有成员及完整公钥，不需本机身份或节点。
+唯一的 PIVOT 列默认显示 `candidate`（Profile 自声明）或 `-`（普通成员）；
+`swarm members --local` 只读既有本机身份与 daemon 快照，可细分为
+`selected`、`cooldown`、`unknown`、`self`、`candidate`，不启动节点、不探测成员。
+`selected` 仅表示已应用的本机 Bootstrap／StaticRelays 选择，不表示连接成功。
 已有 Swarm 的操作统一用全局 `--swarm`，否则使用保存的默认值；
 不再接受 status、update、resume、export、profile 的目标位置参数。
 `ipab --swarm work swarm status`
@@ -184,7 +188,11 @@ ipab get ipab:///apps/hello
 不读取本机身份或启动节点，也不更新账号级 HEAD 缓存。内容缺失时才按需接入已登记
 Swarm 的私网源，并明确提示。查看本机 PeerID、地址、成员授权及 Owner 操作中断，
 使用 `ipab --swarm work swarm status --local`；JSON 的 `peerId`／`addresses`
-也仅在此模式返回。
+也仅在此模式返回。此模式保留既有接入行为，并增加 daemon 观测新鲜度、
+Pivot 选择／最近探测／失败计数／冷却，以及独立的当前 direct／relay／disconnected
+连接观测；诊断本身不另行拨号或改变拓扑。过期／不可用本机快照为 unknown，
+不是离线证明；Pivot 可连接也不保证内容可用。JSON 契约见
+[本机 Pivot 可见性](docs/swarm-networking.md#local-pivot-visibility)。
 所有存活 Variable 均公开读，只鉴权写，Owner 证书准确绑定 HEAD／本人资料 ID，
 不设过期。HEAD 用内容 CID CAS（允许 ABA），不是历史 revision。
 Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员：

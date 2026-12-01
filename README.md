@@ -19,8 +19,8 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ### rc.8 准备中（尚未发布）
 
-CLI／Bundle／Builder 拟发布 `0.1.0-rc.8`；Store 复用已发布的
-`0.1.0-rc.3`，Web App 复用 `0.1.0-rc.4`，最低 Node 仍为 22.20.0。
+CLI／Bundle／Builder 拟发布 `0.1.0-rc.8`；Store 拟发布
+`0.1.0-rc.4`，Web App 复用已发布的 `0.1.0-rc.4`，最低 Node 仍为 22.20.0。
 Builder 随 Bundle 依赖更新，CAR 构建语义不变。新增内容包括：
 
 - 私网 Pivot 自声明、私有 DHT／中继候选和显式 `ipab daemon`，取代全员 Peering。
@@ -29,6 +29,8 @@ Builder 随 Bundle 依赖更新，CAR 构建语义不变。新增内容包括：
 - 根 `ipab:///` 引用读取／打开／跟随 pin 当前 State；
   新建 Swarm 模板前缀为 `ipab/templates`，不改写既有 State 或 Names。
 - 本机 `swarm set/list/remove/use` 别名管理与成员授权分离，以及普通列表列对齐。
+- members/status 默认只读检查缓存；`--refresh` 刷新公开 Variables，
+  不激活节点。Store 包含事务式保留更新、已有 block 写入优化及配置入口懒加载。
 
 **组网升级须协调全部成员客户端。** rc.7 及更旧客户端拒绝新增的 Profile `pivot`
 字段；即使普通节点写入 `pivot:false`，也会影响旧客户端读取成员资料。

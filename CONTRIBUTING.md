@@ -15,11 +15,13 @@ check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smo
 五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
 `0.1.0-rc.7`，Store 已发布 `0.1.0-rc.3`，
 Web App 已发布 `0.1.0-rc.4`。
-rc.8 准备仅更新 CLI／Bundle／Builder 至 `0.1.0-rc.8`，尚未发布；
-Store／Web App 保留上述已发布版本。Builder 随 Bundle 的 workspace runtime
+rc.8 准备更新 CLI／Bundle／Builder 至 `0.1.0-rc.8`，Store 至
+`0.1.0-rc.4`，尚未发布；Web App 保留上述已发布版本。Store 交付近期运行时
+保留事务、block 写入及懒加载优化，不能复用旧 rc.3。Builder 随 Bundle 的 workspace
+runtime
 依赖重新交付，CAR 语义不变。Swarm Explorer 仍为 private Bundle App。
 开发 Node 固定为官方当前稳定 LTS 26.14.0，消费者最低版本仍为 22.20.0。
-发布顺序为 Bundle → Builder → CLI；冻结提交后须取得该准确 main SHA 的
+发布顺序为 Store → Bundle → Builder → CLI；冻结提交后须取得该准确 main SHA 的
 日常 CI、三环境完整 Release validation 及各聚合检查成功，不能复用 rc.7 证据。
 目前本机曾遇到 Store／Windows SQLite 集成测试的原 5 秒时限失败，
 完整门禁未通过，不能将定向重跑、局部覆盖率或真实设备试验视为替代证据。

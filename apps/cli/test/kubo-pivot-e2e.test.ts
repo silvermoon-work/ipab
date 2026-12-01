@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { secureNew } from "../src/identity.js";
 import { topologyConfig } from "../src/kubo-topology.js";
+import { kuboBinary } from "../src/kubo-install.js";
 import {
   startNode,
   prepareNode,
@@ -45,6 +46,10 @@ test(
       return body;
     };
     try {
+      if (process.env.IPAB_TEST_KUBO_ARCHIVE)
+        await kuboBinary(root, {
+          archive: process.env.IPAB_TEST_KUBO_ARCHIVE,
+        });
       const pivot = await prepareNode(root, scopes[0]!, "loopback");
       nodes.push(pivot);
       Object.assign(

@@ -189,7 +189,8 @@ Member Profile Variable 在既有结构上增加可选布尔字段 `pivot`：
 `Internal.Libp2pForceReachability` 均在 libp2p host 启动时构造，不能假定通过
 `config` RPC 即可热生效。因此节点协调遵循以下规则：
 
-1. 将当前 repo `config` 与目标配置做规范化比较。
+1. 将当前 repo `config` 与目标配置做结构化比较，忽略 JSON 对象键顺序。
+   Kubo 的配置 RPC 会重新序列化配置；仅键顺序变化不构成拓扑变化，不应触发重启。
 2. **完全一致时绝不重启**：日常巡检无变更时不打断现有连接和 Bitswap 传输。
 3. **存在配置变更或 epoch 切换时**：
    - 先验证目标本地 API 的 Bearer 鉴权与 `PeerID` 归属。
@@ -294,6 +295,14 @@ go-libp2p circuit-v2 `makeReservationMsg` 默认使用 `manet.IsPublicAddr`
 显式 circuit 拨号，但普通客户端不会自动通过 AutoRelay 对外广播非公网中继地址。部
 署在公网可达地址上的 Pivot 可避免此过滤，但仍受第 5.3 节 Bitswap 有限流边界约束。
 
+### 5.5 受限中继连接的显式断开
+
+Kubo 0.43.2 的 `swarm/disconnect /p2p/<peerId>` 对仅有受限中继连接的节点会返回
+`failure: swarm not connected`，但命令响应仍可为 HTTP 200。需要断开该连接时，
+应传入完整的 `/ip4/.../tcp/.../p2p/<pivot>/p2p-circuit/p2p/<peerId>` 地址，
+并检查命令结果而不只检查 HTTP 状态。集成测试随后检查实际直连地址与内容字节，
+不能将仍停留在中继上的重试当作直连恢复。
+
 ---
 
 ## 6. 验证策略与当前状态
@@ -320,13 +329,30 @@ go-libp2p circuit-v2 `makeReservationMsg` 默认使用 `manet.IsPublicAddr`
   - 在两台位于不同真实 NAT 后的设备与一台公网 Pivot 之间，实测 Pivot 发现、
     reservation、DCUtR 打洞升级、内容传输以及 Pivot 断线/换 IP 后的守护进程自愈。
 
-### 6.2 当前分支未决事项
+### 6.2 2026-12-01 接续验证结果与未决事项
 
-截至当前会话，本地 worktree 已具备初版实现、文档更新与 158 项通过的 unit/mock 定
-向测试，但尚未提交或推送 `origin/main`，仍需完成：
+本轮已完成 CLI、Swarm 协调逻辑及 Pivot 集成测试的直接审查，并修复两项问题：
 
-1. 修复真实 Kubo
-   E2E 中“中继超时后的直连重试恢复”断言并补齐干净节点重启恢复验证。
-2. 解决受限文件访问后完成对 `apps/cli/src/cli.ts`、`apps/cli/src/swarm.ts` 与
-   `apps/cli/test/kubo-pivot-e2e.test.ts` 的人工/全量审查。
-3. 运行根 `pnpm check` 及完整发布前验证，并在真实跨 NAT 环境完成手工验证。
+1. 集成测试按完整 circuit 地址断开受限中继连接，检查命令结果、实际直连地址，
+   并逐字节验证原先超时块的恢复；受限中继阶段只接受明确的超时错误。
+2. Kubo 配置改用结构化比较，避免配置 RPC 仅改变 JSON 键顺序时误触发重启；
+   mock 回归及真实 Kubo PID 不变断言共同覆盖该行为。
+
+真实 Kubo 测试还覆盖停止后重启同一 repo、保留身份与管理地址，以及重启后从另一
+普通节点获取此前不存在于本机的新块。所有测试节点仅监听 loopback，完成后停止
+本次创建的节点并清理临时目录；Windows 删除短暂占用文件使用有界重试。
+
+验证记录：
+
+- Pivot/Kubo 定向测试：3 个文件、76 项通过，含真实 Kubo E2E。
+- 根 `pnpm check` 通过。
+- 完整 `pnpm check-release` 已运行，但**未通过**：CLI 阶段 711 项通过、
+  1 项失败、1 项按既有配置跳过。失败是未修改的
+  `state-storage.test.ts` 中旧存储恢复用例超过原有 5 秒时限；按原时限单独重跑
+  两个旧存储恢复场景均通过，但这不替代完整发布验证。
+- 未修改测试时限或覆盖率门槛。由于完整门禁在 CLI 测试阶段停止，不能宣称完整
+  覆盖率门禁、后续全部包检查或安装 smoke 已通过，也未推送 `origin/main`。
+
+仍需在完整发布门禁通过后，在两台不同真实 NAT 后的设备和公网 Pivot 上执行
+第 6.1 节的手工验证。本机回环测试不替代真实 NAT／DCUtR 验证；原生 Kubo
+有限中继的 Bitswap 限制仍然存在。

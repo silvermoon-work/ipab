@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { secureNew } from "../src/identity.js";
+import { topologyConfig } from "../src/kubo-topology.js";
 import {
   startNode,
   prepareNode,
@@ -162,7 +163,8 @@ test(
         peerConnections.Peers.find((peer) => peer.Peer === b.peerId)?.Addr,
       ).toContain("p2p-circuit");
       const second = new FormData();
-      second.append("file", new Blob([randomBytes(128)]), "relay-only");
+      const relayPayload = randomBytes(128);
+      second.append("file", new Blob([relayPayload]), "relay-only");
       const added = await fetch(
         `${b.api}/api/v0/block/put?format=raw&mhtype=sha2-256`,
         {
@@ -171,35 +173,90 @@ test(
           body: second,
         },
       );
+      expect(added.ok).toBe(true);
       const relayBlock = (await added.json()) as { Key: string };
       await text(b, `routing/provide?arg=${relayBlock.Key}`, 30_000);
       // Stock Kubo/Boxo does not opt Bitswap streams into limited connections.
       // Preserve this explicit boundary until a supported upstream fix exists.
-      let retrieved = false;
-      try {
-        const response = await rpc(a, `block/get?arg=${relayBlock.Key}`, 5_000);
-        retrieved = response.ok;
-        await response.body?.cancel();
-      } catch {
-        // Expected bounded timeout: the only path is a limited circuit.
-      }
-      expect(
-        retrieved,
-        "revisit documented stock-Kubo limited-stream restriction if this changes",
-      ).toBe(false);
+      await expect(
+        rpc(a, `block/get?arg=${relayBlock.Key}`, 5_000),
+      ).rejects.toMatchObject({ cause: { name: "TimeoutError" } });
       await text(a, "swarm/filters/rm?arg=%2Fip4%2F127.0.0.3%2Fipcidr%2F32");
       await text(b, "swarm/filters/rm?arg=%2Fip4%2F127.0.0.2%2Fipcidr%2F32");
-      await text(
-        a,
-        `swarm/disconnect?arg=${encodeURIComponent(`/p2p/${b.peerId}`)}`,
-      );
+      // PeerID-only disconnect rejects Limited connectedness in Kubo 0.43.2,
+      // returning HTTP 200 with a failure string. Close the exact circuit.
+      expect(
+        await text(
+          a,
+          `swarm/disconnect?arg=${encodeURIComponent(relayAddress)}`,
+        ),
+      ).not.toContain("failure");
       await text(a, `swarm/connect?arg=${encodeURIComponent(b.addresses[0]!)}`);
+      const direct = JSON.parse(await text(a, "swarm/peers")) as {
+        Peers: { Peer: string; Addr: string }[];
+      };
+      expect(
+        direct.Peers.filter((peer) => peer.Peer === b.peerId).map(
+          (peer) => peer.Addr,
+        ),
+      ).toEqual([b.addresses[0]!.split("/p2p/")[0]]);
       const recovered = await rpc(a, `block/get?arg=${relayBlock.Key}`, 15_000);
       expect(recovered.ok).toBe(true);
-      await recovered.body?.cancel();
+      expect(new Uint8Array(await recovered.arrayBuffer())).toEqual(
+        new Uint8Array(relayPayload),
+      );
+
+      const persisted = JSON.parse(
+        await readFile(join(a.repo, "config"), "utf8"),
+      ) as Record<string, unknown>;
+      expect(topologyConfig(persisted, false, candidates, true)).toEqual(
+        persisted,
+      );
+      const running = await startNode(root, scopes[1]!, key, 1, "loopback", {
+        self: a.peerId,
+        peers: candidates,
+      });
+      expect(running.pid).toBe(a.pid);
+      const previousPid = a.pid;
+      await stopNode(a);
+      Object.assign(
+        a,
+        await startNode(root, scopes[1]!, key, 1, "loopback", {
+          self: a.peerId,
+          peers: candidates,
+        }),
+      );
+      expect(a.pid).not.toBe(previousPid);
+      expect(a.api).toBe(running.api);
+      expect(a.repo).toBe(running.repo);
+      const afterRestart = randomBytes(128);
+      const fresh = new FormData();
+      fresh.append("file", new Blob([afterRestart]), "after-restart");
+      const stored = await fetch(
+        `${b.api}/api/v0/block/put?format=raw&mhtype=sha2-256`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${b.auth}` },
+          body: fresh,
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      expect(stored.ok).toBe(true);
+      const freshBlock = (await stored.json()) as { Key: string };
+      await text(b, `routing/provide?arg=${freshBlock.Key}`, 30_000);
+      const restarted = await rpc(a, `block/get?arg=${freshBlock.Key}`, 30_000);
+      expect(restarted.ok).toBe(true);
+      expect(new Uint8Array(await restarted.arrayBuffer())).toEqual(
+        new Uint8Array(afterRestart),
+      );
     } finally {
       await Promise.all(nodes.map((node) => stopNode(node)));
-      await rm(root, { recursive: true, force: true });
+      await rm(root, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      });
     }
   },
 );

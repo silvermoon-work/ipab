@@ -1780,6 +1780,15 @@ describe(
       expect(ports.spawn).toHaveBeenCalledTimes(1);
       await start([peer]);
       expect(ports.spawn).toHaveBeenCalledTimes(1);
+      const reordered = JSON.parse(await readFile(file, "utf8")) as {
+        Routing: Record<string, unknown>;
+      };
+      reordered.Routing = Object.fromEntries(
+        Object.entries(reordered.Routing).reverse(),
+      );
+      await writeFile(file, JSON.stringify(reordered));
+      await start([peer]);
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
       await start([changed]);
       expect(ports.spawn).toHaveBeenCalledTimes(2);
       await start([]);

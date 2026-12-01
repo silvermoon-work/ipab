@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { lstat, open, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -459,7 +459,7 @@ export async function startNode(
           desired,
           listen === "loopback",
         );
-        if (JSON.stringify(config) !== JSON.stringify(nextConfig)) {
+        if (!isDeepStrictEqual(config, nextConfig)) {
           if (online) {
             await stopNode(node);
             online = false;

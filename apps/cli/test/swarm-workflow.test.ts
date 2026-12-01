@@ -2626,6 +2626,207 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       });
     },
   );
+  it("rejects corrupt or incoherent inspection caches without silently accessing the network", async () => {
+    await joined();
+    const listed = await swarmMembers(owner, url, true);
+    const path = join(owner.stateDir, "swarm-inspections", localName(url));
+    const original = await readFile(path, "utf8");
+    const snapshot = JSON.parse(original) as {
+      config: Organization;
+      directory: {
+        member: Organization["members"][number];
+        profile: unknown;
+      }[];
+      head: { root: string; cid: string };
+    };
+    const network = vi.fn(() => new Error("Inspection must stay offline"));
+    fail = network;
+    for (const corrupt of [
+      "{",
+      " ".repeat(2 * 1024 * 1024 + 1),
+      JSON.stringify({ ...snapshot, extra: true }),
+      JSON.stringify({ ...snapshot, configUrl: `${url}x` }),
+      JSON.stringify({ ...snapshot, updatedAt: -1 }),
+      JSON.stringify({ ...snapshot, directory: [] }),
+      JSON.stringify({
+        ...snapshot,
+        directory: [...snapshot.directory].reverse(),
+      }),
+      JSON.stringify({
+        ...snapshot,
+        config: {
+          ...snapshot.config,
+          members: snapshot.config.members.map((entry, index) =>
+            index === 0 ? { ...entry, peerId: "invalid" } : entry,
+          ),
+        },
+      }),
+      JSON.stringify({
+        ...snapshot,
+        directory: snapshot.directory.map((entry, index) =>
+          index === 0 ? { ...entry, profile: { name: "incomplete" } } : entry,
+        ),
+      }),
+      JSON.stringify({ ...snapshot, head: { ...snapshot.head, extra: true } }),
+      JSON.stringify({
+        ...snapshot,
+        head: { root: 1, cid: snapshot.head.cid },
+      }),
+      JSON.stringify({
+        ...snapshot,
+        head: { root: snapshot.head.root, cid: 1 },
+      }),
+      JSON.stringify({ ...snapshot, head: { ...snapshot.head, root: "bad" } }),
+    ]) {
+      await writeFile(path, corrupt);
+      await expect(swarmMembers(owner, url)).rejects.toThrow();
+      await expect(inspectSwarmStatus(owner, url)).rejects.toThrow();
+    }
+    expect(network).not.toHaveBeenCalled();
+    await writeFile(path, original);
+    expect((await swarmMembers(owner, url)).members).toEqual(listed.members);
+    expect(ports.connections).not.toHaveBeenCalled();
+    expect(ports.probe).not.toHaveBeenCalled();
+  });
+  it("preserves the complete public snapshot when refresh fails HEAD validation or races a Config change", async () => {
+    await swarmMembers(owner, url, true);
+    const path = join(owner.stateDir, "swarm-inspections", localName(url));
+    const original = await readFile(path, "utf8");
+    const previous = await inspectSwarmStatus(owner, url);
+    const head = variables.get(previous.config.headId)!;
+    const value = head.value;
+    head.value = { root: "not-a-cid" };
+    await expect(inspectSwarmStatus(owner, url, true)).rejects.toThrow();
+    expect(await readFile(path, "utf8")).toBe(original);
+    head.value = value;
+    let reads = 0;
+    fail = async (request) => {
+      if (request.url.endsWith(configId) && ++reads === 2) {
+        const changed = {
+          ...(variables.get(configId)!.value as Record<
+            string,
+            Variable["value"]
+          >),
+          name: "Changed during inspection",
+        };
+        return Response.json(changed, {
+          headers: { etag: `"${await valueCid(changed)}"` },
+        });
+      }
+      return undefined;
+    };
+    await expect(swarmMembers(owner, url, true)).rejects.toThrow(
+      "configuration changed during inspection",
+    );
+    expect(reads).toBe(2);
+    expect(await readFile(path, "utf8")).toBe(original);
+    fail = () => new Error("Old snapshot must remain usable offline");
+    expect(await inspectSwarmStatus(owner, url)).toEqual(previous);
+    expect(original).not.toContain("certificate");
+    expect(ports.connections).not.toHaveBeenCalled();
+    expect(ports.probe).not.toHaveBeenCalled();
+  });
+  it("refuses incoherent daemon probes and connections without replacing the last valid snapshot", async () => {
+    await swarmMembers(owner, url, true);
+    const organization = config().value as unknown as Organization;
+    const peerId = organization.members[0]!.peerId;
+    const now = Date.now();
+    const snapshot: NetworkingSnapshot = {
+      v: 1,
+      binding: networkingBinding(url, organization.owner, organization),
+      pid: process.pid,
+      running: true,
+      updatedAt: now,
+      verifiedAt: now,
+      error: null,
+      topology: null,
+      account: organization.owner,
+      pivots: [],
+      connections: { observedAt: now, error: null, peers: [] },
+    };
+    await writeNetworkingSnapshot(owner.stateDir, url, snapshot);
+    const path = join(owner.stateDir, "swarm-observations", localName(url));
+    const original = await readFile(path, "utf8");
+    const peer = {
+      peerId,
+      address: "/ip4/8.8.8.8/tcp/4001",
+      transport: "direct",
+    };
+    for (const connections of [
+      { observedAt: -1, error: null, peers: [] },
+      { observedAt: now + 1, error: null, peers: [] },
+      { observedAt: now, error: 1, peers: [] },
+      { observedAt: now, error: null, peers: {} },
+      {
+        observedAt: now,
+        error: null,
+        peers: Array.from({ length: 4097 }, () => peer),
+      },
+      { observedAt: null, error: null, peers: [peer] },
+      ...[
+        { peerId: "invalid" },
+        { address: 1 },
+        { address: `/${"a".repeat(2048)}` },
+        { address: "not-a-multiaddr" },
+        { address: "/ip4/8.8.8.8/tcp/4001\n" },
+        { transport: "unknown" },
+        { transport: "relay" },
+        { address: "/ip4/8.8.8.8/tcp/4001/p2p-circuit" },
+      ].map((change) => ({
+        observedAt: now,
+        error: null,
+        peers: [{ ...peer, ...change }],
+      })),
+    ]) {
+      const corrupt = { ...snapshot, connections } as NetworkingSnapshot;
+      await expect(
+        writeNetworkingSnapshot(owner.stateDir, url, corrupt),
+      ).rejects.toThrow();
+      expect(await readFile(path, "utf8")).toBe(original);
+      await writeFile(path, JSON.stringify(corrupt));
+      const { local } = await swarmMembers(owner, url);
+      expect(local.status).toBe("unavailable");
+      expect(local.error).toContain("Invalid connection");
+      await writeFile(path, original);
+    }
+    const pivot = {
+      peerId,
+      addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${peerId}`],
+      selected: true,
+      failures: 0,
+      retryAt: 0,
+      probe: "unknown" as const,
+      probedAt: null,
+      error: null,
+    };
+    for (const pivots of [
+      [pivot, pivot],
+      [{ ...pivot, addresses: [] }],
+      [{ ...pivot, addresses: [1] }],
+      [{ ...pivot, addresses: ["/ip4/8.8.8.8/tcp/4001/p2p/wrong"] }],
+      [{ ...pivot, probedAt: now }],
+      [{ ...pivot, probe: "failure", probedAt: now }],
+      [{ ...pivot, probe: "success", probedAt: now + 1 }],
+      [{ ...pivot, probe: "success", probedAt: now, failures: 1 }],
+      [{ ...pivot, probe: "success", probedAt: now, retryAt: now }],
+      [{ ...pivot, probe: "success", probedAt: now, error: "dial failed" }],
+    ]) {
+      await expect(
+        writeNetworkingSnapshot(owner.stateDir, url, {
+          ...snapshot,
+          pivots,
+        } as NetworkingSnapshot),
+      ).rejects.toThrow();
+      expect(await readFile(path, "utf8")).toBe(original);
+    }
+    await writeFile(path, JSON.stringify({ ...snapshot, account: "invalid" }));
+    expect((await inspectSwarmStatus(owner, url)).networking).toMatchObject({
+      daemon: { status: "unavailable", error: "Invalid observation account." },
+      connections: { freshness: "unavailable", peers: [] },
+    });
+    expect(ports.connections).not.toHaveBeenCalled();
+    expect(ports.probe).not.toHaveBeenCalled();
+  });
   it("merges read-only local Pivot state with the public declaration and keeps connection observations separate", async () => {
     await joined();
     const organization = config().value as unknown as Organization;
@@ -2801,6 +3002,52 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       },
       connection: { status: "relay" },
     });
+    for (const [connections, expected] of [
+      [undefined, { freshness: "unavailable", status: "unknown" }],
+      [
+        { observedAt: null, error: "RPC unavailable", peers: [] },
+        { freshness: "unavailable", status: "unknown" },
+      ],
+      [
+        { observedAt: now, error: "RPC unavailable", peers: [] },
+        { freshness: "stale", status: "unknown" },
+      ],
+      [
+        { observedAt: now - 90_001, error: null, peers: [] },
+        { freshness: "stale", status: "unknown" },
+      ],
+      [
+        {
+          observedAt: now,
+          error: null,
+          peers: [
+            ...snapshot.connections.peers,
+            {
+              peerId: pivot.peerId,
+              address: "/ip4/8.8.8.8/tcp/4001",
+              transport: "direct" as const,
+            },
+          ],
+        },
+        { freshness: "current", status: "direct" },
+      ],
+    ] satisfies [
+      NetworkingSnapshot["connections"],
+      { freshness: string; status: string },
+    ][]) {
+      const observedSnapshot = { ...snapshot };
+      if (connections === undefined) delete observedSnapshot.connections;
+      else observedSnapshot.connections = connections;
+      await writeNetworkingSnapshot(member.stateDir, url, observedSnapshot);
+      const observed = await swarmNetworking(member, url, organization);
+      expect(observed.daemon.status).toBe("current");
+      expect(observed.connections.freshness).toBe(expected.freshness);
+      expect(observed.pivots[0]!.connection.status).toBe(expected.status);
+      expect(observed.pivots[0]!.probe).toMatchObject({
+        result: "failure",
+        freshness: "current",
+      });
+    }
     snapshot.error = "Profile refresh failed";
     await writeNetworkingSnapshot(member.stateDir, url, snapshot);
     expect(

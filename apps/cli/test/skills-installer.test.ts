@@ -2,9 +2,17 @@ import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  lstat,
+  mkdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as ChildProcess from "node:child_process";
 import type * as Fs from "node:fs/promises";
 import { officialSkillsPort, requireSkillsNode } from "../src/skills.js";
@@ -423,7 +431,32 @@ describe(
         env.DISABLE_TELEMETRY = "1";
         env.DO_NOT_TRACK = "1";
         env.IPAB_SKILLS_TEST_MARKER = marker;
-        const moduleUrl = new URL("../dist/skills.js", import.meta.url);
+        let moduleUrl = new URL("../dist/skills.js", import.meta.url);
+        if (process.platform === "win32") {
+          // Exercise npm's launcher contract, not pnpm's incompatible %~dp0 shim.
+          const cli = fileURLToPath(import.meta.resolve("skills/bin/cli.mjs"));
+          const bin = join(root, "node_modules", ".bin");
+          await mkdir(bin, { recursive: true });
+          await writeFile(
+            join(root, "package.json"),
+            JSON.stringify({ private: true, type: "module" }),
+          );
+          await symlink(
+            dirname(dirname(cli)),
+            join(root, "node_modules", "skills"),
+            "junction",
+          );
+          const quote = (path: string): string =>
+            `"${path.replaceAll("%", "%%")}"`;
+          await writeFile(
+            join(bin, "skills.cmd"),
+            `@echo off\r\n@${quote(process.execPath)} ${quote(cli)} %*\r\n`,
+          );
+          await cp(new URL("../dist", import.meta.url), join(root, "dist"), {
+            recursive: true,
+          });
+          moduleUrl = pathToFileURL(join(root, "dist", "skills.js"));
+        }
         const script = `
         import assert from "node:assert/strict";
         import { homedir } from "node:os";

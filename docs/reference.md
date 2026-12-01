@@ -15,6 +15,15 @@ build 使用。
 `ipab://<完整编码的配置 URL 或本机别名>/<path>`，URI 内的 swarm
 优先；`ipab:///<path>` 按 `--swarm`、保存的 `swarm.default` 选择。
 `exec`、`open`、`get` 均支持此格式，也接受准确 CID；本机内容别名已移除。
+空 Name 是保留的根引用：`ipab:///` 使用所选 Swarm，
+`ipab://ALIAS/` 或编码配置 URL 的根 URI 显式选择域。它恒定解析为同一已验证
+HEAD 快照的准确 root State CID，不是 publication CID，也不在 Names 表中。
+不能 publish 覆盖或删除这条根绑定；非空 Name 仍禁止空路径段和尾斜杠。
+`ipab open ipab:///` 通过该 State 的准确类型查找同域 Registry；
+`ipab get ipab:///` 导出快照，`ipab pin ipab:///` 跟随根 State，
+相关 HEAD 同步后才更新保留版本，`unpin` 只释放本机订阅，不修改根绑定。
+缓存 TTL、`--force`、授权和内容缺失时的惰性获取规则与普通 Name 相同；
+旧 v2/v3/v4 的非 Bundle State 不会因此自动转成可打开的 Bundle。
 旧 `name:<path>` 与 `IPAB_SWARM` 已移除；移除该环境变量，改用
 `--swarm` 或 `ipab swarm use`。`ipab search` 的普通输出优先使用本机别名，
 无别名时使用配置 URL；跨设备分享请复制 `ipab --json search` 中的 `reference`。
@@ -427,6 +436,11 @@ occupied Name 必须显式
 Node App 的旧 `ipab.resolvePin` 和对应 IPC 操作已移除；按准确 CID 读取，
 共享引用使用现有 `inspectBundle`。Viewer 单参数只接受目录或准确 CID，
 不会通过本机别名解析；目录仍优先，CID 内容不自动更新。
+
+`ipab.readBlock(cid, { signal, maxBytes })` 读取准确 canonical CID 的原始
+block，不解析 Bundle、不执行内容或建立 pin。默认和最大返回值均为 65536
+字节；调用者可指定更小的正整数上限，超限或取消明确失败。Swarm Explorer
+用它校验公开 HEAD 引用的 publication，再通过 `inspectBundle` 读取 State。
 
 `templates render TEMPLATE NAME [DIR]` 通过通用 Template
 Bundle 创建任意项目或内容，必须显式选择模板；

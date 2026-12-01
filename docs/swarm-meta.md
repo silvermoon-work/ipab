@@ -7,7 +7,10 @@ that ordinary Bundle inspection/export tooling can open. Its typed JSON entry
 contains configuration and the complete Names mapping together. A user Name
 `ipab`, even when it points to a legacy Meta Bundle, never overrides this
 configuration. There is no recursive Meta lookup, external prefix URI or
-cross-Swarm prefix. No State viewer App is introduced.
+cross-Swarm prefix.
+
+For the read-only App scope, UI, explicit current-State checks and future write
+workflow, see [Swarm Explorer requirements and design](swarm-explorer.md).
 
 ## Exact State Bundle type
 
@@ -18,9 +21,10 @@ exact type is:
 contentType: application/json
 schema:
   type: object
-  required: [v, templatePath, registryPath, skillPath, names]
+  required: [v, configUrl, templatePath, registryPath, skillPath, names]
   properties:
-    v: { const: 5 }
+    v: { const: 6 }
+    configUrl: { type: string, minLength: 1 }
     templatePath: { type: string, minLength: 1, maxLength: 196 }
     registryPath: { type: string, minLength: 1, maxLength: 196 }
     skillPath: { type: string, minLength: 1, maxLength: 196 }
@@ -31,14 +35,31 @@ schema:
 ```
 
 The entry is
-`{ "v": 5, "templatePath": "ipab/templates", "registryPath": "ipab/registry", "skillPath": "ipab/skills", "names": { "NAME": "EXACT_CANONICAL_CID" } }`.
-Names remain flat and authoritative; configuration is not duplicated in a
-special Name. Every Names write preserves the root configuration and its known
-exact type. The earlier exact v5 type omitted skillPath; readers support both,
-and ordinary writes of that older root keep its original type and fields.
-Template and registry operations read both from the same verified snapshot,
-including cache hits and CAS retries. The outer HEAD/publication/history
-protocol and authorization are unchanged.
+`{ "v": 6, "configUrl": "https://SERVICE/v1/SCOPE_ID/CONFIG_ID", "templatePath": "ipab/templates", "registryPath": "ipab/registry", "skillPath": "ipab/skills", "names": { "NAME": "EXACT_CANONICAL_CID" } }`.
+`configUrl` is the canonical stable Config Variable URL (HTTPS or HTTP loopback,
+matching the Scope service protocol), not a HEAD URL, publication CID or API
+discovery URL. Scope and Config IDs are opaque server-assigned 16-character
+lowercase hexadecimal IDs. Credentials, query, fragment, trailing slash and URL
+normalization differences are rejected. Contextual reads and writes reject a
+different selected Swarm URL. Normal Names CAS retries and Owner HEAD/key/epoch
+rotation preserve this field. Names remain flat and authoritative; configuration
+is not duplicated in a special Name. Every Names write preserves the root
+configuration and its known exact type. Both earlier exact v5 types remain
+supported: one has skillPath, the earliest omits it. Ordinary writes keep each
+original type and fields, without adding configUrl or skillPath. No automatic
+migration occurs. Template and registry operations read both from the same
+verified snapshot, including cache hits and CAS retries. The outer
+HEAD/publication/history protocol and authorization are unchanged.
+
+The browser-compatible shared contract is `@ipab/bundle/swarm-state`:
+`swarmStateType`/`swarmStateSchema` identify v6,
+`previousSwarmStateType`/`previousSwarmStateSchema` identify v5 with skillPath,
+and `legacySwarmStateType`/`legacySwarmStateSchema` identify v5 without it.
+`parseSwarmState(unknown)` validates exact keys, semantic Name/prefix paths,
+canonical CID strings and the v6 URL. For CJS bundlers,
+`@ipab/bundle/swarm-state/contract` exports the same descriptors, parser and
+`SwarmState` interface without asynchronous schema initialization; callers can
+encode descriptors with the ordinary `encodeSchema` API.
 
 JSON CID strings are not native DAG links. Creation CARs and frozen recovery
 closures explicitly include all Name, Artifact/history and App/source
@@ -98,6 +119,22 @@ CAR/root unchanged, including older root types and seeds.
 The plural `ipab/templates` prefix is the default for new Swarms only. Existing
 State/Meta configuration and saved creation seeds keep their chosen prefix,
 including the earlier `ipab/template`; upgrades never rename existing Names.
+
+New creation journals explicitly select v6. The existing generic Scope API
+allocates a **Config reservation Variable** first, using
+`{v:1,kind:"ipab-config-reservation",owner:OWNER_PUBLIC_KEY,operation:CREATION_ID}`
+and the persistent `CREATION_ID.config-reserve` idempotency key. This is not a
+Config and grants no membership or usable HEAD: readers report creation as
+initializing. Its opaque ID and exact value CID are persisted before seed
+assembly. The seed then contains its final Config URL and is durably saved
+before allocating the first HEAD directly to that final publication. After
+Profile/Member allocation, the complete Config replaces only that exact
+reservation via content-CID CAS. No temporary HEAD or partially valid Config is
+published. A lost final CAS reply is recovered by matching the exact final
+Config value CID; unrelated changes fail rather than being overwritten. Creation
+succeeds only after normal complete content retention/provision. Existing
+journals without the v6 marker retain their original allocation order, saved
+CAR/root and exact State type. No Worker API expansion is needed.
 
 `templates render TEMPLATE NAME [DIR]` requires an explicit template; `node`
 resolves the selected Swarm's Meta and `${templatePath}/node` from one verified

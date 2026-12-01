@@ -137,6 +137,9 @@ ipab get ipab:///apps/hello
 `ipab://<本机别名或百分号编码的配置URL>/<path>`；URI 中的 swarm 优先，
 省略时用 `ipab:///<path>`，按 `--swarm 配置URL或别名`、保存的 `swarm.default`
 选择。搜索的普通输出优先使用本机别名 URI；无别名时使用完整配置 URL。
+空 Name 恒定指向该 Swarm 的 root State：`ipab open ipab:///` 打开当前域快照，
+`ipab open ipab://work/` 显式选择域（须登记准确 State 类型对应的查看 App）。
+根绑定不在 Names 表中，不能被 publish 覆盖；仍遵循 HEAD 缓存和强制刷新规则。
 `ipab --json search` 的 `reference` 始终使用稳定配置 URL，适合跨设备分享，
 不使用本机别名或旧 descriptor CID。
 旧 `name:<path>` 已移除；`IPAB_SWARM` 不再支持，需移除该环境变量并改用
@@ -431,6 +434,11 @@ ipab --help
 - [Markdown Reader](bundles/markdown-reader)：用本地 Web App 只读查看 Issues、
   Work Items 和其他 Markdown
   Bundle，支持 IPAB/IPFS 链接、Bundle 内相对路径与历史导航。
+- [Swarm Explorer](bundles/swarm-explorer)：只读浏览 State Bundle 中的 Names、
+  模板、Registry 与 Skills；通过快照记录的 Config
+  Variable 地址显式检查当前状态。
+  快照中的地址不是身份或写权限证明，检查失败不代表已是当前版本。
+  具体范围、协议和后续写操作见[需求与设计](docs/swarm-explorer.md)。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；

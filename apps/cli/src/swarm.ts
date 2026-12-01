@@ -3228,7 +3228,7 @@ export function parseNameReference(
   try {
     return {
       ...(authority ? { swarm: authority } : {}),
-      name: formalName(segments.join("/")),
+      name: match[2] === "" ? "" : formalName(segments.join("/")),
     };
   } catch (error) {
     if (!(error instanceof HostError)) throw error;
@@ -3269,14 +3269,16 @@ export async function resolveReference(
     const warm =
       mode === "local-first" ? await localHeader(context, selected) : undefined;
     let header = warm?.header ?? (await swarmHeader(context, selected));
-    let link = Object.hasOwn(header.snapshot.names, shared.name)
-      ? header.snapshot.names[shared.name]
-      : undefined;
+    const target = () =>
+      shared.name === ""
+        ? header.stateCid
+        : Object.hasOwn(header.snapshot.names, shared.name)
+          ? header.snapshot.names[shared.name]?.toString()
+          : undefined;
+    let link = target();
     if (!link && header.source === "cache") {
       header = await swarmHeader(context, selected, true);
-      link = Object.hasOwn(header.snapshot.names, shared.name)
-        ? header.snapshot.names[shared.name]
-        : undefined;
+      link = target();
     }
     if (!link)
       throw new HostError(
@@ -3284,7 +3286,7 @@ export async function resolveReference(
       );
     if (warm && header === warm.header && !header.localSourceReady)
       await lazyPrivateSource(context, selected, warm.account, header.config);
-    targetCid = link.toString();
+    targetCid = link;
   } else {
     if (swarm) await readyMembership(context, swarm);
     targetCid = local(reference);
@@ -3345,7 +3347,7 @@ export async function pinNameSubscription(
   const canonical = withState(context, (state) =>
     pinReference(state, reference, selected),
   );
-  if (!canonical.swarm || !canonical.name) {
+  if (!canonical.swarm || canonical.name === undefined) {
     let roots: string[];
     try {
       roots = [
@@ -3397,7 +3399,7 @@ async function withStateAsync<T>(
 export async function refreshNamePins(
   context: SwarmContext,
   url: string,
-  header: Pick<SwarmHeader, "snapshot">,
+  header: Pick<SwarmHeader, "snapshot" | "stateCid">,
 ): Promise<void> {
   const pins = withState(context, (state) =>
     state
@@ -3406,9 +3408,12 @@ export async function refreshNamePins(
   );
   const failures: string[] = [];
   for (const saved of pins) {
-    const target = Object.hasOwn(header.snapshot.names, saved.name!)
-      ? header.snapshot.names[saved.name!]!.toString()
-      : undefined;
+    const target =
+      saved.name === ""
+        ? header.stateCid
+        : Object.hasOwn(header.snapshot.names, saved.name!)
+          ? header.snapshot.names[saved.name!]!.toString()
+          : undefined;
     if (!target) {
       withState(context, (state) => {
         failedPin(

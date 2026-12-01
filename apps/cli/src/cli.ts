@@ -712,9 +712,11 @@ const commandHelp: Record<
       "ipab open CONTENT_CID",
       "ipab open --log my-note",
       "ipab open ipab:///documents/readme",
+      "ipab open ipab:///",
     ],
     notes: [
       "Requires a saved registration and App support for the exact content type.",
+      "An empty URI Name (ipab:/// or ipab://ALIAS/) resolves to that Swarm's verified root State CID, not its publication CID. The root binding cannot be overwritten.",
       "Uses only the content URI's Swarm, otherwise --swarm, otherwise swarm.default. A selected Swarm is required.",
       "A registered App's retrieval, compatibility or execution failure never triggers fallback.",
       "Legacy User registrations are inactive and preserved in the state database's legacy_user_registrations table; review them before explicit Swarm registration.",

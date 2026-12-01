@@ -95,12 +95,21 @@ import {
   startNode,
   stopNode,
   probePeer,
+  nodeConnections,
   validateAddress,
   type KuboNode,
   type ListenMode,
 } from "./kubo.js";
 import { memberPeers } from "./kubo-peering.js";
 import { PivotCandidates } from "./kubo-topology.js";
+import {
+  networkingBinding,
+  pivotLocalStatus,
+  readNetworkingSnapshot,
+  writeNetworkingSnapshot,
+  type LocalObservations,
+  type NetworkingSnapshot,
+} from "./swarm-observations.js";
 import { seedTemplateNames, seedTemplateSource } from "./template-source.js";
 import { inspectTemplate, templatePublicationSource } from "./templates.js";
 import { seedSkillSource } from "./skill-source.js";
@@ -503,8 +512,11 @@ function parseProfile(value: unknown, expectedPeer: string): Profile {
     updatedAt: data.updatedAt,
   };
 }
-export async function swarmMembers(context: SwarmContext, url: string) {
-  const { config } = await fetchConfig(context, canonicalSwarmUrl(url));
+async function memberDirectory(
+  context: SwarmContext,
+  url: string,
+  config: Organization,
+) {
   const c = coordinates(url),
     api = client(context, c.service);
   const members = await boundedMap(config.members, async (member) => {
@@ -512,14 +524,177 @@ export async function swarmMembers(context: SwarmContext, url: string) {
       (await api.read(c.scopeId, member.profileId)).value,
       member.peerId,
     );
-    return {
-      publicKey: member.publicKey,
-      role: member.publicKey === config.owner ? "owner" : "member",
-      name: profile.name,
-      description: profile.description ?? "",
-    };
+    return { member, profile };
   });
-  return { configUrl: url, members };
+  return members;
+}
+async function localObservations(
+  context: SwarmContext,
+  url: string,
+  config: Organization,
+) {
+  try {
+    const identity = await contextIdentity(context);
+    const self = config.members.find(
+      (member) => member.publicKey === identity.publicKey,
+    );
+    if (!self) throw new HostError("Local account is not an approved member.");
+    const c = coordinates(url);
+    return {
+      account: identity.publicKey,
+      local: await readNetworkingSnapshot(
+        context.stateDir,
+        url,
+        networkingBinding(url, identity.publicKey, config),
+        nodeScope(c.service, config.scopeId),
+        config.epoch,
+        self.peerId,
+      ),
+    };
+  } catch (cause) {
+    return {
+      account: context.identity?.publicKey,
+      local: {
+        status: "unavailable",
+        updatedAt: null,
+        verifiedAt: null,
+        error: message(cause),
+        snapshot: null,
+      } satisfies LocalObservations,
+    };
+  }
+}
+function observationSummary(local: LocalObservations) {
+  return {
+    status: local.status,
+    updatedAt: local.updatedAt,
+    verifiedAt: local.verifiedAt,
+    error: local.error,
+  };
+}
+export async function swarmMembers(
+  context: SwarmContext,
+  url: string,
+  local = false,
+) {
+  const { config } = await fetchConfig(context, canonicalSwarmUrl(url));
+  const directory = await memberDirectory(context, url, config);
+  const observations = local
+    ? await localObservations(context, url, config)
+    : undefined;
+  const members = directory.map(({ member, profile }) => ({
+    publicKey: member.publicKey,
+    role: member.publicKey === config.owner ? "owner" : "member",
+    name: profile.name,
+    description: profile.description ?? "",
+    pivot: profile.pivot === true,
+    localStatus: observations
+      ? pivotLocalStatus(
+          profile.pivot === true,
+          member.publicKey === observations.account,
+          profile.addresses,
+          member.peerId,
+          observations.local,
+        )
+      : null,
+  }));
+  return {
+    configUrl: url,
+    members,
+    ...(observations ? { local: observationSummary(observations.local) } : {}),
+  };
+}
+
+export async function swarmNetworking(
+  context: SwarmContext,
+  url: string,
+  config: Organization,
+) {
+  const directory = await memberDirectory(context, url, config);
+  const { account, local } = await localObservations(context, url, config);
+  let connections: Awaited<ReturnType<typeof nodeConnections>> = [];
+  let connectionError: string | null = null;
+  let observedAt: string | null = null;
+  try {
+    if (!context.node) throw new HostError("No active owned local node.");
+    connections = await nodeConnections(context.node);
+    observedAt = new Date().toISOString();
+  } catch (cause) {
+    connectionError = message(cause);
+  }
+  return {
+    daemon: observationSummary(local),
+    connections: { observedAt, error: connectionError, peers: connections },
+    pivots: directory
+      .filter(({ profile }) => profile.pivot === true)
+      .map(({ member, profile }) => {
+        const localStatus = pivotLocalStatus(
+          true,
+          member.publicKey === account,
+          profile.addresses,
+          member.peerId,
+          local,
+        );
+        const observation = local.snapshot?.pivots.find(
+          (entry) => entry.peerId === member.peerId,
+        );
+        const matching =
+          observation &&
+          JSON.stringify(observation.addresses) ===
+            JSON.stringify([...new Set(profile.addresses)].sort());
+        const current = local.status === "current" && matching;
+        const actual = connections.filter(
+          (entry) => entry.peerId === member.peerId,
+        );
+        const probeFreshness: LocalObservations["status"] =
+          matching && observation.probedAt !== null
+            ? current && Date.now() - observation.probedAt <= 90_000
+              ? "current"
+              : "stale"
+            : "unavailable";
+        const connectionStatus:
+          "self" | "unknown" | "direct" | "relay" | "disconnected" =
+          member.publicKey === account
+            ? "self"
+            : connectionError
+              ? "unknown"
+              : actual.some((entry) => entry.transport === "direct")
+                ? "direct"
+                : actual.length
+                  ? "relay"
+                  : "disconnected";
+        return {
+          publicKey: member.publicKey,
+          name: profile.name,
+          peerId: member.peerId,
+          pivot: true as const,
+          addresses: profile.addresses,
+          localStatus,
+          selected:
+            localStatus === "unknown" ? null : localStatus === "selected",
+          failures: matching ? observation.failures : null,
+          retryAt:
+            matching && observation.retryAt > 0
+              ? new Date(observation.retryAt).toISOString()
+              : null,
+          probe: {
+            result: matching ? observation.probe : ("unknown" as const),
+            at:
+              matching && observation.probedAt !== null
+                ? new Date(observation.probedAt).toISOString()
+                : null,
+            error: matching ? observation.error : null,
+            freshness: probeFreshness,
+          },
+          connection: {
+            status: connectionStatus,
+            observedAt,
+            error: connectionError,
+            addresses: actual.map((entry) => entry.address),
+          },
+        };
+      }),
+  };
 }
 
 function accountProfileLocation(context: SwarmContext, publicKey: string) {
@@ -930,6 +1105,7 @@ async function privateSource(
   }
   const personal = await storedAccountProfile(context);
   const addresses = new Map<string, readonly string[]>();
+  const observationErrors: string[] = [];
   const api = client(context, c.service);
   let selfProfile: { profile: Profile; cid: string } | undefined;
   const profiles = await boundedMap(config.members, async (member) => {
@@ -942,6 +1118,7 @@ async function privateSource(
     } catch (cause) {
       signal?.throwIfAborted();
       if (!candidates) throw cause;
+      observationErrors.push(`Profile ${member.peerId}: ${message(cause)}`);
       context.diagnostic?.(
         `Pivot profile refresh ${member.peerId} failed; retaining last-known approved candidate: ${message(cause)}`,
       );
@@ -971,11 +1148,33 @@ async function privateSource(
     selfProfile.cid = await valueCid(selfProfile.profile);
   }
   candidates?.reconcile(addresses);
-  const desired = memberPeers(
-    self.peerId,
-    candidates?.active() ?? addresses,
-    [],
-  );
+  const active = candidates?.active() ?? addresses;
+  if (!candidates) {
+    try {
+      const observed = await readNetworkingSnapshot(
+        context.stateDir,
+        record.configUrl,
+        networkingBinding(record.configUrl, identity.publicKey, config),
+        nodeScope(c.service, config.scopeId),
+        config.epoch,
+        self.peerId,
+      );
+      if (observed.status === "current")
+        for (const pivot of observed.snapshot!.pivots)
+          if (
+            pivot.retryAt > Date.now() &&
+            JSON.stringify(
+              [...new Set(active.get(pivot.peerId) ?? [])].sort(),
+            ) === JSON.stringify(pivot.addresses)
+          )
+            active.delete(pivot.peerId);
+    } catch (cause) {
+      context.diagnostic?.(
+        `Local daemon observations could not be read: ${message(cause)}`,
+      );
+    }
+  }
+  const desired = memberPeers(self.peerId, active, []);
   signal?.throwIfAborted();
   const node = await startNode(
     context.stateDir,
@@ -1030,6 +1229,9 @@ async function privateSource(
       return {
         node,
         peers,
+        observationError: observationErrors.length
+          ? observationErrors.join("; ")
+          : null,
         source: kuboSource(
           node,
           peers,
@@ -1061,6 +1263,9 @@ async function privateSource(
   return {
     node,
     peers,
+    observationError: observationErrors.length
+      ? observationErrors.join("; ")
+      : null,
     source: kuboSource(
       node,
       peers,
@@ -1087,139 +1292,224 @@ export async function swarmDaemon(
           healthy: number;
           record?: LocalMembership;
           node?: KuboNode;
+          selected: Set<string>;
+          verifiedAt: number | null;
+          error: string | null;
         }
       >();
       context.diagnostic?.(
         "IPAB daemon running in foreground; Ctrl-C stops management and leaves Kubo running.",
       );
-      while (!signal.aborted) {
-        const registrations = withState(context, (state) =>
-          state.swarms(),
-        ).filter((entry) => selected === undefined || entry.cid === selected);
-        if (selected && !registrations.length)
-          throw new HostError(
-            "Selected Swarm is not registered; run ipab swarm add first.",
-          );
-        const urls = new Set(registrations.map((entry) => entry.cid));
-        for (const url of sessions.keys())
-          if (!urls.has(url)) sessions.delete(url);
-        await boundedMap(registrations, async ({ cid: url }) => {
-          let session = sessions.get(url);
-          if (!session) {
-            session = {
-              context: { ...context },
-              candidates: new PivotCandidates(),
-              nextDiscovery: 0,
-              healthy: 0,
-            };
-            sessions.set(url, session);
-          }
-          try {
-            if (Date.now() >= session.nextDiscovery || session.healthy < 1) {
-              const record = await approvedMembership(
-                session.context,
-                url,
-                signal,
-              );
-              const c = coordinates(url);
-              const scope = nodeScope(c.service, record.config!.scopeId);
-              const existing = await readPrivate<unknown>(
-                join(context.stateDir, "swarm-nodes", scope),
-                "node.json",
-              );
-              if (!existing)
-                throw new HostError(
-                  "No existing managed node; activate this membership before running daemon.",
+      const persist = async (
+        url: string,
+        session: NonNullable<ReturnType<typeof sessions.get>>,
+        running: boolean,
+      ) => {
+        const record = session.record;
+        if (!record?.config) return;
+        const redact = (error: string | null) => {
+          if (error === null) return null;
+          for (const secret of [
+            record.secret?.swarmKey,
+            session.node?.auth,
+            session.context.identity?.privateKey,
+          ])
+            if (secret) error = error.split(secret).join("[redacted]");
+          return error.slice(0, 2048);
+        };
+        const snapshot: NetworkingSnapshot = {
+          v: 1,
+          binding: networkingBinding(url, record.account, record.config),
+          pid: process.pid,
+          running,
+          updatedAt: Date.now(),
+          verifiedAt: session.verifiedAt,
+          error: redact(session.error),
+          topology: session.node?.topology ?? null,
+          pivots: [...session.candidates.observations()].map(
+            ([peerId, value]) => ({
+              ...value,
+              peerId,
+              selected: session.selected.has(peerId),
+              error: redact(value.error),
+            }),
+          ),
+        };
+        await writeNetworkingSnapshot(context.stateDir, url, snapshot);
+      };
+      try {
+        while (!signal.aborted) {
+          const registrations = withState(context, (state) =>
+            state.swarms(),
+          ).filter((entry) => selected === undefined || entry.cid === selected);
+          if (selected && !registrations.length)
+            throw new HostError(
+              "Selected Swarm is not registered; run ipab swarm add first.",
+            );
+          const urls = new Set(registrations.map((entry) => entry.cid));
+          for (const url of sessions.keys())
+            if (!urls.has(url)) {
+              await persist(url, sessions.get(url)!, false);
+              sessions.delete(url);
+            }
+          await boundedMap(registrations, async ({ cid: url }) => {
+            let session = sessions.get(url);
+            if (!session) {
+              session = {
+                context: { ...context },
+                candidates: new PivotCandidates(),
+                nextDiscovery: 0,
+                healthy: 0,
+                selected: new Set(),
+                verifiedAt: null,
+                error: null,
+              };
+              sessions.set(url, session);
+            }
+            try {
+              if (Date.now() >= session.nextDiscovery || session.healthy < 1) {
+                const record = await approvedMembership(
+                  session.context,
+                  url,
+                  signal,
                 );
-              await saveLocal(session.context, record);
-              const result = await privateSource(
-                session.context,
-                record,
-                signal,
-                session.candidates,
-              );
-              session.record = record;
-              session.node = result.node;
-              session.context.node = result.node;
-              session.nextDiscovery = Date.now() + 120_000;
-            }
-            if (!session.node) return;
-            let healthy = 0;
-            await boundedMap(
-              [...session.candidates.active()],
-              async ([id, addresses]) => {
-                let success = false;
-                try {
-                  success = await probePeer(
-                    session.node!,
+                const c = coordinates(url);
+                const scope = nodeScope(c.service, record.config!.scopeId);
+                const existing = await readPrivate<unknown>(
+                  join(context.stateDir, "swarm-nodes", scope),
+                  "node.json",
+                );
+                if (!existing)
+                  throw new HostError(
+                    "No existing managed node; activate this membership before running daemon.",
+                  );
+                await saveLocal(session.context, record);
+                if (
+                  !session.record?.config ||
+                  networkingBinding(url, record.account, record.config!) !==
+                    networkingBinding(
+                      url,
+                      session.record.account,
+                      session.record.config,
+                    )
+                ) {
+                  session.candidates.reconcile(new Map());
+                  session.selected.clear();
+                  session.verifiedAt = null;
+                  delete session.node;
+                }
+                session.record = record;
+                const result = await privateSource(
+                  session.context,
+                  record,
+                  signal,
+                  session.candidates,
+                );
+                session.node = result.node;
+                session.selected = new Set(
+                  result.peers.map((address) => address.split("/").at(-1)!),
+                );
+                session.error = result.observationError;
+                if (!session.error) session.verifiedAt = Date.now();
+                session.context.node = result.node;
+                session.nextDiscovery = Date.now() + 120_000;
+                await persist(url, session, true);
+              }
+              if (!session.node) return;
+              let healthy = 0;
+              await boundedMap(
+                [...session.candidates.active()],
+                async ([id, addresses]) => {
+                  let success = false;
+                  let error: string | null = null;
+                  try {
+                    success = await probePeer(
+                      session.node!,
+                      id,
+                      addresses,
+                      signal,
+                    );
+                  } catch (cause) {
+                    signal.throwIfAborted();
+                    error = message(cause);
+                    context.diagnostic?.(
+                      `[${url}] Pivot probe ${id}: ${message(cause)}`,
+                    );
+                  }
+                  session.candidates.result(
                     id,
-                    addresses,
-                    signal,
+                    success,
+                    Date.now(),
+                    Math.random(),
+                    success ? null : (error ?? "Pivot dial failed."),
                   );
-                } catch (cause) {
-                  signal.throwIfAborted();
-                  context.diagnostic?.(
-                    `[${url}] Pivot probe ${id}: ${message(cause)}`,
-                  );
-                }
-                session.candidates.result(id, success);
-                if (success) healthy++;
-                else {
-                  session.nextDiscovery = 0;
-                  context.diagnostic?.(
-                    `[${url}] Pivot ${id} dial failed; refreshing profile, with cooldown after repeated failure.`,
-                  );
-                }
-              },
-            );
-            session.healthy = healthy;
-            // Startup-captured relay/bootstrap options must be removed immediately
-            // when a candidate enters cooldown, not merely changed through config RPC.
-            const record = session.record!;
-            const self = record.config!.members.find(
-              (member) => member.publicKey === record.account,
-            )!;
-            session.node = await startNode(
-              context.stateDir,
-              nodeScope(coordinates(url).service, record.config!.scopeId),
-              record.secret!.swarmKey,
-              record.config!.epoch,
-              context.listen,
-              {
-                self: self.peerId,
-                pivot: context.pivot ?? false,
-                peers: memberPeers(
-                  self.peerId,
-                  session.candidates.active(),
-                  [],
-                ),
-                signal,
-              },
-            );
-          } catch (cause) {
-            if (signal.aborted) return;
-            session.nextDiscovery = 0;
-            context.diagnostic?.(
-              `[${url}] Daemon refresh failed (last-known local candidates retained): ${message(cause)}`,
-            );
-            if (
-              cause instanceof HostError &&
-              /membership removed|identity was removed|epoch rollback|Pinned Owner changed/.test(
-                cause.message,
-              )
-            ) {
-              if (session.node) await stopNode(session.node);
-              session.candidates.reconcile(new Map());
-              delete session.node;
-              delete session.record;
+                  if (success) healthy++;
+                  else {
+                    session.nextDiscovery = 0;
+                    context.diagnostic?.(
+                      `[${url}] Pivot ${id} dial failed; refreshing profile, with cooldown after repeated failure.`,
+                    );
+                  }
+                },
+              );
+              session.healthy = healthy;
+              // Startup-captured relay/bootstrap options must be removed immediately
+              // when a candidate enters cooldown, not merely changed through config RPC.
+              const record = session.record!;
+              const self = record.config!.members.find(
+                (member) => member.publicKey === record.account,
+              )!;
+              const desired = memberPeers(
+                self.peerId,
+                session.candidates.active(),
+                [],
+              );
+              session.node = await startNode(
+                context.stateDir,
+                nodeScope(coordinates(url).service, record.config!.scopeId),
+                record.secret!.swarmKey,
+                record.config!.epoch,
+                context.listen,
+                {
+                  self: self.peerId,
+                  pivot: context.pivot ?? false,
+                  peers: desired,
+                  signal,
+                },
+              );
+              session.selected = new Set(desired.map(({ ID }) => ID));
+            } catch (cause) {
+              if (signal.aborted) return;
+              session.error = message(cause);
+              session.nextDiscovery = 0;
+              context.diagnostic?.(
+                `[${url}] Daemon refresh failed (last-known local candidates retained): ${message(cause)}`,
+              );
+              if (
+                cause instanceof HostError &&
+                /membership removed|identity was removed|epoch rollback|Pinned Owner changed/.test(
+                  cause.message,
+                )
+              ) {
+                if (session.node) await stopNode(session.node);
+                session.candidates.reconcile(new Map());
+                delete session.node;
+                session.selected.clear();
+                await persist(url, session, false);
+                delete session.record;
+              }
             }
+            await persist(url, session, true);
+          });
+          try {
+            await delay(30_000 + Math.random() * 15_000, undefined, { signal });
+          } catch {
+            signal.throwIfAborted();
           }
-        });
-        try {
-          await delay(30_000 + Math.random() * 15_000, undefined, { signal });
-        } catch {
-          signal.throwIfAborted();
         }
+      } finally {
+        for (const [url, session] of sessions)
+          await persist(url, session, false);
       }
     },
     signal,

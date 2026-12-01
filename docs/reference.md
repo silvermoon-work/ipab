@@ -1082,6 +1082,19 @@ daemon 没有 `--swarm` 时管理全部已登记 Swarm，不使用保存的默�
 Variables 失败保留仍获批准成员的本地候选，明确报告错误，不修改远端成员资料。
 Ctrl-C／TERM 取消并排空操作、释放锁，但不停止 Kubo；可自行配置 supervisor。
 
+`swarm members` 默认只读公开目录，保留完整公钥；唯一 PIVOT 列显示
+`candidate`（显式声明）或 `-`（普通成员），不访问 HOME 身份／启动节点。
+`swarm members --local` 只读既有本机身份和 daemon 快照，在同一列细分
+`selected`／`cooldown`／`unknown`／`self`／`candidate`，不激活节点或逐成员探测。
+`selected` 是已成功应用到 Bootstrap／StaticRelays 的本机选择，不是连接成功；
+普通成员始终 `-`。JSON `pivot` 为 boolean、`localStatus` 为 string 或 null。
+`swarm status --local` 保留既有成员接入行为，另显示 daemon 状态／新鲜度、
+Pivot 选择、最近探测结果／时间／错误／失败计数／冷却重试时间，以及独立的
+当前 direct／relay／disconnected 连接观测。只读鉴权 RPC 验证受控节点归属后查询
+连接；诊断不额外探测、重启或改变拓扑。快照不可用／过期显示 unknown，不推断离线。
+完整 JSON 与过期规则见
+[本机 Pivot 可见性](swarm-networking.md#local-pivot-visibility)。
+
 角色、DHT 和 relay 候选改变须验证本机 PeerID 后重启同一 repo，
 不是仅调用 config RPC 假设热加载；不变的轮询不重启。私网仍由 swarm.key
 隔离，不使用公共 bootstrap／HTTP routing。只有 Pivot 提供 relay service／DHT

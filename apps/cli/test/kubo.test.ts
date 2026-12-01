@@ -54,6 +54,7 @@ import {
   KUBO_VERSION,
   type KuboNode,
   nodeRecord,
+  nodeConnections,
 } from "../src/kubo.js";
 
 const ports = vi.hoisted(() => ({
@@ -1506,6 +1507,66 @@ describe(
         peerProof({ ...prepared, peerId: "foreign" }, "proof"),
       ).rejects.toThrow("mismatch");
     });
+    it("observes direct and relay connections with authenticated ownership checks and never dials or reconfigures", async () => {
+      const node: KuboNode = {
+        repo: root,
+        peerId: peerId(key.publicRaw),
+        api: "http://127.0.0.1:61000",
+        gateway: "http://127.0.0.1:61001",
+        auth: "local-secret",
+        addresses: [],
+      };
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: node.peerId }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Peers: [
+            { Peer: "direct-peer", Addr: "/ip4/127.0.0.1/tcp/4001" },
+            {
+              Peer: "relayed-peer",
+              Addr: "/ip4/127.0.0.1/tcp/4002/p2p/relay/p2p-circuit",
+            },
+          ],
+        }),
+      );
+      expect(await nodeConnections(node)).toEqual([
+        {
+          peerId: "direct-peer",
+          address: "/ip4/127.0.0.1/tcp/4001",
+          transport: "direct",
+        },
+        {
+          peerId: "relayed-peer",
+          address: "/ip4/127.0.0.1/tcp/4002/p2p/relay/p2p-circuit",
+          transport: "relay",
+        },
+      ]);
+      expect(ports.fetch.mock.calls.map(([url]) => urlOf(url))).toEqual([
+        `${node.api}/api/v0/id`,
+        `${node.api}/api/v0/swarm/peers`,
+      ]);
+      for (const [, init] of ports.fetch.mock.calls)
+        expect(init).toMatchObject({
+          method: "POST",
+          headers: { authorization: "Bearer local-secret" },
+          redirect: "error",
+        });
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: "foreign-peer" }));
+      await expect(nodeConnections(node)).rejects.toThrow("another node");
+      expect(ports.fetch).toHaveBeenCalledOnce();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+      await expect(nodeConnections(node)).rejects.toThrow(
+        "authorization failed",
+      );
+      expect(ports.fetch).toHaveBeenCalledOnce();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: node.peerId }));
+      ports.fetch.mockResolvedValueOnce(Response.json({ Peers: null }));
+      expect(await nodeConnections(node)).toEqual([]);
+    });
+
     it("rejects invalid PSKs, foreign API identities and authorization failures before controlling a node", async () => {
       await expect(startNode(root, scope, "bad", 1)).rejects.toThrow(
         "Swarm key",
@@ -1769,7 +1830,13 @@ describe(
           peers,
           pivot,
         });
-      await start([peer]);
+      const applied = await start([peer]);
+      const recordFile = join(root, "swarm-nodes", scope, "node.json");
+      const appliedRecord = JSON.parse(await readFile(recordFile, "utf8")) as {
+        topology?: string;
+      };
+      expect(appliedRecord.topology).toMatch(/^[a-f0-9]{64}$/);
+      expect(applied.topology).toBe(appliedRecord.topology);
       expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
         Peering: { Peers: [] },
         Bootstrap: ["/ip4/10.0.0.1/tcp/4001/p2p/Other"],
@@ -1806,6 +1873,18 @@ describe(
           urlOf(url).includes("swarm/connect"),
         ),
       ).toBe(false);
+      const run = ports.run.getMockImplementation()!;
+      ports.run.mockImplementation((file, args, options) =>
+        args[0] === "diag"
+          ? Promise.reject(new Error("offline datastore failure"))
+          : run(file, args, options),
+      );
+      await expect(start([changed], 2)).rejects.toThrow(
+        "offline datastore failure",
+      );
+      expect(JSON.parse(await readFile(recordFile, "utf8"))).not.toHaveProperty(
+        "topology",
+      );
     });
     it("completes local hits without dialing and a remote miss in 100ms despite dead addresses and a connected non-provider", async () => {
       const source = kuboSource(await node(), [

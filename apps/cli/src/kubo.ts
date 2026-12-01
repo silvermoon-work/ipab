@@ -1,6 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { createPrivateKey, createPublicKey, sign } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  sign,
+} from "node:crypto";
 import { lstat, open, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -46,6 +51,7 @@ export interface NodeRecord {
   epoch?: number;
   pid?: number;
   listen?: ListenMode;
+  topology?: string;
 }
 export interface KuboNode {
   repo: string;
@@ -55,10 +61,12 @@ export interface KuboNode {
   addresses: string[];
   auth: string;
   pid?: number;
+  topology?: string;
 }
 export function nodeRecord(value: unknown, scope: string): NodeRecord {
   const record = object(value, "protected managed-node record");
-  const { peerId, api, gateway, swarm, auth, pid, epoch, listen } = record;
+  const { peerId, api, gateway, swarm, auth, pid, epoch, listen, topology } =
+    record;
   if (
     Object.keys(record).some(
       (key) =>
@@ -72,6 +80,7 @@ export function nodeRecord(value: unknown, scope: string): NodeRecord {
           "pid",
           "epoch",
           "listen",
+          "topology",
         ].includes(key),
     ) ||
     record.scope !== scope ||
@@ -92,7 +101,9 @@ export function nodeRecord(value: unknown, scope: string): NodeRecord {
       (typeof epoch !== "number" ||
         !Number.isSafeInteger(epoch) ||
         epoch < 1)) ||
-    (listen !== undefined && listen !== "lan" && listen !== "loopback")
+    (listen !== undefined && listen !== "lan" && listen !== "loopback") ||
+    (topology !== undefined &&
+      (typeof topology !== "string" || !/^[a-f0-9]{64}$/.test(topology)))
   )
     throw new HostError(
       "Invalid protected managed-node record; old node formats are unsupported.",
@@ -107,6 +118,7 @@ export function nodeRecord(value: unknown, scope: string): NodeRecord {
     ...(pid !== undefined ? { pid } : {}),
     ...(epoch !== undefined ? { epoch } : {}),
     ...(listen !== undefined ? { listen } : {}),
+    ...(topology !== undefined ? { topology } : {}),
   };
 }
 async function freePort(): Promise<number> {
@@ -433,8 +445,16 @@ export async function startNode(
           throw new HostError(
             "Refusing to restore an older Swarm epoch; refresh membership.",
           );
-        if (record.epoch !== undefined && record.epoch !== epoch)
+        const invalidateTopology = async () => {
+          if (record.topology !== undefined) {
+            delete record.topology;
+            await writePrivate(directory, "node.json", record);
+          }
+        };
+        if (record.epoch !== undefined && record.epoch !== epoch) {
+          await invalidateTopology();
           await stopNode(node);
+        }
         let online = await ready(node, signal);
         if (!online && record.pid !== undefined) {
           try {
@@ -460,6 +480,7 @@ export async function startNode(
           listen === "loopback",
         );
         if (!isDeepStrictEqual(config, nextConfig)) {
+          await invalidateTopology();
           if (online) {
             await stopNode(node);
             online = false;
@@ -562,10 +583,24 @@ export async function startNode(
             throw cause;
           }
         }
-        if (record.epoch !== epoch) {
+        const topology = membership
+          ? createHash("sha256")
+              .update(
+                JSON.stringify({
+                  self: membership.self,
+                  pivot: membership.pivot ?? false,
+                  peers: membership.peers,
+                }),
+              )
+              .digest("hex")
+          : undefined;
+        if (record.epoch !== epoch || record.topology !== topology) {
           record.epoch = epoch;
+          if (topology) record.topology = topology;
+          else delete record.topology;
           await writePrivate(directory, "node.json", record);
         }
+        if (topology) node.topology = topology;
         return node;
       };
       return withPrivateLock(directory, start, signal);
@@ -604,6 +639,40 @@ export async function probePeer(
   );
   const body = await boundedText(response);
   return response.ok && !body.includes('"Error"');
+}
+export interface PeerConnection {
+  peerId: string;
+  address: string;
+  transport: "direct" | "relay";
+}
+export async function nodeConnections(
+  node: KuboNode,
+  signal?: AbortSignal,
+): Promise<PeerConnection[]> {
+  if (!(await ready(node, signal)))
+    throw new HostError("Owned Kubo API is unavailable.");
+  const response = await rpc(node, "swarm/peers", signal);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new HostError(`Owned Kubo connections: HTTP ${response.status}`);
+  }
+  const data = object(
+    JSON.parse(await boundedText(response)) as unknown,
+    "owned Kubo connections",
+  );
+  if (data.Peers === null) return [];
+  if (!Array.isArray(data.Peers) || data.Peers.length > 4096)
+    throw new HostError("Invalid owned Kubo connections.");
+  return data.Peers.map((entry: unknown) => {
+    const { Peer, Addr } = object(entry, "owned Kubo connection");
+    if (typeof Peer !== "string" || typeof Addr !== "string")
+      throw new HostError("Invalid owned Kubo connection.");
+    return {
+      peerId: Peer,
+      address: Addr,
+      transport: Addr.includes("/p2p-circuit") ? "relay" : "direct",
+    };
+  });
 }
 export function kuboSource(
   node: KuboNode,

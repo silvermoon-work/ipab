@@ -337,12 +337,16 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         name: "Owner",
         description: "Organization founder",
         role: "owner",
+        pivot: true,
+        localStatus: null,
       },
       {
         publicKey: "B".repeat(43),
         name: "Member",
         description: "Developer",
         role: "member",
+        pivot: false,
+        localStatus: null,
       },
     ];
     const listing = vi
@@ -355,6 +359,9 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(listing.mock.calls[0]![1]).toBe(first);
     expect(normal.out).toContain(members[0]!.publicKey);
     expect(normal.out).toContain("Developer");
+    expect(normal.out).toContain("PIVOT");
+    expect(normal.out).toContain("candidate");
+    expect(normal.out).not.toContain("SELECTED");
     const override = await cli(work.stateDir, [
       "--json",
       "--swarm",
@@ -364,6 +371,24 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ]);
     expect(override.code, override.err).toBe(0);
     expect(JSON.parse(override.out)).toEqual({ configUrl: second, members });
+    listing.mockImplementation((_context, url) =>
+      Promise.resolve({
+        configUrl: url,
+        members: members.map((member) => ({
+          ...member,
+          localStatus: member.pivot ? ("selected" as const) : null,
+        })),
+      }),
+    );
+    const localMembers = await cli(work.stateDir, [
+      "swarm",
+      "members",
+      "--local",
+    ]);
+    expect(localMembers.code, localMembers.err).toBe(0);
+    expect(listing.mock.lastCall?.[2]).toBe(true);
+    expect(localMembers.out).toContain("selected");
+    expect(localMembers.out.match(/PIVOT/g)).toHaveLength(1);
     const update = vi
       .spyOn(swarmModule, "updateSwarm")
       .mockImplementation((_context, url, changes) =>
@@ -962,6 +987,25 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       const shared = vi
         .spyOn(swarmModule, "sharedSwarmStatus")
         .mockResolvedValue(header);
+      const networking: Awaited<
+        ReturnType<typeof swarmModule.swarmNetworking>
+      > = {
+        daemon: {
+          status: "unavailable",
+          updatedAt: null,
+          verifiedAt: null,
+          error: "No daemon observations.",
+        },
+        connections: {
+          observedAt: null,
+          error: "Owned Kubo API is unavailable.",
+          peers: [],
+        },
+        pivots: [],
+      };
+      const inspect = vi
+        .spyOn(swarmModule, "swarmNetworking")
+        .mockResolvedValue(networking);
       const protect = vi
         .spyOn(configSecret, "secureConfigurationStorage")
         .mockImplementation(() => {});
@@ -1008,6 +1052,20 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           `    ${another}`,
           "  Content CID (HEAD value):",
           `    ${schema}`,
+          ...(local
+            ? [
+                "",
+                "Local networking",
+                "  Daemon observations: unavailable",
+                "  Updated: unknown",
+                "  Control-plane verified: unknown",
+                "  Observation error: No daemon observations.",
+                "  Connections observed: unknown",
+                "  Connection error: Owned Kubo API is unavailable.",
+                "No declared Pivots.",
+                "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
+              ]
+            : []),
         ].join("\n"),
       );
       const json = await cli(work.stateDir, [
@@ -1024,7 +1082,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         owner,
         ownerFingerprint: fingerprint,
         epoch: 1,
-        ...(local ? { peerId, addresses } : {}),
+        ...(local ? { peerId, addresses, networking } : {}),
         root: another,
         valueCid: schema,
         properties: { name: "Family\nContent", description: "" },
@@ -1046,6 +1104,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         expect(swarmModule.swarmHeader).not.toHaveBeenCalled();
         expect(protect).not.toHaveBeenCalled();
         expect(shared.mock.calls[0]![0].pointerApiKey).toBeUndefined();
+        expect(inspect).not.toHaveBeenCalled();
       }
     },
   );

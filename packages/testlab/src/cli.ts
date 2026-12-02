@@ -7,6 +7,7 @@ import { parseDocument } from "yaml";
 import { Testlab, type LabState } from "./lab.js";
 import { prepare } from "./prepare.js";
 import { timeoutMs } from "./process.js";
+import { runCase } from "./run-case.js";
 
 const HELP = `IPAB Testlab — isolated, offline Linux clients and a real Variables Worker.
 
@@ -17,6 +18,7 @@ Usage:
   ipab-testlab ipab CLIENT [--state FILE] [--timeout MS] [--json] -- IPAB_ARG...
   ipab-testlab copy FROM SOURCE TO DESTINATION [--state FILE] [--json]
   ipab-testlab down [--state FILE] [--json]
+  ipab-testlab run BUNDLE_DIRECTORY --trust [--image NAME] [--report FILE] [--json]
 
 Examples:
   ipab-testlab prepare
@@ -29,6 +31,9 @@ prepare is the ONLY network/download phase; up never pulls an image.
 exec tails are opaque argv, not shell text. Child exits/stdout/stderr are preserved.
 --json emits versioned results; errors go to stderr with a nonzero exit.
 down deletes only this run's labelled Docker resources (safe to repeat).
+run executes trusted shell in containers and JavaScript on the host; review first.
+run always cleans its own resources and returns nonzero for failed assertions.
+--report exclusively creates an account-protected local report; no remote upload.
 See packages/testlab/README.md for the typed API and isolation boundaries.
 `;
 
@@ -85,11 +90,13 @@ export async function runCli(
         state: { type: "string" },
         image: { type: "string" },
         timeout: { type: "string" },
+        trust: { type: "boolean" },
+        report: { type: "string" },
       },
     });
     json = parsed.values.json ?? false;
     const [command, ...args] = parsed.positionals;
-    const commands = ["prepare", "up", "exec", "ipab", "copy", "down"];
+    const commands = ["prepare", "up", "exec", "ipab", "copy", "down", "run"];
     if (command === undefined || command === "help" || parsed.values.help) {
       if (command === "help" && args[0] && !commands.includes(args[0]))
         throw new Error(
@@ -101,10 +108,15 @@ export async function runCli(
     if (!commands.includes(command))
       throw new Error(`Unknown command "${command}". Run ipab-testlab --help.`);
     const expected = (
-      { prepare: 0, up: 1, exec: 1, ipab: 1, copy: 4, down: 0 } as Record<
-        string,
-        number
-      >
+      {
+        prepare: 0,
+        up: 1,
+        exec: 1,
+        ipab: 1,
+        copy: 4,
+        down: 0,
+        run: 1,
+      } as Record<string, number>
     )[command];
     if (
       args.length !== expected ||
@@ -115,8 +127,10 @@ export async function runCli(
       throw new Error(
         `Invalid arguments for ${command}. Run ipab-testlab ${command} --help.`,
       );
-    if (parsed.values.image && !["prepare", "up"].includes(command))
-      throw new Error("--image is only valid for prepare/up.");
+    if (parsed.values.image && !["prepare", "up", "run"].includes(command))
+      throw new Error("--image is only valid for prepare/up/run.");
+    if ((parsed.values.trust || parsed.values.report) && command !== "run")
+      throw new Error("--trust and --report are only valid for run.");
     if (parsed.values.timeout && !["exec", "ipab"].includes(command))
       throw new Error("--timeout is only valid for exec/ipab.");
     const statePath = resolve(parsed.values.state ?? ".test-work/testlab.json");
@@ -125,7 +139,42 @@ export async function runCli(
         json ? `${JSON.stringify({ version: 1, ...value })}\n` : `${text}\n`,
       );
     };
-    if (command === "prepare") {
+    if (command === "run") {
+      if (parsed.values.state)
+        throw new Error(
+          "--state is not used by run; its report contains the cleanup receipt.",
+        );
+      const controller = new AbortController();
+      const cancel = () => {
+        controller.abort(new Error("Run cancelled."));
+      };
+      process.once("SIGINT", cancel);
+      process.once("SIGTERM", cancel);
+      try {
+        io.err("Running local Bundle; commands/assertions are trusted code.\n");
+        const result = await runCase(args[0]!, {
+          trust: parsed.values.trust ?? false,
+          ...(parsed.values.image ? { image: parsed.values.image } : {}),
+          ...(parsed.values.report ? { report: parsed.values.report } : {}),
+          signal: controller.signal,
+        });
+        const failed = result.steps.find((step) => step.status === "failed");
+        const detail =
+          result.error ??
+          result.cleanup.error ??
+          failed?.error ??
+          failed?.assertions.find((assertion) => assertion.status === "failed")
+            ?.error;
+        emit(
+          result,
+          `${result.title || "Test case"}: ${result.status}${failed ? ` at ${failed.id}` : ""}${detail ? ` — ${detail.split("\n")[0]}` : ""}.`,
+        );
+        return result.status === "passed" ? 0 : 1;
+      } finally {
+        process.removeListener("SIGINT", cancel);
+        process.removeListener("SIGTERM", cancel);
+      }
+    } else if (command === "prepare") {
       if (parsed.values.state)
         throw new Error("--state is not used by prepare.");
       io.err(

@@ -1,8 +1,8 @@
 # IPAB Testlab
 
-Private reusable devtool (`@ipab/testlab`), not an npm deliverable or a test
-DSL. Tests are ordinary Vitest programs: run commands on explicitly selected
-clients and assert their actual exit codes, stdout and stderr.
+Private reusable devtool (`@ipab/testlab`), not an npm deliverable. Use ordinary
+Vitest programs or trusted YAML test-case Content Bundles: execute commands on
+explicitly selected clients and assert actual exit codes, stdout and stderr.
 
 ## Prepare, run, remove
 
@@ -169,6 +169,136 @@ exclusive. This supports real signed Request file handoff to an Owner.
 `lab.address(client, network)` returns that client's data-network IPv4 address
 for direct transport assertions. `lab.state` can be persisted and attached with
 `new Testlab(state)`; ownership is rechecked before exec/copy/cleanup.
+
+## YAML test-case Content Bundles
+
+The executor is a private developer tool, **not an App Bundle**. Use the
+[Test Case Viewer App](../../bundles/testcase-viewer) to inspect a case's
+topology, commands, intent and assertion source without granting execution
+trust. `@ipab/testlab/case` exposes the shared type, interfaces and semantic
+parser without loading Docker, shell sessions or assertion workers.
+
+After image preparation, run the complete local example offline:
+
+```sh
+node packages/testlab/dist/bin.js run packages/testlab/examples/shell-case --trust --json --report .test-work/reports/example.json
+```
+
+Only **local Bundle directories** are supported, not CAR files, CIDs, URLs or
+Swarm names. The directory has the ordinary `.bundle.yaml` manifest with `entry`
+and `type: .bundle-type.yaml`. The exact v1 type is
+[`examples/shell-case/.bundle-type.yaml`](examples/shell-case/.bundle-type.yaml);
+the API exports the same `testcaseType`. Copy all four example files, edit
+`testcase.yaml` and the named ESM assertion functions in `assertions.mjs`.
+Manifest, type and entry use the existing Bundle parsers/schema validator, not a
+second Bundle protocol. Duplicate YAML keys, unknown fields, invalid bounds,
+references, duplicate IDs and paths escaping the directory (including symlinks)
+are rejected before allocating containers. All named exports are checked in an
+isolated worker before allocation. The module must be a confined `.mjs` file.
+
+```yaml
+version: 1
+title: Native shell values
+topology:
+  clients: [a]
+  networks: {}
+assertions: assertions.mjs
+steps:
+  - id: remember
+    client: a
+    run: |
+      token='plain shell variable'
+      cd /home/lab
+    expected: Client a remembers an unexported variable and its directory.
+    assert: [succeeds]
+  - id: check
+    client: a
+    run: printf '%s' "$token"
+    expected: The exact value is printed without a trailing newline.
+    assert: [exactValue]
+```
+
+```js
+import assert from "node:assert/strict";
+export function succeeds(actual) {
+  assert.equal(actual.exitCode, 0, actual.stderr);
+}
+export function exactValue(actual, context) {
+  succeeds(actual);
+  assert.equal(actual.stdout, "plain shell variable", context.step.expected);
+}
+```
+
+`runCase(directory, {trust:true, report?, image?, signal?})` returns a typed,
+version-1 `CaseReport`; `run` returns exit 0 only for a passed report. Untrusted
+invocations are rejected **before reading/importing the case or allocating
+resources**. `--trust` is explicit authorization, not a sandbox: shell runs
+inside the clients, while assertion ESM runs on the **host under your OS
+account** with filesystem, environment and network access. Review imports and
+code, too. Each assertion invocation gets a fresh worker, `actual` (`exitCode`,
+`stdout`, `stderr`) and `{step}`. Throw/reject or return `false` to fail; other
+returned values pass. No assertion-module state persists between invocations.
+Workers are terminated on completion, cancellation or deadline, including
+infinite loops. Their stdout/stderr cannot corrupt the CLI JSON stream. There is
+no AI service or natural-language interpretation in execution.
+
+Each client gets one actual persistent POSIX `/bin/sh` process per case, via
+`docker exec -i`, without a TTY. Unexported variables, cwd, functions and shell
+options survive later steps on that client, not other clients. There is no
+`${steps...}` expression language, implicit variable export or environment
+snapshot/reconstruction. `lab.shell(client)` exposes the same separate session
+API (`run(script, {timeout,maxOutput,signal})`, `close()`); existing `lab.exec`
+and `lab.ipab` remain independent. Steps run in the current shell, not a
+subshell. Standard input defaults to `/dev/null`; use shell heredocs for data.
+Scripts should wait for their own background work before returning. Persistent
+redirection, `exit`, `exec`, `set -e` failures and container stop/restart can
+destroy the session; they never cause a silent shell restart. Infrastructure
+loss aborts the case. Random per-command binary delimiters preserve Unicode,
+missing trailing newlines, and marker-like output independently on both streams.
+
+Case bounds: `timeout` defaults to 30000 ms (1–3600000, per-run-step override);
+`maxOutput` defaults to 1048576 bytes combined stdout/stderr (1–16777216);
+`assertionTimeout` defaults to 2000 ms (1–30000, includes module import). There
+are at most 256 steps and 32 named assertions per step. Existing bounded Worker
+startup/readiness and copy limits still apply. Timeout, cancellation and closure
+kill the owned shell process group, including command descendants. On
+cancellation during startup, existing bounded startup finishes/rolls back before
+cleanup; no further scenario step starts.
+
+For Request approval, an explicit `copy` step replaces `client`/`run`:
+
+```yaml
+- id: request-handoff
+  copy:
+    fromClient: member
+    source: /home/lab/request.json
+    toClient: owner
+    destination: /home/lab/request.json
+  expected: The signed Request reaches the owner without shared environment.
+  assert: [succeeds]
+```
+
+Copy uses the existing bounded regular-file primitive. Its successful `actual`
+is `{exitCode:0,stdout:"",stderr:""}`; verify content in a subsequent run step.
+Topology remains only clients and network groups: configure identities, Swarms,
+approval and Pivot roles explicitly in shell commands, as the example does.
+
+Reports retain each step's natural-language `expected`, actual command/client
+(or copy operands), exit/stdout/stderr, and independent named assertion
+status/error. A nonzero command exit is recorded unchanged; assertion code
+decides whether it was expected. A failed assertion always fails the automatic
+report, even if its prose claims success. Default execution stops after the
+failed step; other assertions on that step are still evaluated. Agent/human
+review conclusions belong outside the automatic result. Session crashes and
+timeouts retain a best-effort partial report/output.
+
+Cleanup runs in `finally` and only removes the run's labelled resources. Failure
+reports survive cleanup; cleanup errors fail the report and retain `lab` as the
+safe receipt for `new Testlab(report.lab).down()`. No keep mode. `--report FILE`
+exclusively creates a local account-protected file, refuses overwrite, and never
+uploads anything. Reports may contain secrets; JSON stdout also contains command
+output, so protect redirected output and avoid publishing reports.
+Report-writing errors are explicit failures, not silently ignored.
 
 ## Validation
 

@@ -1,0 +1,211 @@
+import { protectAccountOnly } from "@ipab/bundle/pointer/protected-files";
+import { mkdir, open } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { assertionWorker, type AssertionResult } from "./assertions.js";
+import { loadCase, type CaseStep } from "./case.js";
+import { Testlab, type LabState } from "./lab.js";
+import type { CommandResult } from "./process.js";
+import type { ShellSession } from "./shell.js";
+
+export interface StepReport {
+  id: string;
+  expected: string;
+  client?: string;
+  command?: string;
+  copy?: Extract<CaseStep, { copy: unknown }>["copy"];
+  status: "passed" | "failed";
+  actual: CommandResult;
+  assertions: AssertionResult[];
+  error?: string;
+}
+export interface CaseReport {
+  version: 1;
+  title: string;
+  source: string;
+  status: "passed" | "failed";
+  startedAt: string;
+  finishedAt?: string;
+  lab?: LabState;
+  steps: StepReport[];
+  error?: string;
+  cleanup: {
+    status: "not-created" | "pending" | "passed" | "failed";
+    error?: string;
+  };
+}
+export interface RunCaseOptions {
+  trust?: boolean;
+  image?: string;
+  report?: string;
+  signal?: AbortSignal;
+}
+const message = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+
+export async function runCase(
+  source: string,
+  options: RunCaseOptions = {},
+): Promise<CaseReport> {
+  if (options.trust !== true)
+    throw new Error(
+      "Test cases execute trusted container shell and host JavaScript. Pass --trust (API: trust:true) only after reviewing the Bundle.",
+    );
+  const report: CaseReport = {
+    version: 1,
+    title: "",
+    source: resolve(source),
+    status: "failed",
+    startedAt: new Date().toISOString(),
+    steps: [],
+    cleanup: { status: "not-created" },
+  };
+  let lab: Testlab | undefined;
+  const sessions = new Map<string, ShellSession>();
+  try {
+    options.signal?.throwIfAborted();
+    const { testcase, module } = await loadCase(source);
+    report.title = testcase.title;
+    const names = [...new Set(testcase.steps.flatMap((step) => step.assert))];
+    const invalid = await assertionWorker(
+      module,
+      names,
+      testcase.assertionTimeout ?? 2000,
+      options.signal,
+    );
+    if (invalid)
+      throw new Error(`Assertion module validation failed: ${invalid}`);
+    options.signal?.throwIfAborted();
+    lab = await Testlab.up(testcase.topology, {
+      ...(options.image ? { image: options.image } : {}),
+      onCreate: (state) => {
+        report.lab = state;
+        report.cleanup.status = "pending";
+        return Promise.resolve();
+      },
+    });
+    for (const step of testcase.steps) {
+      const item: StepReport = {
+        id: step.id,
+        expected: step.expected,
+        ...("run" in step
+          ? { client: step.client, command: step.run }
+          : { copy: step.copy }),
+        status: "failed",
+        actual: { exitCode: -1, stdout: "", stderr: "" },
+        assertions: [],
+      };
+      report.steps.push(item);
+      try {
+        options.signal?.throwIfAborted();
+        if ("run" in step) {
+          let session = sessions.get(step.client);
+          if (!session) {
+            session = await lab.shell(step.client);
+            sessions.set(step.client, session);
+          }
+          item.actual = await session.run(step.run, {
+            timeout: step.timeout ?? testcase.timeout ?? 30_000,
+            maxOutput: testcase.maxOutput ?? 1024 * 1024,
+            ...(options.signal ? { signal: options.signal } : {}),
+          });
+        } else {
+          await lab.copy(
+            step.copy.fromClient,
+            step.copy.source,
+            step.copy.toClient,
+            step.copy.destination,
+          );
+          item.actual = { exitCode: 0, stdout: "", stderr: "" };
+        }
+        for (const name of step.assert) {
+          const error = await assertionWorker(
+            module,
+            [name],
+            testcase.assertionTimeout ?? 2000,
+            options.signal,
+            item.actual,
+            step,
+          );
+          item.assertions.push({
+            name,
+            status: error ? "failed" : "passed",
+            ...(error ? { error } : {}),
+          });
+        }
+        item.status = item.assertions.every(
+          (assertion) => assertion.status === "passed",
+        )
+          ? "passed"
+          : "failed";
+      } catch (error) {
+        item.error = message(error);
+        for (const name of step.assert)
+          if (!item.assertions.some((assertion) => assertion.name === name))
+            item.assertions.push({
+              name,
+              status: "skipped",
+              error: item.error,
+            });
+        if (
+          error instanceof Error &&
+          error.cause &&
+          typeof error.cause === "object"
+        ) {
+          const cause = error.cause as Partial<CommandResult>;
+          if (
+            typeof cause.stdout === "string" &&
+            typeof cause.stderr === "string"
+          )
+            item.actual = {
+              exitCode: cause.exitCode ?? -1,
+              stdout: cause.stdout,
+              stderr: cause.stderr,
+            };
+        }
+      }
+      if (item.status === "failed") break;
+    }
+    if (
+      report.steps.length === testcase.steps.length &&
+      report.steps.every((step) => step.status === "passed")
+    )
+      report.status = "passed";
+  } catch (error) {
+    report.error = message(error);
+  } finally {
+    try {
+      try {
+        await Promise.all(
+          [...sessions.values()].map((session) => session.close()),
+        );
+      } finally {
+        if (lab) await lab.down();
+        // Startup already rolls back; reattach its receipt if startup itself failed.
+        else if (report.lab) await new Testlab(report.lab).down();
+      }
+      if (report.lab) report.cleanup.status = "passed";
+    } catch (error) {
+      report.status = "failed";
+      report.cleanup = { status: "failed", error: message(error) };
+    }
+    report.finishedAt = new Date().toISOString();
+    if (options.report) {
+      try {
+        const path = resolve(options.report);
+        await mkdir(dirname(path), { recursive: true });
+        const file = await open(path, "wx", 0o600);
+        try {
+          await protectAccountOnly(path);
+          await file.writeFile(`${JSON.stringify(report, null, 2)}\n`);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+      } catch (error) {
+        report.status = "failed";
+        report.error = `${report.error ? `${report.error}; ` : ""}Could not save report: ${message(error)}`;
+      }
+    }
+  }
+  return report;
+}

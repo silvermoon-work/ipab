@@ -588,7 +588,8 @@ ipab --help
   Docker 开发工具；声明客户端与重叠网络，
   在离线 Linux 客户端中执行任意命令／真实 IPAB，使用独立本地 TLS Variables
   Worker。
-  测试情景使用现有 Vitest，不把 Swarm／身份／Pivot 角色混入网络拓扑。
+  测试情景可使用 Vitest 或显式信任的 YAML Test-case Content Bundle；
+  原生持久 shell 变量、命名 JS 断言与本地报告，不把 Swarm／身份／Pivot 角色混入网络拓扑。
 - [Cloudflare 自安装 Apps](bundles/cf-tools)：将 Pointer
   Worker 构建为内容 Bundle，
   用两个普通 App 本地运行／部署；首次安装锁定的 npm 依赖，支持 `--reinstall`。
@@ -608,6 +609,9 @@ ipab --help
   App／Content CAR 及隔离 Store 的试用说明。
 - [Check Spec 查看器](bundles/check-viewer)：查看有序检查定义，长 Instructions
   拆成 Bundle 内的 Markdown 文件；[示例](examples/check-spec)。
+- [Test Case Viewer](bundles/testcase-viewer)：只读查看 Testlab 用例的重叠网络、
+  命令步骤、自然语言预期与断言源码；支持本地目录预览和准确 Bundle CID，
+  不启动 Docker 或执行用例。执行器仍为独立的 `@ipab/testlab` 开发工具。
 - [Markdown Reader](bundles/markdown-reader)：用本地 Web App 只读查看 Issues、
   Work Items 和其他 Markdown
   Bundle，支持 IPAB/IPFS 链接、Bundle 内相对路径与历史导航。

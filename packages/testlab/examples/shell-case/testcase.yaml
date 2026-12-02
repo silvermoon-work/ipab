@@ -1,0 +1,57 @@
+version: 1
+title: Native shell state and independent clients
+topology:
+  clients: [a, b, c]
+  networks:
+    lan-a: { clients: [a, b] }
+    lan-b: { clients: [b, c] }
+assertions: assertions.mjs
+timeout: 30000
+assertionTimeout: 2000
+maxOutput: 1048576
+steps:
+  - id: configure
+    client: a
+    # Roles/configuration are scenario commands, never topology declarations.
+    run: |
+      ipab config set swarm.pivot true
+      token='原生 shell value'
+      mkdir -p /home/lab/case
+      cd /home/lab/case
+      greet() { printf '%s' "$token"; }
+      printf '%s' "$token" > /home/lab/request.txt
+    expected: IPAB configuration succeeds and the shell retains local state.
+    assert: [succeeds]
+  - id: retained
+    client: a
+    run: |
+      greet
+      printf '\n%s' "$PWD"
+    expected: The unexported variable, function and working directory survive.
+    assert: [retained]
+  - id: separate
+    client: b
+    run: printf '%s:%s' "${token-unset}" "$PWD"
+    expected: Client b has no implicit access to client a's variables or cwd.
+    assert: [independent]
+  - id: handoff
+    copy:
+      fromClient: a
+      source: /home/lab/request.txt
+      toClient: b
+      destination: /home/lab/request.txt
+    expected: A file can be explicitly handed off, as with a signed Request.
+    assert: [succeeds]
+  - id: received
+    client: b
+    run: cat /home/lab/request.txt
+    expected: The explicit handoff preserves exact UTF-8 bytes.
+    assert: [received]
+  - id: nonzero
+    client: a
+    run: |
+      printf 'diagnostic' >&2
+      false
+    expected:
+      A deliberate nonzero exit is observable, and matches code criteria.
+    assert: [nonzero]

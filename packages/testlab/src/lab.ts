@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { ShellSession } from "./shell.js";
 import {
   checked,
   docker,
@@ -46,6 +47,7 @@ export class Testlab {
   readonly state: LabState;
   private readonly runner: Runner;
   private readonly timeout: number;
+  private readonly sessions = new Set<ShellSession>();
 
   constructor(value: unknown, options: LabOptions = {}) {
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -344,6 +346,14 @@ export class Testlab {
     };
   }
 
+  async shell(client: string): Promise<ShellSession> {
+    const container = this.client(client);
+    await this.owned("container", container);
+    const session = new ShellSession(container);
+    this.sessions.add(session);
+    return session;
+  }
+
   ipab(
     client: string,
     argv: string[],
@@ -410,6 +420,16 @@ export class Testlab {
 
   async down(): Promise<void> {
     const failures: unknown[] = [];
+    await Promise.all(
+      [...this.sessions].map(async (session) => {
+        try {
+          await session.close();
+        } catch (error) {
+          failures.push(error);
+        }
+      }),
+    );
+    this.sessions.clear();
     for (const kind of ["container", "network"] as const) {
       const listed = await this.command([
         kind,

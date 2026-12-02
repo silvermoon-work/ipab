@@ -442,15 +442,26 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 
 ## Engineering
 
-- `packages/testlab` is a private reusable devtool, not a Bundle runner/DSL.
-  Topologies contain only declared clients and overlapping network memberships;
-  scenarios own Swarm identities, authorization and Pivot configuration.
-  Preserve per-client isolated service bridges, forwarding-disabled containers,
-  trusted local TLS and the canonical Variables origin. Image preparation is the
-  explicit online phase; lifecycle/tests never implicitly install or pull. Full
-  tests require prepared Linux Docker and fail when unavailable; unit/mock
-  remain the daily CI selection. Its new scripts use the standard same-name Node
-  entry interface without refactoring existing direct-tooling members.
+- `bundles/testcase-viewer` is a private read-only App Bundle for Testlab cases.
+  Reuse `@ipab/testlab/case` for the exact type and semantic validation; never
+  execute/import case assertion modules or shell commands while viewing them.
+  Build App/source CARs without import, registration or publication. The runner
+  remains a separate developer tool, not an App Bundle.
+
+- `packages/testlab` is a private reusable devtool with ordinary Vitest APIs and
+  explicitly trusted local YAML test-case Content Bundle execution. Preserve
+  native per-client persistent shells separately from independent `exec`,
+  bounded host assertion workers, deterministic code-based failure reports and
+  scoped cleanup. Natural-language intent never overrides a failed code
+  assertion. Topologies contain only declared clients and overlapping network
+  memberships; scenarios own Swarm identities, authorization and Pivot
+  configuration. Preserve per-client isolated service bridges,
+  forwarding-disabled containers, trusted local TLS and the canonical Variables
+  origin. Image preparation is the explicit online phase; lifecycle/tests never
+  implicitly install or pull. Full tests require prepared Linux Docker and fail
+  when unavailable; unit/mock remain the daily CI selection. Its new scripts use
+  the standard same-name Node entry interface without refactoring existing
+  direct-tooling members.
 
 - 普通命令对已初始化状态和既有身份／凭据按需读写，不做全目录扫描或
   ACL／mode 权限预检；操作系统拒绝访问时明确报错。保留必要的文件类型、

@@ -1,0 +1,265 @@
+:root {
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: #172f49;
+  background: #edf3f7;
+  font-synthesis: none;
+  line-height: 1.65;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+.case-view {
+  max-width: 1200px;
+  margin: auto;
+  padding: 40px 32px 64px;
+}
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+h1 {
+  font-size: clamp(26px, 3.6vw, 40px);
+  line-height: 1.25;
+  margin: 16px 0 12px;
+  overflow-wrap: anywhere;
+}
+h2 {
+  font-size: 22px;
+}
+h3 {
+  font-size: 18px;
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+h4 {
+  font-size: 14px;
+  color: #486176;
+  margin-bottom: 10px;
+}
+.case-header {
+  margin-bottom: 32px;
+  max-width: 78ch;
+}
+.readonly {
+  display: inline-block;
+  color: #09677a;
+  border-bottom: 3px solid #148c9e;
+  padding-bottom: 4px;
+  font-weight: 650;
+}
+.safety {
+  color: #785114;
+  border-left: 3px solid #ba8422;
+  padding-left: 14px;
+  margin-top: 20px;
+}
+.topology {
+  background: white;
+  padding: 24px;
+  margin-bottom: 36px;
+  border: 1px solid #c9d7e2;
+  border-radius: 12px;
+}
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.section-heading > span,
+.client-list,
+.timeout,
+.session-note {
+  color: #486176;
+  font-size: 14px;
+}
+.matrix-scroll {
+  overflow-x: auto;
+  margin: 20px 0 12px;
+}
+.matrix {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: center;
+}
+.matrix th,
+.matrix td {
+  padding: 10px 18px;
+  border-bottom: 1px solid #e0e8ef;
+  min-width: 90px;
+}
+.matrix th:first-child {
+  text-align: left;
+}
+.matrix thead {
+  background: #eaf5f7;
+}
+.connected {
+  color: #087c8f;
+  font-size: 20px;
+}
+.empty-network {
+  margin: 20px 0;
+}
+.step-count {
+  font-size: 16px;
+  color: #486176;
+  margin-left: 6px;
+}
+select {
+  margin-left: 8px;
+  padding: 8px 12px;
+  border: 1px solid #9eb4c6;
+  border-radius: 6px;
+  background: white;
+  color: #172f49;
+  font: inherit;
+}
+a {
+  color: #08667a;
+}
+a:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 3px solid #ad720b;
+  outline-offset: 4px;
+}
+.session-note {
+  margin-bottom: 20px;
+  max-width: 78ch;
+}
+.steps {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.steps > li {
+  background: white;
+  border: 1px solid #c9d7e2;
+  margin-bottom: 20px;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.step-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 22px;
+  border-bottom: 1px solid #e0e8ef;
+}
+.sequence {
+  color: #486176;
+  font-size: 14px;
+  font-weight: 400;
+}
+.client-tag {
+  color: #09677a;
+  background: #eaf5f7;
+  border-radius: 4px;
+  padding: 2px 10px;
+  flex-shrink: 0;
+}
+.step-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+}
+.command,
+.expectation {
+  padding: 20px 22px;
+  min-width: 0;
+}
+.expectation {
+  border-left: 1px solid #e0e8ef;
+}
+.expectation > p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 78ch;
+  margin-bottom: 22px;
+}
+pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+code {
+  font:
+    14px/1.7 "Cascadia Code",
+    Consolas,
+    monospace;
+}
+.command pre {
+  color: #172f49;
+}
+.timeout {
+  margin-top: 14px;
+}
+.assertions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.source-section {
+  margin-top: 36px;
+}
+.source-section > p {
+  margin: 10px 0 18px;
+  max-width: 78ch;
+}
+details {
+  background: white;
+  border: 1px solid #c9d7e2;
+  border-radius: 8px;
+}
+summary {
+  cursor: pointer;
+  padding: 16px 22px;
+  overflow-wrap: anywhere;
+}
+details pre {
+  border-top: 1px solid #e0e8ef;
+  padding: 22px;
+  max-height: 600px;
+  overflow: auto;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+@media (max-width: 700px) {
+  .case-view {
+    padding: 24px 16px 40px;
+  }
+  .topology {
+    padding: 18px;
+  }
+  .step-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .expectation {
+    border-left: 0;
+    border-top: 1px solid #e0e8ef;
+  }
+  .step-header {
+    align-items: flex-start;
+  }
+}

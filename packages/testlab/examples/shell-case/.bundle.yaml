@@ -1,0 +1,5 @@
+title: Persistent shell and IPAB example
+description:
+  Two overlapping LANs; application roles are ordinary explicit commands.
+entry: testcase.yaml
+type: .bundle-type.yaml

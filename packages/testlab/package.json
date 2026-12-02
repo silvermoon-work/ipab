@@ -12,6 +12,10 @@
     "ipab-testlab": "dist/bin.js"
   },
   "exports": {
+    "./case": {
+      "types": "./dist/case-contract.d.ts",
+      "import": "./dist/case-contract.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
@@ -26,6 +30,7 @@
     "test-coverage": "node scripts/test-coverage.mjs"
   },
   "dependencies": {
+    "@ipab/bundle": "workspace:*",
     "yaml": "catalog:"
   },
   "devDependencies": {

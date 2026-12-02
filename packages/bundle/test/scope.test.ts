@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ScopeClient,
+  VARIABLE_UPDATE_HEADER,
   ScopeApiError,
   boundedText,
   decodeScopeCertificate,
@@ -28,6 +29,54 @@ describe("Scope transport budgets", { tags: ["mock"] }, () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+  it("binds optional service update metadata to the exact resource and verified value", async () => {
+    const cid = await valueCid("ok");
+    const subject = (await generateKeyPair()).publicRaw;
+    const update = {
+      v: 1,
+      scopeId: scope,
+      variableId: id,
+      cid,
+      subject,
+      updatedAt: "2026-12-01T12:00:00.000Z",
+    };
+    for (const [metadata, valid] of [
+      [update, true],
+      [{ ...update, variableId: scope }, false],
+      [{ ...update, scopeId: id }, false],
+      [{ ...update, cid: await valueCid("different") }, false],
+      [{ ...update, subject: "invalid" }, false],
+      [{ ...update, updatedAt: "2026-02-30T12:00:00.000Z" }, false],
+      [{ ...update, v: 2 }, false],
+      [{ ...update, deviceName: "untrusted" }, false],
+    ] as const) {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json("ok", {
+          headers: {
+            etag: `"${cid}"`,
+            [VARIABLE_UPDATE_HEADER]: toBase64Url(
+              utf8(JSON.stringify(metadata)),
+            ),
+          },
+        }),
+      );
+      const read = new ScopeClient({ service, fetch: fetcher }).read(scope, id);
+      if (valid) expect(await read).toEqual({ value: "ok", cid, update });
+      else await expect(read).rejects.toThrow("update metadata");
+      expect(fetcher).toHaveBeenCalledOnce();
+    }
+    for (const invalid of ["%%%", toBase64Url(utf8("{")), "a".repeat(2049)]) {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json("ok", {
+          headers: { etag: `"${cid}"`, [VARIABLE_UPDATE_HEADER]: invalid },
+        }),
+      );
+      await expect(
+        new ScopeClient({ service, fetch: fetcher }).read(scope, id),
+      ).rejects.toThrow();
+      expect(fetcher).toHaveBeenCalledOnce();
+    }
   });
   it.each([undefined, '"not-the-value-cid"'])(
     "rejects a missing or mismatched Variable ETag (%s) without retrying",

@@ -31,6 +31,44 @@ export type Json =
 export interface Variable {
   value: Json;
   cid: string;
+  update?: VariableUpdate;
+}
+export interface VariableUpdate {
+  v: 1;
+  scopeId: string;
+  variableId: string;
+  cid: string;
+  subject: string;
+  updatedAt: string;
+}
+export const VARIABLE_UPDATE_HEADER = "x-ipab-update";
+export function parseVariableUpdate(
+  input: unknown,
+  binding: Pick<VariableUpdate, "scopeId" | "variableId" | "cid">,
+): VariableUpdate {
+  const data = input as Partial<VariableUpdate> | null;
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data) ||
+    Object.keys(data).sort().join() !==
+      "cid,scopeId,subject,updatedAt,v,variableId" ||
+    data.v !== 1 ||
+    data.scopeId !== binding.scopeId ||
+    data.variableId !== binding.variableId ||
+    data.cid !== binding.cid ||
+    !isCanonicalPublicKey(data.subject) ||
+    typeof data.updatedAt !== "string" ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(data.updatedAt) ||
+    !Number.isFinite(Date.parse(data.updatedAt)) ||
+    new Date(data.updatedAt).toISOString() !== data.updatedAt
+  )
+    throw new ServiceError(
+      502,
+      "invalid_response",
+      "Invalid Variable update metadata or value/resource binding",
+    );
+  return data as VariableUpdate;
 }
 export interface ScopeCertificate {
   body: {
@@ -346,7 +384,6 @@ export class ScopeClient {
       {
         idempotencyKey: key,
         decode: async (value, response) => {
-          const variable = await this.variable(value, response);
           const location = response.headers.get("location");
           const match = new RegExp(`^/v1/${scope}/([a-f0-9]{16})$`).exec(
             location ?? "",
@@ -357,7 +394,10 @@ export class ScopeClient {
               "invalid_response",
               "Variable allocation requires its Location header",
             );
-          return { ...variable, id: match[1]! };
+          return {
+            ...(await this.variable(value, response, scope, match[1]!)),
+            id: match[1]!,
+          };
         },
       },
     );
@@ -369,7 +409,7 @@ export class ScopeClient {
   ): Promise<Variable> {
     return this.send("GET", scope, id, undefined, {
       ...options,
-      decode: (value, response) => this.variable(value, response),
+      decode: (value, response) => this.variable(value, response, scope, id),
     });
   }
   async write(
@@ -390,7 +430,7 @@ export class ScopeClient {
         ifCid: cid,
         idempotencyKey: key,
         ...(options.signal ? { signal: options.signal } : {}),
-        decode: (value, response) => this.variable(value, response),
+        decode: (value, response) => this.variable(value, response, scope, id),
       },
     );
   }
@@ -398,7 +438,7 @@ export class ScopeClient {
     return this.send("POST", scope, id, undefined, {
       action: "freeze",
       idempotencyKey: key,
-      decode: (value, response) => this.variable(value, response),
+      decode: (value, response) => this.variable(value, response, scope, id),
     });
   }
   delete(scope: string, id: string, key: string): Promise<void> {
@@ -418,6 +458,8 @@ export class ScopeClient {
   private async variable(
     value: unknown,
     response: Response,
+    scopeId: string,
+    variableId: string,
   ): Promise<Variable> {
     const cid = await valueCid(value);
     if (response.headers.get("etag") !== `"${cid}"`)
@@ -426,7 +468,29 @@ export class ScopeClient {
         "invalid_response",
         "Variable ETag is missing or does not match its value",
       );
-    return { value: value as Json, cid };
+    const encoded = response.headers.get(VARIABLE_UPDATE_HEADER);
+    if (encoded === null) return { value: value as Json, cid };
+    let update: unknown;
+    try {
+      if (encoded.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(encoded))
+        throw new Error("invalid encoding");
+      const bytes = fromBase64Url(encoded);
+      if (toBase64Url(bytes) !== encoded) throw new Error("invalid encoding");
+      update = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      ) as unknown;
+    } catch {
+      throw new ServiceError(
+        502,
+        "invalid_response",
+        "Invalid Variable update header",
+      );
+    }
+    return {
+      value: value as Json,
+      cid,
+      update: parseVariableUpdate(update, { scopeId, variableId, cid }),
+    };
   }
 }
 export function decodeScopeCertificate(encoded: string): ScopeCertificate {

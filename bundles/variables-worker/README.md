@@ -13,6 +13,16 @@ with 423. CAS still uses `If-Match`. Upgrade clients and the Worker together; no
 deployment is automatic. SDK callers retain `{value,cid}` internally. The
 operator's delete result is `{deleted:[id]}`.
 
+The optional `x-ipab-update` response header records
+`{v:1,scopeId,variableId,cid,subject,updatedAt}` as base64url JSON. Successful
+allocation/CAS commits the authenticated writer and service UTC timestamp in the
+same transaction as the value; conflicts do not update it, retries replay it,
+and freeze preserves it. The SDK exposes optional `update` without changing raw
+values or ETags. Existing clients can ignore the header; legacy records remain
+unknown until their next successful write. No deployment or historical backfill
+is automatic. This HTTPS service assertion identifies a key holder, not hardware
+or a guaranteed available content replica.
+
 See [the implemented protocol and device journey](../../docs/onboarding.md) for
 schemas, signing tuples, limits, certificates, Kubo onboarding and removal.
 

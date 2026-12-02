@@ -2354,6 +2354,7 @@ async function performCli(
             config,
             networking,
             cache,
+            lastWriter,
             state: contentState,
           } = await inspectSwarmStatus(
             context,
@@ -2375,6 +2376,7 @@ async function performCli(
               networking,
               root: head.root,
               valueCid: head.cid,
+              lastWriter,
               properties: {
                 name: config.name,
                 description: config.description,
@@ -2397,6 +2399,17 @@ async function performCli(
               `    ${head.root}`,
               "  Content CID (HEAD value):",
               `    ${head.cid}`,
+              ...(lastWriter
+                ? [
+                    `  Last HEAD writer: ${lastWriter.name ? printable(lastWriter.name) : "(profile name unavailable)"}`,
+                    `    Public key: ${lastWriter.subject}`,
+                    `    PeerID: ${lastWriter.peerId ?? "unknown"}`,
+                    `    Updated: ${lastWriter.updatedAt} (service time)`,
+                    "    Last writer is not a confirmed content holder or the only copy.",
+                  ]
+                : [
+                    "  Last HEAD writer/time: unknown (legacy record or service without update metadata).",
+                  ]),
               `  State: ${contentState.status}. ${contentState.error}`,
               "",
               "Local networking",

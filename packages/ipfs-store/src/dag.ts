@@ -108,7 +108,10 @@ export async function acquireBlock(
   // process alive while an injected source has no active I/O handles.
   const timer = setTimeout(() => {
     timeout.abort(
-      new DOMException("Content acquisition timed out.", "TimeoutError"),
+      new DOMException(
+        `Content acquisition timed out for block ${cid.toString()}.`,
+        "TimeoutError",
+      ),
     );
   }, timeoutMs);
   let abort = () => {};
@@ -125,7 +128,15 @@ export async function acquireBlock(
         signal.addEventListener("abort", abort, { once: true });
         if (signal.aborted) abort();
       }),
-    ]);
+    ]).catch((cause: unknown) => {
+      if (signal.aborted) throw abortError(signal);
+      if (cause instanceof ContentError) throw cause;
+      throw new ContentError(
+        "acquisition_failed",
+        `Could not acquire block ${cid.toString()}: ${String(cause)}`,
+        { cause },
+      );
+    });
     signal.throwIfAborted();
     if (!(bytes instanceof Uint8Array))
       throw new Error("Content source must return bytes.");

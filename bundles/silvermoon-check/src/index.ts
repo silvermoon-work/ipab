@@ -1,6 +1,5 @@
 export {
   checkBranch,
-  checkGlobal,
   checkIdeaFolder,
   checkRepository,
   checkSilvermoonFolder,
@@ -22,7 +21,6 @@ export {
   type AcceptanceMode,
   type AcceptancePolicy,
   type BranchOutput,
-  type GlobalOutput,
   type ProjectConfig,
   type Repository,
   type RepositoryObservation,

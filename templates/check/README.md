@@ -1,42 +1,83 @@
-# Check App template
+# Check Bundle project template
 
-Data-only Project Template Bundle, selected through the existing explicit
-directory/CAR/CID interface. Rendering runs no hooks and installs nothing. The
-private SDK is linked explicitly; there is no invented npm version or builtin
-shortcut.
+Data-only Project Template Bundle for scaffolding a unified **Check Bundle**
+source project (`check.yaml` + `instructions/*.md` + self-contained
+`impl/index.mjs`). Rendering runs no hooks and installs nothing.
 
-After building this workspace, with the locally linked IPAB CLI:
+## 1. Initialize a new Check Bundle project
+
+Using the IPAB CLI, render this template from a local directory, CAR file, or
+CID:
 
 ```powershell
 $template = (Resolve-Path .\templates\check).Path
-$sdk = (Resolve-Path .\packages\check-sdk).Path
-ipab templates render $template greeting-check --param "checkSdkDependency=link:$sdk"
-Set-Location .\greeting-check
+ipab templates render $template my-check
+Set-Location .\my-check
 pnpm install
-pnpm typecheck
-pnpm build
-'{"text":"hello"}' | ipab exec <app-cid>
-'{"text":"goodbye"}' | ipab exec <app-cid>
 ```
 
-Use the App CID from build. Both checks exit 0 and commit a result; the second
-has `pass:false` and a structured problem. Malformed/schema-invalid STDIN exits
-nonzero without a committed output. Query IPAB history for the output CID.
+## 2. Edit the Check Spec and preview locally
 
-Edit `src/check.ts` to define global parameters and a single Checkpoint or
-ordered array. A subsequent Checkpoint can read a typed earlier success via
-`context.outputOf(previous)`. Each step documents its rules, instructions and
-success facts; no separate per-problem documents or contract arrays are needed.
-`src/main.ts` contains only SDK startup and explicit error reporting.
+Edit `check.yaml` (parameters, ordered checkpoints, rules, outputs, and
+`handler` names) and the Markdown files under `instructions/`.
 
-The trusted `ipab-prebuild` hook generates a Check Spec model with external
-instruction Markdown, embeds its actual UnixFS directory in the App and records
-its CID. Runtime links that same directory into Result Bundle `check/`; it does
-not copy documents or calculate a Markdown closure. Additional model resources
-must be explicitly mapped in `scripts/ipab-prebuild.mjs`.
+Preview the Spec live with the Check Runner App (`bundles/check-viewer`) without
+rebuilding or importing after every edit:
 
-This development recipe uses pnpm `link:` to preserve the private SDK's
-workspace runtime dependencies. Do not substitute npm directory installation or
-assume a published package. The generated project is private; building and
-running code is explicitly trusted and not sandboxed. See the
-[SDK contract](../../packages/check-sdk).
+```powershell
+ipab exec <check-runner-cid> .
+```
+
+The Check Runner watches `.bundle.yaml`, `.bundle-type.yaml`, `check.yaml`, and
+referenced `instructions/*.md` files and reloads the view automatically.
+
+## 3. Implement checkpoint handlers
+
+Complete the exported handler functions in `src/index.ts` matching each
+checkpoint's `handler` field in `check.yaml`.
+
+Each handler receives `(input, context)` and returns either:
+
+- `{ pass: true, output }` — passes and exposes `output` to downstream
+  checkpoints via `context.outputOf("<checkpoint-id>")`
+- `{ pass: false, problems: [{ code, context }] }` — fails with structured
+  problems matching declared `rules`
+
+Typecheck before building:
+
+```powershell
+pnpm typecheck
+```
+
+## 4. Build `impl/index.mjs` and `dist/bundle.car`
+
+```powershell
+pnpm build
+```
+
+`scripts/build.mjs` bundles `src/index.ts` into a self-contained ESM module at
+`impl/index.mjs` using `esbuild`, then runs:
+
+```powershell
+ipab bundle build . --output dist/bundle.car --no-import --replace
+```
+
+Development files (`/src/`, `/scripts/`, `/node_modules/`, `/package.json`,
+`/tsconfig.json`, `/dist/`, etc.) are excluded by `.bundle-ignore`, so
+`dist/bundle.car` contains only the Check Spec, `instructions/*.md`, and
+`impl/index.mjs`.
+
+## 5. Run the Check Bundle locally
+
+Execute the local folder (or built `dist/bundle.car` / imported CID) through the
+Check Runner App in `run` mode by passing JSON parameters on STDIN (or
+`--input <file>`):
+
+```powershell
+'{"text":"hello"}' | ipab exec <check-runner-cid> run .
+'{"text":"goodbye"}' | ipab exec <check-runner-cid> run .
+```
+
+Both runs exit `0` and commit a structured Result Bundle; the second reports
+`pass: false` with a `text-matches-greeting` problem. Invalid JSON or
+schema-invalid input exits non-zero without committing a result.

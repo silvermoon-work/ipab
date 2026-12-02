@@ -35,9 +35,15 @@ describe(
       const spec = parse(raw) as RawCheckSpec;
 
       expect(spec.implementation).toEqual({ entry: "impl/index.mjs" });
-      expect(spec.checkpoints).toHaveLength(12);
+      expect(spec.parameter.schema).toMatchObject({
+        additionalProperties: false,
+        required: ["repoRoot", "idea"],
+      });
+      expect(
+        (spec.parameter.schema.properties as Record<string, unknown>).userHome,
+      ).toBeUndefined();
+      expect(spec.checkpoints).toHaveLength(11);
       expect(spec.checkpoints.map((item) => item.id)).toEqual([
-        "global",
         "repository",
         "branch",
         "silvermoon-folder",

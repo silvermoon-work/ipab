@@ -1,0 +1,34 @@
+# {{ name }}
+
+Unified Check Bundle source project.
+
+## Layout
+
+- `check.yaml` — Check Spec (parameters, ordered checkpoints, rules, outputs,
+  and `implementation.entry`).
+- `instructions/*.md` — Markdown instructions referenced by checkpoints.
+- `src/index.ts` — Checkpoint handler implementations bundled to
+  `impl/index.mjs`.
+- `scripts/build.mjs` — Bundles `src/index.ts` with `esbuild` and builds
+  `dist/bundle.car` via `ipab bundle build`.
+
+## Commands
+
+```powershell
+pnpm install
+pnpm typecheck
+pnpm build
+```
+
+Preview the Spec locally with the Check Runner App:
+
+```powershell
+ipab exec <check-runner-cid> .
+```
+
+Run the Check Bundle locally with JSON parameters on STDIN:
+
+```powershell
+'{"text":"hello"}' | ipab exec <check-runner-cid> run .
+'{"text":"goodbye"}' | ipab exec <check-runner-cid> run .
+```

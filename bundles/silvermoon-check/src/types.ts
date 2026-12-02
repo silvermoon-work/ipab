@@ -16,7 +16,6 @@ export type Modes = ReadonlyMap<string, "100644" | "100755">;
 export type TreeRevisions = Record<StageId, string>;
 
 export interface SilvermoonInput {
-  readonly userHome: string;
   readonly repoRoot: string;
   readonly idea: string;
 }
@@ -40,10 +39,6 @@ export interface RepositoryObservation {
   readonly remote: string;
   readonly repository: Repository;
   readonly changes: readonly string[];
-}
-
-export interface GlobalOutput {
-  readonly userLanguage: string | undefined;
 }
 
 export interface RepositoryOutput {

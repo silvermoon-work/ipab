@@ -212,36 +212,6 @@ export function projectConfig(source: string): ProjectConfig {
   };
 }
 
-export function userLanguage(source?: string): string | undefined {
-  if (source === undefined) return undefined;
-  const value = yamlObject(source);
-  invariant(
-    isRecord(value),
-    "config",
-    "Invalid user config; expected version 1 and optional preferredLanguage (versionless compatibility is supported).",
-  );
-  const allowedKeys = new Set(["version", "preferredLanguage"]);
-  for (const key of Object.keys(value)) {
-    invariant(
-      allowedKeys.has(key),
-      "config",
-      "Invalid user config; expected version 1 and optional preferredLanguage (versionless compatibility is supported).",
-    );
-  }
-  invariant(
-    value.version === undefined || value.version === 1,
-    "config",
-    "Invalid user config; expected version 1 and optional preferredLanguage (versionless compatibility is supported).",
-  );
-  if (value.preferredLanguage === undefined) return undefined;
-  invariant(
-    isNonEmptyString(value.preferredLanguage),
-    "config",
-    "Invalid user config; preferredLanguage must be a non-empty string.",
-  );
-  return language(value.preferredLanguage);
-}
-
 export function validIdeaId(id: string): boolean {
   if (!/^[0-9]{12}[a-f0-9]{4}$/.test(id)) return false;
   const iso = `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6, 8)}T${id.slice(8, 10)}:${id.slice(10, 12)}:00.000Z`;

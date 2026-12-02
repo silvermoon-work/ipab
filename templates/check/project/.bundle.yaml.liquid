@@ -1,0 +1,4 @@
+title: {{ name | json }}
+description: {% if description != "" %}{{ description | json }}{% else %}"Unified Check Bundle source project."{% endif %}
+entry: check.yaml
+type: .bundle-type.yaml

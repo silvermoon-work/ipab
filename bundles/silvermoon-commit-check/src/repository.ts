@@ -1,0 +1,506 @@
+import { execFile } from "node:child_process";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import { gitEnvironment } from "./git-context.js";
+import {
+  canonical,
+  digest,
+  invariant,
+  maxBytes,
+  projectConfig,
+  requiredText,
+  safeRelative,
+  validIdeaId,
+} from "./domain.js";
+import { flatIdea, type FlatIdea } from "./flat.js";
+import type { Files, Modes, ProjectConfig } from "./types.js";
+
+const execute = promisify(execFile);
+
+export type Snapshot = string;
+
+export interface Project {
+  readonly root: string;
+  readonly files: Files;
+  readonly config: ProjectConfig;
+  readonly ideas: ReadonlyMap<string, FlatIdea>;
+  readonly modes?: Modes;
+}
+
+export async function git(
+  root: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const { stdout } = await execute(
+    "git",
+    [
+      "--no-pager",
+      "-c",
+      "core.quotepath=false",
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+      "-c",
+      "diff.external=",
+      "-c",
+      "core.sshCommand=ssh",
+      "-c",
+      "credential.helper=",
+      "-c",
+      "core.askPass=",
+      "-c",
+      "protocol.ext.allow=never",
+      ...args,
+    ],
+    {
+      cwd: root,
+      encoding: "utf8",
+      maxBuffer: maxBytes,
+      timeout: 30_000,
+      env: gitEnvironment(),
+      ...(signal ? { signal } : {}),
+    },
+  );
+  return stdout.trimEnd();
+}
+
+export async function absent(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+}
+
+export async function regular(path: string, directory = false): Promise<void> {
+  const stat = await lstat(path);
+  invariant(
+    !stat.isSymbolicLink() && (directory ? stat.isDirectory() : stat.isFile()),
+    "path",
+    `Expected a regular ${directory ? "directory" : "file"}: ${path}`,
+  );
+}
+
+export async function protectedPath(
+  root: string,
+  path: string,
+  allowMissing = false,
+): Promise<void> {
+  const target = resolve(path);
+  const rel = relative(root, target);
+  invariant(
+    rel && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel),
+    "path",
+    "Path escapes the selected project.",
+  );
+  let current = root;
+  const parts = rel.split(sep);
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part);
+    if (allowMissing && (await absent(current))) return;
+    await regular(current, index < parts.length - 1);
+  }
+}
+
+export async function readRegular(
+  path: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  await regular(path);
+  const handle = await open(path, "r");
+  try {
+    const before = await handle.stat({ bigint: true });
+    invariant(
+      before.isFile() && before.size <= BigInt(maxBytes),
+      "capacity",
+      "Invalid or oversized regular file.",
+    );
+    signal?.throwIfAborted();
+    const bytes = await handle.readFile();
+    const after = await handle.stat({ bigint: true });
+    invariant(
+      before.ino === after.ino &&
+        before.size === after.size &&
+        before.mtimeNs === after.mtimeNs &&
+        before.ctimeNs === after.ctimeNs,
+      "concurrent-edit",
+      `File changed while reading: ${path}`,
+    );
+    await regular(path);
+    return bytes;
+  } finally {
+    await handle.close();
+  }
+}
+
+interface SnapshotFiles {
+  readonly files: Files;
+  readonly modes: Modes;
+  readonly format: "sha1" | "sha256";
+  readonly trees?: ReadonlyMap<string, string>;
+}
+
+async function objectFormat(
+  root: string,
+  signal?: AbortSignal,
+): Promise<"sha1" | "sha256"> {
+  const format = await git(root, ["rev-parse", "--show-object-format"], signal);
+  invariant(
+    format === "sha1" || format === "sha256",
+    "snapshot",
+    "Unsupported Git object format.",
+  );
+  return format;
+}
+
+async function worktree(
+  root: string,
+  signal?: AbortSignal,
+  ids?: ReadonlySet<string>,
+): Promise<SnapshotFiles> {
+  const files = new Map<string, Uint8Array>();
+  const modes = new Map<string, "100644" | "100755">();
+  const format = await objectFormat(root, signal);
+  const config = join(root, ".silvermoon", "config.yaml");
+  await protectedPath(root, config);
+  files.set(".silvermoon/config.yaml", await readRegular(config, signal));
+  const base = join(root, ".silvermoon", "i");
+  if (await absent(base)) return { files, modes, format };
+  await regular(base, true);
+  let total = 0;
+  const walk = async (directory: string, path: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      signal?.throwIfAborted();
+      const child = `${path}/${entry.name}`;
+      invariant(
+        safeRelative(child) && !entry.isSymbolicLink(),
+        "path",
+        `Unsafe new Idea path: ${child}`,
+      );
+      if (entry.isDirectory()) await walk(join(directory, entry.name), child);
+      else {
+        invariant(
+          files.size < 2048,
+          "capacity",
+          "Snapshot exceeds 2048 files.",
+        );
+        const bytes = await readRegular(join(directory, entry.name), signal);
+        const stat = await lstat(join(directory, entry.name));
+        modes.set(child, (stat.mode & 0o111) !== 0 ? "100755" : "100644");
+        total += bytes.byteLength;
+        invariant(total <= maxBytes, "capacity", "Snapshot exceeds 16 MiB.");
+        files.set(child, bytes);
+      }
+    }
+  };
+  if (ids) {
+    for (const id of ids) {
+      invariant(validIdeaId(id), "layout", `Invalid Idea ID: ${id}`);
+      const selected = join(base, id);
+      if (!(await absent(selected))) {
+        await regular(selected, true);
+        await walk(selected, `.silvermoon/i/${id}`);
+      }
+    }
+  } else await walk(base, ".silvermoon/i");
+  const fileMode = await git(
+    root,
+    ["config", "--type=bool", "--default=true", "--get", "core.filemode"],
+    signal,
+  );
+  invariant(
+    fileMode === "true" || fileMode === "false",
+    "config",
+    "Invalid Git file mode policy.",
+  );
+  if (process.platform === "win32" || fileMode === "false") {
+    const entries = (
+      await git(
+        root,
+        [
+          "ls-files",
+          "--stage",
+          "-z",
+          "--",
+          ...(ids
+            ? [...ids].map((id) => `.silvermoon/i/${id}`)
+            : [".silvermoon/i"]),
+        ],
+        signal,
+      )
+    )
+      .split("\0")
+      .filter(Boolean);
+    for (const entry of entries) {
+      const match = /^(100644|100755) [a-f0-9]+ 0\t(.+)$/.exec(entry);
+      invariant(match, "path", "Index contains a link or unresolved conflict.");
+      const entryPath = match[2];
+      if (entryPath && files.has(entryPath))
+        modes.set(entryPath, match[1] as "100644" | "100755");
+    }
+  }
+  return { files, modes, format };
+}
+
+async function gitSnapshot(
+  root: string,
+  snapshot: string,
+  signal?: AbortSignal,
+  paths: readonly string[] = [".silvermoon/config.yaml", ".silvermoon/i"],
+): Promise<SnapshotFiles> {
+  invariant(
+    snapshot === "staged" ||
+      snapshot === "HEAD" ||
+      /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(snapshot),
+    "snapshot",
+    "Use HEAD, --staged, --worktree or an exact commit ID.",
+  );
+  const args =
+    snapshot === "staged"
+      ? ["ls-files", "--stage", "-z", "--", ...paths]
+      : ["ls-tree", "-r", "-z", snapshot, "--", ...paths];
+  const entries = (await git(root, args, signal)).split("\0").filter(Boolean);
+  invariant(entries.length <= 2048, "capacity", "Snapshot exceeds 2048 files.");
+  const files = new Map<string, Uint8Array>();
+  const modes = new Map<string, "100644" | "100755">();
+  const format = await objectFormat(root, signal);
+  let total = 0;
+  for (const entry of entries) {
+    const match = /^(100644|100755) (?:blob )?([a-f0-9]+)(?: 0)?\t(.+)$/.exec(
+      entry,
+    );
+    invariant(
+      match,
+      "path",
+      "Snapshot includes a link, conflict or nonregular path.",
+    );
+    const [, mode, object, path] = match;
+    invariant(
+      path && object && safeRelative(path),
+      "path",
+      "Invalid snapshot path.",
+    );
+    invariant(
+      object.length === (format === "sha1" ? 40 : 64),
+      "snapshot",
+      "Git object ID does not match repository object format.",
+    );
+    const { stdout } = await execute("git", ["cat-file", "blob", object], {
+      cwd: root,
+      encoding: "buffer",
+      maxBuffer: maxBytes,
+      timeout: 30_000,
+      env: gitEnvironment(),
+      ...(signal ? { signal } : {}),
+    });
+    total += stdout.byteLength;
+    invariant(total <= maxBytes, "capacity", "Snapshot exceeds 16 MiB.");
+    files.set(path, stdout);
+    modes.set(path, mode as "100644" | "100755");
+  }
+  const trees = new Map<string, string>();
+  if (snapshot !== "staged") {
+    const directories = (
+      await git(
+        root,
+        ["ls-tree", "-r", "-d", "-z", snapshot, "--", ...paths],
+        signal,
+      )
+    )
+      .split("\0")
+      .filter(Boolean);
+    for (const entry of directories) {
+      const match = /^040000 tree ([a-f0-9]+)\t(.+)$/.exec(entry);
+      const treeOid = match?.[1];
+      const treePath = match?.[2];
+      invariant(
+        treeOid && treePath && safeRelative(treePath),
+        "path",
+        "Invalid directory tree metadata.",
+      );
+      trees.set(treePath, treeOid);
+    }
+  }
+  return { files, modes, format, ...(snapshot !== "staged" ? { trees } : {}) };
+}
+
+export async function verifyRepositoryRoot(
+  root: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  invariant(
+    isAbsolute(root) && resolve(root) === root,
+    "root",
+    "Target root must be an absolute normalized path.",
+  );
+  await regular(root, true);
+  invariant(
+    (await realpath(root)).toLowerCase() === root.toLowerCase(),
+    "path",
+    "Project root cannot be redirected.",
+  );
+  const top = await git(root, ["rev-parse", "--show-toplevel"], signal);
+  invariant(
+    resolve(top).toLowerCase() === root.toLowerCase(),
+    "root",
+    "Select the repository root, not a subdirectory.",
+  );
+}
+
+function projectFiles(root: string, snapshot: SnapshotFiles): Project {
+  const { files, modes, format } = snapshot;
+  const config = projectConfig(requiredText(files, ".silvermoon/config.yaml"));
+  const grouped = new Map<string, Map<string, Uint8Array>>();
+  for (const [path, bytes] of files) {
+    if (path === ".silvermoon/config.yaml") continue;
+    const [, , id, ...tail] = path.split("/");
+    invariant(
+      id && validIdeaId(id) && tail.length,
+      "layout",
+      `Invalid new Idea path: ${path}`,
+    );
+    let group = grouped.get(id);
+    if (!group) {
+      group = new Map();
+      grouped.set(id, group);
+    }
+    group.set(tail.join("/"), bytes);
+  }
+  const ideas = new Map<string, FlatIdea>();
+  for (const [id, group] of grouped) {
+    invariant(
+      !group.has("idea.json"),
+      "migration-required",
+      "Historical Idea remains read-only/checkable; explicit migration is required before navigation.",
+    );
+    const ideaModes = new Map(
+      [...modes]
+        .filter(([path]) => path.startsWith(`.silvermoon/i/${id}/`))
+        .map(([path, mode]) => [
+          path.slice(`.silvermoon/i/${id}/`.length),
+          mode,
+        ]),
+    );
+    ideas.set(id, flatIdea(group, id, ideaModes, format));
+  }
+  if (snapshot.trees) {
+    for (const [id, current] of ideas) {
+      for (const [folder, revision] of Object.entries(current.revisions))
+        invariant(
+          snapshot.trees.get(`.silvermoon/i/${id}/${folder}`) === revision,
+          "snapshot",
+          "Measured folder does not match its actual Git tree object ID.",
+        );
+    }
+  }
+  const aliases = [...ideas.values()].flatMap((idea) => {
+    for (let index = idea.events.length - 1; index >= 0; index -= 1) {
+      const item = idea.events[index];
+      if (item?.type === "setAlias") return item.alias ? [item.alias] : [];
+    }
+    return [];
+  });
+  invariant(
+    new Set(aliases).size === aliases.length,
+    "alias",
+    "New Idea aliases must be unique.",
+  );
+  return { root, files, config, ideas, modes };
+}
+
+export function snapshotDigest(project: Project): string {
+  return digest(
+    [...project.files]
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(
+        ([path, bytes]) =>
+          `${path}\0${project.modes?.get(path) ?? "100644"}\0${digest(bytes)}\n`,
+      )
+      .join(""),
+  );
+}
+
+export async function readProject(
+  root: string,
+  snapshot: Snapshot = "worktree",
+  signal?: AbortSignal,
+  ids?: ReadonlySet<string>,
+): Promise<Project> {
+  await verifyRepositoryRoot(root, signal);
+  const fixed =
+    snapshot === "HEAD"
+      ? await git(root, ["rev-parse", "--verify", "HEAD"], signal)
+      : snapshot;
+  const files =
+    fixed === "worktree"
+      ? await worktree(root, signal, ids)
+      : await gitSnapshot(
+          root,
+          fixed,
+          signal,
+          ids
+            ? [
+                ".silvermoon/config.yaml",
+                ...[...ids].map((id) => `.silvermoon/i/${id}`),
+              ]
+            : undefined,
+        );
+  const project = projectFiles(root, files);
+  if (fixed === "worktree" || fixed === "staged") {
+    const after =
+      fixed === "worktree"
+        ? await worktree(root, signal, ids)
+        : await gitSnapshot(
+            root,
+            fixed,
+            signal,
+            ids
+              ? [
+                  ".silvermoon/config.yaml",
+                  ...[...ids].map((id) => `.silvermoon/i/${id}`),
+                ]
+              : undefined,
+          );
+    invariant(
+      snapshotDigest(project) ===
+        snapshotDigest({ ...project, files: after.files }) &&
+        canonical([...files.modes]) === canonical([...after.modes]),
+      "concurrent-edit",
+      "Candidate changed while observing its files or Git modes.",
+    );
+  }
+  return project;
+}
+
+function eventPrefix(current: FlatIdea, previous: FlatIdea): boolean {
+  const after = current.files.get("events.jsonl");
+  const before = previous.files.get("events.jsonl");
+  if (!after || !before) return false;
+  return (
+    after.byteLength >= before.byteLength &&
+    Buffer.from(after.buffer, after.byteOffset, before.byteLength).equals(
+      before,
+    )
+  );
+}
+
+export function verifyIdeaHistory(
+  current: FlatIdea | undefined,
+  previous: FlatIdea,
+): void {
+  invariant(
+    current && canonical(current.bootstrap) === canonical(previous.bootstrap),
+    "identity",
+    "Primary Idea identity/history must be preserved as an exact append-only prefix.",
+  );
+  invariant(
+    eventPrefix(current, previous),
+    "history",
+    "Primary Idea identity/history must be preserved as an exact append-only prefix.",
+  );
+}

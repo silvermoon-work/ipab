@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,14 +9,12 @@ import { jcs } from "../src/domain.js";
 import { directoryTree, eventSchemaCid } from "../src/flat.js";
 import {
   checkBranch,
-  checkGlobal,
   checkIdeaFolder,
   checkRepository,
   checkSilvermoonFolder,
   checkStage,
   STAGE_IDS,
   type BranchOutput,
-  type GlobalOutput,
   type IdeaFolderOutput,
   type RepositoryOutput,
   type SilvermoonInput,
@@ -68,7 +66,6 @@ function makeContext(
 }
 
 interface IdeaFixture {
-  readonly userHome: string;
   readonly bareRemote: string;
   readonly repoRoot: string;
   readonly ideaId: string;
@@ -81,10 +78,8 @@ async function createIdeaFixture(options?: {
   customConfig?: string;
 }): Promise<IdeaFixture> {
   const root = await makeTempDir("idea-fixture-");
-  const userHome = join(root, "home");
   const bareRemote = join(root, "remote.git");
   const repoRoot = join(root, "repo");
-  await mkdir(userHome, { recursive: true });
   await mkdir(bareRemote, { recursive: true });
   await mkdir(repoRoot, { recursive: true });
 
@@ -130,13 +125,12 @@ async function createIdeaFixture(options?: {
   await runGit(repoRoot, ["commit", "-m", "initial idea"]);
   await runGit(repoRoot, ["push", "-u", "origin", "main"]);
 
-  return { userHome, bareRemote, repoRoot, ideaId, revisions, createdAt };
+  return { bareRemote, repoRoot, ideaId, revisions, createdAt };
 }
 
 afterEach(async () => {
   delete process.env.SILVERMOON_CHECK_LOCAL_REMOTE;
   delete process.env.SILVERMOON_CHECK_REFRESH;
-  delete process.env.SILVERMOON_ENTRY;
   while (createdDirs.length > 0) {
     const dir = createdDirs.pop()!;
     await rm(dir, { recursive: true, force: true });
@@ -144,115 +138,19 @@ afterEach(async () => {
 });
 
 describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
-  it("validates global installation, personal skill link, and user configuration", async () => {
-    const root = await makeTempDir("global-");
-    const userHome = join(root, "home");
-    const installRoot = join(root, "pkg");
-    const binDir = join(root, "bin");
-    await mkdir(join(userHome, ".config", "silvermoon"), { recursive: true });
-    await mkdir(join(userHome, ".copilot", "skills"), { recursive: true });
-    await mkdir(join(installRoot, "dist"), { recursive: true });
-    await mkdir(join(installRoot, "skills", "silvermoon"), { recursive: true });
-    await mkdir(binDir, { recursive: true });
-
-    const entryFile = join(installRoot, "dist", "bin.js");
-    await writeFile(entryFile, "#!/usr/bin/env node\n");
-    await writeFile(
-      join(installRoot, "package.json"),
-      JSON.stringify({
-        name: "@silvermoon-work/silvermoon",
-        bin: { silvermoon: "./dist/bin.js" },
-      }),
-    );
-    await writeFile(
-      join(userHome, ".config", "silvermoon", "config.yaml"),
-      "version: 1\npreferredLanguage: zh-CN\n",
-    );
-
-    const shimPath =
-      process.platform === "win32"
-        ? join(binDir, "silvermoon.cmd")
-        : join(binDir, "silvermoon");
-    if (process.platform === "win32") {
-      await writeFile(shimPath, `@node "${entryFile}" %*\r\n`);
-    } else {
-      await symlink(entryFile, shimPath);
-    }
-
-    const skillLink = join(userHome, ".copilot", "skills", "silvermoon");
-    await symlink(
-      join(installRoot, "skills", "silvermoon"),
-      skillLink,
-      process.platform === "win32" ? "junction" : "dir",
-    );
-
-    const savedPath = process.env.PATH;
-    try {
-      process.env.PATH = `${binDir}${delimiter}${savedPath ?? ""}`;
-      const input: SilvermoonInput = {
-        userHome,
-        repoRoot: root,
-        idea: "202605011000abcd",
-      };
-
-      const passResult = await checkGlobal(input, makeContext("global"));
-      expect(passResult).toEqual({
-        pass: true,
-        output: { userLanguage: "zh-CN" },
-      });
-
-      // Invalid user config fails global-configuration-valid
-      await writeFile(
-        join(userHome, ".config", "silvermoon", "config.yaml"),
-        "version: 99\n",
-      );
-      const badConfig = await checkGlobal(input, makeContext("global"));
-      expect(badConfig.pass).toBe(false);
-      if (!badConfig.pass) {
-        expect(badConfig.problems.map((p) => p.code)).toContain(
-          "global-configuration-valid",
-        );
-      }
-
-      // Missing silvermoon on PATH fails global-runtime-ready
-      await writeFile(
-        join(userHome, ".config", "silvermoon", "config.yaml"),
-        "version: 1\n",
-      );
-      process.env.PATH = root;
-      const missingBin = await checkGlobal(input, makeContext("global"));
-      expect(missingBin.pass).toBe(false);
-      if (!missingBin.pass) {
-        expect(missingBin.problems.map((p) => p.code)).toContain(
-          "global-runtime-ready",
-        );
-      }
-    } finally {
-      process.env.PATH = savedPath;
-    }
-  });
-
   it("checks repository root, attached branch, and clean worktree", async () => {
     const fixture = await createIdeaFixture();
     const input: SilvermoonInput = {
-      userHome: fixture.userHome,
       repoRoot: fixture.repoRoot,
       idea: fixture.ideaId,
     };
-    const globalOut: GlobalOutput = { userLanguage: undefined };
 
-    const ok = await checkRepository(
-      input,
-      makeContext("repository", { global: globalOut }),
-    );
+    const ok = await checkRepository(input, makeContext("repository"));
     expect(ok.pass).toBe(true);
 
     // Dirty worktree fails repository-worktree-clean
     await writeFile(join(fixture.repoRoot, "dirty.txt"), "x\n");
-    const dirty = await checkRepository(
-      input,
-      makeContext("repository", { global: globalOut }),
-    );
+    const dirty = await checkRepository(input, makeContext("repository"));
     expect(dirty.pass).toBe(false);
     if (!dirty.pass) {
       expect(dirty.problems[0].code).toBe("repository-worktree-clean");
@@ -262,10 +160,7 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     // Detached HEAD fails repository-branch-attached
     const head = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
     await runGit(fixture.repoRoot, ["checkout", "--detach", head]);
-    const detached = await checkRepository(
-      input,
-      makeContext("repository", { global: globalOut }),
-    );
+    const detached = await checkRepository(input, makeContext("repository"));
     expect(detached.pass).toBe(false);
     if (!detached.pass) {
       expect(detached.problems[0].code).toBe("repository-branch-attached");
@@ -274,7 +169,7 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     // Subdirectory fails repository-root-valid
     const subdir = await checkRepository(
       { ...input, repoRoot: join(fixture.repoRoot, ".silvermoon") },
-      makeContext("repository", { global: globalOut }),
+      makeContext("repository"),
     );
     expect(subdir.pass).toBe(false);
     if (!subdir.pass) {
@@ -286,23 +181,18 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     const fixture = await createIdeaFixture();
     process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
     const input: SilvermoonInput = {
-      userHome: fixture.userHome,
       repoRoot: fixture.repoRoot,
       idea: fixture.ideaId,
     };
-    const globalOut: GlobalOutput = { userLanguage: "zh-CN" };
 
-    const repoRes = await checkRepository(
-      input,
-      makeContext("repository", { global: globalOut }),
-    );
+    const repoRes = await checkRepository(input, makeContext("repository"));
     expect(repoRes.pass).toBe(true);
     if (!repoRes.pass) throw new Error("expected repository pass");
     const repoOut = repoRes.output as RepositoryOutput;
 
     const branchRes = await checkBranch(
       input,
-      makeContext("branch", { global: globalOut, repository: repoOut }),
+      makeContext("branch", { repository: repoOut }),
     );
     expect(branchRes.pass).toBe(true);
     if (!branchRes.pass) throw new Error("expected branch pass");
@@ -311,7 +201,6 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     const folderRes = await checkSilvermoonFolder(
       input,
       makeContext("silvermoon-folder", {
-        global: globalOut,
         repository: repoOut,
         branch: branchOut,
       }),
@@ -321,7 +210,6 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     const ideaRes = await checkIdeaFolder(
       input,
       makeContext("idea-folder", {
-        global: globalOut,
         repository: repoOut,
         branch: branchOut,
         "silvermoon-folder": undefined,
@@ -403,16 +291,12 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     await runGit(fixture.repoRoot, ["commit", "-m", "complete all stages"]);
 
     // Before pushing, branch fails branch-primary-synchronized
-    const repo2 = await checkRepository(
-      input,
-      makeContext("repository", { global: globalOut }),
-    );
+    const repo2 = await checkRepository(input, makeContext("repository"));
     expect(repo2.pass).toBe(true);
     if (!repo2.pass) throw new Error("expected repo2 pass");
     const unsynced = await checkBranch(
       input,
       makeContext("branch", {
-        global: globalOut,
         repository: repo2.output as RepositoryOutput,
       }),
     );
@@ -426,7 +310,6 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     const branch2 = await checkBranch(
       input,
       makeContext("branch", {
-        global: globalOut,
         repository: repo2.output as RepositoryOutput,
       }),
     );
@@ -436,7 +319,6 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     const idea2 = await checkIdeaFolder(
       input,
       makeContext("idea-folder", {
-        global: globalOut,
         repository: repo2.output as RepositoryOutput,
         branch: branch2.output as BranchOutput,
         "silvermoon-folder": undefined,
@@ -460,11 +342,9 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     const fixture = await createIdeaFixture();
     process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
     const input: SilvermoonInput = {
-      userHome: fixture.userHome,
       repoRoot: fixture.repoRoot,
       idea: fixture.ideaId,
     };
-    const globalOut: GlobalOutput = { userLanguage: undefined };
     const eventsPath = join(
       fixture.repoRoot,
       ".silvermoon",
@@ -505,15 +385,11 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     await runGit(fixture.repoRoot, ["commit", "-m", "delegate accept"]);
     await runGit(fixture.repoRoot, ["push", "origin", "main"]);
 
-    const repoRes = await checkRepository(
-      input,
-      makeContext("repository", { global: globalOut }),
-    );
+    const repoRes = await checkRepository(input, makeContext("repository"));
     if (!repoRes.pass) throw new Error("expected repo pass");
     const branchRes = await checkBranch(
       input,
       makeContext("branch", {
-        global: globalOut,
         repository: repoRes.output as RepositoryOutput,
       }),
     );
@@ -521,7 +397,6 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     const ideaRes = await checkIdeaFolder(
       input,
       makeContext("idea-folder", {
-        global: globalOut,
         repository: repoRes.output as RepositoryOutput,
         branch: branchRes.output as BranchOutput,
         "silvermoon-folder": undefined,
@@ -553,15 +428,11 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     await runGit(fixture.repoRoot, ["commit", "-m", "abandon idea"]);
     await runGit(fixture.repoRoot, ["push", "origin", "main"]);
 
-    const repo2 = await checkRepository(
-      input,
-      makeContext("repository", { global: globalOut }),
-    );
+    const repo2 = await checkRepository(input, makeContext("repository"));
     if (!repo2.pass) throw new Error("expected repo2 pass");
     const branch2 = await checkBranch(
       input,
       makeContext("branch", {
-        global: globalOut,
         repository: repo2.output as RepositoryOutput,
       }),
     );
@@ -569,7 +440,6 @@ describe("silvermoon-check handlers", { tags: ["unit"] }, () => {
     const abandoned = await checkIdeaFolder(
       input,
       makeContext("idea-folder", {
-        global: globalOut,
         repository: repo2.output as RepositoryOutput,
         branch: branch2.output as BranchOutput,
         "silvermoon-folder": undefined,

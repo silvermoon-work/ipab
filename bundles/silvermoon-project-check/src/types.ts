@@ -1,0 +1,49 @@
+export const STAGE_IDS = [
+  "requirements",
+  "research-scope",
+  "technical-spec",
+  "test-scope",
+  "test-spec",
+  "implementation",
+  "deployment",
+] as const;
+
+export type StageId = (typeof STAGE_IDS)[number];
+export type AcceptanceMode = "consensus" | "delegated";
+export type AcceptancePolicy = Partial<Record<StageId, AcceptanceMode>>;
+export type Files = ReadonlyMap<string, Uint8Array>;
+
+export interface ProjectCheckInput {
+  readonly repoRoot: string;
+}
+
+export interface ProjectConfig {
+  readonly version: 2;
+  readonly primaryRepository: string;
+  readonly primaryBranch: string;
+  readonly preferredLanguage?: string;
+  readonly checkpointAcceptance?: AcceptancePolicy;
+}
+
+export interface Repository {
+  readonly root: string;
+  readonly config: ProjectConfig;
+}
+
+export interface RepositoryObservation {
+  readonly head: string;
+  readonly tip: string;
+  readonly remote: string;
+  readonly repository: Repository;
+  readonly changes: readonly string[];
+}
+
+export interface RepositoryOutput {
+  readonly root: string;
+  readonly head: string;
+}
+
+export interface BranchOutput {
+  readonly project: Repository;
+  readonly observed: RepositoryObservation;
+}

@@ -1,14 +1,9 @@
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
   CheckpointHandler,
   CheckpointOutcome,
-  CheckpointProblem,
 } from "@ipab/check-spec/bundle";
-import {
-  deviceLanguage,
-  inspectInstallation,
-  inspectPersonalSkill,
-} from "./device.js";
 import { digest, invariant, SilvermoonError } from "./domain.js";
 import type { FlatIdea, FlatState } from "./flat.js";
 import { withGitContext } from "./git-context.js";
@@ -28,7 +23,6 @@ import {
 import {
   isStageId,
   type BranchOutput,
-  type GlobalOutput,
   type RepositoryOutput,
   type SilvermoonInput,
 } from "./types.js";
@@ -60,13 +54,10 @@ export function failure(
   };
 }
 
-function inGit<T>(
-  input: SilvermoonInput,
-  action: () => Promise<T>,
-): Promise<T> {
+function inGit<T>(action: () => Promise<T>): Promise<T> {
   return withGitContext(
     {
-      userHome: input.userHome,
+      userHome: homedir(),
       path: process.env.PATH ?? "",
       ...(process.env.SSH_AUTH_SOCK
         ? { sshAuthSock: process.env.SSH_AUTH_SOCK }
@@ -76,70 +67,15 @@ function inGit<T>(
   );
 }
 
-export const checkGlobal: CheckpointHandler<
-  SilvermoonInput,
-  GlobalOutput
-> = async (input, context) => {
-  const { signal } = context;
-  const problems: CheckpointProblem[] = [];
-  let userLanguage: string | undefined;
-  try {
-    userLanguage = await deviceLanguage({ home: input.userHome });
-  } catch (error) {
-    signal.throwIfAborted();
-    if (!(error instanceof SilvermoonError) && !(error instanceof TypeError))
-      throw error;
-    problems.push(...failure("global-configuration-valid", error).problems);
-  }
-  const device = {
-    home: input.userHome,
-    path: process.env.PATH ?? "",
-    ...(process.env.SILVERMOON_ENTRY
-      ? { entry: process.env.SILVERMOON_ENTRY }
-      : {}),
-  };
-  let installation: string | undefined;
-  try {
-    installation = await inspectInstallation(device);
-  } catch (error) {
-    signal.throwIfAborted();
-    if (
-      !(error instanceof SilvermoonError) &&
-      !(error instanceof SyntaxError) &&
-      !["ENOENT", "ENOTDIR"].includes(String(nativeCode(error)))
-    )
-      throw error;
-    problems.push(...failure("global-runtime-ready", error).problems);
-  }
-  if (installation) {
-    try {
-      await inspectPersonalSkill(device, installation);
-    } catch (error) {
-      signal.throwIfAborted();
-      if (
-        !(error instanceof SilvermoonError) &&
-        !["ENOENT", "ENOTDIR"].includes(String(nativeCode(error)))
-      )
-        throw error;
-      problems.push(...failure("global-skill-linked", error).problems);
-    }
-  }
-  const [first, ...rest] = problems;
-  return first
-    ? { pass: false, problems: [first, ...rest] }
-    : { pass: true, output: { userLanguage } };
-};
-
 export const checkRepository: CheckpointHandler<
   SilvermoonInput,
   RepositoryOutput
 > = async (input, context) => {
   const { signal } = context;
-  context.outputOf<GlobalOutput>("global");
   if (!input.repoRoot)
     return failure("repository-root-valid", "Select a Git repository root.");
   const root = input.repoRoot;
-  return inGit(input, async () => {
+  return inGit(async () => {
     let head: string;
     try {
       await verifyRepositoryRoot(root, signal);
@@ -181,12 +117,12 @@ export const checkRepository: CheckpointHandler<
 export const checkBranch: CheckpointHandler<
   SilvermoonInput,
   BranchOutput
-> = async (input, context) => {
+> = async (_input, context) => {
   const { signal } = context;
   const { root, head } = context.outputOf<RepositoryOutput>("repository");
   const refresh = process.env.SILVERMOON_CHECK_REFRESH !== "0";
   const localRemote = process.env.SILVERMOON_CHECK_LOCAL_REMOTE;
-  return inGit(input, async () => {
+  return inGit(async () => {
     let project;
     try {
       project = await readRepository(root, "worktree", signal);
@@ -303,12 +239,11 @@ export const checkIdeaFolder: CheckpointHandler<
 > = async (input, context) => {
   context.outputOf("silvermoon-folder");
   const { observed } = context.outputOf<BranchOutput>("branch");
-  const { userLanguage } = context.outputOf<GlobalOutput>("global");
   let project;
   let current: FlatIdea;
   let previous;
   try {
-    project = await inGit(input, () =>
+    project = await inGit(() =>
       readIdeaProject(
         input.repoRoot,
         input.idea,
@@ -317,7 +252,7 @@ export const checkIdeaFolder: CheckpointHandler<
       ),
     );
     current = selectIdea(project, input.idea);
-    previous = await inGit(input, () =>
+    previous = await inGit(() =>
       readIdeaProject(
         input.repoRoot,
         current.bootstrap.id,
@@ -355,12 +290,10 @@ export const checkIdeaFolder: CheckpointHandler<
       return failure("idea-folder-data-valid", error);
     throw error;
   }
-  const state = observedIdeaState(
-    project,
-    current,
-    { head: observed.head, primary: previous },
-    userLanguage,
-  );
+  const state = observedIdeaState(project, current, {
+    head: observed.head,
+    primary: previous,
+  });
   if (state.level === "abandoned")
     return failure(
       "idea-folder-active",

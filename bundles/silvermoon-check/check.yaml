@@ -1,6 +1,6 @@
 name: Silvermoon · Idea 推进检查
 description:
-  先检查设备、项目及 Idea 的标准化前提，再按七个平级文件夹推进 submit → accept →
+  先检查项目及 Idea 的标准化前提，再按七个平级文件夹推进 submit → accept →
   synchronization。revision 是当前文件夹真实 Git tree ID，upstream
   是直接前置文件夹真实 tree ID，根为 null；不构造复合或递归依赖版本树。默认
   test-spec 和 implementation delegated，其他 consensus；consensus 仅认可
@@ -18,13 +18,9 @@ parameter:
     additionalProperties: false
     type: object
     required:
-      - userHome
       - repoRoot
       - idea
     properties:
-      userHome:
-        minLength: 1
-        type: string
       repoRoot:
         minLength: 1
         type: string
@@ -32,35 +28,6 @@ parameter:
         minLength: 1
         type: string
 checkpoints:
-  - id: global
-    title: 全局 Silvermoon 已正确配置
-    description: 检查全局 Silvermoon 安装、个人 skill 链接及用户配置是否有效。
-    handler: checkGlobal
-    instructions:
-      path: instructions/global.md
-    rules:
-      - code: global-runtime-ready
-        description:
-          实际运行入口必须是当前 @silvermoon-work/silvermoon 安装的规范 bin，且
-          PATH 可发现的首个 silvermoon
-          命令指向同一安装；允许全局链接的开发版本，不要求每次联网查询 registry
-          最新版。
-      - code: global-skill-linked
-        description:
-          受支持的个人发现路径（.agents/skills/silvermoon 或
-          .copilot/skills/silvermoon）必须通过有效链接指向当前安装的 canonical
-          skill，不能是副本、失效链接或其他安装的 skill。
-      - code: global-configuration-valid
-        description: 个人配置存在时必须可解析、协议版本受支持、字段合法且语言标签有效；协议允许缺省时，配置可以不存在。
-    output:
-      description:
-        成功后提供本次已经验证的个人语言设置，只在执行内共享，不保存跨执行
-        readiness 标记。
-      fields:
-        - name: userLanguage
-          description:
-            规范语言标签或 undefined；允许个人配置缺省，后续内容语言按
-            Idea、项目、用户的优先级决定，不据此推断项目或 Idea 存在。
   - id: repository
     title: 仓库在可继续工作的状态
     description: 检查仓库根目录有效、HEAD 关联分支，且工作区没有未提交内容。

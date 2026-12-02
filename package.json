@@ -26,7 +26,7 @@
     "format": "prettier --write .",
     "format-check": "prettier --check . --cache --cache-strategy content",
     "lint": "turbo run lint-workspace",
-    "lint-workspace": "eslint . --max-warnings=0",
+    "lint-workspace": "node --max-old-space-size=8192 ./node_modules/eslint/bin/eslint.js . --max-warnings=0",
     "lint-package": "turbo run lint-package",
     "link-cli": "node scripts/link-cli.mjs",
     "test": "turbo run test --concurrency=1",

@@ -958,20 +958,22 @@ test(
         expect(await storeHasBlock("a", cid)).toBe(false);
       }
       const before = JSON.parse(await (await fetch(url)).text()) as {
+        v: number;
         headId: string;
         scopeId: string;
-        members: { publicKey: string; memberId: string }[];
+        members: {
+          publicKey: string;
+          peerId: string;
+          profileId: string;
+          approvalId: string | null;
+        }[];
       };
+      expect(before.v).toBe(3);
       rejectHeadAllocation = true;
       const request = JSON.parse(exactRequest) as { member: string };
-      const departedMemberId = before.members.find(
+      const departedMember = before.members.find(
         (member) => member.publicKey === request.member,
-      )!.memberId;
-      const departedMember = JSON.parse(
-        await (
-          await fetch(`${origin}/v1/${before.scopeId}/${departedMemberId}`)
-        ).text(),
-      ) as { profileId: string };
+      )!;
       await cli(
         "a",
         ["--swarm", "work", "swarm", "exclude", request.member, "--yes"],
@@ -995,8 +997,11 @@ test(
         "Owner resume reached epoch 2 with identical final publication.",
       );
       expect(
-        (await fetch(`${origin}/v1/${before.scopeId}/${departedMemberId}`))
-          .status,
+        (
+          await fetch(
+            `${origin}/v1/${before.scopeId}/${departedMember.approvalId!}`,
+          )
+        ).status,
       ).toBe(410);
       expect(
         (

@@ -1468,7 +1468,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(ports.connections).toHaveBeenCalledTimes(2);
   });
 
-  it("fits 256 members with maximum organization text and bootstrap into 64 KiB and bounds member/profile reads", async () => {
+  it("fits 256 members with maximum organization text and bootstrap into 64 KiB, skips approval reads, and bounds profile reads", async () => {
     const path = await request();
     const original = config().value as Record<string, unknown>;
     const identity = ports.identities.get("owner")!;
@@ -1481,7 +1481,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     const entries = structuredClone(
       (variables.get(configId)!.value as Record<string, unknown>).members,
-    ) as { publicKey: string; memberId: string }[];
+    ) as {
+      publicKey: string;
+      peerId: string;
+      profileId: string;
+      approvalId: string | null;
+    }[];
+    const approvalIds = new Set<string>();
     const ownerPeer = ports.nodes.get(owner.stateDir)!.node.peerId;
     const { peerId } =
       await vi.importActual<typeof KuboModule>("../src/kubo.js");
@@ -1521,23 +1527,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         { certificate, swarmKey: "1".repeat(64) },
         identity,
       );
-      const record = await api.create(
-        scopeId,
-        {
-          publicKey: keys.publicRaw,
-          encryptionKey: encryption.publicKey,
-          peerId: nodePeer,
-          profileId: profile.id,
-          requestId,
-          approval,
-        },
-        uniqueId(),
-      );
-      entries.push({ publicKey: keys.publicRaw, memberId: record.id });
+      const record = await api.create(scopeId, approval, uniqueId());
+      approvalIds.add(record.id);
+      entries.push({
+        publicKey: keys.publicRaw,
+        peerId: nodePeer,
+        profileId: profile.id,
+        approvalId: record.id,
+      });
     }
     const directory = {
       ...original,
-      v: 2,
+      v: 3,
       name: "名".repeat(256),
       description: "述".repeat(2048),
       bootstrap: Array.from(
@@ -1555,14 +1556,41 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     );
     await approveMembership(owner, path);
     const value = variables.get(configId)!.value as Record<string, unknown>;
-    expect((value.members as unknown[]).length).toBe(256);
+    const rawMembers = value.members as {
+      publicKey: string;
+      peerId: string;
+      profileId: string;
+      approvalId: string | null;
+    }[];
+    expect(value.v).toBe(3);
+    expect(rawMembers.length).toBe(256);
+    expect(rawMembers[0]!.approvalId).toBeNull();
+    const joinedApprovalId = rawMembers.at(-1)!.approvalId!;
+    expect(typeof joinedApprovalId).toBe("string");
+    approvalIds.add(joinedApprovalId);
+    expect(
+      Object.keys(
+        variables.get(joinedApprovalId)!.value as Record<string, unknown>,
+      )
+        .sort()
+        .join(),
+    ).toBe("binding,ciphertext,ephemeral,iv,salt,signature,tag");
     expect(Buffer.byteLength(JSON.stringify(value))).toBeLessThanOrEqual(65536);
     expect(dagCbor.encode(value).length).toBeLessThanOrEqual(65536);
     await expect(valueCid(value)).resolves.toBe(variables.get(configId)!.cid);
     let active = 0,
       maximum = 0;
+    const approvalReads: string[] = [];
     const fetcher = owner.fetch!;
     owner.fetch = async (input, init) => {
+      const target =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const resourceId = target.split("/").at(-1) ?? "";
+      if (approvalIds.has(resourceId)) approvalReads.push(resourceId);
       active++;
       maximum = Math.max(maximum, active);
       try {
@@ -1574,6 +1602,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect((await swarmHeader(owner, url, true)).config.members.length).toBe(
       256,
     );
+    expect((await swarmMembers(owner, url, true)).members.length).toBe(256);
+    expect(approvalReads).toEqual([]);
     expect(maximum).toBeLessThanOrEqual(16);
     const extraKeys = await generateKeyPair(),
       extraNodeKey = await generateKeyPair();
@@ -1618,7 +1648,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         ...(value.members as unknown[]),
         {
           publicKey: (await generateKeyPair()).publicRaw,
-          memberId: uniqueResourceId(),
+          peerId: peerId((await generateKeyPair()).publicRaw),
+          profileId: uniqueResourceId(),
+          approvalId: uniqueResourceId(),
         },
       ],
     };
@@ -1630,28 +1662,252 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       uniqueId(),
     );
     await expect(sharedSwarmStatus(owner, url)).rejects.toThrow(
-      "member directory",
+      "Invalid Scope organization configuration",
     );
   }, 20000);
-  it("upgrades an existing inline Config during approval without replacing its stable URL or HEAD", async () => {
+  it("upgrades existing Config v1 and v2 to Config v3 + pure Approval Variables without replacing configUrl or HEAD", async () => {
     const previous = config().value as Record<string, unknown>;
-    const members = (previous.members as Record<string, unknown>[]).map(
-      (member) => {
-        const value = { ...member };
-        delete value.memberId;
-        return value;
-      },
-    );
-    await changeConfig({ ...previous, v: 1, members });
+    const ownerEntry = (
+      previous.members as {
+        publicKey: string;
+        peerId: string;
+        profileId: string;
+      }[]
+    )[0]!;
+    const ownerInline = {
+      publicKey: ownerEntry.publicKey,
+      encryptionKey: encryptionIdentity().publicKey,
+      peerId: ownerEntry.peerId,
+      profileId: ownerEntry.profileId,
+      requestId: uniqueId(),
+      approval: null,
+    };
+    await changeConfig({ ...previous, v: 1, members: [ownerInline] });
     const path = await request();
     await approveMembership(owner, path);
-    const value = variables.get(configId)!.value as Record<string, unknown>;
-    expect(value.v).toBe(2);
-    expect(value.headId).toBe(previous.headId);
-    expect((value.members as unknown[]).length).toBe(2);
+    const upgradedFromV1 = variables.get(configId)!.value as {
+      v: number;
+      headId: string;
+      members: {
+        publicKey: string;
+        peerId: string;
+        profileId: string;
+        approvalId: string | null;
+      }[];
+    };
+    expect(upgradedFromV1.v).toBe(3);
+    expect(upgradedFromV1.headId).toBe(previous.headId);
+    expect(upgradedFromV1.members.length).toBe(2);
+    expect(upgradedFromV1.members[0]!.approvalId).toBeNull();
+    expect(typeof upgradedFromV1.members[1]!.approvalId).toBe("string");
     expect((await swarmHeader(member, url, true)).config.members.length).toBe(
       2,
     );
+
+    // Now simulate a Config v2 Swarm (with Member Variables) and verify read-only compatibility + migration to v3.
+    const memberApproval = variables.get(
+      upgradedFromV1.members[1]!.approvalId!,
+    )!.value as Record<string, unknown>;
+    const memberBinding = memberApproval.binding as Record<string, unknown>;
+    const ownerMemberId = uniqueResourceId();
+    const memberMemberId = uniqueResourceId();
+    const ownerMemberVal = ownerInline;
+    const memberMemberVal = {
+      publicKey: upgradedFromV1.members[1]!.publicKey,
+      encryptionKey: memberBinding.encryptionKey,
+      peerId: upgradedFromV1.members[1]!.peerId,
+      profileId: upgradedFromV1.members[1]!.profileId,
+      requestId: memberBinding.requestId,
+      approval: memberApproval,
+    };
+    variables.set(ownerMemberId, {
+      id: ownerMemberId,
+      value: ownerMemberVal,
+      cid: await valueCid(ownerMemberVal),
+      status: "writable",
+    });
+    variables.set(memberMemberId, {
+      id: memberMemberId,
+      value: memberMemberVal as Variable["value"],
+      cid: await valueCid(memberMemberVal),
+      status: "writable",
+    });
+    const v2Config = {
+      ...upgradedFromV1,
+      v: 2,
+      members: [
+        { publicKey: ownerEntry.publicKey, memberId: ownerMemberId },
+        {
+          publicKey: upgradedFromV1.members[1]!.publicKey,
+          memberId: memberMemberId,
+        },
+      ],
+    };
+    const configResource = variables.get(configId)!;
+    configResource.value = v2Config;
+    configResource.cid = await valueCid(v2Config);
+    expect((await swarmMembers(member, url, true)).members.length).toBe(2);
+    await approveMembership(owner, path, { again: true });
+    const upgradedFromV2 = variables.get(configId)!.value as {
+      v: number;
+      headId: string;
+      members: { approvalId: string | null }[];
+    };
+    expect(upgradedFromV2.v).toBe(3);
+    expect(upgradedFromV2.headId).toBe(previous.headId);
+    expect(upgradedFromV2.members[0]!.approvalId).toBeNull();
+    expect(typeof upgradedFromV2.members[1]!.approvalId).toBe("string");
+    expect(variables.get(ownerMemberId)!.status).toBe("deleted");
+    expect(variables.get(memberMemberId)!.status).toBe("deleted");
+    expect((await swarmHeader(member, url, true)).config.members.length).toBe(
+      2,
+    );
+  });
+  it("uses 2N+1 live Variables, never reads other members' Approval Variables during inspection/daemon, and re-unseals only on epoch change", async () => {
+    const liveCount = () =>
+      [...variables.values()].filter((item) => item.status !== "deleted")
+        .length;
+    // Newly created 1-member (Owner-only) Swarm: 1 Config + 1 HEAD + 1 Profile + 0 Approval = 3
+    expect(liveCount()).toBe(3);
+    const rawInitial = variables.get(configId)!.value as {
+      v: number;
+      members: { approvalId: string | null }[];
+    };
+    expect(rawInitial.v).toBe(3);
+    expect(rawInitial.members[0]!.approvalId).toBeNull();
+
+    // Add member (N = 2 -> 2*2 + 1 = 5 live Variables)
+    await joined();
+    expect(liveCount()).toBe(5);
+
+    // Add a third member (N = 3 -> 2*3 + 1 = 7 live Variables)
+    const { peerId } =
+      await vi.importActual<typeof KuboModule>("../src/kubo.js");
+    const thirdKeys = await generateKeyPair();
+    const thirdNodeKey = await generateKeyPair();
+    const thirdState = join(root, "third");
+    await mkdir(thirdState);
+    ports.identities.set(thirdState, {
+      publicKey: thirdKeys.publicRaw,
+      privateKey: thirdKeys.privatePkcs8,
+    });
+    ports.nodes.set(thirdState, {
+      node: {
+        ...ports.nodes.get(member.stateDir)!.node,
+        repo: join(thirdState, "repo"),
+        peerId: peerId(thirdNodeKey.publicRaw),
+      },
+      key: thirdNodeKey,
+    });
+    const third: SwarmContext = {
+      ...member,
+      stateDir: thirdState,
+      env: { HOME: thirdState },
+      state: new State(thirdState),
+    };
+    delete third.identity;
+    delete third.node;
+    third.state!.registerSwarm(url, "work");
+    const thirdReqPath = join(root, "third-request.json");
+    await requestMembership(third, url, { output: thirdReqPath });
+    await approveMembership(owner, thirdReqPath);
+    await swarmHeader(third, url, true);
+    expect(liveCount()).toBe(7);
+
+    const rawConfig = variables.get(configId)!.value as {
+      members: { publicKey: string; approvalId: string | null }[];
+    };
+    const memberApprovalId = rawConfig.members.find(
+      (item) => item.publicKey === ports.identities.get("member")!.publicKey,
+    )!.approvalId!;
+    const thirdApprovalId = rawConfig.members.find(
+      (item) => item.publicKey === thirdKeys.publicRaw,
+    )!.approvalId!;
+
+    // Track Approval Variable reads for member: steady-state inspection, status, and header must make 0 approval reads.
+    const memberApprovalReads: string[] = [];
+    const baseMemberFetch = member.fetch!;
+    member.fetch = async (input, init) => {
+      const target =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const resourceId = target.split("/").at(-1) ?? "";
+      if (resourceId === memberApprovalId || resourceId === thirdApprovalId)
+        memberApprovalReads.push(resourceId);
+      return baseMemberFetch(input, init);
+    };
+    await swarmMembers(member, url, true);
+    await inspectSwarmStatus(member, url, true);
+    await swarmHeader(member, url, true);
+    const memberScope = createHash("sha256")
+      .update(`https://scope.example/v1/${url.split("/").at(-2)!}`)
+      .digest("hex");
+    await mkdir(join(member.stateDir, "swarm-nodes", memberScope), {
+      recursive: true,
+    });
+    await writeFile(
+      join(member.stateDir, "swarm-nodes", memberScope, "node.json"),
+      JSON.stringify({
+        v: 1,
+        scope: memberScope,
+        peerId: member.node!.peerId,
+        epoch: 1,
+      }),
+    );
+    const daemonStop = new AbortController();
+    await expect(
+      swarmDaemon(member, daemonStop.signal, () => {
+        daemonStop.abort();
+        return Promise.resolve();
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(memberApprovalReads).toEqual([]);
+
+    // Remove third member -> epoch rotates from 1 to 2; live Variables drop back to 2*2 + 1 = 5.
+    await removeMember(owner, url, thirdKeys.publicRaw);
+    expect(liveCount()).toBe(5);
+    expect(variables.get(thirdApprovalId)!.status).toBe("deleted");
+    expect(variables.get(memberApprovalId)!.status).toBe("deleted");
+
+    const rotatedConfig = variables.get(configId)!.value as {
+      v: number;
+      epoch: number;
+      members: { publicKey: string; approvalId: string | null }[];
+    };
+    expect(rotatedConfig.v).toBe(3);
+    expect(rotatedConfig.epoch).toBe(2);
+    const newMemberApprovalId = rotatedConfig.members.find(
+      (item) => item.publicKey === ports.identities.get("member")!.publicKey,
+    )!.approvalId!;
+    expect(newMemberApprovalId).not.toBe(memberApprovalId);
+
+    // On epoch change, member reads ONLY its own new Approval Variable once, then 0 times on subsequent steady-state refresh.
+    const rotatedReads: string[] = [];
+    member.fetch = async (input, init) => {
+      const target =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const resourceId = target.split("/").at(-1) ?? "";
+      if (
+        resourceId === newMemberApprovalId ||
+        resourceId === memberApprovalId ||
+        resourceId === thirdApprovalId
+      )
+        rotatedReads.push(resourceId);
+      return baseMemberFetch(input, init);
+    };
+    expect((await swarmHeader(member, url, true)).config.epoch).toBe(2);
+    expect(rotatedReads).toEqual([newMemberApprovalId]);
+    rotatedReads.length = 0;
+    expect((await swarmHeader(member, url, true)).config.epoch).toBe(2);
+    expect(rotatedReads).toEqual([]);
+    third.state!.close();
   });
   it("seeds a valid root State Bundle and keeps its configuration authoritative across ordinary ipab publication and registry writes", async () => {
     const initial = await swarmHeader(owner, url, true);
@@ -3025,7 +3281,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       "ipab/templates/web-app",
     ]);
     expect(header.snapshot.registrations).toBeUndefined();
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(fetcher).toHaveBeenCalledTimes(3);
     for (const [input, init] of fetcher.mock.calls) {
       const request = new Request(input, init);
       expect(request.method).toBe("GET");
@@ -4155,11 +4411,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       .members[0]!;
     const secondRaw = variables.get(second.split("/").at(-1)!)!.value as {
       name: string;
-      members: { memberId: string }[];
+      members: { profileId: string }[];
     };
-    const secondSelf = variables.get(secondRaw.members[0]!.memberId)!.value as {
-      profileId: string;
-    };
+    const secondSelf = secondRaw.members[0]!;
     expect(variables.get(firstSelf.profileId)!.value).toMatchObject({
       addresses: [firstAddress],
     });
@@ -4263,10 +4517,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const self = (config().value as { members: { profileId: string }[] })
       .members[0]!;
     const secondDirectory = variables.get(second.split("/").at(-1)!)!.value as {
-      members: { memberId: string }[];
+      members: { profileId: string }[];
     };
-    const secondSelf = variables.get(secondDirectory.members[0]!.memberId)!
-      .value as { profileId: string };
+    const secondSelf = secondDirectory.members[0]!;
     const address = `/ip4/172.20.1.1/tcp/4001/p2p/${owner.node!.peerId}`;
     const legacy = {
       name: "Legacy",
@@ -4393,7 +4646,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ...data,
       members: members.map((item) =>
         item.publicKey === ports.identities.get("member")!.publicKey
-          ? { ...item, requestId: uniqueId() }
+          ? {
+              ...item,
+              peerId: "12D3KooWunrelatedpeerid0000000000000000000000000000",
+            }
           : item,
       ),
     });
@@ -4669,7 +4925,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
           )
         ).swarms[0]?.source,
       ).toBe("network");
-      expect(fetcher).toHaveBeenCalledTimes(4);
+      expect(fetcher).toHaveBeenCalledTimes(3);
       for (const [input, init] of fetcher.mock.calls) {
         const request = new Request(input, init);
         const id = new URL(request.url).pathname.split("/").at(-1)!;
@@ -5454,9 +5710,10 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       members = original.members as Record<string, unknown>[];
     const first = members[0]!;
     for (const value of [
-      { ...original, v: 3 },
+      { ...original, v: 4 },
       { ...original, v: "1" },
       { ...original, v: "2" },
+      { ...original, v: "3" },
       { ...original, v: true },
       { ...original, v: [1] },
       { ...original, extra: true },
@@ -5469,6 +5726,7 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       { ...original, bootstrap: null },
       { ...original, members: [] },
       { ...original, members: [first, first] },
+      { ...original, members: [{ ...first, approvalId: uniqueResourceId() }] },
       { ...original, members: [{ ...first, encryptionKey: 3 }] },
       { ...original, members: [{ ...first, profileId: "bad" }] },
       { ...original, members: [{ ...first, requestId: "bad" }] },
@@ -5561,21 +5819,32 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       "Pinned Owner",
     );
     await replace(member, record);
-    const members = original.members as Record<string, unknown>[];
+    const members = original.members as {
+      publicKey: string;
+      approvalId: string | null;
+    }[];
     const currentMember = members.find(
       (item) => item.publicKey === ports.identities.get("member")!.publicKey,
     )!;
-    const approval = currentMember.approval as Record<string, unknown>;
-    await changeConfig({
-      ...original,
-      members: members.map((item) =>
-        item === currentMember
-          ? { ...item, approval: { ...approval, signature: "A".repeat(86) } }
-          : item,
-      ),
-    });
+    const approvalResource = variables.get(currentMember.approvalId!)!;
+    const originalApproval = approvalResource.value as Record<
+      string,
+      Variable["value"]
+    >;
+    const tamperedApproval = {
+      ...originalApproval,
+      signature: "A".repeat(86),
+    };
+    approvalResource.value = tamperedApproval;
+    approvalResource.cid = await valueCid(tamperedApproval);
+    // Clear cached secret so member must unseal its Approval Variable and verify Owner's signature.
+    const withoutSecret = { ...record };
+    delete withoutSecret.secret;
+    await replace(member, withoutSecret);
     await expect(swarmHeader(member, url, true)).rejects.toThrow("signature");
-    await changeConfig(original);
+    approvalResource.value = originalApproval;
+    approvalResource.cid = await valueCid(originalApproval);
+    await replace(member, record);
     const raw = JSON.parse(await readFile(path, "utf8")) as Record<
       string,
       unknown

@@ -18,7 +18,8 @@
     `configUrl` 与成员目录。
   - [HEAD Variable](./head-variable.md) — 指向当前最新 Publication CID 的可变指
     针。
-  - [Member Variable](./member-variable.md) — 单名成员的身份绑定与加密授权包。
+  - [Approval Variable](./approval-variable.md) — 单名非 Owner 成员的纯加密授权
+    信封（Config v2 旧称 Member Variable）。
   - [Profile Variable](./profile-variable.md) — 单名成员的公开资料、候选地址与
     `pivot` 声明。
 - [Member](./member.md) — Swarm 中经批准的参与者，在组网层面分为 Ordinary

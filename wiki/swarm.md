@@ -21,18 +21,19 @@ Names）与内容分发私网，使文档、数据、应用、模板、Skills �
 
 Swarm 将自身的状态划分为**控制层**与**数据层**两层：
 
-1. **控制层（Scope / `2N + 2` 个 Variables）**
+1. **控制层（Scope / `2N + 1` 个 Variables）**
    负责成员身份、授权包、公开资料与最新指针的发现与一致性更新，不存放业务内容
-   本身。对包含 Owner 在内的 `N` 个成员，一个正常 Swarm 的控制层由 **`2N + 2`
-   个存活 Variable** 组成（Scope 本身持有不可变 Owner 信任根，不计入
-   Variable）：
+   本身。对包含 Owner 在内的 `N` 个成员，一个正常 Swarm 的控制层由 **`2N + 1`
+   个存活 Variable** 组成（1 Config + 1 HEAD + `N` Profile + `N - 1` Approval；
+   Scope 本身持有不可变 Owner 信任根，不计入 Variable，Owner 自身不需要
+   Approval Variable）：
 
-   | 名称                                                       | Description（记录信息）                                                                                                           | 谁可以写                                                                                     |
-   | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-   | [**Config Variable**](./config-variable.md)（`configUrl`） | Swarm 全局配置与跨设备稳定入口：不可变 `scopeId` / Owner 绑定、名称与描述、当前 `headId`、`epoch` 与成员目录；成员轮换时 URL 不变 | 仅 **Owner**（直接签名）                                                                     |
-   | [**HEAD Variable**](./head-variable.md)                    | 指向当前最新 Publication CID 的可变指针（`{ root: PUBLICATION_CID }`），通过 content-CID CAS 更新                                 | **Owner** 及所有持有当前精确 `headId` 证书的**已批准 Member**（冻结/轮换仅限 Owner）         |
-   | [**Member Variable**](./member-variable.md)                | 单名成员的身份绑定（`publicKey`、`encryptionKey`、`peerId`、`requestId`、`profileId`）及加密授权包（内含 Swarm PSK 与成员证书）   | 仅 **Owner**（直接签名）                                                                     |
-   | [**Profile Variable**](./profile-variable.md)              | 单名成员的公开资料（`name`、`description`）、候选监听地址快照（`addresses`，绑定 `peerId`）、`pivot` 声明与 `updatedAt`           | **Owner** 及**该 Profile 对应的 Member 本人**（持精确 `profileId` 证书，仅限写自身 Profile） |
+   | 名称                                                       | Description（记录信息）                                                                                                                                                                  | 谁可以写                                                                                     |
+   | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+   | [**Config Variable**](./config-variable.md)（`configUrl`） | Swarm 全局配置与跨设备稳定入口：不可变 `scopeId` / Owner 绑定、名称与描述、当前 `headId`、`epoch` 与拍平的成员目录（`publicKey`/`peerId`/`profileId`/`approvalId`）；成员轮换时 URL 不变 | 仅 **Owner**（直接签名）                                                                     |
+   | [**HEAD Variable**](./head-variable.md)                    | 指向当前最新 Publication CID 的可变指针（`{ root: PUBLICATION_CID }`），通过 content-CID CAS 更新                                                                                        | **Owner** 及所有持有当前精确 `headId` 证书的**已批准 Member**（冻结/轮换仅限 Owner）         |
+   | [**Approval Variable**](./approval-variable.md)            | 单名非 Owner 成员的纯加密授权信封（`Envelope`，内含受 Owner 签名保护的 `binding`、Swarm PSK 与成员证书）；Owner 无此 Variable（`approvalId: null`）                                      | 仅 **Owner**（直接签名）                                                                     |
+   | [**Profile Variable**](./profile-variable.md)              | 单名成员的公开资料（`name`、`description`）、候选监听地址快照（`addresses`，绑定 `peerId`）、`pivot` 声明与 `updatedAt`                                                                  | **Owner** 及**该 Profile 对应的 Member 本人**（持精确 `profileId` 证书，仅限写自身 Profile） |
 
 2. **数据层（IPFS 私有网络与 State Bundle）**
    负责实际 Artifact Bundle 字节块的传输与存储。HEAD 指向的 Publication 关联准确
@@ -41,8 +42,9 @@ Swarm 将自身的状态划分为**控制层**与**数据层**两层：
 
 ```text
 Config Variable (configUrl)
-  ├── members ──▶ Member / Profile Variables（成员名册与 Pivot 声明）
-  └── headId  ──▶ HEAD Variable ──▶ Publication ──▶ Swarm State Bundle (Name → CID)
+  ├── members[].profileId  ──▶ Profile Variables（公开资料、候选地址与 Pivot 声明；0 次读 Approval）
+  ├── members[].approvalId ──▶ Approval Variables（仅成员本人首次/轮换解封，或 Owner 轮换重加密）
+  └── headId               ──▶ HEAD Variable ──▶ Publication ──▶ Swarm State Bundle (Name → CID)
 ```
 
 ## 跨设备身份与本机别名

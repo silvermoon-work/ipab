@@ -92,6 +92,7 @@ import {
   type MembershipSecret,
   parseEnvelope,
   validateEncryptionIdentity,
+  verifyApprovalEnvelope,
 } from "./swarm-envelope.js";
 import {
   checkCachedNode,
@@ -139,16 +140,17 @@ import {
 } from "./swarm-meta.js";
 
 export interface Member {
-  memberId?: string;
   publicKey: string;
-  encryptionKey: string;
   peerId: string;
   profileId: string;
-  requestId: string;
-  approval: Envelope | null;
+  approvalId?: string | null;
+  memberId?: string;
+  encryptionKey?: string;
+  requestId?: string;
+  approval?: Envelope | null;
 }
 export interface Organization {
-  v: 1 | 2;
+  v: 1 | 2 | 3;
   scopeId: string;
   owner: string;
   name: string;
@@ -398,7 +400,7 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
   if (
     Object.keys(data).sort().join() !==
       "bootstrap,description,epoch,headId,members,name,owner,scopeId,v" ||
-    (data.v !== 1 && data.v !== 2) ||
+    (data.v !== 1 && data.v !== 2 && data.v !== 3) ||
     data.scopeId !== scopeId ||
     !isCanonicalPublicKey(data.owner) ||
     typeof data.name !== "string" ||
@@ -419,10 +421,53 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
     throw new HostError("Invalid Scope organization configuration.");
   const identities = new Set<string>(),
     peers = new Set<string>(),
-    profiles = new Set<string>();
+    profiles = new Set<string>(),
+    approvals = new Set<string>();
   const members: Member[] = [];
   for (const raw of data.members) {
     const member = object(raw, "member");
+    if (data.v === 3) {
+      const isOwner = member.publicKey === data.owner;
+      const approvalId =
+        member.approvalId === null
+          ? null
+          : typeof member.approvalId === "string"
+            ? member.approvalId
+            : undefined;
+      if (
+        Object.keys(member).sort().join() !==
+          "approvalId,peerId,profileId,publicKey" ||
+        !isCanonicalPublicKey(member.publicKey) ||
+        typeof member.peerId !== "string" ||
+        member.peerId.length === 0 ||
+        member.peerId.length > 128 ||
+        typeof member.profileId !== "string" ||
+        !RESOURCE_ID_PATTERN.test(member.profileId) ||
+        approvalId === undefined ||
+        (isOwner
+          ? approvalId !== null
+          : approvalId === null ||
+            !RESOURCE_ID_PATTERN.test(approvalId) ||
+            approvals.has(approvalId)) ||
+        identities.has(member.publicKey) ||
+        peers.has(member.peerId) ||
+        profiles.has(member.profileId)
+      )
+        throw new HostError(
+          "Invalid or duplicate member/PeerID/profile binding.",
+        );
+      identities.add(member.publicKey);
+      peers.add(member.peerId);
+      profiles.add(member.profileId);
+      if (approvalId !== null) approvals.add(approvalId);
+      members.push({
+        publicKey: member.publicKey,
+        peerId: member.peerId,
+        profileId: member.profileId,
+        approvalId,
+      });
+      continue;
+    }
     if (
       Object.keys(member)
         .filter((key) => key !== "memberId")
@@ -703,13 +748,16 @@ async function inspection(context: SwarmContext, url: string, refresh = false) {
             "Swarm configuration changed during inspection; retry --refresh.",
           );
         // Inspection persists only public declarations, never approval envelopes.
-        const publicConfig = {
-          ...config,
-          members: config.members.map((member) => ({
-            ...member,
-            approval: null,
-          })),
-        };
+        const publicConfig =
+          config.v === 3
+            ? config
+            : {
+                ...config,
+                members: config.members.map((member) => ({
+                  ...member,
+                  approval: null,
+                })),
+              };
         const fresh = parseInspection(
           {
             v: 1,
@@ -1210,6 +1258,32 @@ async function boundedMap<T, U>(
 }
 function configValue(config: Organization): unknown {
   if (config.v === 1) return config;
+  if (config.v === 3) {
+    return {
+      ...config,
+      members: config.members.map((member) => {
+        const isOwner = member.publicKey === config.owner;
+        if (isOwner) {
+          if (member.approvalId !== null)
+            throw new HostError("Owner must not have an approval variable.");
+          return {
+            publicKey: member.publicKey,
+            peerId: member.peerId,
+            profileId: member.profileId,
+            approvalId: null,
+          };
+        }
+        if (typeof member.approvalId !== "string")
+          throw new HostError("Member directory is missing its approval ID.");
+        return {
+          publicKey: member.publicKey,
+          peerId: member.peerId,
+          profileId: member.profileId,
+          approvalId: member.approvalId,
+        };
+      }),
+    };
+  }
   return {
     ...config,
     members: config.members.map((member) => {
@@ -1219,39 +1293,49 @@ function configValue(config: Organization): unknown {
     }),
   };
 }
-async function createMemberRecord(
+async function createApprovalRecord(
   api: ScopeClient,
   scopeId: string,
-  member: Member,
+  approval: Envelope,
   key: string,
-): Promise<Member> {
-  const value = {
-    publicKey: member.publicKey,
-    encryptionKey: member.encryptionKey,
-    peerId: member.peerId,
-    profileId: member.profileId,
-    requestId: member.requestId,
-    approval: member.approval,
-  };
-  const created = await api.create(scopeId, value, key);
-  return { ...value, memberId: created.id };
+): Promise<string> {
+  return (await api.create(scopeId, approval, key)).id;
+}
+async function retireVariable(
+  api: ScopeClient,
+  scopeId: string,
+  variableId: string,
+  keyPrefix: string,
+): Promise<void> {
+  for (const action of ["freeze", "delete"] as const) {
+    try {
+      if (action === "freeze")
+        await api.freeze(scopeId, variableId, `${keyPrefix}.freeze`);
+      else await api.delete(scopeId, variableId, `${keyPrefix}.delete`);
+    } catch (cause) {
+      if (!(cause instanceof ScopeApiError) || cause.status !== 410)
+        throw cause;
+    }
+  }
 }
 function binding(
   configUrl: string,
-  config: Organization,
-  member: Member,
+  config: Pick<Organization, "scopeId" | "owner" | "headId" | "epoch">,
+  member: Pick<Member, "publicKey" | "peerId" | "profileId">,
+  requestId: string,
+  encryptionKey: string,
 ): EnvelopeBinding {
   return {
     configUrl,
     scopeId: config.scopeId,
     owner: config.owner,
     member: member.publicKey,
-    requestId: member.requestId,
+    requestId,
     peerId: member.peerId,
     profileId: member.profileId,
     headId: config.headId,
     epoch: config.epoch,
-    encryptionKey: member.encryptionKey,
+    encryptionKey,
   };
 }
 async function validateMembershipSecret(
@@ -1889,20 +1973,69 @@ async function approvedMembership(
       "No approved package yet, or membership removed; ask the Owner.",
     );
   if (record.account !== config.owner) {
-    if (
-      !record.request ||
-      member.requestId !== record.request.id ||
-      member.peerId !== record.request.peerId ||
-      !member.approval
-    )
-      throw new HostError(
-        "Published package does not match the locally saved Request.",
+    if (config.v === 3) {
+      if (
+        !record.request ||
+        member.peerId !== record.request.peerId ||
+        typeof member.approvalId !== "string"
+      )
+        throw new HostError(
+          "Published package does not match the locally saved Request.",
+        );
+      const previousSelf = record.config?.members.find(
+        (entry) => entry.publicKey === record.account,
       );
-    record.secret = await openApproval(
-      member.approval,
-      binding(configUrl, config, member),
-      record.encryption,
-    );
+      const needsUnseal =
+        !record.secret ||
+        !record.config ||
+        record.config.v !== 3 ||
+        record.config.epoch !== config.epoch ||
+        record.config.headId !== config.headId ||
+        !previousSelf ||
+        previousSelf.profileId !== member.profileId ||
+        previousSelf.approvalId !== member.approvalId;
+      if (needsUnseal) {
+        const c = coordinates(configUrl);
+        const approvalVariable = await client(context, c.service).read(
+          c.scopeId,
+          member.approvalId,
+          signal ? { signal } : {},
+        );
+        record.secret = await openApproval(
+          approvalVariable.value,
+          binding(
+            configUrl,
+            config,
+            member,
+            record.request.id,
+            record.encryption.publicKey,
+          ),
+          record.encryption,
+        );
+      }
+    } else {
+      if (
+        !record.request ||
+        member.requestId !== record.request.id ||
+        member.peerId !== record.request.peerId ||
+        !member.approval ||
+        typeof member.encryptionKey !== "string"
+      )
+        throw new HostError(
+          "Published package does not match the locally saved Request.",
+        );
+      record.secret = await openApproval(
+        member.approval,
+        binding(
+          configUrl,
+          config,
+          member,
+          member.requestId,
+          member.encryptionKey,
+        ),
+        record.encryption,
+      );
+    }
   }
   if (!record.secret)
     throw new HostError(
@@ -2969,9 +3102,10 @@ async function localHeader(context: SwarmContext, url: string) {
   if (
     record.account !== config.owner &&
     (!record.request ||
-      record.request.id !== member.requestId ||
       record.request.peerId !== member.peerId ||
-      !member.approval)
+      (config.v === 3
+        ? typeof member.approvalId !== "string"
+        : record.request.id !== member.requestId || !member.approval))
   )
     throw new HostError("Cached membership does not match the saved Request.");
   await validateMembershipSecret(record, config, member);
@@ -3246,21 +3380,8 @@ export async function createSwarm(
         await save();
       }
       if (!record.config) {
-        const member = await createMemberRecord(
-          api,
-          record.scopeId,
-          {
-            publicKey: identity.publicKey,
-            encryptionKey: record.encryption.publicKey,
-            peerId: node.peerId,
-            profileId: record.profileId,
-            requestId: op,
-            approval: null,
-          },
-          `${op}.member`,
-        );
         record.config = {
-          v: 2,
+          v: 3,
           scopeId: record.scopeId,
           owner: identity.publicKey,
           name: record.name,
@@ -3268,7 +3389,14 @@ export async function createSwarm(
           headId: record.headId,
           epoch: 1,
           bootstrap: [],
-          members: [member],
+          members: [
+            {
+              publicKey: identity.publicKey,
+              peerId: node.peerId,
+              profileId: record.profileId,
+              approvalId: null,
+            },
+          ],
         };
         await save();
       }
@@ -3573,6 +3701,8 @@ interface ApprovalOperation {
   profileId?: string;
   completed?: boolean;
   value?: Organization;
+  pendingApprovals?: Record<string, Envelope>;
+  retiredVariables?: string[];
   baseline?: string;
 }
 async function ownerCheck(
@@ -3688,27 +3818,68 @@ export async function approveMembership(
       await save();
     }
     if (!operation.value) {
-      const member: Member = {
-        publicKey: request.member,
-        encryptionKey: request.encryptionKey,
-        peerId: request.peerId,
-        profileId: operation.profileId,
-        requestId: request.id,
-        approval: null,
-      };
-      const config = {
-        ...fetched.config,
-        v: 2 as const,
-        members: fetched.config.members.filter(
-          (m) => m.publicKey !== request.member,
-        ),
-      };
-      if (config.members.some((m) => m.peerId === request.peerId))
-        throw new HostError("PeerID is already assigned to another member.");
       if (request.member === identity.publicKey)
         throw new HostError("Owner cannot request member approval.");
-      if (config.members.length >= 256)
+      const previous = fetched.config.members.find(
+        (m) => m.publicKey === request.member,
+      );
+      const remaining = fetched.config.members.filter(
+        (m) => m.publicKey !== request.member,
+      );
+      if (remaining.some((m) => m.peerId === request.peerId))
+        throw new HostError("PeerID is already assigned to another member.");
+      if (remaining.length >= 256)
         throw new HostError("Organization member limit is 256.");
+      const pendingApprovals: Record<string, Envelope> = {};
+      const retiredVariables: string[] = [];
+      if (previous?.memberId) retiredVariables.push(previous.memberId);
+      if (typeof previous?.approvalId === "string")
+        retiredVariables.push(previous.approvalId);
+      const members: Member[] = [];
+      for (const existing of remaining) {
+        if (existing.publicKey === identity.publicKey) {
+          if (existing.memberId) retiredVariables.push(existing.memberId);
+          members.push({
+            publicKey: existing.publicKey,
+            peerId: existing.peerId,
+            profileId: existing.profileId,
+            approvalId: null,
+          });
+          continue;
+        }
+        if (fetched.config.v === 3) {
+          members.push({
+            publicKey: existing.publicKey,
+            peerId: existing.peerId,
+            profileId: existing.profileId,
+            approvalId: existing.approvalId ?? null,
+          });
+          continue;
+        }
+        if (!existing.approval)
+          throw new HostError(
+            "Existing member is missing its approval envelope.",
+          );
+        if (existing.memberId) retiredVariables.push(existing.memberId);
+        pendingApprovals[existing.publicKey] = existing.approval;
+        members.push({
+          publicKey: existing.publicKey,
+          peerId: existing.peerId,
+          profileId: existing.profileId,
+          approvalId: null,
+        });
+      }
+      const member: Member = {
+        publicKey: request.member,
+        peerId: request.peerId,
+        profileId: operation.profileId,
+        approvalId: null,
+      };
+      const config: Organization = {
+        ...fetched.config,
+        v: 3,
+        members,
+      };
       const certificate = await issueScopeCertificate(
         {
           v: 1,
@@ -3719,28 +3890,33 @@ export async function approveMembership(
         },
         await importPrivateKeyPkcs8(identity.privateKey),
       );
-      member.approval = await sealApproval(
-        binding(url, config, member),
+      pendingApprovals[request.member] = await sealApproval(
+        binding(url, config, member, request.id, request.encryptionKey),
         { certificate, swarmKey: record.secret!.swarmKey },
         identity,
       );
       config.members.push(member);
       operation.value = config;
+      operation.pendingApprovals = pendingApprovals;
+      operation.retiredVariables = retiredVariables;
       operation.baseline = fetched.variable.cid;
       await save();
     }
-    if (operation.value.v === 2) {
+    if (operation.value.v === 3) {
       for (const member of operation.value.members) {
-        if (!member.memberId) {
-          Object.assign(
-            member,
-            await createMemberRecord(
-              api,
-              c.scopeId,
-              member,
-              `${operation.operation}.${member.publicKey}.member`,
-            ),
+        if (member.publicKey !== identity.publicKey && !member.approvalId) {
+          const envelope = operation.pendingApprovals?.[member.publicKey];
+          if (!envelope)
+            throw new HostError(
+              "Saved approval is missing its pending approval envelope.",
+            );
+          member.approvalId = await createApprovalRecord(
+            api,
+            c.scopeId,
+            envelope,
+            `${operation.operation}.${member.publicKey}.approval`,
           );
+          delete operation.pendingApprovals![member.publicKey];
           await save();
         }
       }
@@ -3754,6 +3930,14 @@ export async function approveMembership(
         operation.baseline!,
         `${operation.operation}.publish`,
       );
+    for (const variableId of operation.retiredVariables ?? []) {
+      await retireVariable(
+        api,
+        c.scopeId,
+        variableId,
+        `${operation.operation}.retire.${variableId}`,
+      );
+    }
     operation.completed = true;
     await save();
     record.config = operation.value;
@@ -3859,6 +4043,7 @@ interface Removal {
   finalClosureRoots?: string[];
   newHeadId?: string;
   nextConfig?: Organization;
+  pendingApprovals?: Record<string, Envelope>;
   published?: boolean;
   completed?: boolean;
 }
@@ -3963,16 +4148,13 @@ export async function resumeRemoval(
         await save();
       }
       if (!record.nextConfig) {
-        const config = {
+        const pendingApprovals: Record<string, Envelope> = {};
+        const config: Organization = {
           ...record.oldConfig,
-          v: 2 as const,
+          v: 3,
           headId: record.newHeadId,
           epoch: record.oldConfig.epoch + 1,
-          members: structuredClone(
-            record.oldConfig.members.filter(
-              (m) => m.publicKey !== record.member,
-            ),
-          ),
+          members: [],
           bootstrap: record.oldConfig.bootstrap.filter(
             (address) =>
               !address.endsWith(
@@ -3980,40 +4162,88 @@ export async function resumeRemoval(
               ),
           ),
         };
-        for (const member of config.members) {
-          if (member.publicKey === identity.publicKey) continue;
+        for (const existing of record.oldConfig.members) {
+          if (existing.publicKey === record.member) continue;
+          const nextMember: Member = {
+            publicKey: existing.publicKey,
+            peerId: existing.peerId,
+            profileId: existing.profileId,
+            approvalId: null,
+          };
+          config.members.push(nextMember);
+          if (existing.publicKey === identity.publicKey) continue;
+          let encryptionKey: string;
+          let requestId: string;
+          if (record.oldConfig.v === 3) {
+            if (typeof existing.approvalId !== "string")
+              throw new HostError(
+                "Member is missing its current approval variable.",
+              );
+            const currentApproval = await api.read(
+              c.scopeId,
+              existing.approvalId,
+            );
+            const verified = await verifyApprovalEnvelope(
+              currentApproval.value,
+              {
+                configUrl: url,
+                scopeId: c.scopeId,
+                owner: identity.publicKey,
+                member: existing.publicKey,
+                peerId: existing.peerId,
+                profileId: existing.profileId,
+                headId: record.oldConfig.headId,
+                epoch: record.oldConfig.epoch,
+              },
+            );
+            encryptionKey = verified.binding.encryptionKey;
+            requestId = verified.binding.requestId;
+          } else {
+            if (
+              typeof existing.encryptionKey !== "string" ||
+              typeof existing.requestId !== "string"
+            )
+              throw new HostError(
+                "Legacy member is missing its encryptionKey or requestId.",
+              );
+            encryptionKey = existing.encryptionKey;
+            requestId = existing.requestId;
+          }
           const certificate = await issueScopeCertificate(
             {
               v: 1,
               service: c.service,
               scopeId: c.scopeId,
-              subject: member.publicKey,
-              write: [config.headId, member.profileId],
+              subject: existing.publicKey,
+              write: [config.headId, existing.profileId],
             },
             await importPrivateKeyPkcs8(identity.privateKey),
           );
-          member.approval = await sealApproval(
-            binding(url, config, member),
+          pendingApprovals[existing.publicKey] = await sealApproval(
+            binding(url, config, nextMember, requestId, encryptionKey),
             { certificate, swarmKey: record.newKey },
             identity,
           );
-          delete member.memberId;
         }
         record.nextConfig = config;
+        record.pendingApprovals = pendingApprovals;
         await save();
       }
-      if (record.nextConfig.v === 2) {
+      if (record.nextConfig.v === 3) {
         for (const member of record.nextConfig.members) {
-          if (!member.memberId) {
-            Object.assign(
-              member,
-              await createMemberRecord(
-                api,
-                c.scopeId,
-                member,
-                `${record.operation}.${member.publicKey}.member`,
-              ),
+          if (member.publicKey !== identity.publicKey && !member.approvalId) {
+            const envelope = record.pendingApprovals?.[member.publicKey];
+            if (!envelope)
+              throw new HostError(
+                "Saved rotation is missing its pending approval envelope.",
+              );
+            member.approvalId = await createApprovalRecord(
+              api,
+              c.scopeId,
+              envelope,
+              `${record.operation}.${member.publicKey}.approval`,
             );
+            delete record.pendingApprovals![member.publicKey];
             await save();
           }
         }
@@ -4077,32 +4307,26 @@ export async function resumeRemoval(
         if (!(cause instanceof ScopeApiError) || cause.status !== 410)
           throw cause;
       }
+      const nextApprovalIds = new Set(
+        record.nextConfig.members
+          .map((next) => next.approvalId)
+          .filter((id): id is string => typeof id === "string"),
+      );
       for (const member of record.oldConfig.members) {
-        if (
-          member.memberId &&
-          !record.nextConfig.members.some(
-            (next) => next.memberId === member.memberId,
-          )
-        ) {
-          for (const action of ["freeze", "delete"] as const) {
-            try {
-              if (action === "freeze")
-                await api.freeze(
-                  c.scopeId,
-                  member.memberId,
-                  `${record.operation}.${member.publicKey}.freeze`,
-                );
-              else
-                await api.delete(
-                  c.scopeId,
-                  member.memberId,
-                  `${record.operation}.${member.publicKey}.delete`,
-                );
-            } catch (cause) {
-              if (!(cause instanceof ScopeApiError) || cause.status !== 410)
-                throw cause;
-            }
-          }
+        const oldIds = [
+          ...(typeof member.approvalId === "string" &&
+          !nextApprovalIds.has(member.approvalId)
+            ? [member.approvalId]
+            : []),
+          ...(member.memberId ? [member.memberId] : []),
+        ];
+        for (const variableId of oldIds) {
+          await retireVariable(
+            api,
+            c.scopeId,
+            variableId,
+            `${record.operation}.${member.publicKey}.${variableId}`,
+          );
         }
       }
       record.completed = true;

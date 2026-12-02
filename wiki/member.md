@@ -7,10 +7,13 @@
 
 每个已批准的 Member 在 Swarm 控制层中都有明确的身份绑定：
 
-- 账号签名公钥（`publicKey`）与加密公钥（`encryptionKey`）
-- 对应的私网节点身份（Kubo `peerId`）
-- 各自的 **Member Variable**（身份绑定与加密授权包）与 **Profile Variable**（公
-  开资料、候选地址与 `pivot` 声明）
+- 账号签名公钥（`publicKey`）与对应的私网节点身份（Kubo `peerId`），直接拍平在
+  [Config Variable](./config-variable.md) 中
+- 各自的 [**Profile Variable**](./profile-variable.md)（公开资料、候选地址与
+  `pivot` 声明），以及非 Owner 成员专属的
+  [**Approval Variable**](./approval-variable.md)（受 Owner 签名保护的加密授权
+  信封，内含 `encryptionKey`、`requestId` 绑定与加密的 PSK / 写证书；Owner 为
+  `approvalId: null`）
 
 ## 两个正交维度：权限角色 vs. 组网角色
 

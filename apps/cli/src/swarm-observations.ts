@@ -55,13 +55,25 @@ export function networkingBinding(
         config.headId,
         config.epoch,
         config.members.map(
-          ({ publicKey, encryptionKey, peerId, profileId, requestId }) => [
+          ({
             publicKey,
-            encryptionKey,
             peerId,
             profileId,
+            approvalId,
+            memberId,
+            encryptionKey,
             requestId,
-          ],
+          }) =>
+            config.v === 3
+              ? [publicKey, peerId, profileId, approvalId ?? null]
+              : [
+                  publicKey,
+                  encryptionKey ?? null,
+                  peerId,
+                  profileId,
+                  requestId ?? null,
+                  memberId ?? null,
+                ],
         ),
       ]),
     )

@@ -70,8 +70,9 @@ HEAD Variable ({ "root": PUBLICATION_CID })
 
 - **与 [Config Variable](./config-variable.md) 的关系**：由 Config 的 `headId`
   定位当前活跃的 HEAD Variable。
-- **与 [Member Variable](./member-variable.md) 的关系**：Member 解封自己 Member
-  Variable 中的加密授权包后，获得允许写入当前 `headId` 的 Owner 证书。
+- **与 [Approval Variable](./approval-variable.md) 的关系**：非 Owner Member 解
+  封自己 Approval Variable 中的加密授权包后，获得允许写入当前 `headId` 的 Owner
+  证书。
 - **与 [Artifact Bundle](./artifact-bundle.md) /
   [Version Bundle](./version-bundle.md) 的关系**：HEAD 指向的 State Bundle 是
   标准 Artifact Bundle，其 `names` 映射可以指向 Artifact Bundle 或 Version

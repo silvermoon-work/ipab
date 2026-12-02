@@ -61,7 +61,7 @@ function service(
       return Response.json(overrides.scope ?? { owner });
     const value = url.endsWith("/fedcba9876543210")
       ? (overrides.config ?? {
-          v: 2,
+          v: 3,
           scopeId: "0123456789abcdef",
           owner,
           epoch: 1,
@@ -205,7 +205,7 @@ describe(
     });
     it.each([
       { scope: { owner: "different" } },
-      { config: { v: 3 } },
+      { config: { v: 4 } },
       { head: { root: publicationCid, extra: true } },
       { head: { root: cid } },
     ])("rejects an invalid public trust chain %j", async (overrides) => {

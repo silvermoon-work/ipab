@@ -211,6 +211,31 @@ export async function sealApproval(
     ),
   };
 }
+export async function verifyApprovalEnvelope(
+  value: unknown,
+  expected: Omit<EnvelopeBinding, "encryptionKey" | "requestId">,
+): Promise<Envelope> {
+  const envelope = parseEnvelope(value);
+  if (
+    envelope.binding.configUrl !== expected.configUrl ||
+    envelope.binding.scopeId !== expected.scopeId ||
+    envelope.binding.owner !== expected.owner ||
+    envelope.binding.member !== expected.member ||
+    envelope.binding.peerId !== expected.peerId ||
+    envelope.binding.profileId !== expected.profileId ||
+    envelope.binding.headId !== expected.headId ||
+    envelope.binding.epoch !== expected.epoch ||
+    !(await verifyEd25519(
+      await importPublicKeyRaw(expected.owner),
+      envelope.signature,
+      message(envelope),
+    ))
+  )
+    throw new HostError(
+      "Approval signature or exact request/resource/identity binding is invalid.",
+    );
+  return envelope;
+}
 export async function openApproval(
   value: unknown,
   expected: EnvelopeBinding,

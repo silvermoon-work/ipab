@@ -253,7 +253,7 @@ async function declaredPivot(
   if (
     typeof config.owner !== "string" ||
     config.owner !== scope.owner ||
-    (config.v !== 1 && config.v !== 2) ||
+    (config.v !== 1 && config.v !== 2 && config.v !== 3) ||
     !Array.isArray(config.members) ||
     config.members.length < 1 ||
     config.members.length > 256
@@ -261,7 +261,20 @@ async function declaredPivot(
     throw new Error("Invalid public member directory.");
   for (const entry of config.members) {
     let member = publicObject(entry);
-    if (config.v === 2) {
+    if (config.v === 3) {
+      const isOwner = member.publicKey === config.owner;
+      if (
+        typeof member.publicKey !== "string" ||
+        typeof member.peerId !== "string" ||
+        typeof member.profileId !== "string" ||
+        !RESOURCE_ID_PATTERN.test(member.profileId) ||
+        (isOwner
+          ? member.approvalId !== null
+          : typeof member.approvalId !== "string" ||
+            !RESOURCE_ID_PATTERN.test(member.approvalId))
+      )
+        throw new Error("Invalid public member binding.");
+    } else if (config.v === 2) {
       if (
         typeof member.memberId !== "string" ||
         !RESOURCE_ID_PATTERN.test(member.memberId) ||

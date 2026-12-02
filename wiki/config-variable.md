@@ -12,12 +12,12 @@
 
 ## 存储内容
 
-Config Variable（当前为 Config v2）以纯 JSON 存储，通过响应头 `ETag` 承载规范
+Config Variable（当前为 Config v3）以纯 JSON 存储，通过响应头 `ETag` 承载规范
 DAG-CBOR 内容 CID，整体不超过 64 KiB。
 
 ```json
 {
-  "v": 2,
+  "v": 3,
   "scopeId": "0123456789abcdef",
   "owner": "<Owner Ed25519 publicKey>",
   "name": "Team",
@@ -27,8 +27,16 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
   "bootstrap": [],
   "members": [
     {
+      "publicKey": "<Owner Ed25519 publicKey>",
+      "peerId": "<Owner Kubo PeerID>",
+      "profileId": "a1b2c3d4e5f60718",
+      "approvalId": null
+    },
+    {
       "publicKey": "<Member Ed25519 publicKey>",
-      "memberId": "1122334455667788"
+      "peerId": "<Approved Kubo PeerID>",
+      "profileId": "1122334455667788",
+      "approvalId": "99aabbccddeeff00"
     }
   ]
 }
@@ -36,18 +44,21 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
 
 字段说明：
 
-- `v`：配置格式版本（新 Swarm 为 `2`；旧版内联成员的 `v: 1` 仍可读，审批或移
-  除成员时会升级为 `v: 2`）。
+- `v`：配置格式版本（新 Swarm 为 `3`；旧版 `v: 2`（独立 Member Variable）与
+  `v: 1`（内联成员）仍保持只读兼容，Owner 执行审批或移除成员时会自动迁移至
+  `v: 3`）。
 - `scopeId` / `owner`：不可变的 Scope ID 与 Owner 公钥绑定；客户端读取时会校验
   与 Scope 信任根一致。
 - `name` / `description`：Swarm 的展示名称与描述。
 - `headId`：当前活跃的 [HEAD Variable](./head-variable.md) 的 16 位十六进制 ID。
 - `epoch`：私网代际编号，每次移除成员并轮换 PSK / HEAD 时递增。
 - `bootstrap`：可选引导地址列表（上限 64 条）。
-- `members`：紧凑成员目录（上限 256 名成员，含 Owner），每条记录仅保存成员
-  `publicKey` 与对应的 [Member Variable](./member-variable.md)
-  ID（`memberId`），
-  避免将加密授权包内联在 Config 中突破 64 KiB 限制。
+- `members`：拍平后的公开成员目录（上限 256 名成员，含 Owner），每条记录保存
+  `publicKey`、`peerId`、`profileId` 与 `approvalId`（Owner 为 `null`，非 Owner
+  成员指向其 [Approval Variable](./approval-variable.md) 的 16 位十六进制 ID）。
+  在 256 成员极限场景（256 汉字名 + 2048 汉字描述 + 64 条 bootstrap）下仍控制在
+  64 KiB 以内（约 59.3 KiB），且读取其他成员 Profile 与校验地址末尾 PeerID 时
+  **0 次读取**其他成员的 Approval Variable。
 
 > 创建阶段说明：新建 Swarm 时会先分配一个类型为 `ipab-config-reservation` 的占
 > 位 Variable 以锁定 `configUrl`；待初始 State 种子、HEAD 与成员记录全部就绪后，
@@ -78,8 +89,8 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
 - **只存公开目录，不存秘密**：Config Variable 公开可读，严禁写入明文 PSK、私钥
   或未加密凭据。
 - **先建新记录，再切目录**：Owner 在审批新成员或执行 `epoch` 轮换时，必须先写
-  好新的 Member / HEAD Variable，最后才 CAS 更新 Config，防止读者把新成员与旧
-  代际混用。
+  好新的 Approval / HEAD Variable，最后才 CAS 更新 Config，防止读者把新成员与
+  旧代际混用。
 - **不含具体业务 Names**：Swarm 的 `Name → CID` 映射位于数据层的 Swarm State
   Bundle，不放在 Config Variable 中。
 
@@ -89,5 +100,9 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
   有控制层读取的起点。
 - **与 [HEAD Variable](./head-variable.md) 的关系**：Config 通过 `headId` 指向
   当前活跃的 HEAD Variable。
-- **与 [Member Variable](./member-variable.md) 的关系**：Config 通过 `members`
-  目录索引所有已批准成员的 Member Variable。
+- **与 [Profile Variable](./profile-variable.md) 的关系**：Config 直接持有每名
+  成员的 `peerId` 与 `profileId`，读完 Config 后可直接并发读取各成员 Profile
+  并校验地址归属，无需经过 Approval Variable。
+- **与 [Approval Variable](./approval-variable.md) 的关系**：Config 通过
+  `members[].approvalId` 索引每名非 Owner 成员的加密授权信封（Owner 为
+  `null`）。

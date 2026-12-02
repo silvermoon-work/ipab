@@ -503,11 +503,12 @@ CID（有 Artifact 包装时用包装 CID）。
 `get` 导出原始 Bundle；`templates render` 校验参数与默认值、只渲染 `project/`
 到新建或空目录，不执行 hooks 或安装依赖。旧根 `init`／`--template` 已移除。
 
-新 State 使用 Names-only v4，并通过
-Config 成员目录与 Owner 管理的 Member Variables 支持 256 位成员（含 Owner）；
+新 State 使用 Names-only v4/v6，并通过
+Config v3 拍平公开成员目录与 Owner 管理的 Approval
+Variables 支持 256 位成员（含 Owner），
+存活 Variable 数为 `2N + 1`（Owner 自身 `approvalId: null`）；
 成员本人可写的 Profile 保持独立。Variable HTTP 正文直接返回 value，
-内容 CID 放入 ETag，CAS 仍使用 If-Match。此协议变更尚未发布或部署，
-需要 CLI 与 Variables Worker 配套升级；数据结构与容量边界见
+内容 CID 放入 ETag，CAS 仍使用 If-Match。数据结构与容量边界见
 [Onboarding](docs/onboarding.md#configuration-publication-and-crypto)。
 
 ### 管理内容与历史

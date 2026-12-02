@@ -325,9 +325,11 @@ describe("doctor command", { tags: ["mock"] }, () => {
     }
     return file;
   }
-  function publicPivotLookup(pivot: unknown, version = 1) {
+  function publicPivotLookup(pivot: unknown, version: 1 | 2 | 3 = 3) {
     const profileId = "d".repeat(16),
-      memberId = "e".repeat(16);
+      memberId = "e".repeat(16),
+      approvalId = "f".repeat(16),
+      otherProfileId = "c".repeat(16);
     const member = { publicKey: "owner", profileId };
     const profile = {
       name: "Member",
@@ -335,10 +337,34 @@ describe("doctor command", { tags: ["mock"] }, () => {
       updatedAt: "2026-12-01T00:00:00Z",
       ...(pivot === undefined ? {} : { pivot }),
     };
+    const otherProfile = {
+      name: "Other",
+      addresses: [],
+      updatedAt: "2026-12-01T00:00:00Z",
+      pivot: false,
+    };
     const config = {
       v: version,
       owner: "owner",
-      members: version === 1 ? [member] : [{ publicKey: "owner", memberId }],
+      members:
+        version === 1
+          ? [member]
+          : version === 2
+            ? [{ publicKey: "owner", memberId }]
+            : [
+                {
+                  publicKey: "owner",
+                  peerId: "12D3KooWownerpeerid0000000000000000000000000000000",
+                  profileId,
+                  approvalId: null,
+                },
+                {
+                  publicKey: "member",
+                  peerId: "12D3KooWmemberpeerid000000000000000000000000000000",
+                  profileId: otherProfileId,
+                  approvalId,
+                },
+              ],
     };
     return vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
       expect(init?.method).toBe("GET");
@@ -349,6 +375,10 @@ describe("doctor command", { tags: ["mock"] }, () => {
           : input instanceof URL
             ? input.href
             : input.url;
+      if (url.endsWith(`/${approvalId}`))
+        throw new Error(
+          "Doctor must not read Approval Variables for Config v3",
+        );
       if (url === new URL("/v1/aaaaaaaaaaaaaaaa", registryUrl).href)
         return Response.json({ owner: "owner" });
       const value =
@@ -358,7 +388,9 @@ describe("doctor command", { tags: ["mock"] }, () => {
             ? member
             : url.endsWith(`/${profileId}`)
               ? profile
-              : undefined;
+              : url.endsWith(`/${otherProfileId}`)
+                ? otherProfile
+                : undefined;
       if (value === undefined) throw new Error("Unexpected public lookup");
       return Response.json(value, {
         headers: { etag: `"${await valueCid(value)}"` },
@@ -459,7 +491,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
       expect(report.repairs).toEqual([]);
     },
   );
-  it.each([1, 2])(
+  it.each([1, 2, 3] as const)(
     "recognizes an explicit Pivot declaration in v%s approved public membership",
     async (version) => {
       await registerPivotFixture();

@@ -38,16 +38,17 @@ Swarm Explorer 是用于浏览 Swarm State Bundle 的普通 IPAB Web App。
 
 现有系统有四类 Variable；这些是用途名称，不是服务端资源 ID 的字面名称。
 
-| 用途    | 现有字段                 | 内容与作用                                                 |
-| ------- | ------------------------ | ---------------------------------------------------------- |
-| Config  | `configId` / `configUrl` | Swarm 全局配置，包括 Owner、当前 `headId`、epoch、成员目录 |
-| HEAD    | `headId`                 | `{ "root": "PUBLICATION_CID" }`                            |
-| Member  | `memberId`               | 成员身份、Profile ID 和加密授权包                          |
-| Profile | `profileId`              | 成员公开资料和网络地址                                     |
+| 用途     | 现有字段                 | 内容与作用                                                                                                |
+| -------- | ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| Config   | `configId` / `configUrl` | Swarm 全局配置，包括 Owner、当前 `headId`、epoch 与拍平的成员目录（含 `peerId`/`profileId`/`approvalId`） |
+| HEAD     | `headId`                 | `{ "root": "PUBLICATION_CID" }`                                                                           |
+| Approval | `approvalId`             | 单名非 Owner 成员的纯加密授权信封（Owner 无此 Variable，`approvalId: null`）                              |
+| Profile  | `profileId`              | 成员公开资料和网络地址                                                                                    |
 
 Scope 持有不可变 Owner 信任根，不属于上述 Variable。N 个成员（包含 Owner）的正常
-Swarm 有 `2N + 2` 个存活 Variable。Scope ID 和 Variable ID 都是服务端分配的
-16 位小写十六进制随机 ID，不是 `config`、`head` 等可读名称。
+Swarm 有 `2N + 1` 个存活 Variable（1 Config + 1 HEAD + `N` Profile + `N - 1`
+Approval）。Scope ID 和 Variable ID 都是服务端分配的 16 位小写十六进制随机 ID，
+不是 `config`、`head` 等可读名称。
 
 **State 不是 Variable。** HEAD 指向 publication，publication 引用准确 State
 CID，并可链接前一个 publication。

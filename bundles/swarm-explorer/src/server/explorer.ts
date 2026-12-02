@@ -119,7 +119,7 @@ export async function checkCurrent(
   const config = record(variable.value);
   const scope = record(scopeValue);
   if (
-    (config.v !== 1 && config.v !== 2) ||
+    (config.v !== 1 && config.v !== 2 && config.v !== 3) ||
     config.scopeId !== scopeId ||
     !isCanonicalPublicKey(config.owner) ||
     scope.owner !== config.owner ||

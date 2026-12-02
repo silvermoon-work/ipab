@@ -447,34 +447,47 @@ allocate a replacement or overwrite later configuration.
 
 ## Configuration, publication and crypto
 
-Config v2 contains immutable Scope/Owner binding, name/description, current HEAD
-ID, epoch, bootstrap addresses and a compact `members:[{publicKey,memberId}]`
-directory. Each Member Variable holds
-`{publicKey,encryptionKey,peerId,profileId,requestId,approval}`, is publicly
-readable over HTTPS before private-network activation, and is writable only by
-Owner (member certificates do not grant its ID). Public Profile remains
-`{name,description,addresses,updatedAt}` with only that member's Profile ID
-granted to them. Legacy `{name,addresses,updatedAt}` remains readable with an
-empty description; unrelated or malformed fields are rejected. An organization
-has at most 256 members including Owner; each profile has at most 16 addresses.
-A normal N-member Swarm has 2N+2 live Variables: Config, HEAD, N Member records
-and N Profiles. Member/Profile reads run in batches of at most 16 and await
-in-flight batch completion on failure.
+Config v3 contains immutable Scope/Owner binding, name/description, current HEAD
+ID, epoch, bootstrap addresses and a flattened public directory
+`members:[{publicKey,peerId,profileId,approvalId}]`. Owner does not need an
+approval envelope (`approvalId: null`, no empty Variable allocated). Each
+non-Owner member's Approval Variable stores only the Owner-signed encrypted
+`Envelope` (whose signed `binding` already carries `configUrl`, `scopeId`,
+`owner`, `member`, `requestId`, `peerId`, `profileId`, `headId`, `epoch` and
+`encryptionKey`), is publicly readable over HTTPS before private-network
+activation, and is writable only by Owner (member certificates do not grant its
+ID). Public Profile remains `{name,description,addresses,updatedAt}` (plus
+optional `pivot` / `publicationPin` / `publicationPins`) with only that member's
+Profile ID granted to them. Reading other members' Profiles and verifying
+address PeerIDs (`swarm members`, `swarm status`, daemon Pivot discovery and
+`doctor`) requires **0 reads** of any Approval Variable (`Config → Profiles`
+directly). Only the member itself (on first join or when `epoch` / `headId` /
+`profileId` / `approvalId` changes) and Owner (during approval, removal or epoch
+rotation) read or manage Approval Variables. Legacy `{name,addresses,updatedAt}`
+remains readable with an empty description; unrelated or malformed fields are
+rejected. An organization has at most 256 members including Owner; each profile
+has at most 16 addresses. A normal N-member Swarm has `2N + 1` live Variables: 1
+Config, 1 HEAD, N Profiles and N - 1 Approvals. Profile reads run in batches of
+at most 16 and await in-flight batch completion on failure.
 
 Using real certificates and encrypted approval envelopes, 256 inline members
 require about 398 KiB compact JSON (a short service URL, empty description and
-no bootstrap). Moving only approvals still leaves about 73 KiB. The compact
-directory requires about 23 KiB; individual Member records are about 1.6 KiB.
-Tests enforce both 64 KiB encodings at 256 members with maximum Unicode
-organization text and 64 bootstrap addresses. The limit is not raised.
+no bootstrap). Flattening `{publicKey,peerId,profileId,approvalId}` into Config
+v3 requires about 59.3 KiB compact JSON and DAG-CBOR even at 256 members with
+maximum Unicode organization text (256 Chinese characters name, 2048 Chinese
+characters description) and 64 bootstrap addresses; individual Approval
+Variables are about 1.4 KiB. Tests enforce both 64 KiB encodings at that 256-
+member maximum. The limit is not raised.
 
-New Swarms use Config v2. Existing inline Config v1 remains readable; an Owner
-approval or member-removal publication upgrades its members into separate
-records using journaled allocation. New approval/epoch records are created
-before publishing the directory, so readers do not combine a new approval with
-an old Config generation. Interrupted allocation reuses the same saved payload
-and operation key. Removed/replaced Member records from a membership rotation
-are frozen/deleted after the new configuration and network are confirmed. The
+New Swarms use Config v3. Existing Config v2 (`{publicKey,memberId}` directory +
+Member Variables) and inline Config v1 remain readable; an Owner approval or
+member-removal publication upgrades them to Config v3 + pure Approval Variables
+using journaled allocation without changing `configUrl` or (for approval)
+`headId`. New Approval/epoch Variables are created before publishing Config v3,
+so readers do not combine a new approval with an old Config generation.
+Interrupted allocation reuses the same saved payload and operation key.
+Removed/replaced Approval Variables (and migrated legacy Member Variables) are
+frozen/deleted after the new configuration and network are confirmed. The
 existing 4096-Variable lifetime allocation limit still applies:
 generation-specific records consume it even after deletion, especially with
 large membership rotations.

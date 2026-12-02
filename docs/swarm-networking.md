@@ -26,16 +26,16 @@ Kubo, reconciles topology or probes peers. `--local` is a deprecated no-op;
 local daemon observations are always included when safely bound. Explicit global
 Swarm selection/default rules and full public keys remain.
 
-`--refresh` freshly validates public Config, immutable Scope Owner, approved
-Member records, Profiles and HEAD, then rechecks Config/member bindings before
-atomically publishing a complete inspection snapshot. Any failure exits nonzero
-and leaves the last good snapshot intact. Refresh does not write Profiles,
-activate nodes or obtain new connectivity evidence. It does not retrieve or
-verify State content: status explicitly reports `state.status: "unavailable"`
-with an explanation; use `get ipab:///` for content. Shared status identity,
-organization and HEAD fields remain, with `scopeId` and `headId` added. Live
-`peerId`/`addresses` fields from the former activating mode are no longer
-claimed.
+`--refresh` freshly validates public Config v3 (or legacy v2/v1), immutable
+Scope Owner, member Profiles (0 Approval Variable reads for Config v3) and HEAD,
+then rechecks Config/member bindings before atomically publishing a complete
+inspection snapshot. Any failure exits nonzero and leaves the last good snapshot
+intact. Refresh does not write Profiles, activate nodes or obtain new
+connectivity evidence. It does not retrieve or verify State content: status
+explicitly reports `state.status: "unavailable"` with an explanation; use
+`get ipab:///` for content. Shared status identity, organization and HEAD fields
+remain, with `scopeId` and `headId` added. Live `peerId`/`addresses` fields from
+the former activating mode are no longer claimed.
 
 Inspection snapshots under `swarm-inspections/<sha256(configUrl)>.json` contain
 bounded public directory/Profile declarations and HEAD, no approval envelopes,

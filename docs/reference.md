@@ -245,12 +245,19 @@ Open 固定将内容 CID 作为唯一参数。旧关联 argv／`-- TEMPLATE...` 
   可用 `exec --log APP [APP_ARGS...]` 或 `open --log CONTENT` 按次记录
   stdout／stderr；exec 的宿主 `--log` 必须在 APP 之前。
 - `open CONTENT`
+  接受 Bundle CID、既有 builtin 引用、Swarm IPAB URI，或本地 Content Bundle
+  目录（`ipab open .`、加引号的相对／绝对路径）。本地目录必须包含有效的
+  `.bundle.yaml`、类型定义和入口，沿用 `.bundle-ignore` 与 Bundle 编码器校验，
+  将不可变快照导入本地 Store 后再打开；文件、无效目录或缺失路径明确报错，
+  不猜测类型或回退解析。不会编译、在源目录生成 CAR、发布、自动 pin 或回写源目录。
+  临时保留保护导入与执行，结束后按既有执行／历史规则释放。
+  `--raw` 不改变目录快照；刷新选项仍作用于 Swarm 注册表查询。
   校验存储完整性、路径、纯类型定义和入口数据，从 `.bundle.yaml` 引用的类型文件
   计算准确类型 CID，使用保存的
   Meta.registryPath 下准确 Schema CID → App CID 的 Names 映射。
   没有 `--app` 或临时模板覆盖，也不自动选择应用。
   只查询所选 Swarm 注册表，不查询本机 User 关联。
-  目标 URI 的 Swarm 优先于 `--swarm` 和保存的默认 Swarm；裸 CID／pin 使用
+  目标 URI 的 Swarm 优先于 `--swarm` 和保存的默认 Swarm；本地目录及裸 CID 使用
   后两者，没有所选 Swarm 时明确报错，需传入 `--swarm URL_OR_ALIAS` 或执行
   `ipab swarm use URL_OR_ALIAS`；直接选择 App 使用 `exec`。
   关联无法获取、不兼容或运行失败都明确报错，不会改用其他 App。注册表缺项时，有效缓存会刷新 HEAD 一次；

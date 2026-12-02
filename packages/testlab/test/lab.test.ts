@@ -268,6 +268,27 @@ describe("Docker lifecycle and command contract", { tags: ["mock"] }, () => {
     await expect(cleanup.lab.down()).rejects.toThrow("Could not clean");
   });
 
+  test("uses wider startup timeouts without raising default exec timeouts", async () => {
+    const f = fixture();
+    const started = await Testlab.up(state.topology, { runner: f.runner });
+    const startCall = f.runner.mock.calls.find(([args]) => args[0] === "start");
+    expect(startCall?.[1]?.timeout).toBe(120_000);
+    f.runner.mockClear();
+    await started.exec("a", ["true"]);
+    const execCall = f.runner.mock.calls.find(([args]) => args[0] === "exec");
+    expect(execCall?.[1]?.timeout).toBe(35_000);
+
+    const custom = fixture();
+    await Testlab.up(state.topology, {
+      runner: custom.runner,
+      startupTimeout: 45_000,
+    });
+    const customStart = custom.runner.mock.calls.find(
+      ([args]) => args[0] === "start",
+    );
+    expect(customStart?.[1]?.timeout).toBe(45_000);
+  });
+
   test("keeps the last health diagnostics when readiness times out and rolls back", async () => {
     const f = fixture();
     f.result({

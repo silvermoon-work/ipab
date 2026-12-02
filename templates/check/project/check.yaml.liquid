@@ -1,0 +1,42 @@
+name: {{ name | json }}
+description: {% if description != "" %}{{ description | json }}{% else %}"Check that a greeting parameter is non-empty and matches the expected value."{% endif %}
+implementation:
+  entry: impl/index.mjs
+parameter:
+  schema:
+    type: object
+    additionalProperties: false
+    required:
+      - text
+    properties:
+      text:
+        type: string
+checkpoints:
+  - id: non-empty
+    title: Non-empty text
+    description: Verify that the input text contains at least one non-whitespace character.
+    handler: checkNonEmpty
+    instructions:
+      path: instructions/non-empty.md
+    rules:
+      - code: text-non-empty
+        description: Input text must contain at least one non-whitespace character.
+    output:
+      description: Normalized text passed to downstream checkpoints.
+      fields:
+        - name: normalizedText
+          description: Trimmed input text.
+  - id: greeting
+    title: Expected greeting
+    description: Verify that the normalized text matches the expected greeting.
+    handler: checkGreeting
+    instructions:
+      path: instructions/greeting.md
+    rules:
+      - code: text-matches-greeting
+        description: Normalized text must equal "hello".
+    output:
+      description: Verified greeting metadata.
+      fields:
+        - name: greeting
+          description: Matched greeting string.

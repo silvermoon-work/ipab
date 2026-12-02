@@ -11,4 +11,4 @@ parameters:
     default: ""
   checkSdkDependency:
     type: string
-    required: true
+    default: ""

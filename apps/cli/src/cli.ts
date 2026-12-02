@@ -41,7 +41,9 @@ import {
   buildBundle,
   inspectBundle,
   importBundle,
+  localBundleDirectory,
   nodeError,
+  snapshotBundle,
 } from "./authoring.js";
 import { initApp } from "./app-authoring.js";
 import { assembleBundle } from "./assembly.js";
@@ -770,7 +772,7 @@ const commandHelp: Record<
   open: {
     summary: "Open content with its registered App",
     arguments: [
-      "CONTENT  Bundle CID, packaged builtin reference or Swarm IPAB URI.",
+      "CONTENT  Local Bundle directory, Bundle CID, packaged builtin reference or Swarm IPAB URI.",
     ],
     options: [
       "--log  Record stdout/stderr; requires history enabled.",
@@ -779,12 +781,13 @@ const commandHelp: Record<
       "--no-refresh  Override swarm.forceRefresh and use valid cached headers.",
     ],
     examples: [
-      "ipab open CONTENT_CID",
+      "ipab open .",
       "ipab open --log --refresh ipab:///documents/readme",
       "ipab open ipab:///",
     ],
     notes: [
       "Requires a saved registration and App support for the exact content type.",
+      "Local directories must contain valid Bundle metadata; quote paths with spaces. Snapshots honor .bundle-ignore without compiling, publishing, pinning, writing CAR files or updating the source.",
       "An empty URI Name (ipab:/// or ipab://ALIAS/) resolves to that Swarm's verified root State CID, not its publication CID. The root binding cannot be overwritten.",
       "Uses only the content URI's Swarm, otherwise --swarm, otherwise swarm.default. A selected Swarm is required.",
       "A registered App's retrieval, compatibility or execution failure never triggers fallback.",
@@ -3263,16 +3266,22 @@ async function performCli(
         store = new IpfsStore(await storeConfiguration(value("store.gateway")));
         const context = swarmContext();
         readContext = context;
-        const target = (
-          await resolveReference(
-            context,
-            first!,
-            selectedSwarm,
-            (reference) => state!.resolve(reference),
-            Boolean(parsed.options.raw),
-            "local-first",
-          )
-        ).cid;
+        const directory =
+          parsed.path === "open"
+            ? await localBundleDirectory(first!)
+            : undefined;
+        const target = directory
+          ? undefined
+          : (
+              await resolveReference(
+                context,
+                first!,
+                selectedSwarm,
+                (reference) => state!.resolve(reference),
+                Boolean(parsed.options.raw),
+                "local-first",
+              )
+            ).cid;
         store = context.store;
         const resolveBundleReference = async (
           reference: string,
@@ -3336,14 +3345,17 @@ async function performCli(
         let appCid: string;
         let appArgv: string[];
         if (parsed.path === "open") {
-          const root = target;
+          const session = directory ? `open:${randomUUID()}` : null;
           const owner = await Ownership.create(
             state,
             store,
             `open:${randomUUID()}`,
-            null,
+            session,
           );
           try {
+            const root = directory
+              ? await snapshotBundle(directory, owner, session!)
+              : target!;
             const content = await validatedBundle(root, store, owner);
             const schema = content.schemaKey;
             let association: Association | undefined;
@@ -3401,7 +3413,7 @@ async function performCli(
             await owner.release();
           }
         } else {
-          appCid = target;
+          appCid = target!;
           appArgv = parsed.positional.slice(1);
         }
         appExitCode = (

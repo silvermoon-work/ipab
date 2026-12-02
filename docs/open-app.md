@@ -8,8 +8,19 @@ existing Node App context, Web bridge and official MCP SDK.
 ## Input and registration
 
 The sole business input is one **exact content Bundle CID**. IPAB resolves a
-Name or shared URI before invoking the App. Browser preferences and cancellation
-signals are runtime controls, not additional business inputs. Registration stays
+Name or shared URI before invoking the App. `ipab open .` or a quoted relative
+or absolute directory path snapshots a valid local Content Bundle into the local
+Store first, then uses the selected Swarm's exact-type registration and passes
+only that snapshot CID. Local snapshots honor `.bundle-ignore` and validate the
+metadata, type and entry using the normal Bundle encoder. They do not compile
+source, generate a CAR in the source directory, publish, automatically pin or
+write App edits back to the directory. Temporary ownership protects the snapshot
+through execution and is then released; existing history retention rules apply.
+`--raw` has no additional effect on a directory snapshot; refresh flags still
+control the Swarm registry lookup.
+
+Browser preferences and cancellation signals are runtime controls, not
+additional business inputs. Registration stays
 `exact type CID → App Bundle CID`, in the selected Swarm's normal registry. One
 App may support several exact types. No extension, version number or similar
 Schema implies compatibility.

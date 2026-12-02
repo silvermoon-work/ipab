@@ -175,9 +175,7 @@ function Definition({
       <header className="cbv-header">
         <div>
           <h2>{spec.name}</h2>
-          <p className="cbv-caption">
-            定义 v{spec.specVersion} / 按顺序检查，通过继续，不通过即停止
-          </p>
+          <p className="cbv-caption">按顺序检查，通过继续，不通过即停止</p>
         </div>
         <span className="cbv-label">仅定义，未执行</span>
         {mobile && (

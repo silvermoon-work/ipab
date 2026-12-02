@@ -7,6 +7,7 @@ export default tseslint.config(
     ignores: [
       "**/coverage/**",
       "**/dist/**",
+      "bundles/*/impl/**",
       "**/.test-work/**",
       "**/.cache/**",
       "**/.wrangler/**",

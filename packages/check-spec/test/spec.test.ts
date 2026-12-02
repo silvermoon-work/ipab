@@ -44,18 +44,36 @@ describe("Spec v1 validation", { tags: ["unit"] }, () => {
 
   it.each([
     [
-      "unsupported version",
-      (spec: CheckBundleSpec) => Object.assign(spec, { specVersion: "2.0" }),
+      "legacy specVersion",
+      (spec: CheckBundleSpec) => Object.assign(spec, { specVersion: "1.0" }),
     ],
     [
-      "unsupported annotation",
+      "legacy $schema",
       (spec: CheckBundleSpec) =>
-        Object.assign(spec, { $schema: "urn:ipfsaw:check-bundle:2" }),
+        Object.assign(spec, { $schema: "urn:ipfsaw:check-bundle:1" }),
     ],
     [
-      "unknown annotation",
+      "unsafe implementation path",
       (spec: CheckBundleSpec) =>
-        Object.assign(spec, { $schema: "urn:unknown:2" }),
+        Object.assign(spec, { implementation: { entry: "../escape.mjs" } }),
+    ],
+    [
+      "non-mjs implementation path",
+      (spec: CheckBundleSpec) =>
+        Object.assign(spec, { implementation: { entry: "impl/index.js" } }),
+    ],
+    [
+      "invalid handler identifier",
+      (spec: CheckBundleSpec) => {
+        spec.implementation = { entry: "impl/index.mjs" };
+        spec.checkpoints[0]!.handler = "invalid-name";
+      },
+    ],
+    [
+      "handler without implementation",
+      (spec: CheckBundleSpec) => {
+        spec.checkpoints[0]!.handler = "checkContext";
+      },
     ],
     [
       "old root",
@@ -324,9 +342,15 @@ describe("Spec v1 validation", { tags: ["unit"] }, () => {
       expect(validateCheckBundleSpec(value).valid).toBe(false);
   });
 
-  it("rejects obsolete graph documents even with the current version", () => {
+  it("accepts optional implementation entry and checkpoint handlers", () => {
+    const spec = orderedSpec();
+    spec.implementation = { entry: "impl/index.mjs" };
+    spec.checkpoints[0]!.handler = "checkContext";
+    expect(validateCheckBundleSpec(spec)).toEqual({ valid: true, spec });
+  });
+
+  it("rejects obsolete graph documents", () => {
     const result = validateCheckBundleSpec({
-      specVersion: "1.0",
       name: "Legacy",
       root: "entry",
       checkers: {},
@@ -339,9 +363,6 @@ describe("Spec v1 validation", { tags: ["unit"] }, () => {
             path === "/" && message.includes('"missingProperty":"checkpoints"'),
         ),
       ).toBe(true);
-      expect(result.issues.some(({ path }) => path === "/specVersion")).toBe(
-        false,
-      );
     }
   });
 });

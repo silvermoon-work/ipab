@@ -838,10 +838,13 @@ native DAG links. Unpublished private device files are never scanned or copied.
 
 Normal Name/template/Registry publication requires **one other authorized
 Pivot** to return a valid `ScopeWriteReceipt` before the client submits HEAD
-CAS. It does not wait for all Pivots. A sole Pivot publishing its own update
-needs another independent Pivot. A 90-second timeout, failed pin, or mismatched
-receipt does not advance HEAD; CAS contention recomputes and requests a fresh
-receipt. Same-device, same-Swarm publications serialize.
+CAS. It does not wait for all Pivots. In a multi-member Swarm, a sole Pivot
+publishing its own update still needs another independent Pivot; in a
+single-member Swarm where the Owner is the only member and has declared itself
+as Pivot (`swarm profile --pivot true`), HEAD writes proceed directly without
+requiring a remote Pivot connection. A 90-second timeout, failed pin, or
+mismatched receipt does not advance HEAD; CAS contention recomputes and requests
+a fresh receipt. Same-device, same-Swarm publications serialize.
 
 Initial creation has no independent existing member; Owner rotation retains its
 frozen-State recovery protocol. Neither is a new independent-replica promise. A

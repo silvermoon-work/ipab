@@ -1,0 +1,30 @@
+# Silvermoon Idea 模板
+
+用于创建新的 Silvermoon Idea 目录骨架，生成规范的 `events.jsonl`（单行
+canonical JCS UTF-8 JSON，LF 结尾）与 7 个平级阶段目录及其 `Spec.md` 入口提示。
+
+## 参数
+
+- `name`（必填）：Idea ID，格式为 `YYYYMMDDHHmm` + 4 位小写十六进制字符（例如
+  `202612022200abcd`），写入 `events.jsonl` 的 `idea` 字段。
+- `at`（必填）：UTC ISO-8601 创建时间（例如 `2026-12-02T22:00:00.000Z`）。
+- `language`（可选，默认 `zh-CN`）：内容语言标签；传空字符串时省略该字段。
+- `eventSchemaCid`（可选，默认
+  `bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4`）：事件 Schema
+  CID。
+- `description`（可选，默认 `""`）：模板标准描述参数。
+
+## 渲染示例
+
+```sh
+ipab templates render <template-path-or-cid> <idea-id> .silvermoon/i/<idea-id> \
+  --param at=2026-12-02T22:00:00.000Z
+```
+
+如需指定其他语言或省略 `language` 覆盖：
+
+```sh
+ipab templates render <template-path-or-cid> <idea-id> .silvermoon/i/<idea-id> \
+  --param at=2026-12-02T22:00:00.000Z \
+  --param language=en-US
+```

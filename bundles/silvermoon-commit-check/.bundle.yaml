@@ -1,0 +1,6 @@
+title: Silvermoon · 提交合法性检查
+description:
+  Silvermoon 提交合法性检查定义（Check Spec Bundle），包含 2 个有序 Checkpoints
+  与独立 Markdown Instructions。
+entry: check.yaml
+type: .bundle-type.yaml

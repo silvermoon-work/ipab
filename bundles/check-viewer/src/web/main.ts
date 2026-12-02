@@ -1,9 +1,9 @@
-import { hydrateBundleViewer } from "@ipab/bundle-viewer/browser";
+import { hydrateCheckApp } from "./bridge.js";
 import { viewer } from "../shared/viewer.js";
 import "./style.css";
 import "@ipab/check-spec/style.css";
 
-void hydrateBundleViewer(viewer).catch((error: unknown) => {
+void hydrateCheckApp(viewer).catch((error: unknown) => {
   console.error(error);
   const alert = document.createElement("p");
   alert.setAttribute("role", "alert");

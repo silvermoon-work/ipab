@@ -13,19 +13,20 @@ const HELP = `IPAB Testlab — isolated, offline Linux clients and a real Variab
 
 Usage:
   ipab-testlab prepare [--image NAME] [--json]
-  ipab-testlab up TOPOLOGY.json [--state FILE] [--image NAME] [--json]
+  ipab-testlab up TOPOLOGY.json [--state FILE] [--image NAME] [--startup-timeout MS] [--json]
   ipab-testlab exec CLIENT [--state FILE] [--timeout MS] [--json] -- COMMAND [ARG...]
   ipab-testlab ipab CLIENT [--state FILE] [--timeout MS] [--json] -- IPAB_ARG...
   ipab-testlab copy FROM SOURCE TO DESTINATION [--state FILE] [--json]
   ipab-testlab down [--state FILE] [--json]
-  ipab-testlab run BUNDLE_DIRECTORY --trust [--image NAME] [--report FILE] [--json]
+  ipab-testlab run BUNDLE_DIRECTORY --trust [--image NAME] [--startup-timeout MS] [--report FILE] [--json]
 
 Examples:
   ipab-testlab prepare
   ipab-testlab up packages/testlab/examples/overlap.json --json
   ipab-testlab exec a -- node -p process.version
 
-Options: --state defaults to .test-work/testlab.json; --timeout defaults to 30000.
+Options: --state defaults to .test-work/testlab.json; --timeout defaults to 30000;
+--startup-timeout defaults to 120000 for Docker startup/readiness steps.
 Every command accepts -h / --help. Use "help COMMAND" for help.
 prepare is the ONLY network/download phase; up never pulls an image.
 exec tails are opaque argv, not shell text. Child exits/stdout/stderr are preserved.
@@ -90,6 +91,7 @@ export async function runCli(
         state: { type: "string" },
         image: { type: "string" },
         timeout: { type: "string" },
+        "startup-timeout": { type: "string" },
         trust: { type: "boolean" },
         report: { type: "string" },
       },
@@ -133,6 +135,12 @@ export async function runCli(
       throw new Error("--trust and --report are only valid for run.");
     if (parsed.values.timeout && !["exec", "ipab"].includes(command))
       throw new Error("--timeout is only valid for exec/ipab.");
+    if (parsed.values["startup-timeout"] && !["up", "run"].includes(command))
+      throw new Error("--startup-timeout is only valid for up/run.");
+    const startupTimeout =
+      parsed.values["startup-timeout"] === undefined
+        ? undefined
+        : timeoutMs(Number(parsed.values["startup-timeout"]));
     const statePath = resolve(parsed.values.state ?? ".test-work/testlab.json");
     const emit = (value: object, text: string) => {
       io.out(
@@ -155,6 +163,7 @@ export async function runCli(
         const result = await runCase(args[0]!, {
           trust: parsed.values.trust ?? false,
           ...(parsed.values.image ? { image: parsed.values.image } : {}),
+          ...(startupTimeout === undefined ? {} : { startupTimeout }),
           ...(parsed.values.report ? { report: parsed.values.report } : {}),
           signal: controller.signal,
         });
@@ -204,6 +213,7 @@ export async function runCli(
         io.err("Starting isolated clients and Variables Worker.\n");
         const lab = await deps.up(topology, {
           ...(parsed.values.image ? { image: parsed.values.image } : {}),
+          ...(startupTimeout === undefined ? {} : { startupTimeout }),
           onCreate: async (state) => {
             await file.writeFile(JSON.stringify(state));
             await file.sync();

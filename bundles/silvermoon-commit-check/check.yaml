@@ -1,0 +1,90 @@
+name: Silvermoon · 提交合法性检查
+description:
+  对应 silvermoon check-changes，只选择候选快照中有变更的 Ideas，完整验证这些
+  Ideas 的 Silvermoon 数据结构和相对基线的修改是否合法，供提交前检查使用。staged
+  读取 Git 索引，worktree
+  读取显式工作区候选，已提交快照读取准确提交树；不要求工作区洁净、upstream
+  就绪、分支同步或 Idea 已完成。本任务不
+  fetch，也不自动暂存、提交、推送或清理文件。
+implementation:
+  entry: impl/index.mjs
+parameter:
+  schema:
+    additionalProperties: false
+    type: object
+    required:
+      - repoRoot
+      - snapshot
+    properties:
+      repoRoot:
+        minLength: 1
+        type: string
+      snapshot:
+        minLength: 1
+        type: string
+      allowDelete:
+        uniqueItems: true
+        type: array
+        items:
+          pattern: ^[0-9]{12}[a-f0-9]{4}$
+          type: string
+checkpoints:
+  - id: commit-snapshot
+    title: 候选快照有效
+    description:
+      检查指定候选快照中发生变更的 Ideas
+      的完整内容，以及配置、文件和协议结构是否有效。
+    handler: checkCommitSnapshot
+    instructions:
+      path: instructions/commit-snapshot.md
+    rules:
+      - code: commit-snapshot-valid
+        description:
+          指定候选快照中发生变更的 Ideas 的配置、路径、平级材料、created-first
+          可信 Schema、事件及真实文件夹 Git tree/mode
+          必须符合当前协议和容量约束；历史
+          bootstrap/用例索引/机器证据仅按原契约只读核验，不混用于新
+          Ideas。暂存区只读取索引，不混入工作区；不检查测试/CI/报告真实性、用例完整性或
+          commit/path 声明。
+    output:
+      description:
+        提供本次已经固定的候选及基线内容，供修改合法性检查复用；文件集合包含 Map
+        和原始字节，只保留在执行内，不自动进入结果、日志或 IPFS。
+      fields:
+        - name: project
+          description:
+            经过结构核验的候选快照，包括配置、Idea 和原始文件集合；staged 仅表示
+            Git 索引内容。
+        - name: previous
+          description:
+            准确基线 Project 或 undefined；staged/worktree 对应
+            HEAD，已提交快照对应第一父提交，初始化且没有既有元数据时缺省。
+  - id: commit-history
+    title: 候选修改符合约束
+    description: 检查候选修改是否保持已有 Idea 身份不变，并只追加已有事件历史。
+    handler: checkCommitHistory
+    instructions:
+      path: instructions/commit-history.md
+    rules:
+      - code: commit-history-deployment-report-append-only
+        description:
+          仅历史 idea.json 契约的已有 evidence/deployment/report.jsonl
+          保留原始字节前缀，整体授权删除除外。新平级文件夹协议不要求固定报告、报告
+          append-only 或机器结果真实性。
+      - code: commit-history-idea-identity-immutable
+        description:
+          新平级协议保留 created 的 idea、at、eventSchemaCid
+          身份及原始事件字节；历史契约保留原 bootstrap 的
+          version/id/checkCid/createdAt，不能静默替换 Schema 或执行 CID。只有
+          allowDelete 中显式授权的既有 Idea 可整体删除，部分删除不适用。
+      - code: commit-history-event-history-append-only
+        description:
+          候选 events.jsonl 必须以基线字节为原始 UTF-8
+          字节的准确前缀，只能追加。staged 和 worktree 以 HEAD
+          为基线；已提交快照以其第一个父提交为基线；初始化且无既有 Silvermoon
+          元数据时只核验候选结构。
+    output:
+      description:
+        成功不新增数据，pass output 为
+        undefined；只证明候选修改通过本任务的合法性检查，不表示 Idea
+        完成，也不自动执行 commit。

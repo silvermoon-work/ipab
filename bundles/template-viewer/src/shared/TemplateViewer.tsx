@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { buildRenderCommand, type ShellKind } from "./cli-command.js";
+import { buildFileTree, type FileTreeNode } from "./file-tree.js";
 import {
   hasParameterDefault,
   initialParameterInputs,
@@ -67,6 +68,9 @@ export function TemplateViewer({ data }: { data: TemplateBundleViewData }) {
   const [selectedPath, setSelectedPath] = useState<string>(
     () => data.files[0]?.outputPath ?? "",
   );
+  const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [viewMode, setViewMode] = useState<ViewMode>("rendered");
   const [shell, setShell] = useState<ShellKind>("powershell");
   const [targetDir, setTargetDir] = useState("");
@@ -117,6 +121,8 @@ export function TemplateViewer({ data }: { data: TemplateBundleViewData }) {
     renderedFiles.find((entry) => entry.file.outputPath === selectedPath) ??
     renderedFiles[0];
 
+  const fileTree = useMemo(() => buildFileTree(renderedFiles), [renderedFiles]);
+
   const cliCommand = useMemo(
     () => buildRenderCommand(data, inputs, shell, targetDir),
     [data, inputs, shell, targetDir],
@@ -135,6 +141,99 @@ export function TemplateViewer({ data }: { data: TemplateBundleViewData }) {
   function updateInput(name: string, value: string) {
     setInputs((prev) => ({ ...prev, [name]: value }));
     setExportStatus("");
+  }
+
+  function toggleDir(dirPath: string) {
+    setCollapsedDirs((previous) => {
+      const next = new Set(previous);
+      if (next.has(dirPath)) {
+        next.delete(dirPath);
+      } else {
+        next.add(dirPath);
+      }
+      return next;
+    });
+  }
+
+  function renderTreeNodes(nodes: readonly FileTreeNode[], depth: number) {
+    return (
+      <ul
+        className={depth === 0 ? "tv-file-list" : "tv-tree-children"}
+        role={depth === 0 ? "tree" : "group"}
+      >
+        {nodes.map((node) => {
+          if (node.kind === "directory") {
+            const isCollapsed = collapsedDirs.has(node.path);
+            return (
+              <li
+                key={`dir:${node.path}`}
+                role="treeitem"
+                aria-expanded={!isCollapsed}
+              >
+                <button
+                  type="button"
+                  className={`tv-dir-item${isCollapsed && node.hasError ? " has-error" : ""}`}
+                  style={{ paddingLeft: `${8 + depth * 14}px` }}
+                  aria-expanded={!isCollapsed}
+                  title={node.path}
+                  onClick={() => {
+                    toggleDir(node.path);
+                  }}
+                >
+                  <span className="tv-dir-label">
+                    <span className="tv-tree-chevron" aria-hidden="true">
+                      {isCollapsed ? "▸" : "▾"}
+                    </span>
+                    <span className="tv-dir-name">{node.name}/</span>
+                  </span>
+                  {isCollapsed && node.hasError && (
+                    <span className="tv-file-tags">
+                      <span className="tv-badge tv-badge-error">!</span>
+                    </span>
+                  )}
+                </button>
+                {!isCollapsed && renderTreeNodes(node.children, depth + 1)}
+              </li>
+            );
+          }
+
+          const { entry } = node;
+          const isSelected =
+            selected?.file.outputPath === entry.file.outputPath;
+          return (
+            <li
+              key={`file:${entry.file.outputPath}`}
+              role="treeitem"
+              aria-selected={isSelected}
+            >
+              <button
+                type="button"
+                className={`tv-file-item${isSelected ? " is-selected" : ""}${entry.error ? " has-error" : ""}`}
+                style={{ paddingLeft: `${22 + depth * 14}px` }}
+                title={entry.file.outputPath}
+                onClick={() => {
+                  setSelectedPath(entry.file.outputPath);
+                  setFileStatus("");
+                }}
+              >
+                <span className="tv-file-path">{node.name}</span>
+                <span className="tv-file-tags">
+                  {entry.file.isLiquid && (
+                    <span className="tv-badge tv-badge-liquid">liquid</span>
+                  )}
+                  {entry.file.encoding === "base64" && (
+                    <span className="tv-badge">binary</span>
+                  )}
+                  {entry.error && (
+                    <span className="tv-badge tv-badge-error">!</span>
+                  )}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    );
   }
 
   function resetInputs() {
@@ -336,114 +435,6 @@ export function TemplateViewer({ data }: { data: TemplateBundleViewData }) {
       )}
 
       <main className="tv-layout">
-        <aside className="tv-sidebar">
-          <section className="tv-card" aria-label="Template parameters">
-            <div className="tv-card-header">
-              <h2>Parameters ({paramNames.length})</h2>
-              <button
-                type="button"
-                className="tv-button tv-button-ghost"
-                onClick={resetInputs}
-              >
-                Reset
-              </button>
-            </div>
-            <div className="tv-fields">
-              {paramNames.map((name) =>
-                renderParameterField(name, data.definition.parameters[name]!),
-              )}
-            </div>
-          </section>
-
-          <section className="tv-card" aria-label="CLI render command">
-            <div className="tv-card-header">
-              <h2>CLI Command</h2>
-              <div
-                className="tv-segmented"
-                role="group"
-                aria-label="Shell syntax"
-              >
-                <button
-                  type="button"
-                  className={shell === "powershell" ? "is-active" : ""}
-                  onClick={() => {
-                    setShell("powershell");
-                    setCommandStatus("");
-                  }}
-                >
-                  PowerShell
-                </button>
-                <button
-                  type="button"
-                  className={shell === "posix" ? "is-active" : ""}
-                  onClick={() => {
-                    setShell("posix");
-                    setCommandStatus("");
-                  }}
-                >
-                  POSIX
-                </button>
-              </div>
-            </div>
-            <div className="tv-field">
-              <label className="tv-field-name" htmlFor="tv-target-dir">
-                Output directory (optional)
-              </label>
-              <input
-                id="tv-target-dir"
-                className="tv-input"
-                type="text"
-                value={targetDir}
-                placeholder="./my-project"
-                onChange={(event) => {
-                  setTargetDir(event.target.value);
-                  setCommandStatus("");
-                }}
-              />
-            </div>
-            {cliCommand.command ? (
-              <>
-                <pre className="tv-command">
-                  <code>{cliCommand.command}</code>
-                </pre>
-                <div className="tv-actions">
-                  <button
-                    type="button"
-                    className="tv-button"
-                    onClick={() => {
-                      void handleCopyCommand();
-                    }}
-                  >
-                    Copy command
-                  </button>
-                  <button
-                    type="button"
-                    className="tv-button tv-button-primary"
-                    disabled={!canExportZip}
-                    onClick={handleDownloadZip}
-                  >
-                    Download ZIP
-                  </button>
-                </div>
-              </>
-            ) : (
-              <p className="tv-error-text" role="alert">
-                {cliCommand.error}
-              </p>
-            )}
-            {commandStatus && (
-              <p className="tv-status" role="status">
-                {commandStatus}
-              </p>
-            )}
-            {exportStatus && (
-              <p className="tv-status" role="status">
-                {exportStatus}
-              </p>
-            )}
-          </section>
-        </aside>
-
         <section className="tv-workspace" aria-label="Project preview">
           <div className="tv-tree-pane">
             <div className="tv-pane-header">
@@ -454,41 +445,7 @@ export function TemplateViewer({ data }: { data: TemplateBundleViewData }) {
                 </span>
               )}
             </div>
-            <ul className="tv-file-list">
-              {renderedFiles.map((entry) => {
-                const isSelected =
-                  selected?.file.outputPath === entry.file.outputPath;
-                return (
-                  <li key={entry.file.outputPath}>
-                    <button
-                      type="button"
-                      className={`tv-file-item${isSelected ? " is-selected" : ""}${entry.error ? " has-error" : ""}`}
-                      onClick={() => {
-                        setSelectedPath(entry.file.outputPath);
-                        setFileStatus("");
-                      }}
-                    >
-                      <span className="tv-file-path">
-                        {entry.file.outputPath}
-                      </span>
-                      <span className="tv-file-tags">
-                        {entry.file.isLiquid && (
-                          <span className="tv-badge tv-badge-liquid">
-                            liquid
-                          </span>
-                        )}
-                        {entry.file.encoding === "base64" && (
-                          <span className="tv-badge">binary</span>
-                        )}
-                        {entry.error && (
-                          <span className="tv-badge tv-badge-error">!</span>
-                        )}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+            {renderTreeNodes(fileTree, 0)}
           </div>
 
           <div className="tv-preview-pane">
@@ -629,6 +586,114 @@ export function TemplateViewer({ data }: { data: TemplateBundleViewData }) {
             )}
           </div>
         </section>
+
+        <aside className="tv-sidebar">
+          <section className="tv-card" aria-label="Template parameters">
+            <div className="tv-card-header">
+              <h2>Parameters ({paramNames.length})</h2>
+              <button
+                type="button"
+                className="tv-button tv-button-ghost"
+                onClick={resetInputs}
+              >
+                Reset
+              </button>
+            </div>
+            <div className="tv-fields">
+              {paramNames.map((name) =>
+                renderParameterField(name, data.definition.parameters[name]!),
+              )}
+            </div>
+          </section>
+
+          <section className="tv-card" aria-label="CLI render command">
+            <div className="tv-card-header">
+              <h2>CLI Command</h2>
+              <div
+                className="tv-segmented"
+                role="group"
+                aria-label="Shell syntax"
+              >
+                <button
+                  type="button"
+                  className={shell === "powershell" ? "is-active" : ""}
+                  onClick={() => {
+                    setShell("powershell");
+                    setCommandStatus("");
+                  }}
+                >
+                  PowerShell
+                </button>
+                <button
+                  type="button"
+                  className={shell === "posix" ? "is-active" : ""}
+                  onClick={() => {
+                    setShell("posix");
+                    setCommandStatus("");
+                  }}
+                >
+                  POSIX
+                </button>
+              </div>
+            </div>
+            <div className="tv-field">
+              <label className="tv-field-name" htmlFor="tv-target-dir">
+                Output directory (optional)
+              </label>
+              <input
+                id="tv-target-dir"
+                className="tv-input"
+                type="text"
+                value={targetDir}
+                placeholder="./my-project"
+                onChange={(event) => {
+                  setTargetDir(event.target.value);
+                  setCommandStatus("");
+                }}
+              />
+            </div>
+            {cliCommand.command ? (
+              <>
+                <pre className="tv-command">
+                  <code>{cliCommand.command}</code>
+                </pre>
+                <div className="tv-actions">
+                  <button
+                    type="button"
+                    className="tv-button"
+                    onClick={() => {
+                      void handleCopyCommand();
+                    }}
+                  >
+                    Copy command
+                  </button>
+                  <button
+                    type="button"
+                    className="tv-button tv-button-primary"
+                    disabled={!canExportZip}
+                    onClick={handleDownloadZip}
+                  >
+                    Download ZIP
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="tv-error-text" role="alert">
+                {cliCommand.error}
+              </p>
+            )}
+            {commandStatus && (
+              <p className="tv-status" role="status">
+                {commandStatus}
+              </p>
+            )}
+            {exportStatus && (
+              <p className="tv-status" role="status">
+                {exportStatus}
+              </p>
+            )}
+          </section>
+        </aside>
       </main>
     </div>
   );

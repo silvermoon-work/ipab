@@ -102,6 +102,7 @@ describe("human and machine CLI contracts", { tags: ["mock"] }, () => {
       ["copy", "a"],
       ["exec", "a", "--image", "x", "--", "true"],
       ["down", "--timeout", "1"],
+      ["down", "--startup-timeout", "1"],
       ["prepare", "--state", "x"],
       ["--unknown"],
     ].map((args) => ({ args })),
@@ -140,11 +141,28 @@ describe("human and machine CLI contracts", { tags: ["mock"] }, () => {
     await writeFile(topology, JSON.stringify(state.topology));
     expect(
       await runCli(
-        ["up", topology, "--state", receipt, "--json", "--image", "test:local"],
+        [
+          "up",
+          topology,
+          "--state",
+          receipt,
+          "--json",
+          "--image",
+          "test:local",
+          "--startup-timeout",
+          "45000",
+        ],
         f.io,
         f.deps,
       ),
     ).toBe(0);
+    expect(f.deps.up).toHaveBeenCalledWith(
+      state.topology,
+      expect.objectContaining({
+        image: "test:local",
+        startupTimeout: 45_000,
+      }),
+    );
     expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual(state);
     f.clear();
     expect(

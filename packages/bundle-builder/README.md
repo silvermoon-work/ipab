@@ -1,5 +1,8 @@
 # Bundle builder
 
+`0.1.0-rc.9` is a release candidate, not yet published, to bind Bundle rc.9. CAR
+construction semantics and Node >=22.20.0 remain unchanged.
+
 `0.1.0-rc.8` is published on the `rc` channel and binds Bundle rc.8. CAR
 construction semantics and the Node >=22.20.0 minimum remain unchanged.
 

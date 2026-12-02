@@ -21,6 +21,23 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 
 ## 安装
 
+### rc.10 发布候选
+
+CLI `0.1.0-rc.10` 正在准备，尚未发布。配套候选为 Bundle／Builder
+`0.1.0-rc.9`、Store／Web App `0.1.0-rc.5`，最低 Node 仍为 22.20.0。
+
+- 新建 Swarm 使用 v7 UnixFS 根；已有 State 和创建 journal 不隐式迁移。
+- Pivot 统一提供持久复制、HEAD 写入 Receipt 和增量搜索；新成员授权使用
+  Config v3／Approval v2，角色区分 HEAD 写权限。
+- 后台 daemon 周期同步所有已登记 Swarm，并提供仅本机可用的只读状态 WebUI。
+- Store 增加直接 block 保留和进程内保留锁排队；Bundle 提供浅校验和对应协议。
+- Web App 增加移动端 viewport 及本地 blob 图片／媒体支持；Builder
+  随 Bundle 依赖更新，CAR 构建语义不变。
+
+候选版本不代表发布成功。冻结提交须通过准确 main SHA 的日常 CI、三环境完整
+Release validation 和逐包 Trusted Publishing，发布通道仅为 `rc`。
+组网协议升级须协调全部测试节点；本轮使用新建 Swarm，不改写旧 Swarm。
+
 ### rc.9 已发布
 
 CLI `0.1.0-rc.9` 新增按需后台 Swarm 管理和 Agent Skill 引导安装：

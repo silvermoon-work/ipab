@@ -234,6 +234,19 @@ pnpm exec turbo run test --filter=<package-name>
 
 ## CI 与交付
 
+### rc.10 发布候选
+
+本轮候选为 CLI `0.1.0-rc.10`、Bundle／Builder `0.1.0-rc.9`、
+Store／Web App `0.1.0-rc.5`，尚未发布。Store、Bundle 和 Web App
+均有交付源码变化；Builder 随 Bundle 的准确 workspace runtime 依赖更新，
+不复用旧 Builder。发布顺序为 Store → Bundle → Builder → Web App → CLI，
+每包确认 registry 可用后才继续；private workspace 不发布。
+Node 最低版本保持 22.20.0，开发 Node 保持根 `.node-version`。
+本轮包含 v7 UnixFS 根、Pivot Receipt／搜索服务、Config v3／Approval v2
+和只读 daemon WebUI；不隐式迁移既有 Swarm。
+必须以最终准确 main SHA 的日常 CI、完整三环境覆盖率／E2E／安装 smoke
+及聚合检查为证据，不以本地检查、版本号或旧 SHA 的成功代替。
+
 ### 日常快速验证
 
 所有 PR 和 main push 执行冻结安装与 `pnpm check-ci`，保留默认 Node、

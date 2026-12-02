@@ -1,5 +1,10 @@
 # @ipab/ipfs-store
 
+`0.1.0-rc.5` is a release candidate, not yet published. It adds direct block
+retention/pinning for shallow UnixFS updates and queues in-process retention
+coordination without weakening cross-process locking. Node >=22.20.0 is
+unchanged.
+
 Verified local IPFS/UnixFS storage with optional read-only upstream HTTP
 gateways. `0.1.0-rc.3` is published. Source was migrated from
 `silvermoon-work/task-engine`; the original MIT license and CID/protocol

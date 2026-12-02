@@ -1,5 +1,9 @@
 # @ipab/web-app
 
+`0.1.0-rc.5` is a release candidate, not yet published. It adds a mobile
+viewport and permits local blob images/media in the author frame. Node >=22.20.0
+is unchanged.
+
 `0.1.0-rc.4` is published and requires Node >=22.20.0 and adds graceful draining
 of accepted replies for editable Open App completion. Explicit service ownership
 remains available to the private Open SDK.

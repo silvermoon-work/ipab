@@ -1,5 +1,9 @@
 # Bundle runtime
 
+`0.1.0-rc.9` is a release candidate, not yet published. It adds shallow Bundle
+validation, State v7 contracts, delegated Scope write receipts and verified
+Windows ACL inheritance. Node >=22.20.0 is unchanged.
+
 `0.1.0-rc.8` is published on the `rc` channel. It adds the browser-safe
 `swarm-state/contract` and encoded `swarm-state` exports for State v6 and both
 existing v5 types. Runtime requirements remain Node >=22.20.0. State v6 is not

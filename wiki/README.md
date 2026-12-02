@@ -23,6 +23,9 @@
     `pivot` 声明。
 - [Member](./member.md) — Swarm 中经批准的参与者，在组网层面分为 Ordinary
   Member（普通成员）与 Pivot Member（支点成员）。
+  - [Request](./request.md) — 待加入成员离线生成的双签名自包含加入申请。
+  - [Approval](./approval.md) — Owner 签发给已批准成员的定向加密授权信封（内含
+    写证书与 Swarm PSK）。
 
 ## 编写约定
 

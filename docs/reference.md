@@ -1101,10 +1101,18 @@ Pivot 是统一骨干角色，同时提供网络接入／路由与持久 Pin 服
 `ipab --swarm work swarm profile --pivot true` 声明当前成员在选定域的角色，
 `--pivot false`
 撤销声明但不解除已有 pins；未显式配置全局 swarm.pivot 时沿用该声明。
-普通发布等待一个其他 Pivot 完整保存准确候选 State 与已发布内容闭包，再客户端 HEAD
-CAS。
-90 秒未确认失败，其他 Pivot 后台补齐；无 Pivot 时普通发布失败，不降级成本机保存，
-doctor 给出非致命 warning。该约束由新客户端执行，Variable 服务暂不验证回执。
+普通 `swarm approve` 只授予成员 Profile 写证书，不颁发 HEAD 写证书；Owner 通过
+`swarm approve REQUEST_FILE --pivot --yes` 或
+`swarm pivot grant MEMBER_PUBLIC_KEY --yes` 授予 Pivot 签发 HEAD Receipt 的权限
+（撤销需 `swarm exclude` 轮换 epoch）。
+普通发布经私网 libp2p（`/x/ipab-pivot/1.0.0`，不暴露公网 HTTP 端口）向独立授权
+Pivot 请求 `ScopeWriteReceipt`：Pivot 验成员签名与 publication
+`writer`、完成完整
+内容闭包持久 Pin 后签发 Receipt；客户端凭 Receipt 直接向 Variable Service 提交
+HEAD CAS（Variable Service 保持通用 2 层验证，不感知 Member；`lastWriter` 记录
+Pivot 公钥，实际提交成员记录在 publication 的 `writer` 字段）。
+90 秒未获 Receipt 失败，其他 Pivot 后台补齐；无 Pivot 时普通发布失败，不降级成本机
+保存，doctor 给出非致命 warning。
 Pivot 互相 Peering；Tailscale 的部署与连通性由运营者管理，普通节点不必加入。
 完整确认、保留及升级边界见
 [Pivot 骨干](onboarding.md#pivot-backbone-and-persistent-pins)。

@@ -26,10 +26,13 @@ import {
   ScopeApiError,
   RESOURCE_ID_PATTERN,
   issueScopeCertificate,
+  signScopeWriteReceipt,
   uniqueId,
   verifyScopeCertificate,
   valueCid,
   parseVariableUpdate,
+  type ScopeCertificate,
+  type ScopeWriteReceipt,
   type Variable,
   type VariableUpdate,
 } from "@ipab/bundle/pointer/scope";
@@ -60,6 +63,15 @@ import {
   pinPublication,
   type PublicationPins,
 } from "./pivot-service.js";
+import {
+  mountPivotReceiptServer,
+  parsePivotReceiptRequest,
+  requestPivotReceiptOverP2p,
+  signPivotReceiptRequest,
+  verifyPivotReceiptRequest,
+  type PivotReceiptRequest,
+  type PivotReceiptServer,
+} from "./pivot-rpc.js";
 import {
   failedPin,
   pinCid,
@@ -146,6 +158,7 @@ export interface Member {
   profileId: string;
   requestId: string;
   approval: Envelope | null;
+  pivotAuthority?: boolean;
 }
 export interface Organization {
   v: 1 | 2;
@@ -196,6 +209,11 @@ export interface SwarmContext {
   ensureDaemon?: () => Promise<void>;
   daemonReady?: () => Promise<() => Promise<void>>;
   confirmPublication?: (url: string, root: string) => Promise<void>;
+  requestPivotReceipt?: (
+    pivot: { member: Member; profile: Profile },
+    request: PivotReceiptRequest,
+    signal: AbortSignal,
+  ) => Promise<ScopeWriteReceipt>;
   store: IpfsStore;
   env: NodeJS.ProcessEnv;
   stateDir: string;
@@ -425,13 +443,15 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
     const member = object(raw, "member");
     if (
       Object.keys(member)
-        .filter((key) => key !== "memberId")
+        .filter((key) => key !== "memberId" && key !== "pivotAuthority")
         .sort()
         .join() !==
         "approval,encryptionKey,peerId,profileId,publicKey,requestId" ||
       (member.memberId !== undefined &&
         (typeof member.memberId !== "string" ||
           !RESOURCE_ID_PATTERN.test(member.memberId))) ||
+      (member.pivotAuthority !== undefined &&
+        typeof member.pivotAuthority !== "boolean") ||
       !isCanonicalPublicKey(member.publicKey) ||
       typeof member.encryptionKey !== "string" ||
       member.encryptionKey.length > 256 ||
@@ -453,6 +473,9 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
     members.push({
       ...(typeof member.memberId === "string"
         ? { memberId: member.memberId }
+        : {}),
+      ...(typeof member.pivotAuthority === "boolean"
+        ? { pivotAuthority: member.pivotAuthority }
         : {}),
       publicKey: member.publicKey,
       encryptionKey: member.encryptionKey,
@@ -1232,9 +1255,34 @@ async function createMemberRecord(
     profileId: member.profileId,
     requestId: member.requestId,
     approval: member.approval,
+    ...(typeof member.pivotAuthority === "boolean"
+      ? { pivotAuthority: member.pivotAuthority }
+      : {}),
   };
   const created = await api.create(scopeId, value, key);
   return { ...value, memberId: created.id };
+}
+async function verifyMemberCertificate(
+  certificate: ScopeCertificate,
+  owner: string,
+  service: string,
+  scopeId: string,
+  headId: string,
+  profileId: string,
+  subject: string,
+): Promise<void> {
+  await verifyScopeCertificate(
+    certificate,
+    owner,
+    service,
+    scopeId,
+    profileId,
+    subject,
+  );
+  if (!certificate.body.write.every((id) => id === profileId || id === headId))
+    throw new HostError(
+      "Membership package may grant only this member's profile and optionally HEAD.",
+    );
 }
 function binding(
   configUrl: string,
@@ -1270,26 +1318,15 @@ async function validateMembershipSecret(
     );
   if (record.account !== config.owner) {
     const c = coordinates(record.configUrl);
-    await verifyScopeCertificate(
+    await verifyMemberCertificate(
       secret.certificate,
       config.owner,
       c.service,
       c.scopeId,
       config.headId,
-      record.account,
-    );
-    await verifyScopeCertificate(
-      secret.certificate,
-      config.owner,
-      c.service,
-      c.scopeId,
       member.profileId,
       record.account,
     );
-    if (secret.certificate.body.write.length !== 2)
-      throw new HostError(
-        "Membership package must grant exactly HEAD and this member's profile.",
-      );
   }
 }
 async function privateSource(
@@ -1310,19 +1347,12 @@ async function privateSource(
     );
   const c = coordinates(record.configUrl);
   if (identity.publicKey !== config.owner) {
-    await verifyScopeCertificate(
+    await verifyMemberCertificate(
       secret.certificate,
       config.owner,
       c.service,
       c.scopeId,
       config.headId,
-      identity.publicKey,
-    );
-    await verifyScopeCertificate(
-      secret.certificate,
-      config.owner,
-      c.service,
-      c.scopeId,
       self.profileId,
       identity.publicKey,
     );
@@ -1522,16 +1552,36 @@ export async function swarmDaemon(
           error: string | null;
           connections?: NetworkingSnapshot["connections"];
           pivot?: boolean;
+          receiptServer?: {
+            server: PivotReceiptServer;
+            nodeApi: string;
+            epoch: number;
+            headId: string;
+          };
         }
       >();
       context.diagnostic?.(
         "IPAB daemon running in foreground; Ctrl-C stops management and leaves Kubo running.",
       );
-      const closeSession = async (session: SwarmContext) => {
+      const stopReceiptServer = async (
+        session: NonNullable<ReturnType<typeof sessions.get>>,
+      ) => {
+        const current = session.receiptServer;
+        if (!current) return;
+        delete session.receiptServer;
+        await current.server.close().catch(() => {});
+      };
+      const closeSession = async (
+        session: NonNullable<ReturnType<typeof sessions.get>>,
+      ) => {
         try {
-          await session.finishRead?.();
+          await stopReceiptServer(session);
         } finally {
-          await session.store.close();
+          try {
+            await session.context.finishRead?.();
+          } finally {
+            await session.context.store.close();
+          }
         }
       };
       const persist = async (
@@ -1590,7 +1640,7 @@ export async function swarmDaemon(
             if (!urls.has(url)) {
               const session = sessions.get(url)!;
               await persist(url, session, false);
-              await closeSession(session.context);
+              await closeSession(session);
               sessions.delete(url);
             }
           await boundedMap(registrations, async ({ cid: url }) => {
@@ -1743,8 +1793,36 @@ export async function swarmDaemon(
               );
               session.selected = new Set(desired.map(({ ID }) => ID));
               session.context.node = session.node;
-              if (session.pivot)
+              if (session.pivot) {
+                if (
+                  !session.receiptServer ||
+                  session.receiptServer.nodeApi !== session.node.api ||
+                  session.receiptServer.epoch !== record.config!.epoch ||
+                  session.receiptServer.headId !== record.config!.headId
+                ) {
+                  await stopReceiptServer(session);
+                  const mounted = await mountPivotReceiptServer(
+                    session.node,
+                    (receiptRequest, requestSignal) =>
+                      handlePivotReceiptRequest(
+                        session.context,
+                        url,
+                        receiptRequest,
+                        requestSignal,
+                      ),
+                    session.context.fetch,
+                  );
+                  session.receiptServer = {
+                    server: mounted,
+                    nodeApi: session.node.api,
+                    epoch: record.config!.epoch,
+                    headId: record.config!.headId,
+                  };
+                }
                 await syncPivotPublications(session.context, url, signal);
+              } else {
+                await stopReceiptServer(session);
+              }
               try {
                 const peers = await nodeConnections(session.node, signal);
                 session.connections = {
@@ -1774,6 +1852,7 @@ export async function swarmDaemon(
                 )
               ) {
                 if (session.node) await stopNode(session.node);
+                await stopReceiptServer(session);
                 session.candidates.reconcile(new Map());
                 delete session.node;
                 session.selected.clear();
@@ -1826,7 +1905,7 @@ export async function swarmDaemon(
             try {
               await persist(url, session, false);
             } finally {
-              await closeSession(session.context);
+              await closeSession(session);
             }
           }
         } finally {
@@ -1948,6 +2027,7 @@ async function readyMembership(
 interface BoundHead {
   read(): Promise<Variable & { root: string; etag: string }>;
   write(root: string, cid: string, key: string): Promise<Variable>;
+  writeWithReceipt(receipt: ScopeWriteReceipt): Promise<Variable>;
 }
 function headValue(head: Variable): Variable & { root: string; etag: string } {
   const value = object(head.value, "HEAD");
@@ -2025,6 +2105,12 @@ async function boundPointer(
   return {
     read: async () => headValue(await operation(false)),
     write: (root, cid, key) => operation(true, root, cid, key),
+    writeWithReceipt: (receipt) =>
+      client(context, c.service).writeWithReceipt(
+        c.scopeId,
+        record.config!.headId,
+        receipt,
+      ),
   };
 }
 async function writeNamesHead(
@@ -2039,10 +2125,30 @@ async function writeNamesHead(
     `state-pin-${createHash("sha256").update(url).digest("hex")}`,
   );
   await withPrivateLock(lock, async () => {
-    try {
-      if (context.confirmPublication)
+    if (context.confirmPublication) {
+      try {
         await context.confirmPublication(url, root);
-      else await confirmPivotPublication(context, url, root);
+      } catch (cause) {
+        throw new HostError(
+          `Pivot replication failed; HEAD was not changed: ${message(cause)}`,
+          1,
+          "PIVOT_PIN_FAILED",
+          "publication",
+        );
+      }
+      await head.write(root, cid, uniqueId());
+      return;
+    }
+    const idempotencyKey = uniqueId();
+    let receipt: ScopeWriteReceipt;
+    try {
+      receipt = await requestPivotWriteReceipt(
+        context,
+        url,
+        root,
+        cid,
+        idempotencyKey,
+      );
     } catch (cause) {
       throw new HostError(
         `Pivot replication failed; HEAD was not changed: ${message(cause)}`,
@@ -2051,61 +2157,20 @@ async function writeNamesHead(
         "publication",
       );
     }
-    await head.write(root, cid, uniqueId());
+    await head.writeWithReceipt(receipt);
   });
 }
-async function patchMemberProfile(
-  context: SwarmContext,
-  record: LocalMembership,
-  update: (profile: Profile) => Profile,
-  signal?: AbortSignal,
-): Promise<void> {
-  const identity = await contextIdentity(context);
-  const config = record.config!;
-  const self = config.members.find(
-    (member) => member.publicKey === record.account,
-  )!;
-  const c = coordinates(record.configUrl);
-  const api = client(
-    context,
-    c.service,
-    identity,
-    identity.publicKey === config.owner ? undefined : record.secret,
-  );
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const current = await api.read(
-      c.scopeId,
-      self.profileId,
-      signal ? { signal } : {},
-    );
-    const profile = parseProfile(current.value, self.peerId);
-    const next = update(profile);
-    if (JSON.stringify(next) === JSON.stringify(profile)) return;
-    try {
-      await api.write(
-        c.scopeId,
-        self.profileId,
-        { ...next, updatedAt: new Date().toISOString() },
-        current.cid,
-        uniqueId(),
-        signal ? { signal } : {},
-      );
-      return;
-    } catch (cause) {
-      if (!(cause instanceof ScopeApiError) || cause.status !== 412)
-        throw cause;
-    }
-  }
-  throw new HostError("Member Profile is busy; retry the State pin operation.");
-}
 
-async function confirmPivotPublication(
+async function requestPivotWriteReceipt(
   context: SwarmContext,
   url: string,
   root: string,
-): Promise<void> {
+  ifCid: string,
+  idempotencyKey: string,
+): Promise<ScopeWriteReceipt> {
   const record = await approvedMembership(context, url);
   const config = record.config!;
+  const identity = await contextIdentity(context);
   const members = await memberDirectory(context, url, config);
   const pivots = members.filter(({ profile }) => profile.pivot === true);
   if (!pivots.length)
@@ -2119,74 +2184,184 @@ async function confirmPivotPublication(
     throw new HostError(
       "Publication requires an independent Pivot node. Declare another member with swarm profile --pivot true; HEAD was not changed.",
     );
+  const authorized = remote.filter(
+    ({ member }) =>
+      member.publicKey === config.owner || member.pivotAuthority === true,
+  );
+  const candidates = authorized.length
+    ? [
+        ...authorized,
+        ...remote.filter(
+          ({ member }) =>
+            member.publicKey !== config.owner &&
+            member.pivotAuthority === undefined,
+        ),
+      ]
+    : remote;
+  if (!context.requestPivotReceipt && !context.node)
+    throw new HostError("State pin requires an active publishing node.");
+  const c = coordinates(url);
+  const addresses = context.node ? context.node.addresses.slice(0, 16) : [];
+  const request = await signPivotReceiptRequest(
+    {
+      service: c.service,
+      scopeId: c.scopeId,
+      headId: config.headId,
+      epoch: config.epoch,
+      root,
+      ifCid,
+      idempotencyKey,
+      member: identity.publicKey,
+      addresses,
+    },
+    identity.privateKey,
+  );
+  context.diagnostic?.(
+    `[${url}] Requesting Pivot-signed HEAD write receipt for publication ${root}...`,
+  );
+  const signal = AbortSignal.timeout(90_000);
+  const errors: string[] = [];
+  for (const pivot of candidates) {
+    try {
+      const receipt = context.requestPivotReceipt
+        ? await context.requestPivotReceipt(pivot, request, signal)
+        : await requestPivotReceiptOverP2p(
+            context.node!,
+            pivot.member.peerId,
+            pivot.profile.addresses,
+            request,
+            signal,
+            context.fetch,
+          );
+      if (
+        JSON.stringify(receipt.value) !== JSON.stringify({ root }) ||
+        receipt.ifCid !== ifCid ||
+        receipt.idempotencyKey !== idempotencyKey ||
+        receipt.subject !== pivot.member.publicKey
+      )
+        throw new HostError(
+          `Pivot ${pivot.member.publicKey} returned a receipt that does not match this publication.`,
+        );
+      context.diagnostic?.(
+        `[${url}] Received HEAD write receipt from Pivot ${pivot.profile.name} (${pivot.member.publicKey}).`,
+      );
+      return receipt;
+    } catch (cause) {
+      const detail = message(cause);
+      errors.push(`${pivot.member.publicKey}: ${detail}`);
+      context.diagnostic?.(
+        `[${url}] Pivot receipt request to ${pivot.member.publicKey} failed: ${detail}`,
+      );
+    }
+  }
+  throw new HostError(
+    `No authorized independent Pivot issued a HEAD write receipt for publication ${root} (${errors.join("; ")}); HEAD was not changed.`,
+  );
+}
+
+export async function handlePivotReceiptRequest(
+  context: SwarmContext,
+  url: string,
+  input: unknown,
+  signal: AbortSignal,
+): Promise<ScopeWriteReceipt> {
+  const request = parsePivotReceiptRequest(input);
+  const record = await approvedMembership(context, url, signal);
+  const config = record.config!;
+  const c = coordinates(url);
+  const identity = await contextIdentity(context);
+  const canSignHead =
+    identity.publicKey === config.owner ||
+    Boolean(record.secret?.certificate.body.write.includes(config.headId));
+  if (!canSignHead)
+    throw new HostError(
+      "This Pivot is not authorized by the Owner to sign HEAD write receipts. Run swarm pivot grant.",
+      1,
+      "PIVOT_UNAUTHORIZED",
+    );
+  if (
+    request.service !== c.service ||
+    request.scopeId !== c.scopeId ||
+    request.headId !== config.headId ||
+    request.epoch !== config.epoch
+  )
+    throw new HostError(
+      "Receipt request does not match current Swarm configuration or epoch.",
+    );
+  const member = config.members.find((m) => m.publicKey === request.member);
+  if (!member)
+    throw new HostError("Receipt requester is not an approved Swarm member.");
+  await verifyPivotReceiptRequest(request, member.peerId);
   const node = context.node;
   if (!node)
-    throw new HostError("State pin requires an active publishing node.");
-  await patchMemberProfile(context, record, (profile) => ({
-    ...profile,
-    publicationPin: {
-      root,
-      epoch: config.epoch,
-      addresses: node.addresses.slice(0, 16),
+    throw new HostError("Pivot receipt signing requires an active Kubo node.");
+  const peers = [...request.addresses];
+  if (!peers.length) {
+    const profile = parseProfile(
+      (
+        await client(context, c.service).read(c.scopeId, member.profileId, {
+          signal,
+        })
+      ).value,
+      member.peerId,
+    );
+    peers.push(...profile.addresses);
+  }
+  const source = context.store.withLocalSource(
+    kuboSource(
+      node,
+      peers,
+      context.diagnostic,
+      context.env.IPAB_SWARM_DIAL_DEBUG === "1",
+    ),
+  );
+  try {
+    const pub = await readPublication(source, request.root);
+    if (pub.writer !== request.member)
+      throw new HostError(
+        "Publication writer does not match the authenticated requesting member.",
+      );
+    await readSnapshot(source, request.root, url);
+    await pinPublication(
+      source,
+      await frozenPublicationClosure(source, request.root),
+      node,
+      signal,
+      context.fetch,
+    );
+  } finally {
+    await source.close();
+  }
+  // Revalidate authorization after durable pin, before signing the HEAD receipt.
+  const fresh = await approvedMembership(context, url, signal);
+  const freshConfig = fresh.config!;
+  const stillAuthorized =
+    identity.publicKey === freshConfig.owner ||
+    Boolean(fresh.secret?.certificate.body.write.includes(freshConfig.headId));
+  if (
+    !stillAuthorized ||
+    freshConfig.epoch !== config.epoch ||
+    freshConfig.headId !== config.headId ||
+    !freshConfig.members.some((m) => m.publicKey === request.member)
+  )
+    throw new HostError(
+      "Swarm membership or epoch changed during Pivot pin; no receipt was signed.",
+    );
+  return signScopeWriteReceipt({
+    service: c.service,
+    scopeId: c.scopeId,
+    variableId: freshConfig.headId,
+    value: { root: request.root },
+    ifCid: request.ifCid,
+    idempotencyKey: request.idempotencyKey,
+    signer: {
+      publicKey: identity.publicKey,
+      privateKey: identity.privateKey,
+      ...(identity.publicKey === freshConfig.owner
+        ? {}
+        : { certificate: fresh.secret!.certificate }),
     },
-  }));
-  context.diagnostic?.(
-    `[${url}] Waiting for an independent Pivot to pin publication ${root} and its content...`,
-  );
-  const c = coordinates(url);
-  const api = client(context, c.service);
-  const deadline = Date.now() + 90_000;
-  const signal = AbortSignal.timeout(90_000);
-  const failures = new Map<string, string>();
-  do {
-    for (const { member } of remote) {
-      let variable: Variable;
-      try {
-        variable = await api.read(c.scopeId, member.profileId, { signal });
-      } catch (cause) {
-        if (!(cause instanceof ScopeApiError)) throw cause;
-        const detail = message(cause);
-        if (failures.get(member.publicKey) !== detail) {
-          failures.set(member.publicKey, detail);
-          context.diagnostic?.(
-            `[${url}] Pivot confirmation lookup ${member.publicKey} failed: ${detail}`,
-          );
-        }
-        continue;
-      }
-      const profile = parseProfile(variable.value, member.peerId);
-      const pin = profile.publicationPins?.[record.account];
-      if (
-        profile.pivot === true &&
-        pin?.root === root &&
-        pin.epoch === config.epoch
-      ) {
-        const latest = (await fetchConfig(context, url)).config;
-        if (
-          latest.headId !== config.headId ||
-          latest.epoch !== config.epoch ||
-          latest.owner !== config.owner ||
-          !latest.members.some(
-            (current) =>
-              current.publicKey === member.publicKey &&
-              current.profileId === member.profileId,
-          )
-        )
-          throw new HostError(
-            "Swarm membership changed during State pin confirmation; retry against the current configuration.",
-          );
-        context.diagnostic?.(
-          `[${url}] Publication pinned by Pivot ${profile.name} (${member.publicKey}).`,
-        );
-        return;
-      }
-    }
-    if (Date.now() >= deadline) break;
-    await delay(1_000);
-  } while (Date.now() < deadline);
-  throw new HostError(
-    `Pivot pin confirmation timed out for publication ${root}; HEAD was not changed. Keep the publishing device online and inspect the Pivot daemon before retrying.`,
-  );
+  });
 }
 
 export async function syncPivotPublications(
@@ -2207,68 +2382,6 @@ export async function syncPivotPublications(
     ({ member }) => member.publicKey === record.account,
   )!;
   if (!(context.pivot ?? self.profile.pivot)) return;
-  await boundedMap(members, async ({ member, profile }) => {
-    const request = profile.publicationPin;
-    if (!request || request.epoch !== config.epoch) return;
-    const confirmed = self.profile.publicationPins?.[member.publicKey];
-    if (confirmed?.root === request.root && confirmed.epoch === request.epoch)
-      return;
-    for (const address of request.addresses)
-      validateAddress(address, member.peerId);
-    const source = context.store.withLocalSource(
-      kuboSource(
-        node,
-        request.addresses,
-        context.diagnostic,
-        context.env.IPAB_SWARM_DIAL_DEBUG === "1",
-      ),
-    );
-    try {
-      await readSnapshot(source, request.root, url);
-      await pinPublication(
-        source,
-        await frozenPublicationClosure(source, request.root),
-        node,
-        signal,
-      );
-      // Revalidate authorization after downloading, before publishing a receipt.
-      const fresh = await approvedMembership(context, url, signal);
-      if (
-        fresh.config!.epoch !== config.epoch ||
-        fresh.config!.headId !== config.headId ||
-        !fresh.config!.members.some(
-          (current) => current.publicKey === member.publicKey,
-        )
-      )
-        throw new HostError(
-          "Swarm changed during Pivot pin; no confirmation was published.",
-        );
-      await patchMemberProfile(
-        context,
-        fresh,
-        (current) => ({
-          ...current,
-          publicationPins: Object.fromEntries([
-            ...Object.entries(current.publicationPins ?? {}).filter(
-              ([key, pin]) =>
-                key !== member.publicKey &&
-                pin.epoch === config.epoch &&
-                config.members.some((entry) => entry.publicKey === key),
-            ),
-            [member.publicKey, { root: request.root, epoch: request.epoch }],
-          ]),
-        }),
-        signal,
-      );
-    } catch (cause) {
-      signal.throwIfAborted();
-      context.diagnostic?.(
-        `[${url}] Pivot pin ${request.root} failed; prior pins remain retained and the request will be retried: ${message(cause)}`,
-      );
-    } finally {
-      await source.close();
-    }
-  });
   const c = coordinates(url);
   const head = headValue(
     await client(context, c.service).read(c.scopeId, config.headId, { signal }),
@@ -2574,7 +2687,7 @@ async function readHeaderSnapshot(
 async function readPublication(
   store: IpfsStore,
   root: string,
-): Promise<{ state: CID; previous?: CID }> {
+): Promise<{ state: CID; previous?: CID; writer?: string }> {
   if (CID.parse(root).code !== dagCbor.code)
     throw new HostError("Publication must be DAG-CBOR.");
   const publication = object(
@@ -2586,21 +2699,37 @@ async function readPublication(
     publication.previous === undefined
       ? undefined
       : CID.asCID(publication.previous);
+  const writer =
+    publication.writer === undefined ? undefined : publication.writer;
   if (
     publication.v !== 1 ||
     !state ||
     Object.keys(publication).some(
-      (k) => !["v", "state", "previous"].includes(k),
+      (k) => !["v", "state", "previous", "writer"].includes(k),
     ) ||
-    (publication.previous !== undefined && !previous)
+    (publication.previous !== undefined && !previous) ||
+    (writer !== undefined && !isCanonicalPublicKey(writer))
   )
     throw new HostError("Invalid publication record.");
-  return { state, ...(previous ? { previous } : {}) };
+  return {
+    state,
+    ...(previous ? { previous } : {}),
+    ...(typeof writer === "string" ? { writer } : {}),
+  };
 }
-async function publication(store: IpfsStore, state: string): Promise<string> {
+async function publication(
+  store: IpfsStore,
+  state: string,
+  previous?: string,
+  writer?: string,
+): Promise<string> {
+  if (writer !== undefined && !isCanonicalPublicKey(writer))
+    throw new HostError("Invalid publication writer public key.");
   const data = dagCbor.encode({
     v: 1,
     state: CID.parse(state),
+    ...(previous ? { previous: CID.parse(previous) } : {}),
+    ...(writer ? { writer } : {}),
   });
   const cid = CID.createV1(dagCbor.code, await sha256.digest(data));
   await store.put(cid, data);
@@ -3570,6 +3699,7 @@ interface ApprovalOperation {
   request: MembershipRequest;
   operation: string;
   createdAt: string;
+  pivot?: boolean;
   profileId?: string;
   completed?: boolean;
   value?: Organization;
@@ -3598,7 +3728,7 @@ async function ownerCheck(
 export async function approveMembership(
   context: SwarmContext,
   input: string | MembershipRequest,
-  options: { again?: boolean } = {},
+  options: { again?: boolean; pivot?: boolean } = {},
 ): Promise<string> {
   const request =
       typeof input === "string"
@@ -3626,6 +3756,10 @@ export async function approveMembership(
         throw new HostError(
           "This Request ID differs from advisory history; manually verify it and use --again for a new explicit approval.",
         );
+      if (Boolean(operation.pivot) !== Boolean(options.pivot))
+        throw new HostError(
+          "This Request was previously approved with different Pivot authority; use swarm pivot grant or --again after fresh manual confirmation.",
+        );
       context.diagnostic?.(
         `Previously approved Request ${request.id} from ${request.requestedAt}. History is advisory, not a revocation boundary.`,
       );
@@ -3640,12 +3774,14 @@ export async function approveMembership(
         request,
         operation: uniqueId(),
         createdAt: new Date().toISOString(),
+        ...(options.pivot ? { pivot: true } : {}),
       };
       await writePrivate(dir, `approval-${request.id}.json`, operation);
     }
     if (
       operation.owner !== identity.publicKey ||
-      JSON.stringify(operation.request) !== JSON.stringify(request)
+      JSON.stringify(operation.request) !== JSON.stringify(request) ||
+      Boolean(operation.pivot) !== Boolean(options.pivot)
     )
       throw new HostError("Saved approval does not match this exact Request.");
     const save = () =>
@@ -3695,6 +3831,7 @@ export async function approveMembership(
         profileId: operation.profileId,
         requestId: request.id,
         approval: null,
+        ...(operation.pivot ? { pivotAuthority: true } : {}),
       };
       const config = {
         ...fetched.config,
@@ -3715,7 +3852,9 @@ export async function approveMembership(
           service: c.service,
           scopeId: c.scopeId,
           subject: request.member,
-          write: [config.headId, member.profileId],
+          write: operation.pivot
+            ? [config.headId, member.profileId]
+            : [member.profileId],
         },
         await importPrivateKeyPkcs8(identity.privateKey),
       );
@@ -3759,6 +3898,96 @@ export async function approveMembership(
     record.config = operation.value;
     await saveLocal(context, record);
     return url;
+  });
+}
+export async function grantPivotAuthority(
+  context: SwarmContext,
+  url: string,
+  memberPublicKey: string,
+): Promise<{ configUrl: string; member: string; headId: string }> {
+  if (!isCanonicalPublicKey(memberPublicKey))
+    throw new HostError("Invalid member public key.");
+  const dir = await directory(context);
+  return withPrivateLock(dir, async () => {
+    const { identity, record } = await ownerCheck(context, url);
+    if (memberPublicKey === identity.publicKey)
+      throw new HostError("Owner already holds full Scope authority.");
+    const c = coordinates(url),
+      api = client(context, c.service, identity);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const fetched = await fetchConfig(context, url);
+      if (
+        fetched.config.epoch !== record.config!.epoch ||
+        fetched.config.headId !== record.config!.headId
+      )
+        throw new HostError(
+          "Owner local keys are not synchronized with this organization epoch.",
+        );
+      const existing = fetched.config.members.find(
+        (m) => m.publicKey === memberPublicKey,
+      );
+      if (!existing) throw new HostError("Unknown member public key.");
+      const updatedMember: Member = {
+        ...existing,
+        pivotAuthority: true,
+      };
+      const certificate = await issueScopeCertificate(
+        {
+          v: 1,
+          service: c.service,
+          scopeId: c.scopeId,
+          subject: existing.publicKey,
+          write: [fetched.config.headId, existing.profileId],
+        },
+        await importPrivateKeyPkcs8(identity.privateKey),
+      );
+      updatedMember.approval = await sealApproval(
+        binding(url, fetched.config, updatedMember),
+        { certificate, swarmKey: record.secret!.swarmKey },
+        identity,
+      );
+      const nextConfig: Organization = {
+        ...fetched.config,
+        members: fetched.config.members.map((m) =>
+          m.publicKey === memberPublicKey ? updatedMember : m,
+        ),
+      };
+      try {
+        if (fetched.config.v === 2 && existing.memberId) {
+          const currentVar = await api.read(c.scopeId, existing.memberId);
+          const memberValue = { ...updatedMember };
+          delete memberValue.memberId;
+          await api.write(
+            c.scopeId,
+            existing.memberId,
+            memberValue,
+            currentVar.cid,
+            uniqueId(),
+          );
+        } else {
+          await api.write(
+            c.scopeId,
+            c.configId,
+            configValue(nextConfig),
+            fetched.variable.cid,
+            uniqueId(),
+          );
+        }
+      } catch (cause) {
+        if (cause instanceof ScopeApiError && cause.status === 412) continue;
+        throw cause;
+      }
+      record.config = nextConfig;
+      await saveLocal(context, record);
+      return {
+        configUrl: url,
+        member: existing.publicKey,
+        headId: fetched.config.headId,
+      };
+    }
+    throw new HostError(
+      "Organization configuration is busy; retry granting Pivot authority.",
+    );
   });
 }
 export async function updateSwarm(
@@ -3988,7 +4217,9 @@ export async function resumeRemoval(
               service: c.service,
               scopeId: c.scopeId,
               subject: member.publicKey,
-              write: [config.headId, member.profileId],
+              write: member.pivotAuthority
+                ? [config.headId, member.profileId]
+                : [member.profileId],
             },
             await importPrivateKeyPkcs8(identity.privateKey),
           );
@@ -5009,9 +5240,12 @@ async function prepareNamesPublication(
   roots: Iterable<string>,
   retainedRoots?: Iterable<string>,
 ) {
+  const identity = await contextIdentity(context);
   const next = await publication(
     context.store,
     await writeSnapshot(context.store, { ...current, names }, configUrl),
+    undefined,
+    identity.publicKey,
   );
   await provideContent(
     context.store,

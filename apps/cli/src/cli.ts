@@ -52,6 +52,7 @@ import {
   swarmDaemon,
   requestMembership,
   approveMembership,
+  grantPivotAuthority,
   exportRequest,
   removeMember,
   resumeRemoval,
@@ -166,7 +167,8 @@ const commands: Record<string, string> = {
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
   "swarm request": "swarm request URL_OR_ALIAS [--output FILE]",
   "swarm export": "swarm export --output FILE",
-  "swarm approve": "swarm approve REQUEST_FILE [--again] --yes",
+  "swarm approve": "swarm approve REQUEST_FILE [--pivot] [--again] --yes",
+  "swarm pivot grant": "swarm pivot grant MEMBER_PUBLIC_KEY --yes",
   "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
   "swarm resume": "swarm resume",
   "swarm profile": "swarm profile [--address MULTIADDR] [--pivot true|false]",
@@ -417,15 +419,26 @@ const commandHelp: Record<
     summary: "Owner signs a certificate for an exact request",
     options: [
       "--yes  Explicit approval; required outside a TTY.",
+      "--pivot  Also authorize this member to sign HEAD write receipts as a Pivot.",
       "--again  Explicit fresh approval of an old Request; history is advisory.",
     ],
     examples: [
-      "ipab swarm approve request.json --yes",
-      "ipab swarm approve - --yes < request.json",
+      "ipab --swarm work swarm approve request.json --yes",
+      "ipab --swarm work swarm approve request.json --pivot --yes",
+      "ipab --swarm work swarm approve - --yes < request.json",
     ],
     notes: [
       "Use '-' to read Request JSON from stdin (maximum 16 KiB); --yes is required and no confirmation prompt reads stdin.",
-      "Creates a public profile and publishes an Owner-signed X25519/AES-GCM package. Exact-ID certificates have no expiry.",
+      "Ordinary approval grants only the member's profile write access; --pivot also grants current HEAD write authority. Exact-ID certificates have no expiry; revoking Pivot HEAD authority requires swarm exclude.",
+    ],
+  },
+  "swarm pivot grant": {
+    summary: "Owner grants an approved member Pivot HEAD receipt authority",
+    options: ["--yes  Explicit confirmation; required."],
+    examples: ["ipab --swarm work swarm pivot grant MEMBER_PUBLIC_KEY --yes"],
+    notes: [
+      "Re-issues the approved member's ScopeCertificate with current HEAD and profile write access and updates their approval envelope without rotating the epoch.",
+      "Exact-ID certificates are stateless with no expiry; revoking Pivot HEAD authority requires swarm exclude (epoch/HEAD rotation).",
     ],
   },
   "swarm export": {
@@ -986,6 +999,7 @@ ${footer}`;
         "swarm profile",
         "swarm export",
         "swarm approve",
+        "swarm pivot grant",
         "swarm exclude",
       ].includes(path)
         ? [
@@ -1297,6 +1311,13 @@ export function parse(argv: readonly string[]): Parsed {
       result.help = true;
       return result;
     } else result.path = `${group} ${tokens.shift()!}`;
+    if (result.path === "swarm pivot") {
+      if (!tokens.length || tokens[0] === "-h" || tokens[0] === "--help") {
+        result.help = true;
+        return result;
+      }
+      result.path = `swarm pivot ${tokens.shift()!}`;
+    }
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
   if (result.path === "swarm add")
@@ -1349,10 +1370,14 @@ export function parse(argv: readonly string[]): Parsed {
               : result.path === "search"
                 ? ["all", "current", "force", "no-force"]
                 : result.path === "swarm approve"
-                  ? ["yes", "again"]
+                  ? ["yes", "again", "pivot"]
                   : ["swarm status", "swarm members"].includes(result.path)
                     ? ["local", "force", "no-force"]
-                    : ["swarm exclude", "swarm set"].includes(result.path)
+                    : [
+                          "swarm exclude",
+                          "swarm set",
+                          "swarm pivot grant",
+                        ].includes(result.path)
                       ? ["yes"]
                       : result.path === "register set"
                         ? ["replace"]
@@ -1496,6 +1521,7 @@ export function parse(argv: readonly string[]): Parsed {
     "swarm create": [0, 0],
     "swarm request": [1, 1],
     "swarm approve": [1, 1],
+    "swarm pivot grant": [1, 1],
     "swarm export": [0, 0],
     "swarm exclude": [1, 1],
     "swarm resume": [0, 0],
@@ -2179,6 +2205,7 @@ async function performCli(
       case "swarm create":
       case "swarm request":
       case "swarm approve":
+      case "swarm pivot grant":
       case "swarm export":
       case "swarm exclude":
       case "swarm resume":
@@ -2284,6 +2311,20 @@ async function performCli(
             String(parsed.options.output ?? ""),
           );
           emit({ id }, id);
+          break;
+        }
+        if (parsed.path === "swarm pivot grant") {
+          const url = requireSwarm();
+          if (!parsed.options.yes)
+            syntax(
+              "Granting Pivot HEAD receipt authority requires --yes; revoking it requires swarm exclude.",
+            );
+          const result = await grantPivotAuthority(context, url, first!);
+          store = context.store;
+          emit(
+            result,
+            `Granted Pivot HEAD authority to ${result.member} on ${result.configUrl} (HEAD ${result.headId}). Revoking Pivot HEAD authority requires swarm exclude.`,
+          );
           break;
         }
         if (
@@ -2603,7 +2644,7 @@ async function performCli(
             !parsed.options.yes &&
             (!io.tty ||
               !(await io.confirm(
-                `Approve the verified Request ${request.id} above? This grants current HEAD and the member's profile write access; all reads are public.`,
+                `Approve the verified Request ${request.id} above? This grants ${parsed.options.pivot ? "current HEAD and " : ""}the member's profile write access; all reads are public.`,
               )))
           )
             throw new HostError(
@@ -2611,6 +2652,7 @@ async function performCli(
             );
           cid = await approveMembership(context, request, {
             again: Boolean(parsed.options.again),
+            pivot: Boolean(parsed.options.pivot),
           });
         } else {
           const content = await publicationSource(second!, store);

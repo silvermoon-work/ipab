@@ -187,15 +187,19 @@ ipab daemon
 ipab --swarm work swarm members --refresh
 ```
 
-普通发布先取得一个独立 Pivot 对准确候选 State **及其引用的已发布内容闭包**
-的持久保存确认，再由客户端 CAS 更新 HEAD；90 秒未确认不提交，不等待所有 Pivot。
-其他 Pivot 后台补齐副本。没有 Pivot 时 doctor 给出 warning，普通发布则明确失败，
-不自动降级成本机 pin；只有发布设备自身为 Pivot 时需要另一个 Pivot 提供独立副本。
-骨干 Pivot 互相 Peering；建议由运营者通过 Tailscale 提供可达连接，
-普通设备只需连接可达 Pivot，不必全部加入 Tailscale。IPAB 不自动配置 Tailscale。
-已保存的候选及旧闭包不自动清理，需规划磁盘并保持骨干在线。
-首次启用须协调升级 CLI／daemon；HEAD 服务暂不强制校验 Pivot 确认，
-服务端签名授权属于后续工作。详见
+普通发布先经私网 libp2p（`/x/ipab-pivot/1.0.0`）向一个独立且获 Owner 授权的
+Pivot 请求 HEAD 写入 Receipt：Pivot 校验成员身份与 publication 中的 `writer`
+字段、完成完整已发布内容闭包的持久 Pin，再用自己的 HEAD 证书签发 Receipt 返回；
+客户端凭该 Receipt 向 Variable
+Service 提交 CAS 更新（90 秒超时不提交，不等待所有
+Pivot，其余 Pivot 后台补齐）。普通 `swarm approve` 仅授予成员 Profile 写权限，
+不再直接颁发 HEAD 写证书；Owner 通过 `swarm approve --pivot --yes` 或
+`swarm pivot grant MEMBER_PUBLIC_KEY --yes` 显式授权 Pivot（撤销需
+`swarm exclude` 轮换 epoch）。Variable Service 保持完全通用，只验证
+`Owner → Pivot 证书 → Pivot 写入签名` 两层，`lastWriter` 记录 Pivot 公钥，
+实际提交成员记录在 publication 的 `writer` 字段中。没有 Pivot 时 doctor 给出
+warning，普通发布明确失败。骨干 Pivot 互相 Peering，建议由运营者通过 Tailscale
+互联；普通设备无需全部加入 Tailscale。详见
 [Pivot 骨干](docs/onboarding.md#pivot-backbone-and-persistent-pins)。
 当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
 缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份

@@ -276,6 +276,114 @@ export interface ScopeSigner {
   privateKey: string;
   certificate?: ScopeCertificate;
 }
+export interface ScopeWriteReceipt {
+  value: Json;
+  ifCid: string;
+  idempotencyKey: string;
+  subject: string;
+  timestamp: number;
+  nonce: string;
+  signature: string;
+  certificate?: ScopeCertificate;
+}
+export function parseScopeWriteReceipt(input: unknown): ScopeWriteReceipt {
+  const invalid = () =>
+    new ServiceError(400, "invalid_receipt", "invalid Scope write receipt");
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    throw invalid();
+  const data = input as Record<string, unknown>;
+  const keys = Object.keys(data)
+    .filter((key) => key !== "certificate")
+    .sort()
+    .join();
+  if (
+    keys !== "idempotencyKey,ifCid,nonce,signature,subject,timestamp,value" ||
+    data.value === undefined ||
+    typeof data.ifCid !== "string" ||
+    typeof data.idempotencyKey !== "string" ||
+    !/^[A-Za-z0-9._-]{16,128}$/.test(data.idempotencyKey) ||
+    !isCanonicalPublicKey(data.subject) ||
+    typeof data.timestamp !== "number" ||
+    !Number.isSafeInteger(data.timestamp) ||
+    data.timestamp < 0 ||
+    typeof data.nonce !== "string" ||
+    !/^[A-Za-z0-9_-]{22,128}$/.test(data.nonce) ||
+    typeof data.signature !== "string" ||
+    !/^[A-Za-z0-9_-]{86}$/.test(data.signature)
+  )
+    throw invalid();
+  try {
+    if (CID.parse(data.ifCid).toString() !== data.ifCid) throw invalid();
+  } catch {
+    throw invalid();
+  }
+  const certificate =
+    data.certificate === undefined
+      ? undefined
+      : parseScopeCertificate(data.certificate);
+  return {
+    value: data.value as Json,
+    ifCid: data.ifCid,
+    idempotencyKey: data.idempotencyKey,
+    subject: data.subject,
+    timestamp: data.timestamp,
+    nonce: data.nonce,
+    signature: data.signature,
+    ...(certificate ? { certificate } : {}),
+  };
+}
+export async function signScopeWriteReceipt(input: {
+  service: string;
+  scopeId: string;
+  variableId: string;
+  value: unknown;
+  ifCid: string;
+  idempotencyKey: string;
+  signer: ScopeSigner;
+  timestamp?: number;
+  nonce?: string;
+}): Promise<ScopeWriteReceipt> {
+  const service = canonicalService(input.service);
+  if (
+    !RESOURCE_ID_PATTERN.test(input.scopeId) ||
+    !RESOURCE_ID_PATTERN.test(input.variableId)
+  )
+    throw new Error("invalid Unique ID");
+  await valueCid(input.value);
+  const timestamp = input.timestamp ?? Math.floor(Date.now() / 1000);
+  const nonce = input.nonce ?? toBase64Url(randomBytes(24));
+  const path = `/v1/${input.scopeId}/${input.variableId}`;
+  const body = JSON.stringify({ value: input.value });
+  const proof: ScopeProof = {
+    service,
+    scopeId: input.scopeId,
+    variableId: input.variableId,
+    path,
+    method: "PUT",
+    bodySha256: await sha256Hex(body),
+    ifMatch: `"${input.ifCid}"`,
+    idempotencyKey: input.idempotencyKey,
+    timestamp,
+    nonce,
+    subject: input.signer.publicKey,
+  };
+  const signature = await signEd25519(
+    await importPrivateKeyPkcs8(input.signer.privateKey),
+    scopeSigningMessage(proof),
+  );
+  return parseScopeWriteReceipt({
+    value: input.value as Json,
+    ifCid: input.ifCid,
+    idempotencyKey: input.idempotencyKey,
+    subject: proof.subject,
+    timestamp: proof.timestamp,
+    nonce: proof.nonce,
+    signature,
+    ...(input.signer.certificate
+      ? { certificate: input.signer.certificate }
+      : {}),
+  });
+}
 export class ScopeClient {
   readonly service: string;
   constructor(
@@ -432,6 +540,69 @@ export class ScopeClient {
         ...(options.signal ? { signal: options.signal } : {}),
         decode: (value, response) => this.variable(value, response, scope, id),
       },
+    );
+  }
+  async signWriteReceipt(
+    scope: string,
+    id: string,
+    value: unknown,
+    ifCid: string,
+    idempotencyKey: string,
+  ): Promise<ScopeWriteReceipt> {
+    const signer = this.options.signer;
+    if (!signer) throw new Error("write requires signer");
+    return signScopeWriteReceipt({
+      service: this.service,
+      scopeId: scope,
+      variableId: id,
+      value,
+      ifCid,
+      idempotencyKey,
+      signer,
+      ...(this.options.now ? { timestamp: this.options.now() } : {}),
+      ...(this.options.nonce ? { nonce: this.options.nonce() } : {}),
+    });
+  }
+  async writeWithReceipt(
+    scope: string,
+    id: string,
+    receipt: ScopeWriteReceipt,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<Variable> {
+    if (!RESOURCE_ID_PATTERN.test(scope) || !RESOURCE_ID_PATTERN.test(id))
+      throw new Error("invalid Unique ID");
+    const parsed = parseScopeWriteReceipt(receipt);
+    await valueCid(parsed.value);
+    const path = `/v1/${scope}/${id}`;
+    const body = JSON.stringify({ value: parsed.value });
+    const headers = new Headers({
+      accept: "application/json",
+      "content-type": "application/json",
+      authorization: `Ed25519 ${parsed.signature}`,
+      "x-ipab-subject": parsed.subject,
+      "x-ipab-timestamp": String(parsed.timestamp),
+      "x-ipab-nonce": parsed.nonce,
+      "if-match": `"${parsed.ifCid}"`,
+      "idempotency-key": parsed.idempotencyKey,
+    });
+    if (parsed.certificate)
+      headers.set(
+        "x-ipab-certificate",
+        toBase64Url(utf8(JSON.stringify(parsed.certificate))),
+      );
+    return scopeRequest<Variable>(
+      this.service,
+      path,
+      {
+        method: "PUT",
+        headers,
+        redirect: "error",
+        cache: "no-store",
+        body,
+      },
+      this.options.fetch ?? fetch,
+      options.signal,
+      (value, response) => this.variable(value, response, scope, id),
     );
   }
   freeze(scope: string, id: string, key: string): Promise<Variable> {

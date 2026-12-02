@@ -6,7 +6,24 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "@ipab/ipfs-store";
+import {
+  generateKeyPair,
+  importPrivateKeyPkcs8,
+} from "@ipab/bundle/pointer/crypto";
+import {
+  issueScopeCertificate,
+  signScopeWriteReceipt,
+  uniqueId,
+  valueCid,
+  verifyScopeCertificate,
+} from "@ipab/bundle/pointer/scope";
 import { pinPublication } from "../src/pivot-service.js";
+import {
+  mountPivotReceiptServer,
+  requestPivotReceiptOverP2p,
+  signPivotReceiptRequest,
+  verifyPivotReceiptRequest,
+} from "../src/pivot-rpc.js";
 import {
   frozenPublicationClosure,
   jsonBundle,
@@ -154,6 +171,132 @@ test(
     } finally {
       controller.abort();
       for (const store of stores) await store.close();
+      for (const node of nodes) await stopNode(node);
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "Pivot issues a ScopeWriteReceipt over private Kubo libp2p stream mounting without exposing a public HTTP port",
+  {
+    tags: ["release-e2e"],
+    timeout: 180_000,
+  },
+  async () => {
+    const base = resolve(".test-work");
+    await mkdir(base, { recursive: true });
+    const root = await mkdtemp(join(base, "pivot-p2p-"));
+    await secureNew(root, true);
+    const nodes: KuboNode[] = [];
+    const scopes = ["e".repeat(64), "f".repeat(64)];
+    const key = randomBytes(32).toString("hex");
+    const controller = new AbortController();
+    let mounted: { close: () => Promise<void> } | undefined;
+    try {
+      if (process.env.IPAB_TEST_KUBO_ARCHIVE)
+        await kuboBinary(root, { archive: process.env.IPAB_TEST_KUBO_ARCHIVE });
+      const pivotPrep = await prepareNode(root, scopes[0]!, "loopback");
+      const pivotNode = await startNode(root, scopes[0]!, key, 1, "loopback", {
+        self: pivotPrep.peerId,
+        peers: [],
+        pivot: true,
+      });
+      nodes.push(pivotNode);
+      const memberPrep = await prepareNode(root, scopes[1]!, "loopback");
+      const memberNode = await startNode(root, scopes[1]!, key, 1, "loopback", {
+        self: memberPrep.peerId,
+        peers: [
+          {
+            ID: pivotNode.peerId,
+            Addrs: pivotNode.addresses.map((a) => a.split("/p2p/")[0]!),
+          },
+        ],
+        pivot: false,
+      });
+      nodes.push(memberNode);
+
+      const ownerKey = await generateKeyPair();
+      const pivotKey = await generateKeyPair();
+      const memberKey = await generateKeyPair();
+      const service = "https://scope.example";
+      const scopeId = "0123456789abcdef";
+      const headId = "fedcba9876543210";
+      const pivotCert = await issueScopeCertificate(
+        {
+          v: 1,
+          service,
+          scopeId,
+          subject: pivotKey.publicRaw,
+          write: [headId, "1111111111111111"],
+        },
+        await importPrivateKeyPkcs8(ownerKey.privatePkcs8),
+      );
+      mounted = await mountPivotReceiptServer(pivotNode, async (request) => {
+        expect(request.member).toBe(memberKey.publicRaw);
+        await verifyPivotReceiptRequest(request, memberNode.peerId);
+        return signScopeWriteReceipt({
+          service: request.service,
+          scopeId: request.scopeId,
+          variableId: request.headId,
+          value: { root: request.root },
+          ifCid: request.ifCid,
+          idempotencyKey: request.idempotencyKey,
+          signer: {
+            publicKey: pivotKey.publicRaw,
+            privateKey: pivotKey.privatePkcs8,
+            certificate: pivotCert,
+          },
+        });
+      });
+
+      const candidateBytes = dagCbor.encode({
+        v: 1,
+        writer: memberKey.publicRaw,
+      });
+      const candidateRoot = CID.createV1(
+        dagCbor.code,
+        await sha256.digest(candidateBytes),
+      ).toString();
+      const ifCid = await valueCid({ root: candidateRoot });
+      const idempotencyKey = uniqueId();
+      const request = await signPivotReceiptRequest(
+        {
+          service,
+          scopeId,
+          headId,
+          epoch: 1,
+          root: candidateRoot,
+          ifCid,
+          idempotencyKey,
+          member: memberKey.publicRaw,
+          addresses: memberNode.addresses,
+        },
+        memberKey.privatePkcs8,
+      );
+      const receipt = await requestPivotReceiptOverP2p(
+        memberNode,
+        pivotNode.peerId,
+        pivotNode.addresses,
+        request,
+        controller.signal,
+      );
+      expect(receipt.subject).toBe(pivotKey.publicRaw);
+      expect(receipt.value).toEqual({ root: candidateRoot });
+      expect(receipt.ifCid).toBe(ifCid);
+      expect(receipt.idempotencyKey).toBe(idempotencyKey);
+      expect(receipt.certificate).toBeDefined();
+      await verifyScopeCertificate(
+        receipt.certificate!,
+        ownerKey.publicRaw,
+        service,
+        scopeId,
+        headId,
+        pivotKey.publicRaw,
+      );
+    } finally {
+      controller.abort();
+      await mounted?.close();
       for (const node of nodes) await stopNode(node);
       await rm(root, { recursive: true, force: true });
     }

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  ScopeClient,
+  issueScopeCertificate,
   scopeSigningMessage,
+  signScopeWriteReceipt,
   uniqueId,
   uniqueResourceId,
+  valueCid,
 } from "@ipab/bundle/pointer/scope";
 import { signEd25519, sha256Hex } from "../src/crypto.ts";
 import { ScopeObject, type ScopeWire } from "../src/scope-object.ts";
@@ -10,6 +14,7 @@ import {
   API_KEY,
   SERVICE,
   createScopeService,
+  generateKeyPair,
   scopeWorld,
   testContext,
 } from "./helpers.ts";
@@ -343,5 +348,100 @@ describe("Scope durable capacity and recovery", { tags: ["mock"] }, () => {
     await expect(
       w.client.create(other.id, null, uniqueId()),
     ).rejects.toMatchObject({ status: 429, code: "scope_capacity" });
+  });
+  it("accepts a Pivot-signed write receipt submitted by another client and rejects tampered receipts or unauthorized certs", async () => {
+    const w = await scopeWorld();
+    const pivot = await generateKeyPair();
+    const ordinary = await generateKeyPair();
+    const profile = await w.client.create(
+      w.scope.id,
+      { role: "m" },
+      uniqueId(),
+    );
+    const pivotCert = await issueScopeCertificate(
+      {
+        v: 1,
+        service: SERVICE,
+        scopeId: w.scope.id,
+        subject: pivot.publicRaw,
+        write: [w.variable.id],
+      },
+      w.owner.privateKey,
+    );
+    const ordinaryCert = await issueScopeCertificate(
+      {
+        v: 1,
+        service: SERVICE,
+        scopeId: w.scope.id,
+        subject: ordinary.publicRaw,
+        write: [profile.id],
+      },
+      w.owner.privateKey,
+    );
+    const submitter = new ScopeClient({
+      service: SERVICE,
+      fetch: w.service.fetch,
+    });
+    const receipt = await signScopeWriteReceipt({
+      service: SERVICE,
+      scopeId: w.scope.id,
+      variableId: w.variable.id,
+      value: { root: "accepted" },
+      ifCid: w.variable.cid,
+      idempotencyKey: uniqueId(),
+      signer: {
+        publicKey: pivot.publicRaw,
+        privateKey: pivot.privatePkcs8,
+        certificate: pivotCert,
+      },
+    });
+    // Tampered body must be rejected by scopeAuthenticate
+    await expect(
+      submitter.writeWithReceipt(w.scope.id, w.variable.id, {
+        ...receipt,
+        value: { root: "tampered" },
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "bad_signature" });
+    // Tampered ifCid must be rejected by scopeAuthenticate
+    await expect(
+      submitter.writeWithReceipt(w.scope.id, w.variable.id, {
+        ...receipt,
+        ifCid: await valueCid({ root: "wrong-base" }),
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "bad_signature" });
+    // Wrong certificate (ordinary member's profile-only cert) must be rejected
+    await expect(
+      submitter.writeWithReceipt(w.scope.id, w.variable.id, {
+        ...receipt,
+        certificate: ordinaryCert,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "cert_invalid" });
+    // Ordinary member signing its own HEAD write without HEAD cert fails with 403
+    const ordinaryClient = new ScopeClient({
+      service: SERVICE,
+      signer: {
+        publicKey: ordinary.publicRaw,
+        privateKey: ordinary.privatePkcs8,
+        certificate: ordinaryCert,
+      },
+      fetch: w.service.fetch,
+    });
+    await expect(
+      ordinaryClient.write(
+        w.scope.id,
+        w.variable.id,
+        { root: "direct" },
+        w.variable.cid,
+        uniqueId(),
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "cert_invalid" });
+    // Valid Pivot receipt succeeds when submitted by an unauthenticated/ordinary client
+    const updated = await submitter.writeWithReceipt(
+      w.scope.id,
+      w.variable.id,
+      receipt,
+    );
+    expect(updated.value).toEqual({ root: "accepted" });
+    expect(updated.update?.subject).toBe(pivot.publicRaw);
   });
 });

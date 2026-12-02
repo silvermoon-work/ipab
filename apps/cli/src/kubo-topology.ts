@@ -34,6 +34,10 @@ export function topologyConfig(
       Libp2pForceReachability: pivot ? "public" : "private",
       NonPublicAddrPublishing: true,
     },
+    Experimental: {
+      ...object(config.Experimental ?? {}, "Kubo Experimental configuration"),
+      Libp2pStreamMounting: true,
+    },
     Discovery: { MDNS: { Enabled: false } },
     Swarm: {
       ...swarm,

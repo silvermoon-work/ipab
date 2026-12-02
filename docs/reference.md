@@ -37,9 +37,14 @@ Name 中的空格、`#` 等按路径段编码，段间保留 `/`，不能用
 `ipab search QUERY` 默认仅检索当前 Swarm（显式 `--swarm` 优先，否则使用保存的
 `swarm.default`）；未选择时明确报错。`--all` 显式检索所有已登记 Swarm，
 不能与 `--swarm` 或 `--current` 同用。`--current` 保留为默认范围的显式写法。
-搜索只匹配共享名称，不检索内置模板、Bundle 标题或正文。有效缓存不联网；
-过期或 `--refresh` 刷新只读取必要公开配置与 HEAD，缺失内容才触发私网接入，
-包括 Name pin 同步所需的缺失内容。
+对于 **v7 UnixFS Swarm**，支持 `--prefix PATH`、`--kind all|bundle|dir|file`、
+`--schema CID`、`--limit N`（1..100，默认 20）与 `--offset N`（默认 0），
+按路径及 Bundle 的 `title`/`description` 匹配：活跃 Pivot 且本地索引就绪时直接
+查询本地增量 SQLite 索引，否则通过 Kubo P2P stream `/x/ipab-search/1`
+（`GET /v1/search`）向健康 Pivot 节点查询并自动故障切换；无可用 Pivot 时显式报错，
+不静默回退到局部遍历。对于旧 **v2–v6 Swarm**，仍沿用本地投影仅匹配共享名称。
+有效缓存不联网；过期或 `--refresh` 刷新只读取必要公开配置与 HEAD，缺失内容才触发
+私网接入，包括 Name pin 同步所需的缺失内容。
 
 IPAB 以普通 Node 子进程执行 App Bundle，保留应用的 argv 与 stdin/stdout/stderr，
 通过独立 IPC 提供 IPFS 文件流及可写输出 Space。**它不是沙箱**：应用拥有

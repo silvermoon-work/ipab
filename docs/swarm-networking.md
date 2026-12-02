@@ -9,6 +9,60 @@ Kubo 0.43.2 边界。
 
 ---
 
+## Pivot Storage Replication & Search Service (Phase 2)
+
+Every declared `pivot: true` node uniformly provides four roles for the Swarm
+without introducing any extra Profile Variable fields: **Bootstrap + Relay +
+Full Storage Replication + Search Service**.
+
+- **Kubo P2P Stream Mounting**: `topologyConfig` enables
+  `Experimental.Libp2pStreamMounting: true` on both Pivot and ordinary nodes so
+  all members can mount libp2p streams inside the private `swarm.key` network.
+- **Full Storage Replication**: During `ipab daemon` sync cycles (startup and
+  every `swarm.syncInterval`), when `swarm.pivot = true` and a Swarm's HEAD is a
+  v7 UnixFS root (`dag-pb`, codec `0x70`), the daemon recursively fetches and
+  pins the full `HEAD` tree into the Pivot's managed Kubo node
+  (`/api/v0/pin/add?recursive=true`) and retains it in the local Store under a
+  dedicated owner (`daemon-pivot-root:<sha256(configUrl)>`), reconciling cleanly
+  as HEAD advances.
+- **Incremental SQLite Search Index**: Each Pivot maintains a local SQLite index
+  keyed by `configUrl` (`head_cid`, `indexed_at`, and indexed entries). When
+  HEAD advances from `H_old` to `H_new`, the indexer performs a UnixFS directory
+  CID diff, skipping unchanged subtrees entirely without re-reading their
+  blocks. All paths (`bundle`, `dir`, `file`) are indexed (excluding root-level
+  Swarm metadata files); directories containing `.bundle.yaml` are validated
+  shallowly to extract `title`, `description`, and `schemaCid` while continuing
+  descent into nested Bundles and files. Updates commit atomically in a single
+  SQLite transaction.
+- **Public Transport & HTTP API (`/x/ipab-search/1`, `GET /v1/search`)**:
+  - Each Pivot daemon binds a per-Swarm loopback HTTP server (`127.0.0.1:0`) and
+    registers it with that Swarm's Kubo via
+    `/api/v0/p2p/listen?arg=/x/ipab-search/1&arg=/ip4/127.0.0.1/tcp/<port>`,
+    cleaning up via `/api/v0/p2p/close` on stop/removal.
+  - `GET /v1/search` accepts `q` (required, 1..256 chars, no controls), `prefix`
+    (optional relative path), `kind` (`all | bundle | dir | file`, default
+    `all`), `schemaCid` (optional exact canonical CID), `limit` (`1..100`,
+    default `20`), and `offset` (`>= 0`, default `0`).
+  - Returns `200 OK` JSON (`v: 1`, `headCid`, `indexedAt`, `query`, `offset`,
+    `limit`, `total`, `hasMore`, `nextOffset`, `matches`, with no `partial`
+    field; `bundle` metadata is included only for `kind: "bundle"`). Invalid
+    parameters return `400`; an unindexed Swarm returns `503`.
+- **Client Routing, Failover & Error Policy**:
+  - For a v7 Swarm, if the current node is an active Pivot with a ready local
+    index, `ipab search` queries its own local SQLite index directly.
+  - Otherwise, it ranks declared Pivot peers (preferring direct-connected >
+    relay-connected > selected non-cooling > non-cooling > cooling), opens a
+    temporary Kubo forward (`/api/v0/p2p/forward` to `/x/ipab-search/1`),
+    validates the JSON response strictly, and always closes the forward via
+    `/api/v0/p2p/close` in `finally`. Failures automatically fail over to the
+    next candidate Pivot.
+  - If no Pivot search service is available (or all candidates fail), v7 search
+    fails explicitly with an actionable error instead of silently falling back
+    to partial local traversal. Legacy v2–v6 `dag-cbor` Swarms continue using
+    their existing local projection.
+
+---
+
 ## Local Pivot visibility
 
 ```sh

@@ -1,5 +1,35 @@
 # Project Guidelines
 
+2026-12-02 State v7 Pivot 全量存储复制、增量 SQLite 搜索索引与 Kubo P2P Stream
+搜索服务（Phase 2）：统一 Pivot 角色（复用
+`pivot: true`，不新增 Profile 字段）：
+每个 `pivot: true` 节点统一承担 Bootstrap + Relay + 全量存储复制 + 搜索服务。
+`ipab daemon` 在启动和每个 `swarm.syncInterval` 周期中，对 `swarm.pivot = true`
+且 HEAD 为 v7 UnixFS 根（`dag-pb`，`0x70`）的 Swarm：1）调用 Kubo
+`/api/v0/pin/add?recursive=true` 全量拉取并 pin `HEAD` 树，同时在本地 Store 以
+独立 owner（`daemon-pivot-root:<sha256(configUrl)>`）保留并 reconcile，新根
+就绪后 best-effort 解除旧根递归 pin；2）在受保护的状态 SQLite 中按 `configUrl`
+维护 `swarm_search_state`（`head_cid`、`indexed_at`）与 `swarm_search_entries`，
+通过 `H_old` 与 `H_new` 的 UnixFS 目录 CID diff 跳过未变化子树，索引所有路径
+（`bundle` / `dir` / `file`，排除根级元数据文件；对含 `.bundle.yaml`
+的目录浅校验
+提取 `title`、`description`、`schemaCid`
+并继续向下遍历以索引嵌套 Bundle 与文件），
+单事务原子提交。Kubo `topologyConfig` 对所有节点统一启用
+`Experimental.Libp2pStreamMounting: true`；Pivot daemon 为每个 Swarm 绑定
+`127.0.0.1:0` HTTP 搜索服务并通过 `/api/v0/p2p/listen` 注册固定协议
+`/x/ipab-search/1`（退出/移除时通过 `p2p/close` 清理并关闭监听）。公开 HTTP 契约
+为 `GET /v1/search`（参数
+`q`、`prefix`、`kind`、`schemaCid`、`limit`、`offset`，
+响应含
+`v: 1`、`headCid`、`indexedAt`、`offset`/`limit`/`total`/`hasMore`/`nextOffset`
+和 `matches`，无 `partial` 字段；未就绪返回 503，非法参数返回 400）。
+客户端 `ipab search` 对 v7 Swarm：若本机为活跃 Pivot 且本地索引就绪则直接查本地
+索引；否则按 daemon 观测优先级（直连 > 中继 > 已选非冷却 > 非冷却 > 冷却）依次
+通过临时 `/api/v0/p2p/forward`（`finally` 中始终 `p2p/close`）请求远端 Pivot 并
+严格校验响应，失败自动故障切换；所有 Pivot 不可用时显式报错，不静默回退到局部遍历。
+旧 v2–v6 `dag-cbor` Swarm 搜索保持原本地投影行为不变。
+
 2026-12-02 State v7 UnixFS 根目录结构（Phase 1）：新建 Swarm 的 HEAD Variable
 `{ root: "<HEAD_CID>" }` 直接指向 IPFS UnixFS 根目录 CID（`dag-pb`，codec
 `0x70`），不再写外层 DAG-CBOR `{ v: 1, state }` publication 块。根目录本身是

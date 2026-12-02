@@ -488,9 +488,15 @@ without fetching sibling subtrees, pruning empty parent directories on delete;
 local Store uses direct non-recursive retention for new path directory blocks
 and recursive retention for target content, and Kubo imports a shallow CAR with
 `pin-roots=false` followed by `pin/add?recursive=false` (path directories) and
-`pin/add?recursive=true` (target roots). Existing **v2–v6** Swarms (`dag-cbor`
-HEADs, codec `0x71`) keep their `{v:1,state:STATE_CID}` publication format and
-are never implicitly migrated.
+`pin/add?recursive=true` (target roots). On `pivot: true` nodes, `ipab daemon`
+recursively fetches/pins the full v7 `HEAD` tree, maintains an incremental
+CID-diff SQLite search index, and exposes `GET /v1/search` over Kubo P2P stream
+`/x/ipab-search/1`; v7 `ipab search` queries the local index on an active Pivot
+or fails over across declared Pivot peers via temporary `p2p/forward` streams,
+failing explicitly if no Pivot search service is available. Existing **v2–v6**
+Swarms (`dag-cbor` HEADs, codec `0x71`) keep their `{v:1,state:STATE_CID}`
+publication format and local projection search, and are never implicitly
+migrated.
 
 For legacy v2–v6 HEADs, `{root:PUBLICATION_CID}` points to
 `{v:1,state:STATE_CID}` without a previous-publication link. A normal Name,

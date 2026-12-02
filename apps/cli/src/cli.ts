@@ -179,7 +179,8 @@ const commands: Record<string, string> = {
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
   publish: "publish NAME SOURCE [--expect OLD_CID | --snapshot]",
   get: "get REF [--raw] [--refresh | --no-refresh] [-o DIRECTORY]",
-  search: "search QUERY [--all | --current] [--refresh | --no-refresh]",
+  search:
+    "search QUERY [--all | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]",
   "templates render": "templates render TEMPLATE NAME [DIR] [OPTIONS]",
   build: "build [SOURCE] [OPTIONS]",
   "bundle build": "bundle build SOURCE [OPTIONS]",
@@ -542,6 +543,11 @@ const commandHelp: Record<
     options: [
       "--all  Search all registered swarms; conflicts with --current and --swarm.",
       "--current  Explicitly select the default search scope; conflicts with --swarm.",
+      "--prefix PATH  Restrict v7 search results to paths under PATH.",
+      "--kind KIND  Filter v7 search results by kind: all, bundle, dir, or file.",
+      "--schema CID  Filter v7 search results to Bundles with exact schema CID.",
+      "--limit N  Maximum number of results per v7 swarm (1..100, default 20).",
+      "--offset N  Zero-based result offset for v7 pagination (default 0).",
       "--refresh  Refresh HEAD for every swarm in the search scope.",
       "--no-refresh  Override swarm.forceRefresh and use valid cached headers.",
     ],
@@ -1378,23 +1384,25 @@ export function parse(argv: readonly string[]): Parsed {
                   ? ["expect"]
                   : result.path === "get"
                     ? ["output"]
-                    : result.path === "templates render"
-                      ? ["description"]
-                      : result.path === "bundle build" ||
-                          result.path === "build"
-                        ? ["output"]
-                        : result.path === "history list"
-                          ? [
-                              "app",
-                              "status",
-                              "since",
-                              "until",
-                              "limit",
-                              "before",
-                            ]
-                          : result.path === "history remove"
-                            ? ["app", "status", "since", "until"]
-                            : [];
+                    : result.path === "search"
+                      ? ["prefix", "kind", "schema", "limit", "offset"]
+                      : result.path === "templates render"
+                        ? ["description"]
+                        : result.path === "bundle build" ||
+                            result.path === "build"
+                          ? ["output"]
+                          : result.path === "history list"
+                            ? [
+                                "app",
+                                "status",
+                                "since",
+                                "until",
+                                "limit",
+                                "before",
+                              ]
+                            : result.path === "history remove"
+                              ? ["app", "status", "since", "until"]
+                              : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -2336,7 +2344,27 @@ async function performCli(
                       ?.alias ?? null,
                 },
               ];
-          const result = await searchNames(context, first!, scope);
+          const searchOptions: Parameters<typeof searchNames>[3] = {};
+          if (typeof parsed.options.prefix === "string")
+            searchOptions.prefix = parsed.options.prefix;
+          if (typeof parsed.options.kind === "string")
+            searchOptions.kind = parsed.options.kind as Exclude<
+              NonNullable<Parameters<typeof searchNames>[3]>["kind"],
+              undefined
+            >;
+          if (typeof parsed.options.schema === "string")
+            searchOptions.schemaCid = parsed.options.schema;
+          if (typeof parsed.options.limit === "string")
+            searchOptions.limit = /^\d+$/.test(parsed.options.limit)
+              ? Number(parsed.options.limit)
+              : Number.NaN;
+          if (typeof parsed.options.offset === "string")
+            searchOptions.offset = /^\d+$/.test(parsed.options.offset)
+              ? Number(parsed.options.offset)
+              : Number.NaN;
+          const result = Object.keys(searchOptions).length
+            ? await searchNames(context, first!, scope, searchOptions)
+            : await searchNames(context, first!, scope);
           emit(result, formatSearchResults(result.matches));
           break;
         }

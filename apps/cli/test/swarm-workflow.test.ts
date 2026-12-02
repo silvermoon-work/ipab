@@ -52,6 +52,7 @@ import type { KuboNode } from "../src/kubo.js";
 import { State } from "../src/state.js";
 import { encryptionIdentity, sealApproval } from "../src/swarm-envelope.js";
 import { getBundle } from "../src/get.js";
+import { indexV7UnixfsSwarm } from "../src/search-index.js";
 import {
   approveMembership,
   artifactType,
@@ -72,6 +73,7 @@ import {
   formatNameReference,
   resumeRemoval,
   searchNames,
+  syncPivotReplicationAndIndex,
   swarmHeader,
   sharedSwarmStatus,
   swarmRegistrations,
@@ -162,6 +164,10 @@ vi.mock("../src/kubo.js", async () => ({
   startNode: ports.start,
   probePeer: ports.probe,
   nodeConnections: ports.connections,
+  p2pListen: vi.fn(() => Promise.resolve()),
+  p2pClose: vi.fn(() => Promise.resolve()),
+  pinAdd: vi.fn(() => Promise.resolve()),
+  pinRm: vi.fn(() => Promise.resolve()),
   peerProof: (node: KuboNode, message: string) => {
     const record = [...ports.nodes.values()].find(
       (record) => record.node === node,
@@ -232,12 +238,16 @@ vi.mock("../src/state.js", async (importOriginal) => ({
         registrations: readonly Association[];
       }
     >();
+    searchState = new Map<string, StateModule.SearchIndexState>();
+    searchEntries = new Map<string, Map<string, StateModule.SearchIndexRow>>();
     constructor(directory: string) {
       const previous = MockState.stores.get(directory);
       if (previous) {
         this.aliases = previous.aliases;
         this.headers = previous.headers;
         this.projections = previous.projections;
+        this.searchState = previous.searchState;
+        this.searchEntries = previous.searchEntries;
       } else MockState.stores.set(directory, this);
     }
     close() {}
@@ -305,6 +315,87 @@ vi.mock("../src/state.js", async (importOriginal) => ({
         .registrations.filter(
           (item) => schemaCid === undefined || schemaCid === item.schemaCid,
         );
+    }
+    searchIndexState(swarm: string): StateModule.SearchIndexState | null {
+      return this.searchState.get(swarm) ?? null;
+    }
+    applySearchIndexDelta(
+      swarm: string,
+      delta: StateModule.SearchIndexDelta,
+    ): void {
+      const map = delta.fullReset
+        ? new Map<string, StateModule.SearchIndexRow>()
+        : new Map(this.searchEntries.get(swarm) ?? []);
+      if (!delta.fullReset) {
+        for (const prefix of delta.deleteSubtrees) {
+          for (const key of map.keys()) {
+            if (key === prefix || key.startsWith(`${prefix}/`)) map.delete(key);
+          }
+        }
+        for (const prefix of delta.deleteChildrenOnly) {
+          for (const key of map.keys()) {
+            if (key.startsWith(`${prefix}/`)) map.delete(key);
+          }
+        }
+      }
+      for (const entry of delta.upserts) map.set(entry.path, entry);
+      this.searchEntries.set(swarm, map);
+      this.searchState.set(swarm, {
+        headCid: delta.headCid,
+        indexedAt: delta.indexedAt,
+      });
+    }
+    querySearchIndex(
+      swarm: string,
+      params: StateModule.SearchIndexQuery,
+    ): StateModule.SearchIndexQueryResult | null {
+      const st = this.searchState.get(swarm);
+      if (!st) return null;
+      const needle = params.q.toLowerCase();
+      const rows = [...(this.searchEntries.get(swarm)?.values() ?? [])]
+        .filter((row) => {
+          if (
+            params.prefix !== undefined &&
+            row.path !== params.prefix &&
+            !row.path.startsWith(`${params.prefix}/`)
+          )
+            return false;
+          if (params.kind !== "all" && row.kind !== params.kind) return false;
+          if (
+            params.schemaCid !== undefined &&
+            row.schemaCid !== params.schemaCid
+          )
+            return false;
+          return (
+            row.path.toLowerCase().includes(needle) ||
+            (row.title?.toLowerCase().includes(needle) ?? false) ||
+            (row.description?.toLowerCase().includes(needle) ?? false)
+          );
+        })
+        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      const slice = rows.slice(params.offset, params.offset + params.limit);
+      return {
+        headCid: st.headCid,
+        indexedAt: st.indexedAt,
+        total: rows.length,
+        matches: slice.map((row) => ({
+          path: row.path,
+          cid: row.cid,
+          kind: row.kind,
+          ...(row.kind === "bundle" &&
+          row.title !== null &&
+          row.description !== null &&
+          row.schemaCid !== null
+            ? {
+                bundle: {
+                  title: row.title,
+                  description: row.description,
+                  schemaCid: row.schemaCid,
+                },
+              }
+            : {}),
+        })),
+      };
     }
   },
 }));
@@ -4383,9 +4474,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     );
     await publish(owner, content, { swarm: url, name, snapshot: true });
     owner.state!.registerSwarm(url, "Work");
-    const { matches } = await searchNames(owner, "Hello", [
-      { cid: url, alias: "Work" },
-    ]);
+    const pivotOwner = { ...owner, pivot: true };
+    await syncPivotReplicationAndIndex(
+      pivotOwner,
+      url,
+      await swarmHeader(pivotOwner, url, true),
+    );
+    const { matches } = await searchNames(
+      pivotOwner,
+      "Hello",
+      [{ cid: url, alias: "Work" }],
+      { kind: "bundle" },
+    );
     const path = "notes/Hello%20%231";
     expect(matches.map((item) => item.reference)).toEqual([
       `ipab://${encodeURIComponent(url)}/${path}`,
@@ -4465,6 +4565,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
   it("bootstraps legacy verified headers from the Publication State CID without refreshing or re-encoding State", async () => {
     const first = await swarmHeader(owner, url, true);
+    await syncPivotReplicationAndIndex({ ...owner, pivot: true }, url, first);
     const binding = first.projection!;
     const cached = owner.state!.swarmHeader(binding.account, url) as Record<
       string,
@@ -4473,7 +4574,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     delete cached.stateCid;
     owner.state!.saveSwarmHeader(binding.account, url, cached);
     const fetcher = vi.fn(owner.fetch);
-    const reader = { ...freshContext(owner), fetch: fetcher };
+    const reader = { ...freshContext(owner), fetch: fetcher, pivot: true };
     const project = vi.spyOn(owner.state!, "projectSwarm");
     const result = await searchNames(reader, "absent", [
       { cid: url, alias: "work" },
@@ -4544,9 +4645,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     }
   });
   it("uses only the bound local account for warm search and refreshes expired or forced searches without profiles or node activation", async () => {
-    await swarmHeader(owner, url, true);
+    const initial = await swarmHeader(owner, url, true);
+    await syncPivotReplicationAndIndex({ ...owner, pivot: true }, url, initial);
     const query = [{ cid: url, alias: "work" }];
-    const warm = freshContext(owner);
+    const warm = { ...freshContext(owner), pivot: true };
     const fetcher = vi.fn(owner.fetch);
     warm.fetch = fetcher;
     ports.start.mockClear();
@@ -4563,16 +4665,22 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ),
     ).rejects.toThrow("HOME identity");
     expect(fetcher).not.toHaveBeenCalled();
+    const uncachedState = new State(join(root, "uncached-search"));
+    await syncPivotReplicationAndIndex(
+      { ...owner, state: uncachedState, pivot: true },
+      url,
+      initial,
+    );
     for (const options of [
       { cacheTtl: 0 },
       { forceRefresh: true },
-      { state: new State(join(root, "uncached-search")) },
+      { state: uncachedState },
     ]) {
       ports.start.mockClear();
       expect(
         (
           await searchNames(
-            { ...freshContext(owner), ...options, fetch: fetcher },
+            { ...freshContext(owner), ...options, fetch: fetcher, pivot: true },
             "absent",
             query,
           )
@@ -4609,8 +4717,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
   it("activates private search content only after a missing block and propagates other content errors", async () => {
     const header = await swarmHeader(owner, url, true);
+    await syncPivotReplicationAndIndex({ ...owner, pivot: true }, url, header);
     const bytes = await store.block.get(header.head.root);
-    const reader = freshContext(owner);
+    const reader = { ...freshContext(owner), pivot: true };
     reader.forceRefresh = true;
     const query = [{ cid: url, alias: "work" }];
     const mount = vi.spyOn(store, "withLocalSource");
@@ -4633,7 +4742,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       new ContentError("capacity_exceeded", "oversized State"),
       new Error("corrupt State"),
     ]) {
-      const invalid = { ...freshContext(owner), forceRefresh: true };
+      const invalid = {
+        ...freshContext(owner),
+        forceRefresh: true,
+        pivot: true,
+      };
       ports.start.mockClear();
       vi.mocked(store.block.get).mockRejectedValueOnce(failure);
       await expect(searchNames(invalid, "absent", query)).rejects.toBe(failure);
@@ -5133,19 +5246,30 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       name: "docs/specs/v7",
     });
 
-    // Search finds the published path on v7
-    const found = await searchNames(owner, "specs/v7", [
-      { cid: url, alias: "work" },
-    ]);
+    // Non-Pivot search fails explicitly when no Pivot search service is available (no silent partial fallback)
+    await expect(
+      searchNames(owner, "specs/v7", [{ cid: url, alias: "work" }]),
+    ).rejects.toThrow("No Pivot search service is available");
+
+    // Self-Pivot search finds the published path after Pivot indexing
+    const pivotOwner = { ...owner, pivot: true };
+    const afterPub = await swarmHeader(pivotOwner, url, true);
+    await syncPivotReplicationAndIndex(pivotOwner, url, afterPub);
+    const found = await searchNames(
+      pivotOwner,
+      "specs/v7",
+      [{ cid: url, alias: "work" }],
+      { kind: "bundle" },
+    );
     expect(found.matches).toEqual([
       expect.objectContaining({
         name: "docs/specs/v7",
         targetCid: artifact,
+        kind: "bundle",
       }),
     ]);
 
     // Simulate an offline sibling subtree: block reads for ipab/templates/web-app fail
-    const afterPub = await swarmHeader(owner, url, true);
     const webAppCid = (await resolveUnixfsPath(
       store,
       CID.parse(afterPub.stateCid),
@@ -5179,11 +5303,29 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         ).cid,
       ).toBe(doc2);
 
-      // Search skips the unreachable sibling gracefully instead of failing
-      const partialSearch = await searchNames(owner, "deep/leaf", [
-        { cid: url, alias: "work" },
-      ]);
-      expect(partialSearch.matches).toEqual([
+      // Incremental Pivot indexing skips the unchanged offline sibling subtree and indexes the new path!
+      const afterSecondPub = await swarmHeader(pivotOwner, url, true);
+      const indexResult = await indexV7UnixfsSwarm(
+        pivotOwner.state!,
+        store,
+        url,
+        afterSecondPub.stateCid,
+        {
+          skipRootFiles: new Set([
+            ".bundle.yaml",
+            ".bundle-type.yaml",
+            "entry.json",
+          ]),
+        },
+      );
+      expect(indexResult.skippedSubtrees).toBeGreaterThan(0);
+      const indexedSearch = await searchNames(
+        pivotOwner,
+        "deep/leaf",
+        [{ cid: url, alias: "work" }],
+        { kind: "bundle" },
+      );
+      expect(indexedSearch.matches).toEqual([
         expect.objectContaining({
           name: "notes/deep/leaf",
           targetCid: artifact2,

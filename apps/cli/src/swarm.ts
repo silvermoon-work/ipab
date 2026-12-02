@@ -104,8 +104,12 @@ import {
 import {
   checkCachedNode,
   kuboSource,
+  p2pClose,
+  p2pListen,
   peerId,
   peerProof,
+  pinAdd,
+  pinRm,
   prepareNode,
   startNode,
   stopNode,
@@ -117,6 +121,22 @@ import {
 } from "./kubo.js";
 import { memberPeers } from "./kubo-peering.js";
 import { PivotCandidates } from "./kubo-topology.js";
+import {
+  indexV7UnixfsSwarm,
+  queryLocalSearchIndex,
+  validateSearchParams,
+  type SearchApiResponse,
+  type SearchEntryKind,
+  type SearchFilterKind,
+  type SearchQueryParams,
+} from "./search-index.js";
+import {
+  SEARCH_PROTOCOL,
+  queryRemotePivotSearch,
+  rankPivotCandidates,
+  startSearchServer,
+  type SearchServerHandle,
+} from "./search-service.js";
 import {
   networkingBinding,
   pivotLocalStatus,
@@ -1534,11 +1554,27 @@ export async function swarmDaemon(
           verifiedAt: number | null;
           error: string | null;
           connections?: NetworkingSnapshot["connections"];
+          searchServer?: SearchServerHandle;
         }
       >();
       context.diagnostic?.(
         "IPAB daemon running in foreground; Ctrl-C stops management and leaves Kubo running.",
       );
+      const closeSearch = async (
+        session: NonNullable<ReturnType<typeof sessions.get>>,
+      ) => {
+        if (session.node && session.searchServer) {
+          await p2pClose(session.node, {
+            protocol: SEARCH_PROTOCOL,
+            listenAddress: `/p2p/${session.node.peerId}`,
+          }).catch(() => {});
+        }
+        if (session.searchServer) {
+          const server = session.searchServer;
+          delete session.searchServer;
+          await server.close().catch(() => {});
+        }
+      };
       const closeSession = async (session: SwarmContext) => {
         try {
           await session.finishRead?.();
@@ -1601,6 +1637,7 @@ export async function swarmDaemon(
           for (const url of sessions.keys())
             if (!urls.has(url)) {
               const session = sessions.get(url)!;
+              await closeSearch(session);
               await persist(url, session, false);
               await closeSession(session.context);
               sessions.delete(url);
@@ -1737,6 +1774,31 @@ export async function swarmDaemon(
                 },
               );
               session.selected = new Set(desired.map(({ ID }) => ID));
+              session.context.node = session.node;
+              if (context.pivot) {
+                try {
+                  session.searchServer ??= await startSearchServer({
+                    query: (params) =>
+                      withState(session.context, (state) =>
+                        queryLocalSearchIndex(state, url, params),
+                      ),
+                    ...(context.diagnostic
+                      ? { diagnostic: context.diagnostic }
+                      : {}),
+                  });
+                  await p2pListen(
+                    session.node,
+                    SEARCH_PROTOCOL,
+                    session.searchServer.address,
+                    signal,
+                  );
+                } catch (cause) {
+                  signal.throwIfAborted();
+                  context.diagnostic?.(
+                    `[${url}] Pivot search service setup failed: ${message(cause)}`,
+                  );
+                }
+              }
               try {
                 const peers = await nodeConnections(session.node, signal);
                 session.connections = {
@@ -1765,6 +1827,7 @@ export async function swarmDaemon(
                   cause.message,
                 )
               ) {
+                await closeSearch(session);
                 if (session.node) await stopNode(session.node);
                 session.candidates.reconcile(new Map());
                 delete session.node;
@@ -1816,6 +1879,7 @@ export async function swarmDaemon(
         try {
           for (const [url, session] of sessions) {
             try {
+              await closeSearch(session);
               await persist(url, session, false);
             } finally {
               await closeSession(session.context);
@@ -4405,43 +4469,139 @@ async function currentDependencies(
   return found;
 }
 /**
- * Phase 1 interim v7 search: bounded best-effort traversal over reachable UnixFS
- * directory blocks. Modularized as the seam for Phase 2 Pivot search integration.
+ * Queries a v7 UnixFS Swarm via the Pivot search service:
+ * - Self-Pivot shortcut: if this node is an active Pivot with a ready local index,
+ *   queries local SQLite directly without dialing itself over libp2p.
+ * - Otherwise, discovers declared Pivot peers, ranks them using daemon observations,
+ *   and queries `/v1/search` over Kubo P2P stream `/x/ipab-search/1` with failover.
+ * - Never silently falls back to partial local traversal on v7.
  */
-async function searchV7UnixfsSwarm(
-  store: IpfsStore,
+async function searchV7ViaPivot(
+  context: SwarmContext,
+  configUrl: string,
   header: SwarmHeader,
-  query: string,
-): Promise<Array<{ name: string; targetCid: string }>> {
-  const walked = await walkUnixfsNames(store, CID.parse(header.stateCid), {
-    skipRootFiles: v7RootSkipFiles(header.snapshot),
-  });
-  const needle = query.toLowerCase();
-  return walked.entries.filter((entry) =>
-    entry.name.toLowerCase().includes(needle),
+  params: SearchQueryParams,
+): Promise<SearchApiResponse> {
+  const validated = validateSearchParams(params);
+  if (context.pivot) {
+    const localResult = withState(context, (state) =>
+      queryLocalSearchIndex(state, configUrl, validated),
+    );
+    if (localResult) return localResult;
+  }
+
+  const record = await localForRead(context, configUrl);
+  const config = record.config ?? header.config;
+  const self = config.members.find(
+    (member) => member.publicKey === record.account,
   );
+  if (!self)
+    throw new HostError(
+      `No Pivot search service is available for Swarm ${configUrl}: local account is not an active member.`,
+    );
+
+  const c = coordinates(configUrl);
+  let snapshot: NetworkingSnapshot | null = null;
+  try {
+    const observed = await readNetworkingSnapshot(
+      context.stateDir,
+      configUrl,
+      networkingBinding(configUrl, record.account, config),
+      nodeScope(c.service, config.scopeId),
+      config.epoch,
+      self.peerId,
+    );
+    if (observed.status === "current" && observed.snapshot)
+      snapshot = observed.snapshot;
+  } catch (cause) {
+    context.diagnostic?.(
+      `Local daemon observations could not be read: ${message(cause)}`,
+    );
+  }
+
+  const publicClient = client(context, c.service);
+  const pivotPeers = new Set<string>();
+  const profiles = await boundedMap(config.members, async (member) => {
+    if (member.peerId === self.peerId) return undefined;
+    try {
+      return await publicClient.read(c.scopeId, member.profileId);
+    } catch {
+      return undefined;
+    }
+  });
+  for (const [index, member] of config.members.entries()) {
+    if (member.peerId === self.peerId) continue;
+    const profile = profiles[index];
+    if (profile) {
+      try {
+        const parsed = parseProfile(profile.value, member.peerId);
+        if (parsed.pivot === true) pivotPeers.add(member.peerId);
+      } catch {
+        // Ignore malformed member profile when discovering search Pivots.
+      }
+    } else if (snapshot?.pivots.some((p) => p.peerId === member.peerId)) {
+      pivotPeers.add(member.peerId);
+    }
+  }
+
+  const ranked = rankPivotCandidates([...pivotPeers], snapshot);
+  if (!ranked.length) {
+    throw new HostError(
+      `No Pivot search service is available for Swarm ${configUrl}${context.pivot ? " (local Pivot index is not yet ready and no other Pivot peers are declared)" : " (no Pivot peers are declared)"}. Ensure a Pivot node is online and running ipab daemon.`,
+    );
+  }
+
+  if (!context.node) {
+    await activate(context, record);
+  }
+  const node = context.node!;
+  const failures: string[] = [];
+  for (const pivotPeerId of ranked) {
+    try {
+      return await queryRemotePivotSearch({
+        node,
+        pivotPeerId,
+        params: validated,
+        ...(context.fetch ? { fetcher: context.fetch } : {}),
+      });
+    } catch (cause) {
+      const detail = message(cause);
+      failures.push(`${pivotPeerId}: ${detail}`);
+      context.diagnostic?.(
+        `[${configUrl}] Pivot search failover from ${pivotPeerId}: ${detail}`,
+      );
+    }
+  }
+  throw new HostError(
+    `No Pivot search service is available for Swarm ${configUrl}: all ${ranked.length} Pivot candidate(s) failed (${failures.join("; ")}). Ensure a Pivot node is online and running ipab daemon.`,
+  );
+}
+export interface SearchNamesOptions {
+  prefix?: string;
+  kind?: SearchFilterKind;
+  schemaCid?: string;
+  limit?: number;
+  offset?: number;
 }
 export async function searchNames(
   context: SwarmContext,
   query: string,
   swarms: readonly { cid: string; alias: string | null }[],
+  options: SearchNamesOptions = {},
 ) {
-  if (
-    !query ||
-    query.length > 256 ||
-    [...query].some(
-      (char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127,
-    )
-  )
-    throw new HostError(
-      "Search query must be 1..256 characters without controls.",
-    );
+  const validated = validateSearchParams({ q: query, ...options });
   const matches: {
     swarm: string;
     alias: string | null;
     name: string;
     reference: string;
     targetCid: string;
+    kind?: SearchEntryKind;
+    bundle?: {
+      title: string;
+      description: string;
+      schemaCid: string;
+    };
   }[] = [];
   const searched: {
     configUrl: string;
@@ -4449,6 +4609,13 @@ export async function searchNames(
     root: string;
     valueCid: string;
     verifiedAt: string;
+    headCid?: string;
+    indexedAt?: string;
+    offset?: number;
+    limit?: number;
+    total?: number;
+    hasMore?: boolean;
+    nextOffset?: number | null;
   }[] = [];
   for (const swarm of swarms) {
     const header =
@@ -4459,26 +4626,58 @@ export async function searchNames(
         context.forceRefresh,
         "local-first",
       ));
-    searched.push({
-      configUrl: swarm.cid,
-      source: header.source,
-      root: header.head.root,
-      valueCid: header.head.cid,
-      verifiedAt: header.verifiedAt,
-    });
-    const found = isV7Snapshot(header.snapshot)
-      ? await searchV7UnixfsSwarm(context.store, header, query)
-      : withState(context, (state) =>
-          state.searchSwarmNames(headerProjection(header), query),
-        );
-    for (const { name, targetCid } of found)
-      matches.push({
-        swarm: swarm.cid,
-        alias: swarm.alias,
-        name,
-        reference: formatNameReference(swarm.cid, name),
-        targetCid,
+    if (isV7Snapshot(header.snapshot)) {
+      const response = await searchV7ViaPivot(
+        context,
+        swarm.cid,
+        header,
+        validated,
+      );
+      searched.push({
+        configUrl: swarm.cid,
+        source: header.source,
+        root: header.head.root,
+        valueCid: header.head.cid,
+        verifiedAt: header.verifiedAt,
+        headCid: response.headCid,
+        indexedAt: response.indexedAt,
+        offset: response.offset,
+        limit: response.limit,
+        total: response.total,
+        hasMore: response.hasMore,
+        nextOffset: response.nextOffset,
       });
+      for (const item of response.matches) {
+        matches.push({
+          swarm: swarm.cid,
+          alias: swarm.alias,
+          name: item.path,
+          reference: formatNameReference(swarm.cid, item.path),
+          targetCid: item.cid,
+          kind: item.kind,
+          ...(item.bundle ? { bundle: item.bundle } : {}),
+        });
+      }
+    } else {
+      searched.push({
+        configUrl: swarm.cid,
+        source: header.source,
+        root: header.head.root,
+        valueCid: header.head.cid,
+        verifiedAt: header.verifiedAt,
+      });
+      const found = withState(context, (state) =>
+        state.searchSwarmNames(headerProjection(header), validated.q),
+      );
+      for (const { name, targetCid } of found)
+        matches.push({
+          swarm: swarm.cid,
+          alias: swarm.alias,
+          name,
+          reference: formatNameReference(swarm.cid, name),
+          targetCid,
+        });
+    }
   }
   return { matches, swarms: searched };
 }
@@ -4783,6 +4982,33 @@ export async function syncSwarmRegistry(
     }
   }
   await retainDaemonRoots(context.store, owner, roots);
+}
+export async function syncPivotReplicationAndIndex(
+  context: SwarmContext,
+  configUrl: string,
+  header: SwarmHeader,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!context.pivot || !isV7Snapshot(header.snapshot)) return;
+  const headCid = CID.parse(header.stateCid).toV1().toString();
+  const previousHead = withState(
+    context,
+    (state) => state.searchIndexState(configUrl)?.headCid ?? null,
+  );
+  if (context.node) {
+    await pinAdd(context.node, headCid, true, signal);
+  }
+  const owner = `daemon-pivot-root:${createHash("sha256").update(configUrl).digest("hex")}`;
+  await retainDaemonRoots(context.store, owner, [headCid]);
+  await withStateAsync(context, (state) =>
+    indexV7UnixfsSwarm(state, context.store, configUrl, headCid, {
+      skipRootFiles: v7RootSkipFiles(header.snapshot),
+      ...(signal ? { signal } : {}),
+    }),
+  );
+  if (previousHead && previousHead !== headCid && context.node) {
+    await pinRm(context.node, previousHead, true, signal).catch(() => {});
+  }
 }
 export async function swarmTemplates(
   context: SwarmContext,

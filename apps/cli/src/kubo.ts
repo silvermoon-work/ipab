@@ -805,3 +805,235 @@ export function kuboSource(
     },
   };
 }
+
+export interface KuboP2pListener {
+  protocol: string;
+  listenAddress: string;
+  targetAddress: string;
+}
+
+export async function p2pList(
+  node: KuboNode,
+  signal?: AbortSignal,
+): Promise<KuboP2pListener[]> {
+  const response = await rpc(node, "p2p/ls", signal, 10_000);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new HostError(`Owned Kubo p2p/ls failed (HTTP ${response.status}).`);
+  }
+  const data = object(
+    JSON.parse(await boundedText(response)) as unknown,
+    "owned Kubo p2p/ls response",
+  );
+  if (data.Listeners === null || data.Listeners === undefined) return [];
+  if (!Array.isArray(data.Listeners) || data.Listeners.length > 4096)
+    throw new HostError("Invalid owned Kubo p2p/ls response.");
+  return data.Listeners.map((entry: unknown) => {
+    const item = object(entry, "owned Kubo p2p listener");
+    if (
+      typeof item.Protocol !== "string" ||
+      typeof item.ListenAddress !== "string" ||
+      typeof item.TargetAddress !== "string"
+    )
+      throw new HostError("Invalid owned Kubo p2p listener entry.");
+    return {
+      protocol: item.Protocol,
+      listenAddress: item.ListenAddress,
+      targetAddress: item.TargetAddress,
+    };
+  });
+}
+
+export async function p2pClose(
+  node: KuboNode,
+  options: {
+    protocol?: string;
+    listenAddress?: string;
+    targetAddress?: string;
+  },
+  signal?: AbortSignal,
+): Promise<void> {
+  const query = new URLSearchParams();
+  if (options.protocol !== undefined) query.set("protocol", options.protocol);
+  if (options.listenAddress !== undefined)
+    query.set("listen-address", options.listenAddress);
+  if (options.targetAddress !== undefined)
+    query.set("target-address", options.targetAddress);
+  const qs = query.toString();
+  const response = await rpc(
+    node,
+    qs ? `p2p/close?${qs}` : "p2p/close",
+    signal,
+    10_000,
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new HostError(
+      `Owned Kubo p2p/close failed (HTTP ${response.status}).`,
+    );
+  }
+  await response.body?.cancel();
+}
+
+export async function p2pListen(
+  node: KuboNode,
+  protocol: string,
+  targetAddress: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const selfListen = `/p2p/${node.peerId}`;
+  const existing = await p2pList(node, signal);
+  const matching = existing.filter(
+    (entry) =>
+      entry.protocol === protocol && entry.listenAddress === selfListen,
+  );
+  if (matching.length === 1 && matching[0]!.targetAddress === targetAddress)
+    return;
+  if (matching.length > 0) {
+    await p2pClose(node, { protocol, listenAddress: selfListen }, signal);
+  }
+  const response = await rpc(
+    node,
+    `p2p/listen?arg=${encodeURIComponent(protocol)}&arg=${encodeURIComponent(targetAddress)}`,
+    signal,
+    10_000,
+  );
+  if (!response.ok) {
+    const detail = await boundedText(response).catch(() => "");
+    throw new HostError(
+      `Owned Kubo p2p/listen failed (HTTP ${response.status})${detail ? `: ${detail.slice(0, 256)}` : ""}.`,
+    );
+  }
+  await response.body?.cancel();
+}
+
+function parseLoopbackMultiaddr(address: string): {
+  host: string;
+  port: number;
+} {
+  const match = /^\/ip4\/127\.0\.0\.1\/tcp\/([1-9]\d{0,4})$/.exec(address);
+  if (!match)
+    throw new HostError(
+      `Unexpected Kubo p2p/forward listen address: ${address}`,
+    );
+  const port = Number(match[1]);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535)
+    throw new HostError(`Invalid Kubo p2p/forward port in ${address}`);
+  return { host: "127.0.0.1", port };
+}
+
+export interface KuboP2pForward {
+  listenAddress: string;
+  host: string;
+  port: number;
+  close: () => Promise<void>;
+}
+
+export async function p2pForward(
+  node: KuboNode,
+  protocol: string,
+  targetPeerId: string,
+  signal?: AbortSignal,
+): Promise<KuboP2pForward> {
+  const targetAddress = `/p2p/${targetPeerId}`;
+  const before = new Set(
+    (await p2pList(node, signal))
+      .filter(
+        (entry) =>
+          entry.protocol === protocol && entry.targetAddress === targetAddress,
+      )
+      .map((entry) => entry.listenAddress),
+  );
+  const response = await rpc(
+    node,
+    `p2p/forward?arg=${encodeURIComponent(protocol)}&arg=${encodeURIComponent("/ip4/127.0.0.1/tcp/0")}&arg=${encodeURIComponent(targetAddress)}`,
+    signal,
+    10_000,
+  );
+  if (!response.ok) {
+    const detail = await boundedText(response).catch(() => "");
+    throw new HostError(
+      `Owned Kubo p2p/forward failed (HTTP ${response.status})${detail ? `: ${detail.slice(0, 256)}` : ""}.`,
+    );
+  }
+  const body = (await boundedText(response)).trim();
+  let listenAddress: string | undefined;
+  if (body) {
+    try {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      if (typeof parsed.ListenAddress === "string")
+        listenAddress = parsed.ListenAddress;
+    } catch {
+      // Kubo p2p/forward normally returns an empty body.
+    }
+  }
+  if (!listenAddress) {
+    const after = (await p2pList(node, signal)).filter(
+      (entry) =>
+        entry.protocol === protocol && entry.targetAddress === targetAddress,
+    );
+    const created = after.find((entry) => !before.has(entry.listenAddress));
+    listenAddress = created?.listenAddress ?? after.at(-1)?.listenAddress;
+  }
+  if (!listenAddress)
+    throw new HostError(
+      `Owned Kubo p2p/forward did not report a local listener for ${protocol} -> ${targetAddress}.`,
+    );
+  const { host, port } = parseLoopbackMultiaddr(listenAddress);
+  let closed = false;
+  return {
+    listenAddress,
+    host,
+    port,
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      await p2pClose(node, {
+        protocol,
+        listenAddress,
+        targetAddress,
+      });
+    },
+  };
+}
+
+export async function pinAdd(
+  node: KuboNode,
+  cid: string,
+  recursive: boolean,
+  signal?: AbortSignal,
+  timeout = 120_000,
+): Promise<void> {
+  const response = await rpc(
+    node,
+    `pin/add?arg=${encodeURIComponent(cid)}&recursive=${recursive ? "true" : "false"}`,
+    signal,
+    timeout,
+  );
+  if (!response.ok) {
+    const detail = await boundedText(response).catch(() => "");
+    throw new HostError(
+      `Owned Kubo pin/add failed for ${cid} (HTTP ${response.status})${detail ? `: ${detail.slice(0, 256)}` : ""}.`,
+    );
+  }
+  await boundedText(response);
+}
+
+export async function pinRm(
+  node: KuboNode,
+  cid: string,
+  recursive: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await rpc(
+    node,
+    `pin/rm?arg=${encodeURIComponent(cid)}&recursive=${recursive ? "true" : "false"}`,
+    signal,
+    30_000,
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    return;
+  }
+  await boundedText(response);
+}

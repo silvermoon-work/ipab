@@ -29,6 +29,7 @@ import {
 import {
   swarmHeader,
   swarmSkills,
+  syncPivotReplicationAndIndex,
   syncSwarmRegistry,
   syncSwarmTemplates,
   type SharedSkill,
@@ -575,6 +576,7 @@ export async function syncDaemonSwarm(
   context.forceRefresh = false;
   const errors: string[] = [];
   for (const [label, task] of [
+    ["pivot-index", () => syncPivotReplicationAndIndex(context, swarm, header)],
     ["skills", () => syncDaemonSkills(context, swarm, port, false)],
     ["templates", () => syncSwarmTemplates(context, swarm, header)],
     ["registry", () => syncSwarmRegistry(context, swarm, header)],

@@ -46,6 +46,10 @@ describe("private pivot topology", { tags: ["unit"] }, () => {
       Swarm: { RelayService: { Enabled: true } },
     });
     expect(topologyConfig(pivot, true, [], true)).toEqual(pivot);
+    expect(topologyConfig(pivot, true, peers, true)).toMatchObject({
+      Peering: { Peers: peers },
+      Bootstrap: ["/ip4/8.8.8.8/tcp/4001/p2p/pivot"],
+    });
   });
 
   it("cools down by PeerID, retries identical addresses and resets changed addresses without reviving removed peers", () => {

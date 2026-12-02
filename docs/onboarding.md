@@ -290,7 +290,8 @@ approval; their first activation adopts the saved profile. Future created/joined
 memberships also adopt it. `swarm create --name` still sets the **organization**
 name, not the Owner's personal name. The old `swarm request --name` and
 `swarm profile --name` are rejected with a personal-profile replacement hint.
-`swarm profile --address` is network-only.
+`swarm profile --address` and `--pivot true|false` configure this member's
+network hints and Pivot role, not personal data.
 
 `ipab --swarm work swarm members` lists every member including the Owner, with
 name, description, owner/member role, one PIVOT column, and full public key for
@@ -490,13 +491,13 @@ and recursive retention for target content, and Kubo imports a shallow CAR with
 `pin-roots=false` followed by `pin/add?recursive=false` (path directories) and
 `pin/add?recursive=true` (target roots). On `pivot: true` nodes, `ipab daemon`
 recursively fetches/pins the full v7 `HEAD` tree, maintains an incremental
-CID-diff SQLite search index, and exposes `GET /v1/search` over Kubo P2P stream
-`/x/ipab-search/1`; v7 `ipab search` queries the local index on an active Pivot
-or fails over across declared Pivot peers via temporary `p2p/forward` streams,
-failing explicitly if no Pivot search service is available. Existing **v2–v6**
-Swarms (`dag-cbor` HEADs, codec `0x71`) keep their `{v:1,state:STATE_CID}`
-publication format and local projection search, and are never implicitly
-migrated.
+CID-diff SQLite search index, and exposes `GET /v1/search` alongside
+`POST /v1/receipt` on the unified Kubo P2P stream `/x/ipab-pivot/1.0.0`; v7
+`ipab search` queries the local index on an active Pivot or fails over across
+declared Pivot peers via temporary `p2p/forward` streams, failing explicitly if
+no Pivot search service is available. Existing **v2–v6** Swarms (`dag-cbor`
+HEADs, codec `0x71`) keep their `{v:1,state:STATE_CID}` publication format and
+local projection search, and are never implicitly migrated.
 
 For legacy v2–v6 HEADs, `{root:PUBLICATION_CID}` points to
 `{v:1,state:STATE_CID}` without a previous-publication link. A normal Name,
@@ -665,8 +666,9 @@ remains local; `withLocalSource()` supplies an isolated verified read-through
 block source. Publication explicitly imports/pins CAR roots into the selected
 node before CAS. No Store RPC backend or shared-daemon management is restored.
 
-On activation IPAB clears all-member `Peering.Peers` and replaces Bootstrap and
-RelayClient.StaticRelays with other approved members whose Profile Variable
+On activation IPAB replaces all-member `Peering.Peers` with Pivot-only peering
+on backbone nodes (ordinary nodes retain an empty list), and replaces Bootstrap
+and RelayClient.StaticRelays with other approved members whose Profile Variable
 explicitly declares `pivot:true`. Address PeerIDs are validated against the
 approved roster; legacy organization bootstrap hints cannot opt a member into
 relay service. No reservation addresses are published to Variables. Startup
@@ -713,8 +715,90 @@ the CLI may supplement a slow read with one bounded connect per **disconnected**
 approved pivot, grouping all its addresses. A connected non-provider does not
 exclude other candidates. Unfinished supplemental RPCs are cancelled when the
 read ends. Failed reads report a peer count; `IPAB_SWARM_DIAL_DEBUG=1` opts into
-address-level stderr diagnostics. Publishing confirms the local managed node's
-pin, not a replica.
+address-level stderr diagnostics. Ordinary publications also require an
+independent publication pin confirmation when Pivots are declared; see below.
+
+### Pivot backbone and persistent pins
+
+Pivot is the single backbone role: connectivity/routing and durable Pin service
+are inseparable. There is no separate Store/S role. Declare an approved device
+with `ipab --swarm work swarm profile --pivot true`; `--pivot false` withdraws
+that Swarm's role without unpinning saved data. `swarm members --refresh` shows
+the public `pivot` declaration, not a liveness or replica-health guarantee.
+Doctor warns when no approved member declares Pivot; failed directory checks are
+`not-checked`, not evidence of an empty directory.
+
+An explicit `swarm.pivot` / `IPAB_SWARM_PIVOT` setting overrides the device's
+per-Swarm declarations on activation. Without an explicit override, each
+Profile's role is preserved. Restart an existing daemon after changing
+device-wide configuration. Operators provide continuous uptime, disk capacity
+and Tailscale connectivity themselves; IPAB installs no OS startup service and
+does not install, authenticate or configure Tailscale.
+
+Pivots peer with all other currently usable approved Pivots. Ordinary nodes
+bootstrap through reachable Pivots but do not become an all-member mesh and need
+not join Tailscale. Advertised IPv4 snapshots include Tailscale interfaces when
+present. Backbone traffic is normal private IPFS over directly reachable
+addresses (Tailscale may carry that connection), not an assumption that limited
+circuit-v2 Bitswap will work. Replication, not transitive relay connectivity,
+makes publisher D -> Pivot C -> Pivot B -> reader A survive D going offline.
+
+Ordinary member approval (`swarm approve`) grants write access **only** to that
+member's own Profile Variable, not to `HEAD`. Owner explicitly grants a Pivot
+HEAD receipt-signing authority via `swarm approve REQUEST_FILE --pivot --yes` or
+`swarm pivot grant MEMBER_PUBLIC_KEY --yes` (which records `pivotAuthority:true`
+on the Member record so `swarm exclude` rotation preserves it). Revoking Pivot
+HEAD authority requires `swarm exclude` (epoch/HEAD rotation) because exact-ID
+certificates are stateless with no expiry.
+
+Receipt requests (`POST /v1/receipt`) and v7 search queries (`GET /v1/search`)
+share the Swarm's single private PSK-protected libp2p service
+(`/x/ipab-pivot/1.0.0`, using Kubo `Experimental.Libp2pStreamMounting`
+`p2p/listen` and temporary `p2p/forward`), never exposing a public HTTP port or
+Kubo admin API. After providing its candidate through its own managed Kubo, the
+publishing member signs a `PivotReceiptRequest` (binding service, scope, HEAD,
+epoch, candidate root, `ifCid`, `idempotencyKey`, member key, timestamp, nonce,
+and PeerID-validated addresses) and sends it to an independent authorized Pivot.
+The Pivot verifies its own HEAD certificate, current membership, and member
+signature; for v7 UnixFS roots (`dag-pb`), it validates the Swarm Root Bundle
+for `configUrl` and recursively pins the full root tree in its managed Kubo,
+while for legacy `dag-cbor` publications it also verifies `writer === member`
+and pins the full publication closure; it then rechecks membership and signs a
+standard `ScopeWriteReceipt` for `PUT /v1/{scopeId}/{headId}` using the Pivot's
+key and Owner-issued HEAD certificate.
+
+The publishing client then submits that exact `ScopeWriteReceipt` directly to
+the Variables service (`ScopeClient.writeWithReceipt`). The Variables service
+stays completely generic with its existing 2-layer verification
+(`Owner -> Pivot certificate -> Pivot Ed25519 ScopeProof`); it does not parse
+Swarm membership or Member identities. `lastWriter` on HEAD records the signing
+Pivot's public key, while the publication DAG-CBOR's `writer` field records the
+authenticated submitting member. Legacy Profile
+`publicationPin`/`publicationPins` fields remain tolerated when reading older
+profiles, and Pivot daemons continue syncing the current HEAD closure in the
+background so other Pivots catch up.
+
+The closure includes publication/State structure, every current Name target,
+Artifact value/previous versions, App source, legacy registrations and any
+existing publication history links, within the existing dependency/history and
+DAG budgets. JSON CID references are explicitly discovered, not mistaken for
+native DAG links. Unpublished private device files are never scanned or copied.
+
+Normal Name/template/Registry publication requires **one other authorized
+Pivot** to return a valid `ScopeWriteReceipt` before the client submits HEAD
+CAS. It does not wait for all Pivots. A sole Pivot publishing its own update
+needs another independent Pivot. A 90-second timeout, failed pin, or mismatched
+receipt does not advance HEAD; CAS contention recomputes and requests a fresh
+receipt. Same-device, same-Swarm publications serialize.
+
+Initial creation has no independent existing member; Owner rotation retains its
+frozen-State recovery protocol. Neither is a new independent-replica promise. A
+Swarm with no Pivots cannot publish ordinary updates: doctor warns and the
+publisher fails without changing HEAD, never silently downgrading to local-only
+storage. Existing pins, uncommitted candidates and old published closures are
+not automatically unpinned or garbage-collected; plan for accumulating storage.
+A receipt trusts the approved Pivot operator and disk, not a proof against
+malicious acknowledgments, later disk loss or simultaneous replica failure.
 
 `swarm.listen` (default `lan`) selects the swarm listener binding. `lan` binds
 `0.0.0.0` so other devices dial this node. `loopback` binds `127.0.0.1` and

@@ -18,7 +18,8 @@ import { CID } from "multiformats/cid";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { State, type SwarmProjection } from "../src/state.js";
-import { writePrivate } from "../src/swarm-files.js";
+import { privateDirectory, writePrivate } from "../src/swarm-files.js";
+import { verifyStateStorage } from "../src/state-storage.js";
 import {
   protectAccountOnly,
   requireAccountOnlyMany,
@@ -113,6 +114,25 @@ describe(
           retryDelay: 100,
         });
       }
+    });
+    it("verifies active Swarm runtime directories without changing their contents", async () => {
+      const state = new State(dir);
+      state.close();
+      const paths: string[] = [];
+      for (const name of [
+        "swarm-daemon",
+        "swarm-inspections",
+        "swarm-observations",
+      ]) {
+        const path = await privateDirectory(dir, name);
+        await writePrivate(path, "saved.json", { preserved: true });
+        paths.push(join(path, "saved.json"));
+      }
+      verifyStateStorage(dir);
+      for (const path of paths)
+        expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+          preserved: true,
+        });
     });
     describe("credential ACLs", () => {
       let file: string;

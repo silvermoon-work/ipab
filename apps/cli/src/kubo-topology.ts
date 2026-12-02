@@ -14,7 +14,11 @@ export function topologyConfig(
   return {
     ...config,
     Bootstrap: addresses,
-    Peering: { Peers: [] },
+    Peering: {
+      Peers: pivot
+        ? peers.map(({ ID, Addrs }) => ({ ID, Addrs: [...Addrs] }))
+        : [],
+    },
     AutoConf: { Enabled: false },
     AutoTLS: { Enabled: false },
     AutoNAT: { ServiceMode: "disabled" },

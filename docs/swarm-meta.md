@@ -50,8 +50,8 @@ sibling subtrees, and `@ipab/bundle/swarm-state` exports `swarmRootType`,
 exports. On `pivot: true` nodes, `ipab daemon` recursively replicates the full
 v7 HEAD tree, maintains an incremental CID-diff SQLite search index covering all
 files, directories, Bundles, and nested Bundles, and serves `GET /v1/search`
-over Kubo P2P stream `/x/ipab-search/1` (see
-[Swarm networking](swarm-networking.md)).
+alongside `POST /v1/receipt` on the unified Kubo P2P stream
+`/x/ipab-pivot/1.0.0` (see [Swarm networking](swarm-networking.md)).
 
 Existing v6 and v5 Swarms (`dag-cbor` publication -> State Bundle) remain fully
 readable and writable without implicit migration. Their v6 exact type is:

@@ -1,34 +1,48 @@
 # Project Guidelines
 
-2026-12-02 State v7 Pivot 全量存储复制、增量 SQLite 搜索索引与 Kubo P2P Stream
-搜索服务（Phase 2）：统一 Pivot 角色（复用
-`pivot: true`，不新增 Profile 字段）：
-每个 `pivot: true` 节点统一承担 Bootstrap + Relay + 全量存储复制 + 搜索服务。
-`ipab daemon` 在启动和每个 `swarm.syncInterval` 周期中，对 `swarm.pivot = true`
-且 HEAD 为 v7 UnixFS 根（`dag-pb`，`0x70`）的 Swarm：1）调用 Kubo
-`/api/v0/pin/add?recursive=true` 全量拉取并 pin `HEAD` 树，同时在本地 Store 以
-独立 owner（`daemon-pivot-root:<sha256(configUrl)>`）保留并 reconcile，新根
-就绪后 best-effort 解除旧根递归 pin；2）在受保护的状态 SQLite 中按 `configUrl`
-维护 `swarm_search_state`（`head_cid`、`indexed_at`）与 `swarm_search_entries`，
-通过 `H_old` 与 `H_new` 的 UnixFS 目录 CID diff 跳过未变化子树，索引所有路径
-（`bundle` / `dir` / `file`，排除根级元数据文件；对含 `.bundle.yaml`
-的目录浅校验
-提取 `title`、`description`、`schemaCid`
-并继续向下遍历以索引嵌套 Bundle 与文件），
-单事务原子提交。Kubo `topologyConfig` 对所有节点统一启用
-`Experimental.Libp2pStreamMounting: true`；Pivot daemon 为每个 Swarm 绑定
-`127.0.0.1:0` HTTP 搜索服务并通过 `/api/v0/p2p/listen` 注册固定协议
-`/x/ipab-search/1`（退出/移除时通过 `p2p/close` 清理并关闭监听）。公开 HTTP 契约
-为 `GET /v1/search`（参数
-`q`、`prefix`、`kind`、`schemaCid`、`limit`、`offset`，
-响应含
-`v: 1`、`headCid`、`indexedAt`、`offset`/`limit`/`total`/`hasMore`/`nextOffset`
-和 `matches`，无 `partial` 字段；未就绪返回 503，非法参数返回 400）。
-客户端 `ipab search` 对 v7 Swarm：若本机为活跃 Pivot 且本地索引就绪则直接查本地
-索引；否则按 daemon 观测优先级（直连 > 中继 > 已选非冷却 > 非冷却 > 冷却）依次
-通过临时 `/api/v0/p2p/forward`（`finally` 中始终 `p2p/close`）请求远端 Pivot 并
-严格校验响应，失败自动故障切换；所有 Pivot 不可用时显式报错，不静默回退到局部遍历。
-旧 v2–v6 `dag-cbor` Swarm 搜索保持原本地投影行为不变。
+2026-12-02 统一 Pivot 服务架构（`/x/ipab-pivot/1.0.0`）+ State v7 UnixFS 根
+
+- 2 层 HEAD Receipt + 增量 SQLite 搜索：不区分 P/S，也不再拆分独立协议；每个
+  声明 `pivot: true` 的节点在单条 Kubo P2P Stream 协议 `/x/ipab-pivot/1.0.0`
+  （依赖 Kubo `Experimental.Libp2pStreamMounting: true`，每 Swarm 一个
+  `127.0.0.1:0` loopback HTTP 服务，不暴露公网 HTTP 端口）上统一提供：
+  1）`POST /v1/receipt`：普通发布由客户端签名 `PivotReceiptRequest` 经 libp2p
+  发给独立授权 Pivot（Owner 通过 `swarm approve --pivot --yes` 或
+  `swarm pivot grant MEMBER_PUBLIC_KEY --yes` 授权，记录
+  `Member.pivotAuthority`，
+  `swarm exclude` 轮换保留，撤销需
+  `swarm exclude`；`swarm profile --pivot true|false`
+  声明成员在选定域的角色；Pivot 间按可用候选 Peering 全互联，普通节点不全互联）。
+  Pivot 验成员资格与请求签名后：对 v7 UnixFS 根（`dag-pb`，`0x70`）校验其为匹配
+  `configUrl` 的合法 v7 Root Bundle 并递归 `pin/add?recursive=true` 持久复制，
+  对旧 `dag-cbor`（`0x71`）publication 校验 `writer === member`
+  并持久 Pin 闭包；
+  完成后用自有 HEAD 证书签发 `ScopeWriteReceipt` 返回，客户端再通过
+  `ScopeClient.writeWithReceipt` 提交 HEAD CAS（Variable Service 保持通用两层
+  `Owner → Pivot 证书 → Pivot ScopeProof` 验证，90 秒超时／未获有效 Receipt
+  不提交，同域握手串行，其他 Pivot 后台补齐；无 Pivot 时普通发布明确失败，doctor
+  非致命 warning）。
+  2）`GET /v1/search`：Pivot `ipab daemon` 在启动和每个 `swarm.syncInterval`
+  周期中，对本机为 Pivot 且 HEAD 为 v7 UnixFS 根的 Swarm 递归 pin `HEAD`
+  树、在本地
+  Store 以独立 owner（`daemon-pivot-root:<sha256(configUrl)>`）保留并 reconcile，
+  并在受保护的状态 SQLite 中维护 `swarm_search_state` 与
+  `swarm_search_entries`，
+  通过 `H_old` 与 `H_new` 的 UnixFS 目录 CID diff 跳过未变化子树，单事务原子索引
+  所有路径（`bundle`/`dir`/`file`，排除根级元数据文件；对含 `.bundle.yaml`
+  的目录
+  浅校验提取 `title`/`description`/`schemaCid`
+  并继续向下索引嵌套 Bundle 与文件）。
+  `GET /v1/search` 接受 `q`、`prefix`、`kind`、`schemaCid`、`limit`、`offset`，
+  响应含
+  `v: 1`、`headCid`、`indexedAt`、`offset`/`limit`/`total`/`hasMore`/`nextOffset`
+  和 `matches`（无 `partial` 字段；未就绪 503，非法参数 400）。客户端
+  `ipab search`
+  对 v7 Swarm 优先本机 Pivot 本地索引，否则按观测优先级经共享
+  `withPivotP2pForward`
+  （`probePeer` + 临时 `/api/v0/p2p/forward` + `finally`
+  `p2p/close`）向远端 Pivot
+  查询并自动故障切换，所有 Pivot 不可用时显式报错，不静默回退到局部遍历。
 
 2026-12-02 State v7 UnixFS 根目录结构（Phase 1）：新建 Swarm 的 HEAD Variable
 `{ root: "<HEAD_CID>" }` 直接指向 IPFS UnixFS 根目录 CID（`dag-pb`，codec
@@ -45,8 +59,6 @@ Swarm 或旧 creation journal。`@ipab/bundle` 提供
 支持直接单块非递归保留/pin（`retainDirect`/`pinDirect`）并受 GC 保护；v7 发布
 仅 O(depth) 更新路径目录块，向 Kubo 以 `pin-roots=false` 导入浅 CAR，再对路径
 目录块调用 `pin/add?recursive=false`、对目标内容调用 `pin/add?recursive=true`。
-v7 搜索在 Phase 1 使用有界尽力遍历（不因 `.bundle.yaml` 停止下降以发现嵌套
-Bundle，跳过不可达子树），保留模块化入口供 Phase 2 Pivot 搜索服务接入。
 
 2026-12-01 Publication 历史解耦：新 Publication 只写 `{v:1,state:CID}`，
 不写 previous；普通 publish、模板和 Registry 写入只提供新 State 及本次操作

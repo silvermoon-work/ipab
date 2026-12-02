@@ -34,6 +34,9 @@ const directories = [
   "kubo-cache",
   "swarm-nodes",
   "swarm-credentials",
+  "swarm-daemon",
+  "swarm-inspections",
+  "swarm-observations",
 ];
 const windows = () => process.platform === "win32";
 function unsafe(reason?: string): never {

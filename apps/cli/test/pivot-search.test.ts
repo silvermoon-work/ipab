@@ -35,6 +35,11 @@ import {
   rankPivotCandidates,
   startSearchServer,
 } from "../src/search-service.js";
+import {
+  PIVOT_PROTOCOL,
+  PIVOT_RECEIPT_PROTOCOL,
+  startPivotHttpServer,
+} from "../src/pivot-rpc.js";
 import { p2pForward, p2pListen, type KuboNode } from "../src/kubo.js";
 import { parse } from "../src/cli.js";
 import type { NetworkingSnapshot } from "../src/swarm-observations.js";
@@ -515,6 +520,37 @@ describe(
         addresses: [],
         auth: "test-token",
       };
+
+      // Unified Pivot protocol constant
+      expect(PIVOT_PROTOCOL).toBe("/x/ipab-pivot/1.0.0");
+      expect(PIVOT_RECEIPT_PROTOCOL).toBe(PIVOT_PROTOCOL);
+      expect(SEARCH_PROTOCOL).toBe(PIVOT_PROTOCOL);
+
+      // Single unified Pivot HTTP server serves both GET /v1/search and POST /v1/receipt
+      const unified = await startPivotHttpServer({
+        search: (params) => queryLocalSearchIndex(state, SWARM_URL, params),
+        receipt: () => Promise.reject(new Error("receipt-handler-invoked")),
+      });
+      cleanupClosers.push(() => unified.close());
+      expect(
+        (await fetch(`http://127.0.0.1:${unified.port}/v1/search?q=alpha`))
+          .status,
+      ).toBe(200);
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${unified.port}/v1/receipt`, {
+            method: "GET",
+          })
+        ).status,
+      ).toBe(405);
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${unified.port}/v1/receipt`, {
+            method: "POST",
+            body: "{",
+          })
+        ).status,
+      ).toBe(400);
 
       // p2pListen registers once, is idempotent on repeat, and replaces stale target
       await p2pListen(node, SEARCH_PROTOCOL, searchServer.address);

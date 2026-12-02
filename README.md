@@ -178,6 +178,29 @@ Kubo 0.43.2 的受限 circuit-v2 连接不能保证 Bitswap 内容流可用：
 但未取得该次实际传输路径证据，不宣称跨 NAT 打洞／纯中继内容传输已获实网验证，
 也不提供公共中继、内容托管或内容加密。详见 [网络说明](docs/onboarding.md)。
 完整流程和限制见 [Onboarding](docs/onboarding.md)。
+
+**Pivot 统一承担骨干互联与持久 Pin 服务**，不再单独区分 Store 节点：
+
+```sh
+ipab --swarm work swarm profile --pivot true
+ipab daemon
+ipab --swarm work swarm members --refresh
+```
+
+普通发布先经私网 libp2p（`/x/ipab-pivot/1.0.0`）向一个独立且获 Owner 授权的
+Pivot 请求 HEAD 写入 Receipt：Pivot 校验成员身份与 publication 中的 `writer`
+字段、完成完整已发布内容闭包的持久 Pin，再用自己的 HEAD 证书签发 Receipt 返回；
+客户端凭该 Receipt 向 Variable
+Service 提交 CAS 更新（90 秒超时不提交，不等待所有
+Pivot，其余 Pivot 后台补齐）。普通 `swarm approve` 仅授予成员 Profile 写权限，
+不再直接颁发 HEAD 写证书；Owner 通过 `swarm approve --pivot --yes` 或
+`swarm pivot grant MEMBER_PUBLIC_KEY --yes` 显式授权 Pivot（撤销需
+`swarm exclude` 轮换 epoch）。Variable Service 保持完全通用，只验证
+`Owner → Pivot 证书 → Pivot 写入签名` 两层，`lastWriter` 记录 Pivot 公钥，
+实际提交成员记录在 publication 的 `writer` 字段中。没有 Pivot 时 doctor 给出
+warning，普通发布明确失败。骨干 Pivot 互相 Peering，建议由运营者通过 Tailscale
+互联；普通设备无需全部加入 Tailscale。详见
+[Pivot 骨干](docs/onboarding.md#pivot-backbone-and-persistent-pins)。
 当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
 缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份
 不会被覆盖；同时检测 Agents 的随包 IPAB Skill，修复时经授权全局安装／更新，

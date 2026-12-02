@@ -5,6 +5,9 @@ import { sha256 } from "multiformats/hashes/sha2";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { contentCar, provideContent } from "../src/content-provider.js";
+import { pinPublication, parsePublicationPins } from "../src/pivot-service.js";
+import { frozenPublicationClosure, jsonBundle } from "../src/swarm.js";
+import { swarmStateType } from "../src/swarm-meta.js";
 
 describe("selected-node CAR publication", { tags: ["mock"] }, () => {
   let store: IpfsStore, root: string;
@@ -94,5 +97,84 @@ describe("selected-node CAR publication", { tags: ["mock"] }, () => {
     for await (const block of car) blocks.push(block.cid.toString());
     expect(blocks).toEqual(expect.arrayContaining([root, cid.toString()]));
     expect(blocks).toHaveLength(2);
+  });
+
+  it("requires the complete published content closure, not just the State root, for a Pivot pin", async () => {
+    const put = async (value: unknown) => {
+      const bytes = dagCbor.encode(value);
+      const cid = CID.createV1(dagCbor.code, await sha256.digest(bytes));
+      await store.put(cid, bytes);
+      return cid;
+    };
+    const type = { contentType: "application/json" };
+    const payload = await jsonBundle(store, type, {
+      message: "published payload",
+    });
+    const state = await jsonBundle(store, swarmStateType, {
+      v: 6,
+      configUrl: "https://scope.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
+      templatePath: "templates",
+      registryPath: "registry",
+      skillPath: "skills",
+      names: { payload },
+    });
+    const publication = await put({ v: 1, state: CID.parse(state) });
+    const roots = await frozenPublicationClosure(store, publication.toString());
+    expect(roots).toContain(payload);
+    const included: string[] = [];
+    const fetcher: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      expect(request.url).toContain("pin-roots=true");
+      const form = await request.formData();
+      const file = form.get("file");
+      if (!(file instanceof Blob)) throw new Error("Missing replica CAR");
+      const car = await CarBlockIterator.fromBytes(
+        new Uint8Array(await file.arrayBuffer()),
+      );
+      for await (const block of car) included.push(block.cid.toString());
+      return new Response(
+        roots
+          .map((root) => JSON.stringify({ Root: { Cid: { "/": root } } }))
+          .join("\n"),
+      );
+    };
+    await pinPublication(
+      store,
+      roots,
+      {
+        repo: "",
+        peerId: "",
+        addresses: [],
+        gateway: "",
+        api: "http://127.0.0.1:5001",
+        auth: "protected-token",
+      },
+      new AbortController().signal,
+      fetcher,
+    );
+    expect(included).toEqual(
+      expect.arrayContaining([publication.toString(), state, payload]),
+    );
+  });
+
+  it("rejects malformed publication requests and confirmations instead of treating them as successful pins", () => {
+    expect(parsePublicationPins({})).toEqual({});
+    expect(() =>
+      parsePublicationPins({
+        publicationPin: { root, epoch: 1, addresses: [], extra: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      parsePublicationPins({
+        publicationPins: { ["A".repeat(43)]: { root, epoch: 0 } },
+      }),
+    ).toThrow();
+    expect(
+      parsePublicationPins({
+        publicationPins: { ["A".repeat(43)]: { root, epoch: 2 } },
+      }),
+    ).toMatchObject({
+      publicationPins: { ["A".repeat(43)]: { root, epoch: 2 } },
+    });
   });
 });

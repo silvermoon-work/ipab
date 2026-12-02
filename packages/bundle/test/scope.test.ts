@@ -6,8 +6,10 @@ import {
   boundedText,
   decodeScopeCertificate,
   issueScopeCertificate,
+  parseScopeWriteReceipt,
   scopeCertificateMessage,
   scopeSigningMessage,
+  signScopeWriteReceipt,
   uniqueId,
   uniqueResourceId,
   valueCid,
@@ -459,6 +461,131 @@ describe("Scope protocol", { tags: ["unit"] }, () => {
       };
       expect(scopeSigningMessage(changed)).not.toBe(original);
     }
+  });
+  it("signs, validates, and submits pre-signed Scope write receipts without requiring the signer on the submitting client", async () => {
+    const owner = await generateKeyPair();
+    const pivot = await generateKeyPair();
+    const service = "https://service.example";
+    const scope = uniqueResourceId();
+    const variableId = uniqueResourceId();
+    const ifCid = await valueCid({ root: "old" });
+    const nextValue = { root: "new" };
+    const nextCid = await valueCid(nextValue);
+    const idempotencyKey = uniqueId();
+    const certificate = await issueScopeCertificate(
+      {
+        v: 1,
+        service,
+        scopeId: scope,
+        subject: pivot.publicRaw,
+        write: [variableId],
+      },
+      await importPrivateKeyPkcs8(owner.privatePkcs8),
+    );
+    const receipt = await signScopeWriteReceipt({
+      service,
+      scopeId: scope,
+      variableId,
+      value: nextValue,
+      ifCid,
+      idempotencyKey,
+      signer: {
+        publicKey: pivot.publicRaw,
+        privateKey: pivot.privatePkcs8,
+        certificate,
+      },
+      timestamp: 1_700_000_000,
+      nonce: "aaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    expect(parseScopeWriteReceipt(receipt)).toEqual(receipt);
+    const pivotClient = new ScopeClient({
+      service,
+      signer: {
+        publicKey: pivot.publicRaw,
+        privateKey: pivot.privatePkcs8,
+        certificate,
+      },
+      now: () => 1_700_000_000,
+      nonce: () => "aaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    expect(
+      await pivotClient.signWriteReceipt(
+        scope,
+        variableId,
+        nextValue,
+        ifCid,
+        idempotencyKey,
+      ),
+    ).toEqual(receipt);
+    await expect(
+      new ScopeClient({ service }).signWriteReceipt(
+        scope,
+        variableId,
+        nextValue,
+        ifCid,
+        idempotencyKey,
+      ),
+    ).rejects.toThrow("signer");
+    let captured: Request | undefined;
+    const submitter = new ScopeClient({
+      service,
+      fetch: (input, init) => {
+        captured = new Request(input, init);
+        return Promise.resolve(
+          Response.json(nextValue, {
+            headers: { etag: `"${nextCid}"` },
+          }),
+        );
+      },
+    });
+    const result = await submitter.writeWithReceipt(scope, variableId, receipt);
+    expect(result).toEqual({ value: nextValue, cid: nextCid });
+    expect(captured!.method).toBe("PUT");
+    expect(new URL(captured!.url).pathname).toBe(`/v1/${scope}/${variableId}`);
+    expect(captured!.headers.get("authorization")).toBe(
+      `Ed25519 ${receipt.signature}`,
+    );
+    expect(captured!.headers.get("x-ipab-subject")).toBe(pivot.publicRaw);
+    expect(captured!.headers.get("x-ipab-timestamp")).toBe("1700000000");
+    expect(captured!.headers.get("x-ipab-nonce")).toBe(
+      "aaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    expect(captured!.headers.get("if-match")).toBe(`"${ifCid}"`);
+    expect(captured!.headers.get("idempotency-key")).toBe(idempotencyKey);
+    expect(
+      decodeScopeCertificate(captured!.headers.get("x-ipab-certificate")!),
+    ).toEqual(certificate);
+    expect(await captured!.text()).toBe(JSON.stringify({ value: nextValue }));
+    for (const invalid of [
+      null,
+      [],
+      { ...receipt, extra: true },
+      { ...receipt, value: undefined },
+      { ...receipt, ifCid: "not-a-cid" },
+      { ...receipt, idempotencyKey: "short" },
+      { ...receipt, subject: "bad" },
+      { ...receipt, timestamp: -1 },
+      { ...receipt, nonce: "short" },
+      { ...receipt, signature: "bad" },
+    ])
+      expect(() => parseScopeWriteReceipt(invalid)).toThrow("receipt");
+    await expect(
+      submitter.writeWithReceipt("bad", variableId, receipt),
+    ).rejects.toThrow("Unique ID");
+    await expect(
+      signScopeWriteReceipt({
+        service,
+        scopeId: "bad",
+        variableId,
+        value: nextValue,
+        ifCid,
+        idempotencyKey,
+        signer: {
+          publicKey: pivot.publicRaw,
+          privateKey: pivot.privatePkcs8,
+        },
+      }),
+    ).rejects.toThrow("Unique ID");
   });
 });
 describe("Scope client wire port", { tags: ["mock"] }, () => {

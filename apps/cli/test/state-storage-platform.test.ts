@@ -293,6 +293,35 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     expect(() => openStateStorage(root)).toThrow("dedicated");
   });
 
+  it("recognizes Swarm daemon and inspection directories without allowing unknown entries or wrong path types", () => {
+    for (const platform of ["linux", "win32"]) {
+      disk.entries.clear();
+      disk.platform = platform;
+      const path = platform === "win32" ? "C:\\fixtures\\state" : root;
+      put(path, true);
+      put(join(path, ".ipab-state-v1"), false);
+      put(join(path, "state.sqlite"), false);
+      for (const name of [
+        "swarm-daemon",
+        "swarm-inspections",
+        "swarm-observations",
+      ])
+        put(join(path, name), true);
+      expect(() => {
+        verifyStateStorage(path);
+      }).not.toThrow();
+      put(join(path, "unrelated"), true);
+      expect(() => {
+        verifyStateStorage(path);
+      }).toThrow("Unexpected entry");
+      disk.entries.delete(join(path, "unrelated"));
+      put(join(path, "swarm-daemon"), false);
+      expect(() => {
+        verifyStateStorage(path);
+      }).toThrow("account-only");
+    }
+  });
+
   it("creates private files, repairs only managed paths and preserves children", () => {
     expect(prepareStateStorage(root)).toBe(db);
     expect(disk.entries.get(db)?.mode).toBe(0o600);

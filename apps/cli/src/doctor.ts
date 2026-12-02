@@ -11,6 +11,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { requireAccountOnlyMany } from "@ipab/bundle/pointer/protected-files";
+import { RESOURCE_ID_PATTERN, ScopeClient } from "@ipab/bundle/pointer/scope";
 import { nodeError } from "./authoring.js";
 import { accountIdentity, protectedPath, secureNew } from "./identity.js";
 import {
@@ -55,7 +56,13 @@ import { readPrivate } from "./swarm-files.js";
 import { KUBO_REPO_VERSION } from "./kubo-release.js";
 
 export type CheckStatus =
-  "ok" | "missing" | "invalid" | "blocked" | "not-checked" | "update-available";
+  | "ok"
+  | "missing"
+  | "invalid"
+  | "blocked"
+  | "not-checked"
+  | "update-available"
+  | "warning";
 export interface DoctorCheck {
   id: string;
   capability: "base" | "swarm";
@@ -75,6 +82,7 @@ export interface DoctorReport {
   }[];
 }
 export interface DoctorOptions extends InstallOptions {
+  fetch?: typeof fetch;
   skillsPort?: SkillsPort;
   fix?: boolean;
   yes?: boolean;
@@ -126,7 +134,8 @@ async function inspectRegistryResources(
     await requireAccountOnlyMany([credentials]);
     for (const name of await readdir(credentials)) {
       const file = join(credentials, name);
-      await protectedPath(file);
+      const publicationLock = /^state-pin-[a-f0-9]{64}$/.test(name);
+      await protectedPath(file, publicationLock);
       await requireAccountOnlyMany([file]);
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       const membership = await inspectLocalMembership(
@@ -217,6 +226,110 @@ function ready(report: DoctorReport): boolean {
     ) && !report.repairs.some((item) => item.status === "failed")
   );
 }
+function publicObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Invalid public declaration.");
+  return value as Record<string, unknown>;
+}
+async function declaredPivot(
+  configUrl: string,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const url = new URL(configUrl);
+  const [, , scopeId, configId] = url.pathname.split("/");
+  const api = new ScopeClient({ service: url.origin, fetch: fetcher });
+  const options = { signal };
+  const config = publicObject(
+    (await api.read(scopeId!, configId!, options)).value,
+  );
+  const scope = await api.send<{ owner: string }>(
+    "GET",
+    scopeId,
+    "",
+    undefined,
+    options,
+  );
+  if (
+    typeof config.owner !== "string" ||
+    config.owner !== scope.owner ||
+    (config.v !== 1 && config.v !== 2) ||
+    !Array.isArray(config.members) ||
+    config.members.length < 1 ||
+    config.members.length > 256
+  )
+    throw new Error("Invalid public member directory.");
+  for (const entry of config.members) {
+    let member = publicObject(entry);
+    if (config.v === 2) {
+      if (
+        typeof member.memberId !== "string" ||
+        !RESOURCE_ID_PATTERN.test(member.memberId) ||
+        typeof member.publicKey !== "string"
+      )
+        throw new Error("Invalid public member binding.");
+      const record = publicObject(
+        (await api.read(scopeId!, member.memberId, options)).value,
+      );
+      if (record.publicKey !== member.publicKey)
+        throw new Error("Public member identity mismatch.");
+      member = record;
+    }
+    if (
+      typeof member.profileId !== "string" ||
+      !RESOURCE_ID_PATTERN.test(member.profileId)
+    )
+      throw new Error("Invalid public profile binding.");
+    const profile = publicObject(
+      (await api.read(scopeId!, member.profileId, options)).value,
+    );
+    if (profile.pivot !== undefined && typeof profile.pivot !== "boolean")
+      throw new Error("Invalid Pivot declaration.");
+    if (profile.pivot === true) return true;
+  }
+  return false;
+}
+async function inspectPivotMembers(
+  swarms: readonly { url: string; name: string }[],
+  options: Pick<DoctorOptions, "fetch" | "signal">,
+): Promise<DoctorCheck[]> {
+  if (!swarms.length) return [];
+  const deadline = AbortSignal.timeout(5_000);
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, deadline])
+    : deadline;
+  const checks: DoctorCheck[] = [];
+  for (const { url, name } of swarms) {
+    try {
+      const pivot = await declaredPivot(url, options.fetch ?? fetch, signal);
+      checks.push(
+        check(
+          `swarm-pivots:${url}`,
+          pivot ? "ok" : "warning",
+          pivot
+            ? `Swarm ${url} has an approved member declaring Pivot mode for durable published-content replication; availability was not checked.`
+            : `Swarm ${url} has no approved Pivot member. Published content may become unavailable when ordinary members are offline.`,
+          false,
+          pivot
+            ? ""
+            : `On an approved member intended to retain published Swarm content, explicitly declare Pivot mode with ipab --swarm ${name} swarm profile --pivot true, then run ipab daemon. Doctor does not enable Pivot mode or start a daemon.`,
+        ),
+      );
+    } catch {
+      options.signal?.throwIfAborted();
+      checks.push(
+        check(
+          `swarm-pivots:${url}`,
+          "not-checked",
+          `Pivot declarations for Swarm ${url} could not be checked; public lookup failed or exceeded the diagnostic budget. This does not mean there are no approved Pivot members or nodes.`,
+          false,
+          "Retry when the public Swarm configuration and member profiles are reachable. No local resources were initialized.",
+        ),
+      );
+    }
+  }
+  return checks;
+}
 async function stateSnapshot(file: string, signal?: AbortSignal) {
   const read = async () => {
     if (
@@ -301,7 +414,7 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
 async function inspect(
   stateDir: string,
   env: NodeJS.ProcessEnv,
-  options: InstallOptions & Pick<DoctorOptions, "skillsPort">,
+  options: InstallOptions & Pick<DoctorOptions, "skillsPort" | "fetch">,
   verificationFact?: KuboArchive,
 ): Promise<{
   report: DoctorReport;
@@ -539,12 +652,11 @@ async function inspect(
       ),
     );
   }
+  let pivotSwarms: { url: string; name: string }[] | undefined;
   try {
-    if (checks[0]?.status === "ok")
-      await inspectRegistryResources(stateDir, account);
+    const urls = new Set<string>(),
+      aliases = new Set<string>();
     if (registry) {
-      const urls = new Set<string>(),
-        aliases = new Set<string>();
       for (const row of registry) {
         if (
           typeof row.cid !== "string" ||
@@ -566,6 +678,15 @@ async function inspect(
         !urls.has(user["swarm.default"])
       )
         throw new Error("Unregistered default.");
+      if (checks[0]?.status === "ok")
+        pivotSwarms = registry.map((row) => ({
+          url: row.cid as string,
+          name: (row.alias ?? row.cid) as string,
+        }));
+    }
+    if (checks[0]?.status === "ok")
+      await inspectRegistryResources(stateDir, account);
+    if (registry) {
       checks.push(
         check(
           "swarm-registry",
@@ -602,6 +723,8 @@ async function inspect(
       ),
     );
   }
+  if (pivotSwarms)
+    checks.push(...(await inspectPivotMembers(pivotSwarms, options)));
   if (!release)
     checks.push(
       check(

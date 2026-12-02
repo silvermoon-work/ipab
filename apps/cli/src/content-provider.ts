@@ -15,6 +15,7 @@ import { publicUrl } from "./config.js";
 export async function contentCar(
   store: IpfsStore,
   roots: readonly string[],
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const blocks = new Map<string, { cid: CID; bytes: Uint8Array }>();
   let total = 0;
@@ -23,7 +24,7 @@ export async function contentCar(
     if (blocks.has(key)) return;
     if (depth > bundleLimits.depth || blocks.size >= bundleLimits.blocks)
       throw new HostError("Publication DAG exceeds limits.");
-    const value = await store.block.get(key);
+    const value = await store.block.get(key, signal ? { signal } : {});
     total += value.length;
     if (total > bundleLimits.bytes)
       throw new HostError("Publication exceeds byte budget.");
@@ -61,6 +62,7 @@ export async function shallowContentCar(
   store: IpfsStore,
   directBlocks: readonly string[],
   recursiveRoots: readonly string[],
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const blocks = new Map<string, { cid: CID; bytes: Uint8Array }>();
   let total = 0;
@@ -70,7 +72,7 @@ export async function shallowContentCar(
     if (existing) return existing.bytes;
     if (blocks.size >= bundleLimits.blocks)
       throw new HostError("Publication DAG exceeds limits.");
-    const value = await store.block.get(key);
+    const value = await store.block.get(key, signal ? { signal } : {});
     total += value.length;
     if (total > bundleLimits.bytes)
       throw new HostError("Publication exceeds byte budget.");
@@ -121,6 +123,7 @@ export async function provideContent(
   fetcher: typeof fetch = fetch,
   authorizationToken?: string,
   retainedRoots: readonly string[] = roots,
+  signal?: AbortSignal,
 ): Promise<void> {
   const url = new URL(publicUrl(endpoint));
   if (
@@ -130,11 +133,11 @@ export async function provideContent(
     throw new HostError(
       "Kubo provider must use HTTPS or account-local loopback HTTP.",
     );
-  const car = await contentCar(store, roots);
+  const car = await contentCar(store, roots, signal);
   const owner = `publication:${roots[0]!}`;
   store.registerOwner(owner, retainedRoots);
-  await store.retain(owner, retainedRoots);
-  await store.confirmRetained(owner, retainedRoots);
+  await store.retain(owner, retainedRoots, signal ? { signal } : {});
+  await store.confirmRetained(owner, retainedRoots, signal ? { signal } : {});
   const data = new FormData();
   data.append("file", new Blob([Uint8Array.from(car)]), "content.car");
   const response = await fetcher(
@@ -146,7 +149,9 @@ export async function provideContent(
         : {}),
       body: data,
       redirect: "error",
-      signal: AbortSignal.timeout(30_000),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+        : AbortSignal.timeout(30_000),
     },
   );
   if (!response.ok || !response.body)
@@ -191,6 +196,7 @@ export async function provideShallowContent(
     fetcher?: typeof fetch;
     authorizationToken?: string;
     owner?: string;
+    signal?: AbortSignal;
   },
 ): Promise<void> {
   const {
@@ -199,6 +205,7 @@ export async function provideShallowContent(
     endpoint,
     fetcher = fetch,
     authorizationToken,
+    signal,
   } = options;
   const retainedDirect = options.retainedDirect ?? directBlocks;
   const retainedRecursive = options.retainedRecursive ?? recursiveRoots;
@@ -210,24 +217,34 @@ export async function provideShallowContent(
     throw new HostError(
       "Kubo provider must use HTTPS or account-local loopback HTTP.",
     );
-  const car = await shallowContentCar(store, directBlocks, recursiveRoots);
+  const car = await shallowContentCar(
+    store,
+    directBlocks,
+    recursiveRoots,
+    signal,
+  );
   const owner =
     options.owner ??
     `publication:${directBlocks[0] ?? recursiveRoots[0] ?? "empty"}`;
+  const retainOptions = signal ? { signal } : {};
   if (retainedDirect.length) {
     store.registerDirectOwner(owner, retainedDirect);
-    await store.retainDirect(owner, retainedDirect);
-    await store.confirmDirectRetained(owner, retainedDirect);
+    await store.retainDirect(owner, retainedDirect, retainOptions);
+    await store.confirmDirectRetained(owner, retainedDirect, retainOptions);
   }
   if (retainedRecursive.length) {
     store.registerOwner(owner, retainedRecursive);
-    await store.retain(owner, retainedRecursive);
-    await store.confirmRetained(owner, retainedRecursive);
+    await store.retain(owner, retainedRecursive, retainOptions);
+    await store.confirmRetained(owner, retainedRecursive, retainOptions);
   }
   const base = url.toString().replace(/\/$/, "");
   const headers = authorizationToken
     ? { authorization: `Bearer ${authorizationToken}` }
     : undefined;
+  const requestSignal = () =>
+    signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+      : AbortSignal.timeout(30_000);
   const data = new FormData();
   data.append("file", new Blob([Uint8Array.from(car)]), "content.car");
   const response = await fetcher(`${base}/api/v0/dag/import?pin-roots=false`, {
@@ -235,7 +252,7 @@ export async function provideShallowContent(
     ...(headers ? { headers } : {}),
     body: data,
     redirect: "error",
-    signal: AbortSignal.timeout(30_000),
+    signal: requestSignal(),
   });
   if (!response.ok || !response.body)
     throw new HostError(
@@ -257,7 +274,7 @@ export async function provideShallowContent(
         method: "POST",
         ...(headers ? { headers } : {}),
         redirect: "error",
-        signal: AbortSignal.timeout(30_000),
+        signal: requestSignal(),
       },
     );
     if (!pinResponse.ok || !pinResponse.body)

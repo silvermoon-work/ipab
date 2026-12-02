@@ -350,8 +350,9 @@ async function rpc(
   command: string,
   signal?: AbortSignal,
   timeout = 5000,
+  fetcher: typeof fetch = fetch,
 ): Promise<Response> {
-  return fetch(`${node.api}/api/v0/${command}`, {
+  return fetcher(`${node.api}/api/v0/${command}`, {
     method: "POST",
     headers: { authorization: `Bearer ${node.auth}` },
     redirect: "error",
@@ -1003,12 +1004,14 @@ export async function pinAdd(
   recursive: boolean,
   signal?: AbortSignal,
   timeout = 120_000,
+  fetcher: typeof fetch = fetch,
 ): Promise<void> {
   const response = await rpc(
     node,
     `pin/add?arg=${encodeURIComponent(cid)}&recursive=${recursive ? "true" : "false"}`,
     signal,
     timeout,
+    fetcher,
   );
   if (!response.ok) {
     const detail = await boundedText(response).catch(() => "");

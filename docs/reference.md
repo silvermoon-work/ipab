@@ -37,9 +37,15 @@ Name 中的空格、`#` 等按路径段编码，段间保留 `/`，不能用
 `ipab search QUERY` 默认仅检索当前 Swarm（显式 `--swarm` 优先，否则使用保存的
 `swarm.default`）；未选择时明确报错。`--all` 显式检索所有已登记 Swarm，
 不能与 `--swarm` 或 `--current` 同用。`--current` 保留为默认范围的显式写法。
-搜索只匹配共享名称，不检索内置模板、Bundle 标题或正文。有效缓存不联网；
-过期或 `--refresh` 刷新只读取必要公开配置与 HEAD，缺失内容才触发私网接入，
-包括 Name pin 同步所需的缺失内容。
+对于 **v7 UnixFS Swarm**，支持 `--prefix PATH`、`--kind all|bundle|dir|file`、
+`--schema CID`、`--limit N`（1..100，默认 20）与 `--offset N`（默认 0），
+按路径及 Bundle 的 `title`/`description` 匹配：活跃 Pivot 且本地索引就绪时直接
+查询本地增量 SQLite 索引，否则通过统一 Pivot Kubo P2P stream
+`/x/ipab-pivot/1.0.0`（`GET /v1/search`）向健康 Pivot 节点查询并自动故障切换；
+无可用 Pivot 时显式报错，
+不静默回退到局部遍历。对于旧 **v2–v6 Swarm**，仍沿用本地投影仅匹配共享名称。
+有效缓存不联网；过期或 `--refresh` 刷新只读取必要公开配置与 HEAD，缺失内容才触发
+私网接入，包括 Name pin 同步所需的缺失内容。
 
 IPAB 以普通 Node 子进程执行 App Bundle，保留应用的 argv 与 stdin/stdout/stderr，
 通过独立 IPC 提供 IPFS 文件流及可写输出 Space。**它不是沙箱**：应用拥有
@@ -1101,10 +1107,19 @@ Pivot 是统一骨干角色，同时提供网络接入／路由与持久 Pin 服
 `ipab --swarm work swarm profile --pivot true` 声明当前成员在选定域的角色，
 `--pivot false`
 撤销声明但不解除已有 pins；未显式配置全局 swarm.pivot 时沿用该声明。
-普通发布等待一个其他 Pivot 完整保存准确候选 State 与已发布内容闭包，再客户端 HEAD
-CAS。
-90 秒未确认失败，其他 Pivot 后台补齐；无 Pivot 时普通发布失败，不降级成本机保存，
-doctor 给出非致命 warning。该约束由新客户端执行，Variable 服务暂不验证回执。
+普通 `swarm approve` 只授予成员 Profile 写证书，不颁发 HEAD 写证书；Owner 通过
+`swarm approve REQUEST_FILE --pivot --yes` 或
+`swarm pivot grant MEMBER_PUBLIC_KEY --yes` 授予 Pivot 签发 HEAD Receipt 的权限
+（撤销需 `swarm exclude` 轮换 epoch）。
+普通发布经私网 libp2p（统一协议 `/x/ipab-pivot/1.0.0`，不暴露公网 HTTP 端口，
+同时提供 `POST /v1/receipt` 与 v7 `GET /v1/search`）向独立授权 Pivot 请求
+`ScopeWriteReceipt`：Pivot 验成员签名（v7 UnixFS 根校验 `configUrl` 并递归
+pin 整棵根树，旧 `dag-cbor` publication 同时校验 `writer` 并持久 Pin 完整闭包）
+后签发 Receipt；客户端凭 Receipt 直接向 Variable Service 提交
+HEAD CAS（Variable Service 保持通用 2 层验证，不感知 Member；`lastWriter` 记录
+Pivot 公钥，旧 `dag-cbor` publication 的 `writer` 字段记录实际提交成员）。
+90 秒未获 Receipt 失败，其他 Pivot 后台补齐；无 Pivot 时普通发布失败，不降级成本机
+保存，doctor 给出非致命 warning。
 Pivot 互相 Peering；Tailscale 的部署与连通性由运营者管理，普通节点不必加入。
 完整确认、保留及升级边界见
 [Pivot 骨干](onboarding.md#pivot-backbone-and-persistent-pins)。

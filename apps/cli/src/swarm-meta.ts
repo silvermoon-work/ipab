@@ -2,11 +2,16 @@ import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { HostError, object } from "./errors.js";
 import { relativePath } from "./space.js";
 import {
+  swarmRootSchema,
   swarmStateSchema,
   previousSwarmStateSchema,
   legacySwarmStateSchema,
 } from "@ipab/bundle/swarm-state";
 export {
+  swarmRootType,
+  swarmRootSchema,
+  parseSwarmRootState,
+  type SwarmRootState,
   swarmStateType,
   swarmStateSchema,
   previousSwarmStateType,
@@ -54,6 +59,9 @@ export function isSwarmStateSchema(cid: string): boolean {
     cid === previousSwarmStateSchema.cid.toString() ||
     cid === legacySwarmStateSchema.cid.toString()
   );
+}
+export function isSwarmRootSchema(cid: string): boolean {
+  return cid === swarmRootSchema.cid.toString();
 }
 export function parseSwarmMeta(value: unknown): SwarmMeta {
   const data = object(value, "Swarm Meta");

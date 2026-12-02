@@ -6,6 +6,7 @@ import type { StoreConfiguration } from "@ipab/ipfs-store";
 import { HostError, object, syntax } from "./host-error.js";
 
 export type ConfigKey =
+  | "daemon.uiPort"
   | "swarm.default"
   | "swarm.listen"
   | "swarm.pivot"
@@ -33,6 +34,7 @@ export interface ConfigItem {
   source: Source;
 }
 export const defaults: Record<ConfigKey, ConfigValue> = {
+  "daemon.uiPort": 0,
   "swarm.default": null,
   "swarm.listen": "lan",
   "swarm.pivot": false,
@@ -48,6 +50,7 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
   "bundle.outputDir": "dist",
 };
 const environments: Partial<Record<ConfigKey, string>> = {
+  "daemon.uiPort": "IPAB_DAEMON_UI_PORT",
   "swarm.listen": "IPAB_SWARM_LISTEN",
   "swarm.pivot": "IPAB_SWARM_PIVOT",
   "swarm.cacheTtl": "IPAB_SWARM_CACHE_TTL",
@@ -130,6 +133,7 @@ export function parseValue(
   text = false,
 ): ConfigValue {
   if (text && typeof value === "string") {
+    if (key === "daemon.uiPort" && value === "default") return defaults[key];
     if (key.startsWith("swarm.") && value === "default")
       return key === "swarm.cacheTtl" ||
         key === "swarm.syncInterval" ||
@@ -149,7 +153,9 @@ export function parseValue(
     if (key === "history.limit" && /^[1-9]\d*$/.test(value))
       value = Number(value);
     if (
-      (key === "swarm.cacheTtl" || key === "swarm.syncInterval") &&
+      (key === "daemon.uiPort" ||
+        key === "swarm.cacheTtl" ||
+        key === "swarm.syncInterval") &&
       typeof value === "string" &&
       /^(0|[1-9]\d*)$/.test(value)
     )
@@ -175,6 +181,18 @@ export function parseValue(
       key === "pointers.apiKey"
         ? "Invalid pointers.apiKey; expected a canonical base64url encoding of 32 bytes."
         : "Invalid pointers.service; expected a canonical HTTPS origin or default.",
+    );
+  }
+  if (key === "daemon.uiPort") {
+    if (
+      typeof value === "number" &&
+      Number.isSafeInteger(value) &&
+      value >= 0 &&
+      value <= 65535
+    )
+      return value;
+    syntax(
+      "daemon.uiPort requires an integer port from 0 to 65535 (0 for automatic).",
     );
   }
   if (key === "swarm.cacheTtl" || key === "swarm.syncInterval") {

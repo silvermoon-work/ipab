@@ -128,6 +128,10 @@ describe("local server", { tags: ["release-e2e"] }, () => {
     const response = await fetch(new URL("frame/index.html", app.url));
     expect(await response.text()).toBe("<main>SSR content</main>");
     expect(response.headers.get("cache-control")).toBe("no-store");
+    const csp = response.headers.get("content-security-policy")!;
+    expect(csp).toContain(`img-src ${new URL(app.url).origin} data: blob:;`);
+    expect(csp).toContain("media-src blob:;");
+    expect(csp).toContain("connect-src 'none';");
     const script = await fetch(new URL("frame/assets/app.js", app.url));
     expect(await script.text()).toContain("export");
     expect(script.headers.get("cache-control")).toContain("immutable");

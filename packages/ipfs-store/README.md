@@ -94,16 +94,20 @@ coordinationDir (default `<dataDir>/retention`) on SQLite-compatible storage. It
 contains reference/operation metadata, never blocks or CARs. Distinct
 registries/external writers are not a distributed ownership service.
 
-`registerOwner`, `retain`, `confirmRetained`, `recoverOwner` and `reconcile`
-coordinate persistent references. `retain` publishes durable intents before
-acquisition/pinning; call `confirmRetained` after committing business
-references. Use `reconcile(owner, () => readPersistedRoots())` to evaluate the
-snapshot inside the participant mutex. Recovery discards abandoned
-intents/imports only when the owner's old executions are stopped; its optional
-`isIdle` predicate and root callback run inside the mutex. Never recover active
-shared owners. Reconciliation verifies all participating roots before releasing
-unreferenced pins. Failures preserve retry metadata; removed-pin counts are not
-disk bytes.
+`registerOwner`, `registerOwnerAsync`, `registerDirectOwner`,
+`registerDirectOwnerAsync`, `retain`, `confirmRetained`, `recoverOwner` and
+`reconcile` coordinate persistent references. Async retention operations queue
+in FIFO order per coordination directory inside the current process before
+acquiring the cross-process `mutex.sqlite` lock; synchronous `registerOwner` /
+`registerDirectOwner` fail immediately when the mutex is busy. `retain`
+publishes durable intents before acquisition/pinning; call `confirmRetained`
+after committing business references. Use
+`reconcile(owner, () => readPersistedRoots())` to evaluate the snapshot inside
+the participant mutex. Recovery discards abandoned intents/imports only when the
+owner's old executions are stopped; its optional `isIdle` predicate and root
+callback run inside the mutex. Never recover active shared owners.
+Reconciliation verifies all participating roots before releasing unreferenced
+pins. Failures preserve retry metadata; removed-pin counts are not disk bytes.
 
 `stageBlock(session, cid, bytes)` records and publishes individual local blocks,
 including CAR parents before children. `finishImport(session, root, owner?)`

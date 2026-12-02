@@ -45,13 +45,19 @@ import { initApp } from "./app-authoring.js";
 import { assembleBundle } from "./assembly.js";
 import { getBundle } from "./get.js";
 import { doctorDevice, doctorText } from "./doctor.js";
-import { ensureDaemon, serveDaemon } from "./daemon.js";
+import {
+  daemonEndpoint,
+  ensureDaemon,
+  openLoopbackUrl,
+  serveDaemon,
+} from "./daemon.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import {
   createSwarm,
   swarmDaemon,
   requestMembership,
   approveMembership,
+  grantPivotAuthority,
   exportRequest,
   removeMember,
   resumeRemoval,
@@ -158,6 +164,7 @@ export const processIO: IO = {
 };
 const commands: Record<string, string> = {
   daemon: "daemon",
+  "daemon ui": "daemon ui [--open]",
   "skills list": "skills list [--refresh | --no-refresh]",
   "skills sync":
     "skills sync [NAMES...] [--agent AGENT]... [--override-existing] [--dry-run] [--yes] [--refresh | --no-refresh]",
@@ -166,7 +173,8 @@ const commands: Record<string, string> = {
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
   "swarm request": "swarm request URL_OR_ALIAS [--pivot] [--output FILE]",
   "swarm export": "swarm export --output FILE",
-  "swarm approve": "swarm approve REQUEST_FILE [--again] --yes",
+  "swarm approve": "swarm approve REQUEST_FILE [--pivot] [--again] --yes",
+  "swarm pivot grant": "swarm pivot grant MEMBER_PUBLIC_KEY --yes",
   "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
   "swarm resume": "swarm resume",
   "swarm profile": "swarm profile [--address MULTIADDR] [--pivot true|false]",
@@ -179,7 +187,8 @@ const commands: Record<string, string> = {
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
   publish: "publish NAME SOURCE [--expect OLD_CID | --snapshot]",
   get: "get REF [--raw] [--refresh | --no-refresh] [-o DIRECTORY]",
-  search: "search QUERY [--all | --current] [--refresh | --no-refresh]",
+  search:
+    "search QUERY [--all | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]",
   "templates render": "templates render TEMPLATE NAME [DIR] [OPTIONS]",
   build: "build [SOURCE] [OPTIONS]",
   "bundle build": "bundle build SOURCE [OPTIONS]",
@@ -233,14 +242,31 @@ const commandHelp: Record<
 > = {
   daemon: {
     summary: "Manage all registered private Swarm nodes in the foreground",
-    examples: ["ipab daemon"],
+    examples: ["ipab daemon", "ipab daemon ui --open"],
     notes: [
       "Manages all registered Swarms independently and does not accept --swarm; ignores the saved default.",
       "Maintains membership and network topology: probes pivot candidates, refreshes approved profiles and retries with cooldown. Diagnostics go to stderr.",
       "Synchronizes the latest HEAD/State and automatically syncs Skills (to universal), Templates and Registry App Bundles for each activated Swarm on startup and every swarm.syncInterval seconds (default 60; IPAB_SWARM_SYNC_INTERVAL). Preserves local edits and other sources.",
+      "Serves a read-only loopback status WebUI on 127.0.0.1 (automatic port by default; configurable via daemon.uiPort / IPAB_DAEMON_UI_PORT). Inspect or open it with `ipab daemon ui [--open]`.",
       "Swarm network operations start one background daemon on demand per state-dir; local commands, doctor and status/members inspections do not. No OS startup service is installed.",
       "Ctrl-C / TERM drains foreground operations and releases the device/state-dir lock; Kubo stays running. An existing background daemon already owns this lock.",
       "Role and relay candidate changes restart only the verified managed Kubo node.",
+    ],
+  },
+  "daemon ui": {
+    summary:
+      "Show or open the running daemon's read-only loopback status WebUI",
+    options: [
+      "--open  Open the 127.0.0.1 status WebUI URL in the default browser.",
+    ],
+    examples: [
+      "ipab daemon ui",
+      "ipab daemon ui --open",
+      "ipab --json daemon ui",
+    ],
+    notes: [
+      "Inspects the protected loopback endpoint for the selected state-dir without starting a daemon.",
+      "The WebUI binds strictly to 127.0.0.1, validates Host/Origin headers against DNS rebinding, and never exposes private keys, swarm.key or Kubo Bearer tokens.",
     ],
   },
   "templates list": {
@@ -417,15 +443,26 @@ const commandHelp: Record<
     summary: "Owner signs a certificate for an exact request",
     options: [
       "--yes  Explicit approval; required outside a TTY.",
+      "--pivot  Also authorize this member to sign HEAD write receipts as a Pivot.",
       "--again  Explicit fresh approval of an old Request; history is advisory.",
     ],
     examples: [
-      "ipab swarm approve request.json --yes",
-      "ipab swarm approve - --yes < request.json",
+      "ipab --swarm work swarm approve request.json --yes",
+      "ipab --swarm work swarm approve request.json --pivot --yes",
+      "ipab --swarm work swarm approve - --yes < request.json",
     ],
     notes: [
       "Use '-' to read Request JSON from stdin (maximum 16 KiB); --yes is required and no confirmation prompt reads stdin.",
-      "Creates a public profile and publishes an Owner-signed X25519/AES-GCM package. Exact-ID certificates have no expiry.",
+      "Ordinary approval grants only the member's profile write access; --pivot also grants current HEAD write authority. Exact-ID certificates have no expiry; revoking Pivot HEAD authority requires swarm exclude.",
+    ],
+  },
+  "swarm pivot grant": {
+    summary: "Owner grants an approved member Pivot HEAD receipt authority",
+    options: ["--yes  Explicit confirmation; required."],
+    examples: ["ipab --swarm work swarm pivot grant MEMBER_PUBLIC_KEY --yes"],
+    notes: [
+      "Re-issues the approved member's ScopeCertificate with current HEAD and profile write access and updates their approval envelope without rotating the epoch.",
+      "Exact-ID certificates are stateless with no expiry; revoking Pivot HEAD authority requires swarm exclude (epoch/HEAD rotation).",
     ],
   },
   "swarm export": {
@@ -547,6 +584,11 @@ const commandHelp: Record<
     options: [
       "--all  Search all registered swarms; conflicts with --current and --swarm.",
       "--current  Explicitly select the default search scope; conflicts with --swarm.",
+      "--prefix PATH  Restrict v7 search results to paths under PATH.",
+      "--kind KIND  Filter v7 search results by kind: all, bundle, dir, or file.",
+      "--schema CID  Filter v7 search results to Bundles with exact schema CID.",
+      "--limit N  Maximum number of results per v7 swarm (1..100, default 20).",
+      "--offset N  Zero-based result offset for v7 pagination (default 0).",
       "--refresh  Refresh HEAD for every swarm in the search scope.",
       "--no-refresh  Override swarm.forceRefresh and use valid cached headers.",
     ],
@@ -986,6 +1028,7 @@ ${footer}`;
         "swarm profile",
         "swarm export",
         "swarm approve",
+        "swarm pivot grant",
         "swarm exclude",
       ].includes(path)
         ? [
@@ -1297,8 +1340,19 @@ export function parse(argv: readonly string[]): Parsed {
       result.help = true;
       return result;
     } else result.path = `${group} ${tokens.shift()!}`;
+    if (result.path === "swarm pivot") {
+      if (!tokens.length || tokens[0] === "-h" || tokens[0] === "--help") {
+        result.help = true;
+        return result;
+      }
+      result.path = `swarm pivot ${tokens.shift()!}`;
+    }
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
+  else if (group === "daemon" && tokens[0] === "ui") {
+    tokens.shift();
+    result.path = "daemon ui";
+  }
   if (result.path === "swarm add")
     syntax(
       "swarm add was removed. Use ipab swarm set ALIAS CONFIG_URL for local naming, then ipab swarm request ALIAS to request membership.",
@@ -1351,10 +1405,14 @@ export function parse(argv: readonly string[]): Parsed {
                 : result.path === "swarm request"
                   ? ["pivot"]
                   : result.path === "swarm approve"
-                    ? ["yes", "again"]
+                    ? ["yes", "again", "pivot"]
                     : ["swarm status", "swarm members"].includes(result.path)
                       ? ["local", "force", "no-force"]
-                      : ["swarm exclude", "swarm set"].includes(result.path)
+                      : [
+                            "swarm exclude",
+                            "swarm set",
+                            "swarm pivot grant",
+                          ].includes(result.path)
                         ? ["yes"]
                         : result.path === "register set"
                           ? ["replace"]
@@ -1364,7 +1422,9 @@ export function parse(argv: readonly string[]): Parsed {
                               ? ["log", "raw", "force", "no-force"]
                               : result.path === "pin"
                                 ? ["force", "no-force"]
-                                : [];
+                                : result.path === "daemon ui"
+                                  ? ["open"]
+                                  : [];
   if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
     result.path === "swarm create"
@@ -1385,23 +1445,25 @@ export function parse(argv: readonly string[]): Parsed {
                   ? ["expect"]
                   : result.path === "get"
                     ? ["output"]
-                    : result.path === "templates render"
-                      ? ["description"]
-                      : result.path === "bundle build" ||
-                          result.path === "build"
-                        ? ["output"]
-                        : result.path === "history list"
-                          ? [
-                              "app",
-                              "status",
-                              "since",
-                              "until",
-                              "limit",
-                              "before",
-                            ]
-                          : result.path === "history remove"
-                            ? ["app", "status", "since", "until"]
-                            : [];
+                    : result.path === "search"
+                      ? ["prefix", "kind", "schema", "limit", "offset"]
+                      : result.path === "templates render"
+                        ? ["description"]
+                        : result.path === "bundle build" ||
+                            result.path === "build"
+                          ? ["output"]
+                          : result.path === "history list"
+                            ? [
+                                "app",
+                                "status",
+                                "since",
+                                "until",
+                                "limit",
+                                "before",
+                              ]
+                            : result.path === "history remove"
+                              ? ["app", "status", "since", "until"]
+                              : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1411,7 +1473,7 @@ export function parse(argv: readonly string[]): Parsed {
       result.positional.push(value);
     } else if (value.startsWith("--") || value === "-o") {
       const option = value === "-o" ? "output" : value.slice(2);
-      if (result.path === "daemon" && option === "swarm")
+      if (result.path.startsWith("daemon") && option === "swarm")
         syntax(
           "daemon manages all registered Swarms and does not accept --swarm.",
         );
@@ -1491,6 +1553,7 @@ export function parse(argv: readonly string[]): Parsed {
     );
   const counts: Record<string, [number, number]> = {
     daemon: [0, 0],
+    "daemon ui": [0, 0],
     doctor: [0, 0],
     "skills list": [0, 0],
     "skills sync": [0, Number.MAX_SAFE_INTEGER],
@@ -1498,6 +1561,7 @@ export function parse(argv: readonly string[]): Parsed {
     "swarm create": [0, 0],
     "swarm request": [1, 1],
     "swarm approve": [1, 1],
+    "swarm pivot grant": [1, 1],
     "swarm export": [0, 0],
     "swarm exclude": [1, 1],
     "swarm resume": [0, 0],
@@ -1691,6 +1755,24 @@ async function performCli(
         process.removeListener("SIGTERM", terminate);
       }
     }
+    if (parsed.path === "daemon ui") {
+      const stateDir = stateLocation(parsed.flags, env).path;
+      const endpoint = await daemonEndpoint(stateDir);
+      if (!endpoint)
+        throw new HostError(
+          "IPAB daemon is not running for this state directory. Start it with `ipab daemon` or run a Swarm network command.",
+        );
+      const opened = Boolean(parsed.options.open);
+      if (opened) openLoopbackUrl(endpoint.url);
+      io.out(
+        parsed.flags.json
+          ? JSON.stringify({ ...endpoint, opened })
+          : opened
+            ? `Opened daemon status UI: ${endpoint.url}`
+            : endpoint.url,
+      );
+      return 0;
+    }
     const builtins = await builtinContent();
     state = new State(
       stateLocation(parsed.flags, env).path,
@@ -1757,8 +1839,12 @@ async function performCli(
         : { pivot: Boolean(value("swarm.pivot")) }),
       ...(parsed.path === "daemon"
         ? {
-            daemonReady: () =>
-              serveDaemon(stateLocation(parsed.flags, env).path),
+            daemonReady: (status, onListen) =>
+              serveDaemon(stateLocation(parsed.flags, env).path, {
+                port: Number(value("daemon.uiPort")),
+                ...(status ? { status } : {}),
+                ...(onListen ? { onListen } : {}),
+              }),
           }
         : {
             ensureDaemon: () =>
@@ -2165,7 +2251,11 @@ async function performCli(
         process.once("SIGINT", interrupt);
         process.once("SIGTERM", interrupt);
         try {
-          await swarmDaemon(swarmContext(), controller.signal, syncDaemonSwarm);
+          await swarmDaemon(
+            swarmContext(),
+            controller.signal,
+            (ctx, url, report) => syncDaemonSwarm(ctx, url, undefined, report),
+          );
         } catch (cause) {
           if (!controller.signal.aborted) throw cause;
         } finally {
@@ -2181,6 +2271,7 @@ async function performCli(
       case "swarm create":
       case "swarm request":
       case "swarm approve":
+      case "swarm pivot grant":
       case "swarm export":
       case "swarm exclude":
       case "swarm resume":
@@ -2288,6 +2379,20 @@ async function performCli(
           emit({ member }, member);
           break;
         }
+        if (parsed.path === "swarm pivot grant") {
+          const url = requireSwarm();
+          if (!parsed.options.yes)
+            syntax(
+              "Granting Pivot HEAD receipt authority requires --yes; revoking it requires swarm exclude.",
+            );
+          const result = await grantPivotAuthority(context, url, first!);
+          store = context.store;
+          emit(
+            result,
+            `Granted Pivot HEAD authority to ${result.member} on ${result.configUrl} (HEAD ${result.headId}). Revoking Pivot HEAD authority requires swarm exclude.`,
+          );
+          break;
+        }
         if (
           ["swarm exclude", "swarm resume", "swarm profile"].includes(
             parsed.path,
@@ -2352,7 +2457,27 @@ async function performCli(
                       ?.alias ?? null,
                 },
               ];
-          const result = await searchNames(context, first!, scope);
+          const searchOptions: Parameters<typeof searchNames>[3] = {};
+          if (typeof parsed.options.prefix === "string")
+            searchOptions.prefix = parsed.options.prefix;
+          if (typeof parsed.options.kind === "string")
+            searchOptions.kind = parsed.options.kind as Exclude<
+              NonNullable<Parameters<typeof searchNames>[3]>["kind"],
+              undefined
+            >;
+          if (typeof parsed.options.schema === "string")
+            searchOptions.schemaCid = parsed.options.schema;
+          if (typeof parsed.options.limit === "string")
+            searchOptions.limit = /^\d+$/.test(parsed.options.limit)
+              ? Number(parsed.options.limit)
+              : Number.NaN;
+          if (typeof parsed.options.offset === "string")
+            searchOptions.offset = /^\d+$/.test(parsed.options.offset)
+              ? Number(parsed.options.offset)
+              : Number.NaN;
+          const result = Object.keys(searchOptions).length
+            ? await searchNames(context, first!, scope, searchOptions)
+            : await searchNames(context, first!, scope);
           emit(result, formatSearchResults(result.matches));
           break;
         }
@@ -2606,7 +2731,7 @@ async function performCli(
             !parsed.options.yes &&
             (!io.tty ||
               !(await io.confirm(
-                `Approve the verified ${request.role} Request from ${request.member} above? ${request.role === "pivot" ? "This grants current HEAD and the member's profile write access" : "This grants the member's profile write access (HEAD writes require a Pivot ScopeWriteReceipt)"}; all reads are public.`,
+                `Approve the verified ${parsed.options.pivot || request.role === "pivot" ? "pivot" : "ordinary"} Request from ${request.member} above? This grants ${parsed.options.pivot || request.role === "pivot" ? "current HEAD and " : ""}the member's profile write access; all reads are public.`,
               )))
           )
             throw new HostError(
@@ -2614,6 +2739,7 @@ async function performCli(
             );
           cid = await approveMembership(context, request, {
             again: Boolean(parsed.options.again),
+            pivot: Boolean(parsed.options.pivot),
           });
         } else {
           const content = await publicationSource(second!, store);

@@ -142,8 +142,11 @@ export function Explorer({
               </dd>
             </dl>
             <p>
-              Names are flat paths. Groups use the longest matching prefix; ties
-              prefer Templates, then Apps registry, then Skills.
+              {snapshot.state.v === 7
+                ? "Names are UnixFS paths under the v7 Swarm root."
+                : "Names are flat paths."}{" "}
+              Groups use the longest matching prefix; ties prefer Templates,
+              then Apps registry, then Skills.
             </p>
             <p>
               Groups describe naming conventions, not validated target types.
@@ -373,15 +376,17 @@ export function Explorer({
                         label="Current State CID"
                         value={current.stateCid}
                       />
-                      <CopyValue
-                        label="Publication CID"
-                        value={current.publicationCid}
-                      />
+                      {current.publicationCid && (
+                        <CopyValue
+                          label="Publication CID"
+                          value={current.publicationCid}
+                        />
+                      )}
                     </dl>
                     <p>
-                      Config and HEAD were read through the public Scope
-                      service; the Publication and State were validated. No
-                      membership credentials were used.
+                      {current.publicationCid
+                        ? "Config and HEAD were read through the public Scope service; the Publication and State were validated. No membership credentials were used."
+                        : "Config and HEAD were read through the public Scope service; the v7 UnixFS root State was validated directly. No membership credentials were used."}
                     </p>
                   </div>
                 ) : (

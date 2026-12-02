@@ -15,6 +15,10 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 > **安全提示：IPAB 不是沙箱。** 应用拥有当前用户的文件系统、网络和环境权限，
 > 只运行你信任的应用。
 
+[Bug desk](bundles/bug-app/README.md) 提供标准 Bug Bundle 类型与可编辑应用：
+复现步骤、预期／实际结果均可携带图片和视频，支持产品、优先级与严重度，
+并提供创建新报告的 Swarm 模板。
+
 ## 安装
 
 ### rc.9 已发布
@@ -158,7 +162,12 @@ daemon 负责全部已登记 Swarm 的三项核心职责：
 3）自动同步全部 Skills（安装到 universal，保留自定义内容、本地编辑和其他来源的
 同名安装，不自动卸载已删除来源）、Templates 与 Registry App
 Bundles 到本地 Store。
-运行状态与诊断作为副产物记录，后台日志在状态目录 `swarm-daemon/daemon.log`。
+运行状态与诊断作为副产物记录，后台日志在状态目录 `swarm-daemon/daemon.log`，
+并同时在 `127.0.0.1` 提供纯只读状态 WebUI（默认动态端口，可通过
+`daemon.uiPort`／`IPAB_DAEMON_UI_PORT` 指定固定端口；校验 `Host`/`Origin`
+防 DNS rebinding，不暴露私钥、`swarm.key` 或 Kubo Bearer token）。
+运行 `ipab daemon ui [--open]` 可查看或打开当前运行中 daemon 的本机状态页
+（不触发后台 daemon 启动）。
 可用 `ipab config set swarm.syncInterval 60` 或 `IPAB_SWARM_SYNC_INTERVAL`
 设置间隔秒数（1–86400），重启 daemon 生效。服务部署仍由运营者明确完成。
 私有网络保留 `swarm.key`，不加入公共 IPFS。可自行部署 Pivot 提供私网
@@ -187,15 +196,19 @@ ipab daemon
 ipab --swarm work swarm members --refresh
 ```
 
-普通发布先取得一个独立 Pivot 对准确候选 State **及其引用的已发布内容闭包**
-的持久保存确认，再由客户端 CAS 更新 HEAD；90 秒未确认不提交，不等待所有 Pivot。
-其他 Pivot 后台补齐副本。没有 Pivot 时 doctor 给出 warning，普通发布则明确失败，
-不自动降级成本机 pin；只有发布设备自身为 Pivot 时需要另一个 Pivot 提供独立副本。
-骨干 Pivot 互相 Peering；建议由运营者通过 Tailscale 提供可达连接，
-普通设备只需连接可达 Pivot，不必全部加入 Tailscale。IPAB 不自动配置 Tailscale。
-已保存的候选及旧闭包不自动清理，需规划磁盘并保持骨干在线。
-首次启用须协调升级 CLI／daemon；HEAD 服务暂不强制校验 Pivot 确认，
-服务端签名授权属于后续工作。详见
+普通发布先经私网 libp2p（`/x/ipab-pivot/1.0.0`）向一个独立且获 Owner 授权的
+Pivot 请求 HEAD 写入 Receipt：Pivot 校验成员身份与 publication 中的 `writer`
+字段、完成完整已发布内容闭包的持久 Pin，再用自己的 HEAD 证书签发 Receipt 返回；
+客户端凭该 Receipt 向 Variable
+Service 提交 CAS 更新（90 秒超时不提交，不等待所有
+Pivot，其余 Pivot 后台补齐）。普通 `swarm approve` 仅授予成员 Profile 写权限，
+不再直接颁发 HEAD 写证书；Owner 通过 `swarm approve --pivot --yes` 或
+`swarm pivot grant MEMBER_PUBLIC_KEY --yes` 显式授权 Pivot（撤销需
+`swarm exclude` 轮换 epoch）。Variable Service 保持完全通用，只验证
+`Owner → Pivot 证书 → Pivot 写入签名` 两层，`lastWriter` 记录 Pivot 公钥，
+实际提交成员记录在 publication 的 `writer` 字段中。没有 Pivot 时 doctor 给出
+warning，普通发布明确失败。骨干 Pivot 互相 Peering，建议由运营者通过 Tailscale
+互联；普通设备无需全部加入 Tailscale。详见
 [Pivot 骨干](docs/onboarding.md#pivot-backbone-and-persistent-pins)。
 当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
 缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份
@@ -580,6 +593,8 @@ ipab --help
   Variable 地址显式检查当前状态。
   快照中的地址不是身份或写权限证明，检查失败不代表已是当前版本。
   具体范围、协议和后续写操作见[需求与设计](docs/swarm-explorer.md)。
+- [Office Opener](bundles/office-opener)：将 Word／Excel／PowerPoint Bundle
+  导出为独立本地副本，用系统默认应用打开；不自动回写或发布编辑结果。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；

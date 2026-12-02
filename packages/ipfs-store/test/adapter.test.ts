@@ -91,6 +91,14 @@ for (const disk of [false, true])
           code: "read_only",
         },
       );
+      await assert.rejects(
+        adapter.registerOwnerAsync("unsupported", [cid.toString()]),
+        { code: "read_only" },
+      );
+      await assert.rejects(
+        adapter.registerDirectOwnerAsync("unsupported", [cid.toString()]),
+        { code: "read_only" },
+      );
       await adapter.close();
       assert.equal(reads, 0);
       assert.equal(writes, 0);

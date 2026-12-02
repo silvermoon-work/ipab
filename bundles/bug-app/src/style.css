@@ -1,0 +1,275 @@
+:root {
+  font-family: "Segoe UI", "Noto Sans", sans-serif;
+  color: #172e4a;
+  background: #f0f5fa;
+  font-size: 16px;
+  line-height: 1.55;
+  --accent: #2056c7;
+  --line: #c4d2e1;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 1.2rem max(1.25rem, calc((100vw - 1120px) / 2));
+  background: #172e4a;
+  color: white;
+}
+.brand {
+  color: white;
+  text-decoration: none;
+  font-size: 1.3rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.brand span {
+  margin-left: 0.8rem;
+  font-size: 0.8rem;
+  font-weight: 400;
+  color: #bbcee8;
+}
+#revision {
+  font-size: 0.85rem;
+  text-align: right;
+}
+main {
+  max-width: 1120px;
+  margin: auto;
+  padding: 2rem 1.5rem;
+}
+.intro {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 2rem;
+  margin-bottom: 1.5rem;
+}
+.context {
+  margin: 0 0 0.4rem;
+  color: #425d7d;
+}
+h1 {
+  margin: 0;
+  font-size: clamp(1.8rem, 3.5vw, 2.8rem);
+  line-height: 1.18;
+  letter-spacing: -0.025em;
+  max-width: 28ch;
+  overflow-wrap: anywhere;
+}
+.hint {
+  flex-shrink: 0;
+  color: #425d7d;
+  font-size: 0.9rem;
+}
+h2 {
+  font-size: 1.15rem;
+  margin: 0 0 1rem;
+}
+#status {
+  background: #e0ebff;
+  border-left: 4px solid var(--accent);
+  padding: 0.8rem 1rem;
+  overflow-wrap: anywhere;
+}
+#status[data-error="true"] {
+  background: #fff0ef;
+  border-color: #ac2434;
+  color: #8d1c2a;
+}
+fieldset {
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.identity {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem 1.5rem;
+  padding: 1.5rem;
+  background: white;
+  border-radius: 12px 12px 0 0;
+}
+.wide {
+  grid-column: 1 / -1;
+}
+label {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+input,
+textarea,
+select,
+button {
+  font: inherit;
+}
+input,
+textarea,
+select {
+  width: 100%;
+  color: #172e4a;
+  background: #fff;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid #8da3bc;
+  border-radius: 4px;
+  min-width: 0;
+}
+textarea {
+  resize: vertical;
+  font-weight: 400;
+  line-height: 1.6;
+}
+button {
+  cursor: pointer;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--accent);
+  color: white;
+  padding: 0.6rem 0.85rem;
+  font-weight: 600;
+}
+button.secondary {
+  background: transparent;
+  color: var(--accent);
+  border-color: #b0c2db;
+  font-size: 0.85rem;
+}
+button.danger {
+  color: #95283a;
+}
+button:hover {
+  filter: brightness(0.92);
+}
+button:disabled,
+fieldset:disabled {
+  cursor: wait;
+  opacity: 0.7;
+}
+:focus-visible {
+  outline: 3px solid #ad5800;
+  outline-offset: 3px;
+}
+.repro {
+  background: white;
+  border-top: 1px solid var(--line);
+  padding: 1.5rem;
+}
+ol {
+  padding-left: 2rem;
+  margin: 0;
+}
+li {
+  padding: 0 0 1.5rem 0.3rem;
+}
+li::marker {
+  color: var(--accent);
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+.comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+}
+.comparison section {
+  padding: 1.5rem;
+  background: #e8f4f3;
+}
+.comparison .actual {
+  background: #fff1ed;
+}
+.expected h2 {
+  color: #155750;
+}
+.actual h2 {
+  color: #963d28;
+}
+.attach {
+  margin: 0.75rem 0;
+  color: #425d7d;
+  font-weight: 400;
+}
+.attach input {
+  font-size: 0.8rem;
+  border-color: var(--line);
+  background: transparent;
+  padding: 0.45rem;
+}
+figure {
+  margin: 1rem 0;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  background: white;
+}
+figure label {
+  margin: 0.6rem 0;
+}
+.media img,
+.media video {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+  background: #e8eef5;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  padding: 1.5rem;
+  background: white;
+  border-radius: 0 0 12px 12px;
+}
+#saved-label {
+  margin-top: 1rem;
+}
+[hidden] {
+  display: none !important;
+}
+footer {
+  color: #425d7d;
+  font-size: 0.85rem;
+  margin-top: 1.5rem;
+  max-width: 85ch;
+}
+footer code {
+  overflow-wrap: anywhere;
+}
+summary {
+  cursor: pointer;
+}
+@media (max-width: 700px) {
+  main {
+    padding: 1.2rem 0.8rem;
+  }
+  header {
+    padding: 0.9rem;
+  }
+  .intro {
+    display: block;
+  }
+  .hint {
+    margin-bottom: 0;
+  }
+  .identity,
+  .comparison {
+    grid-template-columns: 1fr;
+  }
+  .identity,
+  .repro,
+  .comparison section,
+  .actions {
+    padding: 1rem;
+  }
+  .actions button {
+    flex-grow: 1;
+  }
+}

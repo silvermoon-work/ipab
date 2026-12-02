@@ -71,6 +71,8 @@ Check SDK 同样 private；其显式模板的真实测试覆盖 STDIN 输入、�
 提交，以及原始 Check model 根 CID 在 App／Result 中的准确复用。
 Open SDK 与 Open Note App 同样是 private 成员，通过现有 workspace/Turbo 自动进入
 build、typecheck、test、test-ci 和完整覆盖率门禁，不加入 npm 交付清单。
+Office Opener 也是 private Bundle 成员，支持六种准确 Office 类型；
+构建不导入或发布，运行只导出本地副本并调用系统默认应用，不回写编辑结果。
 `@ipab/bundle/open` 独立定义并校验 v1 Descriptor；SDK 显式选择回环 Web／官方 MCP
 Streamable HTTP 服务，stdout 单行发现、stderr 诊断，tab 关闭不结束 MCP。
 标准 App/Editor/Format、隔离 Session、原格式 Checkpoint 和显式 IPC 最终
@@ -82,6 +84,10 @@ Bundle 协议见 [Open App](docs/open-app.md)。声明支持类型从适配器�
 以及真实 App CAR 读取示例 Content Bundle 后的内容 SSR 与关闭行为。
 Check Viewer 的仓库构建使用独立临时 CLI 状态目录，不读取或修改设备已有的
 Store 配置，完成后只清理本次创建的状态目录。
+private [Bug desk](bundles/bug-app/README.md) 提供 Bug v1 类型、可编辑 Web Open
+App、
+内容示例和新建模板，支持随 Bundle 保存图片／视频。构建仅生成 CAR，
+不自动发布或注册；沿用 Open SDK 的不可变 Checkpoint／Finish 协议。
 Bundle／Builder 测试覆盖 Markdown frontmatter、入口字节保留和 Agent Skill
 示例 CAR；CLI 测试覆盖通用 Template
 Bundle 初始化，不从类型 Schema 生成默认数据。
@@ -174,8 +180,9 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
 - 新建成员按交付方式分类，不仅按是否可执行或是否 private 分类：
   - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
     用于显式发布到 Swarm；包括 App、Worker 和其他 Bundle 产物。
-    当前成员为 cf-tools、check-viewer、markdown-reader、open-note、swarm-explorer、
-    variables-worker、weekly-draft-editor。构建不得自动导入设备 Store、发布到 Swarm 或 npm。
+    当前成员为 bug-app、cf-tools、check-viewer、markdown-reader、office-opener、open-note、
+    swarm-explorer、variables-worker、weekly-draft-editor。
+    构建不得自动导入设备 Store、发布到 Swarm 或 npm。
   - `packages/`：可复用代码库、SDK 和开发工具，无论是否 private。
     被 Bundle 引用、使用 esbuild 编译 JS 或名称含 bundle 都不是迁入
     `bundles/` 的条件。

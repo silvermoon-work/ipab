@@ -85,6 +85,10 @@ CLI 默认在生成 CAR 后将其导入当前 Store；--no-import 可关闭，�
 ## 内容 pin 与 Swarm Names
 
 Swarm Names 是唯一可变用户命名权威，`publish NAME SOURCE` 是唯一共享命名动作。
+新建 v7 Swarm 的 HEAD 直接指向 UnixFS 根目录 CID（`dag-pb`，`0x70`，无外层
+DAG-CBOR publication 块），Names 直接作为该目录树下的真实 UnixFS 路径挂载，
+路径读写与删除（自动裁剪空父目录）均为 $O(\text{depth})$ 浅操作；既有 v2–v6
+Swarm（`dag-cbor`，`0x71`）保持原格式兼容，不隐式迁移。
 本机 `pin CID` 固定版本，`pin ipab://SWARM/NAME` 跟随该共享名称；
 `unpin REF` 释放保存的实际 roots 而不重新解析、修改 Name 或自动 GC。
 `pin list/show` 只读记录；只读 `builtin:` Bundle 引用仍随安装包交付。

@@ -29,6 +29,7 @@ describe("private pivot topology", { tags: ["unit"] }, () => {
       Peering: { Peers: [] },
       Routing: { Type: "dhtclient", DelegatedRouters: [] },
       Internal: { Libp2pForceReachability: "private" },
+      Experimental: { Libp2pStreamMounting: true },
       Swarm: {
         RelayClient: { StaticRelays: ["/ip4/8.8.8.8/tcp/4001/p2p/pivot"] },
         RelayService: { Enabled: false },
@@ -41,6 +42,7 @@ describe("private pivot topology", { tags: ["unit"] }, () => {
       Bootstrap: [],
       Routing: { Type: "dhtserver", LoopbackAddressesOnLanDHT: true },
       Internal: { Libp2pForceReachability: "public" },
+      Experimental: { Libp2pStreamMounting: true },
       Swarm: { RelayService: { Enabled: true } },
     });
     expect(topologyConfig(pivot, true, [], true)).toEqual(pivot);

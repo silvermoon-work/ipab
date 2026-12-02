@@ -1,21 +1,15 @@
+import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
-import {
-  parseScopeWriteReceipt,
-  type ScopeWriteReceipt,
-} from "@ipab/bundle/pointer/scope";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { provideContent } from "./content-provider.js";
 import { HostError, object } from "./errors.js";
-import type { KuboNode } from "./kubo.js";
+import { pinAdd, type KuboNode } from "./kubo.js";
 
 export interface PublicationPin {
   root: string;
   epoch: number;
-  receipt?: ScopeWriteReceipt;
 }
-export interface PublicationPinRequest {
-  root: string;
-  epoch: number;
+export interface PublicationPinRequest extends PublicationPin {
   addresses: string[];
 }
 export interface PublicationPins {
@@ -23,7 +17,7 @@ export interface PublicationPins {
   publicationPins?: Record<string, PublicationPin>;
 }
 
-function pin(value: unknown, allowReceipt = false): PublicationPin {
+function pin(value: unknown): PublicationPin {
   const data = object(value, "publication pin");
   if (
     typeof data.root !== "string" ||
@@ -33,15 +27,7 @@ function pin(value: unknown, allowReceipt = false): PublicationPin {
     data.epoch < 1
   )
     throw new HostError("Invalid publication pin.");
-  const receipt =
-    allowReceipt && data.receipt !== undefined
-      ? parseScopeWriteReceipt(data.receipt)
-      : undefined;
-  return {
-    root: data.root,
-    epoch: data.epoch,
-    ...(receipt ? { receipt } : {}),
-  };
+  return { root: data.root, epoch: data.epoch };
 }
 
 export function parsePublicationPins(
@@ -57,10 +43,7 @@ export function parsePublicationPins(
       !request.addresses.every((address) => typeof address === "string")
     )
       throw new HostError("Invalid publication pin request.");
-    result.publicationPin = {
-      ...pin(request),
-      addresses: request.addresses,
-    };
+    result.publicationPin = { ...pin(request), addresses: request.addresses };
   }
   if (value.publicationPins !== undefined) {
     const pins = object(value.publicationPins, "publication pin confirmations");
@@ -71,10 +54,9 @@ export function parsePublicationPins(
         if (!/^[A-Za-z0-9_-]{43}$/.test(key))
           throw new HostError("Invalid publication pin member.");
         const data = object(value, "publication pin confirmation");
-        const keys = Object.keys(data).sort().join();
-        if (keys !== "epoch,root" && keys !== "epoch,receipt,root")
+        if (Object.keys(data).sort().join() !== "epoch,root")
           throw new HostError("Invalid publication pin confirmation.");
-        return [key, pin(data, true)];
+        return [key, pin(data)];
       }),
     );
   }
@@ -89,6 +71,10 @@ export async function pinPublication(
   fetcher: typeof fetch = fetch,
 ): Promise<void> {
   signal.throwIfAborted();
+  if (roots.length === 1 && CID.parse(roots[0]!).code === dagPb.code) {
+    await pinAdd(node, roots[0]!, true, signal, 120_000, fetcher);
+    return;
+  }
   await provideContent(
     store,
     roots,

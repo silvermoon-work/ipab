@@ -28,6 +28,7 @@ import { basename, join, relative, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
 import { encodeSchema, openBundle, type BundleType } from "@ipab/bundle";
+import type { DaemonStatusSnapshot } from "../src/daemon-ui.js";
 import { appSchema } from "../src/app-definition.js";
 import {
   generateKeyPair,
@@ -56,12 +57,14 @@ import {
   sealApprovalV2,
 } from "../src/swarm-envelope.js";
 import { getBundle } from "../src/get.js";
+import { indexV7UnixfsSwarm } from "../src/search-index.js";
 import {
   approveMembership,
+  grantPivotAuthority,
+  handlePivotReceiptRequest,
   artifactType,
   createSwarm,
   swarmDaemon,
-  syncPivotPublications,
   exportRequest,
   frozenPublicationClosure,
   jsonBundle,
@@ -69,6 +72,7 @@ import {
   typedJson,
   pointer,
   publish,
+  unpublish,
   removeMember,
   requestMembership,
   resolveReference,
@@ -76,6 +80,7 @@ import {
   formatNameReference,
   resumeRemoval,
   searchNames,
+  syncPivotReplicationAndIndex,
   swarmHeader,
   sharedSwarmStatus,
   swarmRegistrations,
@@ -101,7 +106,7 @@ import {
   updateSwarm,
   type SwarmContext,
   type Organization,
-  type Profile,
+  type Snapshot,
 } from "../src/swarm.js";
 import {
   networkingBinding,
@@ -112,13 +117,14 @@ import {
 import {
   legacySwarmMetaType,
   swarmMetaType,
-  swarmStateSchema,
+  swarmRootSchema,
   swarmStateType,
   previousSwarmStateType,
   previousSwarmStateSchema,
   legacySwarmStateType,
   legacySwarmStateSchema,
 } from "../src/swarm-meta.js";
+import { resolveUnixfsPath, walkUnixfsNames } from "../src/unixfs-tree.js";
 import { object } from "../src/errors.js";
 import * as templateSources from "../src/template-source.js";
 import * as skillSources from "../src/skill-source.js";
@@ -170,6 +176,10 @@ vi.mock("../src/kubo.js", async () => ({
   startNode: ports.start,
   probePeer: ports.probe,
   nodeConnections: ports.connections,
+  p2pListen: vi.fn(() => Promise.resolve()),
+  p2pClose: vi.fn(() => Promise.resolve()),
+  pinAdd: vi.fn(() => Promise.resolve()),
+  pinRm: vi.fn(() => Promise.resolve()),
   peerProof: (node: KuboNode, message: string) => {
     const record = [...ports.nodes.values()].find(
       (record) => record.node === node,
@@ -185,6 +195,23 @@ vi.mock("../src/content-provider.js", async () => ({
     "../src/content-provider.js",
   )),
   provideContent: ports.provide,
+  provideShallowContent: (
+    store: IpfsStore,
+    options: Parameters<typeof ProviderModule.provideShallowContent>[1],
+  ) =>
+    ports.provide(
+      store,
+      [...new Set([...options.directBlocks, ...options.recursiveRoots])],
+      options.endpoint,
+      options.fetcher,
+      options.authorizationToken,
+      [
+        ...new Set([
+          ...(options.retainedDirect ?? options.directBlocks),
+          ...(options.retainedRecursive ?? options.recursiveRoots),
+        ]),
+      ],
+    ),
 }));
 vi.mock("../src/pins.js", async (importOriginal) => ({
   ...(await importOriginal<typeof pinModule>()),
@@ -223,12 +250,16 @@ vi.mock("../src/state.js", async (importOriginal) => ({
         registrations: readonly Association[];
       }
     >();
+    searchState = new Map<string, StateModule.SearchIndexState>();
+    searchEntries = new Map<string, Map<string, StateModule.SearchIndexRow>>();
     constructor(directory: string) {
       const previous = MockState.stores.get(directory);
       if (previous) {
         this.aliases = previous.aliases;
         this.headers = previous.headers;
         this.projections = previous.projections;
+        this.searchState = previous.searchState;
+        this.searchEntries = previous.searchEntries;
       } else MockState.stores.set(directory, this);
     }
     close() {}
@@ -296,6 +327,87 @@ vi.mock("../src/state.js", async (importOriginal) => ({
         .registrations.filter(
           (item) => schemaCid === undefined || schemaCid === item.schemaCid,
         );
+    }
+    searchIndexState(swarm: string): StateModule.SearchIndexState | null {
+      return this.searchState.get(swarm) ?? null;
+    }
+    applySearchIndexDelta(
+      swarm: string,
+      delta: StateModule.SearchIndexDelta,
+    ): void {
+      const map = delta.fullReset
+        ? new Map<string, StateModule.SearchIndexRow>()
+        : new Map(this.searchEntries.get(swarm) ?? []);
+      if (!delta.fullReset) {
+        for (const prefix of delta.deleteSubtrees) {
+          for (const key of map.keys()) {
+            if (key === prefix || key.startsWith(`${prefix}/`)) map.delete(key);
+          }
+        }
+        for (const prefix of delta.deleteChildrenOnly) {
+          for (const key of map.keys()) {
+            if (key.startsWith(`${prefix}/`)) map.delete(key);
+          }
+        }
+      }
+      for (const entry of delta.upserts) map.set(entry.path, entry);
+      this.searchEntries.set(swarm, map);
+      this.searchState.set(swarm, {
+        headCid: delta.headCid,
+        indexedAt: delta.indexedAt,
+      });
+    }
+    querySearchIndex(
+      swarm: string,
+      params: StateModule.SearchIndexQuery,
+    ): StateModule.SearchIndexQueryResult | null {
+      const st = this.searchState.get(swarm);
+      if (!st) return null;
+      const needle = params.q.toLowerCase();
+      const rows = [...(this.searchEntries.get(swarm)?.values() ?? [])]
+        .filter((row) => {
+          if (
+            params.prefix !== undefined &&
+            row.path !== params.prefix &&
+            !row.path.startsWith(`${params.prefix}/`)
+          )
+            return false;
+          if (params.kind !== "all" && row.kind !== params.kind) return false;
+          if (
+            params.schemaCid !== undefined &&
+            row.schemaCid !== params.schemaCid
+          )
+            return false;
+          return (
+            row.path.toLowerCase().includes(needle) ||
+            (row.title?.toLowerCase().includes(needle) ?? false) ||
+            (row.description?.toLowerCase().includes(needle) ?? false)
+          );
+        })
+        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      const slice = rows.slice(params.offset, params.offset + params.limit);
+      return {
+        headCid: st.headCid,
+        indexedAt: st.indexedAt,
+        total: rows.length,
+        matches: slice.map((row) => ({
+          path: row.path,
+          cid: row.cid,
+          kind: row.kind,
+          ...(row.kind === "bundle" &&
+          row.title !== null &&
+          row.description !== null &&
+          row.schemaCid !== null
+            ? {
+                bundle: {
+                  title: row.title,
+                  description: row.description,
+                  schemaCid: row.schemaCid,
+                },
+              }
+            : {}),
+        })),
+      };
     }
   },
 }));
@@ -547,11 +659,30 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     join(context.stateDir, "swarm-credentials");
   function mockSkillRetention() {
     const registered = vi
-      .spyOn(store, "registerOwner")
-      .mockImplementation(() => {});
+      .spyOn(store, "registerOwnerAsync")
+      .mockResolvedValue();
     vi.spyOn(store, "retain").mockResolvedValue();
     vi.spyOn(store, "confirmRetained").mockResolvedValue();
     return registered;
+  }
+  async function snapshotNames(header: {
+    stateCid: string;
+    snapshot: Snapshot;
+  }): Promise<Record<string, CID>> {
+    if (header.snapshot.stateBundle?.unixfsRoot?.version === 7) {
+      const rootInfo = header.snapshot.stateBundle.unixfsRoot;
+      const walked = await walkUnixfsNames(store, CID.parse(header.stateCid), {
+        skipRootFiles: new Set([
+          ".bundle.yaml",
+          rootInfo.typeFile,
+          rootInfo.entryFile,
+        ]),
+      });
+      return Object.fromEntries(
+        walked.entries.map((entry) => [entry.name, CID.parse(entry.targetCid)]),
+      );
+    }
+    return header.snapshot.names;
   }
   async function saved(context: SwarmContext, name = localName(url)) {
     return JSON.parse(
@@ -679,164 +810,180 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(head.cid).toBe(original);
   });
 
-  it("declares an independent Pivot and waits for its durable publication confirmation before HEAD CAS", async () => {
+  it("scopes ordinary member certificates to profile-only, grants Pivot HEAD authority, and submits HEAD via Pivot-signed receipt", async () => {
     delete owner.confirmPublication;
-    await joined("pivot");
-    await updateProfile(member, url, { pivot: true });
+    await joined();
     const organization = config().value as unknown as Organization;
-    const writer = organization.members[0]!;
-    const storage = organization.members[1]!;
+    const ownerMember = organization.members[0]!;
+    const pivotMember = organization.members[1]!;
+    // Ordinary approval must not grant HEAD write access.
+    const savedMember = await saved(member);
+    const initialCert = (
+      savedMember.secret as { certificate: { body: { write: string[] } } }
+    ).certificate;
+    expect(initialCert.body.write).toEqual([pivotMember.profileId]);
+    await updateProfile(member, url, { pivot: true });
     const pin = vi.spyOn(pivotService, "pinPublication").mockResolvedValue();
-    const previous = variables.get(organization.headId)!.cid;
-    let serving = false;
-    let checked = false;
-    fail = async (request) => {
-      const id = new URL(request.url).pathname.split("/").at(-1);
-      const profile = variables.get(writer.profileId)!
-        .value as unknown as Profile;
-      if (
-        id === storage.profileId &&
-        request.method === "GET" &&
-        profile.publicationPin &&
-        !serving &&
-        !checked
-      ) {
-        serving = true;
-        try {
-          expect(variables.get(organization.headId)!.cid).toBe(previous);
-          await syncPivotPublications(
-            member,
-            url,
-            new AbortController().signal,
-          );
-        } finally {
-          serving = false;
-        }
-      }
-      if (id === organization.headId && request.method === "PUT") {
-        const receipt = variables.get(storage.profileId)!
-          .value as unknown as Profile;
-        expect(receipt.publicationPins?.[writer.publicKey]).toMatchObject({
-          root: profile.publicationPin!.root,
-          epoch: organization.epoch,
-          receipt: {
-            body: {
-              variableId: organization.headId,
-              subject: writer.publicKey,
-              issuer: storage.publicKey,
-            },
-          },
-        });
-        expect(pin).toHaveBeenCalled();
-        checked = true;
-      }
-      return undefined;
-    };
     const payload = await jsonBundle(
       store,
       { contentType: "application/json" },
-      { message: "stored" },
+      { message: "receipt-verified" },
     );
+    // Before Owner grants Pivot authority, Pivot refuses to sign HEAD receipts.
+    owner.requestPivotReceipt = (_pivot, request, signal) =>
+      handlePivotReceiptRequest(member, url, request, signal);
+    await expect(
+      publish(owner, payload, { swarm: url, name: "before-grant" }),
+    ).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+    expect(pin).not.toHaveBeenCalled();
+
+    // Owner explicitly grants Pivot HEAD receipt authority without rotating epoch.
+    const granted = await grantPivotAuthority(
+      owner,
+      url,
+      pivotMember.publicKey,
+    );
+    expect(granted).toEqual({
+      configUrl: url,
+      member: pivotMember.publicKey,
+      headId: organization.headId,
+    });
+    expect((config().value as unknown as Organization).epoch).toBe(
+      organization.epoch,
+    );
+
+    const previous = variables.get(organization.headId)!.cid;
+    let putSubject: string | null = null;
+    let putHasCert = false;
+    fail = (request) => {
+      const id = new URL(request.url).pathname.split("/").at(-1);
+      if (id === organization.headId && request.method === "PUT") {
+        putSubject = request.headers.get("x-ipab-subject");
+        putHasCert = request.headers.has("x-ipab-certificate");
+      }
+      return undefined;
+    };
     await publish(owner, payload, { swarm: url, name: "stored" });
-    expect(checked).toBe(true);
+    expect(pin).toHaveBeenCalledOnce();
+    expect(variables.get(organization.headId)!.cid).not.toBe(previous);
+    expect(putSubject).toBe(pivotMember.publicKey);
+    expect(putHasCert).toBe(true);
+    const latest = await swarmHeader(owner, url, true);
+    expect(latest.snapshot.stateBundle?.unixfsRoot?.version).toBe(7);
     expect(
-      (await swarmMembers(owner, url, true)).members.find(
-        (entry) => entry.publicKey === storage.publicKey,
-      ),
-    ).toMatchObject({ pivot: true });
+      (
+        await resolveReference(
+          owner,
+          formatNameReference(url, "stored"),
+          url,
+          (value) => value,
+        )
+      ).cid,
+    ).toBe(payload);
+    expect(ownerMember.publicKey).toBeTruthy();
   });
 
-  it("does not acknowledge failed State pins and never counts the publisher as its own independent replica", async () => {
+  it("rejects failed pins, spoofed publication writers, and self-only Pivot publishing", async () => {
     delete member.confirmPublication;
-    await joined("pivot");
-    await updateProfile(member, url, { pivot: true });
+    delete owner.confirmPublication;
+    await joined();
     const organization = config().value as unknown as Organization;
-    const writer = organization.members[0]!;
-    const storage = organization.members[1]!;
+    const pivotMember = organization.members[1]!;
+    await updateProfile(member, url, { pivot: true });
+    await grantPivotAuthority(owner, url, pivotMember.publicKey);
     const head = variables.get(organization.headId)!;
     const original = head.cid;
-    const profile = variables.get(writer.profileId)!;
-    profile.value = {
-      ...object(profile.value, "profile"),
-      publicationPin: {
-        root: String(object(head.value, "head").root),
-        epoch: organization.epoch,
-        addresses: [],
-      },
-    };
-    profile.cid = await valueCid(profile.value);
-    vi.spyOn(pivotService, "pinPublication").mockRejectedValue(
+
+    // 1. Pivot fails to pin -> refuses to sign receipt, HEAD stays unchanged.
+    vi.spyOn(pivotService, "pinPublication").mockRejectedValueOnce(
       new Error("disk full"),
     );
-    const diagnostic = vi.fn();
-    member.diagnostic = diagnostic;
-    await expect(
-      syncPivotPublications(member, url, new AbortController().signal),
-    ).rejects.toThrow("disk full");
-    expect(
-      (variables.get(storage.profileId)!.value as unknown as Profile)
-        .publicationPins,
-    ).toBeUndefined();
-    expect(diagnostic).toHaveBeenCalledWith(
-      expect.stringContaining("disk full"),
-    );
+    owner.requestPivotReceipt = (_pivot, request, signal) =>
+      handlePivotReceiptRequest(member, url, request, signal);
     const payload = await jsonBundle(
       store,
       { contentType: "application/json" },
       { message: "unconfirmed" },
     );
     await expect(
-      publish(member, payload, { swarm: url, name: "unconfirmed" }),
+      publish(owner, payload, { swarm: url, name: "unconfirmed" }),
+    ).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+    expect(head.cid).toBe(original);
+
+    // 2. Spoofed writer in publication DAG-CBOR is rejected by Pivot.
+    const stateCid = (await swarmHeader(owner, url, true)).stateCid;
+    const spoofedBytes = dagCbor.encode({
+      v: 1,
+      state: CID.parse(stateCid),
+      writer: pivotMember.publicKey,
+    });
+    const spoofedCid = CID.createV1(
+      dagCbor.code,
+      await sha256.digest(spoofedBytes),
+    );
+    await store.put(spoofedCid, spoofedBytes);
+    const ownerIdentity = ports.identities.get("owner")!;
+    const { signPivotReceiptRequest } = await import("../src/pivot-rpc.js");
+    const spoofedRequest = await signPivotReceiptRequest(
+      {
+        service: "https://scope.example",
+        scopeId: organization.scopeId,
+        headId: organization.headId,
+        epoch: organization.epoch,
+        root: spoofedCid.toString(),
+        ifCid: head.cid,
+        idempotencyKey: uniqueId(),
+        member: ownerIdentity.publicKey,
+        addresses: [],
+      },
+      ownerIdentity.privateKey,
+    );
+    await expect(
+      handlePivotReceiptRequest(
+        member,
+        url,
+        spoofedRequest,
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow("writer does not match");
+
+    // 3. Sole Pivot cannot count itself as an independent replica.
+    await expect(
+      publish(member, payload, { swarm: url, name: "self-only" }),
     ).rejects.toThrow("independent Pivot");
     expect(head.cid).toBe(original);
   });
 
-  it("keeps HEAD unchanged when a Pivot has only an obsolete confirmation and the wait expires", async () => {
+  it("rejects mismatched Pivot receipts before HEAD PUT without mutating HEAD", async () => {
     delete owner.confirmPublication;
-    await joined("pivot");
-    await updateProfile(member, url, { pivot: true });
+    await joined();
     const organization = config().value as unknown as Organization;
-    const writer = organization.members[0]!;
-    const storage = organization.members[1]!;
+    const pivotMember = organization.members[1]!;
+    await updateProfile(member, url, { pivot: true });
+    await grantPivotAuthority(owner, url, pivotMember.publicKey);
     const head = variables.get(organization.headId)!;
     const original = head.cid;
-    let clock = Date.now();
-    vi.spyOn(Date, "now").mockImplementation(() => clock);
-    vi.mocked(delay).mockImplementationOnce(() => {
-      clock += 90_001;
-      return Promise.resolve();
-    });
-    fail = async (request) => {
-      if (
-        request.method === "GET" &&
-        new URL(request.url).pathname.endsWith(storage.profileId)
-      ) {
-        const writerProfile = variables.get(writer.profileId)!
-          .value as unknown as Profile;
-        if (writerProfile.publicationPin) {
-          const resource = variables.get(storage.profileId)!;
-          resource.value = {
-            ...object(resource.value, "profile"),
-            publicationPins: {
-              [writer.publicKey]: {
-                root: writerProfile.publicationPin.root,
-                epoch: organization.epoch + 1,
-              },
-            },
-          };
-          resource.cid = await valueCid(resource.value);
-        }
-      }
-      return undefined;
-    };
+    const { signScopeWriteReceipt } =
+      await import("@ipab/bundle/pointer/scope");
+    const memberIdentity = ports.identities.get("member")!;
+    owner.requestPivotReceipt = (_pivot, request) =>
+      signScopeWriteReceipt({
+        service: request.service,
+        scopeId: request.scopeId,
+        variableId: request.headId,
+        value: { root: String(object(head.value, "head").root) }, // wrong root!
+        ifCid: request.ifCid,
+        idempotencyKey: request.idempotencyKey,
+        signer: memberIdentity,
+      });
     const payload = await jsonBundle(
       store,
       { contentType: "application/json" },
-      { message: "pending" },
+      { message: "mismatched" },
     );
     const attempt = publish(owner, payload, { swarm: url, name: "pending" });
     await expect(attempt).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
-    await expect(attempt).rejects.toThrow("confirmation timed out");
+    await expect(attempt).rejects.toThrow("does not match this publication");
     expect(head.cid).toBe(original);
   });
   it("publishes only pivot snapshots on changes and preserves explicit manual hints", async () => {
@@ -943,9 +1090,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await writeFile(join(managed, "node.json"), "{}");
     const controller = new AbortController();
     const closeReadiness = vi.fn<() => Promise<void>>().mockResolvedValue();
-    owner.daemonReady = vi.fn().mockResolvedValue(closeReadiness);
+    let readStatus: (() => DaemonStatusSnapshot) | undefined;
+    owner.daemonReady = vi.fn<NonNullable<SwarmContext["daemonReady"]>>(
+      (status, onListen) => {
+        readStatus = status;
+        onListen?.({ port: 43210, url: "http://127.0.0.1:43210/" });
+        return Promise.resolve(closeReadiness);
+      },
+    );
+    let liveStatus: DaemonStatusSnapshot | undefined;
     ports.probe.mockResolvedValue(true);
     ports.connections.mockImplementation(() => {
+      liveStatus = readStatus?.();
       controller.abort();
       return Promise.resolve([
         {
@@ -965,6 +1121,19 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     expect(ports.probe).toHaveBeenCalledOnce();
     expect(owner.daemonReady).toHaveBeenCalledOnce();
+    expect(liveStatus).toMatchObject({
+      v: 1,
+      pid: process.pid,
+      uiUrl: "http://127.0.0.1:43210/",
+      swarms: [
+        {
+          url,
+          role: "member",
+          pivots: [{ peerId: pivot.peerId, probe: "success", failures: 0 }],
+        },
+      ],
+    });
+    expect(liveStatus?.logs.length).toBeGreaterThan(0);
     expect(closeReadiness).toHaveBeenCalledOnce();
     expect(resource).toEqual(original);
     const snapshot = JSON.parse(
@@ -1222,7 +1391,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       argv: ["%"],
     });
     const header = await swarmHeader(owner, url, true);
+    const headerNames = await snapshotNames(header);
     const retained = new Map<string, string[]>();
+    const directRetained = new Map<string, string[]>();
     const retain = vi.fn(() => Promise.resolve());
     const confirmRetained = vi.fn(() => Promise.resolve());
     const reconcile = vi.fn((ownerId: string, roots: readonly string[]) => {
@@ -1233,11 +1404,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       supportsRetention: true,
       block: store.block,
       recoverOwner: vi.fn(() => Promise.resolve()),
-      registerOwner: vi.fn((ownerId: string, roots: readonly string[]) => {
-        retained.set(ownerId, [...roots]);
-      }),
       retain,
+      retainDirect: vi.fn((ownerId: string, roots: readonly string[]) => {
+        directRetained.set(ownerId, [...roots]);
+        return Promise.resolve();
+      }),
       confirmRetained,
+      confirmDirectRetained: vi.fn(() => Promise.resolve()),
       reconcile,
     } as unknown as IpfsStore;
     const syncedContext: SwarmContext = { ...owner, store: retainedStore };
@@ -1245,10 +1418,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await syncSwarmTemplates(syncedContext, url, header);
     const templateOwner = `daemon-templates:${createHash("sha256").update(url).digest("hex")}`;
     const templateRoots = retained.get(templateOwner) ?? [];
-    expect(templateRoots).toContain(header.stateCid);
+    expect(directRetained.get(templateOwner)).toContain(header.stateCid);
     for (const selector of ["node", "web-app", "check", "bundle-viewer"]) {
       expect(templateRoots).toContain(
-        header.snapshot.names[`ipab/templates/${selector}`]!.toString(),
+        headerNames[`ipab/templates/${selector}`]!.toString(),
       );
     }
     expect(retain).toHaveBeenCalledWith(templateOwner, templateRoots);
@@ -1256,11 +1429,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
 
     await syncSwarmRegistry(syncedContext, url, header);
     const registryOwner = `daemon-registry:${createHash("sha256").update(url).digest("hex")}`;
-    expect(retained.get(registryOwner)).toEqual([header.stateCid, appCid]);
-    expect(retain).toHaveBeenCalledWith(registryOwner, [
-      header.stateCid,
-      appCid,
-    ]);
+    expect(retained.get(registryOwner)).toEqual([appCid]);
+    expect(directRetained.get(registryOwner)).toContain(header.stateCid);
+    expect(retain).toHaveBeenCalledWith(registryOwner, [appCid]);
 
     await removeSwarmAssociation(owner, url, schemaCid);
     const emptyHeader = await swarmHeader(owner, url, true);
@@ -1280,6 +1451,36 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     };
     await syncSwarmTemplates(syncedContext, url, noMetaHeader);
     await syncSwarmRegistry(syncedContext, url, noMetaHeader);
+  });
+
+  it("serializes concurrent multi-Swarm daemon template, registry, and skill retention on one local store", async () => {
+    const dataDir = join(root, "daemon-shared-store");
+    const header = await swarmHeader(owner, url, true);
+    const baseStore = new IpfsStore({ dataDir });
+    const sessionContexts: SwarmContext[] = [0, 1, 2, 3].map(() => ({
+      ...owner,
+      store: baseStore.withLocalSource(store),
+    }));
+    try {
+      await sessionContexts[0]!.store.prepare(header.stateCid);
+      await Promise.all(
+        sessionContexts.map(async (sessionContext, index) => {
+          const swarmUrl = `${url}?swarm=${index}`;
+          await syncSwarmTemplates(sessionContext, swarmUrl, header);
+          await syncSwarmRegistry(sessionContext, swarmUrl, header);
+          await swarmSkills(sessionContext, url, [], `daemon-skills-${index}`);
+        }),
+      );
+      expect(baseStore.pins().length).toBeGreaterThan(0);
+      expect(baseStore.directPins()).toContain(header.stateCid);
+    } finally {
+      await Promise.allSettled([
+        ...sessionContexts.map((sessionContext) =>
+          sessionContext.store.close(),
+        ),
+        baseStore.close(),
+      ]);
+    }
   });
 
   it("persists jittered Pivot cooldown and continues managing after three failed probes", async () => {
@@ -1970,24 +2171,43 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
   it("seeds a valid root State Bundle and keeps its configuration authoritative across ordinary ipab publication and registry writes", async () => {
     const initial = await swarmHeader(owner, url, true);
+    const initialNames = await snapshotNames(initial);
     const bundle = await openBundle(CID.parse(initial.stateCid), {
+      shallow: true,
       resolveCid: (cid) => store.block.get(cid.toString()),
     });
-    expect(bundle.schemaKey).toBe(swarmStateSchema.cid.toString());
+    expect(bundle.schemaKey).toBe(swarmRootSchema.cid.toString());
     expect(
-      await typedJson(store, initial.stateCid, swarmStateType),
+      JSON.parse(
+        new TextDecoder().decode(
+          Buffer.concat(
+            await (async () => {
+              const chunks: Uint8Array[] = [];
+              const reader = (
+                await bundle.readFile(bundle.manifest.entry)
+              ).getReader();
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                chunks.push(value);
+              }
+              return chunks;
+            })(),
+          ),
+        ),
+      ),
     ).toMatchObject({
-      v: 6,
+      v: 7,
       configUrl: url,
     });
-    expect(initial.snapshot.names.ipab).toBeUndefined();
+    expect(initialNames.ipab).toBeUndefined();
     expect(await swarmMeta(owner, initial)).toEqual({
       templatePath: "ipab/templates",
       registryPath: "ipab/registry",
       skillPath: "ipab/skills",
     });
     const seeded = ["node", "web-app", "check", "bundle-viewer"].map((name) =>
-      initial.snapshot.names[`ipab/templates/${name}`]!.toString(),
+      initialNames[`ipab/templates/${name}`]!.toString(),
     );
     const closure = await frozenPublicationClosure(store, initial.head.root);
     expect(closure).toEqual(expect.arrayContaining(seeded));
@@ -1995,9 +2215,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(vi.mocked(pinModule.pinCid).mock.lastCall?.[3]).toEqual(
       expect.arrayContaining([initial.stateCid, ...seeded]),
     );
-    expect(closure).toContain(
-      initial.snapshot.names["ipab/skills/ipab"]!.toString(),
-    );
+    expect(closure).toContain(initialNames["ipab/skills/ipab"]!.toString());
     expect(await resolveTemplateSelector(owner, "node", url)).toBe(seeded[0]);
     const metaCid = await jsonBundle(store, swarmMetaType, {
       templatePath: "custom/templates",
@@ -2026,7 +2244,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(
       await publish(owner, metaCid, {
         swarm: url,
-        name: "ipab",
+        name: "notes/custom-meta",
       }),
     ).toBe(metaCid);
     expect(await resolveTemplateSelector(owner, "node", url)).toBe(seeded[0]);
@@ -2036,13 +2254,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       argv: ["%"],
     });
     const next = await swarmHeader(owner, url, true);
+    const nextNames = await snapshotNames(next);
     expect(next.snapshot.stateBundle?.configUrl).toBe(url);
-    expect(next.snapshot.names.ipab!.toString()).toBe(metaCid);
-    expect(next.snapshot.names["ipab/templates/node"]!.toString()).toBe(
-      seeded[0],
-    );
+    expect(nextNames["notes/custom-meta"]!.toString()).toBe(metaCid);
+    expect(nextNames["ipab/templates/node"]!.toString()).toBe(seeded[0]);
     expect(next.snapshot.registrations).toBeUndefined();
-    expect(ports.provide.mock.lastCall?.[1]).toEqual([next.head.root, metaCid]);
+    expect(ports.provide.mock.lastCall?.[1]).toEqual(
+      expect.arrayContaining([next.head.root, metaCid]),
+    );
     expect(await swarmMeta(owner, next)).toEqual(
       initial.snapshot.stateBundle!.meta,
     );
@@ -2056,8 +2275,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     "writes a current-only Publication when %s follows a legacy HEAD with unavailable history",
     async (operation) => {
       const initial = await swarmHeader(owner, url, true);
-      const template =
-        initial.snapshot.names["ipab/templates/node"]!.toString();
+      const template = (await snapshotNames(initial))[
+        "ipab/templates/node"
+      ]!.toString();
       const removable = await setSwarmTemplate(
         owner,
         url,
@@ -2065,7 +2285,15 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         template,
       );
       const before = await swarmHeader(owner, url, true);
-      await changeState(before.snapshot);
+      await changeState({
+        v: 2,
+        names: await snapshotNames(before),
+        stateBundle: {
+          cid: before.stateCid,
+          meta: before.snapshot.stateBundle!.meta,
+          configUrl: url,
+        },
+      });
       const legacy = await swarmHeader(owner, url, true);
       expect(
         dagCbor
@@ -2111,6 +2339,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         expect(dagCbor.decode(await read(latest.head.root))).toEqual({
           v: 1,
           state: CID.parse(latest.stateCid),
+          writer: ports.identities.get("owner")!.publicKey,
         });
         expect(latest.snapshot.stateBundle?.configUrl).toBe(url);
         expect(latest.snapshot.names["ipab/templates/node"]!.toString()).toBe(
@@ -2283,7 +2512,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
   it("manages nested templates with Artifact targets, exact conflicts and Name-only removal", async () => {
     const initial = await swarmHeader(owner, url, true);
-    const content = initial.snapshot.names["ipab/templates/node"]!.toString();
+    const content = (await snapshotNames(initial))[
+      "ipab/templates/node"
+    ]!.toString();
     const item = await setSwarmTemplate(owner, url, "team/node", content);
     expect(item).toMatchObject({
       swarm: url,
@@ -2533,7 +2764,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
           : removeSwarmTemplate(owner, url, "node", original.targetCid),
       ).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED" });
       expect(
-        (await swarmHeader(owner, url, true)).snapshot.names[
+        (await snapshotNames(await swarmHeader(owner, url, true)))[
           original.name
         ]!.toString(),
       ).toBe(original.targetCid);
@@ -2572,10 +2803,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect(
         (
           await openBundle(CID.parse(header.stateCid), {
+            shallow: true,
             resolveCid: (cid) => store.block.get(cid.toString()),
           })
         ).schemaKey,
-      ).toBe(swarmStateSchema.cid.toString());
+      ).toBe(swarmRootSchema.cid.toString());
       expect(header.snapshot.stateBundle?.meta.skillPath).toBe("ipab/skills");
     },
   );
@@ -2654,8 +2886,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it("preserves the older exact v5 root on every ordinary write and rejects Skills without a root-config migration bypass", async () => {
     mockSkillRetention();
     const initial = await swarmHeader(owner, url, true);
+    const initialNames = await snapshotNames(initial);
     await changeState({
-      ...initial.snapshot,
+      v: 2,
+      names: initialNames,
       stateBundle: {
         cid: initial.stateCid,
         meta: {
@@ -2687,7 +2921,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
       "Publishing a user Name ipab never overrides",
     );
-    const node = initial.snapshot.names["ipab/templates/node"]!.toString();
+    const node = initialNames["ipab/templates/node"]!.toString();
     const template = await setSwarmTemplate(owner, url, "compat/node", node);
     await removeSwarmTemplate(owner, url, "compat/node", template.targetCid);
     const type = (
@@ -2709,7 +2943,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect.arrayContaining([
         legacy.stateCid,
         node,
-        initial.snapshot.names["ipab/skills/ipab"]!.toString(),
+        initialNames["ipab/skills/ipab"]!.toString(),
       ]),
     );
     await publish(owner, legacy.stateCid, { swarm: url, name: "states/old" });
@@ -2733,7 +2967,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it("discovers exact Skill payloads and frontmatter identities from one selected verified snapshot", async () => {
     const registered = mockSkillRetention();
     const header = await swarmHeader(owner, url, true);
-    const cid = header.snapshot.names["ipab/skills/ipab"]!.toString();
+    const cid = (await snapshotNames(header))["ipab/skills/ipab"]!.toString();
     expect(await swarmSkills(owner, url, [], "test-skills")).toEqual([
       { name: "ipab/skills/ipab", cid, identity: "ipab" },
     ]);
@@ -2761,7 +2995,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it("keeps the legacy exact Meta working for templates and registry but requires an explicit typed skills migration", async () => {
     mockSkillRetention();
     const header = await swarmHeader(owner, url, true);
-    await changeState({ v: 2, names: header.snapshot.names });
+    const seededNames = await snapshotNames(header);
+    await changeState({ v: 2, names: seededNames });
     const legacy = await jsonBundle(store, legacySwarmMetaType, {
       templatePath: "ipab/templates",
       registryPath: "ipab/registry",
@@ -2771,7 +3006,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       name: "ipab",
     });
     expect(await resolveTemplateSelector(owner, "node", url)).toBe(
-      header.snapshot.names["ipab/templates/node"]!.toString(),
+      seededNames["ipab/templates/node"]!.toString(),
     );
     expect(await swarmRegistrations(owner, url)).toEqual([]);
     await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
@@ -2788,7 +3023,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       expect: legacy,
     });
     expect(await swarmSkills(owner, url, [], "test-skills")).toEqual([]);
-    const cid = header.snapshot.names["ipab/skills/ipab"]!.toString();
+    const cid = seededNames["ipab/skills/ipab"]!.toString();
     const artifact = await publish(owner, cid, {
       swarm: url,
       name: "custom/skills/ipab",
@@ -2804,14 +3039,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it("rejects duplicate install names, non-Skill types and a non-root SKILL.md without invoking any downloaded content", async () => {
     mockSkillRetention();
     const header = await swarmHeader(owner, url, true);
-    const cid = header.snapshot.names["ipab/skills/ipab"]!.toString();
+    const cid = (await snapshotNames(header))["ipab/skills/ipab"]!.toString();
     await publish(owner, cid, { swarm: url, name: "ipab/skills/alias" });
     await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
       "Duplicate Skill",
     );
-    const duplicate = (await swarmHeader(owner, url, true)).snapshot.names[
-      "ipab/skills/alias"
-    ]!.toString();
+    const duplicate = (
+      await snapshotNames(await swarmHeader(owner, url, true))
+    )["ipab/skills/alias"]!.toString();
     const wrong = await jsonBundle(
       store,
       { contentType: "application/json" },
@@ -2854,7 +3089,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     } finally {
       await encoded.close();
     }
-    const occupied = (await swarmHeader(owner, url, true)).snapshot.names[
+    const occupied = (await snapshotNames(await swarmHeader(owner, url, true)))[
       "ipab/skills/alias"
     ]!.toString();
     await publish(owner, markdown, {
@@ -2930,11 +3165,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     expect(await setSwarmAssociation(owner, url, value)).toEqual(value);
     const header = await swarmHeader(owner, url, true);
-    expect(header.snapshot.names["notes/shared"]?.toString()).toBe(named);
+    const headerNames = await snapshotNames(header);
+    expect(headerNames["notes/shared"]?.toString()).toBe(named);
     expect(header.snapshot.stateBundle?.configUrl).toBe(url);
-    expect(
-      header.snapshot.names[`ipab/registry/${schemaCid}`]?.toString(),
-    ).toBe(appCid);
+    expect(headerNames[`ipab/registry/${schemaCid}`]?.toString()).toBe(appCid);
     expect(await swarmAssociation(member, url, schemaCid)).toEqual(value);
     expect(await swarmRegistrations(member, url)).toEqual([value]);
     expect(await frozenPublicationClosure(store, header.head.root)).toEqual(
@@ -2981,7 +3215,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       removeSwarmAssociation(member, url, schemaCid),
     ).rejects.toThrow("No association");
     const final = await swarmHeader(owner, url, true);
-    expect(final.snapshot.names["notes/shared"]?.toString()).toBe(named);
+    expect((await snapshotNames(final))["notes/shared"]?.toString()).toBe(
+      named,
+    );
     const finalClosure = await frozenPublicationClosure(store, final.head.root);
     expect(finalClosure).not.toContain(appCid);
     expect(finalClosure).not.toContain(source);
@@ -3036,9 +3272,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   it("uses coherent cached Meta and Names until forced refresh, and rejects legacy registries explicitly without dropping argv", async () => {
     await joined();
     const warm = await swarmHeader(member, url);
-    const original = warm.snapshot.names["ipab/templates/node"]!.toString();
-    const replacement =
-      warm.snapshot.names["ipab/templates/web-app"]!.toString();
+    const warmNames = await snapshotNames(warm);
+    const original = warmNames["ipab/templates/node"]!.toString();
+    const replacement = warmNames["ipab/templates/web-app"]!.toString();
     await publish(owner, replacement, {
       swarm: url,
       name: "custom/node",
@@ -3046,7 +3282,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     const before = await swarmHeader(owner, url, true);
     await changeState({
-      ...before.snapshot,
+      v: 2,
+      names: await snapshotNames(before),
       stateBundle: {
         cid: before.stateCid,
         meta: { templatePath: "custom", registryPath: "custom-registry" },
@@ -3115,8 +3352,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       let seed = object(record.seed, "seed");
       if (olderRoot) {
         const current = await swarmHeader(owner, url, true);
+        const currentNames = await snapshotNames(current);
         const names = Object.fromEntries(
-          Object.entries(current.snapshot.names)
+          Object.entries(currentNames)
             .filter(([name]) => name.startsWith("ipab/templates/"))
             .map(([name, cid]) => [
               name.replace("ipab/templates/", "ipab/template/"),
@@ -3166,10 +3404,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         expect((await (await pointer(owner, resumed)).read()).root).toBe(
           seed.root,
         );
-        expect(
-          Object.keys((await swarmHeader(owner, resumed, true)).snapshot.names),
-        ).toHaveLength(olderRoot ? 4 : 5);
         const restored = await swarmHeader(owner, resumed, true);
+        const restoredNames = await snapshotNames(restored);
+        expect(Object.keys(restoredNames)).toHaveLength(olderRoot ? 4 : 5);
         expect(restored.snapshot.stateBundle!.cid).toBe(restored.stateCid);
         expect(await swarmMeta(owner, restored)).toEqual({
           templatePath: olderRoot ? "ipab/template" : "ipab/templates",
@@ -3177,7 +3414,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
           ...(olderRoot ? {} : { skillPath: "ipab/skills" }),
         });
         expect(await resolveTemplateSelector(owner, "node", resumed)).toBe(
-          restored.snapshot.names[
+          restoredNames[
             olderRoot ? "ipab/template/node" : "ipab/templates/node"
           ]!.toString(),
         );
@@ -3332,7 +3569,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     ports.start.mockClear();
     const header = await sharedSwarmStatus(owner, url);
     expect(header.config.name).toBe("Organization");
-    expect(Object.keys(header.snapshot.names).sort()).toEqual([
+    expect(Object.keys(await snapshotNames(header)).sort()).toEqual([
       "ipab/skills/ipab",
       "ipab/templates/bundle-viewer",
       "ipab/templates/check",
@@ -4799,9 +5036,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     );
     await publish(owner, content, { swarm: url, name, snapshot: true });
     owner.state!.registerSwarm(url, "Work");
-    const { matches } = await searchNames(owner, "Hello", [
-      { cid: url, alias: "Work" },
-    ]);
+    const pivotOwner = { ...owner, pivot: true };
+    await syncPivotReplicationAndIndex(
+      pivotOwner,
+      url,
+      await swarmHeader(pivotOwner, url, true),
+    );
+    const { matches } = await searchNames(
+      pivotOwner,
+      "Hello",
+      [{ cid: url, alias: "Work" }],
+      { kind: "bundle" },
+    );
     const path = "notes/Hello%20%231";
     expect(matches.map((item) => item.reference)).toEqual([
       `ipab://${encodeURIComponent(url)}/${path}`,
@@ -4837,7 +5083,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(
       resolveReference(owner, "ipab:///", undefined, (value) => value),
     ).rejects.toThrow("Select");
-    expect(initial.stateCid).not.toBe(initial.head.root);
+    expect(initial.stateCid).toBe(initial.head.root);
     const content = await jsonBundle(
       store,
       { contentType: "application/json" },
@@ -4846,7 +5092,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(
       publish(owner, content, { swarm: url, name: "" }),
     ).rejects.toThrow();
-    await publish(owner, content, { swarm: url, name: "ipab", snapshot: true });
+    await publish(owner, content, {
+      swarm: url,
+      name: "notes/root-check",
+      snapshot: true,
+    });
     const next = await swarmHeader(owner, url, true);
     expect(next.stateCid).not.toBe(initial.stateCid);
     expect(
@@ -4859,7 +5109,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         "local-first",
       ),
     ).toEqual({ cid: next.stateCid, targetCid: next.stateCid });
-    expect(Object.hasOwn(next.snapshot.names, "")).toBe(false);
+    expect(Object.hasOwn(await snapshotNames(next), "")).toBe(false);
   });
   it("reuses valid caches, refreshes a missing Name once, and diagnoses malformed HEAD/State reads", async () => {
     const first = await swarmHeader(owner, url),
@@ -4877,6 +5127,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
   it("bootstraps legacy verified headers from the Publication State CID without refreshing or re-encoding State", async () => {
     const first = await swarmHeader(owner, url, true);
+    await syncPivotReplicationAndIndex({ ...owner, pivot: true }, url, first);
     const binding = first.projection!;
     const cached = owner.state!.swarmHeader(binding.account, url) as Record<
       string,
@@ -4885,7 +5136,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     delete cached.stateCid;
     owner.state!.saveSwarmHeader(binding.account, url, cached);
     const fetcher = vi.fn(owner.fetch);
-    const reader = { ...freshContext(owner), fetch: fetcher };
+    const reader = { ...freshContext(owner), fetch: fetcher, pivot: true };
     const project = vi.spyOn(owner.state!, "projectSwarm");
     const result = await searchNames(reader, "absent", [
       { cid: url, alias: "work" },
@@ -4956,9 +5207,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     }
   });
   it("uses only the bound local account for warm search and refreshes expired or forced searches without profiles or node activation", async () => {
-    await swarmHeader(owner, url, true);
+    const initial = await swarmHeader(owner, url, true);
+    await syncPivotReplicationAndIndex({ ...owner, pivot: true }, url, initial);
     const query = [{ cid: url, alias: "work" }];
-    const warm = freshContext(owner);
+    const warm = { ...freshContext(owner), pivot: true };
     const fetcher = vi.fn(owner.fetch);
     warm.fetch = fetcher;
     ports.start.mockClear();
@@ -4975,16 +5227,22 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ),
     ).rejects.toThrow("HOME identity");
     expect(fetcher).not.toHaveBeenCalled();
+    const uncachedState = new State(join(root, "uncached-search"));
+    await syncPivotReplicationAndIndex(
+      { ...owner, state: uncachedState, pivot: true },
+      url,
+      initial,
+    );
     for (const options of [
       { cacheTtl: 0 },
       { forceRefresh: true },
-      { state: new State(join(root, "uncached-search")) },
+      { state: uncachedState },
     ]) {
       ports.start.mockClear();
       expect(
         (
           await searchNames(
-            { ...freshContext(owner), ...options, fetch: fetcher },
+            { ...freshContext(owner), ...options, fetch: fetcher, pivot: true },
             "absent",
             query,
           )
@@ -5021,8 +5279,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
   it("activates private search content only after a missing block and propagates other content errors", async () => {
     const header = await swarmHeader(owner, url, true);
+    await syncPivotReplicationAndIndex({ ...owner, pivot: true }, url, header);
     const bytes = await store.block.get(header.head.root);
-    const reader = freshContext(owner);
+    const reader = { ...freshContext(owner), pivot: true };
     reader.forceRefresh = true;
     const query = [{ cid: url, alias: "work" }];
     const mount = vi.spyOn(store, "withLocalSource");
@@ -5045,7 +5304,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       new ContentError("capacity_exceeded", "oversized State"),
       new Error("corrupt State"),
     ]) {
-      const invalid = { ...freshContext(owner), forceRefresh: true };
+      const invalid = {
+        ...freshContext(owner),
+        forceRefresh: true,
+        pivot: true,
+      };
       ports.start.mockClear();
       vi.mocked(store.block.get).mockRejectedValueOnce(failure);
       await expect(searchNames(invalid, "absent", query)).rejects.toBe(failure);
@@ -5530,6 +5793,139 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         }
       }),
   );
+  it("supports v7 UnixFS root shallow publish with offline siblings, unpublish with parent pruning, and nested Bundle search", async () => {
+    const initial = await swarmHeader(owner, url, true);
+    expect(CID.parse(initial.head.root).code).toBe(0x70);
+    expect(initial.stateCid).toBe(initial.head.root);
+
+    const doc = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { topic: "v7-design" },
+    );
+    const artifact = await publish(owner, doc, {
+      swarm: url,
+      name: "docs/specs/v7",
+    });
+
+    // Non-Pivot search fails explicitly when no Pivot search service is available (no silent partial fallback)
+    await expect(
+      searchNames(owner, "specs/v7", [{ cid: url, alias: "work" }]),
+    ).rejects.toThrow("No Pivot search service is available");
+
+    // Self-Pivot search finds the published path after Pivot indexing
+    const pivotOwner = { ...owner, pivot: true };
+    const afterPub = await swarmHeader(pivotOwner, url, true);
+    await syncPivotReplicationAndIndex(pivotOwner, url, afterPub);
+    const found = await searchNames(
+      pivotOwner,
+      "specs/v7",
+      [{ cid: url, alias: "work" }],
+      { kind: "bundle" },
+    );
+    expect(found.matches).toEqual([
+      expect.objectContaining({
+        name: "docs/specs/v7",
+        targetCid: artifact,
+        kind: "bundle",
+      }),
+    ]);
+
+    // Simulate an offline sibling subtree: block reads for ipab/templates/web-app fail
+    const webAppCid = (await resolveUnixfsPath(
+      store,
+      CID.parse(afterPub.stateCid),
+      "ipab/templates/web-app",
+    ))!.toString();
+    const origGet = store.block.get.bind(store.block);
+    const spy = vi.spyOn(store.block, "get").mockImplementation((cid, opts) => {
+      if (cid === webAppCid)
+        return Promise.reject(new ContentError("missing_block", "offline"));
+      return origGet(cid, opts);
+    });
+    try {
+      // Shallow publish succeeds without fetching the offline sibling
+      const doc2 = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { topic: "v7-other" },
+      );
+      const artifact2 = await publish(owner, doc2, {
+        swarm: url,
+        name: "notes/deep/leaf",
+      });
+      expect(
+        (
+          await resolveReference(
+            owner,
+            formatNameReference(url, "notes/deep/leaf"),
+            undefined,
+            (v) => v,
+          )
+        ).cid,
+      ).toBe(doc2);
+
+      // Incremental Pivot indexing skips the unchanged offline sibling subtree and indexes the new path!
+      const afterSecondPub = await swarmHeader(pivotOwner, url, true);
+      const indexResult = await indexV7UnixfsSwarm(
+        pivotOwner.state!,
+        store,
+        url,
+        afterSecondPub.stateCid,
+        {
+          skipRootFiles: new Set([
+            ".bundle.yaml",
+            ".bundle-type.yaml",
+            "entry.json",
+          ]),
+        },
+      );
+      expect(indexResult.skippedSubtrees).toBeGreaterThan(0);
+      const indexedSearch = await searchNames(
+        pivotOwner,
+        "deep/leaf",
+        [{ cid: url, alias: "work" }],
+        { kind: "bundle" },
+      );
+      expect(indexedSearch.matches).toEqual([
+        expect.objectContaining({
+          name: "notes/deep/leaf",
+          targetCid: artifact2,
+        }),
+      ]);
+
+      // Unpublish removes the leaf and prunes empty intermediate directories (notes/deep and notes)
+      const removed = await unpublish(owner, {
+        swarm: url,
+        name: "notes/deep/leaf",
+        expect: artifact2,
+      });
+      expect(removed).toEqual({
+        name: "notes/deep/leaf",
+        targetCid: artifact2,
+      });
+      const afterDelete = await swarmHeader(owner, url, true);
+      expect(
+        await resolveUnixfsPath(
+          store,
+          CID.parse(afterDelete.stateCid),
+          "notes",
+        ),
+      ).toBeUndefined();
+      // Sibling path docs/specs/v7 remains intact
+      expect(
+        (
+          await resolveUnixfsPath(
+            store,
+            CID.parse(afterDelete.stateCid),
+            "docs/specs/v7",
+          )
+        )?.toString(),
+      ).toBe(artifact);
+    } finally {
+      spy.mockRestore();
+    }
+  });
   describe("publication pin retention", { tags: ["release-e2e"] }, () => {
     let device: SwarmContext;
     let target: string;
@@ -5577,6 +5973,10 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
                 )
                 .join("\n"),
             );
+          }
+          if (url.includes("/api/v0/pin/add")) {
+            const arg = new URL(url).searchParams.get("arg") ?? "";
+            return Response.json({ Pins: [arg] });
           }
           return scopeFetch(input, init);
         };
@@ -6116,44 +6516,31 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       )!.pivot,
     ).toBe(true);
 
-    // Ordinary member publishes using Pivot-issued ScopeWriteReceipt attached to PUT HEAD.
-    let seenReceiptHeader: string | null = null;
+    // Ordinary member publishes using Pivot-issued ScopeWriteReceipt over /x/ipab-pivot/1.0.0.
+    let putSubject: string | null = null;
     const baseMemberFetch = member.fetch!;
     member.fetch = async (input, init) => {
       const req = new Request(input, init);
       if (req.method === "PUT" && req.url.endsWith(`/${afterConfig.headId}`))
-        seenReceiptHeader = req.headers.get("x-ipab-write-receipt");
+        putSubject = req.headers.get("x-ipab-subject");
       return baseMemberFetch(input, init);
     };
+    const pin = vi.spyOn(pivotService, "pinPublication").mockResolvedValue();
     const payload = await jsonBundle(
       store,
       { contentType: "application/json" },
       { via: "receipt" },
     );
     delete member.confirmPublication;
+    member.requestPivotReceipt = (_pivot, request, signal) =>
+      handlePivotReceiptRequest(owner, url, request, signal);
     const ownerIdentity = ports.identities.get("owner")!;
-    const publishing = publish(member, payload, {
+    await publish(member, payload, {
       swarm: url,
       name: "notes/via-receipt",
     });
-    const ordinaryProfileId = ordinaryEntry.profileId;
-    while (
-      !(
-        variables.get(ordinaryProfileId)!.value as {
-          publicationPin?: { root: string };
-        }
-      ).publicationPin
-    )
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    await syncPivotPublications(owner, url, new AbortController().signal);
-    await publishing;
-    expect(seenReceiptHeader).toBeTruthy();
-    const decodedReceipt = JSON.parse(
-      Buffer.from(seenReceiptHeader!, "base64url").toString("utf8"),
-    ) as { body: { issuer: string; subject: string; variableId: string } };
-    expect(decodedReceipt.body.issuer).toBe(ownerIdentity.publicKey);
-    expect(decodedReceipt.body.subject).toBe(ordinaryEntry.publicKey);
-    expect(decodedReceipt.body.variableId).toBe(afterConfig.headId);
+    expect(pin).toHaveBeenCalled();
+    expect(putSubject).toBe(ownerIdentity.publicKey);
     pivotMember.state!.close();
   });
   it("uses an independently owned State when none is passed and distinguishes missing selection, cache and artifact format failures", async () => {

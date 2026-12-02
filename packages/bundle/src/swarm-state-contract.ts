@@ -54,6 +54,21 @@ export const swarmStateType: BundleType = {
     additionalProperties: false,
   },
 };
+export const swarmRootType: BundleType = {
+  contentType: "application/json",
+  schema: {
+    type: "object",
+    required: ["v", "configUrl", "templatePath", "registryPath", "skillPath"],
+    properties: {
+      v: { const: 7 },
+      configUrl: { type: "string", minLength: 1 },
+      templatePath: { type: "string", minLength: 1, maxLength: 196 },
+      registryPath: { type: "string", minLength: 1, maxLength: 196 },
+      skillPath: { type: "string", minLength: 1, maxLength: 196 },
+    },
+    additionalProperties: false,
+  },
+};
 export interface SwarmState {
   v: 5 | 6;
   configUrl?: string;
@@ -61,6 +76,13 @@ export interface SwarmState {
   registryPath: string;
   skillPath?: string;
   names: Record<string, string>;
+}
+export interface SwarmRootState {
+  v: 7;
+  configUrl: string;
+  templatePath: string;
+  registryPath: string;
+  skillPath: string;
 }
 
 export function swarmStatePath(value: unknown, limit = 256): string {
@@ -137,5 +159,22 @@ export function parseSwarmState(value: unknown): SwarmState {
       ? { skillPath: swarmStatePath(data.skillPath, 196) }
       : {}),
     names,
+  };
+}
+
+export function parseSwarmRootState(value: unknown): SwarmRootState {
+  const data = record(value);
+  if (
+    data.v !== 7 ||
+    Object.keys(data).sort().join() !==
+      "configUrl,registryPath,skillPath,templatePath,v"
+  )
+    throw new Error("Invalid Swarm v7 root entry.");
+  return {
+    v: 7,
+    configUrl: swarmStateConfigUrl(data.configUrl),
+    templatePath: swarmStatePath(data.templatePath, 196),
+    registryPath: swarmStatePath(data.registryPath, 196),
+    skillPath: swarmStatePath(data.skillPath, 196),
   };
 }

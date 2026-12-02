@@ -71,6 +71,12 @@ requests receive fixed errors without backend exception text. There is no
 filesystem or CID proxy. Backend code explicitly decides what content to read or
 expose.
 
+The author frame permits local `blob:` image and audio/video playback so Apps
+can display Bundle media received through explicit chunked handlers. It does not
+permit remote media URLs, arbitrary fetches, workers or nested frames. The host
+uses a device-width viewport so responsive layouts inside the opaque frame
+receive the actual mobile width rather than a scaled desktop viewport.
+
 `runWebApp` binds `127.0.0.1` at a random port and returns `Promise<void>`. Its
 `onDiagnostic(message)` callback (default `console.error`) reports a URL
 **waiting for frontend connection**, not a claim that the frontend rendered. By

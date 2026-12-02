@@ -21,9 +21,11 @@ it(
     const pollEntered = new Promise<void>((resolve) => {
       polling = resolve;
     });
-    const script = hostPage("secret").match(
-      /<script[^>]*>([\s\S]*)<\/script>/,
-    )![1]!;
+    const page = hostPage("secret");
+    expect(page).toContain(
+      '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    );
+    const script = page.match(/<script[^>]*>([\s\S]*)<\/script>/)![1]!;
     runInNewContext(script, {
       document: { querySelector: () => ({ contentWindow: frameWindow }) },
       window: {

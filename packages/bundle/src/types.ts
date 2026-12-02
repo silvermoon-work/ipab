@@ -39,6 +39,8 @@ export interface OpenBundleOptions {
   resolveCid(cid: CID, options: { signal?: AbortSignal }): Promise<Uint8Array>;
   signal?: AbortSignal;
   limits?: Partial<BundleLimits>;
+  /** Read only .bundle.yaml, manifest.type and manifest.entry without enumerating sibling files/subtrees. */
+  shallow?: boolean;
 }
 export interface ContentBundle {
   readonly kind: "content";

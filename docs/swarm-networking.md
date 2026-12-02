@@ -9,6 +9,71 @@ Kubo 0.43.2 边界。
 
 ---
 
+## Unified Pivot Service: Receipts, Replication & Search (`/x/ipab-pivot/1.0.0`)
+
+Every declared `pivot: true` node uniformly provides **Bootstrap + Relay +
+Durable HEAD Replication & Write Receipts + Incremental Search Service** over a
+single private Kubo libp2p protocol (`/x/ipab-pivot/1.0.0`), without exposing
+any public HTTP port or adding extra Profile Variable fields.
+
+- **Kubo P2P Stream Mounting**: `topologyConfig` enables
+  `Experimental.Libp2pStreamMounting: true` on both Pivot and ordinary nodes so
+  all members can mount libp2p streams inside the private `swarm.key` network.
+- **Unified Per-Swarm Loopback HTTP Server (`/x/ipab-pivot/1.0.0`)**:
+  - Each Pivot daemon binds a single per-Swarm loopback HTTP server
+    (`127.0.0.1:0`) and registers it with that Swarm's Kubo via
+    `/api/v0/p2p/listen?arg=/x/ipab-pivot/1.0.0&arg=/ip4/127.0.0.1/tcp/<port>`,
+    cleaning up via `/api/v0/p2p/close` on stop/removal.
+  - `POST /v1/receipt` handles authenticated `PivotReceiptRequest` calls from
+    approved Swarm members: verifies membership, request signature, and
+    candidate content (valid v7 UnixFS root matching `configUrl` recursively
+    pinned via `pin/add?recursive=true`, or legacy `dag-cbor` publication with
+    `writer === member` and full closure pin), then returns a Pivot-signed
+    `ScopeWriteReceipt`.
+  - `GET /v1/search` serves the Pivot's incremental SQLite search index for v7
+    UnixFS Swarms: accepts `q` (required, 1..256 chars, no controls), `prefix`
+    (optional relative path), `kind` (`all | bundle | dir | file`, default
+    `all`), `schemaCid` (optional exact canonical CID), `limit` (`1..100`,
+    default `20`), and `offset` (`>= 0`, default `0`). Returns `200 OK` JSON
+    (`v: 1`, `headCid`, `indexedAt`, `query`, `offset`, `limit`, `total`,
+    `hasMore`, `nextOffset`, `matches`, with no `partial` field; `bundle`
+    metadata is included only for `kind: "bundle"`). Invalid parameters return
+    `400`; an unindexed Swarm returns `503`.
+- **Full Storage Replication & Incremental SQLite Search Index**:
+  - During `ipab daemon` sync cycles (startup and every `swarm.syncInterval`),
+    when a node is a Pivot (`swarm.pivot = true` or `profile.pivot = true`) and
+    a Swarm's HEAD is a v7 UnixFS root (`dag-pb`, codec `0x70`), the daemon
+    recursively fetches and pins the full `HEAD` tree into the Pivot's managed
+    Kubo node (`/api/v0/pin/add?recursive=true`) and retains it in the local
+    Store under a dedicated owner (`daemon-pivot-root:<sha256(configUrl)>`),
+    reconciling cleanly as HEAD advances.
+  - Each Pivot maintains a local SQLite index keyed by `configUrl` (`head_cid`,
+    `indexed_at`, and indexed entries). When HEAD advances from `H_old` to
+    `H_new`, the indexer performs a UnixFS directory CID diff, skipping
+    unchanged subtrees entirely without re-reading their blocks. All paths
+    (`bundle`, `dir`, `file`) are indexed (excluding root-level Swarm metadata
+    files); directories containing `.bundle.yaml` are validated shallowly to
+    extract `title`, `description`, and `schemaCid` while continuing descent
+    into nested Bundles and files. Updates commit atomically in a single SQLite
+    transaction.
+- **Client Routing, Failover & Error Policy**:
+  - Both receipt requests (`POST /v1/receipt`) and v7 search queries
+    (`GET /v1/search`) share the same private libp2p transport: optional
+    `probePeer` to Pivot addresses, temporary `/api/v0/p2p/forward` to
+    `/x/ipab-pivot/1.0.0`, strict JSON response validation, and guaranteed
+    `/api/v0/p2p/close` in `finally`.
+  - For a v7 Swarm, if the current node is an active Pivot with a ready local
+    index, `ipab search` queries its own local SQLite index directly. Otherwise,
+    it ranks declared Pivot peers (preferring direct-connected >
+    relay-connected > selected non-cooling > non-cooling > cooling) and fails
+    over automatically across candidates.
+  - If no Pivot search service is available (or all candidates fail), v7 search
+    fails explicitly with an actionable error instead of silently falling back
+    to partial local traversal. Legacy v2–v6 `dag-cbor` Swarms continue using
+    their existing local projection.
+
+---
+
 ## Local Pivot visibility
 
 ```sh

@@ -183,21 +183,11 @@ export class Ownership {
       recordId: null,
     };
     state.saveHold(hold);
-    const deadline = Date.now() + 30_000;
-    for (;;) {
-      try {
-        store.registerOwner(owner, []);
-        break;
-      } catch (error) {
-        if (
-          (error as { code?: unknown }).code !== "retention_unfinished" ||
-          Date.now() >= deadline
-        ) {
-          state.saveHold({ ...hold, pid: null });
-          throw error;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+    try {
+      await store.registerOwnerAsync(owner, []);
+    } catch (error) {
+      state.saveHold({ ...hold, pid: null });
+      throw error;
     }
     return new Ownership(state, store, owner);
   }

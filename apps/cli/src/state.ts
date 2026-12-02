@@ -47,6 +47,52 @@ export interface SwarmProjection {
   epoch: number;
   membership: string;
 }
+export type SearchEntryKind = "bundle" | "dir" | "file";
+export type SearchFilterKind = "all" | SearchEntryKind;
+export interface SearchIndexState {
+  headCid: string;
+  indexedAt: string;
+}
+export interface SearchIndexRow {
+  path: string;
+  cid: string;
+  kind: SearchEntryKind;
+  title: string | null;
+  description: string | null;
+  schemaCid: string | null;
+}
+export interface SearchIndexDelta {
+  headCid: string;
+  indexedAt: string;
+  fullReset: boolean;
+  deleteSubtrees: readonly string[];
+  deleteChildrenOnly: readonly string[];
+  upserts: readonly SearchIndexRow[];
+}
+export interface SearchIndexQuery {
+  q: string;
+  prefix?: string;
+  kind: SearchFilterKind;
+  schemaCid?: string;
+  limit: number;
+  offset: number;
+}
+export interface SearchIndexMatch {
+  path: string;
+  cid: string;
+  kind: SearchEntryKind;
+  bundle?: {
+    title: string;
+    description: string;
+    schemaCid: string;
+  };
+}
+export interface SearchIndexQueryResult {
+  headCid: string;
+  indexedAt: string;
+  total: number;
+  matches: SearchIndexMatch[];
+}
 const projectionVersion = 2;
 export function swarmAlias(value: string): void {
   pinName(value);
@@ -220,6 +266,10 @@ export class State {
       CREATE TABLE IF NOT EXISTS swarm_projection_checkpoints (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, state_cid TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (account,swarm));
       CREATE TABLE IF NOT EXISTS swarm_projection_names (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, normalized TEXT NOT NULL, target_cid TEXT NOT NULL, PRIMARY KEY (account,swarm,name));
       CREATE TABLE IF NOT EXISTS swarm_projection_registrations (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, schema_cid TEXT NOT NULL, app_cid TEXT NOT NULL, argv TEXT NOT NULL, PRIMARY KEY (account,swarm,schema_cid));
+      CREATE TABLE IF NOT EXISTS swarm_search_state (swarm TEXT PRIMARY KEY, head_cid TEXT NOT NULL, indexed_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS swarm_search_entries (swarm TEXT NOT NULL, path TEXT NOT NULL, cid TEXT NOT NULL, kind TEXT NOT NULL, title TEXT, description TEXT, schema_cid TEXT, path_lower TEXT NOT NULL, title_lower TEXT, description_lower TEXT, PRIMARY KEY (swarm,path));
+      CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_kind ON swarm_search_entries (swarm,kind);
+      CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_schema ON swarm_search_entries (swarm,schema_cid);
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);`);
       this.transaction(() => {
@@ -605,6 +655,171 @@ export class State {
           left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
         );
     });
+  }
+  searchIndexState(swarm: string): SearchIndexState | null {
+    const row = this.db
+      .prepare(
+        "SELECT head_cid, indexed_at FROM swarm_search_state WHERE swarm = ?",
+      )
+      .get(swarm);
+    if (!row) return null;
+    return {
+      headCid: String(row.head_cid),
+      indexedAt: String(row.indexed_at),
+    };
+  }
+  applySearchIndexDelta(swarm: string, delta: SearchIndexDelta): void {
+    this.transaction(() => {
+      if (delta.fullReset) {
+        this.db
+          .prepare("DELETE FROM swarm_search_entries WHERE swarm = ?")
+          .run(swarm);
+      } else {
+        const deleteSubtree = this.db.prepare(
+          "DELETE FROM swarm_search_entries WHERE swarm = ? AND (path = ? OR (path >= ? AND path < ?))",
+        );
+        for (const prefix of delta.deleteSubtrees) {
+          deleteSubtree.run(swarm, prefix, `${prefix}/`, `${prefix}0`);
+        }
+        const deleteChildren = this.db.prepare(
+          "DELETE FROM swarm_search_entries WHERE swarm = ? AND path >= ? AND path < ?",
+        );
+        for (const prefix of delta.deleteChildrenOnly) {
+          deleteChildren.run(swarm, `${prefix}/`, `${prefix}0`);
+        }
+      }
+      const upsert = this.db.prepare(
+        "INSERT OR REPLACE INTO swarm_search_entries (swarm, path, cid, kind, title, description, schema_cid, path_lower, title_lower, description_lower) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      for (const entry of delta.upserts) {
+        upsert.run(
+          swarm,
+          entry.path,
+          entry.cid,
+          entry.kind,
+          entry.title,
+          entry.description,
+          entry.schemaCid,
+          entry.path.toLowerCase(),
+          entry.title !== null ? entry.title.toLowerCase() : null,
+          entry.description !== null ? entry.description.toLowerCase() : null,
+        );
+      }
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO swarm_search_state (swarm, head_cid, indexed_at) VALUES (?, ?, ?)",
+        )
+        .run(swarm, delta.headCid, delta.indexedAt);
+    });
+  }
+  querySearchIndex(
+    swarm: string,
+    params: SearchIndexQuery,
+  ): SearchIndexQueryResult | null {
+    this.db.exec("BEGIN");
+    try {
+      const stateRow = this.db
+        .prepare(
+          "SELECT head_cid, indexed_at FROM swarm_search_state WHERE swarm = ?",
+        )
+        .get(swarm);
+      if (!stateRow) {
+        this.db.exec("COMMIT");
+        return null;
+      }
+      const needle = params.q.toLowerCase();
+      const conditions: string[] = [
+        "swarm = ?",
+        "(instr(path_lower, ?) > 0 OR (title_lower IS NOT NULL AND instr(title_lower, ?) > 0) OR (description_lower IS NOT NULL AND instr(description_lower, ?) > 0))",
+      ];
+      const whereValues: (string | number)[] = [swarm, needle, needle, needle];
+      if (params.prefix !== undefined) {
+        conditions.push("(path = ? OR (path >= ? AND path < ?))");
+        whereValues.push(
+          params.prefix,
+          `${params.prefix}/`,
+          `${params.prefix}0`,
+        );
+      }
+      if (params.kind !== "all") {
+        conditions.push("kind = ?");
+        whereValues.push(params.kind);
+      }
+      if (params.schemaCid !== undefined) {
+        conditions.push("schema_cid = ?");
+        whereValues.push(params.schemaCid);
+      }
+      const whereSql = conditions.join(" AND ");
+      const countRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS total FROM swarm_search_entries WHERE ${whereSql}`,
+        )
+        .get(...whereValues);
+      const total = Number(countRow?.total ?? 0);
+      const needleLen = needle.length;
+      const rows = this.db
+        .prepare(
+          `SELECT path, cid, kind, title, description, schema_cid
+           FROM swarm_search_entries
+           WHERE ${whereSql}
+           ORDER BY
+             CASE
+               WHEN path_lower = ? THEN 0
+               WHEN substr(path_lower, 1, ?) = ? THEN 1
+               WHEN title_lower IS NOT NULL AND title_lower = ? THEN 2
+               WHEN title_lower IS NOT NULL AND substr(title_lower, 1, ?) = ? THEN 3
+               WHEN instr(path_lower, ?) > 0 THEN 4
+               WHEN title_lower IS NOT NULL AND instr(title_lower, ?) > 0 THEN 5
+               ELSE 6
+             END ASC,
+             path ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(
+          ...whereValues,
+          needle,
+          needleLen,
+          needle,
+          needle,
+          needleLen,
+          needle,
+          needle,
+          needle,
+          params.limit,
+          params.offset,
+        );
+      this.db.exec("COMMIT");
+      const matches: SearchIndexMatch[] = rows.map((row) => {
+        const kind = String(row.kind) as SearchEntryKind;
+        const match: SearchIndexMatch = {
+          path: String(row.path),
+          cid: String(row.cid),
+          kind,
+        };
+        if (
+          kind === "bundle" &&
+          typeof row.title === "string" &&
+          typeof row.description === "string" &&
+          typeof row.schema_cid === "string"
+        ) {
+          match.bundle = {
+            title: row.title,
+            description: row.description,
+            schemaCid: row.schema_cid,
+          };
+        }
+        return match;
+      });
+      return {
+        headCid: String(stateRow.head_cid),
+        indexedAt: String(stateRow.indexed_at),
+        total,
+        matches,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   projectedSwarmRegistrations(
     binding: SwarmProjection,

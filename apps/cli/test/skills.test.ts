@@ -49,9 +49,11 @@ const mocks = vi.hoisted(() => ({
   header: vi.fn<() => Promise<unknown>>(),
   syncTemplates: vi.fn<() => Promise<void>>(),
   syncRegistry: vi.fn<() => Promise<void>>(),
+  syncPivot: vi.fn<() => Promise<void>>(() => Promise.resolve()),
 }));
 vi.mock("../src/swarm.js", () => ({
   swarmHeader: mocks.header,
+  syncPivotReplicationAndIndex: mocks.syncPivot,
   syncSwarmTemplates: mocks.syncTemplates,
   syncSwarmRegistry: mocks.syncRegistry,
   swarmSkills: (...args: unknown[]) => {

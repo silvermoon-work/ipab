@@ -272,7 +272,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(approved.err).toContain("Verified applicant");
     expect(approve.mock.calls[0]!.slice(1)).toEqual([
       result.request,
-      { again: false },
+      { again: false, pivot: false },
     ]);
     expect(confirm).not.toHaveBeenCalled();
   });

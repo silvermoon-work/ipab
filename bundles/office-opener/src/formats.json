@@ -1,0 +1,20 @@
+{
+  "docx": {
+    "contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  },
+  "xlsx": {
+    "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  },
+  "pptx": {
+    "contentType": "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  },
+  "doc": {
+    "contentType": "application/msword"
+  },
+  "xls": {
+    "contentType": "application/vnd.ms-excel"
+  },
+  "ppt": {
+    "contentType": "application/vnd.ms-powerpoint"
+  }
+}

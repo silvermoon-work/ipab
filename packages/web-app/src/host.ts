@@ -1,6 +1,6 @@
 // Framework code never imports the author's module. The opaque frame gets only a port.
 export function hostPage(secret: string): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>IPAB Web App</title></head>
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>IPAB Web App</title></head>
 <body><iframe title="Web App" sandbox="allow-scripts allow-forms" src="/frame/index.html" style="position:fixed;inset:0;width:100%;height:100%;border:0"></iframe>
 <script nonce="${secret}">
 const frame = document.querySelector("iframe");

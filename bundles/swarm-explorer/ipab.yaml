@@ -2,6 +2,7 @@ entry: app.cjs
 resources:
   - web
 supportedSchemas:
+  - schemas/state-v7.json
   - schemas/state-v6.json
   - schemas/state-v5.json
   - schemas/state-legacy.json

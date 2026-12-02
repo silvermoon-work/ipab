@@ -1,18 +1,64 @@
 # Project Guidelines
 
-2026-12-02 统一 Pivot 骨干：不区分 P/S；Pivot 同时提供互联／路由与持久 Pin。
-`swarm profile --pivot true|false` 声明本人在选定域的角色；显式 swarm.pivot／
-IPAB_SWARM_PIVOT 仍覆盖本机各域，缺省沿用各 Profile 声明。
-Pivot 之间按可用候选 Peering 全互联，普通节点不全互联；Tailscale 由运营者提供，
-本实现不安装或配置 Tailscale，不把有限 circuit-v2 连接当成可靠内容转发。
-Profile publicationPin／publicationPins 作为鉴权请求和准确 root/epoch 确认通道；
-完整收集已发布 State、Names、Artifact 历史、App source 及旧 DAG 闭包后，
-本机 Store 保留与 Kubo pins 全部确认才回复，不复制未发布的本机私有文件。
-普通发布至少一个非发布成员 Pivot 确认后客户端 HEAD CAS，不等待全体；
-90 秒超时不提交，同域握手串行，其他 Pivot 后台补齐。无 Pivot 时普通发布明确失败，
-不静默降级；doctor 非致命 warning，查询失败 not-checked。Worker 暂不强制检查确认，
-Pivot 签名授权 HEAD 为未来工作；首次创建／Owner rotation 沿用原恢复协议。
-候选及旧闭包不自动 unpin／GC，运营者负责磁盘／常在线；升级严格 Profile 读取器。
+2026-12-02 统一 Pivot 服务架构（`/x/ipab-pivot/1.0.0`）+ State v7 UnixFS 根
+
+- 2 层 HEAD Receipt + 增量 SQLite 搜索：不区分 P/S，也不再拆分独立协议；每个
+  声明 `pivot: true` 的节点在单条 Kubo P2P Stream 协议 `/x/ipab-pivot/1.0.0`
+  （依赖 Kubo `Experimental.Libp2pStreamMounting: true`，每 Swarm 一个
+  `127.0.0.1:0` loopback HTTP 服务，不暴露公网 HTTP 端口）上统一提供：
+  1）`POST /v1/receipt`：普通发布由客户端签名 `PivotReceiptRequest` 经 libp2p
+  发给独立授权 Pivot（Owner 通过 `swarm approve --pivot --yes` 或
+  `swarm pivot grant MEMBER_PUBLIC_KEY --yes` 授权，记录
+  `Member.pivotAuthority`，
+  `swarm exclude` 轮换保留，撤销需
+  `swarm exclude`；`swarm profile --pivot true|false`
+  声明成员在选定域的角色；Pivot 间按可用候选 Peering 全互联，普通节点不全互联）。
+  Pivot 验成员资格与请求签名后：对 v7 UnixFS 根（`dag-pb`，`0x70`）校验其为匹配
+  `configUrl` 的合法 v7 Root Bundle 并递归 `pin/add?recursive=true` 持久复制，
+  对旧 `dag-cbor`（`0x71`）publication 校验 `writer === member`
+  并持久 Pin 闭包；
+  完成后用自有 HEAD 证书签发 `ScopeWriteReceipt` 返回，客户端再通过
+  `ScopeClient.writeWithReceipt` 提交 HEAD CAS（Variable Service 保持通用两层
+  `Owner → Pivot 证书 → Pivot ScopeProof` 验证，90 秒超时／未获有效 Receipt
+  不提交，同域握手串行，其他 Pivot 后台补齐；无 Pivot 时普通发布明确失败，doctor
+  非致命 warning）。
+  2）`GET /v1/search`：Pivot `ipab daemon` 在启动和每个 `swarm.syncInterval`
+  周期中，对本机为 Pivot 且 HEAD 为 v7 UnixFS 根的 Swarm 递归 pin `HEAD`
+  树、在本地
+  Store 以独立 owner（`daemon-pivot-root:<sha256(configUrl)>`）保留并 reconcile，
+  并在受保护的状态 SQLite 中维护 `swarm_search_state` 与
+  `swarm_search_entries`，
+  通过 `H_old` 与 `H_new` 的 UnixFS 目录 CID diff 跳过未变化子树，单事务原子索引
+  所有路径（`bundle`/`dir`/`file`，排除根级元数据文件；对含 `.bundle.yaml`
+  的目录
+  浅校验提取 `title`/`description`/`schemaCid`
+  并继续向下索引嵌套 Bundle 与文件）。
+  `GET /v1/search` 接受 `q`、`prefix`、`kind`、`schemaCid`、`limit`、`offset`，
+  响应含
+  `v: 1`、`headCid`、`indexedAt`、`offset`/`limit`/`total`/`hasMore`/`nextOffset`
+  和 `matches`（无 `partial` 字段；未就绪 503，非法参数 400）。客户端
+  `ipab search`
+  对 v7 Swarm 优先本机 Pivot 本地索引，否则按观测优先级经共享
+  `withPivotP2pForward`
+  （`probePeer` + 临时 `/api/v0/p2p/forward` + `finally`
+  `p2p/close`）向远端 Pivot
+  查询并自动故障切换，所有 Pivot 不可用时显式报错，不静默回退到局部遍历。
+
+2026-12-02 State v7 UnixFS 根目录结构（Phase 1）：新建 Swarm 的 HEAD Variable
+`{ root: "<HEAD_CID>" }` 直接指向 IPFS UnixFS 根目录 CID（`dag-pb`，codec
+`0x70`），不再写外层 DAG-CBOR `{ v: 1, state }` publication 块。根目录本身是
+有效 Content Bundle，包含 `.bundle.yaml`、`.bundle-type.yaml`（准确 v7 类型，
+`swarmRootType`/`swarmRootSchema`）及根 entry JSON（`v: 7`、`configUrl`、
+`templatePath`、`registryPath`、`skillPath`，无 `names` 字段），所有用户与系统
+Names 直接作为该 UnixFS 目录树下的真实路径挂载（支持嵌套 Bundle；删除路径自动
+裁剪空父目录但不删除 `/`）。读写通过 CID codec 区分：`dag-pb`（`0x70`）为 v7
+UnixFS 根，`dag-cbor`（`0x71`）保持旧 v2–v6 publication 兼容，不隐式迁移已有
+Swarm 或旧 creation journal。`@ipab/bundle` 提供
+`openBundle(..., { shallow: true })`
+仅验证根 `.bundle.yaml`/type/entry 而不递归拉取兄弟子树；`@ipab/ipfs-store`
+支持直接单块非递归保留/pin（`retainDirect`/`pinDirect`）并受 GC 保护；v7 发布
+仅 O(depth) 更新路径目录块，向 Kubo 以 `pin-roots=false` 导入浅 CAR，再对路径
+目录块调用 `pin/add?recursive=false`、对目标内容调用 `pin/add?recursive=true`。
 
 2026-12-01 Publication 历史解耦：新 Publication 只写 `{v:1,state:CID}`，
 不写 previous；普通 publish、模板和 Registry 写入只提供新 State 及本次操作
@@ -29,6 +75,17 @@ seed／冻结恢复／显式 pin State 的完整闭包语义不变。旧 v2/v3/v
 链接不代表旧独立保留已被释放。
 
 ## Scope
+
+2026-12-02 daemon 本机只读状态 WebUI：复用 `daemon.ts` 回环 HTTP 服务（仅绑
+`127.0.0.1`，绝不绑 `0.0.0.0`），默认动态端口 `0`，支持通过 `daemon.uiPort` /
+`IPAB_DAEMON_UI_PORT`（0–65535）指定固定端口；`/health` 保持原有 Bearer token
+鉴权不变，`/` 与 `/api/status` 仅允许 `GET`/`HEAD`、严格校验 `Host`/`Origin`
+防 DNS rebinding 且不发 CORS 头，不暴露私钥、`swarm.key`、Kubo Bearer token、
+`pointers.apiKey` 或 daemon token。前端零外部依赖、3 秒自动轮询（可暂停／手动
+刷新），展示各已登记 Swarm 角色、Pivot Receipt RPC 监听状态、HEAD/State 及
+Skills/Templates/Registry 同步状态、Pivot 探活与 cooldown、Kubo 连接和内存环形
+脱敏诊断日志（200 条）。新增 `ipab daemon ui [--open]`（支持 `--json`，不触发
+daemon 启动）。
 
 2026-12-02 daemon 全域管理与周期同步：`ipab daemon` 始终管理当前 state-dir 的
 全部已登记 Swarm，不再接受 `--swarm`。核心职责三项（运行状态、就绪端点与诊断日志
@@ -225,8 +282,8 @@ App／IPC 接口与所有本机内容短名解析移除；builtin: 仍为只读�
 
 2026-11-29 monorepo 结构规则：新建 code workspace 按交付方式选择目录。
 `private: true` 且构建交付 Bundle/CAR、供显式发布到 Swarm 的成员统一放在
-`bundles/<name>`，包括 App 与 Worker。当前为 cf-tools、check-viewer、
-markdown-reader、open-note、variables-worker；构建不自动发布或导入设备 Store。
+`bundles/<name>`，包括 App 与 Worker。当前为 bug-app、cf-tools、check-viewer、
+markdown-reader、office-opener、open-note、variables-worker；构建不自动发布或导入设备 Store。
 可复用库、SDK 与开发工具保留 `packages/<name>`，即使 private 或被 Bundle
 引用也不迁入 bundles；编译出 bundled JS 不等于交付 IPAB Bundle。
 以 npm 包交付的可执行应用放在 `apps/<name>`，当前为 CLI。

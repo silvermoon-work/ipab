@@ -1,10 +1,9 @@
-# Membership Request（加入申请）
+# Request（加入申请）
 
 ## 定位与定义
 
-**Membership Request（简称 Request，当前为 Request v2）** 是未加入成员向
-[Swarm](./swarm.md) 的 Owner 提交的自包含、离线签名加入申请（JSON，最大 16
-KiB）。
+**Request（当前为 Request v2）** 是未加入成员向 [Swarm](./swarm.md) 的 Owner
+提交的自包含、离线签名加入申请（JSON，最大 16 KiB）。
 
 IPAB 不使用中心化邀请码、密码或交互式“Join”流程：申请方通过 `ipab swarm request`
 在本地生成并签名 Request，经由独立可信渠道（如聊天工具、邮件或面交）发送给
@@ -15,8 +14,8 @@ Owner；Owner 验证申请方身份与 `configUrl` 后执行 `ipab swarm approve
 ## 存储内容（Request v2）
 
 依托**账号 Ed25519 一钥三用**（同时用于账号签名、托管 Kubo 节点 `PeerID` 推导
-以及经双有理映射转换为 X25519 用于 Approval 加密），Request v2 包含 **7 个字段**
-（含显式申请角色 `role`）：
+以及经双有理映射转换为 X25519 用于 [Approval](./approval.md) 加密），Request v2
+包含 **7 个字段**（含显式申请角色 `role`）：
 
 ```json
 {

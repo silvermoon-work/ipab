@@ -101,15 +101,20 @@ describe("account-only secret files", { tags: ["mock"] }, () => {
       expect(vi.mocked(execFile).mock.calls[0]![2]).toMatchObject({
         env: { IPAB_SECRET_PATH: "config.json" },
       });
+      vi.mocked(lstat).mockResolvedValue({
+        ...regular(0o700),
+        isDirectory: () => true,
+        isFile: () => false,
+      } as Awaited<ReturnType<typeof lstat>>);
       await saveProtected(".keys\\owner.json", "private");
       expect(writeFile).toHaveBeenCalledWith(".keys\\owner.json", "private", {
         mode: 0o600,
         flag: "wx",
       });
-      expect(execFile).toHaveBeenCalledTimes(3);
+      expect(execFile).toHaveBeenCalledTimes(2);
       vi.mocked(mkdir).mockResolvedValue(".keys");
       await saveProtected(".keys\\new.json", "private");
-      expect(execFile).toHaveBeenCalledTimes(6);
+      expect(execFile).toHaveBeenCalledTimes(4);
     } finally {
       Object.defineProperty(runtime.process, "platform", platform);
     }

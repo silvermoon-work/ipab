@@ -302,6 +302,14 @@ export class ScopeObject extends DurableObject<Env> {
               value: value!,
               cid: cid!,
               status: "writable",
+              update: {
+                v: 1,
+                scopeId,
+                variableId: id,
+                cid: cid!,
+                subject: auth.subject,
+                updatedAt: new Date().toISOString(),
+              },
             };
             await txn.put(`variable:${id}`, state);
             await txn.put("count", count + 1);
@@ -342,7 +350,19 @@ export class ScopeObject extends DurableObject<Env> {
                   },
                 };
               else {
-                next = { value: value!, cid: cid!, status: "writable" };
+                next = {
+                  value: value!,
+                  cid: cid!,
+                  status: "writable",
+                  update: {
+                    v: 1,
+                    scopeId,
+                    variableId: id,
+                    cid: cid!,
+                    subject: auth.subject,
+                    updatedAt: new Date().toISOString(),
+                  },
+                };
                 result = { status: 200, body: next };
               }
             } else if (wire.method === "POST" && action === "freeze") {

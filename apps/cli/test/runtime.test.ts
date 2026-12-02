@@ -264,7 +264,7 @@ describe(
         `const fs = require('node:fs'), path = require('node:path');
 if (process.platform === 'win32') {
   const check = "$ErrorActionPreference='Stop'; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; foreach ($p in $env:FIXTURE_PATHS.Split('|')) { if ([IO.Directory]::Exists($p)) {$acl=[IO.Directory]::GetAccessControl($p)} else {$acl=[IO.File]::GetAccessControl($p)}; foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) { if ($rule.IdentityReference -ne $sid) {throw 'foreign runtime ACE'} } }";
-  require('node:child_process').execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(check,'utf16le').toString('base64')], {env:{...process.env,FIXTURE_PATHS:[__filename,__dirname,path.dirname(__dirname)].join('|')}});
+  require('node:child_process').execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(check,'utf16le').toString('base64')], {windowsHide:true,env:{...process.env,FIXTURE_PATHS:[__filename,__dirname,path.dirname(__dirname)].join('|')}});
 } else {
   for (const dir of [__dirname, path.dirname(__dirname)]) {
     if ((fs.statSync(dir).mode & 0o777) !== 0o700) throw Error('runtime directory is not private');

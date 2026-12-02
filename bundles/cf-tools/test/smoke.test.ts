@@ -58,12 +58,16 @@ async function waitForReleasedPort(listen: number): Promise<void> {
 }
 
 async function stopApp(cliPid: number): Promise<void> {
-  const { stdout } = await execute("powershell.exe", [
-    "-NoProfile",
-    "-NonInteractive",
-    "-Command",
-    `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${cliPid}" | Select-Object -ExpandProperty ProcessId`,
-  ]);
+  const { stdout } = await execute(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${cliPid}" | Select-Object -ExpandProperty ProcessId`,
+    ],
+    { windowsHide: true },
+  );
   const appPid = stdout.trim();
   if (!/^\d+$/u.test(appPid))
     throw new Error("Could not identify App subprocess.");

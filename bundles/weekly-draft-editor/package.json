@@ -1,0 +1,34 @@
+{
+  "name": "@ipab/weekly-draft-editor",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A portable Weekly contribution draft editor with shared Web and MCP actions.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "ipab-prebuild": "node scripts/ipab-prebuild.mjs",
+    "typecheck": "node scripts/typecheck.mjs",
+    "test": "node scripts/test.mjs",
+    "test-ci": "node scripts/test-ci.mjs",
+    "test-coverage": "node scripts/test-coverage.mjs"
+  },
+  "dependencies": {
+    "@ipab/open-sdk": "workspace:*",
+    "@ipab/bundle": "workspace:*",
+    "@ipab/web-app": "workspace:*",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@ipab/cli": "workspace:*",
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "esbuild": "catalog:"
+  }
+}

@@ -24,8 +24,10 @@ HEAD 快照的准确 root State CID，不是 publication CID，也不在 Names �
 相关 HEAD 同步后才更新保留版本，`unpin` 只释放本机订阅，不修改根绑定。
 缓存 TTL、`--refresh`、授权和内容缺失时的惰性获取规则与普通 Name 相同；
 旧 v2/v3/v4 的非 Bundle State 不会因此自动转成可打开的 Bundle。
-旧 `name:<path>` 与 `IPAB_SWARM` 已移除；移除该环境变量，改用
-`--swarm` 或 `ipab swarm use`。`ipab search` 的普通输出优先使用本机别名，
+旧 `name:<path>` 已移除；`IPAB_SWARM`
+被完全忽略，不参与选择，也不会因其存在而报错。
+选择 Swarm 请使用 `--swarm` 或 `ipab swarm use`。`ipab search`
+的普通输出优先使用本机别名，
 无别名时使用配置 URL；跨设备分享请复制 `ipab --json search` 中的 `reference`。
 手写时须对整个配置 URL 做百分号编码，不能写成 `ipab://https://…`；
 Name 中的空格、`#` 等按路径段编码，段间保留 `/`，不能用

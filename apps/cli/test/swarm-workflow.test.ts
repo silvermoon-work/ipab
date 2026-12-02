@@ -468,7 +468,16 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       return request.method === "DELETE"
         ? new Response(null, { status: 204 })
         : Response.json(resource.value, {
-            headers: { etag: `"${resource.cid}"` },
+            headers: {
+              etag: `"${resource.cid}"`,
+              ...(resource.update
+                ? {
+                    "x-ipab-update": Buffer.from(
+                      JSON.stringify(resource.update),
+                    ).toString("base64url"),
+                  }
+                : {}),
+            },
           });
     };
     const context = async (name: string): Promise<SwarmContext> => {
@@ -2785,7 +2794,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const missing = new ContentError("missing_block", "missing State");
     vi.spyOn(store.block, "get").mockRejectedValueOnce(missing);
     ports.start.mockClear();
-    await expect(sharedSwarmStatus(owner, url)).rejects.toBe(missing);
+    await expect(sharedSwarmStatus(owner, url)).rejects.toMatchObject({
+      cause: missing,
+      code: "CONTENT_UNAVAILABLE",
+    });
     expect(ports.start).not.toHaveBeenCalled();
     scopeOwner = ports.identities.get("member")!.publicKey;
     await expect(sharedSwarmStatus(owner, url)).rejects.toThrow(
@@ -3143,6 +3155,85 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect((await swarmMembers(anonymous, url)).members).toHaveLength(1);
     expect(identityRead).not.toHaveBeenCalled();
   });
+  it.each(["publication", "state", "artifact"] as const)(
+    "inspects provenance without State and diagnoses unavailable %s content using the exact attempted HEAD",
+    async (stage) => {
+      await joined();
+      const artifact =
+        stage === "artifact"
+          ? await jsonBundle(store, { contentType: "application/json" }, {})
+          : undefined;
+      if (artifact)
+        await publish(owner, artifact, {
+          swarm: url,
+          name: "unavailable",
+          snapshot: true,
+        });
+      const cfg = config().value as unknown as Organization;
+      const head = variables.get(cfg.headId)!;
+      head.update = {
+        v: 1,
+        scopeId: cfg.scopeId,
+        variableId: head.id,
+        cid: head.cid,
+        subject: ports.identities.get("member")!.publicKey,
+        updatedAt: "2026-12-01T12:00:00.000Z",
+      };
+      const current = await swarmHeader(member, url, true);
+      const requested =
+        artifact ?? (stage === "state" ? current.stateCid : current.head.root);
+      const original = store.block.get.bind(store.block);
+      const read = vi
+        .spyOn(store.block, "get")
+        .mockImplementation((cid, options) => {
+          if (cid === requested)
+            return Promise.reject(
+              new DOMException(
+                `Content acquisition timed out for block ${cid}.`,
+                "TimeoutError",
+              ),
+            );
+          return original(cid, options);
+        });
+      const starts = ports.start.mock.calls.length;
+      const status = await inspectSwarmStatus(member, url, true);
+      expect(status.lastWriter).toMatchObject({
+        ...head.update,
+        name: "Member",
+        peerId: member.node!.peerId,
+      });
+      expect((await inspectSwarmStatus(member, url)).lastWriter).toEqual(
+        status.lastWriter,
+      );
+      expect(read).not.toHaveBeenCalled();
+      expect(ports.start.mock.calls.length).toBe(starts);
+      const acquire = () =>
+        artifact
+          ? resolveReference(
+              member,
+              "ipab:///unavailable",
+              url,
+              (value) => value,
+            )
+          : swarmHeader(member, url, true, "local-first");
+      const error = await acquire().catch((cause: unknown) => cause);
+      expect(error).toMatchObject({
+        code: "CONTENT_UNAVAILABLE",
+      });
+      if (!(error instanceof Error))
+        throw new Error("Expected acquisition error");
+      expect(error.message).toContain(
+        `block ${requested}. HEAD publication ${current.head.root}; HEAD value CID ${current.head.cid}`,
+      );
+      expect(error.message).toContain(head.update.subject);
+      expect(error.message).toContain("service time 2026-12-01T12:00:00.000Z");
+      expect(error.message).toContain("Member");
+      expect(error.message).toContain("not necessarily the only copy");
+      delete head.update;
+      if (artifact) await swarmHeader(member, url, true);
+      await expect(acquire()).rejects.toThrow("Last HEAD writer/time: unknown");
+    },
+  );
   it.each([
     ["members", swarmMembers],
     ["status", inspectSwarmStatus],

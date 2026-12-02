@@ -16,6 +16,55 @@ vi.mock("node:fs/promises", async (original) => ({
 }));
 
 it(
+  "validates inheritance once per Windows parent, retries failed checks and rechecks replaced directories",
+  { tags: ["mock"] },
+  async () => {
+    const base = resolve(".test-work");
+    await mkdir(base, { recursive: true });
+    const root = await mkdtemp(join(base, "inherited-acl-"));
+    const directory = join(root, "parent");
+    await mkdir(directory);
+    const file = join(directory, "record");
+    await writeFile(file, "");
+    const check = vi
+      .spyOn(protectedFiles, "requireAccountOnlyDirectory")
+      .mockRejectedValueOnce(new Error("directory ACL invalid"))
+      .mockResolvedValue();
+    const protect = vi
+      .spyOn(protectedFiles, "protectAccountOnly")
+      .mockResolvedValue();
+    vi.stubGlobal("process", { ...process, platform: "win32" });
+    try {
+      await expect(secureNew(file, false, { inherit: true })).rejects.toThrow(
+        "directory ACL invalid",
+      );
+      await Promise.all([
+        secureNew(file, false, { inherit: true }),
+        secureNew(file, false, { inherit: true }),
+      ]);
+      await secureNew(file, false, { inherit: true });
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(protect).not.toHaveBeenCalled();
+      await rename(directory, join(root, "old"));
+      await mkdir(directory);
+      await writeFile(file, "");
+      await secureNew(file, false, { inherit: true });
+      expect(check).toHaveBeenCalledTimes(3);
+      await secureNew(file);
+      expect(protect).toHaveBeenCalledWith(file);
+      await expect(
+        secureNew(directory, false, { inherit: true }),
+      ).rejects.toThrow("regular");
+    } finally {
+      vi.unstubAllGlobals();
+      check.mockRestore();
+      protect.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
   "checks credential file types without launching ACL preflights",
   { tags: ["mock"] },
   async () => {

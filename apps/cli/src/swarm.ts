@@ -20,7 +20,7 @@ import {
   memoryTree,
   streamChunks,
 } from "@ipab/bundle-builder";
-import { ContentError, IpfsStore } from "@ipab/ipfs-store";
+import { ContentError, GatewayReadError, IpfsStore } from "@ipab/ipfs-store";
 import {
   ScopeClient,
   ScopeApiError,
@@ -29,7 +29,9 @@ import {
   uniqueId,
   verifyScopeCertificate,
   valueCid,
+  parseVariableUpdate,
   type Variable,
+  type VariableUpdate,
 } from "@ipab/bundle/pointer/scope";
 import {
   canonicalService,
@@ -587,7 +589,7 @@ interface InspectionSnapshot {
   updatedAt: number;
   config: Organization;
   directory: Awaited<ReturnType<typeof memberDirectory>>;
-  head: { root: string; cid: string };
+  head: { root: string; cid: string; update?: VariableUpdate };
 }
 function parseInspection(input: unknown, url: string): InspectionSnapshot {
   const data = object(input, "Swarm inspection cache");
@@ -629,7 +631,9 @@ function parseInspection(input: unknown, url: string): InspectionSnapshot {
   });
   const head = object(data.head, "cached HEAD");
   if (
-    Object.keys(head).sort().join() !== "cid,root" ||
+    !["cid,root", "cid,root,update"].includes(
+      Object.keys(head).sort().join(),
+    ) ||
     typeof head.root !== "string" ||
     typeof head.cid !== "string" ||
     exactCid(head.root) !== head.root ||
@@ -642,7 +646,19 @@ function parseInspection(input: unknown, url: string): InspectionSnapshot {
     updatedAt: data.updatedAt,
     config,
     directory,
-    head: { root: head.root, cid: head.cid },
+    head: {
+      root: head.root,
+      cid: head.cid,
+      ...(head.update === undefined
+        ? {}
+        : {
+            update: parseVariableUpdate(head.update, {
+              scopeId: config.scopeId,
+              variableId: config.headId,
+              cid: head.cid,
+            }),
+          }),
+    },
   };
 }
 async function inspection(context: SwarmContext, url: string, refresh = false) {
@@ -691,7 +707,11 @@ async function inspection(context: SwarmContext, url: string, refresh = false) {
               member: publicConfig.members[index],
               profile,
             })),
-            head: { root: head.root, cid: head.cid },
+            head: {
+              root: head.root,
+              cid: head.cid,
+              ...(head.update ? { update: head.update } : {}),
+            },
           },
           url,
         );
@@ -865,9 +885,19 @@ export async function inspectSwarmStatus(
     url,
     refresh,
   );
+  const writer = directory.find(
+    ({ member }) => member.publicKey === head.update?.subject,
+  );
   return {
     config,
     head,
+    lastWriter: head.update
+      ? {
+          ...head.update,
+          name: writer?.profile.name ?? null,
+          peerId: writer?.member.peerId ?? null,
+        }
+      : null,
     cache,
     state: {
       status: "unavailable" as const,
@@ -2295,6 +2325,70 @@ function missingContent(cause: unknown): boolean {
     failure = failure.cause;
   return failure instanceof ContentError && failure.code === "missing_block";
 }
+function unavailableContent(cause: unknown): boolean {
+  for (let depth = 0; depth < 8 && cause instanceof ContentBundleError; depth++)
+    cause = cause.cause;
+  return (
+    missingContent(cause) ||
+    (cause instanceof ContentError && cause.code === "acquisition_failed") ||
+    cause instanceof GatewayReadError ||
+    (cause instanceof Error && cause.name === "TimeoutError")
+  );
+}
+async function headContentFailure(
+  context: SwarmContext,
+  configUrl: string,
+  config: Organization,
+  head: Variable & { root: string },
+  cause: unknown,
+): Promise<never> {
+  if (!unavailableContent(cause)) throw cause;
+  let failure = cause;
+  for (
+    let depth = 0;
+    depth < 8 && failure instanceof ContentBundleError;
+    depth++
+  )
+    failure = failure.cause;
+  let writer =
+    "Last HEAD writer/time: unknown (legacy record or service without update metadata).";
+  if (head.update) {
+    const update = parseVariableUpdate(head.update, {
+      ...coordinates(configUrl),
+      variableId: config.headId,
+      cid: head.cid,
+    });
+    const member = config.members.find(
+      (member) => member.publicKey === update.subject,
+    );
+    let label = "public profile unavailable";
+    if (member) {
+      try {
+        const c = coordinates(configUrl);
+        const profile = parseProfile(
+          (await client(context, c.service).read(c.scopeId, member.profileId))
+            .value,
+          member.peerId,
+        );
+        label = `${JSON.stringify(profile.name)} (profile label), PeerID ${member.peerId}`;
+      } catch (profileError) {
+        label = `profile lookup failed: ${message(profileError)}`;
+      }
+    }
+    writer =
+      `Last HEAD writer: ${update.subject}; service time ${update.updatedAt}; ${label}. ` +
+      "Ask that device/key holder to come online, or locate another content copy. " +
+      "The last writer is not necessarily the only copy or a confirmed holder; bringing it online may not recover the content.";
+  }
+  const error = new HostError(
+    `${message(failure)} HEAD publication ${head.root}; HEAD value CID ${head.cid}. ${writer}`,
+    1,
+    "CONTENT_UNAVAILABLE",
+    "acquisition",
+  );
+  error.cause = cause;
+  throw error;
+}
 export async function sharedSwarmStatus(
   context: SwarmContext,
   configUrl: string,
@@ -2308,11 +2402,12 @@ export async function sharedSwarmStatus(
   try {
     content = await readHeaderSnapshot(context.store, head.root, configUrl);
   } catch (cause) {
-    if (!missingContent(cause)) throw cause;
+    if (!unavailableContent(cause)) throw cause;
     const registered = withState(context, (state) =>
       state.swarms().some((entry) => entry.cid === configUrl),
     );
-    if (!registered) throw cause;
+    if (!registered)
+      return headContentFailure(context, configUrl, config, head, cause);
     context.diagnostic?.(
       "Shared State is missing locally; connecting the registered Swarm content source.",
     );
@@ -2396,10 +2491,27 @@ async function readSwarmHeader(
   try {
     content = await readHeaderSnapshot(context.store, head.root, configUrl);
   } catch (cause) {
-    if (mode === "local-first") throw cause;
+    if (mode === "local-first")
+      return headContentFailure(
+        context,
+        configUrl,
+        record.config!,
+        head,
+        cause,
+      );
     record = await refresh(context, configUrl);
     head = await (await boundPointer(context, configUrl, record)).read();
-    content = await readHeaderSnapshot(context.store, head.root, configUrl);
+    try {
+      content = await readHeaderSnapshot(context.store, head.root, configUrl);
+    } catch (cause) {
+      return headContentFailure(
+        context,
+        configUrl,
+        record.config!,
+        head,
+        cause,
+      );
+    }
   }
   const current = await local(context, configUrl),
     verifiedAt = Date.now();
@@ -3788,6 +3900,7 @@ export async function resolveReference(
   mode: "active" | "local-first" = "active",
 ): Promise<{ targetCid: string; cid: string }> {
   const shared = parseNameReference(reference);
+  let source: { configUrl: string; header: SwarmHeader } | undefined;
   let targetCid: string;
   if (shared) {
     const selected = shared.swarm
@@ -3818,12 +3931,24 @@ export async function resolveReference(
     if (warm && header === warm.header && !header.localSourceReady)
       await lazyPrivateSource(context, selected, warm.account, header.config);
     targetCid = link;
+    source = { configUrl: selected, header };
   } else {
     if (swarm) await readyMembership(context, swarm);
     targetCid = local(reference);
   }
-  const cid = raw ? targetCid : await artifactValue(context.store, targetCid);
-  return { targetCid, cid };
+  try {
+    const cid = raw ? targetCid : await artifactValue(context.store, targetCid);
+    return { targetCid, cid };
+  } catch (cause) {
+    if (!source) throw cause;
+    return headContentFailure(
+      context,
+      source.configUrl,
+      source.header.config,
+      source.header.head,
+      cause,
+    );
+  }
 }
 async function artifactValue(
   store: IpfsStore,

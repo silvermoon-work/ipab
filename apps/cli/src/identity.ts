@@ -1,9 +1,10 @@
 import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   protectAccountOnly,
   requireAccountOnlyMany,
+  requireAccountOnlyDirectory,
 } from "@ipab/bundle/pointer/protected-files";
 import {
   generateKeyPair,
@@ -53,9 +54,37 @@ async function regularPath(path: string, directory: boolean): Promise<void> {
 export async function secureNew(
   path: string,
   directory = false,
+  options: { inherit?: boolean } = {},
 ): Promise<void> {
   await regularPath(path, directory);
+  if (options.inherit && !directory && process.platform === "win32") {
+    await inheritingParent(dirname(resolve(path)));
+    return;
+  }
   await protectAccountOnly(path);
+}
+
+const privateParents = new Map<
+  string,
+  { identity: string; checked: Promise<void> }
+>();
+async function inheritingParent(path: string): Promise<void> {
+  const stat = await lstat(path);
+  if (stat.isSymbolicLink() || !stat.isDirectory())
+    throw new HostError("Secret parent must be a regular directory.");
+  const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+  let saved = privateParents.get(path);
+  if (!saved || saved.identity !== identity) {
+    saved = { identity, checked: requireAccountOnlyDirectory(path) };
+    privateParents.set(path, saved);
+  }
+  try {
+    // Trust a verified directory for this process, not a path replaced later.
+    await saved.checked;
+  } catch (cause) {
+    if (privateParents.get(path) === saved) privateParents.delete(path);
+    throw cause;
+  }
 }
 
 export async function readIdentityFile(path: string): Promise<Identity> {

@@ -320,10 +320,6 @@ export function effectiveConfig(
   env: NodeJS.ProcessEnv = process.env,
   resolveSwarm?: (reference: string) => string,
 ): ConfigItem[] {
-  if (env.IPAB_SWARM !== undefined)
-    syntax(
-      "IPAB_SWARM is no longer supported. Remove it and use --swarm URL_OR_ALIAS or ipab swarm use URL_OR_ALIAS.",
-    );
   if (env.IPAB_STORE_RPC !== undefined)
     syntax(
       "IPAB_STORE_RPC is no longer supported. Remove it and use IPAB_STORE_GATEWAY with an HTTP gateway URL.",

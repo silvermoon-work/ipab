@@ -355,7 +355,7 @@ async function transfer(
   let receivedAt = Date.now();
   let startedAt: number | undefined;
   try {
-    await secureNew(target);
+    await secureNew(target, false, { inherit: true });
     let stream: AsyncIterable<Uint8Array>;
     if ("archive" in source) stream = fileBytes(source.archive, MAX_ARCHIVE);
     else {

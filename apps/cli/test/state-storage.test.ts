@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   unlinkSync,
@@ -17,6 +18,7 @@ import { CID } from "multiformats/cid";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { State, type SwarmProjection } from "../src/state.js";
+import { writePrivate } from "../src/swarm-files.js";
 import {
   protectAccountOnly,
   requireAccountOnlyMany,
@@ -43,6 +45,7 @@ function acl(
       ).toString("base64"),
     ],
     {
+      windowsHide: true,
       encoding: "utf8",
       env: {
         ...Object.fromEntries(
@@ -135,6 +138,40 @@ describe(
         await expect(requireAccountOnlyMany([dir, file])).rejects.toThrow();
         await expect(requireAccountOnlyMany([file])).rejects.toThrow();
       });
+      it("inherits private permissions across repeated atomic replacements without sealing each file", async () => {
+        await writePrivate(dir, "snapshot.json", { version: 1 });
+        const target = join(dir, "snapshot.json");
+        privatePaths([dir], [target]);
+        await writePrivate(dir, "snapshot.json", { version: 2 });
+        privatePaths([dir], [target]);
+        expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({
+          version: 2,
+        });
+        expect(
+          readdirSync(dir).some((name) => name.startsWith(".write-")),
+        ).toBe(false);
+        if (isWindows)
+          expect(acl([target], "$acl.AreAccessRulesProtected")).toBe("False");
+      });
+      it.skipIf(!isWindows)(
+        "rejects non-inheriting parent ACLs before writing data and preserves the old target",
+        async () => {
+          acl(
+            [dir],
+            `
+          $private = [Security.AccessControl.DirectorySecurity]::new()
+          $private.SetAccessRuleProtection($true,$false)
+          $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
+          [IO.Directory]::SetAccessControl($path,$private)
+        `,
+          );
+          await expect(
+            writePrivate(dir, "credential.json", { replaced: true }),
+          ).rejects.toThrow();
+          expect(readdirSync(dir)).toEqual(["credential.json"]);
+          expect(readFileSync(file, "utf8")).toBe("private");
+        },
+      );
     });
     const target = CID.parse(
       "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",

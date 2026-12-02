@@ -857,6 +857,11 @@ describe(
         return runner(file, args, options);
       });
       expect(await kuboBinary(root)).toBe(executable);
+      expect(ports.secure).toHaveBeenCalledWith(
+        expect.stringMatching(/install-.*\.zip$/),
+        false,
+        { inherit: true },
+      );
       expect(
         (await readdir(join(root, "kubo-bin"))).some((name) =>
           name.startsWith("install-"),

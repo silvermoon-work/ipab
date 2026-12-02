@@ -364,7 +364,8 @@ ipab pin show ipab://work/ipab/skills/ipab
 而非本机 Swarm 别名。URI authority 优先，否则按 `--swarm`／保存默认选择。
 更换／移除本机 Swarm 别名不会改变已有订阅的身份。
 
-订阅在相关 Swarm 的正常 HEAD 读取／同步时刷新，不新增持续后台监视 daemon。
+订阅在相关 Swarm 的正常 HEAD 读取／同步时刷新，包括已有 daemon 的定时 HEAD
+刷新；不为每个订阅单独启动监视进程。
 HEAD 缓存 TTL 和 `--refresh` 规则不变；即使复用缓存，也比较保存的准确 target
 CID。
 仅当新内容下载、完整校验、retain 与 confirm 都成功后，才减少该订阅旧版本的
@@ -1079,13 +1080,11 @@ Bundle 生成实际 SKILL.md，自行补充指令和可选
 不配置系统服务或登录自启；设备重启后要等首次网络操作才能恢复在线。
 help／version、doctor、本地操作及 status／members 检查不拉起 daemon。
 以下前台命令仍可在没有后台管理器时显式使用；已有管理器持锁时不会启动第二个。
-若已有前台管理器使用 `--swarm` 限定范围，自动拉起会明确要求先停止它，
-不会把单域管理器误报为全域管理器，也不会擅自扩大它的范围。
+daemon 始终管理当前 state-dir 的全部已登记 Swarm，不接受 `--swarm`。
 
 ```sh
 ipab config set swarm.pivot true
 ipab daemon
-ipab daemon --swarm work
 ```
 
 `swarm.pivot` 默认 false，是本机自声明角色；Owner 不替成员指定 Pivot。
@@ -1095,13 +1094,33 @@ Bootstrap 和 StaticRelays，旧 Profile 地址不隐式升级为 relay。
 快照合并（最多 16 个，手动优先）；快照改变才写 Variables，不写心跳。
 修改本机角色后重新运行 daemon／激活成员，使配置生效。
 
-daemon 没有 `--swarm` 时管理全部已登记 Swarm，不使用保存的默认选择；
-指定时仅管理该 Swarm 的既有 managed node。每个 state-dir 只允许一个管理器。
-日志与错误只去 stderr，不支持 `--json`。30–45 秒周期有界拨号，
-失败刷新成员资料，连续三次同址失败后本地移除候选并指数退避／抖动冷却；
-冷却后同址可重试。正常每两分钟重发现，无健康 Pivot 时每周期重发现。
-Variables 失败保留仍获批准成员的本地候选，明确报告错误，不修改远端成员资料。
-Ctrl-C／TERM 取消并排空操作、释放锁，但不停止 Kubo；可自行配置 supervisor。
+daemon 管理全部已登记 Swarm，不使用保存的默认选择，也不接受 `--swarm`。每个
+state-dir 只允许一个管理器。核心职责为三项（运行状态快照、就绪端点与 stderr／
+后台日志为其副产物）：
+
+1. **维护成员身份和网络拓扑**：30–45 秒周期有界拨号，失败刷新成员资料，连续三次
+   同址失败后本地移除候选并指数退避／抖动冷却；冷却后同址可重试。正常每两分钟
+   重发现，无健康 Pivot 时每周期重发现。Variables 失败保留仍获批准成员的本地候选，
+   明确报告错误，不修改远端成员资料。Ctrl-C／TERM 取消并排空操作、释放锁，但
+   不停止 Kubo；可自行配置 supervisor。
+2. **同步最新状态**：对每个已激活既有节点的 Swarm，启动时及每轮结束后默认等待
+   60 秒强制刷新 HEAD（不复用 TTL 缓存），下载并验证 State／Names，并刷新跟随
+   Name 的 pins。同一 Swarm 不重叠执行，不同 Swarm 独立处理。
+   `swarm.syncInterval`／`IPAB_SWARM_SYNC_INTERVAL` 可设置 1–86400 秒间隔，
+   修改后重启 daemon 生效。
+3. **自动同步 Skills / Templates / Registry**：基于同一次已验证 HEAD 快照，独立
+   同步三项资产（单项失败记日志并下轮重试，不阻塞其余项）：
+   - **Skills**：相当于
+     `skills sync --yes`，固定官方安装器、只安装到 universal，
+     不启用 `--override-existing`，不覆盖本地编辑、自定义内容、跨来源归属或
+     symlink/junction，不执行 Skill scripts/hooks，不自动卸载已删除的来源。
+   - **Templates**：校验 `templatePath` 下的全部模板 Bundle 并在本地 Store 保留
+     其完整 DAG，移除的模板由 reconcile 释放本 owner 保留。
+   - **Registry**：校验 `registryPath` 下的全部注册 App
+     Bundle 并在本地 Store 保留
+     其完整 DAG，取消注册的 App 由 reconcile 释放本 owner 保留。
+     旧 State 缺少 skillPath 时 HEAD、Templates 与 Registry 仍同步，但 Skills 同步
+     明确报错，不隐式迁移根配置。没有既有 managed node 的登记项不自动初始化。
 
 `swarm members` 与 `swarm status` 默认优先读取受保护检查缓存与既有 daemon 观测，
 无缓存自动拉取公开 Variables；从不访问 HOME 身份或启动节点。
@@ -1166,17 +1185,18 @@ backend:local、dataDir 和可选 gateway，不能将旧 Kubo coordinationDir
 daemon pin，相关恢复／删除明确失败且保留元数据。请用新名称重新建立
 本地 pin，再独立管理旧 daemon 上的 pin；没有自动全量迁移命令。
 
-| 配置键             | 默认      | 值域／环境变量                                                           |
-| ------------------ | --------- | ------------------------------------------------------------------------ |
-| `swarm.listen`     | `lan`     | `lan/loopback`；`IPAB_SWARM_LISTEN`                                      |
-| `swarm.pivot`      | `false`   | 本机自声明 Pivot；`IPAB_SWARM_PIVOT=true/false`；不由 Owner 指派         |
-| `store.gateway`    | `null`    | 公共 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`              |
-| `history.enabled`  | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                     |
-| `history.limit`    | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`，只用于查询，不清理记录               |
-| `output.retention` | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                  |
-| `bundle.outputDir` | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                   |
-| `pointers.service` | `null`    | HTTPS 服务 origin；仅本地开发允许 HTTP loopback；`IPAB_POINTERS_SERVICE` |
-| `pointers.apiKey`  | `null`    | 32 字节随机 key 的无填充 base64url 编码；`IPAB_POINTERS_API_KEY`         |
+| 配置键               | 默认      | 值域／环境变量                                                                                          |
+| -------------------- | --------- | ------------------------------------------------------------------------------------------------------- |
+| `swarm.listen`       | `lan`     | `lan/loopback`；`IPAB_SWARM_LISTEN`                                                                     |
+| `swarm.pivot`        | `false`   | 本机自声明 Pivot；`IPAB_SWARM_PIVOT=true/false`；不由 Owner 指派                                        |
+| `swarm.syncInterval` | `60`      | HEAD 及 Skills／Templates／Registry 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`；重启 daemon 生效 |
+| `store.gateway`      | `null`    | 公共 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                             |
+| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                    |
+| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`，只用于查询，不清理记录                                              |
+| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                 |
+| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                                                  |
+| `pointers.service`   | `null`    | HTTPS 服务 origin；仅本地开发允许 HTTP loopback；`IPAB_POINTERS_SERVICE`                                |
+| `pointers.apiKey`    | `null`    | 32 字节随机 key 的无填充 base64url 编码；`IPAB_POINTERS_API_KEY`                                        |
 
 `config get [KEY]` 显示有效值与 flag/env/user/default 来源；
 `config set KEY VALUE` 只保存用户层，遇到更高优先级覆盖时提示；

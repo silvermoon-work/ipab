@@ -94,7 +94,7 @@ import {
 import { logFiles } from "./logs.js";
 import { builtinContent } from "./builtins.js";
 import { readSecretStream } from "./config-secret.js";
-import { manageSkills } from "./skills.js";
+import { manageSkills, syncDaemonSwarm } from "./skills.js";
 
 export interface IO {
   out(text: string): void;
@@ -157,7 +157,7 @@ export const processIO: IO = {
   },
 };
 const commands: Record<string, string> = {
-  daemon: "daemon [--swarm URL_OR_ALIAS]",
+  daemon: "daemon",
   "skills list": "skills list [--refresh | --no-refresh]",
   "skills sync":
     "skills sync [NAMES...] [--agent AGENT]... [--override-existing] [--dry-run] [--yes] [--refresh | --no-refresh]",
@@ -232,11 +232,12 @@ const commandHelp: Record<
   }
 > = {
   daemon: {
-    summary: "Manage existing private Swarm nodes in the foreground",
-    examples: ["ipab daemon", "ipab daemon --swarm work"],
+    summary: "Manage all registered private Swarm nodes in the foreground",
+    examples: ["ipab daemon"],
     notes: [
-      "Manages all registered Swarms independently, or only the explicitly selected --swarm; ignores the saved default.",
-      "Probes pivot candidates, refreshes approved profiles and retries with cooldown. Diagnostics go to stderr.",
+      "Manages all registered Swarms independently and does not accept --swarm; ignores the saved default.",
+      "Maintains membership and network topology: probes pivot candidates, refreshes approved profiles and retries with cooldown. Diagnostics go to stderr.",
+      "Synchronizes the latest HEAD/State and automatically syncs Skills (to universal), Templates and Registry App Bundles for each activated Swarm on startup and every swarm.syncInterval seconds (default 60; IPAB_SWARM_SYNC_INTERVAL). Preserves local edits and other sources.",
       "Swarm network operations start one background daemon on demand per state-dir; local commands, doctor and status/members inspections do not. No OS startup service is installed.",
       "Ctrl-C / TERM drains foreground operations and releases the device/state-dir lock; Kubo stays running. An existing background daemon already owns this lock.",
       "Role and relay candidate changes restart only the verified managed Kubo node.",
@@ -1219,6 +1220,8 @@ export function parse(argv: readonly string[]): Parsed {
     );
   if (group === "templates" && swarms.length > 1)
     syntax("Templates accepts only one global --swarm, before the command.");
+  if (group === "daemon" && swarms.length)
+    syntax("daemon manages all registered Swarms and does not accept --swarm.");
   const result: Parsed = {
     flags,
     path: group,
@@ -1401,14 +1404,10 @@ export function parse(argv: readonly string[]): Parsed {
       result.positional.push(value);
     } else if (value.startsWith("--") || value === "-o") {
       const option = value === "-o" ? "output" : value.slice(2);
-      if (result.path === "daemon" && option === "swarm") {
-        const input = tokens.shift();
-        if (!input || input.startsWith("-")) syntax("--swarm needs a value.");
-        if (flags.swarm !== undefined)
-          syntax("daemon accepts --swarm at most once.");
-        flags.swarm = input;
-        continue;
-      }
+      if (result.path === "daemon" && option === "swarm")
+        syntax(
+          "daemon manages all registered Swarms and does not accept --swarm.",
+        );
       if (result.path === "skills sync" && option === "agent") {
         const input = tokens.shift();
         if (!input || input.startsWith("-")) syntax("--agent needs a value.");
@@ -1744,15 +1743,13 @@ async function performCli(
       env,
       stateDir: stateLocation(parsed.flags, env).path,
       cacheTtl: Number(value("swarm.cacheTtl")),
+      syncInterval: Number(value("swarm.syncInterval")),
       listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
       pivot: Boolean(value("swarm.pivot")),
       ...(parsed.path === "daemon"
         ? {
             daemonReady: () =>
-              serveDaemon(
-                stateLocation(parsed.flags, env).path,
-                parsed.flags.swarm === undefined ? undefined : requireSwarm(),
-              ),
+              serveDaemon(stateLocation(parsed.flags, env).path),
           }
         : {
             ensureDaemon: () =>
@@ -2159,11 +2156,7 @@ async function performCli(
         process.once("SIGINT", interrupt);
         process.once("SIGTERM", interrupt);
         try {
-          await swarmDaemon(
-            swarmContext(),
-            parsed.flags.swarm === undefined ? undefined : requireSwarm(),
-            controller.signal,
-          );
+          await swarmDaemon(swarmContext(), controller.signal, syncDaemonSwarm);
         } catch (cause) {
           if (!controller.signal.aborted) throw cause;
         } finally {

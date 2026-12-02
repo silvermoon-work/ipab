@@ -92,6 +92,17 @@ doctor, local operations and status/members inspections do not start the
 manager. `ipab daemon` remains a foreground alternative when no manager already
 owns the state directory.
 
+`ipab daemon` always manages all registered Swarms (does not accept `--swarm`)
+with three core responsibilities: maintaining membership and network topology,
+forcibly refreshing HEAD/State/Names/name-following pins, and automatically
+syncing Skills (to `universal`), Templates and Registry App Bundles into the
+local Store. Sync runs on startup for each activated Swarm, then every 60
+seconds after the preceding sync finishes (`swarm.syncInterval` /
+`IPAB_SWARM_SYNC_INTERVAL`, 1–86400 seconds; restart daemon to apply). Syncs
+never overlap within a Swarm. Local edits, unmanaged content and cross-source
+collisions remain protected; failures are logged and retried next interval.
+Removed Skill sources are not automatically uninstalled.
+
 `ipab skills list` discovers the selected Swarm's exact typed Skills via root
 skillPath (legacy v2/v3/v4 use Meta.skillPath) and reports shared Names, payload
 CIDs and installation status. `ipab skills sync [NAMES...]` uses the pinned

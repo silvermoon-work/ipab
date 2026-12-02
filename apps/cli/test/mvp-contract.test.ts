@@ -273,6 +273,25 @@ describe(
         "Members can change only their own profile",
       );
     });
+    it("validates the daemon sync interval and applies environment precedence", () => {
+      expect(parseValue("swarm.syncInterval", "default", true)).toBe(60);
+      expect(parseValue("swarm.syncInterval", "1", true)).toBe(1);
+      expect(parseValue("swarm.syncInterval", "86400", true)).toBe(86400);
+      for (const value of [0, -1, 0.5, Infinity, 86401, null, "1e3", ""])
+        expect(() => parseValue("swarm.syncInterval", value, true)).toThrow(
+          "1 to 86400",
+        );
+      expect(
+        effectiveConfig(
+          { "swarm.syncInterval": 120 },
+          { json: false },
+          { IPAB_SWARM_SYNC_INTERVAL: "15" },
+        ).find((item) => item.key === "swarm.syncInterval"),
+      ).toMatchObject({ value: 15, source: "env" });
+      expect(() =>
+        effectiveConfig({}, { json: false }, { IPAB_SWARM_SYNC_INTERVAL: "0" }),
+      ).toThrow("1 to 86400");
+    });
     it("validates cache configuration, resolves alias selection and rejects removed swarm environment selection", () => {
       expect(parseValue("swarm.cacheTtl", "0", true)).toBe(0);
       expect(parseValue("swarm.cacheTtl", "300", true)).toBe(300);

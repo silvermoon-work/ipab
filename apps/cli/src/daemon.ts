@@ -19,13 +19,9 @@ interface Endpoint {
   pid: number;
   port: number;
   token: string;
-  swarm: string | null;
 }
 
-export async function daemonResponsive(
-  stateDir: string,
-  requireAll = false,
-): Promise<boolean> {
+export async function daemonResponsive(stateDir: string): Promise<boolean> {
   let raw: unknown;
   try {
     raw = await readPrivate<unknown>(
@@ -45,8 +41,7 @@ export async function daemonResponsive(
     Number(endpoint.port) < 1 ||
     Number(endpoint.port) > 65535 ||
     typeof endpoint.token !== "string" ||
-    !/^[a-f0-9]{64}$/.test(endpoint.token) ||
-    (endpoint.swarm !== null && typeof endpoint.swarm !== "string")
+    !/^[a-f0-9]{64}$/.test(endpoint.token)
   )
     throw new HostError(
       "Invalid daemon endpoint; inspect the protected swarm-daemon/endpoint.json before retrying.",
@@ -61,18 +56,13 @@ export async function daemonResponsive(
       },
     );
     if (!response.ok) return false;
-    const responsive =
+    return (
       (await response.text()) ===
       JSON.stringify({
         pid: endpoint.pid,
         stateDir: resolve(stateDir),
-        swarm: endpoint.swarm,
-      });
-    if (responsive && requireAll && endpoint.swarm !== null)
-      throw new HostError(
-        "The existing foreground daemon manages only one Swarm. Stop it and run ipab daemon without --swarm, or retry this network command to start the all-Swarm background manager.",
-      );
-    return responsive;
+      })
+    );
   } catch (cause) {
     if (
       cause instanceof TypeError ||
@@ -87,7 +77,6 @@ export async function daemonResponsive(
 // Called only after acquiring the daemon's lifetime lock, before network work.
 export async function serveDaemon(
   stateDir: string,
-  selected?: string,
 ): Promise<() => Promise<void>> {
   const directory = await privateDirectory(stateDir, "swarm-daemon");
   const token = randomBytes(32).toString("hex");
@@ -105,7 +94,6 @@ export async function serveDaemon(
       JSON.stringify({
         pid: process.pid,
         stateDir: resolve(stateDir),
-        swarm: selected ?? null,
       }),
     );
   });
@@ -137,7 +125,6 @@ export async function serveDaemon(
       pid: process.pid,
       port: address.port,
       token,
-      swarm: selected ?? null,
     };
     await writePrivate(directory, "endpoint.json", endpoint);
   } catch (cause) {
@@ -158,11 +145,11 @@ export async function ensureDaemon(
   env: NodeJS.ProcessEnv,
   diagnostic?: (text: string) => void,
 ): Promise<void> {
-  if (await daemonResponsive(stateDir, true)) return;
+  if (await daemonResponsive(stateDir)) return;
   const directory = await privateDirectory(stateDir, "swarm-daemon");
   const launch = await privateDirectory(directory, "launch");
   await withPrivateLock(launch, async () => {
-    if (await daemonResponsive(stateDir, true)) return;
+    if (await daemonResponsive(stateDir)) return;
     const logfile = join(directory, "daemon.log");
     let log;
     let created = false;
@@ -212,7 +199,7 @@ export async function ensureDaemon(
     try {
       const deadline = Date.now() + 15_000;
       do {
-        if (await daemonResponsive(stateDir, true)) {
+        if (await daemonResponsive(stateDir)) {
           diagnostic?.(
             `IPAB daemon is running in the background. Log: ${logfile}`,
           );

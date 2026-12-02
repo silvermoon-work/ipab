@@ -229,10 +229,15 @@ describe("private pivot topology", { tags: ["unit"] }, () => {
         (item) => item.key === "swarm.pivot",
       ),
     ).toMatchObject({ value: true, source: "env" });
-    expect(parse(["daemon", "--swarm", "work"])).toMatchObject({
+    expect(parse(["daemon"])).toMatchObject({
       path: "daemon",
-      flags: { swarm: "work" },
     });
+    expect(() => parse(["daemon", "--swarm", "work"])).toThrow(
+      "does not accept --swarm",
+    );
+    expect(() => parse(["--swarm", "work", "daemon"])).toThrow(
+      "does not accept --swarm",
+    );
     expect(parse(["daemon", "--help"]).help).toBe(true);
     expect(help("daemon")).toContain("foreground");
     expect(parse(["swarm", "members", "--local"]).options.local).toBe(true);

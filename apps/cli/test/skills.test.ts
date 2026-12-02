@@ -25,6 +25,8 @@ import { sha256 } from "multiformats/hashes/sha2";
 import type { SwarmContext, SharedSkill } from "../src/swarm.js";
 import {
   manageSkills,
+  syncDaemonSkills,
+  syncDaemonSwarm,
   requireSkillsNode,
   skillFingerprint,
   parseSkillsLedger,
@@ -44,8 +46,14 @@ const mocks = vi.hoisted(() => ({
   discovered: [] as SharedSkill[],
   sources: new Map<string, string>(),
   discovery: vi.fn(),
+  header: vi.fn<() => Promise<unknown>>(),
+  syncTemplates: vi.fn<() => Promise<void>>(),
+  syncRegistry: vi.fn<() => Promise<void>>(),
 }));
 vi.mock("../src/swarm.js", () => ({
+  swarmHeader: mocks.header,
+  syncSwarmTemplates: mocks.syncTemplates,
+  syncSwarmRegistry: mocks.syncRegistry,
   swarmSkills: (...args: unknown[]) => {
     mocks.discovery(...args);
     return Promise.resolve(mocks.discovered);
@@ -85,6 +93,11 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     );
   beforeEach(async () => {
     vi.clearAllMocks();
+    mocks.header
+      .mockReset()
+      .mockResolvedValue({ snapshot: { v: 2, names: {} } });
+    mocks.syncTemplates.mockReset().mockResolvedValue();
+    mocks.syncRegistry.mockReset().mockResolvedValue();
     root = resolve(".test-work", randomUUID());
     home = join(root, "home");
     await mkdir(home, { recursive: true });
@@ -180,6 +193,104 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
   });
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
+  });
+  it("refreshes HEAD before noninteractive daemon sync, installs all Skills only to universal and updates changed payloads", async () => {
+    context.diagnostic = vi.fn();
+    await syncDaemonSkills(context, swarm, port);
+    expect(mocks.header).toHaveBeenCalledWith(
+      context,
+      swarm,
+      true,
+      "local-first",
+    );
+    expect(mocks.header.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.discovery.mock.invocationCallOrder[0]!,
+    );
+    expect(mocks.discovery).toHaveBeenCalledWith(
+      context,
+      swarm,
+      [],
+      expect.any(String),
+    );
+    expect(port.install).toHaveBeenCalledWith(
+      expect.any(String),
+      "hello",
+      "universal",
+      context.env,
+    );
+    const source = join(root, "updated");
+    await mkdir(source);
+    await writeFile(
+      join(source, "SKILL.md"),
+      "---\nname: hello\ndescription: Hello v2\n---\nUpdated\n",
+    );
+    mocks.sources.set(payload2, source);
+    mocks.discovered[0]!.cid = payload2;
+    await syncDaemonSkills(context, swarm, port);
+    expect(port.install).toHaveBeenCalledTimes(2);
+    expect(
+      await readFile(
+        join(home, ".agents", "skills", "hello", "SKILL.md"),
+        "utf8",
+      ),
+    ).toContain("Updated");
+    await syncDaemonSkills(context, swarm, port);
+    expect(port.install).toHaveBeenCalledTimes(2);
+    expect(mocks.header).toHaveBeenCalledTimes(3);
+  });
+  it("preserves local edits in daemon sync and reports conflicts instead of overriding", async () => {
+    context.diagnostic = vi.fn();
+    await syncDaemonSkills(context, swarm, port);
+    const entry = join(home, ".agents", "skills", "hello", "SKILL.md");
+    await writeFile(entry, "Custom local edits\n");
+    await expect(syncDaemonSkills(context, swarm, port)).rejects.toThrow(
+      "Skills synchronization failed",
+    );
+    expect(port.install).toHaveBeenCalledOnce();
+    expect(await readFile(entry, "utf8")).toBe("Custom local edits\n");
+    expect(context.diagnostic).toHaveBeenCalledWith(
+      expect.stringContaining("CONFLICT"),
+    );
+  });
+  it("does not install from stale HEAD after a daemon refresh failure", async () => {
+    mocks.header.mockRejectedValueOnce(new Error("HEAD is unavailable"));
+    await expect(syncDaemonSkills(context, swarm, port)).rejects.toThrow(
+      "HEAD is unavailable",
+    );
+    expect(mocks.discovery).not.toHaveBeenCalled();
+    expect(port.install).not.toHaveBeenCalled();
+  });
+  it("syncs skills, templates and registry from one refreshed HEAD and isolates per-area failures", async () => {
+    context.diagnostic = vi.fn();
+    const header = { snapshot: { v: 2, names: {} } };
+    mocks.header.mockResolvedValue(header);
+    await syncDaemonSwarm(context, swarm, port);
+    expect(mocks.header).toHaveBeenCalledTimes(1);
+    expect(mocks.header).toHaveBeenCalledWith(
+      context,
+      swarm,
+      true,
+      "local-first",
+    );
+    expect(mocks.discovery).toHaveBeenCalledOnce();
+    expect(mocks.syncTemplates).toHaveBeenCalledWith(context, swarm, header);
+    expect(mocks.syncRegistry).toHaveBeenCalledWith(context, swarm, header);
+
+    mocks.syncTemplates.mockRejectedValueOnce(new Error("template offline"));
+    await expect(syncDaemonSwarm(context, swarm, port)).rejects.toThrow(
+      "templates: template offline",
+    );
+    expect(mocks.syncRegistry).toHaveBeenCalledTimes(2);
+    expect(context.diagnostic).toHaveBeenCalledWith(
+      expect.stringContaining("templates sync failed: template offline"),
+    );
+
+    mocks.header.mockRejectedValueOnce(new Error("HEAD unreachable"));
+    await expect(syncDaemonSwarm(context, swarm, port)).rejects.toThrow(
+      "HEAD unreachable",
+    );
+    expect(mocks.syncTemplates).toHaveBeenCalledTimes(2);
+    expect(mocks.syncRegistry).toHaveBeenCalledTimes(2);
   });
   it("previews exact source, changes, installer and agents without invoking npx or installing files", async () => {
     const result = await manageSkills(

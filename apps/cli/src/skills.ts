@@ -26,7 +26,14 @@ import {
   withPrivateLock,
   writePrivate,
 } from "./swarm-files.js";
-import { swarmSkills, type SharedSkill, type SwarmContext } from "./swarm.js";
+import {
+  swarmHeader,
+  swarmSkills,
+  syncSwarmRegistry,
+  syncSwarmTemplates,
+  type SharedSkill,
+  type SwarmContext,
+} from "./swarm.js";
 
 export const skillsInstaller = "skills@1.9.1";
 export const bundledSkillOrigin = "bundled:ipab";
@@ -525,6 +532,63 @@ export interface SkillsOptions {
   tty: boolean;
   confirm: (text: string) => Promise<boolean>;
   preview: (text: string) => void;
+}
+export async function syncDaemonSkills(
+  context: SwarmContext,
+  swarm: string,
+  port: SkillsPort = officialSkillsPort,
+  refresh = true,
+): Promise<void> {
+  if (refresh) await swarmHeader(context, swarm, true, "local-first");
+  context.forceRefresh = false;
+  const result = await manageSkills(
+    context,
+    swarm,
+    {
+      sync: true,
+      names: [],
+      agents: [],
+      overrideExisting: false,
+      dryRun: false,
+      yes: true,
+      tty: false,
+      confirm: () => Promise.resolve(false),
+      preview: (text) => context.diagnostic?.(`[${swarm}] ${text}`),
+    },
+    port,
+  );
+  for (const entry of result.results)
+    context.diagnostic?.(
+      `[${swarm}] Skill ${entry.name} (${entry.agent}): ${entry.status}${entry.error ? `: ${entry.error}` : ""}`,
+    );
+  if (!result.ok)
+    throw new HostError(
+      "Skills synchronization failed; inspect conflicts and installer diagnostics above. Existing protected installations were preserved.",
+    );
+}
+export async function syncDaemonSwarm(
+  context: SwarmContext,
+  swarm: string,
+  port: SkillsPort = officialSkillsPort,
+): Promise<void> {
+  const header = await swarmHeader(context, swarm, true, "local-first");
+  context.forceRefresh = false;
+  const errors: string[] = [];
+  for (const [label, task] of [
+    ["skills", () => syncDaemonSkills(context, swarm, port, false)],
+    ["templates", () => syncSwarmTemplates(context, swarm, header)],
+    ["registry", () => syncSwarmRegistry(context, swarm, header)],
+  ] as const) {
+    try {
+      await task();
+    } catch (cause) {
+      const detail = message(cause);
+      context.diagnostic?.(`[${swarm}] ${label} sync failed: ${detail}`);
+      errors.push(`${label}: ${detail}`);
+    }
+  }
+  if (errors.length)
+    throw new HostError(`Swarm sync incomplete (${errors.join("; ")}).`);
 }
 function installRetention(path: string): string {
   return `skills-install:${hash(Buffer.from(pathKey(path)))}`;

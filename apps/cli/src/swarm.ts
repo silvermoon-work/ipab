@@ -20,7 +20,7 @@ import {
   memoryTree,
   streamChunks,
 } from "@ipab/bundle-builder";
-import { ContentError, type IpfsStore } from "@ipab/ipfs-store";
+import { ContentError, IpfsStore } from "@ipab/ipfs-store";
 import {
   ScopeClient,
   ScopeApiError,
@@ -196,6 +196,7 @@ export interface SwarmContext {
   pointerApiKey?: string;
   state?: State;
   cacheTtl?: number;
+  syncInterval?: number;
   forceRefresh?: boolean;
   diagnostic?: (text: string) => void;
   node?: KuboNode;
@@ -1456,8 +1457,8 @@ async function privateSource(
 }
 export async function swarmDaemon(
   context: SwarmContext,
-  selected: string | undefined,
   signal: AbortSignal,
+  synchronize?: (context: SwarmContext, url: string) => Promise<void>,
 ): Promise<void> {
   const lock = await privateDirectory(context.stateDir, "swarm-daemon");
   await withPrivateLock(
@@ -1470,6 +1471,7 @@ export async function swarmDaemon(
           context: SwarmContext;
           candidates: PivotCandidates;
           nextDiscovery: number;
+          nextSync: number;
           healthy: number;
           record?: LocalMembership;
           node?: KuboNode;
@@ -1482,6 +1484,13 @@ export async function swarmDaemon(
       context.diagnostic?.(
         "IPAB daemon running in foreground; Ctrl-C stops management and leaves Kubo running.",
       );
+      const closeSession = async (session: SwarmContext) => {
+        try {
+          await session.finishRead?.();
+        } finally {
+          await session.store.close();
+        }
+      };
       const persist = async (
         url: string,
         session: NonNullable<ReturnType<typeof sessions.get>>,
@@ -1532,26 +1541,27 @@ export async function swarmDaemon(
       };
       try {
         while (!signal.aborted) {
-          const registrations = withState(context, (state) =>
-            state.swarms(),
-          ).filter((entry) => selected === undefined || entry.cid === selected);
-          if (selected && !registrations.length)
-            throw new HostError(
-              "Selected Swarm is not registered; run ipab swarm add first.",
-            );
+          const registrations = withState(context, (state) => state.swarms());
           const urls = new Set(registrations.map((entry) => entry.cid));
           for (const url of sessions.keys())
             if (!urls.has(url)) {
-              await persist(url, sessions.get(url)!, false);
+              const session = sessions.get(url)!;
+              await persist(url, session, false);
+              await closeSession(session.context);
               sessions.delete(url);
             }
           await boundedMap(registrations, async ({ cid: url }) => {
             let session = sessions.get(url);
             if (!session) {
               session = {
-                context: { ...context },
+                context: {
+                  ...context,
+                  store: new IpfsStore(context.store.configuration),
+                  forceRefresh: true,
+                },
                 candidates: new PivotCandidates(),
                 nextDiscovery: 0,
+                nextSync: 0,
                 healthy: 0,
                 selected: new Set(),
                 verifiedAt: null,
@@ -1708,18 +1718,54 @@ export async function swarmDaemon(
                 delete session.record;
               }
             }
+            if (
+              synchronize &&
+              session.node &&
+              !signal.aborted &&
+              Date.now() >= session.nextSync
+            ) {
+              try {
+                await synchronize(session.context, url);
+              } catch (cause) {
+                signal.throwIfAborted();
+                context.diagnostic?.(
+                  `[${url}] Swarm sync failed; will retry next interval: ${message(cause)}`,
+                );
+              } finally {
+                session.nextSync =
+                  Date.now() + (context.syncInterval ?? 60) * 1000;
+              }
+            }
             await persist(url, session, true);
           });
           try {
-            await delay(30_000 + Math.random() * 15_000, undefined, { signal });
+            const nextSync = synchronize
+              ? Math.min(
+                  ...[...sessions.values()]
+                    .filter((session) => session.node)
+                    .map((session) =>
+                      Math.max(0, session.nextSync - Date.now()),
+                    ),
+                )
+              : Infinity;
+            await delay(
+              Math.min(30_000 + Math.random() * 15_000, nextSync),
+              undefined,
+              { signal },
+            );
           } catch {
             signal.throwIfAborted();
           }
         }
       } finally {
         try {
-          for (const [url, session] of sessions)
-            await persist(url, session, false);
+          for (const [url, session] of sessions) {
+            try {
+              await persist(url, session, false);
+            } finally {
+              await closeSession(session.context);
+            }
+          }
         } finally {
           await closeReadiness?.();
         }
@@ -4233,6 +4279,68 @@ async function templateEntry(
       await artifactValue(context.store, targetCid),
     )),
   };
+}
+async function retainDaemonRoots(
+  store: IpfsStore,
+  owner: string,
+  roots: readonly string[],
+): Promise<void> {
+  const unique = [...new Set(roots)];
+  if (!store.supportsRetention) {
+    for (const root of unique) await store.prepare(root);
+    return;
+  }
+  await store.recoverOwner(owner, []);
+  store.registerOwner(owner, unique);
+  if (unique.length) {
+    await store.retain(owner, unique);
+    await store.confirmRetained(owner, unique);
+  }
+  await store.reconcile(owner, unique);
+}
+export async function syncSwarmTemplates(
+  context: SwarmContext,
+  configUrl: string,
+  header: SwarmHeader,
+): Promise<void> {
+  if (!hasMeta(header.snapshot)) return;
+  const meta = await swarmMeta(context, header);
+  const prefix = `${meta.templatePath}/`;
+  const entries = Object.entries(header.snapshot.names)
+    .filter(([name]) => name.startsWith(prefix))
+    .sort(([a], [b]) => a.localeCompare(b));
+  const roots: string[] = [];
+  for (const [, target] of entries) {
+    const targetCid = target.toString();
+    const templateCid = await artifactValue(context.store, targetCid);
+    await inspectTemplate(context.store, templateCid);
+    roots.push(targetCid, templateCid);
+  }
+  if (roots.length) roots.unshift(metaCid(header.snapshot));
+  const owner = `daemon-templates:${createHash("sha256").update(configUrl).digest("hex")}`;
+  await retainDaemonRoots(context.store, owner, roots);
+}
+export async function syncSwarmRegistry(
+  context: SwarmContext,
+  configUrl: string,
+  header: SwarmHeader,
+): Promise<void> {
+  if (!hasMeta(header.snapshot)) return;
+  const associations = await registryAssociations(context, header);
+  const roots: string[] = [];
+  for (const association of associations) {
+    const app = await openBundle(CID.parse(association.appCid), {
+      resolveCid: (cid) => context.store.block.get(cid.toString()),
+    });
+    if (app.schemaKey !== appSchemaCid.toString())
+      throw new HostError(
+        "Registry Names must directly reference an App Bundle CID, not an Artifact or another content type.",
+      );
+    roots.push(association.appCid);
+  }
+  if (roots.length) roots.unshift(metaCid(header.snapshot));
+  const owner = `daemon-registry:${createHash("sha256").update(configUrl).digest("hex")}`;
+  await retainDaemonRoots(context.store, owner, roots);
 }
 export async function swarmTemplates(
   context: SwarmContext,

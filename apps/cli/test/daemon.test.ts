@@ -96,17 +96,6 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       "permission denied",
     );
   });
-  it("does not mistake a single-Swarm foreground manager for an all-Swarm background manager", async () => {
-    close = await serveDaemon(
-      stateDir,
-      "https://example.test/v1/1111111111111111/2222222222222222",
-    );
-    expect(await daemonResponsive(stateDir)).toBe(true);
-    await expect(ensureDaemon(stateDir, {})).rejects.toThrow(
-      "manages only one Swarm",
-    );
-    expect(mocks.spawn).not.toHaveBeenCalled();
-  });
   it("launches one detached manager for concurrent callers, preserves environment and reuses a responsive daemon", async () => {
     const child = Object.assign(new EventEmitter(), {
       pid: 999,

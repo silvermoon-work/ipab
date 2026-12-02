@@ -10,6 +10,7 @@ export type ConfigKey =
   | "swarm.listen"
   | "swarm.pivot"
   | "swarm.cacheTtl"
+  | "swarm.syncInterval"
   | "swarm.forceRefresh"
   | "store.gateway"
   | "pointers.service"
@@ -36,6 +37,7 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
   "swarm.listen": "lan",
   "swarm.pivot": false,
   "swarm.cacheTtl": 300,
+  "swarm.syncInterval": 60,
   "swarm.forceRefresh": false,
   "store.gateway": null,
   "pointers.service": null,
@@ -49,6 +51,7 @@ const environments: Partial<Record<ConfigKey, string>> = {
   "swarm.listen": "IPAB_SWARM_LISTEN",
   "swarm.pivot": "IPAB_SWARM_PIVOT",
   "swarm.cacheTtl": "IPAB_SWARM_CACHE_TTL",
+  "swarm.syncInterval": "IPAB_SWARM_SYNC_INTERVAL",
   "swarm.forceRefresh": "IPAB_SWARM_FORCE_REFRESH",
   "store.gateway": "IPAB_STORE_GATEWAY",
   "pointers.service": "IPAB_POINTERS_SERVICE",
@@ -129,6 +132,7 @@ export function parseValue(
   if (text && typeof value === "string") {
     if (key.startsWith("swarm.") && value === "default")
       return key === "swarm.cacheTtl" ||
+        key === "swarm.syncInterval" ||
         key === "swarm.forceRefresh" ||
         key === "swarm.pivot" ||
         key === "swarm.listen"
@@ -145,7 +149,7 @@ export function parseValue(
     if (key === "history.limit" && /^[1-9]\d*$/.test(value))
       value = Number(value);
     if (
-      key === "swarm.cacheTtl" &&
+      (key === "swarm.cacheTtl" || key === "swarm.syncInterval") &&
       typeof value === "string" &&
       /^(0|[1-9]\d*)$/.test(value)
     )
@@ -173,16 +177,17 @@ export function parseValue(
         : "Invalid pointers.service; expected a canonical HTTPS origin or default.",
     );
   }
-  if (key === "swarm.cacheTtl") {
+  if (key === "swarm.cacheTtl" || key === "swarm.syncInterval") {
+    const minimum = key === "swarm.syncInterval" ? 1 : 0;
     if (
       Number.isSafeInteger(value) &&
       typeof value === "number" &&
-      value >= 0 &&
+      value >= minimum &&
       value <= 86400
     )
       return value;
     syntax(
-      "swarm.cacheTtl requires an integer number of seconds from 0 to 86400.",
+      `${key} requires an integer number of seconds from ${minimum} to 86400.`,
     );
   }
   if (key === "swarm.forceRefresh" || key === "swarm.pivot") {

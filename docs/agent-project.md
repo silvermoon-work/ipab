@@ -11,6 +11,20 @@ Artifact 自身 value／previous 版本链及当前 payload 普通 CID pin 语�
 
 ## Scope
 
+2026-12-02 daemon 全域管理与周期同步：`ipab daemon` 始终管理当前 state-dir 的
+全部已登记 Swarm，不再接受 `--swarm`。核心职责三项（运行状态、就绪端点与诊断日志
+为其副产物）：1）维护成员身份和网络拓扑；2）对已激活的既有 managed nodes，启动时
+及每轮结束后按 swarm.syncInterval（秒，默认 60，1–86400；IPAB_SWARM_SYNC_INTERVAL，
+修改配置重启生效）强制刷新 HEAD／State／Names／Name
+pins；3）基于同次已验证 HEAD，
+自动同步 Skills（universal）、Templates 与 Registry App Bundles 到本地 Store 并
+通过独立 owner 保留与 reconcile。同域串行，不同域独立，Store 生命周期按域隔离，
+单项失败明确诊断并下轮重试，不阻塞其余项。不自动初始化未激活节点，不覆盖自定义／
+本地编辑／其他来源或链接，不自动卸载 Skills，不执行 Skill hooks。
+此约定取代下文“不提供持续后台跟随 daemon”与 `daemon --swarm`
+的旧记录，启动／系统
+自启规则不变。
+
 2026-12-01 setup 补充约定：不安装系统服务／登录自启。仅实际 Swarm 网络激活
 按需启动后台 IPAB daemon，state-dir 单例，串行化并发拉起并有界验证回环鉴权就绪；
 启动失败明确报错，日志在 state-dir/swarm-daemon/daemon.log。

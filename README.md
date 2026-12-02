@@ -151,7 +151,16 @@ Kubo（兼容范围
 daemon，按 state-dir 单例并验证就绪。
 设备重启后首次网络使用恢复，不安装系统服务或登录自启；首次使用前不会自动在线。
 help／version、doctor、本地操作及 status／members 检查不拉起 daemon。
-后台日志在状态目录 `swarm-daemon/daemon.log`。服务部署仍由运营者明确完成。
+daemon 负责全部已登记 Swarm 的三项核心职责：
+1）维护成员身份和网络拓扑；
+2）启动时及每轮结束后默认每 60 秒强制刷新 HEAD、更新 State／Names 并刷新跟随
+名称的 pins；
+3）自动同步全部 Skills（安装到 universal，保留自定义内容、本地编辑和其他来源的
+同名安装，不自动卸载已删除来源）、Templates 与 Registry App
+Bundles 到本地 Store。
+运行状态与诊断作为副产物记录，后台日志在状态目录 `swarm-daemon/daemon.log`。
+可用 `ipab config set swarm.syncInterval 60` 或 `IPAB_SWARM_SYNC_INTERVAL`
+设置间隔秒数（1–86400），重启 daemon 生效。服务部署仍由运营者明确完成。
 私有网络保留 `swarm.key`，不加入公共 IPFS。可自行部署 Pivot 提供私网
 DHT／中继控制通道；普通节点不再自动公布接口地址或与全体成员 Peering。
 Pivot 是节点自行声明的角色，不由 Owner 分配：
@@ -159,8 +168,6 @@ Pivot 是节点自行声明的角色，不由 Owner 分配：
 ```sh
 ipab config set swarm.pivot true
 ipab daemon
-# 或只管理一个已登记 Swarm
-ipab daemon --swarm work
 ```
 
 `swarm.pivot` 默认 false（环境变量 `IPAB_SWARM_PIVOT`）。前台 daemon

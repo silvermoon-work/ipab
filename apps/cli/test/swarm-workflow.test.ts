@@ -6,6 +6,7 @@ import {
   expect,
   it,
   vi,
+  type MockInstance,
 } from "vitest";
 import {
   mkdir,
@@ -82,6 +83,8 @@ import {
   setSwarmTemplate,
   removeSwarmTemplate,
   swarmSkills,
+  syncSwarmTemplates,
+  syncSwarmRegistry,
   writeSnapshot,
   updateProfile,
   accountProfile,
@@ -742,9 +745,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         },
       ]);
     });
-    await expect(
-      swarmDaemon(owner, url, controller.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
+    await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect(ports.probe).toHaveBeenCalledOnce();
     expect(owner.daemonReady).toHaveBeenCalledOnce();
     expect(closeReadiness).toHaveBeenCalledOnce();
@@ -805,9 +808,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       controller.abort();
       return Promise.reject(stopped);
     });
-    await expect(
-      swarmDaemon(owner, url, controller.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
+    await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect((await read()).connections).toEqual({
       observedAt: null,
       error: "connection sampling failed",
@@ -858,9 +861,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         controller.abort();
         controller.signal.throwIfAborted();
       });
-    await expect(
-      swarmDaemon(owner, url, controller.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
+    await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect(observedAt).toEqual(expect.any(Number));
     expect(ports.connections).toHaveBeenCalledTimes(2);
     expect((await read()).connections).toEqual({
@@ -882,6 +885,187 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     return async () =>
       JSON.parse(await readFile(path, "utf8")) as NetworkingSnapshot;
   }
+
+  it.each([undefined, 7])(
+    "schedules daemon sync after completion with interval %s, retries failures and closes its isolated Store",
+    async (interval) => {
+      await daemonObservation();
+      const controller = new AbortController();
+      if (interval !== undefined) owner.syncInterval = interval;
+      const diagnostic = vi.fn();
+      owner.diagnostic = diagnostic;
+      const start = Date.now();
+      let now = start;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      const calls: number[] = [];
+      let close: MockInstance<SwarmContext["store"]["close"]> | undefined;
+      const synchronize = vi.fn((scoped: SwarmContext, target: string) => {
+        expect(target).toBe(url);
+        expect(scoped.store).not.toBe(owner.store);
+        expect(scoped.forceRefresh).toBe(true);
+        close ??= vi.spyOn(scoped.store, "close");
+        calls.push(now - start);
+        now += 5000;
+        if (calls.length === 1)
+          return Promise.reject(new Error("temporary Skills failure"));
+        if (calls.length === 3) controller.abort();
+        return Promise.resolve();
+      });
+      vi.mocked(delay).mockImplementation((milliseconds) => {
+        controller.signal.throwIfAborted();
+        now += Math.ceil(Number(milliseconds));
+        return Promise.resolve();
+      });
+      try {
+        await expect(
+          swarmDaemon(owner, controller.signal, synchronize),
+        ).rejects.toMatchObject({ name: "AbortError" });
+        const period = (interval ?? 60) * 1000 + 5000;
+        expect(calls).toEqual([0, period, period * 2]);
+        expect(diagnostic).toHaveBeenCalledWith(
+          expect.stringContaining("temporary Skills failure"),
+        );
+        expect(close).toHaveBeenCalledOnce();
+        expect(ports.connections.mock.calls.length).toBeGreaterThanOrEqual(3);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    },
+  );
+
+  it("does not synchronize a registered Swarm without an activated managed node", async () => {
+    const controller = new AbortController();
+    const synchronize = vi.fn<NonNullable<Parameters<typeof swarmDaemon>[2]>>();
+    owner.diagnostic = vi.fn();
+    vi.mocked(delay).mockImplementationOnce(() => {
+      controller.abort();
+      controller.signal.throwIfAborted();
+      return Promise.resolve();
+    });
+    await expect(
+      swarmDaemon(owner, controller.signal, synchronize),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(synchronize).not.toHaveBeenCalled();
+    expect(owner.diagnostic).toHaveBeenCalledWith(
+      expect.stringContaining("No existing managed node"),
+    );
+  });
+
+  it("isolates synchronization failures and Store lifetimes across registered Swarms", async () => {
+    const second = await createSwarm(owner, {
+      properties: { name: "Second Organization", description: "" },
+      alias: "second",
+    });
+    for (const target of [url, second]) {
+      const parsed = new URL(target);
+      const scope = createHash("sha256")
+        .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+        .digest("hex");
+      const managed = join(owner.stateDir, "swarm-nodes", scope);
+      await mkdir(managed, { recursive: true });
+      await writeFile(join(managed, "node.json"), "{}");
+    }
+    const controller = new AbortController();
+    const stores = new Map<string, SwarmContext["store"]>();
+    const closes: MockInstance<SwarmContext["store"]["close"]>[] = [];
+    owner.diagnostic = vi.fn();
+    const synchronize = vi.fn((scoped: SwarmContext, target: string) => {
+      stores.set(target, scoped.store);
+      closes.push(vi.spyOn(scoped.store, "close"));
+      if (target === url)
+        return Promise.reject(new Error("first Swarm sync failed"));
+      return Promise.resolve();
+    });
+    vi.mocked(delay).mockImplementationOnce(() => {
+      controller.abort();
+      controller.signal.throwIfAborted();
+      return Promise.resolve();
+    });
+    await expect(
+      swarmDaemon(owner, controller.signal, synchronize),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect([...stores.keys()].sort()).toEqual([url, second].sort());
+    expect(stores.get(url)).not.toBe(stores.get(second));
+    for (const close of closes) expect(close).toHaveBeenCalledOnce();
+    expect(owner.diagnostic).toHaveBeenCalledWith(
+      expect.stringContaining("first Swarm sync failed"),
+    );
+  });
+
+  it("syncs templates and registry App Bundles from a verified header and reconciles retention", async () => {
+    const schemaCid = (
+      await encodeSchema({ contentType: "text/plain" })
+    ).cid.toString();
+    const appCid = await jsonBundle(store, appSchema, {
+      name: "Daemon Registry App",
+      version: "1.0.0",
+      entry: "resources/app.cjs",
+    });
+    await setSwarmAssociation(owner, url, {
+      schemaCid,
+      appCid,
+      argv: ["%"],
+    });
+    const header = await swarmHeader(owner, url, true);
+    const retained = new Map<string, string[]>();
+    const retain = vi.fn(() => Promise.resolve());
+    const confirmRetained = vi.fn(() => Promise.resolve());
+    const reconcile = vi.fn((ownerId: string, roots: readonly string[]) => {
+      retained.set(ownerId, [...roots]);
+      return Promise.resolve(0);
+    });
+    const retainedStore = {
+      supportsRetention: true,
+      block: store.block,
+      recoverOwner: vi.fn(() => Promise.resolve()),
+      registerOwner: vi.fn((ownerId: string, roots: readonly string[]) => {
+        retained.set(ownerId, [...roots]);
+      }),
+      retain,
+      confirmRetained,
+      reconcile,
+    } as unknown as IpfsStore;
+    const syncedContext: SwarmContext = { ...owner, store: retainedStore };
+
+    await syncSwarmTemplates(syncedContext, url, header);
+    const templateOwner = `daemon-templates:${createHash("sha256").update(url).digest("hex")}`;
+    const templateRoots = retained.get(templateOwner) ?? [];
+    expect(templateRoots).toContain(header.stateCid);
+    for (const selector of ["node", "web-app", "check", "bundle-viewer"]) {
+      expect(templateRoots).toContain(
+        header.snapshot.names[`ipab/templates/${selector}`]!.toString(),
+      );
+    }
+    expect(retain).toHaveBeenCalledWith(templateOwner, templateRoots);
+    expect(confirmRetained).toHaveBeenCalledWith(templateOwner, templateRoots);
+
+    await syncSwarmRegistry(syncedContext, url, header);
+    const registryOwner = `daemon-registry:${createHash("sha256").update(url).digest("hex")}`;
+    expect(retained.get(registryOwner)).toEqual([header.stateCid, appCid]);
+    expect(retain).toHaveBeenCalledWith(registryOwner, [
+      header.stateCid,
+      appCid,
+    ]);
+
+    await removeSwarmAssociation(owner, url, schemaCid);
+    const emptyHeader = await swarmHeader(owner, url, true);
+    await syncSwarmRegistry(syncedContext, url, emptyHeader);
+    expect(retained.get(registryOwner)).toEqual([]);
+    expect(reconcile).toHaveBeenLastCalledWith(registryOwner, []);
+
+    const prepare = vi.spyOn(store, "prepare").mockResolvedValue();
+    await syncSwarmTemplates(owner, url, header);
+    await syncSwarmRegistry(owner, url, header);
+    expect(prepare).toHaveBeenCalledWith(appCid);
+    prepare.mockRestore();
+
+    const noMetaHeader = {
+      ...header,
+      snapshot: { v: 2 as const, names: {} },
+    };
+    await syncSwarmTemplates(syncedContext, url, noMetaHeader);
+    await syncSwarmRegistry(syncedContext, url, noMetaHeader);
+  });
 
   it("persists jittered Pivot cooldown and continues managing after three failed probes", async () => {
     await joined();
@@ -922,9 +1106,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       }
     });
     try {
-      await expect(
-        swarmDaemon(owner, url, controller.signal),
-      ).rejects.toMatchObject({ name: "AbortError" });
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        { name: "AbortError" },
+      );
       expect(ticks).toBe(4);
       expect(ports.probe).toHaveBeenCalledTimes(3);
       expect((await read()).running).toBe(false);
@@ -967,9 +1151,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         controller.abort();
         controller.signal.throwIfAborted();
       });
-    await expect(
-      swarmDaemon(owner, url, controller.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
+    await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect(stale!.running).toBe(true);
     expect(stale!.error).toContain("HTTP 503");
     expect(stale!.connections).toEqual(before!.connections);
@@ -1014,9 +1198,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         controller.abort();
         controller.signal.throwIfAborted();
       });
-    await expect(
-      swarmDaemon(owner, url, controller.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
+    await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect(changed!.binding).not.toBe(initialBinding);
     expect(changed!.error).toBeNull();
     expect(changed!.connections).toEqual({
@@ -1074,9 +1258,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
             )
           : undefined;
     });
-    await expect(
-      swarmDaemon(owner, url, controller.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
+    await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
     expect(failed!.pivots[0]).toMatchObject({
       peerId: pivot.peerId,
       probe: "failure",

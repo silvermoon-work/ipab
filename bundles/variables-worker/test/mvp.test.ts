@@ -699,17 +699,12 @@ test(
         "--yes",
       ]);
       const summaryRequest = JSON.parse(exactRequest) as {
-        name: string;
+        v: number;
         member: string;
-        peerId: string;
         requestedAt: string;
       };
-      for (const value of [
-        summaryRequest.name,
-        summaryRequest.member,
-        summaryRequest.peerId,
-        summaryRequest.requestedAt,
-      ])
+      expect(summaryRequest.v).toBe(2);
+      for (const value of [summaryRequest.member, summaryRequest.requestedAt])
         expect(approval.err).toContain(value);
       const repeated = await cli("a", [
         "swarm",
@@ -963,7 +958,6 @@ test(
         scopeId: string;
         members: {
           publicKey: string;
-          peerId: string;
           profileId: string;
           approvalId: string | null;
         }[];

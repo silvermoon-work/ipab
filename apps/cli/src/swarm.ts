@@ -83,22 +83,21 @@ import {
   writePrivate,
 } from "./swarm-files.js";
 import {
-  encryptionIdentity,
   openApproval,
-  sealApproval,
+  openApprovalV2,
+  sealApprovalV2,
+  type ApprovalEnvelopeV2,
   type EncryptionIdentity,
   type Envelope,
   type EnvelopeBinding,
   type MembershipSecret,
   parseEnvelope,
   validateEncryptionIdentity,
-  verifyApprovalEnvelope,
 } from "./swarm-envelope.js";
 import {
   checkCachedNode,
   kuboSource,
   peerId,
-  peerProof,
   prepareNode,
   startNode,
   stopNode,
@@ -180,6 +179,14 @@ export interface Snapshot {
   stateBundle?: { meta: SwarmMeta; cid: string; configUrl?: string };
 }
 export interface MembershipRequest {
+  v: 2;
+  requestedAt: string;
+  configUrl: string;
+  owner: string;
+  member: string;
+  signature: string;
+}
+interface LegacyMembershipRequest {
   v: 1;
   id: string;
   requestedAt: string;
@@ -227,8 +234,8 @@ interface LocalMembership {
   configUrl: string;
   owner: string;
   account: string;
-  encryption: EncryptionIdentity;
-  request?: MembershipRequest;
+  encryption?: EncryptionIdentity;
+  request?: MembershipRequest | LegacyMembershipRequest;
   config?: Organization;
   secret?: MembershipSecret;
 }
@@ -249,35 +256,52 @@ export async function inspectLocalMembership(
   const configUrl = canonicalSwarmUrl(value.configUrl);
   if (configUrl !== value.configUrl)
     throw new HostError("Noncanonical membership URL.");
-  const encryption = object(value.encryption, "encryption identity");
-  if (
-    typeof encryption.privateKey !== "string" ||
-    typeof encryption.publicKey !== "string"
-  )
-    throw new HostError("Invalid encryption identity.");
-  validateEncryptionIdentity({
-    privateKey: encryption.privateKey,
-    publicKey: encryption.publicKey,
-  });
-  const request =
-    value.request === undefined
-      ? undefined
-      : await verifyRequest(value.request);
-  if (
-    request &&
-    (request.configUrl !== configUrl ||
-      request.member !== account ||
-      request.owner !== value.owner ||
-      request.encryptionKey !== encryption.publicKey)
-  )
-    throw new HostError("Stored Request binding mismatch.");
+  let encryption: EncryptionIdentity | undefined;
+  if (value.encryption !== undefined) {
+    const rawEncryption = object(value.encryption, "encryption identity");
+    if (
+      typeof rawEncryption.privateKey !== "string" ||
+      typeof rawEncryption.publicKey !== "string"
+    )
+      throw new HostError("Invalid encryption identity.");
+    encryption = {
+      privateKey: rawEncryption.privateKey,
+      publicKey: rawEncryption.publicKey,
+    };
+    validateEncryptionIdentity(encryption);
+  }
+  let peer: string | undefined;
+  if (value.request !== undefined) {
+    const rawRequest = object(value.request, "Request");
+    if (rawRequest.v === 1) {
+      if (!encryption)
+        throw new HostError("Legacy Request is missing encryption identity.");
+      const request = await verifyLegacyRequest(value.request);
+      if (
+        request.configUrl !== configUrl ||
+        request.member !== account ||
+        request.owner !== value.owner ||
+        request.encryptionKey !== encryption.publicKey
+      )
+        throw new HostError("Stored Request binding mismatch.");
+      peer = request.peerId;
+    } else {
+      const request = await verifyRequest(value.request);
+      if (
+        request.configUrl !== configUrl ||
+        request.member !== account ||
+        request.owner !== value.owner
+      )
+        throw new HostError("Stored Request binding mismatch.");
+      peer = peerId(account);
+    }
+  }
   const config =
     value.config === undefined
       ? undefined
-      : parseOrganization(value.config, configUrl);
+      : parseOrganization(value.config, configUrl, false);
   if (config && config.owner !== value.owner)
     throw new HostError("Stored Owner binding mismatch.");
-  let peer = request?.peerId;
   if (value.secret !== undefined) {
     if (!config)
       throw new HostError("Stored secret has no configuration binding.");
@@ -390,7 +414,11 @@ function client(
     ...(context.pointerApiKey ? { apiKey: context.pointerApiKey } : {}),
   });
 }
-function parseOrganization(value: unknown, configUrl: string): Organization {
+function parseOrganization(
+  value: unknown,
+  configUrl: string,
+  wire = true,
+): Organization {
   const data = object(value, "organization configuration");
   if (data.kind === "ipab-config-reservation")
     throw new HostError(
@@ -434,13 +462,14 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
           : typeof member.approvalId === "string"
             ? member.approvalId
             : undefined;
+      const keys = Object.keys(member).sort().join();
+      const validKeys = wire
+        ? keys === "approvalId,profileId,publicKey"
+        : keys === "approvalId,profileId,publicKey" ||
+          keys === "approvalId,peerId,profileId,publicKey";
       if (
-        Object.keys(member).sort().join() !==
-          "approvalId,peerId,profileId,publicKey" ||
+        !validKeys ||
         !isCanonicalPublicKey(member.publicKey) ||
-        typeof member.peerId !== "string" ||
-        member.peerId.length === 0 ||
-        member.peerId.length > 128 ||
         typeof member.profileId !== "string" ||
         !RESOURCE_ID_PATTERN.test(member.profileId) ||
         approvalId === undefined ||
@@ -450,19 +479,23 @@ function parseOrganization(value: unknown, configUrl: string): Organization {
             !RESOURCE_ID_PATTERN.test(approvalId) ||
             approvals.has(approvalId)) ||
         identities.has(member.publicKey) ||
-        peers.has(member.peerId) ||
         profiles.has(member.profileId)
       )
         throw new HostError(
           "Invalid or duplicate member/PeerID/profile binding.",
         );
+      const derivedPeer = peerId(member.publicKey);
+      if (!wire && member.peerId !== undefined && member.peerId !== derivedPeer)
+        throw new HostError(
+          "Invalid or duplicate member/PeerID/profile binding.",
+        );
       identities.add(member.publicKey);
-      peers.add(member.peerId);
+      peers.add(derivedPeer);
       profiles.add(member.profileId);
       if (approvalId !== null) approvals.add(approvalId);
       members.push({
         publicKey: member.publicKey,
-        peerId: member.peerId,
+        peerId: derivedPeer,
         profileId: member.profileId,
         approvalId,
       });
@@ -666,7 +699,7 @@ function parseInspection(input: unknown, url: string): InspectionSnapshot {
     throw new HostError(
       "Invalid Swarm inspection cache; retry with --refresh.",
     );
-  const config = parseOrganization(data.config, url);
+  const config = parseOrganization(data.config, url, false);
   if (
     config.members.some(
       (member) => !/^[A-Za-z0-9]{32,128}$/.test(member.peerId),
@@ -1268,7 +1301,6 @@ function configValue(config: Organization): unknown {
             throw new HostError("Owner must not have an approval variable.");
           return {
             publicKey: member.publicKey,
-            peerId: member.peerId,
             profileId: member.profileId,
             approvalId: null,
           };
@@ -1277,7 +1309,6 @@ function configValue(config: Organization): unknown {
           throw new HostError("Member directory is missing its approval ID.");
         return {
           publicKey: member.publicKey,
-          peerId: member.peerId,
           profileId: member.profileId,
           approvalId: member.approvalId,
         };
@@ -1296,7 +1327,7 @@ function configValue(config: Organization): unknown {
 async function createApprovalRecord(
   api: ScopeClient,
   scopeId: string,
-  approval: Envelope,
+  approval: ApprovalEnvelopeV2,
   key: string,
 ): Promise<string> {
   return (await api.create(scopeId, approval, key)).id;
@@ -1496,6 +1527,7 @@ async function privateSource(
       peers: desired,
       pivot,
       ...(signal ? { signal } : {}),
+      ...(config.v === 3 ? { identity } : {}),
     },
   );
   if (node.peerId !== self.peerId)
@@ -1974,13 +2006,9 @@ async function approvedMembership(
     );
   if (record.account !== config.owner) {
     if (config.v === 3) {
-      if (
-        !record.request ||
-        member.peerId !== record.request.peerId ||
-        typeof member.approvalId !== "string"
-      )
+      if (typeof member.approvalId !== "string")
         throw new HostError(
-          "Published package does not match the locally saved Request.",
+          "Published package does not match the approved member.",
         );
       const previousSelf = record.config?.members.find(
         (entry) => entry.publicKey === record.account,
@@ -1995,27 +2023,32 @@ async function approvedMembership(
         previousSelf.profileId !== member.profileId ||
         previousSelf.approvalId !== member.approvalId;
       if (needsUnseal) {
+        const identity = await contextIdentity(context);
         const c = coordinates(configUrl);
         const approvalVariable = await client(context, c.service).read(
           c.scopeId,
           member.approvalId,
           signal ? { signal } : {},
         );
-        record.secret = await openApproval(
+        record.secret = await openApprovalV2(
           approvalVariable.value,
-          binding(
+          {
             configUrl,
-            config,
-            member,
-            record.request.id,
-            record.encryption.publicKey,
-          ),
-          record.encryption,
+            owner: config.owner,
+            member: member.publicKey,
+            peerId: member.peerId,
+            profileId: member.profileId,
+            headId: config.headId,
+            epoch: config.epoch,
+          },
+          identity,
         );
       }
     } else {
       if (
         !record.request ||
+        record.request.v !== 1 ||
+        !record.encryption ||
         member.requestId !== record.request.id ||
         member.peerId !== record.request.peerId ||
         !member.approval ||
@@ -3091,7 +3124,7 @@ async function localHeader(context: SwarmContext, url: string) {
   const record = await localForRead(context, url);
   const header = await cachedHeader(context, record);
   if (!header) return;
-  const config = parseOrganization(header.config, url);
+  const config = parseOrganization(header.config, url, false);
   const member = config.members.find(
     (item) => item.publicKey === record.account,
   );
@@ -3101,11 +3134,13 @@ async function localHeader(context: SwarmContext, url: string) {
     );
   if (
     record.account !== config.owner &&
-    (!record.request ||
-      record.request.peerId !== member.peerId ||
-      (config.v === 3
-        ? typeof member.approvalId !== "string"
-        : record.request.id !== member.requestId || !member.approval))
+    (config.v === 3
+      ? typeof member.approvalId !== "string"
+      : !record.request ||
+        record.request.v !== 1 ||
+        record.request.id !== member.requestId ||
+        record.request.peerId !== member.peerId ||
+        !member.approval)
   )
     throw new HostError("Cached membership does not match the saved Request.");
   await validateMembershipSecret(record, config, member);
@@ -3196,7 +3231,7 @@ interface Creation {
   configPublished?: boolean;
   owner: string;
   service: string;
-  encryption: EncryptionIdentity;
+  encryption?: EncryptionIdentity;
   key: string;
   name: string;
   description: string;
@@ -3259,7 +3294,6 @@ export async function createSwarm(
         stateVersion: 6,
         owner: identity.publicKey,
         service,
-        encryption: encryptionIdentity(),
         key: randomBytes(32).toString("hex"),
         name: options.properties?.name ?? "",
         description: options.properties?.description ?? "",
@@ -3350,6 +3384,7 @@ export async function createSwarm(
         context.stateDir,
         nodeScope(service, record.scopeId),
         context.listen,
+        identity,
       );
       if (!record.headId) {
         record.headId = (
@@ -3448,7 +3483,6 @@ export async function createSwarm(
         configUrl,
         owner: identity.publicKey,
         account: identity.publicKey,
-        encryption: record.encryption,
         config: record.config,
         secret: { certificate: cert, swarmKey: record.key },
       };
@@ -3473,9 +3507,13 @@ export async function createSwarm(
     }
   });
 }
-const requestMessage = (
-  request: Omit<MembershipRequest, "signature" | "peerSignature">,
+const requestMessageV2 = (request: Omit<MembershipRequest, "signature">) =>
+  JSON.stringify(["IPAB-REQUEST/2", request]);
+const legacyRequestMessage = (
+  request: Omit<LegacyMembershipRequest, "signature" | "peerSignature">,
 ) => JSON.stringify(["IPAB-REQUEST/1", request]);
+const requestDigest = (request: MembershipRequest) =>
+  createHash("sha256").update(JSON.stringify(request)).digest("hex");
 export async function exportRequest(
   context: SwarmContext,
   url: string,
@@ -3490,7 +3528,7 @@ export async function exportRequest(
   } finally {
     await handle.close();
   }
-  return record.request.id;
+  return record.request.member;
 }
 export async function requestMembership(
   context: SwarmContext,
@@ -3499,19 +3537,17 @@ export async function requestMembership(
     output?: string;
   },
 ): Promise<{
-  requestId: string;
   ownerFingerprint: string;
   request: MembershipRequest;
   file?: string;
 }> {
   if ("name" in options)
     throw new HostError(
-      "Set your account-wide name with ipab profile --name NAME before requesting membership.",
+      "Set your account-wide name with ipab profile --name NAME; membership requests no longer embed display names.",
     );
   canonicalSwarmUrl(url);
   const identity = await contextIdentity(context, true);
   const { config } = await fetchConfig(context, url);
-  const personal = await ensureAccountProfile(context);
   const dir = await directory(context);
   await withPrivateLock(dir, async () => {
     const existing = await readPrivate<LocalMembership>(dir, localName(url));
@@ -3525,43 +3561,26 @@ export async function requestMembership(
         );
       if (!existing.request)
         throw new HostError("This identity is already the Owner.");
-      return;
+      if (existing.request.v === 2) return;
     }
-    const node = await prepareNode(
-        context.stateDir,
-        nodeScope(coordinates(url).service, config.scopeId),
-        context.listen,
-      ),
-      encryption = encryptionIdentity();
-    const body = {
-      v: 1 as const,
-      id: uniqueId(),
+    const body: Omit<MembershipRequest, "signature"> = {
+      v: 2,
       requestedAt: new Date().toISOString(),
       configUrl: url,
-      scopeId: config.scopeId,
       owner: config.owner,
-      name: personal.name,
       member: identity.publicKey,
-      encryptionKey: encryption.publicKey,
-      peerId: node.peerId,
-      peerPublicKey: "",
     };
-    body.peerPublicKey = (await peerProof(node, "identity")).publicKey;
-    const proof = await peerProof(node, requestMessage(body));
-    const peerSignature = proof.signature;
-    const request = {
+    const request: MembershipRequest = {
       ...body,
-      peerSignature,
       signature: await signEd25519(
         await importPrivateKeyPkcs8(identity.privateKey),
-        JSON.stringify(["IPAB-REQUEST-MEMBER/1", body, peerSignature]),
+        requestMessageV2(body),
       ),
     };
     await saveLocal(context, {
       configUrl: url,
       owner: config.owner,
       account: identity.publicKey,
-      encryption,
       request,
     });
   });
@@ -3569,10 +3588,11 @@ export async function requestMembership(
     options.output === undefined ? undefined : resolve(options.output);
   if (file !== undefined) await exportRequest(context, url, file);
   const record = await local(context, url);
+  if (!record.request || record.request.v !== 2)
+    throw new HostError("Stored Request is not a valid v2 Request.");
   return {
-    requestId: record.request!.id,
     ownerFingerprint: await keyId(record.owner),
-    request: record.request!,
+    request: record.request,
     ...(file === undefined ? {} : { file }),
   };
 }
@@ -3607,6 +3627,48 @@ export async function verifiedRequestStream(
   return verifyRequest(value);
 }
 async function verifyRequest(input: unknown): Promise<MembershipRequest> {
+  const fields = object(input, "Request");
+  if (fields.v === 1)
+    throw new HostError(
+      "Legacy Request v1 is unsupported; ask the applicant to regenerate a Request with swarm request.",
+    );
+  if (
+    Object.keys(fields).sort().join() !==
+      "configUrl,member,owner,requestedAt,signature,v" ||
+    fields.v !== 2
+  )
+    throw new HostError("Invalid self-contained Request format.");
+  const { member, owner, requestedAt, configUrl, signature } = fields;
+  if (
+    !isCanonicalPublicKey(member) ||
+    !isCanonicalPublicKey(owner) ||
+    typeof requestedAt !== "string" ||
+    !Number.isFinite(Date.parse(requestedAt)) ||
+    typeof configUrl !== "string" ||
+    canonicalSwarmUrl(configUrl) !== configUrl ||
+    typeof signature !== "string"
+  )
+    throw new HostError("Invalid self-contained Request.");
+  const body: Omit<MembershipRequest, "signature"> = {
+    v: 2,
+    requestedAt,
+    configUrl,
+    owner,
+    member,
+  };
+  if (
+    !(await verifyEd25519(
+      await importPublicKeyRaw(member),
+      signature,
+      requestMessageV2(body),
+    ))
+  )
+    throw new HostError("Request member signature proof is invalid.");
+  return { ...body, signature };
+}
+async function verifyLegacyRequest(
+  input: unknown,
+): Promise<LegacyMembershipRequest> {
   const fields = object(input, "Request");
   if (
     Object.keys(fields).sort().join() !==
@@ -3649,7 +3711,7 @@ async function verifyRequest(input: unknown): Promise<MembershipRequest> {
     typeof signature !== "string"
   )
     throw new HostError("Invalid self-contained Request.");
-  const body: Omit<MembershipRequest, "signature" | "peerSignature"> = {
+  const body: Omit<LegacyMembershipRequest, "signature" | "peerSignature"> = {
     v: 1,
     id,
     requestedAt,
@@ -3666,7 +3728,7 @@ async function verifyRequest(input: unknown): Promise<MembershipRequest> {
     !(await verifyEd25519(
       await importPublicKeyRaw(peerPublicKey),
       peerSignature,
-      requestMessage(body),
+      legacyRequestMessage(body),
     )) ||
     !(await verifyEd25519(
       await importPublicKeyRaw(member),
@@ -3683,12 +3745,10 @@ export async function membershipRequestSummary(
   request: MembershipRequest,
 ): Promise<string> {
   return [
-    `Request: ${request.id}`,
     `Target: ${request.configUrl}`,
-    `Name: ${JSON.stringify(request.name)}`,
     `Member public key: ${request.member}`,
     `Member fingerprint: ${await keyId(request.member)}`,
-    `PeerID: ${request.peerId}`,
+    `PeerID: ${peerId(request.member)}`,
     `Requested at: ${JSON.stringify(request.requestedAt)}`,
     "Verify the applicant through an independent trusted channel before approving.",
   ].join("\n");
@@ -3701,7 +3761,7 @@ interface ApprovalOperation {
   profileId?: string;
   completed?: boolean;
   value?: Organization;
-  pendingApprovals?: Record<string, Envelope>;
+  pendingApprovals?: Record<string, ApprovalEnvelopeV2>;
   retiredVariables?: string[];
   baseline?: string;
 }
@@ -3740,10 +3800,8 @@ export async function approveMembership(
     const { identity, record } = await ownerCheck(context, url);
     if (request.owner !== identity.publicKey)
       throw new HostError("Request targets a different Owner.");
-    let operation = await readPrivate<ApprovalOperation>(
-      dir,
-      `approval-${request.id}.json`,
-    );
+    const journalName = `approval-${requestDigest(request)}.json`;
+    let operation = await readPrivate<ApprovalOperation>(dir, journalName);
     if (operation && !operation.completed && options.again)
       throw new HostError(
         "The prior approval is unconfirmed; resume the same Request without --again before starting a new explicit approval.",
@@ -3754,10 +3812,10 @@ export async function approveMembership(
         JSON.stringify(operation.request) !== JSON.stringify(request)
       )
         throw new HostError(
-          "This Request ID differs from advisory history; manually verify it and use --again for a new explicit approval.",
+          "This Request differs from advisory history; manually verify it and use --again for a new explicit approval.",
         );
       context.diagnostic?.(
-        `Previously approved Request ${request.id} from ${request.requestedAt}. History is advisory, not a revocation boundary.`,
+        `Previously approved Request from ${request.member} at ${request.requestedAt}. History is advisory, not a revocation boundary.`,
       );
       context.diagnostic?.(
         "Reusing the completed approval result without granting new authority. Use --again only after fresh manual confirmation.",
@@ -3771,15 +3829,14 @@ export async function approveMembership(
         operation: uniqueId(),
         createdAt: new Date().toISOString(),
       };
-      await writePrivate(dir, `approval-${request.id}.json`, operation);
+      await writePrivate(dir, journalName, operation);
     }
     if (
       operation.owner !== identity.publicKey ||
       JSON.stringify(operation.request) !== JSON.stringify(request)
     )
       throw new HostError("Saved approval does not match this exact Request.");
-    const save = () =>
-      writePrivate(dir, `approval-${request.id}.json`, operation);
+    const save = () => writePrivate(dir, journalName, operation);
     const c = coordinates(url),
       api = client(context, c.service, identity);
     const fetched = await fetchConfig(context, url);
@@ -3791,13 +3848,6 @@ export async function approveMembership(
         "Owner local keys are not synchronized with this organization epoch.",
       );
     if (!operation.profileId) {
-      const previousMember = fetched.config.members.find(
-        (m) => m.publicKey === request.member,
-      );
-      if (previousMember && previousMember.peerId !== request.peerId)
-        throw new HostError(
-          "PeerID rebinding requires removing the old membership first, then explicitly approving this Request.",
-        );
       const existingProfile = fetched.config.members.find(
         (m) => m.publicKey === request.member,
       )?.profileId;
@@ -3807,7 +3857,7 @@ export async function approveMembership(
           await api.create(
             c.scopeId,
             {
-              name: request.name,
+              name: "",
               description: "",
               addresses: [],
               updatedAt: operation.createdAt,
@@ -3826,22 +3876,22 @@ export async function approveMembership(
       const remaining = fetched.config.members.filter(
         (m) => m.publicKey !== request.member,
       );
-      if (remaining.some((m) => m.peerId === request.peerId))
-        throw new HostError("PeerID is already assigned to another member.");
       if (remaining.length >= 256)
         throw new HostError("Organization member limit is 256.");
-      const pendingApprovals: Record<string, Envelope> = {};
+      const pendingApprovals: Record<string, ApprovalEnvelopeV2> = {};
       const retiredVariables: string[] = [];
       if (previous?.memberId) retiredVariables.push(previous.memberId);
       if (typeof previous?.approvalId === "string")
         retiredVariables.push(previous.approvalId);
       const members: Member[] = [];
+      const ownerPrivateKey = await importPrivateKeyPkcs8(identity.privateKey);
       for (const existing of remaining) {
+        const derivedPeer = peerId(existing.publicKey);
         if (existing.publicKey === identity.publicKey) {
           if (existing.memberId) retiredVariables.push(existing.memberId);
           members.push({
             publicKey: existing.publicKey,
-            peerId: existing.peerId,
+            peerId: derivedPeer,
             profileId: existing.profileId,
             approvalId: null,
           });
@@ -3850,28 +3900,50 @@ export async function approveMembership(
         if (fetched.config.v === 3) {
           members.push({
             publicKey: existing.publicKey,
-            peerId: existing.peerId,
+            peerId: derivedPeer,
             profileId: existing.profileId,
             approvalId: existing.approvalId ?? null,
           });
           continue;
         }
-        if (!existing.approval)
-          throw new HostError(
-            "Existing member is missing its approval envelope.",
-          );
         if (existing.memberId) retiredVariables.push(existing.memberId);
-        pendingApprovals[existing.publicKey] = existing.approval;
+        const migratedCertificate = await issueScopeCertificate(
+          {
+            v: 1,
+            service: c.service,
+            scopeId: c.scopeId,
+            subject: existing.publicKey,
+            write: [fetched.config.headId, existing.profileId],
+          },
+          ownerPrivateKey,
+        );
+        pendingApprovals[existing.publicKey] = await sealApprovalV2(
+          {
+            configUrl: url,
+            owner: identity.publicKey,
+            member: existing.publicKey,
+            peerId: derivedPeer,
+            profileId: existing.profileId,
+            headId: fetched.config.headId,
+            epoch: fetched.config.epoch,
+          },
+          {
+            certificate: migratedCertificate,
+            swarmKey: record.secret!.swarmKey,
+          },
+          identity,
+        );
         members.push({
           publicKey: existing.publicKey,
-          peerId: existing.peerId,
+          peerId: derivedPeer,
           profileId: existing.profileId,
           approvalId: null,
         });
       }
+      const memberPeer = peerId(request.member);
       const member: Member = {
         publicKey: request.member,
-        peerId: request.peerId,
+        peerId: memberPeer,
         profileId: operation.profileId,
         approvalId: null,
       };
@@ -3888,10 +3960,18 @@ export async function approveMembership(
           subject: request.member,
           write: [config.headId, member.profileId],
         },
-        await importPrivateKeyPkcs8(identity.privateKey),
+        ownerPrivateKey,
       );
-      pendingApprovals[request.member] = await sealApproval(
-        binding(url, config, member, request.id, request.encryptionKey),
+      pendingApprovals[request.member] = await sealApprovalV2(
+        {
+          configUrl: url,
+          owner: identity.publicKey,
+          member: request.member,
+          peerId: memberPeer,
+          profileId: member.profileId,
+          headId: config.headId,
+          epoch: config.epoch,
+        },
         { certificate, swarmKey: record.secret!.swarmKey },
         identity,
       );
@@ -4043,7 +4123,7 @@ interface Removal {
   finalClosureRoots?: string[];
   newHeadId?: string;
   nextConfig?: Organization;
-  pendingApprovals?: Record<string, Envelope>;
+  pendingApprovals?: Record<string, ApprovalEnvelopeV2>;
   published?: boolean;
   completed?: boolean;
 }
@@ -4148,7 +4228,7 @@ export async function resumeRemoval(
         await save();
       }
       if (!record.nextConfig) {
-        const pendingApprovals: Record<string, Envelope> = {};
+        const pendingApprovals: Record<string, ApprovalEnvelopeV2> = {};
         const config: Organization = {
           ...record.oldConfig,
           v: 3,
@@ -4162,53 +4242,20 @@ export async function resumeRemoval(
               ),
           ),
         };
+        const ownerPrivateKey = await importPrivateKeyPkcs8(
+          identity.privateKey,
+        );
         for (const existing of record.oldConfig.members) {
           if (existing.publicKey === record.member) continue;
+          const derivedPeer = peerId(existing.publicKey);
           const nextMember: Member = {
             publicKey: existing.publicKey,
-            peerId: existing.peerId,
+            peerId: derivedPeer,
             profileId: existing.profileId,
             approvalId: null,
           };
           config.members.push(nextMember);
           if (existing.publicKey === identity.publicKey) continue;
-          let encryptionKey: string;
-          let requestId: string;
-          if (record.oldConfig.v === 3) {
-            if (typeof existing.approvalId !== "string")
-              throw new HostError(
-                "Member is missing its current approval variable.",
-              );
-            const currentApproval = await api.read(
-              c.scopeId,
-              existing.approvalId,
-            );
-            const verified = await verifyApprovalEnvelope(
-              currentApproval.value,
-              {
-                configUrl: url,
-                scopeId: c.scopeId,
-                owner: identity.publicKey,
-                member: existing.publicKey,
-                peerId: existing.peerId,
-                profileId: existing.profileId,
-                headId: record.oldConfig.headId,
-                epoch: record.oldConfig.epoch,
-              },
-            );
-            encryptionKey = verified.binding.encryptionKey;
-            requestId = verified.binding.requestId;
-          } else {
-            if (
-              typeof existing.encryptionKey !== "string" ||
-              typeof existing.requestId !== "string"
-            )
-              throw new HostError(
-                "Legacy member is missing its encryptionKey or requestId.",
-              );
-            encryptionKey = existing.encryptionKey;
-            requestId = existing.requestId;
-          }
           const certificate = await issueScopeCertificate(
             {
               v: 1,
@@ -4217,10 +4264,18 @@ export async function resumeRemoval(
               subject: existing.publicKey,
               write: [config.headId, existing.profileId],
             },
-            await importPrivateKeyPkcs8(identity.privateKey),
+            ownerPrivateKey,
           );
-          pendingApprovals[existing.publicKey] = await sealApproval(
-            binding(url, config, nextMember, requestId, encryptionKey),
+          pendingApprovals[existing.publicKey] = await sealApprovalV2(
+            {
+              configUrl: url,
+              owner: identity.publicKey,
+              member: existing.publicKey,
+              peerId: derivedPeer,
+              profileId: existing.profileId,
+              headId: config.headId,
+              epoch: config.epoch,
+            },
             { certificate, swarmKey: record.newKey },
             identity,
           );

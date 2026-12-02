@@ -61,6 +61,7 @@
     "ipfs-unixfs": "catalog:",
     "ipfs-unixfs-importer": "catalog:",
     "multiformats": "catalog:",
+    "@noble/curves": "catalog:",
     "string-width": "catalog:",
     "ignore": "catalog:",
     "skills": "1.9.1",

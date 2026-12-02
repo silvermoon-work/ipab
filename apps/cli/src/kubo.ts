@@ -16,7 +16,12 @@ import {
 } from "./kubo-peers.js";
 import { base58btc } from "multiformats/bases/base58";
 import { boundedText, uniqueId } from "@ipab/bundle/pointer/scope";
-import { protectedPath, protectedPaths, secureNew } from "./identity.js";
+import {
+  protectedPath,
+  protectedPaths,
+  secureNew,
+  type Identity,
+} from "./identity.js";
 import {
   privateDirectory,
   readPrivate,
@@ -139,15 +144,48 @@ async function freePort(): Promise<number> {
     });
   });
 }
+export function kuboEd25519Identity(identity: Identity): {
+  peerId: string;
+  privKey: string;
+} {
+  const privateKey = createPrivateKey({
+    key: Buffer.from(identity.privateKey, "base64url"),
+    type: "pkcs8",
+    format: "der",
+  });
+  if (privateKey.asymmetricKeyType !== "ed25519")
+    throw new HostError("Managed Kubo node requires an Ed25519 account key.");
+  const rawPub = createPublicKey(privateKey)
+    .export({ format: "der", type: "spki" })
+    .subarray(-32);
+  if (
+    rawPub.length !== 32 ||
+    rawPub.toString("base64url") !== identity.publicKey
+  )
+    throw new HostError("Stored account identity is inconsistent.");
+  const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
+  const seed = pkcs8.subarray(-32);
+  if (seed.length !== 32)
+    throw new HostError("Invalid Ed25519 private key encoding.");
+  return {
+    peerId: peerId(identity.publicKey),
+    privKey: Buffer.concat([
+      Buffer.from([8, 1, 18, 64]),
+      seed,
+      rawPub,
+    ]).toString("base64"),
+  };
+}
 export async function prepareNode(
   stateDir: string,
   scope: string,
   listen: ListenMode = "lan",
+  identity?: Identity,
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
     throw new HostError("Invalid service-bound local Scope identity.");
   return withKuboProgram(stateDir, (binary) =>
-    prepareWithBinary(stateDir, scope, binary, listen),
+    prepareWithBinary(stateDir, scope, binary, listen, undefined, identity),
   );
 }
 export async function checkCachedNode(
@@ -175,6 +213,7 @@ async function prepareWithBinary(
   binary: string,
   listen: ListenMode,
   signal?: AbortSignal,
+  identity?: Identity,
 ): Promise<KuboNode> {
   const parent = join(stateDir, "swarm-nodes");
   const directory = join(parent, scope);
@@ -239,6 +278,11 @@ async function prepareWithBinary(
           RelayService: { Enabled: boolean };
         };
       };
+      if (identity) {
+        const kuboId = kuboEd25519Identity(identity);
+        config.Identity.PeerID = kuboId.peerId;
+        config.Identity.PrivKey = kuboId.privKey;
+      }
       record = {
         scope,
         peerId: config.Identity.PeerID,
@@ -415,6 +459,7 @@ export async function startNode(
     peers: readonly PeeringPeer[];
     pivot?: boolean;
     signal?: AbortSignal;
+    identity?: Identity;
   },
 ): Promise<KuboNode> {
   if (!/^[a-f0-9]{64}$/.test(scope))
@@ -432,6 +477,7 @@ export async function startNode(
         binary,
         listen,
         signal,
+        membership?.identity,
       );
       if (membership && node.peerId !== membership.self)
         throw new HostError(

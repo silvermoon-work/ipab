@@ -180,21 +180,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   it("creates Requests without fingerprint input and prints verification guidance without prompting", async () => {
     const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
     const result = {
-      requestId: "saved-request",
       ownerFingerprint: "observed",
       request: {
-        v: 1 as const,
-        id: "saved-request",
+        v: 2 as const,
         requestedAt: "2026-11-30T00:00:00.000Z",
         configUrl: url,
-        scopeId: "1111111111111111",
         owner: "owner",
-        name: "Member",
         member: "member",
-        encryptionKey: "encryption",
-        peerId: "peer",
-        peerPublicKey: "peer-key",
-        peerSignature: "peer-signature",
         signature: "signature",
       },
     };
@@ -243,7 +235,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         if (json)
           expect(JSON.parse(response.out)).toEqual({
             file,
-            requestId: result.requestId,
+            member: result.request.member,
             ownerFingerprint: result.ownerFingerprint,
           });
         else expect(response.out).toBe("");

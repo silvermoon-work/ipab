@@ -28,13 +28,11 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
   "members": [
     {
       "publicKey": "<Owner Ed25519 publicKey>",
-      "peerId": "<Owner Kubo PeerID>",
       "profileId": "a1b2c3d4e5f60718",
       "approvalId": null
     },
     {
       "publicKey": "<Member Ed25519 publicKey>",
-      "peerId": "<Approved Kubo PeerID>",
       "profileId": "1122334455667788",
       "approvalId": "99aabbccddeeff00"
     }
@@ -53,12 +51,13 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
 - `headId`：当前活跃的 [HEAD Variable](./head-variable.md) 的 16 位十六进制 ID。
 - `epoch`：私网代际编号，每次移除成员并轮换 PSK / HEAD 时递增。
 - `bootstrap`：可选引导地址列表（上限 64 条）。
-- `members`：拍平后的公开成员目录（上限 256 名成员，含 Owner），每条记录保存
-  `publicKey`、`peerId`、`profileId` 与 `approvalId`（Owner 为 `null`，非 Owner
-  成员指向其 [Approval Variable](./approval-variable.md) 的 16 位十六进制 ID）。
-  在 256 成员极限场景（256 汉字名 + 2048 汉字描述 + 64 条 bootstrap）下仍控制在
-  64 KiB 以内（约 59.3 KiB），且读取其他成员 Profile 与校验地址末尾 PeerID 时
-  **0 次读取**其他成员的 Approval Variable。
+- `members`：拍平后的公开成员目录（上限 256 名成员，含 Owner），每条记录仅保存
+  `publicKey`、`profileId` 与 `approvalId`（Owner 为 `null`，非 Owner 成员指向
+  其 [Approval Variable](./approval-variable.md) 的 16 位十六进制 ID）。由于
+  托管 Kubo 节点直接复用账号 Ed25519 密钥，成员 `peerId` 由 `publicKey` 确定性
+  推导，无需在 Config 中重复存储。在 256 成员极限场景（256 汉字名 + 2048 汉字
+  描述 + 64 条 bootstrap）下仍远低于 64 KiB 上限，且读取其他成员 Profile 与校
+  验地址末尾 PeerID 时 **0 次读取**其他成员的 Approval Variable。
 
 > 创建阶段说明：新建 Swarm 时会先分配一个类型为 `ipab-config-reservation` 的占
 > 位 Variable 以锁定 `configUrl`；待初始 State 种子、HEAD 与成员记录全部就绪后，
@@ -101,8 +100,9 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
 - **与 [HEAD Variable](./head-variable.md) 的关系**：Config 通过 `headId` 指向
   当前活跃的 HEAD Variable。
 - **与 [Profile Variable](./profile-variable.md) 的关系**：Config 直接持有每名
-  成员的 `peerId` 与 `profileId`，读完 Config 后可直接并发读取各成员 Profile
-  并校验地址归属，无需经过 Approval Variable。
+  成员的 `publicKey` 与 `profileId`（`peerId` 由 `publicKey` 确定性推导），读
+  完 Config 后可直接并发读取各成员 Profile 并校验地址归属，无需经过 Approval
+  Variable。
 - **与 [Approval Variable](./approval-variable.md) 的关系**：Config 通过
   `members[].approvalId` 索引每名非 Owner 成员的加密授权信封（Owner 为
   `null`）。

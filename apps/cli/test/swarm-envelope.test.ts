@@ -7,9 +7,14 @@ import {
   uniqueResourceId,
 } from "@ipab/bundle/pointer/scope";
 import {
+  ed25519PrivateToX25519,
+  ed25519PublicToX25519,
   encryptionIdentity,
-  sealApproval,
   openApproval,
+  openApprovalV2,
+  sealApproval,
+  sealApprovalV2,
+  type ApprovalContext,
   type EnvelopeBinding,
 } from "../src/swarm-envelope.js";
 
@@ -158,3 +163,156 @@ describe("approval envelope failure boundaries", { tags: ["unit"] }, () => {
     ).rejects.toThrow("decrypt");
   });
 });
+
+describe(
+  "approval v2 envelope with Ed25519-to-X25519 and implicit binding",
+  { tags: ["unit"] },
+  () => {
+    async function v2Fixture() {
+      const owner = await generateKeyPair();
+      const member = await generateKeyPair();
+      const scopeId = uniqueResourceId();
+      const context: ApprovalContext = {
+        configUrl: `https://scope.example/v1/${scopeId}/${uniqueResourceId()}`,
+        owner: owner.publicRaw,
+        member: member.publicRaw,
+        peerId: "12D3KooWderivedpeerid0000000000000000000000000000000",
+        profileId: uniqueResourceId(),
+        headId: uniqueResourceId(),
+        epoch: 1,
+      };
+      const certificate = await issueScopeCertificate(
+        {
+          v: 1,
+          service: "https://scope.example",
+          scopeId,
+          subject: member.publicRaw,
+          write: [context.headId, context.profileId],
+        },
+        owner.privateKey,
+      );
+      const secret = { certificate, swarmKey: "b2".repeat(32) };
+      const ownerIdentity = {
+        publicKey: owner.publicRaw,
+        privateKey: owner.privatePkcs8,
+      };
+      const memberIdentity = {
+        publicKey: member.publicRaw,
+        privateKey: member.privatePkcs8,
+      };
+      const envelope = await sealApprovalV2(context, secret, ownerIdentity);
+      return {
+        owner,
+        member,
+        context,
+        secret,
+        ownerIdentity,
+        memberIdentity,
+        envelope,
+      };
+    }
+
+    it("derives X25519 keys from Ed25519 account keys and round-trips flat 7-field Approval v2", async () => {
+      const f = await v2Fixture();
+      expect(ed25519PublicToX25519(f.member.publicRaw).length).toBe(32);
+      expect(ed25519PrivateToX25519(f.memberIdentity).length).toBe(32);
+      expect(Object.keys(f.envelope).sort().join()).toBe(
+        "ciphertext,ephemeral,iv,salt,signature,tag,v",
+      );
+      expect(f.envelope.v).toBe(2);
+      expect(JSON.stringify(f.envelope)).not.toContain(f.secret.swarmKey);
+      expect(
+        await openApprovalV2(f.envelope, f.context, f.memberIdentity),
+      ).toEqual(f.secret);
+    });
+
+    it("rejects malformed Approval v2 envelopes before decryption", async () => {
+      const f = await v2Fixture();
+      const missingTag = Object.fromEntries(
+        Object.entries(f.envelope).filter(([key]) => key !== "tag"),
+      );
+      for (const invalid of [
+        null,
+        [],
+        missingTag,
+        { ...f.envelope, v: 1 },
+        { ...f.envelope, extra: true },
+        { ...f.envelope, ephemeral: "short" },
+        { ...f.envelope, salt: "a" },
+        { ...f.envelope, iv: "a" },
+        { ...f.envelope, tag: "a" },
+        { ...f.envelope, signature: "a" },
+        { ...f.envelope, ciphertext: "a".repeat(8193) },
+      ])
+        await expect(
+          openApprovalV2(invalid, f.context, f.memberIdentity),
+        ).rejects.toThrow();
+    });
+
+    it("rejects tampered signature, ciphertext, wrong recipient, or any changed implicit binding field", async () => {
+      const f = await v2Fixture();
+      const other = await generateKeyPair();
+      for (const change of [
+        {
+          configUrl:
+            "https://different.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
+        },
+        { owner: other.publicRaw },
+        { member: other.publicRaw },
+        { peerId: "12D3KooWotherpeerid00000000000000000000000000000000" },
+        { profileId: uniqueResourceId() },
+        { headId: uniqueResourceId() },
+        { epoch: 2 },
+      ]) {
+        await expect(
+          openApprovalV2(
+            f.envelope,
+            { ...f.context, ...change },
+            f.memberIdentity,
+          ),
+        ).rejects.toThrow("binding");
+      }
+      await expect(
+        openApprovalV2(
+          { ...f.envelope, signature: "A".repeat(86) },
+          f.context,
+          f.memberIdentity,
+        ),
+      ).rejects.toThrow("signature");
+      await expect(
+        openApprovalV2(
+          { ...f.envelope, ciphertext: f.envelope.ciphertext.slice(1) },
+          f.context,
+          f.memberIdentity,
+        ),
+      ).rejects.toThrow("signature");
+      await expect(
+        openApprovalV2(f.envelope, f.context, {
+          publicKey: other.publicRaw,
+          privateKey: other.privatePkcs8,
+        }),
+      ).rejects.toThrow("binding");
+      await expect(
+        openApprovalV2(f.envelope, f.context, {
+          publicKey: f.member.publicRaw,
+          privateKey: other.privatePkcs8,
+        }),
+      ).rejects.toThrow("decrypt");
+    });
+
+    it("rejects invalid Ed25519 keys for X25519 conversion", () => {
+      expect(() => ed25519PublicToX25519("not-a-key")).toThrow("Ed25519");
+      const wrong = generateKeyPairSync("x25519");
+      expect(() =>
+        ed25519PrivateToX25519({
+          publicKey: wrong.publicKey
+            .export({ type: "spki", format: "der" })
+            .toString("base64url"),
+          privateKey: wrong.privateKey
+            .export({ type: "pkcs8", format: "der" })
+            .toString("base64url"),
+        }),
+      ).toThrow("Ed25519");
+    });
+  },
+);

@@ -200,12 +200,15 @@ or the saved default, never target positionals. `swarm create --name` still sets
 the organization name. HEAD uses content-CID CAS, not a history revision.
 
 Current-source protocol updates keep Variable JSON bodies raw and use
-content-CID ETags for CAS. Config v3 supports 256 members through flattened
-public member entries (`publicKey`, `peerId`, `profileId`, `approvalId`) and
-Owner-only pure Approval Variables (`2N + 1` live Variables, with Owner
-`approvalId: null`); member-writable Profiles remain separate and readable
-without fetching any Approval Variable. Existing Config v2/v1 and inline/linked
-State remain readable. See [the protocol](../../docs/onboarding.md).
+content-CID ETags for CAS. Each member reuses a single account Ed25519 key for
+signing, managed Kubo node identity (deterministic `PeerID`), and X25519
+Approval key agreement. Config v3 supports 256 members through flattened public
+member entries (`publicKey`, `profileId`, `approvalId`) and Owner-only flat
+7-field Approval v2 Variables (`2N + 1` live Variables, with Owner
+`approvalId: null`); Request v2 is a 6-field offline-signed JSON document;
+member-writable Profiles remain separate and readable without fetching any
+Approval Variable. Existing Config v2/v1 and inline/linked State remain
+readable. See [the protocol](../../docs/onboarding.md).
 
 The current source adds a Swarm-only App registry (not included in rc.5), saving
 exact type CID -> App CID + argv associations. `register list/set/remove`

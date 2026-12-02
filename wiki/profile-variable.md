@@ -35,7 +35,8 @@ Profile Variable 存储单名成员的公开资料与组网声明：
     Profile 一律视为普通成员，绝不因存在历史 `addresses` 而被隐式当作 Pivot。
 - `addresses`（数组，上限 16 条）：候选 IPv4 TCP multiaddr 列表（格式
   `/ip4/<ip>/tcp/<port>/p2p/<peerId>`）。每条地址末尾的 PeerID 必须与该成员在
-  [Config Variable](./config-variable.md) 中获批的 `peerId` 一致。
+  [Config Variable](./config-variable.md) 中 `publicKey` 确定性推导出的
+  `peerId` 一致。
   - Pivot Member 会合并“手动配置地址（`swarm profile --address`）+ 本机网卡快
     照”并写回。
   - Ordinary Member 不自动登记本机网卡 IP，也不写入中继 reservation 地址。
@@ -75,8 +76,9 @@ Profile Variable 存储单名成员的公开资料与组网声明：
 - **与 [Member](./member.md) 的关系**：Profile Variable 中的 `pivot` 字段是区分
   Ordinary Member 与 Pivot Member 的控制层依据。
 - **与 [Config Variable](./config-variable.md) 的关系**：直接由 Config v3 的
-  `members[].profileId` 索引，并受 `members[].peerId` 绑定约束，读取 Profile 时
-  无需读取任何 [Approval Variable](./approval-variable.md)。
+  `members[].profileId` 索引，并受由 `members[].publicKey` 推导出的 `peerId`
+  绑定约束，读取 Profile 时无需读取任何
+  [Approval Variable](./approval-variable.md)。
 - **与 [Swarm](./swarm.md) 的关系**：其他成员的协调守护进程读取已批准成员的
   Profile Variable 来发现健康的 Pivot 候选并同步本机 Kubo 的 `Bootstrap` /
   `StaticRelays`。

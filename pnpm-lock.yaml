@@ -36,6 +36,9 @@ catalogs:
     '@modelcontextprotocol/sdk':
       specifier: 1.32.2
       version: 1.32.2
+    '@noble/curves':
+      specifier: 2.4.0
+      version: 2.4.0
     '@silvermoon-work/ipfs-access':
       specifier: 0.1.0
       version: 0.1.0
@@ -245,6 +248,9 @@ importers:
       '@ipld/dag-pb':
         specifier: 'catalog:'
         version: 4.2.0
+      '@noble/curves':
+        specifier: 'catalog:'
+        version: 2.4.0
       esbuild:
         specifier: 'catalog:'
         version: 0.28.2

@@ -45,6 +45,7 @@ import {
 import {
   checkCachedNode,
   kuboBinary,
+  kuboEd25519Identity,
   kuboSource,
   peerId,
   peerProof,
@@ -1511,6 +1512,25 @@ describe(
       await expect(
         peerProof({ ...prepared, peerId: "foreign" }, "proof"),
       ).rejects.toThrow("mismatch");
+    });
+    it("reuses the account Ed25519 key for managed Kubo repo identity and derives PeerID deterministically", async () => {
+      const accountScope = "d".repeat(64);
+      const account = {
+        publicKey: key.publicRaw,
+        privateKey: key.privatePkcs8,
+      };
+      const expected = kuboEd25519Identity(account);
+      expect(expected.peerId).toBe(peerId(key.publicRaw));
+      const prepared = await prepareNode(root, accountScope, "lan", account);
+      expect(prepared.peerId).toBe(expected.peerId);
+      const savedConfig = JSON.parse(
+        await readFile(join(prepared.repo, "config"), "utf8"),
+      ) as { Identity: { PeerID: string; PrivKey: string } };
+      expect(savedConfig.Identity.PeerID).toBe(expected.peerId);
+      expect(savedConfig.Identity.PrivKey).toBe(expected.privKey);
+      expect((await peerProof(prepared, "account-proof")).publicKey).toBe(
+        key.publicRaw,
+      );
     });
     it("observes direct and relay connections with authenticated ownership checks and never dials or reconfigures", async () => {
       const node: KuboNode = {

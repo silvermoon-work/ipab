@@ -48,9 +48,13 @@ import type * as KuboModule from "../src/kubo.js";
 import type * as ProviderModule from "../src/content-provider.js";
 import type * as StateModule from "../src/state.js";
 import type { Identity } from "../src/identity.js";
-import type { KuboNode } from "../src/kubo.js";
+import { peerId as derivePeerId, type KuboNode } from "../src/kubo.js";
 import { State } from "../src/state.js";
-import { encryptionIdentity, sealApproval } from "../src/swarm-envelope.js";
+import {
+  encryptionIdentity,
+  sealApproval,
+  sealApprovalV2,
+} from "../src/swarm-envelope.js";
 import { getBundle } from "../src/get.js";
 import {
   approveMembership,
@@ -139,6 +143,7 @@ const ports = vi.hoisted(() => ({
   identities: new Map<string, Identity>(),
   nodes: new Map<string, { node: KuboNode; key: KeyPair }>(),
   provide: vi.fn<typeof ProviderModule.provideContent>(),
+  prepare: vi.fn<(state: string) => Promise<KuboNode>>(),
   start: vi.fn<typeof KuboModule.startNode>(),
   probe: vi.fn<typeof KuboModule.probePeer>(),
   connections: vi.fn<typeof KuboModule.nodeConnections>(),
@@ -158,7 +163,10 @@ vi.mock("../src/identity.js", async () => ({
 }));
 vi.mock("../src/kubo.js", async () => ({
   ...(await vi.importActual<typeof KuboModule>("../src/kubo.js")),
-  prepareNode: (state: string) => Promise.resolve(ports.nodes.get(state)!.node),
+  prepareNode: (state: string) => {
+    void ports.prepare(state);
+    return Promise.resolve(ports.nodes.get(state)!.node);
+  },
   startNode: ports.start,
   probePeer: ports.probe,
   nodeConnections: ports.connections,
@@ -479,8 +487,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const context = async (name: string): Promise<SwarmContext> => {
       const stateDir = join(root, name);
       await mkdir(stateDir);
-      const identity = await generateKeyPair(),
-        nodeKey = await generateKeyPair();
+      const identity = await generateKeyPair();
       const account = {
         publicKey: identity.publicRaw,
         privateKey: identity.privatePkcs8,
@@ -491,13 +498,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         await vi.importActual<typeof KuboModule>("../src/kubo.js");
       const node: KuboNode = {
         repo: join(stateDir, "repo"),
-        peerId: peerId(nodeKey.publicRaw),
+        peerId: peerId(identity.publicRaw),
         api: "http://127.0.0.1:55001",
         gateway: "http://127.0.0.1:55002",
         auth: uniqueId(),
         addresses: [],
       };
-      ports.nodes.set(stateDir, { node, key: nodeKey });
+      ports.nodes.set(stateDir, { node, key: identity });
       return {
         store,
         stateDir,
@@ -589,6 +596,25 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   const config = (): Resource => {
     const resource = variables.get(configId)!;
     const value = resource.value as Record<string, unknown>;
+    if (value.v === 3 && Array.isArray(value.members)) {
+      return {
+        ...resource,
+        value: {
+          ...value,
+          members: value.members.map((raw: unknown) => {
+            const entry = raw as {
+              publicKey: string;
+              profileId: string;
+              approvalId: string | null;
+            };
+            return {
+              ...entry,
+              peerId: derivePeerId(entry.publicKey),
+            };
+          }),
+        },
+      };
+    }
     if (value.v !== 2 || !Array.isArray(value.members)) return resource;
     return {
       ...resource,
@@ -609,6 +635,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   };
   async function changeConfig(value: unknown) {
     const data = structuredClone(value) as Record<string, unknown>;
+    if (data.v === 3 && Array.isArray(data.members)) {
+      data.members = (data.members as Record<string, unknown>[]).map((raw) => {
+        const entry = { ...raw };
+        delete entry.peerId;
+        return entry;
+      });
+    }
     if (data.v === 2 && Array.isArray(data.members)) {
       const entries: { publicKey: unknown; memberId: unknown }[] = [];
       for (const raw of data.members as Record<string, unknown>[]) {
@@ -1483,7 +1516,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       (variables.get(configId)!.value as Record<string, unknown>).members,
     ) as {
       publicKey: string;
-      peerId: string;
       profileId: string;
       approvalId: string | null;
     }[];
@@ -1493,14 +1525,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       await vi.importActual<typeof KuboModule>("../src/kubo.js");
     for (let index = 0; index < 254; index++) {
       const keys = await generateKeyPair();
-      const encryption = encryptionIdentity();
       const profile = await api.create(
         scopeId,
         { name: "Member", addresses: [], updatedAt: new Date().toISOString() },
         uniqueId(),
       );
-      const requestId = uniqueId(),
-        nodePeer = peerId(keys.publicRaw);
+      const nodePeer = peerId(keys.publicRaw);
       const certificate = await issueScopeCertificate(
         {
           v: 1,
@@ -1511,18 +1541,15 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         },
         await importPrivateKeyPkcs8(identity.privateKey),
       );
-      const approval = await sealApproval(
+      const approval = await sealApprovalV2(
         {
           configUrl: url,
-          scopeId,
           owner: identity.publicKey,
           member: keys.publicRaw,
-          requestId,
           peerId: nodePeer,
           profileId: profile.id,
           headId,
           epoch: 1,
-          encryptionKey: encryption.publicKey,
         },
         { certificate, swarmKey: "1".repeat(64) },
         identity,
@@ -1531,7 +1558,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       approvalIds.add(record.id);
       entries.push({
         publicKey: keys.publicRaw,
-        peerId: nodePeer,
         profileId: profile.id,
         approvalId: record.id,
       });
@@ -1558,12 +1584,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const value = variables.get(configId)!.value as Record<string, unknown>;
     const rawMembers = value.members as {
       publicKey: string;
-      peerId: string;
       profileId: string;
       approvalId: string | null;
     }[];
     expect(value.v).toBe(3);
     expect(rawMembers.length).toBe(256);
+    expect(Object.keys(rawMembers[0]!).sort().join()).toBe(
+      "approvalId,profileId,publicKey",
+    );
     expect(rawMembers[0]!.approvalId).toBeNull();
     const joinedApprovalId = rawMembers.at(-1)!.approvalId!;
     expect(typeof joinedApprovalId).toBe("string");
@@ -1574,7 +1602,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       )
         .sort()
         .join(),
-    ).toBe("binding,ciphertext,ephemeral,iv,salt,signature,tag");
+    ).toBe("ciphertext,ephemeral,iv,salt,signature,tag,v");
     expect(Buffer.byteLength(JSON.stringify(value))).toBeLessThanOrEqual(65536);
     expect(dagCbor.encode(value).length).toBeLessThanOrEqual(65536);
     await expect(valueCid(value)).resolves.toBe(variables.get(configId)!.cid);
@@ -1605,8 +1633,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect((await swarmMembers(owner, url, true)).members.length).toBe(256);
     expect(approvalReads).toEqual([]);
     expect(maximum).toBeLessThanOrEqual(16);
-    const extraKeys = await generateKeyPair(),
-      extraNodeKey = await generateKeyPair();
+    const extraKeys = await generateKeyPair();
     const extraState = join(root, "extra");
     await mkdir(extraState);
     ports.identities.set(extraState, {
@@ -1617,9 +1644,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       node: {
         ...ports.nodes.get(member.stateDir)!.node,
         repo: join(extraState, "repo"),
-        peerId: peerId(extraNodeKey.publicRaw),
+        peerId: peerId(extraKeys.publicRaw),
       },
-      key: extraNodeKey,
+      key: extraKeys,
     });
     const extra: SwarmContext = {
       ...member,
@@ -1648,7 +1675,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         ...(value.members as unknown[]),
         {
           publicKey: (await generateKeyPair()).publicRaw,
-          peerId: peerId((await generateKeyPair()).publicRaw),
           profileId: uniqueResourceId(),
           approvalId: uniqueResourceId(),
         },
@@ -1667,17 +1693,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   }, 20000);
   it("upgrades existing Config v1 and v2 to Config v3 + pure Approval Variables without replacing configUrl or HEAD", async () => {
     const previous = config().value as Record<string, unknown>;
+    const { peerId } =
+      await vi.importActual<typeof KuboModule>("../src/kubo.js");
     const ownerEntry = (
       previous.members as {
         publicKey: string;
-        peerId: string;
         profileId: string;
       }[]
     )[0]!;
     const ownerInline = {
       publicKey: ownerEntry.publicKey,
       encryptionKey: encryptionIdentity().publicKey,
-      peerId: ownerEntry.peerId,
+      peerId: peerId(ownerEntry.publicKey),
       profileId: ownerEntry.profileId,
       requestId: uniqueId(),
       approval: null,
@@ -1688,9 +1715,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const upgradedFromV1 = variables.get(configId)!.value as {
       v: number;
       headId: string;
+      scopeId: string;
       members: {
         publicKey: string;
-        peerId: string;
         profileId: string;
         approvalId: string | null;
       }[];
@@ -1705,20 +1732,46 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     );
 
     // Now simulate a Config v2 Swarm (with Member Variables) and verify read-only compatibility + migration to v3.
-    const memberApproval = variables.get(
-      upgradedFromV1.members[1]!.approvalId!,
-    )!.value as Record<string, unknown>;
-    const memberBinding = memberApproval.binding as Record<string, unknown>;
+    const ownerIdentity = ports.identities.get("owner")!;
+    const memberEncryption = encryptionIdentity();
+    const memberRequestId = uniqueId();
+    const memberPeer = peerId(upgradedFromV1.members[1]!.publicKey);
+    const legacyCert = await issueScopeCertificate(
+      {
+        v: 1,
+        service: "https://scope.example",
+        scopeId: upgradedFromV1.scopeId,
+        subject: upgradedFromV1.members[1]!.publicKey,
+        write: [upgradedFromV1.headId, upgradedFromV1.members[1]!.profileId],
+      },
+      await importPrivateKeyPkcs8(ownerIdentity.privateKey),
+    );
+    const legacyApproval = await sealApproval(
+      {
+        configUrl: url,
+        scopeId: upgradedFromV1.scopeId,
+        owner: ownerIdentity.publicKey,
+        member: upgradedFromV1.members[1]!.publicKey,
+        requestId: memberRequestId,
+        peerId: memberPeer,
+        profileId: upgradedFromV1.members[1]!.profileId,
+        headId: upgradedFromV1.headId,
+        epoch: 1,
+        encryptionKey: memberEncryption.publicKey,
+      },
+      { certificate: legacyCert, swarmKey: "2".repeat(64) },
+      ownerIdentity,
+    );
     const ownerMemberId = uniqueResourceId();
     const memberMemberId = uniqueResourceId();
     const ownerMemberVal = ownerInline;
     const memberMemberVal = {
       publicKey: upgradedFromV1.members[1]!.publicKey,
-      encryptionKey: memberBinding.encryptionKey,
-      peerId: upgradedFromV1.members[1]!.peerId,
+      encryptionKey: memberEncryption.publicKey,
+      peerId: memberPeer,
       profileId: upgradedFromV1.members[1]!.profileId,
-      requestId: memberBinding.requestId,
-      approval: memberApproval,
+      requestId: memberRequestId,
+      approval: legacyApproval,
     };
     variables.set(ownerMemberId, {
       id: ownerMemberId,
@@ -1728,7 +1781,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     variables.set(memberMemberId, {
       id: memberMemberId,
-      value: memberMemberVal as Variable["value"],
+      value: memberMemberVal as unknown as Variable["value"],
       cid: await valueCid(memberMemberVal),
       status: "writable",
     });
@@ -1784,7 +1837,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const { peerId } =
       await vi.importActual<typeof KuboModule>("../src/kubo.js");
     const thirdKeys = await generateKeyPair();
-    const thirdNodeKey = await generateKeyPair();
     const thirdState = join(root, "third");
     await mkdir(thirdState);
     ports.identities.set(thirdState, {
@@ -1795,9 +1847,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       node: {
         ...ports.nodes.get(member.stateDir)!.node,
         repo: join(thirdState, "repo"),
-        peerId: peerId(thirdNodeKey.publicRaw),
+        peerId: peerId(thirdKeys.publicRaw),
       },
-      key: thirdNodeKey,
+      key: thirdKeys,
     });
     const third: SwarmContext = {
       ...member,
@@ -3432,10 +3484,16 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       }
     },
   );
-  it("returns a verifiable Request without exporting a file and preserves its exact bytes on retry", async () => {
+  it("returns a verifiable Request v2 without initializing Kubo or exporting a file and preserves its exact bytes on retry", async () => {
+    const preparesBefore = ports.prepare.mock.calls.length;
     const first = await requestMembership(member, url, {});
+    expect(ports.prepare.mock.calls.length).toBe(preparesBefore);
     expect(member.state!.swarms()).toEqual([]);
     expect(first.file).toBeUndefined();
+    expect(Object.keys(first.request).sort().join()).toBe(
+      "configUrl,member,owner,requestedAt,signature,v",
+    );
+    expect(first.request.v).toBe(2);
     const original = JSON.stringify(first.request);
     const bytes = Buffer.from(`\uFEFF${original}`);
     const verified = await verifiedRequestStream(
@@ -3444,11 +3502,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
           yield await Promise.resolve(bytes.subarray(offset, offset + 7));
       })(),
     );
-    expect(verified.id).toBe(first.requestId);
+    expect(verified).toEqual(first.request);
     expect(verified.configUrl).toBe(url);
     const again = await requestMembership(member, url, {});
     expect(again.file).toBeUndefined();
-    expect(again.requestId).toBe(first.requestId);
     expect(again.ownerFingerprint).toBe(first.ownerFingerprint);
     expect(JSON.stringify(again.request)).toBe(original);
     expect(member.state!.swarms()).toEqual([]);
@@ -3510,7 +3567,6 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       output: relative(process.cwd(), out),
     });
     expect(result).toEqual({
-      requestId: (JSON.parse(first) as { id: string }).id,
       ownerFingerprint: await keyId(ports.identities.get("owner")!.publicKey),
       file: out,
       request: JSON.parse(first) as unknown,
@@ -3574,12 +3630,13 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         unknown
       >;
     for (const data of [
-      { ...record, v: 2 },
+      { ...record, v: 1 },
+      { ...record, v: 3 },
       { ...record, extra: true },
       { ...record, member: "bad" },
       { ...record, signature: "bad" },
-      { ...record, peerSignature: "bad" },
-      { ...record, peerId: "wrong" },
+      { ...record, requestedAt: "not-a-date" },
+      { ...record, configUrl: "https://scope.example/not-canonical" },
     ]) {
       await writeFile(path, JSON.stringify(data));
       await expect(approveMembership(owner, path)).rejects.toThrow();
@@ -4603,11 +4660,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(await approveMembership(owner, path, { again: true })).toBe(url);
   });
   it("refuses corrupted advisory history or saved operations instead of overwriting a different approval", async () => {
-    const path = await request(),
-      req = JSON.parse(await readFile(path, "utf8")) as { id: string };
+    const path = await request();
     await approveMembership(owner, path);
-    const name = `approval-${req.id}.json`,
-      record = await saved(owner, name);
+    const name = (await readdir(credentials(owner))).find((entry) =>
+      entry.startsWith("approval-"),
+    )!;
+    const record = await saved(owner, name);
     await replace(owner, { ...record, owner: uniqueId() }, name);
     await expect(approveMembership(owner, path)).rejects.toThrow(
       "differs from advisory",
@@ -4646,15 +4704,12 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       ...data,
       members: members.map((item) =>
         item.publicKey === ports.identities.get("member")!.publicKey
-          ? {
-              ...item,
-              peerId: "12D3KooWunrelatedpeerid0000000000000000000000000000",
-            }
+          ? { ...item, approvalId: null }
           : item,
       ),
     });
     await expect(swarmHeader(member, url, true)).rejects.toThrow(
-      "saved Request",
+      "Invalid or duplicate member/PeerID/profile binding",
     );
   });
   it("refreshes an authorization rejection once but leaves ordinary CAS and transport errors distinct", async () => {
@@ -5799,18 +5854,10 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       "PeerID differs",
     );
   });
-  it("rejects lost pending requests, tampered encrypted packages and changed saved Owner bindings", async () => {
+  it("rejects tampered encrypted packages and changed saved Owner bindings", async () => {
     const path = await joined(),
       record = await saved(member),
       original = config().value as Record<string, unknown>;
-    const localRequest = record.request as Record<string, unknown>;
-    await replace(member, {
-      ...record,
-      request: { ...localRequest, peerId: "wrong" },
-    });
-    await expect(swarmHeader(member, url, true)).rejects.toThrow(
-      "saved Request",
-    );
     await replace(member, {
       ...record,
       owner: ports.identities.get("member")!.publicKey,
@@ -5849,7 +5896,6 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       string,
       unknown
     >;
-    const peerRecord = ports.nodes.get(member.stateDir)!;
     const { importPrivateKeyPkcs8 } =
       await import("@ipab/bundle/pointer/crypto");
     const changed = {
@@ -5857,22 +5903,13 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       owner: ports.identities.get("member")!.publicKey,
     };
     const body = Object.fromEntries(
-      Object.entries(changed).filter(
-        ([key]) => key !== "signature" && key !== "peerSignature",
-      ),
-    );
-    const peerSignature = await signEd25519(
-      peerRecord.key.privateKey,
-      JSON.stringify(["IPAB-REQUEST/1", body]),
+      Object.entries(changed).filter(([key]) => key !== "signature"),
     );
     const signature = await signEd25519(
       await importPrivateKeyPkcs8(ports.identities.get("member")!.privateKey),
-      JSON.stringify(["IPAB-REQUEST-MEMBER/1", body, peerSignature]),
+      JSON.stringify(["IPAB-REQUEST/2", body]),
     );
-    await writeFile(
-      path,
-      JSON.stringify({ ...body, peerSignature, signature }),
-    );
+    await writeFile(path, JSON.stringify({ ...body, signature }));
     await expect(approveMembership(owner, path)).rejects.toThrow(
       "different Owner",
     );
@@ -5946,36 +5983,45 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       true,
     );
   });
-  it("rejects explicit PeerID rebinding and duplicate active peer identities during fresh approval", async () => {
-    const path = await joined(),
-      original = config().value as Record<string, unknown>;
-    const members = original.members as Record<string, unknown>[];
-    await changeConfig({
-      ...original,
-      members: members.map((item) =>
-        item.publicKey === ports.identities.get("member")!.publicKey
-          ? { ...item, peerId: "NewPeer" }
-          : item,
-      ),
-    });
-    await expect(
-      approveMembership(owner, path, { again: true }),
-    ).rejects.toThrow("rebinding");
-    await changeConfig(original);
-    const name = (await readdir(credentials(owner))).find((name) =>
-      name.startsWith("approval-"),
-    )!;
-    await rm(join(credentials(owner), name));
-    const request = JSON.parse(await readFile(path, "utf8")) as Record<
+  it("rejects wire peerId in Config v3 and rejects legacy Request v1 during approval", async () => {
+    const rawResource = variables.get(configId)!;
+    const originalWire = structuredClone(rawResource.value) as Record<
       string,
-      unknown
+      Variable["value"]
     >;
-    await changeConfig({
-      ...original,
-      members: [{ ...members[0], peerId: request.peerId }],
-    });
-    await expect(approveMembership(owner, path)).rejects.toThrow(
-      "assigned to another",
+    const members = originalWire.members as Record<string, Variable["value"]>[];
+    const withWirePeer = {
+      ...originalWire,
+      members: members.map((item) => ({ ...item, peerId: "UnexpectedPeer" })),
+    };
+    rawResource.value = withWirePeer;
+    rawResource.cid = await valueCid(withWirePeer);
+    await expect(swarmHeader(owner, url, true)).rejects.toThrow(
+      "Invalid or duplicate member/PeerID/profile binding",
+    );
+    rawResource.value = originalWire;
+    rawResource.cid = await valueCid(originalWire);
+    const legacyPath = join(root, "legacy-v1-request.json");
+    await writeFile(
+      legacyPath,
+      JSON.stringify({
+        v: 1,
+        id: uniqueId(),
+        requestedAt: new Date().toISOString(),
+        configUrl: url,
+        scopeId: originalWire.scopeId,
+        owner: originalWire.owner,
+        name: "Legacy",
+        member: ports.identities.get("member")!.publicKey,
+        encryptionKey: encryptionIdentity().publicKey,
+        peerId: ports.nodes.get(member.stateDir)!.node.peerId,
+        peerPublicKey: ports.identities.get("member")!.publicKey,
+        peerSignature: "A".repeat(86),
+        signature: "A".repeat(86),
+      }),
+    );
+    await expect(approveMembership(owner, legacyPath)).rejects.toThrow(
+      "Legacy Request v1 is unsupported",
     );
   });
   it("uses an independently owned State when none is passed and distinguishes missing selection, cache and artifact format failures", async () => {

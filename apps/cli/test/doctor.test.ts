@@ -354,13 +354,11 @@ describe("doctor command", { tags: ["mock"] }, () => {
             : [
                 {
                   publicKey: "owner",
-                  peerId: "12D3KooWownerpeerid0000000000000000000000000000000",
                   profileId,
                   approvalId: null,
                 },
                 {
                   publicKey: "member",
-                  peerId: "12D3KooWmemberpeerid000000000000000000000000000000",
                   profileId: otherProfileId,
                   approvalId,
                 },

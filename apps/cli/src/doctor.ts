@@ -264,8 +264,9 @@ async function declaredPivot(
     if (config.v === 3) {
       const isOwner = member.publicKey === config.owner;
       if (
+        Object.keys(member).sort().join() !==
+          "approvalId,profileId,publicKey" ||
         typeof member.publicKey !== "string" ||
-        typeof member.peerId !== "string" ||
         typeof member.profileId !== "string" ||
         !RESOURCE_ID_PATTERN.test(member.profileId) ||
         (isOwner

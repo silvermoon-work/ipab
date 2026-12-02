@@ -406,10 +406,9 @@ const commandHelp: Record<
     notes: [
       "Verify the printed Owner fingerprint through an independent trusted channel before manually sending the Request file to the Owner.",
       "Without --output, stdout is the signed Request JSON, including in --json mode.",
-      "With --output, reports the file on stderr; --json returns file, requestId and ownerFingerprint.",
-      "Retries export the exact saved Request without expiry or a new PeerID.",
+      "With --output, reports the file on stderr; --json returns file, member and ownerFingerprint.",
+      "Retries export the exact saved Request without expiry.",
       "No Invite, Response file, password or Join. Next normal use fetches and decrypts the approved package.",
-      "Set your account-wide personal name with ipab profile --name NAME before requesting membership.",
       "Accepts a local alias or a configuration URL. Never changes local registrations, aliases or the saved default; use ipab swarm set ALIAS CONFIG_URL separately.",
     ],
   },
@@ -2278,12 +2277,12 @@ async function performCli(
           break;
         }
         if (parsed.path === "swarm export") {
-          const id = await exportRequest(
+          const member = await exportRequest(
             context,
             requireSwarm(),
             String(parsed.options.output ?? ""),
           );
-          emit({ id }, id);
+          emit({ member }, member);
           break;
         }
         if (
@@ -2575,7 +2574,7 @@ async function performCli(
               emit(
                 {
                   file: result.file,
-                  requestId: result.requestId,
+                  member: result.request.member,
                   ownerFingerprint: result.ownerFingerprint,
                 },
                 "",
@@ -2603,7 +2602,7 @@ async function performCli(
             !parsed.options.yes &&
             (!io.tty ||
               !(await io.confirm(
-                `Approve the verified Request ${request.id} above? This grants current HEAD and the member's profile write access; all reads are public.`,
+                `Approve the verified Request from ${request.member} above? This grants current HEAD and the member's profile write access; all reads are public.`,
               )))
           )
             throw new HostError(

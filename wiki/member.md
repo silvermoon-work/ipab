@@ -5,15 +5,17 @@
 **Member** 是 [Swarm](./swarm.md) 中经过显式批准、拥有独立身份与节点归属的参与
 者（人或设备上的 Agent 节点）。
 
-每个已批准的 Member 在 Swarm 控制层中都有明确的身份绑定：
+每个已批准的 Member 在 Swarm 控制层中采用**账号 Ed25519 一钥三用**：
 
-- 账号签名公钥（`publicKey`）与对应的私网节点身份（Kubo `peerId`），直接拍平在
-  [Config Variable](./config-variable.md) 中
+- 单一账号 Ed25519 密钥同时承担：① 控制层签名与 Request 签名、② 托管 Kubo 节点
+  身份（`PeerID` 由 `publicKey` 确定性推导）、③ 经双有理映射转换为 X25519 用于
+  解封 [Approval Variable](./approval-variable.md)
+- 在 [Config Variable](./config-variable.md) 中直接拍平登记 `publicKey`、
+  `profileId` 与 `approvalId`（Owner 为 `approvalId: null`）
 - 各自的 [**Profile Variable**](./profile-variable.md)（公开资料、候选地址与
   `pivot` 声明），以及非 Owner 成员专属的
-  [**Approval Variable**](./approval-variable.md)（受 Owner 签名保护的加密授权
-  信封，内含 `encryptionKey`、`requestId` 绑定与加密的 PSK / 写证书；Owner 为
-  `approvalId: null`）
+  [**Approval Variable**](./approval-variable.md)（扁平 7 字段 Approval v2 加密
+  信封，隐式绑定精确 Config 上下文与加密的 PSK / 写证书）
 
 ## 两个正交维度：权限角色 vs. 组网角色
 

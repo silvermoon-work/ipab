@@ -18,10 +18,12 @@
     `configUrl` 与成员目录。
   - [HEAD Variable](./head-variable.md) — 指向当前最新 Publication CID 的可变指
     针。
-  - [Approval Variable](./approval-variable.md) — 单名非 Owner 成员的纯加密授权
-    信封（Config v2 旧称 Member Variable）。
+  - [Approval Variable](./approval-variable.md) — 单名非 Owner 成员的扁平 7 字段
+    加密授权信封（Config v2 旧称 Member Variable）。
   - [Profile Variable](./profile-variable.md) — 单名成员的公开资料、候选地址与
     `pivot` 声明。
+  - [Membership Request](./request.md) — 申请方离线签名的 6 字段加入申请
+    （Request v2）。
 - [Member](./member.md) — Swarm 中经批准的参与者，在组网层面分为 Ordinary
   Member（普通成员）与 Pivot Member（支点成员）。
 

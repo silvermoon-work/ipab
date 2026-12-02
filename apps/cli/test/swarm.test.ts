@@ -184,54 +184,42 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       ),
     ).rejects.toThrow("Owner binding");
   });
-  it("shows verified approval identity, PeerID and old requestedAt without secrets or terminal injection", async () => {
+  it("shows verified approval identity, derived PeerID and old requestedAt without secrets or terminal injection", async () => {
     const owner = await generateKeyPair(),
-      member = await generateKeyPair(),
-      node = await generateKeyPair();
+      member = await generateKeyPair();
     const body = {
-      v: 1 as const,
-      id: uniqueId(),
+      v: 2 as const,
       requestedAt: "1995-01-01T00:00:00.000Z",
       configUrl: `https://service.example/v1/${"a".repeat(16)}/${"b".repeat(16)}`,
-      scopeId: "a".repeat(16),
       owner: owner.publicRaw,
-      name: "Member\nfake prompt",
       member: member.publicRaw,
-      encryptionKey: encryptionIdentity().publicKey,
-      peerId: peerId(node.publicRaw),
-      peerPublicKey: node.publicRaw,
     };
-    const peerSignature = await signEd25519(
-      node.privateKey,
-      JSON.stringify(["IPAB-REQUEST/1", body]),
-    );
     const signature = await signEd25519(
       member.privateKey,
-      JSON.stringify(["IPAB-REQUEST-MEMBER/1", body, peerSignature]),
+      JSON.stringify(["IPAB-REQUEST/2", body]),
     );
     const base = resolve(".test-work");
     await mkdir(base, { recursive: true });
     const directory = await mkdtemp(join(base, "request-summary-"));
     const path = join(directory, "request.json");
     try {
-      await writeFile(
-        path,
-        JSON.stringify({ ...body, peerSignature, signature }),
-      );
+      await writeFile(path, JSON.stringify({ ...body, signature }));
       const summary = await membershipRequestSummary(
         await verifiedRequest(path),
       );
       expect(summary).toContain(member.publicRaw);
-      expect(summary).toContain(body.peerId);
+      expect(summary).toContain(peerId(member.publicRaw));
       expect(summary).toContain(body.requestedAt);
-      expect(summary).toContain('"Member\\nfake prompt"');
       expect(summary).not.toContain(member.privatePkcs8);
-      expect(summary).not.toContain(node.privatePkcs8);
       await writeFile(
         path,
-        JSON.stringify({ ...body, name: "Tampered", peerSignature, signature }),
+        JSON.stringify({
+          ...body,
+          requestedAt: "1996-01-01T00:00:00.000Z",
+          signature,
+        }),
       );
-      await expect(verifiedRequest(path)).rejects.toThrow("possession proof");
+      await expect(verifiedRequest(path)).rejects.toThrow("signature proof");
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

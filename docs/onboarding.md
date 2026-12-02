@@ -447,47 +447,71 @@ allocate a replacement or overwrite later configuration.
 
 ## Configuration, publication and crypto
 
+Each member uses a single **account Ed25519 key** for three purposes:
+control-layer & Request signing, managed Kubo node identity (`Identity.PrivKey`
+written in libp2p Ed25519 protobuf format, with `PeerID` deterministically
+derived from `publicKey`), and X25519 key agreement for Approval encryption via
+birational Edwards-to-Montgomery conversion (`@noble/curves/ed25519.js`).
+
 Config v3 contains immutable Scope/Owner binding, name/description, current HEAD
 ID, epoch, bootstrap addresses and a flattened public directory
-`members:[{publicKey,peerId,profileId,approvalId}]`. Owner does not need an
-approval envelope (`approvalId: null`, no empty Variable allocated). Each
-non-Owner member's Approval Variable stores only the Owner-signed encrypted
-`Envelope` (whose signed `binding` already carries `configUrl`, `scopeId`,
-`owner`, `member`, `requestId`, `peerId`, `profileId`, `headId`, `epoch` and
-`encryptionKey`), is publicly readable over HTTPS before private-network
-activation, and is writable only by Owner (member certificates do not grant its
-ID). Public Profile remains `{name,description,addresses,updatedAt}` (plus
-optional `pivot` / `publicationPin` / `publicationPins`) with only that member's
-Profile ID granted to them. Reading other members' Profiles and verifying
-address PeerIDs (`swarm members`, `swarm status`, daemon Pivot discovery and
-`doctor`) requires **0 reads** of any Approval Variable (`Config → Profiles`
-directly). Only the member itself (on first join or when `epoch` / `headId` /
-`profileId` / `approvalId` changes) and Owner (during approval, removal or epoch
-rotation) read or manage Approval Variables. Legacy `{name,addresses,updatedAt}`
-remains readable with an empty description; unrelated or malformed fields are
-rejected. An organization has at most 256 members including Owner; each profile
-has at most 16 addresses. A normal N-member Swarm has `2N + 1` live Variables: 1
-Config, 1 HEAD, N Profiles and N - 1 Approvals. Profile reads run in batches of
-at most 16 and await in-flight batch completion on failure.
+`members:[{publicKey,profileId,approvalId}]` (`peerId` is omitted on wire and
+deterministically derived from `publicKey`). Owner does not need an approval
+envelope (`approvalId: null`, no empty Variable allocated). Each non-Owner
+member's Approval Variable stores only a flat 7-field Approval v2 envelope
+`{v:2,ephemeral,salt,iv,ciphertext,tag,signature}` (no redundant outer `binding`
+object); both Owner and member independently reconstruct the implicit binding
+`["IPAB-APPROVAL/2", configUrl, owner, member, peerId, profileId, headId, epoch]`
+from the verified Config as HKDF `info`, AES-256-GCM `AAD`, and Owner Ed25519
+signature input. Approval Variables are publicly readable over HTTPS before
+private-network activation and writable only by Owner (member certificates do
+not grant its ID).
+
+Membership Request v2 is a 6-field offline-signed JSON document
+`{v:2,requestedAt,configUrl,owner,member,signature}` (max 16 KiB). Generating a
+Request does not initialize a Kubo repo, generate a separate X25519 key, or
+embed a display name (Owner initializes the member's Profile with `name: ""`,
+and the member syncs personal profile data on activation). Legacy Request v1 is
+rejected during approval with migration guidance to regenerate via
+`swarm request`.
+
+Public Profile remains `{name,description,addresses,updatedAt}` (plus optional
+`pivot` / `publicationPin` / `publicationPins`) with only that member's Profile
+ID granted to them. Reading other members' Profiles and verifying address
+PeerIDs (`swarm members`, `swarm status`, daemon Pivot discovery and `doctor`)
+requires **0 reads** of any Approval Variable (`Config → Profiles` directly).
+Only the member itself (on first join or when `epoch` / `headId` / `profileId` /
+`approvalId` changes) reads its own Approval Variable; Owner creates and retires
+Approval Variables during approval and epoch rotation (and requires 0 reads of
+old Approval Variables on Config v3 rotation because X25519 keys and PeerIDs are
+derived from `publicKey`). Legacy `{name,addresses,updatedAt}` remains readable
+with an empty description; unrelated or malformed fields are rejected. An
+organization has at most 256 members including Owner; each profile has at most
+16 addresses. A normal N-member Swarm has `2N + 1` live Variables: 1 Config, 1
+HEAD, N Profiles and N - 1 Approvals. Profile reads run in batches of at most 16
+and await in-flight batch completion on failure.
 
 Using real certificates and encrypted approval envelopes, 256 inline members
 require about 398 KiB compact JSON (a short service URL, empty description and
-no bootstrap). Flattening `{publicKey,peerId,profileId,approvalId}` into Config
-v3 requires about 59.3 KiB compact JSON and DAG-CBOR even at 256 members with
-maximum Unicode organization text (256 Chinese characters name, 2048 Chinese
-characters description) and 64 bootstrap addresses; individual Approval
-Variables are about 1.4 KiB. Tests enforce both 64 KiB encodings at that 256-
-member maximum. The limit is not raised.
+no bootstrap). Flattening `{publicKey,profileId,approvalId}` into Config v3 fits
+well under 64 KiB compact JSON and DAG-CBOR even at 256 members with maximum
+Unicode organization text (256 Chinese characters name, 2048 Chinese characters
+description) and 64 bootstrap addresses; individual Approval v2 Variables are
+about 0.7 KiB. Tests enforce both 64 KiB encodings at that 256-member maximum.
+The limit is not raised.
 
-New Swarms use Config v3. Existing Config v2 (`{publicKey,memberId}` directory +
-Member Variables) and inline Config v1 remain readable; an Owner approval or
-member-removal publication upgrades them to Config v3 + pure Approval Variables
-using journaled allocation without changing `configUrl` or (for approval)
-`headId`. New Approval/epoch Variables are created before publishing Config v3,
-so readers do not combine a new approval with an old Config generation.
-Interrupted allocation reuses the same saved payload and operation key.
-Removed/replaced Approval Variables (and migrated legacy Member Variables) are
-frozen/deleted after the new configuration and network are confirmed. The
+New Swarms use Config v3 + Approval v2 + Request v2. Existing Config v2
+(`{publicKey,memberId}` directory + Member Variables) and inline Config v1
+remain readable (including legacy v1 Approval envelopes with stored X25519
+credentials); an Owner approval or member-removal publication upgrades them to
+Config v3 + Approval v2 using journaled allocation without changing `configUrl`
+or (for approval) `headId`. Note that upgrading a legacy v1/v2 Swarm with random
+Kubo PeerIDs to Config v3 transitions PeerID bindings to account-derived
+`peerId(publicKey)`. New Approval/epoch Variables are created before publishing
+Config v3, so readers do not combine a new approval with an old Config
+generation. Interrupted allocation reuses the same saved payload and operation
+key. Removed/replaced Approval Variables (and migrated legacy Member Variables)
+are frozen/deleted after the new configuration and network are confirmed. The
 existing 4096-Variable lifetime allocation limit still applies:
 generation-specific records consume it even after deletion, especially with
 large membership rotations.

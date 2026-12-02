@@ -281,7 +281,9 @@ bridge 只提供／pin 内容，
 publication CID），支持 `ipab:///` 与显式域根 URI；不写入 Names 表，
 publish 仍要求非空合法 Name。根 pin 按空 Name 持久跟随 State，复用普通
 订阅的保留／刷新／unpin 语义；旧非 Bundle State 不隐式升级。
-不再支持 `name:PATH` 或 `IPAB_SWARM`。搜索普通输出优先使用本机别名，
+不再支持 `name:PATH`；完全忽略
+`IPAB_SWARM`，不用于选择 Swarm，也不因其存在而报错。
+搜索普通输出优先使用本机别名，
 无别名时使用完整配置 URL；JSON reference 始终使用稳定配置 URL 和
 按段编码路径的完整 URI，不使用本机别名生成跨设备引用。
 

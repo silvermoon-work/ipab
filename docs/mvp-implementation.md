@@ -86,8 +86,9 @@ precedence over the global selection; CID authorities are portable across
 devices, while aliases are local and case-sensitive. `ipab:///PATH` uses global
 `--swarm CID_OR_ALIAS`, then the saved `swarm.default`; no selection is an
 error. Bare references retain existing local pin/CID semantics. Legacy
-`name:PATH` references are rejected with migration guidance. `IPAB_SWARM` is no
-longer supported: remove it and use `--swarm` or `ipab swarm use CID_OR_ALIAS`.
+`name:PATH` references are rejected with migration guidance. `IPAB_SWARM` is
+ignored entirely: it neither selects a Swarm nor causes an error. Use `--swarm`
+or `ipab swarm use CID_OR_ALIAS` to select a Swarm.
 
 URI paths retain the existing formal Name validation and 256-character limit.
 Encode individual path segments as UTF-8 percent escapes (for example,

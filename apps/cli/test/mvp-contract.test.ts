@@ -273,7 +273,7 @@ describe(
         "Members can change only their own profile",
       );
     });
-    it("validates cache configuration, resolves alias selection and rejects removed swarm environment selection", () => {
+    it("validates cache configuration and resolves alias selection", () => {
       expect(parseValue("swarm.cacheTtl", "0", true)).toBe(0);
       expect(parseValue("swarm.cacheTtl", "300", true)).toBe(300);
       expect(parseValue("swarm.cacheTtl", "default", true)).toBe(300);
@@ -323,18 +323,31 @@ describe(
           (item) => item.key === "swarm.default",
         ),
       ).toMatchObject({ value: url, source: "flag" });
-      expect(() =>
-        effectiveConfig(
-          {},
-          { json: false, swarm: "work" },
-          { IPAB_SWARM: "unknown" },
-          resolve,
-        ),
-      ).toThrow("IPAB_SWARM is no longer supported");
-      expect(() =>
-        effectiveConfig({}, { json: false }, { IPAB_SWARM: cid }),
-      ).toThrow("ipab swarm use");
     });
+    it.each(["", "unknown", cid, url])(
+      "ignores legacy IPAB_SWARM=%j without changing selection",
+      (value) => {
+        const env = { IPAB_SWARM: value };
+        expect(effectiveConfig({}, { json: false }, env)).toEqual(
+          effectiveConfig({}, { json: false }, {}),
+        );
+        expect(
+          effectiveConfig({ "swarm.default": url }, { json: false }, env),
+        ).toEqual(
+          effectiveConfig({ "swarm.default": url }, { json: false }, {}),
+        );
+        const resolve = (alias: string) => {
+          if (alias !== "work") throw new Error("Unknown alias");
+          return url;
+        };
+        const flags = { json: false, swarm: "work" };
+        expect(
+          effectiveConfig({ "swarm.default": url }, flags, env, resolve),
+        ).toEqual(
+          effectiveConfig({ "swarm.default": url }, flags, {}, resolve),
+        );
+      },
+    );
     it("diagnoses an unencoded configuration URL without echoing it", () => {
       const reference =
         "ipab://https://private:secret@service.example/v1/scope/config/notes";

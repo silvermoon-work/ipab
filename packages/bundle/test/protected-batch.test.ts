@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { chmod } from "node:fs/promises";
+import { chmod, lstat } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import {
   protectAccountOnly,
   requireAccountOnly,
+  requireAccountOnlyDirectory,
   requireAccountOnlyMany,
   type FileAccessIO,
 } from "../src/pointer/protected-files.js";
@@ -132,7 +133,53 @@ describe("shared account-only batch permissions", { tags: ["mock"] }, () => {
     );
     expect(vi.mocked(execFile).mock.calls.at(-1)?.[2]).toMatchObject({
       windowsHide: true,
-      env: { IPAB_SECRET_PATHS: '["parent","key"]' },
+      env: { IPAB_SECRET_PATHS: '["parent","key"]', IPAB_SECRET_INHERIT: "0" },
+    });
+  });
+  it("requires a real private directory and checks inheritable Windows permissions without repairing it", async () => {
+    const directory = { ...file, isFile: () => false, isDirectory: () => true };
+    const acl = vi.fn<FileAccessIO["acl"]>().mockResolvedValue();
+    const io: FileAccessIO = {
+      platform: "win32",
+      uid: 1000,
+      inspect: () => Promise.resolve(directory),
+      acl,
+    };
+    await requireAccountOnlyDirectory("parent", io);
+    expect(acl).toHaveBeenCalledWith("parent", false, true);
+    acl.mockRejectedValueOnce(new Error("not inheritable"));
+    await expect(requireAccountOnlyDirectory("parent", io)).rejects.toThrow(
+      "not inheritable",
+    );
+    for (const info of [file, { ...directory, isSymbolicLink: () => true }]) {
+      await expect(
+        requireAccountOnlyDirectory("parent", {
+          ...io,
+          inspect: () => Promise.resolve(info),
+        }),
+      ).rejects.toThrow("regular directory");
+    }
+    await expect(
+      requireAccountOnlyDirectory("parent", {
+        ...io,
+        platform: "linux",
+        inspect: () => Promise.resolve({ ...directory, mode: 0o700 }),
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      requireAccountOnlyDirectory("parent", {
+        ...io,
+        platform: "linux",
+        uid: 2000,
+      }),
+    ).rejects.toThrow("current OS account");
+    vi.mocked(lstat).mockResolvedValueOnce(
+      directory as Awaited<ReturnType<typeof lstat>>,
+    );
+    await requireAccountOnlyDirectory("parent");
+    expect(vi.mocked(execFile).mock.calls.at(-1)?.[2]).toMatchObject({
+      windowsHide: true,
+      env: { IPAB_SECRET_PATH: "parent", IPAB_SECRET_INHERIT: "1" },
     });
   });
 });

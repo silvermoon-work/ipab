@@ -118,6 +118,11 @@ describe(
     it("atomically replaces state while failed protection or rename preserves the old target and cleans its temporary file", async () => {
       await writePrivate(directory, "record", { epoch: 1 });
       await writePrivate(directory, "record", { epoch: 2 });
+      expect(ports.secure).toHaveBeenLastCalledWith(
+        expect.stringContaining(".write-"),
+        false,
+        { inherit: true },
+      );
       expect(
         JSON.parse(
           await readFile(join(directory, "record"), "utf8"),

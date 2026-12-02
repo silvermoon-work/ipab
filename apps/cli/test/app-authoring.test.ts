@@ -375,7 +375,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     ).toBe(0);
     expect(await readdir(work.root)).not.toContain("hello");
   });
-  it("resolves the exact builtin type offline but requires a Swarm for registration and never executes the type", async () => {
+  it("resolves the exact builtin type offline, rejects non-App targets on the default local Swarm, and never executes the type", async () => {
     const registered = await cli(work.stateDir, [
       "--json",
       "--store-gateway",
@@ -386,7 +386,9 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       appSchemaCid.toString(),
     ]);
     expect(registered.code).toBe(1);
-    expect(registered.err).toContain("Register requires a selected Swarm");
+    expect(registered.err).toContain(
+      "Bundle root must be a UnixFS directory CID",
+    );
     expect(schemaAlias("builtin:node-app.v1")).toBe(appSchemaCid.toString());
     expect(schemaAlias(appSchemaCid.toString())).toBe(appSchemaCid.toString());
     expect(() => schemaAlias("builtin:unknown")).toThrow("Unknown builtin");
@@ -1021,7 +1023,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     expect(
       (await cli(work.stateDir, ["templates", "render", "unknown", "unknown"]))
         .err,
-    ).toContain("require a selected Swarm");
+    ).toContain('Template Name "ipab/templates/unknown" was not found');
     const legacy = join(work.root, "legacy-template");
     await mkdir(legacy);
     await writeFile(

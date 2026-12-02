@@ -8,6 +8,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli, help, parse } from "../src/cli.js";
 import {
+  LOCAL_SWARM_URL,
   configKey,
   effectiveConfig,
   parseValue,
@@ -109,14 +110,24 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     });
   });
 
-  it("requires a selected Swarm before discovering or installing Skills", async () => {
-    const managed = vi.spyOn(skillsModule, "manageSkills");
+  it("defaults to built-in local Swarm when discovering or syncing Skills", async () => {
+    const managed = vi.spyOn(skillsModule, "manageSkills").mockResolvedValue({
+      swarm: LOCAL_SWARM_URL,
+      installer: "npx",
+      agents: [],
+      dryRun: false,
+      items: [],
+      orphaned: [],
+      results: [],
+      ok: true,
+    });
     for (const command of ["list", "sync"]) {
       const response = await cli(work.stateDir, ["skills", command]);
-      expect(response.code).not.toBe(0);
-      expect(response.err).toContain("Select a Swarm");
+      expect(response.code, response.err).toBe(0);
     }
-    expect(managed).not.toHaveBeenCalled();
+    expect(managed).toHaveBeenCalledTimes(2);
+    expect(managed.mock.calls[0]?.[1]).toBe(LOCAL_SWARM_URL);
+    expect(managed.mock.calls[1]?.[1]).toBe(LOCAL_SWARM_URL);
   });
 
   it("archives legacy User storage losslessly without publishing and leaves fresh state without a local registry", async () => {
@@ -137,8 +148,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.close();
     const publication = vi.spyOn(swarmModule, "setSwarmAssociation");
     const result = await cli(work.stateDir, ["--json", "register", "list"]);
-    expect(result.code).toBe(1);
-    expect(result.out).toBe("");
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toEqual({
+      swarms: [{ configUrl: LOCAL_SWARM_URL, items: [] }],
+    });
     expect(result.err).toContain("legacy_user_registrations");
     expect(result.err).toContain("nothing was uploaded or deleted");
     expect(publication).not.toHaveBeenCalled();
@@ -302,19 +315,31 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   });
 
   it.each([
-    ["status", []],
-    ["members", []],
     ["update", ["--name", "Organization"]],
     ["resume", []],
     ["profile", ["--address", "/ip4/192.168.1.2/tcp/4001/p2p/PEER"]],
     ["export", ["--output", "request.json"]],
     ["exclude", ["A".repeat(43), "--yes"]],
     ["approve", ["request.json", "--yes"]],
-  ] as const)("requires an effective Swarm for %s", async (command, args) => {
-    const missing = await cli(work.stateDir, ["swarm", command, ...args]);
-    expect(missing.code).not.toBe(0);
-    expect(missing.err).toContain("--swarm URL_OR_ALIAS");
-  });
+  ] as const)(
+    "rejects remote-only swarm %s on the default built-in local Swarm",
+    async (command, args) => {
+      const rejected = await cli(work.stateDir, ["swarm", command, ...args]);
+      expect(rejected.code).not.toBe(0);
+      expect(rejected.err).toContain('built-in "local" Swarm');
+    },
+  );
+  it.each([
+    ["status", "Mode: local"],
+    ["members", "Mode: local"],
+  ] as const)(
+    "runs swarm %s locally on the default built-in local Swarm",
+    async (command, expected) => {
+      const ok = await cli(work.stateDir, ["swarm", command]);
+      expect(ok.code, ok.err).toBe(0);
+      expect(ok.out).toContain(expected);
+    },
+  );
   it("honors global Swarm override and lists full member keys", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
@@ -514,10 +539,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         entries: [{ path: "README.md", kind: "file" }],
         truncated: undefined,
       });
-    const missing = await cli(work.stateDir, ["templates", "list"]);
-    expect(missing.code).not.toBe(0);
-    expect(missing.err).toContain("Select a Swarm");
-    expect(list).not.toHaveBeenCalled();
+    const defaultLocal = await cli(work.stateDir, ["templates", "list"]);
+    expect(defaultLocal.code, defaultLocal.err).toBe(0);
+    expect(list).toHaveBeenCalledWith(expect.anything(), LOCAL_SWARM_URL);
+    list.mockClear();
     const state = new State(work.stateDir);
     state.registerSwarm(first, "work");
     state.registerSwarm(second, "team");
@@ -1195,7 +1220,9 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       });
     }
     const listed = await cli(work.stateDir, ["swarm", "list"], { env });
-    expect(listed.out).toBe(`* work  ${url}`);
+    expect(listed.out).toBe(
+      `  local [local]  ${LOCAL_SWARM_URL}\n* work           ${url}`,
+    );
     expect(fetch).not.toHaveBeenCalled();
     expect(identity).not.toHaveBeenCalled();
     expect(store).not.toHaveBeenCalled();
@@ -1304,14 +1331,16 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const second =
       "https://pointer.example/v1/3333333333333333/4444444444444444";
     const empty = await cli(work.stateDir, ["swarm", "list"]);
-    expect(empty.out).toContain("No registered Swarms.");
+    expect(empty.out).toBe(`* local [local]  ${LOCAL_SWARM_URL}`);
     const state = new State(work.stateDir);
     state.registerSwarm(first, "family");
     state.registerSwarm(second, "work");
     state.close();
     const listed = await cli(work.stateDir, ["swarm", "list"]);
     expect(listed.code, listed.err).toBe(0);
-    expect(listed.out).toBe(`* family  ${first}\n  work    ${second}`);
+    expect(listed.out).toBe(
+      `  local [local]  ${LOCAL_SWARM_URL}\n* family         ${first}\n  work           ${second}`,
+    );
     const override = await cli(work.stateDir, [
       "--swarm",
       "work",
@@ -1319,7 +1348,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "list",
     ]);
     expect(override.out).toBe(
-      `  family  ${first}\n* work    ${second}\nSelected via --swarm: work; saved default: family.`,
+      `  local [local]  ${LOCAL_SWARM_URL}\n  family         ${first}\n* work           ${second}\nSelected via --swarm: work; saved default: family.`,
     );
     const json = await cli(work.stateDir, [
       "--json",
@@ -1337,8 +1366,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(reopened.config()["swarm.default"]).toBe(first);
     reopened.resetConfig("swarm.default");
     reopened.close();
-    expect((await cli(work.stateDir, ["swarm", "list"])).out).toContain(
-      "Use ipab swarm use <alias>",
+    expect((await cli(work.stateDir, ["swarm", "list"])).out).toBe(
+      `* local [local]  ${LOCAL_SWARM_URL}\n  family         ${first}\n  work           ${second}`,
     );
   });
   it("aligns Swarm URLs when a later registration has no local alias", async () => {
@@ -1353,13 +1382,14 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const listed = await cli(work.stateDir, ["swarm", "list"]);
     expect(listed.code, listed.err).toBe(0);
     expect(listed.out).toBe(
-      `* work${" ".repeat(second.length - 4 + 2)}${first}\n  ${second}  ${second}`,
+      `  local [local]${" ".repeat(second.length - "local [local]".length + 2)}${LOCAL_SWARM_URL}\n* work${" ".repeat(second.length - 4 + 2)}${first}\n  ${second}  ${second}`,
     );
     const machine = await cli(work.stateDir, ["--json", "swarm", "list"]);
     expect(JSON.parse(machine.out)).toMatchObject({
       swarms: [
-        { configUrl: first, alias: "work" },
-        { configUrl: second, alias: null },
+        { configUrl: LOCAL_SWARM_URL, alias: "local", local: true },
+        { configUrl: first, alias: "work", local: false },
+        { configUrl: second, alias: null, local: false },
       ],
       effectiveCurrent: first,
     });
@@ -1406,6 +1436,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(all.out).toBe("");
     expect(all.err).toContain("work is offline");
     expect(search.mock.lastCall?.[2]).toEqual([
+      { cid: LOCAL_SWARM_URL, alias: "local", local: true },
       { cid: first, alias: "family" },
       { cid: second, alias: "work" },
     ]);
@@ -1413,15 +1444,16 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     reopened.resetConfig("swarm.default");
     reopened.close();
     search.mockClear();
-    const missing = await cli(work.stateDir, ["search", "template"]);
-    expect(missing.code).not.toBe(0);
-    expect(missing.err).toContain("ipab swarm use");
-    expect(search).not.toHaveBeenCalled();
+    const fallbackLocal = await cli(work.stateDir, ["search", "template"]);
+    expect(fallbackLocal.code, fallbackLocal.err).toBe(0);
+    expect(search.mock.lastCall?.[2]).toEqual([
+      { cid: LOCAL_SWARM_URL, alias: "local" },
+    ]);
     search.mockResolvedValue({ matches: [], swarms: [] });
     expect(
       (await cli(work.stateDir, ["search", "template", "--all"])).code,
     ).toBe(0);
-    expect(search.mock.lastCall?.[2]).toHaveLength(2);
+    expect(search.mock.lastCall?.[2]).toHaveLength(3);
   });
   it("reports URI and local alias errors on stderr without fetching a Swarm", async () => {
     const config = join(work.root, "content.json");
@@ -2257,12 +2289,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(
       (await cli(work.stateDir, ["config", "reset", "history.limit"])).out,
     ).toBe("Reset user override: history.limit.");
-    expect(
-      (await cli(work.stateDir, ["register", "set", schema, another])).err,
-    ).toContain("Register requires a selected Swarm");
+    expect((await cli(work.stateDir, ["register", "list"])).out).toContain(
+      "No associations registered in this Swarm.",
+    );
     expect(
       (await cli(work.stateDir, ["register", "remove", schema])).err,
-    ).toContain("Register requires a selected Swarm");
+    ).toContain("No association exists for this Schema.");
     const state = new State(work.stateDir);
     state.saveRun(record("unknown-exit", another, { appExitCode: null }));
     state.close();
@@ -2546,25 +2578,16 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ).toBe(2);
   });
 
-  it("requires a selected Swarm for every registry operation without contacting a registry", async () => {
-    const list = vi.spyOn(swarmModule, "swarmRegistrations");
-    const set = vi.spyOn(swarmModule, "setSwarmAssociation");
-    const remove = vi.spyOn(swarmModule, "removeSwarmAssociation");
-    for (const args of [
-      ["list"],
-      ["set", schema, another],
-      ["remove", schema],
-    ]) {
-      const result = await cli(work.stateDir, ["--json", "register", ...args]);
-      expect(result.code).toBe(1);
-      expect(result.out).toBe("");
-      expect(result.err).toContain("Register requires a selected Swarm");
-      expect(result.err).toContain("--swarm");
-      expect(result.err).toContain("ipab swarm use");
-    }
-    expect(list).not.toHaveBeenCalled();
-    expect(set).not.toHaveBeenCalled();
-    expect(remove).not.toHaveBeenCalled();
+  it("defaults registry operations to the built-in local Swarm when none is explicitly selected", async () => {
+    const list = vi
+      .spyOn(swarmModule, "swarmRegistrations")
+      .mockResolvedValue([]);
+    const result = await cli(work.stateDir, ["--json", "register", "list"]);
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toEqual({
+      swarms: [{ configUrl: LOCAL_SWARM_URL, items: [] }],
+    });
+    expect(list).toHaveBeenCalledWith(expect.anything(), LOCAL_SWARM_URL);
     expect(() => createAssociation(schema, another, [])).toThrow("template");
   });
 

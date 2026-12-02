@@ -7,6 +7,14 @@ and unrelated Kubo daemons are never cleared.
 
 ## Device journey
 
+For single-machine use without a Scope/Variable service, Kubo, daemon or HOME
+identity, IPAB provides a built-in singleton `local` Swarm
+(`https://example.invalid/v1/0000000000000000/0000000000000000`) selected by
+default when `swarm.default` is unset. It is lazily seeded on first content
+access (never by read-only `ipab doctor`), cannot be created, updated or
+removed, and rejects remote collaboration commands. See
+[local Swarm design](local-swarm.md).
+
 Before activating rc.8 networking in an existing Swarm, upgrade every member
 client first. rc.7 rejects the new Profile `pivot` field even when false;
 upgrading only the Pivot is insufficient. New clients still accept old Profiles

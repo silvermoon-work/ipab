@@ -8,6 +8,7 @@ import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { State, createAssociation } from "../src/state.js";
+import { LOCAL_SWARM_URL } from "../src/config.js";
 import { appDescription } from "../src/app-definition.js";
 import {
   bytes,
@@ -1330,19 +1331,28 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect(missing.err).toContain("No App registered");
       state.resetConfig("swarm.default");
       lookup.mockClear();
-      const unselected = await cli(work.stateDir, ["open", input.root]);
-      expect(unselected.code).toBe(1);
-      expect(unselected.err).toContain("Open requires a selected Swarm");
-      expect(unselected.err).toContain("ipab swarm use");
-      expect(lookup).not.toHaveBeenCalled();
+      const fallback = await cli(work.stateDir, ["open", input.root]);
+      expect(fallback.code).toBe(1);
+      expect(fallback.err).toContain("No App registered");
+      expect(lookup).toHaveBeenCalledWith(
+        expect.anything(),
+        LOCAL_SWARM_URL,
+        input.schema,
+        "local-first",
+      );
       expect(execution).toHaveBeenCalledTimes(4);
       const emptyAuthority = await cli(work.stateDir, [
         "open",
         "ipab:///notes/example",
       ]);
       expect(emptyAuthority.code).toBe(1);
-      expect(emptyAuthority.err).toContain("Open requires a selected Swarm");
-      expect(lookup).not.toHaveBeenCalled();
+      expect(emptyAuthority.err).toContain("No App registered");
+      expect(lookup).toHaveBeenCalledWith(
+        expect.anything(),
+        LOCAL_SWARM_URL,
+        input.schema,
+        "local-first",
+      );
       expect(execution).toHaveBeenCalledTimes(4);
       lookup.mockResolvedValue(
         createAssociation(input.schema, appSchemaCid.toString(), ["%"]),

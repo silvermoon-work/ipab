@@ -57,7 +57,13 @@ import {
   type Identity,
 } from "./identity.js";
 import { nodeError } from "./authoring.js";
-import { swarmUrl as canonicalSwarmUrl } from "./config.js";
+import {
+  LOCAL_SWARM_ALIAS,
+  LOCAL_SWARM_URL,
+  isLocalSwarm,
+  isReservedLocalHost,
+  swarmUrl as canonicalSwarmUrl,
+} from "./config.js";
 import {
   bundleJson,
   contentCar,
@@ -99,6 +105,7 @@ import {
   createAssociation,
   exactCid,
   type Association,
+  type LocalSwarmRecord,
   type SwarmProjection,
 } from "./state.js";
 import {
@@ -477,12 +484,185 @@ async function saveLocal(
     membership,
   );
 }
+export const LOCAL_SWARM_HOLD_OWNER = "local-swarm-head";
+const LOCAL_SWARM_NAME = "Local";
+const LOCAL_SWARM_DESCRIPTION = "Built-in single-machine Swarm";
+const LOCAL_SWARM_ORG: Organization = {
+  v: 3,
+  scopeId: "0000000000000000",
+  owner: "local",
+  name: LOCAL_SWARM_NAME,
+  description: LOCAL_SWARM_DESCRIPTION,
+  headId: "0000000000000000",
+  epoch: 1,
+  bootstrap: [],
+  members: [],
+};
+
+function rejectLocalSwarm(url: string, action: string): void {
+  if (isLocalSwarm(url) || isReservedLocalHost(url)) {
+    throw new HostError(
+      `The built-in "${LOCAL_SWARM_ALIAS}" Swarm is a single-machine Swarm and does not support ${action}.`,
+    );
+  }
+}
+
+async function ensureLocalSwarm(
+  context: SwarmContext,
+): Promise<LocalSwarmRecord> {
+  const existing = withState(context, (state) => state.localSwarmHead());
+  if (existing) return existing;
+
+  const names: Record<string, CID> = {};
+  for (const selector of seedTemplateNames) {
+    const template = await seedTemplateSource(selector);
+    for (const [cid, data] of template.blocks)
+      await context.store.put(CID.parse(cid), data);
+    names[`ipab/templates/${selector}`] = CID.parse(template.cid);
+  }
+  const skill = await seedSkillSource();
+  for (const [cid, data] of skill.blocks)
+    await context.store.put(CID.parse(cid), data);
+  names["ipab/skills/ipab"] = CID.parse(skill.cid);
+
+  let currentRoot = CID.parse(
+    await writeV7RootBundle(
+      context.store,
+      {
+        templatePath: "ipab/templates",
+        registryPath: "ipab/registry",
+        skillPath: "ipab/skills",
+      },
+      LOCAL_SWARM_URL,
+    ),
+  );
+  for (const [path, targetCid] of Object.entries(names)) {
+    currentRoot = (
+      await setUnixfsPath(context.store, currentRoot, path, targetCid)
+    ).newRootCid;
+  }
+  const root = currentRoot.toString();
+  const valCid = await valueCid({ root });
+  const now = new Date().toISOString();
+
+  if (context.store.supportsRetention) {
+    await context.store.retain(LOCAL_SWARM_HOLD_OWNER, [root]);
+    await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, [root]);
+  }
+  const { record, inserted } = withState(context, (state) =>
+    state.initLocalSwarmHead({
+      headCid: root,
+      valueCid: valCid,
+      createdAt: now,
+      updatedAt: now,
+    }),
+  );
+  if (context.store.supportsRetention) {
+    if (!inserted && record.headCid !== root) {
+      await context.store.retain(LOCAL_SWARM_HOLD_OWNER, [record.headCid]);
+      await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, [
+        record.headCid,
+      ]);
+    }
+    await context.store.reconcile(LOCAL_SWARM_HOLD_OWNER, [record.headCid]);
+  }
+  return record;
+}
+
+async function readLocalSwarmHeader(
+  context: SwarmContext,
+): Promise<SwarmHeader> {
+  const record = await ensureLocalSwarm(context);
+  const content = await readHeaderSnapshot(
+    context.store,
+    record.headCid,
+    LOCAL_SWARM_URL,
+  );
+  const head: Variable & { root: string; etag: string } = {
+    value: { root: record.headCid },
+    cid: record.valueCid,
+    root: record.headCid,
+    etag: `"${record.valueCid}"`,
+  };
+  const header: SwarmHeader = {
+    head,
+    ...content,
+    config: LOCAL_SWARM_ORG,
+    source: "cache",
+    verifiedAt: record.updatedAt,
+    localSourceReady: true,
+  };
+  await refreshNamePins(context, LOCAL_SWARM_URL, header);
+  return header;
+}
+
+function localSwarmPointer(context: SwarmContext): BoundHead {
+  return {
+    read: async () => {
+      const record = await ensureLocalSwarm(context);
+      return {
+        value: { root: record.headCid },
+        cid: record.valueCid,
+        root: record.headCid,
+        etag: `"${record.valueCid}"`,
+      };
+    },
+    write: async (root, expectedCid) => {
+      const valCid = await valueCid({ root });
+      const now = new Date().toISOString();
+      if (context.store.supportsRetention) {
+        await context.store.retain(LOCAL_SWARM_HOLD_OWNER, [root]);
+        await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, [root]);
+      }
+      const swapped = withState(context, (state) =>
+        state.compareAndSwapLocalSwarmHead(expectedCid, {
+          headCid: root,
+          valueCid: valCid,
+          updatedAt: now,
+        }),
+      );
+      if (!swapped) {
+        const current = withState(context, (state) => state.localSwarmHead());
+        if (context.store.supportsRetention && current) {
+          await context.store
+            .reconcile(LOCAL_SWARM_HOLD_OWNER, [current.headCid])
+            .catch(() => {});
+        }
+        throw new ScopeApiError(
+          412,
+          "cas_conflict",
+          "Local Swarm HEAD changed concurrently; retry against the latest snapshot.",
+          undefined,
+        );
+      }
+      if (context.store.supportsRetention) {
+        await context.store.reconcile(LOCAL_SWARM_HOLD_OWNER, [root]);
+      }
+      return {
+        value: { root },
+        cid: valCid,
+      };
+    },
+    writeWithReceipt: () =>
+      Promise.reject(
+        new HostError(
+          `The built-in "${LOCAL_SWARM_ALIAS}" Swarm is a single-machine Swarm and does not support Pivot receipt writes.`,
+        ),
+      ),
+  };
+}
+
 function client(
   context: SwarmContext,
   service: string,
   identity?: Identity,
   secret?: MembershipSecret,
 ): ScopeClient {
+  if (isReservedLocalHost(service)) {
+    throw new HostError(
+      `Refusing network request to reserved .invalid host (${service}) for the built-in "${LOCAL_SWARM_ALIAS}" Swarm.`,
+    );
+  }
   return new ScopeClient({
     service,
     ...(identity
@@ -930,6 +1110,36 @@ export async function swarmMembers(
   url: string,
   refresh = false,
 ) {
+  if (isLocalSwarm(url)) {
+    const headRecord = withState(context, (state) => state.localSwarmHead());
+    return {
+      mode: "local" as const,
+      configUrl: LOCAL_SWARM_URL,
+      members: [
+        {
+          publicKey: "local",
+          role: "owner",
+          name: "Local user",
+          description: "Single-machine built-in Swarm user",
+          pivot: false,
+          localStatus: null,
+          peerId: "",
+          updatedAt: headRecord?.updatedAt ?? "",
+        },
+      ],
+      cache: {
+        source: "cache" as const,
+        freshness: "current" as const,
+        updatedAt: headRecord?.updatedAt ?? new Date().toISOString(),
+      },
+      local: {
+        status: "unavailable" as const,
+        updatedAt: null,
+        verifiedAt: null,
+        error: null,
+      },
+    };
+  }
   const { config, directory, cache } = await inspection(context, url, refresh);
   const observations = await localObservations(context, url, config);
   const members = directory.map(({ member, profile }) => {
@@ -965,6 +1175,7 @@ export async function swarmNetworking(
   config: Organization,
   directory?: Awaited<ReturnType<typeof memberDirectory>>,
 ) {
+  rejectLocalSwarm(url, "swarm networking");
   directory ??= (await inspection(context, url)).directory;
   const { account, local } = await localObservations(context, url, config);
   const saved = local.snapshot?.connections;
@@ -1071,6 +1282,66 @@ export async function inspectSwarmStatus(
   url: string,
   refresh = false,
 ) {
+  if (isLocalSwarm(url)) {
+    const header = await readLocalSwarmHeader(context);
+    const meta = await swarmMeta(context, header);
+    const walked = await walkUnixfsNames(
+      context.store,
+      CID.parse(header.stateCid),
+      {
+        skipRootFiles: v7RootSkipFiles(header.snapshot),
+        stopAtBundle: true,
+      },
+    );
+    const templatePrefix = `${meta.templatePath}/`;
+    const skillPrefix = meta.skillPath ? `${meta.skillPath}/` : undefined;
+    const registryPrefix = `${meta.registryPath}/`;
+    let templates = 0;
+    let skills = 0;
+    let registrations = 0;
+    for (const entry of walked.entries) {
+      if (entry.name.startsWith(templatePrefix)) templates++;
+      else if (skillPrefix && entry.name.startsWith(skillPrefix)) skills++;
+      else if (entry.name.startsWith(registryPrefix)) registrations++;
+    }
+    return {
+      mode: "local" as const,
+      configUrl: LOCAL_SWARM_URL,
+      config: LOCAL_SWARM_ORG,
+      head: header.head,
+      lastWriter: null,
+      cache: {
+        source: "cache" as const,
+        freshness: "current" as const,
+        updatedAt: header.verifiedAt,
+      },
+      state: {
+        status: "available" as const,
+        error: null,
+      },
+      local: {
+        names: walked.entries.length,
+        templates,
+        skills,
+        registrations,
+      },
+      networking: {
+        daemon: {
+          status: "unavailable" as const,
+          updatedAt: null,
+          verifiedAt: null,
+          error: null,
+        },
+        connections: {
+          observedAt: null,
+          error: null,
+          peers: [],
+          freshness: "unavailable" as const,
+        },
+        pivots: [],
+      },
+    };
+  }
   const { config, directory, head, cache } = await inspection(
     context,
     url,
@@ -1316,6 +1587,7 @@ async function fetchConfig(
   configUrl: string,
   signal?: AbortSignal,
 ): Promise<{ config: Organization; variable: Variable }> {
+  rejectLocalSwarm(configUrl, "remote configuration fetch");
   const c = coordinates(configUrl),
     api = client(context, c.service);
   const options = signal ? { signal } : {};
@@ -1535,6 +1807,7 @@ async function privateSource(
   signal?: AbortSignal,
   candidates?: PivotCandidates,
 ) {
+  rejectLocalSwarm(record.configUrl, "private Kubo networking");
   const config = record.config!,
     secret = record.secret!;
   const identity = await contextIdentity(context);
@@ -2372,6 +2645,7 @@ async function approvedMembership(
   configUrl: string,
   signal?: AbortSignal,
 ) {
+  rejectLocalSwarm(configUrl, "remote membership");
   const record = await localForRead(context, configUrl);
   const { config } = await fetchConfig(context, configUrl, signal);
   if (config.owner !== record.owner)
@@ -2470,6 +2744,7 @@ async function readyMembership(
   context: SwarmContext,
   configUrl: string,
 ): Promise<LocalMembership> {
+  rejectLocalSwarm(configUrl, "remote membership");
   const record = await localForRead(context, configUrl);
   if (!record.config || !record.secret) return refresh(context, configUrl);
   if (
@@ -2512,6 +2787,7 @@ export async function pointer(
   context: SwarmContext,
   configUrl: string,
 ): Promise<BoundHead> {
+  if (isLocalSwarm(configUrl)) return localSwarmPointer(context);
   return boundPointer(
     context,
     configUrl,
@@ -2589,6 +2865,10 @@ async function writeNamesHead(
   root: string,
   cid: string,
 ): Promise<void> {
+  if (isLocalSwarm(url)) {
+    await head.write(root, cid, uniqueId());
+    return;
+  }
   const lock = await privateDirectory(
     await directory(context),
     `state-pin-${createHash("sha256").update(url).digest("hex")}`,
@@ -2740,6 +3020,7 @@ export async function handlePivotReceiptRequest(
   input: unknown,
   signal: AbortSignal,
 ): Promise<ScopeWriteReceipt> {
+  rejectLocalSwarm(url, "Pivot receipt RPC");
   const request = parsePivotReceiptRequest(input);
   const record = await approvedMembership(context, url, signal);
   const config = record.config!;
@@ -2851,6 +3132,7 @@ export async function syncPivotPublications(
   url: string,
   signal: AbortSignal,
 ): Promise<void> {
+  rejectLocalSwarm(url, "Pivot publication sync");
   if (context.pivot === false) return;
   const record = await approvedMembership(context, url, signal);
   const config = record.config!;
@@ -3434,6 +3716,7 @@ export async function sharedSwarmStatus(
   context: SwarmContext,
   configUrl: string,
 ): Promise<SwarmHeader> {
+  if (isLocalSwarm(configUrl)) return readLocalSwarmHeader(context);
   const { config } = await fetchConfig(context, configUrl);
   const c = coordinates(configUrl);
   const head = headValue(
@@ -3502,6 +3785,7 @@ async function readSwarmHeader(
   mode: "active" | "local-first" = "active",
 ): Promise<SwarmHeader> {
   canonicalSwarmUrl(configUrl);
+  if (isLocalSwarm(configUrl)) return readLocalSwarmHeader(context);
   let record =
     mode === "local-first"
       ? await approvedMembership(context, configUrl)
@@ -3726,6 +4010,8 @@ function headerProjection(header: SwarmHeader): SwarmProjection {
   return header.projection;
 }
 async function localHeader(context: SwarmContext, url: string) {
+  if (isLocalSwarm(url))
+    return { header: await readLocalSwarmHeader(context), account: "local" };
   if (context.forceRefresh) return;
   canonicalSwarmUrl(url);
   const record = await localForRead(context, url);
@@ -3781,6 +4067,7 @@ async function lazyPrivateSource(
   account: string,
   basis: Organization,
 ) {
+  rejectLocalSwarm(url, "private Kubo networking");
   const finishPrevious = context.finishRead;
   delete context.finishRead;
   await finishPrevious?.();
@@ -3862,6 +4149,10 @@ export async function createSwarm(
     addresses?: string[];
   } = {},
 ): Promise<string> {
+  if (options.alias === LOCAL_SWARM_ALIAS)
+    throw new HostError(
+      `Swarm alias "${LOCAL_SWARM_ALIAS}" is reserved for the built-in local Swarm.`,
+    );
   if (
     (options.properties?.name.length ?? 0) > 256 ||
     (options.properties?.description.length ?? 0) > 2048 ||
@@ -4150,6 +4441,7 @@ export async function exportRequest(
   url: string,
   output: string,
 ): Promise<string> {
+  rejectLocalSwarm(url, "swarm export");
   const record = await local(context, canonicalSwarmUrl(url));
   if (!record.request) throw new HostError("Owner membership has no Request.");
   const handle = await open(output, "wx", 0o600);
@@ -4173,6 +4465,7 @@ export async function requestMembership(
   request: MembershipRequest;
   file?: string;
 }> {
+  rejectLocalSwarm(url, "swarm request");
   if ("name" in options)
     throw new HostError(
       "Set your account-wide name with ipab profile --name NAME; membership requests no longer embed display names.",
@@ -4437,6 +4730,7 @@ export async function approveMembership(
         ? await verifiedRequest(input)
         : await verifyRequest(input),
     url = request.configUrl;
+  rejectLocalSwarm(url, "swarm approve");
   const dir = await directory(context);
   return withPrivateLock(dir, async () => {
     const { identity, record } = await ownerCheck(context, url);
@@ -4695,6 +4989,7 @@ export async function grantPivotAuthority(
   url: string,
   memberPublicKey: string,
 ): Promise<{ configUrl: string; member: string; headId: string }> {
+  rejectLocalSwarm(url, "swarm pivot grant");
   if (!isCanonicalPublicKey(memberPublicKey))
     throw new HostError("Invalid member public key.");
   const dir = await directory(context);
@@ -4797,6 +5092,7 @@ export async function updateSwarm(
   url: string,
   changes: { name?: string; description?: string },
 ) {
+  rejectLocalSwarm(url, "swarm update");
   if (
     (changes.name?.length ?? 0) > 256 ||
     (changes.description?.length ?? 0) > 2048
@@ -4829,6 +5125,7 @@ export async function updateProfile(
   url: string,
   changes: { addresses?: string[]; pivot?: boolean },
 ): Promise<Profile> {
+  rejectLocalSwarm(url, "swarm profile");
   if ("name" in changes || "description" in changes)
     throw new HostError(
       "Use ipab profile --name NAME --description TEXT for personal data; swarm profile configures network addresses only.",
@@ -4933,6 +5230,7 @@ export async function removeMember(
   url: string,
   member: string,
 ): Promise<void> {
+  rejectLocalSwarm(url, "swarm exclude");
   const dir = await directory(context);
   await withPrivateLock(dir, async () => {
     const { identity, record: membership } = await ownerCheck(context, url);
@@ -4959,6 +5257,7 @@ export async function resumeRemoval(
   context: SwarmContext,
   url: string,
 ): Promise<void> {
+  rejectLocalSwarm(url, "swarm resume");
   const dir = await directory(context);
   return withPrivateLock(dir, async () => {
     const identity = await contextIdentity(context);
@@ -5334,7 +5633,7 @@ export async function resolveReference(
       }
     };
     let link = await target();
-    if (!link && header.source === "cache") {
+    if (!link && header.source === "cache" && !isLocalSwarm(selected)) {
       header = await swarmHeader(context, selected, true);
       link = await target();
     }
@@ -5346,7 +5645,7 @@ export async function resolveReference(
     targetCid = link;
     source = { configUrl: selected, header };
   } else {
-    if (swarm) await readyMembership(context, swarm);
+    if (swarm && !isLocalSwarm(swarm)) await readyMembership(context, swarm);
     targetCid = local(reference);
   }
   try {
@@ -5431,6 +5730,7 @@ export async function pinNameSubscription(
     } catch (cause) {
       if (!selected || !missingContent(cause)) throw cause;
       const swarm = withState(context, (state) => state.resolveSwarm(selected));
+      if (isLocalSwarm(swarm)) throw cause;
       await readyMembership(context, swarm);
       roots = [
         ...(await currentDependencies(context.store, canonical.reference)),
@@ -5791,12 +6091,36 @@ export async function searchNames(
         "local-first",
       ));
     if (isV7Snapshot(header.snapshot)) {
-      const response = await searchV7ViaPivot(
-        context,
-        swarm.cid,
-        header,
-        validated,
-      );
+      let response: SearchApiResponse;
+      if (isLocalSwarm(swarm.cid)) {
+        await withStateAsync(context, async (state) => {
+          if (
+            state.searchIndexState(LOCAL_SWARM_URL)?.headCid !==
+            header.head.root
+          ) {
+            await indexV7UnixfsSwarm(
+              state,
+              context.store,
+              LOCAL_SWARM_URL,
+              header.head.root,
+              { skipRootFiles: v7RootSkipFiles(header.snapshot) },
+            );
+          }
+        });
+        const localResponse = withState(context, (state) =>
+          queryLocalSearchIndex(state, LOCAL_SWARM_URL, validated),
+        );
+        if (!localResponse)
+          throw new HostError("Local Swarm search index is unavailable.");
+        response = localResponse;
+      } else {
+        response = await searchV7ViaPivot(
+          context,
+          swarm.cid,
+          header,
+          validated,
+        );
+      }
       searched.push({
         configUrl: swarm.cid,
         source: header.source,
@@ -6449,6 +6773,7 @@ async function prepareV7PathSet(
     name,
     targetCid,
   );
+  if (isLocalSwarm(configUrl)) return newRootCid.toString();
   const recursiveRoots = [...new Set(roots)];
   const retainedRecursive = [...new Set(retainedRoots ?? roots)];
   await provideShallowContent(context.store, {
@@ -6477,6 +6802,7 @@ async function prepareV7PathDelete(
     CID.parse(current.stateBundle!.cid),
     name,
   );
+  if (isLocalSwarm(configUrl)) return newRootCid.toString();
   await provideShallowContent(context.store, {
     directBlocks: createdDirCids,
     recursiveRoots: [],

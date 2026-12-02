@@ -46,7 +46,8 @@ import {
 import type { EncodedBundleCar } from "@ipab/bundle-builder";
 import { filesystemTree } from "@ipab/bundle-builder/node";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import { HostError } from "./errors.js";
+import { HostError, message } from "./errors.js";
+import type { Ownership } from "./history.js";
 import { builtinAppSchema, schemaAlias } from "./app-definition.js";
 import {
   builtinTemplateSchema,
@@ -247,6 +248,62 @@ function cidInput(source: string): CID | undefined {
     return CID.parse(source);
   } catch {
     return undefined;
+  }
+}
+export async function localBundleDirectory(
+  source: string,
+): Promise<string | undefined> {
+  if (
+    source.startsWith("ipab:") ||
+    source.startsWith("builtin:") ||
+    cidInput(source)
+  )
+    return undefined;
+  const path = resolve(source);
+  const stat = await existing(path);
+  if (!stat)
+    throw new HostError(
+      `Local open input does not exist: ${path}. Pass a Content Bundle directory containing .bundle.yaml, a Bundle CID or an IPAB URI.`,
+    );
+  if (!stat.isDirectory() || stat.isSymbolicLink())
+    throw new HostError(
+      `Local open input must be a regular Content Bundle directory, not a file or symbolic link: ${path}.`,
+    );
+  return path;
+}
+export async function snapshotBundle(
+  source: string,
+  owner: Ownership,
+  session: string,
+  options: AuthoringOptions = {},
+): Promise<string> {
+  try {
+    const encoded = await encodeBundleCar(
+      await selectedTree(source, undefined, undefined, options),
+      options,
+    );
+    try {
+      const iterator = await CarBlockIterator.fromIterable(
+        streamChunks(encoded.stream, options),
+      );
+      for await (const block of iterator)
+        await owner.store.stageBlock(session, block.cid, block.bytes, options);
+      await owner.store.finishImport(
+        session,
+        encoded.cid,
+        owner.owner,
+        options,
+      );
+      const cid = encoded.cid.toString();
+      await owner.retain([cid], options.signal);
+      return cid;
+    } finally {
+      await encoded.close();
+    }
+  } catch (cause) {
+    throw new HostError(
+      `Cannot open local Bundle directory ${source}: ${message(cause)} Ensure .bundle.yaml, its type definition and entry form a valid Content Bundle.`,
+    );
   }
 }
 async function artifact(source: string, options: AuthoringOptions) {

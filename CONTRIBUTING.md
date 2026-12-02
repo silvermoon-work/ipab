@@ -185,6 +185,9 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
   或执行 trusted assertion；运行须单独调用既有 Testlab 并显式 `--trust`。
   生成项目复用 `@ipab/testlab/case`
   类型／解析器与共享 Builder，不复制类型 Schema。
+  顶层场景的范围、实测状态与运行方式见
+  [E2E Test Plan](test/TEST_PLAN.md)；Docker 场景仅手工触发，
+  不加入 CI 或 release gate，源码的静态检查与 unit/mock 测试仍进入根 check。
 
 - private [`@ipab/testlab`](packages/testlab) 是可复用 Docker 开发工具，
   位于 `packages/testlab`，不加入 npm 交付项。严格类型、type-aware lint、

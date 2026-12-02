@@ -1,29 +1,60 @@
-# Test case source workspace
+# Pivot bridge across isolated LANs
 
-Generated from `@ipab/testcase-template` for the IPAB monorepo's `test/*`
-workspaces. Keep this source package under version control; edit
-`src/testcase.ts` and `src/assertions.mjs`, not `dist/`.
+Manual first-tier E2E case from `test/TEST_PLAN.md`. Real topology:
+`lan-a: [a, pivot]`, `lan-b: [pivot, b]`. Each client also has its own isolated
+Variables service bridge. There is no shared payload service.
 
-From the repository root, build this package with Turbo (use its package name
-from `package.json`). `build` produces `dist/case/`, a local Test Case Content
-Bundle, and the equivalent portable `dist/testcase.car`. The v1 schema is
-generated from `@ipab/testlab/case`, not copied into source. Build and unit
-checks do not import assertion modules, start Docker, install, or publish.
+The case checks interface counts, absence of default routes, disabled IPv4/IPv6
+forwarding and bidirectional a/b TCP isolation before and after the scenario.
+Each TCP listener is first checked locally; a/b must reach Pivot but time out or
+report an unreachable route to the other client's live listener. The tiny
+case-owned HTTP probe advertises only topology addresses and the public Config
+URL, never payloads, blocks or client files.
 
-`test-ci` only validates the data contract. Full `test` / `test-coverage`
-additionally exercise the trusted assertion functions with synthetic command
-results (tagged `release-e2e`, never imported by the ordinary check). Coverage
-includes both TypeScript and assertion `.mjs` source with the shared thresholds.
+Pivot Owner creates a v7 Swarm. Both ordinary clients generate signed Requests;
+explicit Testlab copy steps transfer **only those Requests** to Owner for
+approval. After bounded daemon readiness polls, a constructs and builds a typed
+JSON Content Bundle and publishes `notes/overlap` with `--snapshot` (direct
+Content Bundle mounting, not an Artifact wrapper). The committed HEAD writer
+must be the sole Pivot Owner, not a. Pivot must index that HEAD and retain the
+payload recursively or indirectly beneath a recursive pin.
 
-After review, explicitly execute the directory using the existing runner:
+Non-Pivot b remotely searches the Pivot index for the exact path/title/current
+HEAD, gets the Bundle by Swarm Name, checks exact UTF-8 bytes and rebuilds the
+export to verify the searched/get/rebuilt CIDs are identical. Payload bytes
+include the fresh Swarm Config URL. No payload is copied by the host. Receipt
+replication and daemon synchronization may prepopulate Kubo/Store: this proves
+Pivot-backed availability/export across isolated LANs, **not an uncached direct
+a-to-b Bitswap transfer**, relay traversal or publisher-offline GC.
+
+From the repository root (prepared Docker image `ipab-testlab:local` required):
 
 ```powershell
-node packages\testlab\dist\bin.js run test\<name>\dist\case --trust --json --report test\<name>\.test-work\report.json
+pnpm --filter @ipab/test-pivot-bridge-overlap build
+pnpm --filter @ipab/test-pivot-bridge-overlap typecheck
+pnpm --filter @ipab/test-pivot-bridge-overlap test-ci
+pnpm --filter @ipab/test-pivot-bridge-overlap test
+pnpm --filter @ipab/test-pivot-bridge-overlap test-coverage
+node packages\testlab\dist\bin.js run test\pivot-bridge-overlap\dist\case --trust --json --report test\pivot-bridge-overlap\.test-work\report-unique.json
 ```
 
-Requires Linux Docker and an already prepared Testlab image. Image preparation
-is a separate, explicitly online operation; see `packages/testlab/README.md`.
-The runner accepts local Bundle directories, **not CAR files**. The CAR is for
-transport/viewing; materialize it first if executing elsewhere. Assertions run
-trusted JavaScript on the host; this is not a sandbox. Reports are exclusive:
-use a fresh report filename on subsequent runs.
+Use a fresh report filename every time. Build outputs `dist/case/` and
+`dist/testcase.car`; the runner consumes the directory, not the CAR. Build and
+unit/check validation neither import trusted assertions nor execute Docker.
+Focused assertion acceptance/rejection tests are tagged `release-e2e` and run
+only in explicit full tests/coverage. All business steps and readiness polls are
+bounded; failures are reported without fallback. Runner cleanup is scoped to its
+newly created resources. This manual case is not an automatic release gate.
+
+## Validation status (2026-12-02)
+
+Build, typecheck, unit/full tests, coverage (all four metrics 100%), scoped
+ESLint and formatting checks pass. The real Docker case is **not yet accepted**:
+`report-20261202-2322.json` recorded a 95-second timeout in a's initial
+`get --refresh ipab://work/`; the final `report-20261202-2333.json` passed all
+five topology/isolation steps but timed out the Pivot creation/readiness step at
+120 seconds. Both reports record successful scoped cleanup. An intervening
+attempt failed Worker health with `ECONNREFUSED` before any steps. Reports are
+under `.test-work/` (ignored). These observations do not establish a production
+root cause or a successful end-to-end search/export; no production workaround or
+image modification was made.

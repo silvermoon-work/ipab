@@ -1,29 +1,100 @@
-# Test case source workspace
+# LAN Swarm onboarding and receipt publication
 
-Generated from `@ipab/testcase-template` for the IPAB monorepo's `test/*`
-workspaces. Keep this source package under version control; edit
-`src/testcase.ts` and `src/assertions.mjs`, not `dist/`.
+Private, manual Testlab case for the first-tier scenario in
+[`test/TEST_PLAN.md`](../TEST_PLAN.md). Only explicit trusted execution starts
+Docker; build, typecheck and unit checks do not import assertion modules.
 
-From the repository root, build this package with Turbo (use its package name
-from `package.json`). `build` produces `dist/case/`, a local Test Case Content
-Bundle, and the equivalent portable `dist/testcase.car`. The v1 schema is
-generated from `@ipab/testlab/case`, not copied into source. Build and unit
-checks do not import assertion modules, start Docker, install, or publish.
+## What it verifies
 
-`test-ci` only validates the data contract. Full `test` / `test-coverage`
-additionally exercise the trusted assertion functions with synthetic command
-results (tagged `release-e2e`, never imported by the ordinary check). Coverage
-includes both TypeScript and assertion `.mjs` source with the shared thresholds.
+- One isolated `lan` connects independent `owner` and `member` clients to the
+  prepared Variables service. Owner declares Pivot; member remains ordinary.
+- Owner creates the Swarm. Member generates a v2 signed ordinary-member Request;
+  Testlab `copy` hands the actual Request file to owner for
+  `swarm approve --yes`. Host assertions independently verify its Ed25519
+  signature and identity binding.
+- Member activates its own managed node and downloads the root. Assertions
+  require the exact v7 type/schema, UnixFS CID, configured paths and absence of
+  legacy inline Names. Both daemons must report completed sync; owner must
+  expose the active unified Receipt RPC, while member must not.
+- Member locally builds/imports a schema-validated UTF-8 Content Bundle, then
+  publishes `notes/onboarding` with `--snapshot` through the independent owner
+  Pivot (a direct Content Bundle target, not a mutable Artifact wrapper).
+  Successful ordinary-member HEAD publication requires production Receipt
+  authorization; the case does not generate certificates or write HEAD directly.
+  CLI `publish.cid` is the published snapshot target, not the Swarm HEAD; a
+  separate refreshed `swarm status.root` supplies the exact HEAD evidence.
+- Owner's daemon is polled until completed sync/index reaches the exact
+  published HEAD. The ordinary member then performs **remote Pivot search** with
+  title, prefix, kind and exact schema filters. Assertions require exactly one
+  match and reject wrong HEAD, path, reference, title, description, CID or
+  pagination.
+- Owner gets the published Bundle by Swarm Name. Only public JSON CID evidence
+  is copied to owner, never the payload. Every exported filename and byte, type,
+  manifest and rebuilt Content Bundle CID must match the member's original.
 
-After review, explicitly execute the directory using the existing runner:
+Daemon/search readiness uses bounded real probes, not fixed sleeps, silent
+fallback or unconditional retry success. All run steps have explicit deadlines
+(30–90 seconds); each readiness loop has its own 60-second deadline and bounded
+HTTP attempts. The real search command has its own 90-second deadline, without
+swallowing failed commands. Infrastructure startup has the Testlab default
+120-second deadline, independently adjustable with `--startup-timeout`.
+
+## Exact manual commands
+
+From the repository root in PowerShell, with dependencies and workspace builds
+already available:
 
 ```powershell
-node packages\testlab\dist\bin.js run test\<name>\dist\case --trust --json --report test\<name>\.test-work\report.json
+$env:PATH = 'C:\Users\leescott.Redmond\AppData\Roaming\nvm\v26.14.0;' + $env:PATH
+node --version # v26.14.0
+pnpm --version # 11.28.12
+pnpm --filter @ipab/test-swarm-onboarding-publish build
+pnpm --filter @ipab/test-swarm-onboarding-publish typecheck
+pnpm --filter @ipab/test-swarm-onboarding-publish test-ci
+pnpm --filter @ipab/test-swarm-onboarding-publish test
+pnpm exec eslint test\swarm-onboarding-publish\src test\swarm-onboarding-publish\test test\swarm-onboarding-publish\scripts
+pnpm exec prettier --check test\swarm-onboarding-publish
+$report = 'test\swarm-onboarding-publish\.test-work\onboarding-' + [guid]::NewGuid().ToString('N') + '.json'
+node packages\testlab\dist\bin.js run test\swarm-onboarding-publish\dist\case --trust --json --report $report
 ```
 
-Requires Linux Docker and an already prepared Testlab image. Image preparation
-is a separate, explicitly online operation; see `packages/testlab/README.md`.
-The runner accepts local Bundle directories, **not CAR files**. The CAR is for
-transport/viewing; materialize it first if executing elsewhere. Assertions run
-trusted JavaScript on the host; this is not a sandbox. Reports are exclusive:
-use a fresh report filename on subsequent runs.
+`build` writes `dist\case\` and portable `dist\testcase.car`. Execute the
+directory, not the CAR. Reports are exclusive: always use a fresh filename. The
+runner owns and cleans its isolated per-run resources; do not stop other runs.
+Assertions are trusted JavaScript on the host, not sandboxed. Synthetic
+assertion-negative tests are tagged `release-e2e`; only data/semantic unit tests
+run under `test-ci`.
+
+## Local validation evidence
+
+On 2026-12-02, Node 26.14.0 / pnpm 11.28.12 passed package build, typecheck,
+lint, format checks and all nine tests; all four coverage metrics were 100%. The
+final serialized Docker execution passed all 19 steps, including the Receipt,
+remote search and counterpart get/rebuild assertions, and cleanup. Its ignored
+local report is `.test-work\onboarding-20261202-2341.json`. Earlier attempts
+exposed a missing shell fixture-key export and incorrect test assumptions about
+CLI argument placement and snapshot target versus HEAD CIDs; these were
+corrected in this case, not production. An additional attempt failed Worker
+startup with `ECONNREFUSED`; the final success does not claim that all
+concurrent or cold-start laboratory runs are reliable.
+
+## Prerequisites and limits
+
+- Requires working Linux Docker and the already prepared `ipab-testlab:local`
+  image. This case never prepares/pulls images, changes tags, installs host
+  dependencies, publishes npm packages or accesses developer HOME state.
+- Native shell sessions do not receive the `exec.mjs` credential injection.
+  Owner explicitly exports the per-run `TESTLAB_API_KEY` as
+  `IPAB_POINTERS_API_KEY`; it is never printed, copied or written to the report.
+- Variables creation credentials/TLS and Kubo binaries are Testlab fixtures.
+  This is LAN onboarding, not public internet, real PKI deployment or human
+  out-of-band fingerprint verification.
+- Normal production daemon sync can invoke the image-prepared Skills installer
+  and install seeded Skills inside the isolated container HOME. This case does
+  not bypass that behavior or claim to validate the Skills lifecycle.
+- Owner's `get` verifies receipt-replicated content and export, **not an empty
+  Kubo cache after Receipt**. Member remote search verifies transport from an
+  ordinary non-Pivot; owner's search would be local and is not substituted.
+- No partition, exclusion, concurrent CAS, daemon restart or incremental-search
+  scenario is claimed here; those belong to other planned cases.
+- Package checks are scoped here; the coordinating session owns root `check`.

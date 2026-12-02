@@ -5,7 +5,9 @@
   "type": "module",
   "description": "Overlapping dual-LAN Pivot bridge publish, isolated get, and remote search E2E test case.",
   "license": "MIT",
-  "engines": { "node": ">=22.20.0" },
+  "engines": {
+    "node": ">=22.20.0"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "node scripts/typecheck.mjs",

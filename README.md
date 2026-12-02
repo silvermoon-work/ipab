@@ -23,6 +23,8 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 Bundle workspace：模板源码 → Template CAR → `test/<name>` 测试源码 package →
 Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实生成的项目为
 [`test/shell-smoke`](test/shell-smoke)；普通构建／检查不启动 Docker 或执行可信断言。
+后续组网、发布与搜索用例的范围和实测状态见
+[E2E Test Plan](test/TEST_PLAN.md)，这些 Docker 场景仅供手工触发。
 
 ## 安装
 

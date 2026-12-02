@@ -17,11 +17,12 @@
 - [x] **基线验证**：[`shell-smoke`](./shell-smoke/README.md)
       — 单节点基础 Shell 状态保持与断言链路（已实现并实测通过）
 - [ ] **第一梯队（核心组网与发布）**
-  - [ ] [`swarm-onboarding-publish`](./swarm-onboarding-publish/README.md)
-        — 已生成骨架，待补充用例步骤、断言与实测
-  - [ ] [`pivot-bridge-overlap`](./pivot-bridge-overlap/README.md)
-        — 已生成骨架，待补充用例步骤、断言与实测
-  - [ ] `pivot-search-incremental` — 待创建
+  - [x] [`swarm-onboarding-publish`](./swarm-onboarding-publish/README.md) —
+        19 步真实 Docker 验证及清理通过，覆盖 v7、Receipt、搜索与准确内容获取
+  - [ ] [`pivot-bridge-overlap`](./pivot-bridge-overlap/README.md) —
+        20 步用例与断言已实现，本地检查通过，跨网段完整实测待验收
+  - [ ] [`pivot-search-incremental`](./pivot-search-incremental/README.md)
+        — 用例与断言已实现，本地检查通过，更新后索引 HEAD 的实测仍受阻
 - [ ] **第二梯队（权限、角色与并发）**
   - [ ] `member-role-and-exclude` — 待创建
   - [ ] `publish-cas-conflict` — 待创建
@@ -43,7 +44,7 @@
 
 ### 第一梯队：核心组网与发布
 
-#### 2. `swarm-onboarding-publish`（骨架就绪）
+#### 2. `swarm-onboarding-publish`（实测通过）
 
 - **拓扑**：单网段 `lan: [owner, member]`。
 - **验证点**：
@@ -55,7 +56,7 @@
   - 对端通过 `ipab search` / `ipab get`
     获取发布内容，断言路径、内容与 CID 一致。
 
-#### 3. `pivot-bridge-overlap`（骨架就绪）
+#### 3. `pivot-bridge-overlap`（已实现，完整实测待验收）
 
 - **拓扑**：重叠双网段 `lan-a: [a, pivot]`、`lan-b: [pivot, b]`（`a` 与 `b`
   网络完全隔离）。
@@ -66,7 +67,7 @@
   - 处于隔离网段的 `b` 通过 `pivot` 获取该内容（`ipab get`），并通过远端
     `ipab search` 命中刚发布的路径与标题。
 
-#### 4. `pivot-search-incremental`（待创建）
+#### 4. `pivot-search-incremental`（已实现，完整实测受阻）
 
 - **拓扑**：单网段 `lan: [pivot, member]`。
 - **验证点**：
@@ -74,6 +75,26 @@
   - 验证 Pivot 增量 SQLite 搜索索引及远端 `ipab search` 的
     `q`、`prefix`、`kind`、`schemaCid` 与分页。
   - 验证无可用 Pivot 时显式报错，不静默回退到局部遍历。
+
+### 第一梯队阶段性验证记录
+
+以下为本分支用例实现阶段的结果，不等同于全部 E2E 验收通过。
+报告仅保存在各用例忽略的 `.test-work/` 中，不提交含运行输出的报告。
+
+- `swarm-onboarding-publish`：`onboarding-20261202-2341.json` 的 19 步及清理
+  全部通过；9 项本地测试通过，四项覆盖率均为 100%。
+- `pivot-bridge-overlap`：5 项本地测试通过，四项覆盖率均为 100%。
+  早期运行已完成两端加入与发布，但当时的 CID 断言有误；修正后的
+  `report-20261202-2333.json` 通过网络隔离检查，在创建／Pivot 就绪步骤
+  120 秒超时，不能据此宣称跨网段搜索与准确内容导出已经通过。
+- `pivot-search-incremental`：7 项本地测试通过，四项覆盖率均超过 90%。
+  最后一次串行 `report-07.json` 完成加入与初始 HEAD 的真实远端搜索；
+  发布和模板写入成功后，索引 HEAD 在 90 秒轮询内仍未更新，清理通过。
+  随后源码恢复两秒 Pivot 同步周期并重新构建，未再次实跑；无 Pivot
+  阶段的最终实现也尚未实测通过。删除使用现有 `templates remove`
+  验证模板路径删除及空目录裁剪，不宣称覆盖尚无公共命令的任意 Name 删除。
+- 并发实跑曾出现 Worker 连接拒绝及命令超时；后续 Docker 验收应串行运行，
+  不把疑似资源竞争当作已确认的生产缺陷，也不通过放宽断言或静默跳过取得通过。
 
 ---
 

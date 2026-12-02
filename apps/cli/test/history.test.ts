@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { State } from "../src/state.js";
@@ -366,23 +368,30 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
     expect(state.holds()).toEqual([]);
   });
 
-  it("owner registration retries coordinator contention but exposes permanent registration failures", async () => {
-    const original = work.store.registerOwner.bind(work.store);
+  it("owner registration waits for coordinator contention and exposes permanent registration failures", async () => {
+    // Ensure retention directory and sqlite files exist before taking external mutex.
+    await work.store.registerOwnerAsync("seed-init", []);
+    const mutex = new DatabaseSync(
+      join(work.store.configuration.dataDir, "retention", "mutex.sqlite"),
+    );
+    let locked = false;
+    try {
+      mutex.exec("BEGIN IMMEDIATE");
+      locked = true;
+      const pending = Ownership.create(state, work.store, "retry", null);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      mutex.exec("ROLLBACK");
+      locked = false;
+      const owner = await pending;
+      await owner.release();
+      await owner.release();
+    } finally {
+      if (locked) mutex.exec("ROLLBACK");
+      mutex.close();
+    }
     const register = vi
-      .spyOn(work.store, "registerOwner")
-      .mockImplementationOnce(() => {
-        throw Object.assign(new Error("busy"), {
-          code: "retention_unfinished",
-        });
-      })
-      .mockImplementation(original);
-    const owner = await Ownership.create(state, work.store, "retry", null);
-    expect(register).toHaveBeenCalledTimes(2);
-    await owner.release();
-    await owner.release();
-    register.mockImplementationOnce(() => {
-      throw new Error("invalid coordination");
-    });
+      .spyOn(work.store, "registerOwnerAsync")
+      .mockRejectedValueOnce(new Error("invalid coordination"));
     await expect(
       Ownership.create(state, work.store, "failed-register", null),
     ).rejects.toThrow("invalid coordination");

@@ -793,7 +793,6 @@ export async function manageSkills(
     const retainInstallation = async (installation: Installation) => {
       if ("bundledSkill" in context) return;
       const owner = installRetention(installation.path);
-      context.store.registerOwner(owner, [installation.cid]);
       await context.store.retain(owner, [installation.cid]);
       await context.store.confirmRetained(owner, [installation.cid]);
     };

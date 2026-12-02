@@ -964,3 +964,201 @@ test(
     assert.equal(gcAfter.reclaimedBytes, rootBytes.byteLength);
   },
 );
+
+test(
+  "in-process retention queue serializes concurrent coordinators across stores and async registration",
+  { tags: ["unit"] },
+  async (t) => {
+    const directory = resolve(".cache", `retention-queue-${randomUUID()}`);
+    const coordinationDir = join(directory, "retention");
+    const storeA = new IpfsStore({ dataDir: directory });
+    const storeB = new IpfsStore({ dataDir: directory });
+    const storeC = new IpfsStore({ dataDir: directory });
+    let holdPrepare = () => {};
+    let enteredPrepare = () => {};
+    const prepareEntered = new Promise<void>((done) => {
+      enteredPrepare = done;
+    });
+    const prepareGate = new Promise<void>((done) => {
+      holdPrepare = done;
+    });
+    let activeLocks = 0;
+    let maxConcurrentLocks = 0;
+    const coordA = new Retention(coordinationDir, {
+      prepare: async () => {
+        activeLocks++;
+        maxConcurrentLocks = Math.max(maxConcurrentLocks, activeLocks);
+        enteredPrepare();
+        try {
+          await prepareGate;
+        } finally {
+          activeLocks--;
+        }
+      },
+    });
+    const coordB = new Retention(coordinationDir, {
+      prepare: () => {
+        activeLocks++;
+        maxConcurrentLocks = Math.max(maxConcurrentLocks, activeLocks);
+        activeLocks--;
+        return Promise.resolve();
+      },
+    });
+    t.onTestFinished(async () => {
+      holdPrepare();
+      await Promise.allSettled([
+        coordA.close(),
+        coordB.close(),
+        storeA.close(),
+        storeB.close(),
+        storeC.close(),
+      ]);
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    const blocks = await Promise.all(
+      ["swarm-1", "swarm-2", "swarm-3", "swarm-4"].map(async (label) => {
+        const payload = Buffer.from(label);
+        const cid = CID.createV1(0x55, await sha256.digest(payload));
+        await storeA.put(cid, payload);
+        return cid.toString();
+      }),
+    );
+    const [c1, c2, c3, c4] = blocks as [string, string, string, string];
+
+    const firstRetain = coordA.retain("swarm-1", [c1]);
+    await prepareEntered;
+
+    // Cross-process / sync contract: synchronous register fails immediately while mutex.sqlite is held.
+    assert.throws(() => {
+      coordB.register("sync-probe", [c2]);
+    }, /Retention coordination is unavailable; retry\./);
+
+    const queuedOrder: string[] = [];
+    const secondRegister = coordB.registerAsync("swarm-2", [c2]).then(() => {
+      queuedOrder.push("register");
+    });
+    const thirdDirect = coordB
+      .registerDirectAsync("swarm-2-direct", [c3])
+      .then(() => {
+        queuedOrder.push("registerDirect");
+      });
+    const fourthRetain = coordB.retain("swarm-3", [c4]).then(() => {
+      queuedOrder.push("retain");
+    });
+
+    await new Promise((done) => setTimeout(done, 25));
+    assert.deepEqual(queuedOrder, []);
+
+    holdPrepare();
+    await Promise.all([firstRetain, secondRegister, thirdDirect, fourthRetain]);
+    assert.equal(maxConcurrentLocks, 1);
+    assert.deepEqual(queuedOrder, ["register", "registerDirect", "retain"]);
+    assert.deepEqual(coordA.pins(), [c1, c4].sort());
+
+    // Multi-store concurrent daemon pattern using IpfsStore public async methods.
+    const activeSignal = new AbortController().signal;
+    await Promise.all([
+      storeA.registerOwnerAsync("daemon-a", [c1]),
+      storeA.registerOwnerAsync("daemon-a", [c1], { signal: activeSignal }),
+      storeB.registerDirectOwnerAsync("daemon-b", [c2]),
+      storeB.registerDirectOwnerAsync("daemon-b", [c2], {
+        signal: activeSignal,
+      }),
+      storeC.retain("daemon-c", [c3]),
+      storeA.retain("daemon-a", [c1]),
+      storeB.retainDirect("daemon-b", [c2]),
+      storeC.confirmRetained("daemon-c", [c3]),
+      storeA.reconcile("daemon-a", [c1]),
+    ]);
+    assert.deepEqual(await storeA.gc(), {
+      removedBlocks: 0,
+      reclaimedBytes: 0,
+    });
+  },
+);
+
+test(
+  "in-process retention queue honors abort while waiting and preserves cross-process mutex contention",
+  { tags: ["unit"] },
+  async (t) => {
+    const directory = resolve(".cache", `retention-abort-${randomUUID()}`);
+    let releaseHolder = () => {};
+    let holderEntered = () => {};
+    const entered = new Promise<void>((done) => {
+      holderEntered = done;
+    });
+    const gate = new Promise<void>((done) => {
+      releaseHolder = done;
+    });
+    const coordA = new Retention(directory, {
+      prepare: async () => {
+        holderEntered();
+        await gate;
+      },
+    });
+    const coordB = new Retention(directory, {
+      prepare: () => Promise.resolve(),
+    });
+    const externalMutex = new DatabaseSync(join(directory, "mutex.sqlite"));
+    let externalLocked = false;
+    t.onTestFinished(async () => {
+      releaseHolder();
+      if (externalLocked) externalMutex.exec("ROLLBACK");
+      externalMutex.close();
+      await Promise.allSettled([coordA.close(), coordB.close()]);
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    const c1 = CID.createV1(
+      0x55,
+      await sha256.digest(Buffer.from("hold")),
+    ).toString();
+    const c2 = CID.createV1(
+      0x55,
+      await sha256.digest(Buffer.from("aborted")),
+    ).toString();
+    const c3 = CID.createV1(
+      0x55,
+      await sha256.digest(Buffer.from("after")),
+    ).toString();
+
+    const holder = coordA.retain("holder", [c1]);
+    await entered;
+
+    const controller = new AbortController();
+    const trailingController = new AbortController();
+    const abortedWaiter = coordB.registerAsync(
+      "aborted-owner",
+      [c2],
+      controller.signal,
+    );
+    const trailingWaiter = coordB.registerAsync(
+      "after-aborted",
+      [c3],
+      trailingController.signal,
+    );
+
+    controller.abort(new Error("caller canceled"));
+    await assert.rejects(abortedWaiter, /caller canceled/);
+
+    releaseHolder();
+    await Promise.all([holder, trailingWaiter]);
+
+    // External process holding mutex.sqlite still blocks async registration until released.
+    externalMutex.exec("BEGIN IMMEDIATE");
+    externalLocked = true;
+    let completed = false;
+    const crossProcessWaiter = coordB
+      .registerAsync("cross-process", [c3])
+      .then(() => {
+        completed = true;
+      });
+    await new Promise((done) => setTimeout(done, 25));
+    assert.equal(completed, false);
+    externalMutex.exec("ROLLBACK");
+    externalLocked = false;
+    await crossProcessWaiter;
+    assert.equal(completed, true);
+  },
+);

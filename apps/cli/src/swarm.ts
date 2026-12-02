@@ -5502,7 +5502,6 @@ export async function swarmSkills(
   const protect = async (cid: string) => {
     roots.add(cid);
     const values = [...roots];
-    context.store.registerOwner(owner, values);
     await context.store.retain(owner, values);
     await context.store.confirmRetained(owner, values);
   };
@@ -5515,7 +5514,6 @@ export async function swarmSkills(
       if (isV7Snapshot(header.snapshot)) {
         if (context.store.supportsRetention) {
           const rootId = metaCid(header.snapshot);
-          context.store.registerDirectOwner(owner, [rootId]);
           await context.store.retainDirect(owner, [rootId]);
           await context.store.confirmDirectRetained(owner, [rootId]);
         }
@@ -5538,7 +5536,7 @@ export async function swarmSkills(
       true,
     );
     for (const { cid: target } of entries) roots.add(target.toString());
-    context.store.registerOwner(owner, [...roots]);
+    await context.store.registerOwnerAsync(owner, [...roots]);
     const result: SharedSkill[] = [];
     const identities = new Set<string>();
     for (const { name, cid: target } of entries) {
@@ -5666,7 +5664,6 @@ async function retainDaemonRoots(
     return;
   }
   await store.recoverOwner(owner, []);
-  store.registerOwner(owner, unique);
   if (unique.length) {
     await store.retain(owner, unique);
     await store.confirmRetained(owner, unique);
@@ -5698,7 +5695,6 @@ export async function syncSwarmTemplates(
     if (isV7Snapshot(header.snapshot)) {
       if (context.store.supportsRetention) {
         const rootId = metaCid(header.snapshot);
-        context.store.registerDirectOwner(owner, [rootId]);
         await context.store.retainDirect(owner, [rootId]);
         await context.store.confirmDirectRetained(owner, [rootId]);
       }
@@ -5732,7 +5728,6 @@ export async function syncSwarmRegistry(
     if (isV7Snapshot(header.snapshot)) {
       if (context.store.supportsRetention) {
         const rootId = metaCid(header.snapshot);
-        context.store.registerDirectOwner(owner, [rootId]);
         await context.store.retainDirect(owner, [rootId]);
         await context.store.confirmDirectRetained(owner, [rootId]);
       }

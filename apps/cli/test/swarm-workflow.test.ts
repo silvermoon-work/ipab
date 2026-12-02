@@ -652,8 +652,8 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     join(context.stateDir, "swarm-credentials");
   function mockSkillRetention() {
     const registered = vi
-      .spyOn(store, "registerOwner")
-      .mockImplementation(() => {});
+      .spyOn(store, "registerOwnerAsync")
+      .mockResolvedValue();
     vi.spyOn(store, "retain").mockResolvedValue();
     vi.spyOn(store, "confirmRetained").mockResolvedValue();
     return registered;
@@ -1374,16 +1374,11 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       supportsRetention: true,
       block: store.block,
       recoverOwner: vi.fn(() => Promise.resolve()),
-      registerOwner: vi.fn((ownerId: string, roots: readonly string[]) => {
-        retained.set(ownerId, [...roots]);
-      }),
-      registerDirectOwner: vi.fn(
-        (ownerId: string, roots: readonly string[]) => {
-          directRetained.set(ownerId, [...roots]);
-        },
-      ),
       retain,
-      retainDirect: vi.fn(() => Promise.resolve()),
+      retainDirect: vi.fn((ownerId: string, roots: readonly string[]) => {
+        directRetained.set(ownerId, [...roots]);
+        return Promise.resolve();
+      }),
       confirmRetained,
       confirmDirectRetained: vi.fn(() => Promise.resolve()),
       reconcile,
@@ -1426,6 +1421,36 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     };
     await syncSwarmTemplates(syncedContext, url, noMetaHeader);
     await syncSwarmRegistry(syncedContext, url, noMetaHeader);
+  });
+
+  it("serializes concurrent multi-Swarm daemon template, registry, and skill retention on one local store", async () => {
+    const dataDir = join(root, "daemon-shared-store");
+    const header = await swarmHeader(owner, url, true);
+    const baseStore = new IpfsStore({ dataDir });
+    const sessionContexts: SwarmContext[] = [0, 1, 2, 3].map(() => ({
+      ...owner,
+      store: baseStore.withLocalSource(store),
+    }));
+    try {
+      await sessionContexts[0]!.store.prepare(header.stateCid);
+      await Promise.all(
+        sessionContexts.map(async (sessionContext, index) => {
+          const swarmUrl = `${url}?swarm=${index}`;
+          await syncSwarmTemplates(sessionContext, swarmUrl, header);
+          await syncSwarmRegistry(sessionContext, swarmUrl, header);
+          await swarmSkills(sessionContext, url, [], `daemon-skills-${index}`);
+        }),
+      );
+      expect(baseStore.pins().length).toBeGreaterThan(0);
+      expect(baseStore.directPins()).toContain(header.stateCid);
+    } finally {
+      await Promise.allSettled([
+        ...sessionContexts.map((sessionContext) =>
+          sessionContext.store.close(),
+        ),
+        baseStore.close(),
+      ]);
+    }
   });
 
   it("persists jittered Pivot cooldown and continues managing after three failed probes", async () => {

@@ -135,7 +135,6 @@ export async function provideContent(
     );
   const car = await contentCar(store, roots, signal);
   const owner = `publication:${roots[0]!}`;
-  store.registerOwner(owner, retainedRoots);
   await store.retain(owner, retainedRoots, signal ? { signal } : {});
   await store.confirmRetained(owner, retainedRoots, signal ? { signal } : {});
   const data = new FormData();
@@ -228,12 +227,10 @@ export async function provideShallowContent(
     `publication:${directBlocks[0] ?? recursiveRoots[0] ?? "empty"}`;
   const retainOptions = signal ? { signal } : {};
   if (retainedDirect.length) {
-    store.registerDirectOwner(owner, retainedDirect);
     await store.retainDirect(owner, retainedDirect, retainOptions);
     await store.confirmDirectRetained(owner, retainedDirect, retainOptions);
   }
   if (retainedRecursive.length) {
-    store.registerOwner(owner, retainedRecursive);
     await store.retain(owner, retainedRecursive, retainOptions);
     await store.confirmRetained(owner, retainedRecursive, retainOptions);
   }

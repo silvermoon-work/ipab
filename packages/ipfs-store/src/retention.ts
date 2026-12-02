@@ -1,11 +1,34 @@
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type * as sqlite from "node:sqlite";
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
 import { CID } from "multiformats/cid";
-import { ContentError } from "./errors.js";
+import { abortError, ContentError } from "./errors.js";
+
+const coordinationQueues = new Map<string, Promise<void>>();
+
+function queueKeyFor(mutexPath: string): string {
+  return resolve(mutexPath);
+}
+
+function waitForTurn(
+  previous: Promise<void>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (!signal) return previous;
+  return new Promise<void>((resolveTurn, rejectTurn) => {
+    const onAbort = () => {
+      rejectTurn(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void previous.then(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolveTurn();
+    });
+  });
+}
 
 interface RetentionPort {
   prepare(root: string, signal?: AbortSignal): Promise<void>;
@@ -16,6 +39,7 @@ export class Retention {
   private readonly Database: typeof DatabaseSync;
   private readonly db: DatabaseSync;
   private readonly mutexPath: string;
+  private readonly queueKey: string;
   private readonly pending = new Set<Promise<unknown>>();
   private closed = false;
   constructor(
@@ -28,6 +52,7 @@ export class Retention {
     mkdirSync(directory, { recursive: true });
     this.db = new this.Database(join(directory, "retention.sqlite"));
     this.mutexPath = join(directory, "mutex.sqlite");
+    this.queueKey = queueKeyFor(this.mutexPath);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, roots TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS stages (id TEXT NOT NULL, cid TEXT NOT NULL, PRIMARY KEY(id,cid));
@@ -97,6 +122,24 @@ export class Retention {
   registerDirect(owner: string, roots: readonly string[]): void {
     this.registerInTable(owner, roots, "direct_owners");
   }
+  registerAsync(
+    owner: string,
+    roots: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.locked(signal, () => {
+      this.publish(owner, roots, false, "owners");
+    });
+  }
+  registerDirectAsync(
+    owner: string,
+    roots: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.locked(signal, () => {
+      this.publish(owner, roots, false, "direct_owners");
+    });
+  }
   private registerInTable(
     owner: string,
     roots: readonly string[],
@@ -135,51 +178,75 @@ export class Retention {
     signal: AbortSignal | undefined,
     action: () => Promise<T> | T,
   ): Promise<T> {
-    const mutex = new this.Database(this.mutexPath);
-    mutex.exec("PRAGMA busy_timeout=0");
-    const deadline = Date.now() + 30_000;
-    try {
-      for (;;) {
-        signal?.throwIfAborted();
-        try {
-          this.begin(mutex);
-          break;
-        } catch (error) {
-          if (
-            (error as { errcode?: number }).errcode !== 5 ||
-            Date.now() >= deadline
-          )
-            throw new ContentError(
-              "retention_unfinished",
-              "Retention coordination is unavailable.",
-            );
-          await sleep(10, undefined, signal ? { signal } : {});
-        }
+    signal?.throwIfAborted();
+    const previous = coordinationQueues.get(this.queueKey) ?? Promise.resolve();
+    let releaseTurn!: () => void;
+    const current = new Promise<void>((resolveTurn) => {
+      releaseTurn = resolveTurn;
+    });
+    const tail = previous.then(() => current);
+    coordinationQueues.set(this.queueKey, tail);
+    const release = () => {
+      releaseTurn();
+      if (coordinationQueues.get(this.queueKey) === tail) {
+        coordinationQueues.delete(this.queueKey);
       }
+    };
+    try {
+      await waitForTurn(previous, signal);
     } catch (error) {
-      mutex.close();
-      signal?.throwIfAborted();
+      release();
       throw error;
     }
     try {
-      return await action();
-    } catch (error) {
-      if (signal?.aborted) throw signal.reason;
-      throw new ContentError(
-        "retention_unfinished",
-        `Retention hints are unfinished; durable intents remain for retry. ${
-          error instanceof ContentError
-            ? `${error.code}: ${error.message}`
-            : error instanceof Error &&
-                ["TimeoutError", "AbortError"].includes(error.name)
-              ? error.name
-              : "verification_or_storage_failure"
-        }`,
-        { cause: error },
-      );
+      const mutex = new this.Database(this.mutexPath);
+      mutex.exec("PRAGMA busy_timeout=0");
+      const deadline = Date.now() + 30_000;
+      try {
+        for (;;) {
+          signal?.throwIfAborted();
+          try {
+            this.begin(mutex);
+            break;
+          } catch (error) {
+            if (
+              (error as { errcode?: number }).errcode !== 5 ||
+              Date.now() >= deadline
+            )
+              throw new ContentError(
+                "retention_unfinished",
+                "Retention coordination is unavailable.",
+              );
+            await sleep(10, undefined, signal ? { signal } : {});
+          }
+        }
+      } catch (error) {
+        mutex.close();
+        signal?.throwIfAborted();
+        throw error;
+      }
+      try {
+        return await action();
+      } catch (error) {
+        if (signal?.aborted) throw signal.reason;
+        throw new ContentError(
+          "retention_unfinished",
+          `Retention hints are unfinished; durable intents remain for retry. ${
+            error instanceof ContentError
+              ? `${error.code}: ${error.message}`
+              : error instanceof Error &&
+                  ["TimeoutError", "AbortError"].includes(error.name)
+                ? error.name
+                : "verification_or_storage_failure"
+          }`,
+          { cause: error },
+        );
+      } finally {
+        mutex.exec("ROLLBACK");
+        mutex.close();
+      }
     } finally {
-      mutex.exec("ROLLBACK");
-      mutex.close();
+      release();
     }
   }
   private phase(

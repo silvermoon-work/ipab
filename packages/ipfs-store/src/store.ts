@@ -251,6 +251,24 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     this.signal({}).throwIfAborted();
     this.coordinator().registerDirect(owner, roots);
   }
+  async registerOwnerAsync(
+    owner: string,
+    roots: readonly string[],
+    options: IpfsReadOptions = {},
+  ): Promise<void> {
+    return this.coordinator().registerAsync(owner, roots, this.signal(options));
+  }
+  async registerDirectOwnerAsync(
+    owner: string,
+    roots: readonly string[],
+    options: IpfsReadOptions = {},
+  ): Promise<void> {
+    return this.coordinator().registerDirectAsync(
+      owner,
+      roots,
+      this.signal(options),
+    );
+  }
   async retain(
     owner: string,
     roots: readonly string[],

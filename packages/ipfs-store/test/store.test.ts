@@ -966,6 +966,65 @@ test(
 );
 
 test(
+  "direct retention preserves repeated acquisition intents through reconciliation and retries failed preparation",
+  { tags: ["release-e2e"] },
+  async (t) => {
+    const directory = resolve(".cache", `direct-intents-${randomUUID()}`);
+    const roots = await Promise.all(
+      ["retained", "unowned"].map(async (value) =>
+        CID.createV1(0x55, await sha256.digest(Buffer.from(value))).toString(),
+      ),
+    );
+    const [root, other] = roots as [string, string];
+    let failPreparation = false;
+    const prepare = vi.fn(() => {
+      if (failPreparation) return Promise.reject(new Error("offline"));
+      return Promise.resolve();
+    });
+    const retention = new Retention(directory, { prepare });
+    t.onTestFinished(async () => {
+      await retention.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    await retention.retainDirect("owner", [root]);
+    assert.deepEqual(prepare.mock.calls[0], [root, undefined]);
+    await retention.retainDirect("owner", [root]);
+    await retention.confirmDirect("owner", [root]);
+    assert.equal(await retention.reconcileDirect("owner", []), 0);
+    assert.deepEqual(retention.directPins(), [root]);
+    await assert.rejects(retention.unpinDirect(root), {
+      code: "retention_unfinished",
+    });
+
+    await retention.confirmDirect("owner", [root]);
+    await retention.pinDirect(other);
+    assert.equal(await retention.reconcileDirect("owner", () => [root]), 1);
+    assert.deepEqual(retention.directPins(), [root]);
+    await retention.unpinDirect(other);
+    assert.equal(await retention.reconcileDirect("owner", []), 1);
+    assert.deepEqual(retention.directPins(), []);
+    await retention.unpinDirect(root);
+
+    failPreparation = true;
+    await assert.rejects(retention.retainDirect("retry", [other]), {
+      code: "retention_unfinished",
+    });
+    assert.deepEqual(retention.directPins(), []);
+    await retention.maintain(({ directRoots }) => {
+      assert.deepEqual(directRoots, [other]);
+      return Promise.resolve();
+    });
+    failPreparation = false;
+    await retention.retainDirect("retry", [other]);
+    await retention.confirmDirect("retry", [other]);
+    await retention.confirmDirect("retry", [other]);
+    assert.equal(await retention.reconcileDirect("retry", []), 1);
+    assert.deepEqual(retention.directPins(), []);
+  },
+);
+
+test(
   "in-process retention queue serializes concurrent coordinators across stores and async registration",
   { tags: ["unit"] },
   async (t) => {

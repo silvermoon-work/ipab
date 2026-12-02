@@ -8,37 +8,40 @@ export const checkSpecDefinition = {
   contentType: "application/yaml" as const,
   schema: object(
     {
-      $schema: { enum: ["urn:ipfsaw:check-bundle:1"] },
-      specVersion: { enum: ["1.0"] },
       name: text,
       description: text,
+      implementation: object({ entry: text }),
       parameter: object({ schema: { type: "object" } }),
       checkpoints: {
         type: "array",
-        items: object({
-          id: text,
-          title: text,
-          description: text,
-          instructions: {
-            anyOf: [text, object({ path: text })],
-          },
-          output: object(
-            {
-              description: text,
-              fields: {
-                type: "array",
-                items: object({ name: text, description: text }),
-              },
+        items: object(
+          {
+            id: text,
+            title: text,
+            description: text,
+            instructions: {
+              anyOf: [text, object({ path: text })],
             },
-            ["description"],
-          ),
-          rules: {
-            type: "array",
-            items: object({ code: text, description: text }),
+            handler: text,
+            output: object(
+              {
+                description: text,
+                fields: {
+                  type: "array",
+                  items: object({ name: text, description: text }),
+                },
+              },
+              ["description"],
+            ),
+            rules: {
+              type: "array",
+              items: object({ code: text, description: text }),
+            },
           },
-        }),
+          ["id", "title", "description", "instructions", "output", "rules"],
+        ),
       },
     },
-    ["specVersion", "name", "description", "parameter", "checkpoints"],
+    ["name", "description", "parameter", "checkpoints"],
   ),
 };

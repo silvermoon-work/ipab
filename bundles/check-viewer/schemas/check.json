@@ -3,18 +3,18 @@
   "schema": {
     "type": "object",
     "additionalProperties": false,
-    "required": [
-      "specVersion",
-      "name",
-      "description",
-      "parameter",
-      "checkpoints"
-    ],
+    "required": ["name", "description", "parameter", "checkpoints"],
     "properties": {
-      "$schema": { "enum": ["urn:ipfsaw:check-bundle:1"] },
-      "specVersion": { "enum": ["1.0"] },
       "name": { "type": "string" },
       "description": { "type": "string" },
+      "implementation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entry"],
+        "properties": {
+          "entry": { "type": "string" }
+        }
+      },
       "parameter": {
         "type": "object",
         "additionalProperties": false,
@@ -49,6 +49,7 @@
                 }
               ]
             },
+            "handler": { "type": "string" },
             "output": {
               "type": "object",
               "additionalProperties": false,

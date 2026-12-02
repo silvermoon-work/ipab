@@ -2170,12 +2170,13 @@ export async function swarmDaemon(
                   session.pivotServer.headId !== record.config!.headId
                 ) {
                   await stopPivotServer(session);
+                  const pivotNode = session.node;
                   const mounted = await mountPivotServer(
-                    session.node,
+                    pivotNode,
                     {
                       receipt: (receiptRequest, requestSignal) =>
                         handlePivotReceiptRequest(
-                          session.context,
+                          { ...session.context, node: pivotNode },
                           url,
                           receiptRequest,
                           requestSignal,

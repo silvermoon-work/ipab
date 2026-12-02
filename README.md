@@ -30,6 +30,7 @@ CLI `0.1.0-rc.10` 正在准备，尚未发布。配套候选为 Bundle／Builder
 - Pivot 统一提供持久复制、HEAD 写入 Receipt 和增量搜索；新成员授权使用
   Config v3／Approval v2，角色区分 HEAD 写权限。
 - 后台 daemon 周期同步所有已登记 Swarm，并提供仅本机可用的只读状态 WebUI。
+- Pivot Receipt 使用 daemon 当前托管节点，不因后台读取切换为懒内容源而失去节点。
 - Store 增加直接 block 保留和进程内保留锁排队；Bundle 提供浅校验和对应协议。
 - Web App 增加移动端 viewport 及本地 blob 图片／媒体支持；Builder
   随 Bundle 依赖更新，CAR 构建语义不变。

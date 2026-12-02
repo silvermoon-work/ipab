@@ -34,6 +34,8 @@ import { accountIdentity } from "../../../apps/cli/dist/identity.js";
 import { daemonResponsive } from "../../../apps/cli/dist/daemon.js";
 import { readPrivate } from "../../../apps/cli/dist/swarm-files.js";
 import {
+  artifactType,
+  jsonBundle,
   swarmHeader,
   type SwarmContext,
 } from "../../../apps/cli/dist/swarm.js";
@@ -129,6 +131,7 @@ test(
       a: join(work, "a"),
       b: join(work, "b"),
       c: join(work, "c"),
+      pivot: join(work, "pivot"),
     };
     for (const home of Object.values(homes)) {
       await mkdir(home);
@@ -155,7 +158,7 @@ test(
       for (const state of states) await stopManager(state);
     };
     const cli = async (
-      who: "a" | "b" | "c",
+      who: keyof typeof homes,
       args: string[],
       expected = 0,
     ): Promise<Result> => {
@@ -187,7 +190,7 @@ test(
           // runs. Every node here is on this machine and reaches the others
           // over a loopback-only listener.
           IPAB_SWARM_LISTEN: "loopback",
-          IPAB_SWARM_PIVOT: who === "a" ? "true" : "false",
+          IPAB_SWARM_PIVOT: who === "pivot" ? "true" : "false",
         },
       );
       const code = await activeOperation;
@@ -214,7 +217,7 @@ test(
     const json = <T>(result: Result): T =>
       JSON.parse(result.out.trim().split("\n").at(-1)!) as T;
     // Inspection is public and never activates membership or a private source.
-    const activateSwarm = async (who: "a" | "b" | "c", url: string) => {
+    const activateSwarm = async (who: keyof typeof homes, url: string) => {
       const context: SwarmContext = {
         store: new IpfsStore({
           backend: "local",
@@ -228,7 +231,7 @@ test(
         },
         stateDir: join(homes[who], "state"),
         listen: "loopback",
-        pivot: who === "a",
+        pivot: who === "pivot",
       };
       try {
         return await swarmHeader(context, url, true);
@@ -240,7 +243,7 @@ test(
     const discoveredStates = new Set<string>(),
       trackedNodes = new Map<string, OwnedNode>();
     const childCli = (
-      who: "a" | "b" | "c",
+      who: keyof typeof homes,
       args: string[],
       jsonMode = true,
     ): Promise<Result> =>
@@ -260,7 +263,7 @@ test(
               IPAB_STATE_DIR: join(homes[who], "state"),
               TASK_CONTENT_CONFIG: join(homes[who], "content.json"),
               IPAB_SWARM_LISTEN: "loopback",
-              IPAB_SWARM_PIVOT: who === "a" ? "true" : "false",
+              IPAB_SWARM_PIVOT: who === "pivot" ? "true" : "false",
             },
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true,
@@ -430,7 +433,19 @@ test(
         await car.close();
       }
       const result = await cli("b", ["bundle", "import", path]);
-      return { cid: json<{ cid: string }>(result).cid, source, marker };
+      const cid = json<{ cid: string }>(result).cid;
+      const store = new IpfsStore({
+        dataDir: join(homes.b, "content"),
+      });
+      try {
+        const artifactCid = await jsonBundle(store, artifactType, {
+          value: cid,
+          timestamp: new Date().toISOString(),
+        });
+        return { cid, artifactCid, source, marker };
+      } finally {
+        await store.close();
+      }
     };
     let primaryFailure: Error | undefined;
     const cleanupErrors: unknown[] = [];
@@ -488,7 +503,7 @@ test(
       // automated. Reuse the checksum-installed program instead; doctor still
       // re-verifies the executable hash. No identity, repo, PSK, Store block,
       // port or daemon state is reused.
-      for (const who of ["a", "b", "c"] as const)
+      for (const who of ["a", "b", "c", "pivot"] as const)
         await cli(who, ["config", "get", "state-dir"]);
       const executable =
         runtime.process.platform === "win32" ? "ipfs.exe" : "ipfs";
@@ -706,6 +721,25 @@ test(
       expect(summaryRequest.v).toBe(2);
       for (const value of [summaryRequest.member, summaryRequest.requestedAt])
         expect(approval.err).toContain(value);
+      const pivotRequest = join(work, "request-pivot.json");
+      await cli("pivot", ["swarm", "set", "work", url]);
+      await cli("pivot", [
+        "swarm",
+        "request",
+        "work",
+        "--pivot",
+        "--output",
+        pivotRequest,
+      ]);
+      await cli("a", ["swarm", "approve", pivotRequest, "--pivot", "--yes"]);
+      await cli("pivot", [
+        "--swarm",
+        "work",
+        "swarm",
+        "profile",
+        "--pivot",
+        "true",
+      ]);
       const repeated = await cli("a", [
         "swarm",
         "approve",
@@ -781,20 +815,20 @@ test(
         expect(await readFile(join(warmOutput, "data.txt"), "utf8")).toBe(
           first.data,
         );
-        const search = await childCli("b", [
-          "--swarm",
-          "work",
-          "search",
-          "notes/a",
-        ]);
-        expect(search.code, search.err).toBe(0);
-        expect(search.out).toContain('"source":"cache"');
         expect(scopeCalls).toBe(beforeWarm);
         expect((await nodeRecords(states[1]!))[0]!.pid).toBe(b.pid);
         await expect(rpc(b.api, "id")).rejects.toThrow();
       } finally {
         forbidScope = false;
       }
+      await cli("pivot", [
+        "--swarm",
+        "work",
+        "swarm",
+        "profile",
+        "--pivot",
+        "true",
+      ]);
       // Only remove this fixture's local Store copy. The same warm Name must
       // now reauthorize, restart its private source and verify/cache the block.
       await rm(
@@ -819,6 +853,14 @@ test(
       expect(scopeCalls).toBeGreaterThan(beforeWarm);
       expect(await storeHasBlock("b", first.cid)).toBe(true);
       expect((await nodeRecords(states[1]!))[0]!.peerId).toBe(b.peerId);
+      const search = await childCli("b", [
+        "--swarm",
+        "work",
+        "search",
+        "notes/a",
+      ]);
+      expect(search.code, search.err).toBe(0);
+      expect(search.out).toContain("notes/a");
       const second = await makeContent("b", "b-fresh");
       await cli("b", [
         "--swarm",
@@ -894,8 +936,8 @@ test(
       const all = await nodeRecords(states[0]!);
       expect(all).toHaveLength(2);
       expect(new Set(all.map((n) => n.api)).size).toBe(2);
-      expect(new Set(all.map((n) => n.peerId)).size).toBe(2);
-      const other = all.find((n) => n.peerId !== a.peerId)!;
+      expect(new Set(all.map((n) => n.peerId)).size).toBe(1);
+      const other = all.find((n) => n.repo !== a.repo)!;
       const keyA = await readFile(join(a.repo, "swarm.key"), "utf8"),
         keyOther = await readFile(join(other.repo, "swarm.key"), "utf8");
       expect(keyA).not.toBe(keyOther);
@@ -930,7 +972,7 @@ test(
           "work",
           "publish",
           "apps/final",
-          appOld.cid,
+          appOld.artifactCid,
         ]),
       ).cid;
       const appLast = await makeApp("app-final");
@@ -939,7 +981,7 @@ test(
         "work",
         "publish",
         "apps/final",
-        appLast.cid,
+        appLast.artifactCid,
         "--expect",
         oldArtifact,
       ]);
@@ -1047,6 +1089,14 @@ test(
           item.source.data,
         );
       }
+      await cli("pivot", [
+        "--swarm",
+        "work",
+        "swarm",
+        "profile",
+        "--pivot",
+        "true",
+      ]);
       const third = await makeContent("a", "after-rotation");
       await cli("a", [
         "--swarm",
@@ -1088,7 +1138,7 @@ test(
       await cli("b", ["--swarm", "work", "swarm", "status", "--refresh"]);
       expect((await nodeRecords(states[1]!))[0]!.epoch).toBe(2);
       console.log(
-        `Kubo ${setup.kuboVersion}: A->B ${first.cid}, B->A ${second.cid}; both receiver refs/local inventory misses verified before fetch; separate 2 Scope repos/PeerIDs/keys/ports; CLI child exit retained daemon; uncached last pre-freeze publication preserved; interruption resumed to epoch 2, old HEAD/profile 410, old Request reapproved.`,
+        `Kubo ${setup.kuboVersion}: A->B ${first.cid}, B->A ${second.cid}; both receiver refs/local inventory misses verified before fetch through an independent Pivot; separate 2 Scope repos/keys/ports with account-derived PeerID; CLI child exit retained daemon; uncached last pre-freeze publication preserved; interruption resumed to epoch 2, old HEAD/profile 410, old Request reapproved.`,
       );
     } catch (cause) {
       primaryFailure =

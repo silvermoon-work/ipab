@@ -11,6 +11,41 @@ Artifact 自身 value／previous 版本链及当前 payload 普通 CID pin 语�
 
 ## Scope
 
+### Windows ACL inheritance and PowerShell
+
+Atomic JSON saves keep exclusive temporary creation, file sync and
+same-directory rename. Fresh lock files and download staging files use the same
+permission inheritance path. On Windows, these exclusively created files inherit
+their parent ACL instead of launching PowerShell to rewrite each file's ACL.
+Before accepting inheritance, the process verifies the parent's owner and
+account-only FullControl for both child files and child directories. Failed
+checks are not cached or repaired. Concurrent checks share one pending
+validation. Successful checks are trusted for the process lifetime;
+device/inode/birth-time changes cause revalidation, and links or wrong path
+types fail. Changing an existing directory's ACL from another same-account
+process requires restarting its writers; the cache is not an ACL change monitor.
+POSIX files retain the existing per-file mode/owner protection.
+
+PowerShell audit (2026-12-02):
+
+- `packages/bundle/src/pointer/protected-files.ts`: retain explicit protection
+  for newly initialized private roots and files without a verified inheritance
+  path, plus read-only checks for standalone secret access. Do not repair an
+  untrusted existing directory as an optimization.
+- `apps/cli/src/state-storage-windows.ts`: retain batched state-layout/owner/ACL
+  preflight and explicit prepare/doctor repair. It is not a per-SQL or
+  daemon-tick hook. Node filesystem modes alone do not configure Windows DACLs.
+- `apps/cli/src/kubo-install.ts`: downloads retain exclusive staging, size/hash
+  verification and final placement; only the redundant per-download ACL rewrite
+  is removed. Extracted executables still receive explicit protection because
+  their metadata is not assumed to be safe merely because extraction succeeded.
+- `apps/cli/src/template-presentation.ts`: retain PowerShell-specific quoting in
+  copyable examples. This formats text and never launches PowerShell.
+- Test-only PowerShell in CLI state/runtime fixtures inspects actual Windows
+  ACLs; CF Tools smoke uses CIM to identify its own child. Keep these checks,
+  hide their windows, and do not replace them with platform-agnostic mocks that
+  would stop testing the Windows behavior.
+
 2026-12-01 setup 补充约定：不安装系统服务／登录自启。仅实际 Swarm 网络激活
 按需启动后台 IPAB daemon，state-dir 单例，串行化并发拉起并有界验证回环鉴权就绪；
 启动失败明确报错，日志在 state-dir/swarm-daemon/daemon.log。

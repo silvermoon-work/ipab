@@ -14,7 +14,11 @@ upload, pinning, network schema resolution or Schema Bundle directory.
 
 On Windows, `@ipab/bundle/pointer/protected-files` runs PowerShell ACL checks
 and protection with hidden console windows, including batch checks. Account-only
-permissions and error propagation are unchanged.
+permissions and error propagation are unchanged. `requireAccountOnlyDirectory`
+checks that an existing directory belongs to the current account and grants only
+that account inheritable FullControl; it does not repair permissions.
+`saveProtected` creates files exclusively under that verified directory and
+inherits its ACL instead of rewriting the new file's ACL.
 
 The current source's Scope client consumes raw Variable JSON bodies plus a
 verified content-CID ETag, keeping `{value,cid}` internally for CAS. Creation

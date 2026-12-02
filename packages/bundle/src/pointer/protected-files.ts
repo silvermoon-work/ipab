@@ -18,6 +18,23 @@ foreach ($rule in $rules) {
     throw 'File must be accessible only by the current OS account'
   }
 }
+if ($env:IPAB_SECRET_INHERIT -eq '1') {
+  if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid) {
+    throw 'Directory must belong to the current OS account'
+  }
+  $inheritable = $false
+  foreach ($rule in $rules) {
+    if ($rule.AccessControlType -eq 'Allow' -and
+        $rule.IdentityReference.Value -eq $sid -and
+        ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -eq [Security.AccessControl.FileSystemRights]::FullControl -and
+        [int]$rule.InheritanceFlags -eq 3 -and [int]$rule.PropagationFlags -eq 0) {
+      $inheritable = $true
+    } else {
+      throw 'Directory must inherit account-only FullControl'
+    }
+  }
+  if (!$inheritable) { throw 'Directory must inherit account-only FullControl' }
+}
 `;
 const ACL_PROTECT = `
 $ErrorActionPreference = 'Stop'
@@ -49,7 +66,7 @@ export interface FileAccessIO {
     isDirectory(): boolean;
     isSymbolicLink(): boolean;
   }>;
-  acl: (path: string, protect: boolean) => Promise<void>;
+  acl: (path: string, protect: boolean, inherit?: boolean) => Promise<void>;
   aclMany?: (paths: string[]) => Promise<void>;
 }
 const accessIO = (): FileAccessIO => ({
@@ -76,11 +93,12 @@ const accessIO = (): FileAccessIO => ({
             ),
           ),
           IPAB_SECRET_PATHS: JSON.stringify(paths),
+          IPAB_SECRET_INHERIT: "0",
         },
       },
     );
   },
-  acl: async (path, protect) => {
+  acl: async (path, protect, inherit = false) => {
     const script = btoa(
       (protect ? ACL_PROTECT : ACL_CHECK)
         .split("")
@@ -99,6 +117,7 @@ const accessIO = (): FileAccessIO => ({
             ),
           ),
           IPAB_SECRET_PATH: path,
+          IPAB_SECRET_INHERIT: inherit ? "1" : "0",
         },
       },
     );
@@ -120,6 +139,19 @@ export async function requireAccountOnly(
 export async function readProtected(path: string): Promise<string> {
   await requireAccountOnly(path);
   return readFile(path, "utf8");
+}
+export async function requireAccountOnlyDirectory(
+  path: string,
+  io = accessIO(),
+): Promise<void> {
+  const info = await io.inspect(path);
+  if (info.isSymbolicLink() || !info.isDirectory())
+    throw new Error("secret parent must be a regular directory");
+  if (io.platform === "win32") await io.acl(path, false, true);
+  else if ((info.mode & 0o077) !== 0 || info.uid !== io.uid)
+    throw new Error(
+      "secret parent must be accessible only by the current OS account",
+    );
 }
 export async function requireAccountOnlyMany(
   paths: string[],
@@ -164,7 +196,6 @@ export async function saveProtected(path: string, text: string): Promise<void> {
     created = await mkdir(dir, { recursive: true, mode: 0o700 });
   if (created && runtime.process.platform === "win32")
     await accessIO().acl(dir, true);
-  await requireAccountOnly(dir);
+  await requireAccountOnlyDirectory(dir);
   await writeFile(path, text, { mode: 0o600, flag: "wx" });
-  if (runtime.process.platform === "win32") await accessIO().acl(path, true);
 }

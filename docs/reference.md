@@ -63,7 +63,8 @@ SemVer build metadata 不影响版本先后，不能仅因 build metadata 不同
 不再提供 `--kubo-archive`、范围 flag 或配置，旧 `setup` 返回 2 并指引 doctor。
 `--json` stdout 是单个稳定 `{ready,checks,repairs}`
 对象；进度、提示与错误仅 stderr。
-检查状态为 `ok/missing/invalid/blocked/not-checked/update-available`，每项包含
+检查状态为
+`ok/missing/invalid/blocked/not-checked/update-available/warning`，每项包含
 `id,capability,required,status,message,repairable,guidance`；修复包含
 `id,action,status`
 （`completed/failed/skipped`）。缺少可选 Swarm 不单独导致失败；基础缺失、
@@ -1096,6 +1097,15 @@ Bootstrap 和 StaticRelays，旧 Profile 地址不隐式升级为 relay。
 快照合并（最多 16 个，手动优先）；快照改变才写 Variables，不写心跳。
 修改本机角色后重新运行 daemon／激活成员，使配置生效。
 
+Pivot 是统一骨干角色，同时提供网络接入／路由与持久 Pin 服务。
+`ipab --swarm work swarm profile --pivot true` 声明当前成员在选定域的角色，
+`--pivot false` 撤销声明但不解除已有 pins；未显式配置全局 swarm.pivot 时沿用该声明。
+普通发布等待一个其他 Pivot 完整保存准确候选 State 与已发布内容闭包，再客户端 HEAD CAS。
+90 秒未确认失败，其他 Pivot 后台补齐；无 Pivot 保留兼容发布并告警，
+doctor 同样给出非致命 warning。该约束由新客户端执行，Variable 服务暂不验证回执。
+Pivot 互相 Peering；Tailscale 的部署与连通性由运营者管理，普通节点不必加入。
+完整确认、保留及升级边界见 [Pivot 骨干](onboarding.md#pivot-backbone-and-persistent-pins)。
+
 daemon 管理全部已登记 Swarm，不使用保存的默认选择，也不接受 `--swarm`。每个
 state-dir 只允许一个管理器。核心职责为三项（运行状态快照、就绪端点与 stderr／
 后台日志为其副产物）：
@@ -1130,7 +1140,9 @@ state-dir 只允许一个管理器。核心职责为三项（运行状态快照�
 复核成员绑定后才原子保存完整检查快照；失败非零并保留旧缓存。
 `--no-refresh` 显式选择默认缓存行为，`--local` 为弃用的 no-op。
 JSON `cache` 显示 source、updatedAt、freshness；过期不自动获取。
-成员保留完整公钥与 Profile updatedAt，唯一 PIVOT 列为普通成员显示 `-`，
+成员保留完整公钥与 Profile updatedAt；`pivot`
+声明同时表示持久 Pin 职责，不保证在线。
+PIVOT 列为普通成员显示 `-`，
 为声明的 Pivot 显示 `selected`／`cooldown`／`unknown`／`self`／`candidate`。
 `selected` 是已成功应用到 Bootstrap／StaticRelays 的本机选择，不是连接成功；
 普通成员始终 `-`。JSON `pivot` 为 boolean、`localStatus` 为 string 或 null。

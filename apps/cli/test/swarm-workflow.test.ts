@@ -57,6 +57,7 @@ import {
   artifactType,
   createSwarm,
   swarmDaemon,
+  syncPivotPublications,
   exportRequest,
   frozenPublicationClosure,
   jsonBundle,
@@ -96,6 +97,7 @@ import {
   updateSwarm,
   type SwarmContext,
   type Organization,
+  type Profile,
 } from "../src/swarm.js";
 import {
   networkingBinding,
@@ -116,6 +118,7 @@ import {
 import { object } from "../src/errors.js";
 import * as templateSources from "../src/template-source.js";
 import * as skillSources from "../src/skill-source.js";
+import * as pivotService from "../src/pivot-service.js";
 import { contentCar } from "../src/content-provider.js";
 import type { Association, SwarmProjection } from "../src/state.js";
 import { CID } from "multiformats/cid";
@@ -622,6 +625,156 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     resource.value = data as Variable["value"];
     resource.cid = await valueCid(data);
   }
+  it("declares an independent Pivot and waits for its durable publication confirmation before HEAD CAS", async () => {
+    await joined();
+    await updateProfile(member, url, { pivot: true });
+    const organization = config().value as unknown as Organization;
+    const writer = organization.members[0]!;
+    const storage = organization.members[1]!;
+    const pin = vi.spyOn(pivotService, "pinPublication").mockResolvedValue();
+    const previous = variables.get(organization.headId)!.cid;
+    let serving = false;
+    let checked = false;
+    fail = async (request) => {
+      const id = new URL(request.url).pathname.split("/").at(-1);
+      const profile = variables.get(writer.profileId)!
+        .value as unknown as Profile;
+      if (
+        id === storage.profileId &&
+        request.method === "GET" &&
+        profile.publicationPin &&
+        !serving &&
+        !checked
+      ) {
+        serving = true;
+        try {
+          expect(variables.get(organization.headId)!.cid).toBe(previous);
+          await syncPivotPublications(
+            member,
+            url,
+            new AbortController().signal,
+          );
+        } finally {
+          serving = false;
+        }
+      }
+      if (id === organization.headId && request.method === "PUT") {
+        const receipt = variables.get(storage.profileId)!
+          .value as unknown as Profile;
+        expect(receipt.publicationPins?.[writer.publicKey]).toEqual({
+          root: profile.publicationPin!.root,
+          epoch: organization.epoch,
+        });
+        expect(pin).toHaveBeenCalled();
+        checked = true;
+      }
+      return undefined;
+    };
+    const payload = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { message: "stored" },
+    );
+    await publish(owner, payload, { swarm: url, name: "stored" });
+    expect(checked).toBe(true);
+    expect(
+      (await swarmMembers(owner, url, true)).members.find(
+        (entry) => entry.publicKey === storage.publicKey,
+      ),
+    ).toMatchObject({ pivot: true });
+  });
+
+  it("does not acknowledge failed State pins and never counts the publisher as its own independent replica", async () => {
+    await joined();
+    await updateProfile(member, url, { pivot: true });
+    const organization = config().value as unknown as Organization;
+    const writer = organization.members[0]!;
+    const storage = organization.members[1]!;
+    const head = variables.get(organization.headId)!;
+    const original = head.cid;
+    const profile = variables.get(writer.profileId)!;
+    profile.value = {
+      ...object(profile.value, "profile"),
+      publicationPin: {
+        root: String(object(head.value, "head").root),
+        epoch: organization.epoch,
+        addresses: [],
+      },
+    };
+    profile.cid = await valueCid(profile.value);
+    vi.spyOn(pivotService, "pinPublication").mockRejectedValue(
+      new Error("disk full"),
+    );
+    const diagnostic = vi.fn();
+    member.diagnostic = diagnostic;
+    await expect(
+      syncPivotPublications(member, url, new AbortController().signal),
+    ).rejects.toThrow("disk full");
+    expect(
+      (variables.get(storage.profileId)!.value as unknown as Profile)
+        .publicationPins,
+    ).toBeUndefined();
+    expect(diagnostic).toHaveBeenCalledWith(
+      expect.stringContaining("disk full"),
+    );
+    const payload = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { message: "unconfirmed" },
+    );
+    await expect(
+      publish(member, payload, { swarm: url, name: "unconfirmed" }),
+    ).rejects.toThrow("independent Pivot");
+    expect(head.cid).toBe(original);
+  });
+
+  it("keeps HEAD unchanged when a Pivot has only an obsolete confirmation and the wait expires", async () => {
+    await joined();
+    await updateProfile(member, url, { pivot: true });
+    const organization = config().value as unknown as Organization;
+    const writer = organization.members[0]!;
+    const storage = organization.members[1]!;
+    const head = variables.get(organization.headId)!;
+    const original = head.cid;
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    vi.mocked(delay).mockImplementationOnce(() => {
+      clock += 90_001;
+      return Promise.resolve();
+    });
+    fail = async (request) => {
+      if (
+        request.method === "GET" &&
+        new URL(request.url).pathname.endsWith(storage.profileId)
+      ) {
+        const writerProfile = variables.get(writer.profileId)!
+          .value as unknown as Profile;
+        if (writerProfile.publicationPin) {
+          const resource = variables.get(storage.profileId)!;
+          resource.value = {
+            ...object(resource.value, "profile"),
+            publicationPins: {
+              [writer.publicKey]: {
+                root: writerProfile.publicationPin.root,
+                epoch: organization.epoch + 1,
+              },
+            },
+          };
+          resource.cid = await valueCid(resource.value);
+        }
+      }
+      return undefined;
+    };
+    const payload = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { message: "pending" },
+    );
+    await expect(
+      publish(owner, payload, { swarm: url, name: "pending" }),
+    ).rejects.toThrow("confirmation timed out");
+    expect(head.cid).toBe(original);
+  });
   it("publishes only pivot snapshots on changes and preserves explicit manual hints", async () => {
     const self = (config().value as { members: { profileId: string }[] })
       .members[0]!;

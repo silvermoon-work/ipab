@@ -147,20 +147,23 @@ limited circuit-v2 Bitswap case documented below and in
    AutoConf、AutoTLS、mDNS 与公共 HTTP Delegated Routing/Publishing。
 2. **去中心化 Pivot 自声明**
    不需要 Owner 中心化指派谁是 Bootstrap 或 Relay。任何已批准节点均可按本机配置
-   自主声明自己为 **Pivot（支点节点）**，同时提供私网引导与中继服务。
+   自主声明自己为
+   **Pivot（骨干节点）**，同时提供私网引导、中继与已发布内容持久 Pin。
 3. **IPAB 是控制面协调层，IPFS/libp2p 是数据面**
    Variables 承载成员授权与 Pivot 候选声明；IPAB 守护进程负责发现、探活、降级与
    Kubo 配置协调；节点间发现、中继 reservation、打洞升级与 Bitswap 数据传输交给
    Kubo。
 4. **成员不等于常驻连接**
-   取消全员 `Peering.Peers`；普通节点只通过少量健康 Pivot 接入私网，按需连接内容
-   提供者。
+   不建立普通成员全互联；仅骨干 Pivot 之间按可用候选配置 `Peering.Peers`。
+   普通节点通过可达 Pivot 接入私网；骨干推荐由运营者通过 Tailscale 互联。
 5. **发布候选快照，不承诺全网可达**
    节点自身无法可靠证明某个地址在所有外部网络均可入站。Pivot 发布当前监听地址快
    照，连通性由调用方通过实际拨号判断。
 6. **职责边界清晰**
-   - **中继不等于内容存储**：Pivot 不默认 pin 或托管其他成员的内容；发布成功仍以
-     本机确认 pin 为准。
+   - **中继不自动带来副本**：统一 Pivot 额外运行已发布内容复制服务；客户端收到一个
+     独立 Pivot 的完整闭包持久保存确认后才 HEAD CAS，其余骨干后台补齐。
+     不复制未发布的本机私有文件；确认与保留范围见
+     [Pivot 骨干](onboarding.md#pivot-backbone-and-persistent-pins)。
    - **打洞是优化，不是必通兜底**：不能假定任意 NAT 组合（如双对称 NAT）都能直连
      打洞成功。
    - **Variables 公开可读**：只存公开元数据与候选 multiaddr，严禁写入 PSK、管理
@@ -276,7 +279,7 @@ Member Profile Variable 在既有结构上增加可选布尔字段 `pivot`：
 
 | Kubo 配置项                           | Pivot 节点                    | 普通节点                      | 说明                                                          |
 | ------------------------------------- | ----------------------------- | ----------------------------- | ------------------------------------------------------------- |
-| `Peering.Peers`                       | `[]`                          | `[]`                          | 取消全员常驻 Peering                                          |
+| `Peering.Peers`                       | 其他可用 Pivot                | `[]`                          | 仅骨干互联，普通成员不全互联                                  |
 | `Bootstrap`                           | 其他健康 Pivot 的全部候选地址 | 其他健康 Pivot 的全部候选地址 | 排除自身，地址按字典序稳定排序                                |
 | `Routing.Type`                        | `"dhtserver"`                 | `"dhtclient"`                 | 启用私网双栈 WAN/LAN DHT（传输仍受 `swarm.key` PSK 保护）     |
 | `Routing.DelegatedRouters`            | `[]`                          | `[]`                          | 禁用公共 HTTP 路由                                            |

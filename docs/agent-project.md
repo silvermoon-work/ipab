@@ -1,5 +1,19 @@
 # Project Guidelines
 
+2026-12-02 统一 Pivot 骨干：不区分 P/S；Pivot 同时提供互联／路由与持久 Pin。
+`swarm profile --pivot true|false` 声明本人在选定域的角色；显式 swarm.pivot／
+IPAB_SWARM_PIVOT 仍覆盖本机各域，缺省沿用各 Profile 声明。
+Pivot 之间按可用候选 Peering 全互联，普通节点不全互联；Tailscale 由运营者提供，
+本实现不安装或配置 Tailscale，不把有限 circuit-v2 连接当成可靠内容转发。
+Profile publicationPin／publicationPins 作为鉴权请求和准确 root/epoch 确认通道；
+完整收集已发布 State、Names、Artifact 历史、App source 及旧 DAG 闭包后，
+本机 Store 保留与 Kubo pins 全部确认才回复，不复制未发布的本机私有文件。
+普通发布至少一个非发布成员 Pivot 确认后客户端 HEAD CAS，不等待全体；
+90 秒超时不提交，同域握手串行，其他 Pivot 后台补齐。无 Pivot 兼容发布但明确告警，
+doctor 非致命 warning，查询失败 not-checked。Worker 暂不强制检查确认，
+Pivot 签名授权 HEAD 为未来工作；首次创建／Owner rotation 沿用原恢复协议。
+候选及旧闭包不自动 unpin／GC，运营者负责磁盘／常在线；升级严格 Profile 读取器。
+
 2026-12-01 Publication 历史解耦：新 Publication 只写 `{v:1,state:CID}`，
 不写 previous；普通 publish、模板和 Registry 写入只提供新 State 及本次操作
 内容，不枚举／保留／提供其他当前 Name 的内容。v5/v6 State 的 CID 字符串

@@ -178,6 +178,25 @@ Kubo 0.43.2 的受限 circuit-v2 连接不能保证 Bitswap 内容流可用：
 但未取得该次实际传输路径证据，不宣称跨 NAT 打洞／纯中继内容传输已获实网验证，
 也不提供公共中继、内容托管或内容加密。详见 [网络说明](docs/onboarding.md)。
 完整流程和限制见 [Onboarding](docs/onboarding.md)。
+
+**Pivot 统一承担骨干互联与持久 Pin 服务**，不再单独区分 Store 节点：
+
+```sh
+ipab --swarm work swarm profile --pivot true
+ipab daemon
+ipab --swarm work swarm members --refresh
+```
+
+普通发布先取得一个独立 Pivot 对准确候选 State **及其引用的已发布内容闭包**
+的持久保存确认，再由客户端 CAS 更新 HEAD；90 秒未确认不提交，不等待所有 Pivot。
+其他 Pivot 后台补齐副本。没有 Pivot 的旧 Swarm 仍允许发布，但发布和 doctor
+明确告警；只有发布设备自身为 Pivot 时需要另一个 Pivot 提供独立副本。
+骨干 Pivot 互相 Peering；建议由运营者通过 Tailscale 提供可达连接，
+普通设备只需连接可达 Pivot，不必全部加入 Tailscale。IPAB 不自动配置 Tailscale。
+已保存的候选及旧闭包不自动清理，需规划磁盘并保持骨干在线。
+首次启用须协调升级 CLI／daemon；HEAD 服务暂不强制校验 Pivot 确认，
+服务端签名授权属于后续工作。详见
+[Pivot 骨干](docs/onboarding.md#pivot-backbone-and-persistent-pins)。
 当前源码用 `ipab doctor` 只读检查设备；`ipab doctor --fix --yes` 明确授权补齐
 缺失状态、共享 Kubo 和受保护 HOME 身份，以及兼容稳定版升级。已有坏安装或身份
 不会被覆盖；同时检测 Agents 的随包 IPAB Skill，修复时经授权全局安装／更新，

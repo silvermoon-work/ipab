@@ -15,6 +15,7 @@ import { publicUrl } from "./config.js";
 export async function contentCar(
   store: IpfsStore,
   roots: readonly string[],
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const blocks = new Map<string, { cid: CID; bytes: Uint8Array }>();
   let total = 0;
@@ -23,7 +24,7 @@ export async function contentCar(
     if (blocks.has(key)) return;
     if (depth > bundleLimits.depth || blocks.size >= bundleLimits.blocks)
       throw new HostError("Publication DAG exceeds limits.");
-    const value = await store.block.get(key);
+    const value = await store.block.get(key, signal ? { signal } : {});
     total += value.length;
     if (total > bundleLimits.bytes)
       throw new HostError("Publication exceeds byte budget.");
@@ -61,6 +62,7 @@ export async function provideContent(
   fetcher: typeof fetch = fetch,
   authorizationToken?: string,
   retainedRoots: readonly string[] = roots,
+  signal?: AbortSignal,
 ): Promise<void> {
   const url = new URL(publicUrl(endpoint));
   if (
@@ -70,11 +72,11 @@ export async function provideContent(
     throw new HostError(
       "Kubo provider must use HTTPS or account-local loopback HTTP.",
     );
-  const car = await contentCar(store, roots);
+  const car = await contentCar(store, roots, signal);
   const owner = `publication:${roots[0]!}`;
   store.registerOwner(owner, retainedRoots);
-  await store.retain(owner, retainedRoots);
-  await store.confirmRetained(owner, retainedRoots);
+  await store.retain(owner, retainedRoots, signal ? { signal } : {});
+  await store.confirmRetained(owner, retainedRoots, signal ? { signal } : {});
   const data = new FormData();
   data.append("file", new Blob([Uint8Array.from(car)]), "content.car");
   const response = await fetcher(
@@ -86,7 +88,9 @@ export async function provideContent(
         : {}),
       body: data,
       redirect: "error",
-      signal: AbortSignal.timeout(30_000),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+        : AbortSignal.timeout(30_000),
     },
   );
   if (!response.ok || !response.body)

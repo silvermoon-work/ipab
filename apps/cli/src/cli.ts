@@ -169,7 +169,7 @@ const commands: Record<string, string> = {
   "swarm approve": "swarm approve REQUEST_FILE [--again] --yes",
   "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
   "swarm resume": "swarm resume",
-  "swarm profile": "swarm profile --address MULTIADDR",
+  "swarm profile": "swarm profile [--address MULTIADDR] [--pivot true|false]",
   "swarm status": "swarm status [--refresh | --no-refresh]",
   "swarm members": "swarm members [--refresh | --no-refresh]",
   "swarm list": "swarm list",
@@ -444,12 +444,17 @@ const commandHelp: Record<
     examples: ["ipab --swarm work swarm resume"],
   },
   "swarm profile": {
-    summary: "Configure only your selected Swarm's LAN/VPN IPv4 TCP address",
+    summary: "Configure your selected Swarm's address and Pivot role",
+    options: [
+      "--pivot true|false  Declare or withdraw this member's Pivot backbone role.",
+    ],
     examples: [
       "ipab --swarm work swarm profile --address /ip4/192.168.1.12/tcp/4001/p2p/PEER_ID",
+      "ipab --swarm work swarm profile --pivot true",
     ],
     notes: [
       "Personal name/description are managed only by ipab profile, not this network configuration command.",
+      "Pivot provides backbone connectivity and durable published-content Pin service through daemon. Keep it online with sufficient storage.",
     ],
   },
   "swarm members": {
@@ -1367,7 +1372,7 @@ export function parse(argv: readonly string[]): Parsed {
         : result.path === "swarm export"
           ? ["output"]
           : result.path === "swarm profile"
-            ? ["address"]
+            ? ["address", "pivot"]
             : result.path === "swarm update" || result.path === "profile"
               ? ["name", "description"]
               : result.path === "swarm approve"
@@ -1745,7 +1750,9 @@ async function performCli(
       cacheTtl: Number(value("swarm.cacheTtl")),
       syncInterval: Number(value("swarm.syncInterval")),
       listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
-      pivot: Boolean(value("swarm.pivot")),
+      ...(items.find((item) => item.key === "swarm.pivot")!.source === "default"
+        ? {}
+        : { pivot: Boolean(value("swarm.pivot")) }),
       ...(parsed.path === "daemon"
         ? {
             daemonReady: () =>
@@ -2295,6 +2302,13 @@ async function performCli(
             const profile = await updateProfile(context, url, {
               ...(typeof parsed.options.address === "string"
                 ? { addresses: [parsed.options.address] }
+                : {}),
+              ...(typeof parsed.options.pivot === "string"
+                ? {
+                    pivot: Boolean(
+                      parseValue("swarm.pivot", parsed.options.pivot, true),
+                    ),
+                  }
                 : {}),
             });
             emit(profile, JSON.stringify(profile));

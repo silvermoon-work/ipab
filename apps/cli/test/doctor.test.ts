@@ -22,6 +22,7 @@ import * as membership from "../src/swarm.js";
 import { HostError } from "../src/errors.js";
 import { assetName } from "../src/kubo-release.js";
 import type * as BundledSkills from "../src/bundled-skills.js";
+import { valueCid } from "@ipab/bundle/pointer/scope";
 
 vi.mock("../src/bundled-skills.js", () => ({
   inspectBundledSkills: ports.inspectSkill,
@@ -142,7 +143,12 @@ describe("doctor command", { tags: ["mock"] }, () => {
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
   });
-  const options = () => ({ tty: false, confirm, diagnostic });
+  const options = () => ({
+    tty: false,
+    confirm,
+    diagnostic,
+    fetch: vi.fn<typeof fetch>().mockRejectedValue(new Error("offline")),
+  });
   async function healthy() {
     ports.prepare(state);
     ports.prepare.mockClear();
@@ -306,6 +312,206 @@ describe("doctor command", { tags: ["mock"] }, () => {
   const registryUrl =
     "https://service.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb";
   const otherRegistryUrl = registryUrl.replace("b".repeat(16), "c".repeat(16));
+  async function registerPivotFixture() {
+    await healthy();
+    const file = join(state, "state.sqlite");
+    await rm(file);
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("CREATE TABLE config(key,value); CREATE TABLE swarms(cid,alias)");
+      db.prepare("INSERT INTO swarms VALUES(?,?)").run(registryUrl, "work");
+    } finally {
+      db.close();
+    }
+    return file;
+  }
+  function publicPivotLookup(pivot: unknown, version = 1) {
+    const profileId = "d".repeat(16),
+      memberId = "e".repeat(16);
+    const member = { publicKey: "owner", profileId };
+    const profile = {
+      name: "Member",
+      addresses: [],
+      updatedAt: "2026-12-01T00:00:00Z",
+      ...(pivot === undefined ? {} : { pivot }),
+    };
+    const config = {
+      v: version,
+      owner: "owner",
+      members: version === 1 ? [member] : [{ publicKey: "owner", memberId }],
+    };
+    return vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      expect(init?.method).toBe("GET");
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url === new URL("/v1/aaaaaaaaaaaaaaaa", registryUrl).href)
+        return Response.json({ owner: "owner" });
+      const value =
+        url === registryUrl
+          ? config
+          : url.endsWith(`/${memberId}`)
+            ? member
+            : url.endsWith(`/${profileId}`)
+              ? profile
+              : undefined;
+      if (value === undefined) throw new Error("Unexpected public lookup");
+      return Response.json(value, {
+        headers: { etag: `"${await valueCid(value)}"` },
+      });
+    });
+  }
+  it.each([undefined, false])(
+    "warns non-fatally when no approved member declares Pivot mode (%s), without initializing local resources",
+    async (pivot) => {
+      const file = await registerPivotFixture();
+      const original = await readFile(file);
+      const before = await readdir(root, { recursive: true });
+      const fetcher = publicPivotLookup(pivot);
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        {
+          ...options(),
+          fetch: fetcher,
+        },
+      );
+      expect(report.ready).toBe(true);
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          id: `swarm-pivots:${registryUrl}`,
+          status: "warning",
+          capability: "swarm",
+          required: false,
+          repairable: false,
+        }),
+      );
+      const finding = report.checks.find(
+        (item) => item.id === `swarm-pivots:${registryUrl}`,
+      );
+      expect(finding?.message).toContain("no approved Pivot member");
+      expect(finding?.guidance).toContain(
+        "ipab --swarm work swarm profile --pivot true",
+      );
+      expect(doctorText(report)).toContain("ipab daemon");
+      expect(doctorText(report)).toContain("WARNING");
+      expect(await readFile(file)).toEqual(original);
+      expect(await readdir(root, { recursive: true })).toEqual(before);
+      expect(ports.identity).toHaveBeenCalledWith(
+        expect.anything(),
+        false,
+        true,
+      );
+      expect(ports.install).not.toHaveBeenCalled();
+      expect(ports.running).not.toHaveBeenCalled();
+      expect(report.repairs).toEqual([]);
+    },
+  );
+  it.each([1, 2])(
+    "recognizes an explicit Pivot declaration in v%s approved public membership",
+    async (version) => {
+      await registerPivotFixture();
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        {
+          ...options(),
+          fetch: publicPivotLookup(true, version),
+        },
+      );
+      expect(report.ready).toBe(true);
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          id: `swarm-pivots:${registryUrl}`,
+          status: "ok",
+        }),
+      );
+      expect(
+        report.checks.find((item) => item.id === `swarm-pivots:${registryUrl}`)
+          ?.message,
+      ).toContain("availability was not checked");
+    },
+  );
+  it.each(["offline", "invalid"])(
+    "reports %s public lookup as not checked, not as absent nodes",
+    async (scenario) => {
+      await registerPivotFixture();
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        {
+          ...options(),
+          ...(scenario === "invalid"
+            ? { fetch: publicPivotLookup("true") }
+            : {}),
+        },
+      );
+      expect(report.ready).toBe(true);
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          id: `swarm-pivots:${registryUrl}`,
+          status: "not-checked",
+        }),
+      );
+      expect(
+        report.checks.find((item) => item.id === `swarm-pivots:${registryUrl}`)
+          ?.message,
+      ).toContain("does not mean there are no approved Pivot");
+      expect(report.checks.some((item) => item.status === "warning")).toBe(
+        false,
+      );
+    },
+  );
+  it("shares a bounded public lookup budget across registered Swarms without blocking base readiness", async () => {
+    await registerPivotFixture();
+    const db = new DatabaseSync(join(state, "state.sqlite"));
+    try {
+      db.prepare("INSERT INTO swarms VALUES(?,?)").run(
+        otherRegistryUrl,
+        "other",
+      );
+    } finally {
+      db.close();
+    }
+    const deadline = new AbortController();
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValue(deadline.signal);
+    try {
+      const fetcher = vi.fn<typeof fetch>().mockImplementation(() => {
+        deadline.abort(new Error("diagnostic budget"));
+        return new Promise<Response>(() => {});
+      });
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        {
+          ...options(),
+          fetch: fetcher,
+        },
+      );
+      expect(report.ready).toBe(true);
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          id: `swarm-pivots:${registryUrl}`,
+          status: "not-checked",
+        }),
+      );
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          id: `swarm-pivots:${otherRegistryUrl}`,
+          status: "not-checked",
+        }),
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
   it.each([
     [[], [], "missing"],
     [[[registryUrl, null]], [], "ok"],
@@ -358,13 +564,15 @@ describe("doctor command", { tags: ["mock"] }, () => {
         db.close();
       }
       const original = await readFile(file);
-      const report = await doctorDevice(state, { HOME: home }, options());
+      const settings = options();
+      const report = await doctorDevice(state, { HOME: home }, settings);
       expect(
         report.checks.find((item) => item.id === "swarm-registry")?.status,
       ).toBe(expected);
       expect(await readFile(file)).toEqual(original);
       expect(report.repairs).toEqual([]);
       expect(ports.install).not.toHaveBeenCalled();
+      if (expected !== "ok") expect(settings.fetch).not.toHaveBeenCalled();
     },
   );
   it("blocks an upgrade rather than replacing an invalid official archive cache", async () => {

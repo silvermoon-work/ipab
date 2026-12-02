@@ -113,13 +113,13 @@ async function collect(node: UnixfsNode, maximum: number): Promise<Uint8Array> {
 }
 function reader(
   root: CID,
-  files: ReadonlySet<string>,
+  files: ReadonlySet<string> | undefined,
   source: OpenBundleOptions,
   limits: BundleLimits,
 ): ContentBundle["readFile"] {
   return async (path, request = {}) => {
     safePath(path);
-    if (!files.has(path))
+    if (files && !files.has(path))
       throw new ContentBundleError(
         "CONTENT_UNAVAILABLE",
         "Bundle file does not exist.",
@@ -265,14 +265,18 @@ async function operation(
     base ? `${base}/${safePath(path)}` : safePath(path);
   const read = (path: string) =>
     store.read(path ? `${cid.toString()}/${path}` : cid, request);
+  const shallow = options.shallow === true;
   const bytesAt = async (path: string, maximum: number) => {
-    if (!files.has(path))
+    safePath(path);
+    if (!shallow && !files.has(path))
       throw new ContentBundleError(
         "CONTENT_UNAVAILABLE",
         "Bundle file does not exist.",
         path,
       );
+    charge();
     const bytes = await collect(await read(path), maximum);
+    if (shallow) files.add(path);
     parsed += bytes.byteLength;
     if (parsed > limits.parsingBytes)
       throw new ContentBundleError(
@@ -325,8 +329,18 @@ async function operation(
     }
   };
   try {
-    await store.prepare(cid, request);
-    await index("", 0);
+    if (shallow) {
+      charge();
+      const rootNode = await read("");
+      if (rootNode.type !== "directory")
+        throw new ContentBundleError(
+          "CONTENT_INVALID",
+          "Bundle root must be a UnixFS directory CID.",
+        );
+    } else {
+      await store.prepare(cid, request);
+      await index("", 0);
+    }
     const manifest = parseBundleManifest(
       await bytesAt(".bundle.yaml", limits.manifestBytes),
       limits.manifestBytes,
@@ -387,7 +401,7 @@ async function operation(
       schema,
       validation,
       files: Object.freeze([...files].sort()),
-      readFile: reader(cid, files, options, limits),
+      readFile: reader(cid, shallow ? undefined : files, options, limits),
     });
   } catch (cause) {
     throw contextual(cause, cid.toString(), "", [], options.signal);

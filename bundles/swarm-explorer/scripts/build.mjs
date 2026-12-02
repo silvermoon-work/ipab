@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  swarmRootType,
   swarmStateType,
   previousSwarmStateType,
   legacySwarmStateType,
@@ -10,6 +11,7 @@ import {
 import { encodeSchema } from "@ipab/bundle/data";
 
 for (const [name, schema] of [
+  ["state-v7", swarmRootType],
   ["state-v6", swarmStateType],
   ["state-v5", previousSwarmStateType],
   ["state-legacy", legacySwarmStateType],

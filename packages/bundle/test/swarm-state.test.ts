@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   legacySwarmStateSchema,
+  parseSwarmRootState,
   parseSwarmState,
   previousSwarmStateSchema,
+  swarmRootSchema,
   swarmStateSchema,
 } from "../src/swarm-state.js";
 
@@ -94,5 +96,32 @@ describe("portable Swarm State contract", { tags: ["unit"] }, () => {
       { ...state, names: [] },
     ])
       expect(() => parseSwarmState(value)).toThrow();
+  });
+
+  it("parses exact v7 Swarm root state without names and rejects invalid shapes", () => {
+    const rootState = { v: 7 as const, configUrl, ...paths };
+    expect(parseSwarmRootState(rootState)).toEqual(rootState);
+    expect(
+      new Set([
+        legacySwarmStateSchema.cid.toString(),
+        previousSwarmStateSchema.cid.toString(),
+        swarmStateSchema.cid.toString(),
+        swarmRootSchema.cid.toString(),
+      ]).size,
+    ).toBe(4);
+    for (const bad of [
+      { ...rootState, names: {} },
+      { ...rootState, v: 6 },
+      { ...rootState, extra: true },
+      {
+        v: 7,
+        configUrl,
+        templatePath: paths.templatePath,
+        registryPath: paths.registryPath,
+      },
+      { ...rootState, configUrl: `${configUrl}/` },
+      { ...rootState, templatePath: "../bad" },
+    ])
+      expect(() => parseSwarmRootState(bad)).toThrow();
   });
 });

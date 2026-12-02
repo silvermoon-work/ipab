@@ -9,6 +9,7 @@ import { ContentError } from "./errors.js";
 
 interface RetentionPort {
   prepare(root: string, signal?: AbortSignal): Promise<void>;
+  prepareDirect?: (root: string, signal?: AbortSignal) => Promise<void>;
 }
 /** The separate SQLite mutex preserves durable intents during content acquisition. */
 export class Retention {
@@ -32,16 +33,23 @@ export class Retention {
       CREATE TABLE IF NOT EXISTS stages (id TEXT NOT NULL, cid TEXT NOT NULL, PRIMARY KEY(id,cid));
       CREATE TABLE IF NOT EXISTS intents (
         id TEXT NOT NULL, cid TEXT NOT NULL, count INTEGER NOT NULL CHECK(count>0), PRIMARY KEY(id,cid));
-      CREATE TABLE IF NOT EXISTS pins (cid TEXT PRIMARY KEY, phase TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS pins (cid TEXT PRIMARY KEY, phase TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS direct_owners (id TEXT PRIMARY KEY, roots TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS direct_intents (
+        id TEXT NOT NULL, cid TEXT NOT NULL, count INTEGER NOT NULL CHECK(count>0), PRIMARY KEY(id,cid));
+      CREATE TABLE IF NOT EXISTS direct_pins (cid TEXT PRIMARY KEY, phase TEXT NOT NULL);`);
   }
   private roots(values: readonly string[]): string[] {
     return [
       ...new Set(values.map((value) => CID.parse(value).toV1().toString())),
     ].sort();
   }
-  private readOwner(owner: string): string[] {
+  private readOwner(
+    owner: string,
+    table: "owners" | "direct_owners" = "owners",
+  ): string[] {
     const row = this.db
-      .prepare("SELECT roots FROM owners WHERE id=?")
+      .prepare(`SELECT roots FROM ${table} WHERE id=?`)
       .get(owner);
     if (!row) return [];
     const roots: unknown = JSON.parse(String(row.roots));
@@ -53,17 +61,18 @@ export class Retention {
     owner: string,
     roots: readonly string[],
     replace = false,
+    table: "owners" | "direct_owners" = "owners",
   ): void {
     if (typeof owner !== "string" || !owner || owner.length > 4096)
       throw new Error("A stable retention owner is required.");
     const values = this.roots(
-      replace ? roots : [...this.readOwner(owner), ...roots],
+      replace ? roots : [...this.readOwner(owner, table), ...roots],
     );
     this.db
       .prepare(
-        `INSERT INTO owners VALUES (?,?)
+        `INSERT INTO ${table} VALUES (?,?)
         ON CONFLICT(id) DO UPDATE SET roots=excluded.roots
-        WHERE owners.roots<>excluded.roots`,
+        WHERE ${table}.roots<>excluded.roots`,
       )
       .run(owner, JSON.stringify(values));
   }
@@ -83,6 +92,16 @@ export class Retention {
     mutex.exec("BEGIN IMMEDIATE");
   }
   register(owner: string, roots: readonly string[]): void {
+    this.registerInTable(owner, roots, "owners");
+  }
+  registerDirect(owner: string, roots: readonly string[]): void {
+    this.registerInTable(owner, roots, "direct_owners");
+  }
+  private registerInTable(
+    owner: string,
+    roots: readonly string[],
+    table: "owners" | "direct_owners",
+  ): void {
     const mutex = new this.Database(this.mutexPath);
     mutex.exec("PRAGMA busy_timeout=0");
     try {
@@ -95,7 +114,7 @@ export class Retention {
       );
     }
     try {
-      this.publish(owner, roots);
+      this.publish(owner, roots, false, table);
     } finally {
       mutex.exec("ROLLBACK");
       mutex.close();
@@ -163,9 +182,13 @@ export class Retention {
       mutex.close();
     }
   }
-  private phase(root: string, phase: string): void {
+  private phase(
+    root: string,
+    phase: string,
+    table: "pins" | "direct_pins" = "pins",
+  ): void {
     this.db
-      .prepare("INSERT OR REPLACE INTO pins VALUES (?,?)")
+      .prepare(`INSERT OR REPLACE INTO ${table} VALUES (?,?)`)
       .run(root, phase);
   }
   private async ensure(root: string, signal?: AbortSignal): Promise<void> {
@@ -173,9 +196,23 @@ export class Retention {
     await this.port.prepare(root, signal);
     this.phase(root, "pinned");
   }
+  private async ensureDirect(
+    root: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.phase(root, "pin-pending", "direct_pins");
+    await (this.port.prepareDirect
+      ? this.port.prepareDirect(root, signal)
+      : this.port.prepare(root, signal));
+    this.phase(root, "pinned", "direct_pins");
+  }
   pin(root: string, signal?: AbortSignal): Promise<void> {
     root = this.roots([root])[0]!;
     return this.locked(signal, () => this.ensure(root, signal));
+  }
+  pinDirect(root: string, signal?: AbortSignal): Promise<void> {
+    root = this.roots([root])[0]!;
+    return this.locked(signal, () => this.ensureDirect(root, signal));
   }
   retain(
     owner: string,
@@ -190,34 +227,77 @@ export class Retention {
       for (const root of this.roots(roots)) await this.ensure(root, signal);
     });
   }
+  retainDirect(
+    owner: string,
+    roots: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.locked(signal, async () => {
+      this.transaction(() => {
+        this.publish(owner, roots, false, "direct_owners");
+        for (const root of this.roots(roots))
+          this.intent(owner, root, "direct_intents");
+      });
+      for (const root of this.roots(roots))
+        await this.ensureDirect(root, signal);
+    });
+  }
   confirm(
     owner: string,
     roots: readonly string[],
     signal?: AbortSignal,
   ): Promise<void> {
+    return this.confirmInTable(owner, roots, "owners", "intents", signal);
+  }
+  confirmDirect(
+    owner: string,
+    roots: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.confirmInTable(
+      owner,
+      roots,
+      "direct_owners",
+      "direct_intents",
+      signal,
+    );
+  }
+  private confirmInTable(
+    owner: string,
+    roots: readonly string[],
+    ownerTable: "owners" | "direct_owners",
+    intentTable: "intents" | "direct_intents",
+    signal?: AbortSignal,
+  ): Promise<void> {
     return this.locked(signal, () => {
       this.transaction(() => {
-        this.publish(owner, roots);
+        this.publish(owner, roots, false, ownerTable);
         for (const root of this.roots(roots)) {
           const row = this.db
-            .prepare("SELECT count FROM intents WHERE id=? AND cid=?")
+            .prepare(`SELECT count FROM ${intentTable} WHERE id=? AND cid=?`)
             .get(owner, root);
           if (row && Number(row.count) > 1)
             this.db
-              .prepare("UPDATE intents SET count=count-1 WHERE id=? AND cid=?")
+              .prepare(
+                `UPDATE ${intentTable} SET count=count-1 WHERE id=? AND cid=?`,
+              )
               .run(owner, root);
           else
             this.db
-              .prepare("DELETE FROM intents WHERE id=? AND cid=?")
+              .prepare(`DELETE FROM ${intentTable} WHERE id=? AND cid=?`)
               .run(owner, root);
         }
       });
     });
   }
-  private intent(owner: string, root: string): void {
+  private intent(
+    owner: string,
+    root: string,
+    table: "intents" | "direct_intents" = "intents",
+  ): void {
     this.db
       .prepare(
-        `INSERT INTO intents VALUES (?,?,1)
+        `INSERT INTO ${table} VALUES (?,?,1)
       ON CONFLICT(id,cid) DO UPDATE SET count=count+1`,
       )
       .run(owner, root);
@@ -291,14 +371,18 @@ export class Retention {
       this.db.prepare("DELETE FROM stages WHERE id=?").run(session);
     });
   }
-  private remove(root: string, signal?: AbortSignal): boolean {
+  private remove(
+    root: string,
+    signal?: AbortSignal,
+    table: "pins" | "direct_pins" = "pins",
+  ): boolean {
     const record = this.db
-      .prepare("SELECT phase FROM pins WHERE cid=?")
+      .prepare(`SELECT phase FROM ${table} WHERE cid=?`)
       .get(root);
     if (!record) return false;
-    this.phase(root, "unpin-pending");
+    this.phase(root, "unpin-pending", table);
     signal?.throwIfAborted();
-    this.db.prepare("DELETE FROM pins WHERE cid=?").run(root);
+    this.db.prepare(`DELETE FROM ${table} WHERE cid=?`).run(root);
     return true;
   }
   unpin(root: string, signal?: AbortSignal): Promise<void> {
@@ -307,6 +391,16 @@ export class Retention {
       if (this.allRoots().includes(root))
         throw new Error("A participating owner still retains this root.");
       this.remove(root, signal);
+    });
+  }
+  unpinDirect(root: string, signal?: AbortSignal): Promise<void> {
+    root = this.roots([root])[0]!;
+    return this.locked(signal, () => {
+      if (this.allDirectRoots().includes(root))
+        throw new Error(
+          "A participating owner still retains this direct block.",
+        );
+      this.remove(root, signal, "direct_pins");
     });
   }
   private allRoots(): string[] {
@@ -321,6 +415,18 @@ export class Retention {
         .map((row) => String(row.cid)),
       ...this.db
         .prepare("SELECT cid FROM stages")
+        .all()
+        .map((row) => String(row.cid)),
+    ]);
+  }
+  private allDirectRoots(): string[] {
+    return this.roots([
+      ...this.db
+        .prepare("SELECT id FROM direct_owners")
+        .all()
+        .flatMap((row) => this.readOwner(String(row.id), "direct_owners")),
+      ...this.db
+        .prepare("SELECT cid FROM direct_intents")
         .all()
         .map((row) => String(row.cid)),
     ]);
@@ -343,9 +449,38 @@ export class Retention {
       return removed;
     });
   }
+  reconcileDirect(
+    owner: string,
+    roots: readonly string[] | (() => readonly string[]),
+    signal?: AbortSignal,
+  ): Promise<number> {
+    return this.locked(signal, async () => {
+      this.publish(
+        owner,
+        typeof roots === "function" ? roots() : roots,
+        true,
+        "direct_owners",
+      );
+      const marked = new Set(this.allDirectRoots());
+      for (const root of marked) await this.ensureDirect(root, signal);
+      let removed = 0;
+      for (const row of this.db.prepare("SELECT cid FROM direct_pins").all()) {
+        const root = String(row.cid);
+        if (!marked.has(root) && this.remove(root, signal, "direct_pins"))
+          removed++;
+      }
+      return removed;
+    });
+  }
   pins(): string[] {
     return this.db
       .prepare("SELECT cid FROM pins WHERE phase='pinned' ORDER BY cid")
+      .all()
+      .map((row) => String(row.cid));
+  }
+  directPins(): string[] {
+    return this.db
+      .prepare("SELECT cid FROM direct_pins WHERE phase='pinned' ORDER BY cid")
       .all()
       .map((row) => String(row.cid));
   }
@@ -353,6 +488,8 @@ export class Retention {
     action: (references: {
       pinned: readonly string[];
       roots: readonly string[];
+      directPinned: readonly string[];
+      directRoots: readonly string[];
       staged: readonly string[];
     }) => Promise<T>,
     signal?: AbortSignal,
@@ -372,6 +509,23 @@ export class Retention {
           ...this.db
             .prepare(
               "SELECT cid FROM pins WHERE phase NOT IN ('staged','stage-pending')",
+            )
+            .all()
+            .map((row) => String(row.cid)),
+        ]),
+        directPinned: this.directPins(),
+        directRoots: this.roots([
+          ...this.db
+            .prepare("SELECT id FROM direct_owners")
+            .all()
+            .flatMap((row) => this.readOwner(String(row.id), "direct_owners")),
+          ...this.db
+            .prepare("SELECT cid FROM direct_intents")
+            .all()
+            .map((row) => String(row.cid)),
+          ...this.db
+            .prepare(
+              "SELECT cid FROM direct_pins WHERE phase NOT IN ('staged','stage-pending')",
             )
             .all()
             .map((row) => String(row.cid)),

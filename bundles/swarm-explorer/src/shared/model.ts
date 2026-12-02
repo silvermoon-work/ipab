@@ -1,6 +1,15 @@
-import { parseSwarmState } from "@ipab/bundle/swarm-state/contract";
+import {
+  parseSwarmRootState,
+  parseSwarmState,
+  swarmStatePath,
+} from "@ipab/bundle/swarm-state/contract";
+import { CID } from "multiformats/cid";
 
-export type State = ReturnType<typeof parseSwarmState>;
+export type State =
+  | ReturnType<typeof parseSwarmState>
+  | (ReturnType<typeof parseSwarmRootState> & {
+      names: Record<string, string>;
+    });
 export interface Snapshot {
   cid: string;
   state: State;
@@ -43,6 +52,26 @@ export function text(value: unknown, maximum = 4096): string {
     throw new Error("Invalid text response");
   return value;
 }
+function parseExplorerState(value: unknown): State {
+  const data = record(value);
+  if (data.v === 7) {
+    const { names: rawNames, ...rootFields } = data;
+    const rootState = parseSwarmRootState(rootFields);
+    const names = Object.fromEntries(
+      Object.entries(record(rawNames)).map(([name, target]) => {
+        swarmStatePath(name);
+        if (
+          typeof target !== "string" ||
+          CID.parse(target).toV1().toString() !== target
+        )
+          throw new Error("State Names require exact canonical CIDs.");
+        return [name, target];
+      }),
+    );
+    return { ...rootState, names };
+  }
+  return parseSwarmState(value);
+}
 export function parseSnapshot(value: unknown): Snapshot {
   const data = record(value);
   if (
@@ -52,7 +81,7 @@ export function parseSnapshot(value: unknown): Snapshot {
     throw new Error("Invalid Explorer capabilities");
   return {
     cid: text(data.cid, 256),
-    state: parseSwarmState(data.state),
+    state: parseExplorerState(data.state),
     canInspect: data.canInspect,
     canCheck: data.canCheck,
   };
@@ -78,14 +107,16 @@ export function parseInspection(value: unknown): Inspection {
 }
 export type Current = {
   stateCid: string;
-  publicationCid: string;
+  publicationCid?: string;
   owner: string;
 };
 export function parseCurrent(value: unknown): Current {
   const data = record(value);
   return {
     stateCid: text(data.stateCid, 256),
-    publicationCid: text(data.publicationCid, 256),
+    ...(data.publicationCid !== undefined
+      ? { publicationCid: text(data.publicationCid, 256) }
+      : {}),
     owner: text(data.owner, 256),
   };
 }

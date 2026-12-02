@@ -879,3 +879,88 @@ test(
     }
   },
 );
+
+test(
+  "direct non-recursive retention protects single directory blocks without requiring sibling subtrees during GC",
+  { tags: ["unit"] },
+  async (t) => {
+    const directory = resolve(".cache", `direct-retention-${randomUUID()}`);
+    const store = new IpfsStore({ dataDir: directory });
+    t.onTestFinished(async () => {
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    // Build a UnixFS directory with two children, then only store the root dir + one child + one unpinned block
+    const graph = new ContentBlocks();
+    let dirRoot = "";
+    for await (const entry of importer(
+      [
+        { path: "present.txt", content: Buffer.from("present content") },
+        {
+          path: "missing-sibling.txt",
+          content: Buffer.from("sibling content"),
+        },
+      ],
+      graph,
+      { cidVersion: 1, rawLeaves: true, wrapWithDirectory: true },
+    ))
+      dirRoot = entry.cid.toString();
+    const rootCid = CID.parse(dirRoot);
+    const rootBytes = await graph.block.get(dirRoot);
+    const presentBytes = Buffer.from("present content");
+    const presentCid = CID.createV1(0x55, await sha256.digest(presentBytes));
+    const garbageBytes = Buffer.from("unpinned garbage");
+    const garbageCid = CID.createV1(0x55, await sha256.digest(garbageBytes));
+    await store.put(rootCid, rootBytes);
+    await store.put(presentCid, presentBytes);
+    await store.put(garbageCid, garbageBytes);
+
+    // Direct retain of dirRoot + recursive retain of presentCid succeeds
+    store.registerDirectOwner("v7:dirs", [dirRoot]);
+    await store.retainDirect("v7:dirs", [dirRoot]);
+    await store.confirmDirectRetained("v7:dirs", [dirRoot]);
+    store.registerOwner("v7:target", [presentCid.toString()]);
+    await store.retain("v7:target", [presentCid.toString()]);
+    await store.confirmRetained("v7:target", [presentCid.toString()]);
+    assert.deepEqual(store.directPins(), [dirRoot]);
+
+    // GC removes garbageCid while preserving both the direct dirRoot and recursive presentCid
+    const gcResult = await store.gc();
+    assert.equal(gcResult.removedBlocks, 1);
+    assert.equal(gcResult.reclaimedBytes, garbageBytes.byteLength);
+    assert.deepEqual(await store.block.get(dirRoot), rootBytes);
+    assert.deepEqual(
+      Buffer.from(await store.block.get(presentCid.toString())),
+      presentBytes,
+    );
+    await assert.rejects(
+      store.block.get(garbageCid.toString()),
+      /Missing local content block/,
+    );
+
+    // usage() counts both direct and recursive pinned bytes without failing on missing sibling
+    const usage = await store.usage();
+    assert.equal(
+      usage.pinnedBytes,
+      rootBytes.byteLength + presentBytes.byteLength,
+    );
+    assert.equal(usage.cachedBytes, usage.pinnedBytes);
+
+    // Recursive pin of dirRoot still fails because missing-sibling.txt is absent
+    await assert.rejects(
+      store.pin(dirRoot),
+      /retention_unfinished|missing_block/,
+    );
+    await store.unpin(dirRoot);
+
+    // unpinDirect fails while an owner holds it, succeeds after reconcileDirect clears the owner
+    await assert.rejects(store.unpinDirect(dirRoot), {
+      code: "retention_unfinished",
+    });
+    assert.equal(await store.reconcileDirect("v7:dirs", []), 1);
+    assert.deepEqual(store.directPins(), []);
+    const gcAfter = await store.gc();
+    assert.equal(gcAfter.removedBlocks, 1);
+    assert.equal(gcAfter.reclaimedBytes, rootBytes.byteLength);
+  },
+);

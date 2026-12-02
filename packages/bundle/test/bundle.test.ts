@@ -598,6 +598,64 @@ describe(
             limits: { [key]: 1 },
           }),
         ).rejects.toMatchObject({ code: "OPTIONS_INVALID" });
+    });
+    it("opens bundles in shallow mode without fetching missing sibling subtrees", async () => {
+      const f = await fixture(
+        {
+          type: "object",
+          required: ["ok"],
+          properties: { ok: { const: true } },
+        },
+        { ok: true },
+        {
+          "sibling/deep/missing.bin": new Uint8Array(4096).fill(7),
+          "other/file.txt": text("unreachable"),
+        },
+      );
+      const rootLinks = dagPb.decode(f.blocks.get(f.root.toString())!).Links;
+      const siblingCid = rootLinks.find((l) => l.Name === "sibling")!.Hash;
+      const otherCid = rootLinks.find((l) => l.Name === "other")!.Hash;
+      f.blocks.delete(siblingCid.toString());
+      f.blocks.delete(otherCid.toString());
+      // Full open fails because sibling subtrees are missing
+      await expect(openBundle(f.root, f)).rejects.toMatchObject({
+        code: "CONTENT_UNAVAILABLE",
+      });
+      f.calls.length = 0;
+      const bundle = await openBundle(f.root, { ...f, shallow: true });
+      expect(bundle.schemaKey).toBe(f.schemaCid.toString());
+      expect(bundle.files).toEqual([
+        ".bundle-type.yaml",
+        ".bundle.yaml",
+        "data.json",
+      ]);
+      expect(f.calls).not.toContain(siblingCid.toString());
+      expect(f.calls).not.toContain(otherCid.toString());
+      expect(
+        JSON.parse(
+          new TextDecoder().decode(
+            await read(await bundle.readFile("data.json")),
+          ),
+        ),
+      ).toEqual({
+        ok: true,
+      });
+      await expect(
+        validateContentBundle(
+          f.root,
+          await encodeSchema(
+            definition({
+              type: "object",
+              required: ["ok"],
+              properties: { ok: { const: true } },
+            }),
+          ),
+          {
+            ...f,
+            shallow: true,
+          },
+        ),
+      ).resolves.toHaveProperty("schemaKey", f.schemaCid.toString());
       await expect(
         openBundle(f.root, { resolveCid: null } as unknown as Parameters<
           typeof openBundle

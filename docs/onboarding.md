@@ -478,7 +478,21 @@ existing 4096-Variable lifetime allocation limit still applies:
 generation-specific records consume it even after deletion, especially with
 large membership rotations.
 
-HEAD value is `{root:PUBLICATION_CID}`; new publications contain
+HEAD value is `{root:HEAD_CID}`: for newly created **v7** Swarms, `HEAD_CID`
+points directly to the UnixFS directory root (`dag-pb`, codec `0x70`) with no
+outer DAG-CBOR publication wrapper. That root directory is a valid Content
+Bundle containing `v:7`, canonical `configUrl`, `templatePath`, `registryPath`,
+and `skillPath` (no `names` map); all Names live directly as UnixFS paths under
+the root. Reading, writing, and deleting v7 paths operate in $O(\text{depth})$
+without fetching sibling subtrees, pruning empty parent directories on delete;
+local Store uses direct non-recursive retention for new path directory blocks
+and recursive retention for target content, and Kubo imports a shallow CAR with
+`pin-roots=false` followed by `pin/add?recursive=false` (path directories) and
+`pin/add?recursive=true` (target roots). Existing **v2–v6** Swarms (`dag-cbor`
+HEADs, codec `0x71`) keep their `{v:1,state:STATE_CID}` publication format and
+are never implicitly migrated.
+
+For legacy v2–v6 HEADs, `{root:PUBLICATION_CID}` points to
 `{v:1,state:STATE_CID}` without a previous-publication link. A normal Name,
 template or registry mutation reads the current State and CAS-updates HEAD,
 without fetching superseded publications. Legacy publications with `previous`

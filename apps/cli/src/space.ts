@@ -5,6 +5,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { openBundle, type ContentBundle } from "@ipab/bundle";
+import { isSwarmRootSchema } from "./swarm-meta.js";
 import { HostError, message, object } from "./errors.js";
 import { Ownership } from "./history.js";
 import { randomUUID } from "node:crypto";
@@ -59,12 +60,19 @@ export async function validatedBundle(
   owner: Ownership,
   signal?: AbortSignal,
 ): Promise<ContentBundle> {
-  await owner.retain([root], signal);
-  return openBundle(CID.parse(root), {
+  const cid = CID.parse(root);
+  const shallow = await openBundle(cid, {
     ...(signal ? { signal } : {}),
-    resolveCid: async (cid, options) => {
-      await owner.retain([cid.toV1().toString()], options.signal);
-      return store.block.get(cid.toString(), options);
+    shallow: true,
+    resolveCid: (key, options) => store.block.get(key.toString(), options),
+  });
+  if (isSwarmRootSchema(shallow.schemaKey)) return shallow;
+  await owner.retain([root], signal);
+  return openBundle(cid, {
+    ...(signal ? { signal } : {}),
+    resolveCid: async (key, options) => {
+      await owner.retain([key.toV1().toString()], options.signal);
+      return store.block.get(key.toString(), options);
     },
   });
 }

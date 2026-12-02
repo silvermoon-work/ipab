@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   legacySwarmStateSchema,
   previousSwarmStateSchema,
+  swarmRootSchema,
   swarmStateSchema,
 } from "@ipab/bundle/swarm-state";
 import { valueCid } from "@ipab/bundle/pointer/scope";
@@ -352,6 +353,108 @@ describe(
       } finally {
         vi.unstubAllGlobals();
       }
+    });
+    it("loads v7 UnixFS root snapshots and verifies v7 dag-pb HEADs directly without a DAG-CBOR publication", async () => {
+      const v7Entry = {
+        v: 7 as const,
+        configUrl: snapshot.state.configUrl!,
+        templatePath: "ipab/templates",
+        registryPath: "ipab/registry",
+        skillPath: "ipab/skills",
+      };
+      // Build a minimal valid DAG-PB UnixFS directory with a child bundle at docs/note
+      const encodeVarint = (n: number): number[] => {
+        const out: number[] = [];
+        let v = n;
+        while (v >= 0x80) {
+          out.push((v & 0x7f) | 0x80);
+          v = Math.floor(v / 128);
+        }
+        out.push(v);
+        return out;
+      };
+      const fieldBytes = (field: number, data: Uint8Array) =>
+        Uint8Array.from([
+          ...encodeVarint((field << 3) | 2),
+          ...encodeVarint(data.length),
+          ...data,
+        ]);
+      const dirBlock = async (entries: Array<[string, CID]>) => {
+        const parts: Uint8Array[] = [];
+        for (const [name, hash] of entries) {
+          const link = Uint8Array.from([
+            ...fieldBytes(1, hash.bytes),
+            ...fieldBytes(2, new TextEncoder().encode(name)),
+          ]);
+          parts.push(fieldBytes(2, link));
+        }
+        // UnixFS directory Data = [0x08, 0x01]
+        parts.push(fieldBytes(1, Uint8Array.of(0x08, 0x01)));
+        const bytes = Buffer.concat(parts);
+        const blockCid = CID.createV1(0x70, await sha256.digest(bytes));
+        return { cid: blockCid, bytes: Uint8Array.from(bytes) };
+      };
+      const manifestCid = CID.createV1(
+        0x55,
+        await sha256.digest(new TextEncoder().encode("manifest")),
+      );
+      const leafBundle = await dirBlock([[".bundle.yaml", manifestCid]]);
+      const docsDir = await dirBlock([["note", leafBundle.cid]]);
+      const rootDir = await dirBlock([
+        [".bundle.yaml", manifestCid],
+        ["state.json", manifestCid],
+        ["docs", docsDir.cid],
+      ]);
+      const blocks = new Map<string, Uint8Array>([
+        [rootDir.cid.toString(), rootDir.bytes],
+        [docsDir.cid.toString(), docsDir.bytes],
+        [leafBundle.cid.toString(), leafBundle.bytes],
+      ]);
+      const v7Cid = rootDir.cid.toString();
+      const ctx: ExplorerContext = {
+        inspectBundle: vi.fn((reference: string) =>
+          Promise.resolve({
+            cid: reference,
+            targetCid: reference,
+            title: "Swarm v7",
+            description: "",
+            entry: "state.json",
+            contentType: "application/json",
+            schemaCid: swarmRootSchema.cid.toString(),
+            files: [".bundle.yaml", ".bundle-type.yaml", "state.json"],
+          }),
+        ),
+        readFile: vi.fn(() =>
+          Promise.resolve(new Response(JSON.stringify(v7Entry)).body!),
+        ),
+        readBlock: vi.fn((blockCid: string) => {
+          const b = blocks.get(blockCid);
+          if (!b) return Promise.reject(new Error("missing"));
+          return Promise.resolve(b);
+        }),
+      };
+
+      const loaded = await loadSnapshot(ctx, v7Cid, signal);
+      expect(loaded).toEqual({
+        cid: v7Cid,
+        state: {
+          ...v7Entry,
+          names: { "docs/note": leafBundle.cid.toString() },
+        },
+        canInspect: true,
+        canCheck: true,
+      });
+
+      const current = await checkCurrent(
+        ctx,
+        loaded,
+        signal,
+        service({ head: { root: v7Cid } }),
+      );
+      expect(current).toEqual({
+        stateCid: v7Cid,
+        owner,
+      });
     });
   },
 );

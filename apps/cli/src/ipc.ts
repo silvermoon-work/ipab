@@ -1,6 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { openBundle } from "@ipab/bundle";
+import { isSwarmRootSchema } from "./swarm-meta.js";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
 import { requestFrame, type BundleInspection, type Reply } from "./context.js";
@@ -71,6 +72,7 @@ export class ContextServer {
   private readonly reads = new Map<number, ReadStream>();
   private readonly writes = new Map<number, WriteStream>();
   private readonly tasks = new Set<Promise<void>>();
+  private readonly shallowRoots = new Set<string>();
   private openingReads = 0;
   private sequence = 0;
   private closed = false;
@@ -263,12 +265,23 @@ export class ContextServer {
         signal,
         request.swarm,
       );
-      await this.owner.retain([resolved.targetCid, resolved.cid], signal);
-      const bundle = await openBundle(CID.parse(resolved.cid), {
+      const shallow = await openBundle(CID.parse(resolved.cid), {
         signal,
+        shallow: true,
         resolveCid: (cid, options) =>
           this.store.block.get(cid.toString(), options),
       });
+      let bundle = shallow;
+      if (isSwarmRootSchema(shallow.schemaKey)) {
+        this.shallowRoots.add(resolved.cid);
+      } else {
+        await this.owner.retain([resolved.targetCid, resolved.cid], signal);
+        bundle = await openBundle(CID.parse(resolved.cid), {
+          signal,
+          resolveCid: (cid, options) =>
+            this.store.block.get(cid.toString(), options),
+        });
+      }
       const result: BundleInspection = {
         ...resolved,
         title: bundle.manifest.title,
@@ -292,7 +305,22 @@ export class ContextServer {
       relativePath(data.path);
       this.openingReads++;
       try {
-        await this.owner.retain([root], signal);
+        if (!this.shallowRoots.has(root)) {
+          let isV7Root = false;
+          try {
+            const probe = await openBundle(CID.parse(root), {
+              signal,
+              shallow: true,
+              resolveCid: (cid, options) =>
+                this.store.block.get(cid.toString(), options),
+            });
+            isV7Root = isSwarmRootSchema(probe.schemaKey);
+          } catch {
+            isV7Root = false;
+          }
+          if (isV7Root) this.shallowRoots.add(root);
+          else await this.owner.retain([root], signal);
+        }
         signal.throwIfAborted();
         const directory = await this.store.read(root, { signal });
         signal.throwIfAborted();

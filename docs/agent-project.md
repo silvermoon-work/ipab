@@ -1,5 +1,23 @@
 # Project Guidelines
 
+2026-12-02 State v7 UnixFS 根目录结构（Phase 1）：新建 Swarm 的 HEAD Variable
+`{ root: "<HEAD_CID>" }` 直接指向 IPFS UnixFS 根目录 CID（`dag-pb`，codec
+`0x70`），不再写外层 DAG-CBOR `{ v: 1, state }` publication 块。根目录本身是
+有效 Content Bundle，包含 `.bundle.yaml`、`.bundle-type.yaml`（准确 v7 类型，
+`swarmRootType`/`swarmRootSchema`）及根 entry JSON（`v: 7`、`configUrl`、
+`templatePath`、`registryPath`、`skillPath`，无 `names` 字段），所有用户与系统
+Names 直接作为该 UnixFS 目录树下的真实路径挂载（支持嵌套 Bundle；删除路径自动
+裁剪空父目录但不删除 `/`）。读写通过 CID codec 区分：`dag-pb`（`0x70`）为 v7
+UnixFS 根，`dag-cbor`（`0x71`）保持旧 v2–v6 publication 兼容，不隐式迁移已有
+Swarm 或旧 creation journal。`@ipab/bundle` 提供
+`openBundle(..., { shallow: true })`
+仅验证根 `.bundle.yaml`/type/entry 而不递归拉取兄弟子树；`@ipab/ipfs-store`
+支持直接单块非递归保留/pin（`retainDirect`/`pinDirect`）并受 GC 保护；v7 发布
+仅 O(depth) 更新路径目录块，向 Kubo 以 `pin-roots=false` 导入浅 CAR，再对路径
+目录块调用 `pin/add?recursive=false`、对目标内容调用 `pin/add?recursive=true`。
+v7 搜索在 Phase 1 使用有界尽力遍历（不因 `.bundle.yaml` 停止下降以发现嵌套
+Bundle，跳过不可达子树），保留模块化入口供 Phase 2 Pivot 搜索服务接入。
+
 2026-12-01 Publication 历史解耦：新 Publication 只写 `{v:1,state:CID}`，
 不写 previous；普通 publish、模板和 Registry 写入只提供新 State 及本次操作
 内容，不枚举／保留／提供其他当前 Name 的内容。v5/v6 State 的 CID 字符串

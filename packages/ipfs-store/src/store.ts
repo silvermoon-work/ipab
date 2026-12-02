@@ -234,6 +234,11 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
             retainedBlocks: new Map(),
           });
         },
+        prepareDirect: async (root, signal) => {
+          await this.backend.readBlock(CID.parse(root).toString(), {
+            signal: signal ?? this.signal({}),
+          });
+        },
       });
     }
     return this.retention;
@@ -242,6 +247,10 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     this.signal({}).throwIfAborted();
     this.coordinator().register(owner, roots);
   }
+  registerDirectOwner(owner: string, roots: readonly string[]): void {
+    this.signal({}).throwIfAborted();
+    this.coordinator().registerDirect(owner, roots);
+  }
   async retain(
     owner: string,
     roots: readonly string[],
@@ -249,12 +258,26 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   ): Promise<void> {
     return this.coordinator().retain(owner, roots, this.signal(options));
   }
+  async retainDirect(
+    owner: string,
+    roots: readonly string[],
+    options: IpfsReadOptions = {},
+  ): Promise<void> {
+    return this.coordinator().retainDirect(owner, roots, this.signal(options));
+  }
   async confirmRetained(
     owner: string,
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
     return this.coordinator().confirm(owner, roots, this.signal(options));
+  }
+  async confirmDirectRetained(
+    owner: string,
+    roots: readonly string[],
+    options: IpfsReadOptions = {},
+  ): Promise<void> {
+    return this.coordinator().confirmDirect(owner, roots, this.signal(options));
   }
   async recoverOwner(
     owner: string,
@@ -275,8 +298,25 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   ): Promise<number> {
     return this.coordinator().reconcile(owner, roots, this.signal(options));
   }
+  async reconcileDirect(
+    owner: string,
+    roots: readonly string[] | (() => readonly string[]),
+    options: IpfsReadOptions = {},
+  ): Promise<number> {
+    return this.coordinator().reconcileDirect(
+      owner,
+      roots,
+      this.signal(options),
+    );
+  }
   async pin(root: CID | string, options: IpfsReadOptions = {}): Promise<void> {
     return this.coordinator().pin(root.toString(), this.signal(options));
+  }
+  async pinDirect(
+    root: CID | string,
+    options: IpfsReadOptions = {},
+  ): Promise<void> {
+    return this.coordinator().pinDirect(root.toString(), this.signal(options));
   }
   async unpin(
     root: CID | string,
@@ -284,8 +324,20 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   ): Promise<void> {
     return this.coordinator().unpin(root.toString(), this.signal(options));
   }
+  async unpinDirect(
+    root: CID | string,
+    options: IpfsReadOptions = {},
+  ): Promise<void> {
+    return this.coordinator().unpinDirect(
+      root.toString(),
+      this.signal(options),
+    );
+  }
   pins(): readonly string[] {
     return this.coordinator().pins();
+  }
+  directPins(): readonly string[] {
+    return this.coordinator().directPins();
   }
   private localMaintenance(): SharedContent {
     this.signal({}).throwIfAborted();
@@ -328,9 +380,13 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   async usage(options: IpfsReadOptions = {}): Promise<StoreUsage> {
     const backend = this.localMaintenance();
     const signal = this.signal(options);
-    return this.coordinator().maintain(async ({ pinned }) => {
+    return this.coordinator().maintain(async ({ pinned, directPinned }) => {
       const inventory = await backend.inventory(signal);
       const blocks = await this.localClosure(backend, pinned, signal);
+      for (const key of directPinned) {
+        const bytes = await backend.readLocalBlock(CID.parse(key), signal);
+        blocks.set(key, bytes.byteLength);
+      }
       return {
         cachedBytes: [...inventory.values()].reduce(
           (sum, size) => sum + size,
@@ -343,21 +399,28 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   async gc(options: IpfsReadOptions = {}): Promise<StoreGcResult> {
     const backend = this.localMaintenance();
     const signal = this.signal(options);
-    return this.coordinator().maintain(async ({ roots, staged }) => {
-      const inventory = await backend.inventory(signal);
-      const marked = await this.localClosure(backend, roots, signal);
-      for (const key of staged) marked.set(key, 0);
-      let removedBlocks = 0;
-      let reclaimedBytes = 0;
-      // Complete verification before any deletion. New publications outside this snapshot survive.
-      for (const key of inventory.keys()) {
-        signal.throwIfAborted();
-        if (marked.has(key)) continue;
-        reclaimedBytes += await backend.removeBlock(key, signal);
-        removedBlocks++;
-      }
-      return { removedBlocks, reclaimedBytes };
-    }, signal);
+    return this.coordinator().maintain(
+      async ({ roots, directRoots, staged }) => {
+        const inventory = await backend.inventory(signal);
+        const marked = await this.localClosure(backend, roots, signal);
+        for (const key of directRoots) {
+          const bytes = await backend.readLocalBlock(CID.parse(key), signal);
+          marked.set(key, bytes.byteLength);
+        }
+        for (const key of staged) marked.set(key, 0);
+        let removedBlocks = 0;
+        let reclaimedBytes = 0;
+        // Complete verification before any deletion. New publications outside this snapshot survive.
+        for (const key of inventory.keys()) {
+          signal.throwIfAborted();
+          if (marked.has(key)) continue;
+          reclaimedBytes += await backend.removeBlock(key, signal);
+          removedBlocks++;
+        }
+        return { removedBlocks, reclaimedBytes };
+      },
+      signal,
+    );
   }
   async stageBlock(
     session: string,

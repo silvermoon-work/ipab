@@ -14,8 +14,43 @@ workflow, see [Swarm Explorer requirements and design](swarm-explorer.md).
 
 ## Exact State Bundle type
 
-The root Bundle uses the ordinary manifest, type and JSON entry machinery. Its
-exact type is:
+Newly created Swarms use **v7 UnixFS Root** (`dag-pb`, codec `0x70`): HEAD
+`{ "root": "<HEAD_CID>" }` points **directly** to the UnixFS root directory CID
+with no outer DAG-CBOR publication block. That root directory is itself a valid
+Content Bundle whose entry JSON contains only root configuration (no `names`
+field), while all system and user Names are mounted directly as real UnixFS
+paths under the root (e.g. `ipab/templates/*`, `ipab/skills/ipab`,
+`ipab/registry/<exactTypeCid>`, `docs/design`):
+
+```yaml
+contentType: application/json
+schema:
+  type: object
+  required: [v, configUrl, templatePath, registryPath, skillPath]
+  properties:
+    v: { const: 7 }
+    configUrl: { type: string, minLength: 1 }
+    templatePath: { type: string, minLength: 1, maxLength: 196 }
+    registryPath: { type: string, minLength: 1, maxLength: 196 }
+    skillPath: { type: string, minLength: 1, maxLength: 196 }
+  additionalProperties: false
+```
+
+v7 follows UnixFS filesystem semantics: descending through a file is rejected,
+nested Bundles (directories containing `.bundle.yaml` inside another Bundle) are
+supported, and deleting/unpublishing a path automatically prunes empty
+intermediate parent directories up to (never removing) `/`. Reading/writing a v7
+path is $O(\text{depth})$ and never fetches sibling subtrees; newly created
+directory blocks are retained/pinned non-recursively (`retainDirect` /
+`pin/add?recursive=false`) while target content uses recursive
+retention/pinning. `@ipab/bundle` provides `openBundle(..., { shallow: true })`
+to validate a v7 root's `.bundle.yaml`, type, and entry without traversing
+sibling subtrees, and `@ipab/bundle/swarm-state` exports `swarmRootType`,
+`swarmRootSchema`, and `parseSwarmRootState` alongside the existing v5/v6
+exports.
+
+Existing v6 and v5 Swarms (`dag-cbor` publication -> State Bundle) remain fully
+readable and writable without implicit migration. Their v6 exact type is:
 
 ```yaml
 contentType: application/json

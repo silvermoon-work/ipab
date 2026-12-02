@@ -271,8 +271,8 @@ App／IPC 接口与所有本机内容短名解析移除；builtin: 仍为只读�
 
 2026-11-29 monorepo 结构规则：新建 code workspace 按交付方式选择目录。
 `private: true` 且构建交付 Bundle/CAR、供显式发布到 Swarm 的成员统一放在
-`bundles/<name>`，包括 App 与 Worker。当前为 cf-tools、check-viewer、
-markdown-reader、open-note、variables-worker；构建不自动发布或导入设备 Store。
+`bundles/<name>`，包括 App 与 Worker。当前为 bug-app、cf-tools、check-viewer、
+markdown-reader、office-opener、open-note、variables-worker；构建不自动发布或导入设备 Store。
 可复用库、SDK 与开发工具保留 `packages/<name>`，即使 private 或被 Bundle
 引用也不迁入 bundles；编译出 bundled JS 不等于交付 IPAB Bundle。
 以 npm 包交付的可执行应用放在 `apps/<name>`，当前为 CLI。

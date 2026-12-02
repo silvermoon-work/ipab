@@ -15,6 +15,10 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 > **安全提示：IPAB 不是沙箱。** 应用拥有当前用户的文件系统、网络和环境权限，
 > 只运行你信任的应用。
 
+[Bug desk](bundles/bug-app/README.md) 提供标准 Bug Bundle 类型与可编辑应用：
+复现步骤、预期／实际结果均可携带图片和视频，支持产品、优先级与严重度，
+并提供创建新报告的 Swarm 模板。
+
 ## 安装
 
 ### rc.9 已发布
@@ -583,6 +587,8 @@ ipab --help
   Variable 地址显式检查当前状态。
   快照中的地址不是身份或写权限证明，检查失败不代表已是当前版本。
   具体范围、协议和后续写操作见[需求与设计](docs/swarm-explorer.md)。
+- [Office Opener](bundles/office-opener)：将 Word／Excel／PowerPoint Bundle
+  导出为独立本地副本，用系统默认应用打开；不自动回写或发布编辑结果。
 - [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
   校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；

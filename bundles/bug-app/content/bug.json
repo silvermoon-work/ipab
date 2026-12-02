@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "title": "Example: a draft disappears after switching products",
+  "product": { "name": "Example product", "version": "1.0.0" },
+  "priority": "P2",
+  "severity": "major",
+  "environment": "Illustrative report only. Replace with the affected OS, browser and build.",
+  "reproSteps": [
+    {
+      "text": "Open a new report and enter a title without saving.",
+      "media": []
+    },
+    {
+      "text": "Switch to another product, then return to the report.",
+      "media": []
+    }
+  ],
+  "expected": {
+    "text": "The unsaved draft remains available, or switching asks for confirmation before discarding it.",
+    "media": []
+  },
+  "actual": {
+    "text": "The title is empty on return. Attach a screenshot or screen recording here to show the failure.",
+    "media": []
+  }
+}

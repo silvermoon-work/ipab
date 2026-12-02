@@ -1,0 +1,10 @@
+entry: app.cjs
+resources: []
+build:
+  includeSource: true
+  strategy: ipab-prebuild
+  typecheck:
+    - config: tsconfig.json
+      entry: src/main.ts
+app:
+  name: office-opener

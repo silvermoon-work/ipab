@@ -1049,6 +1049,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         .spyOn(swarmModule, "inspectSwarmStatus")
         .mockResolvedValue({
           ...header,
+          lastWriter: null,
           cache,
           state: contentState,
           networking,
@@ -1092,6 +1093,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           `    ${another}`,
           "  Content CID (HEAD value):",
           `    ${schema}`,
+          "  Last HEAD writer/time: unknown (legacy record or service without update metadata).",
           "  State: unavailable. State not fetched.",
           "",
           "Local networking",
@@ -1126,6 +1128,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         state: contentState,
         root: another,
         valueCid: schema,
+        lastWriter: null,
         properties: { name: "Family\nContent", description: "" },
       });
       header.config.description = "Shared family notes";

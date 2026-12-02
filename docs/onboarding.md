@@ -382,6 +382,32 @@ unwrapped. The client verifies ETag against the canonical value CID and retains
 `{value,cid}` internally for CAS. `If-Match: "VALUE_CID"` is the only write
 precondition. The server computes canonical CIDv1 / DAG-CBOR / SHA-256 itself;
 A→B→A permits a writer holding old A to write C. There is no history revision.
+
+New records also expose `x-ipab-update`, base64url-encoded JSON:
+`{v:1,scopeId,variableId,cid,subject,updatedAt}`. The service records the
+authenticated Ed25519 `subject` and its own UTC ISO timestamp atomically with
+each successful allocation or CAS write, including same-CID writes. Conflicts,
+rejected proofs and failed transactions do not refresh this information;
+idempotent retries replay the original result, and freezing preserves it. The
+SDK verifies the resource/value binding and returns optional `update` alongside
+`value,cid`. Raw response bodies, content ETags, signing tuples, certificates
+and ABA semantics are unchanged. Browsers can read this header through CORS. Old
+clients may ignore it; new clients accept its absence from old services/records
+and report the last writer/time as unknown. Deployment does not backfill
+history: only subsequent successful writes establish provenance.
+
+This is an HTTPS service assertion, not an independently signed offline receipt
+or hardware identity. A copied device key identifies the same authenticated
+subject. `swarm status` displays this public key, service time and the matching
+public Profile name/PeerID without fetching State. Profile names are mutable
+labels, not authenticated hardware names. Acquisition failures include the
+requested block CID and the HEAD publication/value CID actually used, plus a
+last-writer hint when available. Ask the corresponding device/key holder to come
+online, or find another content copy. The last writer is neither proof of
+current possession nor evidence that no other copies exist; bringing it online
+does not guarantee recovery. Cached inspection metadata retains its displayed
+cache freshness and is not evidence that the remote HEAD is still unchanged.
+
 State-changing proofs use `Ed25519 SIGNATURE`, `x-ipab-subject`,
 `x-ipab-timestamp`, `x-ipab-nonce`, `idempotency-key` and optionally
 `x-ipab-certificate` (base64url JSON). Shared signing messages bind protocol,

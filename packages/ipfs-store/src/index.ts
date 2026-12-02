@@ -73,9 +73,10 @@ export class GatewayReadError extends Error {
   constructor(
     readonly attempts: readonly GatewayAttempt[],
     readonly budgetExhausted: boolean,
+    readonly cid?: string,
   ) {
     super(
-      `IPFS Gateway acquisition failed${budgetExhausted ? " (total budget exhausted)" : ""}: ${attempts
+      `IPFS Gateway acquisition failed${cid ? ` for block ${cid}` : ""}${budgetExhausted ? " (total budget exhausted)" : ""}: ${attempts
         .map(({ source, outcome }) => `${source} [${outcome}]`)
         .join("; ")}.`,
     );
@@ -218,6 +219,7 @@ function readClient(plan: ReadPlan): GatewayClient {
         throw new GatewayReadError(
           attempts,
           total.aborted || performance.now() >= deadline,
+          cid,
         );
       },
     },

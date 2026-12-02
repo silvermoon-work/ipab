@@ -74,6 +74,7 @@ describe(
       expect(await w.client.freeze(w.scope.id, created.id, freeze)).toEqual({
         value: created.value,
         cid: created.cid,
+        update: created.update,
       });
       await expect(
         w.client.write(w.scope.id, created.id, {}, created.cid, uniqueId()),

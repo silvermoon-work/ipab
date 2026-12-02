@@ -244,7 +244,13 @@ test(
         },
       };
       const acquired = acquireBlock(source, cid, { timeoutMs: 10 });
-      if (fail) await assert.rejects(acquired, (error) => error === reason);
+      if (fail)
+        await assert.rejects(acquired, (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.equal(error.cause, reason);
+          assert.match(error.message, new RegExp(cid.toString()));
+          return true;
+        });
       else
         assert.deepEqual(
           await acquired,

@@ -69,6 +69,7 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
     expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual({
       value: { root: "A" },
       cid: await valueCid({ root: "A" }),
+      update: w.variable.update,
     });
     expect(await w.reader.send("GET", w.scope.id)).toEqual({
       id: w.scope.id,
@@ -196,6 +197,12 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
       w.variable.cid,
       key,
     );
+    expect(b.update).toMatchObject({
+      subject: w.owner.publicRaw,
+      scopeId: w.scope.id,
+      variableId: w.variable.id,
+      cid: b.cid,
+    });
     expect(
       await w.client.write(
         w.scope.id,
@@ -214,6 +221,7 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
         uniqueId(),
       ),
     ).rejects.toMatchObject({ status: 412, code: "cas_conflict" });
+    expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual(b);
     await expect(
       w.client.write(w.scope.id, w.variable.id, {}, w.variable.cid, key),
     ).rejects.toMatchObject({ status: 409 });
@@ -236,6 +244,125 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
         )
       ).value,
     ).toEqual({ root: "C" });
+  });
+  it("atomically records the authenticated writer and service time, preserving legacy and frozen records", async () => {
+    const w = await scopeWorld();
+    expect(w.variable.update).toMatchObject({
+      v: 1,
+      scopeId: w.scope.id,
+      variableId: w.variable.id,
+      cid: w.variable.cid,
+      subject: w.owner.publicRaw,
+    });
+    const before = Date.now();
+    const spoofingClient = new ScopeClient({
+      service: SERVICE,
+      fetch: (input, init) => {
+        const headers = new Headers(init?.headers);
+        headers.set("x-ipab-update", "client-controlled-metadata");
+        return w.service.fetch(input, { ...init, headers });
+      },
+      signer: {
+        publicKey: w.member.publicRaw,
+        privateKey: w.member.privatePkcs8,
+        certificate: w.certificate,
+      },
+    });
+    const written = await spoofingClient.write(
+      w.scope.id,
+      w.variable.id,
+      { root: "B", subject: w.owner.publicRaw, updatedAt: "fake" },
+      w.variable.cid,
+      uniqueId(),
+    );
+    expect(written.update?.subject).toBe(w.member.publicRaw);
+    expect(Date.parse(written.update!.updatedAt)).toBeGreaterThanOrEqual(
+      before,
+    );
+    expect(Date.parse(written.update!.updatedAt)).toBeLessThanOrEqual(
+      Date.now(),
+    );
+    expect(written.update?.cid).toBe(written.cid);
+    const frozen = await w.client.freeze(w.scope.id, w.variable.id, uniqueId());
+    expect(frozen).toEqual(written);
+    await expect(
+      w.memberClient.write(
+        w.scope.id,
+        w.variable.id,
+        {},
+        frozen.cid,
+        uniqueId(),
+      ),
+    ).rejects.toMatchObject({ status: 423 });
+    expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual(written);
+
+    const storage = w.service.stores.get(`scope:${w.scope.id}`)!;
+    const entry = [...storage.data].find(
+      ([key]) => key.includes(w.variable.id) && key.startsWith("variable:"),
+    )!;
+    const legacy = { ...(entry[1] as Record<string, unknown>) };
+    delete legacy.update;
+    storage.data.set(entry[0], legacy);
+    w.service.restart();
+    expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual({
+      value: written.value,
+      cid: written.cid,
+    });
+  });
+  it("records same-CID successful writes but replays the original service time for retries", async () => {
+    const w = await scopeWorld();
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now + 1000);
+      const key = uniqueId();
+      const written = await w.memberClient.write(
+        w.scope.id,
+        w.variable.id,
+        w.variable.value,
+        w.variable.cid,
+        key,
+      );
+      expect(written.cid).toBe(w.variable.cid);
+      expect(written.update?.subject).toBe(w.member.publicRaw);
+      expect(written.update?.updatedAt).toBe(
+        new Date(now + 1000).toISOString(),
+      );
+      vi.setSystemTime(now + 2000);
+      expect(
+        await w.memberClient.write(
+          w.scope.id,
+          w.variable.id,
+          w.variable.value,
+          w.variable.cid,
+          key,
+        ),
+      ).toEqual(written);
+      expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual(written);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("does not commit writer metadata when the CAS transaction fails", async () => {
+    const w = await scopeWorld();
+    const storage = w.service.stores.get(`scope:${w.scope.id}`)!;
+    storage.failBeforeCommit = true;
+    await expect(
+      w.memberClient.write(
+        w.scope.id,
+        w.variable.id,
+        { root: "B" },
+        w.variable.cid,
+        uniqueId(),
+      ),
+    ).rejects.toThrow();
+    storage.failBeforeCommit = false;
+    w.service.restart();
+    expect(await w.reader.read(w.scope.id, w.variable.id)).toEqual({
+      value: w.variable.value,
+      cid: w.variable.cid,
+      update: w.variable.update,
+    });
   });
   it("requires freeze before delete, freezes Owner too, exposes final reads and never resurrects an ID", async () => {
     const w = await scopeWorld();

@@ -7,8 +7,12 @@ import {
   isCanonicalPublicKey,
   ServiceError,
 } from "./protocol.ts";
-import { fromHex, sha256 } from "./crypto.ts";
-import { RESOURCE_ID_PATTERN } from "@ipab/bundle/pointer/scope";
+import { fromHex, sha256, toBase64Url, utf8 } from "./crypto.ts";
+import {
+  RESOURCE_ID_PATTERN,
+  VARIABLE_UPDATE_HEADER,
+  type VariableUpdate,
+} from "@ipab/bundle/pointer/scope";
 
 export { ScopeObject, ScopeRegistry, PointerObject, RegistryObject };
 export type Env = globalThis.Env;
@@ -125,6 +129,7 @@ export default {
             value: unknown;
             cid: string;
             id?: string;
+            update?: VariableUpdate;
           };
           response =
             request.method === "DELETE"
@@ -134,6 +139,11 @@ export default {
                 })
               : json(stored.value, result.status);
           response.headers.set("etag", `"${stored.cid}"`);
+          if (stored.update && request.method !== "DELETE")
+            response.headers.set(
+              VARIABLE_UPDATE_HEADER,
+              toBase64Url(utf8(JSON.stringify(stored.update))),
+            );
           if (stored.id)
             response.headers.set("location", `/v1/${scopeId}/${stored.id}`);
         } else
@@ -177,7 +187,10 @@ export default {
         "authorization, content-type, if-match, idempotency-key, x-api-key, x-ipab-certificate, x-ipab-subject, x-ipab-timestamp, x-ipab-nonce",
       );
       response.headers.set("vary", "origin");
-      response.headers.set("access-control-expose-headers", "etag, location");
+      response.headers.set(
+        "access-control-expose-headers",
+        `etag, location, ${VARIABLE_UPDATE_HEADER}`,
+      );
     }
     return response;
   },

@@ -173,13 +173,19 @@ type-aware lint、格式、unit/mock 与本地完整断言测试，四项覆盖�
 
 ### 根检查记录
 
-合入 main 后的 34 项构建、45 项类型任务、全仓 type-aware lint
-均通过；本轮新增／修改测试 workspace 的定向检查通过。
-完整 `pnpm check` 仍未通过：上游已有的
-`bundles/silvermoon-project-check/test/handlers.test.ts`
-在本机触发 5 秒超时及临时 Git 目录清理 `EBUSY`，定向重跑也可复现。
-该上游文件没有本分支改动，不为本轮测试 bundle 工作增加 timeout、跳过测试或
-修改无关实现；阶段提交不代表根检查或所有 Docker 验收通过。
+保留其他分支并发合入的 main 变更后，34 项构建、45 项类型任务、全仓
+type-aware lint 均通过。另行串行验证全部 8 个测试 workspace：
+构建、类型及 40 项完整测试通过，逐包四项覆盖率门槛全部通过；
+独立 `pnpm lint-package` 的五个 npm 交付包也全部通过。
+
+完整 `pnpm check` 仍未通过：没有 Docker 并发负载的最终检查在上游已有的
+[Silvermoon commit 测试](../bundles/silvermoon-commit-check/test/handlers.test.ts)
+触发 5 秒超时及临时 Git 目录清理 `EBUSY`；此前
+[Silvermoon project 测试](../bundles/silvermoon-project-check/test/handlers.test.ts)
+也出现同类问题，定向重跑可复现。
+这些上游文件没有本分支改动，不为本轮测试 bundle 工作增加 timeout、跳过测试或
+修改无关实现。未取得阶段提交准确 SHA 的远端 CI 运行证据，
+不以旧 main 的成功 CI 替代；阶段提交不代表根检查或全部 Docker 验收通过。
 
 ## 手工构建与运行
 

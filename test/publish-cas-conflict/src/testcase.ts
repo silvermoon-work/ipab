@@ -143,7 +143,7 @@ export const testcase: TestCase = {
     step(
       "preserve-b-evidence",
       "pivot",
-      `save("race-b.json",read("race.json"));console.log(JSON.stringify({kind:"saved"}));`,
+      `fs.renameSync("/home/lab/race.json","/home/lab/race-b.json");console.log(JSON.stringify({kind:"saved"}));`,
       "Preserve B's evidence before replacing the transferred result.",
     ),
     copy("race-a-to-pivot", "a", "pivot", "race.json"),

@@ -113,7 +113,7 @@ export function evidence(actual) {
         loser = losers[0];
       assert.ok(winner && loser);
       assert.equal(loser.exitCode, 3);
-      assert.match(loser.stderr, /EDIT_CONFLICT/);
+      assert.match(loser.stderr, /Edit conflict for notes\/race/);
       assert.match(loser.stderr, /exact|EXACT_OLD_CID/i);
       const result = /** @type {Result} */ (JSON.parse(winner.stdout));
       assert.equal(cid(result.cid), cid(winner.build.cid));
@@ -137,7 +137,7 @@ export function evidence(actual) {
         /** @type {unknown} */ (e.result)
       );
       assert.equal(command.exitCode, 3);
-      assert.match(command.stderr, /EDIT_CONFLICT/);
+      assert.match(command.stderr, /Edit conflict for notes\/race/);
       assert.equal(cid(e.before.root), cid(e.after.root));
       assert.equal(e.after.root, e.replacement.head.root);
       assert.equal(e.get.targetCid, e.replacement.result.cid);

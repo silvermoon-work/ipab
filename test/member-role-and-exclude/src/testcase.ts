@@ -1,5 +1,5 @@
 import type { TestCase } from "@ipab/testlab/case";
-import { content, copy, ready, step } from "./scenario.js";
+import { content, copy, ready, step, stopDaemon } from "./scenario.js";
 
 const applicant = (client: string, pivot: boolean) => [
   copy(`config-${client}`, "owner", client, "creation.json"),
@@ -38,20 +38,48 @@ export const testcase: TestCase = {
       "owner",
       `
       process.env.IPAB_POINTERS_API_KEY=process.env.TESTLAB_API_KEY;
-      json(["config","set","swarm.pivot","false"]);json(["config","set","swarm.syncInterval","1"]);
+      json(["config","set","swarm.pivot","true"]);json(["config","set","swarm.syncInterval","1"]);
       const result=json(["swarm","create","--name","Roles","--alias","work"]);save("creation.json",result);
       console.log(JSON.stringify({kind:"created",result}));`,
-      "Create a fresh Swarm with no declared Pivot.",
+      "Create a fresh Swarm whose Owner is an authorized, declared Pivot.",
+    ),
+    step(
+      "owner-initial-ready",
+      "owner",
+      ready,
+      "Require the real initial Owner Pivot Receipt RPC and successful sync before onboarding.",
     ),
     ...applicant("writer", false),
+    step(
+      "writer-warm-head",
+      "writer",
+      `
+      const before=status();
+      const result=json(["get","--refresh","ipab://work/","--output","/home/lab/warm-root"]);
+      const rebuilt=json(["bundle","build","/home/lab/warm-root","--output","/home/lab/warm-root.car","--no-import"]);
+      const inspect=json(["bundle","inspect","/home/lab/warm-root"]),state=read("warm-root/"+inspect.manifest.entry);
+      const after=status();save("warm-head.json",{root:result.targetCid});
+      console.log(JSON.stringify({kind:"warm",result,rebuilt,state,configUrl:read("creation.json").configUrl,before,after}));`,
+      "The ordinary writer legitimately fetches the complete exact v7 HEAD over the LAN and rebuilds its CID before Pivot shutdown.",
+    ),
+    step(
+      "owner-disable-pivot",
+      "owner",
+      `
+      const before=status();json(["config","set","swarm.pivot","false"]);
+      ${stopDaemon}
+      const result=json(["swarm","profile","--pivot","false"]),config=await publicConfig(),after=status();
+      console.log(JSON.stringify({kind:"disabled",result,config,before,after,stoppedPid:endpoint.pid,daemonStopped}));`,
+      "Stop only the authenticated owned daemon before the profile command can reactivate it as ordinary; require no authorized Pivots and unchanged HEAD.",
+    ),
     step(
       "no-pivot",
       "writer",
       `
       ${content}
       const before=status();const result=cli(["publish","notes/no-pivot","/home/lab/note.car","--snapshot"],false);const after=status();
-      console.log(JSON.stringify({kind:"denied",reason:"no-pivot",result,before,after}));`,
-      "Ordinary publication explicitly fails without any Pivot and leaves HEAD unchanged.",
+      console.log(JSON.stringify({kind:"denied",reason:"no-pivot",result,before,after,warm:read("warm-head.json")}));`,
+      "The warmed ordinary writer must reach explicit No Pivot nodes rejection, with zero candidates and the exact warmed HEAD unchanged.",
     ),
     step(
       "owner-only-grant",
@@ -65,9 +93,12 @@ export const testcase: TestCase = {
       "owner-pivot",
       "owner",
       `
+      json(["config","set","swarm.pivot","true"]);
+      ${stopDaemon}
       const result=json(["swarm","profile","--pivot","true"]);
+      json(["get","--refresh","ipab://work/","--output","/home/lab/owner-root"]);
       console.log(JSON.stringify({kind:"profile",result}));`,
-      "Owner explicitly opts into Pivot authority (solo self-Pivot is supported).",
+      "Restore Owner Pivot authority and reactivate its own daemon with the new configuration for later publication and exclusion.",
     ),
     step(
       "owner-ready",

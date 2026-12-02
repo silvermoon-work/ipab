@@ -16,23 +16,23 @@
 
 - [x] **基线验证**：[`shell-smoke`](./shell-smoke/README.md)
       — 单节点基础 Shell 状态保持与断言链路（已实现并实测通过）
-- [ ] **第一梯队（核心组网与发布）**
+- [x] **第一梯队（核心组网与发布）**
   - [x] [`swarm-onboarding-publish`](./swarm-onboarding-publish/README.md) —
         19 步真实 Docker 验证及清理通过，覆盖 v7、Receipt、搜索与准确内容获取
-  - [ ] [`pivot-bridge-overlap`](./pivot-bridge-overlap/README.md) —
-        20 步用例与断言已实现，本地检查通过，跨网段完整实测待验收
-  - [ ] [`pivot-search-incremental`](./pivot-search-incremental/README.md)
-        — 用例与断言已实现，本地检查通过，更新后索引 HEAD 的实测仍受阻
+  - [x] [`pivot-bridge-overlap`](./pivot-bridge-overlap/README.md) —
+        20/20 步真实 Docker 验证及清理通过
+  - [x] [`pivot-search-incremental`](./pivot-search-incremental/README.md) —
+        12/12 步真实 Docker 验证及清理通过
 - [ ] **第二梯队（权限、角色与并发）**
-  - [ ] [`member-role-and-exclude`](./member-role-and-exclude/README.md)
-        — 已实现，本地检查通过，串行 Docker 验收中
-  - [ ] [`publish-cas-conflict`](./publish-cas-conflict/README.md)
-        — 已实现，本地检查通过，串行 Docker 验收中
-- [ ] **第三梯队（Daemon 与生态同步）**
-  - [ ] [`daemon-sync-assets`](./daemon-sync-assets/README.md)
-        — 已实现，本地检查通过，等待串行 Docker 验收
-  - [ ] [`bundle-app-roundtrip`](./bundle-app-roundtrip/README.md)
-        — 已实现，本地检查通过，等待串行 Docker 验收
+  - [ ] [`member-role-and-exclude`](./member-role-and-exclude/README.md) —
+        18/23 步通过，发布遇到 fetch failed，排除／轮换尚未验收
+  - [x] [`publish-cas-conflict`](./publish-cas-conflict/README.md) —
+        32/32 步真实 Docker 验证及清理通过
+- [x] **第三梯队（Daemon 与生态同步）**
+  - [x] [`daemon-sync-assets`](./daemon-sync-assets/README.md) —
+        18/18 步通过；member 为独立授权 Pivot，未覆盖普通成员保留语义
+  - [x] [`bundle-app-roundtrip`](./bundle-app-roundtrip/README.md) —
+        18/18 步真实 Docker 验证及清理通过
 
 ## 用例规划
 
@@ -60,7 +60,7 @@
   - 对端通过 `ipab search` / `ipab get`
     获取发布内容，断言路径、内容与 CID 一致。
 
-#### 3. `pivot-bridge-overlap`（已实现，完整实测待验收）
+#### 3. `pivot-bridge-overlap`（实测通过）
 
 - **拓扑**：重叠双网段 `lan-a: [a, pivot]`、`lan-b: [pivot, b]`（`a` 与 `b`
   网络完全隔离）。
@@ -71,7 +71,7 @@
   - 处于隔离网段的 `b` 通过 `pivot` 获取该内容（`ipab get`），并通过远端
     `ipab search` 命中刚发布的路径与标题。
 
-#### 4. `pivot-search-incremental`（已实现，完整实测受阻）
+#### 4. `pivot-search-incremental`（实测通过）
 
 - **拓扑**：单网段 `lan: [pivot, member]`。
 - **验证点**：
@@ -88,17 +88,12 @@
 - `swarm-onboarding-publish`：`onboarding-20261202-2341.json` 的 19 步及清理
   全部通过；9 项本地测试通过，四项覆盖率均为 100%。
 - `pivot-bridge-overlap`：6 项本地测试通过，四项覆盖率均为 100%。
-  最后串行 `report-20261202-2354-serialized.json` 通过 15/20 步及清理，
-  已完成两端加入、发布和 Pivot 索引／pin 命令；随后修正对 Kubo
-  `indirect through <HEAD CID>` 的错误拒绝，并通过真实输出的断言重放。
-  原始报告仍为失败，不以重放替代完整运行；b 侧搜索／准确内容导出及最终
-  隔离检查尚未执行。该轮镜像早于随后合入的 main，不作为新生产源码的实测证据。
+  `report-final-20261203-parent.json` 的 20/20 步与清理通过，
+  包括跨网段远端搜索、准确 CID／字节导出及最终隔离检查。
 - `pivot-search-incremental`：7 项本地测试通过，四项覆盖率均超过 90%。
-  最后一次串行 `report-07.json` 完成加入与初始 HEAD 的真实远端搜索；
-  发布和模板写入成功后，索引 HEAD 在 90 秒轮询内仍未更新，清理通过。
-  随后源码恢复两秒 Pivot 同步周期并重新构建，未再次实跑；无 Pivot
-  阶段的最终实现也尚未实测通过。删除使用现有 `templates remove`
-  验证模板路径删除及空目录裁剪，不宣称覆盖尚无公共命令的任意 Name 删除。
+  `report-final-20261203-parent.json` 的 12/12 步与清理通过，
+  覆盖全部过滤／分页、更新、删除裁剪与无 Pivot 显式失败。
+  删除使用现有 `templates remove`，不宣称覆盖尚无公共命令的任意 Name 删除。
 - 并发实跑曾出现 Worker 连接拒绝及命令超时；后续 Docker 验收应串行运行，
   不把疑似资源竞争当作已确认的生产缺陷，也不通过放宽断言或静默跳过取得通过。
 
@@ -106,7 +101,7 @@
 
 ### 第二梯队：权限、角色与并发
 
-#### 5. `member-role-and-exclude`（已实现，Docker 验收中）
+#### 5. `member-role-and-exclude`（已实现，排除／轮换实测受阻）
 
 - **拓扑**：单网段 `lan: [owner, writer, excluded]`。
 - **验证点**：
@@ -114,7 +109,7 @@
   - `owner` 执行 `swarm exclude` 踢出 `excluded`
     并完成轮换后，被踢出节点无法继续发布或写入 HEAD。
 
-#### 6. `publish-cas-conflict`（已实现，Docker 验收中）
+#### 6. `publish-cas-conflict`（实测通过）
 
 - **拓扑**：单网段 `lan: [pivot, a, b]`。
 - **验证点**：
@@ -125,15 +120,18 @@
 
 ### 第三梯队：Daemon 与生态同步
 
-#### 7. `daemon-sync-assets`（已实现，待 Docker 验收）
+#### 7. `daemon-sync-assets`（双 Pivot 范围实测通过）
 
-- **拓扑**：单网段 `lan: [owner, member]`。
+- **拓扑**：单网段 `lan: [owner, member]`，member 经独立 Pivot Request／Approval
+  授权，避免多成员下 Owner 发布缺少独立 Receipt 签发者。
 - **验证点**：
   - `owner` 发布 Template Bundle、App Bundle（含 `register set`）与 Skill。
   - 验证 `member` 侧 `ipab daemon` 周期同步到本地 Store，且
     `ipab templates render` 等后续流程可用。
+  - 本例不证明普通成员的独立保留语义；Pivot 复制也会保留内容，不能仅凭 GC
+    后可用推导普通成员行为。普通成员场景需要额外独立 Pivot 的后续覆盖。
 
-#### 8. `bundle-app-roundtrip`（已实现，待 Docker 验收）
+#### 8. `bundle-app-roundtrip`（实测通过）
 
 - **拓扑**：单网段 `lan: [owner, consumer]`。
 - **验证点**：
@@ -151,8 +149,27 @@ type-aware lint、格式、unit/mock 与本地完整断言测试，四项覆盖�
 `ipab-testlab:bundles-395ce4a6`，不改动已有 `ipab-testlab:local` 标签；
 镜像 ID 为
 `sha256:868b568bf565acf246eae309bbdfc44c8cfb7e06dd1099069514e392bde59e48`。
-所有 Docker 场景串行执行，每个场景最多两次诊断／修正尝试，保留失败证据，
+首轮 Docker 场景串行执行并限制为两次诊断／修正尝试；明确修正用例缺陷后，
+另行串行复验并单独记录，不把后续复验计入旧轮次或改写原始失败报告。
 不更改生产代码、测试门槛或用静态断言重放冒充真实通过。
+
+- `member-role-and-exclude`：修正冷 HEAD 前置条件、按需重启后的停止证据采样时机，
+  并在两次角色切换时均鉴权停止自有 daemon，使新进程加载相应配置。
+  `report-final-20261203-restored-pivot.json` 通过 18/23 步与清理；
+  无 Pivot 明确拒绝、禁止自行授权、恢复 Pivot 与独立 Pivot 审批／就绪均通过。
+  随后 writer 发布返回 `Error: fetch failed`，不重试可能已提交的写入；
+  余下排除／轮换等四步未执行，不能据此认定生产根因或宣称排除验收通过。
+- `publish-cas-conflict`：`report-03.json` 的 32/32 步与清理通过，
+  包括真实重叠冲突、不可用历史 payload、准确旧值 CAS 与过期 CAS 不改变胜出结果。
+- `daemon-sync-assets`：`report-02.json` 的 18/18 步与清理通过，
+  官方离线 installer、后续同步周期、准确 CID、模板渲染、Skill 字节／ledger
+  以及 hooks 未执行均通过，范围限上述独立授权 member Pivot。
+- `bundle-app-roundtrip`：`report-final-20261203-parent.json`
+  的 18/18 步与清理通过，
+  包括真实 exec、无浏览器 Open、提交结果 CID 与逐条保留历史记录。
+
+镜像固定在准备时的生产源码；以上结果不等同于此后其他分支合入 main 的新生产源码
+或最终提交 CI 的验证。历史失败与修正细节保留在各 workspace README。
 
 ### 根检查记录
 

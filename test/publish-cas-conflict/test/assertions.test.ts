@@ -47,7 +47,7 @@ describe(
         ended: 35,
         exitCode: 3,
         stdout: "",
-        stderr: "EDIT_CONFLICT requires EXACT_OLD_CID",
+        stderr: "Error: Edit conflict for notes/race; requires EXACT_OLD_CID",
         build: { cid: other },
       };
       const race = {
@@ -64,7 +64,7 @@ describe(
       };
       const stale = {
         kind: "stale",
-        result: { exitCode: 3, stderr: "EDIT_CONFLICT" },
+        result: { exitCode: 3, stderr: "Error: Edit conflict for notes/race" },
         before: { root: head },
         after: { root: head },
         get: { cid, targetCid: other },

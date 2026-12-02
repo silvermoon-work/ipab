@@ -7,10 +7,15 @@ independently owned source workspace changes when editing the case.
 
 ## Implemented scope
 
-One isolated LAN contains `owner` (authorized solo Pivot) and ordinary `member`.
-The public Config URL is exchanged by a tiny LAN HTTP server exposing **only**
-that URL. The sole Testlab copy step transfers the signed Request for ordinary
-`swarm approve`; no CAR, payload or CID evidence is copied to the member.
+One isolated LAN contains `owner` and `member`, both authorized Pivots. The
+public Config URL is exchanged by a tiny LAN HTTP server exposing **only** that
+URL. The sole Testlab copy step transfers the signed Request for ordinary
+`swarm approve --pivot`; no CAR, payload or CID evidence is copied to the
+member. This second authority is required: solo-owner direct publication is
+supported only while the Swarm has exactly one member. Once another member
+joins, the owner must obtain a receipt from an independent Pivot. This case
+therefore does not claim acceptance of ordinary non-Pivot member
+synchronization.
 
 After a successful member daemon baseline, the owner publishes self-contained
 standard Template, executable Node App and exact Agent Skill CARs, then
@@ -43,14 +48,35 @@ and synthetic positive/negative trusted assertion tests; shared four 90%
 coverage gates remain enforced. The trusted assertion tests are `release-e2e`
 and are never imported by `test-ci`, build or ordinary root check.
 
-**Real Docker acceptance is pending.** No run or report is claimed yet; the old
-`ipab-testlab:local` image is stale. Use only a newly prepared, explicitly
-authorized image and serialize Docker runs with the other cases.
+**Real Docker acceptance passed: 18/18 steps and scoped cleanup.** Both bounded
+attempts used exactly `ipab-testlab:bundles-395ce4a6` and fresh rebuilt case
+output:
+
+- `.test-work/report-01.json`: 13/18 planned steps passed, then `publish` failed
+  on the first `ipab --json publish ipab/templates/sync-proof ... --snapshot`.
+  Stdout was empty; stderr said
+  `Publication requires an independent Pivot node ... HEAD was not changed`.
+  Periodic custom-asset synchronization, post-GC retention, custom Template
+  rendering and custom Skill verification were unexecuted. Offline
+  official-installer preflight and seed Skill installation had already
+  succeeded. Scoped cleanup passed.
+- `.test-work/report-02.json`: after requesting/approving the independent member
+  Pivot through supported commands, **all 18 steps passed**. The report proves a
+  later changed-HEAD daemon cycle, all three exact CIDs surviving local Store
+  GC, successful Template rendering, exact installed Skill bytes and protected
+  attribution at `/home/lab/.agents/skills/daemon-sync-proof`, with both hook
+  markers absent. Scoped cleanup passed; no planned points remain unexecuted
+  within this explicitly two-Pivot scope.
+
+Reports are local ignored evidence, not committed artifacts. Docker acceptance
+does not replace root checks or final-commit CI. Future runs must remain
+explicitly authorized and serialized; do not reuse the stale
+`ipab-testlab:local` image.
 
 ```powershell
 pnpm exec turbo run build typecheck test-ci --filter=@ipab/test-daemon-sync-assets
 pnpm --filter @ipab/test-daemon-sync-assets test-coverage
-node packages\testlab\dist\bin.js run test\daemon-sync-assets\dist\case --image AUTHORIZED_IMAGE --trust --json --report test\daemon-sync-assets\.test-work\report-01.json
+node packages\testlab\dist\bin.js run test\daemon-sync-assets\dist\case --image ipab-testlab:bundles-395ce4a6 --trust --json --report test\daemon-sync-assets\.test-work\report-NEXT.json
 ```
 
 The runner accepts `dist/case/`, not the transport/viewer CAR. Review trusted

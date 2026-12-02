@@ -86,7 +86,7 @@ tests, not the actual Docker scenario. This manually invoked E2E is outside
 ordinary CI/release gates. Assertions execute trusted host JavaScript only when
 explicitly running the reviewed Bundle with `--trust`; they are not a sandbox.
 
-## Validation evidence (2026-12-02)
+## Validation evidence (2026-12-03)
 
 Using process-local Node 26.14.0 and pnpm 11.28.12: build, typecheck, type-aware
 ESLint, formatting, seven unit/synthetic assertion tests and the CI-safe
@@ -103,15 +103,21 @@ step reached its unchanged 180-second deadline). The final source separates real
 search readiness from publication and records per-command stages so a timeout
 identifies the outstanding operation.
 
-**Not E2E accepted.** The final authorized serialized attempt, `report-07.json`,
-passed all six creation/join/actual remote-search readiness steps, then both
-publication commands exited successfully. Its bounded 90-second updated-HEAD
-poll still saw `bafybeic4aqmaskbee3ouxjewpp7s3sstu3vs5zfidlfvribugjqlulfscq`
-instead of the freshly read
-`bafybeiaqpyexifct3e42brorktxub3rlmiuu2wrciayrf3yuue7b74abli`. Cleanup passed.
-This run still configured a daily Pivot sync interval; the source now restores
-the two-second Pivot refresh used in the earlier run that passed through
-deletion. No further Docker attempt was made after the explicit retry cap.
-Therefore final-source incremental phases and the corrected no-Pivot
-shutdown/failure remain **unverified together**. This evidence does not
-establish a production root cause.
+**Real Docker acceptance passed: 12/12 steps and cleanup**, recorded in
+`.test-work/report-final-20261203-parent.json`. This separate serialized
+verification rebuilt the corrected source and used
+`--image ipab-testlab:bundles-395ce4a6`. All filters, pagination, same-name
+replacement/get, template deletion/pruning and explicit no-Pivot failure passed
+together. It does not claim arbitrary Name deletion or validate later upstream
+production changes.
+
+Historical serialized attempt `report-07.json` passed all six
+creation/join/actual remote-search readiness steps, then both publication
+commands exited successfully. Its bounded 90-second updated-HEAD poll still saw
+`bafybeic4aqmaskbee3ouxjewpp7s3sstu3vs5zfidlfvribugjqlulfscq` instead of the
+freshly read `bafybeiaqpyexifct3e42brorktxub3rlmiuu2wrciayrf3yuue7b74abli`.
+Cleanup passed. This run still configured a daily Pivot sync interval; the
+source now restores the two-second Pivot refresh used in the earlier run that
+passed through deletion. That report remains failed and does not establish a
+production root cause; the later separately authorized acceptance above does not
+rewrite it.

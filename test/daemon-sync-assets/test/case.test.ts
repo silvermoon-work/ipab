@@ -13,6 +13,7 @@ describe("case source contract", { tags: ["unit"] }, () => {
       testcase.steps.filter((step) => "copy" in step).map((step) => step.id),
     ).toEqual(["handoff-request"]);
     expect(readiness(true)).toContain('"pivot"');
+    expect(readiness(false)).toContain('"member"');
     const steps = testcase.steps.map((step) => step.id);
     expect(steps.indexOf("baseline")).toBeLessThan(steps.indexOf("publish"));
     expect(steps.indexOf("publish")).toBeLessThan(

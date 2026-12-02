@@ -139,18 +139,30 @@ describe("trusted roundtrip assertions", { tags: ["release-e2e"] }, () => {
     };
     const history = {
       items: [
-        { ...run, origin: "exec" },
-        { ...run, origin: "open" },
+        { ...run, id: "exec-id", origin: "exec" },
+        { ...run, id: "open-id", origin: "open" },
       ],
     };
-    await expect(a.history(actual(history))).resolves.toBeUndefined();
+    await expect(
+      a.history(actual({ ...history, details: history.items })),
+    ).resolves.toBeUndefined();
     await expect(
       a.history(
         actual({
-          items: [
-            { ...run, origin: "exec" },
-            { ...run, origin: "open", appExitCode: 9 },
+          ...history,
+          details: [
+            { ...run, id: "exec-id", origin: "exec" },
+            { ...run, id: "open-id", origin: "open", appExitCode: 9 },
           ],
+        }),
+      ),
+    ).rejects.toThrow();
+    await expect(a.history(actual(history))).rejects.toThrow();
+    await expect(
+      a.history(
+        actual({
+          ...history,
+          details: [{ ...run, id: "wrong" }, history.items[1]],
         }),
       ),
     ).rejects.toThrow();

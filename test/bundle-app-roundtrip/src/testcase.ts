@@ -84,21 +84,6 @@ export const testcase: TestCase = {
       assert: ["succeeds"],
     },
     step(
-      "approve",
-      "owner",
-      capture("swarm approve /home/lab/request.json --yes", "approval.json"),
-      "Approve the ordinary consumer without Pivot authority.",
-    ),
-    step(
-      "activate",
-      "consumer",
-      capture(
-        "get --refresh ipab://work/ --output /home/lab/root",
-        "root.json",
-      ),
-      "Activate consumer's own managed node through the actual Swarm.",
-    ),
-    step(
       "pivot-ready",
       "owner",
       readiness(true),
@@ -129,6 +114,21 @@ export const testcase: TestCase = {
       "Boundedly wait for the exact final HEAD in Pivot's real index.",
       "pivotReady",
       70_000,
+    ),
+    step(
+      "approve",
+      "owner",
+      capture("swarm approve /home/lab/request.json --yes", "approval.json"),
+      "After solo-owner publication, approve the ordinary consumer without Pivot authority.",
+    ),
+    step(
+      "activate",
+      "consumer",
+      capture(
+        "get --refresh ipab://work/ --output /home/lab/root",
+        "root.json",
+      ),
+      "Activate consumer's own managed node through the actual Swarm.",
     ),
     step(
       "discover",
@@ -163,7 +163,8 @@ export const testcase: TestCase = {
     step(
       "history",
       "consumer",
-      capture("history list", "history.json"),
+      "ipab --json history list > /home/lab/history.json" +
+        ` && ${node(`${read}const history=read("history.json");const details=history.items.map(item=>{const r=require("node:child_process").spawnSync("ipab",["--json","history","show",item.id],{encoding:"utf8",timeout:10000});if(r.error||r.status!==0)throw Error("history show "+item.id+": "+(r.error?.message??r.stderr));return JSON.parse(r.stdout);});console.log(JSON.stringify({...history,details}));`)}`,
       "Both real runs succeed with the exact submitted output root in persistent execution history.",
       "history",
     ),

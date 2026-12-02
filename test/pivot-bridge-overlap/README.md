@@ -48,27 +48,20 @@ newly created resources. This manual case is not an automatic release gate.
 
 ## Validation status (2026-12-03)
 
-Build, typecheck, unit/full tests, coverage (all four metrics 100%), scoped
-ESLint and formatting checks pass. The real Docker case is **not yet accepted**.
-The sole final serialized run,
-`.test-work/report-20261202-2354-serialized.json`, passed the first 15 of 20
-unique steps: topology/isolation, v7 creation, both signed Request/approval/join
-flows, and a's snapshot publish through Pivot. The next step successfully found
-the exact title/path at the current indexed HEAD and obtained Kubo pin evidence,
-but its host assertion incorrectly expected `Type: "indirect"` instead of Kubo's
-actual `Type: "indirect through <current HEAD CID>"`. This was a case assertion
-defect, not a demonstrated production failure.
+Build, typecheck, six unit/full tests, coverage (all four metrics 100%), scoped
+ESLint and formatting checks pass.
 
-The assertion is corrected with focused acceptance/rejection tests: recursive
-pins or indirect pins through the exact current HEAD are accepted; bare
-`indirect`, direct pins and another HEAD are rejected. The corrected assertion
-also passes against the saved real command result without rerunning Docker. The
-original report remains failed; b's remote search, exact-CID/byte export and the
-two post-operation isolation checks were not executed. Cleanup passed. Earlier
-concurrent attempts timed out or failed Worker health; their cause remains
-unproven. No further Docker retry was performed.
+**Real Docker acceptance passed: 20/20 steps and cleanup**, recorded in
+`.test-work/report-final-20261203-parent.json`. This separate serialized
+verification used `--image ipab-testlab:bundles-395ce4a6`, prepared after the
+first upstream merge. It includes b's remote search, exact-CID/byte export and
+both final isolation checks, not just assertion replay.
 
-Runtime scope: the existing `ipab-testlab:local` image predates the parent's
-subsequent origin/main merge (13 upstream commits, including solo self-Pivot and
-CLI changes). This run does **not** validate that merged production code. No
-image was rebuilt or retagged, and no production workaround was made.
+Earlier reports remain unchanged: the 15/20 serialized run found valid Kubo
+`indirect through <current HEAD CID>` evidence but rejected it incorrectly.
+Focused tests now accept recursive pins or an indirect pin through the exact
+current HEAD and reject bare `indirect`, direct pins and another HEAD.
+Concurrent attempts also encountered timeouts/Worker health failures; those
+reports are not successful acceptance evidence. No production workaround,
+timeout increase or replacement of the original `ipab-testlab:local` image was
+used. The tested image does not establish acceptance of later upstream changes.

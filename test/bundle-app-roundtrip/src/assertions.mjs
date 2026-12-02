@@ -110,12 +110,18 @@ export async function history(actual) {
   const value = result(actual);
   assert.ok(Array.isArray(value.items));
   assert.equal(value.items.length, 2);
+  assert.ok(Array.isArray(value.details));
+  assert.equal(value.details.length, 2);
+  assert.deepEqual(
+    value.details.map((item) => object(item).id).sort(),
+    value.items.map((item) => object(item).id).sort(),
+  );
   const expected = await fixtures();
-  assert.deepEqual(value.items.map((item) => object(item).origin).sort(), [
+  assert.deepEqual(value.details.map((item) => object(item).origin).sort(), [
     "exec",
     "open",
   ]);
-  for (const entry of value.items) {
+  for (const entry of value.details) {
     const run = object(entry);
     assert.equal(run.appCid, expected.app.cid);
     assert.equal(run.outputCid, expected.content.cid);

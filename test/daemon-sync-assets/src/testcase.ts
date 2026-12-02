@@ -35,13 +35,13 @@ export const testcase: TestCase = {
       "owner-config",
       "owner",
       'export IPAB_POINTERS_API_KEY="$TESTLAB_API_KEY"\nipab --json config set swarm.pivot true && ipab --json config set swarm.syncInterval 1',
-      "Owner is the authorized solo Pivot with one-second periodic synchronization.",
+      "Owner declares its Pivot role with one-second periodic synchronization.",
     ),
     step(
       "member-config",
       "member",
-      "ipab --json config set swarm.pivot false && ipab --json config set swarm.syncInterval 1",
-      "Member has no Receipt authority; all Skills destinations remain within its isolated HOME.",
+      "ipab --json config set swarm.pivot true && ipab --json config set swarm.syncInterval 1",
+      "Member declares an independent Pivot; all Skills destinations remain within its isolated HOME.",
     ),
     step(
       "installer-preflight",
@@ -80,10 +80,10 @@ export const testcase: TestCase = {
       "request",
       "member",
       capture(
-        "swarm request work --output /home/lab/request.json",
+        "swarm request work --pivot --output /home/lab/request.json",
         "request-result.json",
       ),
-      "Generate a genuine signed ordinary-member Request.",
+      "Generate a genuine signed Pivot-role Request.",
     ),
     {
       id: "handoff-request",
@@ -99,8 +99,11 @@ export const testcase: TestCase = {
     step(
       "approve",
       "owner",
-      capture("swarm approve /home/lab/request.json --yes", "approval.json"),
-      "Approve the ordinary member.",
+      capture(
+        "swarm approve /home/lab/request.json --pivot --yes",
+        "approval.json",
+      ),
+      "Authorize the independent member Pivot needed for owner publication in a two-member Swarm.",
     ),
     step(
       "activate",
@@ -122,9 +125,9 @@ export const testcase: TestCase = {
     step(
       "baseline",
       "member",
-      readiness(false),
+      readiness(true),
       "Capture a successful member cycle BEFORE the owner publishes new assets.",
-      "memberReady",
+      "pivotReady",
       70_000,
     ),
     step(
@@ -146,7 +149,7 @@ export const testcase: TestCase = {
     step(
       "periodic-sync",
       "member",
-      readiness(false, true),
+      readiness(true, true),
       "Without any member get/search/skills sync after publication, require a LATER actual daemon cycle, changed HEAD and successful Template/Registry/Skill sections.",
       "assetsReady",
       70_000,

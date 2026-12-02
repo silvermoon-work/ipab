@@ -11,6 +11,8 @@ describe("case source contract", { tags: ["unit"] }, () => {
     expect(testcase.topology.clients).toEqual(["owner", "writer", "excluded"]);
     const byId = new Map(testcase.steps.map((s) => [s.id, s]));
     for (const id of [
+      "writer-warm-head",
+      "owner-disable-pivot",
       "no-pivot",
       "owner-only-grant",
       "writer-publish",
@@ -19,6 +21,32 @@ describe("case source contract", { tags: ["unit"] }, () => {
     ]) {
       expect(byId.get(id)).toHaveProperty("assert", ["evidence"]);
     }
+    const ids = testcase.steps.map((step) => step.id);
+    const phases = [
+      "owner-initial-ready",
+      "approve-writer",
+      "writer-warm-head",
+      "owner-disable-pivot",
+      "no-pivot",
+      "owner-pivot",
+      "owner-ready",
+      "writer-publish",
+    ];
+    expect(phases.map((id) => ids.indexOf(id))).toEqual(
+      phases.map((id) => ids.indexOf(id)).sort((a, b) => a - b),
+    );
+    const warm = byId.get("writer-warm-head");
+    expect(warm && "run" in warm && warm.run).toContain(
+      '"get","--refresh","ipab://work/"',
+    );
+    const disabled = byId.get("owner-disable-pivot");
+    expect(disabled && "run" in disabled && disabled.run).toContain(
+      "identity.pid,endpoint.pid",
+    );
+    const noPivot = byId.get("no-pivot");
+    expect(noPivot && "run" in noPivot && noPivot.run).toContain(
+      'read("warm-head.json")',
+    );
     const exclude = byId.get("exclude-rotate");
     expect(exclude && "run" in exclude && exclude.run).toContain(
       '"swarm","exclude"',

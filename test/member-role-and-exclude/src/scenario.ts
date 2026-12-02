@@ -15,7 +15,7 @@ const cli=(args,ok=true)=>{
 };
 const json=args=>JSON.parse(cli(args).stdout);
 const status=()=>json(["swarm","status","--refresh"]);
-const publicConfig=async()=>{const r=await fetch(read("creation.json").configUrl,{signal:AbortSignal.timeout(5000)});assert.equal(r.status,200);return (await r.json()).value;};
+const publicConfig=async()=>{const r=await fetch(read("creation.json").configUrl,{signal:AbortSignal.timeout(5000)});assert.equal(r.status,200);const config=await r.json();assert.equal(config.v,3);return config;};
 `;
 export function step(
   id: string,
@@ -59,6 +59,17 @@ fs.writeFileSync("/home/lab/content/.bundle.yaml",JSON.stringify({title:"Role bo
 fs.writeFileSync("/home/lab/content/.bundle-type.yaml",JSON.stringify({contentType:"text/plain"})+"\\n");
 fs.writeFileSync("/home/lab/content/note.txt","member role boundary — exact bytes\\n");
 save("build.json",json(["bundle","build","/home/lab/content","--output","/home/lab/note.car"]));
+`;
+export const stopDaemon = `
+const endpoint=read("state/swarm-daemon/endpoint.json");
+const health=await fetch("http://127.0.0.1:"+endpoint.port+"/health",{headers:{authorization:"Bearer "+endpoint.token},signal:AbortSignal.timeout(2000)});
+assert.equal(health.status,200);const identity=await health.json();
+assert.equal(identity.pid,endpoint.pid);assert.equal(identity.stateDir,"/home/lab/state");
+process.kill(endpoint.pid,"SIGTERM");
+const {setTimeout:delay}=require("node:timers/promises");const deadline=Date.now()+10000;
+while(fs.existsSync("/home/lab/state/swarm-daemon/endpoint.json") && Date.now()<deadline)await delay(100);
+const daemonStopped=!fs.existsSync("/home/lab/state/swarm-daemon/endpoint.json");
+assert.ok(daemonStopped,"authenticated owned daemon did not stop");
 `;
 export const ready = `
 const {setTimeout:delay}=require("node:timers/promises");

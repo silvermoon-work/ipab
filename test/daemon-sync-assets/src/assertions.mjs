@@ -71,7 +71,7 @@ export function memberReady(actual) {
 }
 /** @param {import("@ipab/testlab").CommandResult} actual */
 export function assetsReady(actual) {
-  const sync = ready(actual, false);
+  const sync = ready(actual, true);
   assert.equal(sync.status, "ok");
   for (const [key, count] of [
     ["templates", 5],

@@ -4,9 +4,9 @@ import { createPublicKey, verify } from "node:crypto";
 /**
  * @typedef {{v:number,requestedAt:string,configUrl:string,owner:string,member:string,role:string,signature:string}} Request
  * @typedef {{publicKey:string,role:string}} Member
- * @typedef {{v:number,root:string,epoch:number,headId:string,members:Member[]}} Config
+ * @typedef {{v:number,owner:string,root:string,epoch:number,headId:string,members:Member[],networking:{pivots:unknown[]}}} Config
  * @typedef {{configUrl:string,member:string,file:string,pivot:boolean,cid:string,contentCid:string,targetCid:string,directory:string,completed:boolean,exitCode:number,stderr:string}} Result
- * @typedef {{kind:string,result:Result,request:Request,config:Config,before:Config,after:Config,swarm:{running:boolean,role:string,receiptRpc:{active:boolean},sync:{lastSuccessAt:string}},published:Result,build:Result,head:Config,member:string,reason:"no-pivot"|"owner"|"excluded",rebuilt:Result,content:string}} Evidence
+ * @typedef {{kind:string,result:Result,request:Request,config:Config,before:Config,after:Config,swarm:{running:boolean,role:string,receiptRpc:{active:boolean},sync:{lastSuccessAt:string}},published:Result,build:Result,head:Config,member:string,reason:"no-pivot"|"owner"|"excluded",rebuilt:Result,content:string,state:{v:number,configUrl:string},configUrl:string,warm:{root:string},stoppedPid:number,daemonStopped:boolean}} Evidence
  */
 /** @param {unknown} value */
 function record(value) {
@@ -89,6 +89,27 @@ export function evidence(actual) {
       assert.equal(cid(e.result.cid), e.result.targetCid);
       assert.equal(e.result.directory, "/home/lab/root");
       break;
+    case "warm":
+      assert.equal(cid(e.result.cid), cid(e.before.root));
+      assert.equal(e.result.targetCid, e.before.root);
+      assert.equal(e.rebuilt.cid, e.before.root);
+      assert.equal(e.after.root, e.before.root);
+      assert.equal(e.result.directory, "/home/lab/warm-root");
+      assert.equal(e.state.v, 7);
+      assert.equal(e.state.configUrl, e.configUrl);
+      break;
+    case "disabled":
+      assert.equal(e.result.pivot, false);
+      assert.equal(e.config.v, 3);
+      assert.equal(e.config.members.length, 2);
+      assert.ok(e.config.members.some((m) => m.publicKey === e.config.owner));
+      assert.ok(e.config.members.every((m) => m.role === "ordinary"));
+      assert.equal(e.daemonStopped, true);
+      assert.ok(Number.isSafeInteger(e.stoppedPid) && e.stoppedPid > 0);
+      assert.equal(cid(e.before.root), cid(e.after.root));
+      assert.equal(e.before.headId, e.after.headId);
+      assert.equal(e.before.epoch, e.after.epoch);
+      break;
     case "published":
       assert.equal(e.result.exitCode, 0);
       assert.equal(cid(e.published.cid), cid(e.build.cid));
@@ -108,6 +129,11 @@ export function evidence(actual) {
       assert.notEqual(e.result.exitCode, 0);
       assert.equal(cid(e.before.root), cid(e.after.root));
       assert.ok(["no-pivot", "owner", "excluded"].includes(e.reason));
+      if (e.reason === "no-pivot") {
+        assert.equal(e.before.root, cid(e.warm.root));
+        assert.deepEqual(e.before.networking.pivots, []);
+        assert.deepEqual(e.after.networking.pivots, []);
+      }
       assert.match(
         e.result.stderr,
         {

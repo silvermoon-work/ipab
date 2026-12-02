@@ -39,12 +39,14 @@ describe("role boundary evidence", { tags: ["release-e2e"] }, () => {
       headId: "old",
       members: [{ publicKey: "owner" }, { publicKey: pivot.member }],
       root: cid,
+      networking: { pivots: [] },
     };
     const after = {
       epoch: 2,
       headId: "new",
       members: [{ publicKey: "owner" }],
       root: cid,
+      networking: { pivots: [] },
     };
     const examples = [
       { kind: "created", result: { configUrl } },
@@ -86,6 +88,31 @@ describe("role boundary evidence", { tags: ["release-e2e"] }, () => {
         result: { cid, targetCid: cid, directory: "/home/lab/root" },
       },
       {
+        kind: "warm",
+        result: { cid, targetCid: cid, directory: "/home/lab/warm-root" },
+        rebuilt: { cid },
+        before,
+        after: before,
+        state: { v: 7, configUrl },
+        configUrl,
+      },
+      {
+        kind: "disabled",
+        result: { pivot: false },
+        config: {
+          v: 3,
+          owner: "owner",
+          members: [
+            { publicKey: "owner", role: "ordinary" },
+            { publicKey: ordinary.member, role: "ordinary" },
+          ],
+        },
+        stoppedPid: 123,
+        daemonStopped: true,
+        before,
+        after: before,
+      },
+      {
         kind: "published",
         result: {
           exitCode: 0,
@@ -112,6 +139,7 @@ describe("role boundary evidence", { tags: ["release-e2e"] }, () => {
         result: { exitCode: 1, stderr },
         before,
         after,
+        warm: { root: cid },
       })),
       {
         kind: "download",
@@ -128,6 +156,45 @@ describe("role boundary evidence", { tags: ["release-e2e"] }, () => {
     const invalid = [
       null,
       { kind: "unknown" },
+      {
+        kind: "warm",
+        result: { cid, targetCid: cid, directory: "/home/lab/warm-root" },
+        rebuilt: { cid: other },
+        before,
+        after: before,
+        state: { v: 7, configUrl },
+        configUrl,
+      },
+      {
+        kind: "disabled",
+        result: { pivot: false },
+        config: {
+          v: 3,
+          owner: "owner",
+          members: [
+            { publicKey: "owner", role: "pivot" },
+            { publicKey: ordinary.member, role: "ordinary" },
+          ],
+        },
+        stoppedPid: 123,
+        daemonStopped: true,
+        before,
+        after: before,
+      },
+      ...[
+        {
+          stderr: "Content acquisition timed out for block " + cid,
+          pivots: [],
+        },
+        { stderr: "No Pivot nodes", pivots: [{ publicKey: "still-declared" }] },
+      ].map(({ stderr, pivots }) => ({
+        kind: "denied",
+        reason: "no-pivot",
+        result: { exitCode: 1, stderr },
+        before: { ...before, networking: { pivots } },
+        after,
+        warm: { root: cid },
+      })),
       {
         kind: "request",
         request: { ...ordinary, signature: "forged" },

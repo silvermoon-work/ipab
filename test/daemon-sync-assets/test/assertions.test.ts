@@ -85,9 +85,9 @@ describe("trusted daemon asset assertions", { tags: ["release-e2e"] }, () => {
       a.memberReady(actual(status(true)));
     }).toThrow();
     expect(() => {
-      a.assetsReady(actual(status()));
+      a.assetsReady(actual(status(true)));
     }).not.toThrow();
-    const bad = status();
+    const bad = status(true);
     bad.swarms[0]!.sync = {
       ...sync,
       skills: {
@@ -123,7 +123,7 @@ describe("trusted daemon asset assertions", { tags: ["release-e2e"] }, () => {
       validation: { storage: "verified" },
     });
     const evidence = {
-      sync: status(),
+      sync: status(true),
       head: { root: head },
       template: await inspect(fixture.template.cid, templateType),
       app: await inspect(fixture.app.cid, appSchema),

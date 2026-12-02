@@ -134,7 +134,8 @@ async function inspectRegistryResources(
     await requireAccountOnlyMany([credentials]);
     for (const name of await readdir(credentials)) {
       const file = join(credentials, name);
-      await protectedPath(file);
+      const publicationLock = /^state-pin-[a-f0-9]{64}$/.test(name);
+      await protectedPath(file, publicationLock);
       await requireAccountOnlyMany([file]);
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       const membership = await inspectLocalMembership(
@@ -651,12 +652,11 @@ async function inspect(
       ),
     );
   }
+  let pivotSwarms: { url: string; name: string }[] | undefined;
   try {
-    if (checks[0]?.status === "ok")
-      await inspectRegistryResources(stateDir, account);
+    const urls = new Set<string>(),
+      aliases = new Set<string>();
     if (registry) {
-      const urls = new Set<string>(),
-        aliases = new Set<string>();
       for (const row of registry) {
         if (
           typeof row.cid !== "string" ||
@@ -678,6 +678,15 @@ async function inspect(
         !urls.has(user["swarm.default"])
       )
         throw new Error("Unregistered default.");
+      if (checks[0]?.status === "ok")
+        pivotSwarms = registry.map((row) => ({
+          url: row.cid as string,
+          name: (row.alias ?? row.cid) as string,
+        }));
+    }
+    if (checks[0]?.status === "ok")
+      await inspectRegistryResources(stateDir, account);
+    if (registry) {
       checks.push(
         check(
           "swarm-registry",
@@ -714,19 +723,8 @@ async function inspect(
       ),
     );
   }
-  if (
-    checks.find((item) => item.id === "swarm-registry")?.status === "ok" &&
-    registry
-  )
-    checks.push(
-      ...(await inspectPivotMembers(
-        registry.map((row) => ({
-          url: row.cid as string,
-          name: (row.alias ?? row.cid) as string,
-        })),
-        options,
-      )),
-    );
+  if (pivotSwarms)
+    checks.push(...(await inspectPivotMembers(pivotSwarms, options)));
   if (!release)
     checks.push(
       check(

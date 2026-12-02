@@ -365,6 +365,54 @@ describe("doctor command", { tags: ["mock"] }, () => {
       });
     });
   }
+  it.each([
+    ["publication-directory", "ok"],
+    ["publication-file", "invalid"],
+    ["unknown-directory", "invalid"],
+  ] as const)(
+    "validates %s credential entries while independently checking public Pivot declarations",
+    async (kind, expected) => {
+      await registerPivotFixture();
+      const credentials = join(state, "swarm-credentials");
+      await mkdir(credentials);
+      const name =
+        kind === "unknown-directory"
+          ? "unknown"
+          : `state-pin-${createHash("sha256").update(registryUrl).digest("hex")}`;
+      const path = join(credentials, name);
+      if (kind === "publication-file") await writeFile(path, "preserve");
+      else {
+        await mkdir(path);
+        await writeFile(join(path, "operation.sqlite"), "preserve");
+      }
+      const before = await readdir(root, { recursive: true });
+      const report = await doctorDevice(
+        state,
+        { HOME: home },
+        {
+          ...options(),
+          fetch: publicPivotLookup(false),
+        },
+      );
+      expect(
+        report.checks.find((item) => item.id === "swarm-registry")?.status,
+      ).toBe(expected);
+      expect(
+        report.checks.find((item) => item.id === `swarm-pivots:${registryUrl}`)
+          ?.status,
+      ).toBe("warning");
+      expect(report.ready).toBe(expected === "ok");
+      expect(await readdir(root, { recursive: true })).toEqual(before);
+      expect(
+        await readFile(
+          kind === "publication-file" ? path : join(path, "operation.sqlite"),
+          "utf8",
+        ),
+      ).toBe("preserve");
+      expect(ports.install).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+    },
+  );
   it.each([undefined, false])(
     "warns non-fatally when no approved member declares Pivot mode (%s), without initializing local resources",
     async (pivot) => {

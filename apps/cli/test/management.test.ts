@@ -187,6 +187,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         configUrl: url,
         owner: "owner",
         member: "member",
+        role: "ordinary" as const,
         signature: "signature",
       },
     };

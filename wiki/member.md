@@ -11,11 +11,14 @@
   身份（`PeerID` 由 `publicKey` 确定性推导）、③ 经双有理映射转换为 X25519 用于
   解封 [Approval Variable](./approval-variable.md)
 - 在 [Config Variable](./config-variable.md) 中直接拍平登记 `publicKey`、
-  `profileId` 与 `approvalId`（Owner 为 `approvalId: null`）
+  `role`（`"ordinary" | "pivot"`，由 Owner 权威锚定）、`profileId` 与
+  `approvalId`（Owner 为 `approvalId: null`）
 - 各自的 [**Profile Variable**](./profile-variable.md)（公开资料、候选地址与
   `pivot` 声明），以及非 Owner 成员专属的
-  [**Approval Variable**](./approval-variable.md)（扁平 7 字段 Approval v2 加密
-  信封，隐式绑定精确 Config 上下文与加密的 PSK / 写证书）
+  [**Approval Variable**](./approval-variable.md)（2 字段 `{ v: 2, ciphertext }`
+  双 ECDH 认证加密信封，按 `role` 分别授予 `[profileId]` 或
+  `[headId, profileId]`
+  写证书与 Swarm PSK）
 
 ## 两个正交维度：权限角色 vs. 组网角色
 

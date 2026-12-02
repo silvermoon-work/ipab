@@ -455,25 +455,32 @@ birational Edwards-to-Montgomery conversion (`@noble/curves/ed25519.js`).
 
 Config v3 contains immutable Scope/Owner binding, name/description, current HEAD
 ID, epoch, bootstrap addresses and a flattened public directory
-`members:[{publicKey,profileId,approvalId}]` (`peerId` is omitted on wire and
-deterministically derived from `publicKey`). Owner does not need an approval
-envelope (`approvalId: null`, no empty Variable allocated). Each non-Owner
-member's Approval Variable stores only a flat 7-field Approval v2 envelope
-`{v:2,ephemeral,salt,iv,ciphertext,tag,signature}` (no redundant outer `binding`
-object); both Owner and member independently reconstruct the implicit binding
-`["IPAB-APPROVAL/2", configUrl, owner, member, peerId, profileId, headId, epoch]`
-from the verified Config as HKDF `info`, AES-256-GCM `AAD`, and Owner Ed25519
-signature input. Approval Variables are publicly readable over HTTPS before
-private-network activation and writable only by Owner (member certificates do
-not grant its ID).
+`members:[{publicKey,role,profileId,approvalId}]` (`peerId` is omitted on wire
+and deterministically derived from `publicKey`; `role` is `"ordinary" | "pivot"`
+anchored by Owner). Owner does not need an approval envelope
+(`approvalId: null`, no empty Variable allocated). Each non-Owner member's
+Approval Variable stores only a 2-field dual-ECDH authenticated Approval v2
+envelope `{v:2,ciphertext}` where `ciphertext` is
+`base64url(ephemeral_32B || iv_12B || tag_16B || aes_gcm_ciphertext)`, with
+`IKM = ECDH(ephemeral_priv, member_x25519_pub) || ECDH(owner_x25519_priv, member_x25519_pub)`,
+`salt = ephemeral_pub_32B`, and implicit binding
+`["IPAB-APPROVAL/2", configUrl, owner, member, role, profileId, headId, epoch]`
+used as HKDF `info` and AES-256-GCM `AAD`. Certificate write grants follow
+`role`: `pivot` receives `[headId, profileId]` (can write HEAD directly and
+issue short-lived `ScopeWriteReceipt` tokens), whereas `ordinary` receives only
+`[profileId]` (server cryptographically rejects direct HEAD writes; updating
+HEAD requires a Pivot/Owner-signed `ScopeWriteReceipt` via
+`x-ipab-write-receipt`). Approval Variables are publicly readable over HTTPS
+before private-network activation and writable only by Owner (member
+certificates do not grant its ID).
 
-Membership Request v2 is a 6-field offline-signed JSON document
-`{v:2,requestedAt,configUrl,owner,member,signature}` (max 16 KiB). Generating a
-Request does not initialize a Kubo repo, generate a separate X25519 key, or
-embed a display name (Owner initializes the member's Profile with `name: ""`,
-and the member syncs personal profile data on activation). Legacy Request v1 is
-rejected during approval with migration guidance to regenerate via
-`swarm request`.
+Membership Request v2 is a 7-field offline-signed JSON document
+`{v:2,requestedAt,configUrl,owner,member,role,signature}` (max 16 KiB, default
+`role: "ordinary"`, `--pivot` for `"pivot"`). Generating a Request does not
+initialize a Kubo repo, generate a separate X25519 key, or embed a display name
+(Owner initializes the member's Profile with `name: ""`, and the member syncs
+personal profile data on activation). Legacy Request v1 is rejected during
+approval with migration guidance to regenerate via `swarm request`.
 
 Public Profile remains `{name,description,addresses,updatedAt}` (plus optional
 `pivot` / `publicationPin` / `publicationPins`) with only that member's Profile

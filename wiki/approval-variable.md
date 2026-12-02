@@ -15,43 +15,52 @@
 
 ## 存储内容（Approval v2）
 
-每条 Approval Variable 直接存储单名非 Owner 成员的扁平 7 字段加密授权信封（约
-0.7 KiB），不再在外层重复序列化 `binding`、成员身份或资源 ID：
+每条 Approval Variable 仅包含 **2 个字段**（`v` 与 `ciphertext`，约 0.5
+KiB），采用
+**双 ECDH 发送方认证加密 + 二进制打包**，彻底省略外层 `binding`、`signature`、
+`salt`、`ephemeral`、`iv` 与 `tag` 字段：
 
 ```json
 {
   "v": 2,
-  "ephemeral": "<Owner ephemeral X25519 publicKey (32B base64url)>",
-  "salt": "<32B random salt (base64url)>",
-  "iv": "<12B random IV (base64url)>",
-  "ciphertext": "<AES-256-GCM ciphertext (base64url)>",
-  "tag": "<16B GCM auth tag (base64url)>",
-  "signature": "<Owner Ed25519 signature (base64url)>"
+  "ciphertext": "<base64url(ephemeral_32B || iv_12B || tag_16B || aes_gcm_ciphertext)>"
 }
 ```
 
-核心结构与密码学绑定说明：
+密码学规范与隐式绑定说明：
 
-- **Ed25519 一钥三用（无独立 `encryptionKey`）**：
+- **双 ECDH 密钥材料（前向安全 + Zero-Trust Owner 来源认证）**：
   - 借助 Ed25519 ↔ X25519 双有理映射（`@noble/curves/ed25519.js` 的
-    `ed25519.utils.toMontgomery` / `ed25519.utils.toMontgomerySecret`），Owner
-    直接使用成员在 Config 中登记的账号 Ed25519 公钥转换为 X25519 公钥执行
-    ECDH；成员直接使用本机账号 Ed25519 私钥转换为 X25519 私钥解封。
-  - 成员本机不再需要为每个 Swarm 单独生成或保存 X25519 私钥。
+    `ed25519.utils.toMontgomery` / `ed25519.utils.toMontgomerySecret`），将
+    Owner 与 Member 的账号 Ed25519 密钥转换为 X25519；成员本机不再需要额外保存
+    每 Swarm 独立的 X25519 私钥。
+  - 每次签发生成一对全新的临时 X25519 密钥对（`ephemeral`，32 字节原始公钥）。
+  - 加密侧计算
+    `IKM = ECDH(ephemeral_priv, member_x25519_pub) || ECDH(owner_x25519_priv, member_x25519_pub)`；
+    解密侧等价计算
+    `IKM = ECDH(member_x25519_priv, ephemeral_pub) || ECDH(member_x25519_priv, owner_x25519_pub)`。
+  - 非 Owner 攻击者无法持有 `owner_x25519_priv`，因此无法伪造能通过 AEAD 认证的
+    密文，省去外层 `signature` 与独立 `salt`。
 - **隐式上下文绑定（Implicit Binding）**：
-  - 加解密与验签时，Owner 与成员双方均基于已验证的 Config 独立构造完全一致的隐
-    式绑定元组：
+  - 加解密双方基于已验证的 [Config Variable](./config-variable.md) 独立构造隐
+    式绑定上下文：
     ```json
-    ["IPAB-APPROVAL/2", configUrl, owner, member, peerId, profileId, headId, epoch]
+    ["IPAB-APPROVAL/2", configUrl, owner, member, role, profileId, headId, epoch]
     ```
-    其中 `peerId` 由 `member` 公钥确定性推导。
-  - 该绑定同时作为 **HKDF-SHA-256 `info`**、**AES-256-GCM `AAD`** 与 **Owner
-    Ed25519 `signature`** 的认证输入（签名同时覆盖 `ephemeral`、`salt`、`iv`、
-    `ciphertext`、`tag`），严防跨 Swarm、跨成员、跨 Profile 或跨代际重放与篡改。
-- **加密方案**：临时 X25519 密钥（`ephemeral`）+ HKDF-SHA-256（随机 32 字节
-  `salt`）+ AES-256-GCM（随机 12 字节 `iv`）。
-- **密文明文内容**：仅包含两项——该成员的 **Owner 证书**（授权写当前 `headId`
-  与自身 `profileId`）以及当前 `epoch` 的 **Swarm PSK**。
+  - `key = HKDF-SHA-256(ikm, salt = ephemeral_pub_32B, info = Buffer.from(context), length = 32)`。
+  - `AES-256-GCM(key, iv_12B, plaintext = JSON.stringify({ certificate, swarmKey }), aad = Buffer.from(context))`。
+  - 任何跨 Swarm、跨 `role`、跨 `profileId`、跨 `headId`、跨 `epoch`
+    的重放或篡改
+    均会被 AEAD 认证直接拒绝。
+- **二进制打包**：`Buffer.concat([ephemeral_pub_32B, iv_12B, auth_tag_16B, encrypted_bytes])`
+  经 `base64url` 编码写入 `ciphertext`。
+- **密文明文内容（按 `role` 严格签发）**：
+  - `swarmKey`：当前 `epoch` 的 Swarm PSK。
+  - `certificate`：Owner 签发的精确 ID 写证书，严格按成员 `role` 收敛权限：
+    - `role: "pivot"`：`write: [headId, profileId]`（可直接写 HEAD 并签发
+      `ScopeWriteReceipt`）。
+    - `role: "ordinary"`：**仅 `write: [profileId]`（不含 `headId`）**，服务端密
+      码学禁止直写 HEAD。
 
 ## 鉴权与写入规则
 

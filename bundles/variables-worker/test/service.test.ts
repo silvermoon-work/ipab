@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ScopeClient,
   ScopeApiError,
+  issueScopeCertificate,
+  issueScopeWriteReceipt,
   uniqueId,
   uniqueResourceId,
   valueCid,
@@ -363,6 +365,150 @@ describe("Scope / Variable service", { tags: ["mock"] }, () => {
       cid: w.variable.cid,
       update: w.variable.update,
     });
+  });
+  it("blocks Ordinary members from direct HEAD writes and authorizes exact valueCid writes via Pivot ScopeWriteReceipt", async () => {
+    const w = await scopeWorld();
+    const headId = w.variable.id;
+    const ordinary = await generateKeyPair();
+    const ordinaryProfile = await w.client.create(
+      w.scope.id,
+      { name: "Ordinary" },
+      uniqueId(),
+    );
+    const ordinaryCert = await issueScopeCertificate(
+      {
+        v: 1,
+        service: SERVICE,
+        scopeId: w.scope.id,
+        subject: ordinary.publicRaw,
+        write: [ordinaryProfile.id],
+      },
+      w.owner.privateKey,
+    );
+    const ordinaryClient = new ScopeClient({
+      service: SERVICE,
+      fetch: w.service.fetch,
+      signer: {
+        publicKey: ordinary.publicRaw,
+        privateKey: ordinary.privatePkcs8,
+        certificate: ordinaryCert,
+      },
+    });
+    // Ordinary can write its own Profile directly.
+    await ordinaryClient.write(
+      w.scope.id,
+      ordinaryProfile.id,
+      { name: "Ordinary Updated" },
+      ordinaryProfile.cid,
+      uniqueId(),
+    );
+    // Ordinary CANNOT write HEAD directly without a ScopeWriteReceipt.
+    await expect(
+      ordinaryClient.write(
+        w.scope.id,
+        headId,
+        { root: "B" },
+        w.variable.cid,
+        uniqueId(),
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "cert_invalid" });
+
+    // Pivot (w.member with certificate granting headId) issues a ScopeWriteReceipt for exact value { root: "B" }.
+    const nextValue = { root: "B" };
+    const nextValueCid = await valueCid(nextValue);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const pivotReceipt = await issueScopeWriteReceipt(
+      {
+        v: 1,
+        service: SERVICE,
+        scopeId: w.scope.id,
+        variableId: headId,
+        subject: ordinary.publicRaw,
+        valueCid: nextValueCid,
+        issuer: w.member.publicRaw,
+        issuedAt: nowSec,
+        expiresAt: nowSec + 120,
+      },
+      w.member.privateKey,
+      w.certificate,
+    );
+    // Receipt for { root: "B" } cannot be used to write { root: "C" }.
+    await expect(
+      ordinaryClient.write(
+        w.scope.id,
+        headId,
+        { root: "C" },
+        w.variable.cid,
+        uniqueId(),
+        { receipt: pivotReceipt },
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "receipt_invalid" });
+
+    // Expired receipt is rejected.
+    const expiredReceipt = await issueScopeWriteReceipt(
+      {
+        v: 1,
+        service: SERVICE,
+        scopeId: w.scope.id,
+        variableId: headId,
+        subject: ordinary.publicRaw,
+        valueCid: nextValueCid,
+        issuer: w.member.publicRaw,
+        issuedAt: nowSec - 120,
+        expiresAt: nowSec - 1,
+      },
+      w.member.privateKey,
+      w.certificate,
+    );
+    await expect(
+      ordinaryClient.write(
+        w.scope.id,
+        headId,
+        nextValue,
+        w.variable.cid,
+        uniqueId(),
+        { receipt: expiredReceipt },
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "receipt_invalid" });
+
+    // Receipt signed by an Ordinary member (cert lacks headId) is rejected.
+    const selfIssuedReceipt = await issueScopeWriteReceipt(
+      {
+        v: 1,
+        service: SERVICE,
+        scopeId: w.scope.id,
+        variableId: headId,
+        subject: ordinary.publicRaw,
+        valueCid: nextValueCid,
+        issuer: ordinary.publicRaw,
+        issuedAt: nowSec,
+        expiresAt: nowSec + 120,
+      },
+      ordinary.privateKey,
+      ordinaryCert,
+    );
+    await expect(
+      ordinaryClient.write(
+        w.scope.id,
+        headId,
+        nextValue,
+        w.variable.cid,
+        uniqueId(),
+        { receipt: selfIssuedReceipt },
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "cert_invalid" });
+
+    // Valid Pivot receipt succeeds and records Ordinary member as the authenticated writer!
+    const updated = await ordinaryClient.write(
+      w.scope.id,
+      headId,
+      nextValue,
+      w.variable.cid,
+      uniqueId(),
+      { receipt: pivotReceipt },
+    );
+    expect(updated.value).toEqual(nextValue);
+    expect(updated.update?.subject).toBe(ordinary.publicRaw);
   });
   it("requires freeze before delete, freezes Owner too, exposes final reads and never resurrects an ID", async () => {
     const w = await scopeWorld();

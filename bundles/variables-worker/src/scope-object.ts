@@ -2,10 +2,13 @@ import { DurableObject } from "cloudflare:workers";
 import {
   boundedText,
   decodeScopeCertificate,
+  decodeScopeWriteReceipt,
   scopeSigningMessage,
   uniqueResourceId,
   valueCid,
   verifyScopeCertificate,
+  verifyScopeWriteReceipt,
+  WRITE_RECEIPT_HEADER,
   type Json,
   type ScopeProof,
   type Variable,
@@ -31,6 +34,8 @@ export interface ScopeWire {
 export async function scopeWire(request: Request): Promise<ScopeWire> {
   if ((request.headers.get("x-ipab-certificate")?.length ?? 0) > 8192)
     throw new ServiceError(413, "too_large", "certificate too large");
+  if ((request.headers.get(WRITE_RECEIPT_HEADER)?.length ?? 0) > 8192)
+    throw new ServiceError(413, "too_large", "write receipt too large");
   if (new URL(request.url).search)
     throw new ServiceError(400, "bad_request", "no query parameters");
   let size = 0;
@@ -92,18 +97,54 @@ export async function scopeAuthenticate(
         "owner_required",
         "only owner can manage resources",
       );
-    try {
-      await verifyScopeCertificate(
-        decodeScopeCertificate(h["x-ipab-certificate"] ?? ""),
+    let certAuthorized = false;
+    if (h["x-ipab-certificate"]) {
+      try {
+        await verifyScopeCertificate(
+          decodeScopeCertificate(h["x-ipab-certificate"]),
+          owner,
+          service,
+          scopeId,
+          variableId,
+          subject,
+        );
+        certAuthorized = true;
+      } catch (cause) {
+        if (!h[WRITE_RECEIPT_HEADER]) {
+          if (cause instanceof ServiceError) throw cause;
+          throw new ServiceError(403, "cert_invalid", "invalid certificate");
+        }
+      }
+    }
+    if (!certAuthorized) {
+      if (!h[WRITE_RECEIPT_HEADER])
+        throw new ServiceError(403, "cert_invalid", "invalid certificate");
+      let expectedValueCid: string;
+      try {
+        const parsed: unknown = JSON.parse(wire.body);
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed) ||
+          !("value" in parsed)
+        )
+          throw new ServiceError(400, "invalid_value", "missing value");
+        expectedValueCid = await valueCid(
+          (parsed as Record<string, unknown>).value,
+        );
+      } catch (cause) {
+        if (cause instanceof ServiceError) throw cause;
+        throw new ServiceError(400, "invalid_value", "invalid JSON value");
+      }
+      await verifyScopeWriteReceipt(
+        decodeScopeWriteReceipt(h[WRITE_RECEIPT_HEADER]),
         owner,
         service,
         scopeId,
         variableId,
         subject,
+        expectedValueCid,
       );
-    } catch (cause) {
-      if (cause instanceof ServiceError) throw cause;
-      throw new ServiceError(403, "cert_invalid", "invalid certificate");
     }
   }
   const proof: ScopeProof = {

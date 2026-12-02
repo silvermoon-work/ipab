@@ -193,6 +193,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       configUrl: `https://service.example/v1/${"a".repeat(16)}/${"b".repeat(16)}`,
       owner: owner.publicRaw,
       member: member.publicRaw,
+      role: "ordinary" as const,
     };
     const signature = await signEd25519(
       member.privateKey,
@@ -207,6 +208,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       const summary = await membershipRequestSummary(
         await verifiedRequest(path),
       );
+      expect(summary).toContain("Role: ordinary");
       expect(summary).toContain(member.publicRaw);
       expect(summary).toContain(peerId(member.publicRaw));
       expect(summary).toContain(body.requestedAt);

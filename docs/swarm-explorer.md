@@ -38,12 +38,12 @@ Swarm Explorer 是用于浏览 Swarm State Bundle 的普通 IPAB Web App。
 
 现有系统有四类 Variable；这些是用途名称，不是服务端资源 ID 的字面名称。
 
-| 用途     | 现有字段                 | 内容与作用                                                                                                                              |
-| -------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| Config   | `configId` / `configUrl` | Swarm 全局配置，包括 Owner、当前 `headId`、epoch 与拍平的成员目录（`publicKey`/`profileId`/`approvalId`，`peerId` 由 `publicKey` 推导） |
-| HEAD     | `headId`                 | `{ "root": "PUBLICATION_CID" }`                                                                                                         |
-| Approval | `approvalId`             | 单名非 Owner 成员的扁平 7 字段加密授权信封（Approval v2；Owner 无此 Variable，`approvalId: null`）                                      |
-| Profile  | `profileId`              | 成员公开资料和网络地址                                                                                                                  |
+| 用途     | 现有字段                 | 内容与作用                                                                                                                                     |
+| -------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Config   | `configId` / `configUrl` | Swarm 全局配置，包括 Owner、当前 `headId`、epoch 与拍平的成员目录（`publicKey`/`role`/`profileId`/`approvalId`，`peerId` 由 `publicKey` 推导） |
+| HEAD     | `headId`                 | `{ "root": "PUBLICATION_CID" }`                                                                                                                |
+| Approval | `approvalId`             | 单名非 Owner 成员的 2 字段 `{ v: 2, ciphertext }` 双 ECDH 认证加密授权信封（Owner 无此 Variable，`approvalId: null`）                          |
+| Profile  | `profileId`              | 成员公开资料和网络地址                                                                                                                         |
 
 Scope 持有不可变 Owner 信任根，不属于上述 Variable。N 个成员（包含 Owner）的正常
 Swarm 有 `2N + 1` 个存活 Variable（1 Config + 1 HEAD + `N` Profile + `N - 1`

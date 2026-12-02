@@ -1,4 +1,8 @@
 import { CID } from "multiformats/cid";
+import {
+  parseScopeWriteReceipt,
+  type ScopeWriteReceipt,
+} from "@ipab/bundle/pointer/scope";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { provideContent } from "./content-provider.js";
 import { HostError, object } from "./errors.js";
@@ -7,8 +11,11 @@ import type { KuboNode } from "./kubo.js";
 export interface PublicationPin {
   root: string;
   epoch: number;
+  receipt?: ScopeWriteReceipt;
 }
-export interface PublicationPinRequest extends PublicationPin {
+export interface PublicationPinRequest {
+  root: string;
+  epoch: number;
   addresses: string[];
 }
 export interface PublicationPins {
@@ -16,7 +23,7 @@ export interface PublicationPins {
   publicationPins?: Record<string, PublicationPin>;
 }
 
-function pin(value: unknown): PublicationPin {
+function pin(value: unknown, allowReceipt = false): PublicationPin {
   const data = object(value, "publication pin");
   if (
     typeof data.root !== "string" ||
@@ -26,7 +33,15 @@ function pin(value: unknown): PublicationPin {
     data.epoch < 1
   )
     throw new HostError("Invalid publication pin.");
-  return { root: data.root, epoch: data.epoch };
+  const receipt =
+    allowReceipt && data.receipt !== undefined
+      ? parseScopeWriteReceipt(data.receipt)
+      : undefined;
+  return {
+    root: data.root,
+    epoch: data.epoch,
+    ...(receipt ? { receipt } : {}),
+  };
 }
 
 export function parsePublicationPins(
@@ -42,7 +57,10 @@ export function parsePublicationPins(
       !request.addresses.every((address) => typeof address === "string")
     )
       throw new HostError("Invalid publication pin request.");
-    result.publicationPin = { ...pin(request), addresses: request.addresses };
+    result.publicationPin = {
+      ...pin(request),
+      addresses: request.addresses,
+    };
   }
   if (value.publicationPins !== undefined) {
     const pins = object(value.publicationPins, "publication pin confirmations");
@@ -53,9 +71,10 @@ export function parsePublicationPins(
         if (!/^[A-Za-z0-9_-]{43}$/.test(key))
           throw new HostError("Invalid publication pin member.");
         const data = object(value, "publication pin confirmation");
-        if (Object.keys(data).sort().join() !== "epoch,root")
+        const keys = Object.keys(data).sort().join();
+        if (keys !== "epoch,root" && keys !== "epoch,receipt,root")
           throw new HostError("Invalid publication pin confirmation.");
-        return [key, pin(data)];
+        return [key, pin(data, true)];
       }),
     );
   }

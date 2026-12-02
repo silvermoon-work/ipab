@@ -203,10 +203,13 @@ Current-source protocol updates keep Variable JSON bodies raw and use
 content-CID ETags for CAS. Each member reuses a single account Ed25519 key for
 signing, managed Kubo node identity (deterministic `PeerID`), and X25519
 Approval key agreement. Config v3 supports 256 members through flattened public
-member entries (`publicKey`, `profileId`, `approvalId`) and Owner-only flat
-7-field Approval v2 Variables (`2N + 1` live Variables, with Owner
-`approvalId: null`); Request v2 is a 6-field offline-signed JSON document;
-member-writable Profiles remain separate and readable without fetching any
+member entries (`publicKey`, `role`, `profileId`, `approvalId`) and Owner-only
+2-field `{v:2,ciphertext}` dual-ECDH Approval v2 Variables (`2N + 1` live
+Variables, with Owner `approvalId: null`); Request v2 is a 7-field offline-
+signed JSON document (including `role: "ordinary" | "pivot"`); Pivot
+certificates grant `[headId, profileId]` while Ordinary certificates grant only
+`[profileId]` (requiring a Pivot/Owner `ScopeWriteReceipt` for HEAD writes).
+Member-writable Profiles remain separate and readable without fetching any
 Approval Variable. Existing Config v2/v1 and inline/linked State remain
 readable. See [the protocol](../../docs/onboarding.md).
 

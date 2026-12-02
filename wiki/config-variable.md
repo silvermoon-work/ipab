@@ -28,11 +28,13 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
   "members": [
     {
       "publicKey": "<Owner Ed25519 publicKey>",
+      "role": "pivot",
       "profileId": "a1b2c3d4e5f60718",
       "approvalId": null
     },
     {
       "publicKey": "<Member Ed25519 publicKey>",
+      "role": "ordinary",
       "profileId": "1122334455667788",
       "approvalId": "99aabbccddeeff00"
     }
@@ -51,13 +53,15 @@ DAG-CBOR 内容 CID，整体不超过 64 KiB。
 - `headId`：当前活跃的 [HEAD Variable](./head-variable.md) 的 16 位十六进制 ID。
 - `epoch`：私网代际编号，每次移除成员并轮换 PSK / HEAD 时递增。
 - `bootstrap`：可选引导地址列表（上限 64 条）。
-- `members`：拍平后的公开成员目录（上限 256 名成员，含 Owner），每条记录仅保存
-  `publicKey`、`profileId` 与 `approvalId`（Owner 为 `null`，非 Owner 成员指向
-  其 [Approval Variable](./approval-variable.md) 的 16 位十六进制 ID）。由于
-  托管 Kubo 节点直接复用账号 Ed25519 密钥，成员 `peerId` 由 `publicKey` 确定性
-  推导，无需在 Config 中重复存储。在 256 成员极限场景（256 汉字名 + 2048 汉字
-  描述 + 64 条 bootstrap）下仍远低于 64 KiB 上限，且读取其他成员 Profile 与校
-  验地址末尾 PeerID 时 **0 次读取**其他成员的 Approval Variable。
+- `members`：拍平后的公开成员目录（上限 256 名成员，含 Owner），每条记录保存
+  `publicKey`、`role`（`"ordinary" | "pivot"`，由 Owner 权威锚定）、`profileId`
+  与 `approvalId`（Owner 为 `null`，非 Owner 成员指向其
+  [Approval Variable](./approval-variable.md) 的 16 位十六进制 ID）。由于托管
+  Kubo 节点直接复用账号 Ed25519 密钥，成员 `peerId` 由 `publicKey` 确定性推导，
+  无需在 Config 中重复存储。客户端与 daemon 发现 Pivot、校验 `ScopeWriteReceipt`
+  签发资格时均以 Config 中的 `role === "pivot"` 为权威依据。在 256 成员极限场景
+  下仍远低于 64 KiB 上限，且读取其他成员 Profile 与校验地址末尾 PeerID 时 **0
+  次读取**其他成员的 Approval Variable。
 
 > 创建阶段说明：新建 Swarm 时会先分配一个类型为 `ipab-config-reservation` 的占
 > 位 Variable 以锁定 `configUrl`；待初始 State 种子、HEAD 与成员记录全部就绪后，

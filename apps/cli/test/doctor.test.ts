@@ -354,11 +354,13 @@ describe("doctor command", { tags: ["mock"] }, () => {
             : [
                 {
                   publicKey: "owner",
+                  role: pivot === true ? "pivot" : "ordinary",
                   profileId,
                   approvalId: null,
                 },
                 {
                   publicKey: "member",
+                  role: "ordinary",
                   profileId: otherProfileId,
                   approvalId,
                 },

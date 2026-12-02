@@ -165,10 +165,10 @@ describe("approval envelope failure boundaries", { tags: ["unit"] }, () => {
 });
 
 describe(
-  "approval v2 envelope with Ed25519-to-X25519 and implicit binding",
+  "approval v2 envelope with dual-ECDH sender authentication and implicit binding",
   { tags: ["unit"] },
   () => {
-    async function v2Fixture() {
+    async function v2Fixture(role: "ordinary" | "pivot" = "ordinary") {
       const owner = await generateKeyPair();
       const member = await generateKeyPair();
       const scopeId = uniqueResourceId();
@@ -176,7 +176,7 @@ describe(
         configUrl: `https://scope.example/v1/${scopeId}/${uniqueResourceId()}`,
         owner: owner.publicRaw,
         member: member.publicRaw,
-        peerId: "12D3KooWderivedpeerid0000000000000000000000000000000",
+        role,
         profileId: uniqueResourceId(),
         headId: uniqueResourceId(),
         epoch: 1,
@@ -187,7 +187,10 @@ describe(
           service: "https://scope.example",
           scopeId,
           subject: member.publicRaw,
-          write: [context.headId, context.profileId],
+          write:
+            role === "pivot"
+              ? [context.headId, context.profileId]
+              : [context.profileId],
         },
         owner.privateKey,
       );
@@ -200,7 +203,7 @@ describe(
         publicKey: member.publicRaw,
         privateKey: member.privatePkcs8,
       };
-      const envelope = await sealApprovalV2(context, secret, ownerIdentity);
+      const envelope = sealApprovalV2(context, secret, ownerIdentity);
       return {
         owner,
         member,
@@ -212,46 +215,52 @@ describe(
       };
     }
 
-    it("derives X25519 keys from Ed25519 account keys and round-trips flat 7-field Approval v2", async () => {
-      const f = await v2Fixture();
-      expect(ed25519PublicToX25519(f.member.publicRaw).length).toBe(32);
-      expect(ed25519PrivateToX25519(f.memberIdentity).length).toBe(32);
-      expect(Object.keys(f.envelope).sort().join()).toBe(
-        "ciphertext,ephemeral,iv,salt,signature,tag,v",
-      );
-      expect(f.envelope.v).toBe(2);
-      expect(JSON.stringify(f.envelope)).not.toContain(f.secret.swarmKey);
-      expect(
-        await openApprovalV2(f.envelope, f.context, f.memberIdentity),
-      ).toEqual(f.secret);
+    it("derives X25519 keys from Ed25519 account keys and round-trips 2-field {v:2, ciphertext} Approval v2", async () => {
+      for (const role of ["ordinary", "pivot"] as const) {
+        const f = await v2Fixture(role);
+        expect(ed25519PublicToX25519(f.member.publicRaw).length).toBe(32);
+        expect(ed25519PrivateToX25519(f.memberIdentity).length).toBe(32);
+        expect(Object.keys(f.envelope).sort().join()).toBe("ciphertext,v");
+        expect(f.envelope.v).toBe(2);
+        expect(JSON.stringify(f.envelope)).not.toContain(f.secret.swarmKey);
+        expect(openApprovalV2(f.envelope, f.context, f.memberIdentity)).toEqual(
+          f.secret,
+        );
+      }
     });
 
     it("rejects malformed Approval v2 envelopes before decryption", async () => {
       const f = await v2Fixture();
-      const missingTag = Object.fromEntries(
-        Object.entries(f.envelope).filter(([key]) => key !== "tag"),
-      );
       for (const invalid of [
         null,
         [],
-        missingTag,
+        { v: 2 },
+        { ciphertext: f.envelope.ciphertext },
         { ...f.envelope, v: 1 },
         { ...f.envelope, extra: true },
-        { ...f.envelope, ephemeral: "short" },
-        { ...f.envelope, salt: "a" },
-        { ...f.envelope, iv: "a" },
-        { ...f.envelope, tag: "a" },
-        { ...f.envelope, signature: "a" },
-        { ...f.envelope, ciphertext: "a".repeat(8193) },
+        { v: 2, ciphertext: "short" },
+        { v: 2, ciphertext: "bad!" },
+        { v: 2, ciphertext: "a".repeat(12000) },
       ])
-        await expect(
+        expect(() =>
           openApprovalV2(invalid, f.context, f.memberIdentity),
-        ).rejects.toThrow();
+        ).toThrow();
     });
 
-    it("rejects tampered signature, ciphertext, wrong recipient, or any changed implicit binding field", async () => {
-      const f = await v2Fixture();
+    it("rejects non-Owner forgery, tampered ciphertext, wrong recipient, or any changed implicit binding field", async () => {
+      const f = await v2Fixture("ordinary");
       const other = await generateKeyPair();
+      // Forgery by a non-Owner (attacker seals with their own key pretending context.owner is attacker,
+      // or member verifies against real Owner): dual-ECDH binds Owner's static X25519 secret!
+      const forged = sealApprovalV2(
+        { ...f.context, owner: other.publicRaw },
+        f.secret,
+        { publicKey: other.publicRaw, privateKey: other.privatePkcs8 },
+      );
+      expect(() => openApprovalV2(forged, f.context, f.memberIdentity)).toThrow(
+        "decrypt or authenticate",
+      );
+
       for (const change of [
         {
           configUrl:
@@ -259,45 +268,40 @@ describe(
         },
         { owner: other.publicRaw },
         { member: other.publicRaw },
-        { peerId: "12D3KooWotherpeerid00000000000000000000000000000000" },
+        { role: "pivot" as const },
         { profileId: uniqueResourceId() },
         { headId: uniqueResourceId() },
         { epoch: 2 },
       ]) {
-        await expect(
+        expect(() =>
           openApprovalV2(
             f.envelope,
             { ...f.context, ...change },
             f.memberIdentity,
           ),
-        ).rejects.toThrow("binding");
+        ).toThrow();
       }
-      await expect(
+      const tampered = Buffer.from(f.envelope.ciphertext, "base64url");
+      tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0xff;
+      expect(() =>
         openApprovalV2(
-          { ...f.envelope, signature: "A".repeat(86) },
+          { v: 2, ciphertext: tampered.toString("base64url") },
           f.context,
           f.memberIdentity,
         ),
-      ).rejects.toThrow("signature");
-      await expect(
-        openApprovalV2(
-          { ...f.envelope, ciphertext: f.envelope.ciphertext.slice(1) },
-          f.context,
-          f.memberIdentity,
-        ),
-      ).rejects.toThrow("signature");
-      await expect(
+      ).toThrow("decrypt or authenticate");
+      expect(() =>
         openApprovalV2(f.envelope, f.context, {
           publicKey: other.publicRaw,
           privateKey: other.privatePkcs8,
         }),
-      ).rejects.toThrow("binding");
-      await expect(
+      ).toThrow("binding");
+      expect(() =>
         openApprovalV2(f.envelope, f.context, {
           publicKey: f.member.publicRaw,
           privateKey: other.privatePkcs8,
         }),
-      ).rejects.toThrow("decrypt");
+      ).toThrow("decrypt or authenticate");
     });
 
     it("rejects invalid Ed25519 keys for X25519 conversion", () => {

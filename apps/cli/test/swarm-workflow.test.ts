@@ -565,17 +565,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   ) {
     await writeFile(join(credentials(context), name), JSON.stringify(value));
   }
-  async function request() {
+  async function request(role: "ordinary" | "pivot" = "ordinary") {
     const path = join(root, "request.json");
     await updateAccountProfile(member, { name: "Member" });
     member.state!.registerSwarm(url, "work");
     await requestMembership(member, url, {
       output: path,
+      ...(role === "pivot" ? { role } : {}),
     });
     return path;
   }
-  async function joined() {
-    const path = await request();
+  async function joined(role: "ordinary" | "pivot" = "ordinary") {
+    const path = await request(role);
     await approveMembership(owner, path);
     await swarmHeader(member, url, true);
     return path;
@@ -680,7 +681,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
 
   it("declares an independent Pivot and waits for its durable publication confirmation before HEAD CAS", async () => {
     delete owner.confirmPublication;
-    await joined();
+    await joined("pivot");
     await updateProfile(member, url, { pivot: true });
     const organization = config().value as unknown as Organization;
     const writer = organization.members[0]!;
@@ -715,9 +716,16 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       if (id === organization.headId && request.method === "PUT") {
         const receipt = variables.get(storage.profileId)!
           .value as unknown as Profile;
-        expect(receipt.publicationPins?.[writer.publicKey]).toEqual({
+        expect(receipt.publicationPins?.[writer.publicKey]).toMatchObject({
           root: profile.publicationPin!.root,
           epoch: organization.epoch,
+          receipt: {
+            body: {
+              variableId: organization.headId,
+              subject: writer.publicKey,
+              issuer: storage.publicKey,
+            },
+          },
         });
         expect(pin).toHaveBeenCalled();
         checked = true;
@@ -740,7 +748,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
 
   it("does not acknowledge failed State pins and never counts the publisher as its own independent replica", async () => {
     delete member.confirmPublication;
-    await joined();
+    await joined("pivot");
     await updateProfile(member, url, { pivot: true });
     const organization = config().value as unknown as Organization;
     const writer = organization.members[0]!;
@@ -785,7 +793,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
 
   it("keeps HEAD unchanged when a Pivot has only an obsolete confirmation and the wait expires", async () => {
     delete owner.confirmPublication;
-    await joined();
+    await joined("pivot");
     await updateProfile(member, url, { pivot: true });
     const organization = config().value as unknown as Organization;
     const writer = organization.members[0]!;
@@ -886,11 +894,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     };
     await activate();
     expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([]);
-    resource.value = {
-      ...(resource.value as Record<string, Variable["value"]>),
-      pivot: true,
-    };
-    resource.cid = await valueCid(resource.value);
+    await updateProfile(owner, url, { pivot: true });
     await activate();
     expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([
       {
@@ -918,7 +922,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
 
   it("foreground daemon probes an existing node and drains cancellation without editing the pivot profile", async () => {
-    await joined();
+    await joined("pivot");
     const pivot = (
       config().value as { members: { profileId: string; peerId: string }[] }
     ).members[1]!;
@@ -1279,7 +1283,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
 
   it("persists jittered Pivot cooldown and continues managing after three failed probes", async () => {
-    await joined();
+    await joined("pivot");
     const organization = config().value as unknown as Organization;
     const pivot = organization.members[1]!;
     const profile = variables.get(pivot.profileId)!;
@@ -1427,7 +1431,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
 
   it("redacts failed probes, retains approved pivots through profile failure and drains cancelled connection sampling", async () => {
-    await joined();
+    await joined("pivot");
     const organization = config().value as unknown as Organization;
     const pivot = organization.members[1]!;
     const profile = variables.get(pivot.profileId)!;
@@ -1516,6 +1520,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       (variables.get(configId)!.value as Record<string, unknown>).members,
     ) as {
       publicKey: string;
+      role: "ordinary" | "pivot";
       profileId: string;
       approvalId: string | null;
     }[];
@@ -1530,23 +1535,22 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         { name: "Member", addresses: [], updatedAt: new Date().toISOString() },
         uniqueId(),
       );
-      const nodePeer = peerId(keys.publicRaw);
       const certificate = await issueScopeCertificate(
         {
           v: 1,
           service: "https://scope.example",
           scopeId,
           subject: keys.publicRaw,
-          write: [headId, profile.id],
+          write: [profile.id],
         },
         await importPrivateKeyPkcs8(identity.privateKey),
       );
-      const approval = await sealApprovalV2(
+      const approval = sealApprovalV2(
         {
           configUrl: url,
           owner: identity.publicKey,
           member: keys.publicRaw,
-          peerId: nodePeer,
+          role: "ordinary",
           profileId: profile.id,
           headId,
           epoch: 1,
@@ -1558,6 +1562,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       approvalIds.add(record.id);
       entries.push({
         publicKey: keys.publicRaw,
+        role: "ordinary",
         profileId: profile.id,
         approvalId: record.id,
       });
@@ -1584,13 +1589,14 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     const value = variables.get(configId)!.value as Record<string, unknown>;
     const rawMembers = value.members as {
       publicKey: string;
+      role: "ordinary" | "pivot";
       profileId: string;
       approvalId: string | null;
     }[];
     expect(value.v).toBe(3);
     expect(rawMembers.length).toBe(256);
     expect(Object.keys(rawMembers[0]!).sort().join()).toBe(
-      "approvalId,profileId,publicKey",
+      "approvalId,profileId,publicKey,role",
     );
     expect(rawMembers[0]!.approvalId).toBeNull();
     const joinedApprovalId = rawMembers.at(-1)!.approvalId!;
@@ -1602,7 +1608,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       )
         .sort()
         .join(),
-    ).toBe("ciphertext,ephemeral,iv,salt,signature,tag,v");
+    ).toBe("ciphertext,v");
     expect(Buffer.byteLength(JSON.stringify(value))).toBeLessThanOrEqual(65536);
     expect(dagCbor.encode(value).length).toBeLessThanOrEqual(65536);
     await expect(valueCid(value)).resolves.toBe(variables.get(configId)!.cid);
@@ -1675,6 +1681,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         ...(value.members as unknown[]),
         {
           publicKey: (await generateKeyPair()).publicRaw,
+          role: "ordinary",
           profileId: uniqueResourceId(),
           approvalId: uniqueResourceId(),
         },
@@ -3491,9 +3498,10 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(member.state!.swarms()).toEqual([]);
     expect(first.file).toBeUndefined();
     expect(Object.keys(first.request).sort().join()).toBe(
-      "configUrl,member,owner,requestedAt,signature,v",
+      "configUrl,member,owner,requestedAt,role,signature,v",
     );
     expect(first.request.v).toBe(2);
+    expect(first.request.role).toBe("ordinary");
     const original = JSON.stringify(first.request);
     const bytes = Buffer.from(`\uFEFF${original}`);
     const verified = await verifiedRequestStream(
@@ -4138,7 +4146,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
   });
   it("merges read-only local Pivot state with the public declaration and keeps connection observations separate", async () => {
-    await joined();
+    await joined("pivot");
+    await updateProfile(member, url, { pivot: false });
+    await updateProfile(owner, url, { pivot: true });
     const organization = config().value as unknown as Organization;
     const pivot = organization.members[0]!;
     const resource = variables.get(pivot.profileId)!;
@@ -5874,21 +5884,26 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       (item) => item.publicKey === ports.identities.get("member")!.publicKey,
     )!;
     const approvalResource = variables.get(currentMember.approvalId!)!;
-    const originalApproval = approvalResource.value as Record<
-      string,
-      Variable["value"]
-    >;
+    const originalApproval = approvalResource.value as {
+      v: 2;
+      ciphertext: string;
+    };
+    const tamperedBytes = Buffer.from(originalApproval.ciphertext, "base64url");
+    tamperedBytes[tamperedBytes.length - 1] =
+      tamperedBytes[tamperedBytes.length - 1]! ^ 0xff;
     const tamperedApproval = {
-      ...originalApproval,
-      signature: "A".repeat(86),
+      v: 2 as const,
+      ciphertext: tamperedBytes.toString("base64url"),
     };
     approvalResource.value = tamperedApproval;
     approvalResource.cid = await valueCid(tamperedApproval);
-    // Clear cached secret so member must unseal its Approval Variable and verify Owner's signature.
+    // Clear cached secret so member must unseal its Approval Variable and verify dual-ECDH authentication.
     const withoutSecret = { ...record };
     delete withoutSecret.secret;
     await replace(member, withoutSecret);
-    await expect(swarmHeader(member, url, true)).rejects.toThrow("signature");
+    await expect(swarmHeader(member, url, true)).rejects.toThrow(
+      "decrypt or authenticate",
+    );
     approvalResource.value = originalApproval;
     approvalResource.cid = await valueCid(originalApproval);
     await replace(member, record);
@@ -6023,6 +6038,123 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     await expect(approveMembership(owner, legacyPath)).rejects.toThrow(
       "Legacy Request v1 is unsupported",
     );
+  });
+  it("enforces Ordinary vs Pivot certificate permissions and issues ScopeWriteReceipt via Pivot confirmation", async () => {
+    // Ordinary member joins with default role="ordinary": cert grants ONLY [profileId], not headId.
+    await joined("ordinary");
+    const ordinarySaved = await saved(member);
+    const ordinaryCert = (
+      ordinarySaved.secret as { certificate: { body: { write: string[] } } }
+    ).certificate;
+    const currentConfig = config().value as unknown as Organization;
+    const ordinaryEntry = currentConfig.members.find(
+      (entry) => entry.publicKey === ports.identities.get("member")!.publicKey,
+    )!;
+    expect(ordinaryEntry.role).toBe("ordinary");
+    expect(ordinaryCert.body.write).toEqual([ordinaryEntry.profileId]);
+    expect(ordinaryCert.body.write).not.toContain(currentConfig.headId);
+
+    // Ordinary member cannot self-promote to Pivot via Profile pivot: true.
+    await updateProfile(member, url, { pivot: true });
+    expect((await swarmMembers(owner, url, true)).members[1]!.pivot).toBe(
+      false,
+    );
+
+    // Owner toggles Pivot role on itself -> Config v3 role becomes "pivot" and Owner can issue ScopeWriteReceipt.
+    await updateProfile(owner, url, { pivot: true });
+    expect((await swarmMembers(owner, url, true)).members[0]!.pivot).toBe(true);
+
+    // Pivot member joins with role="pivot": cert grants [headId, profileId].
+    const pivotKeys = await generateKeyPair();
+    const pivotState = join(root, "pivot-role");
+    await mkdir(pivotState);
+    ports.identities.set(pivotState, {
+      publicKey: pivotKeys.publicRaw,
+      privateKey: pivotKeys.privatePkcs8,
+    });
+    ports.nodes.set(pivotState, {
+      node: {
+        ...ports.nodes.get(member.stateDir)!.node,
+        repo: join(pivotState, "repo"),
+        peerId: derivePeerId(pivotKeys.publicRaw),
+      },
+      key: pivotKeys,
+    });
+    const pivotMember: SwarmContext = {
+      ...member,
+      stateDir: pivotState,
+      env: { HOME: pivotState },
+      state: new State(pivotState),
+    };
+    delete pivotMember.identity;
+    delete pivotMember.node;
+    pivotMember.state!.registerSwarm(url, "work");
+    const pivotReqPath = join(root, "pivot-request.json");
+    const pivotReq = await requestMembership(pivotMember, url, {
+      output: pivotReqPath,
+      role: "pivot",
+    });
+    expect(pivotReq.request.role).toBe("pivot");
+    await approveMembership(owner, pivotReqPath);
+    await swarmHeader(pivotMember, url, true);
+    const pivotSaved = await saved(pivotMember);
+    const pivotCert = (
+      pivotSaved.secret as { certificate: { body: { write: string[] } } }
+    ).certificate;
+    const afterConfig = config().value as unknown as Organization;
+    const pivotEntry = afterConfig.members.find(
+      (entry) => entry.publicKey === pivotKeys.publicRaw,
+    )!;
+    expect(pivotEntry.role).toBe("pivot");
+    expect(pivotCert.body.write).toEqual([
+      afterConfig.headId,
+      pivotEntry.profileId,
+    ]);
+    expect(
+      (await swarmMembers(owner, url, true)).members.find(
+        (m) => m.publicKey === pivotKeys.publicRaw,
+      )!.pivot,
+    ).toBe(true);
+
+    // Ordinary member publishes using Pivot-issued ScopeWriteReceipt attached to PUT HEAD.
+    let seenReceiptHeader: string | null = null;
+    const baseMemberFetch = member.fetch!;
+    member.fetch = async (input, init) => {
+      const req = new Request(input, init);
+      if (req.method === "PUT" && req.url.endsWith(`/${afterConfig.headId}`))
+        seenReceiptHeader = req.headers.get("x-ipab-write-receipt");
+      return baseMemberFetch(input, init);
+    };
+    const payload = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { via: "receipt" },
+    );
+    delete member.confirmPublication;
+    const ownerIdentity = ports.identities.get("owner")!;
+    const publishing = publish(member, payload, {
+      swarm: url,
+      name: "notes/via-receipt",
+    });
+    const ordinaryProfileId = ordinaryEntry.profileId;
+    while (
+      !(
+        variables.get(ordinaryProfileId)!.value as {
+          publicationPin?: { root: string };
+        }
+      ).publicationPin
+    )
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    await syncPivotPublications(owner, url, new AbortController().signal);
+    await publishing;
+    expect(seenReceiptHeader).toBeTruthy();
+    const decodedReceipt = JSON.parse(
+      Buffer.from(seenReceiptHeader!, "base64url").toString("utf8"),
+    ) as { body: { issuer: string; subject: string; variableId: string } };
+    expect(decodedReceipt.body.issuer).toBe(ownerIdentity.publicKey);
+    expect(decodedReceipt.body.subject).toBe(ordinaryEntry.publicKey);
+    expect(decodedReceipt.body.variableId).toBe(afterConfig.headId);
+    pivotMember.state!.close();
   });
   it("uses an independently owned State when none is passed and distinguishes missing selection, cache and artifact format failures", async () => {
     const context = { ...owner };

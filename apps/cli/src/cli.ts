@@ -164,7 +164,7 @@ const commands: Record<string, string> = {
   doctor: "doctor [--fix [--yes]]",
   profile: "profile [--name NAME] [--description TEXT]",
   "swarm create": "swarm create [--service URL] [--resume OPERATION]",
-  "swarm request": "swarm request URL_OR_ALIAS [--output FILE]",
+  "swarm request": "swarm request URL_OR_ALIAS [--pivot] [--output FILE]",
   "swarm export": "swarm export --output FILE",
   "swarm approve": "swarm approve REQUEST_FILE [--again] --yes",
   "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
@@ -401,6 +401,7 @@ const commandHelp: Record<
       "ipab swarm request CONFIG_URL --output request.json",
     ],
     options: [
+      "--pivot        Request Pivot Member role (HEAD write + ScopeWriteReceipt issuer); defaults to ordinary.",
       "--output FILE  Export to a new file instead of stdout; never overwrites.",
     ],
     notes: [
@@ -1347,21 +1348,23 @@ export function parse(argv: readonly string[]): Parsed {
                   : ["force", "no-force"]
               : result.path === "search"
                 ? ["all", "current", "force", "no-force"]
-                : result.path === "swarm approve"
-                  ? ["yes", "again"]
-                  : ["swarm status", "swarm members"].includes(result.path)
-                    ? ["local", "force", "no-force"]
-                    : ["swarm exclude", "swarm set"].includes(result.path)
-                      ? ["yes"]
-                      : result.path === "register set"
-                        ? ["replace"]
-                        : result.path === "history remove"
-                          ? ["yes"]
-                          : result.path === "open"
-                            ? ["log", "raw", "force", "no-force"]
-                            : result.path === "pin"
-                              ? ["force", "no-force"]
-                              : [];
+                : result.path === "swarm request"
+                  ? ["pivot"]
+                  : result.path === "swarm approve"
+                    ? ["yes", "again"]
+                    : ["swarm status", "swarm members"].includes(result.path)
+                      ? ["local", "force", "no-force"]
+                      : ["swarm exclude", "swarm set"].includes(result.path)
+                        ? ["yes"]
+                        : result.path === "register set"
+                          ? ["replace"]
+                          : result.path === "history remove"
+                            ? ["yes"]
+                            : result.path === "open"
+                              ? ["log", "raw", "force", "no-force"]
+                              : result.path === "pin"
+                                ? ["force", "no-force"]
+                                : [];
   if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
     result.path === "swarm create"
@@ -2560,6 +2563,7 @@ async function performCli(
               ...(typeof parsed.options.output === "string"
                 ? { output: parsed.options.output }
                 : {}),
+              ...(parsed.options.pivot ? { role: "pivot" as const } : {}),
             },
           );
           store = context.store;
@@ -2602,7 +2606,7 @@ async function performCli(
             !parsed.options.yes &&
             (!io.tty ||
               !(await io.confirm(
-                `Approve the verified Request from ${request.member} above? This grants current HEAD and the member's profile write access; all reads are public.`,
+                `Approve the verified ${request.role} Request from ${request.member} above? ${request.role === "pivot" ? "This grants current HEAD and the member's profile write access" : "This grants the member's profile write access (HEAD writes require a Pivot ScopeWriteReceipt)"}; all reads are public.`,
               )))
           )
             throw new HostError(

@@ -57,6 +57,7 @@ export function networkingBinding(
         config.members.map(
           ({
             publicKey,
+            role,
             peerId,
             profileId,
             approvalId,
@@ -65,7 +66,13 @@ export function networkingBinding(
             requestId,
           }) =>
             config.v === 3
-              ? [publicKey, peerId, profileId, approvalId ?? null]
+              ? [
+                  publicKey,
+                  role ?? "ordinary",
+                  peerId,
+                  profileId,
+                  approvalId ?? null,
+                ]
               : [
                   publicKey,
                   encryptionKey ?? null,

@@ -35,19 +35,28 @@ HEAD Variable ({ "root": PUBLICATION_CID })
 
 ## 鉴权与写入规则
 
-| 操作                                        | 鉴权要求                                                                                                   |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| 读取（`GET /v1/<scopeId>/<headId>`）        | **公开可读**（无需认证）                                                                                   |
-| 分配新 HEAD（`POST /v1/<scopeId>`）         | **仅 Owner** 直接签名                                                                                      |
-| CAS 更新（`PUT /v1/<scopeId>/<headId>`）    | **Owner** 直接签名，或**已批准 Member**（携带 Owner 签发的精确 `headId` 证书 + 自身 Ed25519 subject 签名） |
-| 冻结 / 删除（`POST .../freeze` / `DELETE`） | **仅 Owner** 直接签名                                                                                      |
+| 操作                                        | 鉴权要求                                                                                                                                                                                                |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 读取（`GET /v1/<scopeId>/<headId>`）        | **公开可读**（无需认证）                                                                                                                                                                                |
+| 分配新 HEAD（`POST /v1/<scopeId>`）         | **仅 Owner** 直接签名                                                                                                                                                                                   |
+| CAS 更新（`PUT /v1/<scopeId>/<headId>`）    | **Owner** 直接签名；**Pivot Member**（持含 `headId` 的 Owner 证书 + 自身签名）；或 **Ordinary Member**（自身证书仅含 `profileId`，须附带 Pivot / Owner 签发的精确 `valueCid` 短期 `ScopeWriteReceipt`） |
+| 冻结 / 删除（`POST .../freeze` / `DELETE`） | **仅 Owner** 直接签名                                                                                                                                                                                   |
 
 具体校验机制：
 
-- **非过期精确 ID 证书 + 主体签名**：Member 持有的 Owner 证书格式为
-  `{ v: 1, service, scopeId, subject, write: [headId, profileId] }`。证书不是无
-  记名令牌（bearer token），每次写 HEAD 都必须同时验证证书上的 Owner 签名与本
-  次请求的 Member subject 签名。
+- **按角色收敛证书权限**：
+  - **Owner**：直接签名，无需证书，可直接写 HEAD 或作为 Pivot 签发
+    `ScopeWriteReceipt`。
+  - **Pivot Member（`role: "pivot"`）**：持 Owner 签发证书
+    `write: [headId, profileId]`，可直接写 HEAD；在验证 Ordinary 成员身份并拉取
+    完整 pin 候选内容后，可用自身密钥与证书签发 `ScopeWriteReceipt`。
+  - **Ordinary Member（`role: "ordinary"`）**：证书**仅包含 `write: [profileId]`
+    （不含 `headId`）**，服务端密码学层面禁止其直写 HEAD；更新 HEAD 时必须通过
+    请求头 `x-ipab-write-receipt` 提交由 Owner 或持有 `headId` 证书的 Pivot 签发
+    的 `ScopeWriteReceipt`（绑定精确 `service`、`scopeId`、`variableId`、
+    `subject`、`valueCid` 与短期 `expiresAt`），同时仍需携带 Ordinary 本人的
+    Ed25519 subject 签名（因此 `x-ipab-update` 仍准确记录 Ordinary 成员为实际写
+    入者）。
 - **content-CID CAS**：每次 `PUT` 必须携带 `If-Match: "<VALUE_CID>"`（对应当前
   HEAD JSON 的规范 DAG-CBOR CID）。冲突时调用方读取最新 State 合并后重试，不会
   静默覆盖其他成员的发布。

@@ -27,12 +27,11 @@ Profile Variable 存储单名成员的公开资料与组网声明：
 - `name`（必填）：成员的展示名称（可变标签，不作为身份认证依据，不同成员可重
   名）。
 - `description`（可选）：成员补充说明（旧版省略时读取为空字符串）。
-- `pivot`（可选布尔值）：组网角色声明。
-  - `true`：声明自身为 [Pivot Member](./member.md#pivot-member支点成员)，向
-    Swarm 提供私网 Bootstrap 与 Hop Relay。
-  - `false` 或省略：表示
-    [Ordinary Member](./member.md#ordinary-member普通成员)；旧版省略 `pivot` 的
-    Profile 一律视为普通成员，绝不因存在历史 `addresses` 而被隐式当作 Pivot。
+- `pivot`（可选布尔值）：节点本地就绪状态声明。在 Config v3 中，成员是否具有
+  Pivot 权限以 [Config Variable](./config-variable.md) 中 Owner 锚定的
+  `role === "pivot"` 为权威依据（`ordinary` 成员无法通过修改自身 Profile 自声明
+  成为 Pivot；`pivot` 成员可将 `pivot` 设为 `false` 临时暂停地址广播）。旧版
+  Config v1/v2 中省略 `pivot` 的 Profile 一律视为普通成员。
 - `addresses`（数组，上限 16 条）：候选 IPv4 TCP multiaddr 列表（格式
   `/ip4/<ip>/tcp/<port>/p2p/<peerId>`）。每条地址末尾的 PeerID 必须与该成员在
   [Config Variable](./config-variable.md) 中 `publicKey` 确定性推导出的

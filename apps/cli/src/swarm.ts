@@ -26,10 +26,12 @@ import {
   ScopeApiError,
   RESOURCE_ID_PATTERN,
   issueScopeCertificate,
+  issueScopeWriteReceipt,
   uniqueId,
   verifyScopeCertificate,
   valueCid,
   parseVariableUpdate,
+  type ScopeWriteReceipt,
   type Variable,
   type VariableUpdate,
 } from "@ipab/bundle/pointer/scope";
@@ -90,6 +92,7 @@ import {
   type EncryptionIdentity,
   type Envelope,
   type EnvelopeBinding,
+  type MemberRole,
   type MembershipSecret,
   parseEnvelope,
   validateEncryptionIdentity,
@@ -140,6 +143,7 @@ import {
 
 export interface Member {
   publicKey: string;
+  role?: MemberRole;
   peerId: string;
   profileId: string;
   approvalId?: string | null;
@@ -147,6 +151,15 @@ export interface Member {
   encryptionKey?: string;
   requestId?: string;
   approval?: Envelope | null;
+}
+function memberIsPivot(
+  config: Organization,
+  member: Member,
+  profile: Profile,
+): boolean {
+  return config.v === 3
+    ? member.role === "pivot" && profile.pivot !== false
+    : profile.pivot === true;
 }
 export interface Organization {
   v: 1 | 2 | 3;
@@ -184,6 +197,7 @@ export interface MembershipRequest {
   configUrl: string;
   owner: string;
   member: string;
+  role: MemberRole;
   signature: string;
 }
 interface LegacyMembershipRequest {
@@ -204,7 +218,10 @@ interface LegacyMembershipRequest {
 export interface SwarmContext {
   ensureDaemon?: () => Promise<void>;
   daemonReady?: () => Promise<() => Promise<void>>;
-  confirmPublication?: (url: string, root: string) => Promise<void>;
+  confirmPublication?: (
+    url: string,
+    root: string,
+  ) => Promise<ScopeWriteReceipt | undefined | void>;
   store: IpfsStore;
   env: NodeJS.ProcessEnv;
   stateDir: string;
@@ -462,14 +479,19 @@ function parseOrganization(
           : typeof member.approvalId === "string"
             ? member.approvalId
             : undefined;
+      const role =
+        member.role === "ordinary" || member.role === "pivot"
+          ? member.role
+          : undefined;
       const keys = Object.keys(member).sort().join();
       const validKeys = wire
-        ? keys === "approvalId,profileId,publicKey"
-        : keys === "approvalId,profileId,publicKey" ||
-          keys === "approvalId,peerId,profileId,publicKey";
+        ? keys === "approvalId,profileId,publicKey,role"
+        : keys === "approvalId,profileId,publicKey,role" ||
+          keys === "approvalId,peerId,profileId,publicKey,role";
       if (
         !validKeys ||
         !isCanonicalPublicKey(member.publicKey) ||
+        !role ||
         typeof member.profileId !== "string" ||
         !RESOURCE_ID_PATTERN.test(member.profileId) ||
         approvalId === undefined ||
@@ -495,6 +517,7 @@ function parseOrganization(
       if (approvalId !== null) approvals.add(approvalId);
       members.push({
         publicKey: member.publicKey,
+        role,
         peerId: derivedPeer,
         profileId: member.profileId,
         approvalId,
@@ -838,22 +861,25 @@ export async function swarmMembers(
 ) {
   const { config, directory, cache } = await inspection(context, url, refresh);
   const observations = await localObservations(context, url, config);
-  const members = directory.map(({ member, profile }) => ({
-    publicKey: member.publicKey,
-    role: member.publicKey === config.owner ? "owner" : "member",
-    name: profile.name,
-    description: profile.description ?? "",
-    pivot: profile.pivot === true,
-    localStatus: pivotLocalStatus(
-      profile.pivot === true,
-      member.publicKey === observations.account,
-      profile.addresses,
-      member.peerId,
-      observations.local,
-    ),
-    peerId: member.peerId,
-    updatedAt: profile.updatedAt,
-  }));
+  const members = directory.map(({ member, profile }) => {
+    const pivot = memberIsPivot(config, member, profile);
+    return {
+      publicKey: member.publicKey,
+      role: member.publicKey === config.owner ? "owner" : "member",
+      name: profile.name,
+      description: profile.description ?? "",
+      pivot,
+      localStatus: pivotLocalStatus(
+        pivot,
+        member.publicKey === observations.account,
+        profile.addresses,
+        member.peerId,
+        observations.local,
+      ),
+      peerId: member.peerId,
+      updatedAt: profile.updatedAt,
+    };
+  });
   return {
     configUrl: url,
     members,
@@ -898,7 +924,7 @@ export async function swarmNetworking(
       freshness,
     },
     pivots: directory
-      .filter(({ profile }) => profile.pivot === true)
+      .filter(({ member, profile }) => memberIsPivot(config, member, profile))
       .map(({ member, profile }) => {
         const localStatus = pivotLocalStatus(
           true,
@@ -1296,11 +1322,13 @@ function configValue(config: Organization): unknown {
       ...config,
       members: config.members.map((member) => {
         const isOwner = member.publicKey === config.owner;
+        const role: MemberRole = member.role ?? "ordinary";
         if (isOwner) {
           if (member.approvalId !== null)
             throw new HostError("Owner must not have an approval variable.");
           return {
             publicKey: member.publicKey,
+            role,
             profileId: member.profileId,
             approvalId: null,
           };
@@ -1309,6 +1337,7 @@ function configValue(config: Organization): unknown {
           throw new HostError("Member directory is missing its approval ID.");
         return {
           publicKey: member.publicKey,
+          role,
           profileId: member.profileId,
           approvalId: member.approvalId,
         };
@@ -1390,21 +1419,28 @@ async function validateMembershipSecret(
       config.owner,
       c.service,
       c.scopeId,
-      config.headId,
-      record.account,
-    );
-    await verifyScopeCertificate(
-      secret.certificate,
-      config.owner,
-      c.service,
-      c.scopeId,
       member.profileId,
       record.account,
     );
-    if (secret.certificate.body.write.length !== 2)
-      throw new HostError(
-        "Membership package must grant exactly HEAD and this member's profile.",
+    if (config.v === 3 && member.role === "ordinary") {
+      if (secret.certificate.body.write.length !== 1)
+        throw new HostError(
+          "Ordinary membership package must grant only this member's profile (not HEAD).",
+        );
+    } else {
+      await verifyScopeCertificate(
+        secret.certificate,
+        config.owner,
+        c.service,
+        c.scopeId,
+        config.headId,
+        record.account,
       );
+      if (secret.certificate.body.write.length !== 2)
+        throw new HostError(
+          "Membership package must grant exactly HEAD and this member's profile.",
+        );
+    }
   }
 }
 async function privateSource(
@@ -1430,17 +1466,19 @@ async function privateSource(
       config.owner,
       c.service,
       c.scopeId,
-      config.headId,
-      identity.publicKey,
-    );
-    await verifyScopeCertificate(
-      secret.certificate,
-      config.owner,
-      c.service,
-      c.scopeId,
       self.profileId,
       identity.publicKey,
     );
+    if (!(config.v === 3 && self.role === "ordinary")) {
+      await verifyScopeCertificate(
+        secret.certificate,
+        config.owner,
+        c.service,
+        c.scopeId,
+        config.headId,
+        identity.publicKey,
+      );
+    }
   }
   const personal = await storedAccountProfile(context);
   const addresses = new Map<string, readonly string[]>();
@@ -1474,7 +1512,7 @@ async function privateSource(
     const value = parseProfile(profile.value, member.peerId);
     if (member.publicKey === identity.publicKey)
       selfProfile = { profile: value, cid: profile.cid };
-    if (value.pivot === true && member.peerId !== self.peerId)
+    if (memberIsPivot(config, member, value) && member.peerId !== self.peerId)
       addresses.set(member.peerId, value.addresses);
   }
   if (personal && selfProfile) {
@@ -2020,6 +2058,7 @@ async function approvedMembership(
         record.config.epoch !== config.epoch ||
         record.config.headId !== config.headId ||
         !previousSelf ||
+        previousSelf.role !== member.role ||
         previousSelf.profileId !== member.profileId ||
         previousSelf.approvalId !== member.approvalId;
       if (needsUnseal) {
@@ -2030,13 +2069,13 @@ async function approvedMembership(
           member.approvalId,
           signal ? { signal } : {},
         );
-        record.secret = await openApprovalV2(
+        record.secret = openApprovalV2(
           approvalVariable.value,
           {
             configUrl,
             owner: config.owner,
             member: member.publicKey,
-            peerId: member.peerId,
+            role: member.role ?? "ordinary",
             profileId: member.profileId,
             headId: config.headId,
             epoch: config.epoch,
@@ -2113,7 +2152,12 @@ async function readyMembership(
 }
 interface BoundHead {
   read(): Promise<Variable & { root: string; etag: string }>;
-  write(root: string, cid: string, key: string): Promise<Variable>;
+  write(
+    root: string,
+    cid: string,
+    key: string,
+    receipt?: ScopeWriteReceipt,
+  ): Promise<Variable>;
 }
 function headValue(head: Variable): Variable & { root: string; etag: string } {
   const value = object(head.value, "HEAD");
@@ -2147,6 +2191,7 @@ async function boundPointer(
     root?: string,
     cid?: string,
     key?: string,
+    receipt?: ScopeWriteReceipt,
   ) => {
     for (let attempt = 0; ; attempt++) {
       const config = record.config!,
@@ -2164,6 +2209,7 @@ async function boundPointer(
               { root: root! },
               cid!,
               key!,
+              receipt ? { receipt } : {},
             )
           : await api.read(c.scopeId, config.headId);
       } catch (cause) {
@@ -2190,7 +2236,8 @@ async function boundPointer(
   };
   return {
     read: async () => headValue(await operation(false)),
-    write: (root, cid, key) => operation(true, root, cid, key),
+    write: (root, cid, key, receipt) =>
+      operation(true, root, cid, key, receipt),
   };
 }
 async function writeNamesHead(
@@ -2205,10 +2252,11 @@ async function writeNamesHead(
     `state-pin-${createHash("sha256").update(url).digest("hex")}`,
   );
   await withPrivateLock(lock, async () => {
+    let receipt: ScopeWriteReceipt | undefined;
     try {
-      if (context.confirmPublication)
-        await context.confirmPublication(url, root);
-      else await confirmPivotPublication(context, url, root);
+      receipt = context.confirmPublication
+        ? ((await context.confirmPublication(url, root)) ?? undefined)
+        : await confirmPivotPublication(context, url, root);
     } catch (cause) {
       throw new HostError(
         `Pivot replication failed; HEAD was not changed: ${message(cause)}`,
@@ -2217,7 +2265,7 @@ async function writeNamesHead(
         "publication",
       );
     }
-    await head.write(root, cid, uniqueId());
+    await head.write(root, cid, uniqueId(), receipt);
   });
 }
 async function patchMemberProfile(
@@ -2269,11 +2317,13 @@ async function confirmPivotPublication(
   context: SwarmContext,
   url: string,
   root: string,
-): Promise<void> {
+): Promise<ScopeWriteReceipt | undefined> {
   const record = await approvedMembership(context, url);
   const config = record.config!;
   const members = await memberDirectory(context, url, config);
-  const pivots = members.filter(({ profile }) => profile.pivot === true);
+  const pivots = members.filter(({ member, profile }) =>
+    memberIsPivot(config, member, profile),
+  );
   if (!pivots.length)
     throw new HostError(
       "No Pivot nodes are declared. Declare an independent member with swarm profile --pivot true before publishing; HEAD was not changed.",
@@ -2323,7 +2373,7 @@ async function confirmPivotPublication(
       const profile = parseProfile(variable.value, member.peerId);
       const pin = profile.publicationPins?.[record.account];
       if (
-        profile.pivot === true &&
+        memberIsPivot(config, member, profile) &&
         pin?.root === root &&
         pin.epoch === config.epoch
       ) {
@@ -2335,7 +2385,8 @@ async function confirmPivotPublication(
           !latest.members.some(
             (current) =>
               current.publicKey === member.publicKey &&
-              current.profileId === member.profileId,
+              current.profileId === member.profileId &&
+              (latest.v !== 3 || current.role === "pivot"),
           )
         )
           throw new HostError(
@@ -2344,7 +2395,7 @@ async function confirmPivotPublication(
         context.diagnostic?.(
           `[${url}] Publication pinned by Pivot ${profile.name} (${member.publicKey}).`,
         );
-        return;
+        return pin.receipt;
       }
     }
     if (Date.now() >= deadline) break;
@@ -2372,7 +2423,13 @@ export async function syncPivotPublications(
   const self = members.find(
     ({ member }) => member.publicKey === record.account,
   )!;
-  if (!(context.pivot ?? self.profile.pivot)) return;
+  const selfAuthorizedPivot =
+    config.v === 3
+      ? self.member.role === "pivot" || record.account === config.owner
+      : true;
+  if (!selfAuthorizedPivot || !(context.pivot ?? self.profile.pivot)) return;
+  const identity = await contextIdentity(context);
+  const c = coordinates(url);
   await boundedMap(members, async ({ member, profile }) => {
     const request = profile.publicationPin;
     if (!request || request.epoch !== config.epoch) return;
@@ -2409,6 +2466,24 @@ export async function syncPivotPublications(
         throw new HostError(
           "Swarm changed during Pivot pin; no confirmation was published.",
         );
+      const nowSec = Math.floor(Date.now() / 1000);
+      const receipt = await issueScopeWriteReceipt(
+        {
+          v: 1,
+          service: c.service,
+          scopeId: c.scopeId,
+          variableId: config.headId,
+          subject: member.publicKey,
+          valueCid: await valueCid({ root: request.root }),
+          issuer: identity.publicKey,
+          issuedAt: nowSec,
+          expiresAt: nowSec + 120,
+        },
+        await importPrivateKeyPkcs8(identity.privateKey),
+        identity.publicKey === config.owner
+          ? undefined
+          : fresh.secret!.certificate,
+      );
       await patchMemberProfile(
         context,
         fresh,
@@ -2421,7 +2496,10 @@ export async function syncPivotPublications(
                 pin.epoch === config.epoch &&
                 config.members.some((entry) => entry.publicKey === key),
             ),
-            [member.publicKey, { root: request.root, epoch: request.epoch }],
+            [
+              member.publicKey,
+              { root: request.root, epoch: request.epoch, receipt },
+            ],
           ]),
         }),
         signal,
@@ -2435,7 +2513,6 @@ export async function syncPivotPublications(
       await source.close();
     }
   });
-  const c = coordinates(url);
   const head = headValue(
     await client(context, c.service).read(c.scopeId, config.headId, { signal }),
   );
@@ -3427,6 +3504,7 @@ export async function createSwarm(
           members: [
             {
               publicKey: identity.publicKey,
+              role: context.pivot ? "pivot" : "ordinary",
               peerId: node.peerId,
               profileId: record.profileId,
               approvalId: null,
@@ -3535,6 +3613,7 @@ export async function requestMembership(
   url: string,
   options: {
     output?: string;
+    role?: MemberRole;
   },
 ): Promise<{
   ownerFingerprint: string;
@@ -3545,6 +3624,7 @@ export async function requestMembership(
     throw new HostError(
       "Set your account-wide name with ipab profile --name NAME; membership requests no longer embed display names.",
     );
+  const desiredRole: MemberRole = options.role ?? "ordinary";
   canonicalSwarmUrl(url);
   const identity = await contextIdentity(context, true);
   const { config } = await fetchConfig(context, url);
@@ -3561,7 +3641,11 @@ export async function requestMembership(
         );
       if (!existing.request)
         throw new HostError("This identity is already the Owner.");
-      if (existing.request.v === 2) return;
+      if (
+        existing.request.v === 2 &&
+        (options.role === undefined || existing.request.role === desiredRole)
+      )
+        return;
     }
     const body: Omit<MembershipRequest, "signature"> = {
       v: 2,
@@ -3569,6 +3653,7 @@ export async function requestMembership(
       configUrl: url,
       owner: config.owner,
       member: identity.publicKey,
+      role: desiredRole,
     };
     const request: MembershipRequest = {
       ...body,
@@ -3634,11 +3719,11 @@ async function verifyRequest(input: unknown): Promise<MembershipRequest> {
     );
   if (
     Object.keys(fields).sort().join() !==
-      "configUrl,member,owner,requestedAt,signature,v" ||
+      "configUrl,member,owner,requestedAt,role,signature,v" ||
     fields.v !== 2
   )
     throw new HostError("Invalid self-contained Request format.");
-  const { member, owner, requestedAt, configUrl, signature } = fields;
+  const { member, owner, requestedAt, configUrl, role, signature } = fields;
   if (
     !isCanonicalPublicKey(member) ||
     !isCanonicalPublicKey(owner) ||
@@ -3646,6 +3731,7 @@ async function verifyRequest(input: unknown): Promise<MembershipRequest> {
     !Number.isFinite(Date.parse(requestedAt)) ||
     typeof configUrl !== "string" ||
     canonicalSwarmUrl(configUrl) !== configUrl ||
+    (role !== "ordinary" && role !== "pivot") ||
     typeof signature !== "string"
   )
     throw new HostError("Invalid self-contained Request.");
@@ -3655,6 +3741,7 @@ async function verifyRequest(input: unknown): Promise<MembershipRequest> {
     configUrl,
     owner,
     member,
+    role,
   };
   if (
     !(await verifyEd25519(
@@ -3746,6 +3833,7 @@ export async function membershipRequestSummary(
 ): Promise<string> {
   return [
     `Target: ${request.configUrl}`,
+    `Role: ${request.role}`,
     `Member public key: ${request.member}`,
     `Member fingerprint: ${await keyId(request.member)}`,
     `PeerID: ${peerId(request.member)}`,
@@ -3860,6 +3948,7 @@ export async function approveMembership(
               name: "",
               description: "",
               addresses: [],
+              ...(request.role === "pivot" ? { pivot: true } : {}),
               updatedAt: operation.createdAt,
             },
             `${operation.operation}.profile`,
@@ -3887,10 +3976,12 @@ export async function approveMembership(
       const ownerPrivateKey = await importPrivateKeyPkcs8(identity.privateKey);
       for (const existing of remaining) {
         const derivedPeer = peerId(existing.publicKey);
+        const existingRole: MemberRole = existing.role ?? "ordinary";
         if (existing.publicKey === identity.publicKey) {
           if (existing.memberId) retiredVariables.push(existing.memberId);
           members.push({
             publicKey: existing.publicKey,
+            role: existingRole,
             peerId: derivedPeer,
             profileId: existing.profileId,
             approvalId: null,
@@ -3900,6 +3991,7 @@ export async function approveMembership(
         if (fetched.config.v === 3) {
           members.push({
             publicKey: existing.publicKey,
+            role: existingRole,
             peerId: derivedPeer,
             profileId: existing.profileId,
             approvalId: existing.approvalId ?? null,
@@ -3913,16 +4005,19 @@ export async function approveMembership(
             service: c.service,
             scopeId: c.scopeId,
             subject: existing.publicKey,
-            write: [fetched.config.headId, existing.profileId],
+            write:
+              existingRole === "pivot"
+                ? [fetched.config.headId, existing.profileId]
+                : [existing.profileId],
           },
           ownerPrivateKey,
         );
-        pendingApprovals[existing.publicKey] = await sealApprovalV2(
+        pendingApprovals[existing.publicKey] = sealApprovalV2(
           {
             configUrl: url,
             owner: identity.publicKey,
             member: existing.publicKey,
-            peerId: derivedPeer,
+            role: existingRole,
             profileId: existing.profileId,
             headId: fetched.config.headId,
             epoch: fetched.config.epoch,
@@ -3935,6 +4030,7 @@ export async function approveMembership(
         );
         members.push({
           publicKey: existing.publicKey,
+          role: existingRole,
           peerId: derivedPeer,
           profileId: existing.profileId,
           approvalId: null,
@@ -3943,6 +4039,7 @@ export async function approveMembership(
       const memberPeer = peerId(request.member);
       const member: Member = {
         publicKey: request.member,
+        role: request.role,
         peerId: memberPeer,
         profileId: operation.profileId,
         approvalId: null,
@@ -3958,16 +4055,19 @@ export async function approveMembership(
           service: c.service,
           scopeId: c.scopeId,
           subject: request.member,
-          write: [config.headId, member.profileId],
+          write:
+            request.role === "pivot"
+              ? [config.headId, member.profileId]
+              : [member.profileId],
         },
         ownerPrivateKey,
       );
-      pendingApprovals[request.member] = await sealApprovalV2(
+      pendingApprovals[request.member] = sealApprovalV2(
         {
           configUrl: url,
           owner: identity.publicKey,
           member: request.member,
-          peerId: memberPeer,
+          role: request.role,
           profileId: member.profileId,
           headId: config.headId,
           epoch: config.epoch,
@@ -4099,6 +4199,40 @@ export async function updateProfile(
     existing.cid,
     uniqueId(),
   );
+  if (
+    changes.pivot !== undefined &&
+    identity.publicKey === record.owner &&
+    record.config!.v === 3
+  ) {
+    const desiredRole: MemberRole = changes.pivot ? "pivot" : "ordinary";
+    const fetched = await fetchConfig(context, url);
+    const currentOwner = fetched.config.members.find(
+      (entry) => entry.publicKey === identity.publicKey,
+    );
+    if (
+      fetched.config.v === 3 &&
+      currentOwner &&
+      currentOwner.role !== desiredRole
+    ) {
+      const updatedConfig: Organization = {
+        ...fetched.config,
+        members: fetched.config.members.map((entry) =>
+          entry.publicKey === identity.publicKey
+            ? { ...entry, role: desiredRole }
+            : entry,
+        ),
+      };
+      await api.write(
+        c.scopeId,
+        c.configId,
+        configValue(updatedConfig),
+        fetched.variable.cid,
+        uniqueId(),
+      );
+      record.config = updatedConfig;
+      await saveLocal(context, record);
+    }
+  }
   if (changes.addresses !== undefined)
     await writePrivate(await directory(context), `pivot-${localName(url)}`, {
       manual: changes.addresses,
@@ -4248,8 +4382,10 @@ export async function resumeRemoval(
         for (const existing of record.oldConfig.members) {
           if (existing.publicKey === record.member) continue;
           const derivedPeer = peerId(existing.publicKey);
+          const role: MemberRole = existing.role ?? "ordinary";
           const nextMember: Member = {
             publicKey: existing.publicKey,
+            role,
             peerId: derivedPeer,
             profileId: existing.profileId,
             approvalId: null,
@@ -4262,16 +4398,19 @@ export async function resumeRemoval(
               service: c.service,
               scopeId: c.scopeId,
               subject: existing.publicKey,
-              write: [config.headId, existing.profileId],
+              write:
+                role === "pivot"
+                  ? [config.headId, existing.profileId]
+                  : [existing.profileId],
             },
             ownerPrivateKey,
           );
-          pendingApprovals[existing.publicKey] = await sealApprovalV2(
+          pendingApprovals[existing.publicKey] = sealApprovalV2(
             {
               configUrl: url,
               owner: identity.publicKey,
               member: existing.publicKey,
-              peerId: derivedPeer,
+              role,
               profileId: existing.profileId,
               headId: config.headId,
               epoch: config.epoch,

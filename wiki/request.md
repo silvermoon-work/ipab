@@ -15,8 +15,8 @@ Owner；Owner 验证申请方身份与 `configUrl` 后执行 `ipab swarm approve
 ## 存储内容（Request v2）
 
 依托**账号 Ed25519 一钥三用**（同时用于账号签名、托管 Kubo 节点 `PeerID` 推导
-以及经双有理映射转换为 X25519 用于 Approval 加密），Request v2 精简为 **6 个字
-段**：
+以及经双有理映射转换为 X25519 用于 Approval 加密），Request v2 包含 **7 个字段**
+（含显式申请角色 `role`）：
 
 ```json
 {
@@ -25,6 +25,7 @@ Owner；Owner 验证申请方身份与 `configUrl` 后执行 `ipab swarm approve
   "configUrl": "https://<service>/v1/<scopeId>/<configId>",
   "owner": "<Owner Ed25519 publicKey>",
   "member": "<Applicant Ed25519 publicKey>",
+  "role": "ordinary",
   "signature": "<Applicant account Ed25519 signature>"
 }
 ```
@@ -40,9 +41,14 @@ Owner；Owner 验证申请方身份与 `configUrl` 后执行 `ipab swarm approve
   公钥。
 - `member`：申请方的账号 Ed25519 公钥。Owner 与其他成员可直接由此确定性推导出
   其 Kubo `PeerID` 与 X25519 加密公钥。
+- `role`：申请加入的成员角色，取值为 `"ordinary"`（默认）或 `"pivot"`（通过
+  `ipab swarm request --pivot` 申请）；Owner 在 `swarm approve` 时会清晰看到该角
+  色并按角色签发对应权限的证书（`ordinary` 仅 `[profileId]`，`pivot` 为
+  `[headId, profileId]`）。
 - `signature`：申请方使用账号 Ed25519 私钥对
-  `["IPAB-REQUEST/2", body]`（不含 `signature` 的 JSON 序列化）生成的签名，证明
-  申请方持有该账号私钥并意图加入精确的 `configUrl` 与 `owner`。
+  `["IPAB-REQUEST/2", body]`（不含 `signature` 的 JSON 序列化，包含 `role`）生成
+  的签名，证明申请方持有该账号私钥并意图以该角色加入精确的 `configUrl` 与
+  `owner`。
 
 ## 生命周期与行为边界
 

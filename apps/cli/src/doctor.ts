@@ -265,8 +265,9 @@ async function declaredPivot(
       const isOwner = member.publicKey === config.owner;
       if (
         Object.keys(member).sort().join() !==
-          "approvalId,profileId,publicKey" ||
+          "approvalId,profileId,publicKey,role" ||
         typeof member.publicKey !== "string" ||
+        (member.role !== "ordinary" && member.role !== "pivot") ||
         typeof member.profileId !== "string" ||
         !RESOURCE_ID_PATTERN.test(member.profileId) ||
         (isOwner
@@ -299,7 +300,12 @@ async function declaredPivot(
     );
     if (profile.pivot !== undefined && typeof profile.pivot !== "boolean")
       throw new Error("Invalid Pivot declaration.");
-    if (profile.pivot === true) return true;
+    if (
+      config.v === 3
+        ? member.role === "pivot" && profile.pivot !== false
+        : profile.pivot === true
+    )
+      return true;
   }
   return false;
 }

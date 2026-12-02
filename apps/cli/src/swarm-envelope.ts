@@ -22,23 +22,19 @@ import {
 import { HostError, object } from "./errors.js";
 import type { Identity } from "./identity.js";
 
+export type MemberRole = "ordinary" | "pivot";
 export interface ApprovalContext {
   configUrl: string;
   owner: string;
   member: string;
-  peerId: string;
+  role: MemberRole;
   profileId: string;
   headId: string;
   epoch: number;
 }
 export interface ApprovalEnvelopeV2 {
   v: 2;
-  ephemeral: string;
-  salt: string;
-  iv: string;
   ciphertext: string;
-  tag: string;
-  signature: string;
 }
 export function ed25519PublicToX25519(publicKey: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]{43}$/.test(publicKey))
@@ -82,44 +78,16 @@ export function ed25519PrivateToX25519(identity: Identity): Uint8Array {
 export function parseApprovalV2(value: unknown): ApprovalEnvelopeV2 {
   const envelope = object(value, "approval envelope");
   if (
-    Object.keys(envelope).sort().join() !==
-      "ciphertext,ephemeral,iv,salt,signature,tag,v" ||
-    envelope.v !== 2
+    Object.keys(envelope).sort().join() !== "ciphertext,v" ||
+    envelope.v !== 2 ||
+    typeof envelope.ciphertext !== "string" ||
+    !/^[A-Za-z0-9_-]+$/.test(envelope.ciphertext)
   )
     throw new HostError("Invalid approval envelope encoding.");
-  const text = (key: string): string => {
-    const field = envelope[key];
-    if (typeof field !== "string")
-      throw new HostError("Invalid approval field.");
-    return field;
-  };
-  const result: ApprovalEnvelopeV2 = {
-    v: 2,
-    ephemeral: text("ephemeral"),
-    salt: text("salt"),
-    iv: text("iv"),
-    ciphertext: text("ciphertext"),
-    tag: text("tag"),
-    signature: text("signature"),
-  };
-  if (
-    ![
-      result.ephemeral,
-      result.salt,
-      result.iv,
-      result.ciphertext,
-      result.tag,
-      result.signature,
-    ].every((field) => /^[A-Za-z0-9_-]+$/.test(field)) ||
-    result.ephemeral.length !== 43 ||
-    result.salt.length !== 43 ||
-    result.iv.length !== 16 ||
-    result.tag.length !== 22 ||
-    result.signature.length !== 86 ||
-    result.ciphertext.length > 8192
-  )
+  const raw = Buffer.from(envelope.ciphertext, "base64url");
+  if (raw.length < 61 || raw.length > 8192)
     throw new HostError("Invalid approval envelope encoding.");
-  return result;
+  return { v: 2, ciphertext: envelope.ciphertext };
 }
 const approvalBindingV2 = (ctx: ApprovalContext) =>
   JSON.stringify([
@@ -127,110 +95,79 @@ const approvalBindingV2 = (ctx: ApprovalContext) =>
     ctx.configUrl,
     ctx.owner,
     ctx.member,
-    ctx.peerId,
+    ctx.role,
     ctx.profileId,
     ctx.headId,
     ctx.epoch,
   ]);
-const approvalMessageV2 = (
-  ctx: ApprovalContext,
-  e: Omit<ApprovalEnvelopeV2, "signature">,
-) =>
-  JSON.stringify([
-    "IPAB-APPROVAL/2",
-    ctx.configUrl,
-    ctx.owner,
-    ctx.member,
-    ctx.peerId,
-    ctx.profileId,
-    ctx.headId,
-    ctx.epoch,
-    e.ephemeral,
-    e.salt,
-    e.iv,
-    e.ciphertext,
-    e.tag,
-  ]);
-export async function sealApprovalV2(
+export function sealApprovalV2(
   context: ApprovalContext,
   secret: MembershipSecret,
   owner: Identity,
-): Promise<ApprovalEnvelopeV2> {
+): ApprovalEnvelopeV2 {
+  if (owner.publicKey !== context.owner)
+    throw new HostError("Owner identity does not match approval context.");
   const ephemeral = x25519.keygen();
-  const recipientX25519 = ed25519PublicToX25519(context.member);
-  const shared = x25519.getSharedSecret(ephemeral.secretKey, recipientX25519);
-  const salt = randomBytes(32),
-    iv = randomBytes(12);
+  const memberX25519Pub = ed25519PublicToX25519(context.member);
+  const ownerX25519Priv = ed25519PrivateToX25519(owner);
+  const ikm = Buffer.concat([
+    x25519.getSharedSecret(ephemeral.secretKey, memberX25519Pub),
+    x25519.getSharedSecret(ownerX25519Priv, memberX25519Pub),
+  ]);
   const info = Buffer.from(approvalBindingV2(context));
-  const key = Buffer.from(hkdfSync("sha256", shared, salt, info, 32));
+  const key = Buffer.from(
+    hkdfSync("sha256", ikm, ephemeral.publicKey, info, 32),
+  );
+  const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(info);
-  const ciphertext = Buffer.concat([
+  const encrypted = Buffer.concat([
     cipher.update(JSON.stringify(secret), "utf8"),
     cipher.final(),
   ]);
-  const envelope: Omit<ApprovalEnvelopeV2, "signature"> = {
-    v: 2,
-    ephemeral: Buffer.from(ephemeral.publicKey).toString("base64url"),
-    salt: salt.toString("base64url"),
-    iv: iv.toString("base64url"),
-    ciphertext: ciphertext.toString("base64url"),
-    tag: cipher.getAuthTag().toString("base64url"),
-  };
+  const packed = Buffer.concat([
+    ephemeral.publicKey,
+    iv,
+    cipher.getAuthTag(),
+    encrypted,
+  ]);
   return {
-    ...envelope,
-    signature: await signEd25519(
-      await importPrivateKeyPkcs8(owner.privateKey),
-      approvalMessageV2(context, envelope),
-    ),
+    v: 2,
+    ciphertext: packed.toString("base64url"),
   };
 }
-export async function openApprovalV2(
+export function openApprovalV2(
   value: unknown,
   context: ApprovalContext,
   memberIdentity: Identity,
-): Promise<MembershipSecret> {
+): MembershipSecret {
   const envelope = parseApprovalV2(value);
-  if (
-    memberIdentity.publicKey !== context.member ||
-    !(await verifyEd25519(
-      await importPublicKeyRaw(context.owner),
-      envelope.signature,
-      approvalMessageV2(context, envelope),
-    ))
-  )
+  if (memberIdentity.publicKey !== context.member)
     throw new HostError(
       "Approval signature or exact request/resource/identity binding is invalid.",
     );
   try {
-    const memberX25519 = ed25519PrivateToX25519(memberIdentity);
-    const shared = x25519.getSharedSecret(
-      memberX25519,
-      Buffer.from(envelope.ephemeral, "base64url"),
-    );
+    const packed = Buffer.from(envelope.ciphertext, "base64url");
+    const ephemeralPub = packed.subarray(0, 32);
+    const iv = packed.subarray(32, 44);
+    const tag = packed.subarray(44, 60);
+    const encrypted = packed.subarray(60);
+    const memberX25519Priv = ed25519PrivateToX25519(memberIdentity);
+    const ownerX25519Pub = ed25519PublicToX25519(context.owner);
+    const ikm = Buffer.concat([
+      x25519.getSharedSecret(memberX25519Priv, ephemeralPub),
+      x25519.getSharedSecret(memberX25519Priv, ownerX25519Pub),
+    ]);
     const info = Buffer.from(approvalBindingV2(context));
-    const key = Buffer.from(
-      hkdfSync(
-        "sha256",
-        shared,
-        Buffer.from(envelope.salt, "base64url"),
-        info,
-        32,
-      ),
-    );
-    const decipher = createDecipheriv(
-      "aes-256-gcm",
-      key,
-      Buffer.from(envelope.iv, "base64url"),
-    );
+    const key = Buffer.from(hkdfSync("sha256", ikm, ephemeralPub, info, 32));
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAAD(info);
-    decipher.setAuthTag(Buffer.from(envelope.tag, "base64url"));
+    decipher.setAuthTag(tag);
     const secret = object(
       JSON.parse(
-        Buffer.concat([
-          decipher.update(Buffer.from(envelope.ciphertext, "base64url")),
-          decipher.final(),
-        ]).toString("utf8"),
+        Buffer.concat([decipher.update(encrypted), decipher.final()]).toString(
+          "utf8",
+        ),
       ) as unknown,
       "membership secret",
     );
@@ -246,7 +183,7 @@ export async function openApprovalV2(
     };
   } catch {
     throw new HostError(
-      "Could not decrypt the approved package; verify the HOME Ed25519 identity matches the approved member.",
+      "Could not decrypt or authenticate the approved package; verify the Owner, binding, and HOME Ed25519 identity.",
     );
   }
 }

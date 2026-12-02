@@ -80,6 +80,23 @@ export interface ScopeCertificate {
   };
   sig: string;
 }
+export interface ScopeWriteReceipt {
+  body: {
+    v: 1;
+    service: string;
+    scopeId: string;
+    variableId: string;
+    subject: string;
+    valueCid: string;
+    issuer: string;
+    issuedAt: number;
+    expiresAt: number;
+  };
+  sig: string;
+  certificate?: ScopeCertificate;
+}
+export const WRITE_RECEIPT_HEADER = "x-ipab-write-receipt";
+export const MAX_WRITE_RECEIPT_TTL_SECONDS = 600;
 export interface ScopeProof {
   service: string;
   scopeId: string;
@@ -208,6 +225,172 @@ export function parseScopeCertificate(certificate: unknown): ScopeCertificate {
     sig: cert.sig,
   };
 }
+export function scopeWriteReceiptMessage(
+  body: ScopeWriteReceipt["body"],
+): string {
+  return JSON.stringify([
+    "IPAB-SCOPE-RECEIPT/1",
+    body.service,
+    body.scopeId,
+    body.variableId,
+    body.subject,
+    body.valueCid,
+    body.issuer,
+    body.issuedAt,
+    body.expiresAt,
+  ]);
+}
+export async function issueScopeWriteReceipt(
+  body: ScopeWriteReceipt["body"],
+  key: CryptoKey,
+  certificate?: ScopeCertificate,
+): Promise<ScopeWriteReceipt> {
+  return {
+    body,
+    sig: await signEd25519(key, scopeWriteReceiptMessage(body)),
+    ...(certificate ? { certificate } : {}),
+  };
+}
+export function parseScopeWriteReceipt(receipt: unknown): ScopeWriteReceipt {
+  const invalid = () =>
+    new ServiceError(
+      403,
+      "receipt_invalid",
+      "invalid Pivot scope write receipt",
+    );
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt))
+    throw invalid();
+  const data = receipt as Record<string, unknown>;
+  const keys = Object.keys(data).sort().join();
+  if (keys !== "body,sig" && keys !== "body,certificate,sig") throw invalid();
+  if (!data.body || typeof data.body !== "object" || Array.isArray(data.body))
+    throw invalid();
+  const b = data.body as Record<string, unknown>;
+  if (
+    Object.keys(b).sort().join() !==
+      "expiresAt,issuedAt,issuer,scopeId,service,subject,v,valueCid,variableId" ||
+    b.v !== 1 ||
+    typeof b.service !== "string" ||
+    typeof b.scopeId !== "string" ||
+    !RESOURCE_ID_PATTERN.test(b.scopeId) ||
+    typeof b.variableId !== "string" ||
+    !RESOURCE_ID_PATTERN.test(b.variableId) ||
+    !isCanonicalPublicKey(b.subject) ||
+    !isCanonicalPublicKey(b.issuer) ||
+    typeof b.valueCid !== "string" ||
+    b.valueCid.length === 0 ||
+    b.valueCid.length > 128 ||
+    typeof b.issuedAt !== "number" ||
+    !Number.isSafeInteger(b.issuedAt) ||
+    b.issuedAt < 0 ||
+    typeof b.expiresAt !== "number" ||
+    !Number.isSafeInteger(b.expiresAt) ||
+    b.expiresAt <= b.issuedAt ||
+    b.expiresAt - b.issuedAt > MAX_WRITE_RECEIPT_TTL_SECONDS ||
+    typeof data.sig !== "string" ||
+    !/^[A-Za-z0-9_-]{86}$/.test(data.sig)
+  )
+    throw invalid();
+  try {
+    if (CID.parse(b.valueCid).toV1().toString() !== b.valueCid) throw invalid();
+  } catch {
+    throw invalid();
+  }
+  const certificate =
+    data.certificate === undefined
+      ? undefined
+      : parseScopeCertificate(data.certificate);
+  return {
+    body: {
+      v: 1,
+      service: b.service,
+      scopeId: b.scopeId,
+      variableId: b.variableId,
+      subject: b.subject,
+      valueCid: b.valueCid,
+      issuer: b.issuer,
+      issuedAt: b.issuedAt,
+      expiresAt: b.expiresAt,
+    },
+    sig: data.sig,
+    ...(certificate ? { certificate } : {}),
+  };
+}
+export function decodeScopeWriteReceipt(encoded: string): ScopeWriteReceipt {
+  if (!encoded || encoded.length > 8192)
+    throw new ServiceError(
+      403,
+      "receipt_invalid",
+      "invalid Pivot scope write receipt",
+    );
+  try {
+    return parseScopeWriteReceipt(
+      JSON.parse(new TextDecoder().decode(fromBase64Url(encoded))),
+    );
+  } catch (cause) {
+    if (cause instanceof ServiceError) throw cause;
+    throw new ServiceError(
+      403,
+      "receipt_invalid",
+      "invalid Pivot scope write receipt",
+    );
+  }
+}
+export async function verifyScopeWriteReceipt(
+  receipt: unknown,
+  owner: string,
+  service: string,
+  scopeId: string,
+  variableId: string,
+  subject: string,
+  expectedValueCid: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<void> {
+  const parsed = parseScopeWriteReceipt(receipt);
+  const b = parsed.body;
+  if (
+    b.service !== service ||
+    b.scopeId !== scopeId ||
+    b.variableId !== variableId ||
+    b.subject !== subject ||
+    b.valueCid !== expectedValueCid ||
+    nowSec > b.expiresAt ||
+    b.issuedAt > nowSec + 60
+  )
+    throw new ServiceError(
+      403,
+      "receipt_invalid",
+      "invalid or expired Pivot scope write receipt",
+    );
+  if (b.issuer !== owner) {
+    if (!parsed.certificate)
+      throw new ServiceError(
+        403,
+        "receipt_invalid",
+        "Pivot write receipt requires an Owner-signed Pivot certificate",
+      );
+    await verifyScopeCertificate(
+      parsed.certificate,
+      owner,
+      service,
+      scopeId,
+      variableId,
+      b.issuer,
+    );
+  }
+  if (
+    !(await verifyEd25519(
+      await importPublicKeyRaw(b.issuer),
+      parsed.sig,
+      scopeWriteReceiptMessage(b),
+    ))
+  )
+    throw new ServiceError(
+      403,
+      "receipt_invalid",
+      "invalid Pivot scope write receipt signature",
+    );
+}
 export async function valueCid(value: unknown): Promise<string> {
   let entries = 0;
   const visit = (v: unknown, depth: number): void => {
@@ -299,6 +482,7 @@ export class ScopeClient {
       action?: "freeze";
       ifCid?: string;
       idempotencyKey?: string;
+      receipt?: ScopeWriteReceipt;
       signal?: AbortSignal;
       decode?: (value: unknown, response: Response) => Promise<T>;
     } = {},
@@ -342,6 +526,11 @@ export class ScopeClient {
         headers.set(
           "x-ipab-certificate",
           toBase64Url(utf8(JSON.stringify(signer.certificate))),
+        );
+      if (options.receipt)
+        headers.set(
+          WRITE_RECEIPT_HEADER,
+          toBase64Url(utf8(JSON.stringify(options.receipt))),
         );
       if (!scopeId && this.options.apiKey)
         headers.set("x-api-key", this.options.apiKey);
@@ -418,7 +607,7 @@ export class ScopeClient {
     value: unknown,
     cid: string,
     key: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; receipt?: ScopeWriteReceipt } = {},
   ): Promise<Variable> {
     await valueCid(value);
     return this.send(
@@ -429,6 +618,7 @@ export class ScopeClient {
       {
         ifCid: cid,
         idempotencyKey: key,
+        ...(options.receipt ? { receipt: options.receipt } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         decode: (value, response) => this.variable(value, response, scope, id),
       },

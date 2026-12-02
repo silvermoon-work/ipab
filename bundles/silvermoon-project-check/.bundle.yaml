@@ -1,0 +1,6 @@
+title: Silvermoon · 项目就绪检查
+description:
+  Silvermoon 项目就绪检查定义（Check Spec Bundle），包含 4 个有序 Checkpoints
+  与独立 Markdown Instructions。
+entry: check.yaml
+type: .bundle-type.yaml

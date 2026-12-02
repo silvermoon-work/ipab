@@ -4,18 +4,16 @@
   "private": true,
   "type": "module",
   "description": {{ description | json }},
-  "engines": { "node": ">=22.20.0" },
-  "scripts": {
-    "prepare-app": "node scripts/prepare.mjs",
-    "build": "node scripts/build.mjs",
-    "ipab-prebuild": "node scripts/ipab-prebuild.mjs",
-    "typecheck": "node scripts/typecheck.mjs"
+  "engines": {
+    "node": ">=22.20.0"
   },
-  "dependencies": {
-    "@ipab/check-sdk": {{ checkSdkDependency | json }}
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/typecheck.mjs"
   },
   "devDependencies": {
     "@types/node": "26.6.6",
+    "esbuild": "0.28.2",
     "typescript": "6.0.3"
   }
 }

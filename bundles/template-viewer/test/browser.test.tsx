@@ -440,6 +440,110 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
     vi.doUnmock("@ipab/bundle-viewer/browser");
   });
 
+  it("renders nested folders as a collapsible tree and places preview before parameters sidebar", async () => {
+    const nestedFixture: TemplateBundleViewData = {
+      ...fixture,
+      files: [
+        {
+          sourcePath: "project/package.json.liquid",
+          outputPath: "package.json",
+          isLiquid: true,
+          encoding: "utf8",
+          content: '{"name":{{ name | json }}}',
+          sizeBytes: 26,
+          truncated: false,
+        },
+        {
+          sourcePath: "project/src/app/index.ts",
+          outputPath: "src/app/index.ts",
+          isLiquid: false,
+          encoding: "utf8",
+          content: "export const ok = true;\n",
+          sizeBytes: 24,
+          truncated: false,
+        },
+        {
+          sourcePath: "project/src/broken.ts.liquid",
+          outputPath: "src/broken.ts",
+          isLiquid: true,
+          encoding: "utf8",
+          content: "{{ missingVar }}",
+          sizeBytes: 16,
+          truncated: false,
+        },
+        {
+          sourcePath: "project/scripts/prepare.mjs",
+          outputPath: "scripts/prepare.mjs",
+          isLiquid: false,
+          encoding: "utf8",
+          content: "console.log('hi');\n",
+          sizeBytes: 19,
+          truncated: false,
+        },
+      ],
+    };
+
+    await mount(nestedFixture, true);
+
+    // Workspace (project preview) is on the left, parameters/CLI sidebar on the right
+    const layoutChildren = [
+      ...(document.querySelector(".tv-layout")?.children ?? []),
+    ];
+    expect(layoutChildren[0]?.classList.contains("tv-workspace")).toBe(true);
+    expect(layoutChildren[1]?.classList.contains("tv-sidebar")).toBe(true);
+
+    // Directories appear before root files in alphabetical order
+    const topLevelLabels = [
+      ...document.querySelectorAll(
+        ".tv-file-list > li > button .tv-dir-name, .tv-file-list > li > button .tv-file-path",
+      ),
+    ].map((node) => node.textContent);
+    expect(topLevelLabels).toEqual(["scripts/", "src/", "package.json"]);
+
+    // Nested directory and files are visible by default
+    expect(
+      [...document.querySelectorAll(".tv-file-item")].map((b) =>
+        b.getAttribute("title"),
+      ),
+    ).toEqual([
+      "scripts/prepare.mjs",
+      "src/app/index.ts",
+      "src/broken.ts",
+      "package.json",
+    ]);
+
+    // Collapsing src/ hides its children and surfaces its descendant error indicator
+    const srcButton = [...document.querySelectorAll(".tv-dir-item")].find(
+      (b) => b.getAttribute("title") === "src",
+    ) as HTMLButtonElement;
+    expect(srcButton.getAttribute("aria-expanded")).toBe("true");
+    expect(srcButton.classList.contains("has-error")).toBe(false);
+
+    await act(async () => {
+      srcButton.click();
+      await Promise.resolve();
+    });
+    expect(srcButton.getAttribute("aria-expanded")).toBe("false");
+    expect(srcButton.classList.contains("has-error")).toBe(true);
+    expect(
+      [...document.querySelectorAll(".tv-file-item")].map((b) =>
+        b.getAttribute("title"),
+      ),
+    ).toEqual(["scripts/prepare.mjs", "package.json"]);
+
+    // Expanding src/ restores nested children
+    await act(async () => {
+      srcButton.click();
+      await Promise.resolve();
+    });
+    expect(srcButton.getAttribute("aria-expanded")).toBe("true");
+    expect(
+      [...document.querySelectorAll(".tv-file-item")].map((b) =>
+        b.getAttribute("title"),
+      ),
+    ).toContain("src/app/index.ts");
+  });
+
   it("reports browser startup errors in web/main.ts", async () => {
     vi.resetModules();
     vi.doMock("@ipab/bundle-viewer/browser", () => ({

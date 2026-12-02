@@ -1,0 +1,13 @@
+/dist/
+/src/
+/test/
+/scripts/
+/node_modules/
+/coverage/
+/.turbo/
+/.test-work/
+/.ipab-*/
+/.gitignore
+/package.json
+/tsconfig.json
+/turbo.json

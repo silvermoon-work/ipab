@@ -2,11 +2,42 @@ import type { ErrorObject } from "ajv";
 import validateShape from "#check-shape";
 export { checkBundleSpecSchema } from "./shape-schema.js";
 
+export interface CheckImplementation {
+  entry: string;
+}
+
+export interface CheckpointProblem {
+  readonly code: string;
+  readonly context: unknown;
+}
+
+export type CheckpointOutcome<Output = unknown> =
+  | { readonly pass: true; readonly output?: Output }
+  | {
+      readonly pass: false;
+      readonly problems: readonly [CheckpointProblem, ...CheckpointProblem[]];
+    };
+
+export interface CheckpointHandlerContext {
+  readonly signal: AbortSignal;
+  readonly checkpoint: { readonly id: string };
+  outputOf<Output = unknown>(checkpointId: string): Output;
+}
+
+export type CheckpointHandler<
+  Input = Record<string, unknown>,
+  Output = unknown,
+> = (
+  input: Input,
+  context: CheckpointHandlerContext,
+) => CheckpointOutcome<Output> | Promise<CheckpointOutcome<Output>>;
+
 export interface CheckpointDefinition {
   id: string;
   title: string;
   description: string;
   instructions: string;
+  handler?: string;
   output: {
     description: string;
     fields?: { name: string; description: string }[];
@@ -15,10 +46,9 @@ export interface CheckpointDefinition {
 }
 
 export interface CheckBundleSpec {
-  $schema?: "urn:ipfsaw:check-bundle:1";
-  specVersion: "1.0";
   name: string;
   description: string;
+  implementation?: CheckImplementation;
   parameter: {
     schema: Record<string, unknown>;
   };
@@ -81,6 +111,11 @@ export function validateCheckView(
           message: `重复的 checkpoint ID：${checkpoint.id}`,
         });
       ids.add(checkpoint.id);
+      if (checkpoint.handler && !value.implementation)
+        issues.push({
+          path: `${base}/handler`,
+          message: `声明了 handler（${checkpoint.handler}），但顶层缺少 implementation.entry。`,
+        });
       const names = new Set<string>();
       checkpoint.output.fields?.forEach((field, fieldIndex) => {
         if (names.has(field.name))

@@ -3,9 +3,9 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { mkdir, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
@@ -118,9 +118,10 @@ describe(
     });
 
     async function createHarness() {
-      const dir = resolve(".cache", `pivot-search-${randomUUID()}`);
+      const dir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-pivot-search-"),
+      );
       cleanupDirs.push(dir);
-      await mkdir(dir, { recursive: true });
       const store = new IpfsStore({ dataDir: join(dir, "store") });
       const state = new State(join(dir, "state"));
       cleanupClosers.push(async () => {

@@ -1,7 +1,6 @@
 import type { CheckBundleSpec } from "../src/spec.js";
 
 export const validationSpec: CheckBundleSpec = {
-  specVersion: "1.0",
   name: "校验用有序定义",
   description:
     "测试定义：只读核验本地 **上下文**、脚本与任务完成条件，不是执行结果。",

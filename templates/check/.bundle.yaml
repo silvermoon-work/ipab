@@ -1,4 +1,5 @@
-title: IPAB Check Project Template
-description: Data-only Liquid project content bundle.
+title: IPAB Check Bundle Project Template
+description:
+  Data-only Liquid project template for unified Check Bundle source projects.
 entry: template.yaml
 type: .bundle-type.yaml

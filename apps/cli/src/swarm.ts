@@ -2609,7 +2609,7 @@ async function writeNamesHead(
       return;
     }
     const idempotencyKey = uniqueId();
-    let receipt: ScopeWriteReceipt;
+    let receipt: ScopeWriteReceipt | null;
     try {
       receipt = await requestPivotWriteReceipt(
         context,
@@ -2626,6 +2626,10 @@ async function writeNamesHead(
         "publication",
       );
     }
+    if (receipt === null) {
+      await head.write(root, cid, idempotencyKey);
+      return;
+    }
     await head.writeWithReceipt(receipt);
   });
 }
@@ -2636,7 +2640,7 @@ async function requestPivotWriteReceipt(
   root: string,
   ifCid: string,
   idempotencyKey: string,
-): Promise<ScopeWriteReceipt> {
+): Promise<ScopeWriteReceipt | null> {
   const record = await approvedMembership(context, url);
   const config = record.config!;
   const identity = await contextIdentity(context);
@@ -2651,10 +2655,21 @@ async function requestPivotWriteReceipt(
   const remote = pivots.filter(
     ({ member }) => member.publicKey !== record.account,
   );
-  if (!remote.length)
+  if (!remote.length) {
+    if (
+      members.length === 1 &&
+      members[0]!.member.publicKey === record.account &&
+      record.account === config.owner
+    ) {
+      context.diagnostic?.(
+        `[${url}] Solo self-Pivot Swarm detected; publishing ${root} directly without remote Pivot receipt.`,
+      );
+      return null;
+    }
     throw new HostError(
       "Publication requires an independent Pivot node. Declare another member with swarm profile --pivot true; HEAD was not changed.",
     );
+  }
   const authorized = remote.filter(
     ({ member }) =>
       member.publicKey === config.owner ||

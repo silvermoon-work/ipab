@@ -91,7 +91,6 @@ export function isCheckDefinition(value: unknown): value is CheckDefinition {
 }
 export function modelOf<Input>(check: CheckDefinition<Input>): CheckBundleSpec {
   return {
-    specVersion: "1.0",
     name: check.name,
     description: check.description,
     parameter: { schema: check.parameters.schema },

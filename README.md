@@ -480,6 +480,16 @@ ipab open <content-cid>
 需要其他参数时使用 `exec APP_CID ARGS`。
 IPAB 不会自动选择应用；关联的类型必须与应用声明支持的准确类型 CID 匹配。
 
+`ipab open .` 或 `ipab open ".\local Bundle"` 也可打开本地 Content Bundle
+目录（支持相对／绝对路径，空格路径需加引号）。目录必须包含有效的
+`.bundle.yaml`、
+类型定义与入口；按 `.bundle-ignore` 选择文件后，校验并快照导入本地 Store，
+再通过所选 Swarm 的准确类型关联打开。不会编译、生成源目录 CAR、发布、自动 pin
+或将编辑结果回写源目录。快照在运行期间临时保留，之后沿用既有执行／历史保留规则；
+`--raw`
+不改变目录快照，刷新选项仍控制 Swarm 注册表查询。普通目录与文件明确报错，
+不会猜测类型或回退选择应用。
+
 当前源码仅支持 Swarm 注册表（尚未随 rc.5 发布）。
 省略 `--swarm` 时，`register` 操作保存的默认 Swarm；未选择时明确报错，
 需传入 `--swarm` 或先执行 `ipab swarm use`。
@@ -491,6 +501,7 @@ Swarm，重复 `--swarm` 报错。普通列表显示别名、配置 URL 和关�
 ipab register set <schema-cid> ipab:///apps/reader --swarm work --swarm team
 ipab register list --swarm work
 ipab register remove <schema-cid> --swarm work
+ipab open .
 ipab open ipab://work/notes/example
 ```
 

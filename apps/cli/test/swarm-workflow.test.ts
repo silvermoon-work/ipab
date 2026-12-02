@@ -810,6 +810,31 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     expect(head.cid).toBe(original);
   });
 
+  it("allows a solo self-Pivot owner to publish directly without a remote Pivot receipt", async () => {
+    delete owner.confirmPublication;
+    await updateProfile(owner, url, { pivot: true });
+    const organization = config().value as unknown as Organization;
+    const head = variables.get(organization.headId)!;
+    const original = head.cid;
+    const payload = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { message: "solo-self-pivot" },
+    );
+    await publish(owner, payload, { swarm: url, name: "solo" });
+    expect(head.cid).not.toBe(original);
+    expect(
+      (
+        await resolveReference(
+          owner,
+          formatNameReference(url, "solo"),
+          url,
+          (value) => value,
+        )
+      ).cid,
+    ).toBe(payload);
+  });
+
   it("scopes ordinary member certificates to profile-only, grants Pivot HEAD authority, and submits HEAD via Pivot-signed receipt", async () => {
     delete owner.confirmPublication;
     await joined();

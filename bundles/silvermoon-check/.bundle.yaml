@@ -1,0 +1,6 @@
+title: Silvermoon · Idea 推进检查
+description:
+  Silvermoon Idea 推进检查定义（Check Spec Bundle），包含 11 个有序 Checkpoints
+  与独立 Markdown Instructions。
+entry: check.yaml
+type: .bundle-type.yaml

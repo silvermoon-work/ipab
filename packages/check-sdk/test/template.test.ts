@@ -16,21 +16,169 @@ import { expect, it, vi } from "vitest";
 import { CID } from "multiformats/cid";
 import { openBundle, parseData } from "@ipab/bundle";
 import { buildCheckApp } from "../src/build.js";
-import { initApp, buildApp } from "../../../apps/cli/dist/app-authoring.js";
+import { buildApp } from "../../../apps/cli/dist/app-authoring.js";
 import { importBundle } from "../../../apps/cli/dist/authoring.js";
 import { State } from "../../../apps/cli/dist/state.js";
 import { IpfsStore } from "../../ipfs-store/dist/index.js";
 
 const require = createRequire(import.meta.url);
+
+const FIXTURE_FILES: Readonly<Record<string, string>> = {
+  "package.json": JSON.stringify(
+    {
+      name: "greeting-check",
+      version: "0.0.0",
+      private: true,
+      type: "module",
+      description: "",
+      engines: { node: ">=22.20.0" },
+      scripts: {
+        "ipab-prebuild": "node scripts/ipab-prebuild.mjs",
+      },
+      dependencies: {
+        "@ipab/check-sdk": `link:${resolve(".")}`,
+      },
+      devDependencies: {
+        "@types/node": "26.6.6",
+        typescript: "6.0.3",
+      },
+    },
+    null,
+    2,
+  ),
+  "tsconfig.json": JSON.stringify(
+    {
+      compilerOptions: {
+        target: "ES2022",
+        module: "NodeNext",
+        moduleResolution: "NodeNext",
+        strict: true,
+        noUncheckedIndexedAccess: true,
+        exactOptionalPropertyTypes: true,
+        noImplicitOverride: true,
+        noFallthroughCasesInSwitch: true,
+        noImplicitReturns: true,
+        useUnknownInCatchVariables: true,
+        verbatimModuleSyntax: true,
+        noEmit: true,
+        types: ["node"],
+        skipLibCheck: false,
+      },
+      include: ["src/**/*.ts"],
+    },
+    null,
+    2,
+  ),
+  "ipab.yaml": `entry: app.cjs
+resources:
+  - check
+  - check-model.json
+supportedSchemas: []
+build:
+  includeSource: true
+  strategy: ipab-prebuild
+  typecheck:
+    - config: tsconfig.json
+      entry: src/main.ts
+app: {}
+`,
+  ".bundle.yaml": `title: IPAB App Source
+description: App project source snapshot; build inputs are ordinary resources.
+entry: package.json
+type: .bundle-type.yaml
+`,
+  ".bundle-type.yaml": `contentType: application/json
+schema:
+  type: object
+`,
+  "scripts/ipab-prebuild.mjs": `import { buildCheckApp } from "@ipab/check-sdk/build";
+
+const outputDir = process.env.IPAB_BUILD_DIR;
+if (!outputDir)
+  throw new Error(
+    "Run the project prepare-app script to provide IPAB_BUILD_DIR.",
+  );
+await buildCheckApp({
+  root: process.cwd(),
+  outputDir,
+  definition: "src/check.ts",
+  entry: "src/main.ts",
+});
+`,
+  "src/check.ts": `import { defineCheck, defineCheckpoint } from "@ipab/check-sdk";
+
+interface Input {
+  text: string;
+}
+
+const text = defineCheckpoint({
+  id: "text",
+  title: "Text",
+  description: "Check that the input text matches the expected greeting.",
+  instructions: "Compare text with hello. Correct the input and rerun if it differs.",
+  rules: [
+    { code: "text-matches-standard", description: "Text must be hello." },
+  ],
+  output: {
+    description: "The verified greeting, available to subsequent Checkpoints.",
+    fields: [{ name: "text", description: "Verified input text." }],
+  },
+  check: (input: Input) =>
+    input.text === "hello"
+      ? { pass: true, output: { text: input.text } }
+      : {
+          pass: false,
+          problems: [
+            {
+              code: "text-matches-standard",
+              context: { expected: "hello", actual: input.text },
+            },
+          ],
+        },
+});
+
+export default defineCheck({
+  name: "greeting-check",
+  description: "Check a greeting supplied as one JSON value on STDIN.",
+  parameters: {
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["text"],
+      properties: { text: { type: "string" } },
+    },
+    parse(value: unknown): Input {
+      if (
+        typeof value !== "object" ||
+        value === null ||
+        !("text" in value) ||
+        typeof value.text !== "string"
+      )
+        throw new Error("Expected a text input.");
+      return { text: value.text };
+    },
+  },
+  checkpoints: text,
+});
+`,
+  "src/main.ts": `import { runCheck } from "@ipab/check-sdk";
+import check from "./check.js";
+
+runCheck(check).catch((error: unknown) => {
+  console.error(error);
+  process.exitCode ??= 1;
+});
+`,
+};
+
 async function project() {
   const work = await realpath(await mkdtemp(join(tmpdir(), "ipab-check-sdk-")));
   const root = join(work, "project");
-  await initApp("greeting-check", root, {
-    template: fileURLToPath(
-      new URL("../../../templates/check", import.meta.url),
-    ),
-    parameters: [`checkSdkDependency=link:${resolve(".")}`],
-  });
+  for (const [relativePath, content] of Object.entries(FIXTURE_FILES)) {
+    const destination = join(root, relativePath);
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, content);
+  }
   await mkdir(join(root, "node_modules", "@ipab"), { recursive: true });
   await mkdir(join(root, "node_modules", "@types"), { recursive: true });
   const link = async (source: string, target: string) =>

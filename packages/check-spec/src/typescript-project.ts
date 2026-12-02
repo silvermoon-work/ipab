@@ -2,7 +2,6 @@ import type { CheckBundleSpec } from "./spec.js";
 
 /** Definition of the ordered project identity and workspace configuration checks. */
 export const typescriptProjectSpec: CheckBundleSpec = {
-  specVersion: "1.0",
   name: "TypeScript 项目 · 身份与 workspace 配置",
   description:
     "只读核验目标目录的 TypeScript 项目身份与 single repo / monorepo 范围；对 monorepo 核验 pnpm workspace 配置。不执行目标代码，不检查成员布局或工程工具政策。",

@@ -442,6 +442,17 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
 
 ## Engineering
 
+- `bundles/testcase-template` is a private standard data-only Template Bundle
+  workspace. Reuse the `templates/check` type and existing Template renderer;
+  never install or run hooks while rendering. Its output is a private
+  `test/<name>` source workspace, not a runnable Bundle yet. Building that
+  source explicitly produces a local Test Case Content Bundle directory and CAR
+  using `@ipab/testlab/case` and the shared Builder. Execution remains an
+  explicit trusted Testlab operation on the directory; build/check must not
+  start Docker or import assertion modules. `test/shell-smoke` is the first
+  actual rendered package. Include `test/*` in workspace discovery, tooling and
+  clean/cache scopes; keep source tracked and dist/reports ignored.
+
 - `bundles/testcase-viewer` is a private read-only App Bundle for Testlab cases.
   Reuse `@ipab/testlab/case` for the exact type and semantic validation; never
   execute/import case assertion modules or shell commands while viewing them.
@@ -519,8 +530,8 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   runtime/profile is added.
 
 - 使用根 `.node-version` 的准确开发 Node 和 `packageManager` 的准确 pnpm。
-- workspace 为 `apps/*`、`bundles/*` 与
-  `packages/*`；共享依赖使用 catalog，内部依赖使用
+- workspace 为 `apps/*`、`bundles/*`、`packages/*` 与
+  `test/*`；共享依赖使用 catalog，内部依赖使用
   `workspace:*`。
 - 根包 private，五个 code 成员是单包 npm 交付项，声明 deliverable.yaml 和
   真实 lint-package；验证执行实际业务源码／测试和全部 tarball 安装。

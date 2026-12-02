@@ -19,6 +19,11 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 复现步骤、预期／实际结果均可携带图片和视频，支持产品、优先级与严重度，
 并提供创建新报告的 Swarm 模板。
 
+[Test Case Template](bundles/testcase-template/README.md) 是 private Template
+Bundle workspace：模板源码 → Template CAR → `test/<name>` 测试源码 package →
+Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实生成的项目为
+[`test/shell-smoke`](test/shell-smoke)；普通构建／检查不启动 Docker 或执行可信断言。
+
 ## 安装
 
 ### rc.10 发布候选
@@ -583,6 +588,8 @@ ipab --help
 - `packages/`：可复用代码库、SDK 和开发工具；即使是 private，也不因其被
   Bundle 使用而搬入 `bundles/`。
 - `apps/`：以 npm 包交付的可执行应用，当前为 CLI。
+- `test/`：private E2E 测试源码 workspace；构建 Test Case Content Bundle，
+  不在普通 build/check 中执行 Docker 场景。
 - `templates/`、`skills/`、`examples/`：模板、Skill 源码和示例，保持各自布局；
   它们不是因可构建为 Bundle 就自动归入 `bundles/` 的 code workspace。
 

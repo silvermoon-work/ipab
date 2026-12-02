@@ -195,6 +195,7 @@ export interface MembershipRequest {
 export interface SwarmContext {
   ensureDaemon?: () => Promise<void>;
   daemonReady?: () => Promise<() => Promise<void>>;
+  confirmPublication?: (url: string, root: string) => Promise<void>;
   store: IpfsStore;
   env: NodeJS.ProcessEnv;
   stateDir: string;
@@ -2039,7 +2040,9 @@ async function writeNamesHead(
   );
   await withPrivateLock(lock, async () => {
     try {
-      await confirmPivotPublication(context, url, root);
+      if (context.confirmPublication)
+        await context.confirmPublication(url, root);
+      else await confirmPivotPublication(context, url, root);
     } catch (cause) {
       throw new HostError(
         `Pivot replication failed; HEAD was not changed: ${message(cause)}`,
@@ -2105,12 +2108,10 @@ async function confirmPivotPublication(
   const config = record.config!;
   const members = await memberDirectory(context, url, config);
   const pivots = members.filter(({ profile }) => profile.pivot === true);
-  if (!pivots.length) {
-    context.diagnostic?.(
-      `[${url}] Warning: no Pivot nodes; publication has no independent pin confirmation.`,
+  if (!pivots.length)
+    throw new HostError(
+      "No Pivot nodes are declared. Declare an independent member with swarm profile --pivot true before publishing; HEAD was not changed.",
     );
-    return;
-  }
   const remote = pivots.filter(
     ({ member }) => member.publicKey !== record.account,
   );

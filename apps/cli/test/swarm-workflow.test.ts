@@ -507,6 +507,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
         pointerApiKey: uniqueId(),
         fetch: fetcher,
         diagnostic: () => {},
+        confirmPublication: () => Promise.resolve(),
       };
     };
     owner = await context("owner");
@@ -625,7 +626,27 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     resource.value = data as Variable["value"];
     resource.cid = await valueCid(data);
   }
+  it("refuses publication without any Pivot instead of silently degrading to a local-only pin", async () => {
+    delete owner.confirmPublication;
+    const organization = config().value as unknown as Organization;
+    const head = variables.get(organization.headId)!;
+    const original = head.cid;
+    const payload = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { message: "no replica" },
+    );
+    const attempt = publish(owner, payload, {
+      swarm: url,
+      name: "unreplicated",
+    });
+    await expect(attempt).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+    await expect(attempt).rejects.toThrow("No Pivot nodes");
+    expect(head.cid).toBe(original);
+  });
+
   it("declares an independent Pivot and waits for its durable publication confirmation before HEAD CAS", async () => {
+    delete owner.confirmPublication;
     await joined();
     await updateProfile(member, url, { pivot: true });
     const organization = config().value as unknown as Organization;
@@ -685,6 +706,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
 
   it("does not acknowledge failed State pins and never counts the publisher as its own independent replica", async () => {
+    delete member.confirmPublication;
     await joined();
     await updateProfile(member, url, { pivot: true });
     const organization = config().value as unknown as Organization;
@@ -729,6 +751,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
   });
 
   it("keeps HEAD unchanged when a Pivot has only an obsolete confirmation and the wait expires", async () => {
+    delete owner.confirmPublication;
     await joined();
     await updateProfile(member, url, { pivot: true });
     const organization = config().value as unknown as Organization;

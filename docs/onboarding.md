@@ -753,8 +753,9 @@ member per Pivot.
 
 Initial creation has no independent existing member; Owner rotation retains its
 frozen-State recovery protocol. Neither is a new independent-replica promise. A
-Swarm with no Pivots remains writable for compatibility with an explicit
-warning. Existing pins, uncommitted candidates and old published closures are
+Swarm with no Pivots cannot publish ordinary updates: doctor warns and the
+publisher fails without changing HEAD, never silently downgrading to local-only
+storage. Existing pins, uncommitted candidates and old published closures are
 not automatically unpinned or garbage-collected; plan for accumulating storage.
 This is deliberately a **client-side** rule: Variables validates normal
 authorization and CAS, not Pivot receipts. Pivot-signed server-enforced HEAD

@@ -1103,8 +1103,8 @@ Pivot 是统一骨干角色，同时提供网络接入／路由与持久 Pin 服
 撤销声明但不解除已有 pins；未显式配置全局 swarm.pivot 时沿用该声明。
 普通发布等待一个其他 Pivot 完整保存准确候选 State 与已发布内容闭包，再客户端 HEAD
 CAS。
-90 秒未确认失败，其他 Pivot 后台补齐；无 Pivot 保留兼容发布并告警，
-doctor 同样给出非致命 warning。该约束由新客户端执行，Variable 服务暂不验证回执。
+90 秒未确认失败，其他 Pivot 后台补齐；无 Pivot 时普通发布失败，不降级成本机保存，
+doctor 给出非致命 warning。该约束由新客户端执行，Variable 服务暂不验证回执。
 Pivot 互相 Peering；Tailscale 的部署与连通性由运营者管理，普通节点不必加入。
 完整确认、保留及升级边界见
 [Pivot 骨干](onboarding.md#pivot-backbone-and-persistent-pins)。

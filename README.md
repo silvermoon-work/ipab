@@ -189,8 +189,8 @@ ipab --swarm work swarm members --refresh
 
 普通发布先取得一个独立 Pivot 对准确候选 State **及其引用的已发布内容闭包**
 的持久保存确认，再由客户端 CAS 更新 HEAD；90 秒未确认不提交，不等待所有 Pivot。
-其他 Pivot 后台补齐副本。没有 Pivot 的旧 Swarm 仍允许发布，但发布和 doctor
-明确告警；只有发布设备自身为 Pivot 时需要另一个 Pivot 提供独立副本。
+其他 Pivot 后台补齐副本。没有 Pivot 时 doctor 给出 warning，普通发布则明确失败，
+不自动降级成本机 pin；只有发布设备自身为 Pivot 时需要另一个 Pivot 提供独立副本。
 骨干 Pivot 互相 Peering；建议由运营者通过 Tailscale 提供可达连接，
 普通设备只需连接可达 Pivot，不必全部加入 Tailscale。IPAB 不自动配置 Tailscale。
 已保存的候选及旧闭包不自动清理，需规划磁盘并保持骨干在线。

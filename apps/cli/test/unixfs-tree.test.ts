@@ -2,10 +2,13 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import * as dagPb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
+  decodeUnixfsDirectory,
   deleteUnixfsPath,
   encodeUnixfsDirectory,
   listUnixfsDirectory,
@@ -295,6 +298,158 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
         "ipab/templates/node",
         "ipab/templates/node/project",
       ]);
+    } finally {
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates malformed UnixFS blocks, invalid paths, non-directory ancestors, and chunked dag-pb files", async () => {
+    const dir = resolve(".cache", `unixfs-edges-${randomUUID()}`);
+    const store = new IpfsStore({ dataDir: dir });
+    try {
+      // decodeUnixfsDirectory error branches
+      expect(() => decodeUnixfsDirectory(new Uint8Array([0xff, 0xff]))).toThrow(
+        /Invalid UnixFS directory block/,
+      );
+      const noDataBytes = dagPb.encode({ Links: [] });
+      expect(() => decodeUnixfsDirectory(noDataBytes)).toThrow(
+        /missing UnixFS metadata/,
+      );
+      const badMetaBytes = dagPb.encode({
+        Data: new Uint8Array([0xff, 0xff, 0xff]),
+        Links: [],
+      });
+      expect(() => decodeUnixfsDirectory(badMetaBytes)).toThrow(
+        /Invalid UnixFS metadata/,
+      );
+      const unixfsFileBytes = dagPb.encode({
+        Data: new UnixFS({
+          type: "file",
+          data: new TextEncoder().encode("chunked-file"),
+        }).marshal(),
+        Links: [],
+      });
+      expect(() => decodeUnixfsDirectory(unixfsFileBytes)).toThrow(
+        /Expected a UnixFS directory node/,
+      );
+
+      // Links without Name are skipped; links without Tsize omit Tsize
+      const rawCid = await rawBlock(store, "payload");
+      const dirWithNamelessLink = dagPb.encode({
+        Data: new UnixFS({ type: "directory" }).marshal(),
+        Links: [{ Hash: rawCid }, { Name: "named", Hash: rawCid }],
+      });
+      const decoded = decodeUnixfsDirectory(dirWithNamelessLink);
+      expect([...decoded.links.keys()]).toEqual(["named"]);
+      expect(decoded.links.get("named")?.Tsize).toBeUndefined();
+
+      // encodeUnixfsDirectory handles omitted Name/Tsize
+      const encodedNoTsize = await encodeUnixfsDirectory([{ Hash: rawCid }]);
+      expect(encodedNoTsize.tsize).toBe(encodedNoTsize.bytes.byteLength);
+
+      // listUnixfsDirectory rejects non-dag-pb CID
+      await expect(listUnixfsDirectory(store, rawCid)).rejects.toThrow(
+        /Expected a UnixFS directory CID/,
+      );
+
+      // Create a chunked dag-pb UnixFS file in store
+      const dagPbFileCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(unixfsFileBytes),
+      );
+      await store.put(dagPbFileCid, unixfsFileBytes);
+
+      const empty = await encodeUnixfsDirectory([]);
+      await store.put(empty.cid, empty.bytes);
+
+      // Invalid path segments rejected across resolve/set/delete
+      for (const badPath of ["", "a//b", ".", "..", "a/../b"]) {
+        await expect(
+          resolveUnixfsPath(store, empty.cid, badPath),
+        ).rejects.toThrow(/Invalid UnixFS path/);
+      }
+
+      // Mount raw file, dag-pb file, and two siblings under docs/
+      let root = empty.cid;
+      root = (await setUnixfsPath(store, root, "raw.txt", rawCid)).newRootCid;
+      root = (await setUnixfsPath(store, root, "chunked.bin", dagPbFileCid))
+        .newRootCid;
+      root = (await setUnixfsPath(store, root, "docs/a.txt", rawCid))
+        .newRootCid;
+      root = (await setUnixfsPath(store, root, "docs/b.txt", rawCid))
+        .newRootCid;
+
+      // Resolving through raw file or dag-pb file returns undefined
+      expect(
+        await resolveUnixfsPath(store, root, "raw.txt/child"),
+      ).toBeUndefined();
+      expect(
+        await resolveUnixfsPath(store, root, "chunked.bin/child"),
+      ).toBeUndefined();
+      expect(await resolveUnixfsPath(store, root, "missing")).toBeUndefined();
+
+      // Setting through a dag-pb file rejects as not a directory
+      await expect(
+        setUnixfsPath(store, root, "chunked.bin/sub", rawCid),
+      ).rejects.toThrow(/not a directory/);
+
+      // Deleting non-existent paths or descending through files rejects
+      await expect(deleteUnixfsPath(store, root, "missing")).rejects.toThrow(
+        /Path does not exist/,
+      );
+      await expect(
+        deleteUnixfsPath(store, root, "raw.txt/sub"),
+      ).rejects.toThrow(/Path does not exist/);
+      await expect(
+        deleteUnixfsPath(store, root, "chunked.bin/sub"),
+      ).rejects.toThrow(/Path does not exist/);
+
+      // Deleting one sibling preserves parent directory (does not prune)
+      const afterDel = await deleteUnixfsPath(store, root, "docs/a.txt");
+      expect(afterDel.createdDirCids).toHaveLength(2); // root + docs
+      expect(
+        await resolveUnixfsPath(store, afterDel.newRootCid, "docs/a.txt"),
+      ).toBeUndefined();
+      expect(
+        (
+          await resolveUnixfsPath(store, afterDel.newRootCid, "docs/b.txt")
+        )?.toString(),
+      ).toBe(rawCid.toString());
+
+      // walkUnixfsNames: discovers both raw and chunked dag-pb files with prefix
+      const walked = await walkUnixfsNames(store, afterDel.newRootCid, {
+        prefix: "pfx",
+      });
+      expect(walked.entries.map((e) => e.name)).toEqual([
+        "pfx/chunked.bin",
+        "pfx/docs/b.txt",
+        "pfx/raw.txt",
+      ]);
+
+      // walkUnixfsNames: maxDepth and maxNodes truncation
+      const depthTrunc = await walkUnixfsNames(store, afterDel.newRootCid, {
+        maxDepth: 0,
+      });
+      expect(depthTrunc.truncated).toBe(true);
+
+      const nodeTrunc = await walkUnixfsNames(store, afterDel.newRootCid, {
+        maxNodes: 1,
+      });
+      expect(nodeTrunc.truncated).toBe(true);
+
+      // walkUnixfsNames: missing root block increments skippedSubtrees; non-dir root returns empty
+      const missingRoot = CID.createV1(
+        dagPb.code,
+        await sha256.digest(new TextEncoder().encode("absent-root")),
+      );
+      const missingWalk = await walkUnixfsNames(store, missingRoot);
+      expect(missingWalk.skippedSubtrees).toBe(1);
+      expect(missingWalk.entries).toEqual([]);
+
+      const nonDirWalk = await walkUnixfsNames(store, dagPbFileCid);
+      expect(nonDirWalk.entries).toEqual([]);
+      expect(nonDirWalk.skippedSubtrees).toBe(0);
     } finally {
       await store.close();
       await rm(dir, { recursive: true, force: true });

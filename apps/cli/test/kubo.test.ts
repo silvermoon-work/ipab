@@ -10,7 +10,7 @@ import {
   lstat,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { generateKeyPair, type KeyPair } from "@ipab/bundle/pointer/crypto";
 import { uniqueId } from "@ipab/bundle/pointer/scope";
 import {
@@ -56,6 +56,13 @@ import {
   type KuboNode,
   nodeRecord,
   nodeConnections,
+  probePeer,
+  p2pList,
+  p2pClose,
+  p2pListen,
+  p2pForward,
+  pinAdd,
+  pinRm,
 } from "../src/kubo.js";
 
 const ports = vi.hoisted(() => ({
@@ -2145,6 +2152,315 @@ describe(
         ([input]) => urlOf(input) === metadataUrl,
       );
       expect(metadataRequest).toBeDefined();
+    });
+    it("rejects non-Ed25519 or mismatched account keys in kuboEd25519Identity and invalid scopes in checkCachedNode/startNode", async () => {
+      const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+      const ecPkcs8 = ec.privateKey
+        .export({ type: "pkcs8", format: "der" })
+        .toString("base64url");
+      expect(() =>
+        kuboEd25519Identity({ publicKey: key.publicRaw, privateKey: ecPkcs8 }),
+      ).toThrow("Ed25519 account key");
+      expect(() =>
+        kuboEd25519Identity({
+          publicKey: Buffer.alloc(32, 7).toString("base64url"),
+          privateKey: key.privatePkcs8,
+        }),
+      ).toThrow("inconsistent");
+      await expect(checkCachedNode(root, "bad-scope", 1, "p")).rejects.toThrow(
+        "Scope identity",
+      );
+      await expect(
+        startNode(root, "bad-scope", "a".repeat(64), 1),
+      ).rejects.toThrow("Scope identity");
+      await node();
+      await expect(
+        startNode(root, scope, "a".repeat(64), 1, "lan", {
+          self: "wrong-peer-id",
+          peers: [],
+        }),
+      ).rejects.toThrow("Approved PeerID differs");
+    });
+    it("propagates non-ESRCH process.kill errors during stopNode/startNode and clears stale topology when starting without membership", async () => {
+      const started = await startNode(root, scope, "a".repeat(64), 1, "lan", {
+        self: (await node()).peerId,
+        peers: [{ ID: "Other", Addrs: ["/ip4/10.0.0.1/tcp/4001"] }],
+      });
+      const recordFile = join(root, "swarm-nodes", scope, "node.json");
+      expect(JSON.parse(await readFile(recordFile, "utf8"))).toHaveProperty(
+        "topology",
+      );
+      // Starting again without membership clears record.topology
+      await startNode(root, scope, "a".repeat(64), 1, "lan");
+      expect(JSON.parse(await readFile(recordFile, "utf8"))).not.toHaveProperty(
+        "topology",
+      );
+      // Non-ESRCH kill error during stopNode
+      const originalFetch = ports.fetch.getMockImplementation()!;
+      ports.fetch.mockImplementation((input, init) => {
+        if (urlOf(input).includes("/shutdown")) {
+          ports.started = false;
+          return Promise.resolve(Response.json({}));
+        }
+        return originalFetch(input, init);
+      });
+      ports.started = true;
+      ports.alive = true;
+      ports.killError = "EPERM";
+      try {
+        await expect(stopNode({ ...started, pid: 10001 })).rejects.toThrow(
+          "EPERM",
+        );
+        // Non-ESRCH kill error during startNode when offline with recorded pid
+        ports.started = false;
+        await expect(
+          startNode(root, scope, "a".repeat(64), 1, "lan"),
+        ).rejects.toThrow("EPERM");
+      } finally {
+        ports.killError = "";
+        ports.fetch.mockImplementation(originalFetch);
+      }
+    });
+    it("validates probePeer empty addresses, nodeConnections errors, and kuboSource malformed swarm/peers responses", async () => {
+      const prepared = await node();
+      expect(await probePeer(prepared, "PeerA", [])).toBe(false);
+      // nodeConnections when API unavailable
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(new Response(null, { status: 500 }));
+      await expect(nodeConnections(prepared)).rejects.toThrow("unavailable");
+      // nodeConnections when swarm/peers returns non-OK
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: prepared.peerId }));
+      ports.fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      await expect(nodeConnections(prepared)).rejects.toThrow("HTTP 503");
+      // nodeConnections when Peers is not an array
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: prepared.peerId }));
+      ports.fetch.mockResolvedValueOnce(Response.json({ Peers: "bad" }));
+      await expect(nodeConnections(prepared)).rejects.toThrow(
+        "Invalid owned Kubo connections",
+      );
+      // nodeConnections when a peer entry has non-string fields
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: prepared.peerId }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Peers: [{ Peer: 123, Addr: "/ip4/1.2.3.4/tcp/4001" }],
+        }),
+      );
+      await expect(nodeConnections(prepared)).rejects.toThrow(
+        "Invalid owned Kubo connection",
+      );
+      // kuboSource connected() error branches: HTTP 500, non-array Peers, non-string Peer
+      for (const peersResp of [
+        () => new Response(null, { status: 502 }),
+        () => Response.json({ Peers: "bad" }),
+        () => Response.json({ Peers: [{ Peer: 99 }] }),
+      ]) {
+        ports.fetch.mockImplementation((url) =>
+          Promise.resolve(
+            urlOf(url).includes("offline=true")
+              ? miss()
+              : urlOf(url).endsWith("/peers")
+                ? peersResp()
+                : new Response(null, { status: 500 }),
+          ),
+        );
+        const source = kuboSource(prepared, [address("Other")]);
+        await expect(source.block.get("missing-block")).rejects.toThrow(
+          "unavailable",
+        );
+      }
+    });
+    it("covers p2pList, p2pClose, p2pListen, p2pForward, pinAdd, and pinRm success and error branches", async () => {
+      const n: KuboNode = {
+        repo: root,
+        peerId: peerId(key.publicRaw),
+        api: "http://127.0.0.1:61000",
+        gateway: "http://127.0.0.1:61001",
+        auth: "local-secret",
+        addresses: [],
+      };
+      // p2pList: null, undefined, HTTP error, non-array, invalid entry
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: null }));
+      expect(await p2pList(n)).toEqual([]);
+      ports.fetch.mockResolvedValueOnce(Response.json({}));
+      expect(await p2pList(n)).toEqual([]);
+      ports.fetch.mockResolvedValueOnce(new Response("err", { status: 500 }));
+      await expect(p2pList(n)).rejects.toThrow("p2p/ls failed (HTTP 500)");
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: "bad" }));
+      await expect(p2pList(n)).rejects.toThrow("Invalid owned Kubo p2p/ls");
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Listeners: [
+            { Protocol: 1, ListenAddress: "/a", TargetAddress: "/b" },
+          ],
+        }),
+      );
+      await expect(p2pList(n)).rejects.toThrow(
+        "Invalid owned Kubo p2p listener",
+      );
+
+      // p2pClose: empty options (no query string), full options, HTTP error
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(new Response(""));
+      await p2pClose(n, {});
+      expect(urlOf(ports.fetch.mock.calls[0]![0])).toBe(
+        `${n.api}/api/v0/p2p/close`,
+      );
+      ports.fetch.mockResolvedValueOnce(new Response(""));
+      await p2pClose(n, {
+        protocol: "/x/test",
+        listenAddress: "/p2p/self",
+        targetAddress: "/ip4/127.0.0.1/tcp/8080",
+      });
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 500 }));
+      await expect(p2pClose(n, { protocol: "/x/test" })).rejects.toThrow(
+        "p2p/close failed (HTTP 500)",
+      );
+
+      // p2pListen: already matching, replacing existing, HTTP error with detail and without detail
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Listeners: [
+            {
+              Protocol: "/x/proto",
+              ListenAddress: `/p2p/${n.peerId}`,
+              TargetAddress: "/ip4/127.0.0.1/tcp/9000",
+            },
+          ],
+        }),
+      );
+      await p2pListen(n, "/x/proto", "/ip4/127.0.0.1/tcp/9000");
+      expect(ports.fetch).toHaveBeenCalledTimes(1);
+
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(
+        new Response("listen boom", { status: 500 }),
+      );
+      await expect(
+        p2pListen(n, "/x/proto", "/ip4/127.0.0.1/tcp/9000"),
+      ).rejects.toThrow("p2p/listen failed (HTTP 500): listen boom");
+
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 502 }));
+      await expect(
+        p2pListen(n, "/x/proto", "/ip4/127.0.0.1/tcp/9000"),
+      ).rejects.toThrow("p2p/listen failed (HTTP 502).");
+
+      // p2pForward: HTTP error with/without detail
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(
+        new Response("fwd boom", { status: 500 }),
+      );
+      await expect(p2pForward(n, "/x/proto", "PeerB")).rejects.toThrow(
+        "p2p/forward failed (HTTP 500): fwd boom",
+      );
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 503 }));
+      await expect(p2pForward(n, "/x/proto", "PeerB")).rejects.toThrow(
+        "p2p/forward failed (HTTP 503).",
+      );
+
+      // p2pForward: direct ListenAddress in JSON body + idempotent double close()
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({ ListenAddress: "/ip4/127.0.0.1/tcp/45678" }),
+      );
+      ports.fetch.mockResolvedValueOnce(new Response(""));
+      const fwd = await p2pForward(n, "/x/proto", "PeerB");
+      expect(fwd.host).toBe("127.0.0.1");
+      expect(fwd.port).toBe(45678);
+      await fwd.close();
+      await fwd.close();
+      expect(ports.fetch).toHaveBeenCalledTimes(3);
+
+      // p2pForward: invalid JSON body -> falls back to p2pList -> after.at(-1) when already in before
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Listeners: [
+            {
+              Protocol: "/x/proto",
+              ListenAddress: "/ip4/127.0.0.1/tcp/45679",
+              TargetAddress: "/p2p/PeerB",
+            },
+          ],
+        }),
+      );
+      ports.fetch.mockResolvedValueOnce(new Response("not-json"));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Listeners: [
+            {
+              Protocol: "/x/proto",
+              ListenAddress: "/ip4/127.0.0.1/tcp/45679",
+              TargetAddress: "/p2p/PeerB",
+            },
+          ],
+        }),
+      );
+      const fwdFallback = await p2pForward(n, "/x/proto", "PeerB");
+      expect(fwdFallback.port).toBe(45679);
+
+      // p2pForward: JSON body without ListenAddress and empty p2pList -> missing listener error
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(Response.json({ Other: true }));
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      await expect(p2pForward(n, "/x/proto", "PeerB")).rejects.toThrow(
+        "did not report a local listener",
+      );
+
+      // p2pForward: non-loopback address and out-of-range port
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({ ListenAddress: "/ip4/10.0.0.1/tcp/45678" }),
+      );
+      await expect(p2pForward(n, "/x/proto", "PeerB")).rejects.toThrow(
+        "Unexpected Kubo p2p/forward listen address",
+      );
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({ ListenAddress: "/ip4/127.0.0.1/tcp/70000" }),
+      );
+      await expect(p2pForward(n, "/x/proto", "PeerB")).rejects.toThrow(
+        "Invalid Kubo p2p/forward port",
+      );
+
+      // pinAdd: recursive=false success, HTTP error with detail and without detail
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Pins: ["bafy1"] }));
+      await pinAdd(n, "bafy1", false, undefined, 5_000, ports.fetch);
+      expect(urlOf(ports.fetch.mock.calls[0]![0])).toContain("recursive=false");
+      ports.fetch.mockResolvedValueOnce(
+        new Response("pin failed", { status: 500 }),
+      );
+      await expect(
+        pinAdd(n, "bafy1", true, undefined, 5_000, ports.fetch),
+      ).rejects.toThrow("pin/add failed for bafy1 (HTTP 500): pin failed");
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 503 }));
+      await expect(
+        pinAdd(n, "bafy1", true, undefined, 5_000, ports.fetch),
+      ).rejects.toThrow("pin/add failed for bafy1 (HTTP 503).");
+
+      // pinRm: recursive=true/false and non-OK response ignored
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Pins: ["bafy1"] }));
+      await pinRm(n, "bafy1", true);
+      expect(urlOf(ports.fetch.mock.calls[0]![0])).toContain("recursive=true");
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 500 }));
+      await pinRm(n, "bafy1", false);
+      expect(urlOf(ports.fetch.mock.calls[1]![0])).toContain("recursive=false");
     });
   },
 );

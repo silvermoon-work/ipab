@@ -201,18 +201,23 @@ test(
       activeOperation = undefined;
       signal.throwIfAborted();
       if (code !== expected) {
-        try {
-          err += await readFile(
-            join(homes[who], "state", "swarm-daemon", "daemon.log"),
-            "utf8",
-          );
-        } catch (cause) {
-          if (!(
-            cause instanceof Error &&
-            "code" in cause &&
-            cause.code === "ENOENT"
-          ))
-            throw cause;
+        const logOwners: Array<keyof typeof homes> =
+          who === "pivot" ? [who] : [who, "pivot"];
+        for (const owner of logOwners) {
+          try {
+            const log = await readFile(
+              join(homes[owner], "state", "swarm-daemon", "daemon.log"),
+              "utf8",
+            );
+            err += `\n--- ${owner} daemon.log ---\n${log}`;
+          } catch (cause) {
+            if (!(
+              cause instanceof Error &&
+              "code" in cause &&
+              cause.code === "ENOENT"
+            ))
+              throw cause;
+          }
         }
       }
       expect(code, `${who}: ${args.join(" ")}\n${out}\n${err}`).toBe(expected);

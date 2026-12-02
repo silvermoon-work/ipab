@@ -353,6 +353,11 @@ export async function startPivotHttpServer(
             cause instanceof ServiceError || cause instanceof HostError
               ? message(cause)
               : "Pivot receipt request failed.";
+          if (status === 500) {
+            handlers.diagnostic?.(
+              `Pivot receipt server error: ${cause instanceof Error ? (cause.stack ?? cause.message) : String(cause)}`,
+            );
+          }
           if (!response.headersSent) {
             response.writeHead(status, { "content-type": "application/json" });
             response.end(

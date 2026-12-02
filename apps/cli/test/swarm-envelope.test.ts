@@ -14,6 +14,8 @@ import {
   openApprovalV2,
   sealApproval,
   sealApprovalV2,
+  validateEncryptionIdentity,
+  verifyApprovalEnvelope,
   type ApprovalContext,
   type EnvelopeBinding,
 } from "../src/swarm-envelope.js";
@@ -162,6 +164,64 @@ describe("approval envelope failure boundaries", { tags: ["unit"] }, () => {
       openApproval(badGrant, f.binding, f.encryption),
     ).rejects.toThrow("decrypt");
   });
+
+  it("validates X25519 encryption identities and verifies v1 approval envelopes", async () => {
+    const f = await envelopeFixture();
+    expect(() => {
+      validateEncryptionIdentity(f.encryption);
+    }).not.toThrow();
+    expect(() => {
+      validateEncryptionIdentity({
+        ...f.encryption,
+        publicKey: encryptionIdentity().publicKey,
+      });
+    }).toThrow("inconsistent");
+    const ed = generateKeyPairSync("ed25519");
+    expect(() => {
+      validateEncryptionIdentity({
+        publicKey: ed.publicKey
+          .export({ type: "spki", format: "der" })
+          .toString("base64url"),
+        privateKey: ed.privateKey
+          .export({ type: "pkcs8", format: "der" })
+          .toString("base64url"),
+      });
+    }).toThrow("inconsistent");
+
+    const expected = {
+      configUrl: f.binding.configUrl,
+      scopeId: f.binding.scopeId,
+      owner: f.binding.owner,
+      member: f.binding.member,
+      peerId: f.binding.peerId,
+      profileId: f.binding.profileId,
+      headId: f.binding.headId,
+      epoch: f.binding.epoch,
+    };
+    await expect(verifyApprovalEnvelope(f.envelope, expected)).resolves.toEqual(
+      f.envelope,
+    );
+    for (const change of [
+      { configUrl: "https://other.example" },
+      { scopeId: uniqueResourceId() },
+      { owner: (await generateKeyPair()).publicRaw },
+      { member: f.owner.publicRaw },
+      { peerId: "other-peer" },
+      { profileId: uniqueResourceId() },
+      { headId: uniqueResourceId() },
+      { epoch: 2 },
+    ]) {
+      await expect(
+        verifyApprovalEnvelope(f.envelope, { ...expected, ...change }),
+      ).rejects.toThrow("binding");
+    }
+    await expect(
+      verifyApprovalEnvelope(
+        { ...f.envelope, signature: "A".repeat(86) },
+        expected,
+      ),
+    ).rejects.toThrow("signature");
+  });
 });
 
 describe(
@@ -304,8 +364,17 @@ describe(
       ).toThrow("decrypt or authenticate");
     });
 
-    it("rejects invalid Ed25519 keys for X25519 conversion", () => {
+    it("rejects invalid Ed25519 keys for X25519 conversion and mismatched sealing/plaintext secrets", async () => {
       expect(() => ed25519PublicToX25519("not-a-key")).toThrow("Ed25519");
+      expect(() =>
+        ed25519PublicToX25519(Buffer.alloc(32, 0xff).toString("base64url")),
+      ).toThrow("Ed25519");
+      expect(() =>
+        ed25519PrivateToX25519({
+          publicKey: "A".repeat(43),
+          privateKey: "not-valid-der",
+        }),
+      ).toThrow("Ed25519");
       const wrong = generateKeyPairSync("x25519");
       expect(() =>
         ed25519PrivateToX25519({
@@ -317,6 +386,30 @@ describe(
             .toString("base64url"),
         }),
       ).toThrow("Ed25519");
+
+      const f = await v2Fixture();
+      const other = await generateKeyPair();
+      expect(() =>
+        ed25519PrivateToX25519({
+          publicKey: other.publicRaw,
+          privateKey: f.ownerIdentity.privateKey,
+        }),
+      ).toThrow("inconsistent");
+      expect(() =>
+        sealApprovalV2(f.context, f.secret, {
+          publicKey: other.publicRaw,
+          privateKey: other.privatePkcs8,
+        }),
+      ).toThrow("Owner identity does not match");
+
+      const badSecretEnvelope = sealApprovalV2(
+        f.context,
+        { ...f.secret, swarmKey: "not-hex" },
+        f.ownerIdentity,
+      );
+      expect(() =>
+        openApprovalV2(badSecretEnvelope, f.context, f.memberIdentity),
+      ).toThrow("decrypt or authenticate");
     });
   },
 );

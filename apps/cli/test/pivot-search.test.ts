@@ -9,7 +9,9 @@ import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import * as dagPb from "@ipld/dag-pb";
 import * as rawCodec from "multiformats/codecs/raw";
+import { UnixFS } from "ipfs-unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { encodeSchema } from "@ipab/bundle";
 import {
@@ -28,6 +30,7 @@ import {
   indexV7UnixfsSwarm,
   parseSearchApiResponse,
   queryLocalSearchIndex,
+  validateSearchParams,
 } from "../src/search-index.js";
 import {
   SEARCH_PROTOCOL,
@@ -798,6 +801,283 @@ describe(
       expect(afterFailure?.matches).toEqual([
         { path: "docs/initial.txt", cid: f1.toString(), kind: "file" },
       ]);
+    });
+
+    it("validates search parameters and parses/rejects malformed search API responses", () => {
+      const validCid =
+        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      // validateSearchParams edge cases
+      expect(
+        validateSearchParams({
+          q: "ok",
+          prefix: "docs/sub",
+          kind: "dir",
+          schemaCid: validCid,
+          limit: 10,
+          offset: 5,
+        }),
+      ).toEqual({
+        q: "ok",
+        prefix: "docs/sub",
+        kind: "dir",
+        schemaCid: validCid,
+        limit: 10,
+        offset: 5,
+      });
+      expect(validateSearchParams({ q: "ok", kind: "file" }).kind).toBe("file");
+      expect(() => validateSearchParams({ q: "" })).toThrow(/1\.\.256/);
+      expect(() => validateSearchParams({ q: "a".repeat(257) })).toThrow(
+        /1\.\.256/,
+      );
+      expect(() => validateSearchParams({ q: "bad\nquery" })).toThrow(
+        /controls/,
+      );
+      expect(() => validateSearchParams({ q: "bad\x7f" })).toThrow(/controls/);
+      expect(() =>
+        validateSearchParams({ q: "ok", prefix: "a".repeat(1025) }),
+      ).toThrow(/1\.\.1024/);
+      expect(() =>
+        validateSearchParams({ q: "ok", prefix: "bad\tprefix" }),
+      ).toThrow(/controls/);
+      expect(() => validateSearchParams({ q: "ok", prefix: "a//b" })).toThrow(
+        /canonical relative path/,
+      );
+      expect(() => validateSearchParams({ q: "ok", limit: "abc" })).toThrow(
+        /Invalid limit/,
+      );
+      expect(() =>
+        validateSearchParams({ q: "ok", offset: 1_000_001 }),
+      ).toThrow(/Invalid offset/);
+
+      const base = {
+        v: 1,
+        headCid: validCid,
+        indexedAt: "2026-12-02T15:00:00.000Z",
+        query: "x",
+        offset: 0,
+        limit: 20,
+        total: 0,
+        hasMore: false,
+        nextOffset: null,
+        matches: [],
+      };
+      expect(() => parseSearchApiResponse({ ...base, v: 2 })).toThrow(
+        /Unsupported/,
+      );
+      expect(() => parseSearchApiResponse({ ...base, headCid: 123 })).toThrow(
+        /missing headCid/,
+      );
+      expect(() =>
+        parseSearchApiResponse({ ...base, headCid: "not-a-cid" }),
+      ).toThrow(/malformed headCid/);
+      expect(() => parseSearchApiResponse({ ...base, indexedAt: "" })).toThrow(
+        /missing indexedAt/,
+      );
+      expect(() => parseSearchApiResponse({ ...base, query: 123 })).toThrow(
+        /missing query/,
+      );
+      expect(() => parseSearchApiResponse({ ...base, offset: -1 })).toThrow(
+        /invalid offset/,
+      );
+      expect(() => parseSearchApiResponse({ ...base, limit: 0 })).toThrow(
+        /invalid limit/,
+      );
+      expect(() => parseSearchApiResponse({ ...base, total: -1 })).toThrow(
+        /invalid total/,
+      );
+      expect(() => parseSearchApiResponse({ ...base, hasMore: "no" })).toThrow(
+        /invalid hasMore/,
+      );
+      expect(() => parseSearchApiResponse({ ...base, nextOffset: -1 })).toThrow(
+        /invalid nextOffset/,
+      );
+      expect(() => parseSearchApiResponse({ ...base, matches: "bad" })).toThrow(
+        /invalid matches/,
+      );
+      expect(() =>
+        parseSearchApiResponse({
+          ...base,
+          matches: [{ path: "", cid: validCid, kind: "file" }],
+        }),
+      ).toThrow(/match entry/);
+      expect(() =>
+        parseSearchApiResponse({
+          ...base,
+          matches: [{ path: "a", cid: "bad-cid", kind: "file" }],
+        }),
+      ).toThrow(/match CID/);
+      expect(() =>
+        parseSearchApiResponse({
+          ...base,
+          matches: [{ path: "a", cid: validCid, kind: "unknown" }],
+        }),
+      ).toThrow(/match kind/);
+      expect(() =>
+        parseSearchApiResponse({
+          ...base,
+          matches: [
+            {
+              path: "a",
+              cid: validCid,
+              kind: "file",
+              bundle: { title: "t", description: "d", schemaCid: validCid },
+            },
+          ],
+        }),
+      ).toThrow(/non-bundle entry/);
+      expect(() =>
+        parseSearchApiResponse({
+          ...base,
+          matches: [
+            {
+              path: "a",
+              cid: validCid,
+              kind: "bundle",
+              bundle: { title: 1, description: "d", schemaCid: validCid },
+            },
+          ],
+        }),
+      ).toThrow(/bundle metadata/);
+      expect(() =>
+        parseSearchApiResponse({
+          ...base,
+          matches: [
+            {
+              path: "a",
+              cid: validCid,
+              kind: "bundle",
+              bundle: { title: "t", description: "d", schemaCid: "bad-cid" },
+            },
+          ],
+        }),
+      ).toThrow(/schemaCid/);
+    });
+
+    it("handles non-dag-pb root rejection, maxDepth limit, malformed bundle fallback, file<->dir replacement, chunked dag-pb files, and fullReset on missing previous head", async () => {
+      const { store, state } = await createHarness();
+      const rawCid = await putRawFile(store, "plain");
+
+      // Non-dag-pb root rejected
+      await expect(
+        indexV7UnixfsSwarm(state, store, SWARM_URL, rawCid.toString()),
+      ).rejects.toThrow(/Expected a v7 UnixFS dag-pb root CID/);
+
+      // Chunked dag-pb UnixFS file
+      const chunkedBytes = dagPb.encode({
+        Data: new UnixFS({
+          type: "file",
+          data: new TextEncoder().encode("chunked"),
+        }).marshal(),
+        Links: [],
+      });
+      const chunkedCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(chunkedBytes),
+      );
+      await store.put(chunkedCid, chunkedBytes);
+
+      // Malformed bundle dir (has .bundle.yaml but invalid YAML/schema -> falls back to kind: "dir")
+      const badManifest = await putRawFile(store, ":::not valid bundle");
+      const badBundleDir = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: badManifest, Tsize: 19 },
+      ]);
+      await store.put(badBundleDir.cid, badBundleDir.bytes);
+
+      const empty = await encodeUnixfsDirectory([]);
+      await store.put(empty.cid, empty.bytes);
+      let head1 = empty.cid;
+      head1 = (await setUnixfsPath(store, head1, "item", rawCid)).newRootCid;
+      head1 = (
+        await setUnixfsPath(store, head1, "dir-to-file/child.txt", rawCid)
+      ).newRootCid;
+      head1 = (
+        await setUnixfsPath(store, head1, "dir-to-chunked/child.txt", rawCid)
+      ).newRootCid;
+      head1 = (
+        await setUnixfsPath(store, head1, "bad-bundle", badBundleDir.cid)
+      ).newRootCid;
+
+      // maxDepth exceeded throws
+      await expect(
+        indexV7UnixfsSwarm(state, store, SWARM_URL, head1.toString(), {
+          maxDepth: 0,
+        }),
+      ).rejects.toThrow(/exceeded maximum indexing depth/);
+
+      // Index head1 cleanly
+      await indexV7UnixfsSwarm(state, store, SWARM_URL, head1.toString());
+      expect(
+        queryLocalSearchIndex(state, SWARM_URL, { q: "bad-bundle" })?.matches,
+      ).toEqual([
+        {
+          path: "bad-bundle",
+          cid: badBundleDir.cid.toString(),
+          kind: "dir",
+        },
+        {
+          path: "bad-bundle/.bundle.yaml",
+          cid: badManifest.toString(),
+          kind: "file",
+        },
+      ]);
+
+      // head2: replace file `item` with directory `item/nested.txt`,
+      // replace dir `dir-to-file` with raw file, and replace dir `dir-to-chunked` with chunked dag-pb file
+      let head2 = (await deleteUnixfsPath(store, head1, "item")).newRootCid;
+      head2 = (await setUnixfsPath(store, head2, "item/nested.txt", rawCid))
+        .newRootCid;
+      head2 = (await setUnixfsPath(store, head2, "dir-to-file", rawCid))
+        .newRootCid;
+      head2 = (await setUnixfsPath(store, head2, "dir-to-chunked", chunkedCid))
+        .newRootCid;
+
+      await indexV7UnixfsSwarm(state, store, SWARM_URL, head2.toString());
+      expect(
+        queryLocalSearchIndex(state, SWARM_URL, { q: "item" })?.matches.map(
+          (m) => `${m.path}:${m.kind}`,
+        ),
+      ).toEqual(["item:dir", "item/nested.txt:file"]);
+      expect(
+        queryLocalSearchIndex(state, SWARM_URL, { q: "dir-to-file" })?.matches,
+      ).toEqual([
+        { path: "dir-to-file", cid: rawCid.toString(), kind: "file" },
+      ]);
+      expect(
+        queryLocalSearchIndex(state, SWARM_URL, { q: "dir-to-chunked" })
+          ?.matches,
+      ).toEqual([
+        { path: "dir-to-chunked", cid: chunkedCid.toString(), kind: "file" },
+      ]);
+
+      // Missing previous head in store triggers fullReset fallback
+      const head3 = (await setUnixfsPath(store, empty.cid, "fresh.txt", rawCid))
+        .newRootCid;
+      const origGet = store.block.get.bind(store.block);
+      const spy = vi
+        .spyOn(store.block, "get")
+        .mockImplementation((cid, opts) => {
+          if (cid === head2.toString()) {
+            return Promise.reject(new Error("old head evicted"));
+          }
+          return origGet(cid, opts);
+        });
+      try {
+        const res = await indexV7UnixfsSwarm(
+          state,
+          store,
+          SWARM_URL,
+          head3.toString(),
+        );
+        expect(res.changed).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(
+        queryLocalSearchIndex(state, SWARM_URL, { q: "fresh" })?.matches,
+      ).toEqual([{ path: "fresh.txt", cid: rawCid.toString(), kind: "file" }]);
+      expect(
+        queryLocalSearchIndex(state, SWARM_URL, { q: "dir-to-file" })?.matches,
+      ).toEqual([]);
     });
   },
 );

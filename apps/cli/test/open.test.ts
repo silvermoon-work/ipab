@@ -4,10 +4,12 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { encodeSchema, openBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
@@ -51,9 +53,8 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
   }
   beforeEach(async () => {
     await mkdir(resolve(".test-work"), { recursive: true });
-    work = await mkdtemp(join(resolve(".test-work"), "open-mock-"));
-    source = join(work, "local Bundle");
-    await mkdir(source);
+    work = await mkdtemp(join(await realpath(tmpdir()), "ipab-open-mock-"));
+    source = await mkdtemp(join(resolve(".test-work"), "local Bundle-"));
     await writeFile(
       join(source, ".bundle.yaml"),
       JSON.stringify({
@@ -85,6 +86,7 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     state.close();
     await store.close();
     await rm(work, { recursive: true, force: true });
+    await rm(source, { recursive: true, force: true });
   });
 
   it.each(["absolute", "relative", "current"] as const)(

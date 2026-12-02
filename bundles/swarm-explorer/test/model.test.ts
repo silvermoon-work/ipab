@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
 import {
   categoryFor,
   parseCurrent,
@@ -55,8 +57,47 @@ describe("flat Name presentation", { tags: ["unit"] }, () => {
       parseCurrent({ stateCid: cid, publicationCid: cid, owner: "owner" })
         .stateCid,
     ).toBe(cid);
+    expect(parseCurrent({ stateCid: cid, owner: "owner" })).toEqual({
+      stateCid: cid,
+      owner: "owner",
+    });
+    expect(() => parseSnapshot({ ...snapshot, canInspect: "yes" })).toThrow();
     for (const value of [null, [], 1]) expect(() => record(value)).toThrow();
     expect(() => text("too long", 1)).toThrow();
     expect(() => text(null)).toThrow();
+  });
+  it("validates v7 root State snapshots and rejects invalid Names", async () => {
+    const v7State = {
+      v: 7 as const,
+      configUrl: snapshot.state.configUrl!,
+      templatePath: "ipab/template",
+      registryPath: "ipab/registry",
+      skillPath: "ipab/skills",
+      names: { "docs/note": cid },
+    };
+    const v7Snapshot = { ...snapshot, state: v7State };
+    expect(parseSnapshot(v7Snapshot)).toEqual(v7Snapshot);
+    expect(() =>
+      parseSnapshot({ ...snapshot, state: { ...v7State, names: null } }),
+    ).toThrow();
+    expect(() =>
+      parseSnapshot({
+        ...snapshot,
+        state: { ...v7State, names: { "/invalid": cid } },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseSnapshot({
+        ...snapshot,
+        state: { ...v7State, names: { "docs/note": 123 } },
+      }),
+    ).toThrow("canonical CIDs");
+    const v0 = CID.createV0(await sha256.digest(new Uint8Array())).toString();
+    expect(() =>
+      parseSnapshot({
+        ...snapshot,
+        state: { ...v7State, names: { "docs/note": v0 } },
+      }),
+    ).toThrow("canonical CIDs");
   });
 });

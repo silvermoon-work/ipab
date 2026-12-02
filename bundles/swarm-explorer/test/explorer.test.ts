@@ -8,6 +8,7 @@ import {
 import { valueCid } from "@ipab/bundle/pointer/scope";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
+import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
 import {
   checkCurrent,
@@ -455,6 +456,302 @@ describe(
         stateCid: v7Cid,
         owner,
       });
+
+      // v7 without readBlock returns empty names and canCheck: false
+      const noBlockLoaded = await loadSnapshot(
+        {
+          inspectBundle: (ref, opts) => ctx.inspectBundle(ref, opts),
+          readFile: (c, p, opts) => ctx.readFile(c, p, opts),
+        },
+        v7Cid,
+        signal,
+      );
+      expect(noBlockLoaded.state.names).toEqual({});
+      expect(noBlockLoaded.canCheck).toBe(false);
+
+      // v7 dag-pb HEAD with mismatched configUrl is rejected
+      const otherConfigCtx: ExplorerContext = {
+        ...ctx,
+        readFile: vi.fn(() =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ...v7Entry,
+                configUrl:
+                  "https://other.invalid/v1/0123456789abcdef/fedcba9876543210",
+              }),
+            ).body!,
+          ),
+        ),
+      };
+      await expect(
+        checkCurrent(
+          otherConfigCtx,
+          loaded,
+          signal,
+          service({ head: { root: v7Cid } }),
+        ),
+      ).rejects.toThrow("same Config");
+    });
+    it("handles v7 UnixFS edge cases, malformed blocks, depth limits, and concurrent check guards", async () => {
+      const v7Entry = {
+        v: 7 as const,
+        configUrl: snapshot.state.configUrl!,
+        templatePath: "ipab/templates",
+        registryPath: "ipab/registry",
+        skillPath: "ipab/skills",
+      };
+      const encodeVarint = (n: number): number[] => {
+        const out: number[] = [];
+        let v = n;
+        while (v >= 0x80) {
+          out.push((v & 0x7f) | 0x80);
+          v = Math.floor(v / 128);
+        }
+        out.push(v);
+        return out;
+      };
+      const fieldBytes = (field: number, data: Uint8Array) =>
+        Uint8Array.from([
+          ...encodeVarint((field << 3) | 2),
+          ...encodeVarint(data.length),
+          ...data,
+        ]);
+      const makePbBlock = async (bytes: Uint8Array) => ({
+        cid: CID.createV1(0x70, await sha256.digest(bytes)),
+        bytes,
+      });
+      const dirBlock = async (
+        entries: Array<[string, CID]>,
+        opts: {
+          extraTopVarint?: boolean;
+          withTsize?: boolean;
+          extraDataField?: boolean;
+        } = {},
+      ) => {
+        const parts: Uint8Array[] = [];
+        if (opts.extraTopVarint) parts.push(Uint8Array.of(0x18, 0x05));
+        for (const [name, hash] of entries) {
+          const linkParts = [
+            fieldBytes(1, hash.bytes),
+            fieldBytes(2, new TextEncoder().encode(name)),
+          ];
+          if (opts.withTsize) linkParts.push(Uint8Array.of(0x18, 0x2a));
+          parts.push(fieldBytes(2, Uint8Array.from(Buffer.concat(linkParts))));
+        }
+        const unixfsData = opts.extraDataField
+          ? Uint8Array.from([0x08, 0x01, 0x12, 0x01, 0x00])
+          : Uint8Array.of(0x08, 0x01);
+        parts.push(fieldBytes(1, unixfsData));
+        return makePbBlock(Uint8Array.from(Buffer.concat(parts)));
+      };
+
+      const rawCid = CID.createV1(
+        0x55,
+        await sha256.digest(new TextEncoder().encode("raw-leaf")),
+      );
+      // UnixFS File (Type = 2, not a directory)
+      const unixfsFile = await makePbBlock(
+        fieldBytes(1, Uint8Array.of(0x08, 0x02)),
+      );
+      // Bundle directory containing .bundle.yaml, .bundle-type.yaml, raw file, and unixfs file
+      const bundleDir = await dirBlock(
+        [
+          [".bundle.yaml", rawCid],
+          [".bundle-type.yaml", rawCid],
+          ["inner-raw", rawCid],
+          ["inner-file", unixfsFile.cid],
+        ],
+        { extraTopVarint: true, withTsize: true, extraDataField: true },
+      );
+      // Malformed / non-dir dag-pb blocks
+      const missingBlockCid = CID.createV1(
+        0x70,
+        await sha256.digest(new TextEncoder().encode("missing-pb")),
+      );
+      const corruptBlockCid = CID.createV1(
+        0x70,
+        await sha256.digest(new TextEncoder().encode("corrupt-pb")),
+      );
+      const oversizedBytes = new Uint8Array(65537);
+      const oversizedBlockCid = CID.createV1(
+        0x70,
+        await sha256.digest(oversizedBytes),
+      );
+      const badWireTop = await makePbBlock(Uint8Array.of(0x0d, 1, 2, 3, 4));
+      const truncField = await makePbBlock(Uint8Array.of(0x0a, 0x05, 0x01));
+      const truncLink = await makePbBlock(
+        fieldBytes(2, Uint8Array.of(0x0a, 0x05, 0x01)),
+      );
+      const badWireLink = await makePbBlock(
+        fieldBytes(2, Uint8Array.of(0x0d, 1, 2, 3, 4)),
+      );
+      const noDataDir = await makePbBlock(
+        fieldBytes(2, fieldBytes(2, new TextEncoder().encode("x"))),
+      );
+      const badWireData = await makePbBlock(
+        fieldBytes(1, Uint8Array.of(0x0d, 1, 2, 3, 4)),
+      );
+      const truncVarint = await makePbBlock(Uint8Array.of(0x80));
+      const overflowVarint = await makePbBlock(
+        Uint8Array.of(0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x01),
+      );
+
+      // Build a chain 14 levels deep to exercise maxDepth (> 12)
+      const blocks = new Map<string, Uint8Array>([
+        [unixfsFile.cid.toString(), unixfsFile.bytes],
+        [bundleDir.cid.toString(), bundleDir.bytes],
+        [corruptBlockCid.toString(), Uint8Array.of(0x00)],
+        [oversizedBlockCid.toString(), oversizedBytes],
+        [badWireTop.cid.toString(), badWireTop.bytes],
+        [truncField.cid.toString(), truncField.bytes],
+        [truncLink.cid.toString(), truncLink.bytes],
+        [badWireLink.cid.toString(), badWireLink.bytes],
+        [noDataDir.cid.toString(), noDataDir.bytes],
+        [badWireData.cid.toString(), badWireData.bytes],
+        [truncVarint.cid.toString(), truncVarint.bytes],
+        [overflowVarint.cid.toString(), overflowVarint.bytes],
+      ]);
+      let deepCid: CID = rawCid;
+      for (let i = 0; i < 14; i++) {
+        const d = await dirBlock([[`d${i}`, deepCid]]);
+        blocks.set(d.cid.toString(), d.bytes);
+        deepCid = d.cid;
+      }
+
+      const rootDir = await dirBlock([
+        [".bundle.yaml", rawCid],
+        ["state.json", rawCid],
+        ["raw-top", rawCid],
+        ["file-top", unixfsFile.cid],
+        ["app-bundle", bundleDir.cid],
+        ["deep", deepCid],
+        ["missing", missingBlockCid],
+        ["corrupt", corruptBlockCid],
+        ["oversized", oversizedBlockCid],
+        ["bad-wire-top", badWireTop.cid],
+        ["trunc-field", truncField.cid],
+        ["trunc-link", truncLink.cid],
+        ["bad-wire-link", badWireLink.cid],
+        ["no-data", noDataDir.cid],
+        ["bad-wire-data", badWireData.cid],
+      ]);
+      blocks.set(rootDir.cid.toString(), rootDir.bytes);
+
+      const makeCtx = (): ExplorerContext => ({
+        inspectBundle: vi.fn((reference: string) =>
+          Promise.resolve({
+            cid: reference,
+            targetCid: reference,
+            title: "Swarm v7",
+            description: "",
+            entry: "state.json",
+            contentType: "application/json",
+            schemaCid: swarmRootSchema.cid.toString(),
+            files: [".bundle.yaml", "state.json"],
+          }),
+        ),
+        readFile: vi.fn(() =>
+          Promise.resolve(new Response(JSON.stringify(v7Entry)).body!),
+        ),
+        readBlock: vi.fn((blockCid: string) => {
+          const b = blocks.get(blockCid);
+          if (!b) return Promise.reject(new Error("missing"));
+          return Promise.resolve(b);
+        }),
+      });
+
+      const loaded = await loadSnapshot(
+        makeCtx(),
+        rootDir.cid.toString(),
+        signal,
+      );
+      expect(loaded.state.names["raw-top"]).toBe(rawCid.toString());
+      expect(loaded.state.names["file-top"]).toBe(unixfsFile.cid.toString());
+      expect(loaded.state.names["app-bundle"]).toBe(bundleDir.cid.toString());
+      expect(loaded.state.names["app-bundle/inner-raw"]).toBeUndefined();
+      expect(loaded.state.names["app-bundle/inner-file"]).toBeUndefined();
+      expect(
+        loaded.state.names["app-bundle/.bundle-type.yaml"],
+      ).toBeUndefined();
+
+      // Root with malformed / non-dir blocks
+      await expect(
+        loadSnapshot(makeCtx(), truncVarint.cid.toString(), signal),
+      ).rejects.toThrow("Truncated varint");
+      await expect(
+        loadSnapshot(makeCtx(), overflowVarint.cid.toString(), signal),
+      ).rejects.toThrow("Varint overflow");
+      const noDataRes = await loadSnapshot(
+        makeCtx(),
+        noDataDir.cid.toString(),
+        signal,
+      );
+      expect(noDataRes.state.names).toEqual({});
+
+      // Non-SHA-256 HEAD CID rejected by checkCurrent
+      const identityHead = CID.createV1(
+        dagCbor.code,
+        identity.digest(new Uint8Array([1])),
+      ).toString();
+      await expect(
+        checkCurrent(
+          context(),
+          snapshot,
+          signal,
+          service({ head: { root: identityHead } }),
+        ),
+      ).rejects.toThrow("canonical SHA-256 CID");
+
+      // Publication with valid previous CID succeeds
+      const pubWithPrevBytes = new Uint8Array(
+        dagCbor.encode({
+          v: 1,
+          state: CID.parse(cid),
+          previous: CID.parse(publicationCid),
+        }),
+      );
+      const pubWithPrevCid = CID.createV1(
+        dagCbor.code,
+        await sha256.digest(pubWithPrevBytes),
+      ).toString();
+      const prevCtx = context();
+      prevCtx.readBlock.mockResolvedValue(pubWithPrevBytes);
+      expect(
+        await checkCurrent(
+          prevCtx,
+          snapshot,
+          signal,
+          service({ head: { root: pubWithPrevCid } }),
+        ),
+      ).toEqual({
+        stateCid: cid,
+        publicationCid: pubWithPrevCid,
+        owner,
+      });
+
+      // Concurrent check guard rejects a second in-flight check
+      const releases: Array<() => void> = [];
+      const slowFetch = vi.fn<typeof fetch>(
+        () =>
+          new Promise<Response>((_resolve, reject) => {
+            releases.push(() => {
+              reject(new Error("aborted"));
+            });
+          }),
+      );
+      vi.stubGlobal("fetch", slowFetch);
+      try {
+        const methods = explorerMethods(context(), snapshot);
+        const first = methods.check.invoke(null, call);
+        await expect(methods.check.invoke(null, call)).rejects.toThrow(
+          "already in progress",
+        );
+        for (const release of releases) release();
+        await expect(first).rejects.toThrow();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   },
 );

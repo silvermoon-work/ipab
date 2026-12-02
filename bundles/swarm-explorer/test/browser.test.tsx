@@ -337,4 +337,71 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
       await Promise.resolve();
     });
   });
+  it("renders v7 UnixFS root wording and handles aborted check/view promises cleanly", async () => {
+    const api = actions();
+    let resolveCheck:
+      ((value: Awaited<ReturnType<Actions["check"]>>) => void) | undefined;
+    let rejectCheck: ((reason?: unknown) => void) | undefined;
+    api.check.mockImplementationOnce(
+      () =>
+        new Promise((res, rej) => {
+          resolveCheck = res;
+          rejectCheck = rej;
+        }),
+    );
+    const v7Snapshot: Snapshot = {
+      cid,
+      state: {
+        v: 7,
+        configUrl: snapshot.state.configUrl!,
+        templatePath: "ipab/template",
+        registryPath: "ipab/registry",
+        skillPath: "ipab/skills",
+        names: { "docs/note": cid },
+      },
+      canInspect: true,
+      canCheck: true,
+    };
+    await mount({ state: v7Snapshot, actions: api });
+    expect(document.body.textContent).toContain(
+      "Names are UnixFS paths under the v7 Swarm root.",
+    );
+    await consent();
+    await click("Check current State");
+    await click("Cancel request");
+    await act(async () => {
+      rejectCheck!(new Error("Aborted error"));
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+
+    // Direct v7 check result without publicationCid
+    api.check.mockResolvedValueOnce({ stateCid: other, owner: "owner" });
+    await click("Check current State");
+    const result = document.querySelector(".current-result")!;
+    expect(result.textContent).toContain(
+      "v7 UnixFS root State was validated directly",
+    );
+    expect(result.textContent).not.toContain("Publication CID");
+
+    // Aborted view resolution does not update snapshot
+    let resolveView:
+      ((value: Awaited<ReturnType<Actions["view"]>>) => void) | undefined;
+    api.view.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveView = res;
+        }),
+    );
+    await click("View current State");
+    await click("Cancel request");
+    await act(async () => {
+      resolveView!({ ...v7Snapshot, cid: other });
+      await Promise.resolve();
+    });
+    expect(document.querySelector(".state-section")!.textContent).toContain(
+      cid,
+    );
+    expect(resolveCheck).toBeDefined();
+  });
 });

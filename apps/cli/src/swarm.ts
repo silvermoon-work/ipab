@@ -4605,14 +4605,13 @@ async function prepareNamesPublication(
     context.store,
     await writeSnapshot(context.store, { ...current, names }, configUrl),
   );
-  const closure = await publicationClosure(context.store, next, false);
   await provideContent(
     context.store,
-    [...new Set([...closure.provided, ...roots])],
+    [...new Set([next, ...roots])],
     context.node!.api,
     context.fetch,
     context.node!.auth,
-    [...new Set([next, ...closure.nameTargets, ...(retainedRoots ?? roots)])],
+    [...new Set([next, ...(retainedRoots ?? roots)])],
   );
   withState(context, (state) => {
     state.invalidateSwarmHeader(configUrl);
@@ -4762,16 +4761,8 @@ export async function frozenPublicationClosure(
   store: IpfsStore,
   root: string,
 ): Promise<string[]> {
-  return (await publicationClosure(store, root)).provided;
-}
-async function publicationClosure(
-  store: IpfsStore,
-  root: string,
-  includeDependencies = true,
-) {
   const publications = new Set<string>(),
-    content = new Set<string>(),
-    nameTargets = new Set<string>();
+    content = new Set<string>();
   let current: string | undefined = root;
   while (current !== undefined) {
     if (publications.has(current) || publications.size >= 256)
@@ -4781,26 +4772,18 @@ async function publicationClosure(
     publications.add(current);
     const publication = await readPublication(store, current);
     const snapshot = await readState(store, publication.state);
-    for (const target of Object.values(snapshot.names)) {
-      nameTargets.add(target.toString());
-      if (includeDependencies)
-        await dependencies(store, target.toString(), content);
-      else content.add(target.toString());
-    }
-    if (includeDependencies)
-      for (const association of Object.values(snapshot.registrations ?? {}))
-        await dependencies(store, association.appCid.toString(), content);
+    for (const target of Object.values(snapshot.names))
+      await dependencies(store, target.toString(), content);
+    for (const association of Object.values(snapshot.registrations ?? {}))
+      await dependencies(store, association.appCid.toString(), content);
     current = publication.previous?.toString();
   }
-  return {
-    nameTargets,
-    provided: [
-      root,
-      ...[...new Set([...publications, ...content])]
-        .filter((cid) => cid !== root)
-        .sort(),
-    ],
-  };
+  return [
+    root,
+    ...[...new Set([...publications, ...content])]
+      .filter((cid) => cid !== root)
+      .sort(),
+  ];
 }
 export async function publish(
   context: SwarmContext,
@@ -4896,7 +4879,10 @@ async function publishContent(
       current,
       { ...current.names, [name]: CID.parse(candidate) },
       roots,
-      expected ? await dependencies(context.store, expected) : [],
+      [
+        candidate,
+        ...(expected ? await dependencies(context.store, expected) : []),
+      ],
     );
     try {
       await head.write(next, currentHead.cid, uniqueId());

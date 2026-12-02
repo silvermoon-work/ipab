@@ -64,12 +64,17 @@ encode descriptors with the ordinary `encodeSchema` API.
 
 JSON CID strings are not native DAG links. Creation CARs and frozen recovery
 closures explicitly include all Name, Artifact/history and App/source
-dependencies reachable from that root. Ordinary publication explicitly
-provides/retains only current State Name targets, without linking superseded
-publications or reading their snapshots; current Artifact payload protection
-still uses the ordinary content pin, without a hidden duplicate current-payload
-owner. Pinning a State Bundle explicitly includes its current Name dependency
-closure.
+dependencies reachable from that root. Ordinary Names and registry writes
+provide/retain the new publication and State plus only this operation's content
+and declared dependencies, not every current Name target. Existing Name CID
+strings are copied without fetching their content; unavailable unrelated content
+does not block publication or CAS retries. New candidate targets are retained
+explicitly; current Artifact payload protection still uses the ordinary content
+pin, without a hidden duplicate current-payload owner. Explicit replacement
+preserves the existing Artifact history rules. Pinning a State Bundle explicitly
+includes its current Name dependency closure. Legacy v2/v3/v4 States keep their
+original native DAG links and recursive retention/provision behavior; no
+implicit State migration occurs.
 
 ## Legacy exact Meta Bundle type
 

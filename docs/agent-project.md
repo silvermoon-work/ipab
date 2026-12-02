@@ -1,11 +1,16 @@
 # Project Guidelines
 
 2026-12-01 Publication 历史解耦：新 Publication 只写 `{v:1,state:CID}`，
-不写 previous；普通 publish、模板和 Registry 写入只提供当前 State／Names
-所需闭包，仍以准确旧 HEAD value CID 做 CAS，不绕过同名冲突检查。
+不写 previous；普通 publish、模板和 Registry 写入只提供新 State 及本次操作
+内容，不枚举／保留／提供其他当前 Name 的内容。v5/v6 State 的 CID 字符串
+保持原样，无关内容离线不阻塞 Names CAS；仍以准确旧 HEAD value CID 做 CAS，
+不绕过同名冲突检查。新内容及其声明依赖仍须完整可用。
 读取兼容已有 previous；显式旧根／旧 creation journal／冻结恢复仍按原始 DAG
 处理，不重写既有块。下文“普通发布保留历史 State targets”约定由本条取代。
 Artifact 自身 value／previous 版本链及当前 payload 普通 CID pin 语义不变。
+新候选 target 显式保留；publish 的当前 payload 仍只由普通 CID pin 保护。
+seed／冻结恢复／显式 pin State 的完整闭包语义不变。旧 v2/v3/v4 不隐式迁移，
+其原生 DAG links 仍按原格式递归保留／提供。
 更新不主动解除已有 Store owners／Kubo pins，不执行 GC；切断新 HEAD 的历史
 链接不代表旧独立保留已被释放。
 

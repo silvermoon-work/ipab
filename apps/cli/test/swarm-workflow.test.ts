@@ -132,14 +132,7 @@ const ports = vi.hoisted(() => ({
   resetStates: () => {},
   identities: new Map<string, Identity>(),
   nodes: new Map<string, { node: KuboNode; key: KeyPair }>(),
-  provide:
-    vi.fn<
-      (
-        store: IpfsStore,
-        roots: readonly string[],
-        endpoint: string,
-      ) => Promise<void>
-    >(),
+  provide: vi.fn<typeof ProviderModule.provideContent>(),
   start: vi.fn<typeof KuboModule.startNode>(),
   probe: vi.fn<typeof KuboModule.probePeer>(),
   connections: vi.fn<typeof KuboModule.nodeConnections>(),
@@ -1374,9 +1367,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       seeded[0],
     );
     expect(next.snapshot.registrations).toBeUndefined();
-    expect(ports.provide.mock.lastCall?.[1]).toEqual(
-      expect.arrayContaining([metaCid, ...seeded]),
-    );
+    expect(ports.provide.mock.lastCall?.[1]).toEqual([next.head.root, metaCid]);
     expect(await swarmMeta(owner, next)).toEqual(
       initial.snapshot.stateBundle!.meta,
     );
@@ -1459,6 +1450,127 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       } finally {
         get.mockRestore();
       }
+    },
+  );
+  it.each(
+    [legacySwarmStateType, previousSwarmStateType, swarmStateType].flatMap(
+      (stateType, index) =>
+        (
+          ["publish", "register", "remove-registry", "remove-template"] as const
+        ).map((operation) => ({ stateType, index, operation })),
+    ),
+  )(
+    "$operation ignores unavailable unrelated Names during CAS retries (State type $index)",
+    async ({ stateType, operation }) => {
+      const initial = await swarmHeader(owner, url, true);
+      const unavailable = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { offline: true },
+      );
+      const source = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { source: true },
+      );
+      const app = await jsonBundle(store, appSchema, {
+        name: "Reader",
+        version: "1.0.0",
+        entry: "resources/app.cjs",
+        source: { cid: source },
+      });
+      const schemaCid = (
+        await encodeSchema({ contentType: "application/json" })
+      ).cid.toString();
+      const registryName = `ipab/registry/${schemaCid}`;
+      const templateName = "ipab/templates/unavailable";
+      const snapshot = {
+        ...initial.snapshot,
+        names: {
+          ...initial.snapshot.names,
+          unrelated: CID.parse(unavailable),
+          ...(operation === "remove-registry"
+            ? { [registryName]: CID.parse(unavailable) }
+            : {}),
+          ...(operation === "remove-template"
+            ? { [templateName]: CID.parse(unavailable) }
+            : {}),
+        },
+        stateBundle: {
+          cid: "",
+          meta: {
+            templatePath: "ipab/templates",
+            registryPath: "ipab/registry",
+            ...(stateType === legacySwarmStateType
+              ? {}
+              : { skillPath: "ipab/skills" }),
+          },
+          ...(stateType === swarmStateType ? { configUrl: url } : {}),
+        },
+      };
+      await changeState(snapshot);
+      const read = store.block.get.bind(store.block);
+      const get = vi
+        .spyOn(store.block, "get")
+        .mockImplementation((cid, options) =>
+          cid === unavailable
+            ? Promise.reject(new Error("Unrelated content is offline"))
+            : read(cid, options),
+        );
+      ports.provide.mockClear();
+      let raced = false;
+      ports.provide.mockImplementation(
+        async (
+          store,
+          roots,
+          _endpoint,
+          _fetch,
+          _auth,
+          retainedRoots = roots,
+        ) => {
+          await contentCar(store, roots);
+          await contentCar(store, retainedRoots);
+          if (!raced) {
+            raced = true;
+            await changeState({
+              ...snapshot,
+              names: { ...snapshot.names, concurrent: CID.parse(unavailable) },
+            });
+          }
+        },
+      );
+      if (operation === "publish")
+        await publish(owner, app, { swarm: url, name: "apps/reader" });
+      else if (operation === "register")
+        await setSwarmAssociation(owner, url, {
+          schemaCid,
+          appCid: app,
+          argv: ["%"],
+        });
+      else if (operation === "remove-registry")
+        await removeSwarmAssociation(owner, url, schemaCid);
+      else await removeSwarmTemplate(owner, url, "unavailable", unavailable);
+      const latest = await swarmHeader(owner, url, true);
+      expect(ports.provide).toHaveBeenCalledTimes(2);
+      expect(latest.snapshot.names.unrelated?.toString()).toBe(unavailable);
+      expect(latest.snapshot.names.concurrent?.toString()).toBe(unavailable);
+      expect(
+        latest.snapshot.names[
+          operation === "publish"
+            ? "apps/reader"
+            : operation === "remove-template"
+              ? templateName
+              : registryName
+        ]?.toString(),
+      ).toBe(
+        operation === "publish" || operation === "register" ? app : undefined,
+      );
+      expect(get.mock.calls.some(([cid]) => cid === unavailable)).toBe(false);
+      expect(ports.provide.mock.lastCall![1]).toEqual(
+        operation === "publish" || operation === "register"
+          ? expect.arrayContaining([latest.head.root, app, source])
+          : [latest.head.root],
+      );
     },
   );
   it("keeps Artifact version history while excluding superseded Publications from the current closure", async () => {
@@ -4799,6 +4911,70 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       }
       if (stateOpened) state.close();
     });
+    it.each(["publish", "register"] as const)(
+      "retains and uploads only the new State and operation content during %s with missing unrelated content",
+      async (operation) => {
+        const initial = await swarmHeader(device, target, true);
+        const missing = CID.createV1(
+          0x55,
+          await sha256.digest(new TextEncoder().encode("unavailable content")),
+        );
+        const stateCid = await writeSnapshot(device.store, {
+          ...initial.snapshot,
+          names: { ...initial.snapshot.names, unavailable: missing },
+        });
+        const bytes = dagCbor.encode({ v: 1, state: CID.parse(stateCid) });
+        const root = CID.createV1(dagCbor.code, await sha256.digest(bytes));
+        await device.store.put(root, bytes);
+        const head = await pointer(device, target);
+        await head.write(root.toString(), initial.head.cid, uniqueId());
+        const source = await jsonBundle(
+          device.store,
+          { contentType: "application/json" },
+          { source: true },
+        );
+        const app = await jsonBundle(device.store, appSchema, {
+          name: "Reader",
+          version: "1.0.0",
+          entry: "resources/app.cjs",
+          source: { cid: source },
+        });
+        const schemaCid = (
+          await encodeSchema({ contentType: "application/json" })
+        ).cid.toString();
+        const get = vi.spyOn(device.store.block, "get");
+        ports.provide.mockImplementationOnce(provider.provideContent);
+        if (operation === "publish") {
+          vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
+          await publish(device, app, { swarm: target, name: "apps/reader" });
+        } else
+          await setSwarmAssociation(device, target, {
+            schemaCid,
+            appCid: app,
+            argv: ["%"],
+          });
+        const latest = await swarmHeader(device, target, true);
+        expect(latest.snapshot.names.unavailable?.equals(missing)).toBe(true);
+        expect(
+          latest.snapshot.names[
+            operation === "publish"
+              ? "apps/reader"
+              : `ipab/registry/${schemaCid}`
+          ]?.toString(),
+        ).toBe(app);
+        expect(get.mock.calls.some(([cid]) => cid === missing.toString())).toBe(
+          false,
+        );
+        await device.store.gc();
+        const reader = new IpfsStore({ dataDir });
+        try {
+          for (const cid of [latest.head.root, latest.stateCid, app, source])
+            expect(await reader.block.get(cid)).toBeInstanceOf(Uint8Array);
+        } finally {
+          await reader.close();
+        }
+      },
+    );
     it("protects publication payloads with ordinary CID pins and safely advances following Names without hidden duplicate current-payload owners", async () => {
       pendingWorkflow = (async () => {
         const first = await jsonBundle(

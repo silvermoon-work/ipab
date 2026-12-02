@@ -150,6 +150,16 @@ import {
   rankPivotCandidates,
 } from "./search-service.js";
 import {
+  DaemonLogBuffer,
+  emptySyncState,
+  pivotReceiptProtocol,
+  redactDaemonText,
+  type DaemonStatusSnapshot,
+  type DaemonSwarmStatus,
+  type DaemonSyncState,
+  type DaemonSyncSummary,
+} from "./daemon-ui.js";
+import {
   networkingBinding,
   pivotLocalStatus,
   readNetworkingSnapshot,
@@ -247,7 +257,10 @@ export interface MembershipRequest {
 }
 export interface SwarmContext {
   ensureDaemon?: () => Promise<void>;
-  daemonReady?: () => Promise<() => Promise<void>>;
+  daemonReady?: (
+    status?: () => DaemonStatusSnapshot,
+    onListen?: (info: { port: number; url: string }) => void,
+  ) => Promise<() => Promise<void>>;
   confirmPublication?: (url: string, root: string) => Promise<void>;
   requestPivotReceipt?: (
     pivot: { member: Member; profile: Profile },
@@ -1570,13 +1583,20 @@ async function privateSource(
 export async function swarmDaemon(
   context: SwarmContext,
   signal: AbortSignal,
-  synchronize?: (context: SwarmContext, url: string) => Promise<void>,
+  synchronize?: (
+    context: SwarmContext,
+    url: string,
+    report?: (summary: DaemonSyncSummary) => void,
+  ) => Promise<DaemonSyncSummary | void>,
 ): Promise<void> {
   const lock = await privateDirectory(context.stateDir, "swarm-daemon");
   await withPrivateLock(
     lock,
     async () => {
-      const closeReadiness = await context.daemonReady?.();
+      const startedAt = new Date().toISOString();
+      const logBuffer = new DaemonLogBuffer();
+      let uiUrl = "";
+      let knownAliases = new Map<string, string | null>();
       const sessions = new Map<
         string,
         {
@@ -1589,9 +1609,12 @@ export async function swarmDaemon(
           node?: KuboNode;
           selected: Set<string>;
           verifiedAt: number | null;
+          updatedAt: number | null;
+          running: boolean;
           error: string | null;
           connections?: NetworkingSnapshot["connections"];
           pivot?: boolean;
+          sync: DaemonSyncState;
           pivotServer?: {
             server: PivotServer;
             nodeApi: string;
@@ -1600,8 +1623,157 @@ export async function swarmDaemon(
           };
         }
       >();
-      context.diagnostic?.(
-        "IPAB daemon running in foreground; Ctrl-C stops management and leaves Kubo running.",
+      const collectSecrets = (
+        session?: NonNullable<ReturnType<typeof sessions.get>>,
+      ): (string | undefined)[] => {
+        const secrets: (string | undefined)[] = [
+          context.identity?.privateKey,
+          context.pointerApiKey,
+        ];
+        if (session) {
+          secrets.push(
+            session.record?.secret?.swarmKey,
+            session.node?.auth,
+            session.context.identity?.privateKey,
+            session.context.pointerApiKey,
+          );
+        } else {
+          for (const entry of sessions.values())
+            secrets.push(
+              entry.record?.secret?.swarmKey,
+              entry.node?.auth,
+              entry.context.identity?.privateKey,
+              entry.context.pointerApiKey,
+            );
+        }
+        return secrets;
+      };
+      const redact = (
+        error: string | null,
+        session?: NonNullable<ReturnType<typeof sessions.get>>,
+      ): string | null =>
+        error === null
+          ? null
+          : redactDaemonText(error, collectSecrets(session));
+      const emitDiagnostic = (text: string) => {
+        logBuffer.push(text, collectSecrets());
+        context.diagnostic?.(text);
+      };
+      const buildStatusSnapshot = (): DaemonStatusSnapshot => {
+        const now = Date.now();
+        const urls = [...new Set([...knownAliases.keys(), ...sessions.keys()])];
+        const swarms: DaemonSwarmStatus[] = urls.map((url) => {
+          const session = sessions.get(url);
+          const record = session?.record;
+          const config = record?.config;
+          const self = config?.members.find(
+            (member) => member.publicKey === record?.account,
+          );
+          const pivots = session
+            ? [...session.candidates.observations()].map(([id, value]) => ({
+                peerId: id,
+                selected: session.selected.has(id),
+                probe: value.probe,
+                probedAt:
+                  value.probedAt === null
+                    ? null
+                    : new Date(value.probedAt).toISOString(),
+                failures: value.failures,
+                retryAt:
+                  value.retryAt > 0
+                    ? new Date(value.retryAt).toISOString()
+                    : null,
+                cooldown: value.retryAt > now,
+                addresses: [...value.addresses],
+                error: redact(value.error, session),
+              }))
+            : [];
+          const connections = session?.connections
+            ? {
+                observedAt:
+                  session.connections.observedAt === null
+                    ? null
+                    : new Date(session.connections.observedAt).toISOString(),
+                error: redact(session.connections.error, session),
+                peers: session.connections.peers.map((peer) => ({ ...peer })),
+              }
+            : {
+                observedAt: null,
+                error: null,
+                peers: [],
+              };
+          const syncState = session?.sync ?? emptySyncState();
+          return {
+            url,
+            alias: knownAliases.get(url) ?? null,
+            name: config?.name ?? null,
+            scopeId: config?.scopeId ?? null,
+            epoch: config?.epoch ?? null,
+            account: record?.account ?? null,
+            peerId: self?.peerId ?? null,
+            role:
+              session?.pivot === true
+                ? "pivot"
+                : session?.pivot === false
+                  ? "member"
+                  : "unknown",
+            running: Boolean(session?.running),
+            receiptRpc: {
+              active: Boolean(session?.pivotServer),
+              protocol: pivotReceiptProtocol,
+              epoch: session?.pivotServer?.epoch ?? null,
+              headId: session?.pivotServer?.headId ?? null,
+            },
+            updatedAt:
+              session?.updatedAt != null
+                ? new Date(session.updatedAt).toISOString()
+                : null,
+            verifiedAt:
+              session?.verifiedAt != null
+                ? new Date(session.verifiedAt).toISOString()
+                : null,
+            error: session ? redact(session.error, session) : null,
+            pivots,
+            connections,
+            sync: {
+              ...syncState,
+              error: redact(syncState.error, session),
+              skills: {
+                ...syncState.skills,
+                error: redact(syncState.skills.error, session),
+              },
+              templates: {
+                ...syncState.templates,
+                error: redact(syncState.templates.error, session),
+              },
+              registry: {
+                ...syncState.registry,
+                error: redact(syncState.registry.error, session),
+              },
+            },
+          };
+        });
+        return {
+          v: 1,
+          pid: process.pid,
+          stateDir: resolve(context.stateDir),
+          startedAt,
+          updatedAt: new Date(now).toISOString(),
+          uiUrl,
+          listen: context.listen ?? "lan",
+          syncInterval: context.syncInterval ?? 60,
+          swarms,
+          logs: logBuffer.entries(),
+        };
+      };
+      const closeReadiness = await context.daemonReady?.(
+        buildStatusSnapshot,
+        ({ url }) => {
+          uiUrl = url;
+        },
+      );
+      emitDiagnostic(
+        `IPAB daemon running in foreground; Ctrl-C stops management and leaves Kubo running.${uiUrl ? ` Status UI: ${uiUrl}` : ""}`,
       );
       const stopPivotServer = async (
         session: NonNullable<ReturnType<typeof sessions.get>>,
@@ -1629,40 +1801,33 @@ export async function swarmDaemon(
         session: NonNullable<ReturnType<typeof sessions.get>>,
         running: boolean,
       ) => {
+        const now = Date.now();
+        session.updatedAt = now;
+        session.running = running;
         const record = session.record;
         if (!record?.config) return;
-        const redact = (error: string | null) => {
-          if (error === null) return null;
-          for (const secret of [
-            record.secret?.swarmKey,
-            session.node?.auth,
-            session.context.identity?.privateKey,
-          ])
-            if (secret) error = error.split(secret).join("[redacted]");
-          return error.slice(0, 2048);
-        };
         const snapshot: NetworkingSnapshot = {
           v: 1,
           binding: networkingBinding(url, record.account, record.config),
           pid: process.pid,
           running,
-          updatedAt: Date.now(),
+          updatedAt: now,
           verifiedAt: session.verifiedAt,
-          error: redact(session.error),
+          error: redact(session.error, session),
           topology: session.node?.topology ?? null,
           pivots: [...session.candidates.observations()].map(
             ([peerId, value]) => ({
               ...value,
               peerId,
               selected: session.selected.has(peerId),
-              error: redact(value.error),
+              error: redact(value.error, session),
             }),
           ),
           account: record.account,
           connections: session.connections
             ? {
                 ...session.connections,
-                error: redact(session.connections.error),
+                error: redact(session.connections.error, session),
               }
             : {
                 observedAt: null,
@@ -1675,6 +1840,9 @@ export async function swarmDaemon(
       try {
         while (!signal.aborted) {
           const registrations = withState(context, (state) => state.swarms());
+          knownAliases = new Map(
+            registrations.map((entry) => [entry.cid, entry.alias]),
+          );
           const urls = new Set(registrations.map((entry) => entry.cid));
           for (const url of sessions.keys())
             if (!urls.has(url)) {
@@ -1689,6 +1857,7 @@ export async function swarmDaemon(
               session = {
                 context: {
                   ...context,
+                  diagnostic: emitDiagnostic,
                   store: new IpfsStore(context.store.configuration),
                   forceRefresh: true,
                 },
@@ -1698,7 +1867,10 @@ export async function swarmDaemon(
                 healthy: 0,
                 selected: new Set(),
                 verifiedAt: null,
+                updatedAt: null,
+                running: false,
                 error: null,
+                sync: emptySyncState(),
               };
               sessions.set(url, session);
             }
@@ -1787,7 +1959,7 @@ export async function swarmDaemon(
                   } catch (cause) {
                     signal.throwIfAborted();
                     error = message(cause);
-                    context.diagnostic?.(
+                    emitDiagnostic(
                       `[${url}] Pivot probe ${id}: ${message(cause)}`,
                     );
                   }
@@ -1801,7 +1973,7 @@ export async function swarmDaemon(
                   if (success) healthy++;
                   else {
                     session.nextDiscovery = 0;
-                    context.diagnostic?.(
+                    emitDiagnostic(
                       `[${url}] Pivot ${id} dial failed; refreshing profile, with cooldown after repeated failure.`,
                     );
                   }
@@ -1892,7 +2064,7 @@ export async function swarmDaemon(
               if (signal.aborted) return;
               session.error = message(cause);
               session.nextDiscovery = 0;
-              context.diagnostic?.(
+              emitDiagnostic(
                 `[${url}] Daemon refresh failed (last-known local candidates retained): ${message(cause)}`,
               );
               if (
@@ -1916,16 +2088,55 @@ export async function swarmDaemon(
               !signal.aborted &&
               Date.now() >= session.nextSync
             ) {
+              const attemptAt = new Date().toISOString();
+              session.sync.lastAttemptAt = attemptAt;
+              let reported: DaemonSyncSummary | undefined;
               try {
-                await synchronize(session.context, url);
+                const summary = await synchronize(
+                  session.context,
+                  url,
+                  (partial) => {
+                    reported = partial;
+                  },
+                );
+                const applied = summary ?? reported;
+                if (applied) {
+                  session.sync = {
+                    ...session.sync,
+                    ...applied,
+                    lastAttemptAt: attemptAt,
+                    lastSuccessAt: new Date().toISOString(),
+                    status: "ok",
+                    error: null,
+                  };
+                } else {
+                  session.sync = {
+                    ...session.sync,
+                    lastAttemptAt: attemptAt,
+                    lastSuccessAt: new Date().toISOString(),
+                    status: "ok",
+                    error: null,
+                  };
+                }
               } catch (cause) {
                 signal.throwIfAborted();
-                context.diagnostic?.(
-                  `[${url}] Swarm sync failed; will retry next interval: ${message(cause)}`,
+                const detail = message(cause);
+                emitDiagnostic(
+                  `[${url}] Swarm sync failed; will retry next interval: ${detail}`,
                 );
+                session.sync = {
+                  ...session.sync,
+                  ...(reported ?? {}),
+                  lastAttemptAt: attemptAt,
+                  status: "error",
+                  error: redact(detail, session),
+                };
               } finally {
                 session.nextSync =
                   Date.now() + (context.syncInterval ?? 60) * 1000;
+                session.sync.nextSyncAt = new Date(
+                  session.nextSync,
+                ).toISOString();
               }
             }
             await persist(url, session, true);
@@ -5466,8 +5677,8 @@ export async function syncSwarmTemplates(
   context: SwarmContext,
   configUrl: string,
   header: SwarmHeader,
-): Promise<void> {
-  if (!hasMeta(header.snapshot)) return;
+): Promise<number> {
+  if (!hasMeta(header.snapshot)) return 0;
   const meta = await swarmMeta(context, header);
   const entries = await listSubtreeNames(
     context.store,
@@ -5496,13 +5707,14 @@ export async function syncSwarmTemplates(
     }
   }
   await retainDaemonRoots(context.store, owner, roots);
+  return entries.length;
 }
 export async function syncSwarmRegistry(
   context: SwarmContext,
   configUrl: string,
   header: SwarmHeader,
-): Promise<void> {
-  if (!hasMeta(header.snapshot)) return;
+): Promise<number> {
+  if (!hasMeta(header.snapshot)) return 0;
   const associations = await registryAssociations(context, header);
   const roots: string[] = [];
   for (const association of associations) {
@@ -5529,6 +5741,7 @@ export async function syncSwarmRegistry(
     }
   }
   await retainDaemonRoots(context.store, owner, roots);
+  return associations.length;
 }
 export async function syncPivotReplicationAndIndex(
   context: SwarmContext,

@@ -162,7 +162,12 @@ daemon 负责全部已登记 Swarm 的三项核心职责：
 3）自动同步全部 Skills（安装到 universal，保留自定义内容、本地编辑和其他来源的
 同名安装，不自动卸载已删除来源）、Templates 与 Registry App
 Bundles 到本地 Store。
-运行状态与诊断作为副产物记录，后台日志在状态目录 `swarm-daemon/daemon.log`。
+运行状态与诊断作为副产物记录，后台日志在状态目录 `swarm-daemon/daemon.log`，
+并同时在 `127.0.0.1` 提供纯只读状态 WebUI（默认动态端口，可通过
+`daemon.uiPort`／`IPAB_DAEMON_UI_PORT` 指定固定端口；校验 `Host`/`Origin`
+防 DNS rebinding，不暴露私钥、`swarm.key` 或 Kubo Bearer token）。
+运行 `ipab daemon ui [--open]` 可查看或打开当前运行中 daemon 的本机状态页
+（不触发后台 daemon 启动）。
 可用 `ipab config set swarm.syncInterval 60` 或 `IPAB_SWARM_SYNC_INTERVAL`
 设置间隔秒数（1–86400），重启 daemon 生效。服务部署仍由运营者明确完成。
 私有网络保留 `swarm.key`，不加入公共 IPFS。可自行部署 Pivot 提供私网

@@ -17,6 +17,7 @@ import { relativePath } from "./space.js";
 import { swarmUrl } from "./config.js";
 import type { AgentInfo } from "skills";
 import { HostError, message, object } from "./errors.js";
+import type { DaemonSyncSummary } from "./daemon-ui.js";
 import { nodeError, scaffoldFiles } from "./authoring.js";
 import type { bundledSkillSource } from "./skill-source.js";
 import { getBundle } from "./get.js";
@@ -539,7 +540,7 @@ export async function syncDaemonSkills(
   swarm: string,
   port: SkillsPort = officialSkillsPort,
   refresh = true,
-): Promise<void> {
+): Promise<number> {
   if (refresh) await swarmHeader(context, swarm, true, "local-first");
   context.forceRefresh = false;
   const result = await manageSkills(
@@ -566,14 +567,27 @@ export async function syncDaemonSkills(
     throw new HostError(
       "Skills synchronization failed; inspect conflicts and installer diagnostics above. Existing protected installations were preserved.",
     );
+  return result.items.length;
 }
 export async function syncDaemonSwarm(
   context: SwarmContext,
   swarm: string,
   port: SkillsPort = officialSkillsPort,
-): Promise<void> {
+  report?: (summary: DaemonSyncSummary) => void,
+): Promise<DaemonSyncSummary> {
   const header = await swarmHeader(context, swarm, true, "local-first");
   context.forceRefresh = false;
+  const headerInfo = header as Partial<{
+    head?: { root?: string };
+    stateCid?: string;
+  }>;
+  const summary: DaemonSyncSummary = {
+    headCid: headerInfo.head?.root ?? null,
+    stateCid: headerInfo.stateCid ?? null,
+    skills: { status: "skipped", count: 0, error: null },
+    templates: { status: "skipped", count: 0, error: null },
+    registry: { status: "skipped", count: 0, error: null },
+  };
   const errors: string[] = [];
   for (const [label, task] of [
     ["pivot-index", () => syncPivotReplicationAndIndex(context, swarm, header)],
@@ -582,15 +596,25 @@ export async function syncDaemonSwarm(
     ["registry", () => syncSwarmRegistry(context, swarm, header)],
   ] as const) {
     try {
-      await task();
+      const count = await task();
+      if (label !== "pivot-index")
+        summary[label] = {
+          status: "ok",
+          count: typeof count === "number" ? count : 0,
+          error: null,
+        };
     } catch (cause) {
       const detail = message(cause);
       context.diagnostic?.(`[${swarm}] ${label} sync failed: ${detail}`);
+      if (label !== "pivot-index")
+        summary[label] = { status: "error", count: 0, error: detail };
       errors.push(`${label}: ${detail}`);
     }
   }
+  report?.(summary);
   if (errors.length)
     throw new HostError(`Swarm sync incomplete (${errors.join("; ")}).`);
+  return summary;
 }
 function installRetention(path: string): string {
   return `skills-install:${hash(Buffer.from(pathKey(path)))}`;

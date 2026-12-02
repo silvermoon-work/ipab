@@ -76,6 +76,17 @@ seed／冻结恢复／显式 pin State 的完整闭包语义不变。旧 v2/v3/v
 
 ## Scope
 
+2026-12-02 daemon 本机只读状态 WebUI：复用 `daemon.ts` 回环 HTTP 服务（仅绑
+`127.0.0.1`，绝不绑 `0.0.0.0`），默认动态端口 `0`，支持通过 `daemon.uiPort` /
+`IPAB_DAEMON_UI_PORT`（0–65535）指定固定端口；`/health` 保持原有 Bearer token
+鉴权不变，`/` 与 `/api/status` 仅允许 `GET`/`HEAD`、严格校验 `Host`/`Origin`
+防 DNS rebinding 且不发 CORS 头，不暴露私钥、`swarm.key`、Kubo Bearer token、
+`pointers.apiKey` 或 daemon token。前端零外部依赖、3 秒自动轮询（可暂停／手动
+刷新），展示各已登记 Swarm 角色、Pivot Receipt RPC 监听状态、HEAD/State 及
+Skills/Templates/Registry 同步状态、Pivot 探活与 cooldown、Kubo 连接和内存环形
+脱敏诊断日志（200 条）。新增 `ipab daemon ui [--open]`（支持 `--json`，不触发
+daemon 启动）。
+
 2026-12-02 daemon 全域管理与周期同步：`ipab daemon` 始终管理当前 state-dir 的
 全部已登记 Swarm，不再接受 `--swarm`。核心职责三项（运行状态、就绪端点与诊断日志
 为其副产物）：1）维护成员身份和网络拓扑；2）对已激活的既有 managed nodes，启动时

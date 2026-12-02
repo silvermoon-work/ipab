@@ -514,7 +514,7 @@ Missing/invalid Meta blocks only dependent operations; upgrades never overwrite
 existing Swarms. See the exact type and safe migration in
 [Swarm Meta](swarm-meta.md). State has no organization metadata, profiles or
 node addresses. Registry changes share the same Names HEAD CAS and
-current-snapshot content retention as Names. New HEADs do not retain superseded
+operation-scoped content retention as Names. New HEADs do not retain superseded
 State snapshots; member removal preserves registered App/source dependencies
 from the final snapshot (and any history linked by a legacy frozen root).
 Artifact Bundles retain their exact Bundle type and optional previous Artifact
@@ -522,9 +522,12 @@ link. This is a first semantic split, not a sharded/lazy index: the current
 reader still loads the complete Names map and caches the hydrated snapshot. JSON
 CID references require explicit retention/provision: seed and frozen recovery
 CARs include the complete reachable content/Artifact-history/source closure;
-normal publication explicitly includes current State Name targets while
-preserving ordinary current-payload pin semantics. Existing Store owners and
-Kubo pins are not automatically released, and no GC runs during publication.
+normal v5/v6 publication only includes the new State and this operation's
+content/dependencies, without fetching unrelated Name targets, while preserving
+ordinary current-payload pin semantics and explicitly retaining the new target.
+The same scope applies after a HEAD CAS retry. Legacy v2/v3/v4 native DAG links
+keep their recursive behavior without implicit migration. Existing Store owners
+and Kubo pins are not automatically released, and no GC runs during publication.
 Removing the publication-history link does not release those independent
 protections. Legacy publication history and CAR memory budgets remain enforced.
 

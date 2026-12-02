@@ -770,9 +770,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       { contentType: "application/json" },
       { message: "pending" },
     );
-    await expect(
-      publish(owner, payload, { swarm: url, name: "pending" }),
-    ).rejects.toThrow("confirmation timed out");
+    const attempt = publish(owner, payload, { swarm: url, name: "pending" });
+    await expect(attempt).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+    await expect(attempt).rejects.toThrow("confirmation timed out");
     expect(head.cid).toBe(original);
   });
   it("publishes only pivot snapshots on changes and preserves explicit manual hints", async () => {

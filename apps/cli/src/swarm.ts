@@ -1612,6 +1612,24 @@ export async function swarmDaemon(
               sessions.set(url, session);
             }
             try {
+              if (session.record?.config && context.pivot === undefined) {
+                const self = session.record.config.members.find(
+                  (member) => member.publicKey === session.record!.account,
+                )!;
+                const c = coordinates(url);
+                const profile = parseProfile(
+                  (
+                    await client(session.context, c.service).read(
+                      c.scopeId,
+                      self.profileId,
+                      { signal },
+                    )
+                  ).value,
+                  self.peerId,
+                );
+                if ((profile.pivot ?? false) !== session.pivot)
+                  session.nextDiscovery = 0;
+              }
               if (Date.now() >= session.nextDiscovery || session.healthy < 1) {
                 const record = await approvedMembership(
                   session.context,
@@ -2020,7 +2038,16 @@ async function writeNamesHead(
     `state-pin-${createHash("sha256").update(url).digest("hex")}`,
   );
   await withPrivateLock(lock, async () => {
-    await confirmPivotPublication(context, url, root);
+    try {
+      await confirmPivotPublication(context, url, root);
+    } catch (cause) {
+      throw new HostError(
+        `Pivot replication failed; HEAD was not changed: ${message(cause)}`,
+        1,
+        "PIVOT_PIN_FAILED",
+        "publication",
+      );
+    }
     await head.write(root, cid, uniqueId());
   });
 }
@@ -4882,6 +4909,8 @@ export async function removeSwarmTemplate(
     try {
       await writeNamesHead(context, configUrl, head, next, currentHead.cid);
     } catch (cause) {
+      if (cause instanceof HostError && cause.code === "PIVOT_PIN_FAILED")
+        throw cause;
       if (cause instanceof ScopeApiError && cause.status === 412) continue;
       throw new HostError(
         `Template removal unconfirmed: ${message(cause)}. Inspect HEAD before retry.`,
@@ -5050,6 +5079,8 @@ async function editSwarmAssociation(
       await writeNamesHead(context, configUrl, head, next, currentHead.cid);
       return;
     } catch (cause) {
+      if (cause instanceof HostError && cause.code === "PIVOT_PIN_FAILED")
+        throw cause;
       if (!(cause instanceof ScopeApiError) || cause.status !== 412)
         throw new HostError(
           `Registry publication unconfirmed for ${configUrl}: ${message(cause)}. Inspect the Swarm registry before retry.`,
@@ -5265,6 +5296,8 @@ async function publishContent(
     try {
       await writeNamesHead(context, options.swarm, head, next, currentHead.cid);
     } catch (cause) {
+      if (cause instanceof HostError && cause.code === "PIVOT_PIN_FAILED")
+        throw cause;
       if (!(cause instanceof ScopeApiError) || cause.status !== 412)
         throw new HostError(
           `HEAD publication unconfirmed: ${message(cause)}. Candidate ${candidate} remains retained; inspect HEAD before retry.`,

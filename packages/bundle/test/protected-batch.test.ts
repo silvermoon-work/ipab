@@ -3,6 +3,7 @@ import { chmod } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import {
   protectAccountOnly,
+  requireAccountOnly,
   requireAccountOnlyMany,
   type FileAccessIO,
 } from "../src/pointer/protected-files.js";
@@ -107,7 +108,21 @@ describe("shared account-only batch permissions", { tags: ["mock"] }, () => {
     await protectAccountOnly("key", { ...io, platform: "win32" });
     expect(acl).toHaveBeenCalledWith("key", true);
   });
-  it("passes default batched ACL paths through the environment, not shell interpolation", async () => {
+  it.each([
+    { operation: "inspection", run: requireAccountOnly },
+    { operation: "protection", run: protectAccountOnly },
+  ])(
+    "hides the default single-path ACL $operation subprocess",
+    async ({ run }) => {
+      const path = "secret [a] 'x'";
+      await run(path);
+      expect(vi.mocked(execFile).mock.calls.at(-1)?.[2]).toMatchObject({
+        windowsHide: true,
+        env: { IPAB_SECRET_PATH: path },
+      });
+    },
+  );
+  it("hides the default batched ACL subprocess and passes paths through the environment", async () => {
     await requireAccountOnlyMany(["parent", "key"]);
     expect(execFile).toHaveBeenCalledWith(
       "powershell.exe",
@@ -116,6 +131,7 @@ describe("shared account-only batch permissions", { tags: ["mock"] }, () => {
       expect.any(Function),
     );
     expect(vi.mocked(execFile).mock.calls.at(-1)?.[2]).toMatchObject({
+      windowsHide: true,
       env: { IPAB_SECRET_PATHS: '["parent","key"]' },
     });
   });

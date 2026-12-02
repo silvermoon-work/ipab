@@ -68,6 +68,7 @@ const accessIO = (): FileAccessIO => ({
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-EncodedCommand", script],
       {
+        windowsHide: true,
         env: {
           ...Object.fromEntries(
             Object.entries(runtime.process.env).filter(
@@ -90,6 +91,7 @@ const accessIO = (): FileAccessIO => ({
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-EncodedCommand", script],
       {
+        windowsHide: true,
         env: {
           ...Object.fromEntries(
             Object.entries(runtime.process.env).filter(

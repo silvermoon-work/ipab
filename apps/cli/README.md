@@ -161,8 +161,9 @@ selects `--swarm` or the saved `swarm.default`, in that order. URI swarm
 authorities take precedence and local aliases are case-sensitive. Search text
 uses local alias URIs when available, falling back to full configuration URLs.
 JSON `reference` fields always use full configuration-URL-based URIs for sharing
-across devices. Legacy `name:PATH` references and `IPAB_SWARM` are no longer
-supported; remove the variable and use `--swarm` or `swarm use`.
+across devices. Legacy `name:PATH` references are no longer supported.
+`IPAB_SWARM` is ignored entirely: it neither selects a Swarm nor causes an
+error. Use `--swarm` or `swarm use` to select a Swarm.
 
 `search QUERY` searches only the current Swarm by default (`--swarm`, then the
 saved default); missing selection is an error. Use `search QUERY --all` to

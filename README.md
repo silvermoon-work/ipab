@@ -224,8 +224,9 @@ ipab get ipab:///apps/hello
 根绑定不在 Names 表中，不能被 publish 覆盖；仍遵循 HEAD 缓存和强制刷新规则。
 `ipab --json search` 的 `reference` 始终使用稳定配置 URL，适合跨设备分享，
 不使用本机别名或旧 descriptor CID。
-旧 `name:<path>` 已移除；`IPAB_SWARM` 不再支持，需移除该环境变量并改用
-`--swarm` 或 `swarm use`。
+旧 `name:<path>` 已移除；`IPAB_SWARM`
+被完全忽略，不参与选择，也不会因其存在而报错。
+选择 Swarm 请使用 `--swarm` 或 `swarm use`。
 `get` 省略 `--output`
 时解包到独立的系统临时目录，普通 stdout 只输出绝对目录路径；
 `--json` 保留 CID 与原始目标信息。临时导出不会在退出时删除，调用方负责清理，

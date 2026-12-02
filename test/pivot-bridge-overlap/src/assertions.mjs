@@ -109,7 +109,10 @@ function searchMatch(actual) {
 export function persisted(actual) {
   const value = searchMatch(actual);
   assert.equal(value.cid, value.search.matches[0].targetCid);
-  assert.ok(["recursive", "indirect"].includes(value.pin.Type));
+  assert.ok(
+    value.pin.Type === "recursive" ||
+      value.pin.Type === `indirect through ${value.status.root}`,
+  );
 }
 
 /** @param {import("@ipab/testlab").CommandResult} actual */

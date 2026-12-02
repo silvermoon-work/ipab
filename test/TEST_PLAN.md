@@ -24,11 +24,15 @@
   - [ ] [`pivot-search-incremental`](./pivot-search-incremental/README.md)
         — 用例与断言已实现，本地检查通过，更新后索引 HEAD 的实测仍受阻
 - [ ] **第二梯队（权限、角色与并发）**
-  - [ ] `member-role-and-exclude` — 待创建
-  - [ ] `publish-cas-conflict` — 待创建
+  - [ ] [`member-role-and-exclude`](./member-role-and-exclude/README.md)
+        — 已实现，本地检查通过，串行 Docker 验收中
+  - [ ] [`publish-cas-conflict`](./publish-cas-conflict/README.md)
+        — 已实现，本地检查通过，串行 Docker 验收中
 - [ ] **第三梯队（Daemon 与生态同步）**
-  - [ ] `daemon-sync-assets` — 待创建
-  - [ ] `bundle-app-roundtrip` — 待创建
+  - [ ] [`daemon-sync-assets`](./daemon-sync-assets/README.md)
+        — 已实现，本地检查通过，等待串行 Docker 验收
+  - [ ] [`bundle-app-roundtrip`](./bundle-app-roundtrip/README.md)
+        — 已实现，本地检查通过，等待串行 Docker 验收
 
 ## 用例规划
 
@@ -83,10 +87,12 @@
 
 - `swarm-onboarding-publish`：`onboarding-20261202-2341.json` 的 19 步及清理
   全部通过；9 项本地测试通过，四项覆盖率均为 100%。
-- `pivot-bridge-overlap`：5 项本地测试通过，四项覆盖率均为 100%。
-  早期运行已完成两端加入与发布，但当时的 CID 断言有误；修正后的
-  `report-20261202-2333.json` 通过网络隔离检查，在创建／Pivot 就绪步骤
-  120 秒超时，不能据此宣称跨网段搜索与准确内容导出已经通过。
+- `pivot-bridge-overlap`：6 项本地测试通过，四项覆盖率均为 100%。
+  最后串行 `report-20261202-2354-serialized.json` 通过 15/20 步及清理，
+  已完成两端加入、发布和 Pivot 索引／pin 命令；随后修正对 Kubo
+  `indirect through <HEAD CID>` 的错误拒绝，并通过真实输出的断言重放。
+  原始报告仍为失败，不以重放替代完整运行；b 侧搜索／准确内容导出及最终
+  隔离检查尚未执行。该轮镜像早于随后合入的 main，不作为新生产源码的实测证据。
 - `pivot-search-incremental`：7 项本地测试通过，四项覆盖率均超过 90%。
   最后一次串行 `report-07.json` 完成加入与初始 HEAD 的真实远端搜索；
   发布和模板写入成功后，索引 HEAD 在 90 秒轮询内仍未更新，清理通过。
@@ -100,7 +106,7 @@
 
 ### 第二梯队：权限、角色与并发
 
-#### 5. `member-role-and-exclude`（待创建）
+#### 5. `member-role-and-exclude`（已实现，Docker 验收中）
 
 - **拓扑**：单网段 `lan: [owner, writer, excluded]`。
 - **验证点**：
@@ -108,7 +114,7 @@
   - `owner` 执行 `swarm exclude` 踢出 `excluded`
     并完成轮换后，被踢出节点无法继续发布或写入 HEAD。
 
-#### 6. `publish-cas-conflict`（待创建）
+#### 6. `publish-cas-conflict`（已实现，Docker 验收中）
 
 - **拓扑**：单网段 `lan: [pivot, a, b]`。
 - **验证点**：
@@ -119,7 +125,7 @@
 
 ### 第三梯队：Daemon 与生态同步
 
-#### 7. `daemon-sync-assets`（待创建）
+#### 7. `daemon-sync-assets`（已实现，待 Docker 验收）
 
 - **拓扑**：单网段 `lan: [owner, member]`。
 - **验证点**：
@@ -127,13 +133,36 @@
   - 验证 `member` 侧 `ipab daemon` 周期同步到本地 Store，且
     `ipab templates render` 等后续流程可用。
 
-#### 8. `bundle-app-roundtrip`（待创建）
+#### 8. `bundle-app-roundtrip`（已实现，待 Docker 验收）
 
 - **拓扑**：单网段 `lan: [owner, consumer]`。
 - **验证点**：
   - `owner` 发布一个真实 App Bundle 及其对应类型的内容。
   - `consumer` 通过 Swarm Name 拉取并执行 `ipab exec` /
     `ipab open`（无浏览器模式），验证“发布 → 发现 → 执行”闭环。
+
+### 后续梯队阶段性验证记录
+
+四个 workspace 均通过真实 Template CAR 渲染，已完成构建、类型检查、
+type-aware lint、格式、unit/mock 与本地完整断言测试，四项覆盖率均为 100%；
+这些结果不替代 Docker 验收。第三梯队每个 workspace 的本地完整测试为 6 项。
+
+后续实跑显式使用从合入 main 后的源码准备的独立镜像
+`ipab-testlab:bundles-395ce4a6`，不改动已有 `ipab-testlab:local` 标签；
+镜像 ID 为
+`sha256:868b568bf565acf246eae309bbdfc44c8cfb7e06dd1099069514e392bde59e48`。
+所有 Docker 场景串行执行，每个场景最多两次诊断／修正尝试，保留失败证据，
+不更改生产代码、测试门槛或用静态断言重放冒充真实通过。
+
+### 根检查记录
+
+合入 main 后的 34 项构建、45 项类型任务、全仓 type-aware lint
+均通过；本轮新增／修改测试 workspace 的定向检查通过。
+完整 `pnpm check` 仍未通过：上游已有的
+`bundles/silvermoon-project-check/test/handlers.test.ts`
+在本机触发 5 秒超时及临时 Git 目录清理 `EBUSY`，定向重跑也可复现。
+该上游文件没有本分支改动，不为本轮测试 bundle 工作增加 timeout、跳过测试或
+修改无关实现；阶段提交不代表根检查或所有 Docker 验收通过。
 
 ## 手工构建与运行
 

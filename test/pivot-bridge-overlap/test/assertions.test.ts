@@ -118,7 +118,7 @@ describe("trusted case assertions", { tags: ["release-e2e"] }, () => {
       ],
       [
         "persisted",
-        { search, status, cid, pin: { Type: "indirect" } },
+        { search, status, cid, pin: { Type: `indirect through ${cid}` } },
         { search, status, cid, pin: { Type: "direct" } },
       ],
       [
@@ -175,6 +175,23 @@ describe("trusted case assertions", { tags: ["release-e2e"] }, () => {
     expect(() => {
       assertions.succeeds({ exitCode: 1, stdout: "", stderr: "failed" });
     }).toThrow();
+  });
+
+  test("accepts recursive pins or an indirect pin through the exact current HEAD only", async () => {
+    const { persisted } = await import("../src/assertions.mjs");
+    const result = (type: string) => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ search, status, cid, pin: { Type: type } }),
+      stderr: "",
+    });
+    expect(() => {
+      persisted(result("recursive"));
+    }).not.toThrow();
+    for (const type of ["indirect", "direct", `indirect through ${cid}a`]) {
+      expect(() => {
+        persisted(result(type));
+      }).toThrow();
+    }
   });
 
   test("rejects stale indexes, wrong paths, CID substitutions and altered bytes", async () => {

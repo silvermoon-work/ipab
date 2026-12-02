@@ -275,6 +275,8 @@ export interface WalkUnixfsNamesOptions {
   maxDepth?: number;
   /** Maximum directory blocks visited (default: 2048). */
   maxNodes?: number;
+  /** When true, stop descending once a directory containing `.bundle.yaml` is reached. */
+  stopAtBundle?: boolean;
 }
 
 export interface WalkUnixfsNamesResult {
@@ -339,6 +341,7 @@ export async function walkUnixfsNames(
         name: prefix ? `${prefix}/${currentPath}` : currentPath,
         targetCid: dirCid.toV1().toString(),
       });
+      if (options.stopAtBundle) return;
     }
     const nextInsideBundle = insideBundle || hasBundleManifest;
 

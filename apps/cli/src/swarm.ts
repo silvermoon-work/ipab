@@ -2227,7 +2227,10 @@ async function listSubtreeNames(
         .map(([child, cid]) => ({ name: `${prefix}/${child}`, cid }))
         .sort((a, b) => a.name.localeCompare(b.name));
     }
-    const walked = await walkUnixfsNames(store, dirCid, { prefix });
+    const walked = await walkUnixfsNames(store, dirCid, {
+      prefix,
+      stopAtBundle: true,
+    });
     return walked.entries.map((entry) => ({
       name: entry.name,
       cid: CID.parse(entry.targetCid),
@@ -4425,23 +4428,38 @@ async function currentDependencies(
   store: IpfsStore,
   root: string,
   found = new Set<string>(),
+  allowNonBundle = false,
 ): Promise<Set<string>> {
   if (found.has(root)) return found;
   if (found.size >= 64)
     throw new HostError("Current pin dependency limit exceeded.");
   found.add(root);
   const parsed = CID.parse(root);
-  const shallow = await openBundle(parsed, {
-    shallow: true,
-    resolveCid: (cid) => store.block.get(cid.toString()),
-  });
+  if (parsed.code !== dagPb.code) {
+    if (allowNonBundle) return found;
+  }
+  let shallow: Awaited<ReturnType<typeof openBundle>>;
+  try {
+    shallow = await openBundle(parsed, {
+      shallow: true,
+      resolveCid: (cid) => store.block.get(cid.toString()),
+    });
+  } catch (cause) {
+    if (
+      allowNonBundle &&
+      cause instanceof ContentBundleError &&
+      cause.code !== "ABORTED"
+    )
+      return found;
+    throw cause;
+  }
   if (isSwarmRootSchema(shallow.schemaKey)) {
     const snapshot = await readV7Root(store, parsed);
     const walked = await walkUnixfsNames(store, parsed, {
       skipRootFiles: v7RootSkipFiles(snapshot),
     });
     for (const entry of walked.entries)
-      await currentDependencies(store, entry.targetCid, found);
+      await currentDependencies(store, entry.targetCid, found, true);
     return found;
   }
   const bundle = await openBundle(parsed, {
@@ -5475,23 +5493,38 @@ async function dependencies(
   store: IpfsStore,
   root: string,
   found = new Set<string>(),
+  allowNonBundle = false,
 ): Promise<Set<string>> {
   if (found.has(root)) return found;
   if (found.size >= 256)
     throw new HostError("Publication dependency/history limit exceeded.");
   found.add(root);
   const parsed = CID.parse(root);
-  const shallow = await openBundle(parsed, {
-    shallow: true,
-    resolveCid: (cid) => store.block.get(cid.toString()),
-  });
+  if (parsed.code !== dagPb.code) {
+    if (allowNonBundle) return found;
+  }
+  let shallow: Awaited<ReturnType<typeof openBundle>>;
+  try {
+    shallow = await openBundle(parsed, {
+      shallow: true,
+      resolveCid: (cid) => store.block.get(cid.toString()),
+    });
+  } catch (cause) {
+    if (
+      allowNonBundle &&
+      cause instanceof ContentBundleError &&
+      cause.code !== "ABORTED"
+    )
+      return found;
+    throw cause;
+  }
   if (isSwarmRootSchema(shallow.schemaKey)) {
     const snapshot = await readV7Root(store, parsed);
     const walked = await walkUnixfsNames(store, parsed, {
       skipRootFiles: v7RootSkipFiles(snapshot),
     });
     for (const entry of walked.entries)
-      await dependencies(store, entry.targetCid, found);
+      await dependencies(store, entry.targetCid, found, true);
     return found;
   }
   const bundle = await openBundle(parsed, {
@@ -5535,7 +5568,7 @@ export async function frozenPublicationClosure(
       skipRootFiles: v7RootSkipFiles(snapshot),
     });
     for (const entry of walked.entries)
-      await dependencies(store, entry.targetCid, content);
+      await dependencies(store, entry.targetCid, content, true);
     return [root, ...[...content].filter((cid) => cid !== root).sort()];
   }
   const publications = new Set<string>(),

@@ -260,4 +260,44 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("stops descending at bundle boundaries when stopAtBundle is true", async () => {
+    const dir = resolve(".cache", `unixfs-tree-${randomUUID()}`);
+    const store = new IpfsStore({ dataDir: dir });
+    try {
+      const inner = await miniBundle(store, "inner-template");
+      const outer = await miniBundle(store, "outer-template");
+      const withNested = (await setUnixfsPath(store, outer, "project", inner))
+        .newRootCid;
+      const empty = await encodeUnixfsDirectory([]);
+      await store.put(empty.cid, empty.bytes);
+      const tree = (
+        await setUnixfsPath(store, empty.cid, "ipab/templates/node", withNested)
+      ).newRootCid;
+
+      const templatesDir = (await resolveUnixfsPath(
+        store,
+        tree,
+        "ipab/templates",
+      ))!;
+      const stopped = await walkUnixfsNames(store, templatesDir, {
+        prefix: "ipab/templates",
+        stopAtBundle: true,
+      });
+      expect(stopped.entries.map((e) => e.name)).toEqual([
+        "ipab/templates/node",
+      ]);
+
+      const full = await walkUnixfsNames(store, templatesDir, {
+        prefix: "ipab/templates",
+      });
+      expect(full.entries.map((e) => e.name)).toEqual([
+        "ipab/templates/node",
+        "ipab/templates/node/project",
+      ]);
+    } finally {
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

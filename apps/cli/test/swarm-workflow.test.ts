@@ -28,6 +28,7 @@ import { basename, join, relative, resolve } from "node:path";
 import type * as Sqlite from "node:sqlite";
 import { ContentError, IpfsStore } from "@ipab/ipfs-store";
 import { encodeSchema, openBundle, type BundleType } from "@ipab/bundle";
+import type { DaemonStatusSnapshot } from "../src/daemon-ui.js";
 import { appSchema } from "../src/app-definition.js";
 import {
   generateKeyPair,
@@ -1059,9 +1060,18 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await writeFile(join(managed, "node.json"), "{}");
     const controller = new AbortController();
     const closeReadiness = vi.fn<() => Promise<void>>().mockResolvedValue();
-    owner.daemonReady = vi.fn().mockResolvedValue(closeReadiness);
+    let readStatus: (() => DaemonStatusSnapshot) | undefined;
+    owner.daemonReady = vi.fn<NonNullable<SwarmContext["daemonReady"]>>(
+      (status, onListen) => {
+        readStatus = status;
+        onListen?.({ port: 43210, url: "http://127.0.0.1:43210/" });
+        return Promise.resolve(closeReadiness);
+      },
+    );
+    let liveStatus: DaemonStatusSnapshot | undefined;
     ports.probe.mockResolvedValue(true);
     ports.connections.mockImplementation(() => {
+      liveStatus = readStatus?.();
       controller.abort();
       return Promise.resolve([
         {
@@ -1081,6 +1091,19 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     });
     expect(ports.probe).toHaveBeenCalledOnce();
     expect(owner.daemonReady).toHaveBeenCalledOnce();
+    expect(liveStatus).toMatchObject({
+      v: 1,
+      pid: process.pid,
+      uiUrl: "http://127.0.0.1:43210/",
+      swarms: [
+        {
+          url,
+          role: "member",
+          pivots: [{ peerId: pivot.peerId, probe: "success", failures: 0 }],
+        },
+      ],
+    });
+    expect(liveStatus?.logs.length).toBeGreaterThan(0);
     expect(closeReadiness).toHaveBeenCalledOnce();
     expect(resource).toEqual(original);
     const snapshot = JSON.parse(

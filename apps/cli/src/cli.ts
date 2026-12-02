@@ -45,7 +45,12 @@ import { initApp } from "./app-authoring.js";
 import { assembleBundle } from "./assembly.js";
 import { getBundle } from "./get.js";
 import { doctorDevice, doctorText } from "./doctor.js";
-import { ensureDaemon, serveDaemon } from "./daemon.js";
+import {
+  daemonEndpoint,
+  ensureDaemon,
+  openLoopbackUrl,
+  serveDaemon,
+} from "./daemon.js";
 import { keyId } from "@ipab/bundle/pointer/crypto";
 import {
   createSwarm,
@@ -159,6 +164,7 @@ export const processIO: IO = {
 };
 const commands: Record<string, string> = {
   daemon: "daemon",
+  "daemon ui": "daemon ui [--open]",
   "skills list": "skills list [--refresh | --no-refresh]",
   "skills sync":
     "skills sync [NAMES...] [--agent AGENT]... [--override-existing] [--dry-run] [--yes] [--refresh | --no-refresh]",
@@ -236,14 +242,31 @@ const commandHelp: Record<
 > = {
   daemon: {
     summary: "Manage all registered private Swarm nodes in the foreground",
-    examples: ["ipab daemon"],
+    examples: ["ipab daemon", "ipab daemon ui --open"],
     notes: [
       "Manages all registered Swarms independently and does not accept --swarm; ignores the saved default.",
       "Maintains membership and network topology: probes pivot candidates, refreshes approved profiles and retries with cooldown. Diagnostics go to stderr.",
       "Synchronizes the latest HEAD/State and automatically syncs Skills (to universal), Templates and Registry App Bundles for each activated Swarm on startup and every swarm.syncInterval seconds (default 60; IPAB_SWARM_SYNC_INTERVAL). Preserves local edits and other sources.",
+      "Serves a read-only loopback status WebUI on 127.0.0.1 (automatic port by default; configurable via daemon.uiPort / IPAB_DAEMON_UI_PORT). Inspect or open it with `ipab daemon ui [--open]`.",
       "Swarm network operations start one background daemon on demand per state-dir; local commands, doctor and status/members inspections do not. No OS startup service is installed.",
       "Ctrl-C / TERM drains foreground operations and releases the device/state-dir lock; Kubo stays running. An existing background daemon already owns this lock.",
       "Role and relay candidate changes restart only the verified managed Kubo node.",
+    ],
+  },
+  "daemon ui": {
+    summary:
+      "Show or open the running daemon's read-only loopback status WebUI",
+    options: [
+      "--open  Open the 127.0.0.1 status WebUI URL in the default browser.",
+    ],
+    examples: [
+      "ipab daemon ui",
+      "ipab daemon ui --open",
+      "ipab --json daemon ui",
+    ],
+    notes: [
+      "Inspects the protected loopback endpoint for the selected state-dir without starting a daemon.",
+      "The WebUI binds strictly to 127.0.0.1, validates Host/Origin headers against DNS rebinding, and never exposes private keys, swarm.key or Kubo Bearer tokens.",
     ],
   },
   "templates list": {
@@ -1326,6 +1349,10 @@ export function parse(argv: readonly string[]): Parsed {
     }
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
+  else if (group === "daemon" && tokens[0] === "ui") {
+    tokens.shift();
+    result.path = "daemon ui";
+  }
   if (result.path === "swarm add")
     syntax(
       "swarm add was removed. Use ipab swarm set ALIAS CONFIG_URL for local naming, then ipab swarm request ALIAS to request membership.",
@@ -1393,7 +1420,9 @@ export function parse(argv: readonly string[]): Parsed {
                             ? ["log", "raw", "force", "no-force"]
                             : result.path === "pin"
                               ? ["force", "no-force"]
-                              : [];
+                              : result.path === "daemon ui"
+                                ? ["open"]
+                                : [];
   if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
     result.path === "swarm create"
@@ -1442,7 +1471,7 @@ export function parse(argv: readonly string[]): Parsed {
       result.positional.push(value);
     } else if (value.startsWith("--") || value === "-o") {
       const option = value === "-o" ? "output" : value.slice(2);
-      if (result.path === "daemon" && option === "swarm")
+      if (result.path.startsWith("daemon") && option === "swarm")
         syntax(
           "daemon manages all registered Swarms and does not accept --swarm.",
         );
@@ -1522,6 +1551,7 @@ export function parse(argv: readonly string[]): Parsed {
     );
   const counts: Record<string, [number, number]> = {
     daemon: [0, 0],
+    "daemon ui": [0, 0],
     doctor: [0, 0],
     "skills list": [0, 0],
     "skills sync": [0, Number.MAX_SAFE_INTEGER],
@@ -1723,6 +1753,24 @@ async function performCli(
         process.removeListener("SIGTERM", terminate);
       }
     }
+    if (parsed.path === "daemon ui") {
+      const stateDir = stateLocation(parsed.flags, env).path;
+      const endpoint = await daemonEndpoint(stateDir);
+      if (!endpoint)
+        throw new HostError(
+          "IPAB daemon is not running for this state directory. Start it with `ipab daemon` or run a Swarm network command.",
+        );
+      const opened = Boolean(parsed.options.open);
+      if (opened) openLoopbackUrl(endpoint.url);
+      io.out(
+        parsed.flags.json
+          ? JSON.stringify({ ...endpoint, opened })
+          : opened
+            ? `Opened daemon status UI: ${endpoint.url}`
+            : endpoint.url,
+      );
+      return 0;
+    }
     const builtins = await builtinContent();
     state = new State(
       stateLocation(parsed.flags, env).path,
@@ -1789,8 +1837,12 @@ async function performCli(
         : { pivot: Boolean(value("swarm.pivot")) }),
       ...(parsed.path === "daemon"
         ? {
-            daemonReady: () =>
-              serveDaemon(stateLocation(parsed.flags, env).path),
+            daemonReady: (status, onListen) =>
+              serveDaemon(stateLocation(parsed.flags, env).path, {
+                port: Number(value("daemon.uiPort")),
+                ...(status ? { status } : {}),
+                ...(onListen ? { onListen } : {}),
+              }),
           }
         : {
             ensureDaemon: () =>
@@ -2197,7 +2249,11 @@ async function performCli(
         process.once("SIGINT", interrupt);
         process.once("SIGTERM", interrupt);
         try {
-          await swarmDaemon(swarmContext(), controller.signal, syncDaemonSwarm);
+          await swarmDaemon(
+            swarmContext(),
+            controller.signal,
+            (ctx, url, report) => syncDaemonSwarm(ctx, url, undefined, report),
+          );
         } catch (cause) {
           if (!controller.signal.aborted) throw cause;
         } finally {

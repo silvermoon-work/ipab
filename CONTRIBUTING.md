@@ -1,5 +1,10 @@
 # Contributing
 
+[Weekly Draft Editor](bundles/weekly-draft-editor/README.md) 是 private Bundle
+workspace：一篇稿件一个 JSON Content Bundle，Web／MCP 共享编辑，
+构建仅生成 App／source／空白草稿 CAR，不导入、注册或向 Weekly 供稿。
+正文明确为纯文本；已有附件只读，供稿由外层 Agent 显式编排。
+
 使用 `.node-version` 指定的 Node 和根 `packageManager` 指定的 pnpm：
 
 ```sh
@@ -170,7 +175,7 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
   - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
     用于显式发布到 Swarm；包括 App、Worker 和其他 Bundle 产物。
     当前成员为 cf-tools、check-viewer、markdown-reader、open-note、swarm-explorer、
-    variables-worker。构建不得自动导入设备 Store、发布到 Swarm 或 npm。
+    variables-worker、weekly-draft-editor。构建不得自动导入设备 Store、发布到 Swarm 或 npm。
   - `packages/`：可复用代码库、SDK 和开发工具，无论是否 private。
     被 Bundle 引用、使用 esbuild 编译 JS 或名称含 bundle 都不是迁入
     `bundles/` 的条件。

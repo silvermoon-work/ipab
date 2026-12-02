@@ -1,0 +1,4 @@
+title: IPAB Test Case Workspace Template
+description: Data-only template for private monorepo E2E case source packages.
+entry: template.yaml
+type: .bundle-type.yaml

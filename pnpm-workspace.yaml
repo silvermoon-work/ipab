@@ -2,6 +2,7 @@ packages:
   - apps/*
   - bundles/*
   - packages/*
+  - test/*
 
 engineStrict: true
 saveExact: false

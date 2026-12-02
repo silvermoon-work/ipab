@@ -172,6 +172,15 @@ for direct transport assertions. `lab.state` can be persisted and attached with
 
 ## YAML test-case Content Bundles
 
+For version-controlled monorepo case source, use the standard
+[Test Case Workspace Template](../../bundles/testcase-template/README.md). It
+renders a private `test/<name>` source package, whose explicit build creates the
+directory/CAR below; the template itself is not a test case. The first rendered
+project is [`test/shell-smoke`](../../test/shell-smoke). Build and ordinary
+checks never prepare Docker or execute its assertion module. Explicit image
+preparation includes `test/*` manifests/source in the same allowlisted workspace
+context; build outputs and reports remain excluded.
+
 The executor is a private developer tool, **not an App Bundle**. Use the
 [Test Case Viewer App](../../bundles/testcase-viewer) to inspect a case's
 topology, commands, intent and assertion source without granting execution

@@ -13,6 +13,8 @@
 !packages/**
 !bundles/
 !bundles/**
+!test/
+!test/**
 !templates/
 !templates/**
 !skills/

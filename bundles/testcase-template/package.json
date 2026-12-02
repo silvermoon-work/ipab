@@ -1,0 +1,31 @@
+{
+  "name": "@ipab/testcase-template",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Data-only Template Bundle for private Testlab case workspaces.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/typecheck.mjs",
+    "test": "node scripts/test.mjs",
+    "test-ci": "node scripts/test-ci.mjs",
+    "test-coverage": "node scripts/test-coverage.mjs"
+  },
+  "devDependencies": {
+    "@ipab/bundle": "workspace:*",
+    "@ipab/bundle-builder": "workspace:*",
+    "@ipab/cli": "workspace:*",
+    "@ipab/testlab": "workspace:*",
+    "@ipab/testcase-viewer": "workspace:*",
+    "@ipld/car": "catalog:",
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "yaml": "catalog:"
+  }
+}

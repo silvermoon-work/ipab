@@ -177,6 +177,15 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
 
 ## Workspace
 
+- private [`@ipab/testcase-template`](bundles/testcase-template) 构建标准数据式
+  Template Bundle；使用既有 `templates render` 生成顶层 `test/<name>` private
+  测试源码 workspace。模板源码、Template Bundle、生成源码、Test Case Content
+  Bundle 与执行器是不同阶段。首个项目为 `test/shell-smoke`，源码纳入版本管理，
+  `dist/` 与运行报告忽略。普通 build/check 不安装、执行 hooks、启动 Docker
+  或执行 trusted assertion；运行须单独调用既有 Testlab 并显式 `--trust`。
+  生成项目复用 `@ipab/testlab/case`
+  类型／解析器与共享 Builder，不复制类型 Schema。
+
 - private [`@ipab/testlab`](packages/testlab) 是可复用 Docker 开发工具，
   位于 `packages/testlab`，不加入 npm 交付项。严格类型、type-aware lint、
   共享 Vitest 与四项 90% 覆盖率门禁保持不变。
@@ -193,15 +202,17 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
   - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
     用于显式发布到 Swarm；包括 App、Worker 和其他 Bundle 产物。
     当前成员为 bug-app、cf-tools、check-viewer、markdown-reader、office-opener、open-note、
-    swarm-explorer、testcase-viewer、variables-worker、weekly-draft-editor。
+    swarm-explorer、testcase-template、testcase-viewer、variables-worker、weekly-draft-editor。
     构建不得自动导入设备 Store、发布到 Swarm 或 npm。
   - `packages/`：可复用代码库、SDK 和开发工具，无论是否 private。
     被 Bundle 引用、使用 esbuild 编译 JS 或名称含 bundle 都不是迁入
     `bundles/` 的条件。
   - `apps/`：以 npm 包交付的可执行应用，当前为 CLI。
+  - `test/`：顶层 `test/*` private E2E 测试源码 workspace，构建 Test Case
+    Content Bundle，由独立 Testlab 执行；不是模板源码或运行结果目录。
   - `templates/`、`skills/`、`examples/` 保留专用布局，不纳入上述 code
     workspace 分类。
-- pnpm workspace 同时包含 `apps/*`、`bundles/*`、`packages/*`。
+- pnpm workspace 同时包含 `apps/*`、`bundles/*`、`packages/*`、`test/*`。
   新成员保持两层布局，扩展根配置并声明独立 build/typecheck/test/test-ci/
   test-coverage，沿用共享配置和 Turbo 依赖图，不人为维护测试成员白名单。
   移动成员时同步锁文件 workspace links、跨包路径、缓存输入、测试夹具、

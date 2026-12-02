@@ -596,6 +596,42 @@ importers:
         specifier: 'catalog:'
         version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
 
+  bundles/testcase-template:
+    devDependencies:
+      '@ipab/bundle':
+        specifier: workspace:*
+        version: link:../../packages/bundle
+      '@ipab/bundle-builder':
+        specifier: workspace:*
+        version: link:../../packages/bundle-builder
+      '@ipab/cli':
+        specifier: workspace:*
+        version: link:../../apps/cli
+      '@ipab/testcase-viewer':
+        specifier: workspace:*
+        version: link:../testcase-viewer
+      '@ipab/testlab':
+        specifier: workspace:*
+        version: link:../../packages/testlab
+      '@ipld/car':
+        specifier: 'catalog:'
+        version: 5.4.6
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
+
   bundles/testcase-viewer:
     dependencies:
       '@ipab/bundle-viewer':
@@ -1068,6 +1104,33 @@ importers:
       vitest:
         specifier: 'catalog:'
         version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+
+  test/shell-smoke:
+    devDependencies:
+      '@ipab/bundle':
+        specifier: workspace:*
+        version: link:../../packages/bundle
+      '@ipab/bundle-builder':
+        specifier: workspace:*
+        version: link:../../packages/bundle-builder
+      '@ipab/testlab':
+        specifier: workspace:*
+        version: link:../../packages/testlab
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
 
 packages:
 

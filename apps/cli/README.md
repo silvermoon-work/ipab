@@ -5,8 +5,12 @@ sandbox**: only execute Apps you trust.
 
 `0.1.0-rc.10` is a release candidate, not yet published. It includes v7 UnixFS
 Swarm roots, Config v3/Approval v2 role permissions, unified Pivot receipts and
-search, periodic daemon synchronization and a loopback-only status WebUI.
-Existing Swarms are not implicitly migrated. Node >=22.20.0 is unchanged.
+search, periodic daemon synchronization, a loopback-only status WebUI and a
+built-in single-machine `local` Swarm (default when `swarm.default` is unset;
+requires no Variable service, Kubo, daemon or HOME identity; lazily seeded with
+bundled templates and `ipab/skills/ipab`; see
+[local Swarm design](../../docs/local-swarm.md)). Existing Swarms are not
+implicitly migrated. Node >=22.20.0 is unchanged.
 
 `0.1.0-rc.8` is published on the `rc` channel. It adds private Pivot networking
 and a foreground coordinator, State v6/root-State references, local Swarm alias

@@ -11,6 +11,10 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 - 通过 CID 或 Swarm 共享 Name 运行应用，用 pin 保留固定版本或跟随共享名称。
 - 为内容类型关联应用，使用 `ipab open` 打开内容。
 - 查看执行历史和输出 CID，按需记录运行日志。
+- 开箱即用的内置单机 `local` Swarm：无需配置 Variable 服务、Kubo、daemon 或
+  HOME 身份，默认即可直接使用 `publish`、`search`、`register`、`open`、
+  `templates` 与 `skills`，详见
+  [内置单机 Local Swarm 设计](docs/local-swarm.md)。
 
 > **安全提示：IPAB 不是沙箱。** 应用拥有当前用户的文件系统、网络和环境权限，
 > 只运行你信任的应用。

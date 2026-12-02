@@ -26,6 +26,7 @@ import {
 } from "../src/template-definition.js";
 import { seedTemplateSource, templateSource } from "../src/template-source.js";
 import { object } from "../src/errors.js";
+import { LOCAL_SWARM_URL } from "../src/config.js";
 import { State } from "../src/state.js";
 import { builtinContent } from "../src/builtins.js";
 import { pinDetails } from "../src/pins.js";
@@ -516,7 +517,9 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       join(work.root, "pending"),
     ]);
     expect(pending.code).toBe(1);
-    expect(pending.err).toContain("require a selected Swarm");
+    expect(pending.err).toContain(
+      'Template Name "ipab/templates/pending-template" was not found',
+    );
     expect(
       (
         await cli(work.stateDir, [
@@ -562,7 +565,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
         expect(reference).toHaveBeenCalledWith(
           expect.anything(),
           uri,
-          undefined,
+          LOCAL_SWARM_URL,
           expect.any(Function),
           false,
           "local-first",

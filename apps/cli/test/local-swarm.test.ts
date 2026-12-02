@@ -1,0 +1,524 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { encodeSchema } from "@ipab/bundle";
+import type { IpfsStore } from "@ipab/ipfs-store";
+import {
+  LOCAL_SWARM_ALIAS,
+  LOCAL_SWARM_URL,
+  isLocalSwarm,
+  isReservedLocalHost,
+} from "../src/config.js";
+import { State } from "../src/state.js";
+import { doctorDevice } from "../src/doctor.js";
+import {
+  LOCAL_SWARM_HOLD_OWNER,
+  createSwarm,
+  handlePivotReceiptRequest,
+  inspectSwarmStatus,
+  pointer,
+  publish,
+  searchNames,
+  swarmNetworking,
+  syncPivotPublications,
+  unpublish,
+  type SwarmContext,
+} from "../src/swarm.js";
+import { seedTemplateNames } from "../src/template-source.js";
+import { app, cli, content, fixture, schemaCar } from "./helpers.js";
+
+describe("built-in local Swarm", { tags: ["mock"] }, () => {
+  let work: Awaited<ReturnType<typeof fixture>>;
+  let env: NodeJS.ProcessEnv;
+
+  beforeEach(async () => {
+    work = await fixture();
+    const contentConfig = join(work.root, "content-config.json");
+    await writeFile(
+      contentConfig,
+      JSON.stringify({
+        backend: "local",
+        dataDir: join(work.root, "blocks"),
+      }),
+    );
+    vi.stubEnv("TASK_CONTENT_CONFIG", contentConfig);
+    env = {
+      ...process.env,
+      HOME: join(work.root, "isolated-home"),
+      USERPROFILE: join(work.root, "isolated-home"),
+    };
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    await work.cleanup();
+  });
+
+  function localContext(store: IpfsStore, state?: State): SwarmContext {
+    return {
+      store,
+      ...(state ? { state } : {}),
+      env,
+      stateDir: work.stateDir,
+      fetch: () => {
+        throw new Error("Unexpected network request for local Swarm");
+      },
+      ensureDaemon: () => {
+        throw new Error("Unexpected daemon activation for local Swarm");
+      },
+    };
+  }
+
+  it(
+    "works out of the box without HOME identity, Kubo, daemon, or network",
+    { timeout: 60_000 },
+    async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+        throw new Error("Network must not be called for local Swarm");
+      });
+
+      // 1. swarm list shows local as default without triggering lazy initialization
+      const listedJson = await cli(work.stateDir, ["--json", "swarm", "list"], {
+        env,
+      });
+      expect(listedJson.code, listedJson.err).toBe(0);
+      expect(JSON.parse(listedJson.out)).toEqual({
+        swarms: [
+          {
+            configUrl: LOCAL_SWARM_URL,
+            alias: LOCAL_SWARM_ALIAS,
+            local: true,
+          },
+        ],
+        savedCurrent: null,
+        effectiveCurrent: LOCAL_SWARM_URL,
+        source: "default",
+      });
+
+      const stateBeforeInit = new State(work.stateDir);
+      expect(stateBeforeInit.localSwarmHead()).toBeUndefined();
+      expect(stateBeforeInit.swarms()).toEqual([]);
+      stateBeforeInit.close();
+
+      // 2. templates list triggers lazy seed and lists all 4 bundled templates
+      const templates = await cli(
+        work.stateDir,
+        ["--json", "templates", "list"],
+        { env },
+      );
+      expect(templates.code, templates.err).toBe(0);
+      const templateItems = (
+        JSON.parse(templates.out) as { items: { selector: string }[] }
+      ).items;
+      expect(templateItems.map((item) => item.selector).sort()).toEqual(
+        [...seedTemplateNames].sort(),
+      );
+
+      const stateAfterInit = new State(work.stateDir);
+      const seededHead = stateAfterInit.localSwarmHead();
+      expect(seededHead).toBeDefined();
+      stateAfterInit.close();
+
+      // 3. skills list lists the bundled ipab skill
+      const skills = await cli(work.stateDir, ["--json", "skills", "list"], {
+        env,
+      });
+      expect(skills.code, skills.err).toBe(0);
+      const skillPayload = JSON.parse(skills.out) as {
+        items: { name: string; identity: string }[];
+      };
+      expect(skillPayload.items.map((item) => item.name)).toContain(
+        "ipab/skills/ipab",
+      );
+
+      // 4. publish / get / unpublish full cycle
+      const note = await content(work.store, "local-note-v1", {
+        title: "Local Hello",
+        description: "Single-machine local swarm note",
+      });
+      const noteV2 = await content(work.store, "local-note-v2", {
+        title: "Local Hello Updated",
+        description: "Updated local note",
+      });
+
+      const published = await cli(
+        work.stateDir,
+        ["--json", "publish", "notes/hello", note.root],
+        { env },
+      );
+      expect(published.code, published.err).toBe(0);
+      const artifactCid = (JSON.parse(published.out) as { cid: string }).cid;
+
+      const getDir = join(work.root, "out-get");
+      const fetched = await cli(
+        work.stateDir,
+        ["--json", "get", "ipab:///notes/hello", "--output", getDir],
+        { env },
+      );
+      expect(fetched.code, fetched.err).toBe(0);
+      expect(JSON.parse(fetched.out)).toMatchObject({
+        cid: note.root,
+        targetCid: artifactCid,
+        directory: getDir,
+      });
+
+      // 5. pin ipab://local/notes/hello subscribes and follows updates
+      const pinned = await cli(
+        work.stateDir,
+        ["--json", "pin", "ipab://local/notes/hello"],
+        { env },
+      );
+      expect(pinned.code, pinned.err).toBe(0);
+      expect(JSON.parse(pinned.out)).toMatchObject({
+        cid: note.root,
+        targetCid: artifactCid,
+        swarm: LOCAL_SWARM_URL,
+        name: "notes/hello",
+        freshness: "current",
+      });
+
+      const republished = await cli(
+        work.stateDir,
+        [
+          "--json",
+          "publish",
+          "notes/hello",
+          noteV2.root,
+          "--expect",
+          artifactCid,
+        ],
+        { env },
+      );
+      expect(republished.code, republished.err).toBe(0);
+      const artifactCidV2 = (JSON.parse(republished.out) as { cid: string })
+        .cid;
+
+      const stateAfterUpdate = new State(work.stateDir);
+      try {
+        const updatedPin = stateAfterUpdate
+          .contentPins()
+          .find((p) => p.swarm === LOCAL_SWARM_URL && p.name === "notes/hello");
+        expect(updatedPin).toMatchObject({
+          cid: noteV2.root,
+          targetCid: artifactCidV2,
+          freshness: "current",
+        });
+      } finally {
+        stateAfterUpdate.close();
+      }
+
+      // 6. search and search --all both hit local Swarm content
+      for (const args of [
+        ["--json", "search", "notes/hello"],
+        ["--json", "search", "notes/hello", "--all"],
+      ]) {
+        const searched = await cli(work.stateDir, args, { env });
+        expect(searched.code, searched.err).toBe(0);
+        const parsed = JSON.parse(searched.out) as {
+          matches: { name: string; swarm: string; alias: string | null }[];
+        };
+        expect(parsed.matches).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              name: "notes/hello",
+              swarm: LOCAL_SWARM_URL,
+              alias: LOCAL_SWARM_ALIAS,
+            }),
+          ]),
+        );
+      }
+
+      // 7. register set / register list / open full cycle
+      const openMarker = join(work.root, "open-marker.txt");
+      const encodedNoteSchema = await encodeSchema(noteV2.definition);
+      const echoApp = await app(
+        work.store,
+        `require("node:fs").writeFileSync(${JSON.stringify(openMarker)}, "opened:" + process.argv[2]);`,
+        schemaCar(
+          [encodedNoteSchema.cid],
+          [{ cid: encodedNoteSchema.cid, bytes: encodedNoteSchema.bytes }],
+        ),
+      );
+
+      const regSet = await cli(
+        work.stateDir,
+        ["--json", "register", "set", noteV2.schema, echoApp],
+        { env },
+      );
+      expect(regSet.code, regSet.err).toBe(0);
+
+      const regList = await cli(work.stateDir, ["--json", "register", "list"], {
+        env,
+      });
+      expect(regList.code, regList.err).toBe(0);
+      expect(JSON.parse(regList.out)).toEqual({
+        swarms: [
+          {
+            configUrl: LOCAL_SWARM_URL,
+            items: [{ schemaCid: noteV2.schema, appCid: echoApp, argv: ["%"] }],
+          },
+        ],
+      });
+
+      const opened = await cli(work.stateDir, ["open", "ipab:///notes/hello"], {
+        env,
+      });
+      expect(opened.code, opened.err).toBe(0);
+      expect(await readFile(openMarker, "utf8")).toBe(`opened:${noteV2.root}`);
+
+      // 8. swarm status and swarm members work purely locally
+      const status = await cli(work.stateDir, ["--json", "swarm", "status"], {
+        env,
+      });
+      expect(status.code, status.err).toBe(0);
+      expect(JSON.parse(status.out)).toMatchObject({
+        mode: "local",
+        configUrl: LOCAL_SWARM_URL,
+        properties: {
+          name: "Local",
+          description: "Built-in single-machine Swarm",
+        },
+        local: {
+          templates: seedTemplateNames.length,
+          skills: 1,
+          registrations: 1,
+        },
+      });
+
+      const members = await cli(work.stateDir, ["--json", "swarm", "members"], {
+        env,
+      });
+      expect(members.code, members.err).toBe(0);
+      expect(JSON.parse(members.out)).toMatchObject({
+        mode: "local",
+        configUrl: LOCAL_SWARM_URL,
+        members: [expect.objectContaining({ role: "owner", pivot: false })],
+      });
+
+      // 9. unpublish removes the Name cleanly
+      const removed = await unpublish(localContext(work.store), {
+        swarm: LOCAL_SWARM_URL,
+        name: "notes/hello",
+        expect: artifactCidV2,
+      });
+      expect(removed).toEqual({
+        name: "notes/hello",
+        targetCid: artifactCidV2,
+      });
+
+      // Zero network requests and zero HOME identity created throughout the entire workflow
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(existsSync(join(env.HOME!, ".ipab", "identity"))).toBe(false);
+    },
+  );
+
+  it("enforces reserved alias, .invalid host, and remote-only command rejections", async () => {
+    expect(isLocalSwarm(LOCAL_SWARM_URL)).toBe(true);
+    expect(isReservedLocalHost(LOCAL_SWARM_URL)).toBe(true);
+    expect(isReservedLocalHost("https://sub.invalid/v1/a/b")).toBe(true);
+    expect(
+      isReservedLocalHost(
+        "https://pointer.example/v1/1111111111111111/2222222222222222",
+      ),
+    ).toBe(false);
+
+    const remoteUrl =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const invalidUrl =
+      "https://foo.invalid/v1/1111111111111111/2222222222222222";
+
+    // CLI rejections
+    for (const args of [
+      ["swarm", "set", "local", remoteUrl],
+      ["swarm", "set", "foo", LOCAL_SWARM_URL],
+      ["swarm", "set", "foo", invalidUrl],
+      ["swarm", "remove", "local"],
+      ["swarm", "remove", LOCAL_SWARM_URL],
+      ["swarm", "update", "--name", "Renamed"],
+      ["swarm", "request", "local"],
+      ["swarm", "export", "--output", join(work.root, "req.json")],
+      ["swarm", "approve", join(work.root, "req.json"), "--yes"],
+      ["swarm", "exclude", "A".repeat(43), "--yes"],
+      ["swarm", "resume"],
+      ["swarm", "profile", "--pivot", "true"],
+      ["swarm", "pivot", "grant", "A".repeat(43), "--yes"],
+      ["swarm", "create", "--alias", "local"],
+    ]) {
+      const res = await cli(work.stateDir, args, { env });
+      expect(res.code, `Expected failure for ${args.join(" ")}`).not.toBe(0);
+    }
+
+    // Direct API rejections
+    const state = new State(work.stateDir);
+    expect(() => state.registerSwarm(LOCAL_SWARM_URL, "foo")).toThrow(
+      /reserved \.invalid/,
+    );
+    expect(() => state.registerSwarm(invalidUrl, "foo")).toThrow(
+      /reserved \.invalid/,
+    );
+    expect(() => state.registerSwarm(remoteUrl, "local")).toThrow(/reserved/);
+    expect(() => {
+      state.checkSwarmAlias("local");
+    }).toThrow(/reserved/);
+    expect(() => state.removeSwarm("local")).toThrow(/Cannot remove/);
+    state.close();
+
+    const ctx = localContext(work.store);
+    await expect(createSwarm(ctx, { alias: "local" })).rejects.toThrow(
+      /reserved/,
+    );
+    await expect(
+      swarmNetworking(ctx, LOCAL_SWARM_URL, {
+        v: 3,
+        scopeId: "0000000000000000",
+        owner: "local",
+        name: "Local",
+        description: "",
+        headId: "0000000000000000",
+        epoch: 1,
+        bootstrap: [],
+        members: [],
+      }),
+    ).rejects.toThrow(/built-in "local" Swarm/);
+    await expect(
+      handlePivotReceiptRequest(
+        ctx,
+        LOCAL_SWARM_URL,
+        {},
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/built-in "local" Swarm/);
+    await expect(
+      syncPivotPublications(ctx, LOCAL_SWARM_URL, new AbortController().signal),
+    ).rejects.toThrow(/built-in "local" Swarm/);
+    const head = await pointer(ctx, LOCAL_SWARM_URL);
+    await expect(head.writeWithReceipt({} as never)).rejects.toThrow(
+      /built-in "local" Swarm/,
+    );
+  });
+
+  it("retries cleanly on concurrent CAS conflicts without losing writes", async () => {
+    const state = new State(work.stateDir);
+    try {
+      const a = await content(work.store, "payload-a", { title: "A" });
+      const b = await content(work.store, "payload-b", { title: "B" });
+      const ctx = localContext(work.store, state);
+
+      // Seed local swarm first
+      await inspectSwarmStatus(ctx, LOCAL_SWARM_URL);
+
+      // Inject a single CAS conflict on the first compareAndSwap call by advancing HEAD mid-flight
+      const realCas = state.compareAndSwapLocalSwarmHead.bind(state);
+      let injected = false;
+      vi.spyOn(state, "compareAndSwapLocalSwarmHead").mockImplementation(
+        (expected, next) => {
+          if (!injected) {
+            injected = true;
+            // Simulate another writer winning the race before our CAS
+            return false;
+          }
+          return realCas(expected, next);
+        },
+      );
+
+      const [cidA, cidB] = await Promise.all([
+        publish(ctx, a.root, { swarm: LOCAL_SWARM_URL, name: "concurrent/a" }),
+        publish(ctx, b.root, { swarm: LOCAL_SWARM_URL, name: "concurrent/b" }),
+      ]);
+      expect(cidA).toBeTruthy();
+      expect(cidB).toBeTruthy();
+      expect(injected).toBe(true);
+
+      const searched = await searchNames(
+        ctx,
+        "concurrent/",
+        [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+        { kind: "bundle" },
+      );
+      expect(searched.matches.map((m) => m.name).sort()).toEqual([
+        "concurrent/a",
+        "concurrent/b",
+      ]);
+
+      // Store retention hold protects the committed HEAD across GC
+      const committed = state.localSwarmHead()!;
+      expect(committed).toBeDefined();
+      await expect(
+        work.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, [committed.headCid]),
+      ).resolves.toBeUndefined();
+    } finally {
+      state.close();
+    }
+  }, 20000);
+
+  it("keeps doctor strictly read-only on a fresh directory and accepts explicit swarm.default = local", async () => {
+    const freshState = join(work.root, "doctor-fresh-state");
+    await mkdir(env.HOME!, { recursive: true });
+    const report = await doctorDevice(freshState, env, {
+      tty: false,
+      confirm: () => Promise.resolve(false),
+      fetch: () => Promise.reject(new Error("offline")),
+    });
+    expect(existsSync(freshState)).toBe(false);
+    expect(report.checks.find((c) => c.id === "state")?.status).toBe("missing");
+
+    // After explicitly selecting `local` via `swarm use local`, doctor still reports valid state/registry
+    const useLocal = await cli(work.stateDir, ["swarm", "use", "local"], {
+      env,
+    });
+    expect(useLocal.code, useLocal.err).toBe(0);
+    const afterUse = await doctorDevice(work.stateDir, env, {
+      tty: false,
+      confirm: () => Promise.resolve(false),
+      fetch: () => Promise.reject(new Error("offline")),
+    });
+    expect(afterUse.checks.find((c) => c.id === "state")?.status).toBe("ok");
+    expect(
+      afterUse.checks.find((c) => c.id === "swarm-registry")?.status,
+    ).not.toBe("invalid");
+  }, 20000);
+
+  it("switches cleanly between remote Swarms and local without implicit fallback", async () => {
+    const remoteUrl =
+      "https://pointer.example/v1/1111111111111111/2222222222222222";
+    const setRemote = await cli(
+      work.stateDir,
+      ["swarm", "set", "work", remoteUrl],
+      { env },
+    );
+    expect(setRemote.code, setRemote.err).toBe(0);
+
+    // First remote registration sets swarm.default to the remote Swarm
+    const state = new State(work.stateDir);
+    expect(state.config({ includeSecrets: false })["swarm.default"]).toBe(
+      remoteUrl,
+    );
+    expect(state.swarms()).toEqual([{ cid: remoteUrl, alias: "work" }]);
+    expect(state.allSwarms()).toEqual([
+      { cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS, local: true },
+      { cid: remoteUrl, alias: "work" },
+    ]);
+    state.close();
+
+    // ipab:///... must strictly target `work` (not fall back to `local`)
+    const remoteGet = await cli(work.stateDir, ["get", "ipab:///notes/hello"], {
+      env,
+    });
+    expect(remoteGet.code).not.toBe(0);
+    expect(remoteGet.err).not.toContain('built-in "local" Swarm');
+
+    // Explicit `swarm use local` switches back to local
+    const backToLocal = await cli(work.stateDir, ["swarm", "use", "local"], {
+      env,
+    });
+    expect(backToLocal.code, backToLocal.err).toBe(0);
+
+    const status = await cli(work.stateDir, ["--json", "swarm", "status"], {
+      env,
+    });
+    expect(status.code, status.err).toBe(0);
+    expect(JSON.parse(status.out)).toMatchObject({ mode: "local" });
+  }, 20000);
+});

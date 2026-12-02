@@ -33,9 +33,26 @@ export interface ConfigItem {
   value: ConfigValue;
   source: Source;
 }
+export const LOCAL_SWARM_ALIAS = "local";
+export const LOCAL_SWARM_URL =
+  "https://example.invalid/v1/0000000000000000/0000000000000000";
+
+export function isLocalSwarm(value: string): boolean {
+  return value === LOCAL_SWARM_URL;
+}
+
+export function isReservedLocalHost(value: string): boolean {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return host === "invalid" || host.endsWith(".invalid");
+  } catch {
+    return false;
+  }
+}
+
 export const defaults: Record<ConfigKey, ConfigValue> = {
   "daemon.uiPort": 0,
-  "swarm.default": null,
+  "swarm.default": LOCAL_SWARM_URL,
   "swarm.listen": "lan",
   "swarm.pivot": false,
   "swarm.cacheTtl": 300,
@@ -135,7 +152,8 @@ export function parseValue(
   if (text && typeof value === "string") {
     if (key === "daemon.uiPort" && value === "default") return defaults[key];
     if (key.startsWith("swarm.") && value === "default")
-      return key === "swarm.cacheTtl" ||
+      return key === "swarm.default" ||
+        key === "swarm.cacheTtl" ||
         key === "swarm.syncInterval" ||
         key === "swarm.forceRefresh" ||
         key === "swarm.pivot" ||

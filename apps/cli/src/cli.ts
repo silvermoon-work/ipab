@@ -6,8 +6,10 @@ import { randomUUID } from "node:crypto";
 import { CID } from "multiformats/cid";
 import stringWidth from "string-width";
 import {
+  LOCAL_SWARM_ALIAS,
   configKey,
   effectiveConfig,
+  isLocalSwarm,
   parseValue,
   publicUrl,
   stateLocation,
@@ -960,7 +962,7 @@ const commandHelp: Record<
 
 export function help(path = ""): string {
   const globalOptions = `Global options (before COMMAND):
-  --swarm URL|ALIAS Select shared swarm (otherwise swarm.default; URI swarm takes precedence)
+  --swarm URL|ALIAS Select Swarm (defaults to built-in local Swarm or saved swarm.default; URI swarm takes precedence)
   --state-dir PATH  Set a dedicated, account-private local state directory
   --store-gateway URL  Use a read-only upstream HTTP gateway
   --json            Output management/development metadata, not App stdio`;
@@ -1914,7 +1916,7 @@ async function performCli(
         if (parsed.path === "templates list") {
           const items = await swarmTemplates(context, configUrl);
           const alias = state
-            .swarms()
+            .allSwarms()
             .find((swarm) => swarm.cid === configUrl)?.alias;
           emit(
             { items },
@@ -1934,7 +1936,7 @@ async function performCli(
           if (parsed.flags.json) io.out(JSON.stringify(item));
           else {
             const alias = state
-              .swarms()
+              .allSwarms()
               .find((swarm) => swarm.cid === configUrl)?.alias;
             const swarm = alias ?? configUrl;
             const reference = formatNameReference(swarm, item.name);
@@ -2054,7 +2056,7 @@ async function performCli(
           if (parsed.path === "register list") {
             const items = await swarmRegistrations(context, configUrl);
             const alias = state
-              .swarms()
+              .allSwarms()
               .find((swarm) => swarm.cid === configUrl)?.alias;
             results.push({ items });
             human.push(
@@ -2161,27 +2163,25 @@ async function performCli(
         break;
       }
       case "swarm list": {
-        const result = { swarms: state.swarms(), ...selection() };
+        const result = { swarms: state.allSwarms(), ...selection() };
         emit(
           {
             ...result,
             swarms: result.swarms.map((entry) => ({
               configUrl: entry.cid,
               alias: entry.alias,
+              local: Boolean(entry.local),
             })),
           },
           [
             ...alignedRows(
               result.swarms.map((entry) => [
-                `${entry.cid === result.effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}`,
+                `${entry.cid === result.effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}${entry.local ? " [local]" : ""}`,
                 entry.cid,
               ]),
             ),
-            ...(result.swarms.length ? [] : ["No registered Swarms."]),
-            ...(result.effectiveCurrent === null
-              ? ["Use ipab swarm use <alias> to select a default Swarm."]
-              : []),
-            ...(result.effectiveCurrent !== result.savedCurrent
+            ...(result.source === "flag" &&
+            result.effectiveCurrent !== result.savedCurrent
               ? [
                   `Selected via --swarm: ${printable(String(result.swarms.find((entry) => entry.cid === result.effectiveCurrent)?.alias ?? result.effectiveCurrent ?? "(none)"))}; saved default: ${printable(String(result.swarms.find((entry) => entry.cid === result.savedCurrent)?.alias ?? result.savedCurrent ?? "(none)"))}.`,
                 ]
@@ -2349,6 +2349,17 @@ async function performCli(
             requireSwarm(),
             Boolean(parsed.options.refresh || parsed.options.force),
           );
+          if (result.mode === "local") {
+            emit(
+              result,
+              [
+                "Swarm: local (Built-in single-machine Swarm)",
+                "Mode: local",
+                "Members: local user only (single-machine; no remote collaborators or HOME identity required)",
+              ].join("\n"),
+            );
+            break;
+          }
           emit(
             result,
             [
@@ -2449,7 +2460,7 @@ async function performCli(
           break;
         }
         if (parsed.path === "search") {
-          const registrations = state.swarms();
+          const registrations = state.allSwarms();
           const scope = parsed.options.all
             ? registrations
             : [
@@ -2486,6 +2497,43 @@ async function performCli(
         }
         if (parsed.path === "swarm status") {
           const cid = requireSwarm();
+          const status = await inspectSwarmStatus(
+            context,
+            cid,
+            Boolean(parsed.options.refresh || parsed.options.force),
+          );
+          store = context.store;
+          if (status.mode === "local") {
+            emit(
+              {
+                mode: "local",
+                configUrl: cid,
+                root: status.head.root,
+                valueCid: status.head.cid,
+                properties: {
+                  name: status.config.name,
+                  description: status.config.description,
+                },
+                local: status.local,
+              },
+              [
+                "Swarm",
+                "  Mode: local (built-in single-machine Swarm)",
+                `  Name: ${printable(status.config.name)}`,
+                `  Description: ${printable(status.config.description)}`,
+                "  Config URL:",
+                `    ${cid}`,
+                "",
+                "Content",
+                "  HEAD (publication root):",
+                `    ${status.head.root}`,
+                "  Content CID (HEAD value):",
+                `    ${status.head.cid}`,
+                `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills}, Registrations: ${status.local.registrations})`,
+              ].join("\n"),
+            );
+            break;
+          }
           const {
             head,
             config,
@@ -2493,13 +2541,8 @@ async function performCli(
             cache,
             lastWriter,
             state: contentState,
-          } = await inspectSwarmStatus(
-            context,
-            cid,
-            Boolean(parsed.options.refresh || parsed.options.force),
-          );
+          } = status;
           const fingerprint = await keyId(config.owner);
-          store = context.store;
           emit(
             {
               configUrl: cid,
@@ -2715,6 +2758,10 @@ async function performCli(
           break;
         } else if (parsed.path === "swarm approve") {
           const selected = requireSwarm();
+          if (isLocalSwarm(selected))
+            throw new HostError(
+              `The built-in "${LOCAL_SWARM_ALIAS}" Swarm is a single-machine Swarm and does not support swarm approve.`,
+            );
           if (first === "-" && !parsed.options.yes)
             syntax(
               "Reading a Request from stdin requires explicit --yes; no interactive confirmation is available.",

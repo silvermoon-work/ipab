@@ -15,7 +15,10 @@ import { RESOURCE_ID_PATTERN, ScopeClient } from "@ipab/bundle/pointer/scope";
 import { nodeError } from "./authoring.js";
 import { accountIdentity, protectedPath, secureNew } from "./identity.js";
 import {
+  LOCAL_SWARM_ALIAS,
   effectiveConfig,
+  isLocalSwarm,
+  isReservedLocalHost,
   swarmUrl,
   validateUserConfig,
   type ConfigKey,
@@ -684,17 +687,24 @@ async function inspect(
         )
           throw new Error("Invalid registry.");
         const url = swarmUrl(row.cid);
-        if (url !== row.cid || urls.has(url))
+        if (
+          url !== row.cid ||
+          urls.has(url) ||
+          isLocalSwarm(url) ||
+          isReservedLocalHost(url)
+        )
           throw new Error("Invalid registry.");
         urls.add(url);
         if (row.alias !== null) {
           swarmAlias(row.alias);
-          if (aliases.has(row.alias)) throw new Error("Duplicate alias.");
+          if (row.alias === LOCAL_SWARM_ALIAS || aliases.has(row.alias))
+            throw new Error("Duplicate alias.");
           aliases.add(row.alias);
         }
       }
       if (
         typeof user["swarm.default"] === "string" &&
+        !isLocalSwarm(user["swarm.default"]) &&
         !urls.has(user["swarm.default"])
       )
         throw new Error("Unregistered default.");

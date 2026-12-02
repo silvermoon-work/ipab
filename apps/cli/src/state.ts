@@ -4,6 +4,10 @@ import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import type { StoreConfiguration } from "@ipab/ipfs-store";
 import {
+  LOCAL_SWARM_ALIAS,
+  LOCAL_SWARM_URL,
+  isLocalSwarm,
+  isReservedLocalHost,
   rejectLegacySwarmCid,
   validateUserConfig,
   swarmUrl,
@@ -35,6 +39,13 @@ export interface RegisteredSwarm {
   // Keep the storage column name, but values are configuration URLs; old CID rows are rejected.
   cid: string;
   alias: string | null;
+  local?: boolean;
+}
+export interface LocalSwarmRecord {
+  headCid: string;
+  valueCid: string;
+  createdAt: string;
+  updatedAt: string;
 }
 export interface SwarmProjection {
   account: string;
@@ -271,7 +282,8 @@ export class State {
       CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_kind ON swarm_search_entries (swarm,kind);
       CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_schema ON swarm_search_entries (swarm,schema_cid);
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS local_swarm (id INTEGER PRIMARY KEY CHECK (id = 1), head_cid TEXT NOT NULL, value_cid TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
       this.transaction(() => {
         if (
           this.db
@@ -396,6 +408,84 @@ export class State {
   resetConfig(key: ConfigKey | "store.rpc"): void {
     this.db.prepare("DELETE FROM config WHERE key=?").run(key);
   }
+  localSwarmHead(): LocalSwarmRecord | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT head_cid, value_cid, created_at, updated_at FROM local_swarm WHERE id = 1",
+      )
+      .get();
+    if (!row) return undefined;
+    if (
+      typeof row.head_cid !== "string" ||
+      typeof row.value_cid !== "string" ||
+      typeof row.created_at !== "string" ||
+      typeof row.updated_at !== "string"
+    )
+      throw new HostError("Invalid persisted local Swarm HEAD.");
+    return {
+      headCid: exactCid(row.head_cid),
+      valueCid: exactCid(row.value_cid),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+  initLocalSwarmHead(record: LocalSwarmRecord): {
+    record: LocalSwarmRecord;
+    inserted: boolean;
+  } {
+    const headCid = exactCid(record.headCid);
+    const valCid = exactCid(record.valueCid);
+    return this.transaction(() => {
+      const result = this.db
+        .prepare(
+          "INSERT OR IGNORE INTO local_swarm (id, head_cid, value_cid, created_at, updated_at) VALUES (1, ?, ?, ?, ?)",
+        )
+        .run(headCid, valCid, record.createdAt, record.updatedAt);
+      if (result.changes > 0) {
+        return {
+          record: {
+            headCid,
+            valueCid: valCid,
+            createdAt: record.createdAt,
+            updatedAt: record.updatedAt,
+          },
+          inserted: true,
+        };
+      }
+      return {
+        record: this.localSwarmHead()!,
+        inserted: false,
+      };
+    });
+  }
+  compareAndSwapLocalSwarmHead(
+    expectedValueCid: string,
+    next: { headCid: string; valueCid: string; updatedAt: string },
+  ): boolean {
+    const headCid = exactCid(next.headCid);
+    const valCid = exactCid(next.valueCid);
+    const expected = exactCid(expectedValueCid);
+    return this.transaction(() => {
+      const result = this.db
+        .prepare(
+          "UPDATE local_swarm SET head_cid = ?, value_cid = ?, updated_at = ? WHERE id = 1 AND value_cid = ?",
+        )
+        .run(headCid, valCid, next.updatedAt, expected);
+      return result.changes > 0;
+    });
+  }
+  private rejectReservedRemoteAlias(alias: string): void {
+    if (alias === LOCAL_SWARM_ALIAS)
+      throw new HostError(
+        `Swarm alias "${LOCAL_SWARM_ALIAS}" is reserved for the built-in local Swarm.`,
+      );
+  }
+  private rejectReservedRemoteUrl(url: string): void {
+    if (isLocalSwarm(url) || isReservedLocalHost(url))
+      throw new HostError(
+        `Swarm URL "${url}" uses the reserved .invalid domain and cannot be registered as a remote Swarm.`,
+      );
+  }
   swarms(): RegisteredSwarm[] {
     return this.db
       .prepare("SELECT cid,alias FROM swarms ORDER BY cid")
@@ -407,11 +497,25 @@ export class State {
         )
           throw new HostError("Invalid persisted swarm registration.");
         const cid = swarmUrl(row.cid);
-        if (row.alias !== null) swarmAlias(row.alias);
+        if (isLocalSwarm(cid) || isReservedLocalHost(cid))
+          throw new HostError("Invalid persisted swarm registration.");
+        if (row.alias !== null) {
+          swarmAlias(row.alias);
+          if (row.alias === LOCAL_SWARM_ALIAS)
+            throw new HostError("Invalid persisted swarm registration.");
+        }
         return { cid, alias: row.alias };
       });
   }
+  allSwarms(): RegisteredSwarm[] {
+    return [
+      { cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS, local: true },
+      ...this.swarms(),
+    ];
+  }
   resolveSwarm(reference: string): string {
+    if (reference === LOCAL_SWARM_ALIAS || reference === LOCAL_SWARM_URL)
+      return LOCAL_SWARM_URL;
     if (/^https?:/.test(reference)) return swarmUrl(reference);
     const entry = this.swarms().find((entry) => entry.alias === reference);
     if (entry) return entry.cid;
@@ -422,6 +526,8 @@ export class State {
   }
   registeredSwarm(reference: string): RegisteredSwarm {
     const cid = this.resolveSwarm(reference);
+    if (isLocalSwarm(cid))
+      return { cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS, local: true };
     const entry = this.swarms().find((entry) => entry.cid === cid);
     if (!entry)
       throw new HostError(
@@ -431,6 +537,7 @@ export class State {
   }
   checkSwarmAlias(alias: string, cid?: string): void {
     swarmAlias(alias);
+    this.rejectReservedRemoteAlias(alias);
     const existing = this.swarms().find((entry) => entry.alias === alias);
     if (existing && existing.cid !== cid)
       throw new HostError(
@@ -439,6 +546,7 @@ export class State {
   }
   registerSwarm(cid: string, alias?: string): RegisteredSwarm {
     cid = swarmUrl(cid);
+    this.rejectReservedRemoteUrl(cid);
     return this.transaction(() => {
       if (alias !== undefined) this.checkSwarmAlias(alias, cid);
       return this.saveSwarmRegistration(cid, alias);
@@ -450,7 +558,9 @@ export class State {
     expectedTarget: string | null,
   ): RegisteredSwarm {
     swarmAlias(alias);
+    this.rejectReservedRemoteAlias(alias);
     url = swarmUrl(url);
+    this.rejectReservedRemoteUrl(url);
     return this.transaction(() => {
       const current = this.swarms().find((entry) => entry.alias === alias);
       if ((current?.cid ?? null) !== expectedTarget)
@@ -483,6 +593,11 @@ export class State {
   }
   removeSwarm(reference: string): string {
     return this.transaction(() => {
+      const cid = this.resolveSwarm(reference);
+      if (isLocalSwarm(cid))
+        throw new HostError(
+          `Cannot remove the built-in "${LOCAL_SWARM_ALIAS}" Swarm.`,
+        );
       const entry = this.registeredSwarm(reference);
       this.db.prepare("DELETE FROM swarms WHERE cid=?").run(entry.cid);
       this.deleteSwarmCache(entry.cid);

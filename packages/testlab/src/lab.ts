@@ -18,6 +18,7 @@ import {
 } from "./topology.js";
 
 export const DEFAULT_IMAGE = "ipab-testlab:local";
+export const DEFAULT_STARTUP_TIMEOUT = 120_000;
 export const SERVICE_ORIGIN = "https://variables.test:8787";
 export const OWNER_LABEL = "io.ipab.testlab.run";
 export const IMAGE_LABEL = "io.ipab.testlab.image";
@@ -33,6 +34,7 @@ export interface LabOptions {
   image?: string;
   runner?: Runner;
   timeout?: number;
+  startupTimeout?: number;
   onCreate?: (state: LabState) => Promise<void>;
 }
 
@@ -47,6 +49,7 @@ export class Testlab {
   readonly state: LabState;
   private readonly runner: Runner;
   private readonly timeout: number;
+  private readonly startupTimeout: number;
   private readonly sessions = new Set<ShellSession>();
 
   constructor(value: unknown, options: LabOptions = {}) {
@@ -69,6 +72,9 @@ export class Testlab {
     });
     this.runner = options.runner ?? docker;
     this.timeout = timeoutMs(options.timeout);
+    this.startupTimeout = timeoutMs(
+      options.startupTimeout ?? options.timeout ?? DEFAULT_STARTUP_TIMEOUT,
+    );
   }
 
   static async up(
@@ -123,13 +129,17 @@ export class Testlab {
   }
 
   private async start(): Promise<void> {
-    const image = await this.command([
-      "image",
-      "inspect",
-      "--format",
-      `{{index .Config.Labels "${IMAGE_LABEL}"}}`,
-      this.state.image,
-    ]);
+    const startup = { timeout: this.startupTimeout };
+    const image = await this.command(
+      [
+        "image",
+        "inspect",
+        "--format",
+        `{{index .Config.Labels "${IMAGE_LABEL}"}}`,
+        this.state.image,
+      ],
+      startup,
+    );
     if (image.stdout.trim() !== "1")
       throw new Error(
         "Image is not prepared for Testlab. Run ipab-testlab prepare first.",
@@ -148,61 +158,67 @@ export class Testlab {
       );
       for (const [index, client] of this.state.topology.clients.entries()) {
         if (index !== 0)
-          await this.command([
-            "network",
-            "connect",
-            "--alias",
-            "variables.test",
-            this.name("service", client),
-            this.name("worker"),
-          ]);
+          await this.command(
+            [
+              "network",
+              "connect",
+              "--alias",
+              "variables.test",
+              this.name("service", client),
+              this.name("worker"),
+            ],
+            startup,
+          );
         const container = this.client(client);
         await this.create(container, "client", apiKey, client);
         for (const [name, network] of Object.entries(
           this.state.topology.networks,
         )) {
           if (network.clients.includes(client))
-            await this.command([
-              "network",
-              "connect",
-              "--alias",
-              client,
-              this.name("net", name),
-              container,
-            ]);
+            await this.command(
+              [
+                "network",
+                "connect",
+                "--alias",
+                client,
+                this.name("net", name),
+                container,
+              ],
+              startup,
+            );
         }
       }
-      await this.command([
-        "start",
-        this.name("worker"),
-        ...this.state.topology.clients.map((client) => this.client(client)),
-      ]);
+      await this.command(
+        [
+          "start",
+          this.name("worker"),
+          ...this.state.topology.clients.map((client) => this.client(client)),
+        ],
+        startup,
+      );
       for (const client of this.state.topology.clients) {
         let lastHealth = "No health probe result was received.";
         try {
-          await waitFor(
-            async () => {
-              const result = await this.exec(
-                client,
-                ["node", "/opt/testlab/health.mjs"],
-                { timeout: Math.min(this.timeout, 5_000) },
-              );
-              lastHealth = (
-                result.stderr.trim() ||
-                result.stdout.trim() ||
-                `Health probe exited ${result.exitCode}.`
-              ).slice(-8192);
-              return result.exitCode === 0;
-            },
-            { timeout: this.timeout },
-          );
+          await waitFor(async () => {
+            const result = await this.exec(
+              client,
+              ["node", "/opt/testlab/health.mjs"],
+              { timeout: Math.min(this.startupTimeout, 5_000) },
+            );
+            lastHealth = (
+              result.stderr.trim() ||
+              result.stdout.trim() ||
+              `Health probe exited ${result.exitCode}.`
+            ).slice(-8192);
+            return result.exitCode === 0;
+          }, startup);
         } catch (error) {
           throw new Error(
             `Client ${client} health readiness failed: ${error instanceof Error ? error.message : String(error)} Last health diagnostics: ${lastHealth}`,
             { cause: error },
           );
         }
-        const version = await this.ipab(client, ["--version"]);
+        const version = await this.ipab(client, ["--version"], startup);
         if (version.exitCode !== 0)
           throw new Error(
             `Client ${client} IPAB is not ready: ${version.stderr}`,
@@ -223,20 +239,23 @@ export class Testlab {
   }
 
   private async network(name: string): Promise<void> {
-    await this.command([
-      "network",
-      "create",
-      "--internal",
-      "--driver",
-      "bridge",
-      "--label",
-      `${OWNER_LABEL}=${this.state.runId}`,
-      "--opt",
-      "com.docker.network.bridge.enable_ip_masquerade=false",
-      "--opt",
-      "com.docker.network.bridge.gateway_mode_ipv4=isolated",
-      name,
-    ]);
+    await this.command(
+      [
+        "network",
+        "create",
+        "--internal",
+        "--driver",
+        "bridge",
+        "--label",
+        `${OWNER_LABEL}=${this.state.runId}`,
+        "--opt",
+        "com.docker.network.bridge.enable_ip_masquerade=false",
+        "--opt",
+        "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+        name,
+      ],
+      { timeout: this.startupTimeout },
+    );
   }
 
   private async create(
@@ -245,28 +264,31 @@ export class Testlab {
     apiKey: string,
     serviceClient: string,
   ): Promise<void> {
-    await this.command([
-      "create",
-      "--pull=never",
-      "--name",
-      name,
-      "--label",
-      `${OWNER_LABEL}=${this.state.runId}`,
-      "--network",
-      this.name("service", serviceClient),
-      ...(role === "worker" ? ["--network-alias", "variables.test"] : []),
-      "--cap-drop",
-      "ALL",
-      "--security-opt",
-      "no-new-privileges",
-      "--sysctl",
-      "net.ipv4.ip_forward=0",
-      "--init",
-      "--env",
-      `TESTLAB_API_KEY=${apiKey}`,
-      this.state.image,
-      role,
-    ]);
+    await this.command(
+      [
+        "create",
+        "--pull=never",
+        "--name",
+        name,
+        "--label",
+        `${OWNER_LABEL}=${this.state.runId}`,
+        "--network",
+        this.name("service", serviceClient),
+        ...(role === "worker" ? ["--network-alias", "variables.test"] : []),
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--sysctl",
+        "net.ipv4.ip_forward=0",
+        "--init",
+        "--env",
+        `TESTLAB_API_KEY=${apiKey}`,
+        this.state.image,
+        role,
+      ],
+      { timeout: this.startupTimeout },
+    );
   }
 
   async exec(

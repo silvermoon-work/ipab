@@ -240,9 +240,17 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
     const report = await runCase(dir, {
       trust: true,
       image: "custom:local",
+      startupTimeout: 45_000,
       report: path,
     });
     expect(report.status).toBe("passed");
+    expect(f.up).toHaveBeenCalledWith(
+      v.topology,
+      expect.objectContaining({
+        image: "custom:local",
+        startupTimeout: 45_000,
+      }),
+    );
     expect(f.shell).toHaveBeenCalledTimes(1);
     expect(f.copy).toHaveBeenCalledWith(
       "a",
@@ -335,7 +343,7 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
   });
   test("CLI returns versioned failed reports and validates new flags", async () => {
     await bundle();
-    lab();
+    const f = lab();
     const out: string[] = [],
       err: string[] = [];
     const io = {
@@ -352,7 +360,13 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
       version: 1,
       status: "failed",
     });
-    expect(await runCli(["run", dir, "--trust"], io)).toBe(0);
+    expect(
+      await runCli(["run", dir, "--trust", "--startup-timeout", "45000"], io),
+    ).toBe(0);
+    expect(f.up).toHaveBeenLastCalledWith(
+      value().topology,
+      expect.objectContaining({ startupTimeout: 45_000 }),
+    );
     expect(out.at(-1)).toContain("passed");
     for (const argv of [
       ["down", "--trust"],

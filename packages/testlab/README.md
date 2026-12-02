@@ -159,8 +159,11 @@ assertions. Docker failures, missing executables, timeouts, malformed responses
 and output-budget failures throw as infrastructure failures. Timed-out command
 process groups are killed. Execution failures retain partial captured results in
 the Error's `cause`. Default command timeout is 30 seconds; overrides are
-bounded to one hour. Output is UTF-8, limited to 16 MiB per command. Keep
-individual polling operations bounded; `waitFor` also bounds the overall wait.
+bounded to one hour. Docker startup and readiness steps default to 120 seconds
+(`startupTimeout` / `--startup-timeout` on `up` and `run`), keeping per-step
+case timeouts in YAML independent of host container startup speed. Output is
+UTF-8, limited to 16 MiB per command. Keep individual polling operations
+bounded; `waitFor` also bounds the overall wait.
 
 `lab.copy(fromClient, source, toClient, destination)` transfers a regular file
 (up to 8 MiB, binary-safe) between absolute paths under `/home/lab/`. It does

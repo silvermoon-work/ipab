@@ -36,6 +36,7 @@ export interface CaseReport {
 export interface RunCaseOptions {
   trust?: boolean;
   image?: string;
+  startupTimeout?: number;
   report?: string;
   signal?: AbortSignal;
 }
@@ -77,6 +78,9 @@ export async function runCase(
     options.signal?.throwIfAborted();
     lab = await Testlab.up(testcase.topology, {
       ...(options.image ? { image: options.image } : {}),
+      ...(options.startupTimeout === undefined
+        ? {}
+        : { startupTimeout: options.startupTimeout }),
       onCreate: (state) => {
         report.lab = state;
         report.cleanup.status = "pending";

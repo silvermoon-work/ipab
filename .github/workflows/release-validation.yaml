@@ -86,7 +86,12 @@ jobs:
           await appendFile(process.env.GITHUB_ENV, `IPAB_TEST_KUBO_ARCHIVE=${archive}\n`);
           JS
       - name: Full coverage, real E2E and package installation
-        run: pnpm check-release
+        # Docker tests never prepare images implicitly or skip missing prerequisites.
+        # Image preparation is the explicit online phase before offline scenarios.
+        run: |
+          pnpm exec turbo run build --filter=@ipab/testlab
+          node packages/testlab/dist/bin.js prepare
+          pnpm check-release
   release-verification:
     name: Release verification (v2)
     needs: [evidence, full]

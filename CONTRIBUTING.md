@@ -177,6 +177,15 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
 
 ## Workspace
 
+- private [`@ipab/testlab`](packages/testlab) 是可复用 Docker 开发工具，
+  位于 `packages/testlab`，不加入 npm 交付项。严格类型、type-aware lint、
+  共享 Vitest 与四项 90% 覆盖率门禁保持不变。
+  `test-ci` 只运行 unit/mock；完整 `test`／`test-coverage` 的
+  Docker `release-e2e` 明确要求 Linux Docker Engine 和预先准备的本地镜像，
+  缺失时失败，不隐式下载或跳过。显式执行
+  `node packages/testlab/dist/bin.js prepare` 后运行完整测试；
+  Release validation 在完整验证前执行该在线准备阶段。
+  新 workspace 使用无冒号的同名 Node 脚本接口，不重构既有成员的直接工具脚本。
 - 新建成员按交付方式分类，不仅按是否可执行或是否 private 分类：
   - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
     用于显式发布到 Swarm；包括 App、Worker 和其他 Bundle 产物。

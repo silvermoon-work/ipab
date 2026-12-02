@@ -584,6 +584,11 @@ ipab --help
   对应的签名指针服务见 [variables-worker](bundles/variables-worker)。
 - [Scope / Variable 服务](bundles/variables-worker)：Scope 持 Owner，多资源公开读，
   Ed25519 subject 持钥写、内容 CID CAS 与不可逆 freeze/delete。
+- [IPAB Testlab](packages/testlab)：private
+  Docker 开发工具；声明客户端与重叠网络，
+  在离线 Linux 客户端中执行任意命令／真实 IPAB，使用独立本地 TLS Variables
+  Worker。
+  测试情景使用现有 Vitest，不把 Swarm／身份／Pivot 角色混入网络拓扑。
 - [Cloudflare 自安装 Apps](bundles/cf-tools)：将 Pointer
   Worker 构建为内容 Bundle，
   用两个普通 App 本地运行／部署；首次安装锁定的 npm 依赖，支持 `--reinstall`。

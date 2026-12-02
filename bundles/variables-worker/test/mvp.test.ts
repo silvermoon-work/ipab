@@ -8,6 +8,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   lstat,
   rm,
   writeFile,
@@ -31,7 +32,11 @@ import {
 import { createScopeService, API_KEY } from "./helpers.ts";
 import { doctorDevice } from "../../../apps/cli/dist/doctor.js";
 import { accountIdentity } from "../../../apps/cli/dist/identity.js";
-import { daemonResponsive } from "../../../apps/cli/dist/daemon.js";
+import {
+  daemonEndpoint,
+  daemonResponsive,
+} from "../../../apps/cli/dist/daemon.js";
+import type { DaemonStatusSnapshot } from "../../../apps/cli/dist/daemon-ui.js";
 import { readPrivate } from "../../../apps/cli/dist/swarm-files.js";
 import {
   artifactType,
@@ -56,9 +61,8 @@ test(
   "real isolated Kubo onboarding, uncached two-way content, multi-private-net isolation and resumable removal",
   { tags: ["release-e2e"], timeout: 360_000 },
   async ({ signal, onTestFinished }) => {
-    const base = resolve(".test-work");
-    await mkdir(base, { recursive: true });
-    const work = await mkdtemp(join(base, "onboarding-"));
+    const base = await realpath(tmpdir());
+    const work = await mkdtemp(join(base, "ipab-onboarding-"));
     const states: string[] = [];
     let rejectHeadAllocation = false;
     let forbidScope = false,
@@ -216,6 +220,34 @@ test(
     };
     const json = <T>(result: Result): T =>
       JSON.parse(result.out.trim().split("\n").at(-1)!) as T;
+    const activatePivot = async (url: string, epoch: number) => {
+      await cli("pivot", [
+        "--swarm",
+        "work",
+        "swarm",
+        "profile",
+        "--pivot",
+        "true",
+      ]);
+      await expect
+        .poll(
+          async () => {
+            const endpoint = await daemonEndpoint(states[3]!);
+            if (!endpoint) return false;
+            const response = await fetch(`${endpoint.url}api/status`);
+            expect(response.ok).toBe(true);
+            const status = await response.json<DaemonStatusSnapshot>();
+            return status.swarms.some(
+              (swarm) =>
+                swarm.url === url &&
+                swarm.receiptRpc.active &&
+                swarm.receiptRpc.epoch === epoch,
+            );
+          },
+          { timeout: 15_000 },
+        )
+        .toBe(true);
+    };
     // Inspection is public and never activates membership or a private source.
     const activateSwarm = async (who: keyof typeof homes, url: string) => {
       const context: SwarmContext = {
@@ -732,14 +764,7 @@ test(
         pivotRequest,
       ]);
       await cli("a", ["swarm", "approve", pivotRequest, "--pivot", "--yes"]);
-      await cli("pivot", [
-        "--swarm",
-        "work",
-        "swarm",
-        "profile",
-        "--pivot",
-        "true",
-      ]);
+      await activatePivot(url, 1);
       const repeated = await cli("a", [
         "swarm",
         "approve",
@@ -821,14 +846,7 @@ test(
       } finally {
         forbidScope = false;
       }
-      await cli("pivot", [
-        "--swarm",
-        "work",
-        "swarm",
-        "profile",
-        "--pivot",
-        "true",
-      ]);
+      await activatePivot(url, 1);
       // Only remove this fixture's local Store copy. The same warm Name must
       // now reauthorize, restart its private source and verify/cache the block.
       await rm(
@@ -1089,14 +1107,8 @@ test(
           item.source.data,
         );
       }
-      await cli("pivot", [
-        "--swarm",
-        "work",
-        "swarm",
-        "profile",
-        "--pivot",
-        "true",
-      ]);
+      await stopManager(states[3]!);
+      await activatePivot(url, 2);
       const third = await makeContent("a", "after-rotation");
       await cli("a", [
         "--swarm",

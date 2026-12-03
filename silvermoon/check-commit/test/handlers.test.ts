@@ -9,6 +9,8 @@ import {
   directoryTree,
   eventSchemaCid,
   jcs,
+  readProject,
+  SilvermoonError,
 } from "@silvermoon-work/silvermoon-core";
 import {
   checkCommitHistory,
@@ -486,6 +488,167 @@ describe(
       if (!badRoot.pass) {
         expect(badRoot.problems[0].code).toBe("commit-snapshot-valid");
       }
+    });
+
+    it("covers HEAD snapshot, unborn repo, and error paths", async () => {
+      const fixture = await createCommitFixture();
+
+      const savedSock = process.env.SSH_AUTH_SOCK;
+      process.env.SSH_AUTH_SOCK = join(fixture.repoRoot, "agent.sock");
+      try {
+        const headSnap = await checkCommitSnapshot(
+          { repoRoot: fixture.repoRoot, snapshot: "HEAD" },
+          makeContext("commit-snapshot"),
+        );
+        expect(headSnap.pass).toBe(true);
+      } finally {
+        if (savedSock === undefined) delete process.env.SSH_AUTH_SOCK;
+        else process.env.SSH_AUTH_SOCK = savedSock;
+      }
+
+      const fullHead = await readProject(fixture.repoRoot, "HEAD");
+      expect(fullHead.ideas.has(fixture.ideaId)).toBe(true);
+      const fullWorktree = await readProject(fixture.repoRoot, "worktree");
+      expect(fullWorktree.ideas.has(fixture.ideaId)).toBe(true);
+
+      await writeFile(
+        join(
+          fixture.repoRoot,
+          ".silvermoon",
+          "i",
+          fixture.ideaId,
+          "events.jsonl",
+        ),
+        "{not-json}\n",
+      );
+      const badJsonSnap = await checkCommitSnapshot(
+        { repoRoot: fixture.repoRoot, snapshot: "worktree" },
+        makeContext("commit-snapshot"),
+      );
+      expect(badJsonSnap.pass).toBe(false);
+      if (!badJsonSnap.pass) {
+        expect(badJsonSnap.problems[0].code).toBe("commit-snapshot-valid");
+      }
+
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        new Uint8Array([0xff, 0xfe]),
+      );
+      const badUtf8Snap = await checkCommitSnapshot(
+        { repoRoot: fixture.repoRoot, snapshot: "worktree" },
+        makeContext("commit-snapshot"),
+      );
+      expect(badUtf8Snap.pass).toBe(false);
+
+      const missingRoot = await checkCommitSnapshot(
+        {
+          repoRoot: join(testWorkRoot, "does-not-exist-commit"),
+          snapshot: "worktree",
+        },
+        makeContext("commit-snapshot"),
+      );
+      expect(missingRoot.pass).toBe(false);
+
+      const unbornRoot = await makeTempDir("unborn-repo-");
+      await runGit(unbornRoot, ["init", "--initial-branch=main"]);
+      await mkdir(join(unbornRoot, ".silvermoon"), { recursive: true });
+      await writeFile(
+        join(unbornRoot, ".silvermoon", "config.yaml"),
+        "version: 2\nprimaryRepository: example/project\nprimaryBranch: main\n",
+      );
+      const unbornWorktree = await checkCommitSnapshot(
+        { repoRoot: unbornRoot, snapshot: "worktree" },
+        makeContext("commit-snapshot"),
+      );
+      expect(unbornWorktree.pass).toBe(true);
+      if (unbornWorktree.pass) {
+        expect(unbornWorktree.output?.previous).toBeUndefined();
+      }
+      await runGit(unbornRoot, ["add", "."]);
+      const unbornStaged = await checkCommitSnapshot(
+        { repoRoot: unbornRoot, snapshot: "staged" },
+        makeContext("commit-snapshot"),
+      );
+      expect(unbornStaged.pass).toBe(true);
+
+      const noBaseRoot = await makeTempDir("no-base-repo-");
+      await runGit(noBaseRoot, ["init", "--initial-branch=main"]);
+      await writeFile(join(noBaseRoot, "README.md"), "# init\n");
+      await runGit(noBaseRoot, ["add", "."]);
+      await runGit(noBaseRoot, ["commit", "-m", "readme only"]);
+      await mkdir(join(noBaseRoot, ".silvermoon"), { recursive: true });
+      await writeFile(
+        join(noBaseRoot, ".silvermoon", "config.yaml"),
+        "version: 2\nprimaryRepository: example/project\nprimaryBranch: main\n",
+      );
+      await runGit(noBaseRoot, ["add", "."]);
+      await runGit(noBaseRoot, ["commit", "-m", "add silvermoon config"]);
+      const secondSnap = await checkCommitSnapshot(
+        { repoRoot: noBaseRoot, snapshot: "HEAD" },
+        makeContext("commit-snapshot"),
+      );
+      expect(secondSnap.pass).toBe(true);
+      if (secondSnap.pass) {
+        expect(secondSnap.output?.previous).toBeUndefined();
+      }
+
+      // Aborted signal rethrows instead of returning commit-snapshot-valid
+      const aborted = new AbortController();
+      aborted.abort(new Error("cancelled"));
+      await expect(
+        checkCommitSnapshot(
+          { repoRoot: fixture.repoRoot, snapshot: "HEAD" },
+          {
+            signal: aborted.signal,
+            checkpoint: { id: "commit-snapshot" },
+            outputOf<T>(): T {
+              throw new Error("unused");
+            },
+          },
+        ),
+      ).rejects.toThrow(/cancelled/);
+
+      // Unexpected non-SilvermoonError and non-history SilvermoonError in checkCommitHistory rethrow
+      expect(() =>
+        checkCommitHistory(
+          { repoRoot: fixture.repoRoot, snapshot: "HEAD" },
+          makeContext("commit-history", {
+            "commit-snapshot": {
+              project: {
+                ideas: {
+                  has: () => true,
+                  get: () => {
+                    throw new Error("unexpected");
+                  },
+                },
+              },
+              previous: {
+                ideas: new Map([[fixture.ideaId, {}]]),
+              },
+            },
+          }),
+        ),
+      ).toThrow(/unexpected/);
+      expect(() =>
+        checkCommitHistory(
+          { repoRoot: fixture.repoRoot, snapshot: "HEAD" },
+          makeContext("commit-history", {
+            "commit-snapshot": {
+              project: {
+                ideas: {
+                  has: () => true,
+                  get: () => {
+                    throw new SilvermoonError("protocol", "bad protocol");
+                  },
+                },
+              },
+              previous: {
+                ideas: new Map([[fixture.ideaId, {}]]),
+              },
+            },
+          }),
+        ),
+      ).toThrow(/bad protocol/);
     });
   },
 );

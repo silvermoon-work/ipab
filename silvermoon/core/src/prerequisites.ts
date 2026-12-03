@@ -110,7 +110,7 @@ export const checkSilvermoonFolder: CheckpointHandler<
         "silvermoon-folder-path-valid",
         "Missing .silvermoon directory. Create .silvermoon/config.yaml to initialize this repository for Silvermoon.",
       );
-    if (error instanceof SilvermoonError || code === "ENOTDIR")
+    if (error instanceof SilvermoonError)
       return failure("silvermoon-folder-path-valid", error);
     throw error;
   }
@@ -127,7 +127,7 @@ export const checkSilvermoonFolder: CheckpointHandler<
         "silvermoon-folder-config-file-valid",
         "Missing .silvermoon/config.yaml. Create it with version: 2, primaryRepository, and primaryBranch.",
       );
-    if (error instanceof SilvermoonError || code === "ENOTDIR")
+    if (error instanceof SilvermoonError)
       return failure("silvermoon-folder-config-file-valid", error);
     throw error;
   }
@@ -135,12 +135,7 @@ export const checkSilvermoonFolder: CheckpointHandler<
   try {
     if (!(await absent(ideas))) await regular(ideas, true);
   } catch (error) {
-    const code = String(nativeCode(error));
-    if (
-      error instanceof SilvermoonError ||
-      code === "ENOENT" ||
-      code === "ENOTDIR"
-    )
+    if (error instanceof SilvermoonError)
       return failure("silvermoon-folder-ideas-directory-valid", error);
     throw error;
   }
@@ -148,11 +143,7 @@ export const checkSilvermoonFolder: CheckpointHandler<
     const config = projectConfig(text(configBytes));
     return { pass: true, output: { project: { root, config } } };
   } catch (error) {
-    if (
-      error instanceof SilvermoonError ||
-      error instanceof SyntaxError ||
-      error instanceof TypeError
-    )
+    if (error instanceof SilvermoonError || error instanceof TypeError)
       return failure("silvermoon-folder-config-valid", error);
     throw error;
   }

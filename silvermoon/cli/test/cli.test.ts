@@ -98,7 +98,10 @@ function createFakeIpabRunner(localNames: Map<string, string>): {
           return Promise.resolve({ code: 1, stdout: "", stderr: "Not found" });
         return Promise.resolve({
           code: 0,
-          stdout: JSON.stringify({ cid }),
+          stdout: JSON.stringify({
+            cid,
+            ...(name.includes("commit") ? { targetCid: `art-${cid}` } : {}),
+          }),
           stderr: "",
         });
       }
@@ -111,7 +114,10 @@ function createFakeIpabRunner(localNames: Map<string, string>): {
         const expectIdx = args.indexOf("--expect");
         if (expectIdx !== -1) {
           const expected = args[expectIdx + 1]!;
-          if (localNames.get(name) !== expected) {
+          const prev = localNames.get(name);
+          const expectedPrev =
+            prev && name.includes("commit") ? `art-${prev}` : prev;
+          if (expectedPrev !== expected) {
             return Promise.resolve({
               code: 1,
               stdout: "",

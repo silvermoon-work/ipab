@@ -549,5 +549,208 @@ describe(
         expect(abandoned.problems[0].code).toBe("idea-folder-active");
       }
     });
+
+    it("covers checkIdeaFolder error paths and checkStage synchronization", async () => {
+      const fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const input: SilvermoonInput = {
+        repoRoot: fixture.repoRoot,
+        idea: fixture.ideaId,
+      };
+      const eventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+      await writeFile(
+        eventsPath,
+        [
+          jcs({
+            at: fixture.createdAt,
+            type: "created",
+            idea: fixture.ideaId,
+            eventSchemaCid,
+          }),
+          jcs({
+            at: "2026-05-01T10:00:01.000Z",
+            type: "setAlias",
+            alias: "demo-alias",
+          }),
+        ].join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "add alias"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+
+      const repoRes = await checkRepository(input, makeContext("repository"));
+      if (!repoRes.pass) throw new Error("expected repo pass");
+      const repoOut = repoRes.output as RepositoryOutput;
+      const folderRes = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", { repository: repoOut }),
+      );
+      if (!folderRes.pass) throw new Error("expected folder pass");
+      const folderOut = folderRes.output as SilvermoonFolderOutput;
+      const branchRes = await checkBranch(
+        input,
+        makeContext("branch", {
+          repository: repoOut,
+          "silvermoon-folder": folderOut,
+        }),
+      );
+      if (!branchRes.pass) throw new Error("expected branch pass");
+      const branchOut = branchRes.output as BranchOutput;
+      const prevTip = branchOut.observed.tip;
+
+      // Unknown idea -> idea-folder-data-valid
+      const unknownIdea = await checkIdeaFolder(
+        { repoRoot: fixture.repoRoot, idea: "no-such-alias" },
+        makeContext("idea-folder", {
+          repository: repoOut,
+          "silvermoon-folder": folderOut,
+          branch: branchOut,
+        }),
+      );
+      expect(unknownIdea.pass).toBe(false);
+      if (!unknownIdea.pass) {
+        expect(unknownIdea.problems[0].code).toBe("idea-folder-data-valid");
+      }
+
+      // History mismatch -> idea-folder-event-history-append-only
+      await writeFile(
+        eventsPath,
+        jcs({
+          at: fixture.createdAt,
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        }) + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "truncate events"]);
+      const truncHead = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      const histMismatch = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: { root: fixture.repoRoot, head: truncHead },
+          "silvermoon-folder": folderOut,
+          branch: {
+            ...branchOut,
+            observed: { ...branchOut.observed, head: truncHead, tip: prevTip },
+          },
+        }),
+      );
+      expect(histMismatch.pass).toBe(false);
+      if (!histMismatch.pass) {
+        expect(histMismatch.problems[0].code).toBe(
+          "idea-folder-event-history-append-only",
+        );
+      }
+
+      // Identity mismatch -> idea-folder-identity-immutable
+      await writeFile(
+        eventsPath,
+        jcs({
+          at: "2026-05-01T10:00:30.000Z",
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        }) + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "mutate created at"]);
+      const mutatedHead = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      const idMismatch = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: { root: fixture.repoRoot, head: mutatedHead },
+          "silvermoon-folder": folderOut,
+          branch: {
+            ...branchOut,
+            observed: {
+              ...branchOut.observed,
+              head: mutatedHead,
+              tip: prevTip,
+            },
+          },
+        }),
+      );
+      expect(idMismatch.pass).toBe(false);
+      if (!idMismatch.pass) {
+        expect(idMismatch.problems[0].code).toBe(
+          "idea-folder-identity-immutable",
+        );
+      }
+
+      // Legacy idea.json rethrows migration-required; invalid JSON returns idea-folder-data-valid
+      await runGit(fixture.repoRoot, ["reset", "--hard", prevTip]);
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "i", fixture.ideaId, "idea.json"),
+        "{}\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "legacy idea.json"]);
+      const legacyHead = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      await expect(
+        checkIdeaFolder(
+          input,
+          makeContext("idea-folder", {
+            repository: { root: fixture.repoRoot, head: legacyHead },
+            "silvermoon-folder": folderOut,
+            branch: {
+              ...branchOut,
+              observed: {
+                ...branchOut.observed,
+                head: legacyHead,
+                tip: prevTip,
+              },
+            },
+          }),
+        ),
+      ).rejects.toThrow(/migration/);
+
+      await runGit(fixture.repoRoot, ["reset", "--hard", prevTip]);
+      await writeFile(eventsPath, "{bad-json\n");
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "bad json"]);
+      const badJsonHead = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      const badJsonIdea = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: { root: fixture.repoRoot, head: badJsonHead },
+          "silvermoon-folder": folderOut,
+          branch: {
+            ...branchOut,
+            observed: {
+              ...branchOut.observed,
+              head: badJsonHead,
+              tip: prevTip,
+            },
+          },
+        }),
+      );
+      expect(badJsonIdea.pass).toBe(false);
+      if (!badJsonIdea.pass) {
+        expect(badJsonIdea.problems[0].code).toBe("idea-folder-data-valid");
+      }
+
+      // checkStage synchronization failure path
+      await runGit(fixture.repoRoot, ["reset", "--hard", prevTip]);
+      const syncRes = checkStage(
+        input,
+        makeContext("requirements", {
+          "idea-folder": {
+            state: { level: "requirements", step: "synchronization" },
+            brief: { idea: fixture.ideaId },
+          },
+        }),
+      );
+      expect(syncRes).toMatchObject({
+        pass: false,
+        problems: [{ code: "requirements-synchronized" }],
+      });
+    });
   },
 );

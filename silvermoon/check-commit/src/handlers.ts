@@ -206,14 +206,11 @@ export const checkCommitHistory: CheckpointHandler<
       verifyIdeaHistory(current.ideas.get(id), before);
     } catch (error) {
       if (!(error instanceof SilvermoonError)) throw error;
-      if (!["identity", "history", "report-history"].includes(error.code))
-        throw error;
+      if (!["identity", "history"].includes(error.code)) throw error;
       const code =
         error.code === "identity"
           ? "commit-history-idea-identity-immutable"
-          : error.code === "report-history"
-            ? "commit-history-deployment-report-append-only"
-            : "commit-history-event-history-append-only";
+          : "commit-history-event-history-append-only";
       problems.push({
         code,
         context: { message: `${id}: ${error.message}` },

@@ -2,3 +2,5 @@
 {"alias":"slides-sections-and-notes","at":"2026-12-03T13:04:27.205Z","type":"setAlias"}
 {"at":"2026-12-03T13:06:09.507Z","object":"requirements","revision":"c5c0b605c01fd4ef33fd37ea3cdc59fccdcafa8b","type":"submit","upstream":null}
 {"at":"2026-12-03T13:06:09.607Z","authority":"user","object":"requirements","revision":"c5c0b605c01fd4ef33fd37ea3cdc59fccdcafa8b","type":"accept","upstream":null}
+{"at":"2026-12-03T13:20:10.458Z","object":"research-scope","revision":"bf25fd55901ba4de74620a4139a19c2b4356f196","type":"submit","upstream":"c5c0b605c01fd4ef33fd37ea3cdc59fccdcafa8b"}
+{"at":"2026-12-03T13:20:10.558Z","authority":"user","object":"research-scope","revision":"bf25fd55901ba4de74620a4139a19c2b4356f196","type":"accept","upstream":"c5c0b605c01fd4ef33fd37ea3cdc59fccdcafa8b"}

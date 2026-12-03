@@ -129,6 +129,7 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
     });
     vi.mocked(connectWebApp).mockResolvedValue({
       request,
+      download: vi.fn(),
       onEvent: vi.fn(() => () => {}),
       close,
     });
@@ -206,6 +207,7 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
         connect: () =>
           Promise.resolve({
             request: vi.fn(),
+            download: vi.fn(),
             onEvent: vi.fn(() => () => {}),
             close: abortClose,
           }),

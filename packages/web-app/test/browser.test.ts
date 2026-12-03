@@ -197,14 +197,16 @@ describe("browser port client", { tags: ["mock"] }, () => {
       path: "/resources/export.html",
     });
 
-    expect(() => client.download("https://evil.example/x")).toThrow(
-      "Invalid resource download path",
-    );
-    expect(() => client.download("/resources/../secret.txt")).toThrow(
-      "Invalid resource download path",
-    );
+    expect(() => {
+      client.download("https://evil.example/x");
+    }).toThrow("Invalid resource download path");
+    expect(() => {
+      client.download("/resources/../secret.txt");
+    }).toThrow("Invalid resource download path");
 
     client.close();
-    expect(() => client.download("/resources/export.html")).toThrow("closed");
+    expect(() => {
+      client.download("/resources/export.html");
+    }).toThrow("closed");
   });
 });

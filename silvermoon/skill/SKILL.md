@@ -93,7 +93,8 @@ silvermoon inspect <outputCid> [relativePath] [--state-dir <dir>] [--json]
 
 单个阶段的标准推进循环如下：
 
-1. **编写材料**：在当前归属阶段目录更新 `Spec.md` 及支撑文档。
+1. **编写材料**：在当前归属阶段目录更新主入口模板（前 5 阶段为
+   `Spec.md`／`Supplemental.md`，后 2 阶段为 `Ledger.md`）及支撑文档。
 2. **暂存前预检**：运行 `silvermoon check-changes --worktree`
    校验工作区相对 `HEAD` 的变更。
 3. **提交与同步**：获得授权后暂存、运行 `silvermoon check-changes --staged`
@@ -116,20 +117,24 @@ silvermoon inspect <outputCid> [relativePath] [--state-dir <dir>] [--json]
 始终只在首个归属阶段与步骤采取行动；任何内容、引擎、I/O、取消、并发或权威不可用错误都不能视作通过。若
 Idea 已被 `abandon`，需经授权追加 `resume` 事件后再继续。
 
-## 数据结构与事件日志
+## 数据结构、各阶段交付物与事件日志
 
-每个 Idea 位于 `.silvermoon/i/<id>/`，包含 `events.jsonl` 与 7 个平级目录：
+每个 Idea 位于 `.silvermoon/i/<id>/`，包含 `events.jsonl` 与 7
+个平级目录。`silvermoon create-idea`
+会在每个目录下生成带推荐标题骨架与写作说明的主入口模板（前 5 个规格阶段为
+`Spec.md`，其中 `technical-spec` 配套 `Supplemental.md`；后 2
+个交付记录阶段为
+`Ledger.md`；仅作为主入口提示，非机器强制模板，可按需调整或增设支撑文档）。标识符、事件字段名、目录路径与机器契约保持原样，不翻译。
 
-- `requirements`（需求规格）
-- `research-scope`（调研范围）
-- `technical-spec`（技术规格）
-- `test-scope`（测试范围）
-- `test-spec`（测试规格）
-- `implementation`（实现交付物）
-- `deployment`（部署交付物）
-
-`Spec.md`
-只是各阶段的主入口提示，而非机器强制模板或完整性门禁；具体支撑文档按归属放在对应目录内。标识符、事件字段名、目录路径与机器契约保持原样，不翻译。
+| 阶段目录         | 名词标题   | 默认接受    | 交付物要写什么／共识重点                                                                                                                                                                                                            |
+| ---------------- | ---------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `requirements`   | 需求规格   | `consensus` | 问题背景、目标与预期结果、范围与非目标、验收标准；与用户对齐“做什么、不做什么、怎样算完成”。                                                                                                                                        |
+| `research-scope` | 调研范围   | `consensus` | **只列待调研的关键问题表格**（含「用户关注」勾选列与调研问题，不写技术风险、不确定点或结论）；请用户确认哪些是用户关注的，并补充其他关注的问题。                                                                                    |
+| `technical-spec` | 技术规格   | `consensus` | 针对 `research-scope` 记录的问题给出调研结果，**拆成两篇文档**：核心设计 `Spec.md`（用户关注的问题）与补充设计 `Supplemental.md`（Agent 认为有必要调研但不在用户关注范围内的其他问题）。                                            |
+| `test-scope`     | 测试范围   | `consensus` | 以「实现测试（自动化）」与「部署测试（端到端／手工）」为顶层主标题，其下用类似 BDD（`describe` / `test`）的树形结构逐层分组，叶子节点列出测试用例（**只列用例名称和简短描述，不列具体内容**；细节留到 `test-spec`），对齐“测什么”。 |
+| `test-spec`      | 测试规格   | `delegated` | `Spec.md` 作为测试用例索引，**每个测试用例单独一个文件**（如 `cases/<case-id>.md`），在各自文件内写明前置条件、操作步骤与预期结果；默认由 Agent 真实评审后接受。                                                                    |
+| `implementation` | 实现交付物 | `delegated` | 记录在 `Ledger.md`（台账而非 Spec）：做了哪些实现改动、增删改的测试用例清单及对应 commit、验了哪些本地测试或 CI 真实通过事实。                                                                                                      |
+| `deployment`     | 部署交付物 | `consensus` | 记录在 `Ledger.md`（台账而非 Spec）：部署了哪些版本与环境、Agent 自测验了哪些实际部署结果及用户验收指引；由用户亲手操作验证并明确接受。                                                                                             |
 
 CLI **不提供**写入事件的子命令，Agent 须直接以只追加（append-only）方式编辑
 `events.jsonl`：

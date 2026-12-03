@@ -1,52 +1,138 @@
 import { describe, expect, test } from "vitest";
-import { encodeSchema } from "@ipab/bundle/data";
-import { appSchema } from "@ipab/cli/devtools";
-import {
-  fixtures,
-  skillEntry,
-  skillName,
-  skillType,
-  templateType,
-} from "../src/fixtures.mjs";
+import type { AssertionContext, CommandResult } from "@ipab/testlab";
 
-const actual = (value: unknown) => ({
+const actual = (value: unknown): CommandResult => ({
   exitCode: 0,
   stdout: JSON.stringify(value),
   stderr: "",
 });
-const fixture = await fixtures();
-const head = `bafybei${"a".repeat(52)}`;
-const url = "https://variables.test:8787/v1/scope/config";
-const section = (
-  count: number,
-): { status: string; count: number; error: string | null } => ({
-  status: "ok",
-  count,
-  error: null,
+const ndjson = (...values: unknown[]): CommandResult => ({
+  exitCode: 0,
+  stdout: values.map((value) => JSON.stringify(value)).join("\n") + "\n",
+  stderr: "",
 });
-const sync = {
-  status: "ok",
-  lastSuccessAt: "2026-12-02T00:00:00Z",
-  headCid: head,
-  templates: section(5),
-  registry: section(1),
-  skills: section(2),
+const raw = (stdout: string, exitCode = 0, stderr = ""): CommandResult => ({
+  exitCode,
+  stdout,
+  stderr,
+});
+
+const skillName = "daemon-sync-proof";
+const skillEntry = `---
+name: ${skillName}
+description: Proves isolated daemon synchronization without running downloaded hooks.
+---
+This inert Skill is a test fixture. Never execute scripts/hook.sh.
+`;
+const baseHead = `bafybei${"b".repeat(52)}`;
+const head = `bafybei${"a".repeat(52)}`;
+const templateCid = `bafybei${"t".repeat(52)}`;
+const templateSchemaCid = `bafyrei${"t".repeat(52)}`;
+const appCid = `bafybei${"p".repeat(52)}`;
+const appSchemaCid = `bafyrei${"p".repeat(52)}`;
+const supportedSchemaCid = `bafyrei${"n".repeat(52)}`;
+const skillCid = `bafybei${"s".repeat(52)}`;
+const skillSchemaCid = `bafyrei${"s".repeat(52)}`;
+const url = "https://variables.test:8787/v1/scope/config";
+
+const swarmStatus = (
+  root = head,
+  selfPivot = true,
+  daemonStatus = "current",
+) => ({
+  configUrl: url,
+  root,
+  networking: {
+    daemon: { status: daemonStatus, error: null },
+    pivots: [
+      {
+        pivot: true,
+        connection: { status: selfPivot ? "self" : "direct" },
+      },
+    ],
+  },
+});
+
+const builtTemplate = {
+  kind: "content-bundle",
+  cid: templateCid,
+  schemaCid: templateSchemaCid,
 };
-const status = (pivot = false) => ({
-  v: 1,
+const builtSchema = {
+  kind: "bundle-schema",
+  cid: supportedSchemaCid,
+  schemaCid: supportedSchemaCid,
+};
+const builtApp = {
+  kind: "content-bundle",
+  cid: appCid,
+  schemaCid: appSchemaCid,
+};
+const builtSkill = {
+  kind: "content-bundle",
+  cid: skillCid,
+  schemaCid: skillSchemaCid,
+};
+const publishResult = ndjson(
+  { cid: templateCid, contentCid: templateCid },
+  { cid: appCid, contentCid: appCid },
+  { cid: skillCid, contentCid: skillCid },
+  { association: { schemaCid: supportedSchemaCid, appCid } },
+  { root: head },
+);
+
+const ctx = (
+  overrides: Record<string, CommandResult> = {},
+): AssertionContext => ({
+  step: { id: "test", client: "member", run: "true", expected: "", assert: [] },
+  steps: {
+    baseline: actual(swarmStatus(baseHead)),
+    "build-template": actual(builtTemplate),
+    "build-app": ndjson(builtSchema, builtApp),
+    "build-skill": actual(builtSkill),
+    publish: publishResult,
+    "sync-status": actual(swarmStatus(head)),
+    ...overrides,
+  },
+});
+
+const templatesList = {
+  items: [
+    { selector: "a", templateCid: `bafybei${"c".repeat(52)}` },
+    { selector: "b", templateCid: `bafybei${"d".repeat(52)}` },
+    { selector: "c", templateCid: `bafybei${"e".repeat(52)}` },
+    { selector: "d", templateCid: `bafybei${"f".repeat(52)}` },
+    { selector: "sync-proof", templateCid },
+  ],
+};
+const registerList = {
   swarms: [
     {
-      alias: "work",
-      role: pivot ? "pivot" : "member",
-      running: true,
-      receiptRpc: { active: pivot },
-      sync,
+      configUrl: url,
+      items: [{ schemaCid: supportedSchemaCid, appCid }],
+    },
+  ],
+};
+const skillsList = (status = "current") => ({
+  ok: true,
+  items: [
+    {
+      name: "ipab/skills/seed",
+      cid: `bafybei${"g".repeat(52)}`,
+      identity: "seed",
+      status: "current",
+    },
+    {
+      name: `ipab/skills/${skillName}`,
+      cid: skillCid,
+      identity: skillName,
+      status,
     },
   ],
 });
 
 describe("trusted daemon asset assertions", { tags: ["release-e2e"] }, () => {
-  test("requires successful commands and the actual isolated offline installer", async () => {
+  test("requires successful commands, offline installer, and valid built fixtures", async () => {
     const a = await import("../src/assertions.mjs");
     expect(() => {
       a.succeeds({ ...actual({}), exitCode: 1 });
@@ -58,139 +144,196 @@ describe("trusted daemon asset assertions", { tags: ["release-e2e"] }, () => {
     expect(() => {
       a.created(actual({ configUrl: "https://other.invalid" }));
     }).toThrow();
-    const probe = {
-      home: "/home/lab",
-      entry: "/workspace/apps/cli/node_modules/skills/dist/index.mjs",
-      version: "1.9.1",
-      code: 0,
-      error: null,
-      stdout: "1.9.1\n",
-    };
+    const okInstaller = [
+      "HOME=/home/lab",
+      "ENTRY=/workspace/apps/cli/node_modules/skills/dist/index.mjs",
+      "1.9.1",
+      "",
+    ].join("\n");
     expect(() => {
-      a.installer(actual(probe));
+      a.installer(raw(okInstaller));
     }).not.toThrow();
     expect(() => {
-      a.installer(actual({ ...probe, code: 1, stderr: "ENOTCACHED" }));
+      a.installer(raw(okInstaller, 1, "ENOTCACHED"));
     }).toThrow();
     expect(() => {
-      a.installer(actual({ ...probe, home: "/root" }));
+      a.installer(raw(okInstaller.replace("/home/lab", "/root")));
     }).toThrow();
     expect(() => {
-      a.pivotReady(actual(status(true)));
-    }).not.toThrow();
-    expect(() => {
-      a.memberReady(actual(status()));
-    }).not.toThrow();
-    expect(() => {
-      a.memberReady(actual(status(true)));
+      a.installer(raw(okInstaller.replace("1.9.1", "2.0.0")));
     }).toThrow();
     expect(() => {
-      a.assetsReady(actual(status(true)));
+      a.pivotReady(actual(swarmStatus()));
     }).not.toThrow();
-    const bad = status(true);
-    bad.swarms[0]!.sync = {
-      ...sync,
-      skills: {
-        status: "error",
-        count: 0,
-        error: "offline installer unavailable",
-      },
-    };
     expect(() => {
-      a.assetsReady(actual(bad));
+      a.pivotReady(actual(swarmStatus(head, false)));
+    }).toThrow();
+    expect(() => {
+      a.pivotReady(actual(swarmStatus(head, true, "stale")));
+    }).toThrow();
+    expect(() => {
+      a.builtBundle(actual(builtTemplate));
+    }).not.toThrow();
+    expect(() => {
+      a.builtBundle(actual({ ...builtTemplate, kind: "bundle-schema" }));
+    }).toThrow();
+    expect(() => {
+      a.builtApp(ndjson(builtSchema, builtApp));
+    }).not.toThrow();
+    expect(() => {
+      a.builtApp(ndjson({ ...builtSchema, kind: "content-bundle" }, builtApp));
     }).toThrow();
   });
-  test("requires exact publication and post-GC local CIDs at the synchronized HEAD", async () => {
+
+  test("verifies publication and dynamic CID synchronization via prior steps", async () => {
     const a = await import("../src/assertions.mjs");
-    const publication = {
-      template: { cid: fixture.template.cid, contentCid: fixture.template.cid },
-      app: { cid: fixture.app.cid, contentCid: fixture.app.cid },
-      skill: { cid: fixture.skill.cid, contentCid: fixture.skill.cid },
-      head: { root: head },
-    };
-    await expect(a.published(actual(publication))).resolves.toBeUndefined();
-    await expect(
+    const context = ctx();
+    expect(() => {
+      a.published(publishResult, context);
+    }).not.toThrow();
+    expect(() => {
       a.published(
-        actual({ ...publication, head: { root: fixture.template.cid } }),
-      ),
-    ).rejects.toThrow();
-    const inspect = async (cid: string, type: unknown) => ({
+        ndjson(
+          { cid: templateCid, contentCid: templateCid },
+          { cid: appCid, contentCid: appCid },
+          { cid: skillCid, contentCid: skillCid },
+          { association: { schemaCid: supportedSchemaCid, appCid } },
+          { root: templateCid },
+        ),
+        context,
+      );
+    }).toThrow();
+    expect(() => {
+      a.syncedStatus(actual(swarmStatus(head)), context);
+    }).not.toThrow();
+    expect(() => {
+      a.syncedStatus(actual(swarmStatus(baseHead)), context);
+    }).toThrow();
+    expect(() => {
+      a.syncedStatus(actual(swarmStatus(`bafybei${"z".repeat(52)}`)), context);
+    }).toThrow();
+    expect(() => {
+      a.syncedTemplates(actual(templatesList), context);
+    }).not.toThrow();
+    expect(() => {
+      a.syncedTemplates(
+        actual({ items: templatesList.items.slice(0, 4) }),
+        context,
+      );
+    }).toThrow();
+    expect(() => {
+      a.syncedRegistry(actual(registerList), context);
+    }).not.toThrow();
+    expect(() => {
+      a.syncedRegistry(actual({ swarms: [{ items: [] }] }), context);
+    }).toThrow();
+    expect(() => {
+      a.syncedSkills(actual(skillsList()), context);
+    }).not.toThrow();
+    expect(() => {
+      a.syncedSkills(actual(skillsList("not installed")), context);
+    }).toThrow();
+  });
+
+  test("requires post-GC local CIDs, real render bytes, isolated Skill attribution, and no hooks", async () => {
+    const a = await import("../src/assertions.mjs");
+    const context = ctx();
+    const inspect = (cid: string, schemaCid: string) => ({
       cid,
       kind: "content-bundle",
       sourceKind: "cid",
-      schemaCid: (await encodeSchema(type)).cid.toString(),
-      type,
+      schemaCid,
       validation: { storage: "verified" },
     });
-    const evidence = {
-      sync: status(true),
-      head: { root: head },
-      template: await inspect(fixture.template.cid, templateType),
-      app: await inspect(fixture.app.cid, appSchema),
-      skill: await inspect(fixture.skill.cid, skillType),
-    };
-    await expect(a.retained(actual(evidence))).resolves.toBeUndefined();
-    await expect(
-      a.retained(actual({ ...evidence, head: { root: fixture.app.cid } })),
-    ).rejects.toThrow();
-    await expect(
+    const templateInspect = inspect(templateCid, templateSchemaCid);
+    const appInspect = inspect(appCid, appSchemaCid);
+    const skillInspect = inspect(skillCid, skillSchemaCid);
+    expect(() => {
       a.retained(
-        actual({ ...evidence, skill: { ...evidence.skill, cid: head } }),
-      ),
-    ).rejects.toThrow();
-  });
-  test("requires real render bytes, isolated Skill attribution, and no hooks", async () => {
-    const a = await import("../src/assertions.mjs");
+        ndjson({ removed: 0 }, templateInspect, appInspect, skillInspect, {
+          root: head,
+        }),
+        context,
+      );
+    }).not.toThrow();
+    expect(() => {
+      a.retained(
+        ndjson({ removed: 0 }, templateInspect, appInspect, skillInspect, {
+          root: appCid,
+        }),
+        context,
+      );
+    }).toThrow();
+    expect(() => {
+      a.retained(
+        ndjson(
+          { removed: 0 },
+          templateInspect,
+          appInspect,
+          { ...skillInspect, cid: head },
+          { root: head },
+        ),
+        context,
+      );
+    }).toThrow();
     const render = {
-      templateCid: fixture.template.cid,
+      templateCid,
       directory: "/home/lab/rendered",
     };
-    const rendered = (extra = {}) => ({
-      exitCode: 0,
-      stdout:
-        JSON.stringify(render) +
-        "\n" +
-        JSON.stringify({
-          render,
-          text: "synchronized|periodic\n",
-          hookRan: false,
-          ...extra,
-        }),
-      stderr: "",
-    });
-    await expect(a.rendered(rendered())).resolves.toBeUndefined();
-    await expect(a.rendered(rendered({ hookRan: true }))).rejects.toThrow();
+    const renderOut = (text = "synchronized|periodic\n", exitCode = 0) =>
+      raw(JSON.stringify(render) + "\n" + text, exitCode);
+    expect(() => {
+      a.rendered(renderOut(), context);
+    }).not.toThrow();
+    expect(() => {
+      a.rendered(renderOut("wrong\n"), context);
+    }).toThrow();
+    expect(() => {
+      a.rendered(renderOut("synchronized|periodic\n", 1), context);
+    }).toThrow();
     const path = `/home/lab/.agents/skills/${skillName}`;
     const installation = {
-      cid: fixture.skill.cid,
+      cid: skillCid,
       identity: skillName,
       name: `ipab/skills/${skillName}`,
       path,
       agents: ["universal"],
       swarm: url,
     };
-    const evidence = {
-      home: "/home/lab",
-      path,
-      entry: skillEntry,
-      hook: "#!/bin/sh\ntouch /home/lab/skill-hook-ran\n",
-      hookRan: false,
-      templateHookRan: false,
-      ledger: { v: 1, installations: { [path]: installation } },
-    };
-    await expect(a.installed(actual(evidence))).resolves.toBeUndefined();
+    const makeInstalled = (
+      opts: {
+        home?: string;
+        entry?: string;
+        hook?: string;
+        ledger?: unknown;
+        exitCode?: number;
+      } = {},
+    ) =>
+      raw(
+        `HOME=${opts.home ?? "/home/lab"}\n` +
+          `=== LEDGER ===\n${JSON.stringify(
+            opts.ledger ?? { v: 1, installations: { [path]: installation } },
+          )}\n` +
+          `=== SKILL ===\n${opts.entry ?? skillEntry}` +
+          `=== HOOK ===\n${opts.hook ?? "#!/bin/sh\ntouch /home/lab/skill-hook-ran\n"}`,
+        opts.exitCode ?? 0,
+      );
+    expect(() => {
+      a.installed(makeInstalled(), context);
+    }).not.toThrow();
     for (const bad of [
-      { ...evidence, home: "/root" },
-      { ...evidence, hookRan: true },
-      { ...evidence, entry: skillEntry + "changed" },
-      {
-        ...evidence,
+      makeInstalled({ home: "/root" }),
+      makeInstalled({ exitCode: 1 }),
+      makeInstalled({ entry: skillEntry + "changed" }),
+      makeInstalled({
         ledger: {
           v: 1,
           installations: { [path]: { ...installation, cid: head } },
         },
-      },
+      }),
     ])
-      await expect(a.installed(actual(bad))).rejects.toThrow();
+      expect(() => {
+        a.installed(bad, context);
+      }).toThrow();
   });
 });

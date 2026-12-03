@@ -5,23 +5,28 @@ Manual first-tier E2E case from `test/TEST_PLAN.md`. Real topology:
 Variables service bridge. There is no shared payload service.
 
 The case checks interface counts, absence of default routes, disabled IPv4/IPv6
-forwarding and bidirectional a/b TCP isolation before and after the scenario.
-Each TCP listener is first checked locally; a/b must reach Pivot but time out or
-report an unreachable route to the other client's live listener. The tiny
-case-owned HTTP probe advertises only topology addresses and the public Config
-URL, never payloads, blocks or client files.
+forwarding and bidirectional a/b ICMP isolation before and after the scenario
+using ordinary `ip`, `/proc/sys/net`, and `ping` commands. Each ordinary client
+must reach Pivot over ICMP but fail to reach the other client's LAN IP.
 
-Pivot Owner creates a v7 Swarm. Both ordinary clients generate signed Requests;
-explicit Testlab copy steps transfer **only those Requests** to Owner for
-approval. After bounded daemon readiness polls, a constructs and builds a typed
-JSON Content Bundle and publishes `notes/overlap` with `--snapshot` (direct
-Content Bundle mounting, not an Artifact wrapper). The committed HEAD writer
-must be the sole Pivot Owner, not a. Pivot must index that HEAD and retain the
-payload recursively or indirectly beneath a recursive pin.
+Pivot Owner creates a v7 Swarm with `ipab swarm create`. Explicit Testlab copy
+steps transfer only public metadata (`creation.json` Config URL, peer IPs for
+the isolation check, and each ordinary client's signed Request), never payloads,
+blocks or client files. Readiness checks (`pivot-ready`, `join-a`, `join-b`,
+`pivot-search`, `remote-search-b`) run single-line `ipab` commands with
+runner-managed `retry` (`timeout: 60_000, interval: 1_000`) instead of shell
+polling loops, and cross-step invariants are verified in `src/assertions.mjs`
+via `context.steps`. Client `a` writes and builds a typed JSON Content Bundle
+and publishes `notes/overlap` with `--snapshot` (direct Content Bundle mounting,
+not an Artifact wrapper). The committed HEAD writer must be the sole Pivot
+Owner, not `a`. Pivot must index that HEAD and serve the published Bundle from
+its local store.
 
-Non-Pivot b remotely searches the Pivot index for the exact path/title/current
-HEAD, gets the Bundle by Swarm Name, checks exact UTF-8 bytes and rebuilds the
-export to verify the searched/get/rebuilt CIDs are identical. Payload bytes
+Non-Pivot `b` remotely searches the Pivot index for the exact path/title/current
+HEAD, gets the Bundle by Swarm Name, and rebuilds the export with
+`ipab --json bundle build /home/lab/received --output /home/lab/received.car --no-import`
+to verify that the searched, fetched, and rebuilt CIDs all match `a`'s built CID
+(proving exact byte-for-byte integrity across isolated LANs). Payload bytes
 include the fresh Swarm Config URL. No payload is copied by the host. Receipt
 replication and daemon synchronization may prepopulate Kubo/Store: this proves
 Pivot-backed availability/export across isolated LANs, **not an uncached direct

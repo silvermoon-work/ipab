@@ -2,28 +2,66 @@ import assert from "node:assert/strict";
 import { createPublicKey, verify } from "node:crypto";
 
 /**
+ * @typedef {import("@ipab/testlab").CommandResult} CommandResult
+ * @typedef {import("@ipab/testlab").AssertionContext} AssertionContext
  * @typedef {{v:number,requestedAt:string,configUrl:string,owner:string,member:string,role:string,signature:string}} Request
- * @typedef {{publicKey:string,role:string}} Member
- * @typedef {{v:number,owner:string,root:string,epoch:number,headId:string,members:Member[],networking:{pivots:unknown[]}}} Config
- * @typedef {{configUrl:string,member:string,file:string,pivot:boolean,cid:string,contentCid:string,targetCid:string,directory:string,completed:boolean,exitCode:number,stderr:string}} Result
- * @typedef {{kind:string,result:Result,request:Request,config:Config,before:Config,after:Config,swarm:{running:boolean,role:string,receiptRpc:{active:boolean},sync:{lastSuccessAt:string}},published:Result,build:Result,head:Config,member:string,reason:"no-pivot"|"owner"|"excluded",rebuilt:Result,content:string,state:{v:number,configUrl:string},configUrl:string,warm:{root:string},stoppedPid:number,daemonStopped:boolean}} Evidence
+ * @typedef {{publicKey:string,role:string,pivot:boolean,localStatus?:string|null}} MemberEntry
+ * @typedef {{configUrl:string,members:MemberEntry[]}} MembersOutput
+ * @typedef {{publicKey?:string,pivot?:boolean,localStatus?:string|null}} PivotEntry
+ * @typedef {{configUrl:string,owner:string,root:string,epoch:number,headId:string,networking:{daemon:{status:string,verifiedAt:string|null,error:string|null},pivots:PivotEntry[]}}} StatusOutput
+ * @typedef {{configUrl:string}} ConfigRef
+ * @typedef {{file:string,member:string}} RequestOutput
+ * @typedef {{pivot:boolean}} ProfileOutput
+ * @typedef {{cid:string,targetCid:string,directory:string}} GetOutput
+ * @typedef {{cid:string}} BuildOutput
+ * @typedef {{cid:string,contentCid:string}} PublishOutput
+ * @typedef {{completed:boolean}} ExcludeOutput
  */
-/** @param {unknown} value */
-function record(value) {
+
+/**
+ * @param {string | undefined} text
+ * @returns {unknown}
+ */
+function parseJson(text) {
+  assert.ok(typeof text === "string");
+  const value = JSON.parse(text.trim());
   assert.ok(value && typeof value === "object" && !Array.isArray(value));
   return value;
 }
-/** @param {unknown} value */
+
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 function cid(value) {
-  assert.match(String(value), /^bafybei[a-z2-7]{52}$/);
-  return value;
+  const text = String(value);
+  assert.match(text, /^bafybei[a-z2-7]{52}$/);
+  return text;
 }
-/** @param {import("@ipab/testlab").CommandResult} actual */
-export function succeeds(actual) {
-  assert.equal(actual.exitCode, 0, actual.stderr);
+
+/**
+ * @param {AssertionContext} context
+ * @param {string} id
+ * @returns {unknown}
+ */
+function priorJson(context, id) {
+  const result = context.steps[id];
+  assert.ok(result, `Missing prior step output: ${id}`);
+  return parseJson(result.stdout);
 }
+
+/**
+ * @param {AssertionContext} context
+ * @returns {"writer" | "excluded"}
+ */
+function stepClient(context) {
+  const suffix = context.step.id.split("-").at(-1);
+  assert.ok(suffix === "writer" || suffix === "excluded");
+  return suffix;
+}
+
 /** @param {Request} request */
-function signed(request) {
+function verifySignedRequest(request) {
   assert.equal(request.v, 2);
   assert.ok(["ordinary", "pivot"].includes(request.role));
   assert.match(
@@ -51,106 +89,349 @@ function signed(request) {
     ),
   );
 }
-/** @param {import("@ipab/testlab").CommandResult} actual */
-export function evidence(actual) {
+
+/** @param {CommandResult} actual */
+export function succeeds(actual) {
+  assert.equal(actual.exitCode, 0, actual.stderr);
+}
+
+/** @param {CommandResult} actual */
+export function created(actual) {
   succeeds(actual);
-  const e = /** @type {Evidence} */ (record(JSON.parse(actual.stdout)));
-  switch (e.kind) {
-    case "created":
-      assert.match(e.result.configUrl, /^https:\/\/variables\.test:8787\/v1\//);
-      break;
-    case "request":
-      signed(e.request);
-      assert.equal(e.result.member, e.request.member);
-      assert.equal(
-        e.result.file,
-        `/home/lab/${e.request.role === "pivot" ? "excluded" : "writer"}-request.json`,
-      );
-      break;
-    case "approval": {
-      signed(e.request);
-      const m = e.config.members.find((m) => m.publicKey === e.request.member);
-      assert.ok(m);
-      assert.equal(m.role, e.request.role);
-      assert.equal(e.config.v, 3);
-      assert.equal(e.result.configUrl, e.request.configUrl);
-      break;
-    }
-    case "profile":
-      assert.equal(e.result.pivot, true);
-      break;
-    case "ready":
-      assert.equal(e.swarm.running, true);
-      assert.equal(e.swarm.role, "pivot");
-      assert.equal(e.swarm.receiptRpc.active, true);
-      assert.ok(Number.isFinite(Date.parse(e.swarm.sync.lastSuccessAt)));
-      break;
-    case "activated":
-      assert.equal(cid(e.result.cid), e.result.targetCid);
-      assert.equal(e.result.directory, "/home/lab/root");
-      break;
-    case "warm":
-      assert.equal(cid(e.result.cid), cid(e.before.root));
-      assert.equal(e.result.targetCid, e.before.root);
-      assert.equal(e.rebuilt.cid, e.before.root);
-      assert.equal(e.after.root, e.before.root);
-      assert.equal(e.result.directory, "/home/lab/warm-root");
-      assert.equal(e.state.v, 7);
-      assert.equal(e.state.configUrl, e.configUrl);
-      break;
-    case "disabled":
-      assert.equal(e.result.pivot, false);
-      assert.equal(e.config.v, 3);
-      assert.equal(e.config.members.length, 2);
-      assert.ok(e.config.members.some((m) => m.publicKey === e.config.owner));
-      assert.ok(e.config.members.every((m) => m.role === "ordinary"));
-      assert.equal(e.daemonStopped, true);
-      assert.ok(Number.isSafeInteger(e.stoppedPid) && e.stoppedPid > 0);
-      assert.equal(cid(e.before.root), cid(e.after.root));
-      assert.equal(e.before.headId, e.after.headId);
-      assert.equal(e.before.epoch, e.after.epoch);
-      break;
-    case "published":
-      assert.equal(e.result.exitCode, 0);
-      assert.equal(cid(e.published.cid), cid(e.build.cid));
-      assert.equal(e.published.contentCid, e.build.cid);
-      assert.notEqual(cid(e.head.root), e.build.cid);
-      assert.match(e.result.stderr, /Received HEAD write receipt from Pivot/);
-      break;
-    case "rotated":
-      assert.equal(e.result.completed, true);
-      assert.equal(e.after.epoch, e.before.epoch + 1);
-      assert.notEqual(e.after.headId, e.before.headId);
-      assert.equal(e.after.members.length, e.before.members.length - 1);
-      assert.ok(e.before.members.some((m) => m.publicKey === e.member));
-      assert.ok(!e.after.members.some((m) => m.publicKey === e.member));
-      break;
-    case "denied":
-      assert.notEqual(e.result.exitCode, 0);
-      assert.equal(cid(e.before.root), cid(e.after.root));
-      assert.ok(["no-pivot", "owner", "excluded"].includes(e.reason));
-      if (e.reason === "no-pivot") {
-        assert.equal(e.before.root, cid(e.warm.root));
-        assert.deepEqual(e.before.networking.pivots, []);
-        assert.deepEqual(e.after.networking.pivots, []);
-      }
-      assert.match(
-        e.result.stderr,
-        {
-          "no-pivot": /No Pivot nodes/,
-          owner: /Only the pinned Owner/,
-          excluded:
-            /membership removed|identity was removed|not.*member|No approved package/,
-        }[/** @type {"no-pivot"|"owner"|"excluded"} */ (e.reason)],
-      );
-      break;
-    case "download":
-      assert.equal(cid(e.result.cid), cid(e.build.cid));
-      assert.equal(e.result.targetCid, e.build.cid);
-      assert.equal(e.rebuilt.cid, e.build.cid);
-      assert.equal(e.content, "member role boundary — exact bytes\n");
-      break;
-    default:
-      assert.fail("Unknown evidence kind");
-  }
+  const result = /** @type {ConfigRef} */ (parseJson(actual.stdout));
+  assert.match(result.configUrl, /^https:\/\/variables\.test:8787\/v1\//);
+}
+
+/** @param {CommandResult} actual */
+export function pivotReady(actual) {
+  succeeds(actual);
+  const status = /** @type {StatusOutput} */ (parseJson(actual.stdout));
+  assert.equal(status.networking.daemon.status, "current");
+  assert.equal(status.networking.daemon.error, null);
+  assert.ok(
+    status.networking.daemon.verifiedAt !== null &&
+      Number.isFinite(Date.parse(status.networking.daemon.verifiedAt)),
+  );
+  assert.ok(
+    status.networking.pivots.some(
+      (pivot) => pivot.pivot === true && pivot.localStatus === "self",
+    ),
+  );
+  cid(status.root);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function requestCreated(actual, context) {
+  succeeds(actual);
+  const client = stepClient(context);
+  const result = /** @type {RequestOutput} */ (parseJson(actual.stdout));
+  assert.ok(typeof result.member === "string" && result.member.length > 0);
+  assert.equal(result.file, `/home/lab/${client}-request.json`);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function signedRequest(actual, context) {
+  succeeds(actual);
+  const client = stepClient(context);
+  const request = /** @type {Request} */ (parseJson(actual.stdout));
+  const create = /** @type {ConfigRef} */ (priorJson(context, "create"));
+  const createdReq = /** @type {RequestOutput} */ (
+    priorJson(context, `request-${client}`)
+  );
+  verifySignedRequest(request);
+  assert.equal(request.configUrl, create.configUrl);
+  assert.equal(request.member, createdReq.member);
+  assert.equal(request.role, client === "excluded" ? "pivot" : "ordinary");
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function approvalSucceeded(actual, context) {
+  succeeds(actual);
+  const approval = /** @type {ConfigRef} */ (parseJson(actual.stdout));
+  const create = /** @type {ConfigRef} */ (priorJson(context, "create"));
+  assert.equal(approval.configUrl, create.configUrl);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function memberApproved(actual, context) {
+  succeeds(actual);
+  const client = stepClient(context);
+  const members = /** @type {MembersOutput} */ (parseJson(actual.stdout));
+  const request = /** @type {Request} */ (
+    priorJson(context, `read-request-${client}`)
+  );
+  assert.equal(members.configUrl, request.configUrl);
+  const member = members.members.find((m) => m.publicKey === request.member);
+  assert.ok(member);
+  assert.equal(member.role, "member");
+  assert.equal(member.pivot, request.role === "pivot");
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function warmHeadFetched(actual, context) {
+  succeeds(actual);
+  const get = /** @type {GetOutput} */ (parseJson(actual.stdout));
+  const initial = /** @type {StatusOutput} */ (
+    priorJson(context, "owner-initial-ready")
+  );
+  assert.equal(cid(get.cid), cid(initial.root));
+  assert.equal(get.targetCid, initial.root);
+  assert.equal(get.directory, "/home/lab/warm-root");
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function warmHeadVerified(actual, context) {
+  succeeds(actual);
+  const rebuilt = /** @type {BuildOutput} */ (parseJson(actual.stdout));
+  const warm = /** @type {GetOutput} */ (priorJson(context, "writer-warm-get"));
+  assert.equal(cid(rebuilt.cid), cid(warm.targetCid));
+}
+
+/** @param {CommandResult} actual */
+export function pivotProfileDisabled(actual) {
+  succeeds(actual);
+  const profile = /** @type {ProfileOutput} */ (parseJson(actual.stdout));
+  assert.equal(profile.pivot, false);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function noPivotMembers(actual, context) {
+  succeeds(actual);
+  const members = /** @type {MembersOutput} */ (parseJson(actual.stdout));
+  const initial = /** @type {StatusOutput} */ (
+    priorJson(context, "owner-initial-ready")
+  );
+  assert.equal(members.members.length, 2);
+  assert.ok(members.members.some((m) => m.publicKey === initial.owner));
+  assert.ok(members.members.every((m) => m.pivot === false));
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function pivotDisabledStatus(actual, context) {
+  succeeds(actual);
+  const after = /** @type {StatusOutput} */ (parseJson(actual.stdout));
+  const before = /** @type {StatusOutput} */ (
+    priorJson(context, "owner-initial-ready")
+  );
+  assert.deepEqual(after.networking.pivots, []);
+  assert.equal(cid(after.root), cid(before.root));
+  assert.equal(after.headId, before.headId);
+  assert.equal(after.epoch, before.epoch);
+}
+
+/** @param {CommandResult} actual */
+export function noteBuilt(actual) {
+  succeeds(actual);
+  const build = /** @type {BuildOutput} */ (parseJson(actual.stdout));
+  cid(build.cid);
+}
+
+/** @param {CommandResult} actual */
+export function noPivotDenied(actual) {
+  assert.notEqual(actual.exitCode, 0);
+  assert.match(actual.stderr, /No Pivot nodes/);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function noPivotHeadUnchanged(actual, context) {
+  succeeds(actual);
+  const status = /** @type {StatusOutput} */ (parseJson(actual.stdout));
+  const warm = /** @type {GetOutput} */ (priorJson(context, "writer-warm-get"));
+  assert.equal(cid(status.root), cid(warm.targetCid));
+  assert.deepEqual(status.networking.pivots, []);
+}
+
+/** @param {CommandResult} actual */
+export function ownerOnlyGrantDenied(actual) {
+  assert.notEqual(actual.exitCode, 0);
+  assert.match(actual.stderr, /Only the pinned Owner/);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function grantHeadUnchanged(actual, context) {
+  succeeds(actual);
+  const after = /** @type {StatusOutput} */ (parseJson(actual.stdout));
+  const before = /** @type {StatusOutput} */ (
+    priorJson(context, "no-pivot-head-unchanged")
+  );
+  assert.equal(cid(after.root), cid(before.root));
+}
+
+/** @param {CommandResult} actual */
+export function pivotProfileEnabled(actual) {
+  succeeds(actual);
+  const profile = /** @type {ProfileOutput} */ (parseJson(actual.stdout));
+  assert.equal(profile.pivot, true);
+}
+
+/** @param {CommandResult} actual */
+export function activated(actual) {
+  succeeds(actual);
+  const result = /** @type {GetOutput} */ (parseJson(actual.stdout));
+  assert.equal(cid(result.cid), result.targetCid);
+  assert.equal(result.directory, "/home/lab/root");
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function publishedViaReceipt(actual, context) {
+  succeeds(actual);
+  const published = /** @type {PublishOutput} */ (parseJson(actual.stdout));
+  const build = /** @type {BuildOutput} */ (
+    priorJson(context, "writer-build-note")
+  );
+  assert.equal(cid(published.cid), cid(build.cid));
+  assert.equal(published.contentCid, build.cid);
+  assert.match(actual.stderr, /Received HEAD write receipt from Pivot/);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function headDiffersFromPayload(actual, context) {
+  succeeds(actual);
+  const head = /** @type {StatusOutput} */ (parseJson(actual.stdout));
+  const build = /** @type {BuildOutput} */ (
+    priorJson(context, "writer-build-note")
+  );
+  assert.notEqual(cid(head.root), cid(build.cid));
+}
+
+/** @param {CommandResult} actual */
+export function excludeCompleted(actual) {
+  succeeds(actual);
+  const excluded = /** @type {ExcludeOutput} */ (parseJson(actual.stdout));
+  assert.equal(excluded.completed, true);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function epochAndHeadRotated(actual, context) {
+  succeeds(actual);
+  const after = /** @type {StatusOutput} */ (parseJson(actual.stdout));
+  const before = /** @type {StatusOutput} */ (
+    priorJson(context, "owner-ready")
+  );
+  assert.equal(after.epoch, before.epoch + 1);
+  assert.notEqual(after.headId, before.headId);
+  cid(after.root);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function excludedMemberRemoved(actual, context) {
+  succeeds(actual);
+  const afterMembers = /** @type {MembersOutput} */ (parseJson(actual.stdout));
+  const beforeMembers = /** @type {MembersOutput} */ (
+    priorJson(context, "members-after-excluded")
+  );
+  const request = /** @type {Request} */ (
+    priorJson(context, "read-request-excluded")
+  );
+  assert.equal(afterMembers.members.length, beforeMembers.members.length - 1);
+  assert.ok(beforeMembers.members.some((m) => m.publicKey === request.member));
+  assert.ok(!afterMembers.members.some((m) => m.publicKey === request.member));
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function excludedSeesRotation(actual, context) {
+  succeeds(actual);
+  const status = /** @type {StatusOutput} */ (parseJson(actual.stdout));
+  const rotation = /** @type {StatusOutput} */ (
+    priorJson(context, "status-after-rotation")
+  );
+  assert.equal(status.epoch, rotation.epoch);
+  assert.equal(status.headId, rotation.headId);
+  cid(status.root);
+}
+
+/** @param {CommandResult} actual */
+export function excludedPublishDenied(actual) {
+  assert.notEqual(actual.exitCode, 0);
+  assert.match(
+    actual.stderr,
+    /membership removed|identity was removed|not.*member|No approved package/,
+  );
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function excludedHeadUnchanged(actual, context) {
+  succeeds(actual);
+  const after = /** @type {StatusOutput} */ (parseJson(actual.stdout));
+  const before = /** @type {StatusOutput} */ (
+    priorJson(context, "excluded-status-before")
+  );
+  assert.equal(cid(after.root), cid(before.root));
+  assert.equal(after.epoch, before.epoch);
+  assert.equal(after.headId, before.headId);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function postRotationFetched(actual, context) {
+  succeeds(actual);
+  const result = /** @type {GetOutput} */ (parseJson(actual.stdout));
+  const build = /** @type {BuildOutput} */ (
+    priorJson(context, "writer-build-note")
+  );
+  assert.equal(cid(result.cid), cid(build.cid));
+  assert.equal(result.targetCid, build.cid);
+}
+
+/**
+ * @param {CommandResult} actual
+ * @param {AssertionContext} context
+ */
+export function postRotationCidMatches(actual, context) {
+  succeeds(actual);
+  const rebuilt = /** @type {BuildOutput} */ (parseJson(actual.stdout));
+  const build = /** @type {BuildOutput} */ (
+    priorJson(context, "writer-build-note")
+  );
+  assert.equal(cid(rebuilt.cid), cid(build.cid));
 }

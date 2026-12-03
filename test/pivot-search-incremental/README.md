@@ -11,43 +11,48 @@ publish anything.
 - One LAN, owner `pivot` and ordinary `member`. Owner creates a fresh v7 UnixFS
   Swarm. The member's signed ordinary-role Request crosses a Testlab `copy` step
   and is approved by its owner.
-- The member publishes a deterministic Content Bundle with `--snapshot` at
-  `docs/design`. It contains a nested Bundle at `docs/design/sub/spec`. Initial
-  `search design` returns exactly six indexed paths: `docs/design`, its
-  `entry.json`, `notes.txt`, `sub`, `sub/spec`, and `sub/spec/entry.json`.
-  Assertions check all six exact CIDs and both Bundle titles.
-- Remote `q=needle`, `prefix=docs/design`, `kind=bundle`, and exact
-  `schemaCid=bafyreiabfzbswfpkkxsnpo2ejpivwxllzgf2bak6bdojysu6gqwrkxgrya` return
-  exactly the two Bundles. Independent dir/file prefix filters and a zero-result
-  filter are checked. CLI spelling for `schemaCid` is `--schema`. Three actual
-  `--limit 2` requests follow returned `nextOffset` values 0 → 2 → 4, with exact
-  totals, ordering, disjoint paths and terminal metadata.
+- The member creates a readable nested Content Bundle fixture directory in the
+  container, builds it with `ipab --json bundle build`, and publishes it with
+  `--snapshot` at `docs/design`. It contains a nested Bundle at
+  `docs/design/sub/spec`. Initial `search design` returns exactly six indexed
+  paths: `docs/design`, its `entry.json`, `notes.txt`, `sub`, `sub/spec`, and
+  `sub/spec/entry.json`. Assertions dynamically verify `docs/design`'s CID, both
+  Bundle titles, and both Bundle `schemaCid`s against the `build-design` step
+  output via `context.steps`.
+- Remote `q=needle`, `prefix=docs/design`, `kind=bundle`, and exact `schemaCid`
+  (from `build-design`) return exactly the two Bundles. Independent dir/file
+  prefix filters and zero-result filters are checked. CLI spelling for
+  `schemaCid` is `--schema`. Three explicit `--limit 2` steps (`--offset 0`,
+  `--offset 2`, `--offset 4`) verify exact totals, ordering, terminal metadata,
+  and disjoint paths across all three pages via `context.steps`.
 - A same-name `publish --expect EXACT_OLD_CID` replaces `docs/design` with an
   Artifact pointing to a fresh text Bundle. Search must index the updated HEAD,
   return exactly the Artifact plus its `entry.json`, and remove all old
-  descendants and old title/description hits. `get` verifies both the Artifact
-  target/payload CIDs and exact `updated search content\n` bytes.
-- The **supported deletion interface** is exercised: `templates set prune/only`
-  publishes a genuine standard Template, then
-  `templates remove prune/only --expect EXACT_TARGET_CID` removes its Name and
+  descendants and old title/description hits. `get` and `cat` verify both the
+  Artifact target/payload CIDs (via `context.steps["update-design"]`) and exact
+  `updated search content\n` bytes.
+- The **supported deletion interface** is exercised: the member prepares a
+  standard Template reusing `/workspace/templates/check/.bundle-type.yaml`,
+  builds it with `ipab --json bundle build`, publishes it via
+  `templates set prune/only`, and then runs
+  `templates remove prune/only --expect EXACT_TARGET_CID` to remove its Name and
   empty `prune` parent. Searching `prune` at the new indexed HEAD returns zero
   entries; unrelated `docs/design` remains.
 - Finally the Pivot daemon is stopped using only the exact PID in its own
-  container's endpoint file. The member already has local content, but its next
-  search must fail explicitly with `No Pivot search service is available`, not
-  return local traversal matches.
+  container's endpoint file, and a `retry` step waits for endpoint removal. The
+  member already has local content, but its next search must fail explicitly
+  with `No Pivot search service is available`, not return local traversal
+  matches.
 
-Every successful phase polls actual remote search until `headCid` **and**
-reported root equal the freshly read HEAD (90-second deadline, 500 ms retry
-interval, 90-second per-command timeout). Retries are observations, not a
-sleep-only readiness claim. Step deadlines are 180 seconds. The Pivot uses a
-two-second sync interval for incremental namespace refresh; the ordinary
-member's unrelated content/Skill synchronization stays on a daily interval. A
-separate activation step proves the actual remote search protocol works at the
-initial HEAD before publishing, rather than waiting on unrelated Skill
-synchronization or retrying a possibly committed write. Run reports include
-prefixed per-command stage diagnostics; errors additionally collect safe daemon
-status fields without endpoint tokens.
+Every indexing, readiness, shutdown and no-Pivot check uses a single-line CLI
+command with Testlab's `retry` (`{ timeout: 60_000, interval: 1_000 }` or
+`interval: 500` for endpoint removal) rather than shell polling loops. All
+cross-step `headCid`, CID and pagination checks live in `src/assertions.mjs`
+using `context.steps`. The Pivot uses a two-second sync interval for incremental
+namespace refresh; the ordinary member's unrelated content/Skill synchronization
+stays on a daily interval. A separate activation and `wait-search-ready` phase
+proves the actual remote search protocol works at the initial HEAD before
+publishing.
 
 **Boundary:** arbitrary Name deletion has no public CLI command: `unpublish`
 exists internally in `apps/cli/src/swarm.ts` but is neither imported nor

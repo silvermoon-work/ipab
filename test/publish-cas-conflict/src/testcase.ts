@@ -1,40 +1,48 @@
 import type { TestCase } from "@ipab/testlab/case";
-import { collect, copy, launch, payload, ready, step } from "./scenario.js";
+import { buildPayload, copyStep, launchRace, runStep } from "./scenario.js";
 
 const applicant = (client: string) => [
-  copy(`config-${client}`, "pivot", client, "creation.json"),
-  step(
+  copyStep(`config-${client}`, "pivot", client, "creation.json"),
+  runStep(
     `request-${client}`,
     client,
-    `
-    json(["config","set","swarm.pivot","false"]);json(["config","set","swarm.syncInterval","1"]);
-    json(["swarm","set","work",read("creation.json").configUrl]);
-    const result=json(["swarm","request","work","--output","/home/lab/${client}-request.json"]);
-    console.log(JSON.stringify({kind:"request",result,request:read("${client}-request.json")}));`,
+    [
+      `config_url=$(node -p 'JSON.parse(require("fs").readFileSync("/home/lab/creation.json","utf8")).configUrl') &&`,
+      "ipab config set swarm.pivot false && ipab config set swarm.syncInterval 1 &&",
+      'ipab --json swarm set work "$config_url" > /dev/null &&',
+      `ipab --json swarm request work --output /home/lab/${client}-request.json`,
+    ].join("\n"),
     "An independent ordinary applicant exports a signed Request.",
+    "succeeds",
   ),
-  copy(`request-copy-${client}`, client, "pivot", `${client}-request.json`),
-  step(
+  runStep(
+    `request-file-${client}`,
+    client,
+    `cat /home/lab/${client}-request.json`,
+    "Inspect the exported signed Request JSON.",
+    "requested",
+  ),
+  copyStep(`request-copy-${client}`, client, "pivot", `${client}-request.json`),
+  runStep(
     `approve-${client}`,
     "pivot",
-    `
-    const result=json(["swarm","approve","/home/lab/${client}-request.json","--yes"]);
-    console.log(JSON.stringify({kind:"approved",result,request:read("${client}-request.json")}));`,
+    `ipab --json swarm approve /home/lab/${client}-request.json --yes`,
     "Owner approves the signed ordinary Request without a join shortcut.",
+    "approved",
   ),
-  step(
+  runStep(
     `activate-${client}`,
     client,
-    `
-    const result=json(["get","--refresh","ipab://work/","--output","/home/lab/root"]);
-    console.log(JSON.stringify({kind:"activated",result}));`,
+    "ipab --json get --refresh ipab://work/ --output /home/lab/root",
     "Activate the independently initialized member and fetch a verified root.",
+    "activated",
   ),
-  step(
+  runStep(
     `content-${client}`,
     client,
-    payload(client),
+    buildPayload(client),
     "Build distinct deterministic contender content.",
+    "built",
   ),
 ];
 
@@ -49,136 +57,216 @@ export const testcase: TestCase = {
   assertionTimeout: 10_000,
   assertions: "assertions.mjs",
   steps: [
-    step(
+    runStep(
       "create",
       "pivot",
-      `
-      process.env.IPAB_POINTERS_API_KEY=process.env.TESTLAB_API_KEY;
-      json(["config","set","swarm.pivot","true"]);json(["config","set","swarm.syncInterval","1"]);
-      const result=json(["swarm","create","--name","CAS race","--alias","work"]);save("creation.json",result);
-      console.log(JSON.stringify({kind:"created",result}));`,
+      [
+        'export IPAB_POINTERS_API_KEY="$TESTLAB_API_KEY"',
+        "ipab config set swarm.pivot true && ipab config set swarm.syncInterval 1 &&",
+        'ipab --json swarm create --name "CAS race" --alias work > /home/lab/creation.json &&',
+        "cat /home/lab/creation.json",
+      ].join("\n"),
       "Create a fresh Swarm with an authorized owner Pivot.",
+      "created",
     ),
-    step(
+    runStep(
       "pivot-ready",
       "pivot",
-      ready,
-      "Poll real Pivot RPC and sync readiness, not a sleep-only delay.",
+      "ipab --json swarm status --refresh",
+      "Wait for real Pivot daemon and sync readiness via runner retry.",
+      "pivotReady",
+      { timeout: 60_000, interval: 1_000 },
     ),
-    step(
+    runStep(
       "history-content",
       "pivot",
-      payload("history"),
+      buildPayload("history"),
       "Build a distinct unrelated payload before any applicant joins.",
+      "built",
     ),
-    step(
+    runStep(
       "history-publish",
       "pivot",
-      `
-      const build=read("build.json");
-      const result=json(["publish","notes/unrelated-history","/home/lab/note.car"]);
-      save("history.json",{build,result});console.log(JSON.stringify({kind:"history",build,result}));`,
+      "ipab --json publish notes/unrelated-history /home/lab/note.car",
       "Publish ordinary content (not a snapshot) so only its explicit CID pin protects the payload.",
+      "historyPublished",
     ),
-    step(
-      "history-unavailable",
+    runStep(
+      "history-unpin",
       "pivot",
-      `
-      const history=read("history.json"),cid=history.build.cid;
-      json(["unpin",cid]);json(["store","gc"]);
-      const base="/home/lab/state/swarm-nodes";
-      const dirs=fs.readdirSync(base,{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>d.name);assert.equal(dirs.length,1);
-      const node=JSON.parse(fs.readFileSync(base+"/"+dirs[0]+"/node.json","utf8"));
-      const rpc=async(command)=>{
-        const r=await fetch("http://127.0.0.1:"+node.api+"/api/v0/"+command,{method:"POST",headers:{authorization:"Bearer "+node.auth},signal:AbortSignal.timeout(10000)});
-        const text=await r.text();assert.equal(r.status,200,command+": "+text);
-        const rows=text.trim().split("\\n").filter(Boolean).map(s=>JSON.parse(s));for(const row of rows)assert.ok(!row.Error,text);return rows;
-      };
-      const pins=await rpc("pin/ls?type=recursive");assert.equal(pins.length,1);
-      if(Object.hasOwn(pins[0].Keys,cid))await rpc("pin/rm?arg="+cid+"&recursive=true");
-      await rpc("repo/gc");
-      const refs=await rpc("refs/local");assert.ok(!refs.some(r=>r.Ref===cid),"historical payload still exists in Kubo");
-      const probe=cli(["--store-gateway","http://127.0.0.1:1","get",cid,"--output","/home/lab/should-not-exist"],false);
-      assert.notEqual(probe.exitCode,0,JSON.stringify(probe));
-      console.log(JSON.stringify({kind:"unavailable",history,probe,absent:true}));`,
-      "Explicitly unpin/GC through public CLI and Kubo APIs, then prove the sole node lacks the unrelated historical payload.",
+      [
+        `history_cid=$(node -p 'JSON.parse(require("fs").readFileSync("/home/lab/build.json","utf8")).cid') &&`,
+        'ipab --json unpin "$history_cid" && ipab --json store gc',
+      ].join("\n"),
+      "Unpin the unrelated historical payload and run CLI store GC.",
+      "succeeds",
+    ),
+    runStep(
+      "history-evict",
+      "pivot",
+      [
+        "node -e '",
+        'const { api, auth } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));',
+        'const rpc = (p) => fetch(`http://127.0.0.1:${api}/api/v0/${p}`, { method: "POST", headers: { authorization: `Bearer ${auth}` } }).then((r) => r.text());',
+        'rpc(`pin/rm?arg=${process.argv[2]}&recursive=true`).then(() => rpc("repo/gc")).then(() => rpc("refs/local")).then((out) => process.stdout.write(out));',
+        '\' /home/lab/state/swarm-nodes/*/node.json "$history_cid"',
+      ].join("\n"),
+      "Evict the unrelated historical payload from Kubo and list remaining local refs.",
+      "historyEvicted",
+    ),
+    runStep(
+      "history-probe",
+      "pivot",
+      'ipab --store-gateway http://127.0.0.1:1 --json get "$history_cid" --output /home/lab/should-not-exist',
+      "Prove an exact-CID CLI fetch fails without a public gateway once the historical payload is evicted.",
+      "historyUnavailable",
     ),
     ...applicant("a"),
     ...applicant("b"),
-    step(
+    runStep(
       "race-gate",
       "pivot",
-      `
-      const gate={at:Date.now()+15000};save("gate.json",gate);
-      console.log(JSON.stringify({kind:"gate",gate}));`,
+      "echo $(( $(date +%s%3N) + 15000 )) > /home/lab/gate.txt && cat /home/lab/gate.txt",
       "Create a shared future start barrier for genuine overlapping publications.",
+      "gateCreated",
     ),
-    copy("gate-a", "pivot", "a", "gate.json"),
-    copy("gate-b", "pivot", "b", "gate.json"),
-    step(
+    copyStep("gate-a", "pivot", "a", "gate.txt"),
+    copyStep("gate-b", "pivot", "b", "gate.txt"),
+    runStep(
       "launch-a",
       "a",
-      launch,
+      launchRace,
       "Start A's bounded background contender before the shared barrier.",
+      "launched",
     ),
-    step(
+    runStep(
       "launch-b",
       "b",
-      launch,
+      launchRace,
       "Start B's independent contender before the same barrier.",
+      "launched",
     ),
-    step(
+    runStep(
       "collect-a",
       "a",
-      collect,
-      "Collect A's exact exit code/stdout/stderr, with bounded process-aware polling.",
+      "test -f /home/lab/race.meta && cat /home/lab/race.meta",
+      "Wait for A's contender metadata via runner retry.",
+      "collected",
+      { timeout: 85_000, interval: 200 },
     ),
-    step(
+    runStep(
+      "race-stdout-a",
+      "a",
+      "cat /home/lab/race.stdout",
+      "Read A's publication stdout.",
+      "succeeds",
+    ),
+    runStep(
+      "race-stderr-a",
+      "a",
+      "cat /home/lab/race.stderr",
+      "Read A's publication stderr.",
+      "succeeds",
+    ),
+    runStep(
       "collect-b",
       "b",
-      collect,
-      "Collect B's evidence without hiding failed command output.",
+      "test -f /home/lab/race.meta && cat /home/lab/race.meta",
+      "Wait for B's contender metadata via runner retry.",
+      "collected",
+      { timeout: 85_000, interval: 200 },
     ),
-    copy("race-evidence", "b", "pivot", "race.json"),
-    step(
-      "preserve-b-evidence",
+    runStep(
+      "race-stdout-b",
+      "b",
+      "cat /home/lab/race.stdout",
+      "Read B's publication stdout.",
+      "succeeds",
+    ),
+    runStep(
+      "race-stderr-b",
+      "b",
+      "cat /home/lab/race.stderr",
+      "Read B's publication stderr.",
+      "succeeds",
+    ),
+    runStep(
+      "race-head",
       "pivot",
-      `fs.renameSync("/home/lab/race.json","/home/lab/race-b.json");console.log(JSON.stringify({kind:"saved"}));`,
-      "Preserve B's evidence before replacing the transferred result.",
+      "ipab --json swarm status --refresh",
+      "Query Swarm HEAD after the publication race.",
+      "succeeds",
     ),
-    copy("race-a-to-pivot", "a", "pivot", "race.json"),
-    step(
+    runStep(
+      "race-winner",
+      "pivot",
+      "ipab --json get --refresh ipab://work/notes/race --output /home/lab/winner > /home/lab/winner-get.json && cat /home/lab/winner-get.json",
+      "Fetch the winning notes/race publication.",
+      "succeeds",
+    ),
+    runStep(
       "verify-conflict",
       "pivot",
-      `
-      const a=read("race.json"),b=read("race-b.json"),head=status();
-      const result=json(["get","--refresh","ipab://work/notes/race","--output","/home/lab/winner"]);
-      const content=fs.readFileSync("/home/lab/winner/note.txt","utf8");
-      save("winner.json",{a,b,head,result,content});
-      console.log(JSON.stringify({kind:"race",a,b,head,result,content}));`,
+      "cat /home/lab/winner/note.txt",
       "Require overlapping intervals, exactly one winner, EDIT_CONFLICT loser, and exact winner bytes/CID.",
+      "verifyConflict",
     ),
-    copy("winner-a", "pivot", "a", "winner.json"),
-    step(
+    copyStep("winner-a", "pivot", "a", "winner-get.json"),
+    runStep(
       "exact-old-cas",
       "a",
-      `
-      const winner=read("winner.json"),old=winner.result.targetCid;
-      const result=json(["publish","notes/race","/home/lab/note.car","--expect",old]);
-      const head=status();save("replacement.json",{result,head,old});
-      console.log(JSON.stringify({kind:"replaced",result,head,old,build:read("build.json")}));`,
+      [
+        `old_cid=$(node -p 'JSON.parse(require("fs").readFileSync("/home/lab/winner-get.json","utf8")).targetCid') &&`,
+        'ipab --json publish notes/race /home/lab/note.car --expect "$old_cid"',
+      ].join("\n"),
       "Replace the exact old snapshot target using --expect; inspect payload and Artifact target separately.",
+      "replaced",
     ),
-    copy("replacement-b", "a", "b", "replacement.json"),
-    step(
-      "stale-cas",
+    runStep(
+      "replacement-head",
+      "a",
+      "ipab --json swarm status --refresh",
+      "Query Swarm HEAD after the exact-old CAS replacement.",
+      "replacementHead",
+    ),
+    copyStep("winner-b", "pivot", "b", "winner-get.json"),
+    runStep(
+      "before-stale-head",
       "b",
-      `
-      const replacement=read("replacement.json"),before=status();
-      const result=cli(["publish","notes/race","/home/lab/note.car","--expect",replacement.old],false);
-      const after=status(),get=json(["get","--refresh","ipab://work/notes/race","--output","/home/lab/current"]);
-      console.log(JSON.stringify({kind:"stale",result,before,after,get,replacement,content:fs.readFileSync("/home/lab/current/note.txt","utf8")}));`,
-      "Reject stale exact-old expectation with EDIT_CONFLICT, preserving exact replacement HEAD, target and bytes.",
+      "ipab --json swarm status --refresh",
+      "Record Swarm HEAD before attempting a stale CAS publish.",
+      "succeeds",
+    ),
+    runStep(
+      "stale-cas-reject",
+      "b",
+      [
+        `old_cid=$(node -p 'JSON.parse(require("fs").readFileSync("/home/lab/winner-get.json","utf8")).targetCid') &&`,
+        'ipab --json publish notes/race /home/lab/note.car --expect "$old_cid"',
+      ].join("\n"),
+      "Reject stale exact-old expectation with exit 3 and Edit conflict.",
+      "staleConflict",
+    ),
+    runStep(
+      "after-stale-head",
+      "b",
+      "ipab --json swarm status --refresh",
+      "Query Swarm HEAD after stale CAS rejection.",
+      "succeeds",
+    ),
+    runStep(
+      "after-stale-get",
+      "b",
+      "ipab --json get --refresh ipab://work/notes/race --output /home/lab/current",
+      "Fetch notes/race after stale CAS rejection.",
+      "succeeds",
+    ),
+    runStep(
+      "stale-cas-preserved",
+      "b",
+      "cat /home/lab/current/note.txt",
+      "Verify stale CAS rejection preserved the exact replacement HEAD, Artifact target, payload CID and bytes.",
+      "stalePreserved",
     ),
   ],
 };

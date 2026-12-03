@@ -9,7 +9,13 @@ import {
 } from "@ipab/bundle/data";
 import { testcaseType } from "./case-schema.js";
 import { parseTestCase, type TestCase } from "./case-contract.js";
-export type { TestCase, CaseStep, RunStep, CopyStep } from "./case-contract.js";
+export type {
+  TestCase,
+  CaseStep,
+  RunStep,
+  CopyStep,
+  StepRetry,
+} from "./case-contract.js";
 export interface LoadedCase {
   directory: string;
   module: string;

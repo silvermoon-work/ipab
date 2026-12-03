@@ -16,6 +16,13 @@ export { ShellSession } from "./shell.js";
 export type { ShellOptions } from "./shell.js";
 export { runCase } from "./run-case.js";
 export type { CaseReport, RunCaseOptions, StepReport } from "./run-case.js";
+export type { AssertionResult, AssertionContext } from "./assertions.js";
 export { loadCase } from "./case.js";
-export type { TestCase, CaseStep, RunStep, CopyStep } from "./case.js";
+export type {
+  TestCase,
+  CaseStep,
+  RunStep,
+  CopyStep,
+  StepRetry,
+} from "./case.js";
 export { testcaseType } from "./case-schema.js";

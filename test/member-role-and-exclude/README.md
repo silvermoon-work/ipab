@@ -7,15 +7,22 @@ CAR `bafybeic46tc7i3muudoil5qwhzf7zjpul2f2scrjetw7vh3wcgok4j4qli` using isolated
 ## Implemented
 
 LAN clients `owner`, `writer`, `excluded` have independent container HOME,
-identity, Store and Kubo. Signed ordinary/Pivot Requests are copied to the Owner
-for explicit approval. The Owner starts as a real authorized Pivot; the ordinary
-writer fetches the complete exact HEAD over the LAN before the Owner's Pivot
-service is deliberately disabled. The scenario checks ordinary no-Pivot failure
-with unchanged warmed HEAD, denied self-grant, restored Owner Pivot declaration,
-authorized member Pivot readiness, ordinary publication via Receipt, and Owner
-exclusion with epoch/HEAD-ID rotation. The excluded former Pivot must fail to
-publish and leave the fresh HEAD unchanged; the surviving writer must still
-retrieve the exact CID and UTF-8 bytes.
+identity, Store and Kubo. Each `run` step executes a single-purpose 1–5 line
+shell or `ipab --json` CLI command directly (no `node -e` / `spawnSync` harness,
+no shell polling loops, and no `echo "---...---"` output concatenation).
+Readiness and daemon-stop checks use `@ipab/testlab` `RunStep.retry`; all JSON
+parsing, Request Ed25519 signature verification, CID integrity comparisons
+(`bundle build --no-import`), and before/after state checks live in
+`src/assertions.mjs` via `AssertionContext.steps`. Signed ordinary/Pivot
+Requests are copied to the Owner for explicit approval. The Owner starts as a
+real authorized Pivot; the ordinary writer fetches and CID-verifies the exact
+HEAD over the LAN before the Owner's Pivot service is deliberately disabled. The
+scenario checks ordinary no-Pivot failure with unchanged warmed HEAD, denied
+self-grant, restored Owner Pivot declaration, authorized member Pivot readiness,
+ordinary publication via Receipt, and Owner exclusion with epoch/HEAD-ID
+rotation. The excluded former Pivot must fail to publish and leave the fresh
+HEAD unchanged; the surviving writer must still retrieve and CID-verify the
+exact published bundle.
 
 Current Config v3 uses `members[].role`, not the legacy `pivotAuthority` field.
 The host verifies Request signatures and exact role/rotation evidence. Snapshot

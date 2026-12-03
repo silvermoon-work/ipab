@@ -9,10 +9,15 @@ interface BaseStep {
   expected: string;
   assert: string[];
 }
+export interface StepRetry {
+  timeout: number;
+  interval?: number;
+}
 export interface RunStep extends BaseStep {
   client: string;
   run: string;
   timeout?: number;
+  retry?: StepRetry;
 }
 export interface CopyStep extends BaseStep {
   copy: {

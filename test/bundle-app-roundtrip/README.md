@@ -6,21 +6,25 @@ Test Case Template CAR
 
 ## Implemented scope
 
-One LAN contains `owner` (authorized solo Pivot) and ordinary `consumer`. The
-public Config URL is exchanged through an isolated LAN Config-only HTTP
-endpoint. The **only** Testlab copy transfers the signed membership Request. All
-published App/Content bytes reach the consumer through real Swarm/Pivot content
-transport, not fixture copying or host assertions.
+One LAN contains `owner` (authorized solo Pivot) and ordinary `consumer`. Only
+the public Config URL (`creation.json`) and signed membership Request
+(`request.json`) cross via Testlab `copy`. All published App/Content bytes reach
+the consumer through real Swarm/Pivot content transport, not fixture copying or
+host assertions. Step `run` commands use ordinary shell and `ipab` commands,
+Testlab step `retry` replaces shell polling loops for `pivot-ready` and
+`index-ready`, and `src/assertions.mjs` compares CIDs, HEADs and Swarm URLs
+dynamically across completed steps via `context.steps`.
 
-`src/fixtures.mjs` assembles a genuine Node App Bundle using the shared Builder,
-the CLI's current exported App contract and a single exact supported-schema CAR.
-The owner publishes it and the exact supported JSON Content Bundle and performs
-`register set TYPE_CID APP_CID`. No project compiler/install, download or hook
-is needed inside the offline containers. Publication and indexing finish
-**before** the ordinary consumer is approved: the supported solo self-Pivot path
-only applies while the owner is the sole member. Once a second member joins,
-owner publication would require a distinct authorized Pivot. This case performs
-no further writes after consumer approval.
+The owner builds both CAR fixtures directly inside the container with
+`ipab --json bundle build` (`build-content` and `build-app`, including the
+supported-schema CAR via `--schema-only --no-import`), eliminating embedded
+base64 blobs and host-side CAR re-encoding in assertions. The owner publishes
+both Bundles and performs `register set TYPE_CID APP_CID`. No project
+compiler/install, download or hook is needed inside the offline containers.
+Publication and indexing finish **before** the ordinary consumer is approved:
+the supported solo self-Pivot path only applies while the owner is the sole
+member. Once a second member joins, owner publication would require a distinct
+authorized Pivot. This case performs no further writes after consumer approval.
 
 The consumer queries the remote Pivot index at the actual published HEAD,
 retrieves and checks exact UTF-8 bytes, then runs:

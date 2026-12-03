@@ -9,6 +9,11 @@ export interface AssertionResult {
   error?: string;
 }
 
+export interface AssertionContext {
+  step: CaseStep;
+  steps: Readonly<Record<string, CommandResult>>;
+}
+
 const source = `
 const { parentPort, workerData } = require("node:worker_threads");
 (async () => {
@@ -34,6 +39,7 @@ export function assertionWorker(
   signal?: AbortSignal,
   result?: CommandResult,
   step?: CaseStep,
+  steps?: Readonly<Record<string, CommandResult>>,
 ): Promise<string | undefined> {
   signal?.throwIfAborted();
   return new Promise((resolve) => {
@@ -43,7 +49,7 @@ export function assertionWorker(
         url: pathToFileURL(module).href,
         names,
         result,
-        context: { step },
+        context: { step, steps: steps ?? {} },
       },
       stdout: true,
       stderr: true,

@@ -1,64 +1,135 @@
 import { describe, expect, test } from "vitest";
-import { Script } from "node:vm";
 import { parseTestCase } from "@ipab/testlab/case";
 import { testcase } from "../src/testcase.js";
-import { quote } from "../src/scenario.js";
+import { readJsonField } from "../src/scenario.js";
 
 describe("case source contract", { tags: ["unit"] }, () => {
   test("accepts the scenario without importing assertions or starting Docker", async () => {
     expect(await parseTestCase(testcase)).toEqual(testcase);
-    expect(quote("it's exact")).toBe("'it'\\''s exact'");
+    expect(readJsonField("/home/lab/creation.json", "configUrl")).toBe(
+      '$(node -p \'JSON.parse(require("fs").readFileSync("/home/lab/creation.json","utf8")).configUrl\')',
+    );
     expect(testcase.topology.clients).toEqual(["owner", "writer", "excluded"]);
     const byId = new Map(testcase.steps.map((s) => [s.id, s]));
-    for (const id of [
-      "writer-warm-head",
-      "owner-disable-pivot",
-      "no-pivot",
-      "owner-only-grant",
-      "writer-publish",
-      "exclude-rotate",
-      "excluded-denied",
-    ]) {
-      expect(byId.get(id)).toHaveProperty("assert", ["evidence"]);
+    const expectedAssertions: Record<string, string> = {
+      create: "created",
+      "owner-initial-ready": "pivotReady",
+      "request-writer": "requestCreated",
+      "read-request-writer": "signedRequest",
+      "approve-writer": "approvalSucceeded",
+      "members-after-writer": "memberApproved",
+      "writer-warm-get": "warmHeadFetched",
+      "writer-warm-verify": "warmHeadVerified",
+      "owner-stop-for-disable": "succeeds",
+      "owner-stopped-disable": "succeeds",
+      "owner-disable-pivot": "pivotProfileDisabled",
+      "members-pivot-disabled": "noPivotMembers",
+      "status-pivot-disabled": "pivotDisabledStatus",
+      "writer-build-note": "noteBuilt",
+      "no-pivot": "noPivotDenied",
+      "no-pivot-head-unchanged": "noPivotHeadUnchanged",
+      "owner-only-grant": "ownerOnlyGrantDenied",
+      "grant-head-unchanged": "grantHeadUnchanged",
+      "owner-stop-for-restore": "succeeds",
+      "owner-stopped-restore": "succeeds",
+      "owner-pivot": "pivotProfileEnabled",
+      "owner-activate-pivot": "succeeds",
+      "owner-ready": "pivotReady",
+      "request-excluded": "requestCreated",
+      "read-request-excluded": "signedRequest",
+      "approve-excluded": "approvalSucceeded",
+      "members-after-excluded": "memberApproved",
+      "excluded-build-note": "noteBuilt",
+      "activate-excluded": "activated",
+      "excluded-ready": "pivotReady",
+      "writer-publish": "publishedViaReceipt",
+      "head-after-publish": "headDiffersFromPayload",
+      "exclude-rotate": "excludeCompleted",
+      "status-after-rotation": "epochAndHeadRotated",
+      "verify-rotated-members": "excludedMemberRemoved",
+      "excluded-status-before": "excludedSeesRotation",
+      "excluded-denied": "excludedPublishDenied",
+      "excluded-head-unchanged": "excludedHeadUnchanged",
+      "writer-get": "postRotationFetched",
+      "writer-verify-cid": "postRotationCidMatches",
+    };
+    for (const [id, assertion] of Object.entries(expectedAssertions)) {
+      expect(byId.get(id)).toHaveProperty("assert", [assertion]);
     }
     const ids = testcase.steps.map((step) => step.id);
     const phases = [
       "owner-initial-ready",
       "approve-writer",
-      "writer-warm-head",
+      "writer-warm-get",
+      "writer-warm-verify",
       "owner-disable-pivot",
       "no-pivot",
+      "no-pivot-head-unchanged",
+      "owner-only-grant",
       "owner-pivot",
       "owner-ready",
+      "approve-excluded",
+      "excluded-ready",
       "writer-publish",
+      "exclude-rotate",
+      "status-after-rotation",
+      "verify-rotated-members",
+      "excluded-denied",
+      "excluded-head-unchanged",
+      "writer-get",
+      "writer-verify-cid",
     ];
     expect(phases.map((id) => ids.indexOf(id))).toEqual(
       phases.map((id) => ids.indexOf(id)).sort((a, b) => a - b),
     );
-    const warm = byId.get("writer-warm-head");
-    expect(warm && "run" in warm && warm.run).toContain(
-      '"get","--refresh","ipab://work/"',
+    for (const retryId of [
+      "owner-initial-ready",
+      "owner-ready",
+      "excluded-ready",
+    ]) {
+      const s = byId.get(retryId);
+      expect(s && "run" in s && s.retry).toEqual({
+        timeout: 60_000,
+        interval: 1_000,
+      });
+    }
+    for (const stopId of ["owner-stopped-disable", "owner-stopped-restore"]) {
+      const s = byId.get(stopId);
+      expect(s && "run" in s && s.retry).toEqual({
+        timeout: 10_000,
+        interval: 200,
+      });
+    }
+    const warmGet = byId.get("writer-warm-get");
+    expect(warmGet && "run" in warmGet && warmGet.run).toContain(
+      "ipab --json get --refresh ipab://work/",
+    );
+    const warmVerify = byId.get("writer-warm-verify");
+    expect(warmVerify && "run" in warmVerify && warmVerify.run).toContain(
+      "ipab --json bundle build /home/lab/warm-root --output /home/lab/warm-root.car --no-import",
     );
     const disabled = byId.get("owner-disable-pivot");
     expect(disabled && "run" in disabled && disabled.run).toContain(
-      "identity.pid,endpoint.pid",
+      "ipab --json swarm profile --pivot false",
     );
     const noPivot = byId.get("no-pivot");
     expect(noPivot && "run" in noPivot && noPivot.run).toContain(
-      'read("warm-head.json")',
+      "ipab --json publish notes/no-pivot /home/lab/note.car --snapshot",
     );
     const exclude = byId.get("exclude-rotate");
     expect(exclude && "run" in exclude && exclude.run).toContain(
-      '"swarm","exclude"',
+      'ipab --json swarm exclude "$member" --yes',
+    );
+    const writerVerify = byId.get("writer-verify-cid");
+    expect(writerVerify && "run" in writerVerify && writerVerify.run).toContain(
+      "ipab --json bundle build /home/lab/received --output /home/lab/received.car --no-import",
     );
     for (const step of testcase.steps) {
       if ("run" in step) {
-        expect(
-          () =>
-            new Script(
-              step.run.slice("node -e '".length, -1).replaceAll("'\\''", "'"),
-            ),
-        ).not.toThrow();
+        expect(step.run).not.toContain("node -e");
+        expect(step.run).not.toContain("spawnSync");
+        expect(step.run).not.toContain('echo "---');
+        expect(step.run).not.toMatch(/\b(for|while|sleep)\s/);
       }
     }
   });

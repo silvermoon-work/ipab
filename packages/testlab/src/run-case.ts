@@ -43,6 +43,24 @@ export interface RunCaseOptions {
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new Error(String(signal?.reason ?? "Aborted")),
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function runCase(
   source: string,
   options: RunCaseOptions = {},
@@ -87,6 +105,8 @@ export async function runCase(
         return Promise.resolve();
       },
     });
+    const activeLab = lab;
+    const completedSteps: Record<string, CommandResult> = {};
     for (const step of testcase.steps) {
       const item: StepReport = {
         id: step.id,
@@ -99,75 +119,108 @@ export async function runCase(
         assertions: [],
       };
       report.steps.push(item);
-      try {
-        options.signal?.throwIfAborted();
-        if ("run" in step) {
-          let session = sessions.get(step.client);
-          if (!session) {
-            session = await lab.shell(step.client);
-            sessions.set(step.client, session);
+      const executeAttempt = async (timeout: number): Promise<void> => {
+        item.actual = { exitCode: -1, stdout: "", stderr: "" };
+        item.assertions = [];
+        delete item.error;
+        try {
+          options.signal?.throwIfAborted();
+          if ("run" in step) {
+            let session = sessions.get(step.client);
+            if (!session) {
+              session = await activeLab.shell(step.client);
+              sessions.set(step.client, session);
+            }
+            item.actual = await session.run(step.run, {
+              timeout,
+              maxOutput: testcase.maxOutput ?? 1024 * 1024,
+              ...(options.signal ? { signal: options.signal } : {}),
+            });
+          } else {
+            await activeLab.copy(
+              step.copy.fromClient,
+              step.copy.source,
+              step.copy.toClient,
+              step.copy.destination,
+            );
+            item.actual = { exitCode: 0, stdout: "", stderr: "" };
           }
-          item.actual = await session.run(step.run, {
-            timeout: step.timeout ?? testcase.timeout ?? 30_000,
-            maxOutput: testcase.maxOutput ?? 1024 * 1024,
-            ...(options.signal ? { signal: options.signal } : {}),
-          });
-        } else {
-          await lab.copy(
-            step.copy.fromClient,
-            step.copy.source,
-            step.copy.toClient,
-            step.copy.destination,
-          );
-          item.actual = { exitCode: 0, stdout: "", stderr: "" };
-        }
-        for (const name of step.assert) {
-          const error = await assertionWorker(
-            module,
-            [name],
-            testcase.assertionTimeout ?? 2000,
-            options.signal,
-            item.actual,
-            step,
-          );
-          item.assertions.push({
-            name,
-            status: error ? "failed" : "passed",
-            ...(error ? { error } : {}),
-          });
-        }
-        item.status = item.assertions.every(
-          (assertion) => assertion.status === "passed",
-        )
-          ? "passed"
-          : "failed";
-      } catch (error) {
-        item.error = message(error);
-        for (const name of step.assert)
-          if (!item.assertions.some((assertion) => assertion.name === name))
+          for (const name of step.assert) {
+            const error = await assertionWorker(
+              module,
+              [name],
+              testcase.assertionTimeout ?? 2000,
+              options.signal,
+              item.actual,
+              step,
+              completedSteps,
+            );
             item.assertions.push({
               name,
-              status: "skipped",
-              error: item.error,
+              status: error ? "failed" : "passed",
+              ...(error ? { error } : {}),
             });
-        if (
-          error instanceof Error &&
-          error.cause &&
-          typeof error.cause === "object"
-        ) {
-          const cause = error.cause as Partial<CommandResult>;
-          if (
-            typeof cause.stdout === "string" &&
-            typeof cause.stderr === "string"
+          }
+          item.status = item.assertions.every(
+            (assertion) => assertion.status === "passed",
           )
-            item.actual = {
-              exitCode: cause.exitCode ?? -1,
-              stdout: cause.stdout,
-              stderr: cause.stderr,
-            };
+            ? "passed"
+            : "failed";
+        } catch (error) {
+          item.error = message(error);
+          for (const name of step.assert)
+            if (!item.assertions.some((assertion) => assertion.name === name))
+              item.assertions.push({
+                name,
+                status: "skipped",
+                error: item.error,
+              });
+          if (
+            error instanceof Error &&
+            error.cause &&
+            typeof error.cause === "object"
+          ) {
+            const cause = error.cause as Partial<CommandResult>;
+            if (
+              typeof cause.stdout === "string" &&
+              typeof cause.stderr === "string"
+            )
+              item.actual = {
+                exitCode: cause.exitCode ?? -1,
+                stdout: cause.stdout,
+                stderr: cause.stderr,
+              };
+          }
         }
+      };
+      const stepTimeout =
+        ("run" in step ? step.timeout : undefined) ??
+        testcase.timeout ??
+        30_000;
+      if ("run" in step && step.retry) {
+        const deadline = Date.now() + step.retry.timeout;
+        const interval = step.retry.interval ?? 1000;
+        for (;;) {
+          const attemptTimeout = Math.min(
+            stepTimeout,
+            Math.max(1000, deadline - Date.now()),
+          );
+          await executeAttempt(attemptTimeout);
+          if (item.status === "passed" || options.signal?.aborted) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          try {
+            await sleep(Math.min(interval, remaining), options.signal);
+          } catch (error) {
+            item.error = message(error);
+            break;
+          }
+        }
+      } else {
+        await executeAttempt(stepTimeout);
       }
       if (item.status === "failed") break;
+      completedSteps[step.id] = item.actual;
     }
     if (
       report.steps.length === testcase.steps.length &&

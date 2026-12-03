@@ -67,6 +67,23 @@ export const testcaseType = {
                 client,
                 run: { type: "string", minLength: 1, maxLength: 65_536 },
                 timeout: { type: "integer", minimum: 1, maximum: 3_600_000 },
+                retry: {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["timeout"],
+                  properties: {
+                    timeout: {
+                      type: "integer",
+                      minimum: 1,
+                      maximum: 3_600_000,
+                    },
+                    interval: {
+                      type: "integer",
+                      minimum: 50,
+                      maximum: 60_000,
+                    },
+                  },
+                },
               },
             },
             {

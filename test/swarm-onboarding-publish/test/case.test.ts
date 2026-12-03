@@ -19,10 +19,11 @@ describe("case source contract", { tags: ["unit"] }, () => {
       ["approve", "join-sync"],
       ["owner-daemon-ready", "publish"],
       ["build-content", "publish"],
-      ["publish", "remote-search"],
-      ["publish", "published-index-ready"],
+      ["publish", "published-status"],
+      ["published-status", "published-index-ready"],
       ["published-index-ready", "remote-search"],
       ["remote-search", "owner-get"],
+      ["owner-get", "owner-verify-cid"],
     ])
       expect(ids.indexOf(before!)).toBeLessThan(ids.indexOf(after!));
     const requestCopy = testcase.steps.find(
@@ -34,18 +35,26 @@ describe("case source contract", { tags: ["unit"] }, () => {
       toClient: "owner",
       destination: "/home/lab/request.json",
     });
+    const retryIds = new Set([
+      "owner-daemon-ready",
+      "member-daemon-ready",
+      "published-index-ready",
+    ]);
     for (const step of testcase.steps) {
       expect(step.assert.length).toBeGreaterThan(0);
       if ("run" in step) {
         expect(step.timeout).toBeGreaterThan(0);
         expect(step.timeout).toBeLessThanOrEqual(90_000);
-        expect(step.run).not.toMatch(/\bsleep\b|\|\|\s*true|docker|curl/);
+        expect(step.run).not.toMatch(
+          /\bsleep\b|\bfor\b|\bwhile\b|\|\|\s*true|docker|curl|node\s+-e|endpoint\.json|127\.0\.0\.1|fetch\(|published-status\.json/,
+        );
+        if (retryIds.has(step.id))
+          expect(step.retry).toEqual({ timeout: 60_000, interval: 1_000 });
         if (step.id === "approve") expect(step.run).not.toContain("--pivot");
         if (step.id === "publish") expect(step.run).toContain("--snapshot");
         if (step.id === "remote-search") {
           expect(step.client).toBe("member");
           expect(step.run).toContain("--schema");
-          expect(step.run).toContain('read("publication.json")');
         }
       }
     }

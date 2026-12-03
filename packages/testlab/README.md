@@ -248,11 +248,13 @@ resources**. `--trust` is explicit authorization, not a sandbox: shell runs
 inside the clients, while assertion ESM runs on the **host under your OS
 account** with filesystem, environment and network access. Review imports and
 code, too. Each assertion invocation gets a fresh worker, `actual` (`exitCode`,
-`stdout`, `stderr`) and `{step}`. Throw/reject or return `false` to fail; other
-returned values pass. No assertion-module state persists between invocations.
-Workers are terminated on completion, cancellation or deadline, including
-infinite loops. Their stdout/stderr cannot corrupt the CLI JSON stream. There is
-no AI service or natural-language interpretation in execution.
+`stdout`, `stderr`) and `{step, steps}` (where `steps` maps each completed prior
+step ID to its `{exitCode, stdout, stderr}` result). Throw/reject or return
+`false` to fail; other returned values pass. No assertion-module state persists
+between invocations. Workers are terminated on completion, cancellation or
+deadline, including infinite loops. Their stdout/stderr cannot corrupt the CLI
+JSON stream. There is no AI service or natural-language interpretation in
+execution.
 
 Each client gets one actual persistent POSIX `/bin/sh` process per case, via
 `docker exec -i`, without a TTY. Unexported variables, cwd, functions and shell
@@ -269,13 +271,16 @@ loss aborts the case. Random per-command binary delimiters preserve Unicode,
 missing trailing newlines, and marker-like output independently on both streams.
 
 Case bounds: `timeout` defaults to 30000 ms (1–3600000, per-run-step override);
-`maxOutput` defaults to 1048576 bytes combined stdout/stderr (1–16777216);
-`assertionTimeout` defaults to 2000 ms (1–30000, includes module import). There
-are at most 256 steps and 32 named assertions per step. Existing bounded Worker
-startup/readiness and copy limits still apply. Timeout, cancellation and closure
-kill the owned shell process group, including command descendants. On
-cancellation during startup, existing bounded startup finishes/rolls back before
-cleanup; no further scenario step starts.
+`retry` on a run step accepts `{timeout: 1..3600000, interval?: 50..60000}`
+(default `interval` 1000 ms) to repeat the command and assertions until all
+assertions pass or the deadline expires; `maxOutput` defaults to 1048576 bytes
+combined stdout/stderr (1–16777216); `assertionTimeout` defaults to 2000 ms
+(1–30000, includes module import). There are at most 256 steps and 32 named
+assertions per step. Existing bounded Worker startup/readiness and copy limits
+still apply. Timeout, cancellation and closure kill the owned shell process
+group, including command descendants. On cancellation during startup, existing
+bounded startup finishes/rolls back before cleanup; no further scenario step
+starts.
 
 For Request approval, an explicit `copy` step replaces `client`/`run`:
 

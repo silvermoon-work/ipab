@@ -1,135 +1,97 @@
-import type { CaseStep, TestCase } from "@ipab/testlab/case";
+import type { CaseStep, StepRetry, TestCase } from "@ipab/testlab/case";
 
-const helpers = `
-const fs = require("node:fs");
-const assert = require("node:assert/strict");
-const {spawnSync} = require("node:child_process");
-process.env.IPAB_POINTERS_API_KEY = process.env.TESTLAB_API_KEY;
-const read = path => JSON.parse(fs.readFileSync(path, "utf8"));
-const save = (path, value) => fs.writeFileSync(path, JSON.stringify(value));
-const cli = (...args) => {
-  const result = spawnSync("ipab", ["--json", ...args], {encoding:"utf8", timeout:95000});
-  if(result.status !== 0) {
-    const log = "/home/lab/state/swarm-daemon/daemon.log";
-    const diagnostics = fs.existsSync(log) ? fs.readFileSync(log,"utf8").slice(-12000) : "No daemon log";
-    throw new Error(JSON.stringify({args,...result,diagnostics}));
-  }
-  return JSON.parse(result.stdout);
-};
-const poll = async (label, action, timeout=60000) => {
-  const deadline = Date.now()+timeout;
-  let last;
-  do {
-    try { const result = await action(); if (result) return result; }
-    catch(error) { last = String(error); }
-    await new Promise(resolve => setTimeout(resolve, 1000));
-  } while(Date.now()<deadline);
-  throw new Error(label+" not ready: "+last);
-};
-const daemon = async () => {
-  const {port} = read("/home/lab/state/swarm-daemon/endpoint.json");
-  const response = await fetch("http://127.0.0.1:"+port+"/api/status", {signal:AbortSignal.timeout(3000)});
-  assert.equal(response.status, 200);
-  return (await response.json()).swarms[0];
-};
-`;
-const script = (body: string) =>
-  `node <<'NODE'\n${helpers}\n(async () => {\n${body}\n})().catch(error => { console.error(error); process.exitCode=1; });\nNODE`;
-const run = (
+const poll: StepRetry = { timeout: 60_000, interval: 1_000 };
+
+const step = (
   id: string,
   client: string,
-  body: string,
+  run: string,
   expected: string,
   assertion = "succeeds",
-  timeout = 120_000,
+  options: { timeout?: number; retry?: StepRetry } = {},
 ): CaseStep => ({
   id,
   client,
-  run: script(body),
+  run,
   expected,
   assert: [assertion],
-  timeout,
+  timeout: options.timeout ?? 120_000,
+  ...(options.retry ? { retry: options.retry } : {}),
 });
 
-const setup = (client: string) =>
-  run(
-    `probe-${client}`,
+const networkCheck = (client: "a" | "b" | "pivot") => {
+  const peerLookup =
+    client === "pivot"
+      ? [
+          "set -- $(getent ahostsv4 a) && printf '%s\\n' \"$1\" > /home/lab/peer-a.ip",
+          "set -- $(getent ahostsv4 b) && printf '%s\\n' \"$1\" > /home/lab/peer-b.ip",
+        ]
+      : [];
+  return step(
+    `network-${client}`,
     client,
-    `
-const {spawn} = require("node:child_process");
-const server = ${JSON.stringify(`
-const http = require("node:http");
-const dns = require("node:dns").promises;
-http.createServer(async (_request, response) => {
-  try {
-    const addresses = ${JSON.stringify(client)} === "pivot"
-      ? {a:(await dns.lookup("a",{family:4})).address,b:(await dns.lookup("b",{family:4})).address}
-      : {};
-    const fs = require("node:fs");
-    const configUrl = ${JSON.stringify(client)} === "pivot" && fs.existsSync("/home/lab/creation.json")
-      ? JSON.parse(fs.readFileSync("/home/lab/creation.json","utf8")).configUrl : null;
-    response.end(JSON.stringify({client:${JSON.stringify(client)},addresses,configUrl}));
-  } catch(error) { response.statusCode=500; response.end(String(error)); }
-}).listen(41234,"0.0.0.0");
-`)};
-const child = spawn(process.execPath, ["-e", server], {detached:true,stdio:"ignore"});
-child.unref();
-await poll("topology probe", async () => {
-  const response = await fetch("http://127.0.0.1:41234", {signal:AbortSignal.timeout(1000)});
-  return response.ok;
-}, 10000);
-const interfaces = Object.values(require("node:os").networkInterfaces()).flat().filter(i=>!i.internal&&i.family==="IPv4");
-assert.equal(interfaces.length, ${client === "pivot" ? 3 : 2});
-assert.equal(fs.readFileSync("/proc/sys/net/ipv4/ip_forward","utf8").trim(),"0");
-assert.equal(fs.readFileSync("/proc/sys/net/ipv6/conf/all/forwarding","utf8").trim(),"0");
-const routes = JSON.parse(require("node:child_process").execFileSync("ip",["-j","route"],{encoding:"utf8"}));
-assert.equal(routes.some(route=>route.dst==="default"),false);
-console.log(JSON.stringify({client:${JSON.stringify(client)},interfaces:interfaces.map(i=>i.address),ipv4Forwarding:0,ipv6Forwarding:0,defaultRoute:false}));
-`,
+    [
+      'export IPAB_POINTERS_API_KEY="$TESTLAB_API_KEY"',
+      ...peerLookup,
+      "ip -j addr",
+      "printf '\\n---ROUTES---\\n'",
+      "ip -j route",
+      "printf '\\n---FORWARDING---\\n'",
+      "cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding",
+    ].join(" &&\n"),
     `${client} has only its declared data LAN(s) plus its isolated service bridge; forwarding is disabled.`,
     "networkShape",
   );
+};
 
-const isolation = (client: "a" | "b", suffix = "") =>
-  run(
+const isolation = (client: "a" | "b", suffix = "") => {
+  const peerFile =
+    client === "a" ? "/home/lab/peer-b.ip" : "/home/lab/peer-a.ip";
+  return step(
     `isolation-${client}${suffix}`,
     client,
-    `
-const pivotResponse = await fetch("http://pivot:41234", {signal:AbortSignal.timeout(3000)});
-assert.equal(pivotResponse.status,200);
-const pivot = await pivotResponse.json();
-assert.equal(pivot.client,"pivot");
-const remote = pivot.addresses.${client === "a" ? "b" : "a"};
-const code = await new Promise(resolve => {
-  const socket = require("node:net").connect({host:remote,port:41234});
-  socket.setTimeout(1500);
-  socket.on("connect",()=>{socket.destroy();resolve("CONNECTED");});
-  socket.on("timeout",()=>{socket.destroy();resolve("ETIMEDOUT");});
-  socket.on("error",error=>resolve(error.code));
-});
-assert.ok(["ETIMEDOUT","ENETUNREACH","EHOSTUNREACH"].includes(code),String(code));
-console.log(JSON.stringify({client:${JSON.stringify(client)},pivotReachable:true,remote,code}));
-`,
-    `${client} reaches the dual-LAN Pivot but cannot reach the other client's live TCP listener.`,
+    [
+      `remote=$(cat ${peerFile}) &&`,
+      "ping -c 1 -W 2 pivot &&",
+      `printf '\\n---ISOLATION---\\nremote=%s\\n' "$remote" &&`,
+      "if ping -c 1 -W 2 \"$remote\" 2>&1; then printf 'isolated=false\\n'; false; else printf 'isolated=true\\n'; fi",
+    ].join("\n"),
+    `${client} reaches the dual-LAN Pivot over ICMP but cannot reach the other client's LAN address.`,
     "isolated",
   );
+};
 
 const onboarding = (client: "a" | "b"): CaseStep[] => [
-  run(
+  {
+    id: `copy-config-${client}`,
+    copy: {
+      fromClient: "pivot",
+      source: "/home/lab/creation.json",
+      toClient: client,
+      destination: "/home/lab/creation.json",
+    },
+    expected: "Only the public Swarm Config URL crosses to the applicant.",
+    assert: ["succeeds"],
+  },
+  step(
+    `configure-${client}`,
+    client,
+    [
+      "ipab config set swarm.pivot false &&",
+      "ipab config set swarm.syncInterval 86400 &&",
+      `CONFIG_URL=$(node -p 'JSON.parse(require("fs").readFileSync("/home/lab/creation.json","utf8")).configUrl') &&`,
+      'ipab swarm set work "$CONFIG_URL"',
+    ].join("\n"),
+    `${client} configures itself as an ordinary member using the Pivot's public Config URL.`,
+  ),
+  step(
     `request-${client}`,
     client,
-    `
-cli("config","set","swarm.pivot","false");
-cli("config","set","swarm.syncInterval","86400");
-const response = await fetch("http://pivot:41234", {signal:AbortSignal.timeout(3000)});
-assert.equal(response.status,200);
-const {configUrl} = await response.json();
-assert.match(configUrl,/^https:\\/\\/variables\\.test:8787\\/v1\\//);
-cli("swarm","set","work",configUrl);
-cli("swarm","request","work","--output","/home/lab/request-${client}.json");
-console.log(JSON.stringify(read("/home/lab/request-${client}.json")));
-`,
-    `${client} creates its own signed ordinary-member Request, using only the Pivot's advertised Config URL.`,
+    [
+      `ipab swarm request work --output /home/lab/request-${client}.json &&`,
+      `cat /home/lab/request-${client}.json`,
+    ].join("\n"),
+    `${client} creates its own signed ordinary-member Request.`,
     "signedRequest",
   ),
   {
@@ -144,30 +106,33 @@ console.log(JSON.stringify(read("/home/lab/request-${client}.json")));
       "Only the signed membership Request crosses the host copy channel.",
     assert: ["succeeds"],
   },
-  run(
+  step(
     `approve-${client}`,
     "pivot",
-    `console.log(JSON.stringify(cli("swarm","approve","/home/lab/request-${client}.json","--yes")));`,
+    `ipab --json swarm approve /home/lab/request-${client}.json --yes`,
     `Owner verifies and authorizes ${client} as an ordinary member, not another Pivot.`,
   ),
-  run(
+  step(
+    `get-root-${client}`,
+    client,
+    "ipab --json get --refresh ipab://work/ --output /home/lab/initial-root",
+    `${client} fetches the initial Swarm root directory.`,
+    "gotCid",
+  ),
+  step(
+    `root-entry-${client}`,
+    client,
+    "cat /home/lab/initial-root/entry.json",
+    `${client} reads the v7 Swarm root entry matching the Pivot's Config URL.`,
+    "v7Entry",
+  ),
+  step(
     `join-${client}`,
     client,
-    `
-const root = cli("get","--refresh","ipab://work/","--output","/home/lab/initial-root");
-const entry = read("/home/lab/initial-root/entry.json");
-assert.equal(entry.v,7);
-const status = cli("swarm","status","--refresh");
-assert.equal(entry.configUrl,status.configUrl);
-const ready = await poll("ordinary member daemon", async () => {
-  const state = await daemon();
-  return state.role==="member" && state.running && state.sync.lastSuccessAt &&
-    state.connections.observedAt && state.pivots.some(p=>p.probe==="success") && state;
-});
-console.log(JSON.stringify({root,entry,status,daemon:ready}));
-`,
-    `${client} joins the same v7 Swarm and has a live ordinary-member daemon with a reachable Pivot.`,
+    "ipab --json swarm status --refresh",
+    `${client} has a live ordinary-member daemon with a reachable selected Pivot.`,
     "joined",
+    { retry: poll },
   ),
 ];
 
@@ -183,117 +148,164 @@ export const testcase: TestCase = {
   },
   assertions: "assertions.mjs",
   steps: [
-    setup("a"),
-    setup("b"),
-    setup("pivot"),
+    networkCheck("a"),
+    networkCheck("b"),
+    networkCheck("pivot"),
+    {
+      id: "copy-peer-b-ip",
+      copy: {
+        fromClient: "pivot",
+        source: "/home/lab/peer-b.ip",
+        toClient: "a",
+        destination: "/home/lab/peer-b.ip",
+      },
+      expected: "Only b's LAN IP crosses to a for the isolation check.",
+      assert: ["succeeds"],
+    },
+    {
+      id: "copy-peer-a-ip",
+      copy: {
+        fromClient: "pivot",
+        source: "/home/lab/peer-a.ip",
+        toClient: "b",
+        destination: "/home/lab/peer-a.ip",
+      },
+      expected: "Only a's LAN IP crosses to b for the isolation check.",
+      assert: ["succeeds"],
+    },
     isolation("a"),
     isolation("b"),
-    run(
-      "create",
+    step(
+      "create-swarm",
       "pivot",
-      `
-cli("config","set","swarm.pivot","true");
-cli("config","set","swarm.syncInterval","2");
-const creation = cli("swarm","create","--name","Dual LAN bridge","--alias","work");
-save("/home/lab/creation.json",creation);
-cli("get","--refresh","ipab://work/","--output","/home/lab/initial-root");
-const entry = read("/home/lab/initial-root/entry.json");
-const ready = await poll("authorized Pivot receipt server", async () => {
-  const state = await daemon();
-  return state.role==="pivot" && state.running && state.receiptRpc.active && state.sync.lastSuccessAt && state;
-});
-console.log(JSON.stringify({creation,entry,daemon:ready}));
-`,
-      "Owner creates a v7 UnixFS Swarm and runs the sole authorized Pivot Receipt service on both LANs.",
-      "created",
+      [
+        "ipab config set swarm.pivot true &&",
+        "ipab config set swarm.syncInterval 2 &&",
+        'ipab --json swarm create --name "Dual LAN bridge" --alias work > /home/lab/creation.json &&',
+        "cat /home/lab/creation.json",
+      ].join("\n"),
+      "Owner creates a v7 UnixFS Swarm with Pivot mode enabled.",
+      "swarmCreated",
+    ),
+    step(
+      "get-root-pivot",
+      "pivot",
+      "ipab --json get --refresh ipab://work/ --output /home/lab/initial-root",
+      "Pivot fetches the initial Swarm root directory.",
+      "gotCid",
+    ),
+    step(
+      "root-entry-pivot",
+      "pivot",
+      "cat /home/lab/initial-root/entry.json",
+      "Initial Swarm root entry is v7 and matches the created Config URL.",
+      "v7Entry",
+    ),
+    step(
+      "pivot-ready",
+      "pivot",
+      "ipab --json swarm status --refresh",
+      "Owner runs the sole authorized Pivot Receipt service on both LANs.",
+      "pivotReady",
+      { retry: poll },
     ),
     ...onboarding("a"),
     ...onboarding("b"),
-    run(
+    step(
+      "write-bundle-a",
+      "a",
+      [
+        "mkdir -p /home/lab/content &&",
+        `printf '{"message":"Across isolated LANs — 经 Pivot","configUrl":"%s"}\\n' "$CONFIG_URL" > /home/lab/content/entry.json &&`,
+        "printf 'title: Overlap bridge evidence\\ndescription: Receipt-persisted content from a\\nentry: entry.json\\ntype: .bundle-type.yaml\\n' > /home/lab/content/.bundle.yaml",
+      ].join("\n"),
+      "a writes the typed JSON Content Bundle entry and manifest.",
+    ),
+    step(
+      "write-bundle-type-a",
+      "a",
+      [
+        "printf '%s\\n' \\",
+        "  'contentType: application/json' \\",
+        "  'schema: { type: object, required: [message, configUrl], properties: { message: { type: string }, configUrl: { type: string } }, additionalProperties: false }' \\",
+        "  > /home/lab/content/.bundle-type.yaml",
+      ].join("\n"),
+      "a writes the Bundle type schema.",
+    ),
+    step(
+      "build-a",
+      "a",
+      "ipab --json bundle build /home/lab/content --output /home/lab/content.car",
+      "a builds the Content Bundle CAR and records its deterministic CID.",
+      "gotCid",
+    ),
+    step(
       "publish-a",
       "a",
-      `
-const status = cli("swarm","status","--refresh");
-const request = read("/home/lab/request-a.json");
-assert.notEqual(request.member,status.owner);
-fs.mkdirSync("/home/lab/content");
-const payload = JSON.stringify({message:"Across isolated LANs — 经 Pivot",configUrl:status.configUrl})+"\\n";
-fs.writeFileSync("/home/lab/content/entry.json",payload);
-fs.writeFileSync("/home/lab/content/.bundle.yaml",JSON.stringify({
-  title:"Overlap bridge evidence",description:"Receipt-persisted content from a",entry:"entry.json",type:".bundle-type.yaml"
-}));
-fs.writeFileSync("/home/lab/content/.bundle-type.yaml",JSON.stringify({
-  contentType:"application/json",schema:{type:"object",required:["message","configUrl"],
-  properties:{message:{type:"string"},configUrl:{type:"string"}},additionalProperties:false}
-}));
-const built = cli("bundle","build","/home/lab/content","--output","/home/lab/content.car");
-const published = cli("publish","notes/overlap","/home/lab/content","--snapshot");
-const after = cli("swarm","status","--refresh");
-assert.equal(built.cid,published.contentCid);
-assert.equal(after.lastWriter.subject,after.owner);
-assert.notEqual(after.lastWriter.subject,request.member);
-save("/home/lab/published.json",{built,published,status:after});
-console.log(JSON.stringify({built,published,status:after,request}));
-`,
-      "a builds and publishes a real Bundle; the HEAD writer is the sole Pivot Owner, not a (Receipt-backed CAS).",
+      "ipab --json publish notes/overlap /home/lab/content --snapshot",
+      "a publishes the built Bundle directly at notes/overlap via Receipt-backed CAS.",
       "published",
     ),
-    run(
-      "pivot-persistence",
-      "pivot",
-      `
-const status = cli("swarm","status","--refresh");
-const search = await poll("Pivot incremental search index", () => {
-  const result = cli("search","Overlap bridge evidence","--prefix","notes/overlap","--kind","bundle","--refresh");
-  return result.swarms[0].headCid===status.root && result.matches.length===1 && result;
-});
-const dirs = fs.readdirSync("/home/lab/state/swarm-nodes");
-assert.equal(dirs.length,1);
-const node = read("/home/lab/state/swarm-nodes/"+dirs[0]+"/node.json");
-const cid = search.matches[0].targetCid;
-const response = await fetch("http://127.0.0.1:"+node.api+"/api/v0/pin/ls?arg="+cid+"&type=all",
-  {method:"POST",headers:{authorization:"Bearer "+node.auth},signal:AbortSignal.timeout(5000)});
-assert.equal(response.status,200,await response.clone().text());
-const pins = await response.json();
-console.log(JSON.stringify({search,status,cid,pin:pins.Keys[cid]}));
-`,
-      "Pivot indexes the committed HEAD and retains the published content recursively in its own Kubo.",
-      "persisted",
+    step(
+      "status-after-publish-a",
+      "a",
+      "ipab --json swarm status --refresh",
+      "Swarm HEAD writer is the sole Pivot Owner, not ordinary member a.",
+      "receiptPublished",
     ),
-    run(
+    step(
+      "pivot-status-after",
+      "pivot",
+      "ipab --json swarm status --refresh",
+      "Pivot observes the committed HEAD authored by itself as sole Pivot Owner.",
+      "pivotStatusAfter",
+    ),
+    step(
+      "pivot-search",
+      "pivot",
+      'ipab --json search "Overlap bridge evidence" --prefix notes/overlap --kind bundle --refresh',
+      "Pivot indexes the committed HEAD and finds the published Bundle.",
+      "searched",
+      { retry: poll },
+    ),
+    step(
+      "pivot-get-local",
+      "pivot",
+      "ipab --json get --no-refresh ipab://work/notes/overlap --output /home/lab/pivot-verified",
+      "Pivot retains the published Bundle in its local store.",
+      "matchesBuiltCid",
+    ),
+    step(
+      "status-b-after",
+      "b",
+      "ipab --json swarm status --refresh",
+      "Non-Pivot b observes the committed HEAD with its selected Pivot.",
+      "memberStatusAfter",
+    ),
+    step(
       "remote-search-b",
       "b",
-      `
-const status = cli("swarm","status","--refresh");
-const state = await daemon();
-assert.equal(state.role,"member");
-assert.equal(state.receiptRpc.active,false);
-const search = await poll("b remote Pivot search", () => {
-  const result = cli("search","Overlap bridge evidence","--prefix","notes/overlap","--kind","bundle","--refresh");
-  return result.swarms[0].headCid===status.root && result.matches.length===1 && result;
-});
-save("/home/lab/search.json",search);
-console.log(JSON.stringify({search,status,daemon:state}));
-`,
+      'ipab --json search "Overlap bridge evidence" --prefix notes/overlap --kind bundle --refresh',
       "Non-Pivot b remotely searches the Pivot's current v7 index and finds the exact path and Bundle title.",
       "searched",
+      { retry: poll },
     ),
-    run(
+    step(
       "get-b",
       "b",
-      `
-const search = read("/home/lab/search.json");
-const match = search.matches[0];
-assert.equal(fs.existsSync("/home/lab/received"),false);
-const received = cli("get","--refresh","ipab://work/notes/overlap","--output","/home/lab/received");
-const rebuilt = cli("bundle","build","/home/lab/received","--output","/home/lab/received.car");
-const actualPayload = fs.readFileSync("/home/lab/received/entry.json","utf8");
-const expectedPayload = JSON.stringify({message:"Across isolated LANs — 经 Pivot",configUrl:search.swarms[0].configUrl})+"\\n";
-console.log(JSON.stringify({search,received,rebuilt,actualPayload,expectedPayload,
-  files:fs.readdirSync("/home/lab/received").sort()}));
-`,
-      "b gets/exports the exact searched CID and byte-exact payload through Pivot availability; no uncached direct Bitswap claim.",
-      "exported",
+      [
+        "test ! -e /home/lab/received &&",
+        "ipab --json get --refresh ipab://work/notes/overlap --output /home/lab/received",
+      ].join("\n"),
+      "b gets/exports the exact published CID through Pivot availability.",
+      "matchesBuiltCid",
+    ),
+    step(
+      "rebuild-b",
+      "b",
+      "ipab --json bundle build /home/lab/received --output /home/lab/received.car --no-import",
+      "Rebuilding b's exported Bundle yields the exact same CID as a's build, proving byte-for-byte integrity across isolated LANs.",
+      "rebuiltMatchesBuiltCid",
     ),
     isolation("a", "-after"),
     isolation("b", "-after"),

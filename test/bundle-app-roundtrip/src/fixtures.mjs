@@ -1,10 +1,3 @@
-import { appSchema } from "@ipab/cli/devtools";
-import {
-  encodeBundleCar,
-  encodeSchemaCar,
-  memoryTree,
-} from "@ipab/bundle-builder";
-
 export const contentType = {
   contentType: "application/json",
   schema: {
@@ -25,8 +18,20 @@ export const manifest = {
   entry: "input.json",
   type: ".bundle-type.yaml",
 };
-export const appSource = `
-const assert = require("node:assert/strict");
+export const appManifest = {
+  title: "Roundtrip Node calculator",
+  entry: "app.json",
+  type: ".bundle-type.yaml",
+};
+export const appMetadata = {
+  name: "Roundtrip Node calculator",
+  version: "1.0.0",
+  description:
+    "Reads exact Bundle bytes over IPC, calculates and submits a Bundle result without browser APIs.",
+  entry: "resources/app.cjs",
+  supportedSchemas: "resources/supported-schemas.car",
+};
+export const appSource = `const assert = require("node:assert/strict");
 (async()=>{
   const argv=process.argv.slice(2);
   const business=argv.filter(x=>x!=="--no-open");
@@ -43,64 +48,4 @@ const assert = require("node:assert/strict");
   const outputCid=await ipab.deriveBundle(inputCid,{"input.json":Buffer.from(JSON.stringify(input)+"\\n")});
   await ipab.submitBundleResult(outputCid);
   console.log(JSON.stringify({...result,outputCid}));
-})().catch(error=>{console.error(error);process.exitCode=9;});
-`;
-const json = (/** @type {unknown} */ value) => JSON.stringify(value) + "\n";
-
-/** @param {Record<string, string | Uint8Array>} files */
-export async function bundle(files) {
-  const car = await encodeBundleCar(
-    memoryTree(
-      new Map(
-        Object.entries(files).map(([path, value]) => [
-          path,
-          typeof value === "string" ? Buffer.from(value) : value,
-        ]),
-      ),
-    ),
-  );
-  try {
-    return {
-      cid: car.cid.toString(),
-      base64: Buffer.from(
-        await new Response(car.stream).arrayBuffer(),
-      ).toString("base64"),
-    };
-  } finally {
-    await car.close();
-  }
-}
-
-export async function fixtures() {
-  const schema = await encodeSchemaCar(contentType);
-  let supported;
-  try {
-    supported = new Uint8Array(await new Response(schema.stream).arrayBuffer());
-  } finally {
-    await schema.close();
-  }
-  const content = await bundle({
-    ".bundle.yaml": json(manifest),
-    ".bundle-type.yaml": json(contentType),
-    "input.json": payload,
-  });
-  const app = await bundle({
-    ".bundle.yaml": json({
-      title: "Roundtrip Node calculator",
-      entry: "app.json",
-      type: ".bundle-type.yaml",
-    }),
-    ".bundle-type.yaml": json(appSchema),
-    "app.json": json({
-      name: "Roundtrip Node calculator",
-      version: "1.0.0",
-      description:
-        "Reads exact Bundle bytes over IPC, calculates and submits a Bundle result without browser APIs.",
-      entry: "resources/app.cjs",
-      supportedSchemas: "resources/supported-schemas.car",
-    }),
-    "resources/app.cjs": appSource,
-    "resources/supported-schemas.car": supported,
-  });
-  return { app, content, schemaCid: schema.cid.toString() };
-}
+})().catch(error=>{console.error(error);process.exitCode=9;});`;

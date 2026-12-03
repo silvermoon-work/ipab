@@ -64,6 +64,17 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
     expect((await loadCase("examples/shell-case")).testcase.steps).toHaveLength(
       6,
     );
+    const withRetry = value();
+    withRetry.steps = [
+      { ...withRetry.steps[0]!, retry: { timeout: 5000 } },
+      {
+        ...withRetry.steps[0]!,
+        id: "second",
+        retry: { timeout: 10_000, interval: 250 },
+      },
+    ];
+    await bundle(withRetry);
+    expect((await loadCase(dir)).testcase).toEqual(withRetry);
   });
   test.each([
     ["unknown field", (v: TestCase) => ({ ...v, surprise: true })],
@@ -143,6 +154,47 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
               fromClient: "a",
               toClient: "b",
               source: "/home/lab/../a",
+              destination: "/home/lab/b",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "retry missing timeout",
+      (v: TestCase) => ({
+        ...v,
+        steps: [{ ...v.steps[0], retry: { interval: 200 } }],
+      }),
+    ],
+    [
+      "retry negative interval",
+      (v: TestCase) => ({
+        ...v,
+        steps: [{ ...v.steps[0], retry: { timeout: 1000, interval: -1 } }],
+      }),
+    ],
+    [
+      "retry unknown field",
+      (v: TestCase) => ({
+        ...v,
+        steps: [{ ...v.steps[0], retry: { timeout: 1000, extra: true } }],
+      }),
+    ],
+    [
+      "retry on copy step",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            retry: { timeout: 1000 },
+            copy: {
+              fromClient: "a",
+              toClient: "b",
+              source: "/home/lab/a",
               destination: "/home/lab/b",
             },
           },
@@ -373,5 +425,168 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
       ["run", dir, "--state", "x"],
     ])
       expect(await runCli(argv, io)).toBe(1);
+  });
+  test("passes completed prior steps in assertion context", async () => {
+    const v = value();
+    v.steps.push(
+      {
+        id: "copy",
+        expected: "handoff",
+        assert: ["matches"],
+        copy: {
+          fromClient: "a",
+          source: "/home/lab/a",
+          toClient: "b",
+          destination: "/home/lab/b",
+        },
+      },
+      { ...v.steps[0]!, id: "second", client: "b", run: "echo two" },
+    );
+    await bundle(v);
+    const f = lab();
+    f.run
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "one", stderr: "" })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "two", stderr: "" });
+    const seen: Record<string, unknown>[] = [];
+    vi.mocked(assertionWorker).mockImplementation((...args) => {
+      if (args[5]) seen.push(structuredClone(args[6] ?? {}));
+      return Promise.resolve(undefined);
+    });
+    const report = await runCase(dir, { trust: true });
+    expect(report.status).toBe("passed");
+    expect(seen).toEqual([
+      {},
+      { first: { exitCode: 0, stdout: "one", stderr: "" } },
+      {
+        first: { exitCode: 0, stdout: "one", stderr: "" },
+        copy: { exitCode: 0, stdout: "", stderr: "" },
+      },
+    ]);
+  });
+  test("retries a run step until assertions pass and preserves last attempt on expiry", async () => {
+    const v = value();
+    v.steps = [
+      {
+        id: "poll",
+        client: "a",
+        run: "check",
+        retry: { timeout: 2000, interval: 50 },
+        expected: "Eventual consistency",
+        assert: ["matches"],
+      },
+      {
+        id: "after",
+        client: "a",
+        run: "done",
+        expected: "Uses passed retry output",
+        assert: ["matches"],
+      },
+    ];
+    await bundle(v);
+    const f = lab();
+    f.run
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "pending", stderr: "" })
+      .mockRejectedValueOnce(new Error("transient error"))
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "ready", stderr: "" })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "final", stderr: "" });
+    const seen: Record<string, unknown>[] = [];
+    vi.mocked(assertionWorker)
+      .mockResolvedValueOnce(undefined) // preflight
+      .mockResolvedValueOnce("not ready yet") // poll attempt 1
+      .mockImplementationOnce((...args) => {
+        seen.push(structuredClone(args[6] ?? {}));
+        return Promise.resolve(undefined);
+      }) // poll attempt 3
+      .mockImplementationOnce((...args) => {
+        seen.push(structuredClone(args[6] ?? {}));
+        return Promise.resolve(undefined);
+      }); // after
+    const passed = await runCase(dir, { trust: true });
+    expect(passed.status).toBe("passed");
+    expect(passed.steps[0]).toMatchObject({
+      status: "passed",
+      actual: { exitCode: 0, stdout: "ready", stderr: "" },
+      assertions: [{ name: "matches", status: "passed" }],
+    });
+    expect(passed.steps[0]?.error).toBeUndefined();
+    expect(seen).toEqual([
+      {},
+      { poll: { exitCode: 0, stdout: "ready", stderr: "" } },
+    ]);
+
+    // Expiry retains the last attempt's actual and assertions.
+    v.steps = [
+      {
+        id: "expire",
+        client: "a",
+        run: "check",
+        retry: { timeout: 80, interval: 50 },
+        expected: "Times out",
+        assert: ["matches"],
+      },
+    ];
+    await bundle(v);
+    let attempt = 0;
+    f.run.mockReset().mockImplementation(() => {
+      attempt += 1;
+      return Promise.resolve({
+        exitCode: 0,
+        stdout: `attempt-${attempt}`,
+        stderr: "",
+      });
+    });
+    vi.mocked(assertionWorker)
+      .mockReset()
+      .mockResolvedValueOnce(undefined)
+      .mockImplementation(() => Promise.resolve(`still-failing-${attempt}`));
+    const expired = await runCase(dir, { trust: true });
+    expect(expired.status).toBe("failed");
+    expect(attempt).toBeGreaterThanOrEqual(2);
+    expect(expired.steps[0]).toMatchObject({
+      status: "failed",
+      actual: { exitCode: 0, stdout: `attempt-${attempt}`, stderr: "" },
+      assertions: [
+        {
+          name: "matches",
+          status: "failed",
+          error: `still-failing-${attempt}`,
+        },
+      ],
+    });
+
+    // Aborting during retry sleep stops retrying immediately.
+    v.steps = [
+      {
+        id: "abort-retry",
+        client: "a",
+        run: "check",
+        retry: { timeout: 5000, interval: 5000 },
+        expected: "Aborted during sleep",
+        assert: ["matches"],
+      },
+    ];
+    await bundle(v);
+    const controller = new AbortController();
+    f.run.mockReset().mockResolvedValue({
+      exitCode: 0,
+      stdout: "first",
+      stderr: "",
+    });
+    vi.mocked(assertionWorker)
+      .mockReset()
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => {
+        setTimeout(() => {
+          controller.abort(new Error("stop retry"));
+        }, 20);
+        return Promise.resolve("not yet");
+      });
+    const aborted = await runCase(dir, {
+      trust: true,
+      signal: controller.signal,
+    });
+    expect(aborted.status).toBe("failed");
+    expect(aborted.steps[0]?.error).toBe("stop retry");
+    expect(f.run).toHaveBeenCalledTimes(1);
   });
 });

@@ -6,30 +6,40 @@ Private `@ipab/test-publish-cas-conflict`, actually rendered from Template CAR
 
 ## Implemented
 
-LAN topology is `pivot`, `a`, `b`. Ordinary applicants use signed Request copy
-and explicit Owner approval, not a join shortcut. Two independent processes wait
-on one public future start barrier and publish distinct snapshot payloads to the
-same absent Name. Acceptance requires overlapping command intervals, exactly one
-success, one exit-3 `Edit conflict for notes/race` error, and the exact winner
-CID and bytes. Sequential blind writes cannot satisfy these assertions.
+LAN topology is `pivot`, `a`, `b`. Every shell step is 1–5 lines of direct
+`ipab` CLI and standard shell commands (`ipab config set`,
+`ipab --json swarm create/set/request/approve/status`,
+`ipab --json bundle build`, `ipab --json publish`, `ipab --json get`,
+`ipab --json unpin`, `ipab --json store gc`); all output parsing and cross-step
+verification live in `src/assertions.mjs` using `context.steps`.
 
-A subsequent `--expect EXACT_OLD_TARGET` replacement creates an Artifact target.
-The other member's stale expectation must fail with exit 3 /
-`Edit conflict for notes/race` and preserve the exact replacement HEAD, target,
-payload and bytes. Snapshot `publish.cid` is a payload target, never a HEAD CID;
-HEAD is queried separately.
+Ordinary applicants use signed Request copy and explicit Owner approval, not a
+join shortcut. Pivot readiness (`pivot-ready`) and race completion (`collect-a`,
+`collect-b`) use runner `retry` (`{ timeout, interval }`) instead of shell
+polling loops. Two independent background shell processes wait on one shared
+future start barrier (`/home/lab/gate.txt`) and publish distinct snapshot
+payloads to the same absent Name. `verify-conflict` reads prior race, HEAD, and
+get step outputs from `context.steps` (no `===` delimiter concatenation) and
+requires overlapping command intervals, exactly one success, one exit-3
+`Edit conflict for notes/race` error, and the exact winner CID and bytes.
+Sequential blind writes cannot satisfy these assertions.
+
+A subsequent `--expect EXACT_OLD_TARGET` replacement (`exact-old-cas`) creates
+an Artifact target and `replacement-head` records the new HEAD. The other
+member's stale expectation (`stale-cas-reject`) must fail directly with exit 3 /
+`Edit conflict for notes/race`, and `stale-cas-preserved` verifies via
+`context.steps` that the exact replacement HEAD, Artifact target, payload CID
+and bytes remain intact. Snapshot `publish.cid` is a payload target, never a
+HEAD CID; HEAD is queried separately.
 
 Before applicants exist, the Pivot publishes a separate **ordinary**,
-non-snapshot payload. The scenario explicitly unpins it and calls CLI Store GC
-plus the owned Kubo's authenticated public pin/GC APIs. It requires local
-`refs/local` absence and a failing exact-CID CLI fetch with an explicitly
-unavailable loopback upstream (never a public gateway) before proceeding. No
-hidden database edits, fake missing CID, host HOME, remote service, or Docker
-network changes are involved. The unrelated Name's Artifact still exists, but
-its historical payload is unavailable. Successful later race/CAS publication
-therefore tests history decoupling rather than merely assuming it. If production
-retention prevents that public eviction, the step fails and reports that
-blocker; it does not pretend history was offline or weaken the assertion.
+non-snapshot payload. `history-unpin` runs `ipab unpin` and `ipab store gc`,
+then `history-evict` calls the owned Kubo's authenticated pin/GC APIs and
+outputs `refs/local` for assertion verification against `history-content`.
+`history-probe` then runs a failing exact-CID
+`ipab --store-gateway http://127.0.0.1:1 get` (never a public gateway) before
+proceeding. The unrelated Name's Artifact still exists, but its historical
+payload is unavailable, so later race/CAS publications prove history decoupling.
 
 ## Validation and acceptance
 

@@ -1,166 +1,28 @@
-import type { RunStep, TestCase } from "@ipab/testlab/case";
-import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
-import { encodeSchema } from "@ipab/bundle";
-import { readFile } from "node:fs/promises";
+import type { RunStep, StepRetry, TestCase } from "@ipab/testlab/case";
 
-const type = { contentType: "application/json", schema: { type: "object" } };
-const bytes = (value: unknown) =>
-  new TextEncoder().encode(JSON.stringify(value));
-const files = new Map([
-  [
-    ".bundle.yaml",
-    bytes({
-      title: "Design Overview",
-      description: "Architecture needle",
-      type: ".bundle-type.yaml",
-      entry: "entry.json",
-    }),
-  ],
-  [".bundle-type.yaml", bytes(type)],
-  ["entry.json", bytes({ revision: 1 })],
-  ["notes.txt", new TextEncoder().encode("design note\n")],
-  [
-    "sub/spec/.bundle.yaml",
-    bytes({
-      title: "Nested Specification",
-      description: "Nested needle",
-      type: ".bundle-type.yaml",
-      entry: "entry.json",
-    }),
-  ],
-  ["sub/spec/.bundle-type.yaml", bytes(type)],
-  ["sub/spec/entry.json", bytes({ nested: true })],
-]);
-const encoded = await encodeBundleCar(memoryTree(files));
-let car: string;
-try {
-  car = Buffer.from(await new Response(encoded.stream).arrayBuffer()).toString(
-    "base64",
-  );
-} finally {
-  await encoded.close();
-}
-export const fixtureCid = encoded.cid.toString();
-export const schemaCid = (await encodeSchema(type)).cid.toString();
-
-// Reuse the standard Template type verbatim, not a lookalike schema.
-const templateType = await readFile(
-  new URL("../../../templates/check/.bundle-type.yaml", import.meta.url),
-  "utf8",
-).catch(async () =>
-  readFile(
-    new URL("../../../../templates/check/.bundle-type.yaml", import.meta.url),
-    "utf8",
-  ),
-);
-const template = await encodeBundleCar(
-  memoryTree(
-    new Map([
-      [
-        ".bundle.yaml",
-        bytes({
-          title: "Prunable Template",
-          type: ".bundle-type.yaml",
-          entry: "template.yaml",
-        }),
-      ],
-      [".bundle-type.yaml", new TextEncoder().encode(templateType)],
-      [
-        "template.yaml",
-        bytes({
-          version: 1,
-          root: "project",
-          render: { suffix: ".liquid" },
-          parameters: {
-            name: { type: "string", required: true },
-            description: { type: "string", default: "" },
-          },
-        }),
-      ],
-      ["project/README.md.liquid", new TextEncoder().encode("{{ name }}")],
-    ]),
-  ),
-);
-let templateCar: string;
-try {
-  templateCar = Buffer.from(
-    await new Response(template.stream).arrayBuffer(),
-  ).toString("base64");
-} finally {
-  await template.close();
-}
-
-const harness = `
-const fs = require("node:fs");
-const assert = require("node:assert/strict");
-const {spawnSync} = require("node:child_process");
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-function stage(value) { console.error("[pivot-search] "+value); }
-function command(args, ok=true) {
-  stage(JSON.stringify(args));
-  const r = spawnSync("ipab", ["--json", ...args], {
-    encoding:"utf8", timeout:90000,
-    env:{...process.env,IPAB_POINTERS_API_KEY:process.env.TESTLAB_API_KEY}
-  });
-  if (r.error) throw r.error;
-  if (ok) assert.equal(r.status, 0, r.stderr);
-  return {exitCode:r.status, stdout:r.stdout, stderr:r.stderr};
-}
-const ipab = (...args) => JSON.parse(command(args).stdout);
-const save = (name, value) => fs.writeFileSync("/home/lab/"+name+".json", JSON.stringify(value));
-const load = name => JSON.parse(fs.readFileSync("/home/lab/"+name+".json", "utf8"));
-async function poll(check) {
-  const deadline = Date.now()+90000;
-  let last;
-  do {
-    try { return await check(); } catch (e) { last=e; }
-    await pause(500);
-  } while (Date.now()<deadline);
-  throw last;
-}
-const search = (...args) => ipab("search", ...args, "--refresh");
-async function indexed(q, expectedHead, ...args) {
-  return poll(() => {
-    const result = search(q, ...args);
-    assert.equal(result.swarms.length, 1);
-    assert.equal(result.swarms[0].headCid, expectedHead);
-    assert.equal(result.swarms[0].root, expectedHead);
-    return result;
-  });
-}
-function emit(value) { process.stdout.write(JSON.stringify(value)); }
-async function failure(error) {
-  console.error(error);
-  try {
-    const endpoint=JSON.parse(fs.readFileSync("/home/lab/state/swarm-daemon/endpoint.json","utf8"));
-    const status=await (await fetch("http://127.0.0.1:"+endpoint.port+"/api/status",{
-      signal:AbortSignal.timeout(3000)
-    })).json();
-    console.error(JSON.stringify({daemon:status.swarms.map(s=>({
-      role:s.role,running:s.running,error:s.error,receiptRpc:s.receiptRpc,
-      sync:s.sync,connections:s.connections
-    }))}));
-  } catch (diagnostic) { console.error("Daemon diagnostics unavailable: "+diagnostic.message); }
-  process.exitCode=1;
-}
-`;
-
-function step(
+function runStep(
   id: string,
   client: string,
-  code: string,
+  run: string,
   assertion: string,
   expected: string,
+  options: { timeout?: number; retry?: StepRetry } = {},
 ): RunStep {
   return {
     id,
     client,
-    run: `node <<'IPAB_SEARCH_NODE'\n${harness}\n(async()=>{\n${code}\n})().catch(failure);\nIPAB_SEARCH_NODE`,
-    timeout: 180_000,
+    run,
+    timeout: options.timeout ?? 90_000,
+    ...(options.retry ? { retry: options.retry } : {}),
     expected,
     assert: [assertion],
   };
 }
+
+const poll: { timeout: number; retry: StepRetry } = {
+  timeout: 30_000,
+  retry: { timeout: 60_000, interval: 1_000 },
+};
 
 export const testcase: TestCase = {
   version: 1,
@@ -171,15 +33,25 @@ export const testcase: TestCase = {
   },
   assertions: "assertions.mjs",
   steps: [
-    step(
+    runStep(
+      "configure-pivot",
+      "pivot",
+      [
+        'export IPAB_POINTERS_API_KEY="$TESTLAB_API_KEY"',
+        "ipab --json config set swarm.pivot true &&",
+        "ipab --json config set swarm.syncInterval 2",
+      ].join("\n"),
+      "pivotConfigured",
+      "Owner Pivot configures its Pivot role and two-second incremental sync interval.",
+      { timeout: 30_000 },
+    ),
+    runStep(
       "create",
       "pivot",
-      `
-ipab("config","set","swarm.pivot","true");
-ipab("config","set","swarm.syncInterval","2");
-const created = ipab("swarm","create","--name","Search incremental","--alias","work");
-save("creation", created);
-emit(created);`,
+      [
+        'ipab --json swarm create --name "Search incremental" --alias work > /home/lab/creation.json &&',
+        "cat /home/lab/creation.json",
+      ].join("\n"),
       "created",
       "Owner Pivot creates a fresh v7 UnixFS Swarm.",
     ),
@@ -194,17 +66,39 @@ emit(created);`,
       expected: "Only the public configuration URL crosses the LAN.",
       assert: ["succeeds"],
     },
-    step(
+    runStep(
+      "configure-member",
+      "member",
+      [
+        'export IPAB_POINTERS_API_KEY="$TESTLAB_API_KEY"',
+        "ipab --json config set swarm.pivot false &&",
+        "ipab --json config set swarm.syncInterval 86400",
+      ].join("\n"),
+      "memberConfigured",
+      "Ordinary member stays non-Pivot with a daily background sync interval.",
+      { timeout: 30_000 },
+    ),
+    runStep(
+      "register-swarm",
+      "member",
+      [
+        `CONFIG_URL=$(node -p 'JSON.parse(require("fs").readFileSync("/home/lab/creation.json","utf8")).configUrl') &&`,
+        'ipab --json swarm set work "$CONFIG_URL"',
+      ].join("\n"),
+      "registered",
+      "Ordinary member registers the Swarm configuration URL under alias work.",
+      { timeout: 30_000 },
+    ),
+    runStep(
       "request",
       "member",
-      `
-ipab("config","set","swarm.pivot","false");
-ipab("config","set","swarm.syncInterval","86400");
-ipab("swarm","set","work",load("creation").configUrl);
-ipab("swarm","request","work","--output","/home/lab/request.json");
-emit(load("request"));`,
+      [
+        "ipab --json swarm request work --output /home/lab/request.json > /dev/null &&",
+        "cat /home/lab/request.json",
+      ].join("\n"),
       "requested",
       "Ordinary member creates a signed Request, not a self-approved membership.",
+      { timeout: 30_000 },
     ),
     {
       id: "copy-request",
@@ -217,123 +111,291 @@ emit(load("request"));`,
       expected: "The signed Request is transferred unchanged to its owner.",
       assert: ["succeeds"],
     },
-    step(
+    runStep(
       "approve",
       "pivot",
-      `
-ipab("swarm","approve","/home/lab/request.json","--yes");
-emit({approved:true});`,
+      "ipab --json swarm approve /home/lab/request.json --yes",
       "approved",
       "Owner verifies and approves the signed ordinary-member Request.",
     ),
-    step(
-      "activate-search",
+    runStep(
+      "activate-member",
       "member",
-      `
-ipab("get","--refresh","ipab://work/","--output","/home/lab/initial");
-const head=ipab("swarm","status","--refresh").root;
-stage("waiting for actual remote Pivot index at initial HEAD");
-const initialSearch=await indexed("design",head,"--limit","100");
-emit({initialSearch});`,
-      "ready",
-      "Ordinary member activates its identity, fetches the v7 root and proves the real remote Pivot search protocol is ready.",
+      "ipab --json get --refresh ipab://work/ --output /home/lab/initial",
+      "succeeds",
+      "Ordinary member activates its identity and fetches the initial v7 root.",
     ),
-    step(
-      "publish",
+    runStep(
+      "status-initial",
       "member",
-      `
-fs.writeFileSync("/home/lab/design.car",Buffer.from("${car}","base64"));
-fs.writeFileSync("/home/lab/template.car",Buffer.from("${templateCar}","base64"));
-const published = ipab("publish","docs/design","/home/lab/design.car","--snapshot");
-assert.equal(published.cid, "${fixtureCid}");
-const removable = ipab("templates","set","prune/only","/home/lab/template.car");
-save("published",published); save("removable",removable);
-const head = ipab("swarm","status","--refresh").root;
-const all = await indexed("design",head,"--limit","100");
-const pruning = await indexed("prune",head,"--limit","100");
-emit({published, removable, all, pruning});`,
-      "initial",
-      "Receipt-backed publication indexes nested paths and nested Bundle at the current HEAD.",
+      "ipab --json swarm status --refresh",
+      "swarmStatus",
+      "Ordinary member observes the initial v7 HEAD before publishing.",
+      { timeout: 60_000 },
     ),
-    step(
-      "filters-pages",
+    runStep(
+      "wait-search-ready",
       "member",
-      `
-const head = ipab("swarm","status","--refresh").root;
-const first = await indexed("design",head,"--limit","2","--offset","0");
-const pages = [first];
-while(pages.at(-1).swarms[0].hasMore) {
-  assert.ok(pages.length<10);
-  pages.push(await indexed("design",head,"--limit","2","--offset",String(pages.at(-1).swarms[0].nextOffset)));
-}
-const bundles = await indexed("needle",head,"--prefix","docs/design","--kind","bundle","--schema","${schemaCid}");
-const dirs = await indexed("design",head,"--prefix","docs","--kind","dir");
-const files = await indexed("design",head,"--prefix","docs/design/sub","--kind","file");
-const empty = await indexed("needle",head,"--prefix","elsewhere","--kind","bundle");
-const wrongSchema = await indexed("needle",head,"--kind","bundle","--schema",load("removable").typeCid);
-emit({pages,bundles,dirs,files,empty,wrongSchema});`,
-      "filtered",
-      "Remote q/prefix/kind/exact schemaCid filters and three real disjoint pages have exact paths/counts.",
+      "ipab --json search design --limit 100 --refresh",
+      "emptyAtInitialHead",
+      "Remote Pivot search protocol responds with an empty index at the initial HEAD.",
+      poll,
     ),
-    step(
-      "update",
+    runStep(
+      "prepare-design",
       "member",
-      `
-const before = ipab("swarm","status","--refresh").root;
-fs.writeFileSync("/home/lab/replacement.txt","updated search content\\n");
-const published = ipab("publish","docs/design","/home/lab/replacement.txt","--expect",load("published").cid);
-save("updated",published);
-const head = ipab("swarm","status","--refresh").root;
-assert.notEqual(head,before);
-const all = await indexed("design",head,"--limit","100");
-const stale = await indexed("needle",head,"--prefix","docs/design");
-const got = ipab("get","--refresh","ipab://work/docs/design","--output","/home/lab/updated");
-emit({before,head,published,all,stale,got,content:fs.readFileSync("/home/lab/updated/replacement.txt","utf8")});`,
-      "updated",
-      "Same-name exact --expect advances indexed HEAD, removes stale descendants and retrieves new payload.",
+      [
+        "mkdir -p /home/lab/design/sub/spec &&",
+        `printf '%s\\n' '{"contentType":"application/json","schema":{"type":"object"}}' | tee /home/lab/design/.bundle-type.yaml > /home/lab/design/sub/spec/.bundle-type.yaml &&`,
+        `printf '%s\\n' '{"title":"Design Overview","description":"Architecture needle","type":".bundle-type.yaml","entry":"entry.json"}' > /home/lab/design/.bundle.yaml &&`,
+        `printf '%s\\n' '{"title":"Nested Specification","description":"Nested needle","type":".bundle-type.yaml","entry":"entry.json"}' > /home/lab/design/sub/spec/.bundle.yaml &&`,
+        `printf '{"revision":1}\\n' > /home/lab/design/entry.json && printf 'design note\\n' > /home/lab/design/notes.txt && printf '{"nested":true}\\n' > /home/lab/design/sub/spec/entry.json`,
+      ].join("\n"),
+      "succeeds",
+      "Member writes a readable nested Content Bundle fixture directory.",
+      { timeout: 30_000 },
     ),
-    step(
-      "delete-prune",
+    runStep(
+      "build-design",
       "member",
-      `
-const removable=load("removable");
-const before=ipab("swarm","status","--refresh").root;
-const removed=ipab("templates","remove","prune/only","--expect",removable.targetCid);
-const head=ipab("swarm","status","--refresh").root;
-assert.notEqual(head,before);
-const gone=await indexed("prune",head,"--limit","100");
-const retained=await indexed("design",head,"--limit","100");
-emit({before,head,removed,gone,retained});`,
-      "pruned",
-      "Supported templates remove deletes the only leaf and prunes its empty prune parent; unrelated updated Name remains.",
+      [
+        "out=$(ipab --json bundle build /home/lab/design --output /home/lab/design.car) &&",
+        `DESIGN_SCHEMA=$(printf '%s' "$out" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).schemaCid') &&`,
+        "printf '%s\\n' \"$out\"",
+      ].join("\n"),
+      "builtBundle",
+      "CLI builds the nested Content Bundle CAR and reports its root and schema CIDs.",
+      { timeout: 60_000 },
     ),
-    step(
+    runStep(
+      "publish-design",
+      "member",
+      [
+        "out=$(ipab --json publish docs/design /home/lab/design.car --snapshot) &&",
+        `PUBLISHED_CID=$(printf '%s' "$out" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).cid') &&`,
+        "printf '%s\\n' \"$out\"",
+      ].join("\n"),
+      "publishedDesign",
+      "Ordinary member publishes the nested Content Bundle with --snapshot at docs/design.",
+    ),
+    runStep(
+      "prepare-template",
+      "member",
+      [
+        "mkdir -p /home/lab/template/project &&",
+        "cp /workspace/templates/check/.bundle-type.yaml /home/lab/template/.bundle-type.yaml &&",
+        `printf '%s\\n' '{"title":"Prunable Template","type":".bundle-type.yaml","entry":"template.yaml"}' > /home/lab/template/.bundle.yaml &&`,
+        `printf '%s\\n' '{"version":1,"root":"project","render":{"suffix":".liquid"},"parameters":{"name":{"type":"string","required":true},"description":{"type":"string","default":""}}}' > /home/lab/template/template.yaml &&`,
+        "printf '{{ name }}' > /home/lab/template/project/README.md.liquid",
+      ].join("\n"),
+      "succeeds",
+      "Member writes a standard Template fixture reusing the repository template schema.",
+      { timeout: 30_000 },
+    ),
+    runStep(
+      "build-template",
+      "member",
+      "ipab --json bundle build /home/lab/template --output /home/lab/template.car",
+      "builtBundle",
+      "CLI builds the standard Template CAR and reports its root and schema CIDs.",
+      { timeout: 60_000 },
+    ),
+    runStep(
+      "set-template",
+      "member",
+      [
+        "out=$(ipab --json templates set prune/only /home/lab/template.car) &&",
+        `TEMPLATE_TARGET_CID=$(printf '%s' "$out" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).targetCid') &&`,
+        `TEMPLATE_TYPE_CID=$(printf '%s' "$out" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).typeCid') &&`,
+        "printf '%s\\n' \"$out\"",
+      ].join("\n"),
+      "templateSet",
+      "Ordinary member publishes the standard Template at prune/only for later scoped removal.",
+    ),
+    runStep(
+      "status-published",
+      "member",
+      "ipab --json swarm status --refresh",
+      "headAdvancedFromInitial",
+      "Swarm HEAD advances after publishing docs/design and prune/only.",
+      { timeout: 60_000 },
+    ),
+    runStep(
+      "search-initial-design",
+      "member",
+      "ipab --json search design --limit 100 --refresh",
+      "initialDesign",
+      "Remote Pivot indexes all six nested paths and both Bundle titles at the published HEAD.",
+      poll,
+    ),
+    runStep(
+      "search-initial-prune",
+      "member",
+      "ipab --json search prune --limit 100 --refresh",
+      "initialPrune",
+      "Remote Pivot indexes the prunable Template parent, bundle and entry at the published HEAD.",
+    ),
+    runStep(
+      "search-page-1",
+      "member",
+      "ipab --json search design --limit 2 --offset 0 --refresh",
+      "page1",
+      "First --limit 2 page returns offset 0 with hasMore=true and nextOffset=2.",
+    ),
+    runStep(
+      "search-page-2",
+      "member",
+      "ipab --json search design --limit 2 --offset 2 --refresh",
+      "page2",
+      "Second --limit 2 page returns offset 2 with hasMore=true and nextOffset=4.",
+    ),
+    runStep(
+      "search-page-3",
+      "member",
+      "ipab --json search design --limit 2 --offset 4 --refresh",
+      "page3",
+      "Terminal --limit 2 page completes all six disjoint paths with hasMore=false and nextOffset=null.",
+    ),
+    runStep(
+      "search-filter-bundles",
+      "member",
+      'ipab --json search needle --prefix docs/design --kind bundle --schema "$DESIGN_SCHEMA" --refresh',
+      "filteredBundles",
+      "Remote q, prefix, kind=bundle and exact schemaCid filters return only the two Bundles.",
+    ),
+    runStep(
+      "search-filter-dirs",
+      "member",
+      "ipab --json search design --prefix docs --kind dir --refresh",
+      "filteredDirs",
+      "Remote prefix and kind=dir filters return only docs/design/sub.",
+    ),
+    runStep(
+      "search-filter-files",
+      "member",
+      "ipab --json search design --prefix docs/design/sub --kind file --refresh",
+      "filteredFiles",
+      "Remote prefix and kind=file filters return only docs/design/sub/spec/entry.json.",
+    ),
+    runStep(
+      "search-filter-empty",
+      "member",
+      "ipab --json search needle --prefix elsewhere --kind bundle --refresh",
+      "emptySearch",
+      "Unmatched prefix returns zero results at the current indexed HEAD.",
+    ),
+    runStep(
+      "search-filter-wrong-schema",
+      "member",
+      'ipab --json search needle --kind bundle --schema "$TEMPLATE_TYPE_CID" --refresh',
+      "emptySearch",
+      "Mismatched schemaCid filter returns zero results at the current indexed HEAD.",
+    ),
+    runStep(
+      "update-design",
+      "member",
+      [
+        "printf 'updated search content\\n' > /home/lab/replacement.txt &&",
+        'ipab --json publish docs/design /home/lab/replacement.txt --expect "$PUBLISHED_CID"',
+      ].join("\n"),
+      "updatedPublish",
+      "Same-name publish --expect replaces docs/design with a fresh Artifact.",
+    ),
+    runStep(
+      "status-updated",
+      "member",
+      "ipab --json swarm status --refresh",
+      "headAdvancedFromPublished",
+      "Swarm HEAD advances after replacing docs/design.",
+      { timeout: 60_000 },
+    ),
+    runStep(
+      "search-updated-design",
+      "member",
+      "ipab --json search design --limit 100 --refresh",
+      "updatedSearch",
+      "Updated HEAD indexes only the replacement Artifact and its entry.json.",
+      poll,
+    ),
+    runStep(
+      "search-updated-stale",
+      "member",
+      "ipab --json search needle --prefix docs/design --refresh",
+      "emptyAtUpdatedHead",
+      "Stale descendants and old title/description hits under docs/design are removed.",
+    ),
+    runStep(
+      "get-updated-design",
+      "member",
+      "ipab --json get --refresh ipab://work/docs/design --output /home/lab/updated",
+      "updatedGet",
+      "Getting docs/design returns the new Artifact target and payload CIDs.",
+    ),
+    runStep(
+      "read-updated-design",
+      "member",
+      "cat /home/lab/updated/replacement.txt",
+      "updatedContent",
+      "Exported replacement file contains the exact updated bytes.",
+      { timeout: 30_000 },
+    ),
+    runStep(
+      "remove-template",
+      "member",
+      'ipab --json templates remove prune/only --expect "$TEMPLATE_TARGET_CID"',
+      "templateRemoved",
+      "Supported templates remove deletes prune/only with exact --expect.",
+    ),
+    runStep(
+      "status-pruned",
+      "member",
+      "ipab --json swarm status --refresh",
+      "headAdvancedFromUpdated",
+      "Swarm HEAD advances after removing prune/only.",
+      { timeout: 60_000 },
+    ),
+    runStep(
+      "search-pruned",
+      "member",
+      "ipab --json search prune --limit 100 --refresh",
+      "emptyAtPrunedHead",
+      "Deleting the only leaf under prune removes the leaf and prunes its empty prune parent.",
+      poll,
+    ),
+    runStep(
+      "search-retained",
+      "member",
+      "ipab --json search design --limit 100 --refresh",
+      "retainedDesign",
+      "Unrelated updated docs/design entries remain indexed after pruning prune/only.",
+    ),
+    runStep(
       "disable-pivot",
       "pivot",
-      `
-ipab("config","set","swarm.pivot","false");
-const endpointPath="/home/lab/state/swarm-daemon/endpoint.json";
-const endpoint=JSON.parse(fs.readFileSync(endpointPath,"utf8"));
-assert.ok(Number.isInteger(endpoint.pid) && endpoint.pid>1);
-process.kill(endpoint.pid,"SIGTERM");
-await poll(()=>assert.equal(fs.existsSync(endpointPath),false));
-emit({disabled:true});`,
+      [
+        "ipab --json config set swarm.pivot false &&",
+        `pid=$(node -p 'JSON.parse(require("fs").readFileSync("/home/lab/state/swarm-daemon/endpoint.json","utf8")).pid') &&`,
+        'test "$pid" -gt 1 && kill -TERM "$pid"',
+      ].join("\n"),
       "disabled",
-      "Stop only this container's exact daemon PID and observe endpoint removal before probing failure.",
+      "Disable Pivot role and stop only this container's exact daemon PID.",
+      { timeout: 30_000 },
     ),
-    step(
+    runStep(
+      "wait-pivot-stopped",
+      "pivot",
+      "test ! -e /home/lab/state/swarm-daemon/endpoint.json",
+      "succeeds",
+      "Pivot daemon endpoint file is removed after termination.",
+      { timeout: 10_000, retry: { timeout: 60_000, interval: 500 } },
+    ),
+    runStep(
       "no-pivot",
       "member",
-      `
-const failure = await poll(()=>{
-  const result=command(["search","design","--refresh"],false);
-  assert.notEqual(result.exitCode,0);
-  assert.match(result.stderr+"\\n"+result.stdout,/No Pivot search service is available/);
-  return result;
-});
-emit(failure);`,
+      "ipab --json search design --refresh",
       "unavailable",
       "Member with previously fetched local content gets explicit no-Pivot failure, never local traversal results.",
+      poll,
     ),
   ],
 };

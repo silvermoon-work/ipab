@@ -1,24 +1,55 @@
-import type { RunStep, TestCase } from "@ipab/testlab/case";
-import { fixtures } from "./fixtures.mjs";
+import { appSchema } from "@ipab/cli/devtools";
+import type { RunStep, StepRetry, TestCase } from "@ipab/testlab/case";
 import {
-  capture,
-  configReady,
-  node,
-  read,
-  readiness,
-  register,
-  serveConfig,
-} from "./commands.mjs";
+  appManifest,
+  appMetadata,
+  appSource,
+  contentType,
+  manifest,
+  payload,
+} from "./fixtures.mjs";
 
-const fixture = await fixtures();
 const step = (
   id: string,
   client: string,
   run: string,
   expected: string,
   assertion = "succeeds",
-  timeout = 90_000,
-): RunStep => ({ id, client, run, expected, assert: [assertion], timeout });
+  options: { timeout?: number; retry?: StepRetry } = {},
+): RunStep => ({
+  id,
+  client,
+  run,
+  expected,
+  assert: [assertion],
+  timeout: options.timeout ?? 90_000,
+  ...(options.retry ? { retry: options.retry } : {}),
+});
+
+const heredoc = (path: string, content: string) =>
+  `cat <<'EOF' > ${path}\n${content.trimEnd()}\nEOF`;
+
+const buildContent = [
+  "set -e",
+  "mkdir -p /home/lab/content",
+  heredoc("/home/lab/content/.bundle.yaml", JSON.stringify(manifest)),
+  heredoc("/home/lab/content/.bundle-type.yaml", JSON.stringify(contentType)),
+  heredoc("/home/lab/content/input.json", payload),
+  "ipab --json bundle build /home/lab/content --no-import --output /home/lab/content.car > /home/lab/content-build.json",
+  "cat /home/lab/content-build.json",
+].join("\n");
+
+const buildApp = [
+  "set -e",
+  "mkdir -p /home/lab/app/resources",
+  heredoc("/home/lab/app/.bundle.yaml", JSON.stringify(appManifest)),
+  heredoc("/home/lab/app/.bundle-type.yaml", JSON.stringify(appSchema)),
+  heredoc("/home/lab/app/app.json", JSON.stringify(appMetadata)),
+  heredoc("/home/lab/app/resources/app.cjs", appSource),
+  "ipab --json bundle build /home/lab/content/.bundle-type.yaml --schema-only --no-import --output /home/lab/app/resources/supported-schemas.car > /dev/null",
+  "ipab --json bundle build /home/lab/app --no-import --output /home/lab/app.car > /home/lab/app-build.json",
+  "cat /home/lab/app-build.json",
+].join("\n");
 
 export const testcase: TestCase = {
   version: 1,
@@ -46,30 +77,31 @@ export const testcase: TestCase = {
     step(
       "create",
       "owner",
-      capture("swarm create --name Roundtrip --alias work", "creation.json"),
+      "ipab --json swarm create --name Roundtrip --alias work > /home/lab/creation.json && cat /home/lab/creation.json",
       "Create a fresh Swarm.",
       "created",
     ),
-    step(
-      "public-config-server",
-      "owner",
-      `${serveConfig}\n${configReady}`,
-      "Serve only the public Config URL on the isolated LAN, never CARs or payloads.",
-      "created",
-    ),
+    {
+      id: "handoff-config",
+      copy: {
+        fromClient: "owner",
+        source: "/home/lab/creation.json",
+        toClient: "consumer",
+        destination: "/home/lab/creation.json",
+      },
+      expected: "Only the public Config URL crosses to the consumer.",
+      assert: ["succeeds"],
+    },
     step(
       "register",
       "consumer",
-      `config_url=$(${register}) && ipab --json swarm set work "$config_url"`,
-      "Learn the public URL over LAN and explicitly register it.",
+      'CONFIG_URL=$(node -p \'JSON.parse(require("fs").readFileSync("/home/lab/creation.json","utf8")).configUrl\')\nipab --json swarm set work "$CONFIG_URL"',
+      "Register the public Swarm Config URL under the consumer's alias.",
     ),
     step(
       "request",
       "consumer",
-      capture(
-        "swarm request work --output /home/lab/request.json",
-        "request-result.json",
-      ),
+      "ipab --json swarm request work --output /home/lab/request.json",
       "Generate a genuine signed ordinary-member Request.",
     ),
     {
@@ -80,91 +112,110 @@ export const testcase: TestCase = {
         toClient: "owner",
         destination: "/home/lab/request.json",
       },
-      expected: "Only the signed Request is transferred by Testlab copy.",
+      expected: "Transfer the signed membership Request to the owner.",
       assert: ["succeeds"],
     },
     step(
       "pivot-ready",
       "owner",
-      readiness(true),
-      "Wait for actual owner Receipt RPC and a successful daemon cycle.",
+      "ipab --json swarm status --refresh",
+      "Wait for the owner daemon to report current verified Pivot status.",
       "pivotReady",
-      70_000,
+      { retry: { timeout: 60_000, interval: 1_000 } },
     ),
     step(
-      "fixtures",
+      "build-content",
       "owner",
-      node(
-        `${read}for(const [name,base64] of Object.entries(${JSON.stringify({ "app.car": fixture.app.base64, "content.car": fixture.content.base64 })}))fs.writeFileSync("/home/lab/"+name,Buffer.from(base64,"base64"),{flag:"wx"});console.log("fixtures-ready");`,
-      ),
-      "Materialize only the owner's self-contained, shared-contract App and Content CAR fixtures.",
+      buildContent,
+      "Build the typed JSON Content Bundle CAR inside the owner container.",
+      "builtContent",
+    ),
+    step(
+      "build-app",
+      "owner",
+      buildApp,
+      "Build the Node calculator App Bundle CAR with its supported schema inside the owner container.",
+      "builtApp",
     ),
     step(
       "publish",
       "owner",
-      "ipab --json publish apps/calculator /home/lab/app.car --snapshot > /home/lab/app-publish.json && ipab --json publish inputs/calculation /home/lab/content.car --snapshot > /home/lab/content-publish.json" +
-        ` && ipab --json register set ${fixture.schemaCid} ${fixture.app.cid} > /home/lab/register.json && ipab --json swarm status --refresh > /home/lab/final-head.json && ${node(`${read}console.log(JSON.stringify({app:read("app-publish.json"),content:read("content-publish.json"),registry:read("register.json"),head:read("final-head.json")}));`)}`,
+      [
+        "ipab --json publish apps/calculator /home/lab/app.car --snapshot &&",
+        "ipab --json publish inputs/calculation /home/lab/content.car --snapshot &&",
+        'ipab --json register set "$(node -p \'require("/home/lab/content-build.json").schemaCid\')" "$(node -p \'require("/home/lab/app-build.json").cid\')" &&',
+        "ipab --json swarm status --refresh",
+      ].join("\n"),
       "Publish actual App and supported Content, then map their exact complete type; HEAD is not the payload CID.",
       "published",
     ),
     step(
       "index-ready",
       "owner",
-      readiness(true, 'swarm.sync.headCid===read("final-head.json").root'),
+      "ipab --json search calculator --refresh --prefix apps --kind bundle",
       "Boundedly wait for the exact final HEAD in Pivot's real index.",
-      "pivotReady",
-      70_000,
+      "indexReady",
+      { retry: { timeout: 60_000, interval: 1_000 } },
     ),
     step(
       "approve",
       "owner",
-      capture("swarm approve /home/lab/request.json --yes", "approval.json"),
+      "ipab --json swarm approve /home/lab/request.json --yes",
       "After solo-owner publication, approve the ordinary consumer without Pivot authority.",
     ),
     step(
       "activate",
       "consumer",
-      capture(
-        "get --refresh ipab://work/ --output /home/lab/root",
-        "root.json",
-      ),
+      "ipab --json get --refresh ipab://work/ --output /home/lab/root",
       "Activate consumer's own managed node through the actual Swarm.",
     ),
     step(
       "discover",
       "consumer",
-      "ipab --json search calculator --refresh --prefix apps --kind bundle > /home/lab/search.json && ipab --json swarm status --refresh > /home/lab/head.json" +
-        ` && ${node(`${read}console.log(JSON.stringify({search:read("search.json"),head:read("head.json"),creation:read("creation.json")}));`)}`,
+      [
+        "ipab --json search calculator --refresh --prefix apps --kind bundle &&",
+        "ipab --json swarm status --refresh",
+      ].join("\n"),
       "Remote Pivot search returns the actual App CID at the verified current HEAD.",
       "discovered",
     ),
     step(
       "get",
       "consumer",
-      "ipab --json get --refresh ipab://work/inputs/calculation --output /home/lab/input > /home/lab/get.json" +
-        ` && ${node(`${read}console.log(JSON.stringify({get:read("get.json"),payload:fs.readFileSync("/home/lab/input/input.json","utf8")}));`)}`,
+      [
+        "ipab --json get --refresh ipab://work/inputs/calculation --output /home/lab/input > /home/lab/input-get.json &&",
+        "cat /home/lab/input-get.json &&",
+        "cat /home/lab/input/input.json",
+      ].join("\n"),
       "Payload bytes arrive through Swarm/Pivot, never Testlab copy.",
       "downloaded",
     ),
     step(
       "exec",
       "consumer",
-      `ipab exec --log ipab://work/apps/calculator ${fixture.content.cid} --no-open > /home/lab/exec.stdout && cat /home/lab/exec.stdout`,
+      [
+        "CONTENT_CID=$(node -p 'require(\"/home/lab/input-get.json\").cid')",
+        'ipab exec --log ipab://work/apps/calculator "$CONTENT_CID" --no-open',
+      ].join("\n"),
       "Execute real Node App: inspect/read IPC, sum=31, explicit no-open argv and exact submitted Bundle CID.",
       "executed",
     ),
     step(
       "open",
       "consumer",
-      "ipab open --log ipab://work/inputs/calculation > /home/lab/open.stdout && cat /home/lab/open.stdout",
+      "ipab open --log ipab://work/inputs/calculation",
       "Use Swarm's exact type mapping; the App is intrinsically headless (no browser/server), fixed sole content-CID argv.",
       "opened",
     ),
     step(
       "history",
       "consumer",
-      "ipab --json history list > /home/lab/history.json" +
-        ` && ${node(`${read}const history=read("history.json");const details=history.items.map(item=>{const r=require("node:child_process").spawnSync("ipab",["--json","history","show",item.id],{encoding:"utf8",timeout:10000});if(r.error||r.status!==0)throw Error("history show "+item.id+": "+(r.error?.message??r.stderr));return JSON.parse(r.stdout);});console.log(JSON.stringify({...history,details}));`)}`,
+      [
+        "set -e",
+        "ipab --json history list > /home/lab/history.json",
+        "cat /home/lab/history.json",
+        'for id in $(node -p \'require("/home/lab/history.json").items.map(i=>i.id).join("\\n")\'); do ipab --json history show "$id"; done',
+      ].join("\n"),
       "Both real runs succeed with the exact submitted output root in persistent execution history.",
       "history",
     ),

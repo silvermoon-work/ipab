@@ -1,24 +1,23 @@
-import type { RunStep, TestCase } from "@ipab/testlab/case";
-import { fixtures, skillName } from "./fixtures.mjs";
-import {
-  capture,
-  configReady,
-  node,
-  read,
-  readiness,
-  register,
-  serveConfig,
-} from "./commands.mjs";
+import type { RunStep, StepRetry, TestCase } from "@ipab/testlab/case";
 
-const fixture = await fixtures();
+const skillName = "daemon-sync-proof";
+const poll: StepRetry = { timeout: 60_000, interval: 1_000 };
 const step = (
   id: string,
   client: string,
   run: string,
   expected: string,
   assertion = "succeeds",
-  timeout = 90_000,
-): RunStep => ({ id, client, run, expected, assert: [assertion], timeout });
+  options: { timeout?: number; retry?: StepRetry } = {},
+): RunStep => ({
+  id,
+  client,
+  run,
+  expected,
+  assert: [assertion],
+  timeout: options.timeout ?? 90_000,
+  ...(options.retry ? { retry: options.retry } : {}),
+});
 
 export const testcase: TestCase = {
   version: 1,
@@ -46,43 +45,43 @@ export const testcase: TestCase = {
     step(
       "installer-preflight",
       "member",
-      node(`${read}
-      const {createRequire}=require("node:module");const local=createRequire("/workspace/apps/cli/package.json");
-      const entry=local.resolve("skills");const meta=JSON.parse(fs.readFileSync(require("node:path").join(require("node:path").dirname(entry),"../package.json"),"utf8"));
-      const probe=require("node:child_process").spawnSync("npx",["--offline","--yes","--package","skills@1.9.1","skills","--version"],{cwd:"/workspace/apps/cli",encoding:"utf8",timeout:15000});
-      console.log(JSON.stringify({home:process.env.HOME,entry,version:meta.version,code:probe.status,stdout:probe.stdout,stderr:probe.stderr,error:probe.error?.message??null}));
-      if(probe.error || probe.status!==0)process.exitCode=1;`),
+      [
+        `entry=$(node -p 'require("node:module").createRequire("/workspace/apps/cli/package.json").resolve("skills")') &&`,
+        `printf 'HOME=%s\\nENTRY=%s\\n' "$HOME" "$entry" &&`,
+        `(cd /workspace/apps/cli && npx --offline --yes --package skills@1.9.1 skills --version)`,
+      ].join("\n"),
       "Investigate the real preinstalled official installer offline; unsupported availability is a hard diagnostic failure, not a skipped Skill test.",
       "installer",
-      25_000,
+      { timeout: 25_000 },
     ),
     step(
       "create",
       "owner",
-      capture("swarm create --name Assets --alias work", "creation.json"),
+      "ipab --json swarm create --name Assets --alias work > /home/lab/creation.json && cat /home/lab/creation.json",
       "Create a fresh Swarm.",
       "created",
     ),
-    step(
-      "public-config-server",
-      "owner",
-      `${serveConfig}\n${configReady}`,
-      "Serve only the public Config URL on the isolated LAN, never assets.",
-      "created",
-    ),
+    {
+      id: "handoff-config",
+      copy: {
+        fromClient: "owner",
+        source: "/home/lab/creation.json",
+        toClient: "member",
+        destination: "/home/lab/creation.json",
+      },
+      expected: "Only the public Config URL creation result crosses to member.",
+      assert: ["succeeds"],
+    },
     step(
       "register",
       "member",
-      `config_url=$(${register}) && ipab --json swarm set work "$config_url"`,
-      "Register the LAN-exchanged public Config URL.",
+      `config_url=$(node -p 'JSON.parse(require("node:fs").readFileSync("/home/lab/creation.json","utf8")).configUrl') && ipab --json swarm set work "$config_url"`,
+      "Register the public Config URL.",
     ),
     step(
       "request",
       "member",
-      capture(
-        "swarm request work --pivot --output /home/lab/request.json",
-        "request-result.json",
-      ),
+      "ipab --json swarm request work --pivot --output /home/lab/request.json",
       "Generate a genuine signed Pivot-role Request.",
     ),
     {
@@ -93,94 +92,170 @@ export const testcase: TestCase = {
         toClient: "owner",
         destination: "/home/lab/request.json",
       },
-      expected: "Only the signed Request is transferred by Testlab copy.",
+      expected: "The signed Request is transferred by Testlab copy.",
       assert: ["succeeds"],
     },
     step(
       "approve",
       "owner",
-      capture(
-        "swarm approve /home/lab/request.json --pivot --yes",
-        "approval.json",
-      ),
+      "ipab --json swarm approve /home/lab/request.json --pivot --yes",
       "Authorize the independent member Pivot needed for owner publication in a two-member Swarm.",
     ),
     step(
       "activate",
       "member",
-      capture(
-        "get --refresh ipab://work/ --output /home/lab/root",
-        "root.json",
-      ),
+      "ipab --json get --refresh ipab://work/ --output /home/lab/root",
       "Activate member's own managed node and daemon.",
     ),
     step(
       "pivot-ready",
       "owner",
-      readiness(true),
-      "Boundedly verify real owner Receipt RPC and a successful cycle.",
+      "ipab --json swarm status --refresh",
+      "Verify real owner daemon observations and authorized Pivot status.",
       "pivotReady",
-      70_000,
+      { retry: poll },
     ),
     step(
       "baseline",
       "member",
-      readiness(true),
-      "Capture a successful member cycle BEFORE the owner publishes new assets.",
+      "ipab --json swarm status --refresh",
+      "Capture a successful member daemon baseline BEFORE the owner publishes new assets.",
       "pivotReady",
-      70_000,
+      { retry: poll },
     ),
     step(
-      "fixtures",
+      "build-template",
       "owner",
-      node(
-        `${read}for(const [name,base64] of Object.entries(${JSON.stringify({ "app.car": fixture.app.base64, "template.car": fixture.template.base64, "skill.car": fixture.skill.base64 })}))fs.writeFileSync("/home/lab/"+name,Buffer.from(base64,"base64"),{flag:"wx"});console.log("fixtures-ready");`,
-      ),
-      "Materialize only owner's local self-contained Template, App and Skill CAR fixtures.",
+      [
+        "mkdir -p /home/lab/tpl/project &&",
+        "cp /workspace/templates/check/.bundle-type.yaml /home/lab/tpl/.bundle-type.yaml &&",
+        `printf '{"title":"Daemon synchronized template","entry":"template.yaml","type":".bundle-type.yaml"}\\n' > /home/lab/tpl/.bundle.yaml &&`,
+        `printf '{"version":1,"root":"project","render":{"suffix":".liquid"},"parameters":{"name":{"type":"string","required":true},"description":{"type":"string","default":""}}}\\n' > /home/lab/tpl/template.yaml &&`,
+        `printf '{{ name }}|{{ description }}\\n' > /home/lab/tpl/project/proof.txt.liquid &&`,
+        `printf '{"private":true,"scripts":{"postinstall":"touch /home/lab/template-hook-ran"}}\\n' > /home/lab/tpl/project/package.json &&`,
+        "ipab --json bundle build /home/lab/tpl --output /home/lab/template.car",
+      ].join("\n"),
+      "Build owner's self-contained Template CAR fixture.",
+      "builtBundle",
+    ),
+    step(
+      "build-app",
+      "owner",
+      [
+        "mkdir -p /home/lab/app/resources &&",
+        `ipab --json bundle inspect builtin:node-app.v1 | node -p 'JSON.stringify(JSON.parse(require("node:fs").readFileSync(0,"utf8")).type)' > /home/lab/app/.bundle-type.yaml &&`,
+        `printf '{"title":"Daemon synchronized Node App","entry":"app.json","type":".bundle-type.yaml"}\\n' > /home/lab/app/.bundle.yaml &&`,
+        `printf '{"name":"Daemon synchronized Node App","version":"1.0.0","description":"Node App retained by daemon sync.","entry":"resources/app.cjs","supportedSchemas":"resources/supported-schemas.car"}\\n' > /home/lab/app/app.json &&`,
+        `printf 'console.log("ok");\\n' > /home/lab/app/resources/app.cjs &&`,
+        "schema_json=$(ipab --json bundle build /workspace/examples/note-type/.bundle-type.yaml --schema-only --output /home/lab/app/resources/supported-schemas.car) &&",
+        "app_json=$(ipab --json bundle build /home/lab/app --output /home/lab/app.car) &&",
+        `printf '%s\\n%s\\n' "$schema_json" "$app_json"`,
+      ].join("\n"),
+      "Build owner's self-contained Node App CAR fixture and supported schema CAR.",
+      "builtApp",
+    ),
+    step(
+      "build-skill",
+      "owner",
+      [
+        "mkdir -p /home/lab/skill/scripts &&",
+        "cp /workspace/skills/ipab/.bundle-type.yaml /home/lab/skill/.bundle-type.yaml &&",
+        `printf '{"title":"Daemon synchronization Skill","entry":"SKILL.md","type":".bundle-type.yaml"}\\n' > /home/lab/skill/.bundle.yaml &&`,
+        `printf -- '---\\nname: ${skillName}\\ndescription: Proves isolated daemon synchronization without running downloaded hooks.\\n---\\nThis inert Skill is a test fixture. Never execute scripts/hook.sh.\\n' > /home/lab/skill/SKILL.md &&`,
+        `printf '#!/bin/sh\\ntouch /home/lab/skill-hook-ran\\n' > /home/lab/skill/scripts/hook.sh &&`,
+        `printf '{"private":true,"scripts":{"postinstall":"touch /home/lab/skill-hook-ran"}}\\n' > /home/lab/skill/package.json &&`,
+        "ipab --json bundle build /home/lab/skill --output /home/lab/skill.car",
+      ].join("\n"),
+      "Build owner's self-contained Skill CAR fixture.",
+      "builtBundle",
     ),
     step(
       "publish",
       "owner",
-      "ipab --json publish ipab/templates/sync-proof /home/lab/template.car --snapshot > /home/lab/template-publish.json && ipab --json publish apps/sync-proof /home/lab/app.car --snapshot > /home/lab/app-publish.json && ipab --json publish ipab/skills/daemon-sync-proof /home/lab/skill.car --snapshot > /home/lab/skill-publish.json" +
-        ` && ipab --json register set ${fixture.schemaCid} ${fixture.app.cid} > /home/lab/register.json && ipab --json swarm status --refresh > /home/lab/final-head.json && ${node(`${read}console.log(JSON.stringify({template:read("template-publish.json"),app:read("app-publish.json"),skill:read("skill-publish.json"),head:read("final-head.json")}));`)}`,
+      [
+        `schema_cid=$(printf '%s' "$schema_json" | node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).cid') &&`,
+        `app_cid=$(printf '%s' "$app_json" | node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).cid') &&`,
+        "ipab --json publish ipab/templates/sync-proof /home/lab/template.car --snapshot &&",
+        "ipab --json publish apps/sync-proof /home/lab/app.car --snapshot &&",
+        `ipab --json publish ipab/skills/${skillName} /home/lab/skill.car --snapshot &&`,
+        `ipab --json register set "$schema_cid" "$app_cid" &&`,
+        "ipab --json swarm status --refresh",
+      ].join("\n"),
       "Publish three exact snapshot payloads and register App's exact supported Content type.",
       "published",
     ),
     step(
-      "periodic-sync",
+      "sync-status",
       "member",
-      readiness(true, true),
-      "Without any member get/search/skills sync after publication, require a LATER actual daemon cycle, changed HEAD and successful Template/Registry/Skill sections.",
-      "assetsReady",
-      70_000,
+      "ipab --json swarm status --refresh",
+      "Without any member get/search/skills sync after publication, wait for member daemon to observe the updated HEAD.",
+      "syncedStatus",
+      { retry: poll },
+    ),
+    step(
+      "sync-templates",
+      "member",
+      "ipab --json templates list",
+      "Verify member daemon synchronized the published Template.",
+      "syncedTemplates",
+      { retry: poll },
+    ),
+    step(
+      "sync-registry",
+      "member",
+      "ipab --json register list",
+      "Verify member daemon synchronized the App registration.",
+      "syncedRegistry",
+      { retry: poll },
+    ),
+    step(
+      "sync-skills",
+      "member",
+      "ipab --json skills list",
+      "Verify member daemon synchronized and installed the Skill.",
+      "syncedSkills",
+      { retry: poll },
     ),
     step(
       "retained-store",
       "member",
-      "ipab --json store gc > /home/lab/gc.json" +
-        ` && ipab --json bundle inspect ${fixture.template.cid} > /home/lab/template-inspect.json && ipab --json bundle inspect ${fixture.app.cid} > /home/lab/app-inspect.json && ipab --json bundle inspect ${fixture.skill.cid} > /home/lab/skill-inspect.json && ipab --json swarm status --refresh > /home/lab/head.json` +
-        ` && ${node(`${read}console.log(JSON.stringify({sync:read("synchronized.json"),head:read("head.json"),template:read("template-inspect.json"),app:read("app-inspect.json"),skill:read("skill-inspect.json"),gc:read("gc.json")}));`)}`,
+      [
+        `tpl=$(ipab --json templates list | node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).items.find(i=>i.selector==="sync-proof").templateCid') &&`,
+        `app=$(ipab --json register list | node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).swarms[0].items[0].appCid') &&`,
+        `skill=$(ipab --json skills list | node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).items.find(i=>i.identity==="${skillName}").cid') &&`,
+        "ipab --json store gc &&",
+        'ipab --json bundle inspect "$tpl" &&',
+        'ipab --json bundle inspect "$app" &&',
+        'ipab --json bundle inspect "$skill" &&',
+        "ipab --json swarm status --refresh",
+      ].join("\n"),
       "Run supported local Store GC; all three exact CIDs still inspect locally with no Swarm content source, and synchronized HEAD equals publicly refreshed HEAD.",
       "retained",
     ),
     step(
       "render",
       "member",
-      capture(
-        `templates render ${fixture.template.cid} synchronized /home/lab/rendered --description periodic`,
-        "render.json",
-      ) +
-        ` && ${node(`${read}console.log(JSON.stringify({render:read("render.json"),text:fs.readFileSync("/home/lab/rendered/proof.txt","utf8"),hookRan:fs.existsSync("/home/lab/template-hook-ran")}));`)}`,
+      [
+        'ipab --json templates render "$tpl" synchronized /home/lab/rendered --description periodic &&',
+        "test ! -e /home/lab/template-hook-ran &&",
+        "cat /home/lab/rendered/proof.txt",
+      ].join("\n"),
       "Render the exact synchronized Template CID from the local Store; no template package lifecycle hook runs.",
       "rendered",
     ),
     step(
       "skill-installed",
       "member",
-      node(`${read}
-      const home=require("node:os").homedir();const path=home+"/.agents/skills/${skillName}";
-      const ledger=JSON.parse(fs.readFileSync(home+"/.ipab/skills/installations.json","utf8"));
-      console.log(JSON.stringify({home,path,entry:fs.readFileSync(path+"/SKILL.md","utf8"),hook:fs.readFileSync(path+"/scripts/hook.sh","utf8"),hookRan:fs.existsSync("/home/lab/skill-hook-ran"),templateHookRan:fs.existsSync("/home/lab/template-hook-ran"),ledger}));`),
+      [
+        "test ! -e /home/lab/skill-hook-ran &&",
+        "test ! -e /home/lab/template-hook-ran &&",
+        `printf 'HOME=%s\\n=== LEDGER ===\\n' "$HOME" &&`,
+        `cat "$HOME/.ipab/skills/installations.json" &&`,
+        `printf '\\n=== SKILL ===\\n' &&`,
+        `cat "$HOME/.agents/skills/${skillName}/SKILL.md" &&`,
+        `printf '=== HOOK ===\\n' &&`,
+        `cat "$HOME/.agents/skills/${skillName}/scripts/hook.sh"`,
+      ].join("\n"),
       "Official installer really installed exact Skill bytes under this member container's HOME; protected attribution binds exact CID and no downloaded hooks executed.",
       "installed",
     ),

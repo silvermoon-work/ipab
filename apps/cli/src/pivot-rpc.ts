@@ -26,6 +26,8 @@ import {
 } from "@ipab/bundle/pointer/scope";
 import { HostError, message, object } from "./errors.js";
 import {
+  p2pClose,
+  p2pListen,
   probePeer,
   validateAddress,
   type KuboNode,
@@ -225,6 +227,7 @@ async function readBoundedBody(request: IncomingMessage): Promise<string> {
 export interface PivotServer {
   port: number;
   address: string;
+  readonly listening: boolean;
   close: () => Promise<void>;
 }
 
@@ -398,6 +401,9 @@ export async function startPivotHttpServer(
   return {
     port: address.port,
     address: `/ip4/127.0.0.1/tcp/${address.port}`,
+    get listening() {
+      return server.listening;
+    },
     close,
   };
 }
@@ -446,25 +452,26 @@ async function kuboP2pRpc(
     );
 }
 
+export async function ensurePivotListener(
+  node: KuboNode,
+  targetAddress: string,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  return p2pListen(node, PIVOT_PROTOCOL, targetAddress, signal, fetcher);
+}
+
 export async function mountPivotServer(
   node: KuboNode,
   handlers: PivotServiceHandlers,
   fetcher: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<PivotServer> {
   const httpServer = await startPivotHttpServer(handlers);
   const target = httpServer.address;
+  const selfListen = `/p2p/${node.peerId}`;
   try {
-    // Clear any stale listener for this protocol on the same Swarm node first.
-    await kuboP2pRpc(
-      node,
-      `p2p/close?protocol=${encodeURIComponent(PIVOT_PROTOCOL)}`,
-      fetcher,
-    ).catch(() => {});
-    await kuboP2pRpc(
-      node,
-      `p2p/listen?arg=${encodeURIComponent(PIVOT_PROTOCOL)}&arg=${encodeURIComponent(target)}`,
-      fetcher,
-    );
+    await p2pListen(node, PIVOT_PROTOCOL, target, signal, fetcher);
   } catch (cause) {
     await httpServer.close();
     throw cause;
@@ -472,11 +479,19 @@ export async function mountPivotServer(
   return {
     port: httpServer.port,
     address: target,
+    get listening() {
+      return httpServer.listening;
+    },
     close: async () => {
       try {
-        await kuboP2pRpc(
+        await p2pClose(
           node,
-          `p2p/close?protocol=${encodeURIComponent(PIVOT_PROTOCOL)}&target-address=${encodeURIComponent(target)}`,
+          {
+            protocol: PIVOT_PROTOCOL,
+            listenAddress: selfListen,
+            targetAddress: target,
+          },
+          undefined,
           fetcher,
         ).catch(() => {});
       } finally {
@@ -490,8 +505,9 @@ export async function mountPivotReceiptServer(
   node: KuboNode,
   handler: PivotReceiptHandler,
   fetcher: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<PivotReceiptServer> {
-  return mountPivotServer(node, { receipt: handler }, fetcher);
+  return mountPivotServer(node, { receipt: handler }, fetcher, signal);
 }
 
 export async function withPivotP2pForward<T>(

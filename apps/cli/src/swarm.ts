@@ -83,6 +83,7 @@ import {
   type PublicationPins,
 } from "./pivot-service.js";
 import {
+  ensurePivotListener,
   mountPivotServer,
   parsePivotReceiptRequest,
   requestPivotReceiptOverP2p,
@@ -142,6 +143,7 @@ import {
 import {
   checkCachedNode,
   kuboSource,
+  nodeReady,
   peerId,
   pinAdd,
   pinRm,
@@ -2061,6 +2063,7 @@ export async function swarmDaemon(
             nodeApi: string;
             epoch: number;
             headId: string;
+            listening: boolean;
           };
         }
       >();
@@ -2160,7 +2163,7 @@ export async function swarmDaemon(
                   : "unknown",
             running: Boolean(session?.running),
             receiptRpc: {
-              active: Boolean(session?.pivotServer),
+              active: Boolean(session?.pivotServer?.listening),
               protocol: pivotReceiptProtocol,
               epoch: session?.pivotServer?.epoch ?? null,
               headId: session?.pivotServer?.headId ?? null,
@@ -2315,6 +2318,7 @@ export async function swarmDaemon(
               };
               sessions.set(url, session);
             }
+            let pivotListenerVerified = false;
             try {
               if (session.record?.config && context.pivot === undefined) {
                 const self = session.record.config.members.find(
@@ -2384,6 +2388,41 @@ export async function swarmDaemon(
                 await persist(url, session, true);
               }
               if (!session.node) return;
+              const currentRecord = session.record!;
+              const currentSelf = currentRecord.config!.members.find(
+                (member) => member.publicKey === currentRecord.account,
+              )!;
+              if (
+                !(await nodeReady(session.node, signal, session.context.fetch))
+              ) {
+                if (session.pivotServer) session.pivotServer.listening = false;
+                const currentDesired = memberPeers(
+                  currentSelf.peerId,
+                  session.candidates.active(),
+                  [],
+                );
+                session.node = await startNode(
+                  context.stateDir,
+                  nodeScope(
+                    coordinates(url).service,
+                    currentRecord.config!.scopeId,
+                  ),
+                  currentRecord.secret!.swarmKey,
+                  currentRecord.config!.epoch,
+                  context.listen,
+                  {
+                    self: currentSelf.peerId,
+                    pivot: session.pivot ?? false,
+                    peers: currentDesired,
+                    signal,
+                  },
+                );
+                session.selected = new Set(currentDesired.map(({ ID }) => ID));
+                session.context.node = session.node;
+                emitDiagnostic(
+                  `[${url}] Managed Kubo was offline; restarted before probing peers.`,
+                );
+              }
               let healthy = 0;
               await boundedMap(
                 [...session.candidates.active()],
@@ -2450,6 +2489,7 @@ export async function swarmDaemon(
               if (session.pivot) {
                 if (
                   !session.pivotServer ||
+                  !session.pivotServer.server.listening ||
                   session.pivotServer.nodeApi !== session.node.api ||
                   session.pivotServer.epoch !== record.config!.epoch ||
                   session.pivotServer.headId !== record.config!.headId
@@ -2475,14 +2515,30 @@ export async function swarmDaemon(
                         : {}),
                     },
                     session.context.fetch,
+                    signal,
                   );
                   session.pivotServer = {
                     server: mounted,
                     nodeApi: session.node.api,
                     epoch: record.config!.epoch,
                     headId: record.config!.headId,
+                    listening: true,
                   };
+                } else {
+                  const remounted = await ensurePivotListener(
+                    session.node,
+                    session.pivotServer.server.address,
+                    signal,
+                    session.context.fetch,
+                  );
+                  session.pivotServer.listening = true;
+                  if (remounted) {
+                    emitDiagnostic(
+                      `[${url}] Re-mounted Pivot P2P listener ${pivotReceiptProtocol} -> ${session.pivotServer.server.address}.`,
+                    );
+                  }
                 }
+                pivotListenerVerified = true;
                 await syncPivotPublications(session.context, url, signal);
               } else {
                 await stopPivotServer(session);
@@ -2504,6 +2560,8 @@ export async function swarmDaemon(
               }
             } catch (cause) {
               if (signal.aborted) return;
+              if (!pivotListenerVerified && session.pivotServer)
+                session.pivotServer.listening = false;
               session.error = message(cause);
               session.nextDiscovery = 0;
               emitDiagnostic(

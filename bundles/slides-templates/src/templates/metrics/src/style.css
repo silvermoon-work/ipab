@@ -1,0 +1,112 @@
+.ipab-tpl-metrics {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  width: 100%;
+  height: 100%;
+  padding: 56px 68px 48px;
+  background: var(--slide-bg);
+  color: var(--slide-fg);
+  font-family: var(--slide-font-body);
+  text-align: left;
+}
+
+.ipab-tpl-metrics__header {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ipab-tpl-metrics__title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.ipab-tpl-metrics__heading {
+  margin: 0;
+  color: var(--slide-fg);
+  font-family: var(--slide-font-heading);
+  font-size: 42px;
+  font-weight: 750;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.ipab-tpl-metrics__counter {
+  color: var(--slide-muted);
+  font-family: var(--slide-font-mono);
+  font-size: 15px;
+  white-space: nowrap;
+}
+
+.ipab-tpl-metrics__subtitle {
+  margin: 0;
+  max-width: 900px;
+  color: var(--slide-muted);
+  font-size: 20px;
+  line-height: 1.45;
+}
+
+.ipab-tpl-metrics__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 24px;
+  flex: 1;
+  align-content: center;
+}
+
+.ipab-tpl-metrics__card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 28px;
+  border: 1px solid var(--slide-border);
+  border-top: 4px solid var(--slide-primary);
+  border-radius: 16px;
+  background: var(--slide-surface);
+}
+
+.ipab-tpl-metrics__card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ipab-tpl-metrics__label {
+  color: var(--slide-muted);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.ipab-tpl-metrics__delta {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--slide-border);
+  color: var(--slide-accent);
+  font-family: var(--slide-font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ipab-tpl-metrics__value {
+  color: var(--slide-fg);
+  font-family: var(--slide-font-heading);
+  font-size: 54px;
+  font-weight: 800;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+}
+
+.ipab-tpl-metrics__note {
+  margin: 0;
+  color: var(--slide-muted);
+  font-size: 17px;
+  line-height: 1.45;
+}

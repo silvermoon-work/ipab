@@ -1,0 +1,114 @@
+.ipab-tpl-two-column {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  width: 100%;
+  height: 100%;
+  padding: 56px 68px 48px;
+  background: var(--slide-bg);
+  color: var(--slide-fg);
+  font-family: var(--slide-font-body);
+  text-align: left;
+}
+
+.ipab-tpl-two-column__header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.ipab-tpl-two-column__heading {
+  margin: 0;
+  color: var(--slide-fg);
+  font-family: var(--slide-font-heading);
+  font-size: 42px;
+  font-weight: 750;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.ipab-tpl-two-column__counter {
+  color: var(--slide-muted);
+  font-family: var(--slide-font-mono);
+  font-size: 15px;
+  white-space: nowrap;
+}
+
+.ipab-tpl-two-column__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px;
+  flex: 1;
+  min-height: 0;
+}
+
+.ipab-tpl-two-column__panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 28px 30px;
+  border: 1px solid var(--slide-border);
+  border-radius: 16px;
+  background: var(--slide-surface);
+  min-height: 0;
+}
+
+.ipab-tpl-two-column__panel-title {
+  margin: 0;
+  color: var(--slide-primary);
+  font-family: var(--slide-font-heading);
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.ipab-tpl-two-column__body {
+  margin: 0;
+  color: var(--slide-fg);
+  font-size: 19px;
+  line-height: 1.5;
+}
+
+.ipab-tpl-two-column__points {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding-left: 22px;
+  color: var(--slide-muted);
+  font-size: 18px;
+  line-height: 1.45;
+}
+
+.ipab-tpl-two-column__point::marker {
+  color: var(--slide-accent);
+}
+
+.ipab-tpl-two-column__figure {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin: auto 0 0;
+  min-height: 0;
+  flex: 1;
+}
+
+.ipab-tpl-two-column__image {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  width: 100%;
+  object-fit: contain;
+  border-radius: 10px;
+}
+
+.ipab-tpl-two-column__caption {
+  color: var(--slide-muted);
+  font-family: var(--slide-font-mono);
+  font-size: 14px;
+  text-align: center;
+}

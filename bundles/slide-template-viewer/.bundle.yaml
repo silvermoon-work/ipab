@@ -1,0 +1,4 @@
+title: IPAB App Source
+description: Read-only slide-template Viewer source.
+entry: package.json
+type: .bundle-type.yaml

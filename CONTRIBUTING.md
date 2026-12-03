@@ -264,18 +264,25 @@ pnpm exec turbo run test --filter=<package-name>
 
 ## CI 与交付
 
-### rc.10 发布候选
+### rc.11 发布候选
 
-本轮候选为 CLI `0.1.0-rc.10`、Bundle／Builder `0.1.0-rc.9`、
-Store／Web App `0.1.0-rc.5`，尚未发布。Store、Bundle 和 Web App
-均有交付源码变化；Builder 随 Bundle 的准确 workspace runtime 依赖更新，
-不复用旧 Builder。发布顺序为 Store → Bundle → Builder → Web App → CLI，
-每包确认 registry 可用后才继续；private workspace 不发布。
+本轮候选为 CLI `0.1.0-rc.11` 与 Web App `0.1.0-rc.6`，尚未发布；Store
+`0.1.0-rc.5`、Bundle `0.1.0-rc.9`、Builder `0.1.0-rc.9` 交付源码未变化，
+继续复用已发布版本。发布顺序为 Web App → CLI，确认 Web App 在 registry
+可用后再发布 CLI；private workspace 不发布。
 Node 最低版本保持 22.20.0，开发 Node 保持根 `.node-version`。
-本轮包含 v7 UnixFS 根、Pivot Receipt／搜索服务、Config v3／Approval v2
-和只读 daemon WebUI；不隐式迁移既有 Swarm。
-必须以最终准确 main SHA 的日常 CI、完整三环境覆盖率／E2E／安装 smoke
-及聚合检查为证据，不以本地检查、版本号或旧 SHA 的成功代替。
+本轮包含内置单机 `local` Swarm、本地 Bundle 目录快照打开、Template Viewer
+文件树与 solo self-Pivot 发布、Web App `disconnectGraceMs` 配置以及测试／CI
+门禁性能优化。
+发版基于从最新 `origin/main` 拉出的 `release/rc11` 分支锁定基线，门禁修复
+提交到该 release 分支，待最终准确提交通过日常 CI 与三环境完整 Release
+validation 并合并回 `main` 后逐包发布。
+
+### rc.10 已发布
+
+CLI `0.1.0-rc.10`、Bundle／Builder `0.1.0-rc.9`、Store／Web App `0.1.0-rc.5`
+已从冻结提交 `05fe5433172d2bf45c3c0cff9e90e8d9d92ea157`
+按 Store → Bundle → Builder → Web App → CLI 顺序发布到 `rc` 通道。
 
 ### 日常快速验证
 
@@ -354,14 +361,22 @@ CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageM
 
 ### 发布前完整验证（只读）
 
-需要准备发布时，从 **main** 手动触发
+需要准备发布时，从最新 `origin/main` 拉出独立 `release/<target>`
+分支锁定主线版本，
+在该分支上完成版本候选准备与所有 gate failure 修复；`ci.yaml` 会对 `release/*`
+推送自动执行日常验证。准备就绪后，从 **main** 或 **`release/*`** 分支手动触发
 [Release validation](.github/workflows/release-validation.yaml)，输入当前 dispatch
-选定的完整 main SHA。输入必须等于 workflow 自身 `head_sha`，不能用另一个
-提交的 workflow 状态为目标提交背书；main 前移后需要重新选择并验证新的准确 SHA。
+选定的完整分支 SHA。输入必须等于 workflow 自身 `head_sha`，不能用另一个
+提交的 workflow 状态为目标提交背书；分支前移后需要重新选择并验证新的准确 SHA。
 
-1. 先核对 dispatch 的准确 main SHA、checkout SHA 和 main ancestry。
+1. 先核对 dispatch 的准确分支 SHA 与 checkout SHA（`main` 分支同时校验 main
+   ancestry）。
    完整验证不重新实现日常 CI 证据门禁；两个 workflow 的最新执行结果
    在实际发布生命周期中由固定已发布的 publish-gate 统一检查。
+   推送 release tag 前，须先将通过全部门禁的 `release/<target>` 分支合并回
+   `main`，
+   使该准确发布提交进入 `origin/main` 历史，满足 `publish-gate` 的 main
+   ancestry 校验。
 2. 冻结安装，在默认 Node、22.20.0、24.11.1 上执行真实
    `pnpm check-release`：格式、构建、类型、lint、完整 test-coverage
    （不带 tag filter，所有测试及四项 90% 覆盖率门槛）、包检查，

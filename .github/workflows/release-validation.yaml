@@ -3,7 +3,8 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Exact main commit SHA to validate (dry-run only)
+        description:
+          Exact main or release/* commit SHA to validate (dry-run only)
         required: true
         type: string
 permissions:
@@ -14,14 +15,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require dispatch from main
+      - name: Require dispatch from main or release/*
         env:
           DISPATCH_REF: ${{ github.ref }}
           TARGET_SHA: ${{ inputs.sha }}
         run: |
-          test "$DISPATCH_REF" = refs/heads/main
+          case "$DISPATCH_REF" in
+            refs/heads/main|refs/heads/release/*) ;;
+            *) echo "::error::Validate main or a release/* branch only."; exit 1 ;;
+          esac
           if [ "$TARGET_SHA" != "$GITHUB_SHA" ]; then
-            echo "::error::Validate the exact main SHA selected by this dispatch; workflow head_sha must match."
+            echo "::error::Validate the exact branch SHA selected by this dispatch; workflow head_sha must match."
             exit 1
           fi
       - uses: actions/checkout@v7
@@ -29,12 +33,15 @@ jobs:
           ref: ${{ inputs.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Confirm checked-out main revision
+      - name: Confirm checked-out revision
         env:
+          DISPATCH_REF: ${{ github.ref }}
           TARGET_SHA: ${{ inputs.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          git merge-base --is-ancestor "$TARGET_SHA" origin/main
+          if [ "$DISPATCH_REF" = refs/heads/main ]; then
+            git merge-base --is-ancestor "$TARGET_SHA" origin/main
+          fi
   full:
     name: Full release / ${{ matrix.name }}
     needs: evidence

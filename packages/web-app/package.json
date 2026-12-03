@@ -1,6 +1,6 @@
 {
   "name": "@ipab/web-app",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.6",
   "private": false,
   "description": "Local browser bridge for trusted Node IPAB applications.",
   "type": "module",

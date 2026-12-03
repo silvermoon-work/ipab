@@ -7,19 +7,25 @@ import {
   normalizeAssetPath,
   parseSlideTemplate,
   renderSlideToHtml,
+  validateSlideData,
 } from "@ipab/slides-spec";
-import type { RunBundleViewerOptions } from "@ipab/bundle-viewer";
-import type { TemplateViewData } from "../shared/model.js";
+import type { RenderPreviewResult, TemplateViewData } from "../shared/model.js";
 
 const MAX_ENTRY_BYTES = 2 * 1024 * 1024;
 const MAX_STYLE_BYTES = 512 * 1024;
 
-type PrepareContext = Parameters<
-  NonNullable<RunBundleViewerOptions["prepareData"]>
->[1];
+export interface PrepareTemplateContext {
+  readonly signal: AbortSignal;
+  readFile(path: string): Promise<ReadableStream<Uint8Array>>;
+}
+
+export interface PreparedTemplateRuntime {
+  readonly viewData: TemplateViewData;
+  renderPayload(payload: unknown): RenderPreviewResult;
+}
 
 async function readBoundedText(
-  context: PrepareContext,
+  context: PrepareTemplateContext,
   path: string,
   maxBytes: number,
   label: string,
@@ -52,10 +58,10 @@ async function readBoundedText(
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
-export async function prepareTemplate(
+export async function prepareTemplateRuntime(
   data: unknown,
-  context: PrepareContext,
-): Promise<TemplateViewData> {
+  context: PrepareTemplateContext,
+): Promise<PreparedTemplateRuntime> {
   const { signal } = context;
   const manifest = parseSlideTemplate(data);
   signal.throwIfAborted();
@@ -98,12 +104,50 @@ export async function prepareTemplate(
     host,
   );
 
-  return {
+  const viewData: TemplateViewData = {
     manifest,
     exampleHtml,
     templateCss,
     entrySource,
     lightThemeCss: buildThemeCss(DEFAULT_THEME_TOKENS),
     darkThemeCss: buildThemeCss(DARK_THEME_TOKENS),
+    formattedSchema: JSON.stringify(manifest.schema, null, 2),
+    formattedExample: JSON.stringify(manifest.example, null, 2),
   };
+
+  return {
+    viewData,
+    renderPayload(payload: unknown): RenderPreviewResult {
+      try {
+        validateSlideData(manifest, payload);
+        const html = renderSlideToHtml(
+          component,
+          {
+            data: payload,
+            resolveAsset: normalizeAssetPath,
+            meta: {
+              slideId: "preview",
+              slideIndex: 0,
+              slideCount: 1,
+              deckTitle: manifest.title,
+              templateId: manifest.id,
+            },
+          },
+          host,
+        );
+        return { ok: true, html };
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { ok: false, errors: [message] };
+      }
+    },
+  };
+}
+
+export async function prepareTemplate(
+  data: unknown,
+  context: PrepareTemplateContext,
+): Promise<TemplateViewData> {
+  const runtime = await prepareTemplateRuntime(data, context);
+  return runtime.viewData;
 }

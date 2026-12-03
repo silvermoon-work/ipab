@@ -1,9 +1,15 @@
 import { describe, expect, test, vi } from "vitest";
 import type { SlideTemplateManifest } from "@ipab/slides-spec";
-import { prepareTemplate } from "../src/server/prepare.js";
+import {
+  prepareTemplate,
+  prepareTemplateRuntime,
+} from "../src/server/prepare.js";
 
 const SAMPLE_ENTRY = `export default function createTemplate({ React }) {
   return function TitleSlide({ data, meta }) {
+    if (data.heading === "THROW_ERROR") {
+      throw new Error("Template render exploded");
+    }
     return React.createElement(
       "div",
       { className: "title-slide", "data-slide-id": meta.slideId },
@@ -91,10 +97,49 @@ describe("slide-template server preparation", { tags: ["unit"] }, () => {
     expect(result.exampleHtml).toContain('data-slide-id="example"');
     expect(result.lightThemeCss).toContain("--slide-bg:");
     expect(result.darkThemeCss).toContain("--slide-bg: #0f172a");
+    expect(result.formattedSchema).toBe(
+      JSON.stringify(manifest.schema, null, 2),
+    );
+    expect(result.formattedExample).toBe(
+      JSON.stringify(manifest.example, null, 2),
+    );
     expect(context.readFile.mock.calls).toEqual([
       ["template.mjs"],
       ["style.css"],
     ]);
+  });
+
+  test("prepareTemplateRuntime dynamically renders valid payloads and reports validation/render errors", async () => {
+    const manifest = makeManifest();
+    const context = makeContext({
+      "template.mjs": SAMPLE_ENTRY,
+      "style.css": SAMPLE_CSS,
+    });
+
+    const runtime = await prepareTemplateRuntime(manifest, context);
+
+    const rendered = runtime.renderPayload({
+      heading: "Dynamic Heading",
+      subtitle: "Live preview",
+    });
+    expect(rendered.ok).toBe(true);
+    if (rendered.ok) {
+      expect(rendered.html).toContain("Dynamic Heading");
+      expect(rendered.html).toContain("Live preview");
+      expect(rendered.html).toContain('data-slide-id="preview"');
+    }
+
+    const invalid = runtime.renderPayload({ subtitle: "Missing heading" });
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) {
+      expect(invalid.errors[0]).toContain("Invalid slide data");
+    }
+
+    const exploded = runtime.renderPayload({ heading: "THROW_ERROR" });
+    expect(exploded).toEqual({
+      ok: false,
+      errors: ["Template render exploded"],
+    });
   });
 
   test("handles templates without optional styles", async () => {

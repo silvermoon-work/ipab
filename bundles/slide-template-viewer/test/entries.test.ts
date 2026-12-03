@@ -1,15 +1,53 @@
 // @vitest-environment jsdom
+import { act, createElement } from "react";
+import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { runBundleViewer } from "@ipab/bundle-viewer";
-import { hydrateBundleViewer } from "@ipab/bundle-viewer/browser";
+import { connectWebApp } from "@ipab/web-app/browser";
+import { runSlideTemplateViewer } from "../src/server/runtime.js";
+import {
+  IDENTIFIER_PREFIX,
+  type TemplateViewData,
+} from "../src/shared/model.js";
+import { TemplateViewer } from "../src/shared/viewer.js";
 
-vi.mock("@ipab/bundle-viewer", () => ({ runBundleViewer: vi.fn() }));
-vi.mock("@ipab/bundle-viewer/browser", () => ({
-  hydrateBundleViewer: vi.fn(),
+vi.mock("../src/server/runtime.js", () => ({
+  runSlideTemplateViewer: vi.fn(),
+}));
+vi.mock("@ipab/web-app/browser", () => ({
+  connectWebApp: vi.fn(),
 }));
 
 const argv = process.argv;
 const exitCode = process.exitCode;
+
+function makeViewData(): TemplateViewData {
+  const schema = {
+    type: "object",
+    required: ["heading"],
+    properties: { heading: { type: "string", minLength: 1 } },
+  };
+  const example = { heading: "Hello World" };
+  return {
+    manifest: {
+      version: 1,
+      id: "hero",
+      title: "Hero",
+      description: "Hero slide",
+      whenToUse: "Opening slide",
+      runtime: { react: "^19.0.0" },
+      implementation: { entry: "template.mjs" },
+      schema,
+      example,
+    },
+    exampleHtml: '<div class="hero"><h1>Hello World</h1></div>',
+    templateCss: "",
+    entrySource: "export default () => () => null;",
+    lightThemeCss: ":root { --slide-bg: #fff; }\n",
+    darkThemeCss: ":root { --slide-bg: #000; }\n",
+    formattedSchema: JSON.stringify(schema, null, 2),
+    formattedExample: JSON.stringify(example, null, 2),
+  };
+}
 
 afterEach(() => {
   process.argv = argv;
@@ -28,16 +66,13 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
       process.argv = [process.execPath, "app.cjs", ...args];
       vi.stubGlobal("ipab", {});
       await import("../src/server/main.js");
-      expect(runBundleViewer).toHaveBeenCalledWith(
+      expect(runSlideTemplateViewer).toHaveBeenCalledWith(
         expect.objectContaining(
           args[0] === "--folder"
             ? { folder: ".\\template" }
             : { source: "a-cid" },
         ),
       );
-      expect(
-        vi.mocked(runBundleViewer).mock.calls[0]![0].prepareData,
-      ).toBeTypeOf("function");
     },
   );
 
@@ -57,7 +92,7 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
             "Expected one slide-template Bundle CID or folder, or --folder PATH.",
         }),
       );
-      expect(runBundleViewer).not.toHaveBeenCalled();
+      expect(runSlideTemplateViewer).not.toHaveBeenCalled();
     },
   );
 
@@ -66,7 +101,9 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
     process.argv = [process.execPath, "app.cjs", "a-cid"];
     vi.stubGlobal("ipab", {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.mocked(runBundleViewer).mockRejectedValue(new Error("Missing source"));
+    vi.mocked(runSlideTemplateViewer).mockRejectedValue(
+      new Error("Missing source"),
+    );
     await import("../src/server/main.js");
     await vi.waitFor(() => {
       expect(process.exitCode).toBe(1);
@@ -76,26 +113,120 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
     );
   });
 
-  test("hydrates existing server markup", async () => {
+  test("hydrates SSR markup, calls renderPreview RPC on edit, and cleans up on pagehide", async () => {
     vi.resetModules();
-    document.body.innerHTML = "<main>SSR</main>";
-    vi.mocked(hydrateBundleViewer).mockResolvedValue({ close: vi.fn() });
-    await import("../src/web/main.js");
-    expect(hydrateBundleViewer).toHaveBeenCalled();
-    expect(document.querySelector("main")?.textContent).toBe("SSR");
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const data = makeViewData();
+    const ssrHtml = renderToString(createElement(TemplateViewer, data), {
+      identifierPrefix: IDENTIFIER_PREFIX,
+    });
+    document.body.innerHTML = `<div id="ipab-viewer">${ssrHtml}</div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
+
+    const close = vi.fn();
+    const request = vi.fn().mockResolvedValue({
+      ok: true,
+      html: '<div class="hero"><h1>Updated</h1></div>',
+    });
+    vi.mocked(connectWebApp).mockResolvedValue({
+      request,
+      onEvent: vi.fn(() => () => {}),
+      close,
+    });
+
+    const mod = await import("../src/web/main.js");
+    await vi.waitFor(() => {
+      expect(connectWebApp).toHaveBeenCalled();
+    });
+    // Allow React hydrateRoot to commit and attach event handlers
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+
+    const editor =
+      document.querySelector<HTMLTextAreaElement>("#payload-editor")!;
+    const nextPayload = JSON.stringify({ heading: "Updated" }, null, 2);
+    act(() => {
+      const descriptor = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      );
+      descriptor?.set?.call(editor, nextPayload);
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      expect(request).toHaveBeenCalledWith("renderPreview", {
+        payloadText: nextPayload,
+      });
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelector(".ipab-slide-canvas")?.innerHTML).toContain(
+        "Updated",
+      );
+    });
+
+    expect(mod.parseRenderPreviewResult({ ok: true, html: "<div/>" })).toEqual({
+      ok: true,
+      html: "<div/>",
+    });
+    expect(
+      mod.parseRenderPreviewResult({ ok: false, errors: ["bad"] }),
+    ).toEqual({
+      ok: false,
+      errors: ["bad"],
+    });
+    expect(() => mod.parseRenderPreviewResult(null)).toThrow(
+      "Invalid renderPreview response",
+    );
+    expect(() => mod.parseRenderPreviewResult({ ok: true })).toThrow(
+      "Malformed renderPreview response",
+    );
+
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(close).toHaveBeenCalled();
+
+    // Missing SSR elements rejects cleanly
+    document.body.replaceChildren();
+    await expect(mod.hydrateTemplateViewer()).rejects.toThrow(
+      "Missing SSR viewer or state",
+    );
+
+    // Pre-aborted signal closes connection and throws AbortError
+    document.body.innerHTML = `<div id="ipab-viewer">${ssrHtml}</div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
+    const abortClose = vi.fn();
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      mod.hydrateTemplateViewer({
+        signal: controller.signal,
+        connect: () =>
+          Promise.resolve({
+            request: vi.fn(),
+            onEvent: vi.fn(() => () => {}),
+            close: abortClose,
+          }),
+      }),
+    ).rejects.toThrow();
+    expect(abortClose).toHaveBeenCalled();
   });
 
   test.each([new Error("Hydration failed"), "failed"])(
     "reports browser failure %s",
     async (failure) => {
       vi.resetModules();
+      const data = makeViewData();
+      document.body.innerHTML = `<div id="ipab-viewer"></div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
       vi.spyOn(console, "error").mockImplementation(() => {});
-      vi.mocked(hydrateBundleViewer).mockRejectedValue(failure);
+      vi.mocked(connectWebApp).mockRejectedValue(failure);
       await import("../src/web/main.js");
       await vi.waitFor(() => {
         expect(document.querySelector('[role="alert"]')).not.toBeNull();
       });
-      expect(document.body.textContent).toBe(
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe(
         failure instanceof Error ? failure.message : "Viewer startup failed.",
       );
     },

@@ -17,14 +17,15 @@
     "test-coverage": "node scripts/test-coverage.mjs"
   },
   "dependencies": {
+    "@ipab/bundle": "workspace:*",
     "@ipab/bundle-viewer": "workspace:*",
     "@ipab/slides-spec": "workspace:*",
+    "@ipab/web-app": "workspace:*",
     "react": "catalog:",
     "react-dom": "catalog:",
     "reveal.js": "catalog:"
   },
   "devDependencies": {
-    "@ipab/bundle": "workspace:*",
     "@ipab/bundle-builder": "workspace:*",
     "@ipab/cli": "workspace:*",
     "@ipab/slides-templates": "workspace:*",

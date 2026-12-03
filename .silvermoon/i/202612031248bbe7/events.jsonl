@@ -1,2 +1,4 @@
 {"at":"2026-12-03T12:48:06.094Z","eventSchemaCid":"bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4","idea":"202612031248bbe7","language":"zh-CN","type":"created"}
 {"alias":"slides-sections-and-notes","at":"2026-12-03T13:04:27.205Z","type":"setAlias"}
+{"at":"2026-12-03T13:06:09.507Z","object":"requirements","revision":"c5c0b605c01fd4ef33fd37ea3cdc59fccdcafa8b","type":"submit","upstream":null}
+{"at":"2026-12-03T13:06:09.607Z","authority":"user","object":"requirements","revision":"c5c0b605c01fd4ef33fd37ea3cdc59fccdcafa8b","type":"accept","upstream":null}

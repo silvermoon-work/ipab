@@ -64,6 +64,8 @@ export interface RunWebAppOptions {
   renderFrontend?: (options: { signal: AbortSignal }) => Promise<string>;
   /** Explicit service ownership for apps that also expose non-browser interfaces. */
   closeOnLastDisconnect?: boolean;
+  /** Grace period in milliseconds before closing after the last session disconnects. */
+  disconnectGraceMs?: number;
   handleSignals?: boolean;
   /** Stop admission, flush accepted method replies, then close without cancellation. */
   gracefulSignal?: AbortSignal;
@@ -161,6 +163,7 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     response.writeHead(status, { "Content-Type": "application/json" });
     response.end(JSON.stringify(json(value)));
   };
+  const disconnectGraceMs = options.disconnectGraceMs ?? 3000;
   const drop = (id: string) => {
     const session = sessions.get(id);
     if (!session) return;
@@ -175,7 +178,7 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     )
       reconnect = setTimeout(() => {
         stop();
-      }, 3000);
+      }, disconnectGraceMs);
   };
   const touch = (id: string, session: Session) => {
     clearTimeout(session.timer);

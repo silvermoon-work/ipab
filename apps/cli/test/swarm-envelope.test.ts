@@ -14,6 +14,7 @@ import {
   openApprovalV2,
   sealApproval,
   sealApprovalV2,
+  verifyApprovalEnvelope,
   type ApprovalContext,
   type EnvelopeBinding,
 } from "../src/swarm-envelope.js";
@@ -161,6 +162,42 @@ describe("approval envelope failure boundaries", { tags: ["unit"] }, () => {
     await expect(
       openApproval(badGrant, f.binding, f.encryption),
     ).rejects.toThrow("decrypt");
+  });
+  it("verifies approval envelope binding and owner signature without decrypting", async () => {
+    const f = await envelopeFixture();
+    const expected = {
+      configUrl: f.binding.configUrl,
+      scopeId: f.binding.scopeId,
+      owner: f.binding.owner,
+      member: f.binding.member,
+      peerId: f.binding.peerId,
+      profileId: f.binding.profileId,
+      headId: f.binding.headId,
+      epoch: f.binding.epoch,
+    };
+    await expect(verifyApprovalEnvelope(f.envelope, expected)).resolves.toEqual(
+      f.envelope,
+    );
+    for (const change of [
+      { configUrl: "https://different.example" },
+      { scopeId: uniqueResourceId() },
+      { owner: (await generateKeyPair()).publicRaw },
+      { member: f.owner.publicRaw },
+      { peerId: "other-peer" },
+      { profileId: uniqueResourceId() },
+      { headId: uniqueResourceId() },
+      { epoch: 2 },
+    ]) {
+      await expect(
+        verifyApprovalEnvelope(f.envelope, { ...expected, ...change }),
+      ).rejects.toThrow("Approval signature");
+    }
+    await expect(
+      verifyApprovalEnvelope(
+        { ...f.envelope, signature: "A".repeat(86) },
+        expected,
+      ),
+    ).rejects.toThrow("Approval signature");
   });
 });
 

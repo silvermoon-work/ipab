@@ -569,6 +569,9 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         ])
       ).code,
     ).toBe(1);
+    await expect(
+      importBundle(source, () => Promise.resolve(work.store)),
+    ).rejects.toThrow();
   });
   it("reads type CIDs through the existing Store and emits no success if Store cleanup fails", async () => {
     const schema = await encodeSchema(definition);

@@ -195,4 +195,34 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     await writePrivate(directory, "endpoint.json", endpoint);
     expect(await daemonResponsive(stateDir)).toBe(false);
   });
+  it("validates loopback URLs, port ranges, EADDRINUSE, HEAD requests, and 403 paths on serveDaemon", async () => {
+    const { openLoopbackUrl } = await import("../src/daemon.js");
+    expect(() => {
+      openLoopbackUrl("https://evil.example/");
+    }).toThrow("non-loopback");
+    const fakeChild = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    mocks.spawn.mockReturnValueOnce(
+      fakeChild as unknown as ChildProcess.ChildProcess,
+    );
+    openLoopbackUrl("http://127.0.0.1:4321/");
+    expect(fakeChild.unref).toHaveBeenCalledOnce();
+
+    await expect(serveDaemon(stateDir, { port: 70000 })).rejects.toThrow();
+
+    let boundPort = 0;
+    close = await serveDaemon(stateDir, {
+      onListen: (info) => {
+        boundPort = info.port;
+      },
+    });
+    const base = `http://127.0.0.1:${boundPort}`;
+    expect((await fetch(`${base}/`, { method: "HEAD" })).status).toBe(200);
+    expect((await fetch(`${base}/api/status`, { method: "HEAD" })).status).toBe(
+      200,
+    );
+    expect((await fetch(`${base}/forbidden`)).status).toBe(403);
+    await expect(serveDaemon(stateDir, { port: boundPort })).rejects.toThrow(
+      "already in use",
+    );
+  });
 });

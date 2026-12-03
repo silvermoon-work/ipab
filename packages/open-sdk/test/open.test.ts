@@ -50,6 +50,7 @@ describe("listening Open interfaces", { tags: ["release-e2e"] }, () => {
         frontendRoot: "web",
         handlers: {},
         openBrowser: false,
+        disconnectGraceMs: 150,
         renderFrontend: () => Promise.resolve("<h1>Shared bundle</h1>"),
       },
       mcp: () => {
@@ -97,7 +98,7 @@ describe("listening Open interfaces", { tags: ["release-e2e"] }, () => {
         headers,
         body: JSON.stringify(session),
       });
-      await new Promise((resolve) => setTimeout(resolve, 3200));
+      await new Promise((resolve) => setTimeout(resolve, 250));
       expect((await client.listTools()).tools).toHaveLength(1);
       expect((await fetch(webUrl)).status).toBe(200);
       for (const [url, init, status] of [

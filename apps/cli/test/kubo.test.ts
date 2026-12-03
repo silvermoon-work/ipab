@@ -56,6 +56,12 @@ import {
   type KuboNode,
   nodeRecord,
   nodeConnections,
+  p2pClose,
+  p2pForward,
+  p2pList,
+  p2pListen,
+  pinAdd,
+  pinRm,
 } from "../src/kubo.js";
 
 const ports = vi.hoisted(() => ({
@@ -1744,6 +1750,236 @@ describe(
       await expect(persistPeers(join(root, "missing"), [])).rejects.toThrow(
         "Missing",
       );
+      // Exercise online/offline persistPeers and reconcilePeers rm + add + RPC failure
+      const repoDir = join(root, "peering-repo");
+      await mkdir(repoDir, { recursive: true });
+      await writeFile(
+        join(repoDir, "config"),
+        JSON.stringify({ Peering: { Peers: [] } }),
+      );
+      await persistPeers(repoDir, []);
+      await persistPeers(repoDir, [
+        { ID: "PeerA", Addrs: ["/ip4/10.0.0.1/tcp/4001"] },
+      ]);
+      const savedAfterOffline = JSON.parse(
+        await readFile(join(repoDir, "config"), "utf8"),
+      ) as {
+        Peering: { Peers: PeeringPeer[] };
+      };
+      expect(savedAfterOffline.Peering.Peers).toEqual([
+        { ID: "PeerA", Addrs: ["/ip4/10.0.0.1/tcp/4001"] },
+      ]);
+      const onlineRpc = vi.fn<(c: string, s: AbortSignal) => Promise<Response>>(
+        () => Promise.resolve(Response.json({})),
+      );
+      await persistPeers(
+        repoDir,
+        [{ ID: "PeerB", Addrs: ["/ip4/10.0.0.2/tcp/4001"] }],
+        onlineRpc,
+      );
+      expect(onlineRpc).toHaveBeenCalledWith(
+        expect.stringContaining("config?arg=Peering.Peers"),
+        expect.anything(),
+      );
+      const mutRpc = vi.fn<(c: string, s: AbortSignal) => Promise<Response>>();
+      mutRpc
+        .mockResolvedValueOnce(
+          Response.json({
+            Peers: [{ ID: "OldPeer", Addrs: ["/ip4/10.0.0.9/tcp/4001"] }],
+          }),
+        )
+        .mockResolvedValueOnce(Response.json({}))
+        .mockResolvedValueOnce(Response.json({}));
+      await reconcilePeers(mutRpc, [
+        { ID: "NewPeer", Addrs: ["/ip4/10.0.0.2/tcp/4001"] },
+      ]);
+      expect(mutRpc.mock.calls.map(([c]) => c)).toEqual([
+        "swarm/peering/ls",
+        "swarm/peering/rm?arg=OldPeer",
+        expect.stringContaining("swarm/peering/add?"),
+      ]);
+      mutRpc.mockReset();
+      mutRpc.mockResolvedValueOnce(new Response("err", { status: 500 }));
+      await expect(reconcilePeers(mutRpc, [])).rejects.toThrow("HTTP 500");
+    });
+    it("handles Kubo p2p listen/forward/list/close and pinAdd/pinRm success and error paths", async () => {
+      const fakeNode: KuboNode = {
+        repo: root,
+        peerId: peerId(key.publicRaw),
+        api: "http://127.0.0.1:61000",
+        gateway: "http://127.0.0.1:61001",
+        auth: "local-secret",
+        addresses: [],
+      };
+      // p2pList empty / non-ok
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: null }));
+      expect(await p2pList(fakeNode)).toEqual([]);
+      ports.fetch.mockResolvedValueOnce(new Response("boom", { status: 500 }));
+      await expect(p2pList(fakeNode)).rejects.toThrow("p2p/ls failed");
+
+      // p2pListen closes existing stale listener then opens new one; also handles listen failure
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Listeners: [
+            {
+              Protocol: "/x/test",
+              ListenAddress: `/p2p/${fakeNode.peerId}`,
+              TargetAddress: "/ip4/127.0.0.1/tcp/1111",
+            },
+          ],
+        }),
+      );
+      ports.fetch.mockResolvedValueOnce(Response.json({})); // p2p/close
+      ports.fetch.mockResolvedValueOnce(Response.json({})); // p2p/listen
+      await p2pListen(fakeNode, "/x/test", "/ip4/127.0.0.1/tcp/2222");
+
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(new Response("bad", { status: 500 }));
+      await expect(
+        p2pListen(fakeNode, "/x/test", "/ip4/127.0.0.1/tcp/2222"),
+      ).rejects.toThrow("p2p/listen failed");
+
+      // p2pForward with JSON ListenAddress, idempotent close, and empty body fallback via p2p/ls
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] })); // before
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({ ListenAddress: "/ip4/127.0.0.1/tcp/43210" }),
+      );
+      ports.fetch.mockResolvedValueOnce(Response.json({})); // close
+      const fwd = await p2pForward(fakeNode, "/x/test", "PeerTarget");
+      expect(fwd.port).toBe(43210);
+      await fwd.close();
+      await fwd.close(); // second close is no-op
+
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] })); // before
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 200 })); // empty body
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({
+          Listeners: [
+            {
+              Protocol: "/x/test",
+              ListenAddress: "/ip4/127.0.0.1/tcp/43211",
+              TargetAddress: "/p2p/PeerTarget",
+            },
+          ],
+        }),
+      );
+      const fwd2 = await p2pForward(fakeNode, "/x/test", "PeerTarget");
+      expect(fwd2.port).toBe(43211);
+
+      // p2pForward errors: HTTP 500, missing listener, invalid multiaddr, invalid port
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(new Response("no", { status: 500 }));
+      await expect(
+        p2pForward(fakeNode, "/x/test", "PeerTarget"),
+      ).rejects.toThrow("p2p/forward failed");
+
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(
+        new Response("not-json", { status: 200 }),
+      );
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      await expect(
+        p2pForward(fakeNode, "/x/test", "PeerTarget"),
+      ).rejects.toThrow("did not report a local listener");
+
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({ ListenAddress: "/ip4/10.0.0.1/tcp/43210" }),
+      );
+      await expect(
+        p2pForward(fakeNode, "/x/test", "PeerTarget"),
+      ).rejects.toThrow("Unexpected Kubo p2p/forward listen address");
+
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({ ListenAddress: "/ip4/127.0.0.1/tcp/70000" }),
+      );
+      await expect(
+        p2pForward(fakeNode, "/x/test", "PeerTarget"),
+      ).rejects.toThrow("Invalid Kubo p2p/forward port");
+
+      // p2pClose non-ok throws HostError
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(new Response("gone", { status: 500 }));
+      await expect(p2pClose(fakeNode, { protocol: "/x/test" })).rejects.toThrow(
+        "p2p/close failed",
+      );
+
+      // pinAdd and pinRm
+      const cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      await expect(
+        pinAdd(fakeNode, cid, false, undefined, 5_000, () =>
+          Promise.resolve(new Response("pin err", { status: 500 })),
+        ),
+      ).rejects.toThrow("pin/add failed");
+      await expect(
+        pinAdd(fakeNode, cid, false, undefined, 5_000, () =>
+          Promise.resolve(new Response("", { status: 500 })),
+        ),
+      ).rejects.toThrow("pin/add failed");
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Pins: [cid] }));
+      ports.fetch.mockResolvedValueOnce(
+        new Response("not pinned", { status: 500 }),
+      );
+      await pinRm(fakeNode, cid, true);
+      await pinRm(fakeNode, cid, false);
+
+      // Additional kubo.ts validation branches: probePeer empty, nodeConnections errors, p2pList/p2pClose/empty details
+      const { probePeer } = await import("../src/kubo.js");
+      expect(await probePeer(fakeNode, "PeerTarget", [])).toBe(false);
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 500 }));
+      await expect(nodeConnections(fakeNode)).rejects.toThrow();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: fakeNode.peerId }));
+      ports.fetch.mockResolvedValueOnce(new Response("err", { status: 500 }));
+      await expect(nodeConnections(fakeNode)).rejects.toThrow();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: fakeNode.peerId }));
+      ports.fetch.mockResolvedValueOnce(Response.json({ Peers: "bad" }));
+      await expect(nodeConnections(fakeNode)).rejects.toThrow();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ ID: fakeNode.peerId }));
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({ Peers: [{ Peer: 123, Addr: 456 }] }),
+      );
+      await expect(nodeConnections(fakeNode)).rejects.toThrow();
+
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: "bad" }));
+      await expect(p2pList(fakeNode)).rejects.toThrow();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(
+        Response.json({ Listeners: [{ Protocol: 1 }] }),
+      );
+      await expect(p2pList(fakeNode)).rejects.toThrow();
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({}));
+      await p2pClose(fakeNode, {});
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 500 }));
+      await expect(
+        p2pListen(fakeNode, "/x/test", "/ip4/127.0.0.1/tcp/2222"),
+      ).rejects.toThrow("p2p/listen failed");
+      ports.fetch.mockReset();
+      ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ports.fetch.mockResolvedValueOnce(new Response("", { status: 500 }));
+      await expect(
+        p2pForward(fakeNode, "/x/test", "PeerTarget"),
+      ).rejects.toThrow("p2p/forward failed");
+
+      expect(() => nodeRecord(root, "bad-scope")).toThrow();
     });
     it("keeps optional dial failures distinct from block failures and diagnoses only when requested", async () => {
       const groups = new Map([["Other", ["/ip4/10.0.0.1/tcp/4001"]]]);

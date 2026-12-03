@@ -204,6 +204,42 @@ describe(
           .mockResolvedValue(Response.json({ releases: [] })),
       );
       await expect(latestKuboRelease()).rejects.toThrow("enumeration");
+
+      expect(() => compareKuboVersions("0.41.0", "0.43.2")).toThrow(
+        "Unsupported Kubo version",
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null)),
+      );
+      await expect(sameVersionKuboArchive("0.43.3")).rejects.toThrow(
+        "Missing release metadata",
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValueOnce(Response.json(release("0.43.4"))),
+      );
+      await expect(sameVersionKuboArchive("0.43.3")).rejects.toThrow(
+        "Trusted same-version",
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json([null])),
+      );
+      await expect(latestKuboRelease()).rejects.toThrow(
+        "Invalid release metadata",
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValueOnce(Response.json([{ tag_name: 123 }])),
+      );
+      await expect(latestKuboRelease()).rejects.toThrow(
+        "Invalid release metadata",
+      );
     });
   },
 );

@@ -1,9 +1,28 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { encodeSchema } from "@ipab/bundle";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
+import {
+  encodeBundleCar,
+  memoryTree,
+  streamChunks,
+} from "@ipab/bundle-builder";
+import { CarBlockIterator } from "@ipld/car/iterator";
 import type { IpfsStore } from "@ipab/ipfs-store";
+import type * as StateStorageModule from "../src/state-storage.js";
+import type * as IdentityModule from "../src/identity.js";
+import type * as KuboInstallModule from "../src/kubo-install.js";
+import type * as KuboReleaseModule from "../src/kubo-release.js";
+import type * as BundledSkillsModule from "../src/bundled-skills.js";
 import {
   LOCAL_SWARM_ALIAS,
   LOCAL_SWARM_URL,
@@ -25,14 +44,178 @@ import {
   unpublish,
   type SwarmContext,
 } from "../src/swarm.js";
+import * as templateSources from "../src/template-source.js";
+import * as skillSources from "../src/skill-source.js";
 import { seedTemplateNames } from "../src/template-source.js";
+import { skillType } from "../src/skill-definition.js";
+import { templateSchema } from "../src/template-definition.js";
 import { app, cli, content, fixture, schemaCar } from "./helpers.js";
 
+const mockPorts = vi.hoisted(() => ({ enabled: false }));
+
+vi.mock("../src/state-storage.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof StateStorageModule>();
+  return {
+    ...actual,
+    prepareStateStorage(directory: string, env?: NodeJS.ProcessEnv) {
+      if (!mockPorts.enabled) return actual.prepareStateStorage(directory, env);
+      mkdirSync(directory, { recursive: true });
+      const dbPath = join(directory, "state.sqlite");
+      if (!existsSync(dbPath)) writeFileSync(dbPath, "");
+      return dbPath;
+    },
+    openStateStorage(directory: string, env?: NodeJS.ProcessEnv) {
+      if (!mockPorts.enabled) return actual.openStateStorage(directory, env);
+      mkdirSync(directory, { recursive: true });
+      const dbPath = join(directory, "state.sqlite");
+      if (!existsSync(dbPath)) writeFileSync(dbPath, "");
+      return dbPath;
+    },
+    verifyStateStorage(directory: string, env?: NodeJS.ProcessEnv) {
+      if (!mockPorts.enabled) actual.verifyStateStorage(directory, env);
+    },
+  };
+});
+
+vi.mock("../src/identity.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof IdentityModule>();
+  return {
+    ...actual,
+    async protectedPath(path: string, directory?: boolean) {
+      if (!mockPorts.enabled) return actual.protectedPath(path, directory);
+      await lstat(path);
+    },
+    async protectedPaths(
+      paths: readonly { path: string; directory?: boolean }[],
+    ) {
+      if (!mockPorts.enabled) return actual.protectedPaths(paths);
+      for (const item of paths) await lstat(item.path);
+    },
+  };
+});
+
+vi.mock("../src/kubo-install.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof KuboInstallModule>();
+  return {
+    ...actual,
+    inspectKubo(stateDir: string) {
+      if (!mockPorts.enabled) return actual.inspectKubo(stateDir);
+      return Promise.resolve(undefined);
+    },
+  };
+});
+
+vi.mock("../src/kubo-release.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof KuboReleaseModule>();
+  return {
+    ...actual,
+    latestKuboRelease(signal?: AbortSignal) {
+      if (!mockPorts.enabled) return actual.latestKuboRelease(signal);
+      return Promise.reject(new Error("offline"));
+    },
+  };
+});
+
+vi.mock("../src/bundled-skills.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof BundledSkillsModule>();
+  return {
+    ...actual,
+    inspectBundledSkills(
+      port?: Parameters<typeof BundledSkillsModule.inspectBundledSkills>[0],
+    ) {
+      if (!mockPorts.enabled) return actual.inspectBundledSkills(port);
+      return Promise.resolve({
+        status: "not-checked" as const,
+        repairable: false,
+        message: "No fixture Agents.",
+        agents: [],
+        targets: [],
+      });
+    },
+  };
+});
+
+async function tinySeedFixture(
+  title: string,
+  entry: string,
+  definition: BundleType,
+  value: string,
+  resources: Record<string, string> = {},
+) {
+  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
+  const tree = memoryTree(
+    new Map(
+      Object.entries({
+        ".bundle.yaml": JSON.stringify(manifest),
+        ".bundle-type.yaml": JSON.stringify(definition),
+        [entry]: value,
+        ...resources,
+      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
+    ),
+  );
+  const encoded = await encodeBundleCar(tree);
+  try {
+    const iterator = await CarBlockIterator.fromIterable(
+      streamChunks(encoded.stream),
+    );
+    const blocks = new Map<string, Uint8Array>();
+    for await (const block of iterator)
+      blocks.set(block.cid.toString(), block.bytes);
+    return { cid: encoded.cid.toString(), tree, manifest, blocks };
+  } finally {
+    await encoded.close();
+  }
+}
+
 describe("built-in local Swarm", { tags: ["mock"] }, () => {
+  const templates = new Map<
+    (typeof seedTemplateNames)[number],
+    Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
+  >();
+  let skill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
   let work: Awaited<ReturnType<typeof fixture>>;
   let env: NodeJS.ProcessEnv;
 
+  beforeAll(async () => {
+    for (const selector of seedTemplateNames) {
+      templates.set(
+        selector,
+        await tinySeedFixture(
+          `Local ${selector}`,
+          "template.json",
+          templateSchema,
+          JSON.stringify({
+            version: 1,
+            root: "project",
+            render: { suffix: ".liquid" },
+            parameters: {
+              name: { type: "string", required: true },
+              description: { type: "string", default: "" },
+            },
+          }),
+          { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
+        ),
+      );
+    }
+    skill = await tinySeedFixture(
+      "ipab",
+      "SKILL.md",
+      skillType,
+      "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
+    );
+  });
+
   beforeEach(async () => {
+    mockPorts.enabled = true;
+    vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
+      (selector) => {
+        const source = templates.get(selector);
+        if (!source)
+          return Promise.reject(new Error("Missing local template fixture"));
+        return Promise.resolve(source);
+      },
+    );
+    vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(skill);
     work = await fixture();
     const contentConfig = join(work.root, "content-config.json");
     await writeFile(
@@ -51,6 +234,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
   });
 
   afterEach(async () => {
+    mockPorts.enabled = false;
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await work.cleanup();
@@ -72,8 +256,8 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
   }
 
   it(
-    "works out of the box without HOME identity, Kubo, daemon, or network",
-    { timeout: 60_000 },
+    "supports list, templates, skills, publish, get, pin, search, register, status, members, and unpublish locally",
+    { timeout: 20_000 },
     async () => {
       const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
         throw new Error("Network must not be called for local Swarm");
@@ -103,14 +287,14 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       stateBeforeInit.close();
 
       // 2. templates list triggers lazy seed and lists all 4 bundled templates
-      const templates = await cli(
+      const templatesRes = await cli(
         work.stateDir,
         ["--json", "templates", "list"],
         { env },
       );
-      expect(templates.code, templates.err).toBe(0);
+      expect(templatesRes.code, templatesRes.err).toBe(0);
       const templateItems = (
-        JSON.parse(templates.out) as { items: { selector: string }[] }
+        JSON.parse(templatesRes.out) as { items: { selector: string }[] }
       ).items;
       expect(templateItems.map((item) => item.selector).sort()).toEqual(
         [...seedTemplateNames].sort(),
@@ -133,7 +317,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         "ipab/skills/ipab",
       );
 
-      // 4. publish / get / unpublish full cycle
+      // 4. publish / get / pin / update cycle
       const note = await content(work.store, "local-note-v1", {
         title: "Local Hello",
         description: "Single-machine local swarm note",
@@ -230,12 +414,11 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         );
       }
 
-      // 7. register set / register list / open full cycle
-      const openMarker = join(work.root, "open-marker.txt");
+      // 7. register set / register list
       const encodedNoteSchema = await encodeSchema(noteV2.definition);
       const echoApp = await app(
         work.store,
-        `require("node:fs").writeFileSync(${JSON.stringify(openMarker)}, "opened:" + process.argv[2]);`,
+        `process.exit(0);`,
         schemaCar(
           [encodedNoteSchema.cid],
           [{ cid: encodedNoteSchema.cid, bytes: encodedNoteSchema.bytes }],
@@ -261,12 +444,6 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
           },
         ],
       });
-
-      const opened = await cli(work.stateDir, ["open", "ipab:///notes/hello"], {
-        env,
-      });
-      expect(opened.code, opened.err).toBe(0);
-      expect(await readFile(openMarker, "utf8")).toBe(`opened:${noteV2.root}`);
 
       // 8. swarm status and swarm members work purely locally
       const status = await cli(work.stateDir, ["--json", "swarm", "status"], {
@@ -522,3 +699,114 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
     expect(JSON.parse(status.out)).toMatchObject({ mode: "local" });
   }, 20000);
 });
+
+describe(
+  "built-in local Swarm (release-e2e)",
+  { tags: ["release-e2e"] },
+  () => {
+    let work: Awaited<ReturnType<typeof fixture>>;
+    let env: NodeJS.ProcessEnv;
+
+    beforeEach(async () => {
+      work = await fixture();
+      const contentConfig = join(work.root, "content-config.json");
+      await writeFile(
+        contentConfig,
+        JSON.stringify({
+          backend: "local",
+          dataDir: join(work.root, "blocks"),
+        }),
+      );
+      vi.stubEnv("TASK_CONTENT_CONFIG", contentConfig);
+      env = {
+        ...process.env,
+        HOME: join(work.root, "isolated-home"),
+        USERPROFILE: join(work.root, "isolated-home"),
+      };
+    });
+
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      await work.cleanup();
+    });
+
+    it(
+      "works out of the box with real builtin CAR seeds and subprocess app open without HOME identity, Kubo, daemon, or network",
+      { timeout: 60_000 },
+      async () => {
+        const fetchSpy = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementation(() => {
+            throw new Error("Network must not be called for local Swarm");
+          });
+
+        const templates = await cli(
+          work.stateDir,
+          ["--json", "templates", "list"],
+          { env },
+        );
+        expect(templates.code, templates.err).toBe(0);
+        const templateItems = (
+          JSON.parse(templates.out) as { items: { selector: string }[] }
+        ).items;
+        expect(templateItems.map((item) => item.selector).sort()).toEqual(
+          [...seedTemplateNames].sort(),
+        );
+
+        const skills = await cli(work.stateDir, ["--json", "skills", "list"], {
+          env,
+        });
+        expect(skills.code, skills.err).toBe(0);
+        const skillPayload = JSON.parse(skills.out) as {
+          items: { name: string; identity: string }[];
+        };
+        expect(skillPayload.items.map((item) => item.name)).toContain(
+          "ipab/skills/ipab",
+        );
+
+        const note = await content(work.store, "local-note-e2e", {
+          title: "Local E2E Hello",
+          description: "Single-machine local swarm E2E note",
+        });
+        const published = await cli(
+          work.stateDir,
+          ["--json", "publish", "notes/hello", note.root],
+          { env },
+        );
+        expect(published.code, published.err).toBe(0);
+
+        const openMarker = join(work.root, "open-marker.txt");
+        const encodedNoteSchema = await encodeSchema(note.definition);
+        const echoApp = await app(
+          work.store,
+          `require("node:fs").writeFileSync(${JSON.stringify(openMarker)}, "opened:" + process.argv[2]);`,
+          schemaCar(
+            [encodedNoteSchema.cid],
+            [{ cid: encodedNoteSchema.cid, bytes: encodedNoteSchema.bytes }],
+          ),
+        );
+
+        const regSet = await cli(
+          work.stateDir,
+          ["--json", "register", "set", note.schema, echoApp],
+          { env },
+        );
+        expect(regSet.code, regSet.err).toBe(0);
+
+        const opened = await cli(
+          work.stateDir,
+          ["open", "ipab:///notes/hello"],
+          {
+            env,
+          },
+        );
+        expect(opened.code, opened.err).toBe(0);
+        expect(await readFile(openMarker, "utf8")).toBe(`opened:${note.root}`);
+
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(existsSync(join(env.HOME!, ".ipab", "identity"))).toBe(false);
+      },
+    );
+  },
+);

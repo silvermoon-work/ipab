@@ -22,7 +22,11 @@ export interface OpenAppOptions {
   bundleCid: string;
   web?: Pick<
     RunWebAppOptions,
-    "frontendRoot" | "handlers" | "renderFrontend" | "openBrowser"
+    | "frontendRoot"
+    | "handlers"
+    | "renderFrontend"
+    | "openBrowser"
+    | "disconnectGraceMs"
   >;
   /** Fresh, identically configured official MCP server for each stateless request. */
   mcp?: () => McpServer;

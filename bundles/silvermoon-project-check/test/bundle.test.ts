@@ -1,16 +1,11 @@
-import { execFile } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { runCli } from "@ipab/cli";
 
-const execFileAsync = promisify(execFile);
 const bundleRoot = fileURLToPath(new URL("../", import.meta.url));
-const cliMain = fileURLToPath(
-  new URL("../../../apps/cli/dist/main.js", import.meta.url),
-);
 
 interface RawCheckSpec {
   name: string;
@@ -69,12 +64,20 @@ describe(
       const carBytes = await readFile(carPath);
       expect(carBytes.byteLength).toBeGreaterThan(0);
 
-      const { stdout } = await execFileAsync(
-        process.execPath,
-        [cliMain, "--json", "bundle", "inspect", carPath],
-        { cwd: bundleRoot },
-      );
-      const inspected = JSON.parse(stdout) as {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(["--json", "bundle", "inspect", carPath], {
+        out: (text) => {
+          out.push(text);
+        },
+        err: (text) => {
+          err.push(text);
+        },
+        tty: false,
+        confirm: () => Promise.resolve(false),
+      });
+      expect(code, err.join("\n")).toBe(0);
+      const inspected = JSON.parse(out.join("\n")) as {
         kind: string;
         manifest: { entry: string; type: string };
         validation: {

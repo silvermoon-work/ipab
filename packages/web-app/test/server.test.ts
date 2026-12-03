@@ -505,17 +505,17 @@ describe("local server", { tags: ["release-e2e"] }, () => {
   });
 
   it("waits for a first session and closes only after the last reconnect grace", async () => {
-    const app = await start();
+    const app = await start({ disconnectGraceMs: 150 });
     let closed = false;
     void app.finished.then(() => {
       closed = true;
     });
-    await new Promise((resolve) => setTimeout(resolve, 3100));
+    await new Promise((resolve) => setTimeout(resolve, 250));
     expect(closed).toBe(false);
     const a = await app.session();
     const b = await app.session();
     await app.post("/disconnect", { session: a });
-    await new Promise((resolve) => setTimeout(resolve, 3100));
+    await new Promise((resolve) => setTimeout(resolve, 250));
     expect(closed).toBe(false);
     await app.post("/disconnect", { session: b });
     await app.finished;

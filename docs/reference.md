@@ -47,6 +47,20 @@ Name 中的空格、`#` 等按路径段编码，段间保留 `/`，不能用
 有效缓存不联网；过期或 `--refresh` 刷新只读取必要公开配置与 HEAD，缺失内容才触发
 私网接入，包括 Name pin 同步所需的缺失内容。
 
+`ipab --swarm work swarm replicate [--pivot MEMBER]`
+为冷启动／灾备提供显式复制兜底：
+任意完整持有当前 HEAD 的已批准成员可主动拨通 Pivot，无需公布本机地址或成为
+Pivot。命令先查询就绪状态，再向未就绪 Pivot 发成员签名的 replicate 请求；
+目标验证当前 HEAD、递归 Pin、Store 保留及索引完成后才确认；确认一个即停止。
+`--pivot` 按准确成员名、公钥或 PeerID 指定单个目标，不要求其他 Pivot 可达。
+不改写 HEAD，
+不绕过 Receipt。daemon 周期自动执行同样的点灯逻辑。
+进度与错误写 stderr；`--json` 输出 `{headCid, results}`，至少一个 Pivot
+确认当前 HEAD 就绪才返回成功。对端须升级到支持新端点的版本并重启 daemon。
+`swarm status`
+独立展示连接与复制 READINESS（ready/not-ready/unreachable/unknown），
+只使用 daemon 观测，不因检查而拨号。详见[复制机制](swarm-networking.md#cold-start-and-disaster-recovery)。
+
 IPAB 以普通 Node 子进程执行 App Bundle，保留应用的 argv 与 stdin/stdout/stderr，
 通过独立 IPC 提供 IPFS 文件流及可写输出 Space。**它不是沙箱**：应用拥有
 当前用户的 Node、文件系统、网络和环境权限；只执行你信任的应用。

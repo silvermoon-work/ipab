@@ -1129,17 +1129,16 @@ describe(
       await writeFile(join(managed, "node.json"), JSON.stringify(node));
       const repo = join(managed, "repo");
       await mkdir(repo);
-      const applied = async (selected: boolean) => {
+      const applied = async (bootstrap: string[] | null) => {
         await writeFile(
           join(repo, "config"),
           JSON.stringify({
             Identity: { PeerID: node.peerId },
-            Bootstrap: selected ? [address] : [],
-            Swarm: { RelayClient: { StaticRelays: selected ? [address] : [] } },
+            Bootstrap: bootstrap,
           }),
         );
       };
-      await applied(true);
+      await applied([address]);
       const now = Date.now();
       const snapshot: NetworkingSnapshot = {
         v: 1,
@@ -1210,11 +1209,22 @@ describe(
         probedAt: now,
         error: "dial timeout",
       };
-      await applied(false);
+      await applied(null);
       await writeNetworkingSnapshot(member.stateDir, url, snapshot);
       expect(
         (await swarmMembers(member, url, true)).members[0]!.localStatus,
       ).toBe("cooldown");
+      expect(
+        (await swarmNetworking(member, url, organization)).daemon.status,
+      ).toBe("current");
+      await applied([address]);
+      expect(
+        (await swarmNetworking(member, url, organization)).daemon,
+      ).toMatchObject({
+        status: "stale",
+        error: "Current Bootstrap differs from the observed applied selection.",
+      });
+      await applied([]);
       const fresh = { ...member };
       delete fresh.node;
       await swarmHeader(fresh, url, true);
@@ -1355,11 +1365,11 @@ describe(
         ).toBe("unknown");
       }
       await writeNetworkingSnapshot(member.stateDir, url, snapshot);
-      await applied(true);
+      await applied([address]);
       expect(
         (await swarmMembers(member, url, true)).members[0]!.localStatus,
       ).toBe("unknown");
-      await applied(false);
+      await applied([]);
       await writeFile(
         join(managed, "node.json"),
         JSON.stringify({ ...node, topology: "c".repeat(64) }),

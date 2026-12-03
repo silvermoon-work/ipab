@@ -31,7 +31,11 @@ import {
 import { HostError, object } from "./errors.js";
 import { nodeError } from "./authoring.js";
 import { peerArguments, type PeeringPeer } from "./kubo-peering.js";
-import { topologyConfig } from "./kubo-topology.js";
+import {
+  bootstrapAddresses,
+  topologyConfig,
+  withoutBootstrap,
+} from "./kubo-topology.js";
 
 import { kuboBinary, withKuboProgram } from "./kubo-install.js";
 export { kuboBinary };
@@ -405,9 +409,13 @@ async function rpc(
       : AbortSignal.timeout(timeout),
   });
 }
-async function ready(node: KuboNode, signal?: AbortSignal): Promise<boolean> {
+async function ready(
+  node: KuboNode,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
   try {
-    const response = await rpc(node, "id", signal);
+    const response = await rpc(node, "id", signal, 5000, fetcher);
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel();
       throw new HostError(
@@ -428,6 +436,66 @@ async function ready(node: KuboNode, signal?: AbortSignal): Promise<boolean> {
     signal?.throwIfAborted();
     if (cause instanceof HostError) throw cause;
     return false;
+  }
+}
+export async function nodeReady(
+  node: KuboNode,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  return ready(node, signal, fetcher);
+}
+function normalizeAddresses(value: unknown): string[] | null {
+  if (value === null || value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const items = value as unknown[];
+  if (!items.every((item) => typeof item === "string")) return null;
+  return [...new Set(items)].sort();
+}
+async function reconcileBootstrap(
+  node: KuboNode,
+  desired: readonly string[],
+  signal?: AbortSignal,
+): Promise<void> {
+  const listResponse = await rpc(node, "bootstrap/list", signal, 5_000);
+  if (!listResponse.ok) {
+    await listResponse.body?.cancel();
+    throw new HostError(
+      `Owned Kubo bootstrap reconciliation failed (HTTP ${listResponse.status}); retry Swarm activation.`,
+    );
+  }
+  const listed = object(
+    JSON.parse(await boundedText(listResponse)) as unknown,
+    "owned Kubo bootstrap response",
+  );
+  const actual = normalizeAddresses(listed.Peers);
+  if (actual === null)
+    throw new HostError("Invalid owned Kubo bootstrap response.");
+  const actualSet = new Set(actual);
+  const desiredSet = new Set(desired);
+  const toRemove = actual.filter((address) => !desiredSet.has(address));
+  const toAdd = desired.filter((address) => !actualSet.has(address));
+  if (toRemove.length) {
+    const query = toRemove
+      .map((address) => `arg=${encodeURIComponent(address)}`)
+      .join("&");
+    const response = await rpc(node, `bootstrap/rm?${query}`, signal, 5_000);
+    await response.body?.cancel();
+    if (!response.ok)
+      throw new HostError(
+        `Owned Kubo bootstrap reconciliation failed (HTTP ${response.status}); retry Swarm activation.`,
+      );
+  }
+  if (toAdd.length) {
+    const query = toAdd
+      .map((address) => `arg=${encodeURIComponent(address)}`)
+      .join("&");
+    const response = await rpc(node, `bootstrap/add?${query}`, signal, 5_000);
+    await response.body?.cancel();
+    if (!response.ok)
+      throw new HostError(
+        `Owned Kubo bootstrap reconciliation failed (HTTP ${response.status}); retry Swarm activation.`,
+      );
   }
 }
 export async function stopNode(node: KuboNode): Promise<void> {
@@ -526,13 +594,29 @@ export async function startNode(
           desired,
           listen === "loopback",
         );
-        if (!isDeepStrictEqual(config, nextConfig)) {
+        const staticChanged = !isDeepStrictEqual(
+          withoutBootstrap(config),
+          withoutBootstrap(nextConfig),
+        );
+        const desiredBootstrap = bootstrapAddresses(desired);
+        const currentBootstrap = normalizeAddresses(config.Bootstrap);
+        const bootstrapChanged =
+          currentBootstrap === null ||
+          !isDeepStrictEqual(currentBootstrap, desiredBootstrap);
+        if (staticChanged) {
           await invalidateTopology();
           if (online) {
             await stopNode(node);
             online = false;
           }
           await writePrivate(node.repo, "config", nextConfig);
+        } else if (bootstrapChanged) {
+          await invalidateTopology();
+          if (online) {
+            await reconcileBootstrap(node, desiredBootstrap, signal);
+          } else {
+            await writePrivate(node.repo, "config", nextConfig);
+          }
         }
         const keyPath = join(node.repo, "swarm.key");
         if (record.epoch === epoch) {
@@ -862,8 +946,9 @@ export interface KuboP2pListener {
 export async function p2pList(
   node: KuboNode,
   signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
 ): Promise<KuboP2pListener[]> {
-  const response = await rpc(node, "p2p/ls", signal, 10_000);
+  const response = await rpc(node, "p2p/ls", signal, 10_000, fetcher);
   if (!response.ok) {
     await response.body?.cancel();
     throw new HostError(`Owned Kubo p2p/ls failed (HTTP ${response.status}).`);
@@ -899,6 +984,7 @@ export async function p2pClose(
     targetAddress?: string;
   },
   signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
 ): Promise<void> {
   const query = new URLSearchParams();
   if (options.protocol !== undefined) query.set("protocol", options.protocol);
@@ -912,6 +998,7 @@ export async function p2pClose(
     qs ? `p2p/close?${qs}` : "p2p/close",
     signal,
     10_000,
+    fetcher,
   );
   if (!response.ok) {
     await response.body?.cancel();
@@ -927,23 +1014,30 @@ export async function p2pListen(
   protocol: string,
   targetAddress: string,
   signal?: AbortSignal,
-): Promise<void> {
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
   const selfListen = `/p2p/${node.peerId}`;
-  const existing = await p2pList(node, signal);
+  const existing = await p2pList(node, signal, fetcher);
   const matching = existing.filter(
     (entry) =>
       entry.protocol === protocol && entry.listenAddress === selfListen,
   );
   if (matching.length === 1 && matching[0]!.targetAddress === targetAddress)
-    return;
+    return false;
   if (matching.length > 0) {
-    await p2pClose(node, { protocol, listenAddress: selfListen }, signal);
+    await p2pClose(
+      node,
+      { protocol, listenAddress: selfListen },
+      signal,
+      fetcher,
+    );
   }
   const response = await rpc(
     node,
     `p2p/listen?arg=${encodeURIComponent(protocol)}&arg=${encodeURIComponent(targetAddress)}`,
     signal,
     10_000,
+    fetcher,
   );
   if (!response.ok) {
     const detail = await boundedText(response).catch(() => "");
@@ -952,6 +1046,7 @@ export async function p2pListen(
     );
   }
   await response.body?.cancel();
+  return true;
 }
 
 function parseLoopbackMultiaddr(address: string): {
@@ -1042,6 +1137,29 @@ export async function p2pForward(
       });
     },
   };
+}
+
+export async function isRecursivelyPinned(
+  node: KuboNode,
+  cid: string,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  const response = await rpc(
+    node,
+    "pin/ls?type=recursive",
+    signal,
+    15_000,
+    fetcher,
+  );
+  if (!response.ok)
+    throw new HostError(`Owned Kubo pin/ls failed (HTTP ${response.status}).`);
+  const data = object(JSON.parse(await boundedText(response)), "Kubo pins");
+  const keys = object(data.Keys, "Kubo pin keys");
+  return (
+    Object.hasOwn(keys, cid) &&
+    object(keys[cid], "Kubo pin").Type === "recursive"
+  );
 }
 
 export async function pinAdd(

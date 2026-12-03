@@ -40,6 +40,7 @@ import {
   PIVOT_PROTOCOL,
   PIVOT_RECEIPT_PROTOCOL,
   MAX_PIVOT_RPC_BYTES,
+  ensurePivotListener,
   mountPivotReceiptServer,
   mountPivotServer,
   parsePivotReceiptRequest,
@@ -50,6 +51,9 @@ import {
   startPivotReceiptHttpServer,
   verifyPivotReceiptRequest,
   withPivotP2pForward,
+  signPivotReplicateRequest,
+  verifyPivotReplicateRequest,
+  parsePivotReplicateRequest,
 } from "../src/pivot-rpc.js";
 import { parsePublicationPins, pinPublication } from "../src/pivot-service.js";
 import { HostError } from "../src/errors.js";
@@ -146,6 +150,76 @@ describe(
       });
       return { dir, store, state };
     }
+
+    it("serves read-only status and bounded signed replicate requests on the unified protocol", async () => {
+      const { store } = await createHarness();
+      const headCid = (await putRawFile(store, "head")).toString();
+      const key = await generateKeyPair();
+      const request = await signPivotReplicateRequest(
+        {
+          service: "https://scope.example",
+          scopeId: "abc1234567890123",
+          headId: "def1234567890123",
+          epoch: 1,
+          headCid,
+          member: key.publicRaw,
+        },
+        key.privatePkcs8,
+      );
+      await verifyPivotReplicateRequest(request);
+      await expect(
+        verifyPivotReplicateRequest(request, request.timestamp + 61),
+      ).rejects.toThrow("60 seconds");
+      expect(() =>
+        parsePivotReplicateRequest({ ...request, headCid: "not-a-cid" }),
+      ).toThrow("headCid");
+      const replicate = vi.fn(async (input: typeof request) => {
+        await verifyPivotReplicateRequest(input);
+        return { ready: true as const, headCid: input.headCid };
+      });
+      const server = await startPivotHttpServer({
+        status: () =>
+          Promise.resolve({
+            v: 1,
+            ready: false,
+            headCid: null,
+            indexedHeadCid: null,
+            syncError: "Missing blocks",
+          }),
+        replicate,
+      });
+      cleanupClosers.push(server.close);
+      const base = `http://127.0.0.1:${server.port}`;
+      const status = await fetch(`${base}/v1/status`);
+      expect(status.status).toBe(200);
+      expect(await status.json()).toMatchObject({
+        ready: false,
+        headCid: null,
+      });
+      expect(
+        (await fetch(`${base}/v1/status`, { method: "POST" })).status,
+      ).toBe(405);
+      expect((await fetch(`${base}/v1/replicate`)).status).toBe(405);
+      const post = (body: string) =>
+        fetch(`${base}/v1/replicate`, { method: "POST", body });
+      expect((await post("{")).status).toBe(400);
+      expect(
+        (await post(JSON.stringify({ ...request, headCid: "bad" }))).status,
+      ).toBe(400);
+      expect((await post("x".repeat(MAX_PIVOT_RPC_BYTES + 1))).status).toBe(
+        413,
+      );
+      expect(
+        (await post(JSON.stringify({ ...request, signature: "A".repeat(86) })))
+          .status,
+      ).toBe(403);
+      const result = await post(JSON.stringify(request));
+      expect(result.status).toBe(200);
+      expect(await result.json()).toEqual({ ready: true, headCid });
+      replicate.mockRejectedValueOnce(new Error("Source disconnected"));
+      expect((await post(JSON.stringify(request))).status).toBe(500);
+      expect((await fetch(`${base}/v1/status`)).status).toBe(200);
+    });
 
     it("incrementally indexes v7 UnixFS trees, skips unchanged subtrees on CID diff, and indexes files, dirs, bundles, and nested bundles", async () => {
       const { store, state } = await createHarness();
@@ -1044,7 +1118,26 @@ describe(
         input instanceof Request ? input.url : input.toString();
       const calls: string[] = [];
       const okFetcher: typeof fetch = (input) => {
-        calls.push(urlText(input));
+        const u = urlText(input);
+        calls.push(u);
+        if (u.includes("p2p/ls")) {
+          return Promise.resolve(
+            Response.json({
+              Listeners: [
+                {
+                  Protocol: PIVOT_PROTOCOL,
+                  ListenAddress: `/p2p/${peerId}`,
+                  TargetAddress: "/ip4/127.0.0.1/tcp/19999",
+                },
+                {
+                  Protocol: PIVOT_PROTOCOL,
+                  ListenAddress: "/ip4/127.0.0.1/tcp/43210",
+                  TargetAddress: "/p2p/RemotePivotPeer",
+                },
+              ],
+            }),
+          );
+        }
         return Promise.resolve(new Response("", { status: 200 }));
       };
       const mounted = await mountPivotReceiptServer(
@@ -1052,12 +1145,76 @@ describe(
         () => Promise.resolve(receipt),
         okFetcher,
       );
+      expect(mounted.listening).toBe(true);
       await mounted.close();
+      expect(mounted.listening).toBe(false);
       expect(calls.some((u) => u.includes("p2p/listen"))).toBe(true);
-      expect(calls.some((u) => u.includes("p2p/close"))).toBe(true);
+      const closeCalls = calls.filter((u) => u.includes("p2p/close"));
+      expect(closeCalls.length).toBeGreaterThanOrEqual(2);
+      for (const closeUrl of closeCalls) {
+        expect(closeUrl).toContain(
+          `listen-address=${encodeURIComponent(`/p2p/${peerId}`)}`,
+        );
+      }
+
+      // ensurePivotListener idempotency, self-heal remount, and error/abort propagation
+      const ensureFetcher = vi.fn<typeof fetch>();
+      ensureFetcher.mockResolvedValueOnce(
+        Response.json({
+          Listeners: [
+            {
+              Protocol: PIVOT_PROTOCOL,
+              ListenAddress: `/p2p/${peerId}`,
+              TargetAddress: "/ip4/127.0.0.1/tcp/33333",
+            },
+          ],
+        }),
+      );
+      expect(
+        await ensurePivotListener(
+          node,
+          "/ip4/127.0.0.1/tcp/33333",
+          undefined,
+          ensureFetcher,
+        ),
+      ).toBe(false);
+      ensureFetcher.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ensureFetcher.mockResolvedValueOnce(new Response("", { status: 200 }));
+      expect(
+        await ensurePivotListener(
+          node,
+          "/ip4/127.0.0.1/tcp/33333",
+          undefined,
+          ensureFetcher,
+        ),
+      ).toBe(true);
+      ensureFetcher.mockResolvedValueOnce(
+        new Response("unavailable", { status: 500 }),
+      );
+      await expect(
+        ensurePivotListener(
+          node,
+          "/ip4/127.0.0.1/tcp/33333",
+          undefined,
+          ensureFetcher,
+        ),
+      ).rejects.toThrow("p2p/ls failed");
+      const aborted = new AbortController();
+      aborted.abort(new DOMException("stop", "AbortError"));
+      ensureFetcher.mockRejectedValueOnce(aborted.signal.reason);
+      await expect(
+        ensurePivotListener(
+          node,
+          "/ip4/127.0.0.1/tcp/33333",
+          aborted.signal,
+          ensureFetcher,
+        ),
+      ).rejects.toMatchObject({ name: "AbortError" });
 
       const failListenFetcher: typeof fetch = (input) => {
         const u = urlText(input);
+        if (u.includes("p2p/ls"))
+          return Promise.resolve(Response.json({ Listeners: [] }));
         if (u.includes("p2p/listen"))
           return Promise.resolve(
             new Response("listen denied", { status: 500 }),

@@ -538,6 +538,7 @@ export async function indexV7UnixfsSwarm(
   };
 
   await diffDirectory(oldRoot, newRoot, "", 0);
+  options.signal?.throwIfAborted();
   const indexedAt = (options.now ?? (() => new Date().toISOString()))();
   state.applySearchIndexDelta(configUrl, {
     headCid: canonicalHead,

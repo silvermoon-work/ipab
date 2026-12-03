@@ -1,9 +1,8 @@
 import { test, expect } from "vitest";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import { secureNew } from "../src/identity.js";
 import { topologyConfig } from "../src/kubo-topology.js";
 import { kuboBinary } from "../src/kubo-install.js";
@@ -16,7 +15,7 @@ import {
 } from "../src/kubo.js";
 
 test(
-  "Kubo private pivot DHT, sparse content discovery and limited relay boundary",
+  "Kubo private pivot pure-Bootstrap connectivity and live hot-update without restart",
   {
     tags: ["release-e2e"],
     timeout: 300_000,
@@ -45,53 +44,75 @@ test(
       if (!response.ok) throw new Error(`${command}: ${body}`);
       return body;
     };
+    const putBlock = async (node: KuboNode, payload: Buffer<ArrayBuffer>) => {
+      const form = new FormData();
+      form.append("file", new Blob([payload]), "block");
+      const put = await fetch(
+        `${node.api}/api/v0/block/put?format=raw&mhtype=sha2-256`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${node.auth}` },
+          body: form,
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      expect(put.ok).toBe(true);
+      const { Key } = (await put.json()) as { Key: string };
+      await text(node, `routing/provide?arg=${Key}`, 30_000);
+      return Key;
+    };
+    const asCandidate = (node: KuboNode) => ({
+      ID: node.peerId,
+      Addrs: node.addresses.map((address) => address.split("/p2p/")[0]!),
+    });
     try {
       if (process.env.IPAB_TEST_KUBO_ARCHIVE)
         await kuboBinary(root, {
           archive: process.env.IPAB_TEST_KUBO_ARCHIVE,
         });
-      const pivot = await prepareNode(root, scopes[0]!, "loopback");
-      nodes.push(pivot);
+      const pivotA = await prepareNode(root, scopes[0]!, "loopback");
+      nodes.push(pivotA);
       Object.assign(
-        pivot,
+        pivotA,
         await startNode(root, scopes[0]!, key, 1, "loopback", {
-          self: pivot.peerId,
+          self: pivotA.peerId,
           peers: [],
           pivot: true,
         }),
       );
-      const candidates = [
-        {
-          ID: pivot.peerId,
-          Addrs: pivot.addresses.map((address) => address.split("/p2p/")[0]!),
-        },
-      ];
-      for (const scope of scopes.slice(1)) {
-        const node = await prepareNode(root, scope, "loopback");
-        nodes.push(node);
-        // Distinct loopback aliases let us gate client-to-client direct dials
-        // without blocking either client's shared relay connection.
-        const ip = `127.0.0.${nodes.length}`;
-        const config = JSON.parse(
-          await readFile(join(node.repo, "config"), "utf8"),
-        ) as { Addresses: { Swarm: string[] } };
-        config.Addresses.Swarm = config.Addresses.Swarm.map((address) =>
-          address.replace("127.0.0.1", ip),
-        );
-        await writeFile(join(node.repo, "config"), JSON.stringify(config));
-        Object.assign(
-          node,
-          await startNode(root, scope, key, 1, "loopback", {
-            self: node.peerId,
-            peers: candidates,
-          }),
-        );
-        node.addresses = node.addresses.map((address) =>
-          address.replace("127.0.0.1", ip),
-        );
-        expect(await probePeer(node, pivot.peerId, pivot.addresses)).toBe(true);
-      }
-      const [, a, b] = nodes as [KuboNode, KuboNode, KuboNode];
+      const candA = asCandidate(pivotA);
+
+      const pivotB = await prepareNode(root, scopes[1]!, "loopback");
+      nodes.push(pivotB);
+      Object.assign(
+        pivotB,
+        await startNode(root, scopes[1]!, key, 1, "loopback", {
+          self: pivotB.peerId,
+          peers: [candA],
+          pivot: true,
+        }),
+      );
+      const candB = asCandidate(pivotB);
+      expect(await probePeer(pivotB, pivotA.peerId, pivotA.addresses)).toBe(
+        true,
+      );
+
+      const client = await prepareNode(root, scopes[2]!, "loopback");
+      nodes.push(client);
+      Object.assign(
+        client,
+        await startNode(root, scopes[2]!, key, 1, "loopback", {
+          self: client.peerId,
+          peers: [candA, candB],
+        }),
+      );
+      expect(await probePeer(client, pivotA.peerId, pivotA.addresses)).toBe(
+        true,
+      );
+      expect(await probePeer(client, pivotB.peerId, pivotB.addresses)).toBe(
+        true,
+      );
+
       for (const node of nodes) {
         const config = JSON.parse(
           await readFile(join(node.repo, "config"), "utf8"),
@@ -100,8 +121,13 @@ test(
           AutoConf: { Enabled: false },
           Peering: { Peers: [] },
           Routing: {
-            Type: node === pivot ? "dhtserver" : "dhtclient",
+            Type: node === client ? "dhtclient" : "dhtserver",
             DelegatedRouters: [],
+          },
+          Swarm: {
+            EnableHolePunching: false,
+            RelayClient: { Enabled: false, StaticRelays: [] },
+            RelayService: { Enabled: false },
           },
         });
         expect(await readFile(join(node.repo, "swarm.key"), "utf8")).toContain(
@@ -113,143 +139,117 @@ test(
         expect(unauthorized.status).toBe(403);
         await unauthorized.body?.cancel();
       }
-      // Both clients know only the pivot at startup. Resolve the other client
-      // through private DHT before making a direct content connection.
-      let found = "";
-      for (let i = 0; i < 30; i++) {
-        try {
-          found = await text(a, `routing/findpeer?arg=${b.peerId}`, 5_000);
-          if (found.includes(b.peerId)) break;
-        } catch {
-          await delay(500);
-        }
-      }
-      expect(found).toContain(b.peerId);
-      const payload = randomBytes(128);
-      const form = new FormData();
-      form.append("file", new Blob([payload]), "block");
-      const put = await fetch(
-        `${b.api}/api/v0/block/put?format=raw&mhtype=sha2-256`,
-        {
-          method: "POST",
-          headers: { authorization: `Bearer ${b.auth}` },
-          body: form,
-        },
+
+      // Verify Pivot A <-> Pivot B and Client -> Pivot content transfer over pure Bootstrap.
+      const payloadA = randomBytes(128);
+      const cidA = await putBlock(pivotA, payloadA);
+      const fromPivotB = await rpc(pivotB, `block/get?arg=${cidA}`, 30_000);
+      expect(fromPivotB.ok).toBe(true);
+      expect(new Uint8Array(await fromPivotB.arrayBuffer())).toEqual(
+        new Uint8Array(payloadA),
       );
-      expect(put.ok).toBe(true);
-      const { Key: cid } = (await put.json()) as { Key: string };
-      await text(b, `routing/provide?arg=${cid}`, 30_000);
-      const fetched = await rpc(a, `block/get?arg=${cid}`, 30_000);
-      expect(fetched.ok).toBe(true);
-      expect(new Uint8Array(await fetched.arrayBuffer())).toEqual(
-        new Uint8Array(payload),
+      const fromClientA = await rpc(client, `block/get?arg=${cidA}`, 30_000);
+      expect(fromClientA.ok).toBe(true);
+      expect(new Uint8Array(await fromClientA.arrayBuffer())).toEqual(
+        new Uint8Array(payloadA),
       );
 
-      // libp2p suppresses nonpublic relay advertisements. An explicit circuit
-      // dial still verifies that the private pivot accepted a real reservation.
-      const relayAddress = `${pivot.addresses[0]!}/p2p-circuit/p2p/${b.peerId}`;
-      // Keep established pivot connections, but reject all new loopback direct
-      // connections. This also prevents DCUtR from disguising a relay-only test.
-      await text(a, "swarm/filters/add?arg=%2Fip4%2F127.0.0.3%2Fipcidr%2F32");
-      await text(b, "swarm/filters/add?arg=%2Fip4%2F127.0.0.2%2Fipcidr%2F32");
-      await text(
-        a,
-        `swarm/disconnect?arg=${encodeURIComponent(`/p2p/${b.peerId}`)}`,
-      );
-      await text(a, `swarm/connect?arg=${encodeURIComponent(relayAddress)}`);
-      const connections = await text(a, "swarm/peers?verbose=true");
-      const peerConnections = JSON.parse(connections) as {
-        Peers: { Peer: string; Addr: string }[];
-      };
-      expect(
-        peerConnections.Peers.filter((peer) => peer.Peer === b.peerId),
-      ).toHaveLength(1);
-      expect(
-        peerConnections.Peers.find((peer) => peer.Peer === b.peerId)?.Addr,
-      ).toContain("p2p-circuit");
-      const second = new FormData();
-      const relayPayload = randomBytes(128);
-      second.append("file", new Blob([relayPayload]), "relay-only");
-      const added = await fetch(
-        `${b.api}/api/v0/block/put?format=raw&mhtype=sha2-256`,
-        {
-          method: "POST",
-          headers: { authorization: `Bearer ${b.auth}` },
-          body: second,
-        },
-      );
-      expect(added.ok).toBe(true);
-      const relayBlock = (await added.json()) as { Key: string };
-      await text(b, `routing/provide?arg=${relayBlock.Key}`, 30_000);
-      // Stock Kubo/Boxo does not opt Bitswap streams into limited connections.
-      // Preserve this explicit boundary until a supported upstream fix exists.
-      await expect(
-        rpc(a, `block/get?arg=${relayBlock.Key}`, 5_000),
-      ).rejects.toMatchObject({ cause: { name: "TimeoutError" } });
-      await text(a, "swarm/filters/rm?arg=%2Fip4%2F127.0.0.3%2Fipcidr%2F32");
-      await text(b, "swarm/filters/rm?arg=%2Fip4%2F127.0.0.2%2Fipcidr%2F32");
-      // PeerID-only disconnect rejects Limited connectedness in Kubo 0.43.2,
-      // returning HTTP 200 with a failure string. Close the exact circuit.
-      expect(
-        await text(
-          a,
-          `swarm/disconnect?arg=${encodeURIComponent(relayAddress)}`,
-        ),
-      ).not.toContain("failure");
-      await text(a, `swarm/connect?arg=${encodeURIComponent(b.addresses[0]!)}`);
-      const direct = JSON.parse(await text(a, "swarm/peers")) as {
-        Peers: { Peer: string; Addr: string }[];
-      };
-      expect(
-        direct.Peers.filter((peer) => peer.Peer === b.peerId).map(
-          (peer) => peer.Addr,
-        ),
-      ).toEqual([b.addresses[0]!.split("/p2p/")[0]]);
-      const recovered = await rpc(a, `block/get?arg=${relayBlock.Key}`, 15_000);
-      expect(recovered.ok).toBe(true);
-      expect(new Uint8Array(await recovered.arrayBuffer())).toEqual(
-        new Uint8Array(relayPayload),
+      const payloadB = randomBytes(128);
+      const cidB = await putBlock(pivotB, payloadB);
+      const fromClientB = await rpc(client, `block/get?arg=${cidB}`, 30_000);
+      expect(fromClientB.ok).toBe(true);
+      expect(new Uint8Array(await fromClientB.arrayBuffer())).toEqual(
+        new Uint8Array(payloadB),
       );
 
-      const persisted = JSON.parse(
-        await readFile(join(a.repo, "config"), "utf8"),
+      // Live Bootstrap hot-updates (cooldown removal, empty, recovery) keep Kubo PID unchanged.
+      const pidBefore = client.pid;
+      expect(pidBefore).toBeTypeOf("number");
+      const persistedInitial = JSON.parse(
+        await readFile(join(client.repo, "config"), "utf8"),
       ) as Record<string, unknown>;
-      expect(topologyConfig(persisted, false, candidates, true)).toEqual(
-        persisted,
+      expect(
+        topologyConfig(persistedInitial, false, [candA, candB], true),
+      ).toEqual(persistedInitial);
+
+      const afterCooldown = await startNode(
+        root,
+        scopes[2]!,
+        key,
+        1,
+        "loopback",
+        {
+          self: client.peerId,
+          peers: [candA],
+        },
       );
-      const running = await startNode(root, scopes[1]!, key, 1, "loopback", {
-        self: a.peerId,
-        peers: candidates,
+      expect(afterCooldown.pid).toBe(pidBefore);
+      expect(
+        JSON.parse(await readFile(join(client.repo, "config"), "utf8")),
+      ).toMatchObject({
+        Bootstrap: [...pivotA.addresses].sort(),
       });
-      expect(running.pid).toBe(a.pid);
-      const previousPid = a.pid;
-      await stopNode(a);
+      const payloadDuringCooldown = randomBytes(128);
+      const cidDuringCooldown = await putBlock(pivotA, payloadDuringCooldown);
+      const fetchedDuringCooldown = await rpc(
+        client,
+        `block/get?arg=${cidDuringCooldown}`,
+        30_000,
+      );
+      expect(fetchedDuringCooldown.ok).toBe(true);
+      expect(new Uint8Array(await fetchedDuringCooldown.arrayBuffer())).toEqual(
+        new Uint8Array(payloadDuringCooldown),
+      );
+
+      const afterEmpty = await startNode(root, scopes[2]!, key, 1, "loopback", {
+        self: client.peerId,
+        peers: [],
+      });
+      expect(afterEmpty.pid).toBe(pidBefore);
+      expect(
+        JSON.parse(await readFile(join(client.repo, "config"), "utf8")),
+      ).toMatchObject({
+        Bootstrap: [],
+      });
+
+      const afterRecovery = await startNode(
+        root,
+        scopes[2]!,
+        key,
+        1,
+        "loopback",
+        {
+          self: client.peerId,
+          peers: [candA, candB],
+        },
+      );
+      expect(afterRecovery.pid).toBe(pidBefore);
+      expect(
+        JSON.parse(await readFile(join(client.repo, "config"), "utf8")),
+      ).toMatchObject({
+        Bootstrap: [...pivotA.addresses, ...pivotB.addresses].sort(),
+      });
+
+      // Static role change triggers a controlled restart (new PID) and preserves connectivity.
       Object.assign(
-        a,
-        await startNode(root, scopes[1]!, key, 1, "loopback", {
-          self: a.peerId,
-          peers: candidates,
+        client,
+        await startNode(root, scopes[2]!, key, 1, "loopback", {
+          self: client.peerId,
+          peers: [candA, candB],
+          pivot: true,
         }),
       );
-      expect(a.pid).not.toBe(previousPid);
-      expect(a.api).toBe(running.api);
-      expect(a.repo).toBe(running.repo);
+      expect(client.pid).not.toBe(pidBefore);
+      expect(client.api).toBe(afterRecovery.api);
+      expect(client.repo).toBe(afterRecovery.repo);
+      expect(
+        JSON.parse(await readFile(join(client.repo, "config"), "utf8")),
+      ).toMatchObject({
+        Routing: { Type: "dhtserver" },
+      });
       const afterRestart = randomBytes(128);
-      const fresh = new FormData();
-      fresh.append("file", new Blob([afterRestart]), "after-restart");
-      const stored = await fetch(
-        `${b.api}/api/v0/block/put?format=raw&mhtype=sha2-256`,
-        {
-          method: "POST",
-          headers: { authorization: `Bearer ${b.auth}` },
-          body: fresh,
-          signal: AbortSignal.timeout(15_000),
-        },
-      );
-      expect(stored.ok).toBe(true);
-      const freshBlock = (await stored.json()) as { Key: string };
-      await text(b, `routing/provide?arg=${freshBlock.Key}`, 30_000);
-      const restarted = await rpc(a, `block/get?arg=${freshBlock.Key}`, 30_000);
+      const freshCid = await putBlock(pivotA, afterRestart);
+      const restarted = await rpc(client, `block/get?arg=${freshCid}`, 30_000);
       expect(restarted.ok).toBe(true);
       expect(new Uint8Array(await restarted.arrayBuffer())).toEqual(
         new Uint8Array(afterRestart),

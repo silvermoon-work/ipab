@@ -16,9 +16,30 @@ import {
   type RenderedDeckPayload,
 } from "./render.js";
 
+const deckOutlineSlideSchema = z
+  .object({
+    id: z.string().min(1),
+    template: z.string().min(1),
+    plan: z.string().optional(),
+    globalIndex: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const deckOutlineSectionSchema = z
+  .object({
+    id: z.string().min(1),
+    title: z.string().min(1),
+    description: z.string().optional(),
+    plan: z.string().optional(),
+    slides: z.array(deckOutlineSlideSchema),
+  })
+  .strict();
+
 const deckStateResponseSchema = renderDeckOutputSchema
   .extend({
     description: z.string().optional(),
+    plan: z.string().optional(),
+    sections: z.array(deckOutlineSectionSchema),
     templates: z.array(templateSummarySchema),
   })
   .strict();
@@ -90,6 +111,8 @@ export function slidesWeb(session: OpenSession<unknown>) {
       slides: raw.slides.map((slide) => ({
         id: slide.id,
         template: slide.template,
+        sectionId: slide.sectionId,
+        sectionTitle: slide.sectionTitle,
         html: slide.html,
         ...(slide.notes !== undefined ? { notes: slide.notes } : {}),
       })),
@@ -108,11 +131,32 @@ export function slidesWeb(session: OpenSession<unknown>) {
           const read = readDeckOutputSchema.parse(
             await session.invoke("readDeck", {}, signal),
           );
+          let globalIndex = 0;
+          const sections = read.deck.sections.map((section) => ({
+            id: section.id,
+            title: section.title,
+            ...(section.description !== undefined
+              ? { description: section.description }
+              : {}),
+            ...(section.plan !== undefined ? { plan: section.plan } : {}),
+            slides: section.slides.map((slide) => {
+              const current = globalIndex;
+              globalIndex += 1;
+              return {
+                id: slide.id,
+                template: slide.template,
+                ...(slide.plan !== undefined ? { plan: slide.plan } : {}),
+                globalIndex: current,
+              };
+            }),
+          }));
           const payload = deckStateResponseSchema.parse({
             ...rendered,
             ...(read.deck.description !== undefined
               ? { description: read.deck.description }
               : {}),
+            ...(read.deck.plan !== undefined ? { plan: read.deck.plan } : {}),
+            sections,
             templates: read.templates,
           });
           return z.json().parse(payload);

@@ -18,6 +18,7 @@ import {
   renderSlideToHtml,
 } from "./runtime.js";
 import {
+  flattenDeckSlides,
   parseSlideDeck,
   parseSlideTemplate,
   slideDeckType,
@@ -400,7 +401,7 @@ export async function assembleSelfContainedDeck(
     mountedManifests.set(alias, manifest);
   }
 
-  for (const slide of deck.slides) {
+  for (const { slide } of flattenDeckSlides(deck)) {
     const templateManifest = mountedManifests.get(slide.template);
     if (!templateManifest) {
       throw new Error(

@@ -15,9 +15,25 @@ export interface FrontendRevealConfig {
   readonly height?: number;
 }
 
+export interface FrontendOutlineSlide {
+  readonly id: string;
+  readonly template: string;
+  readonly plan?: string;
+  readonly globalIndex: number;
+}
+
+export interface FrontendOutlineSection {
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly plan?: string;
+  readonly slides: readonly FrontendOutlineSlide[];
+}
+
 export interface FrontendDeckState {
   readonly title: string;
   readonly description?: string;
+  readonly plan?: string;
   readonly revision: number;
   readonly reveal: FrontendRevealConfig;
   readonly themeCss: string;
@@ -29,9 +45,12 @@ export interface FrontendDeckState {
   readonly slides: readonly {
     readonly id: string;
     readonly template: string;
+    readonly sectionId: string;
+    readonly sectionTitle: string;
     readonly html: string;
     readonly notes?: string;
   }[];
+  readonly sections: readonly FrontendOutlineSection[];
 }
 
 export interface FrontendWebConnection {
@@ -58,6 +77,7 @@ function parseDeckState(value: unknown): FrontendDeckState {
     typeof value.sectionsHtml !== "string" ||
     !Array.isArray(value.templateStyles) ||
     !Array.isArray(value.slides) ||
+    !Array.isArray(value.sections) ||
     !isObject(value.reveal)
   ) {
     throw new Error("Malformed deck state payload");
@@ -119,6 +139,151 @@ function toRevealConfig(config: FrontendRevealConfig): RevealConfig {
   };
 }
 
+function resolveActiveSlideIndex(
+  reveal: RevealApi,
+  slideCount: number,
+  fallbackIndex: number,
+): number {
+  if (slideCount === 0) return -1;
+  const indices = reveal.getIndices() as { readonly h?: number } | undefined;
+  const raw =
+    typeof indices?.h === "number" && Number.isFinite(indices.h)
+      ? indices.h
+      : fallbackIndex;
+  return Math.max(0, Math.min(raw, slideCount - 1));
+}
+
+function renderPlanPanelContent(
+  document: Document,
+  container: HTMLElement,
+  state: FrontendDeckState,
+  activeSlideIndex: number,
+  onNavigate: (globalIndex: number) => void,
+): void {
+  container.replaceChildren();
+
+  const activeSlide =
+    activeSlideIndex >= 0 ? state.slides[activeSlideIndex] : undefined;
+
+  const deckBlock = document.createElement("div");
+  const deckLabel = document.createElement("div");
+  deckLabel.className = "plan-block-label";
+  deckLabel.textContent = "Deck Plan";
+  deckBlock.append(deckLabel);
+
+  const deckPlanEl = document.createElement("p");
+  if (state.plan !== undefined && state.plan.length > 0) {
+    deckPlanEl.className = "plan-text";
+    deckPlanEl.textContent = state.plan;
+  } else {
+    deckPlanEl.className = "plan-empty-hint";
+    deckPlanEl.textContent = "No deck-level plan yet.";
+  }
+  deckBlock.append(deckPlanEl);
+  container.append(deckBlock);
+
+  const outlineBlock = document.createElement("div");
+  const outlineLabel = document.createElement("div");
+  outlineLabel.className = "plan-block-label";
+  outlineLabel.textContent = `Sections (${state.sections.length})`;
+  outlineBlock.append(outlineLabel);
+
+  if (state.sections.length === 0) {
+    const emptyHint = document.createElement("p");
+    emptyHint.className = "plan-empty-hint";
+    emptyHint.textContent = "No sections yet.";
+    outlineBlock.append(emptyHint);
+    container.append(outlineBlock);
+    return;
+  }
+
+  for (const section of state.sections) {
+    const sectionCard = document.createElement("div");
+    sectionCard.className = "plan-section-item";
+    if (activeSlide?.sectionId === section.id) {
+      sectionCard.classList.add("is-current");
+    }
+
+    const header = document.createElement("div");
+    header.className = "plan-section-header";
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "plan-section-trigger";
+    trigger.textContent = section.title;
+    const firstSlide = section.slides[0];
+    if (firstSlide !== undefined) {
+      trigger.addEventListener("click", () => {
+        onNavigate(firstSlide.globalIndex);
+      });
+    } else {
+      trigger.disabled = true;
+    }
+
+    const badge = document.createElement("span");
+    badge.className = "hud-badge";
+    const slideCount = section.slides.length;
+    badge.textContent = `${slideCount} ${slideCount === 1 ? "slide" : "slides"}`;
+
+    header.append(trigger, badge);
+    sectionCard.append(header);
+
+    if (section.description !== undefined && section.description.length > 0) {
+      const desc = document.createElement("p");
+      desc.className = "plan-section-desc";
+      desc.textContent = section.description;
+      sectionCard.append(desc);
+    }
+
+    if (section.plan !== undefined && section.plan.length > 0) {
+      const planEl = document.createElement("p");
+      planEl.className = "plan-text";
+      planEl.textContent = section.plan;
+      sectionCard.append(planEl);
+    }
+
+    if (section.slides.length > 0) {
+      const list = document.createElement("ul");
+      list.className = "plan-slide-list";
+      for (const slide of section.slides) {
+        const li = document.createElement("li");
+        li.className = "plan-slide-item";
+        if (activeSlide?.id === slide.id) {
+          li.classList.add("is-current");
+        }
+
+        const slideBtn = document.createElement("button");
+        slideBtn.type = "button";
+        slideBtn.className = "plan-slide-trigger";
+        const idSpan = document.createElement("span");
+        idSpan.textContent = slide.id;
+        const tplSpan = document.createElement("span");
+        tplSpan.className = "hud-badge";
+        tplSpan.textContent = slide.template;
+        slideBtn.append(idSpan, tplSpan);
+        slideBtn.addEventListener("click", () => {
+          onNavigate(slide.globalIndex);
+        });
+        li.append(slideBtn);
+
+        if (slide.plan !== undefined && slide.plan.length > 0) {
+          const slidePlan = document.createElement("p");
+          slidePlan.className = "plan-slide-plan";
+          slidePlan.textContent = slide.plan;
+          li.append(slidePlan);
+        }
+
+        list.append(li);
+      }
+      sectionCard.append(list);
+    }
+
+    outlineBlock.append(sectionCard);
+  }
+
+  container.append(outlineBlock);
+}
+
 export async function mountSlidesApp(
   document: Document,
   window: Window,
@@ -126,13 +291,26 @@ export async function mountSlidesApp(
 ): Promise<{ destroy(): void }> {
   const hud = document.getElementById("slides-hud");
   const titleEl = document.getElementById("hud-title");
+  const sectionEl = document.getElementById("hud-section");
   const slideCountEl = document.getElementById("hud-slide-count");
   const revisionEl = document.getElementById("hud-revision");
   const statusEl = document.getElementById("hud-status");
   const revealRoot = document.getElementById("reveal-root");
   const slidesContainer = document.getElementById("slides-container");
-  const btnOverview = document.getElementById("btn-overview");
-  const btnNotes = document.getElementById("btn-notes");
+  const emptyDeckView = document.getElementById("empty-deck-view");
+  const emptyDeckTitle = document.getElementById("empty-deck-title");
+  const emptyDeckSummary = document.getElementById("empty-deck-summary");
+  const btnEmptyOpenPlan = document.getElementById("btn-empty-open-plan");
+  const planPanel = document.getElementById("plan-panel");
+  const planPanelBody = document.getElementById("plan-panel-body");
+  const btnClosePlan = document.getElementById("btn-close-plan");
+  const btnOverview = document.getElementById(
+    "btn-overview",
+  ) as HTMLButtonElement | null;
+  const btnNotes = document.getElementById(
+    "btn-notes",
+  ) as HTMLButtonElement | null;
+  const btnPlan = document.getElementById("btn-plan");
   const btnExport = document.getElementById("btn-export");
   const btnCheckpoint = document.getElementById("btn-checkpoint");
   const btnFinish = document.getElementById("btn-finish");
@@ -142,13 +320,22 @@ export async function mountSlidesApp(
   if (
     !hud ||
     !titleEl ||
+    !sectionEl ||
     !slideCountEl ||
     !revisionEl ||
     !statusEl ||
     !revealRoot ||
     !slidesContainer ||
+    !emptyDeckView ||
+    !emptyDeckTitle ||
+    !emptyDeckSummary ||
+    !btnEmptyOpenPlan ||
+    !planPanel ||
+    !planPanelBody ||
+    !btnClosePlan ||
     !btnOverview ||
     !btnNotes ||
+    !btnPlan ||
     !btnExport ||
     !btnCheckpoint ||
     !btnFinish ||
@@ -160,7 +347,10 @@ export async function mountSlidesApp(
 
   const connection = await (options.connect ?? (() => connectWebApp()))();
 
+  let currentState: FrontendDeckState;
   let currentRevision = -1;
+  let currentSlideIndex = -1;
+  let currentSlideId: string | undefined;
   let stopped = false;
   let busy = false;
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -179,7 +369,59 @@ export async function mountSlidesApp(
     }
   };
 
-  const applyDeckDom = (state: FrontendDeckState) => {
+  let initialState: FrontendDeckState;
+  try {
+    initialState = parseDeckState(
+      await connection.request("getDeckState", null),
+    );
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
+
+  const reveal = options.createReveal
+    ? options.createReveal(revealRoot)
+    : new Reveal(revealRoot, {});
+
+  const navigateToSlide = (globalIndex: number) => {
+    if (currentState.slides.length === 0) return;
+    const bounded = Math.max(
+      0,
+      Math.min(globalIndex, currentState.slides.length - 1),
+    );
+    currentSlideIndex = bounded;
+    currentSlideId = currentState.slides[bounded]?.id;
+    reveal.slide(bounded, 0, 0);
+    refreshSectionContext();
+  };
+
+  const refreshSectionContext = () => {
+    const slideCount = currentState.slides.length;
+    if (slideCount === 0) {
+      const secCount = currentState.sections.length;
+      sectionEl.textContent = `${secCount} ${secCount === 1 ? "section" : "sections"}`;
+      sectionEl.hidden = false;
+      currentSlideIndex = -1;
+      currentSlideId = undefined;
+    } else {
+      const bounded = Math.max(0, Math.min(currentSlideIndex, slideCount - 1));
+      currentSlideIndex = bounded;
+      const activeSlide = currentState.slides[bounded]!;
+      currentSlideId = activeSlide.id;
+      sectionEl.textContent = activeSlide.sectionTitle;
+      sectionEl.hidden = false;
+    }
+    renderPlanPanelContent(
+      document,
+      planPanelBody,
+      currentState,
+      currentSlideIndex,
+      navigateToSlide,
+    );
+  };
+
+  const applyDeckDom = (state: FrontendDeckState, targetSlideIndex: number) => {
+    currentState = state;
     document.title = state.title;
     titleEl.textContent = state.title;
     const count = state.slides.length;
@@ -192,32 +434,59 @@ export async function mountSlidesApp(
     upsertStyleElement(document, "ipab-template-css", templateCss);
     slidesContainer.innerHTML = state.sectionsHtml;
     currentRevision = state.revision;
+
+    const isEmpty = count === 0;
+    emptyDeckView.hidden = !isEmpty;
+    revealRoot.hidden = isEmpty;
+    btnOverview.disabled = isEmpty;
+    btnNotes.disabled = isEmpty;
+    emptyDeckTitle.textContent = state.title;
+    const secCount = state.sections.length;
+    emptyDeckSummary.textContent = `Outline mode: ${secCount} ${secCount === 1 ? "section" : "sections"}, 0 slides yet.`;
+
+    currentSlideIndex = isEmpty
+      ? -1
+      : Math.max(0, Math.min(targetSlideIndex, count - 1));
+    refreshSectionContext();
   };
 
-  let initialState: FrontendDeckState;
-  try {
-    initialState = parseDeckState(
-      await connection.request("getDeckState", null),
-    );
-  } catch (error) {
-    connection.close();
-    throw error;
-  }
-
-  applyDeckDom(initialState);
-
-  const reveal = options.createReveal
-    ? options.createReveal(revealRoot)
-    : new Reveal(revealRoot, {});
+  applyDeckDom(initialState, initialState.slides.length > 0 ? 0 : -1);
 
   await reveal.initialize({
     ...toRevealConfig(initialState.reveal),
     plugins: [Notes],
   });
 
+  const onSlideChanged = (event: unknown) => {
+    if (currentState.slides.length === 0) return;
+    const eventH =
+      isObject(event) && typeof event.indexh === "number"
+        ? event.indexh
+        : resolveActiveSlideIndex(
+            reveal,
+            currentState.slides.length,
+            currentSlideIndex,
+          );
+    currentSlideIndex = Math.max(
+      0,
+      Math.min(eventH, currentState.slides.length - 1),
+    );
+    refreshSectionContext();
+  };
+
+  const revealEvents = reveal as unknown as {
+    on?: (name: string, listener: (event: unknown) => void) => void;
+    off?: (name: string, listener: (event: unknown) => void) => void;
+  };
+  revealEvents.on?.("slidechanged", onSlideChanged);
+
   const setHudVisible = (visible: boolean) => {
     hud.hidden = !visible;
     btnShowHud.hidden = visible;
+  };
+
+  const setPlanPanelVisible = (visible: boolean) => {
+    planPanel.hidden = !visible;
   };
 
   btnToggleHud.addEventListener("click", () => {
@@ -226,6 +495,24 @@ export async function mountSlidesApp(
   btnShowHud.addEventListener("click", () => {
     setHudVisible(true);
   });
+  btnPlan.addEventListener("click", () => {
+    setPlanPanelVisible(Boolean(planPanel.hidden));
+  });
+  btnClosePlan.addEventListener("click", () => {
+    setPlanPanelVisible(false);
+  });
+  btnEmptyOpenPlan.addEventListener("click", () => {
+    setPlanPanelVisible(true);
+  });
+
+  const onKeyDownCapture = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && !planPanel.hidden) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setPlanPanelVisible(false);
+    }
+  };
+  window.addEventListener("keydown", onKeyDownCapture, true);
 
   const onKeyDown = (event: KeyboardEvent) => {
     const target = event.target as HTMLElement | null;
@@ -244,10 +531,12 @@ export async function mountSlidesApp(
   window.addEventListener("keydown", onKeyDown);
 
   btnOverview.addEventListener("click", () => {
+    if (currentState.slides.length === 0) return;
     reveal.toggleOverview();
   });
 
   btnNotes.addEventListener("click", () => {
+    if (currentState.slides.length === 0) return;
     const notesPlugin = reveal.getPlugin("notes") as
       { open?: () => void } | undefined;
     if (notesPlugin && typeof notesPlugin.open === "function") {
@@ -331,13 +620,34 @@ export async function mountSlidesApp(
       );
       if (isStopped()) return;
       if (next.revision !== currentRevision) {
-        const indices = reveal.getIndices();
-        applyDeckDom(next);
+        const prevCount = currentState.slides.length;
+        const prevIndex =
+          prevCount > 0
+            ? resolveActiveSlideIndex(reveal, prevCount, currentSlideIndex)
+            : 0;
+        const prevSlideId = currentSlideId;
+
+        let targetIndex = -1;
+        if (next.slides.length > 0) {
+          const matchedIndex =
+            prevSlideId !== undefined
+              ? next.slides.findIndex((slide) => slide.id === prevSlideId)
+              : -1;
+          targetIndex =
+            matchedIndex >= 0
+              ? matchedIndex
+              : prevCount === 0
+                ? 0
+                : Math.min(prevIndex, next.slides.length - 1);
+        }
+
+        applyDeckDom(next, targetIndex);
         reveal.configure(toRevealConfig(next.reveal));
         reveal.sync();
-        reveal.layout();
-        const maxH = Math.max(0, next.slides.length - 1);
-        reveal.slide(Math.min(indices.h, maxH), indices.v, indices.f);
+        if (next.slides.length > 0) {
+          reveal.layout();
+          reveal.slide(targetIndex, 0, 0);
+        }
         showStatus(`Synced to rev ${next.revision}`);
       }
     } catch (error) {
@@ -359,7 +669,9 @@ export async function mountSlidesApp(
       clearTimeout(statusTimer);
       statusTimer = undefined;
     }
+    window.removeEventListener("keydown", onKeyDownCapture, true);
     window.removeEventListener("keydown", onKeyDown);
+    revealEvents.off?.("slidechanged", onSlideChanged);
     try {
       reveal.destroy();
     } catch {

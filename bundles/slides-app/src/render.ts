@@ -1,6 +1,7 @@
 import type { OpenBundleReader } from "@ipab/open-sdk";
 import {
   createDefaultHostModules,
+  flattenDeckSlides,
   loadSlideTemplateFromSource,
   normalizeAssetPath,
   renderDeckSections,
@@ -52,6 +53,8 @@ export interface RenderedDeckPayload {
   readonly slides: readonly {
     readonly id: string;
     readonly template: string;
+    readonly sectionId: string;
+    readonly sectionTitle: string;
     readonly html: string;
     readonly notes?: string;
   }[];
@@ -167,7 +170,7 @@ export async function resolveDeckAssets(
   signal?: AbortSignal,
 ): Promise<Record<string, string>> {
   const candidates = new Set<string>();
-  for (const slide of model.deck.slides) {
+  for (const { slide } of flattenDeckSlides(model.deck)) {
     collectCandidatePaths(slide.data, candidates);
   }
   const bundleFileSet = new Set(bundle.files);

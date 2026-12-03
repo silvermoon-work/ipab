@@ -113,6 +113,7 @@ const commands: Record<string, string> = {
   "swarm resume": "swarm resume",
   "swarm profile": "swarm profile [--address MULTIADDR] [--pivot true|false]",
   "swarm status": "swarm status [--refresh | --no-refresh]",
+  "swarm replicate": "swarm replicate [--pivot MEMBER]",
   "swarm members": "swarm members [--refresh | --no-refresh]",
   "swarm list": "swarm list",
   "swarm set": "swarm set ALIAS CONFIG_URL [--yes]",
@@ -426,6 +427,21 @@ const commandHelp: Record<
     notes: [
       "Personal name/description are managed only by ipab profile, not this network configuration command.",
       "Pivot provides backbone connectivity and durable published-content Pin service through daemon. Keep it online with sufficient storage.",
+    ],
+  },
+  "swarm replicate": {
+    summary: "Replicate the complete local current HEAD to a remote Pivot",
+    options: [
+      "--pivot MEMBER  Target one declared Pivot by exact member name, public key or PeerID.",
+    ],
+    examples: [
+      "ipab --swarm work swarm replicate --pivot scott-office-ubuntu",
+      "ipab --json --swarm work swarm replicate",
+    ],
+    notes: [
+      "Requires approved membership and the complete current HEAD locally. Works behind NAT; no source address publication is required.",
+      "Checks Pivot readiness and idempotently copies to an unready Pivot. Stops after the first ready replica; --pivot restricts all work to that member. Never changes HEAD or bypasses a write receipt.",
+      "Progress goes to stderr; --json returns the HEAD and per-Pivot results. At least one Pivot must confirm readiness for success.",
     ],
   },
   "swarm members": {
@@ -969,6 +985,7 @@ ${footer}`;
       ...([
         "swarm status",
         "swarm members",
+        "swarm replicate",
         "swarm update",
         "swarm resume",
         "swarm profile",
@@ -1382,35 +1399,37 @@ export function parse(argv: readonly string[]): Parsed {
           ? ["output"]
           : result.path === "swarm profile"
             ? ["address", "pivot"]
-            : result.path === "swarm update" || result.path === "profile"
-              ? ["name", "description"]
-              : result.path === "swarm approve"
-                ? []
-                : ["publish", "templates set", "templates remove"].includes(
-                      result.path,
-                    )
-                  ? ["expect"]
-                  : result.path === "get"
-                    ? ["output"]
-                    : result.path === "search"
-                      ? ["prefix", "kind", "schema", "limit", "offset"]
-                      : result.path === "templates render"
-                        ? ["description"]
-                        : result.path === "bundle build" ||
-                            result.path === "build"
-                          ? ["output"]
-                          : result.path === "history list"
-                            ? [
-                                "app",
-                                "status",
-                                "since",
-                                "until",
-                                "limit",
-                                "before",
-                              ]
-                            : result.path === "history remove"
-                              ? ["app", "status", "since", "until"]
-                              : [];
+            : result.path === "swarm replicate"
+              ? ["pivot"]
+              : result.path === "swarm update" || result.path === "profile"
+                ? ["name", "description"]
+                : result.path === "swarm approve"
+                  ? []
+                  : ["publish", "templates set", "templates remove"].includes(
+                        result.path,
+                      )
+                    ? ["expect"]
+                    : result.path === "get"
+                      ? ["output"]
+                      : result.path === "search"
+                        ? ["prefix", "kind", "schema", "limit", "offset"]
+                        : result.path === "templates render"
+                          ? ["description"]
+                          : result.path === "bundle build" ||
+                              result.path === "build"
+                            ? ["output"]
+                            : result.path === "history list"
+                              ? [
+                                  "app",
+                                  "status",
+                                  "since",
+                                  "until",
+                                  "limit",
+                                  "before",
+                                ]
+                              : result.path === "history remove"
+                                ? ["app", "status", "since", "until"]
+                                : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1514,6 +1533,7 @@ export function parse(argv: readonly string[]): Parsed {
     "swarm resume": [0, 0],
     "swarm profile": [0, 0],
     "swarm status": [0, 0],
+    "swarm replicate": [0, 0],
     "swarm members": [0, 0],
     "swarm list": [0, 0],
     "swarm set": [2, 2],
@@ -2345,12 +2365,41 @@ async function performCli(
       case "swarm profile":
       case "swarm members":
       case "swarm status":
+      case "swarm replicate":
       case "publish":
       case "pin":
       case "get": {
         store = new IpfsStore(await storeConfiguration(value("store.gateway")));
         const context = swarmContext();
         readContext = context;
+        if (parsed.path === "swarm replicate") {
+          const { replicateSwarm } = await import("./swarm.js");
+          context.diagnostic = (text) => {
+            io.err(text);
+          };
+          const result = await replicateSwarm(
+            context,
+            requireSwarm(),
+            undefined,
+            {
+              ...(typeof parsed.options.pivot === "string"
+                ? { pivot: parsed.options.pivot }
+                : {}),
+            },
+          );
+          store = context.store;
+          emit(
+            result,
+            [
+              `HEAD: ${result.headCid}`,
+              ...result.results.map(
+                (entry) =>
+                  `${entry.peerId}: ${entry.status}${entry.error ? ` (${entry.error})` : ""}`,
+              ),
+            ].join("\n"),
+          );
+          break;
+        }
         if (parsed.path.startsWith("skills ")) {
           const result = await manageSkills(context, requireSwarm(), {
             sync: parsed.path === "skills sync",
@@ -2678,6 +2727,7 @@ async function performCli(
                   "FAILURES",
                   "RETRY AT",
                   "CONNECTION",
+                  "READINESS",
                 ],
                 networking.pivots.map((pivot) => [
                   pivot.peerId,
@@ -2687,6 +2737,7 @@ async function performCli(
                   pivot.failures === null ? "-" : String(pivot.failures),
                   pivot.retryAt ?? "-",
                   pivot.connection.status,
+                  pivot.readiness.status,
                 ]),
                 "No declared Pivots.",
               ),
@@ -2868,10 +2919,14 @@ async function performCli(
           });
         }
         store = context.store;
-        if (parsed.path === "swarm create")
+        if (parsed.path === "swarm create") {
           io.err(
             `Registered swarm ${state.registeredSwarm(cid).alias ?? cid}. Saved current: ${state.config({ includeSecrets: false })["swarm.default"] ?? "(none)"}.`,
           );
+          io.err(
+            "Pivot replication is not yet confirmed. Keep this member online until a Pivot is ready; daemon will replicate automatically. Manual retry: ipab swarm replicate. Inspect readiness with ipab swarm status.",
+          );
+        }
         if (contentCid)
           io.err(
             `Locally protected payload: ${contentCid}. Use ipab unpin ${contentCid} to release this CID pin only; Name subscriptions and publication/history owners remain. --snapshot links payloads directly into retained publication history, so unpin cannot release that protection.`,

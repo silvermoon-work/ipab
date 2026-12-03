@@ -5,7 +5,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { isSafeRelativePath } from "./paths.js";
 
 export const SLIDE_TEMPLATE_PROTOCOL_VERSION = 1 as const;
-export const SLIDE_DECK_PROTOCOL_VERSION = 1 as const;
+export const SLIDE_DECK_PROTOCOL_VERSION = 2 as const;
 
 export interface SlideTemplateRuntime {
   readonly react: string;
@@ -59,16 +59,37 @@ export interface SlideDeckItem {
   readonly id: string;
   readonly template: string;
   readonly notes?: string;
+  readonly plan?: string;
   readonly data: unknown;
+}
+
+export interface SlideDeckSection {
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly plan?: string;
+  readonly slides: readonly SlideDeckItem[];
 }
 
 export interface SlideDeckDocument {
   readonly version: typeof SLIDE_DECK_PROTOCOL_VERSION;
   readonly title: string;
   readonly description?: string;
+  readonly plan?: string;
   readonly theme?: Partial<SlideThemeTokens>;
   readonly reveal?: SlideRevealConfig;
-  readonly slides: readonly SlideDeckItem[];
+  readonly sections: readonly SlideDeckSection[];
+}
+
+export interface FlattenedDeckSlide {
+  readonly slide: SlideDeckItem;
+  readonly section: SlideDeckSection;
+  readonly slideIndex: number;
+  readonly slideCount: number;
+  readonly sectionIndex: number;
+  readonly sectionCount: number;
+  readonly slideIndexInSection: number;
+  readonly sectionSlideCount: number;
 }
 
 const DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema";
@@ -127,11 +148,12 @@ const slideDeckSchema = {
   $schema: DRAFT_2020_12,
   type: "object",
   additionalProperties: false,
-  required: ["version", "title", "slides"],
+  required: ["version", "title", "sections"],
   properties: {
     version: { const: SLIDE_DECK_PROTOCOL_VERSION },
     title: { type: "string", minLength: 1 },
     description: { type: "string" },
+    plan: { type: "string" },
     theme: {
       type: "object",
       additionalProperties: false,
@@ -163,17 +185,38 @@ const slideDeckSchema = {
         height: { type: "integer", minimum: 240, maximum: 2160 },
       },
     },
-    slides: {
+    sections: {
       type: "array",
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["id", "template", "data"],
+        required: ["id", "title", "slides"],
         properties: {
           id: { type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
-          template: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,63}$" },
-          notes: { type: "string" },
-          data: {},
+          title: { type: "string", minLength: 1 },
+          description: { type: "string" },
+          plan: { type: "string" },
+          slides: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["id", "template", "data"],
+              properties: {
+                id: {
+                  type: "string",
+                  pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
+                },
+                template: {
+                  type: "string",
+                  pattern: "^[a-z0-9][a-z0-9-]{0,63}$",
+                },
+                notes: { type: "string" },
+                plan: { type: "string" },
+                data: {},
+              },
+            },
+          },
         },
       },
     },
@@ -285,16 +328,54 @@ export function parseSlideDeck(input: unknown): SlideDeckDocument {
     );
   }
   const deck = value as unknown as SlideDeckDocument;
-  const seenIds = new Set<string>();
-  for (const slide of deck.slides) {
-    if (seenIds.has(slide.id)) {
+  const seenSectionIds = new Set<string>();
+  const seenSlideIds = new Set<string>();
+  for (const section of deck.sections) {
+    if (seenSectionIds.has(section.id)) {
       throw new Error(
-        `Invalid slide deck document: duplicate slide id "${slide.id}"`,
+        `Invalid slide deck document: duplicate section id "${section.id}"`,
       );
     }
-    seenIds.add(slide.id);
+    seenSectionIds.add(section.id);
+    for (const slide of section.slides) {
+      if (seenSlideIds.has(slide.id)) {
+        throw new Error(
+          `Invalid slide deck document: duplicate slide id "${slide.id}"`,
+        );
+      }
+      seenSlideIds.add(slide.id);
+    }
   }
   return deck;
+}
+
+export function flattenDeckSlides(
+  deck: SlideDeckDocument,
+): readonly FlattenedDeckSlide[] {
+  let slideCount = 0;
+  for (const section of deck.sections) {
+    slideCount += section.slides.length;
+  }
+  const sectionCount = deck.sections.length;
+  const flattened: FlattenedDeckSlide[] = [];
+  let slideIndex = 0;
+  for (const [sectionIndex, section] of deck.sections.entries()) {
+    const sectionSlideCount = section.slides.length;
+    for (const [slideIndexInSection, slide] of section.slides.entries()) {
+      flattened.push({
+        slide,
+        section,
+        slideIndex,
+        slideCount,
+        sectionIndex,
+        sectionCount,
+        slideIndexInSection,
+        sectionSlideCount,
+      });
+      slideIndex += 1;
+    }
+  }
+  return flattened;
 }
 
 export function stringifySlideTemplate(

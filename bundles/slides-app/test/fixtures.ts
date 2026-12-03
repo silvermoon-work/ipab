@@ -1,12 +1,17 @@
 import { encodeSchema } from "@ipab/bundle/data";
 import type { OpenBundleReader, OpenStorage } from "@ipab/open-sdk";
 import {
+  SLIDE_DECK_PROTOCOL_VERSION,
   slideDeckType,
   stringifySlideDeck,
   stringifySlideTemplate,
   type SlideDeckDocument,
   type SlideTemplateManifest,
 } from "@ipab/slides-spec";
+
+export const DECK_PLAN_SENTINEL = "DECK_PLAN_SENTINEL_DO_NOT_RENDER";
+export const SECTION_PLAN_SENTINEL = "SECTION_PLAN_SENTINEL_DO_NOT_RENDER";
+export const SLIDE_PLAN_SENTINEL = "SLIDE_PLAN_SENTINEL_DO_NOT_RENDER";
 
 export const HERO_TEMPLATE_MANIFEST: SlideTemplateManifest = {
   version: 1,
@@ -111,9 +116,10 @@ export const SAMPLE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 export function createSampleDeck(): SlideDeckDocument {
   return {
-    version: 1,
+    version: SLIDE_DECK_PROTOCOL_VERSION,
     title: "Quarterly Architecture Review",
     description: "Q4 engineering overview",
+    plan: `Overall arc: ${DECK_PLAN_SENTINEL}`,
     theme: {
       primary: "#38bdf8",
       bg: "#0f172a",
@@ -126,26 +132,74 @@ export function createSampleDeck(): SlideDeckDocument {
       width: 1280,
       height: 720,
     },
-    slides: [
+    sections: [
       {
-        id: "cover",
-        template: "title-hero",
-        notes: "Welcome everyone to the review.",
-        data: {
-          headline: "Quarterly Architecture Review",
-          subtitle: "Self-contained HTML slides",
-          logo: "./assets/logo.svg",
-        },
+        id: "sec-intro",
+        title: "Introduction",
+        description: "Context and agenda",
+        plan: `Opening plan: ${SECTION_PLAN_SENTINEL}`,
+        slides: [
+          {
+            id: "cover",
+            template: "title-hero",
+            notes: "Welcome everyone to the review.",
+            plan: `Cover plan: ${SLIDE_PLAN_SENTINEL}`,
+            data: {
+              headline: "Quarterly Architecture Review",
+              subtitle: "Self-contained HTML slides",
+              logo: "./assets/logo.svg",
+            },
+          },
+          {
+            id: "agenda",
+            template: "bullet-list",
+            data: {
+              heading: "Agenda",
+              items: ["Format design", "MCP collaboration", "Offline export"],
+            },
+          },
+        ],
       },
       {
-        id: "agenda",
-        template: "bullet-list",
-        data: {
-          heading: "Agenda",
-          items: ["Format design", "MCP collaboration", "Offline export"],
-        },
+        id: "sec-deep-dive",
+        title: "Deep Dive",
+        description: "Upcoming technical details",
+        plan: "Draft architecture deep dive",
+        slides: [],
       },
     ],
+  };
+}
+
+export function createOutlineOnlyDeck(): SlideDeckDocument {
+  return {
+    version: SLIDE_DECK_PROTOCOL_VERSION,
+    title: "Planned Architecture Talk",
+    plan: DECK_PLAN_SENTINEL,
+    sections: [
+      {
+        id: "sec-opening",
+        title: "Opening",
+        description: "Framing the problem",
+        plan: SECTION_PLAN_SENTINEL,
+        slides: [],
+      },
+      {
+        id: "sec-roadmap",
+        title: "Roadmap",
+        plan: "Cover next two quarters",
+        slides: [],
+      },
+    ],
+  };
+}
+
+export function createEmptySectionsDeck(): SlideDeckDocument {
+  return {
+    version: SLIDE_DECK_PROTOCOL_VERSION,
+    title: "Blank Outline",
+    plan: "Empty deck plan",
+    sections: [],
   };
 }
 

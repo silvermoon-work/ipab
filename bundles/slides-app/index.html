@@ -9,6 +9,7 @@
     <header id="slides-hud" class="slides-hud">
       <div class="slides-hud-left">
         <span id="hud-title" class="hud-title">Loading deck…</span>
+        <span id="hud-section" class="hud-badge hud-section" hidden></span>
         <span id="hud-slide-count" class="hud-badge">0 slides</span>
         <span id="hud-revision" class="hud-badge">rev 0</span>
       </div>
@@ -18,6 +19,13 @@
         </button>
         <button type="button" id="btn-notes" title="Speaker notes (S)">
           Notes (S)
+        </button>
+        <button
+          type="button"
+          id="btn-plan"
+          title="Toggle deck plan and outline"
+        >
+          Plan &amp; Outline
         </button>
         <button type="button" id="btn-export" title="Download standalone HTML">
           Export HTML
@@ -63,6 +71,34 @@
       aria-live="polite"
       hidden
     ></div>
+    <section id="empty-deck-view" class="empty-deck-view" hidden>
+      <div class="empty-deck-card">
+        <h1 id="empty-deck-title" class="empty-deck-title"></h1>
+        <p id="empty-deck-summary" class="empty-deck-summary"></p>
+        <button type="button" id="btn-empty-open-plan" class="hud-primary">
+          Open Plan &amp; Outline
+        </button>
+      </div>
+    </section>
+    <aside
+      id="plan-panel"
+      class="plan-panel"
+      aria-label="Deck plan and outline"
+      hidden
+    >
+      <div class="plan-panel-header">
+        <span class="plan-panel-title">Plan &amp; Outline</span>
+        <button
+          type="button"
+          id="btn-close-plan"
+          class="plan-panel-close"
+          title="Close plan panel (Esc)"
+        >
+          Close
+        </button>
+      </div>
+      <div id="plan-panel-body" class="plan-panel-body"></div>
+    </aside>
     <div id="reveal-root" class="reveal">
       <div id="slides-container" class="slides"></div>
     </div>

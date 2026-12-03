@@ -5,7 +5,15 @@ import { describe, expect, it } from "vitest";
 import { slidesApp } from "../src/app.js";
 import { slidesMcp } from "../src/mcp.js";
 import { slidesWeb } from "../src/web.js";
-import { createMemoryStorage, SAMPLE_SVG } from "./fixtures.js";
+import {
+  createMemoryStorage,
+  createOutlineOnlyDeck,
+  createSampleFiles,
+  DECK_PLAN_SENTINEL,
+  SAMPLE_SVG,
+  SECTION_PLAN_SENTINEL,
+  SLIDE_PLAN_SENTINEL,
+} from "./fixtures.js";
 
 describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
   it("exposes all MCP tools and returns clean errors on invalid edits", async () => {
@@ -30,12 +38,15 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
       const tools = await client.listTools();
       expect(tools.tools.map((t) => t.name).sort()).toEqual([
         "checkpoint_deck",
+        "delete_section",
         "delete_slide",
         "finish_deck",
         "list_templates",
         "read_deck",
+        "reorder_sections",
         "reorder_slides",
         "update_deck_meta",
+        "upsert_section",
         "upsert_slide",
       ]);
 
@@ -45,8 +56,17 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
       });
       const readData = JSON.parse(
         (readRes.content as { type: string; text: string }[])[0]!.text,
-      ) as { deck: { title: string }; templates: unknown[] };
+      ) as {
+        deck: {
+          title: string;
+          plan?: string;
+          sections: { id: string; plan?: string; slides: { id: string }[] }[];
+        };
+        templates: unknown[];
+      };
       expect(readData.deck.title).toBe("Quarterly Architecture Review");
+      expect(readData.deck.plan).toContain(DECK_PLAN_SENTINEL);
+      expect(readData.deck.sections).toHaveLength(2);
       expect(readData.templates).toHaveLength(2);
 
       const listRes = await client.callTool({
@@ -63,25 +83,58 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
 
       const metaRes = await client.callTool({
         name: "update_deck_meta",
-        arguments: { title: "MCP Updated Deck" },
+        arguments: { title: "MCP Updated Deck", plan: "MCP planned arc" },
       });
       expect(metaRes.isError).toBeFalsy();
+
+      const upsertSectionRes = await client.callTool({
+        name: "upsert_section",
+        arguments: {
+          id: "sec-mcp",
+          title: "MCP Section",
+          plan: "Section created via MCP",
+        },
+      });
+      expect(upsertSectionRes.isError).toBeFalsy();
+
+      const reorderSectionsRes = await client.callTool({
+        name: "reorder_sections",
+        arguments: { ids: ["sec-intro", "sec-mcp", "sec-deep-dive"] },
+      });
+      expect(reorderSectionsRes.isError).toBeFalsy();
 
       const upsertRes = await client.callTool({
         name: "upsert_slide",
         arguments: {
           id: "mcp-slide",
+          sectionId: "sec-intro",
           template: "bullet-list",
+          plan: "Slide plan via MCP",
           data: { heading: "Added via MCP", items: ["Item 1"] },
         },
       });
       expect(upsertRes.isError).toBeFalsy();
+
+      // Deleting a non-empty section without force returns clean MCP error
+      const badDeleteSection = await client.callTool({
+        name: "delete_section",
+        arguments: { id: "sec-intro" },
+      });
+      expect(badDeleteSection.isError).toBe(true);
+
+      // Deleting an empty section succeeds
+      const deleteSectionRes = await client.callTool({
+        name: "delete_section",
+        arguments: { id: "sec-mcp" },
+      });
+      expect(deleteSectionRes.isError).toBeFalsy();
 
       // Invalid slide data returns clean MCP error
       const badUpsert = await client.callTool({
         name: "upsert_slide",
         arguments: {
           id: "bad-slide",
+          sectionId: "sec-intro",
           template: "title-hero",
           data: {},
         },
@@ -93,7 +146,10 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
 
       const reorderRes = await client.callTool({
         name: "reorder_slides",
-        arguments: { ids: ["mcp-slide", "cover", "agenda"] },
+        arguments: {
+          sectionId: "sec-intro",
+          ids: ["mcp-slide", "cover", "agenda"],
+        },
       });
       expect(reorderRes.isError).toBeFalsy();
 
@@ -142,20 +198,42 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     const state = (await web.handlers.getDeckState.invoke(null, callCtx)) as {
       title: string;
       description?: string;
+      plan?: string;
       revision: number;
       sectionsHtml: string;
-      slides: { id: string }[];
+      slides: {
+        id: string;
+        sectionId: string;
+        sectionTitle: string;
+        plan?: string;
+      }[];
+      sections: {
+        id: string;
+        title: string;
+        plan?: string;
+        slides: { id: string; globalIndex: number; plan?: string }[];
+      }[];
       templates: { alias: string }[];
     };
     expect(state.title).toBe("Quarterly Architecture Review");
     expect(state.description).toBe("Q4 engineering overview");
+    expect(state.plan).toContain(DECK_PLAN_SENTINEL);
     expect(state.revision).toBe(0);
     expect(state.slides).toHaveLength(2);
+    expect(state.slides[0]?.sectionId).toBe("sec-intro");
+    expect(state.slides[0]?.sectionTitle).toBe("Introduction");
+    expect(state.slides[0]?.plan).toBeUndefined();
+    expect(state.sections).toHaveLength(2);
+    expect(state.sections[0]?.slides.map((s) => s.globalIndex)).toEqual([0, 1]);
+    expect(state.sections[1]?.slides).toEqual([]);
     expect(state.templates).toHaveLength(2);
     const expectedSvgB64 = Buffer.from(SAMPLE_SVG, "utf8").toString("base64");
     expect(state.sectionsHtml).toContain(
       `data:image/svg+xml;base64,${expectedSvgB64}`,
     );
+    expect(state.sectionsHtml).not.toContain(DECK_PLAN_SENTINEL);
+    expect(state.sectionsHtml).not.toContain(SECTION_PLAN_SENTINEL);
+    expect(state.sectionsHtml).not.toContain(SLIDE_PLAN_SENTINEL);
 
     // readAsset (hits cache from getDeckState and validates missing/unsafe paths)
     const asset = (await web.handlers.readAsset.invoke(
@@ -174,7 +252,7 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
       web.handlers.readAsset.invoke({ path: "../secret.txt" }, callCtx),
     ).rejects.toThrow(/Unsafe asset path/i);
 
-    // exportHtml produces self-contained standalone HTML
+    // exportHtml produces self-contained standalone HTML without authoring plan notes
     const exported = (await web.handlers.exportHtml.invoke(null, callCtx)) as {
       filename: string;
       html: string;
@@ -184,6 +262,10 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     expect(exported.html).toContain(
       `data:image/svg+xml;base64,${expectedSvgB64}`,
     );
+    expect(exported.html).toContain("Welcome everyone to the review.");
+    expect(exported.html).not.toContain(DECK_PLAN_SENTINEL);
+    expect(exported.html).not.toContain(SECTION_PLAN_SENTINEL);
+    expect(exported.html).not.toContain(SLIDE_PLAN_SENTINEL);
     expect(exported.html).toContain("ipab-standalone-shell");
     expect(exported.html).toContain("ArrowRight");
 
@@ -268,6 +350,37 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     expect(exported.filename).toBe("slides-deck.html");
     expect(exported.html).toContain("1280px");
     await session.close();
+
+    // Outline-only (0-slide) deck works cleanly in getDeckState and exportHtml
+    const outlineStore = createMemoryStorage(
+      createSampleFiles(createOutlineOnlyDeck()),
+    );
+    const outlineSession = await createOpenSession({
+      app: slidesApp,
+      bundleCid: outlineStore.bundleCid,
+      storage: outlineStore.storage,
+    });
+    const outlineWeb = slidesWeb(outlineSession);
+    const outlineState = (await outlineWeb.handlers.getDeckState.invoke(
+      null,
+      callCtx,
+    )) as {
+      plan?: string;
+      sectionsHtml: string;
+      slides: unknown[];
+      sections: { id: string; slides: unknown[] }[];
+    };
+    expect(outlineState.plan).toBe(DECK_PLAN_SENTINEL);
+    expect(outlineState.sectionsHtml).toBe("");
+    expect(outlineState.slides).toEqual([]);
+    expect(outlineState.sections).toHaveLength(2);
+    const outlineExport = (await outlineWeb.handlers.exportHtml.invoke(
+      null,
+      callCtx,
+    )) as { html: string };
+    expect(outlineExport.html).not.toContain(DECK_PLAN_SENTINEL);
+    expect(outlineExport.html).not.toContain(SECTION_PLAN_SENTINEL);
+    await outlineSession.close();
 
     // Failing template source clears component cache
     const { loadCachedTemplateComponent, getHostModules } =

@@ -76,6 +76,15 @@ import { object } from "../src/errors.js";
 import * as pivotService from "../src/pivot-service.js";
 
 import { CID } from "multiformats/cid";
+import { CarBlockIterator } from "@ipld/car/iterator";
+import { contentCar } from "../src/content-provider.js";
+import * as pivotRpc from "../src/pivot-rpc.js";
+import * as kubo from "../src/kubo.js";
+import {
+  handlePivotReplicateRequest,
+  pivotStatus,
+  replicateSwarm,
+} from "../src/swarm.js";
 import { sha256 } from "multiformats/hashes/sha2";
 import type * as pinModule from "../src/pins.js";
 
@@ -96,6 +105,11 @@ const ports: WorkflowPorts = vi.hoisted(() => ({
   start: vi.fn<typeof KuboModule.startNode>(),
   probe: vi.fn<typeof KuboModule.probePeer>(),
   connections: vi.fn<typeof KuboModule.nodeConnections>(),
+}));
+const daemonKuboMocks = vi.hoisted(() => ({
+  nodeReady: vi.fn<typeof KuboModule.nodeReady>(() => Promise.resolve(true)),
+  p2pListen: vi.fn<typeof KuboModule.p2pListen>(() => Promise.resolve(false)),
+  p2pClose: vi.fn<typeof KuboModule.p2pClose>(() => Promise.resolve()),
 }));
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
@@ -119,8 +133,9 @@ vi.mock("../src/kubo.js", async () => ({
   startNode: ports.start,
   probePeer: ports.probe,
   nodeConnections: ports.connections,
-  p2pListen: vi.fn(() => Promise.resolve()),
-  p2pClose: vi.fn(() => Promise.resolve()),
+  nodeReady: daemonKuboMocks.nodeReady,
+  p2pListen: daemonKuboMocks.p2pListen,
+  p2pClose: daemonKuboMocks.p2pClose,
   pinAdd: vi.fn(() => Promise.resolve()),
   pinRm: vi.fn(() => Promise.resolve()),
   peerProof: (node: KuboNode, message: string) => {
@@ -204,6 +219,12 @@ describe(
 
     beforeEach(async () => {
       fail = undefined;
+      daemonKuboMocks.nodeReady.mockReset();
+      daemonKuboMocks.nodeReady.mockResolvedValue(true);
+      daemonKuboMocks.p2pListen.mockReset();
+      daemonKuboMocks.p2pListen.mockResolvedValue(false);
+      daemonKuboMocks.p2pClose.mockReset();
+      daemonKuboMocks.p2pClose.mockResolvedValue(undefined);
       ({ root, store, owner, member, url, configId, variables } =
         await harness.reset({
           getFail: () => fail,
@@ -216,6 +237,321 @@ describe(
 
     afterEach(async () => {
       await harness.cleanup();
+    });
+
+    it("authenticates ordinary holders, rejects stale HEADs, and replicates idempotently without writing HEAD", async () => {
+      await joined();
+      await updateProfile(owner, url, { pivot: true });
+      const organization = config().value as unknown as Organization;
+      const head = variables.get(organization.headId)!;
+      const original = head.cid;
+      const headCid = (head.value as { root: string }).root;
+      const identity = ports.identities.get("member")!;
+      const c = new URL(url);
+      const input = {
+        service: c.origin,
+        scopeId: organization.scopeId,
+        headId: organization.headId,
+        epoch: organization.epoch,
+        headCid,
+        member: identity.publicKey,
+      };
+      const request = await pivotRpc.signPivotReplicateRequest(
+        input,
+        identity.privateKey,
+      );
+      const signal = AbortSignal.timeout(10_000);
+      let pinned = false;
+      vi.spyOn(kubo, "isRecursivelyPinned").mockImplementation(() =>
+        Promise.resolve(pinned),
+      );
+      const pin = vi
+        .spyOn(pivotService, "pinPublication")
+        .mockImplementation(() => {
+          pinned = true;
+          return Promise.resolve();
+        });
+      expect(await pivotStatus(owner, url, signal)).toMatchObject({
+        ready: false,
+        headCid: null,
+      });
+      await expect(
+        handlePivotReplicateRequest(
+          owner,
+          url,
+          {
+            ...request,
+            signature: "A".repeat(86),
+          },
+          signal,
+        ),
+      ).rejects.toThrow("signature");
+      const otherCid = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        {},
+      );
+      const stale = await pivotRpc.signPivotReplicateRequest(
+        { ...input, headCid: otherCid },
+        identity.privateKey,
+      );
+      await expect(
+        handlePivotReplicateRequest(owner, url, stale, signal),
+      ).rejects.toThrow("current verified HEAD");
+      const outsider = await generateKeyPair();
+      const unauthorized = await pivotRpc.signPivotReplicateRequest(
+        { ...input, member: outsider.publicRaw },
+        outsider.privatePkcs8,
+      );
+      await expect(
+        handlePivotReplicateRequest(owner, url, unauthorized, signal),
+      ).rejects.toThrow("approved Swarm member");
+      expect(pin).not.toHaveBeenCalled();
+      await expect(
+        handlePivotReplicateRequest(owner, url, request, signal),
+      ).resolves.toEqual({ ready: true, headCid });
+      expect(await pivotStatus(owner, url, signal)).toMatchObject({
+        ready: true,
+        headCid,
+        indexedHeadCid: headCid,
+      });
+      await handlePivotReplicateRequest(owner, url, request, signal);
+      expect(pin).toHaveBeenCalledOnce();
+      expect(head.cid).toBe(original);
+      expect(owner.state!.searchIndexState(url)?.headCid).toBe(headCid);
+    });
+
+    it("keeps a failed replication unready and unindexed, and allows a complete retry", async () => {
+      await joined();
+      const organization = config().value as unknown as Organization;
+      const headCid = (
+        variables.get(organization.headId)!.value as { root: string }
+      ).root;
+      const identity = ports.identities.get("member")!;
+      const request = await pivotRpc.signPivotReplicateRequest(
+        {
+          service: new URL(url).origin,
+          scopeId: organization.scopeId,
+          headId: organization.headId,
+          epoch: organization.epoch,
+          headCid,
+          member: identity.publicKey,
+        },
+        identity.privateKey,
+      );
+      const signal = AbortSignal.timeout(10_000);
+      vi.spyOn(kubo, "isRecursivelyPinned").mockResolvedValue(false);
+      const pin = vi
+        .spyOn(pivotService, "pinPublication")
+        .mockRejectedValueOnce(new Error("Source disconnected"))
+        .mockResolvedValue();
+      await expect(
+        handlePivotReplicateRequest(owner, url, request, signal),
+      ).rejects.toThrow("Source disconnected");
+      expect(owner.state!.searchIndexState(url)).toBeNull();
+      expect(await pivotStatus(owner, url, signal)).toMatchObject({
+        ready: false,
+        headCid: null,
+        indexedHeadCid: null,
+        syncError: "Source disconnected",
+      });
+      await expect(
+        handlePivotReplicateRequest(owner, url, request, signal),
+      ).resolves.toEqual({ ready: true, headCid });
+      expect(pin).toHaveBeenCalledTimes(2);
+      expect(owner.state!.searchIndexState(url)?.headCid).toBe(headCid);
+    });
+
+    it("automatically lights a Pivot from a non-Pivot owner with no published source address", async () => {
+      await joined("pivot");
+      const organization = config().value as unknown as Organization;
+      const target = organization.members[1]!;
+      const headCid = (
+        variables.get(organization.headId)!.value as { root: string }
+      ).root;
+      await updateProfile(member, url, {
+        pivot: true,
+        addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${target.peerId}`],
+      });
+      const local = new IpfsStore({
+        dataDir: join(root, "auto-replication-store"),
+      });
+      const car = await contentCar(store, [headCid]);
+      const blocks = await CarBlockIterator.fromIterable(
+        (async function* () {
+          yield await Promise.resolve(car);
+        })(),
+      );
+      for await (const block of blocks) await local.put(block.cid, block.bytes);
+      owner.store = local;
+      const read = await daemonObservation();
+      ports.probe.mockResolvedValue(true);
+      const rpc = vi
+        .spyOn(pivotRpc, "pivotReadinessOverP2p")
+        .mockResolvedValueOnce({
+          v: 1,
+          ready: false,
+          headCid: null,
+          indexedHeadCid: null,
+          syncError: "Missing blocks",
+        })
+        .mockResolvedValueOnce({ ready: true, headCid });
+      const controller = new AbortController();
+      vi.mocked(delay).mockImplementationOnce(() => {
+        controller.abort();
+        return Promise.reject(controller.signal.reason as Error);
+      });
+      try {
+        await expect(
+          swarmDaemon(owner, controller.signal),
+        ).rejects.toMatchObject({ name: "AbortError" });
+        expect(rpc).toHaveBeenCalledTimes(2);
+        const request = rpc.mock.calls[1]![1]!;
+        expect(request).toMatchObject({ headCid, member: organization.owner });
+        await pivotRpc.verifyPivotReplicateRequest(request);
+        expect(ports.provide).toHaveBeenCalled();
+        expect((await read()).readiness?.[target.peerId]?.status).toMatchObject(
+          { ready: true, headCid },
+        );
+        rpc.mockReset().mockResolvedValue({
+          v: 1,
+          ready: true,
+          headCid,
+          indexedHeadCid: headCid,
+          syncError: null,
+        });
+        await expect(
+          replicateSwarm(owner, url, undefined, { pivot: "missing" }),
+        ).rejects.toThrow("not a declared remote Pivot");
+        const selected = await replicateSwarm(owner, url, undefined, {
+          pivot: target.publicKey,
+        });
+        expect(selected.results).toEqual([
+          { peerId: target.peerId, status: "ready" },
+        ]);
+        expect(rpc).toHaveBeenCalledOnce();
+        const diagnostic = vi.fn<(text: string) => void>();
+        rpc.mockReset().mockRejectedValue(new Error("Pivot unreachable"));
+        await replicateSwarm({ ...owner, diagnostic }, url, undefined, {
+          automatic: true,
+        });
+        expect(diagnostic).not.toHaveBeenCalled();
+        const empty = new IpfsStore({
+          dataDir: join(root, "incomplete-holder"),
+        });
+        try {
+          rpc.mockReset().mockResolvedValue({
+            v: 1,
+            ready: false,
+            headCid: null,
+            indexedHeadCid: null,
+            syncError: null,
+          });
+          await replicateSwarm({ ...owner, store: empty }, url, undefined, {
+            automatic: true,
+          });
+          expect(rpc).toHaveBeenCalledOnce();
+          expect(rpc.mock.calls[0]![1]).toBeUndefined();
+        } finally {
+          await empty.close();
+        }
+      } finally {
+        await local.close();
+      }
+    });
+
+    it("retains the bound Pivot node for status and replicate handlers after lazy reads clear scoped.node", async () => {
+      await updateProfile(owner, url, { pivot: true });
+      await daemonObservation();
+      const organization = config().value as unknown as Organization;
+      const identity = ports.identities.get("owner")!;
+      const headCid = (
+        variables.get(organization.headId)!.value as { root: string }
+      ).root;
+      const request = await pivotRpc.signPivotReplicateRequest(
+        {
+          service: new URL(url).origin,
+          scopeId: organization.scopeId,
+          headId: organization.headId,
+          epoch: organization.epoch,
+          headCid,
+          member: identity.publicKey,
+        },
+        identity.privateKey,
+      );
+      const mount = vi
+        .spyOn(pivotRpc, "mountPivotServer")
+        .mockImplementation(() =>
+          Promise.resolve({
+            port: 12345,
+            address: "/ip4/127.0.0.1/tcp/12345",
+            listening: true,
+            close: () => Promise.resolve(),
+          }),
+        );
+      vi.spyOn(pivotRpc, "ensurePivotListener").mockResolvedValue(false);
+      vi.spyOn(pivotService, "pinPublication").mockRejectedValue(
+        new Error("Missing content"),
+      );
+      vi.spyOn(kubo, "isRecursivelyPinned").mockResolvedValue(false);
+      const controller = new AbortController();
+      vi.mocked(delay).mockImplementationOnce(() => {
+        controller.abort();
+        return Promise.reject(controller.signal.reason as Error);
+      });
+      await expect(
+        swarmDaemon(owner, controller.signal, async (scoped) => {
+          delete scoped.node;
+          const handlers = mount.mock.calls.at(-1)![1];
+          expect(await handlers.status!(controller.signal)).toMatchObject({
+            ready: false,
+            headCid: null,
+          });
+          await expect(
+            handlers.replicate!(request, controller.signal),
+          ).rejects.toThrow("Missing content");
+        }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(mount).toHaveBeenCalledOnce();
+    });
+
+    it("persists connections even when Pivot synchronization times out", async () => {
+      await updateProfile(owner, url, { pivot: true });
+      const read = await daemonObservation();
+      const controller = new AbortController();
+      const peers = [
+        {
+          peerId: owner.node!.peerId,
+          address: "/ip4/8.8.8.8/tcp/4001",
+          transport: "direct" as const,
+        },
+      ];
+      ports.connections.mockResolvedValue(peers);
+      vi.spyOn(pivotService, "pinPublication").mockRejectedValue(
+        new Error("Content acquisition timed out"),
+      );
+      vi.spyOn(kubo, "isRecursivelyPinned").mockResolvedValue(false);
+      vi.spyOn(pivotRpc, "mountPivotServer").mockResolvedValue({
+        port: 12345,
+        address: "/ip4/127.0.0.1/tcp/12345",
+        listening: true,
+        close: () => Promise.resolve(),
+      });
+      let observed: NetworkingSnapshot | undefined;
+      vi.mocked(delay).mockImplementationOnce(async () => {
+        observed = await read();
+        controller.abort();
+        controller.signal.throwIfAborted();
+      });
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        { name: "AbortError" },
+      );
+      expect(observed!.connections).toMatchObject({
+        error: null,
+        peers,
+      });
+      expect(typeof observed!.connections!.observedAt).toBe("number");
+      expect(observed!.error).toContain("Content acquisition timed out");
     });
 
     it("refuses publication without any Pivot instead of silently degrading to a local-only pin", async () => {
@@ -1697,6 +2033,180 @@ describe(
       } finally {
         await isolatedStore.close();
       }
+    });
+
+    it("self-heals lost Pivot P2P listener in place across Kubo restart, restarts offline Kubo before probing, and clears receiptRpc.active on failure", async () => {
+      await joined();
+      const parsed = new URL(url);
+      const ownerScope = createHash("sha256")
+        .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+        .digest("hex");
+      await mkdir(join(owner.stateDir, "swarm-nodes", ownerScope), {
+        recursive: true,
+      });
+      await writeFile(
+        join(owner.stateDir, "swarm-nodes", ownerScope, "node.json"),
+        JSON.stringify({
+          v: 1,
+          scope: ownerScope,
+          peerId: owner.node!.peerId,
+          epoch: 1,
+        }),
+      );
+      ports.connections.mockResolvedValue([]);
+
+      const diagnostics: string[] = [];
+      let latestSnapshot: (() => DaemonStatusSnapshot) | undefined;
+      const snapshots: DaemonStatusSnapshot[] = [];
+      const mountedTargets: string[] = [];
+      const events: string[] = [];
+
+      const actualKubo =
+        await vi.importActual<typeof KuboModule>("../src/kubo.js");
+      let activeListenerTarget: string | null = null;
+      let failP2pLs = false;
+      const p2pRpcCalls: string[] = [];
+
+      const baseFetch = owner.fetch ?? fetch;
+      const daemonFetch: typeof fetch = (input, init) => {
+        const targetUrl =
+          input instanceof Request ? input.url : input.toString();
+        if (targetUrl.startsWith(`${owner.node!.api}/api/v0/p2p/`)) {
+          p2pRpcCalls.push(targetUrl);
+          if (targetUrl.includes("/p2p/ls")) {
+            if (failP2pLs) {
+              return Promise.resolve(
+                new Response("kubo p2p/ls failed", { status: 500 }),
+              );
+            }
+            return Promise.resolve(
+              Response.json({
+                Listeners: activeListenerTarget
+                  ? [
+                      {
+                        Protocol: "/x/ipab-pivot/1.0.0",
+                        ListenAddress: `/p2p/${owner.node!.peerId}`,
+                        TargetAddress: activeListenerTarget,
+                      },
+                    ]
+                  : [],
+              }),
+            );
+          }
+          if (targetUrl.includes("/p2p/close")) {
+            activeListenerTarget = null;
+            return Promise.resolve(Response.json({}));
+          }
+          if (targetUrl.includes("/p2p/listen")) {
+            const args = new URL(targetUrl).searchParams.getAll("arg");
+            activeListenerTarget = args[1] ?? null;
+            if (activeListenerTarget) mountedTargets.push(activeListenerTarget);
+            return Promise.resolve(Response.json({}));
+          }
+        }
+        return baseFetch(input, init);
+      };
+
+      daemonKuboMocks.p2pListen.mockImplementation((...args) =>
+        actualKubo.p2pListen(...args),
+      );
+      daemonKuboMocks.p2pClose.mockImplementation((...args) =>
+        actualKubo.p2pClose(...args),
+      );
+
+      const originalStart = ports.start.getMockImplementation()!;
+      ports.start.mockImplementation((...args) => {
+        events.push("startNode");
+        return originalStart(...args);
+      });
+      const originalProbe = ports.probe.getMockImplementation()!;
+      ports.probe.mockImplementation((...args) => {
+        events.push("probePeer");
+        return originalProbe(...args);
+      });
+
+      const controller = new AbortController();
+      let cycle = 0;
+      vi.mocked(delay).mockImplementation(() => {
+        cycle++;
+        if (latestSnapshot) snapshots.push(latestSnapshot());
+        if (cycle === 1) {
+          // Cycle 2: simulate Kubo restart clearing in-memory p2p/ls with same nodeApi/epoch/headId
+          activeListenerTarget = null;
+        } else if (cycle === 2) {
+          // Cycle 3: steady-state idempotent check (listener already matches)
+        } else if (cycle === 3) {
+          // Cycle 4: simulate Kubo offline before probing + listener wiped
+          events.length = 0;
+          daemonKuboMocks.nodeReady.mockResolvedValueOnce(false);
+          activeListenerTarget = null;
+        } else if (cycle === 4) {
+          // Cycle 5: simulate p2p/ls failure -> receiptRpc.active must drop to false
+          failP2pLs = true;
+        } else if (cycle === 5) {
+          // Cycle 6: p2p/ls recovers with stale mismatched target -> self-heals back to true
+          failP2pLs = false;
+          activeListenerTarget = "/ip4/127.0.0.1/tcp/19999";
+        } else {
+          controller.abort();
+          controller.signal.throwIfAborted();
+        }
+        return Promise.resolve();
+      });
+
+      const pivotContext: SwarmContext = {
+        ...owner,
+        pivot: true,
+        fetch: daemonFetch,
+        diagnostic: (line) => {
+          diagnostics.push(line);
+        },
+        daemonReady: (snapshot) => {
+          latestSnapshot = snapshot;
+          return Promise.resolve(() => Promise.resolve());
+        },
+      };
+
+      await expect(
+        swarmDaemon(pivotContext, controller.signal),
+      ).rejects.toMatchObject({ name: "AbortError" });
+
+      // All remounts reused the exact same local Pivot HTTP server loopback target (zero port churn)
+      expect(mountedTargets.length).toBe(4);
+      expect(new Set(mountedTargets).size).toBe(1);
+
+      // Cycle 1: initial mount active
+      expect(snapshots[0]?.swarms[0]?.receiptRpc.active).toBe(true);
+      // Cycle 2: Kubo restart wiped p2p/ls -> re-mounted in place
+      expect(snapshots[1]?.swarms[0]?.receiptRpc.active).toBe(true);
+      expect(
+        diagnostics.some((line) =>
+          line.includes("Re-mounted Pivot P2P listener /x/ipab-pivot/1.0.0"),
+        ),
+      ).toBe(true);
+      // Cycle 3: steady-state idempotent -> active remains true
+      expect(snapshots[2]?.swarms[0]?.receiptRpc.active).toBe(true);
+      // Cycle 4: offline Kubo restarted before probePeer
+      expect(snapshots[3]?.swarms[0]?.receiptRpc.active).toBe(true);
+      expect(
+        diagnostics.some((line) =>
+          line.includes("Managed Kubo was offline; restarted before probing"),
+        ),
+      ).toBe(true);
+      expect(events[0]).toBe("startNode");
+      // Cycle 5: p2p/ls failure -> receiptRpc.active accurately drops to false
+      expect(snapshots[4]?.swarms[0]?.receiptRpc.active).toBe(false);
+      // Cycle 6: stale target cleaned & re-mounted -> receiptRpc.active recovers to true
+      expect(snapshots[5]?.swarms[0]?.receiptRpc.active).toBe(true);
+      expect(
+        p2pRpcCalls.some(
+          (call) =>
+            call.includes("/p2p/close") &&
+            call.includes(
+              `listen-address=${encodeURIComponent(`/p2p/${owner.node!.peerId}`)}`,
+            ),
+        ),
+      ).toBe(true);
     });
   },
 );

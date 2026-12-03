@@ -6,6 +6,7 @@ import { nodeRecord, validateAddress, type PeerConnection } from "./kubo.js";
 import { isCanonicalPublicKey } from "@ipab/bundle/pointer/protocol";
 import type { PivotCandidate } from "./kubo-topology.js";
 import type { Organization } from "./swarm.js";
+import { parsePivotStatus, type PivotStatus } from "./pivot-rpc.js";
 
 export type PivotLocalStatus =
   "selected" | "cooldown" | "unknown" | "self" | "candidate";
@@ -25,6 +26,14 @@ export interface NetworkingSnapshot {
   topology: string | null;
   pivots: PivotObservation[];
   account?: string;
+  readiness?: Record<
+    string,
+    {
+      observedAt: number;
+      status: PivotStatus | null;
+      error: string | null;
+    }
+  >;
   connections?: {
     observedAt: number | null;
     error: string | null;
@@ -96,6 +105,7 @@ const timestamp = (value: unknown): value is number =>
 const nullableError = (value: unknown): value is string | null =>
   value === null || (typeof value === "string" && value.length <= 2048);
 function sameAddresses(value: unknown, expected: readonly string[]): boolean {
+  if (value === null || value === undefined) return expected.length === 0;
   if (!Array.isArray(value)) return false;
   const addresses = value as unknown[];
   return (
@@ -172,6 +182,33 @@ function parseSnapshot(input: unknown): NetworkingSnapshot {
     throw new HostError("Duplicate local Pivot observation.");
   if (data.account !== undefined && !isCanonicalPublicKey(data.account))
     throw new HostError("Invalid observation account.");
+  let readiness: NetworkingSnapshot["readiness"];
+  if (data.readiness !== undefined) {
+    const saved = object(data.readiness, "Pivot readiness observations");
+    if (Object.keys(saved).length > 256)
+      throw new HostError("Too many Pivot readiness observations.");
+    readiness = Object.fromEntries(
+      Object.entries(saved).map(([peerId, input]) => {
+        const entry = object(input, "Pivot readiness observation");
+        if (
+          !/^[A-Za-z0-9]{32,128}$/.test(peerId) ||
+          !timestamp(entry.observedAt) ||
+          entry.observedAt > updatedAt ||
+          !nullableError(entry.error)
+        )
+          throw new HostError("Invalid Pivot readiness observation.");
+        return [
+          peerId,
+          {
+            observedAt: entry.observedAt,
+            status:
+              entry.status === null ? null : parsePivotStatus(entry.status),
+            error: entry.error,
+          },
+        ];
+      }),
+    );
+  }
   let connections: NetworkingSnapshot["connections"];
   if (data.connections !== undefined) {
     const saved = object(data.connections, "connection observation");
@@ -220,6 +257,7 @@ function parseSnapshot(input: unknown): NetworkingSnapshot {
     pivots,
     ...(typeof data.account === "string" ? { account: data.account } : {}),
     ...(connections ? { connections } : {}),
+    ...(readiness ? { readiness } : {}),
   };
 }
 export async function networkingAccount(
@@ -325,25 +363,13 @@ export async function readNetworkingSnapshot(
       );
       const selected = snapshot.pivots.filter((pivot) => pivot.selected);
       const bootstrap = selected.flatMap(({ addresses }) => addresses).sort();
-      const relays = selected
-        .flatMap(({ addresses }) => (addresses[0] ? [addresses[0]] : []))
-        .sort();
-      const swarm = object(
-        config?.Swarm ?? {},
-        "local Kubo Swarm configuration",
-      );
-      const relayClient = object(
-        swarm.RelayClient ?? {},
-        "local Kubo relay configuration",
-      );
       if (
         !config ||
         object(config.Identity, "local Kubo identity").PeerID !== peerId ||
-        !sameAddresses(config.Bootstrap, bootstrap) ||
-        !sameAddresses(relayClient.StaticRelays, relays)
+        !sameAddresses(config.Bootstrap, bootstrap)
       )
         topologyError =
-          "Current Bootstrap/StaticRelays differ from the observed applied selection.";
+          "Current Bootstrap differs from the observed applied selection.";
     }
   } else topologyError = "No existing managed node.";
   return {

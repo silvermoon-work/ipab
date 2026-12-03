@@ -1,3 +1,4 @@
 {"at":"2026-12-03T10:44:11.806Z","eventSchemaCid":"bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4","idea":"2026120310442de8","language":"zh-CN","type":"created"}
 {"alias":"kubo-bootstrap-topology","at":"2026-12-03T10:45:01.000Z","type":"setAlias"}
 {"at":"2026-12-03T11:19:20.606Z","object":"requirements","revision":"c88f95c91990d995a691b8c3eb5ec81c86673a82","type":"submit","upstream":null}
+{"at":"2026-12-03T11:35:27.661Z","authority":"user","object":"requirements","revision":"c88f95c91990d995a691b8c3eb5ec81c86673a82","type":"accept","upstream":null}

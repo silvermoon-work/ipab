@@ -27,6 +27,7 @@
     "clean": "rimraf --glob \"{dist,coverage,.turbo}\" \"{apps,bundles,packages,silvermoon,test}/*/{dist,coverage,.turbo}\"",
     "format": "prettier --write .",
     "format-check": "prettier --check . --cache --cache-strategy content",
+    "install-hooks": "node scripts/install-hooks.mjs",
     "lint": "turbo run lint-workspace",
     "lint-workspace": "node --max-old-space-size=8192 ./node_modules/eslint/bin/eslint.js . --max-warnings=0",
     "lint-package": "turbo run lint-package",

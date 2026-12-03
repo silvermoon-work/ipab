@@ -1,8 +1,8 @@
-完成 `implementation/Spec.md` 及提交支撑材料：记录增删改了哪些 TEST CASES 以及它
-们提交到了哪个 commit。在 `delegate`
-接受前，验证包含该 commit 的本地测试或 CI 已
-通过。这些属于 Agent 职责，而非 Check 机器谓词。`Spec.md` 是主入口提示，而非机器
-强制的模板要求。
+完成 `implementation/Ledger.md` 及支撑材料：记录做了哪些实现、增删改了哪些
+TEST CASES 及提交到了哪个 commit，以及验了哪些内容。在 `delegate`
+接受前，验证包含该 commit 的本地测试或 CI
+已通过。这些属于 Agent 职责，而非 Check 机器谓词。`Ledger.md`
+是主入口提示，而非机器强制的模板要求。
 
 追加最小化的 `submit` 事件 `{at, type, object, revision, upstream}`；`accept` 在
 此基础上增加 `authority=user|delegate`，且必须匹配完全相同的元组。默认仅

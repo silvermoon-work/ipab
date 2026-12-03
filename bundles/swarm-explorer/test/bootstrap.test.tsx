@@ -21,6 +21,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.mocked(connectWebApp).mockResolvedValue({
     request,
+    download: vi.fn(),
     close,
     onEvent: vi.fn(),
   });

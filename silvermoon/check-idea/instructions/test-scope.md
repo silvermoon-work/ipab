@@ -1,5 +1,8 @@
-完成 `test-scope/Spec.md`：明确计划覆盖的测试用例范围与预期结果。`Spec.md` 是主
-入口提示，而非机器强制的模板要求。
+完成
+`test-scope/Spec.md`：以「实现测试」与「部署测试」为顶层主标题，其下采用类似
+BDD（`describe` /
+`test`）的树形结构逐层分组，在叶子节点列出计划覆盖的测试用例（只列用例名称与简短描述，不展开具体内容；具体前置条件、步骤与预期留到
+`test-spec`）。`Spec.md` 是主入口提示，而非机器强制的模板要求。
 
 追加最小化的 `submit` 事件 `{at, type, object, revision, upstream}`；`accept` 在
 此基础上增加 `authority=user|delegate`，且必须匹配完全相同的元组。默认仅

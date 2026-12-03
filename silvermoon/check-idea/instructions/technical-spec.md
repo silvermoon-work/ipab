@@ -1,5 +1,7 @@
-完成 `technical-spec/Spec.md`：整理调研结论、关键决策与技术设计。`Spec.md` 是主
-入口提示，而非机器强制的模板要求。
+完成 `technical-spec/` 下的两篇文档：核心设计 `Spec.md`（回应 `research-scope`
+中标记为「用户关注」的问题调研结果）与补充设计 `Supplemental.md`（回应 Agent
+认为有必要调研、但不在用户关注范围内的其他补充问题调研结果）。`Spec.md`
+是主入口提示，而非机器强制的模板要求。
 
 追加最小化的 `submit` 事件 `{at, type, object, revision, upstream}`；`accept` 在
 此基础上增加 `authority=user|delegate`，且必须匹配完全相同的元组。默认仅

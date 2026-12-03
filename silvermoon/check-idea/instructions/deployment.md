@@ -1,6 +1,7 @@
-完成 `deployment/Spec.md` 及支撑材料。先由 Agent 自验实际部署结果，再由用户实际
-操作并通过 `deployment` 的 `accept`（`authority=user`）明确验收；不再另设独立的
-`user-acceptance` 检查点。`Spec.md` 是主入口提示，而非机器强制的模板要求。
+完成 `deployment/Ledger.md` 及支撑材料：记录部署了哪些内容与 Agent
+自测验了哪些结果。先由 Agent 自验实际部署结果，再由用户实际操作并通过
+`deployment` 的 `accept`（`authority=user`）明确验收；不再另设独立的
+`user-acceptance` 检查点。`Ledger.md` 是主入口提示，而非机器强制的模板要求。
 
 追加最小化的 `submit` 事件 `{at, type, object, revision, upstream}`；`accept` 在
 此基础上增加 `authority=user|delegate`，且必须匹配完全相同的元组。默认仅

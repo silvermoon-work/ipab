@@ -130,7 +130,7 @@ describe("local server", { tags: ["release-e2e"] }, () => {
     expect(response.headers.get("cache-control")).toBe("no-store");
     const csp = response.headers.get("content-security-policy")!;
     expect(csp).toContain(`img-src ${new URL(app.url).origin} data: blob:;`);
-    expect(csp).toContain("media-src blob:;");
+    expect(csp).toContain(`media-src ${new URL(app.url).origin} blob:;`);
     expect(csp).toContain("connect-src 'none';");
     const script = await fetch(new URL("frame/assets/app.js", app.url));
     expect(await script.text()).toContain("export");
@@ -684,5 +684,118 @@ describe("local server", { tags: ["release-e2e"] }, () => {
     expect(
       (await Promise.all(calls)).every((call) => call.body.type === "error"),
     ).toBe(true);
+  });
+
+  it("supports per-method maxResponseBytes and distinguishes ResponseTooLarge", async () => {
+    const diagnostics: string[] = [];
+    const largeAllowed = defineWebAppMethod({
+      request: { parse: string },
+      response: { parse: string },
+      maxResponseBytes: 256 * 1024,
+      handle: () => "x".repeat(120 * 1024),
+    });
+    const defaultLimited = defineWebAppMethod({
+      request: { parse: string },
+      response: { parse: string },
+      handle: () => "y".repeat(70 * 1024),
+    });
+    const app = await start({
+      handlers: { largeAllowed, defaultLimited },
+      onDiagnostic: (message) => diagnostics.push(message),
+    });
+    const session = await app.session();
+
+    const ok = await app.post("/call", {
+      session,
+      id: "r1",
+      method: "largeAllowed",
+      input: "",
+    });
+    expect(ok.body.type).toBe("result");
+    expect((ok.body.value as string).length).toBe(120 * 1024);
+
+    const tooLarge = await app.post("/call", {
+      session,
+      id: "r2",
+      method: "defaultLimited",
+      input: "",
+    });
+    expect(tooLarge.body).toEqual({
+      type: "error",
+      id: "r2",
+      error: { code: "ResponseTooLarge", message: "ResponseTooLarge" },
+    });
+    expect(
+      diagnostics.some(
+        (line) => line.includes("defaultLimited") && line.includes("bytes"),
+      ),
+    ).toBe(true);
+  });
+
+  it("streams opt-in /resources/* with security headers, query stripping, and downloads", async () => {
+    const appWithoutResources = await start();
+    expect(
+      (await fetch(new URL("resources/hello.txt", appWithoutResources.url)))
+        .status,
+    ).toBe(404);
+
+    const seenPaths: string[] = [];
+    const app = await start({
+      readResource(path) {
+        seenPaths.push(path);
+        if (path === "bundle/assets/my diagram.svg") {
+          const chunk1 = new Uint8Array(130_000).fill(65);
+          const chunk2 = new Uint8Array(130_000).fill(66);
+          return Promise.resolve({
+            contentType: "image/svg+xml",
+            body: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(chunk1);
+                controller.enqueue(chunk2);
+                controller.close();
+              },
+            }),
+          });
+        }
+        if (path === "export.html") {
+          return Promise.resolve({
+            contentType: "text/html; charset=utf-8",
+            body: "<!doctype html><html><body>deck</body></html>",
+            filename: 'my "deck"/export.html',
+          });
+        }
+        return Promise.resolve(null);
+      },
+    });
+
+    const streamed = await fetch(
+      new URL("resources/bundle/assets/my%20diagram.svg?rev=3", app.url),
+    );
+    expect(streamed.status).toBe(200);
+    expect(seenPaths[0]).toBe("bundle/assets/my diagram.svg");
+    expect(streamed.headers.get("content-type")).toBe("image/svg+xml");
+    expect(streamed.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(streamed.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; sandbox",
+    );
+    expect(streamed.headers.get("cache-control")).toBe("no-store");
+    expect((await streamed.arrayBuffer()).byteLength).toBe(260_000);
+
+    const download = await fetch(new URL("resources/export.html", app.url));
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-disposition")).toBe(
+      'attachment; filename="my _deck__export.html"',
+    );
+    expect(await download.text()).toContain("<body>deck</body>");
+
+    expect(
+      (await fetch(new URL("resources/missing.bin", app.url))).status,
+    ).toBe(404);
+    expect(
+      (await fetch(new URL("resources/bundle/a%2fb", app.url))).status,
+    ).toBe(400);
+    expect(
+      (await fetch(new URL("resources/bundle/a%5cb", app.url))).status,
+    ).toBe(400);
   });
 });

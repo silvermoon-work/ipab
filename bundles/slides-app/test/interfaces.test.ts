@@ -1,7 +1,9 @@
 import { createOpenSession } from "@ipab/open-sdk";
+import { runWebApp } from "@ipab/web-app";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
+import YAML from "yaml";
 import { slidesApp } from "../src/app.js";
 import { slidesMcp } from "../src/mcp.js";
 import { slidesWeb } from "../src/web.js";
@@ -178,7 +180,7 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     }
   });
 
-  it("serves Web RPC handlers with inline data-URI assets, exportHtml, checkpoint, and finish", async () => {
+  it("serves Web RPC handlers with streaming resource URLs, getDeckRevision, exportHtml, checkpoint, and finish", async () => {
     const { storage, bundleCid, checkpoints, submitted } =
       createMemoryStorage();
     const session = await createOpenSession({
@@ -195,6 +197,11 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
       emit: () => {},
     };
 
+    const rev = (await web.handlers.getDeckRevision.invoke(null, callCtx)) as {
+      revision: number;
+    };
+    expect(rev).toEqual({ revision: 0 });
+
     const state = (await web.handlers.getDeckState.invoke(null, callCtx)) as {
       title: string;
       description?: string;
@@ -205,6 +212,7 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
         id: string;
         sectionId: string;
         sectionTitle: string;
+        html?: string;
         plan?: string;
       }[];
       sections: {
@@ -213,7 +221,7 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
         plan?: string;
         slides: { id: string; globalIndex: number; plan?: string }[];
       }[];
-      templates: { alias: string }[];
+      templates?: unknown;
     };
     expect(state.title).toBe("Quarterly Architecture Review");
     expect(state.description).toBe("Q4 engineering overview");
@@ -222,20 +230,41 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     expect(state.slides).toHaveLength(2);
     expect(state.slides[0]?.sectionId).toBe("sec-intro");
     expect(state.slides[0]?.sectionTitle).toBe("Introduction");
+    expect(state.slides[0]?.html).toBeUndefined();
     expect(state.slides[0]?.plan).toBeUndefined();
     expect(state.sections).toHaveLength(2);
     expect(state.sections[0]?.slides.map((s) => s.globalIndex)).toEqual([0, 1]);
     expect(state.sections[1]?.slides).toEqual([]);
-    expect(state.templates).toHaveLength(2);
+    expect(state.templates).toBeUndefined();
     const expectedSvgB64 = Buffer.from(SAMPLE_SVG, "utf8").toString("base64");
     expect(state.sectionsHtml).toContain(
-      `data:image/svg+xml;base64,${expectedSvgB64}`,
+      "/resources/bundle/assets/logo.svg?rev=0",
     );
+    expect(state.sectionsHtml).not.toContain("data:image/svg+xml;base64,");
     expect(state.sectionsHtml).not.toContain(DECK_PLAN_SENTINEL);
     expect(state.sectionsHtml).not.toContain(SECTION_PLAN_SENTINEL);
     expect(state.sectionsHtml).not.toContain(SLIDE_PLAN_SENTINEL);
 
-    // readAsset (hits cache from getDeckState and validates missing/unsafe paths)
+    // readResource streams bundle assets and rejects missing/unsafe paths
+    const streamedSvg = await web.readResource("bundle/assets/logo.svg", {
+      signal: callCtx.signal,
+    });
+    expect(streamedSvg?.contentType).toBe("image/svg+xml");
+    expect(
+      await web.readResource("bundle/assets/missing.png", {
+        signal: callCtx.signal,
+      }),
+    ).toBeNull();
+    expect(
+      await web.readResource("bundle/../secret.txt", {
+        signal: callCtx.signal,
+      }),
+    ).toBeNull();
+    expect(
+      await web.readResource("unknown/path", { signal: callCtx.signal }),
+    ).toBeNull();
+
+    // readAsset validates missing/unsafe paths
     const asset = (await web.handlers.readAsset.invoke(
       { path: "./assets/logo.svg" },
       callCtx,
@@ -388,5 +417,199 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     await expect(
       loadCachedTemplateComponent("export default 123;", getHostModules()),
     ).rejects.toThrow();
+  });
+
+  it("handles large decks (> 120 KiB inline) over real @ipab/web-app RPC and streaming /resources/*", async () => {
+    const encode = (text: string) => new TextEncoder().encode(text);
+    const baseFiles = createSampleFiles();
+    const files: Record<string, Uint8Array> = { ...baseFiles };
+    const largeSvgs: string[] = [];
+    for (let i = 1; i <= 12; i += 1) {
+      const padded = String(i).padStart(2, "0");
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400"><!-- ${"d".repeat(3200)} --><text x="10" y="20">Diagram ${padded}</text></svg>`;
+      largeSvgs.push(svg);
+      files[`assets/diagram-${padded}.svg`] = encode(svg);
+    }
+    const largeBinarySvg = `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${"z".repeat(80_000)} --></svg>`;
+    files["assets/huge.svg"] = encode(largeBinarySvg);
+
+    const slides = Array.from({ length: 25 }, (_, idx) => {
+      const n = idx + 1;
+      if (n <= 12) {
+        const padded = String(n).padStart(2, "0");
+        return {
+          id: `slide-${padded}`,
+          template: "title-hero",
+          notes: `Notes for slide ${padded}`,
+          data: {
+            headline: `Slide ${padded}: Architecture Deep Dive`,
+            subtitle: `Detailed discussion ${"summary ".repeat(20)}`,
+            logo: `assets/diagram-${padded}.svg`,
+          },
+        };
+      }
+      return {
+        id: `slide-${String(n).padStart(2, "0")}`,
+        template: "bullet-list",
+        notes: `Bullet notes ${n}`,
+        data: {
+          heading: `Section Topic ${n}`,
+          items: [
+            `Point A for slide ${n}`,
+            `Point B for slide ${n}`,
+            `Point C for slide ${n}`,
+          ],
+        },
+      };
+    });
+
+    files["deck.yaml"] = encode(
+      YAML.stringify({
+        version: 2,
+        title: "Large Silvermoon Sharing Deck",
+        description: "25 slides + 12 large SVGs",
+        reveal: { transition: "slide", width: 1280, height: 720 },
+        sections: [
+          {
+            id: "sec-main",
+            title: "Main Presentation",
+            slides,
+          },
+        ],
+      }),
+    );
+
+    const { storage, bundleCid } = createMemoryStorage(files);
+    const session = await createOpenSession({
+      app: slidesApp,
+      bundleCid,
+      storage,
+    });
+    const web = slidesWeb(session);
+    const controller = new AbortController();
+    let appUrl = "";
+    const serverTask = runWebApp({
+      context: {
+        appCid: "app-cid",
+        readFile: () =>
+          Promise.resolve(
+            new ReadableStream<Uint8Array>({
+              start(s) {
+                s.enqueue(new TextEncoder().encode("<html></html>"));
+                s.close();
+              },
+            }),
+          ),
+      },
+      frontendRoot: web.frontendRoot,
+      handlers: web.handlers,
+      readResource: web.readResource,
+      openBrowser: false,
+      handleSignals: false,
+      signal: controller.signal,
+      onDiagnostic: () => {},
+      onListening(url) {
+        appUrl = url;
+      },
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const started = Date.now();
+        const check = () => {
+          if (appUrl) resolve();
+          else if (Date.now() - started > 5000)
+            reject(new Error("Web app failed to start"));
+          else setTimeout(check, 10);
+        };
+        check();
+      });
+
+      const hostHtml = await (await fetch(appUrl)).text();
+      const secret = hostHtml.match(/nonce="([^"]+)"/)![1]!;
+      const origin = new URL(appUrl).origin;
+      const post = async (endpoint: string, body: unknown) => {
+        const res = await fetch(new URL(endpoint, appUrl), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: origin,
+            "X-IPAB-Web": secret,
+          },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()) as Record<string, unknown>;
+      };
+
+      const sessionId = (await post("/session", {})).session as string;
+
+      // 1. getDeckState succeeds well below limit and uses streaming resource URLs
+      const stateReply = await post("/call", {
+        session: sessionId,
+        id: "c1",
+        method: "getDeckState",
+        input: null,
+      });
+      expect(stateReply.type).toBe("result");
+      const deckState = stateReply.value as {
+        slides: unknown[];
+        sectionsHtml: string;
+      };
+      expect(deckState.slides).toHaveLength(25);
+      expect(deckState.sectionsHtml).toContain(
+        "/resources/bundle/assets/diagram-01.svg?rev=0",
+      );
+      expect(deckState.sectionsHtml).not.toContain(
+        "data:image/svg+xml;base64,",
+      );
+
+      // 2. Streaming bundle asset works via /resources/bundle/*
+      const assetRes = await fetch(
+        new URL("resources/bundle/assets/diagram-01.svg?rev=0", appUrl),
+      );
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers.get("content-type")).toBe("image/svg+xml");
+      expect(await assetRes.text()).toBe(largeSvgs[0]);
+
+      // 3. Streaming standalone HTML export works via /resources/export.html
+      const exportRes = await fetch(new URL("resources/export.html", appUrl));
+      expect(exportRes.status).toBe(200);
+      expect(exportRes.headers.get("content-disposition")).toBe(
+        'attachment; filename="large-silvermoon-sharing-deck.html"',
+      );
+      const exportHtmlText = await exportRes.text();
+      expect(Buffer.byteLength(exportHtmlText, "utf8")).toBeGreaterThan(
+        64 * 1024,
+      );
+      expect(exportHtmlText).toContain("data:image/svg+xml;base64,");
+      expect(exportHtmlText).toContain("Slide 12: Architecture Deep Dive");
+
+      // 4. Backwards-compatible exportHtml and readAsset (> 64 KiB) RPCs also succeed
+      const rpcExport = await post("/call", {
+        session: sessionId,
+        id: "c2",
+        method: "exportHtml",
+        input: null,
+      });
+      expect(rpcExport.type).toBe("result");
+      expect((rpcExport.value as { html: string }).html.length).toBeGreaterThan(
+        64 * 1024,
+      );
+
+      const rpcAsset = await post("/call", {
+        session: sessionId,
+        id: "c3",
+        method: "readAsset",
+        input: { path: "assets/huge.svg" },
+      });
+      expect(rpcAsset.type).toBe("result");
+      expect(
+        (rpcAsset.value as { base64: string }).base64.length,
+      ).toBeGreaterThan(64 * 1024);
+    } finally {
+      controller.abort();
+      await serverTask.catch(() => {});
+      await session.close();
+    }
   });
 });

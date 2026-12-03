@@ -460,6 +460,14 @@ function withState<T>(
     state.close();
   }
 }
+export function invalidateSwarmHeader(
+  context: SwarmContext,
+  configUrl: string,
+): void {
+  withState(context, (state) => {
+    state.invalidateSwarmHeader(configUrl);
+  });
+}
 export { canonicalSwarmUrl };
 function coordinates(configUrl: string): {
   service: string;
@@ -3034,7 +3042,7 @@ async function readyMembership(
   }
   return record;
 }
-interface BoundHead {
+export interface BoundHead {
   read(): Promise<Variable & { root: string; etag: string }>;
   write(root: string, cid: string, key: string): Promise<Variable>;
   writeWithReceipt(receipt: ScopeWriteReceipt): Promise<Variable>;
@@ -3124,22 +3132,21 @@ async function boundPointer(
       ),
   };
 }
-async function writeNamesHead(
+export async function writeNamesHead(
   context: SwarmContext,
   url: string,
   head: BoundHead,
   root: string,
   cid: string,
-): Promise<void> {
+): Promise<Variable> {
   if (isLocalSwarm(url)) {
-    await head.write(root, cid, uniqueId());
-    return;
+    return head.write(root, cid, uniqueId());
   }
   const lock = await privateDirectory(
     await directory(context),
     `state-pin-${createHash("sha256").update(url).digest("hex")}`,
   );
-  await withPrivateLock(lock, async () => {
+  return withPrivateLock(lock, async () => {
     if (context.confirmPublication) {
       try {
         await context.confirmPublication(url, root);
@@ -3151,8 +3158,7 @@ async function writeNamesHead(
           "publication",
         );
       }
-      await head.write(root, cid, uniqueId());
-      return;
+      return head.write(root, cid, uniqueId());
     }
     const idempotencyKey = uniqueId();
     let receipt: ScopeWriteReceipt | null;
@@ -3173,10 +3179,9 @@ async function writeNamesHead(
       );
     }
     if (receipt === null) {
-      await head.write(root, cid, idempotencyKey);
-      return;
+      return head.write(root, cid, idempotencyKey);
     }
-    await head.writeWithReceipt(receipt);
+    return head.writeWithReceipt(receipt);
   });
 }
 
@@ -4003,15 +4008,15 @@ async function writeV7RootBundle(
   });
   return jsonBundle(store, swarmRootType, value);
 }
-function isV7Snapshot(snapshot: Snapshot): boolean {
+export function isV7Snapshot(snapshot: Snapshot): boolean {
   return snapshot.stateBundle?.unixfsRoot?.version === 7;
 }
-function v7RootSkipFiles(snapshot: Snapshot): Set<string> {
+export function v7RootSkipFiles(snapshot: Snapshot): Set<string> {
   const root = snapshot.stateBundle?.unixfsRoot;
   if (!root) return new Set();
   return new Set([".bundle.yaml", root.typeFile, root.entryFile]);
 }
-async function resolveSnapshotName(
+export async function resolveSnapshotName(
   store: IpfsStore,
   snapshot: Snapshot,
   name: string,
@@ -4020,7 +4025,7 @@ async function resolveSnapshotName(
     return resolveUnixfsPath(store, CID.parse(snapshot.stateBundle!.cid), name);
   return Object.hasOwn(snapshot.names, name) ? snapshot.names[name] : undefined;
 }
-async function listSubtreeNames(
+export async function listSubtreeNames(
   store: IpfsStore,
   snapshot: Snapshot,
   prefix: string,
@@ -4358,7 +4363,7 @@ export interface SwarmHeader {
   projection?: SwarmProjection;
   localSourceReady?: boolean;
 }
-function missingContent(cause: unknown): boolean {
+export function missingContent(cause: unknown): boolean {
   let failure: unknown = cause;
   for (
     let depth = 0;
@@ -4729,7 +4734,7 @@ function headerProjection(header: SwarmHeader): SwarmProjection {
     throw new HostError("A verified account projection is required.");
   return header.projection;
 }
-async function localHeader(context: SwarmContext, url: string) {
+export async function localHeader(context: SwarmContext, url: string) {
   if (isLocalSwarm(url))
     return { header: await readLocalSwarmHeader(context), account: "local" };
   if (context.forceRefresh) return;
@@ -4781,7 +4786,7 @@ async function localHeader(context: SwarmContext, url: string) {
 
 // SharedContent invokes this source only after a genuine local ENOENT. Its
 // store is not replaced from inside its own pending read (which would deadlock).
-async function lazyPrivateSource(
+export async function lazyPrivateSource(
   context: SwarmContext,
   url: string,
   account: string,
@@ -7473,7 +7478,7 @@ async function prepareV7PathDelete(
   });
   return newRootCid.toString();
 }
-async function prepareNamesPublication(
+export async function prepareNamesPublication(
   context: SwarmContext,
   configUrl: string,
   current: Snapshot,

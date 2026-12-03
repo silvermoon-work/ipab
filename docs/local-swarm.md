@@ -106,7 +106,7 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
 
 - **触发时机**：首次对 `local`
   Swarm 执行需要读取或写入其内容/HEAD 的操作时触发（如
-  `publish`、`unpublish`、`search`、`register`、`open`、`templates`、`skills`、`pin ipab://local/...`、`swarm status`）。
+  `publish`、`unpublish`、`fs ls/stat/set/rm`、`search`、`register`、`open`、`templates`、`skills`、`pin ipab://local/...`、`swarm status`）。
 - **禁止触发的场景**：
   - `ipab doctor`（严格只读，绝不创建数据库或写入 `local_swarm`）
   - `ipab swarm list`（即使尚未初始化，也直接列出内置 `local`
@@ -223,6 +223,9 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
    - `ipab templates list` 自动懒初始化并列出 4 个内置模板；
    - `ipab skills list` 列出内置 `ipab/skills/ipab`；
    - `ipab publish` / `ipab get ipab:///...` / `ipab unpublish` 完整闭环；
+   - `ipab fs ls` / `ipab fs stat` / `ipab fs set` /
+     `ipab fs rm`（含根元数据保护与空父目录自动裁剪）在 `local`
+     Swarm 下零网络请求直接通过 SQLite CAS 提交；
    - `ipab register set` / `ipab register list` / `ipab open` 完整闭环；
    - `ipab search QUERY` 与 `ipab search QUERY --all` 均能命中 `local`
      中的内容；

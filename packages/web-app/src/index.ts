@@ -8,14 +8,26 @@ import {
 import { hostPage } from "./host.js";
 import {
   errorReply,
+  hasControlChar,
   json,
   MAX_BYTES,
+  MAX_METHOD_RESPONSE_BYTES,
+  MAX_METHOD_RESPONSE_NODES,
+  MAX_NODES,
   name,
   object,
+  PayloadLimitError,
+  type JsonLimits,
   type JsonValue,
 } from "./protocol.js";
 
-export type { JsonValue, BackendEvent } from "./protocol.js";
+export type { JsonValue, BackendEvent, JsonLimits } from "./protocol.js";
+export {
+  MAX_BYTES,
+  MAX_METHOD_RESPONSE_BYTES,
+  MAX_METHOD_RESPONSE_NODES,
+  PayloadLimitError,
+} from "./protocol.js";
 export interface Parser<T extends JsonValue> {
   parse(value: unknown): T;
 }
@@ -23,9 +35,25 @@ export interface WebAppCall {
   signal: AbortSignal;
   emit(this: void, name: string, data: JsonValue): void;
 }
+class MethodLimitError extends Error {
+  readonly code: "RequestTooLarge" | "ResponseTooLarge";
+  readonly kind: "bytes" | "nodes" | "depth";
+
+  constructor(
+    code: "RequestTooLarge" | "ResponseTooLarge",
+    kind: "bytes" | "nodes" | "depth",
+    message: string,
+  ) {
+    super(message);
+    this.name = "MethodLimitError";
+    this.code = code;
+    this.kind = kind;
+  }
+}
 const methodBrand = Symbol("WebAppMethod");
 export interface WebAppMethod {
   readonly [methodBrand]: true;
+  readonly responseLimits?: JsonLimits;
   invoke(input: unknown, call: WebAppCall): Promise<JsonValue>;
 }
 export function defineWebAppMethod<
@@ -34,17 +62,85 @@ export function defineWebAppMethod<
 >(definition: {
   request: Parser<I>;
   response: Parser<O>;
+  maxResponseBytes?: number;
+  maxResponseNodes?: number;
   handle(input: I, call: WebAppCall): O | Promise<O>;
 }): WebAppMethod {
+  if (
+    definition.maxResponseBytes !== undefined &&
+    (!Number.isInteger(definition.maxResponseBytes) ||
+      definition.maxResponseBytes <= 0 ||
+      definition.maxResponseBytes > MAX_METHOD_RESPONSE_BYTES)
+  ) {
+    throw new Error(
+      `maxResponseBytes must be an integer between 1 and ${MAX_METHOD_RESPONSE_BYTES}`,
+    );
+  }
+  if (
+    definition.maxResponseNodes !== undefined &&
+    (!Number.isInteger(definition.maxResponseNodes) ||
+      definition.maxResponseNodes <= 0 ||
+      definition.maxResponseNodes > MAX_METHOD_RESPONSE_NODES)
+  ) {
+    throw new Error(
+      `maxResponseNodes must be an integer between 1 and ${MAX_METHOD_RESPONSE_NODES}`,
+    );
+  }
+  const responseLimits: JsonLimits | undefined =
+    definition.maxResponseBytes !== undefined ||
+    definition.maxResponseNodes !== undefined
+      ? {
+          ...(definition.maxResponseBytes !== undefined
+            ? { maxBytes: definition.maxResponseBytes }
+            : {}),
+          ...(definition.maxResponseNodes !== undefined
+            ? { maxNodes: definition.maxResponseNodes }
+            : {}),
+        }
+      : undefined;
   return {
     [methodBrand]: true,
+    ...(responseLimits ? { responseLimits } : {}),
     async invoke(input, call) {
-      const parsed = definition.request.parse(json(input));
-      json(parsed);
+      let parsed: I;
+      try {
+        parsed = definition.request.parse(json(input));
+        json(parsed);
+      } catch (error) {
+        if (error instanceof PayloadLimitError) {
+          throw new MethodLimitError(
+            "RequestTooLarge",
+            error.kind,
+            error.message,
+          );
+        }
+        throw error;
+      }
       const output = await definition.handle(parsed, call);
-      return json(definition.response.parse(json(output)));
+      try {
+        return json(
+          definition.response.parse(json(output, responseLimits)),
+          responseLimits,
+        );
+      } catch (error) {
+        if (error instanceof PayloadLimitError) {
+          throw new MethodLimitError(
+            "ResponseTooLarge",
+            error.kind,
+            error.message,
+          );
+        }
+        throw error;
+      }
     },
   };
+}
+export interface WebAppResource {
+  readonly contentType: string;
+  readonly body: ReadableStream<Uint8Array> | Uint8Array | string;
+  readonly contentLength?: number;
+  readonly cacheControl?: string;
+  readonly filename?: string;
 }
 export interface WebAppContext {
   appCid: string;
@@ -58,6 +154,10 @@ export interface RunWebAppOptions {
   context: WebAppContext;
   frontendRoot: string;
   handlers: Readonly<Record<string, WebAppMethod>>;
+  readResource?: (
+    path: string,
+    options: { signal: AbortSignal },
+  ) => Promise<WebAppResource | null | undefined>;
   openBrowser?: boolean;
   onDiagnostic?: (message: string) => void;
   signal?: AbortSignal;
@@ -96,6 +196,40 @@ function safePath(path: string): string {
   )
     throw new Error("Invalid asset path");
   return path;
+}
+
+function safeResourceRelativePath(rawPathname: string): string {
+  if (!rawPathname) throw new Error("Invalid resource path");
+  const segments = rawPathname.split("/");
+  const decodedSegments: string[] = [];
+  for (const segment of segments) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new Error("Invalid resource path");
+    }
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      hasControlChar(decoded)
+    ) {
+      throw new Error("Invalid resource path");
+    }
+    decodedSegments.push(decoded);
+  }
+  return decodedSegments.join("/");
+}
+
+function sanitizeDownloadFilename(filename: string): string {
+  const cleaned = filename
+    .replace(/[^\x20-\x7e]/g, "_")
+    .replace(/["\\/;]/g, "_")
+    .trim();
+  return cleaned || "download";
 }
 
 function openBrowser(url: string, diagnostic: (message: string) => void) {
@@ -159,9 +293,55 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     resolveClosed = resolve;
     rejectClosed = reject;
   });
-  const reply = (response: ServerResponse, value: unknown, status = 200) => {
+  const reply = (
+    response: ServerResponse,
+    value: unknown,
+    status = 200,
+    limits?: JsonLimits,
+  ) => {
+    const serialized = JSON.stringify(json(value, limits));
     response.writeHead(status, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(json(value)));
+    response.end(serialized);
+  };
+  const pipeStream = async (
+    stream: ReadableStream<Uint8Array>,
+    response: ServerResponse,
+    controller: AbortController,
+  ) => {
+    const reader = stream.getReader();
+    const cancel = () => {
+      const cancellation = reader.cancel().catch((error: unknown) => {
+        cleanupErrors.push(
+          error instanceof Error ? error : new Error("Asset cleanup failed"),
+        );
+      });
+      cancellations.add(cancellation);
+      void cancellation.finally(() => cancellations.delete(cancellation));
+    };
+    controller.signal.addEventListener("abort", cancel, { once: true });
+    if (controller.signal.aborted) cancel();
+    try {
+      while (!controller.signal.aborted) {
+        const next = await reader.read();
+        if (next.done) break;
+        if (!response.write(next.value))
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              response.removeListener("drain", finish);
+              controller.signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            response.once("drain", finish);
+            controller.signal.addEventListener("abort", finish, {
+              once: true,
+            });
+          });
+      }
+    } finally {
+      controller.signal.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    }
+    response.end();
   };
   const disconnectGraceMs = options.disconnectGraceMs ?? 3000;
   const drop = (id: string) => {
@@ -280,7 +460,7 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
       });
       response.setHeader(
         "Content-Security-Policy",
-        `default-src 'none'; script-src ${origin}; style-src ${origin} 'unsafe-inline'; img-src ${origin} data: blob:; media-src blob:; font-src ${origin}; connect-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors ${origin}`,
+        `default-src 'none'; script-src ${origin}; style-src ${origin} 'unsafe-inline'; img-src ${origin} data: blob:; media-src ${origin} blob:; font-src ${origin}; connect-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors ${origin}`,
       );
       try {
         if (relative === "index.html" && options.renderFrontend) {
@@ -309,48 +489,85 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
           `${root}/${relative}`,
           { signal: controller.signal },
         );
-        const reader = stream.getReader();
-        const cancel = () => {
-          const cancellation = reader.cancel().catch((error: unknown) => {
-            cleanupErrors.push(
-              error instanceof Error
-                ? error
-                : new Error("Asset cleanup failed"),
-            );
-          });
-          cancellations.add(cancellation);
-          void cancellation.finally(() => cancellations.delete(cancellation));
-        };
-        controller.signal.addEventListener("abort", cancel, { once: true });
-        if (controller.signal.aborted) cancel();
         response.setHeader("Content-Type", type);
         response.setHeader(
           "Cache-Control",
           "public, max-age=31536000, immutable",
         );
         response.setHeader("Access-Control-Allow-Origin", "null");
-        try {
-          while (!controller.signal.aborted) {
-            const next = await reader.read();
-            if (next.done) break;
-            if (!response.write(next.value))
-              await new Promise<void>((resolve) => {
-                const finish = () => {
-                  response.removeListener("drain", finish);
-                  controller.signal.removeEventListener("abort", finish);
-                  resolve();
-                };
-                response.once("drain", finish);
-                controller.signal.addEventListener("abort", finish, {
-                  once: true,
-                });
-              });
-          }
-        } finally {
-          controller.signal.removeEventListener("abort", cancel);
-          reader.releaseLock();
+        await pipeStream(stream, response, controller);
+      } finally {
+        assets.delete(controller);
+      }
+      return;
+    }
+    if (request.method === "GET" && path?.startsWith("/resources/")) {
+      if (
+        request.headers.origin &&
+        request.headers.origin !== "null" &&
+        request.headers.origin !== origin
+      ) {
+        reply(response, {}, 403);
+        return;
+      }
+      if (!options.readResource) {
+        reply(response, {}, 404);
+        return;
+      }
+      const parsedUrl = new URL(path, origin);
+      const relative = safeResourceRelativePath(
+        parsedUrl.pathname.slice("/resources/".length),
+      );
+      const controller = new AbortController();
+      assets.add(controller);
+      response.once("close", () => {
+        controller.abort();
+      });
+      try {
+        const resource = await options.readResource(relative, {
+          signal: controller.signal,
+        });
+        controller.signal.throwIfAborted();
+        if (!resource) {
+          reply(response, {}, 404);
+          return;
         }
-        response.end();
+        if (!resource.contentType || hasControlChar(resource.contentType)) {
+          throw new Error("Invalid resource contentType");
+        }
+        if (
+          resource.cacheControl !== undefined &&
+          hasControlChar(resource.cacheControl)
+        ) {
+          throw new Error("Invalid resource cacheControl");
+        }
+        response.setHeader("Content-Type", resource.contentType);
+        response.setHeader(
+          "Content-Security-Policy",
+          "default-src 'none'; sandbox",
+        );
+        response.setHeader(
+          "Cache-Control",
+          resource.cacheControl ?? "no-store",
+        );
+        response.setHeader("Access-Control-Allow-Origin", "null");
+        if (resource.contentLength !== undefined) {
+          response.setHeader("Content-Length", String(resource.contentLength));
+        }
+        if (resource.filename !== undefined) {
+          response.setHeader(
+            "Content-Disposition",
+            `attachment; filename="${sanitizeDownloadFilename(resource.filename)}"`,
+          );
+        }
+        if (
+          typeof resource.body === "string" ||
+          resource.body instanceof Uint8Array
+        ) {
+          response.end(resource.body);
+        } else {
+          await pipeStream(resource.body, response, controller);
+        }
       } finally {
         assets.delete(controller);
       }
@@ -465,15 +682,34 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
           }),
           aborted,
         ]);
-        reply(response, { type: "result", id, value: json(result) });
-      } catch {
+        const envelopeLimits: JsonLimits | undefined = handler.responseLimits
+          ? {
+              maxBytes: (handler.responseLimits.maxBytes ?? MAX_BYTES) + 256,
+              maxNodes: (handler.responseLimits.maxNodes ?? MAX_NODES) + 16,
+            }
+          : undefined;
         reply(
           response,
-          errorReply(
-            id,
-            controller.signal.aborted ? "Cancelled" : "MethodFailed",
-          ),
+          { type: "result", id, value: json(result, handler.responseLimits) },
+          200,
+          envelopeLimits,
         );
+      } catch (error) {
+        if (controller.signal.aborted) {
+          reply(response, errorReply(id, "Cancelled"));
+        } else if (error instanceof MethodLimitError) {
+          if (error.code === "ResponseTooLarge") {
+            report(
+              `Method "${method}" response exceeded limit (${error.kind})`,
+            );
+          }
+          reply(response, errorReply(id, error.code));
+        } else if (error instanceof PayloadLimitError) {
+          report(`Method "${method}" response exceeded limit (${error.kind})`);
+          reply(response, errorReply(id, "ResponseTooLarge"));
+        } else {
+          reply(response, errorReply(id, "MethodFailed"));
+        }
       } finally {
         clearTimeout(timeout);
         controller.abort();

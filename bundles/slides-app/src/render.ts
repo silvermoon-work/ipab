@@ -163,6 +163,35 @@ export async function readBundleAsset(
   return entry;
 }
 
+export function encodeBundleResourceUrl(
+  normalizedPath: string,
+  revision: number,
+): string {
+  const encoded = normalizedPath
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `/resources/bundle/${encoded}?rev=${revision}`;
+}
+
+export function resolveDeckAssetUrls(
+  bundle: OpenBundleReader,
+  model: SlidesWorkingModel,
+  revision: number,
+): Record<string, string> {
+  const candidates = new Set<string>();
+  for (const { slide } of flattenDeckSlides(model.deck)) {
+    collectCandidatePaths(slide.data, candidates);
+  }
+  const bundleFileSet = new Set(bundle.files);
+  const assetMap: Record<string, string> = {};
+  for (const path of candidates) {
+    if (!bundleFileSet.has(path)) continue;
+    assetMap[path] = encodeBundleResourceUrl(path, revision);
+  }
+  return assetMap;
+}
+
 export async function resolveDeckAssets(
   bundle: OpenBundleReader,
   model: SlidesWorkingModel,

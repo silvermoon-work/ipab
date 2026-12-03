@@ -28,7 +28,6 @@ function makeState(revision: number, title = "Demo Deck"): FrontendDeckState {
         template: "title-hero",
         sectionId: "sec-1",
         sectionTitle: "Section 1",
-        html: "<section>1</section>",
         notes: "Speaker cue for slide 1.",
       },
       {
@@ -36,7 +35,6 @@ function makeState(revision: number, title = "Demo Deck"): FrontendDeckState {
         template: "bullet-list",
         sectionId: "sec-2",
         sectionTitle: "Section 2",
-        html: "<section>2</section>",
       },
     ],
     sections: [
@@ -157,6 +155,8 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     let serverState = makeState(0, "Initial Deck");
     const close = vi.fn();
     const request = vi.fn(async (method: string) => {
+      if (method === "getDeckRevision")
+        return Promise.resolve({ revision: serverState.revision });
       if (method === "getDeckState") return Promise.resolve(serverState);
       if (method === "exportHtml")
         return Promise.resolve({
@@ -316,7 +316,6 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
                     template: "title-hero",
                     sectionId: "sec-1",
                     sectionTitle: "Section 1",
-                    html: "<section>Only</section>",
                   },
                 ],
                 sections: [
@@ -538,7 +537,10 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     const mounted = await mountSlidesApp(document, window, {
       connect: () =>
         Promise.resolve({
-          request: () => Promise.resolve(serverState),
+          request: (method: string) =>
+            method === "getDeckRevision"
+              ? Promise.resolve({ revision: serverState.revision })
+              : Promise.resolve(serverState),
           close: vi.fn(),
         }),
       createReveal: () => api,
@@ -601,14 +603,12 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
           template: "bullet-list",
           sectionId: "sec-2",
           sectionTitle: "Section 2",
-          html: "<section>2</section>",
         },
         {
           id: "s1",
           template: "title-hero",
           sectionId: "sec-1",
           sectionTitle: "Section 1",
-          html: "<section>1</section>",
         },
       ],
     };
@@ -625,7 +625,6 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
           template: "bullet-list",
           sectionId: "sec-2",
           sectionTitle: "Section 2",
-          html: "<section>2</section>",
         },
       ],
     };
@@ -636,12 +635,67 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     const callsBeforeEmpty = spies.slide.mock.calls.length;
     serverState = makeOutlineState(5, 2);
     await vi.advanceTimersByTimeAsync(500);
-    expect(emptyView.hidden).toBe(false);
-    expect(revealRoot.hidden).toBe(true);
+    expect(document.getElementById("empty-deck-view")?.hidden).toBe(false);
+    expect(document.getElementById("reveal-root")?.hidden).toBe(true);
     expect(document.getElementById("hud-section")?.textContent).toBe(
       "2 sections",
     );
     expect(spies.slide).toHaveBeenCalledTimes(callsBeforeEmpty);
+
+    mounted.destroy();
+  });
+
+  it("polls lightweight getDeckRevision without re-fetching getDeckState when unchanged, and uses streaming download for export", async () => {
+    let serverState = makeState(0, "Streaming Deck");
+    const download = vi.fn();
+    const request = vi.fn((method: string) => {
+      if (method === "getDeckRevision") {
+        return Promise.resolve({ revision: serverState.revision });
+      }
+      if (method === "getDeckState") {
+        return Promise.resolve(serverState);
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    });
+    const { api } = createMockReveal(true);
+    const mounted = await mountSlidesApp(document, window, {
+      connect: () => Promise.resolve({ request, download, close: vi.fn() }),
+      createReveal: () => api,
+      pollIntervalMs: 400,
+    });
+
+    expect(
+      request.mock.calls.filter(([method]) => method === "getDeckState"),
+    ).toHaveLength(1);
+
+    // Unchanged revision only calls getDeckRevision, never getDeckState
+    await vi.advanceTimersByTimeAsync(400);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(
+      request.mock.calls.filter(([method]) => method === "getDeckRevision"),
+    ).toHaveLength(2);
+    expect(
+      request.mock.calls.filter(([method]) => method === "getDeckState"),
+    ).toHaveLength(1);
+
+    // Export HTML uses host streaming download without calling exportHtml RPC
+    document.getElementById("btn-export")!.click();
+    await vi.waitFor(() => {
+      expect(download).toHaveBeenCalledWith("/resources/export.html");
+    });
+    expect(
+      request.mock.calls.filter(([method]) => method === "exportHtml"),
+    ).toHaveLength(0);
+
+    // Revision change triggers exactly one getDeckState refresh
+    serverState = makeState(1, "Streaming Deck Updated");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(
+      request.mock.calls.filter(([method]) => method === "getDeckState"),
+    ).toHaveLength(2);
+    expect(document.getElementById("hud-title")?.textContent).toBe(
+      "Streaming Deck Updated",
+    );
 
     mounted.destroy();
   });

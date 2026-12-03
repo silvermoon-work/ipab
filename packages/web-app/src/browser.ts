@@ -1,11 +1,25 @@
 import {
   errorReply,
   json,
+  MAX_METHOD_RESPONSE_BYTES,
+  MAX_METHOD_RESPONSE_NODES,
   name,
   object,
+  safeResourceDownloadPath,
   type BackendEvent,
+  type JsonLimits,
   type JsonValue,
 } from "./protocol.js";
+
+const RESPONSE_LIMITS: JsonLimits = {
+  maxBytes: MAX_METHOD_RESPONSE_BYTES,
+  maxNodes: MAX_METHOD_RESPONSE_NODES,
+};
+
+const RESPONSE_ENVELOPE_LIMITS: JsonLimits = {
+  maxBytes: MAX_METHOD_RESPONSE_BYTES + 1024,
+  maxNodes: MAX_METHOD_RESPONSE_NODES + 64,
+};
 
 export interface WebAppConnection {
   request(
@@ -13,6 +27,7 @@ export interface WebAppConnection {
     input: JsonValue,
     options?: { signal?: AbortSignal },
   ): Promise<JsonValue>;
+  download(resourcePath: string): void;
   onEvent(listener: (event: BackendEvent) => void): () => void;
   close(): void;
 }
@@ -75,7 +90,7 @@ function connection(port: MessagePort): WebAppConnection {
   };
   port.onmessage = (event: MessageEvent<unknown>) => {
     try {
-      const message = object(event.data);
+      const message = object(event.data, RESPONSE_ENVELOPE_LIMITS);
       if (message.type === "event") {
         const notification = {
           name: name(message.name),
@@ -103,7 +118,7 @@ function connection(port: MessagePort): WebAppConnection {
       pending.delete(id);
       call.cleanup();
       if (failure) call.reject(new Error(failure.message as string));
-      else call.resolve(json(message.value));
+      else call.resolve(json(message.value, RESPONSE_LIMITS));
     } catch {
       close();
     }
@@ -145,6 +160,11 @@ function connection(port: MessagePort): WebAppConnection {
           );
         }
       });
+    },
+    download(resourcePath) {
+      if (closed) throw new Error("Connection closed");
+      const path = safeResourceDownloadPath(resourcePath);
+      port.postMessage(json({ type: "download", path }));
     },
     onEvent(listener) {
       listeners.add(listener);

@@ -34,6 +34,7 @@ import {
   formalName,
   templateName,
 } from "./name-reference.js";
+import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import { readSecretStream } from "./config-secret.js";
 
 export interface IO {
@@ -149,6 +150,10 @@ const commands: Record<string, string> = {
   "config reset": "config reset KEY",
   "store usage": "store usage",
   "store gc": "store gc",
+  "fs ls": "fs ls [PATH] [--all] [--recursive] [--refresh | --no-refresh]",
+  "fs stat": "fs stat PATH [--refresh | --no-refresh]",
+  "fs set": "fs set PATH CID [--expect OLD_CID | --replace]",
+  "fs rm": "fs rm PATH [--expect OLD_CID]",
   "history list": "history list [OPTIONS]",
   "history show": "history show RUN_ID",
   "history remove":
@@ -161,6 +166,7 @@ const groups: Record<string, string> = {
   pin: "Retain an exact CID or follow a shared Swarm Name",
   register: "Associate content types with Apps",
   templates: "Inspect, render and manage Template Bundles",
+  fs: "Inspect and modify paths in a Swarm UnixFS tree",
   config: "Manage local configuration",
   store: "Query local storage and collect unreferenced blocks",
   history: "View and remove execution history",
@@ -850,6 +856,80 @@ const commandHelp: Record<
       "Does not remove Apps, pins or content.",
     ],
   },
+  "fs ls": {
+    summary: "List entries under a path in the selected Swarm UnixFS tree",
+    arguments: [
+      "PATH  Optional directory path inside the Swarm root (defaults to /).",
+    ],
+    options: [
+      "--all         Include protected v7 root metadata files when listing /.",
+      "--recursive   Traverse subdirectories recursively (bounded depth/nodes).",
+      "--refresh     Fetch the latest Swarm HEAD before listing.",
+      "--no-refresh  Use only the cached Swarm HEAD without contacting network.",
+    ],
+    examples: [
+      "ipab fs ls",
+      "ipab fs ls ipab/skills --recursive",
+      "ipab --json fs ls --all",
+    ],
+    notes: [
+      "On legacy (v2-v6) Swarms, lists a read-only virtual view projected from snapshot names.",
+    ],
+  },
+  "fs stat": {
+    summary: "Inspect metadata for a path in the selected Swarm UnixFS tree",
+    arguments: ["PATH  Path inside the Swarm root (use / or . for root)."],
+    options: [
+      "--refresh     Fetch the latest Swarm HEAD before inspecting.",
+      "--no-refresh  Use only the cached Swarm HEAD without contacting network.",
+    ],
+    examples: [
+      "ipab fs stat /",
+      "ipab fs stat ipab/skills",
+      "ipab --json fs stat docs/guide",
+    ],
+    notes: [
+      "On legacy (v2-v6) Swarms, reports a read-only virtual view projected from snapshot names.",
+    ],
+  },
+  "fs set": {
+    summary:
+      "Mount an existing CID at a path in the selected Swarm UnixFS tree",
+    arguments: [
+      "PATH  Relative path inside the Swarm root (root / and protected metadata are rejected).",
+      "CID   Canonical CID already present in the local IPFS store.",
+    ],
+    options: [
+      "--expect OLD_CID  Require the current path CID to match OLD_CID before replacing.",
+      "--replace         Allow replacing an existing different CID at PATH.",
+    ],
+    examples: [
+      "ipab fs set docs/guide bafy...",
+      "ipab fs set docs/guide bafyNEW --expect bafyOLD",
+      "ipab --json fs set docs/guide bafyNEW --replace",
+    ],
+    notes: [
+      "Requires a State v7 UnixFS Swarm root; legacy (v2-v6) Swarms are not implicitly migrated.",
+      "Protected v7 root metadata files (.bundle.yaml, typeFile, entryFile) cannot be overwritten.",
+    ],
+  },
+  "fs rm": {
+    summary: "Remove a path from the selected Swarm UnixFS tree",
+    arguments: [
+      "PATH  Relative path to remove (automatically prunes empty parent directories up to /).",
+    ],
+    options: [
+      "--expect OLD_CID  Require the current path CID to match OLD_CID before removing.",
+    ],
+    examples: [
+      "ipab fs rm docs/guide",
+      "ipab fs rm docs/guide --expect bafyOLD",
+      "ipab --json fs rm docs/guide",
+    ],
+    notes: [
+      "Requires a State v7 UnixFS Swarm root; protected root metadata files cannot be removed.",
+    ],
+  },
   "config get": {
     summary: "Show effective configuration",
     arguments: ["KEY  Optional configuration key; omit to show all values."],
@@ -943,6 +1023,7 @@ Manage:
   doctor    ${commandHelp.doctor!.summary}
   profile   ${commandHelp.profile!.summary}
   swarm     ${groups.swarm}
+  fs        ${groups.fs}
   skills    ${groups.skills}
   search    Search formal Names in the current swarm
   publish   ${commandHelp.publish!.summary}
@@ -1290,6 +1371,7 @@ export function parse(argv: readonly string[]): Parsed {
         "store",
         "swarm",
         "skills",
+        "fs",
       ].includes(group)
     )
       syntax(
@@ -1326,6 +1408,10 @@ export function parse(argv: readonly string[]): Parsed {
     syntax(
       "Skills operations select exactly one Swarm; repeated --swarm is not supported.",
     );
+  if (group === "fs" && swarms.length > 1)
+    syntax(
+      "fs operations select at most one Swarm; repeated --swarm is not supported.",
+    );
   const separator = result.path === "register set" ? tokens.indexOf("--") : -1;
   if (separator >= 0) result.template = tokens.splice(separator + 1);
   if (separator >= 0) tokens.splice(separator);
@@ -1345,50 +1431,58 @@ export function parse(argv: readonly string[]): Parsed {
     ? result.path === "skills sync"
       ? ["dry-run", "yes", "override-existing", "force", "no-force"]
       : ["force", "no-force"]
-    : result.path === "doctor"
-      ? ["fix", "yes"]
-      : result.path === "bundle build"
-        ? ["replace", "schema-only", "no-import"]
-        : result.path === "build"
-          ? ["replace", "no-import"]
-          : result.path === "publish"
-            ? ["snapshot"]
-            : [
-                  "get",
-                  "templates render",
-                  "templates list",
-                  "templates show",
-                ].includes(result.path)
-              ? result.path === "templates render"
-                ? ["force", "no-force"]
-                : result.path === "get"
-                  ? ["raw", "force", "no-force"]
-                  : ["force", "no-force"]
-              : result.path === "search"
-                ? ["all", "current", "force", "no-force"]
-                : result.path === "swarm request"
-                  ? ["pivot"]
-                  : result.path === "swarm approve"
-                    ? ["yes", "again", "pivot"]
-                    : ["swarm status", "swarm members"].includes(result.path)
-                      ? ["local", "force", "no-force"]
-                      : [
-                            "swarm exclude",
-                            "swarm set",
-                            "swarm pivot grant",
-                          ].includes(result.path)
-                        ? ["yes"]
-                        : result.path === "register set"
-                          ? ["replace"]
-                          : result.path === "history remove"
-                            ? ["yes"]
-                            : result.path === "open"
-                              ? ["log", "raw", "force", "no-force"]
-                              : result.path === "pin"
-                                ? ["force", "no-force"]
-                                : result.path === "daemon ui"
-                                  ? ["open"]
-                                  : [];
+    : result.path === "fs ls"
+      ? ["all", "recursive", "force", "no-force"]
+      : result.path === "fs stat"
+        ? ["force", "no-force"]
+        : result.path === "fs set"
+          ? ["replace"]
+          : result.path === "doctor"
+            ? ["fix", "yes"]
+            : result.path === "bundle build"
+              ? ["replace", "schema-only", "no-import"]
+              : result.path === "build"
+                ? ["replace", "no-import"]
+                : result.path === "publish"
+                  ? ["snapshot"]
+                  : [
+                        "get",
+                        "templates render",
+                        "templates list",
+                        "templates show",
+                      ].includes(result.path)
+                    ? result.path === "templates render"
+                      ? ["force", "no-force"]
+                      : result.path === "get"
+                        ? ["raw", "force", "no-force"]
+                        : ["force", "no-force"]
+                    : result.path === "search"
+                      ? ["all", "current", "force", "no-force"]
+                      : result.path === "swarm request"
+                        ? ["pivot"]
+                        : result.path === "swarm approve"
+                          ? ["yes", "again", "pivot"]
+                          : ["swarm status", "swarm members"].includes(
+                                result.path,
+                              )
+                            ? ["local", "force", "no-force"]
+                            : [
+                                  "swarm exclude",
+                                  "swarm set",
+                                  "swarm pivot grant",
+                                ].includes(result.path)
+                              ? ["yes"]
+                              : result.path === "register set"
+                                ? ["replace"]
+                                : result.path === "history remove"
+                                  ? ["yes"]
+                                  : result.path === "open"
+                                    ? ["log", "raw", "force", "no-force"]
+                                    : result.path === "pin"
+                                      ? ["force", "no-force"]
+                                      : result.path === "daemon ui"
+                                        ? ["open"]
+                                        : [];
   if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
     result.path === "swarm create"
@@ -1405,9 +1499,13 @@ export function parse(argv: readonly string[]): Parsed {
                 ? ["name", "description"]
                 : result.path === "swarm approve"
                   ? []
-                  : ["publish", "templates set", "templates remove"].includes(
-                        result.path,
-                      )
+                  : [
+                        "publish",
+                        "templates set",
+                        "templates remove",
+                        "fs set",
+                        "fs rm",
+                      ].includes(result.path)
                     ? ["expect"]
                     : result.path === "get"
                       ? ["output"]
@@ -1560,6 +1658,10 @@ export function parse(argv: readonly string[]): Parsed {
     "templates show": [1, 1],
     "templates set": [2, 2],
     "templates remove": [1, 1],
+    "fs ls": [0, 1],
+    "fs stat": [1, 1],
+    "fs set": [2, 2],
+    "fs rm": [1, 1],
     "config get": [0, 1],
     "config set": [2, 2],
     "config reset": [1, 1],
@@ -1635,6 +1737,37 @@ export function parse(argv: readonly string[]): Parsed {
       exactCid(result.options.expect);
     if (result.path === "templates remove" && !result.options.expect)
       syntax("templates remove requires --expect OLD_TARGET_CID.");
+  }
+  if (result.path === "fs ls" && result.positional[0] !== undefined) {
+    normalizeSwarmFsPath(result.positional[0], {
+      allowRoot: true,
+      allowTrailingSlash: true,
+    });
+  }
+  if (result.path === "fs stat") {
+    normalizeSwarmFsPath(result.positional[0], {
+      allowRoot: true,
+      allowTrailingSlash: true,
+    });
+  }
+  if (result.path === "fs set") {
+    normalizeSwarmFsPath(result.positional[0], {
+      allowRoot: false,
+      allowTrailingSlash: false,
+    });
+    exactCid(result.positional[1]!);
+    if (typeof result.options.expect === "string")
+      exactCid(result.options.expect);
+    if (result.options.expect !== undefined && result.options.replace)
+      syntax("--expect and --replace are mutually exclusive.");
+  }
+  if (result.path === "fs rm") {
+    normalizeSwarmFsPath(result.positional[0], {
+      allowRoot: false,
+      allowTrailingSlash: false,
+    });
+    if (typeof result.options.expect === "string")
+      exactCid(result.options.expect);
   }
   if (result.path.startsWith("config ") && result.positional[0]) {
     if (
@@ -2366,12 +2499,136 @@ async function performCli(
       case "swarm members":
       case "swarm status":
       case "swarm replicate":
+      case "fs ls":
+      case "fs stat":
+      case "fs set":
+      case "fs rm":
       case "publish":
       case "pin":
       case "get": {
         store = new IpfsStore(await storeConfiguration(value("store.gateway")));
         const context = swarmContext();
         readContext = context;
+        if (parsed.path.startsWith("fs ")) {
+          const {
+            listSwarmFsPath,
+            removeSwarmFsPath,
+            setSwarmFsPath,
+            statSwarmFsPath,
+          } = await import("./swarm-fs.js");
+          const swarmUrlSelected = requireSwarm();
+          const explicitRefresh: boolean | undefined =
+            parsed.options.refresh || parsed.options.force
+              ? true
+              : parsed.options["no-refresh"] || parsed.options["no-force"]
+                ? false
+                : value("swarm.forceRefresh")
+                  ? true
+                  : undefined;
+
+          if (parsed.path === "fs ls") {
+            const result = await listSwarmFsPath(
+              context,
+              swarmUrlSelected,
+              first,
+              {
+                all: Boolean(parsed.options.all),
+                recursive: Boolean(parsed.options.recursive),
+                mode: "local-first",
+                ...(explicitRefresh !== undefined
+                  ? { forceRefresh: explicitRefresh }
+                  : {}),
+              },
+            );
+            store = context.store;
+            const text = result.entries.length
+              ? result.entries
+                  .map(
+                    (entry) =>
+                      `${result.recursive ? entry.path : entry.name}\t${entry.cid ?? "<dir>"}\t${entry.size !== null ? String(entry.size) : entry.kind}`,
+                  )
+                  .join("\n")
+              : "No entries.";
+            emit(result, text);
+            if (result.truncated || result.skippedSubtrees > 0) {
+              io.err(
+                `Listing incomplete: truncated=${String(result.truncated)}, skippedSubtrees=${String(result.skippedSubtrees)}.`,
+              );
+            }
+            break;
+          }
+
+          if (parsed.path === "fs stat") {
+            const result = await statSwarmFsPath(
+              context,
+              swarmUrlSelected,
+              first!,
+              {
+                mode: "local-first",
+                ...(explicitRefresh !== undefined
+                  ? { forceRefresh: explicitRefresh }
+                  : {}),
+              },
+            );
+            store = context.store;
+            const lines = [
+              `Path: ${result.path || "/"}`,
+              `CID: ${result.cid ?? "(virtual)"}`,
+              `Kind: ${result.kind}`,
+              `Size: ${result.size !== null ? String(result.size) : "unavailable"}`,
+              ...(result.kind === "directory" && result.isBundle !== undefined
+                ? [`Bundle: ${result.isBundle ? "yes" : "no"}`]
+                : []),
+              ...(result.kind === "directory" && result.entryCount !== undefined
+                ? [`Entries: ${result.entryCount}`]
+                : []),
+              `Swarm: ${result.swarm}`,
+              `Snapshot: ${result.snapshotVersion === "legacy" ? "legacy (read-only virtual)" : "v7"}`,
+            ];
+            emit(result, lines.join("\n"));
+            break;
+          }
+
+          if (parsed.path === "fs set") {
+            const result = await setSwarmFsPath(
+              context,
+              swarmUrlSelected,
+              first!,
+              second!,
+              {
+                ...(typeof parsed.options.expect === "string"
+                  ? { expect: parsed.options.expect }
+                  : {}),
+                ...(parsed.options.replace ? { replace: true } : {}),
+              },
+            );
+            store = context.store;
+            emit(
+              result,
+              result.changed
+                ? `Set ${result.path} -> ${result.cid} (HEAD ${result.headCid})`
+                : `Unchanged ${result.path} -> ${result.cid} (HEAD ${result.headCid})`,
+            );
+            break;
+          }
+
+          const result = await removeSwarmFsPath(
+            context,
+            swarmUrlSelected,
+            first!,
+            {
+              ...(typeof parsed.options.expect === "string"
+                ? { expect: parsed.options.expect }
+                : {}),
+            },
+          );
+          store = context.store;
+          emit(
+            result,
+            `Removed ${result.path} (was ${result.removedCid}, HEAD ${result.headCid})`,
+          );
+          break;
+        }
         if (parsed.path === "swarm replicate") {
           const { replicateSwarm } = await import("./swarm.js");
           context.diagnostic = (text) => {

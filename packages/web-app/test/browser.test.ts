@@ -183,4 +183,28 @@ describe("browser port client", { tags: ["mock"] }, () => {
     port.onmessageerror?.();
     await expect(pending).rejects.toThrow("closed");
   });
+
+  it("receives large approved method responses and sends validated resource downloads", async () => {
+    const { client, port } = await connected();
+    const pending = client.request("big", null);
+    const largeValue = "x".repeat(120 * 1024);
+    port.receive({ type: "result", id: "r1", value: largeValue });
+    await expect(pending).resolves.toBe(largeValue);
+
+    client.download("/resources/export.html");
+    expect(port.messages.at(-1)).toEqual({
+      type: "download",
+      path: "/resources/export.html",
+    });
+
+    expect(() => client.download("https://evil.example/x")).toThrow(
+      "Invalid resource download path",
+    );
+    expect(() => client.download("/resources/../secret.txt")).toThrow(
+      "Invalid resource download path",
+    );
+
+    client.close();
+    expect(() => client.download("/resources/export.html")).toThrow("closed");
+  });
 });

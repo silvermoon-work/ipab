@@ -484,6 +484,11 @@ describe(
       expect(syncState.level).toBe("requirements");
       expect(syncState.step).toBe("synchronization");
 
+      // With matching primary -> advances past requirements to research-scope
+      const advancedState = reduceFlat(acceptedIdea, { primary: acceptedIdea });
+      expect(advancedState.level).toBe("research-scope");
+      expect(advancedState.step).toBe("submit");
+
       const bomFiles = makeMinimalIdeaFiles(
         toJsonl([
           { at: CREATED_AT, type: "created", idea: IDEA_ID, eventSchemaCid },

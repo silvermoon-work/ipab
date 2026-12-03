@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.turbo/
+coverage/
+.test-work/
+.ipab-app-*/
+.ipab-slides-build-*/
+.env
+.env.*

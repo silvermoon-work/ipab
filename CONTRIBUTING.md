@@ -88,6 +88,11 @@ private [Bug desk](bundles/bug-app/README.md) 提供 Bug v1 类型、可编辑 W
 App、
 内容示例和新建模板，支持随 Bundle 保存图片／视频。构建仅生成 CAR，
 不自动发布或注册；沿用 Open SDK 的不可变 Checkpoint／Finish 协议。
+private
+`@ipab/slides-spec`、`@ipab/slides-templates`、[Slides App](bundles/slides-app/README.md)
+与 [Slide Template Viewer](bundles/slide-template-viewer/README.md) 提供内容与
+版式分离的 HTML Slides 开放格式与播放／协作编辑能力，均通过 workspace/Turbo
+进入日常检查与覆盖率门禁，不加入五个 npm 交付项；构建仅生成 CAR，不自动导入或发布。
 Bundle／Builder 测试覆盖 Markdown frontmatter、入口字节保留和 Agent Skill
 示例 CAR；CLI 测试覆盖通用 Template
 Bundle 初始化，不从类型 Schema 生成默认数据。

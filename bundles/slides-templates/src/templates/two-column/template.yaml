@@ -1,0 +1,95 @@
+version: 1
+id: two-column
+title: Two-Column Layout
+description:
+  Side-by-side comparison or structured narrative paired with a visual asset
+  resolved from the deck bundle.
+whenToUse:
+  Use to compare two approaches side by side or pair key narrative points on the
+  left with a diagram or image on the right.
+runtime:
+  react: "^19"
+implementation:
+  entry: impl/index.mjs
+  styles:
+    - impl/style.css
+schema:
+  type: object
+  additionalProperties: false
+  required:
+    - heading
+    - left
+    - right
+  properties:
+    heading:
+      type: string
+      minLength: 1
+      description: Main slide heading.
+    left:
+      type: object
+      additionalProperties: false
+      required:
+        - title
+      properties:
+        title:
+          type: string
+          minLength: 1
+        body:
+          type: string
+          minLength: 1
+        points:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    right:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+        body:
+          type: string
+          minLength: 1
+        points:
+          type: array
+          items:
+            type: string
+            minLength: 1
+        image:
+          type: object
+          additionalProperties: false
+          required:
+            - src
+            - alt
+          properties:
+            src:
+              type: string
+              minLength: 1
+              description: Relative path to an asset inside the deck bundle.
+            alt:
+              type: string
+              minLength: 1
+              description: Accessible alternative text for the image.
+            caption:
+              type: string
+              minLength: 1
+              description: Optional caption displayed beneath the image.
+example:
+  heading: Content Meets Mounted Templates
+  left:
+    title: Declarative Deck Bundle
+    body: Authors edit clean YAML without touching layout code.
+    points:
+      - deck.yaml defines slides, notes, and theme tokens
+      - templates/* mounts immutable slide-template bundles
+      - assets/* stores local SVG and media files
+  right:
+    title: Runtime Composition
+    body:
+      The Open App resolves mounted templates and renders Reveal.js sections on
+      demand.
+    points:
+      - Validated against each template JSON Schema
+      - Rendered with host-provided React 19

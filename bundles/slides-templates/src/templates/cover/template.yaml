@@ -1,0 +1,49 @@
+version: 1
+id: cover
+title: Cover Slide
+description:
+  Opening title slide or high-impact section divider with optional eyebrow,
+  subtitle, and metadata pills.
+whenToUse:
+  Use for the opening title slide of a presentation or as a clean divider
+  introducing a major new section.
+runtime:
+  react: "^19"
+implementation:
+  entry: impl/index.mjs
+  styles:
+    - impl/style.css
+schema:
+  type: object
+  additionalProperties: false
+  required:
+    - title
+  properties:
+    eyebrow:
+      type: string
+      minLength: 1
+      description:
+        Short uppercase category or series label displayed above the main title.
+    title:
+      type: string
+      minLength: 1
+      description: Primary presentation or section title.
+    subtitle:
+      type: string
+      minLength: 1
+      description: Supporting summary line below the main title.
+    meta:
+      type: array
+      items:
+        type: string
+        minLength: 1
+      description: Optional metadata items such as presenter, date, or version.
+example:
+  eyebrow: Open Format Architecture
+  title: Self-Contained HTML Slides
+  subtitle:
+    Portable presentations built from composable UnixFS template bundles.
+  meta:
+    - IPAB Core Team
+    - v1.0 Spec
+    - Reveal.js + React 19

@@ -570,7 +570,9 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       ).code,
     ).toBe(1);
     await expect(
-      importBundle(source, () => Promise.resolve(work.store)),
+      importBundle(join(source, "data.json"), () =>
+        Promise.resolve(work.store),
+      ),
     ).rejects.toThrow();
   });
   it("reads type CIDs through the existing Store and emits no success if Store cleanup fails", async () => {
@@ -775,10 +777,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
     const getStore = vi.fn(() => Promise.resolve(work.store));
     const path = join(work.root, "incomplete.car");
     await symlink(join(source, ".bundle.yaml"), path);
-    for (const input of [source, join(source, ".bundle.yaml"), path])
+    for (const input of [join(source, ".bundle.yaml"), path])
       await expect(importBundle(input, getStore)).rejects.toThrow(
         "regular .car",
       );
+    await expect(importBundle(source, getStore)).rejects.toThrow();
+    expect(getStore).not.toHaveBeenCalled();
     await writeFile(join(source, "data.json"), '{"title":"Valid"}');
     await cli(work.stateDir, ["bundle", "build", source]);
     const encoded = await car(join(source, "dist", "bundle.car"));

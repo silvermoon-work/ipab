@@ -23,6 +23,15 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 复现步骤、预期／实际结果均可携带图片和视频，支持产品、优先级与严重度，
 并提供创建新报告的 Swarm 模板。
 
+[Slides App](bundles/slides-app/README.md) 与
+[Slide Template Viewer](bundles/slide-template-viewer/README.md) 提供轻量的
+HTML Slides 开放文档协议（`@ipab/slides-spec`）：内容与版式分离，每个单页版式是
+独立的 `slide-template` Bundle（YAML 清单 + 注入 React 的单文件工厂 JS +
+CSS），演示文稿 `slide-deck` Bundle 通过 UnixFS 将所用模板直接挂载于
+`templates/<alias>/` 保证 DAG 自包含，并由基于 reveal.js + MCP 的 Open App
+协作播放与编辑；[Slides Templates](bundles/slides-templates) 提供 5 个基础版式
+模板与自包含示例文稿。
+
 [Test Case Template](bundles/testcase-template/README.md) 是 private Template
 Bundle workspace：模板源码 → Template CAR → `test/<name>` 测试源码 package →
 Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实生成的项目为
@@ -484,15 +493,18 @@ ipab open <content-cid>
 需要其他参数时使用 `exec APP_CID ARGS`。
 IPAB 不会自动选择应用；关联的类型必须与应用声明支持的准确类型 CID 匹配。
 
-`ipab open .` 或 `ipab open ".\local Bundle"` 也可打开本地 Content Bundle
-目录（支持相对／绝对路径，空格路径需加引号）。目录必须包含有效的
-`.bundle.yaml`、
-类型定义与入口；按 `.bundle-ignore` 选择文件后，校验并快照导入本地 Store，
-再通过所选 Swarm 的准确类型关联打开。不会编译、生成源目录 CAR、发布、自动 pin
+`ipab open .`、`ipab open .\dist\bundle.car` 或
+`ipab open ".\local Bundle"` 也可打开本地 Content Bundle 目录或 `.car`
+文件（支持相对／绝对路径，空格路径需加引号）。同样地，`ipab exec` 与
+`ipab register set SCHEMA APP` 也接受本地 App `.car` 文件或已组装的 App Bundle
+目录；`ipab bundle import` 也接受本地 Content Bundle 目录。目录必须包含有效的
+`.bundle.yaml`、类型定义与入口；按 `.bundle-ignore`
+选择文件后，校验并快照导入本地
+Store。不会编译、生成源目录 CAR、发布（`register set` 除外）、自动 pin
 或将编辑结果回写源目录。快照在运行期间临时保留，之后沿用既有执行／历史保留规则；
 `--raw`
-不改变目录快照，刷新选项仍控制 Swarm 注册表查询。普通目录与文件明确报错，
-不会猜测类型或回退选择应用。
+不改变本地快照，刷新选项仍控制 Swarm 注册表查询。普通目录与非 `.car`
+文件明确报错，不会猜测类型或回退选择应用。
 
 当前源码仅支持 Swarm 注册表（尚未随 rc.5 发布）。
 省略 `--swarm` 时，`register` 操作保存的默认 Swarm；未选择时明确报错，

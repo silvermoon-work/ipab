@@ -1,0 +1,11 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "inputs": ["$TURBO_DEFAULT$", "example/**", "src/**", "scripts/**"],
+      "outputs": ["dist/**"]
+    },
+    "test": { "dependsOn": ["build"] },
+    "test-coverage": { "dependsOn": ["build"] }
+  }
+}

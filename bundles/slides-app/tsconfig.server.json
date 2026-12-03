@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/app.ts",
+    "src/main.ts",
+    "src/mcp.ts",
+    "src/model.ts",
+    "src/render.ts",
+    "src/web.ts"
+  ]
+}

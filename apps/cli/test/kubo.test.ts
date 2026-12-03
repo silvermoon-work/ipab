@@ -56,6 +56,7 @@ import {
   type KuboNode,
   nodeRecord,
   nodeConnections,
+  nodeReady,
   p2pClose,
   p2pForward,
   p2pList,
@@ -1833,7 +1834,139 @@ describe(
       );
       ports.fetch.mockResolvedValueOnce(Response.json({})); // p2p/close
       ports.fetch.mockResolvedValueOnce(Response.json({})); // p2p/listen
-      await p2pListen(fakeNode, "/x/test", "/ip4/127.0.0.1/tcp/2222");
+      expect(
+        await p2pListen(fakeNode, "/x/test", "/ip4/127.0.0.1/tcp/2222"),
+      ).toBe(true);
+
+      // p2pListen idempotent match returns false and ignores outbound p2p/forward entries
+      const customCalls: string[] = [];
+      const customFetcher: typeof fetch = (input) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        customCalls.push(url);
+        if (url.includes("p2p/ls")) {
+          return Promise.resolve(
+            Response.json({
+              Listeners: [
+                {
+                  Protocol: "/x/ipab-pivot/1.0.0",
+                  ListenAddress: `/p2p/${fakeNode.peerId}`,
+                  TargetAddress: "/ip4/127.0.0.1/tcp/2222",
+                },
+                {
+                  Protocol: "/x/ipab-pivot/1.0.0",
+                  ListenAddress: "/ip4/127.0.0.1/tcp/43210",
+                  TargetAddress: "/p2p/RemotePeer",
+                },
+              ],
+            }),
+          );
+        }
+        return Promise.resolve(Response.json({}));
+      };
+      expect(
+        await p2pListen(
+          fakeNode,
+          "/x/ipab-pivot/1.0.0",
+          "/ip4/127.0.0.1/tcp/2222",
+          undefined,
+          customFetcher,
+        ),
+      ).toBe(false);
+      expect(customCalls).toHaveLength(1);
+      expect(customCalls[0]).toContain("p2p/ls");
+
+      // p2pListen with null Listeners mounts directly without redundant p2p/close
+      const emptyCalls: string[] = [];
+      const emptyFetcher: typeof fetch = (input) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        emptyCalls.push(url);
+        if (url.includes("p2p/ls"))
+          return Promise.resolve(Response.json({ Listeners: null }));
+        return Promise.resolve(Response.json({}));
+      };
+      expect(
+        await p2pListen(
+          fakeNode,
+          "/x/ipab-pivot/1.0.0",
+          "/ip4/127.0.0.1/tcp/2222",
+          undefined,
+          emptyFetcher,
+        ),
+      ).toBe(true);
+      expect(emptyCalls.some((u) => u.includes("p2p/close"))).toBe(false);
+      expect(emptyCalls.some((u) => u.includes("p2p/listen"))).toBe(true);
+
+      // p2pListen with duplicate/mismatched inbound entries closes only self listen-address
+      const dupCalls: string[] = [];
+      const dupFetcher: typeof fetch = (input) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        dupCalls.push(url);
+        if (url.includes("p2p/ls")) {
+          return Promise.resolve(
+            Response.json({
+              Listeners: [
+                {
+                  Protocol: "/x/ipab-pivot/1.0.0",
+                  ListenAddress: `/p2p/${fakeNode.peerId}`,
+                  TargetAddress: "/ip4/127.0.0.1/tcp/1111",
+                },
+                {
+                  Protocol: "/x/ipab-pivot/1.0.0",
+                  ListenAddress: `/p2p/${fakeNode.peerId}`,
+                  TargetAddress: "/ip4/127.0.0.1/tcp/2222",
+                },
+                {
+                  Protocol: "/x/ipab-pivot/1.0.0",
+                  ListenAddress: "/ip4/127.0.0.1/tcp/43210",
+                  TargetAddress: "/p2p/RemotePeer",
+                },
+              ],
+            }),
+          );
+        }
+        return Promise.resolve(Response.json({}));
+      };
+      expect(
+        await p2pListen(
+          fakeNode,
+          "/x/ipab-pivot/1.0.0",
+          "/ip4/127.0.0.1/tcp/2222",
+          undefined,
+          dupFetcher,
+        ),
+      ).toBe(true);
+      const closeCall = dupCalls.find((u) => u.includes("p2p/close"));
+      expect(closeCall).toContain(
+        `listen-address=${encodeURIComponent(`/p2p/${fakeNode.peerId}`)}`,
+      );
+      expect(dupCalls.some((u) => u.includes("p2p/listen"))).toBe(true);
+
+      // nodeReady probe semantics with custom fetcher
+      const readyFetcher = vi.fn<typeof fetch>();
+      readyFetcher.mockResolvedValueOnce(
+        Response.json({ ID: fakeNode.peerId }),
+      );
+      expect(await nodeReady(fakeNode, undefined, readyFetcher)).toBe(true);
+      readyFetcher.mockResolvedValueOnce(new Response("err", { status: 500 }));
+      expect(await nodeReady(fakeNode, undefined, readyFetcher)).toBe(false);
+      readyFetcher.mockRejectedValueOnce(new Error("connect ECONNREFUSED"));
+      expect(await nodeReady(fakeNode, undefined, readyFetcher)).toBe(false);
+      readyFetcher.mockResolvedValueOnce(
+        new Response("denied", { status: 401 }),
+      );
+      await expect(
+        nodeReady(fakeNode, undefined, readyFetcher),
+      ).rejects.toThrow("authorization failed");
+      readyFetcher.mockResolvedValueOnce(Response.json({ ID: "OtherPeer" }));
+      await expect(
+        nodeReady(fakeNode, undefined, readyFetcher),
+      ).rejects.toThrow("another node");
+      const aborted = new AbortController();
+      aborted.abort(new DOMException("aborted", "AbortError"));
+      readyFetcher.mockRejectedValueOnce(aborted.signal.reason);
+      await expect(
+        nodeReady(fakeNode, aborted.signal, readyFetcher),
+      ).rejects.toMatchObject({ name: "AbortError" });
 
       ports.fetch.mockReset();
       ports.fetch.mockResolvedValueOnce(Response.json({ Listeners: [] }));

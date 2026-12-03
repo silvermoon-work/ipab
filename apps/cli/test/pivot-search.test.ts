@@ -40,6 +40,7 @@ import {
   PIVOT_PROTOCOL,
   PIVOT_RECEIPT_PROTOCOL,
   MAX_PIVOT_RPC_BYTES,
+  ensurePivotListener,
   mountPivotReceiptServer,
   mountPivotServer,
   parsePivotReceiptRequest,
@@ -1044,7 +1045,26 @@ describe(
         input instanceof Request ? input.url : input.toString();
       const calls: string[] = [];
       const okFetcher: typeof fetch = (input) => {
-        calls.push(urlText(input));
+        const u = urlText(input);
+        calls.push(u);
+        if (u.includes("p2p/ls")) {
+          return Promise.resolve(
+            Response.json({
+              Listeners: [
+                {
+                  Protocol: PIVOT_PROTOCOL,
+                  ListenAddress: `/p2p/${peerId}`,
+                  TargetAddress: "/ip4/127.0.0.1/tcp/19999",
+                },
+                {
+                  Protocol: PIVOT_PROTOCOL,
+                  ListenAddress: "/ip4/127.0.0.1/tcp/43210",
+                  TargetAddress: "/p2p/RemotePivotPeer",
+                },
+              ],
+            }),
+          );
+        }
         return Promise.resolve(new Response("", { status: 200 }));
       };
       const mounted = await mountPivotReceiptServer(
@@ -1052,12 +1072,76 @@ describe(
         () => Promise.resolve(receipt),
         okFetcher,
       );
+      expect(mounted.listening).toBe(true);
       await mounted.close();
+      expect(mounted.listening).toBe(false);
       expect(calls.some((u) => u.includes("p2p/listen"))).toBe(true);
-      expect(calls.some((u) => u.includes("p2p/close"))).toBe(true);
+      const closeCalls = calls.filter((u) => u.includes("p2p/close"));
+      expect(closeCalls.length).toBeGreaterThanOrEqual(2);
+      for (const closeUrl of closeCalls) {
+        expect(closeUrl).toContain(
+          `listen-address=${encodeURIComponent(`/p2p/${peerId}`)}`,
+        );
+      }
+
+      // ensurePivotListener idempotency, self-heal remount, and error/abort propagation
+      const ensureFetcher = vi.fn<typeof fetch>();
+      ensureFetcher.mockResolvedValueOnce(
+        Response.json({
+          Listeners: [
+            {
+              Protocol: PIVOT_PROTOCOL,
+              ListenAddress: `/p2p/${peerId}`,
+              TargetAddress: "/ip4/127.0.0.1/tcp/33333",
+            },
+          ],
+        }),
+      );
+      expect(
+        await ensurePivotListener(
+          node,
+          "/ip4/127.0.0.1/tcp/33333",
+          undefined,
+          ensureFetcher,
+        ),
+      ).toBe(false);
+      ensureFetcher.mockResolvedValueOnce(Response.json({ Listeners: [] }));
+      ensureFetcher.mockResolvedValueOnce(new Response("", { status: 200 }));
+      expect(
+        await ensurePivotListener(
+          node,
+          "/ip4/127.0.0.1/tcp/33333",
+          undefined,
+          ensureFetcher,
+        ),
+      ).toBe(true);
+      ensureFetcher.mockResolvedValueOnce(
+        new Response("unavailable", { status: 500 }),
+      );
+      await expect(
+        ensurePivotListener(
+          node,
+          "/ip4/127.0.0.1/tcp/33333",
+          undefined,
+          ensureFetcher,
+        ),
+      ).rejects.toThrow("p2p/ls failed");
+      const aborted = new AbortController();
+      aborted.abort(new DOMException("stop", "AbortError"));
+      ensureFetcher.mockRejectedValueOnce(aborted.signal.reason);
+      await expect(
+        ensurePivotListener(
+          node,
+          "/ip4/127.0.0.1/tcp/33333",
+          aborted.signal,
+          ensureFetcher,
+        ),
+      ).rejects.toMatchObject({ name: "AbortError" });
 
       const failListenFetcher: typeof fetch = (input) => {
         const u = urlText(input);
+        if (u.includes("p2p/ls"))
+          return Promise.resolve(Response.json({ Listeners: [] }));
         if (u.includes("p2p/listen"))
           return Promise.resolve(
             new Response("listen denied", { status: 500 }),

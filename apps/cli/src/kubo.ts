@@ -405,9 +405,13 @@ async function rpc(
       : AbortSignal.timeout(timeout),
   });
 }
-async function ready(node: KuboNode, signal?: AbortSignal): Promise<boolean> {
+async function ready(
+  node: KuboNode,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
   try {
-    const response = await rpc(node, "id", signal);
+    const response = await rpc(node, "id", signal, 5000, fetcher);
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel();
       throw new HostError(
@@ -429,6 +433,13 @@ async function ready(node: KuboNode, signal?: AbortSignal): Promise<boolean> {
     if (cause instanceof HostError) throw cause;
     return false;
   }
+}
+export async function nodeReady(
+  node: KuboNode,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  return ready(node, signal, fetcher);
 }
 export async function stopNode(node: KuboNode): Promise<void> {
   if (!(await ready(node))) return;
@@ -862,8 +873,9 @@ export interface KuboP2pListener {
 export async function p2pList(
   node: KuboNode,
   signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
 ): Promise<KuboP2pListener[]> {
-  const response = await rpc(node, "p2p/ls", signal, 10_000);
+  const response = await rpc(node, "p2p/ls", signal, 10_000, fetcher);
   if (!response.ok) {
     await response.body?.cancel();
     throw new HostError(`Owned Kubo p2p/ls failed (HTTP ${response.status}).`);
@@ -899,6 +911,7 @@ export async function p2pClose(
     targetAddress?: string;
   },
   signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
 ): Promise<void> {
   const query = new URLSearchParams();
   if (options.protocol !== undefined) query.set("protocol", options.protocol);
@@ -912,6 +925,7 @@ export async function p2pClose(
     qs ? `p2p/close?${qs}` : "p2p/close",
     signal,
     10_000,
+    fetcher,
   );
   if (!response.ok) {
     await response.body?.cancel();
@@ -927,23 +941,30 @@ export async function p2pListen(
   protocol: string,
   targetAddress: string,
   signal?: AbortSignal,
-): Promise<void> {
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
   const selfListen = `/p2p/${node.peerId}`;
-  const existing = await p2pList(node, signal);
+  const existing = await p2pList(node, signal, fetcher);
   const matching = existing.filter(
     (entry) =>
       entry.protocol === protocol && entry.listenAddress === selfListen,
   );
   if (matching.length === 1 && matching[0]!.targetAddress === targetAddress)
-    return;
+    return false;
   if (matching.length > 0) {
-    await p2pClose(node, { protocol, listenAddress: selfListen }, signal);
+    await p2pClose(
+      node,
+      { protocol, listenAddress: selfListen },
+      signal,
+      fetcher,
+    );
   }
   const response = await rpc(
     node,
     `p2p/listen?arg=${encodeURIComponent(protocol)}&arg=${encodeURIComponent(targetAddress)}`,
     signal,
     10_000,
+    fetcher,
   );
   if (!response.ok) {
     const detail = await boundedText(response).catch(() => "");
@@ -952,6 +973,7 @@ export async function p2pListen(
     );
   }
   await response.body?.cancel();
+  return true;
 }
 
 function parseLoopbackMultiaddr(address: string): {

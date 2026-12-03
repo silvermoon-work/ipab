@@ -20,6 +20,8 @@ import {
 } from "@ipab/bundle/pointer/scope";
 import { pinPublication } from "../src/pivot-service.js";
 import {
+  PIVOT_PROTOCOL,
+  ensurePivotListener,
   mountPivotReceiptServer,
   requestPivotReceiptOverP2p,
   signPivotReceiptRequest,
@@ -33,6 +35,8 @@ import {
 } from "../src/swarm.js";
 import { swarmStateType } from "../src/swarm-meta.js";
 import {
+  p2pClose,
+  p2pList,
   prepareNode,
   startNode,
   stopNode,
@@ -196,7 +200,7 @@ test(
     const scopes = ["e".repeat(64), "f".repeat(64)];
     const key = randomBytes(32).toString("hex");
     const controller = new AbortController();
-    let mounted: { close: () => Promise<void> } | undefined;
+    let mounted: { address: string; close: () => Promise<void> } | undefined;
     try {
       if (process.env.IPAB_TEST_KUBO_ARCHIVE)
         await kuboBinary(root, { archive: process.env.IPAB_TEST_KUBO_ARCHIVE });
@@ -298,6 +302,100 @@ test(
         headId,
         pivotKey.publicRaw,
       );
+
+      // TC-E1a: close the inbound P2P listener externally and verify ensurePivotListener self-heals
+      await p2pClose(pivotNode, {
+        protocol: PIVOT_PROTOCOL,
+        listenAddress: `/p2p/${pivotNode.peerId}`,
+      });
+      expect(
+        (await p2pList(pivotNode)).filter(
+          (entry) =>
+            entry.protocol === PIVOT_PROTOCOL &&
+            entry.listenAddress === `/p2p/${pivotNode.peerId}`,
+        ),
+      ).toEqual([]);
+      expect(await ensurePivotListener(pivotNode, mounted.address)).toBe(true);
+      expect(await ensurePivotListener(pivotNode, mounted.address)).toBe(false);
+      const afterCloseKey = uniqueId();
+      const afterCloseRequest = await signPivotReceiptRequest(
+        {
+          service,
+          scopeId,
+          headId,
+          epoch: 1,
+          root: candidateRoot,
+          ifCid,
+          idempotencyKey: afterCloseKey,
+          member: memberKey.publicRaw,
+          addresses: memberNode.addresses,
+        },
+        memberKey.privatePkcs8,
+      );
+      const afterCloseReceipt = await requestPivotReceiptOverP2p(
+        memberNode,
+        pivotNode.peerId,
+        pivotNode.addresses,
+        afterCloseRequest,
+        controller.signal,
+      );
+      expect(afterCloseReceipt.idempotencyKey).toBe(afterCloseKey);
+
+      // TC-E1b: restart Kubo reusing the same node.api and verify ensurePivotListener restores RPC
+      await stopNode(pivotNode);
+      const restartedPivot = await startNode(
+        root,
+        scopes[0]!,
+        key,
+        1,
+        "loopback",
+        {
+          self: pivotPrep.peerId,
+          peers: [],
+          pivot: true,
+        },
+      );
+      nodes[0] = restartedPivot;
+      expect(restartedPivot.api).toBe(pivotNode.api);
+      expect(await p2pList(restartedPivot)).toEqual([]);
+      expect(await ensurePivotListener(restartedPivot, mounted.address)).toBe(
+        true,
+      );
+      const restartedListeners = (await p2pList(restartedPivot)).filter(
+        (entry) =>
+          entry.protocol === PIVOT_PROTOCOL &&
+          entry.listenAddress === `/p2p/${restartedPivot.peerId}`,
+      );
+      expect(restartedListeners).toEqual([
+        {
+          protocol: PIVOT_PROTOCOL,
+          listenAddress: `/p2p/${restartedPivot.peerId}`,
+          targetAddress: mounted.address,
+        },
+      ]);
+      const afterRestartKey = uniqueId();
+      const afterRestartRequest = await signPivotReceiptRequest(
+        {
+          service,
+          scopeId,
+          headId,
+          epoch: 1,
+          root: candidateRoot,
+          ifCid,
+          idempotencyKey: afterRestartKey,
+          member: memberKey.publicRaw,
+          addresses: memberNode.addresses,
+        },
+        memberKey.privatePkcs8,
+      );
+      const afterRestartReceipt = await requestPivotReceiptOverP2p(
+        memberNode,
+        restartedPivot.peerId,
+        restartedPivot.addresses,
+        afterRestartRequest,
+        controller.signal,
+      );
+      expect(afterRestartReceipt.idempotencyKey).toBe(afterRestartKey);
     } finally {
       controller.abort();
       await mounted?.close();

@@ -106,16 +106,18 @@ describe("self-installing App cache", { tags: ["mock"] }, () => {
         await writeFile(join(cwd, "program.js"), "original");
       },
     );
-    return { root, files, reads, install };
+    const resolvePnpm = vi.fn(() => Promise.resolve("/mock/pnpm.cjs"));
+    return { root, files, reads, install, resolvePnpm };
   }
 
   it("installs once, trusts modified ready caches, and reinstall restores payload", async () => {
-    const { files, reads, install } = await fixture();
+    const { files, reads, install, resolvePnpm } = await fixture();
     const path = await withInstallation(
       files,
       false,
       (directory) => Promise.resolve(directory),
       install,
+      resolvePnpm,
     );
     await writeFile(join(path, "program.js"), "modified");
     await withInstallation(
@@ -127,6 +129,7 @@ describe("self-installing App cache", { tags: ["mock"] }, () => {
         );
       },
       install,
+      resolvePnpm,
     );
     expect(install).toHaveBeenCalledTimes(1);
     expect(reads).toHaveBeenCalledTimes(3);
@@ -139,47 +142,50 @@ describe("self-installing App cache", { tags: ["mock"] }, () => {
         );
       },
       install,
+      resolvePnpm,
     );
     expect(install).toHaveBeenCalledTimes(2);
   });
 
   it("does not cache failed installations and preserves ready cache after failed reinstall", async () => {
-    const { files, install } = await fixture();
+    const { files, install, resolvePnpm } = await fixture();
     const fail = vi.fn(() => Promise.reject(new Error("installation failed")));
     await expect(
-      withInstallation(files, false, async () => {}, fail),
+      withInstallation(files, false, async () => {}, fail, resolvePnpm),
     ).rejects.toThrow("installation failed");
     const path = await withInstallation(
       files,
       false,
       (directory) => Promise.resolve(directory),
       install,
+      resolvePnpm,
     );
     await expect(
-      withInstallation(files, true, async () => {}, fail),
+      withInstallation(files, true, async () => {}, fail, resolvePnpm),
     ).rejects.toThrow("installation failed");
     expect(await readFile(join(path, "program.js"), "utf8")).toBe("original");
-    await withInstallation(files, false, async () => {}, install);
+    await withInstallation(files, false, async () => {}, install, resolvePnpm);
     expect(install).toHaveBeenCalledTimes(1);
   });
 
   it("prevents reinstall while a running App uses its installation", async () => {
-    const { files, install } = await fixture();
+    const { files, install, resolvePnpm } = await fixture();
     await withInstallation(
       files,
       false,
       async () => {
         await expect(
-          withInstallation(files, false, async () => {}, install),
+          withInstallation(files, false, async () => {}, install, resolvePnpm),
         ).resolves.toBeUndefined();
         await expect(
-          withInstallation(files, true, async () => {}, install),
+          withInstallation(files, true, async () => {}, install, resolvePnpm),
         ).rejects.toThrow("busy");
       },
       install,
+      resolvePnpm,
     );
     await expect(
-      withInstallation(files, false, async () => {}, install),
+      withInstallation(files, false, async () => {}, install, resolvePnpm),
     ).resolves.toBeUndefined();
   });
 });

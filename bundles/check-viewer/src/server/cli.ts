@@ -205,12 +205,14 @@ export async function runCli(
           signal,
         )
       : toResultBundleData(outcome);
-    const write =
-      options.stdout ??
-      ((text: string) => {
-        process.stdout.write(text);
-      });
-    write(`${JSON.stringify(result, null, 2)}\n`);
+    if (!options.context?.output) {
+      const write =
+        options.stdout ??
+        ((text: string) => {
+          process.stdout.write(text);
+        });
+      write(`${JSON.stringify(result, null, 2)}\n`);
+    }
   } finally {
     if (!options.signal) {
       process.removeListener("SIGINT", interrupt);

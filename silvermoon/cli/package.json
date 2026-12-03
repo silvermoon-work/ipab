@@ -1,0 +1,45 @@
+{
+  "name": "silvermoon",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained Silvermoon CLI shell backed by IPAB local Swarm and built-in Check Bundles.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "bin": {
+    "silvermoon": "dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/cli.d.ts",
+      "import": "./dist/cli.js"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit --project tsconfig.json",
+    "test": "vitest run --root . --config ../../vitest.config.ts",
+    "test-ci": "vitest run --root . --config ../../vitest.config.ts --tags-filter \"(unit or mock) and !release-e2e\"",
+    "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
+  },
+  "dependencies": {
+    "@ipab/bundle": "workspace:*",
+    "@ipab/cli": "workspace:*",
+    "@ipab/ipfs-store": "workspace:*",
+    "@silvermoon-work/silvermoon-core": "workspace:*",
+    "multiformats": "catalog:",
+    "yaml": "catalog:"
+  },
+  "devDependencies": {
+    "@ipab/check-viewer": "workspace:*",
+    "@silvermoon-work/check.silvermoon-commit": "workspace:*",
+    "@silvermoon-work/check.silvermoon-idea": "workspace:*",
+    "@silvermoon-work/check.silvermoon-project": "workspace:*",
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

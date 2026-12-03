@@ -1,0 +1,143 @@
+name: Silvermoon · 项目就绪检查
+description:
+  供 silvermoon check-project 独立检查项目是否处于可开始工作的状态，也供
+  silvermoon create-idea 在创建文件前执行的独立 Check Task，检查 Git
+  仓库、primary 跟踪同步关系、Silvermoon 数据容器和提交 hook
+  是否就绪，不仅是配置校验。本 Task 不需要 Idea 参数，不读取既有 Idea
+  内容，不创建目录、写入事件或记录批准。通过只表示本次观察项目就绪，不是持久授权；CLI
+  写入时仍须加锁并重新核对仓库与内容，防止检查通过后发生的并发变化。与 Idea
+  推进、候选变更合法性两个 Task
+  独立；相同前提规则应共享实现，不复制出另一套判定。
+implementation:
+  entry: impl/index.mjs
+parameter:
+  schema:
+    additionalProperties: false
+    type: object
+    required:
+      - repoRoot
+    properties:
+      repoRoot:
+        minLength: 1
+        type: string
+checkpoints:
+  - id: repository
+    title: 仓库根与分支定位有效
+    description: 检查仓库根目录有效且 HEAD 关联本地分支。
+    handler: checkRepository
+    instructions:
+      path: instructions/repository.md
+    rules:
+      - code: repository-root-valid
+        description:
+          repoRoot 必须是可安全读取且有有效 HEAD 的 Git
+          仓库根目录，不能是重定向路径或仓库子目录。
+      - code: repository-branch-attached
+        description: 当前 HEAD 必须关联本地分支，不能处于 detached HEAD 状态。
+    output:
+      description:
+        为后续检查建立准确的仓库定位与起始提交，不把 Git
+        状态推断成生命周期批准。
+      fields:
+        - name: root
+          description:
+            已验证的 Git 仓库根目录；后续文件和 Git 观察仅在该范围进行。
+        - name: head
+          description:
+            本次观察开始时的准确提交
+            ID；后续用于校验观察期间仓库没有变化，不可跨执行缓存。
+  - id: silvermoon-folder
+    title: Silvermoon 数据容器与项目配置有效
+    description:
+      检查 Silvermoon 数据目录、配置文件、Idea 容器的路径安全及 v2
+      配置内容合法性。
+    handler: checkSilvermoonFolder
+    instructions:
+      path: instructions/silvermoon-folder.md
+    rules:
+      - code: silvermoon-folder-path-valid
+        description:
+          .silvermoon 必须是普通目录，不能是符号链接、重定向路径或其他文件类型。
+      - code: silvermoon-folder-config-file-valid
+        description:
+          .silvermoon/config.yaml
+          必须是普通文件，路径无重定向且大小不超过协议容量限制。
+      - code: silvermoon-folder-ideas-directory-valid
+        description:
+          首个 Idea 创建前 .silvermoon/i
+          可以不存在；存在时必须是普通安全目录，不能是链接或重定向路径。
+      - code: silvermoon-folder-config-valid
+        description: >-
+          项目配置必须声明 version: 2、有效的 primaryRepository 与
+          primaryBranch；可选 preferredLanguage 与
+          checkpointAcceptance（仅允许七个推进 checkpoint ID，值为
+          consensus/delegated；未知键/值失败，缺省 test-spec 和 implementation
+          delegated，其余 consensus）。
+    output:
+      description:
+        返回本次核验的仓库 root 与有效配置对象，供后续提交与同步检查复用。
+      fields:
+        - name: project
+          description:
+            当前仓库 root 与有效配置对象；用于记录本次观察的配置来源和范围。
+  - id: pre-commit
+    title: 提交前自动检查 Silvermoon 候选
+    description:
+      检查 Git 实际使用的 pre-commit hook 会校验暂存候选并阻止非法提交。
+    handler: checkPreCommit
+    instructions:
+      path: instructions/pre-commit.md
+    rules:
+      - code: pre-commit-hook-configured
+        description:
+          Git 根据有效配置（包括 core.hooksPath）解析到的 pre-commit 必须存在，
+          为有界 UTF-8 常规文件而非符号链接，非 Windows 平台还必须可执行。
+          文件必须使用 LF（Windows 上也接受规范化后的
+          CRLF），以下列四行及末尾换行开始："#!/bin/sh"、"# BEGIN Silvermoon
+          check-changes"、"silvermoon check-changes --staged || exit $?"、"# END
+          Silvermoon check-changes"。前缀后允许保留已有 shell
+          逻辑。不执行或推测任意脚本、注释、条件分支、间接 wrapper 或 hook
+          manager
+          的等价性；其他集成形式返回明确的配置缺口，不视作已经验证。缺失、无效内容或不可执行是不通过；意外
+          I/O、取消和并发变更是执行错误。
+    output:
+      description:
+        成功输出为 undefined；不安装、执行 hook 或记录跨执行就绪状态。
+  - id: branch
+    title: 工作区洁净且已同步 primary
+    description:
+      检查工作区无未提交内容、分支跟踪关系有效，且 HEAD 与配置的 primary 同步。
+    handler: checkBranch
+    instructions:
+      path: instructions/branch.md
+    rules:
+      - code: repository-worktree-clean
+        description:
+          工作区必须无已暂存、未暂存或未跟踪的改动，Idea
+          草稿和事件也必须已提交；检查本身不执行 stage、commit、push 或 clean。
+      - code: branch-primary-present
+        description:
+          配置的远端仓库必须存在指定
+          primaryBranch；查询失败或不确定不能视作已确认不存在。
+      - code: branch-upstream-aligned
+        description:
+          当前本地分支必须有 upstream，且其远端仓库和分支与配置的
+          primaryRepository、primaryBranch 一致。
+      - code: branch-primary-synchronized
+        description:
+          HEAD 必须等于本次观察的 primary tip。默认获取配置的远端 primary 并以
+          FETCH_HEAD
+          为准；显式本地观察模式读取远端跟踪快照，不代表远端最新状态，
+          也不证明网络新鲜度。检查不执行 pull、merge 或 rebase。
+    output:
+      description:
+        提供本次已经核验的仓库配置与 primary 观察，供当前 Idea
+        观察和最终同步判断复用；包含执行期对象，不是需要序列化的 Task 参数。
+      fields:
+        - name: project
+          description:
+            当前仓库 root 与有效配置对象；用于记录本次观察的配置来源和范围。
+        - name: observed
+          description:
+            本次 HEAD、primary tip、remote、变更事实与 primary
+            配置；后续据此读取准确快照、核验来源和终态同步，不声明跨执行新鲜性。

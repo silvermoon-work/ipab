@@ -2,6 +2,7 @@ packages:
   - apps/*
   - bundles/*
   - packages/*
+  - silvermoon/*
   - test/*
 
 engineStrict: true

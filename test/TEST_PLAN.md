@@ -181,7 +181,7 @@ type-aware lint 均通过。另行串行验证全部 8 个测试 workspace：
 完整 `pnpm check` 仍未通过：没有 Docker 并发负载的最终检查在上游已有的
 [Silvermoon commit 测试](../bundles/silvermoon-commit-check/test/handlers.test.ts)
 触发 5 秒超时及临时 Git 目录清理 `EBUSY`；此前
-[Silvermoon project 测试](../bundles/silvermoon-project-check/test/handlers.test.ts)
+[Silvermoon project 测试](../silvermoon/check-project/test/handlers.test.ts)
 也出现同类问题，定向重跑可复现。
 这些上游文件没有本分支改动，不为本轮测试 bundle 工作增加 timeout、跳过测试或
 修改无关实现。未取得阶段提交准确 SHA 的远端 CI 运行证据，

@@ -1,0 +1,30 @@
+{
+  "name": "@silvermoon-work/check.silvermoon-commit",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Silvermoon commit change legality Check Bundle with self-contained checkpoint handlers.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit --project tsconfig.json",
+    "test": "vitest run --root . --config ../../vitest.config.ts",
+    "test-ci": "vitest run --root . --config ../../vitest.config.ts --tags-filter \"(unit or mock) and !release-e2e\"",
+    "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
+  },
+  "devDependencies": {
+    "@ipab/check-spec": "workspace:*",
+    "@ipab/cli": "workspace:*",
+    "@silvermoon-work/silvermoon-core": "workspace:*",
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "esbuild": "catalog:",
+    "prettier": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "yaml": "catalog:"
+  }
+}

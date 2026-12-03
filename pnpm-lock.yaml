@@ -544,96 +544,6 @@ importers:
         specifier: 'catalog:'
         version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
 
-  bundles/silvermoon-check:
-    devDependencies:
-      '@ipab/check-spec':
-        specifier: workspace:*
-        version: link:../../packages/check-spec
-      '@ipab/cli':
-        specifier: workspace:*
-        version: link:../../apps/cli
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.6.6
-      '@vitest/coverage-v8':
-        specifier: 'catalog:'
-        version: 5.1.0(vitest@5.1.0)
-      esbuild:
-        specifier: 'catalog:'
-        version: 0.28.2
-      prettier:
-        specifier: 'catalog:'
-        version: 3.10.1
-      typescript:
-        specifier: 'catalog:'
-        version: 6.0.3
-      vitest:
-        specifier: 'catalog:'
-        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
-      yaml:
-        specifier: 'catalog:'
-        version: 2.9.1
-
-  bundles/silvermoon-commit-check:
-    devDependencies:
-      '@ipab/check-spec':
-        specifier: workspace:*
-        version: link:../../packages/check-spec
-      '@ipab/cli':
-        specifier: workspace:*
-        version: link:../../apps/cli
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.6.6
-      '@vitest/coverage-v8':
-        specifier: 'catalog:'
-        version: 5.1.0(vitest@5.1.0)
-      esbuild:
-        specifier: 'catalog:'
-        version: 0.28.2
-      prettier:
-        specifier: 'catalog:'
-        version: 3.10.1
-      typescript:
-        specifier: 'catalog:'
-        version: 6.0.3
-      vitest:
-        specifier: 'catalog:'
-        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
-      yaml:
-        specifier: 'catalog:'
-        version: 2.9.1
-
-  bundles/silvermoon-project-check:
-    devDependencies:
-      '@ipab/check-spec':
-        specifier: workspace:*
-        version: link:../../packages/check-spec
-      '@ipab/cli':
-        specifier: workspace:*
-        version: link:../../apps/cli
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.6.6
-      '@vitest/coverage-v8':
-        specifier: 'catalog:'
-        version: 5.1.0(vitest@5.1.0)
-      esbuild:
-        specifier: 'catalog:'
-        version: 0.28.2
-      prettier:
-        specifier: 'catalog:'
-        version: 3.10.1
-      typescript:
-        specifier: 'catalog:'
-        version: 6.0.3
-      vitest:
-        specifier: 'catalog:'
-        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
-      yaml:
-        specifier: 'catalog:'
-        version: 2.9.1
-
   bundles/swarm-explorer:
     dependencies:
       '@ipab/bundle':
@@ -1239,6 +1149,173 @@ importers:
         version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
 
   packages/web-app:
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+
+  silvermoon/check-commit:
+    devDependencies:
+      '@ipab/check-spec':
+        specifier: workspace:*
+        version: link:../../packages/check-spec
+      '@ipab/cli':
+        specifier: workspace:*
+        version: link:../../apps/cli
+      '@silvermoon-work/silvermoon-core':
+        specifier: workspace:*
+        version: link:../core
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      esbuild:
+        specifier: 'catalog:'
+        version: 0.28.2
+      prettier:
+        specifier: 'catalog:'
+        version: 3.10.1
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
+
+  silvermoon/check-idea:
+    devDependencies:
+      '@ipab/check-spec':
+        specifier: workspace:*
+        version: link:../../packages/check-spec
+      '@ipab/cli':
+        specifier: workspace:*
+        version: link:../../apps/cli
+      '@silvermoon-work/silvermoon-core':
+        specifier: workspace:*
+        version: link:../core
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      esbuild:
+        specifier: 'catalog:'
+        version: 0.28.2
+      prettier:
+        specifier: 'catalog:'
+        version: 3.10.1
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
+
+  silvermoon/check-project:
+    devDependencies:
+      '@ipab/check-spec':
+        specifier: workspace:*
+        version: link:../../packages/check-spec
+      '@ipab/cli':
+        specifier: workspace:*
+        version: link:../../apps/cli
+      '@silvermoon-work/silvermoon-core':
+        specifier: workspace:*
+        version: link:../core
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      esbuild:
+        specifier: 'catalog:'
+        version: 0.28.2
+      prettier:
+        specifier: 'catalog:'
+        version: 3.10.1
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
+
+  silvermoon/cli:
+    dependencies:
+      '@ipab/bundle':
+        specifier: workspace:*
+        version: link:../../packages/bundle
+      '@ipab/cli':
+        specifier: workspace:*
+        version: link:../../apps/cli
+      '@ipab/ipfs-store':
+        specifier: workspace:*
+        version: link:../../packages/ipfs-store
+      '@silvermoon-work/silvermoon-core':
+        specifier: workspace:*
+        version: link:../core
+      multiformats:
+        specifier: 'catalog:'
+        version: 14.0.5
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
+    devDependencies:
+      '@ipab/check-viewer':
+        specifier: workspace:*
+        version: link:../../bundles/check-viewer
+      '@silvermoon-work/check.silvermoon-commit':
+        specifier: workspace:*
+        version: link:../check-commit
+      '@silvermoon-work/check.silvermoon-idea':
+        specifier: workspace:*
+        version: link:../check-idea
+      '@silvermoon-work/check.silvermoon-project':
+        specifier: workspace:*
+        version: link:../check-project
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+
+  silvermoon/core:
+    dependencies:
+      '@ipab/check-spec':
+        specifier: workspace:*
+        version: link:../../packages/check-spec
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
     devDependencies:
       '@types/node':
         specifier: 'catalog:'

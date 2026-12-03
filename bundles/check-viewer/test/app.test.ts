@@ -362,10 +362,10 @@ describe("built Check viewer App", { tags: ["release-e2e"] }, () => {
         join(work, "check.car"),
       ]);
 
-      // 1. CLI `run` with --input file (business pass).
+      // 1. CLI `run` with --input file (business pass; result is in output bundle).
       const inputFile = join(work, "input.json");
       await writeFile(inputFile, JSON.stringify({ value: 7 }));
-      const passRun = await promisify(execFile)(
+      await promisify(execFile)(
         process.execPath,
         [
           cli,
@@ -380,13 +380,45 @@ describe("built Check viewer App", { tags: ["release-e2e"] }, () => {
         ],
         { env },
       );
-      expect(JSON.parse(passRun.stdout)).toEqual({
+      const passHistory = await promisify(execFile)(
+        process.execPath,
+        [
+          cli,
+          "--state-dir",
+          join(work, "state"),
+          "--json",
+          "history",
+          "list",
+          "--limit",
+          "1",
+        ],
+        { env },
+      );
+      const passMeta = (
+        JSON.parse(passHistory.stdout) as {
+          items: { outputCid?: string | null }[];
+        }
+      ).items[0];
+      expect(passMeta?.outputCid).toBeTruthy();
+      const passEntry = await promisify(execFile)(
+        process.execPath,
+        [
+          cli,
+          "--state-dir",
+          join(work, "state"),
+          "get",
+          passMeta!.outputCid!,
+          "--raw",
+        ],
+        { env },
+      );
+      expect(JSON.parse(passEntry.stdout)).toEqual({
         check: "check",
         checkpoint: "step",
         pass: true,
       });
 
-      // 2. CLI `run` via STDIN (business failure -> exit 0).
+      // 2. CLI `run` via STDIN (business failure -> exit 0; result is in output bundle).
       const stdinResult = await new Promise<{
         code: number | null;
         stdout: string;
@@ -420,7 +452,40 @@ describe("built Check viewer App", { tags: ["release-e2e"] }, () => {
         proc.stdin.end(JSON.stringify({ value: -1 }));
       });
       expect(stdinResult.code, stdinResult.stderr).toBe(0);
-      expect(JSON.parse(stdinResult.stdout)).toEqual({
+      expect(stdinResult.stdout).toBe("");
+      const failHistory = await promisify(execFile)(
+        process.execPath,
+        [
+          cli,
+          "--state-dir",
+          join(work, "state"),
+          "--json",
+          "history",
+          "list",
+          "--limit",
+          "1",
+        ],
+        { env },
+      );
+      const failMeta = (
+        JSON.parse(failHistory.stdout) as {
+          items: { outputCid?: string | null }[];
+        }
+      ).items[0];
+      expect(failMeta?.outputCid).toBeTruthy();
+      const failEntry = await promisify(execFile)(
+        process.execPath,
+        [
+          cli,
+          "--state-dir",
+          join(work, "state"),
+          "get",
+          failMeta!.outputCid!,
+          "--raw",
+        ],
+        { env },
+      );
+      expect(JSON.parse(failEntry.stdout)).toEqual({
         check: "check",
         checkpoint: "step",
         pass: false,

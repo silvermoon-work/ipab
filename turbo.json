@@ -5,7 +5,7 @@
     "//#lint-workspace": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "{apps,bundles,packages,test}/*/dist/**/*.d.{ts,cts,mts}"
+        "{apps,bundles,packages,silvermoon,test}/*/dist/**/*.d.{ts,cts,mts}"
       ],
       "env": ["NODE_OPTIONS", "NODE_PATH", "npm_node_execpath"],
       "outputs": []

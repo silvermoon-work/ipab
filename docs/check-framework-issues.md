@@ -123,10 +123,37 @@ Check 套件初次迁移与本项目 onboarding 实操后，暴露出的 6 个�
   - `check.yaml` 与 `instructions/*.md` 中仍残留
     `silvermoon check-project`、`silvermoon create-idea`、`silvermoon check-changes`
     等旧 CLI 命令名。
-- **建议**：
-  - 抽取私有共享包
-    `packages/silvermoon-core`（`private: true`，不发布 npm），三个 Check
-    Bundle 共同引用，构建时仍各自通过 `esbuild` 打成独立自包含的
-    `impl/index.mjs`。
-  - 统一清理所有 Check Bundle 中的旧 CLI 命名残留，对齐新版 IPAB + Check
-    Runner + Template 工作流。
+
+---
+
+## 2026-12-03 最终决议与落地状态
+
+六项问题已全部拍板并在本仓库 `silvermoon/`
+独立孵化目录下完成落地（待成熟后迁回 Silvermoon 仓库）：
+
+1. **问题 1（pre-commit 与运行时保障）**：`silvermoon`
+   CLI（`silvermoon/cli`，裸包名 `silvermoon`）作为自包含壳层直接依赖
+   `@ipab/cli` 并内置全部 CAR；`pre-commit` 继续调用
+   `silvermoon check-changes --staged || exit $?`；内置资产按需幂等同步到
+   `ipab://local/.silvermoon/...`（执行锚定准确内置 CID，写入按归属记录 CAS 更新、不静默覆盖用户修改）。
+2. **问题 2（Check Runner 退出码）**：采用方案 B——`bundles/check-viewer`
+   严格遵守 IPAB App 契约，业务检查跑完始终 `exit 0` 确保 Result
+   Bundle 完整落盘；门禁退出码由 `silvermoon` 壳层读取 `result.json` 的 `pass`
+   决定。
+3. **问题 3（输出与渐进式暴露）**：在 IPAB Host 下 `bundles/check-viewer`
+   不再向 stdout 重复输出裸 JSON，Result Bundle（`result.json` +
+   `check/`）作为唯一结构化真相；`silvermoon` 壳层默认渲染紧凑摘要与 `outputCid`
+   展开指针，并提供轻量无状态 `silvermoon inspect <cid> [relativePath]`
+   按 UnixFS 相对路径按需读取。
+4. **问题 4（配置示例与报错）**：在 `@silvermoon-work/silvermoon-core` 中细化
+   `projectConfig` 字段级错误文案及 `.silvermoon` 缺失提示，并在
+   `instructions/silvermoon-folder.md` 与 `silvermoon/skill/SKILL.md` 补齐
+   `.silvermoon/config.yaml` 完整示例。
+5. **问题 5（Checkpoint 顺序）**：不放宽最终门禁，调整为本地配置前置、洁净与同步后置（`repository`
+   → `silvermoon-folder` → `pre-commit` → `branch`），并同步对齐
+   `silvermoon/check-idea` 的前置顺序。
+6. **问题 6（共享抽取与仓库布局）**：抽取私有共享包
+   `silvermoon/core`（`@silvermoon-work/silvermoon-core`）；将三个 Check
+   Bundle（`@silvermoon-work/check.silvermoon-project`、`@silvermoon-work/check.silvermoon-idea`、`@silvermoon-work/check.silvermoon-commit`）、`silvermoon/template-idea`、`silvermoon/skill`
+   与 `silvermoon/cli`（`silvermoon`）统一收敛至 `silvermoon/` 目录下并保持
+   `private: true`。

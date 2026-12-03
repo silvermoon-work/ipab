@@ -209,11 +209,7 @@ describe("Check CLI run mode", { tags: ["unit"] }, () => {
         stdout += text;
       },
     });
-    expect(JSON.parse(stdout)).toEqual({
-      check: "check",
-      checkpoint: "positive",
-      pass: true,
-    });
+    expect(stdout).toBe("");
     expect(written.has(".bundle.yaml")).toBe(true);
     expect(written.has(".bundle-type.yaml")).toBe(true);
     expect(JSON.parse(written.get("result.json")!)).toEqual({

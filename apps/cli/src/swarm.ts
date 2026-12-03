@@ -2530,55 +2530,88 @@ export async function swarmDaemon(
               !signal.aborted &&
               Date.now() >= session.nextSync
             ) {
-              const attemptAt = new Date().toISOString();
-              session.sync.lastAttemptAt = attemptAt;
-              let reported: DaemonSyncSummary | undefined;
-              try {
-                const summary = await synchronize(
-                  session.context,
-                  url,
-                  (partial) => {
-                    reported = partial;
-                  },
-                );
-                const applied = summary ?? reported;
-                if (applied) {
-                  session.sync = {
-                    ...session.sync,
-                    ...applied,
-                    lastAttemptAt: attemptAt,
-                    lastSuccessAt: new Date().toISOString(),
-                    status: "ok",
-                    error: null,
-                  };
-                } else {
-                  session.sync = {
-                    ...session.sync,
-                    lastAttemptAt: attemptAt,
-                    lastSuccessAt: new Date().toISOString(),
-                    status: "ok",
-                    error: null,
-                  };
+              let deferIsolatedPivot = false;
+              if (
+                session.pivot &&
+                (session.connections?.peers.length ?? 0) === 0 &&
+                session.candidates.active().size === 0 &&
+                session.record?.config
+              ) {
+                try {
+                  const c = coordinates(url);
+                  const head = headValue(
+                    await client(session.context, c.service).read(
+                      c.scopeId,
+                      session.record.config.headId,
+                      { signal },
+                    ),
+                  );
+                  deferIsolatedPivot = !(await hasLocalBlock(
+                    session.context.store,
+                    head.root,
+                  ));
+                } catch (cause) {
+                  signal.throwIfAborted();
+                  emitDiagnostic(
+                    `[${url}] Isolated Pivot HEAD check failed: ${message(cause)}`,
+                  );
                 }
-              } catch (cause) {
-                signal.throwIfAborted();
-                const detail = message(cause);
-                emitDiagnostic(
-                  `[${url}] Swarm sync failed; will retry next interval: ${detail}`,
-                );
-                session.sync = {
-                  ...session.sync,
-                  ...(reported ?? {}),
-                  lastAttemptAt: attemptAt,
-                  status: "error",
-                  error: redact(detail, session),
-                };
-              } finally {
-                session.nextSync =
-                  Date.now() + (context.syncInterval ?? 60) * 1000;
+              }
+              if (deferIsolatedPivot) {
+                session.nextSync = Date.now() + 5_000;
                 session.sync.nextSyncAt = new Date(
                   session.nextSync,
                 ).toISOString();
+              } else {
+                const attemptAt = new Date().toISOString();
+                session.sync.lastAttemptAt = attemptAt;
+                let reported: DaemonSyncSummary | undefined;
+                try {
+                  const summary = await raceAbort(
+                    synchronize(session.context, url, (partial) => {
+                      reported = partial;
+                    }),
+                    signal,
+                  );
+                  const applied = summary ?? reported;
+                  if (applied) {
+                    session.sync = {
+                      ...session.sync,
+                      ...applied,
+                      lastAttemptAt: attemptAt,
+                      lastSuccessAt: new Date().toISOString(),
+                      status: "ok",
+                      error: null,
+                    };
+                  } else {
+                    session.sync = {
+                      ...session.sync,
+                      lastAttemptAt: attemptAt,
+                      lastSuccessAt: new Date().toISOString(),
+                      status: "ok",
+                      error: null,
+                    };
+                  }
+                } catch (cause) {
+                  signal.throwIfAborted();
+                  const detail = message(cause);
+                  emitDiagnostic(
+                    `[${url}] Swarm sync failed; will retry next interval: ${detail}`,
+                  );
+                  session.sync = {
+                    ...session.sync,
+                    ...(reported ?? {}),
+                    lastAttemptAt: attemptAt,
+                    status: "error",
+                    error: redact(detail, session),
+                  };
+                } finally {
+                  session.nextSync =
+                    Date.now() + (context.syncInterval ?? 60) * 1000;
+                  session.sync.nextSyncAt = new Date(
+                    session.nextSync,
+                  ).toISOString();
+                }
               }
             }
             await persist(url, session, true);
@@ -3154,6 +3187,54 @@ export async function handlePivotReceiptRequest(
   });
 }
 
+async function raceAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error("Operation aborted.");
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {});
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error("Operation aborted."),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (cause: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(cause instanceof Error ? cause : new Error(String(cause)));
+      },
+    );
+  });
+}
+
+async function hasLocalBlock(store: IpfsStore, cid: string): Promise<boolean> {
+  if (!store.supportsRetention) return true;
+  const localOnly = new IpfsStore(store.configuration);
+  try {
+    await localOnly.block.get(cid);
+    return true;
+  } catch (cause) {
+    if (cause instanceof ContentError && cause.code === "missing_block")
+      return false;
+    throw cause;
+  } finally {
+    await localOnly.close();
+  }
+}
+
 export async function syncPivotPublications(
   context: SwarmContext,
   url: string,
@@ -3187,6 +3268,19 @@ export async function syncPivotPublications(
       return address;
     }),
   );
+  const remotePeers = peers.filter(
+    (address) => !address.endsWith(`/p2p/${node.peerId}`),
+  );
+  // Avoid starting a 0-peer online Bitswap block/get on an isolated Pivot
+  // before any remote peer is known or connected; in Kubo v0.43.2 a peer
+  // connecting while a 0-peer block/get is in flight can stall Bitswap.
+  if (
+    remotePeers.length === 0 &&
+    !(await hasLocalBlock(context.store, head.root))
+  ) {
+    const connected = await nodeConnections(node, signal).catch(() => []);
+    if (connected.length === 0) return;
+  }
   const source = context.store.withLocalSource(
     kuboSource(node, peers, context.diagnostic),
   );

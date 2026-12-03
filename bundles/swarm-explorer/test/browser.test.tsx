@@ -537,6 +537,37 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
     expect(button("Inspect selected target").disabled).toBe(true);
     expect(document.body.textContent).toContain("bounded block-read support");
   });
+  it("renders v7 UnixFS root states and direct v7 current-state checks without a Publication CID", async () => {
+    const api = actions();
+    api.check.mockResolvedValue({ stateCid: cid, owner: "owner" });
+    await mount({
+      state: {
+        cid,
+        state: {
+          v: 7,
+          configUrl: snapshot.state.configUrl!,
+          templatePath: "ipab/template",
+          registryPath: "ipab/registry",
+          skillPath: "ipab/skills",
+          names: { "docs/note": other },
+        },
+        canInspect: true,
+        canCheck: true,
+      },
+      actions: api,
+    });
+    expect(document.body.textContent).toContain(
+      "Names are UnixFS paths under the v7 Swarm root.",
+    );
+    await consent();
+    await click("Check current State");
+    const result = document.querySelector(".current-result")!;
+    expect(result.textContent).toContain("Current at last check.");
+    expect(result.textContent).toContain(
+      "v7 UnixFS root State was validated directly",
+    );
+    expect(result.textContent).not.toContain("Publication CID");
+  });
   it("cancels pending inspection when the user changes selection or closes the browser", async () => {
     const api = actions();
     let inspectedSignal: AbortSignal | undefined;

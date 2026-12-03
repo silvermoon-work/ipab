@@ -1,12 +1,15 @@
 import { spawn, execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { swarmStateType } from "@ipab/bundle/swarm-state";
+import { swarmRootType } from "@ipab/bundle/swarm-state";
 
 export async function explorerFixture() {
   const root = resolve(import.meta.dirname, "..");
-  const work = await mkdtemp(join(root, ".ipab-explorer-fixture-"));
+  const work = await mkdtemp(
+    join(await realpath(tmpdir()), "ipab-explorer-fixture-"),
+  );
   const cli = resolve(root, "..", "..", "apps", "cli", "dist", "main.js");
   const env = {
     ...process.env,
@@ -39,7 +42,12 @@ export async function explorerFixture() {
       throw new Error("CLI did not return a CID");
     return data.cid;
   }
-  async function bundle(name: string, type: unknown, value: string) {
+  async function bundle(
+    name: string,
+    type: unknown,
+    value: string,
+    mounts: string[] = [],
+  ) {
     const folder = join(work, name);
     await mkdir(folder);
     for (const [path, content] of Object.entries({
@@ -52,6 +60,17 @@ export async function explorerFixture() {
       "entry.json": value,
     }))
       await writeFile(join(folder, path), content);
+    for (const path of mounts) {
+      await mkdir(dirname(join(folder, path)), { recursive: true });
+      await cp(join(work, "Field notes"), join(folder, path), {
+        recursive: true,
+      });
+    }
+    if (mounts.length)
+      await writeFile(
+        join(folder, "README.md"),
+        "# Example Swarm\nAn isolated UnixFS fixture.\n",
+      );
     return command([
       "bundle",
       "build",
@@ -70,23 +89,22 @@ export async function explorerFixture() {
     );
     const state = await bundle(
       "Example Swarm State",
-      swarmStateType,
+      swarmRootType,
       JSON.stringify({
-        v: 6,
+        v: 7,
         configUrl:
           "https://example.invalid/v1/0123456789abcdef/fedcba9876543210",
         templatePath: "ipab/template",
         registryPath: "ipab/registry",
         skillPath: "ipab/skills",
-        names: {
-          "notes/field-notes": target,
-          "notes/readme": target,
-          ipab: target,
-          "ipab/template/web-app": target,
-          "ipab/registry/example": target,
-          "ipab/skills/ipab": target,
-        },
       }),
+      [
+        "notes/field-notes",
+        "notes/readme",
+        "ipab/template/web-app",
+        "ipab/registry/example",
+        "ipab/skills/ipab",
+      ],
     );
     const app = await command([
       "bundle",

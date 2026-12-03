@@ -6,6 +6,8 @@ describe(
   "Scope atomic lifecycle and durable retries",
   { tags: ["mock"] },
   () => {
+    // TODO(flaky): Full checks hit the 5s timeout; isolated reruns pass.
+    // Investigate scheduling versus a real freeze/write race; keep assertions active.
     it("linearizes freeze and write and preserves every last confirmed write", async () => {
       for (let i = 0; i < 12; i++) {
         const w = await scopeWorld();

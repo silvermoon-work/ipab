@@ -11,15 +11,20 @@ import { encodeSchema } from "@ipab/bundle/data";
 import { ScopeClient } from "@ipab/bundle/pointer/scope";
 import { isCanonicalPublicKey } from "@ipab/bundle/pointer/protocol";
 import * as dagCbor from "@ipld/dag-cbor";
+import * as dagPb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { BundleInspection } from "../../../../apps/cli/src/context-types.js";
 import {
   parseCurrent,
   parseInspection,
+  parseDirectory,
+  directoryPath,
   record,
   text,
   type Current,
+  type Directory,
   type Snapshot,
 } from "../shared/model.js";
 
@@ -48,156 +53,81 @@ const schemas = Promise.all(
   ].map(async (type) => (await encodeSchema(type)).cid.toString()),
 );
 
-function readVarint(bytes: Uint8Array, pos: number): [number, number] {
-  let value = 0;
-  let shift = 0;
-  let i = pos;
-  while (i < bytes.length) {
-    const byte = bytes[i++]!;
-    value += (byte & 0x7f) * 2 ** shift;
-    if ((byte & 0x80) === 0) return [value, i];
-    shift += 7;
-    if (shift > 49) throw new Error("Varint overflow");
-  }
-  throw new Error("Truncated varint");
-}
-
 function decodeUnixfsDirLinks(bytes: Uint8Array): Map<string, CID> | undefined {
-  let pos = 0;
-  let data: Uint8Array | undefined;
+  const node = dagPb.decode(bytes);
+  if (!node.Data) throw new Error("Missing UnixFS data");
+  const data = UnixFS.unmarshal(node.Data);
+  if (data.type === "hamt-sharded-directory")
+    throw new Error("HAMT-sharded UnixFS directories are not supported");
+  if (data.type !== "directory") return undefined;
   const links = new Map<string, CID>();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  while (pos < bytes.length) {
-    const [tag, nextPos] = readVarint(bytes, pos);
-    pos = nextPos;
-    const field = tag >> 3;
-    const wire = tag & 0x07;
-    if (wire === 2) {
-      const [len, start] = readVarint(bytes, pos);
-      const end = start + len;
-      if (end > bytes.length) return undefined;
-      const slice = bytes.subarray(start, end);
-      pos = end;
-      if (field === 1) {
-        data = slice;
-      } else if (field === 2) {
-        let lp = 0;
-        let hash: CID | undefined;
-        let name: string | undefined;
-        while (lp < slice.length) {
-          const [ltag, lnext] = readVarint(slice, lp);
-          lp = lnext;
-          const lf = ltag >> 3;
-          const lw = ltag & 0x07;
-          if (lw === 2) {
-            const [llen, lstart] = readVarint(slice, lp);
-            const lend = lstart + llen;
-            if (lend > slice.length) return undefined;
-            const lslice = slice.subarray(lstart, lend);
-            lp = lend;
-            if (lf === 1) hash = CID.decode(lslice).toV1();
-            else if (lf === 2) name = decoder.decode(lslice);
-          } else if (lw === 0) {
-            [, lp] = readVarint(slice, lp);
-          } else {
-            return undefined;
-          }
-        }
-        if (hash && name !== undefined) links.set(name, hash);
-      }
-    } else if (wire === 0) {
-      [, pos] = readVarint(bytes, pos);
-    } else {
-      return undefined;
-    }
+  for (const link of node.Links) {
+    if (!link.Name || link.Name.includes("/") || links.has(link.Name))
+      throw new Error("Invalid or duplicate UnixFS directory link");
+    links.set(link.Name, link.Hash.toV1());
   }
-  if (!data || data.length < 2) return undefined;
-  // UnixFS Data field 1 (tag 0x08) is Type; 1 === Directory.
-  let dp = 0;
-  let isDir = false;
-  while (dp < data.length) {
-    const [dtag, dnext] = readVarint(data, dp);
-    dp = dnext;
-    const df = dtag >> 3;
-    const dw = dtag & 0x07;
-    if (dw === 0) {
-      const [val, after] = readVarint(data, dp);
-      dp = after;
-      if (df === 1 && val === 1) isDir = true;
-    } else if (dw === 2) {
-      const [len, after] = readVarint(data, dp);
-      dp = after + len;
-    } else {
-      break;
-    }
-  }
-  return isDir ? links : undefined;
+  return links;
 }
 
-async function discoverV7Names(
+export async function listDirectory(
   context: ExplorerContext,
   rootCid: string,
-  skipRoot: ReadonlySet<string>,
+  path: string,
   signal: AbortSignal,
-): Promise<Record<string, string>> {
-  if (!context.readBlock) return {};
-  const names: Record<string, string> = {};
-  let visited = 0;
-  const maxNodes = 256;
-  const maxDepth = 12;
-  const readVerified = async (cid: CID): Promise<Uint8Array | undefined> => {
-    try {
-      const bytes = await context.readBlock!(cid.toString(), {
-        signal,
-        maxBytes: 65536,
-      });
-      if (bytes.byteLength > 65536) return undefined;
-      const digest = await sha256.digest(bytes);
-      if (!CID.createV1(cid.code, digest).equals(cid)) return undefined;
-      return bytes;
-    } catch {
-      return undefined;
-    }
-  };
-  const visit = async (
-    dirCid: CID,
-    currentPath: string,
-    depth: number,
-    insideBundle: boolean,
-  ): Promise<void> => {
-    if (depth > maxDepth || visited >= maxNodes) return;
-    visited++;
-    const bytes = await readVerified(dirCid);
-    if (!bytes) return;
+): Promise<Directory> {
+  directoryPath(path);
+  const readBlock = context.readBlock?.bind(context);
+  if (!readBlock)
+    throw new Error("File browsing requires host readBlock support");
+  let total = 0;
+  const cache = new Map<string, Map<string, CID> | undefined>();
+  const linksFor = async (cid: CID) => {
+    signal.throwIfAborted();
+    if (cid.code !== DAG_PB_CODE) return undefined;
+    const key = cid.toString();
+    if (cache.has(key)) return cache.get(key);
+    const bytes = await readBlock(key, { signal, maxBytes: 65536 });
+    total += bytes.byteLength;
+    if (bytes.byteLength > 65536 || total > 4 * 1024 * 1024)
+      throw new Error("Directory exceeds the block-read limit");
+    if (
+      cid.multihash.code !== sha256.code ||
+      !CID.createV1(cid.code, await sha256.digest(bytes)).equals(cid)
+    )
+      throw new Error("Directory block does not match its CID");
     const links = decodeUnixfsDirLinks(bytes);
-    if (!links) return;
-    const isRoot = currentPath === "";
-    const hasManifest = !isRoot && links.has(".bundle.yaml");
-    if (hasManifest) names[currentPath] = dirCid.toString();
-    const nextInside = insideBundle || hasManifest;
-    for (const [name, childCid] of [...links.entries()].sort(([a], [b]) =>
-      a < b ? -1 : a > b ? 1 : 0,
-    )) {
-      if (isRoot && skipRoot.has(name)) continue;
-      if (
-        hasManifest &&
-        (name === ".bundle.yaml" || name === ".bundle-type.yaml")
-      )
-        continue;
-      const childPath = currentPath ? `${currentPath}/${name}` : name;
-      if (childCid.code !== DAG_PB_CODE) {
-        if (!nextInside) names[childPath] = childCid.toString();
-        continue;
-      }
-      const childBytes = await readVerified(childCid);
-      if (!childBytes) continue;
-      if (decodeUnixfsDirLinks(childBytes))
-        await visit(childCid, childPath, depth + 1, nextInside);
-      else if (!nextInside) names[childPath] = childCid.toString();
-    }
+    cache.set(key, links);
+    return links;
   };
-  await visit(CID.parse(rootCid).toV1(), "", 0, false);
-  return names;
+  let cid = CID.parse(rootCid).toV1();
+  let links = await linksFor(cid);
+  for (const segment of path ? path.split("/") : []) {
+    const child = links?.get(segment);
+    if (!child) throw new Error("Directory does not exist in this State");
+    cid = child.toV1();
+    links = await linksFor(cid);
+  }
+  if (!links) throw new Error("Path is not a supported UnixFS directory");
+  if (links.size > 1000)
+    throw new Error("Directory exceeds the 1000-entry limit");
+  const entries = [];
+  for (const [name, child] of links) {
+    const childLinks = await linksFor(child);
+    entries.push({
+      name,
+      cid: child.toString(),
+      kind: childLinks
+        ? childLinks.has(".bundle.yaml")
+          ? "bundle"
+          : "directory"
+        : "file",
+    });
+  }
+  signal.throwIfAborted();
+  const result = parseDirectory({ path, cid: cid.toString(), entries });
+  if (Buffer.byteLength(JSON.stringify(result)) > 48 * 1024)
+    throw new Error("Directory exceeds the 48 KiB response limit");
+  return result;
 }
 export async function readText(
   stream: ReadableStream<Uint8Array>,
@@ -241,15 +171,11 @@ export async function loadSnapshot(
   );
   if (bundle.schemaCid === exactTypes[0]) {
     const rootState = parseSwarmRootState(entryJson);
-    const names = await discoverV7Names(
-      context,
-      bundle.cid,
-      new Set([".bundle.yaml", ".bundle-type.yaml", bundle.entry]),
-      signal,
-    );
+    const directory = await listDirectory(context, bundle.cid, "", signal);
     return {
       cid: bundle.cid,
-      state: { ...rootState, names },
+      state: { ...rootState, names: {} },
+      directory,
       canInspect: typeof context.inspectBundle === "function",
       canCheck:
         typeof context.readBlock === "function" && !!rootState.configUrl,
@@ -357,6 +283,17 @@ export function explorerMethods(
   let snapshot = initialSnapshot;
   let verifiedCurrent: string | undefined;
   let checking = false;
+  const knownTargets = new Map<string, string>();
+  function remember(directory: Directory | undefined) {
+    if (!directory) return;
+    for (const entry of directory.entries)
+      if (entry.kind === "bundle")
+        knownTargets.set(
+          directory.path ? `${directory.path}/${entry.name}` : entry.name,
+          entry.cid,
+        );
+  }
+  remember(snapshot.directory);
   const empty = {
     parse(value: unknown) {
       if (value !== null) throw new Error("Expected null");
@@ -364,13 +301,37 @@ export function explorerMethods(
     },
   };
   return {
+    list: defineWebAppMethod({
+      request: { parse: directoryPath },
+      response: { parse: parseDirectory },
+      async handle(path, { signal }) {
+        if (snapshot.state.v !== 7)
+          throw new Error("File browsing requires a v7 UnixFS State");
+        const root = snapshot.cid;
+        const directory = await listDirectory(
+          context,
+          root,
+          path,
+          AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+        );
+        signal.throwIfAborted();
+        if (snapshot.cid !== root)
+          throw new Error("State changed while opening the folder; try again");
+        remember(directory);
+        return directory;
+      },
+    }),
     inspect: defineWebAppMethod({
-      request: { parse: (value) => text(value, 256) },
+      request: { parse: (value) => text(value) },
       response: { parse: parseInspection },
       async handle(name, { signal }) {
-        if (!Object.hasOwn(snapshot.state.names, name))
-          throw new Error("Name does not exist in this State");
-        const target = snapshot.state.names[name]!;
+        const target =
+          snapshot.state.v === 7
+            ? knownTargets.get(name)
+            : Object.hasOwn(snapshot.state.names, name)
+              ? snapshot.state.names[name]
+              : undefined;
+        if (!target) throw new Error("Name does not exist in this State");
         const bundle = await context.inspectBundle(target, { signal });
         if (bundle.targetCid !== target)
           throw new Error("Host inspection did not preserve the Name target");
@@ -416,6 +377,8 @@ export function explorerMethods(
           );
         signal.throwIfAborted();
         snapshot = next;
+        knownTargets.clear();
+        remember(next.directory);
         return serialized;
       },
     }),

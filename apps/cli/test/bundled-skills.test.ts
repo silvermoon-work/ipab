@@ -150,6 +150,8 @@ describe("bundled IPAB Skill setup", { tags: ["mock"] }, () => {
       expect(port.install).not.toHaveBeenCalled();
     },
   );
+  // TODO(flaky): Windows full checks hit the 5s timeout and SQLite EBUSY on cleanup;
+  // isolated reruns pass. Investigate concurrency before changing this gate.
   it("updates managed bundled versions, but never overwrites local edits", async () => {
     await installBundledSkills({}, preview, port);
     source.cid = CID.createV1(

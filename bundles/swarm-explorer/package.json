@@ -19,6 +19,8 @@
     "@ipab/bundle": "workspace:*",
     "@ipab/web-app": "workspace:*",
     "@ipld/dag-cbor": "catalog:",
+    "@ipld/dag-pb": "catalog:",
+    "ipfs-unixfs": "catalog:",
     "multiformats": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:"

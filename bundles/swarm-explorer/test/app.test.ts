@@ -10,8 +10,8 @@ describe("actual Swarm Explorer CAR", { tags: ["release-e2e"] }, () => {
       expect(response.status).toBe(200);
       const html = await response.text();
       expect(html).toContain("Swarm Explorer");
-      expect(html).toContain("notes/field-notes");
-      expect(html).toContain(fixture.target);
+      expect(html).toContain("README.md");
+      expect(html).toContain("Files and folders");
       expect(html).toContain(fixture.state);
       expect(html).toContain("Origin unverified");
       expect(html).toContain("Not checked");

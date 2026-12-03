@@ -40,7 +40,12 @@ function actions() {
   };
 }
 async function mount(
-  options: { state?: Snapshot; actions?: Actions; hydrate?: boolean } = {},
+  options: {
+    state?: Snapshot;
+    actions?: Actions;
+    hydrate?: boolean;
+    ssrWithoutActions?: boolean;
+  } = {},
 ) {
   document.body.innerHTML = '<div id="explorer"></div>';
   const container = document.getElementById("explorer")!;
@@ -48,7 +53,14 @@ async function mount(
     initialSnapshot: options.state ?? snapshot,
     ...(options.actions ? { actions: options.actions } : {}),
   });
-  if (options.hydrate) container.innerHTML = renderToString(element);
+  if (options.hydrate)
+    container.innerHTML = renderToString(
+      options.ssrWithoutActions
+        ? createElement(Explorer, {
+            initialSnapshot: options.state ?? snapshot,
+          })
+        : element,
+    );
   const recover = vi.fn();
   await act(async () => {
     if (options.hydrate)
@@ -103,6 +115,258 @@ async function search(value: string) {
   });
 }
 describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
+  it("browses v7 folders with history, breadcrumbs, hidden files and file details", async () => {
+    const state: Snapshot = {
+      ...snapshot,
+      state: {
+        v: 7,
+        configUrl: snapshot.state.configUrl!,
+        templatePath: "templates",
+        registryPath: "apps",
+        skillPath: "skills",
+        names: {},
+      },
+      directory: {
+        path: "",
+        cid,
+        entries: [
+          { name: "readme.md", cid, kind: "file" },
+          { name: "docs", cid: other, kind: "directory" },
+          { name: ".bundle.yaml", cid, kind: "file" },
+        ],
+      },
+    };
+    const api = {
+      ...actions(),
+      list: vi.fn<NonNullable<Actions["list"]>>().mockImplementation((path) =>
+        Promise.resolve(
+          path === ""
+            ? state.directory!
+            : {
+                path,
+                cid: other,
+                entries: [{ name: "report", cid, kind: "bundle" }],
+              },
+        ),
+      ),
+    };
+    await mount({
+      state,
+      actions: api,
+      hydrate: true,
+      ssrWithoutActions: true,
+    });
+    expect(api.list).not.toHaveBeenCalled();
+    expect(document.querySelectorAll(".file-list li")).toHaveLength(2);
+    expect(document.querySelector(".file-name")!.textContent).toBe("docs");
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(".file-row")!.click();
+      await Promise.resolve();
+    });
+    expect(document.querySelector(".inspector")!.textContent).toContain(other);
+    expect(api.inspect).not.toHaveBeenCalled();
+    await click("Open docs");
+    expect(api.list).toHaveBeenLastCalledWith("docs", expect.any(AbortSignal));
+    expect(document.querySelector(".breadcrumbs")!.textContent).toContain(
+      "/docs",
+    );
+    expect(document.querySelector(".file-name")!.textContent).toBe("report");
+    await click("Back");
+    expect(document.querySelector(".file-name")!.textContent).toBe("docs");
+    await click("Forward");
+    await click("Up one level");
+    await act(async () => {
+      document
+        .querySelector<HTMLInputElement>(
+          '.folder-options input[type="checkbox"]',
+        )!
+        .click();
+      await Promise.resolve();
+    });
+    expect(document.querySelectorAll(".file-list li")).toHaveLength(3);
+    await act(async () => {
+      [...document.querySelectorAll<HTMLButtonElement>(".file-row")]
+        .find(
+          (row) => row.querySelector(".file-name")!.textContent === "readme.md",
+        )!
+        .click();
+      await Promise.resolve();
+    });
+    expect(document.querySelector(".inspector")!.textContent).toContain(
+      "readme.md",
+    );
+    expect(document.querySelector(".inspector")!.textContent).not.toContain(
+      "Inspect selected target",
+    );
+  });
+  it("keeps the v7 folder on read errors and ignores cancelled navigation", async () => {
+    const state: Snapshot = {
+      ...snapshot,
+      state: {
+        v: 7,
+        configUrl: snapshot.state.configUrl!,
+        templatePath: "templates",
+        registryPath: "apps",
+        skillPath: "skills",
+        names: {},
+      },
+      directory: {
+        path: "",
+        cid,
+        entries: [{ name: "docs", cid, kind: "directory" }],
+      },
+    };
+    const list = vi
+      .fn<NonNullable<Actions["list"]>>()
+      .mockRejectedValue(new Error("Missing block"));
+    await mount({ state, actions: { ...actions(), list } });
+    await click("Open docs");
+    expect(document.querySelector('[role="alert"]')!.textContent).toContain(
+      "Missing block",
+    );
+    expect(document.querySelector(".file-name")!.textContent).toBe("docs");
+    let complete!: (directory: NonNullable<Snapshot["directory"]>) => void;
+    list.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          complete = resolve;
+        }),
+    );
+    await click("Open docs");
+    await click("Cancel");
+    await act(async () => {
+      complete({ path: "docs", cid, entries: [] });
+      await Promise.resolve();
+    });
+    expect(document.querySelector(".file-name")!.textContent).toBe("docs");
+    expect(list.mock.calls.at(-1)![1].aborted).toBe(true);
+  });
+  it("supports keyboard and breadcrumb navigation, local filtering, sorting and Bundle inspection", async () => {
+    const state: Snapshot = {
+      ...snapshot,
+      state: {
+        v: 7,
+        configUrl: snapshot.state.configUrl!,
+        templatePath: "templates",
+        registryPath: "apps",
+        skillPath: "skills",
+        names: {},
+      },
+      directory: {
+        path: "",
+        cid,
+        entries: [
+          { name: "z-folder", cid, kind: "directory" },
+          { name: "a-bundle", cid, kind: "bundle" },
+          { name: "readme.md", cid, kind: "file" },
+        ],
+      },
+    };
+    const list = vi
+      .fn<NonNullable<Actions["list"]>>()
+      .mockImplementation((path) =>
+        Promise.resolve(
+          path === ""
+            ? state.directory!
+            : {
+                path,
+                cid,
+                entries:
+                  path === "templates"
+                    ? [{ name: ".hidden", cid, kind: "file" }]
+                    : path.endsWith("empty")
+                      ? []
+                      : [{ name: "empty", cid, kind: "directory" }],
+              },
+        ),
+      );
+    const api = { ...actions(), list };
+    await mount({ state, actions: api });
+    const row = () => document.querySelector<HTMLButtonElement>(".file-row")!;
+    await act(async () => {
+      row().click();
+      await Promise.resolve();
+    });
+    await click("Inspect selected target");
+    expect(api.inspect).toHaveBeenLastCalledWith(
+      "a-bundle",
+      expect.any(AbortSignal),
+    );
+    await act(async () => {
+      row().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      );
+      await Promise.resolve();
+    });
+    expect(list).toHaveBeenLastCalledWith("a-bundle", expect.any(AbortSignal));
+    await act(async () => {
+      row().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(document.querySelector(".empty")!.textContent).toBe(
+      "This folder is empty.",
+    );
+    await click("a-bundle");
+    expect(document.querySelector(".breadcrumbs")!.textContent).not.toContain(
+      "/empty",
+    );
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>(".breadcrumbs > button")!
+        .click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      const input = document.querySelector<HTMLInputElement>(
+        '[aria-label="Search this folder"]',
+      )!;
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!.call(input, "README");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(document.querySelectorAll(".file-list li")).toHaveLength(1);
+    await act(async () => {
+      row().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      row().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      );
+      row().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+      );
+      await Promise.resolve();
+    });
+    expect(list).toHaveBeenLastCalledWith("", expect.any(AbortSignal));
+    await click("Templates");
+    expect(document.querySelector(".empty")!.textContent).toContain(
+      "Only hidden files",
+    );
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>(".folder-sidebar button")!
+        .click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      const select = document.querySelector("select")!;
+      select.value = "kind";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(row().textContent).toContain("a-bundle");
+    list.mockResolvedValueOnce({ path: "wrong", cid, entries: [] });
+    await click("Skills");
+    expect(document.querySelector('[role="alert"]')!.textContent).toContain(
+      "different directory",
+    );
+    list.mockRejectedValueOnce("offline");
+    await click("Skills");
+    expect(document.querySelector('[role="alert"]')!.textContent).toContain(
+      "Could not open folder",
+    );
+  });
   it("hydrates a real names browser and only groups flat Names on exact prefix boundaries", async () => {
     const api = actions();
     await mount({ actions: api, hydrate: true });

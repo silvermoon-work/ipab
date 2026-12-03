@@ -69,6 +69,13 @@ describe("browser host bridge", { tags: ["mock"] }, () => {
     expect(request).toHaveBeenLastCalledWith("check", null, { signal });
     request.mockResolvedValueOnce(JSON.stringify({ ...snapshot, cid: other }));
     expect((await actions.view(other, signal)).cid).toBe(other);
+    request.mockResolvedValueOnce({ path: "notes", cid, entries: [] });
+    expect(await actions.list!("notes", signal)).toEqual({
+      path: "notes",
+      cid,
+      entries: [],
+    });
+    expect(request).toHaveBeenLastCalledWith("list", "notes", { signal });
     window.dispatchEvent(new Event("pagehide"));
     expect(unmount).toHaveBeenCalledExactlyOnceWith();
     expect(close).toHaveBeenCalledExactlyOnceWith();

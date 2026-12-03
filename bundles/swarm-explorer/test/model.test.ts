@@ -4,12 +4,70 @@ import {
   parseCurrent,
   parseInspection,
   parseSnapshot,
+  parseDirectory,
+  directoryPath,
   record,
   text,
 } from "../src/shared/model.js";
 import { cid, snapshot } from "./data.js";
 
 describe("flat Name presentation", { tags: ["unit"] }, () => {
+  it("validates directory listings and rejects unsafe paths, duplicates and over-budget responses", () => {
+    const listing = {
+      path: "docs",
+      cid,
+      entries: [{ name: "notes.md", cid, kind: "file" }],
+    };
+    expect(parseDirectory(listing)).toEqual(listing);
+    for (const path of [
+      "../docs",
+      "/docs",
+      "docs//note",
+      "docs\\note",
+      "docs/\u0000",
+    ]) {
+      expect(() => directoryPath(path)).toThrow("safe relative");
+    }
+    expect(() => directoryPath(Array<string>(65).fill("a").join("/"))).toThrow(
+      "64 levels",
+    );
+    for (const entries of [
+      null,
+      Array<unknown>(1001).fill({}),
+      [listing.entries[0], listing.entries[0]],
+      [{ name: "", cid, kind: "file" }],
+      [{ name: "docs/notes", cid, kind: "file" }],
+      [{ name: "notes", cid, kind: "other" }],
+      [
+        {
+          name: "notes",
+          cid: "QmYwAPJzv5CZsnAzt8auVZRnGiV1gJQZmDNo9LmNuG4nGk",
+          kind: "file",
+        },
+      ],
+    ]) {
+      expect(() => parseDirectory({ ...listing, entries })).toThrow();
+    }
+    const v7 = {
+      ...snapshot,
+      state: {
+        v: 7,
+        configUrl: snapshot.state.configUrl,
+        templatePath: "templates",
+        registryPath: "apps",
+        skillPath: "skills",
+        names: { docs: cid },
+      },
+      directory: listing,
+    };
+    expect(parseSnapshot(v7).directory).toEqual(listing);
+    expect(() =>
+      parseSnapshot({ ...v7, state: { ...v7.state, names: { docs: 42 } } }),
+    ).toThrow();
+    expect(parseCurrent({ stateCid: cid, owner: "owner" })).not.toHaveProperty(
+      "publicationCid",
+    );
+  });
   it("matches complete boundaries and deterministic longest-prefix overlaps", () => {
     const state = { ...snapshot.state, skillPath: "ipab/template/skills" };
     expect(categoryFor("ipab", state)).toBe("Content");

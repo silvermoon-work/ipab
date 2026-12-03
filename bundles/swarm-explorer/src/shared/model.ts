@@ -13,8 +13,66 @@ export type State =
 export interface Snapshot {
   cid: string;
   state: State;
+  directory?: Directory;
   canInspect: boolean;
   canCheck: boolean;
+}
+export type FileEntry = {
+  name: string;
+  cid: string;
+  kind: "directory" | "bundle" | "file";
+};
+export type Directory = {
+  path: string;
+  cid: string;
+  entries: FileEntry[];
+};
+export function directoryPath(value: unknown): string {
+  const path = text(value);
+  if (
+    path &&
+    (path.includes("\\") ||
+      [...path].some(
+        (char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127,
+      ) ||
+      path.split("/").some((part) => !part || part === "." || part === ".."))
+  )
+    throw new Error("Expected a safe relative UnixFS path");
+  if (path.split("/").length > 64)
+    throw new Error("Directory path exceeds 64 levels");
+  return path;
+}
+export function parseDirectory(value: unknown): Directory {
+  const data = record(value);
+  if (!Array.isArray(data.entries) || data.entries.length > 1000)
+    throw new Error("Directory exceeds the 1000-entry limit");
+  const seen = new Set<string>();
+  const entries = data.entries.map((value: unknown): FileEntry => {
+    const entry = record(value);
+    const name = directoryPath(entry.name);
+    if (!name || name.includes("/") || seen.has(name))
+      throw new Error("Invalid or duplicate directory entry");
+    seen.add(name);
+    const kind = text(entry.kind);
+    if (kind !== "directory" && kind !== "bundle" && kind !== "file")
+      throw new Error("Invalid directory entry kind");
+    return {
+      name,
+      cid: canonicalCid(entry.cid),
+      kind,
+    };
+  });
+  return {
+    path: directoryPath(data.path),
+    cid: canonicalCid(data.cid),
+    entries,
+  };
+}
+function canonicalCid(value: unknown): string {
+  const cid = text(value, 256);
+  if (CID.parse(cid).toV1().toString() !== cid)
+    throw new Error("Expected an exact canonical CID");
+  return cid;
 }
 export const categories = [
   "All",
@@ -84,6 +142,9 @@ export function parseSnapshot(value: unknown): Snapshot {
     state: parseExplorerState(data.state),
     canInspect: data.canInspect,
     canCheck: data.canCheck,
+    ...(data.directory !== undefined
+      ? { directory: parseDirectory(data.directory) }
+      : {}),
   };
 }
 export type Inspection = {
@@ -121,6 +182,7 @@ export function parseCurrent(value: unknown): Current {
   };
 }
 export interface Actions {
+  list?: (path: string, signal: AbortSignal) => Promise<Directory>;
   inspect: (name: string, signal: AbortSignal) => Promise<Inspection>;
   check: (signal: AbortSignal) => Promise<Current>;
   view: (cid: string, signal: AbortSignal) => Promise<Snapshot>;

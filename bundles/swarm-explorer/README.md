@@ -1,12 +1,18 @@
 # Swarm Explorer
 
-Read-only Web App for an exact Swarm State Bundle CID. Browse and search flat
-Names, inspect a selected target or Artifact payload, and explicitly check the
-State observed through its Config URL. Opening a snapshot never contacts that
-URL. No publication, registration, target execution or Swarm changes occur.
+Read-only file explorer for an exact v7 UnixFS Swarm State Bundle CID. Browse
+folders, nested Bundle contents and files using breadcrumbs, back/forward/up,
+folder shortcuts, folder-local search, sorting and a hidden-files toggle. Select
+an item to copy its path and CID; explicitly inspect a Bundle folder's metadata.
+The details panel never executes files. You can explicitly check the State
+observed through its Config URL. Opening a snapshot never contacts that URL. No
+publication, registration, target execution or Swarm changes occur.
 
-Supports exact v6 and both v5 State types. Older v5 snapshots remain browsable
-without guessing an origin or upgrading their configuration.
+The file-explorer interface targets the latest v7 tree only. Exact v6 and both
+v5 State types retain the earlier flat Names interface without migration.
+Folders load on demand, not through a recursive scan. Read failures are reported
+without changing the displayed folder. Bundle folders are identified by their
+manifest link; this is not a substitute for explicit Bundle validation.
 
 ## Build
 
@@ -38,16 +44,20 @@ a CLI supporting root references and those associations installed, use
 explicit Swarm. The empty Name resolves to its exact root State, not the
 publication, and cannot be overwritten by publishing a Name.
 
-Current-State checks require a v6 Config URL and host `readBlock` support.
-Verify the full URL, consent, then select **Check current State**. A different
-CID does not establish version order. The service's Owner remains externally
-unverified. **View current State** loads the exact last checked CID, not a live
-subscription. **Cancel request** aborts in-flight work without replacing the
-displayed State.
+File browsing and current-State checks require host `readBlock` support.
+Current-State checks use the snapshot's Config URL. Verify the full URL,
+consent, then select **Check current State**. A different CID does not establish
+version order. The service's Owner remains externally unverified. **View current
+State** loads the exact last checked CID, not a live subscription. **Cancel
+request** aborts in-flight work without replacing the displayed State.
 
-State entry reads are limited to 4 MiB, publication blocks to 64 KiB, and checks
-to 20 seconds. Navigation above 48 KiB fails explicitly; open the reported exact
-CID with the CLI instead.
+State entry reads are limited to 4 MiB, publication blocks to 64 KiB, and
+folder/current-State requests to 20 seconds. A directory request is limited to
+64 path levels, 1,000 immediate entries, 64 KiB per block, 4 MiB of block reads
+and a 48 KiB response. Only ordinary UnixFS directories are supported, not
+HAMT-sharded directories. Limits and unavailable blocks fail explicitly rather
+than showing a partial listing. Snapshot navigation above 48 KiB also fails
+explicitly; open its CID with the CLI.
 
 ## Validate and preview
 

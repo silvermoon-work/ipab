@@ -65,7 +65,8 @@ export async function getBundle(
             "Download destination must not cross a symlink or file.",
           );
       } catch (cause) {
-        if (!nodeError(cause, "ENOENT")) throw cause;
+        if (!nodeError(cause, "ENOENT") && !nodeError(cause, "ENOTDIR"))
+          throw cause;
       }
       if (dirname(current) === current) break;
     }

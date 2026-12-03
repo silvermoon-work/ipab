@@ -14,7 +14,10 @@ pnpm check
 
 ### 推送前检查
 
-每次 clone 后显式安装本地 Git hook：
+本地执行 `pnpm install` 时，根 `prepare` 生命周期自动安装 Git hook，
+无需额外启用步骤。设置了非空 `CI` 环境变量时会明确跳过安装，
+不修改 CI 的 Git hooks。使用 `--ignore-scripts` 安装依赖时不会自动启用。
+已有 clone 可执行以下命令立即启用或修复安装：
 
 ```sh
 pnpm install-hooks

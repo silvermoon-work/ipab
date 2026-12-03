@@ -27,6 +27,18 @@ window.addEventListener("message", async event => {
     port.onmessage=async ({data}) => {
       try {
         if(data && data.type==="close") { disconnect(); return; }
+        if(data && data.type==="download") {
+          if(typeof data.path==="string" && data.path.startsWith("/resources/") && data.path.length>11 && data.path.length<=2048 && !Array.from(data.path).some(c=>{const k=c.charCodeAt(0);return k<32||k===127||k===92;})) {
+            const a=document.createElement("a");
+            a.href=data.path;
+            a.download="";
+            a.style.display="none";
+            document.body.append(a);
+            a.click();
+            a.remove();
+          }
+          return;
+        }
         const result=await post(data && data.type==="cancel"?"/cancel":"/call",{...data,session});
         if(result.type) port.postMessage(result);
       } catch { disconnect(); }

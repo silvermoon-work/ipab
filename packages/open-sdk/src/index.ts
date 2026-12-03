@@ -24,6 +24,7 @@ export interface OpenAppOptions {
     RunWebAppOptions,
     | "frontendRoot"
     | "handlers"
+    | "readResource"
     | "renderFrontend"
     | "openBrowser"
     | "disconnectGraceMs"

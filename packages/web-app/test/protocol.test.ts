@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { defineWebAppMethod } from "../src/index.js";
-import { json, name, object } from "../src/protocol.js";
+import {
+  defineWebAppMethod,
+  MAX_METHOD_RESPONSE_BYTES,
+  MAX_METHOD_RESPONSE_NODES,
+  PayloadLimitError,
+} from "../src/index.js";
+import {
+  json,
+  name,
+  object,
+  safeResourceDownloadPath,
+} from "../src/protocol.js";
 
 describe("bounded JSON", { tags: ["unit"] }, () => {
   it("accepts plain finite JSON and rejects unsafe values", () => {
@@ -64,5 +74,65 @@ describe("bounded JSON", { tags: ["unit"] }, () => {
       handle: () => 1 as unknown as string,
     });
     await expect(bad.invoke("x", tools)).rejects.toThrow("Expected string");
+  });
+
+  it("supports custom response limits, PayloadLimitError kinds, and safe download paths", () => {
+    const big = "a".repeat(128 * 1024);
+    expect(() => json(big)).toThrow(PayloadLimitError);
+    expect(json(big, { maxBytes: 256 * 1024 })).toBe(big);
+
+    const manyNodes = Array.from({ length: 5000 }, () => 1);
+    expect(() => json(manyNodes)).toThrow(PayloadLimitError);
+    expect(
+      json(manyNodes, { maxBytes: 256 * 1024, maxNodes: 8192 }),
+    ).toHaveLength(5000);
+
+    const passthrough = (value: unknown): string => String(value);
+    expect(() =>
+      defineWebAppMethod({
+        request: { parse: passthrough },
+        response: { parse: passthrough },
+        maxResponseBytes: 0,
+        handle: (input) => input,
+      }),
+    ).toThrow(/maxResponseBytes/);
+    expect(() =>
+      defineWebAppMethod({
+        request: { parse: passthrough },
+        response: { parse: passthrough },
+        maxResponseBytes: MAX_METHOD_RESPONSE_BYTES + 1,
+        handle: (input) => input,
+      }),
+    ).toThrow(/maxResponseBytes/);
+    expect(() =>
+      defineWebAppMethod({
+        request: { parse: passthrough },
+        response: { parse: passthrough },
+        maxResponseNodes: MAX_METHOD_RESPONSE_NODES + 1,
+        handle: (input) => input,
+      }),
+    ).toThrow(/maxResponseNodes/);
+
+    expect(safeResourceDownloadPath("/resources/export.html")).toBe(
+      "/resources/export.html",
+    );
+    expect(
+      safeResourceDownloadPath(
+        "/resources/bundle/assets/my%20diagram.svg?rev=2",
+      ),
+    ).toBe("/resources/bundle/assets/my%20diagram.svg?rev=2");
+    for (const invalid of [
+      "/frame/index.html",
+      "https://evil.example/resources/a.html",
+      "/resources/",
+      "/resources/../secret",
+      "/resources/a\\b",
+      "/resources/a\nb",
+      "/resources/%E0%A4%A",
+    ]) {
+      expect(() => safeResourceDownloadPath(invalid)).toThrow(
+        "Invalid resource download path",
+      );
+    }
   });
 });

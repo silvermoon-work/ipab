@@ -1,2 +1,4 @@
 {"at":"2026-12-03T12:08:48.034Z","eventSchemaCid":"bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4","idea":"202612031208b041","language":"zh-CN","type":"created"}
 {"alias":"bundle-type-skill-association","at":"2026-12-03T12:09:02.000Z","type":"setAlias"}
+{"at":"2026-12-03T12:15:04.000Z","object":"requirements","revision":"73aa336839df365a8d7d8236f93d3ba42f0482a8","type":"submit","upstream":null}
+{"at":"2026-12-03T12:15:05.000Z","authority":"user","object":"requirements","revision":"73aa336839df365a8d7d8236f93d3ba42f0482a8","type":"accept","upstream":null}

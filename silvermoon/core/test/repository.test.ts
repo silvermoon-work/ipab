@@ -14,6 +14,8 @@ import {
   checkRepository,
   checkSilvermoonFolder,
   PRE_COMMIT_PREFIX,
+  selectIdea,
+  snapshotDigest,
   STAGE_IDS,
   type BranchOutput,
   type RepositoryOutput,
@@ -719,7 +721,21 @@ describe(
           process.platform === "win32" ? "\r\n" : "\n",
         ),
       );
-      if (process.platform !== "win32") await chmod(hookFile, 0o755);
+      if (process.platform !== "win32") {
+        await chmod(hookFile, 0o644);
+        expect(
+          (
+            await checkPreCommit(
+              input,
+              makeContext("pre-commit", {
+                repository: curRepoOut,
+                "silvermoon-folder": folderOut,
+              }),
+            )
+          ).pass,
+        ).toBe(false);
+        await chmod(hookFile, 0o755);
+      }
       expect(
         (
           await checkPreCommit(
@@ -731,6 +747,29 @@ describe(
           )
         ).pass,
       ).toBe(true);
+
+      // Exercise readProject (HEAD, staged, ids), readIdeaProject (id & alias), selectIdea, and snapshotDigest
+      const headProj = await readProject(fixture.repoRoot, "HEAD");
+      expect(headProj.ideas.has(fixture.ideaId)).toBe(true);
+      const stagedProj = await readProject(
+        fixture.repoRoot,
+        "staged",
+        undefined,
+        new Set([fixture.ideaId]),
+      );
+      expect(stagedProj.ideas.has(fixture.ideaId)).toBe(true);
+      expect(snapshotDigest({ ...headProj, modes: undefined })).toMatch(
+        /^sha256:/,
+      );
+      const byId = await readIdeaProject(
+        fixture.repoRoot,
+        fixture.ideaId,
+        "HEAD",
+      );
+      expect(selectIdea(byId, fixture.ideaId).bootstrap.id).toBe(
+        fixture.ideaId,
+      );
+      expect(() => selectIdea(byId, "no-such-idea")).toThrow(/No matching/);
 
       // Empty repoRoot, missing repoRoot, and aborted signal paths in prerequisites
       expect(

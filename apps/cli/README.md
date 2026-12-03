@@ -6,7 +6,7 @@ sandbox**: only execute Apps you trust.
 `0.1.0-rc.11` is a release candidate, not yet published. It adds the built-in
 single-machine `local` Swarm (default when `swarm.default` is unset; requires no
 Variable service, Kubo, daemon or HOME identity; lazily seeded with bundled
-templates and `ipab/skills/ipab`; see
+templates and `ipab/skills/global/ipab`; see
 [local Swarm design](../../docs/local-swarm.md)), local Bundle directory
 snapshot opening, and Template Viewer / solo self-Pivot improvements.
 Node >=22.20.0 is unchanged.
@@ -92,9 +92,9 @@ ipab --help
 Node.js 22.20.0 or newer is required for all commands. Shipped template CARs are
 creation seeds; the Skill CAR also supports doctor bootstrap: new Swarms include
 typed root State configuration, all four templates and ordinary
-`ipab/skills/ipab` in their first HEAD. Runtime `builtin:skill.ipab` is removed;
-cached exact CIDs remain usable offline. Upgrades never overwrite existing
-Swarms.
+`ipab/skills/global/ipab` in their first HEAD. Runtime `builtin:skill.ipab` is
+removed; cached exact CIDs remain usable offline. Upgrades never overwrite
+existing Swarms.
 
 Actual Swarm network activation starts a background IPAB daemon on demand, one
 per state directory, and waits for authenticated loopback readiness. Concurrent
@@ -116,13 +116,18 @@ never overlap within a Swarm. Local edits, unmanaged content and cross-source
 collisions remain protected; failures are logged and retried next interval.
 Removed Skill sources are not automatically uninstalled.
 
-`ipab skills list` discovers the selected Swarm's exact typed Skills via root
-skillPath (legacy v2/v3/v4 use Meta.skillPath) and reports shared Names, payload
-CIDs and installation status. `ipab skills sync [NAMES...]` uses the pinned
+`ipab skills list` discovers the selected Swarm's Global Skills
+(`<skillPath>/global/*`) and Type Skills (`<skillPath>/types/<schemaCid>`) via
+root skillPath (legacy v2/v3/v4 use Meta.skillPath) and reports shared Names,
+payload CIDs and installation status. `ipab skills show SCHEMA_OR_CONTENT`
+resolves the Skill associated with a schema CID, content Bundle CID, Swarm URI,
+or local `.car`/Bundle directory. `ipab skills set` and `ipab skills remove`
+atomically manage `--global` and `--type` associations in a single HEAD CAS.
+`ipab skills sync [NAMES...]` scans `<skillPath>/global/*` only using the pinned
 official `npx skills@1.9.1` installer; NAMES accept install identities
-(`ipab code-review`) or full shared Names (`ipab/skills/ipab`), resolved against
-the same verified snapshot. The installer runs globally with `--copy`; repeat
-`--agent AGENT`, or default to `universal` (`~/.agents/skills`). Doctor
+(`ipab code-review`) or full shared Names (`ipab/skills/global/ipab`), resolved
+against the same verified snapshot. The installer runs globally with `--copy`;
+repeat `--agent AGENT`, or default to `universal` (`~/.agents/skills`). Doctor
 bootstrap separately targets detected global Agents and never enables overrides.
 Skills operations require Node >=22.20.0. There is one selected Swarm per
 invocation and no `--all`. `--dry-run` previews source, installer version,

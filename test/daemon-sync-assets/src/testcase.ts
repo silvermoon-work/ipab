@@ -188,7 +188,7 @@ export const testcase: TestCase = {
         `app_cid=$(printf '%s' "$app_json" | node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).cid') &&`,
         "ipab --json publish ipab/templates/sync-proof /home/lab/template.car --snapshot &&",
         "ipab --json publish apps/sync-proof /home/lab/app.car --snapshot &&",
-        `ipab --json publish ipab/skills/${skillName} /home/lab/skill.car --snapshot &&`,
+        `ipab --json publish ipab/skills/global/${skillName} /home/lab/skill.car --snapshot &&`,
         `ipab --json register set "$schema_cid" "$app_cid" &&`,
         "ipab --json swarm status --refresh",
       ].join("\n"),

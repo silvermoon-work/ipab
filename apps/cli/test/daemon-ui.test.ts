@@ -202,6 +202,14 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
     );
     expect(html.headers["access-control-allow-origin"]).toBeUndefined();
     expect(html.body).toContain("IPAB Daemon");
+    expect(html.body).toContain(
+      'renderSyncPill("Type Skills", s.sync.typeSkills)',
+    );
+    expect(emptySyncState().typeSkills).toEqual({
+      status: "skipped",
+      count: 0,
+      error: null,
+    });
 
     const headHtml = await rawRequest({
       port,

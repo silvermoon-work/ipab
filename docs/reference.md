@@ -213,7 +213,7 @@ Swarm 内的普通 Skill／模板通过共享 Name 导出；准确 CID 已在本
 不再提供运行时 builtin Skill／模板来源：
 
 ```sh
-ipab get ipab://work/ipab/skills/ipab
+ipab get ipab://work/ipab/skills/global/ipab
 ipab get ipab://work/ipab/templates/node --output node-template
 ```
 
@@ -388,7 +388,7 @@ ipab pin list
 ipab pin show ipab://work/apps/reader
 ipab unpin ipab://work/apps/reader
 ipab unpin APP_CID
-ipab pin show ipab://work/ipab/skills/ipab
+ipab pin show ipab://work/ipab/skills/global/ipab
 ```
 
 `pin REF` 获取、校验完整 Bundle 并建立本机持久保留，不执行 App。
@@ -1064,19 +1064,31 @@ ipab --json bundle inspect .\my-note\dist\bundle.car
 `doctor --fix` 经授权后调用固定官方安装器全局安装／更新，不需要 Swarm。
 来源在同一受保护 ledger 中标为 `bundled:ipab`；不覆盖自定义内容、本地编辑或
 Swarm 来源的安装，也不静默转换归属。未检测到 Agent 时明确报告未检查。
-创建新 Swarm 时也读取 CAR，将普通 `ipab/skills/ipab`
+创建新 Swarm 时也读取 CAR，将普通 `ipab/skills/global/ipab`
 与根 State Bundle 配置、四模板放入首个 HEAD（五个普通 Names，没有 bootstrap Meta
 Name）；不读取仓库 Skill 目录，不自动修改已有 Swarm。
 
-通过 `skills list` 发现所选 Swarm 的共享 Name、准确 payload CID、frontmatter
-安装名和本机状态；全局 `--json` 返回结构化信息。
-`skills sync [NAMES...]` 无 Name 同步所有发现的 Skills；指定 `ipab code-review`
-等 frontmatter 安装名或完整共享 Name（`ipab/skills/ipab`）时，从同一已验证
-快照选择子集；重复身份错误，缺失选择器按普通名称缓存规则刷新一次。
-重复 `--agent AGENT` 选择目标；省略时仅安装到 universal（`~/.agents/skills`），
-不自动按检测结果扩展。doctor 的随包引导安装则显式选择检测到的全局 Agents，
-不启用覆盖。一次只操作 `--swarm` 或保存默认值选出的一个 Swarm，
-无默认时错误，无 `--all`。`--refresh`／`--no-refresh` 沿用名称缓存规则。
+Swarm 在 `skillPath`（默认 `ipab/skills`）下分为
+`<skillPath>/global/<skill-name>`
+与 `<skillPath>/types/<schemaCid>` 两个扁平子目录：
+
+- `skills list` 同时展示 Global Skills（共享 Name、准确 payload CID、frontmatter
+  安装名和本机状态）与 Type Skills（`TYPE CID` → `SKILL NAME` / `SKILL CID`）；
+  全局 `--json` 返回结构化信息（含 `typeSkills` 与 `description`）。
+- `skills show SCHEMA_OR_CONTENT` 按类型 CID、内容 Bundle CID、Swarm URI 或本地
+  `.car`/目录查询关联的 Type Skill；未关联退出码 `1`（`SKILL_NOT_FOUND`）。
+- `skills set SKILL [--global] [--type SCHEMA]... [--replace]` 与
+  `skills remove [--global NAME] [--type SCHEMA]...` 在单次 HEAD
+  CAS 中原子写入/移除
+  全局与类型 Skill 关联（不触发 `skills@1.9.1` 门禁）。
+- `skills sync [NAMES...]` 仅扫描 `<skillPath>/global/*`：无 Name 同步所有发现的
+  Global Skills；指定 `ipab code-review` 等 frontmatter 安装名或完整共享 Name
+  （`ipab/skills/global/ipab`）时，从同一已验证快照选择子集；重复身份错误，缺失选择器按普通名称缓存规则刷新一次。
+  重复 `--agent AGENT`
+  选择目标；省略时仅安装到 universal（`~/.agents/skills`），
+  不自动按检测结果扩展。doctor 的随包引导安装则显式选择检测到的全局 Agents，
+  不启用覆盖。一次只操作 `--swarm` 或保存默认值选出的一个 Swarm，
+  无默认时错误，无 `--all`。`--refresh`／`--no-refresh` 沿用名称缓存规则。
 
 ```sh
 ipab --swarm work skills list

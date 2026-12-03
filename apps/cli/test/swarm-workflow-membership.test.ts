@@ -228,7 +228,7 @@ describe(
       const header = await sharedSwarmStatus(owner, url);
       expect(header.config.name).toBe("Organization");
       expect(Object.keys(await snapshotNames(header)).sort()).toEqual([
-        "ipab/skills/ipab",
+        "ipab/skills/global/ipab",
         "ipab/templates/bundle-viewer",
         "ipab/templates/check",
         "ipab/templates/node",

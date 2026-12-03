@@ -215,7 +215,7 @@ skillPath；显式识别旧／新两个准确类型，旧 v5 的模板／Registr
 明确要求新建已播种 Swarm 并显式重发审查后的 Names；没有根配置迁移命令，
 发布用户 Name ipab 不改变根配置。仅旧 v2/v3/v4 的 standalone Meta 可显式
 publish 新三字段准确 Meta --expect 准确旧 target CID；旧双字段类型继续可读。
-新 Swarm 首个 HEAD 同时播种普通 ipab/skills/ipab，完整 retain/provide 后成功；
+新 Swarm 首个 HEAD 同时播种普通 ipab/skills/global/ipab，完整 retain/provide 后成功；
 creation journal 固定准确 CAR/root，恢复不读取新 CLI seed。
 包内 Skill 是 seed-only，移除 builtin:skill.ipab 的运行时 pin/source/export。
 skills list/sync 单域选择（--swarm > 保存默认值，无 --all），同验证快照发现

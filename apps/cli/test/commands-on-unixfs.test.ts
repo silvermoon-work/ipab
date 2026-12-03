@@ -1657,12 +1657,12 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
 
       const { rootCid: cachedRoot, snapshot: cachedSnap } =
         await createV7RootSnapshot(env.store, undefined, [
-          { path: "ipab/skills/skill-a", cid: artA },
+          { path: "ipab/skills/global/skill-a", cid: artA },
         ]);
       const { rootCid: freshRoot, snapshot: freshSnap } =
         await createV7RootSnapshot(env.store, undefined, [
-          { path: "ipab/skills/skill-a", cid: artA },
-          { path: "ipab/skills/skill-b", cid: artB },
+          { path: "ipab/skills/global/skill-a", cid: artA },
+          { path: "ipab/skills/global/skill-b", cid: artB },
         ]);
 
       vi.spyOn(swarmFsTransport, "localHeader").mockImplementation(() =>
@@ -1696,7 +1696,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           owner,
         ),
       ).rejects.toThrow(
-        "Skill identities or shared Names not found under ipab/skills: skill-c.",
+        "Skill identities or shared Names not found under ipab/skills/global: skill-c.",
       );
       expect(refreshSpy).toHaveBeenCalledTimes(1);
 
@@ -1751,7 +1751,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         v: 2,
         names: {
           ipab: CID.parse(fullMetaCid),
-          "ipab/skills/nested/skill": CID.parse(artA),
+          "ipab/skills/global/nested/skill": CID.parse(artA),
         },
       };
       refreshSpy.mockResolvedValueOnce(
@@ -1760,7 +1760,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       await expect(
         swarmSkills(env.context, REMOTE_SWARM_URL, [], owner),
       ).rejects.toThrow(
-        'Skill Name "ipab/skills/nested/skill" must be flat under ipab/skills.',
+        'Skill Name "ipab/skills/global/nested/skill" must be flat under ipab/skills/global.',
       );
 
       // 3c. Non-skill schema rejected
@@ -1769,7 +1769,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       });
       const { rootCid: badSchemaRoot, snapshot: badSchemaSnap } =
         await createV7RootSnapshot(env.store, undefined, [
-          { path: "ipab/skills/bad", cid: notSkill },
+          { path: "ipab/skills/global/bad", cid: notSkill },
         ]);
       refreshSpy.mockResolvedValueOnce(
         makeFakeHeader(badSchemaSnap, badSchemaRoot, "network"),
@@ -1777,7 +1777,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       await expect(
         swarmSkills(env.context, REMOTE_SWARM_URL, [], owner),
       ).rejects.toThrow(
-        'Name "ipab/skills/bad" is not an exact Skill type Bundle.',
+        'Name "ipab/skills/global/bad" is not an exact Skill type Bundle.',
       );
 
       // 3d. Skill Bundle with non-SKILL.md entry rejected by skillIdentity
@@ -1798,7 +1798,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       ]);
       const { rootCid: badFmRoot, snapshot: badFmSnap } =
         await createV7RootSnapshot(env.store, undefined, [
-          { path: "ipab/skills/bad-fm", cid: badEntrySkill },
+          { path: "ipab/skills/global/bad-fm", cid: badEntrySkill },
         ]);
       refreshSpy.mockResolvedValueOnce(
         makeFakeHeader(badFmSnap, badFmRoot, "network"),
@@ -1812,8 +1812,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       // 3e. Duplicate skill identity in same Swarm rejected
       const { rootCid: dupRoot, snapshot: dupSnap } =
         await createV7RootSnapshot(env.store, undefined, [
-          { path: "ipab/skills/one", cid: artA },
-          { path: "ipab/skills/two", cid: artA },
+          { path: "ipab/skills/global/one", cid: artA },
+          { path: "ipab/skills/global/two", cid: artA },
         ]);
       refreshSpy.mockResolvedValueOnce(
         makeFakeHeader(dupSnap, dupRoot, "network"),
@@ -1843,8 +1843,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         env.store,
         undefined,
         [
-          { path: "ipab/skills/a", cid: artA },
-          { path: "ipab/skills/b", cid: artB },
+          { path: "ipab/skills/global/a", cid: artA },
+          { path: "ipab/skills/global/b", cid: artB },
         ],
       );
       vi.spyOn(swarmFsTransport, "localHeader").mockResolvedValue(undefined);
@@ -1888,8 +1888,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         v: 2,
         names: {
           ipab: CID.parse(metaCid),
-          "ipab/skills/a": CID.parse(artA),
-          "ipab/skills/b": CID.parse(artB),
+          "ipab/skills/global/a": CID.parse(artA),
+          "ipab/skills/global/b": CID.parse(artB),
         },
       };
       headerSpy.mockResolvedValueOnce(

@@ -392,7 +392,7 @@ Owner 用 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes` 移除成员
 
 ### Swarm Skills
 
-新 Swarm 的首个 HEAD 包含普通 Name `ipab/skills/ipab`，与 State
+新 Swarm 的首个 HEAD 包含普通 Name `ipab/skills/global/ipab`，与 State
 Bundle 根配置、四个模板一同
 完整保留和提供。包内 Skill 同时用于 doctor 的 Agent 引导安装，
 不支持运行时 `builtin:skill.ipab`；
@@ -401,21 +401,31 @@ Bundle 根配置、四个模板一同
 ```sh
 ipab doctor
 ipab doctor --fix --yes
-# 以下为加入 Swarm 后的独立共享 Skill 同步：
+# 以下为加入 Swarm 后的独立共享 Skill 管理与同步：
 ipab --swarm work skills list
 ipab --json skills list
+ipab --swarm work skills show SCHEMA_OR_CONTENT
+ipab --swarm work skills set SKILL_CID --global --type SCHEMA_CID
+ipab --swarm work skills remove --global my-skill --type SCHEMA_CID
 ipab skills sync --dry-run
 ipab skills sync ipab --agent github-copilot --yes
 ipab skills sync ipab --override-existing --yes
 ```
 
 选择仅按全局 `--swarm`、保存的默认值决定，一次一个 Swarm，无 `--all`。
+`<skillPath>`（默认 `ipab/skills`）下分为 `global/<skill-name>`（全局同步）与
+`types/<schemaCid>`（按 Bundle 类型 1:1 关联，daemon 仅本地 Store
+retain，不全局安装）。
 `list`
-从同一已验证 HEAD 的根配置 skillPath（旧 v2/v3/v4 使用 Meta）发现准确 Skill 类型与根
-`SKILL.md`，
-显示共享 Name、准确 payload CID、frontmatter 安装名和安装状态。
-`sync` 不传 Name 同步全部；`ipab code-review` 等 frontmatter 安装名或完整共享
-Name（如 `ipab/skills/ipab`）选择子集，统一从同一已验证快照解析；`--agent`
+从同一已验证 HEAD 的根配置 skillPath（旧 v2/v3/v4 使用 Meta）同时展示 Global
+Skills
+与 Type Skills；`show` 支持类型 CID、内容 Bundle CID、Swarm URI 与本地
+`.car`/目录；
+`set` / `remove` 在单次 HEAD CAS 中原子写入/移除关联。
+`sync` 仅扫描 `<skillPath>/global/*`，不传 Name 同步全部；`ipab code-review`
+等 frontmatter 安装名或完整共享
+Name（如
+`ipab/skills/global/ipab`）选择子集，统一从同一已验证快照解析；`--agent`
 可重复，默认仅使用 `universal` 目标，安装到 `~/.agents/skills`，
 不按检测结果安装到其他 Agent 专属目录；其他目标须显式指定 `--agent`。
 需要 Node >=22.20.0，其他命令的最低环境不变。

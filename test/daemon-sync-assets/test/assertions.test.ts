@@ -119,18 +119,21 @@ const skillsList = (status = "current") => ({
   ok: true,
   items: [
     {
-      name: "ipab/skills/seed",
+      name: "ipab/skills/global/seed",
       cid: `bafybei${"g".repeat(52)}`,
       identity: "seed",
+      description: "Seed skill",
       status: "current",
     },
     {
-      name: `ipab/skills/${skillName}`,
+      name: `ipab/skills/global/${skillName}`,
       cid: skillCid,
       identity: skillName,
+      description: "Daemon sync proof skill",
       status,
     },
   ],
+  typeSkills: [],
 });
 
 describe("trusted daemon asset assertions", { tags: ["release-e2e"] }, () => {
@@ -297,7 +300,7 @@ describe("trusted daemon asset assertions", { tags: ["release-e2e"] }, () => {
     const installation = {
       cid: skillCid,
       identity: skillName,
-      name: `ipab/skills/${skillName}`,
+      name: `ipab/skills/global/${skillName}`,
       path,
       agents: ["universal"],
       swarm: url,

@@ -101,6 +101,9 @@ const commands: Record<string, string> = {
   daemon: "daemon",
   "daemon ui": "daemon ui [--open]",
   "skills list": "skills list [--refresh | --no-refresh]",
+  "skills show": "skills show SCHEMA_OR_CONTENT [--refresh | --no-refresh]",
+  "skills set": "skills set SKILL [--global] [--type SCHEMA]... [--replace]",
+  "skills remove": "skills remove [--global NAME] [--type SCHEMA]...",
   "skills sync":
     "skills sync [NAMES...] [--agent AGENT]... [--override-existing] [--dry-run] [--yes] [--refresh | --no-refresh]",
   doctor: "doctor [--fix [--yes]]",
@@ -160,7 +163,7 @@ const commands: Record<string, string> = {
     "history remove RUN_ID... [--yes]\n       ipab history remove FILTERS [--yes]",
 };
 const groups: Record<string, string> = {
-  skills: "Discover and explicitly synchronize selected Swarm Skills globally",
+  skills: "Discover, associate, and synchronize Swarm Skills",
   swarm: "Create, authorize, select and manage personal swarms",
   bundle: "Create, inspect and import content bundles",
   pin: "Retain an exact CID or follow a shared Swarm Name",
@@ -265,22 +268,81 @@ const commandHelp: Record<
     ],
   },
   "skills list": {
-    summary: "List typed Skills and local installation status from one Swarm",
+    summary:
+      "List Global Skills (with local status) and Type Skills from one Swarm",
     options: [
       "--refresh / --no-refresh  Refresh HEAD now / reuse a valid verified snapshot.",
-      "Global --json  Emit machine-readable names, exact payload CIDs and status.",
+      "Global --json  Emit machine-readable global items, typeSkills, CIDs and status.",
     ],
     examples: ["ipab --swarm work skills list", "ipab --json skills list"],
     notes: [
       "Select one Swarm with global --swarm or swarm use; there is no --all.",
-      "Requires skillPath in the exact root State Bundle or legacy Meta type. Older v5 roots require a new seeded Swarm; only legacy v2/v3/v4 Meta can be explicitly replaced with --expect. No silent upgrades.",
+      "Reads <skillPath>/global/* and <skillPath>/types/*; missing subdirectories are treated as empty.",
+      "Requires skillPath in the exact root State Bundle or legacy Meta type. No silent upgrades.",
+    ],
+  },
+  "skills show": {
+    summary: "Show the Skill associated with a Bundle type or content Bundle",
+    arguments: [
+      "SCHEMA_OR_CONTENT  Canonical schema CID, builtin: alias, content Bundle CID, Swarm URI, or local .car/Bundle directory.",
+    ],
+    options: [
+      "--refresh / --no-refresh  Refresh HEAD now / reuse a valid verified snapshot.",
+      "Global --json  Emit machine-readable Skill association details.",
+    ],
+    examples: [
+      "ipab skills show SCHEMA_CID",
+      "ipab skills show ipab://work/docs/spec",
+      "ipab --json skills show ./document.car",
+    ],
+    notes: [
+      "Swarm URIs use the URI's Swarm ahead of --swarm and the default Swarm.",
+      "Content Bundle references automatically unwrap Artifacts and resolve their schema CID.",
+      "Exits with code 1 (SKILL_NOT_FOUND) when no Skill is associated with the schema.",
+    ],
+  },
+  "skills set": {
+    summary: "Associate a Skill Bundle globally and/or with Bundle types",
+    arguments: [
+      "SKILL  Skill Bundle CID, Swarm URI, local .car file, or assembled Skill Bundle directory containing .bundle.yaml.",
+    ],
+    options: [
+      "--global  Publish to <skillPath>/global/<skill-name> for global synchronization.",
+      "--type SCHEMA  Repeatable target Bundle schema CID (writes <skillPath>/types/<schemaCid>).",
+      "--replace  Overwrite existing targets that point to a different Skill CID.",
+    ],
+    examples: [
+      "ipab skills set SKILL_CID --global",
+      "ipab skills set ./skill.car --type SCHEMA_CID",
+      "ipab skills set SKILL_CID --global --type SCHEMA_CID --replace",
+    ],
+    notes: [
+      "Requires --global and/or at least one --type SCHEMA. All targets commit atomically in one HEAD CAS.",
+      "Writes direct Skill Bundle CIDs. Occupied targets with a different CID fail with exit code 3 unless --replace is set.",
+    ],
+  },
+  "skills remove": {
+    summary: "Remove global and/or type Skill associations atomically",
+    options: [
+      "--global NAME  Remove <skillPath>/global/NAME (at most once).",
+      "--type SCHEMA  Repeatable target Bundle schema CID to remove from <skillPath>/types/.",
+    ],
+    examples: [
+      "ipab skills remove --global my-skill",
+      "ipab skills remove --type SCHEMA_CID",
+      "ipab skills remove --global my-skill --type SCHEMA_CID",
+    ],
+    notes: [
+      "Requires --global NAME and/or at least one --type SCHEMA. All removals commit atomically in one HEAD CAS.",
+      "If any target is missing, the entire batch fails with exit code 1 and nothing is modified.",
+      "Does not delete underlying content blocks or locally installed Agent Skill files.",
     ],
   },
   "skills sync": {
     summary:
-      "Install reviewed Swarm Skills using the pinned official npx installer",
+      "Install reviewed Global Swarm Skills using the pinned official npx installer",
     arguments: [
-      "NAMES  Install identities, e.g. ipab code-review, or full shared Names such as ipab/skills/ipab. Resolved from one verified snapshot; omit for all Skills.",
+      "NAMES  Install identities, e.g. ipab code-review, or full shared Names such as ipab/skills/global/ipab. Resolved from one verified snapshot; omit for all Global Skills.",
     ],
     options: [
       "--agent AGENT  Repeatable globally supported agent ID; default is universal (~/.agents/skills).",
@@ -294,6 +356,7 @@ const commandHelp: Record<
       "ipab skills sync ipab code-review --agent github-copilot --yes",
     ],
     notes: [
+      "Scans <skillPath>/global/* only; Type Skills under <skillPath>/types/* are never installed globally.",
       "Global installs only, through official skills@1.9.1 with --copy. Requires Node >=22.20.0.",
       "Non-interactive execution requires --yes. Installer version, source, paths and agents are shown first.",
       "No Skill hooks/scripts run. The trusted installer is not sandboxed. Telemetry and remote audits are disabled.",
@@ -1232,6 +1295,7 @@ interface Parsed {
   parameters?: string[];
   registrySwarms?: string[];
   agents?: string[];
+  types?: string[];
   help: boolean;
   version: boolean;
 }
@@ -1430,7 +1494,11 @@ export function parse(argv: readonly string[]): Parsed {
   const booleans = result.path.startsWith("skills ")
     ? result.path === "skills sync"
       ? ["dry-run", "yes", "override-existing", "force", "no-force"]
-      : ["force", "no-force"]
+      : result.path === "skills set"
+        ? ["global", "replace"]
+        : result.path === "skills remove"
+          ? []
+          : ["force", "no-force"]
     : result.path === "fs ls"
       ? ["all", "recursive", "force", "no-force"]
       : result.path === "fs stat"
@@ -1527,7 +1595,9 @@ export function parse(argv: readonly string[]): Parsed {
                                 ]
                               : result.path === "history remove"
                                 ? ["app", "status", "since", "until"]
-                                : [];
+                                : result.path === "skills remove"
+                                  ? ["global"]
+                                  : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1547,6 +1617,21 @@ export function parse(argv: readonly string[]): Parsed {
         (result.agents ??= []).push(input);
         continue;
       }
+      if (
+        (result.path === "skills set" || result.path === "skills remove") &&
+        option === "type"
+      ) {
+        const input = tokens.shift();
+        if (!input || input.startsWith("-")) syntax("--type needs a value.");
+        (result.types ??= []).push(input);
+        continue;
+      }
+      if (
+        result.path === "skills remove" &&
+        option === "global" &&
+        Object.hasOwn(result.options, "global")
+      )
+        syntax("--global may be specified at most once.");
       if (result.path.startsWith("register ") && option === "swarm") {
         const input = tokens.shift();
         if (!input || input.startsWith("-")) syntax("--swarm needs a value.");
@@ -1615,11 +1700,39 @@ export function parse(argv: readonly string[]): Parsed {
     syntax(
       "register list accepts --swarm at most once. Select one Swarm or omit it to use the current Swarm.",
     );
+  if (result.path === "skills set") {
+    if (!result.options.global && !(result.types?.length ?? 0))
+      syntax("skills set requires --global and/or at least one --type SCHEMA.");
+    for (const schema of result.types ?? [])
+      if (!schema.startsWith("builtin:")) exactCid(schema, true);
+  }
+  if (result.path === "skills remove") {
+    if (
+      typeof result.options.global !== "string" &&
+      !(result.types?.length ?? 0)
+    )
+      syntax(
+        "skills remove requires --global NAME and/or at least one --type SCHEMA.",
+      );
+    if (
+      typeof result.options.global === "string" &&
+      (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(result.options.global) ||
+        result.options.global.length > 64)
+    )
+      syntax(
+        `Invalid global Skill name "${result.options.global}". Expected lowercase kebab-case (1..64 characters).`,
+      );
+    for (const schema of result.types ?? [])
+      if (!schema.startsWith("builtin:")) exactCid(schema, true);
+  }
   const counts: Record<string, [number, number]> = {
     daemon: [0, 0],
     "daemon ui": [0, 0],
     doctor: [0, 0],
     "skills list": [0, 0],
+    "skills show": [1, 1],
+    "skills set": [1, 1],
+    "skills remove": [0, 0],
     "skills sync": [0, Number.MAX_SAFE_INTEGER],
     profile: [0, 0],
     "swarm create": [0, 0],
@@ -2028,7 +2141,7 @@ async function performCli(
     }
     const [
       { ContentError, IpfsStore },
-      { ContentBundleError },
+      { ContentBundleError, openBundle },
       { message },
       {
         filters,
@@ -2084,6 +2197,11 @@ async function performCli(
         swarmTemplates,
         setSwarmTemplate,
         removeSwarmTemplate,
+        artifactValue,
+        swarmTypeSkills,
+        swarmTypeSkill,
+        setSwarmSkill,
+        removeSwarmSkill,
       },
       { schemaAlias },
       { unpin, pinDetails },
@@ -2487,6 +2605,9 @@ async function performCli(
       case "swarm update":
       case "search":
       case "skills list":
+      case "skills show":
+      case "skills set":
+      case "skills remove":
       case "skills sync":
       case "swarm create":
       case "swarm request":
@@ -2658,8 +2779,342 @@ async function performCli(
           break;
         }
         if (parsed.path.startsWith("skills ")) {
+          const explicitRefresh: boolean | undefined =
+            parsed.options.refresh || parsed.options.force
+              ? true
+              : parsed.options["no-refresh"] || parsed.options["no-force"]
+                ? false
+                : value("swarm.forceRefresh")
+                  ? true
+                  : undefined;
+          const refreshOption =
+            explicitRefresh !== undefined
+              ? { forceRefresh: explicitRefresh }
+              : {};
+
+          if (parsed.path === "skills show") {
+            const named = parseNameReference(first!);
+            let targetSwarm: string;
+            let schemaCid: string;
+            let resolvedFrom: "uri" | "local" | "schema" | "content";
+            let contentCid: string | undefined;
+            let reference: string | undefined;
+            let association:
+              Awaited<ReturnType<typeof swarmTypeSkill>> | undefined;
+
+            if (named) {
+              targetSwarm = named.swarm
+                ? state.resolveSwarm(named.swarm)
+                : requireSwarm();
+              const resolved = await resolveReference(
+                context,
+                first!,
+                targetSwarm,
+                (ref) => state!.resolve(ref),
+                false,
+                "local-first",
+              );
+              store = context.store;
+              contentCid = resolved.cid;
+              reference = first!;
+              const bundle = await openBundle(CID.parse(contentCid), {
+                resolveCid: (key) => context.store.block.get(key.toString()),
+              });
+              schemaCid = bundle.schemaKey;
+              resolvedFrom = "uri";
+              association = await swarmTypeSkill(
+                context,
+                targetSwarm,
+                schemaCid,
+                {
+                  mode: "local-first",
+                  ...refreshOption,
+                },
+              );
+            } else {
+              targetSwarm = requireSwarm();
+              const localInput = await resolveLocalBundleInput(first!);
+              if (localInput) {
+                const session = `skills-show:${randomUUID()}`;
+                const owner = await Ownership.create(
+                  state,
+                  store,
+                  `skills-show:${randomUUID()}`,
+                  session,
+                );
+                try {
+                  const root = await snapshotLocalBundle(
+                    localInput,
+                    owner,
+                    session,
+                    {
+                      diagnostic: (text) => {
+                        io.err(text);
+                      },
+                    },
+                  );
+                  contentCid = await artifactValue(store, root);
+                  const bundle = await openBundle(CID.parse(contentCid), {
+                    resolveCid: (key) => store!.block.get(key.toString()),
+                  });
+                  schemaCid = bundle.schemaKey;
+                  resolvedFrom = "local";
+                  association = await swarmTypeSkill(
+                    context,
+                    targetSwarm,
+                    schemaCid,
+                    {
+                      mode: "local-first",
+                      ...refreshOption,
+                    },
+                  );
+                } finally {
+                  await owner.release();
+                }
+              } else {
+                const resolved = state.resolve(schemaAlias(first!));
+                const parsedCid = CID.parse(resolved);
+                const isSchemaCid =
+                  parsedCid.code === 0x71 && parsedCid.multihash.code === 0x12;
+                schemaCid = resolved;
+                resolvedFrom = "schema";
+                if (isSchemaCid) {
+                  association = await swarmTypeSkill(
+                    context,
+                    targetSwarm,
+                    resolved,
+                    {
+                      mode: "local-first",
+                      ...refreshOption,
+                    },
+                  );
+                } else {
+                  const refResolved = await resolveReference(
+                    context,
+                    resolved,
+                    targetSwarm,
+                    (ref) => state!.resolve(ref),
+                    false,
+                    "local-first",
+                  );
+                  store = context.store;
+                  const bundle = await openBundle(CID.parse(refResolved.cid), {
+                    resolveCid: (key) =>
+                      context.store.block.get(key.toString()),
+                  });
+                  schemaCid = bundle.schemaKey;
+                  contentCid = refResolved.cid;
+                  resolvedFrom = "content";
+                  association = await swarmTypeSkill(
+                    context,
+                    targetSwarm,
+                    schemaCid,
+                    {
+                      mode: "local-first",
+                      ...refreshOption,
+                    },
+                  );
+                }
+              }
+            }
+            store = context.store;
+            if (!association)
+              throw new HostError(
+                `No Skill associated with Schema ${schemaCid} in Swarm ${targetSwarm}. Associate one with: ipab skills set SKILL --type ${schemaCid}`,
+                1,
+                "SKILL_NOT_FOUND",
+                "state",
+              );
+            const payload = {
+              swarm: targetSwarm,
+              schemaCid,
+              resolvedFrom,
+              ...(contentCid ? { contentCid } : {}),
+              ...(reference ? { reference } : {}),
+              name: association.name,
+              cid: association.cid,
+              identity: association.identity,
+              description: association.description,
+            };
+            const lines = [
+              `Swarm: ${targetSwarm}`,
+              `Schema: ${schemaCid}`,
+              ...(contentCid ? [`Content CID: ${contentCid}`] : []),
+              `Skill: ${association.identity}`,
+              `Skill CID: ${association.cid}`,
+              `Path: ${association.name}`,
+              `Description: ${association.description}`,
+            ];
+            emit(payload, lines.join("\n"));
+            break;
+          }
+
+          if (parsed.path === "skills set") {
+            const targetSwarm = requireSwarm();
+            const types = (parsed.types ?? []).map((schema) =>
+              state!.resolve(schemaAlias(schema), true),
+            );
+            const localSkill = !parseNameReference(first!)
+              ? await resolveLocalBundleInput(first!)
+              : undefined;
+            let skillOwner: HistoryOwnership | undefined;
+            try {
+              let skillCid: string;
+              if (localSkill) {
+                const session = `skills-set:${randomUUID()}`;
+                skillOwner = await Ownership.create(
+                  state,
+                  store,
+                  `skills-set:${randomUUID()}`,
+                  session,
+                );
+                skillCid = await snapshotLocalBundle(
+                  localSkill,
+                  skillOwner,
+                  session,
+                  {
+                    diagnostic: (text) => {
+                      io.err(text);
+                    },
+                  },
+                );
+              } else if (parseNameReference(first!)) {
+                skillCid = (
+                  await resolveReference(
+                    context,
+                    first!,
+                    targetSwarm,
+                    (ref) => state!.resolve(ref),
+                    false,
+                  )
+                ).cid;
+                store = context.store;
+              } else {
+                skillCid = state.resolve(first!);
+              }
+              const result = await setSwarmSkill(context, targetSwarm, {
+                skillCid,
+                global: Boolean(parsed.options.global),
+                types,
+                replace: Boolean(parsed.options.replace),
+              });
+              store = context.store;
+              const text = result.changed
+                ? [
+                    `Skill: ${result.identity} (${result.cid})`,
+                    `HEAD: ${result.headCid}`,
+                    ...result.targets.map((target) => {
+                      const status = !target.changed
+                        ? "unchanged"
+                        : target.previousCid
+                          ? "updated"
+                          : "created";
+                      return target.scope === "global"
+                        ? `  global -> ${target.name} (${status})`
+                        : `  type ${target.schemaCid} -> ${target.name} (${status})`;
+                    }),
+                  ].join("\n")
+                : `Unchanged: ${result.identity} (${result.cid}) (HEAD ${result.headCid})`;
+              emit(result, text);
+            } finally {
+              await skillOwner?.release();
+            }
+            break;
+          }
+
+          if (parsed.path === "skills remove") {
+            const targetSwarm = requireSwarm();
+            const types = (parsed.types ?? []).map((schema) =>
+              state!.resolve(schemaAlias(schema), true),
+            );
+            const globalName =
+              typeof parsed.options.global === "string"
+                ? parsed.options.global
+                : undefined;
+            const result = await removeSwarmSkill(context, targetSwarm, {
+              ...(globalName !== undefined ? { globalName } : {}),
+              types,
+            });
+            store = context.store;
+            const lines = [
+              `Removed ${result.removed.length} Skill association(s) (HEAD ${result.headCid}):`,
+              ...result.removed.map((entry) =>
+                entry.scope === "global"
+                  ? `  global ${entry.name} (was ${entry.removedCid})`
+                  : `  type ${entry.schemaCid} ${entry.name} (was ${entry.removedCid})`,
+              ),
+            ];
+            emit(result, lines.join("\n"));
+            break;
+          }
+
+          if (parsed.path === "skills list") {
+            const targetSwarm = requireSwarm();
+            const managed = await manageSkills(context, targetSwarm, {
+              sync: false,
+              names: parsed.positional,
+              agents: parsed.agents ?? [],
+              overrideExisting: false,
+              dryRun: false,
+              yes: false,
+              tty: io.tty,
+              confirm: (text) => io.confirm(text),
+              preview: (text) => {
+                io.err(text);
+              },
+            });
+            const typeSkills = await swarmTypeSkills(context, targetSwarm, {
+              mode: "local-first",
+              ...refreshOption,
+            });
+            const result = {
+              swarm: managed.swarm,
+              installer: managed.installer,
+              agents: managed.agents,
+              dryRun: managed.dryRun,
+              items: managed.items,
+              typeSkills,
+              orphaned: managed.orphaned,
+              results: managed.results,
+              ok: managed.ok,
+            };
+            store = context.store;
+            const globalLines = [
+              table(
+                ["NAME", "PAYLOAD CID", "INSTALL NAME", "STATUS"],
+                result.items.map((skill) => [
+                  skill.name,
+                  skill.cid,
+                  skill.identity,
+                  skill.status,
+                ]),
+                "No Global Skills.",
+              ),
+              ...result.items.flatMap((skill) => skill.problems),
+              ...result.orphaned.map(
+                (skill) =>
+                  `Source removed: ${skill.name} ${skill.cid} (${skill.path}); installation retained.`,
+              ),
+            ];
+            const typeLines = [
+              "Type Skills:",
+              table(
+                ["TYPE CID", "SKILL NAME", "SKILL CID"],
+                result.typeSkills.map((entry) => [
+                  entry.schemaCid,
+                  entry.identity,
+                  entry.cid,
+                ]),
+                "No Type Skills.",
+              ),
+            ];
+            emit(result, [...globalLines, "", ...typeLines].join("\n"));
+            if (!result.ok) return 1;
+            break;
+          }
+
           const result = await manageSkills(context, requireSwarm(), {
-            sync: parsed.path === "skills sync",
+            sync: true,
             names: parsed.positional,
             agents: parsed.agents ?? [],
             overrideExisting: Boolean(parsed.options["override-existing"]),
@@ -2899,7 +3354,7 @@ async function performCli(
                 `    ${status.head.root}`,
                 "  Content CID (HEAD value):",
                 `    ${status.head.cid}`,
-                `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills}, Registrations: ${status.local.registrations})`,
+                `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Registrations: ${status.local.registrations})`,
               ].join("\n"),
             );
             break;

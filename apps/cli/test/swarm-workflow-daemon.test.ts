@@ -62,6 +62,9 @@ import {
   setSwarmAssociation,
   removeSwarmAssociation,
   swarmSkills,
+  setSwarmSkill,
+  removeSwarmSkill,
+  syncSwarmTypeSkills,
   syncSwarmTemplates,
   syncSwarmRegistry,
   updateProfile,
@@ -1249,6 +1252,37 @@ describe(
       };
       await syncSwarmTemplates(syncedContext, url, noMetaHeader);
       await syncSwarmRegistry(syncedContext, url, noMetaHeader);
+      expect(await syncSwarmTypeSkills(syncedContext, url, noMetaHeader)).toBe(
+        0,
+      );
+
+      // TC-D1 & TC-D2: syncSwarmTypeSkills retains under independent owner, survives GC, and reconciles on removal
+      const seedSkillCid = headerNames["ipab/skills/global/ipab"]!.toString();
+      expect(await syncSwarmTypeSkills(syncedContext, url, header)).toBe(0);
+      await setSwarmSkill(owner, url, {
+        skillCid: seedSkillCid,
+        global: false,
+        types: [schemaCid],
+        replace: false,
+      });
+      const typeSkillHeader = await swarmHeader(owner, url, true);
+      expect(
+        await syncSwarmTypeSkills(syncedContext, url, typeSkillHeader),
+      ).toBe(1);
+      const typeSkillOwner = `daemon-type-skills:${createHash("sha256").update(url).digest("hex")}`;
+      expect(retained.get(typeSkillOwner)).toEqual([seedSkillCid]);
+      expect(directRetained.get(typeSkillOwner)).toContain(
+        typeSkillHeader.stateCid,
+      );
+      expect(retain).toHaveBeenCalledWith(typeSkillOwner, [seedSkillCid]);
+
+      await removeSwarmSkill(owner, url, { types: [schemaCid] });
+      const removedTypeHeader = await swarmHeader(owner, url, true);
+      expect(
+        await syncSwarmTypeSkills(syncedContext, url, removedTypeHeader),
+      ).toBe(0);
+      expect(retained.get(typeSkillOwner)).toEqual([]);
+      expect(reconcile).toHaveBeenLastCalledWith(typeSkillOwner, []);
     });
 
     it("serializes concurrent multi-Swarm daemon template, registry, and skill retention on one local store", async () => {

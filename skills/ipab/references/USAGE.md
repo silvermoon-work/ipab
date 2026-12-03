@@ -266,45 +266,71 @@ Swarm 首个 HEAD 包含全部默认
 `--param KEY=VALUE`，不运行 hooks 或安装依赖；显式目录、CAR 或
 可用 CID 仍可离线渲染。
 
-标准 Skill Bundle 包含根 `SKILL.md` 和它引用的资源。新 Swarm 与内置 `local`
-Swarm 的首个
-HEAD 包含普通 Name `ipab/skills/ipab`；包内 Skill 同时用于 `doctor --fix`
-的 Agent 引导安装
-（来源标记为 `bundled:ipab`，与 Swarm 来源互斥），没有运行时
-`builtin:skill.ipab`。准确 CID
-已缓存时仍可离线 `get CID`。
+标准 Skill Bundle 包含根 `SKILL.md` 和它引用的资源。Swarm 在 `<skillPath>`（默认
+`ipab/skills`）下分为两个扁平子目录：
+
+- `<skillPath>/global/<skill-name>`：全局通用 Skill，随 `skills sync` 与 daemon
+  同步安装到本机 Agent；新 Swarm 与内置 `local` Swarm 的首个 HEAD 包含普通 Name
+  `ipab/skills/global/ipab`（包内 Skill 同时用于 `doctor --fix`
+  的 Agent 引导安装，
+  来源标记为 `bundled:ipab`，与 Swarm 来源互斥，没有运行时
+  `builtin:skill.ipab`）。
+- `<skillPath>/types/<schemaCid>`：按 Bundle 类型 1:1 关联的专用 Skill Bundle
+  CID（必须为直接 Skill Bundle CID，不接受 Artifact 包装），供 Agent 按类型通过
+  `skills show`
+  发现；daemon 仅校验并 retain 到本地 Store，不全局安装到本机 Agent。
+  空目录或缺失子目录视为空列表不报错；准确 CID 已缓存时仍可离线 `get CID`。
 
 ```sh
 ipab --swarm work skills list
+ipab --swarm work skills show SCHEMA_OR_CONTENT
+ipab --swarm work skills set SKILL_CID --global --type SCHEMA_CID
+ipab --swarm work skills remove --global my-skill --type SCHEMA_CID
 ipab skills sync --dry-run
 ipab skills sync ipab code-review --agent github-copilot --yes
 ipab skills sync ipab --override-existing --yes
 ```
 
-Skills 从同一已验证 HEAD 根配置的 `skillPath` 发现，显示准确 payload
-CID、frontmatter 安装名
-与状态。无 Name 同步全部；安装名（如 `ipab code-review`）或完整共享 Name（如
-`ipab/skills/ipab`）
+`skills list` 从同一已验证 HEAD 根配置的 `skillPath` 同时展示 Global Skills
+（含准确 payload CID、frontmatter 安装名与本机安装状态）与 Type
+Skills（`TYPE CID` → `SKILL NAME` /
+`SKILL CID`）。`skills show <SCHEMA_OR_CONTENT>` 支持传入精确
+`schemaCid`、内容 Bundle CID（自动解包 Artifact）、Swarm
+URI（URI 的 Swarm 优先于
+`--swarm` / 默认 Swarm）或本地
+`.car`/Bundle 目录，返回关联 Skill 的名称、CID 与描述
+（未关联返回退出码 `1` / `SKILL_NOT_FOUND`）。`skills set` 与 `skills remove`
+在单次
+HEAD CAS 中原子提交所有目标（`--global` 与可重复 `--type`）；目标已存在不同 CID
+时需 `--replace`（否则退出码 `3`），全部相同则幂等。
+
+`skills sync` 仅扫描 `<skillPath>/global/*`：无 Name 同步全部；安装名（如
+`ipab code-review`）或完整共享 Name（如 `ipab/skills/global/ipab`）
 均从同一已验证快照选择子集；省略 `--agent` 时默认仅安装到
 `universal`（`~/.agents/skills`），
 不按检测结果扩展到其他 Agent 专属目录，其他目标须显式重复 `--agent`
 指定。一次只选一个 Swarm
-（全局 `--swarm` > 当前默认），无 `--all`。需要 Node >=22.20.0；使用准确固定官方
-`npx skills@1.9.1` 全局 `--copy`
-安装。确认前显示来源、版本、目标路径和文件变更；`--dry-run`
-不调用 npx。非交互须
-`--yes`，该选项只跳过 IPAB 确认，不隐含覆盖授权；`--override-existing`
-显式允许覆盖所选目标中非 IPAB 管理的同名 Skill 和 IPAB 管理内容的
-本地修改，但不绕过跨 Swarm／来源冲突、symlink／junction 与预览后并发修改保护；若已通过
-`doctor --fix` 安装随包 `bundled:ipab`，后续从含 `ipab/skills/ipab`
-的 Swarm 同步其他
-Skill 时请显式指定 Skill 名称，避免全量同步触发同名跨来源冲突。来源移除不自动卸载，部分
-失败非零并可重试。
-不执行 Skill
-hooks／scripts；installer 不是沙箱，禁用官方遥测和远程审计。旧版 Swarm（无
-`skillPath`
-或旧 Meta）升级／同步不会自动改写，遇报错按 CLI 迁移提示处理即可。安装后的发现、
-默认加载仍由 Agent 配置决定，不由 Bundle 的 frontmatter 保证。
+（全局 `--swarm` > 当前默认），无 `--all`。`skills list` 与 `skills sync`
+需要 Node
+
+> =22.20.0；使用准确固定官方 `npx skills@1.9.1` 全局 `--copy`
+> 安装（`skills show/set/remove`
+> 不触发 installer 门禁）。确认前显示来源、版本、目标路径和文件变更；`--dry-run`
+> 不调用 npx。非交互须
+> `--yes`，该选项只跳过 IPAB 确认，不隐含覆盖授权；`--override-existing`
+> 显式允许覆盖所选目标中非 IPAB 管理的同名 Skill 和 IPAB 管理内容的
+> 本地修改，但不绕过跨 Swarm／来源冲突、symlink／junction 与预览后并发修改保护；若已通过
+> `doctor --fix` 安装随包 `bundled:ipab`，后续从含 `ipab/skills/global/ipab`
+> 的 Swarm 同步其他
+> Skill 时请显式指定 Skill 名称，避免全量同步触发同名跨来源冲突。旧设备若账本中仍记录旧路径
+> `ipab/skills/ipab`，请先清理旧安装目录或显式使用 `--override-existing`
+> 手工迁移。来源移除不自动卸载，部分
+> 失败非零并可重试。
+> 不执行 Skill
+> hooks／scripts；installer 不是沙箱，禁用官方遥测和远程审计。旧版 Swarm（无
+> `skillPath`
+> 或旧 Meta）升级／同步不会自动改写，遇报错按 CLI 迁移提示处理即可。安装后的发现、
+> 默认加载仍由 Agent 配置决定，不由 Bundle 的 frontmatter 保证。
 
 ## 运维与诊断速览
 

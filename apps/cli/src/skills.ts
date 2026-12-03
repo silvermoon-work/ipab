@@ -30,17 +30,20 @@ import {
 import {
   swarmHeader,
   swarmSkills,
+  swarmTypeSkills,
   syncPivotReplicationAndIndex,
   syncSwarmRegistry,
   syncSwarmTemplates,
+  syncSwarmTypeSkills,
   type SharedSkill,
   type SwarmContext,
+  type TypeSkillAssociation,
 } from "./swarm.js";
 
 export const skillsInstaller = "skills@1.9.1";
 export const bundledSkillOrigin = "bundled:ipab";
 type Fingerprint = Record<string, string>;
-interface Installation extends SharedSkill {
+interface Installation extends Omit<SharedSkill, "description"> {
   swarm: string;
   path: string;
   agents: string[];
@@ -585,6 +588,7 @@ export async function syncDaemonSwarm(
     headCid: headerInfo.head?.root ?? null,
     stateCid: headerInfo.stateCid ?? null,
     skills: { status: "skipped", count: 0, error: null },
+    typeSkills: { status: "skipped", count: 0, error: null },
     templates: { status: "skipped", count: 0, error: null },
     registry: { status: "skipped", count: 0, error: null },
   };
@@ -592,6 +596,7 @@ export async function syncDaemonSwarm(
   for (const [label, task] of [
     ["pivot-index", () => syncPivotReplicationAndIndex(context, swarm, header)],
     ["skills", () => syncDaemonSkills(context, swarm, port, false)],
+    ["typeSkills", () => syncSwarmTypeSkills(context, swarm, header)],
     ["templates", () => syncSwarmTemplates(context, swarm, header)],
     ["registry", () => syncSwarmRegistry(context, swarm, header)],
   ] as const) {
@@ -671,6 +676,35 @@ export interface SkillsResult {
     error?: string;
   }[];
   ok: boolean;
+}
+export interface SkillsListResult extends SkillsResult {
+  typeSkills: TypeSkillAssociation[];
+}
+export async function listSwarmSkills(
+  context: SwarmContext,
+  swarm: string,
+  options: SkillsOptions,
+  port: SkillsPort = officialSkillsPort,
+  refresh?: { forceRefresh?: boolean },
+): Promise<SkillsListResult> {
+  const result = await manageSkills(context, swarm, options, port);
+  const typeSkills = await swarmTypeSkills(context, swarm, {
+    mode: "local-first",
+    ...(refresh?.forceRefresh !== undefined
+      ? { forceRefresh: refresh.forceRefresh }
+      : {}),
+  });
+  return {
+    swarm: result.swarm,
+    installer: result.installer,
+    agents: result.agents,
+    dryRun: result.dryRun,
+    items: result.items,
+    typeSkills,
+    orphaned: result.orphaned,
+    results: result.results,
+    ok: result.ok,
+  };
 }
 export async function inspectBundledSkill(
   source: Awaited<ReturnType<typeof bundledSkillSource>>,
@@ -818,7 +852,14 @@ export async function manageSkills(
         await context.store.recoverOwner(owner, []);
       const discovered =
         "bundledSkill" in context
-          ? [{ name: "ipab", identity: "ipab", cid: context.bundledSkill.cid }]
+          ? [
+              {
+                name: "ipab",
+                identity: "ipab",
+                cid: context.bundledSkill.cid,
+                description: context.bundledSkill.description,
+              },
+            ]
           : await swarmSkills(context, swarm, options.names, owner);
       const items: SkillStatus[] = [];
       const snapshots = new Map<string, Fingerprint | null>();

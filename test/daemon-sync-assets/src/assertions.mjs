@@ -188,11 +188,12 @@ export function syncedSkills(actual, context) {
   assert.equal(value.ok, true);
   assert.ok(Array.isArray(value.items));
   assert.ok(value.items.length >= 2);
+  assert.ok(Array.isArray(value.typeSkills));
   assert.ok(
     value.items.some((item) => {
       const skill = object(item);
       return (
-        skill.name === `ipab/skills/${skillName}` &&
+        skill.name === `ipab/skills/global/${skillName}` &&
         skill.cid === built.skill.cid &&
         skill.identity === skillName &&
         skill.status === "current"
@@ -262,7 +263,7 @@ export function installed(actual, context) {
   const installation = object(object(ledger.installations)[path]);
   assert.equal(installation.cid, built.skill.cid);
   assert.equal(installation.identity, skillName);
-  assert.equal(installation.name, `ipab/skills/${skillName}`);
+  assert.equal(installation.name, `ipab/skills/global/${skillName}`);
   assert.equal(installation.path, path);
   assert.deepEqual(installation.agents, ["universal"]);
   assert.equal(installation.pending, undefined);

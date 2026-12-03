@@ -19,8 +19,9 @@ Newly created Swarms use **v7 UnixFS Root** (`dag-pb`, codec `0x70`): HEAD
 with no outer DAG-CBOR publication block. That root directory is itself a valid
 Content Bundle whose entry JSON contains only root configuration (no `names`
 field), while all system and user Names are mounted directly as real UnixFS
-paths under the root (e.g. `ipab/templates/*`, `ipab/skills/ipab`,
-`ipab/registry/<exactTypeCid>`, `docs/design`):
+paths under the root (e.g. `ipab/templates/*`, `ipab/skills/global/ipab`,
+`ipab/skills/types/<exactTypeCid>`, `ipab/registry/<exactTypeCid>`,
+`docs/design`):
 
 ```yaml
 contentType: application/json
@@ -151,16 +152,16 @@ constants; the paths are data, not additional local settings.
 
 ## Creation and templates
 
-New Swarms have root configuration, ordinary `ipab/skills/ipab`, and all four
-repository project-template Bundles in their **first HEAD**: `node`, `web-app`,
-`check`, `bundle-viewer`, under `ipab/templates/`. Complete content is retained
-and provided before creation reports success. The protected creation journal
-saves the exact initial CAR and root before remote HEAD allocation; resume
-restores those bytes, not the currently installed CLI's resources. Existing
-creation operation IDs retain their idempotency; an old unseeded HEAD cannot be
-reported as a successful newly seeded creation. There are five ordinary Names,
-no bootstrap Meta Name. Existing creation journals replay their exact saved
-CAR/root unchanged, including older root types and seeds.
+New Swarms have root configuration, ordinary `ipab/skills/global/ipab`, and all
+four repository project-template Bundles in their **first HEAD**: `node`,
+`web-app`, `check`, `bundle-viewer`, under `ipab/templates/`. Complete content
+is retained and provided before creation reports success. The protected creation
+journal saves the exact initial CAR and root before remote HEAD allocation;
+resume restores those bytes, not the currently installed CLI's resources.
+Existing creation operation IDs retain their idempotency; an old unseeded HEAD
+cannot be reported as a successful newly seeded creation. There are five
+ordinary Names, no bootstrap Meta Name. Existing creation journals replay their
+exact saved CAR/root unchanged, including older root types and seeds.
 
 The plural `ipab/templates` prefix is the default for new Swarms only. Existing
 State/Meta configuration and saved creation seeds keep their chosen prefix,
@@ -195,14 +196,50 @@ lists and export. Explicit cached `get CID` remains available offline.
 
 ## Skills
 
-`skills list` and `skills sync [NAMES...]` use one selected Swarm and the same
-verified Meta/Names snapshot. They reuse ordinary force, TTL, missing-name
-refresh and lazy content acquisition. Only flat `${skillPath}/NAME` entries with
-the exact repository Skill type CID and a validated root `SKILL.md` qualify.
-Artifact wrappers resolve to the exact payload CID; the frontmatter `name` is
-the install identity, not the shared Name. Duplicate identities fail. Sync
-selectors accept short install identities (`ipab code-review`) as well as full
-shared Names (`ipab/skills/ipab`), resolved from that same snapshot. A missing
+Under `${skillPath}` (default `ipab/skills`), Skills are organized into two flat
+subdirectories without changing `registryPath` or the Swarm Root Schema:
+
+- `${skillPath}/global/<skill-name>`: global general-purpose Skills synchronized
+  to local Agents by `skills sync` and the daemon. New Swarms and the built-in
+  `local` Swarm seed `ipab/skills/global/ipab` as a direct Skill Bundle CID.
+  Reads unwrap Artifact wrappers for compatibility, validate the exact
+  repository Skill type CID and root `SKILL.md` (including `name` and
+  `description`), and require unique frontmatter `name` identities within a
+  Swarm.
+- `${skillPath}/types/<schemaCid>`: 1:1 Bundle-type Skill associations keyed by
+  canonical schema CIDv1 (`exactCid(leaf, true) === leaf`). Entries **must**
+  directly reference an exact Skill type Bundle CID (Artifact wrappers are
+  rejected). The daemon validates and retains `types/*` in the local Store under
+  an independent owner (`daemon-type-skills:<hash>`) and never installs them
+  into global Agent directories.
+
+Missing `global/` or `types/` subdirectories are treated as empty without error.
+Legacy flat entries directly under `${skillPath}/` are silently ignored when
+reading `global/` or `types/`; there is no automatic migration. Devices whose
+local `.ipab/skills/installations.json` ledger still records the legacy
+`ipab/skills/ipab` path will hit the existing cross-source collision guard on
+first sync and should migrate manually (clear the old install directory or pass
+`--override-existing` on `skills sync`).
+
+`skills list` shows both Global Skills (with local installation status) and Type
+Skills (`TYPE CID`, `SKILL NAME`, `SKILL CID`), and adds `typeSkills` and
+`description` to `--json`. `skills show SCHEMA_OR_CONTENT` resolves an exact
+schema CID, content Bundle CID (unwrapping Artifacts), Swarm URI (URI Swarm
+takes precedence over `--swarm` and default Swarm), or local `.car`/Bundle
+directory, returning the associated Skill's identity, CID and description (or
+exiting with code `1` / `SKILL_NOT_FOUND` when unassociated).
+`skills set SKILL [--global] [--type SCHEMA]... [--replace]` and
+`skills remove [--global NAME] [--type SCHEMA]...` commit all requested targets
+atomically in a single HEAD CAS; `skills set` writes direct Skill Bundle CIDs,
+returns exit code `3` (`EDIT_CONFLICT`) on occupied conflicting targets without
+`--replace`, and is idempotent when all targets already match. `skills show`,
+`skills set`, and `skills remove` do not invoke `skills@1.9.1` or its
+Node >=22.20.0 gate.
+
+`skills sync [NAMES...]` scans `${skillPath}/global/*` only using one selected
+Swarm and one verified Meta/Names snapshot. Sync selectors accept short install
+identities (`ipab code-review`) as well as full shared Names
+(`ipab/skills/global/ipab`), resolved from that same snapshot. A missing
 selector refreshes a cached HEAD once before failing.
 
 The official, exactly pinned `skills@1.9.1` dependency supplies agent discovery
@@ -380,7 +417,7 @@ compare-and-swap it:
 
 ```sh
 ipab --swarm work publish ipab ./reviewed-meta --expect EXACT_OLD_META_TARGET_CID
-ipab --swarm work publish ipab/skills/ipab ./reviewed-skill
+ipab --swarm work skills set ./reviewed-skill --global
 ipab --swarm work skills list --refresh
 ```
 

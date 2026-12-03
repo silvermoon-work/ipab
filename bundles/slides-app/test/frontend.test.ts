@@ -29,6 +29,7 @@ function makeState(revision: number, title = "Demo Deck"): FrontendDeckState {
         sectionId: "sec-1",
         sectionTitle: "Section 1",
         html: "<section>1</section>",
+        notes: "Speaker cue for slide 1.",
       },
       {
         id: "s2",
@@ -189,11 +190,9 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     );
     expect(spies.initialize).toHaveBeenCalledTimes(1);
 
-    // Overview and Notes buttons
+    // Overview button
     document.getElementById("btn-overview")!.click();
     expect(spies.toggleOverview).toHaveBeenCalledTimes(1);
-    document.getElementById("btn-notes")!.click();
-    expect(spies.openNotes).toHaveBeenCalledTimes(1);
 
     // Hide/show HUD via buttons and H key
     document.getElementById("btn-toggle-hud")!.click();
@@ -349,12 +348,6 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       "1 slide",
     );
 
-    // Notes unavailable message
-    document.getElementById("btn-notes")!.click();
-    expect(document.getElementById("hud-status")?.textContent).toContain(
-      "unavailable",
-    );
-
     // Invalid exportHtml response
     document.getElementById("btn-export")!.click();
     await vi.waitFor(() => {
@@ -425,12 +418,17 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       pollIntervalMs: 5000,
     });
 
-    // Initial HUD section and collapsed plan panel
+    // Initial HUD section and collapsed author view (plan sidebar + speaker notes bar)
     expect(document.getElementById("hud-section")?.textContent).toBe(
       "Section 1",
     );
+    const workspace = document.getElementById("slides-workspace")!;
     const planPanel = document.getElementById("plan-panel")!;
+    const authorNotesBar = document.getElementById("author-notes-bar")!;
+    const authorNotesBody = document.getElementById("author-notes-body")!;
     expect(planPanel.hidden).toBe(true);
+    expect(authorNotesBar.hidden).toBe(true);
+    expect(workspace.classList.contains("author-view")).toBe(false);
 
     // Escape while panel is closed is NOT intercepted
     const closedEsc = new KeyboardEvent("keydown", {
@@ -440,9 +438,18 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     window.dispatchEvent(closedEsc);
     expect(closedEsc.defaultPrevented).toBe(false);
 
-    // Open panel via HUD button
-    document.getElementById("btn-plan")!.click();
+    // Open author view via HUD toggle -> expands sidebar + bottom notes bar + relayouts reveal
+    const btnAuthorView = document.getElementById("btn-author-view")!;
+    expect(btnAuthorView.textContent.trim()).toBe("Author View");
+    expect(btnAuthorView.getAttribute("aria-pressed")).toBe("false");
+    btnAuthorView.click();
     expect(planPanel.hidden).toBe(false);
+    expect(authorNotesBar.hidden).toBe(false);
+    expect(workspace.classList.contains("author-view")).toBe(true);
+    expect(btnAuthorView.textContent).toBe("Play View");
+    expect(btnAuthorView.getAttribute("aria-pressed")).toBe("true");
+    expect(authorNotesBody.textContent).toBe("Speaker cue for slide 1.");
+    expect(spies.layout).toHaveBeenCalledTimes(1);
 
     // XSS payloads rendered as text only
     const body = document.getElementById("plan-panel-body")!;
@@ -468,10 +475,13 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     slideTriggers[1]!.click();
     expect(spies.slide).toHaveBeenLastCalledWith(1, 0, 0);
 
-    // slidechanged event updates HUD section and current highlight
+    // slidechanged event updates HUD section, current highlight, and bottom speaker notes bar
     emit("slidechanged", { indexh: 1 });
     expect(document.getElementById("hud-section")?.textContent).toBe(
       "Section 2",
+    );
+    expect(authorNotesBody.textContent).toBe(
+      "No speaker notes for this slide.",
     );
     expect(
       body.querySelectorAll(".plan-slide-item.is-current")[0]?.textContent,
@@ -498,10 +508,21 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     expect(bubbleListener).not.toHaveBeenCalled();
 
     // Reopen and close via close button
-    document.getElementById("btn-plan")!.click();
+    btnAuthorView.click();
     expect(planPanel.hidden).toBe(false);
     document.getElementById("btn-close-plan")!.click();
     expect(planPanel.hidden).toBe(true);
+    expect(btnAuthorView.textContent).toBe("Author View");
+
+    // Hiding HUD exits Author View and restores full Play View
+    btnAuthorView.click();
+    expect(planPanel.hidden).toBe(false);
+    document.getElementById("btn-toggle-hud")!.click();
+    expect(document.getElementById("slides-hud")?.hidden).toBe(true);
+    expect(planPanel.hidden).toBe(true);
+    expect(authorNotesBar.hidden).toBe(true);
+    expect(workspace.classList.contains("author-view")).toBe(false);
+    expect(btnAuthorView.getAttribute("aria-pressed")).toBe("false");
 
     mounted.destroy();
     expect(spies.off).toHaveBeenCalledWith(
@@ -529,7 +550,6 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     const btnOverview = document.getElementById(
       "btn-overview",
     ) as HTMLButtonElement;
-    const btnNotes = document.getElementById("btn-notes") as HTMLButtonElement;
 
     expect(emptyView.hidden).toBe(false);
     expect(revealRoot.hidden).toBe(true);
@@ -537,7 +557,6 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       "0 sections",
     );
     expect(btnOverview.disabled).toBe(true);
-    expect(btnNotes.disabled).toBe(true);
     expect(document.getElementById("plan-panel-body")?.textContent).toContain(
       "No deck-level plan yet.",
     );
@@ -545,10 +564,15 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       "No sections yet.",
     );
 
-    // Empty state button opens plan panel
+    // Empty state button opens author view without calling reveal.layout/slide
     document.getElementById("btn-empty-open-plan")!.click();
     expect(document.getElementById("plan-panel")?.hidden).toBe(false);
+    expect(document.getElementById("author-notes-bar")?.hidden).toBe(false);
+    expect(document.getElementById("author-notes-body")?.textContent).toBe(
+      "No slides yet.",
+    );
     expect(spies.slide).not.toHaveBeenCalled();
+    expect(spies.layout).not.toHaveBeenCalled();
 
     // 1 empty section singular wording
     serverState = makeOutlineState(1, 1);
@@ -564,7 +588,6 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     expect(emptyView.hidden).toBe(true);
     expect(revealRoot.hidden).toBe(false);
     expect(btnOverview.disabled).toBe(false);
-    expect(btnNotes.disabled).toBe(false);
     expect(spies.slide).toHaveBeenLastCalledWith(0, 0, 0);
 
     // Move to s1 (index 0), then reorder slides to [s2, s1] -> preserves s1 at index 1

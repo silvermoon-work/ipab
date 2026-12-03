@@ -41,7 +41,7 @@ export default function TwoColumnSlide({
       </header>
 
       <div className="ipab-tpl-two-column__grid">
-        <section className="ipab-tpl-two-column__panel">
+        <div className="ipab-tpl-two-column__panel">
           <h3 className="ipab-tpl-two-column__panel-title">
             {data.left.title}
           </h3>
@@ -60,9 +60,9 @@ export default function TwoColumnSlide({
               ))}
             </ul>
           ) : null}
-        </section>
+        </div>
 
-        <section className="ipab-tpl-two-column__panel ipab-tpl-two-column__panel--right">
+        <div className="ipab-tpl-two-column__panel ipab-tpl-two-column__panel--right">
           {data.right.title !== undefined ? (
             <h3 className="ipab-tpl-two-column__panel-title">
               {data.right.title}
@@ -97,7 +97,7 @@ export default function TwoColumnSlide({
               ) : null}
             </figure>
           ) : null}
-        </section>
+        </div>
       </div>
     </div>
   );

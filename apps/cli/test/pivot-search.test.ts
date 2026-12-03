@@ -1013,6 +1013,13 @@ describe(
             })
           ).status,
         ).toBe(500);
+        expect(
+          diagnostics.some(
+            (d) =>
+              d.includes("Pivot receipt server error:") &&
+              d.includes("unexpected crash"),
+          ),
+        ).toBe(true);
         // 404 unknown route
         expect((await fetch(`${base}/v1/unknown`)).status).toBe(404);
       } finally {

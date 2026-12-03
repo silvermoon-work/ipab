@@ -41,10 +41,26 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
-### rc.10 发布候选
+### rc.11 发布候选
 
-CLI `0.1.0-rc.10` 正在准备，尚未发布。配套候选为 Bundle／Builder
-`0.1.0-rc.9`、Store／Web App `0.1.0-rc.5`，最低 Node 仍为 22.20.0。
+CLI `0.1.0-rc.11` 正在 `release/rc11` 分支准备，尚未发布。配套候选为 Web App
+`0.1.0-rc.6`；Bundle／Builder 复用已发布 `0.1.0-rc.9`，Store 复用已发布
+`0.1.0-rc.5`，最低 Node 仍为 22.20.0。
+
+- 内置单机 `local` Swarm：无需配置 Variable 服务、Kubo、daemon 或 HOME 身份即可
+  使用核心内容与模板／Skill 能力。
+- 支持直接打开本地 Bundle 目录快照，以及 Template Viewer 嵌套文件树、右侧边栏与
+  solo self-Pivot 发布。
+- Web App 增加 `disconnectGraceMs`
+  断开宽限期配置，方便应用和集成场景精确控制退出等待。
+
+候选版本不代表发布成功。冻结提交须通过准确 SHA 的日常 CI、三环境完整
+Release validation、合并回 `main` 与逐包 Trusted Publishing，发布通道仅为 `rc`。
+
+### rc.10 已发布
+
+CLI `0.1.0-rc.10`、Bundle／Builder `0.1.0-rc.9`、Store／Web App `0.1.0-rc.5`
+已发布到 `rc` 通道，最低 Node 仍为 22.20.0：
 
 - 新建 Swarm 使用 v7 UnixFS 根；已有 State 和创建 journal 不隐式迁移。
 - Pivot 统一提供持久复制、HEAD 写入 Receipt 和增量搜索；新成员授权使用
@@ -311,6 +327,8 @@ ipab get ipab:///apps/hello
 [获取 Bundle](docs/reference.md#获取-bundle-与命令组合)。
 `swarm use` 不需要设置环境变量；`swarm remove work` 只移除本机登记，
 不删除证书、内容或远程成员资格。
+`swarm list` 只读本机登记和当前选择，不联网、不启动节点，也不加载内容校验、
+应用执行或 Swarm 网络模块；全新状态目录仍须先完成本机私有存储初始化。
 `ipab swarm set work CONFIG_URL` 仅保存本机登记与短名；无需联网、本机身份
 或成员审批，不会申请或授予成员资格。同一映射重复设置无副作用；每个 URL
 保留一个 alias，设置新 alias 会替换该 URL 的旧 alias。将已有 alias 改指向

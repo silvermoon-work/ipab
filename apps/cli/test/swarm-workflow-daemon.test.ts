@@ -1647,5 +1647,56 @@ describe(
       expect(rotatedReads).toEqual([]);
       third.state!.close();
     });
+
+    it("defers isolated Pivot publication sync and daemon synchronize when 0 peers are known and HEAD is absent locally", async () => {
+      await joined();
+      await grantPivotAuthority(
+        owner,
+        url,
+        ports.identities.get("member")!.publicKey,
+      );
+      const isolatedStore = new IpfsStore({
+        backend: "local",
+        dataDir: join(root, "isolated-pivot-store"),
+      });
+      try {
+        const isolatedPivot: SwarmContext = {
+          ...member,
+          store: isolatedStore,
+          pivot: true,
+        };
+        const parsed = new URL(url);
+        const memberScope = createHash("sha256")
+          .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+          .digest("hex");
+        await mkdir(join(isolatedPivot.stateDir, "swarm-nodes", memberScope), {
+          recursive: true,
+        });
+        await writeFile(
+          join(isolatedPivot.stateDir, "swarm-nodes", memberScope, "node.json"),
+          JSON.stringify({
+            v: 1,
+            scope: memberScope,
+            peerId: isolatedPivot.node!.peerId,
+            epoch: 1,
+          }),
+        );
+        // Owner is not a Pivot and has no remote addresses; Pivot has 0 connected peers.
+        ports.connections.mockResolvedValue([]);
+        const synchronize = vi.fn(() => Promise.resolve());
+        const controller = new AbortController();
+        vi.mocked(delay).mockImplementationOnce(() => {
+          controller.abort();
+          controller.signal.throwIfAborted();
+          return Promise.resolve();
+        });
+        await expect(
+          swarmDaemon(isolatedPivot, controller.signal, synchronize),
+        ).rejects.toMatchObject({ name: "AbortError" });
+        expect(synchronize).not.toHaveBeenCalled();
+      } finally {
+        await isolatedStore.close();
+      }
+    });
   },
 );

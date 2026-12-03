@@ -799,8 +799,15 @@ limits 假装修复。真实同机测试只绑 loopback 并清理自己的 PID�
 
 当前有只读手动 Release validation 和单包 publish-npm workflow，
 五个 code package 已登记交付，根保持 private。
-完整验证核对当前 dispatch 的准确 main SHA，再运行三种 Node 完整检查与真实
-安装链路，产生 Release verification (v2)；各 workflow 自己传播矩阵失败。
+发版必须从最新 `origin/main` 拉出独立 `release/<target>` 分支锁定主线版本：
+`ci.yaml` 对 `main` 与 `release/*` 推送执行日常验证，`release-validation.yaml`
+允许从 `main` 或 `release/*` 分支对准确提交 SHA 手动触发三环境完整验证，产生
+Release verification (v2)；各 workflow 自己传播矩阵失败。发版过程中遇到任何
+gate failure 都在 `release/<target>` 分支上修复并重新验证，不向 `main`
+直接追加试探性修复；最终准确提交同时通过 `ci.yaml` 与
+`release-validation.yaml` 后，先将 `release/<target>` 合并回 `main`（满足
+`publish-gate` 的 `origin/main` 祖先校验），再推送准确 tag 逐包执行 Trusted
+Publishing，发版完成后保持整个 `release/<target>` 分支已合并回 `main`。
 日常 CI verification (v2) 与旧 Release verification (v1) 不是完整发布证据。
 Trusted Publisher 使用 publish-npm.yaml 和 environment npm，允许直接 npm
 publish。

@@ -1,9 +1,6 @@
-import { runBundleViewer } from "@ipab/bundle-viewer";
-import { slideTemplateType } from "@ipab/slides-spec";
-import { viewer } from "../shared/viewer.js";
-import { prepareTemplate } from "./prepare.js";
+import { runSlideTemplateViewer } from "./runtime.js";
 
-declare const ipab: Parameters<typeof runBundleViewer>[0]["context"];
+declare const ipab: Parameters<typeof runSlideTemplateViewer>[0]["context"];
 
 void (async () => {
   const args = process.argv.slice(2).filter((value) => value !== "--no-open");
@@ -14,12 +11,9 @@ void (async () => {
       "Expected one slide-template Bundle CID or folder, or --folder PATH.",
     );
   }
-  await runBundleViewer({
+  await runSlideTemplateViewer({
     context: ipab,
     ...(folder ? { folder } : { source: args[0]! }),
-    schema: slideTemplateType,
-    viewer,
-    prepareData: prepareTemplate,
     frontendRoot: "resources/web",
   });
 })().catch((error: unknown) => {

@@ -1,7 +1,13 @@
-import { createElement, useState } from "react";
-import type { BundleViewer } from "@ipab/bundle-viewer/browser";
-import type { TemplateViewData } from "./model.js";
+import { useEffect, useRef, useState } from "react";
+import type { RenderPreviewResult, TemplateViewData } from "./model.js";
 import { validateJsonPayload } from "./validate.js";
+
+export interface TemplateViewerProps extends TemplateViewData {
+  readonly onRenderPayload?: (
+    payloadText: string,
+  ) => Promise<RenderPreviewResult>;
+  readonly debounceMs?: number;
+}
 
 export function TemplateViewer({
   manifest,
@@ -10,13 +16,82 @@ export function TemplateViewer({
   entrySource,
   lightThemeCss,
   darkThemeCss,
-}: TemplateViewData) {
+  formattedSchema,
+  formattedExample,
+  onRenderPayload,
+  debounceMs = 150,
+}: TemplateViewerProps) {
   const [theme, setTheme] = useState<"light" | "dark">("light");
-  const formattedExample = JSON.stringify(manifest.example, null, 2);
-  const formattedSchema = JSON.stringify(manifest.schema, null, 2);
   const [draftPayload, setDraftPayload] = useState<string | null>(null);
+  const [renderedHtml, setRenderedHtml] = useState<string>(exampleHtml);
+  const [renderErrors, setRenderErrors] = useState<readonly string[]>([]);
+  const [isRendering, setIsRendering] = useState<boolean>(false);
+  const requestIdRef = useRef<number>(0);
+
   const payloadText = draftPayload ?? formattedExample;
   const validation = validateJsonPayload(manifest.schema, payloadText);
+  const activeErrors = validation.ok ? renderErrors : validation.errors;
+  const hasErrors = activeErrors.length > 0;
+  const isCustomPayload =
+    draftPayload !== null && payloadText !== formattedExample;
+
+  useEffect(() => {
+    requestIdRef.current += 1;
+    const currentRequestId = requestIdRef.current;
+
+    if (!validation.ok) {
+      setIsRendering(false);
+      setRenderErrors(validation.errors);
+      return;
+    }
+
+    setRenderErrors([]);
+    if (draftPayload === null || payloadText === formattedExample) {
+      setIsRendering(false);
+      setRenderedHtml(exampleHtml);
+      return;
+    }
+
+    if (!onRenderPayload) {
+      setIsRendering(false);
+      return;
+    }
+
+    setIsRendering(true);
+    const timer = setTimeout(() => {
+      void onRenderPayload(payloadText)
+        .then((result) => {
+          if (requestIdRef.current !== currentRequestId) return;
+          setIsRendering(false);
+          if (result.ok) {
+            setRenderedHtml(result.html);
+            setRenderErrors([]);
+          } else {
+            setRenderErrors(result.errors);
+          }
+        })
+        .catch((error: unknown) => {
+          if (requestIdRef.current !== currentRequestId) return;
+          setIsRendering(false);
+          const message =
+            error instanceof Error ? error.message : String(error);
+          setRenderErrors([message]);
+        });
+    }, debounceMs);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    draftPayload,
+    payloadText,
+    validation.ok,
+    formattedExample,
+    exampleHtml,
+    onRenderPayload,
+    debounceMs,
+  ]);
+
   const activeThemeCss = theme === "dark" ? darkThemeCss : lightThemeCss;
   const previewCss = templateCss
     ? `${activeThemeCss}\n${templateCss}`
@@ -24,9 +99,17 @@ export function TemplateViewer({
   const modules = manifest.runtime.modules ?? [];
   const styles = manifest.implementation.styles ?? [];
 
+  const handleReset = () => {
+    requestIdRef.current += 1;
+    setDraftPayload(null);
+    setRenderedHtml(exampleHtml);
+    setRenderErrors([]);
+    setIsRendering(false);
+  };
+
   return (
     <main className="template-view">
-      <style>{previewCss}</style>
+      <style dangerouslySetInnerHTML={{ __html: previewCss }} />
 
       <header className="template-header">
         <span className="readonly-badge">Slide Template</span>
@@ -69,7 +152,22 @@ export function TemplateViewer({
 
       <section className="preview-section" aria-labelledby="preview-title">
         <div className="section-heading">
-          <h2 id="preview-title">Live Slide Preview (16:9)</h2>
+          <div className="preview-heading-group">
+            <h2 id="preview-title">Live Slide Preview (16:9)</h2>
+            {hasErrors ? (
+              <span className="preview-status preview-status-error">
+                Validation Error
+              </span>
+            ) : isRendering ? (
+              <span className="preview-status preview-status-rendering">
+                Rendering…
+              </span>
+            ) : isCustomPayload ? (
+              <span className="preview-status preview-status-live">
+                Custom Payload
+              </span>
+            ) : null}
+          </div>
           <div className="theme-toggle" role="group" aria-label="Preview theme">
             <button
               type="button"
@@ -93,20 +191,87 @@ export function TemplateViewer({
             </button>
           </div>
         </div>
-        <div className="slide-stage" data-theme={theme}>
+
+        {hasErrors ? (
+          <div className="preview-error-banner" role="alert">
+            <strong>Preview paused due to validation error:</strong> Fix the
+            JSON payload below to re-render the slide.
+          </div>
+        ) : null}
+
+        <div
+          className="slide-stage"
+          data-theme={theme}
+          data-invalid={hasErrors ? "true" : "false"}
+        >
           <div className="reveal">
             <div className="slides">
               <section
                 className="present"
-                data-slide-id="example"
+                data-slide-id={isCustomPayload ? "preview" : "example"}
                 data-template={manifest.id}
               >
                 <div
                   className="ipab-slide-canvas"
-                  dangerouslySetInnerHTML={{ __html: exampleHtml }}
+                  dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />
               </section>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        className="playground-section"
+        aria-labelledby="playground-title"
+      >
+        <div className="validator-card">
+          <div className="section-heading">
+            <h2 id="playground-title">Interactive Payload Playground</h2>
+            <button
+              type="button"
+              className="reset-button"
+              onClick={handleReset}
+            >
+              Reset to Example
+            </button>
+          </div>
+          <label className="validator-label" htmlFor="payload-editor">
+            Edit candidate JSON data to validate and dynamically re-render the
+            live slide preview
+          </label>
+          <textarea
+            id="payload-editor"
+            className="payload-editor"
+            rows={10}
+            spellCheck={false}
+            value={payloadText}
+            onChange={(event) => {
+              setDraftPayload(event.target.value);
+            }}
+          />
+          <div
+            role="status"
+            className={
+              hasErrors
+                ? "validation-status invalid"
+                : "validation-status valid"
+            }
+          >
+            {hasErrors ? (
+              <div>
+                <p>Schema validation failed:</p>
+                <ul>
+                  {activeErrors.map((message, index) => (
+                    <li key={`${String(index)}-${message}`}>{message}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : isRendering ? (
+              <p>Valid payload — rendering live preview…</p>
+            ) : (
+              <p>Valid payload — matches template schema.</p>
+            )}
           </div>
         </div>
       </section>
@@ -126,55 +291,6 @@ export function TemplateViewer({
               <code>{formattedExample}</code>
             </pre>
           </article>
-        </div>
-
-        <div className="validator-card">
-          <div className="section-heading">
-            <h3>Payload Validator</h3>
-            <button
-              type="button"
-              className="reset-button"
-              onClick={() => {
-                setDraftPayload(null);
-              }}
-            >
-              Reset to Example
-            </button>
-          </div>
-          <label className="validator-label" htmlFor="payload-editor">
-            Test candidate JSON data against this template&apos;s schema
-          </label>
-          <textarea
-            id="payload-editor"
-            className="payload-editor"
-            rows={10}
-            spellCheck={false}
-            value={payloadText}
-            onChange={(event) => {
-              setDraftPayload(event.target.value);
-            }}
-          />
-          <div
-            role="status"
-            className={
-              validation.ok
-                ? "validation-status valid"
-                : "validation-status invalid"
-            }
-          >
-            {validation.ok ? (
-              <p>Valid payload — matches template schema.</p>
-            ) : (
-              <div>
-                <p>Schema validation failed:</p>
-                <ul>
-                  {validation.errors.map((message, index) => (
-                    <li key={`${String(index)}-${message}`}>{message}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
         </div>
       </section>
 
@@ -200,6 +316,3 @@ export function TemplateViewer({
     </main>
   );
 }
-
-export const viewer: BundleViewer = ({ data }) =>
-  createElement(TemplateViewer, data as TemplateViewData);

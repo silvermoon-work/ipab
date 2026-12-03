@@ -1,8 +1,13 @@
 # @ipab/web-app
 
-`0.1.0-rc.5` is a release candidate, not yet published. It adds a mobile
-viewport and permits local blob images/media in the author frame. Node >=22.20.0
-is unchanged.
+`0.1.0-rc.6` is a release candidate, not yet published. It adds the optional
+`disconnectGraceMs` option to `RunWebAppOptions` for configuring the grace
+period before closing after the last session disconnects. Node >=22.20.0 is
+unchanged.
+
+`0.1.0-rc.5` is published on the `rc` channel. It adds a mobile viewport and
+permits local blob images/media in the author frame. Node >=22.20.0 is
+unchanged.
 
 `0.1.0-rc.4` is published and requires Node >=22.20.0 and adds graceful draining
 of accepted replies for editable Open App completion. Explicit service ownership

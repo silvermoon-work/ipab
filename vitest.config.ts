@@ -17,6 +17,7 @@ export default defineConfig({
     },
   },
   test: {
+    maxWorkers: 2,
     tags: [
       {
         name: "unit",

@@ -98,7 +98,19 @@ import {
   reservePin,
   retainPin,
 } from "./pins.js";
-import { bytes, relativePath } from "./space.js";
+import { bytes } from "./space.js";
+import {
+  formalName,
+  parseNameReference,
+  formatNameReference,
+  templateName,
+} from "./name-reference.js";
+export {
+  formalName,
+  parseNameReference,
+  formatNameReference,
+  templateName,
+} from "./name-reference.js";
 import { appSchemaCid } from "./app-definition.js";
 import {
   State,
@@ -2518,55 +2530,88 @@ export async function swarmDaemon(
               !signal.aborted &&
               Date.now() >= session.nextSync
             ) {
-              const attemptAt = new Date().toISOString();
-              session.sync.lastAttemptAt = attemptAt;
-              let reported: DaemonSyncSummary | undefined;
-              try {
-                const summary = await synchronize(
-                  session.context,
-                  url,
-                  (partial) => {
-                    reported = partial;
-                  },
-                );
-                const applied = summary ?? reported;
-                if (applied) {
-                  session.sync = {
-                    ...session.sync,
-                    ...applied,
-                    lastAttemptAt: attemptAt,
-                    lastSuccessAt: new Date().toISOString(),
-                    status: "ok",
-                    error: null,
-                  };
-                } else {
-                  session.sync = {
-                    ...session.sync,
-                    lastAttemptAt: attemptAt,
-                    lastSuccessAt: new Date().toISOString(),
-                    status: "ok",
-                    error: null,
-                  };
+              let deferIsolatedPivot = false;
+              if (
+                session.pivot &&
+                (session.connections?.peers.length ?? 0) === 0 &&
+                session.candidates.active().size === 0 &&
+                session.record?.config
+              ) {
+                try {
+                  const c = coordinates(url);
+                  const head = headValue(
+                    await client(session.context, c.service).read(
+                      c.scopeId,
+                      session.record.config.headId,
+                      { signal },
+                    ),
+                  );
+                  deferIsolatedPivot = !(await hasLocalBlock(
+                    session.context.store,
+                    head.root,
+                  ));
+                } catch (cause) {
+                  signal.throwIfAborted();
+                  emitDiagnostic(
+                    `[${url}] Isolated Pivot HEAD check failed: ${message(cause)}`,
+                  );
                 }
-              } catch (cause) {
-                signal.throwIfAborted();
-                const detail = message(cause);
-                emitDiagnostic(
-                  `[${url}] Swarm sync failed; will retry next interval: ${detail}`,
-                );
-                session.sync = {
-                  ...session.sync,
-                  ...(reported ?? {}),
-                  lastAttemptAt: attemptAt,
-                  status: "error",
-                  error: redact(detail, session),
-                };
-              } finally {
-                session.nextSync =
-                  Date.now() + (context.syncInterval ?? 60) * 1000;
+              }
+              if (deferIsolatedPivot) {
+                session.nextSync = Date.now() + 5_000;
                 session.sync.nextSyncAt = new Date(
                   session.nextSync,
                 ).toISOString();
+              } else {
+                const attemptAt = new Date().toISOString();
+                session.sync.lastAttemptAt = attemptAt;
+                let reported: DaemonSyncSummary | undefined;
+                try {
+                  const summary = await raceAbort(
+                    synchronize(session.context, url, (partial) => {
+                      reported = partial;
+                    }),
+                    signal,
+                  );
+                  const applied = summary ?? reported;
+                  if (applied) {
+                    session.sync = {
+                      ...session.sync,
+                      ...applied,
+                      lastAttemptAt: attemptAt,
+                      lastSuccessAt: new Date().toISOString(),
+                      status: "ok",
+                      error: null,
+                    };
+                  } else {
+                    session.sync = {
+                      ...session.sync,
+                      lastAttemptAt: attemptAt,
+                      lastSuccessAt: new Date().toISOString(),
+                      status: "ok",
+                      error: null,
+                    };
+                  }
+                } catch (cause) {
+                  signal.throwIfAborted();
+                  const detail = message(cause);
+                  emitDiagnostic(
+                    `[${url}] Swarm sync failed; will retry next interval: ${detail}`,
+                  );
+                  session.sync = {
+                    ...session.sync,
+                    ...(reported ?? {}),
+                    lastAttemptAt: attemptAt,
+                    status: "error",
+                    error: redact(detail, session),
+                  };
+                } finally {
+                  session.nextSync =
+                    Date.now() + (context.syncInterval ?? 60) * 1000;
+                  session.sync.nextSyncAt = new Date(
+                    session.nextSync,
+                  ).toISOString();
+                }
               }
             }
             await persist(url, session, true);
@@ -3142,6 +3187,54 @@ export async function handlePivotReceiptRequest(
   });
 }
 
+async function raceAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error("Operation aborted.");
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {});
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error("Operation aborted."),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (cause: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(cause instanceof Error ? cause : new Error(String(cause)));
+      },
+    );
+  });
+}
+
+async function hasLocalBlock(store: IpfsStore, cid: string): Promise<boolean> {
+  if (!store.supportsRetention) return true;
+  const localOnly = new IpfsStore(store.configuration);
+  try {
+    await localOnly.block.get(cid);
+    return true;
+  } catch (cause) {
+    if (cause instanceof ContentError && cause.code === "missing_block")
+      return false;
+    throw cause;
+  } finally {
+    await localOnly.close();
+  }
+}
+
 export async function syncPivotPublications(
   context: SwarmContext,
   url: string,
@@ -3175,6 +3268,19 @@ export async function syncPivotPublications(
       return address;
     }),
   );
+  const remotePeers = peers.filter(
+    (address) => !address.endsWith(`/p2p/${node.peerId}`),
+  );
+  // Avoid starting a 0-peer online Bitswap block/get on an isolated Pivot
+  // before any remote peer is known or connected; in Kubo v0.43.2 a peer
+  // connecting while a 0-peer block/get is in flight can stall Bitswap.
+  if (
+    remotePeers.length === 0 &&
+    !(await hasLocalBlock(context.store, head.root))
+  ) {
+    const connected = await nodeConnections(node, signal).catch(() => []);
+    if (connected.length === 0) return;
+  }
   const source = context.store.withLocalSource(
     kuboSource(node, peers, context.diagnostic),
   );
@@ -5517,82 +5623,6 @@ export async function resumeRemoval(
     }
   });
 }
-export function formalName(name: string): string {
-  relativePath(name);
-  if (name.length > 256 || name.startsWith("builtin:"))
-    throw new HostError("Invalid formal Name.");
-  return name;
-}
-function decodeNameComponent(
-  value: string,
-  part: "authority" | "path",
-): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    throw new HostError(
-      `Malformed percent-encoding in IPAB URI ${part}; use valid UTF-8 escapes or copy the reference from ipab search.`,
-    );
-  }
-}
-export function parseNameReference(
-  reference: string,
-): { swarm?: string; name: string } | undefined {
-  if (/^name:/i.test(reference))
-    throw new HostError("name: is unsupported; use ipab://ALIAS/PATH.");
-  if (!/^ipab:/i.test(reference)) return undefined;
-  if (/^ipab:\/\/https?:\/\//i.test(reference))
-    throw new HostError(
-      "Unencoded configuration URL in IPAB URI. Percent-encode the entire configuration URL and each Name path segment separately, or copy the reference from ipab search.",
-    );
-  const match = /^ipab:\/\/([^/]*)\/(.*)$/is.exec(reference);
-  if (!match)
-    throw new HostError(
-      "Invalid IPAB URI; percent-encode the configuration URL authority and each path segment.",
-    );
-  const authority = decodeNameComponent(match[1]!, "authority");
-  if (authority && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(authority)) {
-    if (!/^https?:\/\//i.test(authority))
-      throw new HostError(
-        "Invalid IPAB URI authority; use a registered alias or the percent-encoded configuration URL.",
-      );
-    canonicalSwarmUrl(authority);
-  }
-  if (/[?#\s]/.test(match[2]!))
-    throw new HostError(
-      "Invalid IPAB URI path; percent-encode each Name path segment. Queries and fragments are not supported.",
-    );
-  const segments = match[2]!.split("/").map((segment) => {
-    const decoded = decodeNameComponent(segment, "path");
-    if (/[/\\]/.test(decoded))
-      throw new HostError(
-        "Invalid IPAB URI path separator; use literal / between Name segments, never an encoded slash or backslash.",
-      );
-    return decoded;
-  });
-  try {
-    return {
-      ...(authority ? { swarm: authority } : {}),
-      name: match[2] === "" ? "" : formalName(segments.join("/")),
-    };
-  } catch (error) {
-    if (!(error instanceof HostError)) throw error;
-    throw new HostError(
-      "Invalid IPAB URI path; use a safe relative Name of at most 256 characters without empty, . or .. segments.",
-      error.exitCode,
-      error.code,
-      error.phase,
-    );
-  }
-}
-export function formatNameReference(swarm: string, name: string): string {
-  const segment = (value: string) =>
-    encodeURIComponent(value).replace(
-      /[!'()*]/g,
-      (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
-    );
-  return `ipab://${segment(swarm)}/${name.split("/").map(segment).join("/")}`;
-}
 export async function resolveReference(
   context: SwarmContext,
   reference: string,
@@ -6358,13 +6388,6 @@ export async function resolveTemplateSelector(
       );
     header = await swarmHeader(context, configUrl, true);
   }
-}
-export function templateName(name: string): string {
-  if (name.includes(":"))
-    throw new HostError(
-      "Template NAME must be a safe relative Name, not a URI.",
-    );
-  return formalName(name);
 }
 async function templateEntry(
   context: SwarmContext,

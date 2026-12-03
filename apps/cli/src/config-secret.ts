@@ -1,4 +1,4 @@
-import { syntax } from "./errors.js";
+import { syntax } from "./host-error.js";
 export { verifyStateStorage as secureConfigurationStorage } from "./state-storage.js";
 
 export async function readSecretStream(

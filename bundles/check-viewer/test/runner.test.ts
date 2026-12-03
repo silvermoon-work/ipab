@@ -5,7 +5,9 @@ import { canonicalJson } from "@ipab/bundle/data";
 import { checkSpecDefinition } from "@ipab/check-spec/bundle";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertRunnableSpec,
   executeCheckFromSource,
+  executeLoadedCheck,
   toResultBundleData,
   writeResultBundle,
 } from "../src/server/runner.js";
@@ -501,5 +503,106 @@ describe("Check execution engine", { tags: ["unit"] }, () => {
       (name) => name.startsWith("ipab-check-run-") && !beforeTmp.has(name),
     );
     expect(afterTmp).toEqual([]);
+  });
+
+  it("rejects non-.mjs entry, malformed outcomes, and returns result when context.output is omitted", async () => {
+    const nonMjsSpec = baseSpec();
+    (nonMjsSpec as { implementation: { entry: string } }).implementation.entry =
+      "impl.js";
+    expect(() => assertRunnableSpec(nonMjsSpec)).toThrow(/relative \.mjs path/);
+
+    const nonObjFolder = await makeTempCheckFolder({
+      spec: baseSpec(),
+      files: {
+        "impl.mjs": `
+          export function checkOne() { return "not-an-object"; }
+          export function checkTwo() { return { pass: true }; }
+        `,
+      },
+    });
+    await expect(
+      executeCheckFromSource(
+        { kind: "folder", folder: nonObjFolder },
+        { count: 1, label: "ok" },
+      ),
+    ).rejects.toThrow(/invalid outcome/);
+
+    const extraPropFolder = await makeTempCheckFolder({
+      spec: baseSpec(),
+      files: {
+        "impl.mjs": `
+          export function checkOne() { return { pass: true, unexpected: 1 }; }
+          export function checkTwo() { return { pass: true }; }
+        `,
+      },
+    });
+    await expect(
+      executeCheckFromSource(
+        { kind: "folder", folder: extraPropFolder },
+        { count: 1, label: "ok" },
+      ),
+    ).rejects.toThrow(/unexpected properties/);
+
+    const malformedProbFolder = await makeTempCheckFolder({
+      spec: baseSpec(),
+      files: {
+        "impl.mjs": `
+          export function checkOne() { return { pass: false, problems: [{ code: 123, context: {} }] }; }
+          export function checkTwo() { return { pass: true }; }
+        `,
+      },
+    });
+    await expect(
+      executeCheckFromSource(
+        { kind: "folder", folder: malformedProbFolder },
+        { count: 1, label: "ok" },
+      ),
+    ).rejects.toThrow(/malformed problem entry/);
+
+    // writeResultBundle without context.output returns data directly
+    const noOutputContext: CheckAppHostContext = {
+      appCid: "bafyapp",
+      readFile: () => Promise.reject(new Error("unused")),
+    };
+    const res = await writeResultBundle(
+      noOutputContext,
+      {
+        pass: true,
+        checkpoint: "step-two",
+        passedCheckpoints: ["step-one", "step-two"],
+        steps: [],
+      },
+      { kind: "folder", folder: nonObjFolder },
+      new AbortController().signal,
+    );
+    expect(res).toEqual({
+      check: "check",
+      checkpoint: "step-two",
+      pass: true,
+    });
+
+    // executeLoadedCheck with folder source missing snapshot throws
+    await expect(
+      executeLoadedCheck(
+        {
+          spec: baseSpec(),
+          source: { kind: "folder", folder: nonObjFolder },
+          readFile: () => Promise.reject(new Error("unused")),
+        },
+        { count: 1, label: "ok" },
+      ),
+    ).rejects.toThrow(/Missing folder snapshot/);
+
+    // executeLoadedCheck with CID source whose impl.mjs is missing cleans up temp dir
+    await expect(
+      executeLoadedCheck(
+        {
+          spec: baseSpec(),
+          source: { kind: "cid", contentCid: "bafy-missing-impl" },
+          readFile: () => Promise.reject(new Error("impl missing")),
+        },
+        { count: 1, label: "ok" },
+      ),
+    ).rejects.toThrow(/impl missing/);
   });
 });

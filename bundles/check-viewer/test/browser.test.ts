@@ -4,6 +4,10 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { hydrateCheckApp } from "../src/web/bridge.js";
 import { CheckRunnerContext } from "../src/shared/runner-context.js";
+import {
+  buildInputFromForm,
+  extractSchemaFields,
+} from "../src/shared/runner-panel.js";
 import { viewer } from "../src/shared/viewer.js";
 import type { CheckRunResponse } from "../src/shared/types.js";
 
@@ -262,6 +266,363 @@ describe("Check Web UI runner panel", { tags: ["unit"] }, () => {
       await Promise.resolve();
     });
     expect(container.textContent).toContain("检查通过");
+
+    await act(async () => {
+      root.unmount();
+      await Promise.resolve();
+    });
+  });
+
+  it("extracts schema fields and builds/validates form input across all types", () => {
+    expect(extractSchemaFields({ type: "string" })).toEqual([]);
+    expect(extractSchemaFields({ type: "object" })).toEqual([]);
+
+    const fields = extractSchemaFields({
+      type: "object",
+      required: ["name", "count", "ratio", "flag", "meta", "mode"],
+      properties: {
+        name: { type: "string", description: "Name" },
+        mode: { type: "string", enum: ["fast", "full"] },
+        optMode: { type: "string", enum: ["a", "b"] },
+        count: { type: "integer" },
+        optCount: { type: "integer" },
+        ratio: { type: "number" },
+        flag: { type: "boolean" },
+        optFlag: { type: "boolean" },
+        meta: { type: "object" },
+        optMeta: { type: "array" },
+        weird: "not-an-object",
+      },
+    });
+    expect(fields.map((f) => f.type)).toEqual([
+      "string",
+      "string",
+      "string",
+      "integer",
+      "integer",
+      "number",
+      "boolean",
+      "boolean",
+      "json",
+      "json",
+      "json",
+    ]);
+
+    const built = buildInputFromForm(fields, {
+      name: "hello",
+      mode: "fast",
+      count: "3",
+      optCount: "   ",
+      ratio: "1.5",
+      flag: true,
+      meta: '{"a":1}',
+      optMeta: "   ",
+    });
+    expect(built).toEqual({
+      name: "hello",
+      mode: "fast",
+      count: 3,
+      ratio: 1.5,
+      flag: true,
+      meta: { a: 1 },
+    });
+
+    // Validation errors
+    expect(() =>
+      buildInputFromForm([{ name: "n", type: "number", required: true }], {
+        n: "   ",
+      }),
+    ).toThrow(/需要填写数字/);
+    expect(() =>
+      buildInputFromForm([{ name: "n", type: "number", required: true }], {
+        n: "abc",
+      }),
+    ).toThrow(/不是有效数字/);
+    expect(() =>
+      buildInputFromForm([{ name: "i", type: "integer", required: true }], {
+        i: "1.5",
+      }),
+    ).toThrow(/必须为整数/);
+    expect(() =>
+      buildInputFromForm([{ name: "j", type: "json", required: true }], {
+        j: "   ",
+      }),
+    ).toThrow(/需要填写 JSON/);
+    expect(() =>
+      buildInputFromForm([{ name: "j", type: "json", required: true }], {
+        j: "{bad",
+      }),
+    ).toThrow(/不是合法 JSON/);
+  });
+
+  it("handles form controls, JSON/form tab round-trips, bridge errors, and invalid viewer data", async () => {
+    setupMatchMedia();
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    // Invalid spec data renders CheckBundleViewer without CheckExecutionBar
+    await act(async () => {
+      root.render(createElement(viewer, { data: { invalid: true } }));
+      await Promise.resolve();
+    });
+    expect(container.querySelector(".cv-exec-bar")).toBeNull();
+
+    const richSpec = {
+      ...executableSpec,
+      parameter: {
+        schema: {
+          type: "object",
+          required: ["mode", "retries"],
+          properties: {
+            mode: { type: "string", enum: ["fast", "full"] },
+            optMode: { type: "string", enum: ["a", "b"] },
+            strict: { type: "boolean" },
+            retries: { type: "integer" },
+            extra: { type: "object" },
+          },
+        },
+      },
+    };
+
+    // Without bridge invoke -> shows error on run
+    await act(async () => {
+      root.render(createElement(viewer, { data: richSpec }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (
+        container.querySelector("button.cv-btn-primary") as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (
+        container.querySelector(
+          ".cv-runner-submit button.cv-btn-primary",
+        ) as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("当前环境未连接到 Check 执行引擎");
+
+    // Re-render with a bridge that returns ok:false then throws
+    let mode = "error-response";
+    const invoke = vi.fn<() => Promise<CheckRunResponse>>(() => {
+      if (mode === "error-response") {
+        return Promise.resolve({ ok: false, error: "engine refused" });
+      }
+      return Promise.reject(new Error("transport dropped"));
+    });
+    await act(async () => {
+      root.render(
+        createElement(
+          CheckRunnerContext.Provider,
+          { value: { invoke } },
+          createElement(viewer, { data: richSpec }),
+        ),
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (
+        container.querySelector("button.cv-btn-primary") as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+    });
+
+    // Interact with form controls: checkbox, select, number input, json input
+    const checkbox = container.querySelector(
+      "#cv-field-strict",
+    ) as HTMLInputElement;
+    const select = container.querySelector(
+      "#cv-field-mode",
+    ) as HTMLSelectElement;
+    const retriesInput = container.querySelector(
+      "#cv-field-retries",
+    ) as HTMLInputElement;
+    const extraInput = container.querySelector(
+      "#cv-field-extra",
+    ) as HTMLInputElement;
+
+    const setInput = (el: HTMLInputElement, val: string) => {
+      const desc = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      );
+      desc?.set?.call(el, val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    await act(async () => {
+      checkbox.click();
+      select.value = "full";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      setInput(retriesInput, "2");
+      setInput(extraInput, '{"k":1}');
+      await Promise.resolve();
+    });
+
+    // Run in form mode -> engine refused
+    const runBtn = container.querySelector(
+      ".cv-runner-submit button.cv-btn-primary",
+    ) as HTMLButtonElement;
+    await act(async () => {
+      runBtn.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("engine refused");
+
+    // Run when bridge throws
+    mode = "throw";
+    await act(async () => {
+      runBtn.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("transport dropped");
+
+    // Trigger form validation error on run (invalid JSON in extra)
+    await act(async () => {
+      setInput(extraInput, "{bad");
+      await Promise.resolve();
+    });
+    await act(async () => {
+      runBtn.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("不是合法 JSON");
+
+    // Switch to JSON while form is invalid (hits catch in switchToJson), then enter valid JSON & switch back to form
+    const tabs = [...container.querySelectorAll("button.cv-tab")];
+    const formTab = tabs.find(
+      (btn) => btn.textContent === "表单输入",
+    ) as HTMLButtonElement;
+    const jsonTab = tabs.find(
+      (btn) => btn.textContent === "原始 JSON",
+    ) as HTMLButtonElement;
+
+    await act(async () => {
+      jsonTab.click();
+      await Promise.resolve();
+    });
+    const textarea = container.querySelector(
+      "textarea.cv-json-input",
+    ) as HTMLTextAreaElement;
+    const setTextarea = (val: string) => {
+      const desc = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      );
+      desc?.set?.call(textarea, val);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    // Empty JSON error on run
+    await act(async () => {
+      setTextarea("   ");
+      await Promise.resolve();
+    });
+    await act(async () => {
+      runBtn.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("请输入 JSON 参数");
+
+    // Invalid JSON -> switchToForm shows parse warning
+    await act(async () => {
+      setTextarea("{not-json");
+      await Promise.resolve();
+    });
+    await act(async () => {
+      formTab.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("当前原始 JSON 无法解析");
+
+    // Valid JSON -> switchToForm populates all field types
+    await act(async () => {
+      jsonTab.click();
+      await Promise.resolve();
+    });
+    const textarea2 = container.querySelector(
+      "textarea.cv-json-input",
+    ) as HTMLTextAreaElement;
+    await act(async () => {
+      const desc = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      );
+      desc?.set?.call(
+        textarea2,
+        JSON.stringify({
+          mode: "fast",
+          strict: true,
+          retries: 5,
+          extra: { ok: true },
+        }),
+      );
+      textarea2.dispatchEvent(new Event("input", { bubbles: true }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      formTab.click();
+      await Promise.resolve();
+    });
+    expect(
+      (container.querySelector("#cv-field-retries") as HTMLInputElement).value,
+    ).toBe("5");
+
+    // Non-properties object schema defaults to raw JSON mode and handles multi-step fail with unknown checkpoint id
+    const jsonOnlySpec = {
+      ...executableSpec,
+      parameter: { schema: { type: "object" } },
+    };
+    const multiFailInvoke = vi.fn<() => Promise<CheckRunResponse>>(() =>
+      Promise.resolve({
+        ok: true,
+        pass: false,
+        checkpoint: "other-cp",
+        passedCheckpoints: ["validate"],
+        problems: [{ code: "unknown-rule", context: { detail: 1 } }],
+        steps: [
+          { id: "validate", title: "Validate Target", pass: true },
+          {
+            id: "other-cp",
+            title: "Other",
+            pass: false,
+            problems: [{ code: "unknown-rule", context: { detail: 1 } }],
+          },
+        ],
+      }),
+    );
+    await act(async () => {
+      root.render(
+        createElement(
+          CheckRunnerContext.Provider,
+          { key: "json-only", value: { invoke: multiFailInvoke } },
+          createElement(viewer, { data: jsonOnlySpec }),
+        ),
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      (
+        container.querySelector("button.cv-btn-primary") as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+    });
+    expect(container.querySelector("textarea.cv-json-input")).not.toBeNull();
+    await act(async () => {
+      (
+        container.querySelector(
+          ".cv-runner-submit button.cv-btn-primary",
+        ) as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("unknown-rule");
+    expect(container.textContent).toContain("通过");
+    expect(container.textContent).toContain("未通过");
 
     await act(async () => {
       root.unmount();

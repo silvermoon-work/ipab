@@ -17,9 +17,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { AgentInfo } from "skills";
 import type * as Identity from "../src/identity.js";
+import type * as FileSystem from "node:fs/promises";
+import type { Dirent } from "node:fs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { SwarmContext, SharedSkill } from "../src/swarm.js";
@@ -43,6 +45,7 @@ const payload2 = CID.createV1(
 ).toString();
 
 const mocks = vi.hoisted(() => ({
+  inventory: null as string | null,
   discovered: [] as SharedSkill[],
   sources: new Map<string, string>(),
   discovery: vi.fn(),
@@ -51,6 +54,32 @@ const mocks = vi.hoisted(() => ({
   syncRegistry: vi.fn<() => Promise<void>>(),
   syncPivot: vi.fn<() => Promise<void>>(() => Promise.resolve()),
 }));
+vi.mock("node:fs/promises", async (original) => {
+  const actual = await original<typeof FileSystem>();
+  return {
+    ...actual,
+    readdir: (...args: Parameters<typeof actual.readdir>) => {
+      const directory = String(args[0]);
+      if (mocks.inventory && directory === mocks.inventory)
+        return Promise.resolve(
+          Array.from({ length: 4097 }, (_, index): Dirent => ({
+            name: `d${index}`,
+            parentPath: directory,
+            isDirectory: () => true,
+            isFile: () => false,
+            isSymbolicLink: () => false,
+            isBlockDevice: () => false,
+            isCharacterDevice: () => false,
+            isFIFO: () => false,
+            isSocket: () => false,
+          })),
+        );
+      if (mocks.inventory && directory.startsWith(mocks.inventory + sep))
+        return Promise.resolve([]);
+      return actual.readdir(...args);
+    },
+  };
+});
 vi.mock("../src/swarm.js", () => ({
   swarmHeader: mocks.header,
   syncPivotReplicationAndIndex: mocks.syncPivot,
@@ -989,16 +1018,12 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     beforeEach(async () => {
       path = join(root, "many-files");
       await mkdir(path);
-      for (let offset = 0; offset < 4097; offset += 64)
-        await Promise.all(
-          Array.from({ length: Math.min(64, 4097 - offset) }, (_, index) =>
-            writeFile(join(path, `f${offset + index}`), ""),
-          ),
-        );
+      mocks.inventory = path;
     });
-    // TODO(flaky): Windows full checks hit the 5s timeout; isolated reruns pass.
-    // Investigate filesystem contention without weakening the inventory limit.
-    it("refuses an oversized file inventory instead of returning a partial ownership fingerprint", async () => {
+    afterEach(() => {
+      mocks.inventory = null;
+    });
+    it("refuses an oversized path inventory instead of returning a partial ownership fingerprint", async () => {
       await expect(skillFingerprint(path)).rejects.toThrow("file limit");
     });
   });

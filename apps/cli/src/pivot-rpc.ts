@@ -44,6 +44,159 @@ export const PIVOT_RECEIPT_PROTOCOL = PIVOT_PROTOCOL;
 export const MAX_PIVOT_RPC_BYTES = 64 * 1024;
 const MAX_REQUEST_URL_BYTES = 4096;
 
+export interface PivotStatus {
+  v: 1;
+  ready: boolean;
+  headCid: string | null;
+  indexedHeadCid: string | null;
+  syncError: string | null;
+}
+
+export interface PivotReplicateRequest {
+  v: 1;
+  service: string;
+  scopeId: string;
+  headId: string;
+  epoch: number;
+  headCid: string;
+  member: string;
+  timestamp: number;
+  nonce: string;
+  signature: string;
+}
+
+export function pivotReplicateSigningMessage(
+  request: Omit<PivotReplicateRequest, "signature">,
+): string {
+  return JSON.stringify([
+    "IPAB-PIVOT-REPLICATE/1",
+    request.service,
+    request.scopeId,
+    request.headId,
+    request.epoch,
+    request.headCid,
+    request.member,
+    request.timestamp,
+    request.nonce,
+  ]);
+}
+
+export function parsePivotReplicateRequest(
+  input: unknown,
+): PivotReplicateRequest {
+  const data = object(input, "Pivot replicate request");
+  let validCid: boolean;
+  try {
+    validCid =
+      typeof data.headCid === "string" &&
+      CID.parse(data.headCid).toV1().toString() === data.headCid;
+  } catch {
+    throw new HostError("Invalid replicate headCid.");
+  }
+  if (
+    Object.keys(data).sort().join() !==
+      "epoch,headCid,headId,member,nonce,scopeId,service,signature,timestamp,v" ||
+    data.v !== 1 ||
+    typeof data.service !== "string" ||
+    canonicalService(data.service) !== data.service ||
+    typeof data.scopeId !== "string" ||
+    !RESOURCE_ID_PATTERN.test(data.scopeId) ||
+    typeof data.headId !== "string" ||
+    !RESOURCE_ID_PATTERN.test(data.headId) ||
+    typeof data.epoch !== "number" ||
+    !Number.isSafeInteger(data.epoch) ||
+    data.epoch < 1 ||
+    typeof data.headCid !== "string" ||
+    !validCid ||
+    !isCanonicalPublicKey(data.member) ||
+    typeof data.timestamp !== "number" ||
+    !Number.isSafeInteger(data.timestamp) ||
+    data.timestamp < 0 ||
+    typeof data.nonce !== "string" ||
+    !/^[A-Za-z0-9_-]{22,128}$/.test(data.nonce) ||
+    typeof data.signature !== "string" ||
+    !/^[A-Za-z0-9_-]{86}$/.test(data.signature)
+  )
+    throw new HostError("Invalid Pivot replicate request.");
+  return {
+    v: 1,
+    service: data.service,
+    scopeId: data.scopeId,
+    headId: data.headId,
+    epoch: data.epoch,
+    headCid: data.headCid,
+    member: data.member,
+    timestamp: data.timestamp,
+    nonce: data.nonce,
+    signature: data.signature,
+  };
+}
+
+export async function signPivotReplicateRequest(
+  input: Omit<PivotReplicateRequest, "v" | "timestamp" | "nonce" | "signature">,
+  privateKey: string,
+): Promise<PivotReplicateRequest> {
+  const body: Omit<PivotReplicateRequest, "signature"> = {
+    ...input,
+    v: 1,
+    timestamp: Math.floor(Date.now() / 1000),
+    nonce: toBase64Url(randomBytes(24)),
+  };
+  return parsePivotReplicateRequest({
+    ...body,
+    signature: await signEd25519(
+      await importPrivateKeyPkcs8(privateKey),
+      pivotReplicateSigningMessage(body),
+    ),
+  });
+}
+
+export async function verifyPivotReplicateRequest(
+  request: PivotReplicateRequest,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<void> {
+  if (Math.abs(request.timestamp - nowSec) > 60)
+    throw new HostError(
+      "Replicate request timestamp must be within 60 seconds.",
+    );
+  const { signature, ...body } = request;
+  if (
+    !(await verifyEd25519(
+      await importPublicKeyRaw(request.member),
+      signature,
+      pivotReplicateSigningMessage(body),
+    ))
+  )
+    throw new HostError(
+      "Invalid member signature on Pivot replicate request.",
+      1,
+      "PIVOT_UNAUTHORIZED",
+    );
+}
+
+export function parsePivotStatus(input: unknown): PivotStatus {
+  const data = object(input, "Pivot status");
+  const cid = (value: unknown): value is string | null =>
+    value === null ||
+    (typeof value === "string" && CID.parse(value).toV1().toString() === value);
+  if (
+    data.v !== 1 ||
+    typeof data.ready !== "boolean" ||
+    !cid(data.headCid) ||
+    !cid(data.indexedHeadCid) ||
+    !(data.syncError === null || typeof data.syncError === "string") ||
+    (data.ready && data.headCid === null)
+  )
+    throw new HostError("Invalid Pivot status.");
+  return {
+    v: 1,
+    ready: data.ready,
+    headCid: data.headCid,
+    indexedHeadCid: data.indexedHeadCid,
+    syncError: data.syncError,
+  };
+}
+
 export interface PivotReceiptRequest {
   v: 1;
   service: string;
@@ -240,6 +393,11 @@ export type PivotReceiptHandler = (
 
 export interface PivotServiceHandlers {
   receipt?: PivotReceiptHandler;
+  status?: (signal: AbortSignal) => Promise<PivotStatus>;
+  replicate?: (
+    request: PivotReplicateRequest,
+    signal: AbortSignal,
+  ) => Promise<{ ready: true; headCid: string }>;
   search?: (params: ValidatedSearchParams) => SearchApiResponse | null;
   diagnostic?: (text: string) => void;
 }
@@ -273,6 +431,53 @@ export async function startPivotHttpServer(
         return;
       }
       const parsedUrl = new URL(rawUrl, "http://127.0.0.1");
+
+      if (
+        (parsedUrl.pathname === "/v1/status" && handlers.status) ||
+        (parsedUrl.pathname === "/v1/replicate" && handlers.replicate)
+      ) {
+        const statusRequest = parsedUrl.pathname === "/v1/status";
+        if (request.method !== (statusRequest ? "GET" : "POST")) {
+          sendJson(response, 405, { error: "Method not allowed." });
+          return;
+        }
+        try {
+          if (statusRequest) {
+            sendJson(response, 200, await handlers.status!(controller.signal));
+          } else {
+            let input: unknown;
+            try {
+              input = JSON.parse(await readBoundedBody(request)) as unknown;
+            } catch (cause) {
+              if (cause instanceof ServiceError) throw cause;
+              throw new HostError("Invalid replicate JSON.");
+            }
+            const result = await handlers.replicate!(
+              parsePivotReplicateRequest(input),
+              controller.signal,
+            );
+            sendJson(response, 200, result);
+          }
+        } catch (cause) {
+          const status =
+            cause instanceof ServiceError
+              ? cause.status
+              : cause instanceof HostError &&
+                  cause.code === "PIVOT_UNAUTHORIZED"
+                ? 403
+                : cause instanceof HostError
+                  ? 400
+                  : 500;
+          handlers.diagnostic?.(
+            `Pivot ${statusRequest ? "status" : "replicate"} failed: ${message(cause)}`,
+          );
+          if (!response.headersSent)
+            sendJson(response, status, {
+              error: { message: message(cause).slice(0, 512) },
+            });
+        }
+        return;
+      }
 
       if (parsedUrl.pathname === "/v1/search") {
         try {
@@ -594,6 +799,7 @@ export async function requestPivotReceiptOverP2p(
           `Pivot receipt RPC returned non-JSON (HTTP ${response.status}).`,
         );
       }
+
       if (!response.ok) {
         const detail =
           parsed &&
@@ -614,4 +820,40 @@ export async function requestPivotReceiptOverP2p(
       return parsePivotReceiptResponse(parsed).receipt;
     },
   );
+}
+
+export async function pivotReadinessOverP2p(
+  options: Parameters<typeof withPivotP2pForward>[0],
+  request?: PivotReplicateRequest,
+): Promise<PivotStatus | { ready: true; headCid: string }> {
+  return withPivotP2pForward(options, async ({ host, port }) => {
+    const response = await (options.fetcher ?? fetch)(
+      `http://${host}:${port}/v1/${request ? "replicate" : "status"}`,
+      {
+        method: request ? "POST" : "GET",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+        },
+        ...(request ? { body: JSON.stringify(request) } : {}),
+        redirect: "error",
+        cache: "no-store",
+        signal: AbortSignal.any([
+          ...(options.signal ? [options.signal] : []),
+          AbortSignal.timeout(request ? 150_000 : 15_000),
+        ]),
+      },
+    );
+    const text = await boundedText(response);
+    if (!response.ok)
+      throw new HostError(
+        `Pivot ${request ? "replicate" : "status"} failed (HTTP ${response.status}): ${text.slice(0, 512)}. Ensure the Pivot runs a version supporting /v1/status and /v1/replicate.`,
+      );
+    const input: unknown = JSON.parse(text);
+    if (!request) return parsePivotStatus(input);
+    const result = object(input, "Pivot replicate response");
+    if (result.ready !== true || result.headCid !== request.headCid)
+      throw new HostError("Pivot did not confirm the requested HEAD.");
+    return { ready: true, headCid: request.headCid };
+  });
 }

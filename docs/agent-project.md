@@ -1,5 +1,13 @@
 # Project Guidelines
 
+2026-12-03 Pivot 就绪与破冰复制：同一 `/x/ipab-pivot/1.0.0` 新增只读
+`GET /v1/status` 及成员签名的幂等 `POST /v1/replicate`。仅复制当前已验证
+HEAD，完成递归 Pin、Store 保留和原子索引后确认；不修改 HEAD，不放宽 Receipt。
+daemon 在慢内容同步之前采样并持久化连接；完整持块的任意成员可主动点亮在线
+Pivot，无需公布来源地址。手动兜底为 `swarm replicate`；status 仍只读缓存，
+独立展示复制就绪观测。协议、签名与重试语义见
+[组网设计](swarm-networking.md#cold-start-and-disaster-recovery)。
+
 2026-12-02 统一 Pivot 服务架构（`/x/ipab-pivot/1.0.0`）+ State v7 UnixFS 根
 
 - 2 层 HEAD Receipt + 增量 SQLite 搜索：不区分 P/S，也不再拆分独立协议；每个

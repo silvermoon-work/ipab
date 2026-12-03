@@ -23,7 +23,9 @@ any public HTTP port or adding extra Profile Variable fields.
   - Each Pivot daemon binds a single per-Swarm loopback HTTP server
     (`127.0.0.1:0`) and registers it with that Swarm's Kubo via
     `/api/v0/p2p/listen?arg=/x/ipab-pivot/1.0.0&arg=/ip4/127.0.0.1/tcp/<port>`,
-    cleaning up via `/api/v0/p2p/close` on stop/removal.
+    cleaning up via `/api/v0/p2p/close` on stop/removal. The daemon verifies the
+    live `/api/v0/p2p/ls` inbound listener for `/p2p/<selfPeerId>` on each
+    refresh and automatically re-mounts it if missing or mismatched.
   - `POST /v1/receipt` handles authenticated `PivotReceiptRequest` calls from
     approved Swarm members: verifies membership, request signature, and
     candidate content (valid v7 UnixFS root matching `configUrl` recursively
@@ -39,6 +41,27 @@ any public HTTP port or adding extra Profile Variable fields.
     `hasMore`, `nextOffset`, `matches`, with no `partial` field; `bundle`
     metadata is included only for `kind: "bundle"`). Invalid parameters return
     `400`; an unindexed Swarm returns `503`.
+  - `GET /v1/status` returns
+    `{v: 1, ready, headCid, indexedHeadCid, syncError}`. It verifies the current
+    public HEAD, the complete local Store closure and Kubo recursive pin without
+    acquiring missing content. `headCid` is null unless the current HEAD is
+    fully present and pinned; `indexedHeadCid` may describe the previous
+    complete index. v7 readiness also requires the index to match HEAD.
+    Connection success alone never implies readiness.
+  - `POST /v1/replicate` accepts a member-signed
+    `{v: 1, service, scopeId, headId, epoch, headCid, member, timestamp, nonce, signature}`.
+    The domain-separated Ed25519 signature (`IPAB-PIVOT-REPLICATE/1`) binds
+    every field, including Swarm coordinates and epoch; timestamps must be
+    within 60 seconds. Any approved member may request it, not just Owner or
+    Pivot. `headCid` must equal the freshly verified Variable HEAD. No HEAD
+    write or receipt is issued by this operation. Already-ready replicas return
+    `200 {ready: true, headCid}` idempotently. Otherwise the Pivot recursively
+    pins via Bitswap over the caller's live libp2p connection, validates the
+    root, retains its closure in Store and atomically updates the search index
+    before confirming success. Requests are bounded to 120 seconds and cancelled
+    on disconnect. Failed acquisition does not commit a partial index or
+    readiness; downloaded Kubo blocks remain reusable by retries. Authorization
+    and HEAD are rechecked before success.
 - **Full Storage Replication & Incremental SQLite Search Index**:
   - During `ipab daemon` sync cycles (startup and every `swarm.syncInterval`),
     when a node is a Pivot (`swarm.pivot = true` or `profile.pivot = true`) and
@@ -73,6 +96,38 @@ any public HTTP port or adding extra Profile Variable fields.
     their existing local projection.
 
 ---
+
+## Cold start and disaster recovery
+
+Owner governance and Pivot storage are independent. An ordinary Owner or member
+behind NAT need not publish a dialable address or become a Pivot. On each sync
+interval the daemon samples and persists owned Kubo connections **before**
+content synchronization, even when acquisition subsequently fails. It checks
+online Pivots' status; a complete local holder provides the current HEAD to its
+own Kubo and actively calls replicate on an unready Pivot, stopping after one
+successful replication. Ready Pivots are skipped; unreachable Pivots are normal
+for ordinary members and are silently skipped without an error log. Failures
+after reaching a service remain diagnostic. Other Pivots pull normally.
+
+For holders that do not keep daemon running:
+
+```sh
+ipab --swarm scott-fleet swarm replicate --pivot scott-office-ubuntu
+ipab --json --swarm scott-fleet swarm replicate
+ipab --swarm scott-fleet swarm status --refresh
+```
+
+The explicit command requires the complete current HEAD locally, activates the
+selected managed node and stops after the first ready replica. Optional
+`--pivot MEMBER` restricts all work to one declared remote Pivot by exact member
+name, public key or PeerID; unknown or ambiguous selectors fail explicitly.
+Progress/errors use stderr; stdout is the human result or stable JSON
+`{headCid, results}`, with each result containing `peerId`, `status`
+(`ready | replicated | unreachable | failed`) and optional `error`. Exit zero
+requires at least one Pivot confirming current HEAD readiness; per-target
+failures remain visible. There is no Owner HEAD bypass. Upgrade each target
+Pivot and restart its daemon before cross-device testing; old versions return an
+explicit unsupported-endpoint failure.
 
 ## Local Pivot visibility
 
@@ -149,6 +204,12 @@ Members JSON retains `configUrl` and each member's `publicKey`, `role`, `name`,
   sampling failure preserves the last successful peer array and its original
   completion time, adds an error and marks it stale; without a successful
   sample, the observation is unavailable.
+  `readiness: {status, observedAt, headCid, indexedHeadCid, error}` is
+  independent from connectivity: `ready` matches the inspected HEAD, `not-ready`
+  means a reachable service with missing/lagging content or index, `unreachable`
+  means status RPC failed (including an old unsupported server), and `unknown`
+  means absent/stale evidence. Status uses daemon observations only; inspection
+  does not dial Pivots. The human table includes a separate READINESS column.
 
 The foreground daemon atomically publishes one bounded, versioned, protected
 `swarm-observations/<sha256(configUrl)>.json` per observed registration, under

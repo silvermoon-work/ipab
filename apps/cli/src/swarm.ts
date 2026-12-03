@@ -85,12 +85,17 @@ import {
 import {
   ensurePivotListener,
   mountPivotServer,
+  parsePivotReplicateRequest,
+  pivotReadinessOverP2p,
   parsePivotReceiptRequest,
   requestPivotReceiptOverP2p,
   signPivotReceiptRequest,
+  signPivotReplicateRequest,
+  verifyPivotReplicateRequest,
   verifyPivotReceiptRequest,
   type PivotReceiptRequest,
   type PivotServer,
+  type PivotStatus,
 } from "./pivot-rpc.js";
 import {
   failedPin,
@@ -146,6 +151,7 @@ import {
   nodeReady,
   peerId,
   pinAdd,
+  isRecursivelyPinned,
   pinRm,
   prepareNode,
   startNode,
@@ -323,6 +329,8 @@ export interface SwarmContext {
   node?: KuboNode;
   sourcePeers?: readonly string[];
   finishRead?: () => Promise<void>;
+  pivotSyncError?: string | null;
+  pivotReadiness?: NetworkingSnapshot["readiness"];
   identity?: Identity;
   listen?: ListenMode;
   pivot?: boolean;
@@ -1188,6 +1196,7 @@ export async function swarmNetworking(
   url: string,
   config: Organization,
   directory?: Awaited<ReturnType<typeof memberDirectory>>,
+  currentHeadCid?: string,
 ) {
   rejectLocalSwarm(url, "swarm networking");
   directory ??= (await inspection(context, url)).directory;
@@ -1257,6 +1266,11 @@ export async function swarmNetworking(
                 : actual.length
                   ? "relay"
                   : "disconnected";
+        const readiness = local.snapshot?.readiness?.[member.peerId];
+        const readinessCurrent =
+          local.status === "current" &&
+          readiness &&
+          Date.now() - readiness.observedAt <= 90_000;
         return {
           publicKey: member.publicKey,
           name: profile.name,
@@ -1286,6 +1300,22 @@ export async function swarmNetworking(
             error: connectionError,
             freshness,
             addresses: actual.map((entry) => entry.address),
+          },
+          readiness: {
+            status: !readinessCurrent
+              ? "unknown"
+              : !readiness.status
+                ? "unreachable"
+                : readiness.status.ready &&
+                    readiness.status.headCid === currentHeadCid
+                  ? "ready"
+                  : "not-ready",
+            observedAt: readiness
+              ? new Date(readiness.observedAt).toISOString()
+              : null,
+            headCid: readiness?.status?.headCid ?? null,
+            indexedHeadCid: readiness?.status?.indexedHeadCid ?? null,
+            error: readiness?.error ?? readiness?.status?.syncError ?? null,
           },
         };
       }),
@@ -1380,7 +1410,13 @@ export async function inspectSwarmStatus(
       error:
         "State content is not fetched or verified by inspection; use get ipab:/// to obtain the State Bundle.",
     },
-    networking: await swarmNetworking(context, url, config, directory),
+    networking: await swarmNetworking(
+      context,
+      url,
+      config,
+      directory,
+      head.root,
+    ),
   };
 }
 
@@ -2047,6 +2083,7 @@ export async function swarmDaemon(
           candidates: PivotCandidates;
           nextDiscovery: number;
           nextSync: number;
+          nextReplication?: number;
           healthy: number;
           record?: LocalMembership;
           node?: KuboNode;
@@ -2278,6 +2315,30 @@ export async function swarmDaemon(
                 error: "No connection snapshot collected.",
                 peers: [],
               },
+          ...(session.context.pivotReadiness
+            ? {
+                readiness: Object.fromEntries(
+                  Object.entries(session.context.pivotReadiness).map(
+                    ([peerId, value]) => [
+                      peerId,
+                      {
+                        ...value,
+                        error: redact(value.error, session),
+                        status: value.status
+                          ? {
+                              ...value.status,
+                              syncError: redact(
+                                value.status.syncError,
+                                session,
+                              ),
+                            }
+                          : null,
+                      },
+                    ],
+                  ),
+                ),
+              }
+            : {}),
         };
         await writeNetworkingSnapshot(context.stateDir, url, snapshot);
       };
@@ -2486,6 +2547,23 @@ export async function swarmDaemon(
               );
               session.selected = new Set(desired.map(({ ID }) => ID));
               session.context.node = session.node;
+              try {
+                const peers = await nodeConnections(session.node, signal);
+                session.connections = {
+                  observedAt: Date.now(),
+                  error: null,
+                  peers,
+                };
+              } catch (cause) {
+                signal.throwIfAborted();
+                session.connections = {
+                  observedAt: session.connections?.observedAt ?? null,
+                  error: message(cause).slice(0, 2048),
+                  peers: session.connections?.peers ?? [],
+                };
+              }
+              // Persist connectivity before potentially slow content acquisition.
+              await persist(url, session, true);
               if (session.pivot) {
                 if (
                   !session.pivotServer ||
@@ -2499,6 +2577,29 @@ export async function swarmDaemon(
                   const mounted = await mountPivotServer(
                     pivotNode,
                     {
+                      status: (requestSignal) =>
+                        pivotStatus(
+                          { ...session.context, node: pivotNode },
+                          url,
+                          requestSignal,
+                        ),
+                      replicate: async (request, requestSignal) => {
+                        const requestContext = {
+                          ...session.context,
+                          node: pivotNode,
+                        };
+                        try {
+                          return await handlePivotReplicateRequest(
+                            requestContext,
+                            url,
+                            request,
+                            requestSignal,
+                          );
+                        } finally {
+                          session.context.pivotSyncError =
+                            requestContext.pivotSyncError ?? null;
+                        }
+                      },
                       receipt: (receiptRequest, requestSignal) =>
                         handlePivotReceiptRequest(
                           { ...session.context, node: pivotNode },
@@ -2539,24 +2640,41 @@ export async function swarmDaemon(
                   }
                 }
                 pivotListenerVerified = true;
-                await syncPivotPublications(session.context, url, signal);
               } else {
                 await stopPivotServer(session);
               }
-              try {
-                const peers = await nodeConnections(session.node, signal);
-                session.connections = {
-                  observedAt: Date.now(),
-                  error: null,
-                  peers,
-                };
-              } catch (cause) {
-                signal.throwIfAborted();
-                session.connections = {
-                  observedAt: session.connections?.observedAt ?? null,
-                  error: message(cause).slice(0, 2048),
-                  peers: session.connections?.peers ?? [],
-                };
+              if (Date.now() >= (session.nextReplication ?? 0)) {
+                session.nextReplication =
+                  Date.now() + (context.syncInterval ?? 60) * 1000;
+                const online = new Set([
+                  ...[...session.candidates.observations()]
+                    .filter(([, value]) => value.probe === "success")
+                    .map(([peerId]) => peerId),
+                  ...session.connections.peers.map((peer) => peer.peerId),
+                ]);
+                await replicateSwarm(session.context, url, signal, {
+                  automatic: true,
+                  onlinePeers: online,
+                });
+                if (session.pivot) {
+                  try {
+                    await syncPivotPublications(session.context, url, signal);
+                  } finally {
+                    if (!signal.aborted) {
+                      const status = await pivotStatus(
+                        session.context,
+                        url,
+                        signal,
+                      );
+                      session.context.pivotReadiness ??= {};
+                      session.context.pivotReadiness[session.node.peerId] = {
+                        observedAt: Date.now(),
+                        status,
+                        error: null,
+                      };
+                    }
+                  }
+                }
               }
             } catch (cause) {
               if (signal.aborted) return;
@@ -3343,15 +3461,393 @@ export async function syncPivotPublications(
     kuboSource(node, peers, context.diagnostic),
   );
   try {
+    if (CID.parse(head.root).code === dagPb.code)
+      await pinPublication(source, [head.root], node, signal, context.fetch);
     await readSnapshot(source, head.root, url);
     const roots =
       CID.parse(head.root).code === dagPb.code
         ? [head.root]
         : await frozenPublicationClosure(source, head.root);
     await pinPublication(source, roots, node, signal, context.fetch);
+    await finishPivotReplication(context, url, record, head, source, signal);
+    context.pivotSyncError = null;
+  } catch (cause) {
+    context.pivotSyncError = message(cause).slice(0, 2048);
+    throw cause;
   } finally {
     await source.close();
   }
+}
+
+async function localHeadClosure(
+  context: SwarmContext,
+  headCid: string,
+  signal: AbortSignal,
+  url?: string,
+): Promise<boolean> {
+  const local = context.store.supportsRetention
+    ? new IpfsStore({
+        dataDir: context.store.configuration.dataDir,
+        limits: context.store.limits,
+      })
+    : context.store;
+  try {
+    await local.prepare(headCid, { signal });
+    if (url) await readSnapshot(local, headCid, url);
+    if (CID.parse(headCid).code !== dagPb.code) {
+      for (const root of await frozenPublicationClosure(local, headCid))
+        await local.prepare(root, { signal });
+    }
+    return true;
+  } catch (cause) {
+    signal.throwIfAborted();
+    if (missingContent(cause)) return false;
+    throw cause;
+  } finally {
+    if (local !== context.store) await local.close();
+  }
+}
+
+export async function pivotStatus(
+  context: SwarmContext,
+  url: string,
+  signal: AbortSignal,
+): Promise<PivotStatus> {
+  rejectLocalSwarm(url, "Pivot status");
+  const record = await approvedMembership(context, url, signal);
+  const c = coordinates(url);
+  const head = headValue(
+    await client(context, c.service).read(c.scopeId, record.config!.headId, {
+      signal,
+    }),
+  );
+  const indexedHeadCid = withState(
+    context,
+    (state) => state.searchIndexState(url)?.headCid ?? null,
+  );
+  const local = await localHeadClosure(context, head.root, signal, url);
+  const pinned =
+    local &&
+    Boolean(context.node) &&
+    (await isRecursivelyPinned(
+      context.node!,
+      head.root,
+      signal,
+      context.fetch,
+    ));
+  const indexed =
+    CID.parse(head.root).code !== dagPb.code || indexedHeadCid === head.root;
+  return {
+    v: 1,
+    ready: pinned && indexed && !context.pivotSyncError,
+    headCid: pinned ? head.root : null,
+    indexedHeadCid,
+    syncError:
+      context.pivotSyncError ??
+      (!pinned
+        ? "Current HEAD is not fully replicated and recursively pinned."
+        : !indexed
+          ? "Current HEAD is not indexed."
+          : null),
+  };
+}
+
+async function finishPivotReplication(
+  context: SwarmContext,
+  url: string,
+  record: LocalMembership,
+  head: ReturnType<typeof headValue>,
+  source: IpfsStore,
+  signal: AbortSignal,
+): Promise<void> {
+  const snapshot = await readSnapshot(source, head.root, url);
+  const roots =
+    CID.parse(head.root).code === dagPb.code
+      ? [head.root]
+      : await frozenPublicationClosure(source, head.root);
+  const owner = `daemon-pivot-root:${createHash("sha256").update(url).digest("hex")}`;
+  await retainDaemonRoots(source, owner, roots, signal);
+  const fresh = await approvedMembership(context, url, signal);
+  const c = coordinates(url);
+  const current = headValue(
+    await client(context, c.service).read(c.scopeId, fresh.config!.headId, {
+      signal,
+    }),
+  );
+  if (
+    fresh.config!.epoch !== record.config!.epoch ||
+    fresh.config!.headId !== record.config!.headId ||
+    current.root !== head.root
+  )
+    throw new HostError(
+      "HEAD or membership changed during replication; retry the current HEAD.",
+    );
+  if (CID.parse(head.root).code === dagPb.code) {
+    await syncPivotReplicationAndIndex(
+      { ...context, pivot: true, store: source },
+      url,
+      {
+        head,
+        snapshot,
+        config: fresh.config!,
+        source: "network",
+        verifiedAt: new Date().toISOString(),
+        stateCid: head.root,
+      },
+      signal,
+    );
+  }
+}
+
+export async function handlePivotReplicateRequest(
+  context: SwarmContext,
+  url: string,
+  input: unknown,
+  signal: AbortSignal,
+): Promise<{ ready: true; headCid: string }> {
+  rejectLocalSwarm(url, "Pivot replicate");
+  const request = parsePivotReplicateRequest(input);
+  const record = await approvedMembership(context, url, signal);
+  const c = coordinates(url);
+  const config = record.config!;
+  if (
+    request.service !== c.service ||
+    request.scopeId !== c.scopeId ||
+    request.headId !== config.headId ||
+    request.epoch !== config.epoch
+  )
+    throw new HostError(
+      "Replicate request does not match the current Swarm configuration.",
+    );
+  if (!config.members.some((member) => member.publicKey === request.member))
+    throw new HostError(
+      "Replicate requester is not an approved Swarm member.",
+      1,
+      "PIVOT_UNAUTHORIZED",
+    );
+  await verifyPivotReplicateRequest(request);
+  const head = headValue(
+    await client(context, c.service).read(c.scopeId, config.headId, { signal }),
+  );
+  if (head.root !== request.headCid)
+    throw new HostError(
+      "Replicate headCid must equal the current verified HEAD.",
+    );
+  if (!context.node)
+    throw new HostError("Replication requires an active Pivot node.");
+  const status = await pivotStatus(context, url, signal);
+  if (status.ready && status.headCid === head.root)
+    return { ready: true, headCid: head.root };
+  const source = context.store.withLocalSource(
+    kuboSource(context.node, [], context.diagnostic),
+  );
+  const bounded = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  try {
+    await pinPublication(
+      source,
+      [head.root],
+      context.node,
+      bounded,
+      context.fetch,
+    );
+    await finishPivotReplication(context, url, record, head, source, bounded);
+    const fresh = await approvedMembership(context, url, bounded);
+    const current = headValue(
+      await client(context, c.service).read(c.scopeId, fresh.config!.headId, {
+        signal: bounded,
+      }),
+    );
+    if (
+      !fresh.config!.members.some(
+        (member) => member.publicKey === request.member,
+      ) ||
+      fresh.config!.epoch !== config.epoch ||
+      fresh.config!.headId !== config.headId ||
+      current.root !== head.root
+    )
+      throw new HostError(
+        "HEAD or requester membership changed during replication; retry.",
+      );
+    context.pivotSyncError = null;
+    return { ready: true, headCid: head.root };
+  } catch (cause) {
+    context.pivotSyncError = message(cause).slice(0, 2048);
+    throw cause;
+  } finally {
+    await source.close();
+  }
+}
+
+export async function replicateSwarm(
+  context: SwarmContext,
+  url: string,
+  signal: AbortSignal = AbortSignal.timeout(180_000),
+  options: {
+    automatic?: boolean;
+    onlinePeers?: ReadonlySet<string>;
+    pivot?: string;
+  } = {},
+) {
+  const { automatic = false, onlinePeers } = options;
+  rejectLocalSwarm(url, "swarm replicate");
+  const record = await approvedMembership(context, url, signal);
+  const c = coordinates(url);
+  const config = record.config!;
+  const head = headValue(
+    await client(context, c.service).read(c.scopeId, config.headId, { signal }),
+  );
+  const members = await memberDirectory(context, url, config);
+  let targets = members.filter(
+    ({ member, profile }) =>
+      member.publicKey !== record.account &&
+      memberIsPivot(config, member, profile) &&
+      (!automatic || !onlinePeers || onlinePeers.has(member.peerId)),
+  );
+  if (options.pivot !== undefined) {
+    const selector = options.pivot;
+    targets = targets.filter(
+      ({ member, profile }) =>
+        member.publicKey === selector ||
+        member.peerId === selector ||
+        profile.name === selector,
+    );
+    if (targets.length !== 1)
+      throw new HostError(
+        `Pivot "${selector}" is ${targets.length ? "ambiguous; use its public key or PeerID" : "not a declared remote Pivot; run swarm members"}.`,
+      );
+  }
+  const results: Array<{
+    peerId: string;
+    status: "ready" | "replicated" | "unreachable" | "failed";
+    error?: string;
+  }> = [];
+  if (!targets.length) {
+    if (!automatic)
+      throw new HostError(
+        "No remote Pivot is declared. Approve a Pivot and run its daemon first.",
+      );
+    return { headCid: head.root, results };
+  }
+  const complete = await localHeadClosure(context, head.root, signal, url);
+  if (!automatic && !complete)
+    throw new HostError(
+      "This member does not hold the complete current HEAD locally; replication was not started.",
+    );
+  if (!context.node) {
+    if (automatic)
+      throw new HostError("Automatic replication requires an active node.");
+    await activate(context, record);
+  }
+  let provided = false;
+  for (const { member, profile } of targets) {
+    const options = {
+      node: context.node!,
+      pivotPeerId: member.peerId,
+      pivotAddresses: automatic ? [] : profile.addresses,
+      signal,
+      ...(context.fetch ? { fetcher: context.fetch } : {}),
+    };
+    let reachable = false;
+    try {
+      if (!automatic)
+        context.diagnostic?.(
+          `Checking Pivot ${profile.name || member.peerId} readiness...`,
+        );
+      const status = await pivotReadinessOverP2p(options);
+      context.pivotReadiness ??= {};
+      context.pivotReadiness[member.peerId] = {
+        observedAt: Date.now(),
+        status: "v" in status ? status : null,
+        error: null,
+      };
+      reachable = true;
+      if (status.ready && status.headCid === head.root) {
+        results.push({ peerId: member.peerId, status: "ready" });
+        if (automatic) continue;
+        break;
+      }
+      if (!complete) continue;
+      if (!provided) {
+        await provideContent(
+          context.store,
+          [head.root],
+          context.node!.api,
+          context.fetch,
+          context.node!.auth,
+          [head.root],
+          signal,
+        );
+        provided = true;
+      }
+      const identity = await contextIdentity(context);
+      const request = await signPivotReplicateRequest(
+        {
+          service: c.service,
+          scopeId: c.scopeId,
+          headId: config.headId,
+          epoch: config.epoch,
+          headCid: head.root,
+          member: identity.publicKey,
+        },
+        identity.privateKey,
+      );
+      context.diagnostic?.(
+        `Replicating ${head.root} to Pivot ${profile.name || member.peerId}...`,
+      );
+      await pivotReadinessOverP2p(options, request);
+      context.pivotReadiness[member.peerId] = {
+        observedAt: Date.now(),
+        status: {
+          v: 1,
+          ready: true,
+          headCid: head.root,
+          indexedHeadCid:
+            CID.parse(head.root).code === dagPb.code ? head.root : null,
+          syncError: null,
+        },
+        error: null,
+      };
+      results.push({ peerId: member.peerId, status: "replicated" });
+      break;
+    } catch (cause) {
+      signal.throwIfAborted();
+      const error = message(cause);
+      const reportError = !automatic || reachable;
+      context.pivotReadiness ??= {};
+      context.pivotReadiness[member.peerId] = {
+        observedAt: Date.now(),
+        status: reachable
+          ? {
+              v: 1,
+              ready: false,
+              headCid: null,
+              indexedHeadCid: null,
+              syncError: error.slice(0, 2048),
+            }
+          : null,
+        error: reportError ? error.slice(0, 2048) : null,
+      };
+      if (reportError)
+        context.diagnostic?.(
+          `Pivot ${member.peerId} replication check failed: ${error}`,
+        );
+      results.push({
+        peerId: member.peerId,
+        status: reachable ? "failed" : "unreachable",
+        error,
+      });
+    }
+  }
+  if (
+    !automatic &&
+    !results.some(
+      (result) => result.status === "ready" || result.status === "replicated",
+    )
+  )
+    throw new HostError(
+      `No Pivot confirmed current HEAD readiness: ${results.map((result) => result.error).join("; ")}`,
+    );
+  return { headCid: head.root, results };
 }
 
 export async function typedJson(
@@ -6483,18 +6979,20 @@ async function retainDaemonRoots(
   store: IpfsStore,
   owner: string,
   roots: readonly string[],
+  signal?: AbortSignal,
 ): Promise<void> {
   const unique = [...new Set(roots)];
+  const options: [] | [{ signal: AbortSignal }] = signal ? [{ signal }] : [];
   if (!store.supportsRetention) {
-    for (const root of unique) await store.prepare(root);
+    for (const root of unique) await store.prepare(root, ...options);
     return;
   }
-  await store.recoverOwner(owner, []);
+  await store.recoverOwner(owner, [], ...options);
   if (unique.length) {
-    await store.retain(owner, unique);
-    await store.confirmRetained(owner, unique);
+    await store.retain(owner, unique, ...options);
+    await store.confirmRetained(owner, unique, ...options);
   }
-  await store.reconcile(owner, unique);
+  await store.reconcile(owner, unique, ...options);
 }
 export async function syncSwarmTemplates(
   context: SwarmContext,
@@ -6571,6 +7069,22 @@ export async function syncPivotReplicationAndIndex(
   signal?: AbortSignal,
 ): Promise<void> {
   if (!context.pivot || !isV7Snapshot(header.snapshot)) return;
+  const lock = await privateDirectory(
+    context.stateDir,
+    `pivot-index-${createHash("sha256").update(configUrl).digest("hex")}`,
+  );
+  return withPrivateLock(
+    lock,
+    () => updatePivotReplicationAndIndex(context, configUrl, header, signal),
+    signal,
+  );
+}
+async function updatePivotReplicationAndIndex(
+  context: SwarmContext,
+  configUrl: string,
+  header: SwarmHeader,
+  signal?: AbortSignal,
+): Promise<void> {
   const headCid = CID.parse(header.stateCid).toV1().toString();
   const previousHead = withState(
     context,
@@ -6580,7 +7094,7 @@ export async function syncPivotReplicationAndIndex(
     await pinAdd(context.node, headCid, true, signal);
   }
   const owner = `daemon-pivot-root:${createHash("sha256").update(configUrl).digest("hex")}`;
-  await retainDaemonRoots(context.store, owner, [headCid]);
+  await retainDaemonRoots(context.store, owner, [headCid], signal);
   await withStateAsync(context, (state) =>
     indexV7UnixfsSwarm(state, context.store, configUrl, headCid, {
       skipRootFiles: v7RootSkipFiles(header.snapshot),

@@ -6,6 +6,7 @@ import { nodeRecord, validateAddress, type PeerConnection } from "./kubo.js";
 import { isCanonicalPublicKey } from "@ipab/bundle/pointer/protocol";
 import type { PivotCandidate } from "./kubo-topology.js";
 import type { Organization } from "./swarm.js";
+import { parsePivotStatus, type PivotStatus } from "./pivot-rpc.js";
 
 export type PivotLocalStatus =
   "selected" | "cooldown" | "unknown" | "self" | "candidate";
@@ -25,6 +26,14 @@ export interface NetworkingSnapshot {
   topology: string | null;
   pivots: PivotObservation[];
   account?: string;
+  readiness?: Record<
+    string,
+    {
+      observedAt: number;
+      status: PivotStatus | null;
+      error: string | null;
+    }
+  >;
   connections?: {
     observedAt: number | null;
     error: string | null;
@@ -173,6 +182,33 @@ function parseSnapshot(input: unknown): NetworkingSnapshot {
     throw new HostError("Duplicate local Pivot observation.");
   if (data.account !== undefined && !isCanonicalPublicKey(data.account))
     throw new HostError("Invalid observation account.");
+  let readiness: NetworkingSnapshot["readiness"];
+  if (data.readiness !== undefined) {
+    const saved = object(data.readiness, "Pivot readiness observations");
+    if (Object.keys(saved).length > 256)
+      throw new HostError("Too many Pivot readiness observations.");
+    readiness = Object.fromEntries(
+      Object.entries(saved).map(([peerId, input]) => {
+        const entry = object(input, "Pivot readiness observation");
+        if (
+          !/^[A-Za-z0-9]{32,128}$/.test(peerId) ||
+          !timestamp(entry.observedAt) ||
+          entry.observedAt > updatedAt ||
+          !nullableError(entry.error)
+        )
+          throw new HostError("Invalid Pivot readiness observation.");
+        return [
+          peerId,
+          {
+            observedAt: entry.observedAt,
+            status:
+              entry.status === null ? null : parsePivotStatus(entry.status),
+            error: entry.error,
+          },
+        ];
+      }),
+    );
+  }
   let connections: NetworkingSnapshot["connections"];
   if (data.connections !== undefined) {
     const saved = object(data.connections, "connection observation");
@@ -221,6 +257,7 @@ function parseSnapshot(input: unknown): NetworkingSnapshot {
     pivots,
     ...(typeof data.account === "string" ? { account: data.account } : {}),
     ...(connections ? { connections } : {}),
+    ...(readiness ? { readiness } : {}),
   };
 }
 export async function networkingAccount(

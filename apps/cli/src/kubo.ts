@@ -1139,6 +1139,29 @@ export async function p2pForward(
   };
 }
 
+export async function isRecursivelyPinned(
+  node: KuboNode,
+  cid: string,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  const response = await rpc(
+    node,
+    "pin/ls?type=recursive",
+    signal,
+    15_000,
+    fetcher,
+  );
+  if (!response.ok)
+    throw new HostError(`Owned Kubo pin/ls failed (HTTP ${response.status}).`);
+  const data = object(JSON.parse(await boundedText(response)), "Kubo pins");
+  const keys = object(data.Keys, "Kubo pin keys");
+  return (
+    Object.hasOwn(keys, cid) &&
+    object(keys[cid], "Kubo pin").Type === "recursive"
+  );
+}
+
 export async function pinAdd(
   node: KuboNode,
   cid: string,

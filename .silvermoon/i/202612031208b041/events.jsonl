@@ -2,3 +2,4 @@
 {"alias":"bundle-type-skill-association","at":"2026-12-03T12:09:02.000Z","type":"setAlias"}
 {"at":"2026-12-03T12:15:04.000Z","object":"requirements","revision":"73aa336839df365a8d7d8236f93d3ba42f0482a8","type":"submit","upstream":null}
 {"at":"2026-12-03T12:15:05.000Z","authority":"user","object":"requirements","revision":"73aa336839df365a8d7d8236f93d3ba42f0482a8","type":"accept","upstream":null}
+{"at":"2026-12-03T12:22:02.000Z","object":"research-scope","revision":"490222ce60b0beb7727cb58a3b5b8f1f87994103","type":"submit","upstream":"73aa336839df365a8d7d8236f93d3ba42f0482a8"}

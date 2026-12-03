@@ -1,10 +1,13 @@
 import type { OpenSession } from "@ipab/open-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
+  deleteSectionInputSchema,
   deleteSlideInputSchema,
   emptyInputSchema,
+  reorderSectionsInputSchema,
   reorderSlidesInputSchema,
   updateDeckMetaInputSchema,
+  upsertSectionInputSchema,
   upsertSlideInputSchema,
 } from "./model.js";
 
@@ -40,7 +43,7 @@ export function slidesMcp(session: OpenSession<unknown>): McpServer {
     "read_deck",
     {
       description:
-        "Read the current slide deck document and summaries of all mounted templates.",
+        "Read the current slide deck document (including sections and deck/section/slide planning notes) and summaries of all mounted templates.",
       inputSchema: emptyInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -74,7 +77,7 @@ export function slidesMcp(session: OpenSession<unknown>): McpServer {
     "update_deck_meta",
     {
       description:
-        "Update deck-level metadata (title, description, theme tokens, reveal config). Does not persist until checkpoint_deck or finish_deck.",
+        "Update deck-level metadata (title, description, plan, theme tokens, reveal config). Pass null to clear optional fields. Does not persist until checkpoint_deck or finish_deck.",
       inputSchema: updateDeckMetaInputSchema,
       annotations: {
         readOnlyHint: false,
@@ -88,10 +91,61 @@ export function slidesMcp(session: OpenSession<unknown>): McpServer {
   );
 
   server.registerTool(
+    "upsert_section",
+    {
+      description:
+        "Create a new section (with empty slides) or update an existing section's title, description, plan, or order index.",
+      inputSchema: upsertSectionInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (input, { signal }) =>
+      runTool(() => session.invoke("upsertSection", input, signal)),
+  );
+
+  server.registerTool(
+    "delete_section",
+    {
+      description:
+        "Delete a section by id. Refuses non-empty sections unless force: true is passed.",
+      inputSchema: deleteSectionInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (input, { signal }) =>
+      runTool(() => session.invoke("deleteSection", input, signal)),
+  );
+
+  server.registerTool(
+    "reorder_sections",
+    {
+      description:
+        "Reorder all sections in the deck using an exact permutation of existing section ids.",
+      inputSchema: reorderSectionsInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (input, { signal }) =>
+      runTool(() => session.invoke("reorderSections", input, signal)),
+  );
+
+  server.registerTool(
     "upsert_slide",
     {
       description:
-        "Insert or update a slide by id. Validates that template is mounted and data conforms to the template JSON Schema.",
+        "Insert or update a slide by id. Requires sectionId when creating a new slide; omitting sectionId on update keeps the slide in its current section. notes and plan preserve existing values when omitted and clear when null.",
       inputSchema: upsertSlideInputSchema,
       annotations: {
         readOnlyHint: false,
@@ -107,7 +161,7 @@ export function slidesMcp(session: OpenSession<unknown>): McpServer {
   server.registerTool(
     "delete_slide",
     {
-      description: "Delete a slide from the deck by id.",
+      description: "Delete a slide from its section by globally unique id.",
       inputSchema: deleteSlideInputSchema,
       annotations: {
         readOnlyHint: false,
@@ -124,7 +178,7 @@ export function slidesMcp(session: OpenSession<unknown>): McpServer {
     "reorder_slides",
     {
       description:
-        "Reorder all slides in the deck using an exact permutation of existing slide ids.",
+        "Reorder all slides within a single section using an exact permutation of that section's slide ids.",
       inputSchema: reorderSlidesInputSchema,
       annotations: {
         readOnlyHint: false,

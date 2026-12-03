@@ -14,10 +14,13 @@ import {
   validateSlideData,
   type SlideDeckDocument,
   type SlideDeckItem,
+  type SlideDeckSection,
 } from "@ipab/slides-spec";
 import YAML from "yaml";
 import { slidesMcp } from "./mcp.js";
 import {
+  applyExactPermutation,
+  deleteSectionInputSchema,
   deleteSlideInputSchema,
   emptyInputSchema,
   listTemplateSummaries,
@@ -27,12 +30,15 @@ import {
   readDeckOutputSchema,
   renderDeckInputSchema,
   renderDeckOutputSchema,
+  reorderSectionsInputSchema,
   reorderSlidesInputSchema,
+  resolveOptionalField,
   slideDeckDocumentSchema,
   slidesModel,
   stripUndefinedReveal,
   stripUndefinedTheme,
   updateDeckMetaInputSchema,
+  upsertSectionInputSchema,
   upsertSlideInputSchema,
   validateDeckSlides,
   type MountedTemplateEntry,
@@ -172,12 +178,11 @@ export const updateDeckMeta = defineAction({
   run: ({ model, input }) => {
     const current = model.deck;
     const nextTitle = input.title ?? current.title;
-    const nextDescription =
-      input.description === undefined
-        ? current.description
-        : input.description === null
-          ? undefined
-          : input.description;
+    const nextDescription = resolveOptionalField(
+      current.description,
+      input.description,
+    );
+    const nextPlan = resolveOptionalField(current.plan, input.plan);
     const nextTheme =
       input.theme === undefined
         ? current.theme
@@ -197,11 +202,113 @@ export const updateDeckMeta = defineAction({
       ...(nextDescription !== undefined
         ? { description: nextDescription }
         : {}),
+      ...(nextPlan !== undefined ? { plan: nextPlan } : {}),
       ...(nextTheme !== undefined ? { theme: nextTheme } : {}),
       ...(nextReveal !== undefined ? { reveal: nextReveal } : {}),
-      slides: current.slides,
+      sections: current.sections,
     });
 
+    model.deck = nextDeck;
+    return nextDeck;
+  },
+});
+
+export const upsertSection = defineAction({
+  kind: "write",
+  model: slidesModel,
+  input: upsertSectionInputSchema,
+  output: slideDeckDocumentSchema,
+  run: ({ model, input }) => {
+    const sections = [...model.deck.sections];
+    const existingIndex = sections.findIndex(
+      (section) => section.id === input.id,
+    );
+    const existing = existingIndex >= 0 ? sections[existingIndex] : undefined;
+
+    const nextDescription = resolveOptionalField(
+      existing?.description,
+      input.description,
+    );
+    const nextPlan = resolveOptionalField(existing?.plan, input.plan);
+
+    const nextSection: SlideDeckSection = {
+      id: input.id,
+      title: input.title,
+      ...(nextDescription !== undefined
+        ? { description: nextDescription }
+        : {}),
+      ...(nextPlan !== undefined ? { plan: nextPlan } : {}),
+      slides: existing ? existing.slides : [],
+    };
+
+    if (existingIndex >= 0) {
+      if (input.index === undefined) {
+        sections[existingIndex] = nextSection;
+      } else {
+        sections.splice(existingIndex, 1);
+        const targetIndex = Math.min(input.index, sections.length);
+        sections.splice(targetIndex, 0, nextSection);
+      }
+    } else if (input.index !== undefined) {
+      const targetIndex = Math.min(input.index, sections.length);
+      sections.splice(targetIndex, 0, nextSection);
+    } else {
+      sections.push(nextSection);
+    }
+
+    const nextDeck = parseSlideDeck({
+      ...model.deck,
+      sections,
+    });
+    model.deck = nextDeck;
+    return nextDeck;
+  },
+});
+
+export const deleteSection = defineAction({
+  kind: "write",
+  model: slidesModel,
+  input: deleteSectionInputSchema,
+  output: slideDeckDocumentSchema,
+  run: ({ model, input }) => {
+    const existing = model.deck.sections.find(
+      (section) => section.id === input.id,
+    );
+    if (!existing) {
+      throw new Error(`Section "${input.id}" not found`);
+    }
+    if (existing.slides.length > 0 && input.force !== true) {
+      throw new Error(
+        `Section "${input.id}" is not empty (${existing.slides.length} slides); pass force: true to delete it and its slides`,
+      );
+    }
+    const sections = model.deck.sections.filter(
+      (section) => section.id !== input.id,
+    );
+    const nextDeck = parseSlideDeck({
+      ...model.deck,
+      sections,
+    });
+    model.deck = nextDeck;
+    return nextDeck;
+  },
+});
+
+export const reorderSections = defineAction({
+  kind: "write",
+  model: slidesModel,
+  input: reorderSectionsInputSchema,
+  output: slideDeckDocumentSchema,
+  run: ({ model, input }) => {
+    const reordered = applyExactPermutation(
+      model.deck.sections,
+      input.ids,
+      "section",
+    );
+    const nextDeck = parseSlideDeck({
+      ...model.deck,
+      sections: reordered,
+    });
     model.deck = nextDeck;
     return nextDeck;
   },
@@ -219,33 +326,89 @@ export const upsertSlide = defineAction({
     }
     validateSlideData(template.manifest, input.data);
 
+    let existingSectionIndex = -1;
+    let existingSlideIndex = -1;
+    for (const [secIdx, section] of model.deck.sections.entries()) {
+      const idx = section.slides.findIndex((slide) => slide.id === input.id);
+      if (idx >= 0) {
+        existingSectionIndex = secIdx;
+        existingSlideIndex = idx;
+        break;
+      }
+    }
+
+    const existingSlide =
+      existingSectionIndex >= 0
+        ? model.deck.sections[existingSectionIndex]!.slides[existingSlideIndex]
+        : undefined;
+
+    const targetSectionId =
+      existingSectionIndex >= 0
+        ? (input.sectionId ?? model.deck.sections[existingSectionIndex]!.id)
+        : input.sectionId;
+
+    if (!targetSectionId) {
+      throw new Error(
+        `sectionId is required when creating a new slide "${input.id}"`,
+      );
+    }
+
+    const targetSectionIndex = model.deck.sections.findIndex(
+      (section) => section.id === targetSectionId,
+    );
+    if (targetSectionIndex < 0) {
+      throw new Error(`Section "${targetSectionId}" not found`);
+    }
+
+    const nextNotes = resolveOptionalField(existingSlide?.notes, input.notes);
+    const nextPlan = resolveOptionalField(existingSlide?.plan, input.plan);
+
     const nextSlide: SlideDeckItem = {
       id: input.id,
       template: input.template,
-      ...(input.notes !== undefined ? { notes: input.notes } : {}),
+      ...(nextNotes !== undefined ? { notes: nextNotes } : {}),
+      ...(nextPlan !== undefined ? { plan: nextPlan } : {}),
       data: input.data,
     };
 
-    const slides = [...model.deck.slides];
-    const existingIndex = slides.findIndex((slide) => slide.id === input.id);
-    if (existingIndex >= 0) {
-      if (input.index === undefined) {
-        slides[existingIndex] = nextSlide;
+    const sections = model.deck.sections.map((section) => ({
+      ...section,
+      slides: [...section.slides],
+    }));
+
+    if (existingSectionIndex >= 0) {
+      if (existingSectionIndex === targetSectionIndex) {
+        const targetSlides = sections[targetSectionIndex]!.slides;
+        if (input.index === undefined) {
+          targetSlides[existingSlideIndex] = nextSlide;
+        } else {
+          targetSlides.splice(existingSlideIndex, 1);
+          const insertIndex = Math.min(input.index, targetSlides.length);
+          targetSlides.splice(insertIndex, 0, nextSlide);
+        }
       } else {
-        slides.splice(existingIndex, 1);
-        const targetIndex = Math.min(input.index, slides.length);
-        slides.splice(targetIndex, 0, nextSlide);
+        sections[existingSectionIndex]!.slides.splice(existingSlideIndex, 1);
+        const targetSlides = sections[targetSectionIndex]!.slides;
+        if (input.index !== undefined) {
+          const insertIndex = Math.min(input.index, targetSlides.length);
+          targetSlides.splice(insertIndex, 0, nextSlide);
+        } else {
+          targetSlides.push(nextSlide);
+        }
       }
-    } else if (input.index !== undefined) {
-      const targetIndex = Math.min(input.index, slides.length);
-      slides.splice(targetIndex, 0, nextSlide);
     } else {
-      slides.push(nextSlide);
+      const targetSlides = sections[targetSectionIndex]!.slides;
+      if (input.index !== undefined) {
+        const insertIndex = Math.min(input.index, targetSlides.length);
+        targetSlides.splice(insertIndex, 0, nextSlide);
+      } else {
+        targetSlides.push(nextSlide);
+      }
     }
 
     const nextDeck = parseSlideDeck({
       ...model.deck,
-      slides,
+      sections,
     });
     model.deck = nextDeck;
     return nextDeck;
@@ -258,14 +421,19 @@ export const deleteSlide = defineAction({
   input: deleteSlideInputSchema,
   output: slideDeckDocumentSchema,
   run: ({ model, input }) => {
-    const index = model.deck.slides.findIndex((slide) => slide.id === input.id);
-    if (index < 0) {
+    const exists = model.deck.sections.some((section) =>
+      section.slides.some((slide) => slide.id === input.id),
+    );
+    if (!exists) {
       throw new Error(`Slide "${input.id}" not found`);
     }
-    const slides = model.deck.slides.filter((slide) => slide.id !== input.id);
+    const sections = model.deck.sections.map((section) => ({
+      ...section,
+      slides: section.slides.filter((slide) => slide.id !== input.id),
+    }));
     const nextDeck = parseSlideDeck({
       ...model.deck,
-      slides,
+      sections,
     });
     model.deck = nextDeck;
     return nextDeck;
@@ -278,29 +446,24 @@ export const reorderSlides = defineAction({
   input: reorderSlidesInputSchema,
   output: slideDeckDocumentSchema,
   run: ({ model, input }) => {
-    const existing = model.deck.slides;
-    if (input.ids.length !== existing.length) {
-      throw new Error(
-        `reorderSlides requires exact permutation of ${existing.length} slide ids, got ${input.ids.length}`,
-      );
+    const sectionIndex = model.deck.sections.findIndex(
+      (section) => section.id === input.sectionId,
+    );
+    if (sectionIndex < 0) {
+      throw new Error(`Section "${input.sectionId}" not found`);
     }
-    const byId = new Map(existing.map((slide) => [slide.id, slide]));
-    const seen = new Set<string>();
-    const reordered: SlideDeckItem[] = [];
-    for (const id of input.ids) {
-      if (seen.has(id)) {
-        throw new Error(`Duplicate slide id "${id}" in reorderSlides`);
-      }
-      const slide = byId.get(id);
-      if (!slide) {
-        throw new Error(`Unknown slide id "${id}" in reorderSlides`);
-      }
-      seen.add(id);
-      reordered.push(slide);
-    }
+    const targetSection = model.deck.sections[sectionIndex]!;
+    const reorderedSlides = applyExactPermutation(
+      targetSection.slides,
+      input.ids,
+      "slide",
+    );
+    const sections = model.deck.sections.map((section, idx) =>
+      idx === sectionIndex ? { ...section, slides: reorderedSlides } : section,
+    );
     const nextDeck = parseSlideDeck({
       ...model.deck,
-      slides: reordered,
+      sections,
     });
     model.deck = nextDeck;
     return nextDeck;
@@ -316,6 +479,9 @@ export const slidesEditor = defineEditor({
     renderDeck,
     listTemplates,
     updateDeckMeta,
+    upsertSection,
+    deleteSection,
+    reorderSections,
     upsertSlide,
     deleteSlide,
     reorderSlides,

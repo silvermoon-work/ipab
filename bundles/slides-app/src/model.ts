@@ -1,7 +1,9 @@
 import { defineModel } from "@ipab/open-sdk";
 import {
+  flattenDeckSlides,
   parseSlideDeck,
   parseSlideTemplate,
+  SLIDE_DECK_PROTOCOL_VERSION,
   validateSlideData,
   type SlideDeckDocument,
   type SlideRevealConfig,
@@ -71,18 +73,30 @@ export const slideDeckItemSchema = z
     id: z.string().min(1),
     template: z.string().min(1),
     notes: z.string().optional(),
+    plan: z.string().optional(),
     data: z.unknown(),
+  })
+  .strict();
+
+export const slideDeckSectionSchema = z
+  .object({
+    id: z.string().min(1),
+    title: z.string().min(1),
+    description: z.string().optional(),
+    plan: z.string().optional(),
+    slides: z.array(slideDeckItemSchema).readonly(),
   })
   .strict();
 
 export const slideDeckDocumentSchema = z
   .object({
-    version: z.literal(1),
+    version: z.literal(SLIDE_DECK_PROTOCOL_VERSION),
     title: z.string().min(1),
     description: z.string().optional(),
+    plan: z.string().optional(),
     theme: slideThemePatchSchema.optional(),
     reveal: slideRevealConfigSchema.optional(),
-    slides: z.array(slideDeckItemSchema).readonly(),
+    sections: z.array(slideDeckSectionSchema).readonly(),
   })
   .strict();
 
@@ -122,6 +136,8 @@ export const renderedSlideSchema = z
   .object({
     id: z.string().min(1),
     template: z.string().min(1),
+    sectionId: z.string().min(1),
+    sectionTitle: z.string().min(1),
     html: z.string(),
     notes: z.string().optional(),
   })
@@ -150,16 +166,42 @@ export const updateDeckMetaInputSchema = z
   .object({
     title: z.string().min(1).optional(),
     description: z.string().nullable().optional(),
+    plan: z.string().nullable().optional(),
     theme: slideThemePatchSchema.nullable().optional(),
     reveal: slideRevealConfigSchema.nullable().optional(),
+  })
+  .strict();
+
+export const upsertSectionInputSchema = z
+  .object({
+    id: z.string().min(1),
+    title: z.string().min(1),
+    description: z.string().nullable().optional(),
+    plan: z.string().nullable().optional(),
+    index: z.number().int().min(0).optional(),
+  })
+  .strict();
+
+export const deleteSectionInputSchema = z
+  .object({
+    id: z.string().min(1),
+    force: z.boolean().optional(),
+  })
+  .strict();
+
+export const reorderSectionsInputSchema = z
+  .object({
+    ids: z.array(z.string().min(1)),
   })
   .strict();
 
 export const upsertSlideInputSchema = z
   .object({
     id: z.string().min(1),
+    sectionId: z.string().min(1).optional(),
     template: z.string().min(1),
-    notes: z.string().optional(),
+    notes: z.string().nullable().optional(),
+    plan: z.string().nullable().optional(),
     data: z.unknown(),
     index: z.number().int().min(0).optional(),
   })
@@ -173,6 +215,7 @@ export const deleteSlideInputSchema = z
 
 export const reorderSlidesInputSchema = z
   .object({
+    sectionId: z.string().min(1),
     ids: z.array(z.string().min(1)),
   })
   .strict();
@@ -199,11 +242,47 @@ export function listTemplateSummaries(
     .map((alias) => toTemplateSummary(templates[alias]!));
 }
 
+export function resolveOptionalField(
+  current: string | undefined,
+  patch: string | null | undefined,
+): string | undefined {
+  if (patch === undefined) return current;
+  if (patch === null) return undefined;
+  return patch;
+}
+
+export function applyExactPermutation<T extends { readonly id: string }>(
+  items: readonly T[],
+  ids: readonly string[],
+  label: string,
+): T[] {
+  if (ids.length !== items.length) {
+    throw new Error(
+      `Reordering requires exact permutation of ${items.length} ${label} ids, got ${ids.length}`,
+    );
+  }
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const seen = new Set<string>();
+  const reordered: T[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) {
+      throw new Error(`Duplicate ${label} id "${id}" in reorder`);
+    }
+    const item = byId.get(id);
+    if (!item) {
+      throw new Error(`Unknown ${label} id "${id}" in reorder`);
+    }
+    seen.add(id);
+    reordered.push(item);
+  }
+  return reordered;
+}
+
 export function validateDeckSlides(
   deck: SlideDeckDocument,
   templates: Readonly<Record<string, MountedTemplateEntry>>,
 ): void {
-  for (const slide of deck.slides) {
+  for (const { slide } of flattenDeckSlides(deck)) {
     const template = templates[slide.template];
     if (!template) {
       throw new Error(

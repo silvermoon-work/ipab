@@ -249,12 +249,32 @@ describe(
           version: SLIDE_DECK_PROTOCOL_VERSION,
           title: "Open Slides Deck",
           description: "Demo deck",
-          slides: [
+          plan: "Deck-level storyline",
+          sections: [
             {
-              id: "cover",
-              template: "hero",
-              notes: "Opening remarks",
-              data: { heading: "Open Slides", subtitle: "On IPFS" },
+              id: "sec-intro",
+              title: "Introduction",
+              plan: "Set context",
+              slides: [
+                {
+                  id: "cover",
+                  template: "hero",
+                  notes: "Opening remarks",
+                  plan: "Keep punchy",
+                  data: { heading: "Open Slides", subtitle: "On IPFS" },
+                },
+              ],
+            },
+            {
+              id: "sec-closing",
+              title: "Closing",
+              slides: [
+                {
+                  id: "wrap",
+                  template: "hero",
+                  data: { heading: "Thank You" },
+                },
+              ],
             },
           ],
         }),
@@ -278,6 +298,59 @@ describe(
       expect(openedDeck.files).toContain("deck.yaml");
       expect(openedDeck.files).toContain("assets/logo.svg");
       expect(discoverMountedTemplates(openedDeck.files)).toEqual(["hero"]);
+
+      // Non-first section invalid template and invalid slide data abort assembly (TS-BD-03)
+      await expect(
+        assembleSelfContainedDeck({
+          deck: {
+            version: SLIDE_DECK_PROTOCOL_VERSION,
+            title: "Bad Second Section Template",
+            sections: [
+              {
+                id: "sec-1",
+                title: "First",
+                slides: [
+                  { id: "s1", template: "hero", data: { heading: "Valid" } },
+                ],
+              },
+              {
+                id: "sec-2",
+                title: "Second",
+                slides: [
+                  { id: "s2", template: "missing-tpl", data: { heading: "X" } },
+                ],
+              },
+            ],
+          },
+          templates: { hero: tplOutDir },
+          outDir: path.join(work, "deck-bad-tpl"),
+        }),
+      ).rejects.toThrow(/references unmounted template "missing-tpl"/);
+
+      await expect(
+        assembleSelfContainedDeck({
+          deck: {
+            version: SLIDE_DECK_PROTOCOL_VERSION,
+            title: "Bad Second Section Data",
+            sections: [
+              {
+                id: "sec-1",
+                title: "First",
+                slides: [
+                  { id: "s1", template: "hero", data: { heading: "Valid" } },
+                ],
+              },
+              {
+                id: "sec-2",
+                title: "Second",
+                slides: [{ id: "s2", template: "hero", data: { heading: "" } }],
+              },
+            ],
+          },
+          templates: { hero: tplOutDir },
+          outDir: path.join(work, "deck-bad-data"),
+        }),
+      ).rejects.toThrow(/Invalid slide data for template "hero"/);
     });
 
     test("buildSlideTemplateBundle supports prebuilt JS entry and reports missing entry/style", async () => {
@@ -342,13 +415,53 @@ describe(
         deck: {
           version: SLIDE_DECK_PROTOCOL_VERSION,
           title: "No CAR Deck",
-          slides: [{ id: "s1", template: "prebuilt", data: {} }],
+          sections: [
+            {
+              id: "sec-1",
+              title: "Main",
+              slides: [{ id: "s1", template: "prebuilt", data: {} }],
+            },
+          ],
         },
         templates: { prebuilt: tplOutDir },
         outDir: path.join(work, "deck-no-car"),
       });
       expect(deckNoCar.carPath).toBeUndefined();
       expect(deckNoCar.cid).toBeUndefined();
+
+      // 0-slide outline deck assembly works both with no templates and with mounted templates (TS-BD-02)
+      const outlineNoTemplates = await assembleSelfContainedDeck({
+        deck: {
+          version: SLIDE_DECK_PROTOCOL_VERSION,
+          title: "Outline Only",
+          sections: [{ id: "sec-1", title: "Draft", plan: "TBD", slides: [] }],
+        },
+        templates: {},
+        outDir: path.join(work, "deck-outline-empty"),
+      });
+      expect(outlineNoTemplates.deck.sections).toHaveLength(1);
+
+      const outlineWithTemplates = await assembleSelfContainedDeck({
+        deck: {
+          version: SLIDE_DECK_PROTOCOL_VERSION,
+          title: "Outline With Prebuilt",
+          sections: [{ id: "sec-1", title: "Draft", plan: "TBD", slides: [] }],
+        },
+        templates: { prebuilt: tplOutDir },
+        outDir: path.join(work, "deck-outline-prebuilt"),
+      });
+      expect(outlineWithTemplates.deck.sections).toHaveLength(1);
+      const mountedTemplateYaml = await readFile(
+        path.join(
+          work,
+          "deck-outline-prebuilt",
+          "templates",
+          "prebuilt",
+          "template.yaml",
+        ),
+        "utf8",
+      );
+      expect(mountedTemplateYaml).toContain("id: prebuilt");
 
       // Missing style file fails
       await writeFile(
@@ -419,7 +532,7 @@ describe(
           deck: {
             version: SLIDE_DECK_PROTOCOL_VERSION,
             title: "Bad Alias",
-            slides: [],
+            sections: [],
           },
           templates: { BAD_ALIAS: work },
           outDir: path.join(work, "out2"),
@@ -432,7 +545,13 @@ describe(
           deck: {
             version: SLIDE_DECK_PROTOCOL_VERSION,
             title: "Missing Template",
-            slides: [{ id: "s1", template: "hero", data: {} }],
+            sections: [
+              {
+                id: "sec-1",
+                title: "S1",
+                slides: [{ id: "s1", template: "hero", data: {} }],
+              },
+            ],
           },
           templates: {},
           outDir: path.join(work, "out3"),
@@ -462,7 +581,7 @@ describe(
           deck: {
             version: SLIDE_DECK_PROTOCOL_VERSION,
             title: "Broken Deck",
-            slides: [],
+            sections: [],
           },
           templates: { broken: brokenTplDir },
           outDir: path.join(work, "out4"),
@@ -499,7 +618,7 @@ describe(
           deck: {
             version: SLIDE_DECK_PROTOCOL_VERSION,
             title: "Broken Style Deck",
-            slides: [],
+            sections: [],
           },
           templates: { broken: brokenTplDir },
           outDir: path.join(work, "out5"),

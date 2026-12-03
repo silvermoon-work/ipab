@@ -3,7 +3,7 @@ import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
 import { normalizeAssetPath } from "./paths.js";
-import { validateSlideData } from "./schemas.js";
+import { flattenDeckSlides, validateSlideData } from "./schemas.js";
 import type { SlideDeckDocument, SlideTemplateManifest } from "./schemas.js";
 import { buildThemeCss } from "./theme.js";
 
@@ -20,6 +20,12 @@ export interface SlideRenderMeta {
   readonly slideCount: number;
   readonly deckTitle: string;
   readonly templateId: string;
+  readonly sectionId?: string;
+  readonly sectionTitle?: string;
+  readonly sectionIndex?: number;
+  readonly sectionCount?: number;
+  readonly slideIndexInSection?: number;
+  readonly sectionSlideCount?: number;
 }
 
 export interface SlideTemplateProps<TData = unknown> {
@@ -45,6 +51,8 @@ export interface LoadedSlideTemplate {
 export interface RenderedSlide {
   readonly id: string;
   readonly template: string;
+  readonly sectionId: string;
+  readonly sectionTitle: string;
   readonly html: string;
   readonly notes?: string;
 }
@@ -132,8 +140,18 @@ export function renderDeckSections(
     readonly css: string;
   }[] = [];
 
-  const slideCount = deck.slides.length;
-  for (const [slideIndex, slide] of deck.slides.entries()) {
+  const flattened = flattenDeckSlides(deck);
+  for (const entry of flattened) {
+    const {
+      slide,
+      section,
+      slideIndex,
+      slideCount,
+      sectionIndex,
+      sectionCount,
+      slideIndexInSection,
+      sectionSlideCount,
+    } = entry;
     const template = templates.get(slide.template);
     if (!template) {
       throw new Error(
@@ -156,6 +174,12 @@ export function renderDeckSections(
       slideCount,
       deckTitle: deck.title,
       templateId: template.manifest.id,
+      sectionId: section.id,
+      sectionTitle: section.title,
+      sectionIndex,
+      sectionCount,
+      slideIndexInSection,
+      sectionSlideCount,
     };
     const innerHtml = renderSlideToHtml(
       template.component,
@@ -166,12 +190,14 @@ export function renderDeckSections(
       slide.notes !== undefined
         ? `<aside class="notes">${escapeHtml(slide.notes)}</aside>`
         : "";
-    const sectionHtml = `<section data-slide-id="${escapeHtml(slide.id)}" data-template="${escapeHtml(slide.template)}"><div class="ipab-slide-canvas">${innerHtml}</div>${notesHtml}</section>`;
+    const sectionHtml = `<section data-slide-id="${escapeHtml(slide.id)}" data-template="${escapeHtml(slide.template)}" data-section-id="${escapeHtml(section.id)}" data-section-title="${escapeHtml(section.title)}"><div class="ipab-slide-canvas">${innerHtml}</div>${notesHtml}</section>`;
 
     sectionParts.push(sectionHtml);
     renderedSlides.push({
       id: slide.id,
       template: slide.template,
+      sectionId: section.id,
+      sectionTitle: section.title,
       html: sectionHtml,
       ...(slide.notes !== undefined ? { notes: slide.notes } : {}),
     });

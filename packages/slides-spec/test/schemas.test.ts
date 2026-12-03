@@ -3,6 +3,7 @@ import {
   SLIDE_DECK_PROTOCOL_VERSION,
   SLIDE_TEMPLATE_PROTOCOL_VERSION,
   discoverMountedTemplates,
+  flattenDeckSlides,
   isSafeRelativePath,
   normalizeAssetPath,
   parseSlideDeck,
@@ -14,6 +15,10 @@ import {
   validateSlideData,
 } from "../src/index.js";
 import type { SlideDeckDocument, SlideTemplateManifest } from "../src/index.js";
+
+const DECK_PLAN_SENTINEL = "DECK_PLAN_SENTINEL_DO_NOT_RENDER";
+const SECTION_PLAN_SENTINEL = "SECTION_PLAN_SENTINEL_DO_NOT_RENDER";
+const SLIDE_PLAN_SENTINEL = "SLIDE_PLAN_SENTINEL_DO_NOT_RENDER";
 
 function validTemplate(): SlideTemplateManifest {
   return {
@@ -51,6 +56,7 @@ function validDeck(): SlideDeckDocument {
     version: SLIDE_DECK_PROTOCOL_VERSION,
     title: "Quarterly Review",
     description: "Q4 engineering review",
+    plan: `Overall narrative: ${DECK_PLAN_SENTINEL}`,
     theme: {
       primary: "#1d4ed8",
       accent: "#0f766e",
@@ -64,17 +70,37 @@ function validDeck(): SlideDeckDocument {
       width: 1280,
       height: 720,
     },
-    slides: [
+    sections: [
       {
-        id: "cover",
-        template: "title-hero",
-        notes: "Welcome everyone to the review.",
-        data: { heading: "Q4 Review" },
+        id: "sec-intro",
+        title: "Introduction",
+        description: "Context and framing",
+        plan: `Opening plan: ${SECTION_PLAN_SENTINEL}`,
+        slides: [
+          {
+            id: "cover",
+            template: "title-hero",
+            notes: "Welcome everyone to the review.",
+            plan: `Cover plan: ${SLIDE_PLAN_SENTINEL}`,
+            data: { heading: "Q4 Review" },
+          },
+          {
+            id: "summary-1",
+            template: "title-hero",
+            data: { heading: "Highlights", subtitle: "Key wins" },
+          },
+        ],
       },
       {
-        id: "summary-1",
-        template: "title-hero",
-        data: { heading: "Highlights", subtitle: "Key wins" },
+        id: "sec-wrap",
+        title: "Wrap-up",
+        slides: [
+          {
+            id: "closing",
+            template: "title-hero",
+            data: { heading: "Next Steps" },
+          },
+        ],
       },
     ],
   };
@@ -202,7 +228,10 @@ describe("slide template and deck schemas", { tags: ["unit"] }, () => {
     }).toThrow(/Invalid JSON Schema in slide template "title-hero"/);
   });
 
-  test("parseSlideDeck accepts object, YAML string, and Uint8Array", () => {
+  test("parseSlideDeck accepts version 2 object, YAML string, and Uint8Array with sections and plan", () => {
+    expect(SLIDE_DECK_PROTOCOL_VERSION).toBe(2);
+    expect(SLIDE_TEMPLATE_PROTOCOL_VERSION).toBe(1);
+
     const deck = validDeck();
     expect(parseSlideDeck(deck)).toEqual(deck);
 
@@ -213,28 +242,285 @@ describe("slide template and deck schemas", { tags: ["unit"] }, () => {
     expect(parseSlideDeck(bytes)).toEqual(deck);
   });
 
-  test("parseSlideDeck rejects invalid documents and duplicate slide IDs", () => {
+  test("parseSlideDeck accepts empty outline states (0 sections, single empty section, multiple empty sections)", () => {
+    const emptyDeck = parseSlideDeck({
+      version: SLIDE_DECK_PROTOCOL_VERSION,
+      title: "Empty",
+      sections: [],
+    });
+    expect(emptyDeck.sections).toHaveLength(0);
+    expect(flattenDeckSlides(emptyDeck)).toHaveLength(0);
+
+    const singleEmptySection = parseSlideDeck({
+      version: SLIDE_DECK_PROTOCOL_VERSION,
+      title: "One Empty",
+      plan: "Draft outline",
+      sections: [{ id: "s1", title: "Opening", slides: [] }],
+    });
+    expect(singleEmptySection.sections).toHaveLength(1);
+    expect(flattenDeckSlides(singleEmptySection)).toHaveLength(0);
+
+    const multiEmptySections = parseSlideDeck({
+      version: SLIDE_DECK_PROTOCOL_VERSION,
+      title: "Two Empty",
+      sections: [
+        { id: "s1", title: "Opening", plan: "Set context", slides: [] },
+        { id: "s2", title: "Roadmap", description: "Later", slides: [] },
+      ],
+    });
+    expect(multiEmptySections.sections).toHaveLength(2);
+    expect(flattenDeckSlides(multiEmptySections)).toHaveLength(0);
+  });
+
+  test("parseSlideDeck rejects legacy version 1 and top-level slides", () => {
     const deck = validDeck();
 
-    expect(() => parseSlideDeck({ ...deck, version: 99 })).toThrow(
+    expect(() => parseSlideDeck({ ...deck, version: 1 })).toThrow(
       /Invalid slide deck document/,
     );
+    expect(() =>
+      parseSlideDeck({
+        version: SLIDE_DECK_PROTOCOL_VERSION,
+        title: "Legacy",
+        slides: [],
+      }),
+    ).toThrow(/Invalid slide deck document/);
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        slides: [],
+      }),
+    ).toThrow(/Invalid slide deck document/);
+  });
 
+  test("parseSlideDeck enforces strict schema validation across deck, section, and slide levels", () => {
+    const deck = validDeck();
+
+    expect(() => parseSlideDeck({ ...deck, extra: true })).toThrow(
+      /Invalid slide deck document/,
+    );
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        sections: [{ id: "s1", title: "S1", slides: [], extra: 1 }],
+      }),
+    ).toThrow(/Invalid slide deck document/);
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        sections: [
+          {
+            id: "s1",
+            title: "S1",
+            slides: [{ id: "a", template: "title-hero", data: {}, extra: "x" }],
+          },
+        ],
+      }),
+    ).toThrow(/Invalid slide deck document/);
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        sections: [{ id: "Bad Section", title: "S1", slides: [] }],
+      }),
+    ).toThrow(/Invalid slide deck document/);
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        sections: [{ id: "s1", title: "", slides: [] }],
+      }),
+    ).toThrow(/Invalid slide deck document/);
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        sections: [
+          {
+            id: "s1",
+            title: "S1",
+            slides: [{ id: "bad/id", template: "title-hero", data: {} }],
+          },
+        ],
+      }),
+    ).toThrow(/Invalid slide deck document/);
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        sections: [
+          {
+            id: "s1",
+            title: "S1",
+            slides: [{ id: "s1", template: "Bad_Tpl", data: {} }],
+          },
+        ],
+      }),
+    ).toThrow(/Invalid slide deck document/);
     expect(() =>
       parseSlideDeck({
         ...deck,
         reveal: { transition: "warp" },
       }),
     ).toThrow(/Invalid slide deck document/);
+  });
+
+  test("parseSlideDeck rejects duplicate section IDs and duplicate slide IDs within or across sections", () => {
+    const deck = validDeck();
 
     expect(() =>
       parseSlideDeck({
         ...deck,
-        slides: [
-          { id: "dup", template: "title-hero", data: { heading: "A" } },
-          { id: "dup", template: "title-hero", data: { heading: "B" } },
+        sections: [
+          { id: "dup-sec", title: "A", slides: [] },
+          { id: "dup-sec", title: "B", slides: [] },
         ],
       }),
-    ).toThrow(/duplicate slide id "dup"/);
+    ).toThrow('Invalid slide deck document: duplicate section id "dup-sec"');
+
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        sections: [
+          {
+            id: "sec-1",
+            title: "A",
+            slides: [
+              { id: "dup-slide", template: "title-hero", data: {} },
+              { id: "dup-slide", template: "title-hero", data: {} },
+            ],
+          },
+        ],
+      }),
+    ).toThrow('Invalid slide deck document: duplicate slide id "dup-slide"');
+
+    expect(() =>
+      parseSlideDeck({
+        ...deck,
+        sections: [
+          {
+            id: "sec-a",
+            title: "A",
+            slides: [{ id: "cross-dup", template: "title-hero", data: {} }],
+          },
+          {
+            id: "sec-b",
+            title: "B",
+            slides: [{ id: "cross-dup", template: "title-hero", data: {} }],
+          },
+        ],
+      }),
+    ).toThrow('Invalid slide deck document: duplicate slide id "cross-dup"');
+  });
+
+  test("stringifySlideDeck round-trips empty sections and multiline plan fields losslessly", () => {
+    const deck: SlideDeckDocument = {
+      version: SLIDE_DECK_PROTOCOL_VERSION,
+      title: "Roundtrip Deck",
+      plan: "Line 1\n- Bullet A\n- Bullet B",
+      sections: [
+        {
+          id: "sec-empty",
+          title: "Planned Opening",
+          plan: "Step 1\nStep 2",
+          slides: [],
+        },
+        {
+          id: "sec-body",
+          title: "Main Body",
+          description: "Core content",
+          slides: [
+            {
+              id: "slide-1",
+              template: "title-hero",
+              notes: "Speaker line 1\nSpeaker line 2",
+              plan: "Refine metrics\nAdd diagram",
+              data: { heading: "Architecture" },
+            },
+          ],
+        },
+      ],
+    };
+
+    const yaml = stringifySlideDeck(deck);
+    const roundTripped = parseSlideDeck(yaml);
+    expect(roundTripped).toEqual(deck);
+  });
+});
+
+describe("flattenDeckSlides", { tags: ["unit"] }, () => {
+  test("computes linear and per-section indices across non-empty and empty sections", () => {
+    const deck: SlideDeckDocument = {
+      version: SLIDE_DECK_PROTOCOL_VERSION,
+      title: "Flatten Test",
+      sections: [
+        {
+          id: "sec-0",
+          title: "Intro",
+          slides: [
+            { id: "s0", template: "title-hero", data: {} },
+            { id: "s1", template: "title-hero", data: {} },
+          ],
+        },
+        {
+          id: "sec-empty",
+          title: "Placeholder",
+          slides: [],
+        },
+        {
+          id: "sec-2",
+          title: "Closing",
+          slides: [{ id: "s2", template: "title-hero", data: {} }],
+        },
+      ],
+    };
+
+    const flattened = flattenDeckSlides(deck);
+    expect(flattened).toHaveLength(3);
+    expect(flattened[0]).toMatchObject({
+      slideIndex: 0,
+      slideCount: 3,
+      sectionIndex: 0,
+      sectionCount: 3,
+      slideIndexInSection: 0,
+      sectionSlideCount: 2,
+    });
+    expect(flattened[0]?.slide.id).toBe("s0");
+    expect(flattened[0]?.section.id).toBe("sec-0");
+
+    expect(flattened[1]).toMatchObject({
+      slideIndex: 1,
+      slideCount: 3,
+      sectionIndex: 0,
+      sectionCount: 3,
+      slideIndexInSection: 1,
+      sectionSlideCount: 2,
+    });
+    expect(flattened[1]?.slide.id).toBe("s1");
+
+    expect(flattened[2]).toMatchObject({
+      slideIndex: 2,
+      slideCount: 3,
+      sectionIndex: 2,
+      sectionCount: 3,
+      slideIndexInSection: 0,
+      sectionSlideCount: 1,
+    });
+    expect(flattened[2]?.slide.id).toBe("s2");
+    expect(flattened[2]?.section.id).toBe("sec-2");
+
+    expect(
+      flattenDeckSlides({
+        version: SLIDE_DECK_PROTOCOL_VERSION,
+        title: "Zero Sections",
+        sections: [],
+      }),
+    ).toEqual([]);
+    expect(
+      flattenDeckSlides({
+        version: SLIDE_DECK_PROTOCOL_VERSION,
+        title: "All Empty",
+        sections: [
+          { id: "e1", title: "E1", slides: [] },
+          { id: "e2", title: "E2", slides: [] },
+        ],
+      }),
+    ).toEqual([]);
   });
 });

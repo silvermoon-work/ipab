@@ -11,6 +11,7 @@ export {
   slideDeckType,
   parseSlideTemplate,
   parseSlideDeck,
+  flattenDeckSlides,
   validateSlideData,
   stringifySlideTemplate,
   stringifySlideDeck,
@@ -24,7 +25,9 @@ export type {
   SlideRevealTransition,
   SlideRevealConfig,
   SlideDeckItem,
+  SlideDeckSection,
   SlideDeckDocument,
+  FlattenedDeckSlide,
 } from "./schemas.js";
 
 export {

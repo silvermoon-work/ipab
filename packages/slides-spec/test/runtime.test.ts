@@ -16,6 +16,10 @@ import type {
   SlideTemplateManifest,
 } from "../src/index.js";
 
+const DECK_PLAN_SENTINEL = "DECK_PLAN_SENTINEL_DO_NOT_RENDER";
+const SECTION_PLAN_SENTINEL = "SECTION_PLAN_SENTINEL_DO_NOT_RENDER";
+const SLIDE_PLAN_SENTINEL = "SLIDE_PLAN_SENTINEL_DO_NOT_RENDER";
+
 describe("theme CSS generation", { tags: ["unit"] }, () => {
   test("buildThemeCss uses DEFAULT_THEME_TOKENS and merges overrides", () => {
     const defaultCss = buildThemeCss();
@@ -108,7 +112,7 @@ describe("slide template loading and rendering", { tags: ["unit"] }, () => {
     ).rejects.toThrow(/must return a React component function/);
   });
 
-  test("renderDeckSections renders sections, escapes notes, deduplicates template styles, and validates data", async () => {
+  test("renderDeckSections renders sections linearly with escaped attributes, section meta, and strict plan isolation", async () => {
     const host = createDefaultHostModules();
     const manifest: SlideTemplateManifest = {
       version: SLIDE_TEMPLATE_PROTOCOL_VERSION,
@@ -129,7 +133,18 @@ describe("slide template loading and rendering", { tags: ["unit"] }, () => {
     const component = await loadSlideTemplateFromSource(
       `export default function (host) {
         return function Hero({ data, meta }) {
-          return host.React.createElement("h1", null, data.heading + " (" + (meta.slideIndex + 1) + "/" + meta.slideCount + ")");
+          return host.React.createElement(
+            "h1",
+            {
+              "data-meta-section-id": meta.sectionId ?? "",
+              "data-meta-section-title": meta.sectionTitle ?? "",
+              "data-meta-section-index": meta.sectionIndex === undefined ? "" : String(meta.sectionIndex),
+              "data-meta-section-count": meta.sectionCount === undefined ? "" : String(meta.sectionCount),
+              "data-meta-slide-in-sec": meta.slideIndexInSection === undefined ? "" : String(meta.slideIndexInSection),
+              "data-meta-sec-slide-count": meta.sectionSlideCount === undefined ? "" : String(meta.sectionSlideCount),
+            },
+            data.heading + " (" + (meta.slideIndex + 1) + "/" + meta.slideCount + ")"
+          );
         };
       }`,
       host,
@@ -149,30 +164,82 @@ describe("slide template loading and rendering", { tags: ["unit"] }, () => {
     const deck: SlideDeckDocument = {
       version: SLIDE_DECK_PROTOCOL_VERSION,
       title: "My Deck",
+      plan: DECK_PLAN_SENTINEL,
       theme: { primary: "#123456" },
-      slides: [
+      sections: [
         {
-          id: "slide-1",
-          template: "hero",
-          notes: `Check <script> & "quotes" 'single'`,
-          data: { heading: "First" },
+          id: "sec-1",
+          title: "Intro & <Overview>",
+          plan: SECTION_PLAN_SENTINEL,
+          slides: [
+            {
+              id: "slide-1",
+              template: "hero",
+              notes: `Check <script> & "quotes" 'single'`,
+              plan: SLIDE_PLAN_SENTINEL,
+              data: { heading: "First" },
+            },
+            {
+              id: "slide-2",
+              template: "hero",
+              plan: `Second slide plan: ${SLIDE_PLAN_SENTINEL}`,
+              data: { heading: "Second" },
+            },
+          ],
         },
         {
-          id: "slide-2",
-          template: "hero",
-          data: { heading: "Second" },
+          id: "sec-empty",
+          title: "Planned",
+          plan: `Empty section plan: ${SECTION_PLAN_SENTINEL}`,
+          slides: [],
+        },
+        {
+          id: "sec-2",
+          title: 'Wrap "Up"',
+          slides: [
+            {
+              id: "slide-3",
+              template: "hero",
+              data: { heading: "Third" },
+            },
+          ],
         },
       ],
     };
 
     const rendered = renderDeckSections({ deck, templates, host });
-    expect(rendered.slides).toHaveLength(2);
+    expect(rendered.slides).toHaveLength(3);
     expect(rendered.templateStyles).toHaveLength(1);
     expect(rendered.templateStyles[0]?.templateId).toBe("hero");
     expect(rendered.themeCss).toContain("--slide-primary: #123456;");
+
+    // Linear <section> output without nested sections or synthetic divider slides
+    expect(rendered.sectionsHtml).not.toContain("<section><section");
+    expect(rendered.sectionsHtml).not.toContain('data-section-id="sec-empty"');
     expect(rendered.sectionsHtml).toContain('data-slide-id="slide-1"');
-    expect(rendered.sectionsHtml).toContain("<h1>First (1/2)</h1>");
-    expect(rendered.sectionsHtml).toContain("<h1>Second (2/2)</h1>");
+    expect(rendered.sectionsHtml).toContain('data-template="hero"');
+    expect(rendered.sectionsHtml).toContain('data-section-id="sec-1"');
+    expect(rendered.sectionsHtml).toContain(
+      'data-section-title="Intro &amp; &lt;Overview&gt;"',
+    );
+    expect(rendered.sectionsHtml).toContain('data-section-id="sec-2"');
+    expect(rendered.sectionsHtml).toContain(
+      'data-section-title="Wrap &quot;Up&quot;"',
+    );
+
+    // SlideRenderMeta 6 section fields populated
+    expect(rendered.slides[0]?.sectionId).toBe("sec-1");
+    expect(rendered.slides[0]?.sectionTitle).toBe("Intro & <Overview>");
+    expect(rendered.slides[0]?.html).toContain(
+      'data-meta-section-index="0" data-meta-section-count="3" data-meta-slide-in-sec="0" data-meta-sec-slide-count="2"',
+    );
+    expect(rendered.slides[2]?.sectionId).toBe("sec-2");
+    expect(rendered.slides[2]?.sectionTitle).toBe('Wrap "Up"');
+    expect(rendered.slides[2]?.html).toContain(
+      'data-meta-section-index="2" data-meta-section-count="3" data-meta-slide-in-sec="0" data-meta-sec-slide-count="1"',
+    );
+
+    // Notes escaped and plan strictly isolated
     expect(rendered.sectionsHtml).toContain(
       '<aside class="notes">Check &lt;script&gt; &amp; &quot;quotes&quot; &#39;single&#39;</aside>',
     );
@@ -180,6 +247,80 @@ describe("slide template loading and rendering", { tags: ["unit"] }, () => {
       `Check <script> & "quotes" 'single'`,
     );
     expect(rendered.slides[1]?.notes).toBeUndefined();
+    expect(
+      "plan" in (rendered.slides[0] as unknown as Record<string, unknown>),
+    ).toBe(false);
+
+    const renderedJson = JSON.stringify(rendered);
+    expect(rendered.sectionsHtml).not.toContain(DECK_PLAN_SENTINEL);
+    expect(rendered.sectionsHtml).not.toContain(SECTION_PLAN_SENTINEL);
+    expect(rendered.sectionsHtml).not.toContain(SLIDE_PLAN_SENTINEL);
+    expect(renderedJson).not.toContain(DECK_PLAN_SENTINEL);
+    expect(renderedJson).not.toContain(SECTION_PLAN_SENTINEL);
+    expect(renderedJson).not.toContain(SLIDE_PLAN_SENTINEL);
+
+    // Single-template renderSlideToHtml remains compatible when section meta fields are omitted
+    const singleHtml = renderSlideToHtml(
+      component,
+      {
+        data: { heading: "Standalone" },
+        resolveAsset: (p) => p,
+        meta: {
+          slideId: "solo",
+          slideIndex: 0,
+          slideCount: 1,
+          deckTitle: "Solo",
+          templateId: "hero",
+        },
+      },
+      host,
+    );
+    expect(singleHtml).toContain("Standalone (1/1)");
+    expect(singleHtml).toContain('data-meta-section-id=""');
+
+    // 0-slide outline decks render safely
+    const zeroSectionsRendered = renderDeckSections({
+      deck: {
+        version: SLIDE_DECK_PROTOCOL_VERSION,
+        title: "Empty",
+        theme: { primary: "#123456" },
+        sections: [],
+      },
+      templates,
+      host,
+    });
+    expect(zeroSectionsRendered.sectionsHtml).toBe("");
+    expect(zeroSectionsRendered.slides).toEqual([]);
+    expect(zeroSectionsRendered.templateStyles).toEqual([]);
+    expect(zeroSectionsRendered.themeCss).toContain(
+      "--slide-primary: #123456;",
+    );
+
+    const emptySectionsRendered = renderDeckSections({
+      deck: {
+        version: SLIDE_DECK_PROTOCOL_VERSION,
+        title: "Outline Only",
+        plan: DECK_PLAN_SENTINEL,
+        theme: { primary: "#123456" },
+        sections: [
+          {
+            id: "s1",
+            title: "Draft 1",
+            plan: SECTION_PLAN_SENTINEL,
+            slides: [],
+          },
+          { id: "s2", title: "Draft 2", slides: [] },
+        ],
+      },
+      templates,
+      host,
+    });
+    expect(emptySectionsRendered.sectionsHtml).toBe("");
+    expect(emptySectionsRendered.slides).toEqual([]);
+    expect(emptySectionsRendered.templateStyles).toEqual([]);
+    expect(emptySectionsRendered.themeCss).toContain(
+      "--slide-primary: #123456;",
+    );
 
     // Template with empty styles produces no templateStyles entry
     const noStyleTemplates = new Map<string, LoadedSlideTemplate>([
@@ -188,7 +329,15 @@ describe("slide template loading and rendering", { tags: ["unit"] }, () => {
     const noStyleRendered = renderDeckSections({
       deck: {
         ...deck,
-        slides: [{ id: "s1", template: "hero", data: { heading: "Plain" } }],
+        sections: [
+          {
+            id: "sec-plain",
+            title: "Plain",
+            slides: [
+              { id: "s1", template: "hero", data: { heading: "Plain" } },
+            ],
+          },
+        ],
       },
       templates: noStyleTemplates,
       host,
@@ -200,7 +349,13 @@ describe("slide template loading and rendering", { tags: ["unit"] }, () => {
       renderDeckSections({
         deck: {
           ...deck,
-          slides: [{ id: "s1", template: "missing", data: {} }],
+          sections: [
+            {
+              id: "sec-bad",
+              title: "Bad",
+              slides: [{ id: "s1", template: "missing", data: {} }],
+            },
+          ],
         },
         templates,
         host,
@@ -212,7 +367,13 @@ describe("slide template loading and rendering", { tags: ["unit"] }, () => {
       renderDeckSections({
         deck: {
           ...deck,
-          slides: [{ id: "s1", template: "hero", data: { heading: "" } }],
+          sections: [
+            {
+              id: "sec-bad",
+              title: "Bad",
+              slides: [{ id: "s1", template: "hero", data: { heading: "" } }],
+            },
+          ],
         },
         templates,
         host,

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   createDefaultHostModules,
   discoverMountedTemplates,
+  flattenDeckSlides,
   loadSlideTemplateFromSource,
   parseSlideDeck,
   parseSlideTemplate,
@@ -389,9 +390,15 @@ describe("Template manifests & built Bundles", { tags: ["unit"] }, () => {
     const deck = parseSlideDeck(
       await readFile(path.join(deckDir, "deck.yaml"), "utf8"),
     );
+    expect(deck.version).toBe(2);
     expect(deck.title).toBe("IPAB HTML Slides");
-    expect(deck.slides).toHaveLength(5);
-    for (const slide of deck.slides) {
+    expect(deck.plan).toBeTruthy();
+    expect(deck.sections.length).toBeGreaterThanOrEqual(2);
+    expect(deck.sections.some((section) => Boolean(section.plan))).toBe(true);
+    const flattened = flattenDeckSlides(deck);
+    expect(flattened).toHaveLength(5);
+    expect(flattened.some(({ slide }) => Boolean(slide.plan))).toBe(true);
+    for (const { slide } of flattened) {
       expect(slide.notes).toBeTruthy();
     }
 
@@ -426,6 +433,11 @@ describe("Template manifests & built Bundles", { tags: ["unit"] }, () => {
     expect(rendered.sectionsHtml).toContain(
       'src="/deck/assets/architecture.svg"',
     );
+    expect(rendered.sectionsHtml).toContain('data-section-id="opening"');
+    expect(rendered.sectionsHtml).toContain(
+      'data-section-title="Opening &amp; Motivation"',
+    );
     expect(rendered.sectionsHtml).toContain('<aside class="notes">');
+    expect(rendered.sectionsHtml).not.toContain(deck.plan!);
   });
 });

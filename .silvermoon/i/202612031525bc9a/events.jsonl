@@ -1,2 +1,4 @@
 {"at":"2026-12-03T15:25:30.328Z","eventSchemaCid":"bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4","idea":"202612031525bc9a","language":"zh-CN","type":"created"}
 {"alias":"slides-app-large-deck-rpc-limit","at":"2026-12-03T15:26:00.000Z","type":"setAlias"}
+{"at":"2026-12-03T15:30:00.000Z","object":"requirements","revision":"0c66f1eec0cc30d2442b90b4ff7950211e1fcad2","type":"submit","upstream":null}
+{"at":"2026-12-03T15:30:01.000Z","authority":"user","object":"requirements","revision":"0c66f1eec0cc30d2442b90b4ff7950211e1fcad2","type":"accept","upstream":null}

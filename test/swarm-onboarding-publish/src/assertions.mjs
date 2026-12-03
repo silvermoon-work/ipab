@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { createPublicKey, verify } from "node:crypto";
 import { encodeSchema } from "@ipab/bundle/data";
-import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
+import { encodeBundleCar } from "@ipab/bundle-builder";
+import { filesystemTree } from "@ipab/bundle-builder/node";
 import { swarmRootSchema, swarmRootType } from "@ipab/bundle/swarm-state";
-import { content, manifest, name, type } from "./fixtures.mjs";
-
-const EXPECTED_FILES = [".bundle-type.yaml", ".bundle.yaml", "note.json"];
+import { contentDir, manifest, name, type } from "./fixtures.mjs";
 
 /** @param {unknown} value */
 function object(value) {
@@ -267,25 +266,11 @@ export function indexReady(actual, context) {
   assert.ok(Array.isArray(search?.matches) && search.matches.length === 1);
   assert.equal(object(search.matches[0]).name, name);
 }
-/** @param {import("@ipab/testlab").CommandResult} actual */
-export function contentCreated(actual) {
-  succeeds(actual);
-  assert.equal(actual.stderr, "");
-  assert.deepEqual(actual.stdout.trimEnd().split("\n").sort(), EXPECTED_FILES);
-}
 /** @param {unknown} value */
 async function buildResult(value) {
   const build = object(value);
   cid(build.cid);
-  const expected = await encodeBundleCar(
-    memoryTree(
-      new Map([
-        [".bundle.yaml", Buffer.from(JSON.stringify(manifest) + "\n")],
-        [".bundle-type.yaml", Buffer.from(JSON.stringify(type) + "\n")],
-        ["note.json", Buffer.from(content)],
-      ]),
-    ),
-  );
+  const expected = await encodeBundleCar(await filesystemTree(contentDir));
   try {
     assert.equal(build.cid, expected.cid.toString());
   } finally {

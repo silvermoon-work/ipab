@@ -95,12 +95,10 @@ export const testcaseType = {
                 copy: {
                   type: "object",
                   additionalProperties: false,
-                  required: ["fromClient", "source", "toClient", "destination"],
+                  required: ["from", "to"],
                   properties: {
-                    fromClient: client,
-                    source: text,
-                    toClient: client,
-                    destination: text,
+                    from: text,
+                    to: text,
                   },
                 },
               },

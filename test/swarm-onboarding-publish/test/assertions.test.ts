@@ -1,20 +1,13 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, expect, test } from "vitest";
 import { encodeSchema } from "@ipab/bundle/data";
-import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
+import { encodeBundleCar } from "@ipab/bundle-builder";
+import { filesystemTree } from "@ipab/bundle-builder/node";
 import type { AssertionContext, CommandResult } from "@ipab/testlab";
-import { content, manifest, name, type } from "../src/fixtures.mjs";
+import { contentDir, manifest, name, type } from "../src/fixtures.mjs";
 
 const root = `bafybei${"a".repeat(52)}`;
-const encoded = await encodeBundleCar(
-  memoryTree(
-    new Map([
-      [".bundle.yaml", Buffer.from(JSON.stringify(manifest) + "\n")],
-      [".bundle-type.yaml", Buffer.from(JSON.stringify(type) + "\n")],
-      ["note.json", Buffer.from(content)],
-    ]),
-  ),
-);
+const encoded = await encodeBundleCar(await filesystemTree(contentDir));
 const payload = encoded.cid.toString();
 await encoded.close();
 const url = "https://variables.test:8787/v1/scope/config";
@@ -326,7 +319,7 @@ describe("trusted case assertions", { tags: ["release-e2e"] }, () => {
   });
 
   test("rejects stale daemon observations, inactive pivot and falsely privileged member", async () => {
-    const { pivotReady, memberReady, indexReady, contentCreated } =
+    const { pivotReady, memberReady, indexReady } =
       await import("../src/assertions.mjs");
     const ownerStatus = {
       configUrl: url,
@@ -441,21 +434,6 @@ describe("trusted case assertions", { tags: ["release-e2e"] }, () => {
         result(ownerSearch),
         ctx({ "published-status": result({ root: payload }) }),
       );
-    }).toThrow();
-
-    expect(() => {
-      contentCreated({
-        exitCode: 0,
-        stdout: ".bundle-type.yaml\n.bundle.yaml\nnote.json\n",
-        stderr: "",
-      });
-    }).not.toThrow();
-    expect(() => {
-      contentCreated({
-        exitCode: 0,
-        stdout: ".bundle.yaml\nnote.json\n",
-        stderr: "",
-      });
     }).toThrow();
   });
 });

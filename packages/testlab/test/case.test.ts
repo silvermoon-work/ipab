@@ -9,7 +9,7 @@ import {
 import { join, resolve } from "node:path";
 import { stringify } from "yaml";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { loadCase, type TestCase } from "../src/case.js";
+import { loadCase, parseCopyUri, type TestCase } from "../src/case.js";
 import { testcaseType } from "../src/case-schema.js";
 import { Testlab, type LabState } from "../src/lab.js";
 import { runCase } from "../src/run-case.js";
@@ -132,10 +132,25 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
             expected: "intent",
             assert: ["matches"],
             copy: {
-              fromClient: "a",
-              toClient: "c",
-              source: "/home/lab/a",
-              destination: "/home/lab/b",
+              from: "client://a/home/lab/a",
+              to: "client://c/home/lab/b",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "undeclared copy source client",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            copy: {
+              from: "client://missing/home/lab/a",
+              to: "client://b/home/lab/b",
             },
           },
         ],
@@ -151,10 +166,59 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
             expected: "intent",
             assert: ["matches"],
             copy: {
-              fromClient: "a",
-              toClient: "b",
-              source: "/home/lab/../a",
-              destination: "/home/lab/b",
+              from: "client://a/home/lab/../a",
+              to: "client://b/home/lab/b",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "bundle copy destination",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            copy: {
+              from: "client://a/home/lab/a",
+              to: "bundle:///out.txt",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "bundle copy traversal",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            copy: {
+              from: "bundle:///../outside.txt",
+              to: "client://b/home/lab/b",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "bundle copy unsupported scheme",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            copy: {
+              from: "http://example.com/a",
+              to: "client://b/home/lab/b",
             },
           },
         ],
@@ -192,10 +256,8 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
             assert: ["matches"],
             retry: { timeout: 1000 },
             copy: {
-              fromClient: "a",
-              toClient: "b",
-              source: "/home/lab/a",
-              destination: "/home/lab/b",
+              from: "client://a/home/lab/a",
+              to: "client://b/home/lab/b",
             },
           },
         ],
@@ -237,6 +299,93 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
     );
     await expect(loadCase(dir)).rejects.toThrow("escapes");
   });
+  test("parses copy URIs and validates bundle copy sources at load time", async () => {
+    expect(parseCopyUri("bundle:///fixtures/app")).toEqual({
+      kind: "bundle",
+      path: "fixtures/app",
+    });
+    expect(parseCopyUri("client://owner/home/lab/app")).toEqual({
+      kind: "client",
+      client: "owner",
+      path: "/home/lab/app",
+    });
+    for (const invalid of [
+      "bundle:///",
+      "bundle:////abs",
+      "bundle:///a\\b",
+      "bundle:///a:b",
+      "bundle:///a\0b",
+      "bundle:///a/../b",
+      "client://a",
+      "client://BAD/home/lab/a",
+      "client://a/etc/passwd",
+      "client://a/home/lab/",
+      "client://a/home/lab/../a",
+      "client://a/home/lab/a:b",
+      "file:///home/lab/a",
+    ])
+      expect(() => parseCopyUri(invalid)).toThrow();
+
+    await mkdir(join(dir, "fixtures", "app"), { recursive: true });
+    await writeFile(join(dir, "fixtures", "note.txt"), "hello");
+    await writeFile(join(dir, "fixtures", "app", "index.txt"), "world");
+    const v = value();
+    v.steps.push(
+      {
+        id: "seed-file",
+        copy: {
+          from: "bundle:///fixtures/note.txt",
+          to: "client://a/home/lab/note.txt",
+        },
+        expected: "Copy single bundle file",
+        assert: ["matches"],
+      },
+      {
+        id: "seed-dir",
+        copy: {
+          from: "bundle:///fixtures/app",
+          to: "client://b/home/lab/app",
+        },
+        expected: "Copy bundle directory",
+        assert: ["matches"],
+      },
+    );
+    await bundle(v);
+    expect((await loadCase(dir)).testcase).toEqual(v);
+
+    // Missing bundle source fails at load time.
+    const missing = value();
+    missing.steps.push({
+      id: "missing",
+      copy: {
+        from: "bundle:///fixtures/nope.txt",
+        to: "client://a/home/lab/nope.txt",
+      },
+      expected: "Missing source",
+      assert: ["matches"],
+    });
+    await bundle(missing);
+    await expect(loadCase(dir)).rejects.toThrow();
+
+    // Symlink/junction escaping bundle directory fails at load time.
+    await symlink(
+      resolve("examples/shell-case"),
+      join(dir, "fixtures", "escape"),
+      "junction",
+    );
+    const escaped = value();
+    escaped.steps.push({
+      id: "escaped",
+      copy: {
+        from: "bundle:///fixtures/escape",
+        to: "client://a/home/lab/escape",
+      },
+      expected: "Escaped source",
+      assert: ["matches"],
+    });
+    await bundle(escaped);
+    await expect(loadCase(dir)).rejects.toThrow("escapes");
+  });
 });
 
 describe("case execution orchestration", { tags: ["mock"] }, () => {
@@ -255,6 +404,7 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
     const session = { run, close } as unknown as ShellSession;
     const shell = vi.spyOn(lab, "shell").mockResolvedValue(session);
     const copy = vi.spyOn(lab, "copy").mockResolvedValue();
+    const copyFromHost = vi.spyOn(lab, "copyFromHost").mockResolvedValue();
     const down = vi.spyOn(lab, "down").mockResolvedValue();
     const up = vi
       .spyOn(Testlab, "up")
@@ -262,7 +412,7 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
         await options?.onCreate?.(state);
         return lab;
       });
-    return { lab, shell, run, close, copy, down, up };
+    return { lab, shell, run, close, copy, copyFromHost, down, up };
   }
   test("requires explicit trust before filesystem, import or allocation", async () => {
     const f = lab();
@@ -271,18 +421,27 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
     expect(assertionWorker).not.toHaveBeenCalled();
   });
   test("runs ordered steps, reuses sessions, transfers files and protects reports", async () => {
+    await mkdir(join(dir, "fixtures", "app"), { recursive: true });
+    await writeFile(join(dir, "fixtures", "app", "a.txt"), "data");
     const v = value();
     v.steps.push(
       { ...v.steps[0]!, id: "again" },
+      {
+        id: "seed",
+        expected: "seed fixture",
+        assert: ["matches"],
+        copy: {
+          from: "bundle:///fixtures/app",
+          to: "client://a/home/lab/app",
+        },
+      },
       {
         id: "copy",
         expected: "handoff",
         assert: ["matches"],
         copy: {
-          fromClient: "a",
-          source: "/home/lab/request",
-          toClient: "b",
-          destination: "/home/lab/request",
+          from: "client://a/home/lab/request",
+          to: "client://b/home/lab/request",
         },
       },
     );
@@ -304,6 +463,11 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
       }),
     );
     expect(f.shell).toHaveBeenCalledTimes(1);
+    expect(f.copyFromHost).toHaveBeenCalledWith(
+      expect.stringMatching(/fixtures[\\/]app$/),
+      "a",
+      "/home/lab/app",
+    );
     expect(f.copy).toHaveBeenCalledWith(
       "a",
       "/home/lab/request",
@@ -434,10 +598,8 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
         expected: "handoff",
         assert: ["matches"],
         copy: {
-          fromClient: "a",
-          source: "/home/lab/a",
-          toClient: "b",
-          destination: "/home/lab/b",
+          from: "client://a/home/lab/a",
+          to: "client://b/home/lab/b",
         },
       },
       { ...v.steps[0]!, id: "second", client: "b", run: "echo two" },

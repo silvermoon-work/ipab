@@ -1,0 +1,14 @@
+contentType: application/json
+schema:
+  type: object
+  properties:
+    message:
+      type: string
+      const: Hello from the LAN member — v7
+    version:
+      type: integer
+      const: 7
+  required:
+    - message
+    - version
+  additionalProperties: false

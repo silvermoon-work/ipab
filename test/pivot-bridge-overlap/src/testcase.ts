@@ -65,10 +65,8 @@ const onboarding = (client: "a" | "b"): CaseStep[] => [
   {
     id: `copy-config-${client}`,
     copy: {
-      fromClient: "pivot",
-      source: "/home/lab/creation.json",
-      toClient: client,
-      destination: "/home/lab/creation.json",
+      from: "client://pivot/home/lab/creation.json",
+      to: `client://${client}/home/lab/creation.json`,
     },
     expected: "Only the public Swarm Config URL crosses to the applicant.",
     assert: ["succeeds"],
@@ -97,10 +95,8 @@ const onboarding = (client: "a" | "b"): CaseStep[] => [
   {
     id: `copy-request-${client}`,
     copy: {
-      fromClient: client,
-      source: `/home/lab/request-${client}.json`,
-      toClient: "pivot",
-      destination: `/home/lab/request-${client}.json`,
+      from: `client://${client}/home/lab/request-${client}.json`,
+      to: `client://pivot/home/lab/request-${client}.json`,
     },
     expected:
       "Only the signed membership Request crosses the host copy channel.",
@@ -154,10 +150,8 @@ export const testcase: TestCase = {
     {
       id: "copy-peer-b-ip",
       copy: {
-        fromClient: "pivot",
-        source: "/home/lab/peer-b.ip",
-        toClient: "a",
-        destination: "/home/lab/peer-b.ip",
+        from: "client://pivot/home/lab/peer-b.ip",
+        to: "client://a/home/lab/peer-b.ip",
       },
       expected: "Only b's LAN IP crosses to a for the isolation check.",
       assert: ["succeeds"],
@@ -165,10 +159,8 @@ export const testcase: TestCase = {
     {
       id: "copy-peer-a-ip",
       copy: {
-        fromClient: "pivot",
-        source: "/home/lab/peer-a.ip",
-        toClient: "b",
-        destination: "/home/lab/peer-a.ip",
+        from: "client://pivot/home/lab/peer-a.ip",
+        to: "client://b/home/lab/peer-a.ip",
       },
       expected: "Only a's LAN IP crosses to b for the isolation check.",
       assert: ["succeeds"],
@@ -211,26 +203,20 @@ export const testcase: TestCase = {
     ),
     ...onboarding("a"),
     ...onboarding("b"),
+    {
+      id: "stage-bundle-a",
+      copy: {
+        from: "bundle:///fixtures/content",
+        to: "client://a/home/lab/content",
+      },
+      expected: "Static Content Bundle manifest and schema are staged on a.",
+      assert: ["succeeds"],
+    },
     step(
-      "write-bundle-a",
+      "write-entry-a",
       "a",
-      [
-        "mkdir -p /home/lab/content &&",
-        `printf '{"message":"Across isolated LANs — 经 Pivot","configUrl":"%s"}\\n' "$CONFIG_URL" > /home/lab/content/entry.json &&`,
-        "printf 'title: Overlap bridge evidence\\ndescription: Receipt-persisted content from a\\nentry: entry.json\\ntype: .bundle-type.yaml\\n' > /home/lab/content/.bundle.yaml",
-      ].join("\n"),
-      "a writes the typed JSON Content Bundle entry and manifest.",
-    ),
-    step(
-      "write-bundle-type-a",
-      "a",
-      [
-        "printf '%s\\n' \\",
-        "  'contentType: application/json' \\",
-        "  'schema: { type: object, required: [message, configUrl], properties: { message: { type: string }, configUrl: { type: string } }, additionalProperties: false }' \\",
-        "  > /home/lab/content/.bundle-type.yaml",
-      ].join("\n"),
-      "a writes the Bundle type schema.",
+      `printf '{"message":"Across isolated LANs — 经 Pivot","configUrl":"%s"}\\n' "$CONFIG_URL" > /home/lab/content/entry.json`,
+      "a writes the dynamic JSON Content Bundle entry with the fresh Swarm Config URL.",
     ),
     step(
       "build-a",

@@ -9,22 +9,24 @@ Docker; build, typecheck and unit checks do not import assertion modules.
 - One isolated `lan` connects independent `owner` and `member` clients to the
   prepared Variables service. Owner declares Pivot; member remains ordinary.
 - Owner creates the Swarm. Member generates a v2 signed ordinary-member Request;
-  Testlab `copy` hands the actual Request file to owner for
-  `swarm approve --yes`. Host assertions independently verify its Ed25519
-  signature and identity binding.
+  Testlab `copy` (`client://member/...` to `client://owner/...`) hands the
+  actual Request file to owner for `swarm approve --yes`. Host assertions
+  independently verify its Ed25519 signature and identity binding.
 - Member activates its own managed node and downloads the root. Assertions
   require the exact v7 type/schema, UnixFS CID, configured paths and absence of
   legacy inline Names. Both daemons are observed through ordinary
   `ipab --json swarm status --refresh` polling; owner must report current
   observations as self-Pivot, while member must report current observations with
   selected direct Pivot connectivity and no Pivot authority.
-- Member locally builds/imports a schema-validated UTF-8 Content Bundle, then
-  publishes `notes/onboarding` with `--snapshot` through the independent owner
-  Pivot (a direct Content Bundle target, not a mutable Artifact wrapper).
-  Successful ordinary-member HEAD publication requires production Receipt
-  authorization; the case does not generate certificates or write HEAD directly.
-  CLI `publish.cid` is the published snapshot target, not the Swarm HEAD; a
-  separate refreshed `swarm status.root` supplies the exact HEAD evidence.
+- Testlab copies the bundled UTF-8 Content Bundle fixture
+  (`bundle:///fixtures/content` to `client://member/home/lab/content`); member
+  locally builds/imports the schema-validated Content Bundle, then publishes
+  `notes/onboarding` with `--snapshot` through the independent owner Pivot (a
+  direct Content Bundle target, not a mutable Artifact wrapper). Successful
+  ordinary-member HEAD publication requires production Receipt authorization;
+  the case does not generate certificates or write HEAD directly. CLI
+  `publish.cid` is the published snapshot target, not the Swarm HEAD; a separate
+  refreshed `swarm status.root` supplies the exact HEAD evidence.
 - Owner's local Pivot search index is polled with `ipab --json search --refresh`
   until `headCid` reaches the exact published HEAD. The ordinary member then
   performs **remote Pivot search** with title, prefix, kind and exact schema

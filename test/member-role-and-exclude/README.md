@@ -14,15 +14,19 @@ Readiness and daemon-stop checks use `@ipab/testlab` `RunStep.retry`; all JSON
 parsing, Request Ed25519 signature verification, CID integrity comparisons
 (`bundle build --no-import`), and before/after state checks live in
 `src/assertions.mjs` via `AssertionContext.steps`. Signed ordinary/Pivot
-Requests are copied to the Owner for explicit approval. The Owner starts as a
-real authorized Pivot; the ordinary writer fetches and CID-verifies the exact
-HEAD over the LAN before the Owner's Pivot service is deliberately disabled. The
-scenario checks ordinary no-Pivot failure with unchanged warmed HEAD, denied
-self-grant, restored Owner Pivot declaration, authorized member Pivot readiness,
-ordinary publication via Receipt, and Owner exclusion with epoch/HEAD-ID
-rotation. The excluded former Pivot must fail to publish and leave the fresh
-HEAD unchanged; the surviving writer must still retrieve and CID-verify the
-exact published bundle.
+Requests are copied to the Owner for explicit approval using unified
+`copy: { from, to }` URIs (`client://<clientId>/home/lab/...`), and the note
+Content Bundle fixture in `fixtures/note/` is staged onto `writer` and
+`excluded` via `bundle:///fixtures/note` ->
+`client://<clientId>/home/lab/content` before running
+`ipab --json bundle build`. The Owner starts as a real authorized Pivot; the
+ordinary writer fetches and CID-verifies the exact HEAD over the LAN before the
+Owner's Pivot service is deliberately disabled. The scenario checks ordinary
+no-Pivot failure with unchanged warmed HEAD, denied self-grant, restored Owner
+Pivot declaration, authorized member Pivot readiness, ordinary publication via
+Receipt, and Owner exclusion with epoch/HEAD-ID rotation. The excluded former
+Pivot must fail to publish and leave the fresh HEAD unchanged; the surviving
+writer must still retrieve and CID-verify the exact published bundle.
 
 Current Config v3 uses `members[].role`, not the legacy `pivotAuthority` field.
 The host verifies Request signatures and exact role/rotation evidence. Snapshot

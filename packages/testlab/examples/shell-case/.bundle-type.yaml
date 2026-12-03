@@ -120,12 +120,8 @@ schema:
                 type: object
                 additionalProperties: false
                 required:
-                  - fromClient
-                  - source
-                  - toClient
-                  - destination
+                  - from
+                  - to
                 properties:
-                  fromClient: *a1
-                  source: *a3
-                  toClient: *a1
-                  destination: *a3
+                  from: *a3
+                  to: *a3

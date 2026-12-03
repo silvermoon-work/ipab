@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { isAbsolute, join, posix, relative, sep } from "node:path";
 import { ShellSession } from "./shell.js";
 import {
   checked,
@@ -43,6 +45,23 @@ export interface ExecOptions {
   stdin?: string;
   env?: Record<string, string>;
   cwd?: string;
+}
+
+const MAX_COPY_FILE_BYTES = 8 * 1024 * 1024;
+
+function validateLabPath(path: string): void {
+  if (
+    !path.startsWith("/home/lab/") ||
+    path.length === "/home/lab/".length ||
+    path
+      .slice("/home/lab/".length)
+      .split("/")
+      .some((part) => !part || part === "." || part === "..") ||
+    /[\0:]/.test(path)
+  )
+    throw new Error(
+      "Copy paths must be absolute paths below /home/lab/ without '..', ':' or NUL.",
+    );
 }
 
 export class Testlab {
@@ -395,15 +414,8 @@ export class Testlab {
     destination: string,
   ): Promise<void> {
     // Container-local absolute paths only; docker cp never receives host paths.
-    for (const path of [source, destination])
-      if (
-        !path.startsWith("/home/lab/") ||
-        path.split("/").some((part) => part === "..") ||
-        /[\0:]/.test(path)
-      )
-        throw new Error(
-          "Copy paths must be absolute paths below /home/lab/ without '..', ':' or NUL.",
-        );
+    validateLabPath(source);
+    validateLabPath(destination);
     const result = await this.exec(from, [
       "node",
       "/opt/testlab/file.mjs",
@@ -419,6 +431,87 @@ export class Testlab {
     );
     if (written.exitCode !== 0)
       throw new Error(`Copy write failed: ${written.stderr}`);
+  }
+
+  async copyFromHost(
+    hostPath: string,
+    to: string,
+    destination: string,
+  ): Promise<void> {
+    validateLabPath(destination);
+    const initialStat = await lstat(hostPath);
+    if (initialStat.isSymbolicLink())
+      throw new Error(`Copy refuses symlink source: ${hostPath}`);
+    const root = await realpath(hostPath);
+    if (initialStat.isFile()) {
+      if (initialStat.size > MAX_COPY_FILE_BYTES)
+        throw new Error(`Copy file exceeds 8 MiB limit: ${hostPath}`);
+      const parentDir = posix.dirname(destination);
+      if (parentDir !== "/home/lab") {
+        const made = await this.exec(to, ["mkdir", "-p", parentDir]);
+        if (made.exitCode !== 0)
+          throw new Error(`Copy mkdir failed: ${made.stderr}`);
+      }
+      const bytes = await readFile(root);
+      const written = await this.exec(
+        to,
+        ["node", "/opt/testlab/file.mjs", "write", destination],
+        { stdin: bytes.toString("base64") },
+      );
+      if (written.exitCode !== 0)
+        throw new Error(`Copy write failed: ${written.stderr}`);
+      return;
+    }
+    if (!initialStat.isDirectory())
+      throw new Error("Copy source must be a regular file or directory.");
+    const dirs = new Set<string>([destination]);
+    const files: Array<{ hostFile: string; destFile: string }> = [];
+    const walk = async (
+      currentHostDir: string,
+      currentDestDir: string,
+    ): Promise<void> => {
+      const entries = await readdir(currentHostDir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (/[\0:/\\]/.test(entry.name))
+          throw new Error(`Copy refuses unsafe entry name: ${entry.name}`);
+        const entryPath = join(currentHostDir, entry.name);
+        const stat = await lstat(entryPath);
+        if (stat.isSymbolicLink())
+          throw new Error(
+            `Copy refuses symlink inside directory: ${entry.name}`,
+          );
+        const resolvedEntry = await realpath(entryPath);
+        const rel = relative(root, resolvedEntry);
+        if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`))
+          throw new Error(`Copy path escapes source directory: ${entry.name}`);
+        const destEntry = posix.join(currentDestDir, entry.name);
+        if (stat.isDirectory()) {
+          dirs.add(destEntry);
+          await walk(resolvedEntry, destEntry);
+        } else if (stat.isFile()) {
+          if (stat.size > MAX_COPY_FILE_BYTES)
+            throw new Error(`Copy file exceeds 8 MiB limit: ${entry.name}`);
+          files.push({ hostFile: resolvedEntry, destFile: destEntry });
+        } else {
+          throw new Error(`Copy refuses non-regular file: ${entry.name}`);
+        }
+      }
+    };
+    await walk(root, destination);
+    const made = await this.exec(to, ["mkdir", "-p", ...dirs]);
+    if (made.exitCode !== 0)
+      throw new Error(`Copy mkdir failed: ${made.stderr}`);
+    for (const { hostFile, destFile } of files) {
+      const bytes = await readFile(hostFile);
+      const written = await this.exec(
+        to,
+        ["node", "/opt/testlab/file.mjs", "write", destFile],
+        { stdin: bytes.toString("base64") },
+      );
+      if (written.exitCode !== 0)
+        throw new Error(`Copy write failed: ${written.stderr}`);
+    }
   }
 
   async address(client: string, network: string): Promise<string> {

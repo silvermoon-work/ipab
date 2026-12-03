@@ -6,9 +6,15 @@ Private `@ipab/test-publish-cas-conflict`, actually rendered from Template CAR
 
 ## Implemented
 
-LAN topology is `pivot`, `a`, `b`. Every shell step is 1–5 lines of direct
-`ipab` CLI and standard shell commands (`ipab config set`,
-`ipab --json swarm create/set/request/approve/status`,
+LAN topology is `pivot`, `a`, `b`. Static note bundle payloads (`history`, `a`,
+`b`) live under `fixtures/<name>/`, are packaged into `dist/case/fixtures/`, and
+are staged via unified
+`copy: { from: "bundle:///fixtures/<name>", to: "client://<client>/home/lab/content" }`
+steps followed by single-line `ipab --json bundle build` commands.
+Client-to-client transfers use
+`copy: { from: "client://<from>/home/lab/...", to: "client://<to>/home/lab/..." }`.
+Every shell step is 1–5 lines of direct `ipab` CLI and standard shell commands
+(`ipab config set`, `ipab --json swarm create/set/request/approve/status`,
 `ipab --json bundle build`, `ipab --json publish`, `ipab --json get`,
 `ipab --json unpin`, `ipab --json store gc`); all output parsing and cross-step
 verification live in `src/assertions.mjs` using `context.steps`.

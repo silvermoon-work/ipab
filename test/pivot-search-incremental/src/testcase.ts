@@ -58,10 +58,8 @@ export const testcase: TestCase = {
     {
       id: "copy-config",
       copy: {
-        fromClient: "pivot",
-        source: "/home/lab/creation.json",
-        toClient: "member",
-        destination: "/home/lab/creation.json",
+        from: "client://pivot/home/lab/creation.json",
+        to: "client://member/home/lab/creation.json",
       },
       expected: "Only the public configuration URL crosses the LAN.",
       assert: ["succeeds"],
@@ -103,10 +101,8 @@ export const testcase: TestCase = {
     {
       id: "copy-request",
       copy: {
-        fromClient: "member",
-        source: "/home/lab/request.json",
-        toClient: "pivot",
-        destination: "/home/lab/request.json",
+        from: "client://member/home/lab/request.json",
+        to: "client://pivot/home/lab/request.json",
       },
       expected: "The signed Request is transferred unchanged to its owner.",
       assert: ["succeeds"],
@@ -141,20 +137,16 @@ export const testcase: TestCase = {
       "Remote Pivot search protocol responds with an empty index at the initial HEAD.",
       poll,
     ),
-    runStep(
-      "prepare-design",
-      "member",
-      [
-        "mkdir -p /home/lab/design/sub/spec &&",
-        `printf '%s\\n' '{"contentType":"application/json","schema":{"type":"object"}}' | tee /home/lab/design/.bundle-type.yaml > /home/lab/design/sub/spec/.bundle-type.yaml &&`,
-        `printf '%s\\n' '{"title":"Design Overview","description":"Architecture needle","type":".bundle-type.yaml","entry":"entry.json"}' > /home/lab/design/.bundle.yaml &&`,
-        `printf '%s\\n' '{"title":"Nested Specification","description":"Nested needle","type":".bundle-type.yaml","entry":"entry.json"}' > /home/lab/design/sub/spec/.bundle.yaml &&`,
-        `printf '{"revision":1}\\n' > /home/lab/design/entry.json && printf 'design note\\n' > /home/lab/design/notes.txt && printf '{"nested":true}\\n' > /home/lab/design/sub/spec/entry.json`,
-      ].join("\n"),
-      "succeeds",
-      "Member writes a readable nested Content Bundle fixture directory.",
-      { timeout: 30_000 },
-    ),
+    {
+      id: "copy-design",
+      copy: {
+        from: "bundle:///fixtures/design",
+        to: "client://member/home/lab/design",
+      },
+      expected:
+        "Nested Content Bundle fixture directory is copied from the test case Bundle.",
+      assert: ["succeeds"],
+    },
     runStep(
       "build-design",
       "member",
@@ -178,20 +170,16 @@ export const testcase: TestCase = {
       "publishedDesign",
       "Ordinary member publishes the nested Content Bundle with --snapshot at docs/design.",
     ),
-    runStep(
-      "prepare-template",
-      "member",
-      [
-        "mkdir -p /home/lab/template/project &&",
-        "cp /workspace/templates/check/.bundle-type.yaml /home/lab/template/.bundle-type.yaml &&",
-        `printf '%s\\n' '{"title":"Prunable Template","type":".bundle-type.yaml","entry":"template.yaml"}' > /home/lab/template/.bundle.yaml &&`,
-        `printf '%s\\n' '{"version":1,"root":"project","render":{"suffix":".liquid"},"parameters":{"name":{"type":"string","required":true},"description":{"type":"string","default":""}}}' > /home/lab/template/template.yaml &&`,
-        "printf '{{ name }}' > /home/lab/template/project/README.md.liquid",
-      ].join("\n"),
-      "succeeds",
-      "Member writes a standard Template fixture reusing the repository template schema.",
-      { timeout: 30_000 },
-    ),
+    {
+      id: "copy-template",
+      copy: {
+        from: "bundle:///fixtures/template",
+        to: "client://member/home/lab/template",
+      },
+      expected:
+        "Standard Template fixture directory is copied from the test case Bundle.",
+      assert: ["succeeds"],
+    },
     runStep(
       "build-template",
       "member",

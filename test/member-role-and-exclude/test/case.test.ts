@@ -25,6 +25,7 @@ describe("case source contract", { tags: ["unit"] }, () => {
       "owner-disable-pivot": "pivotProfileDisabled",
       "members-pivot-disabled": "noPivotMembers",
       "status-pivot-disabled": "pivotDisabledStatus",
+      "writer-copy-note": "succeeds",
       "writer-build-note": "noteBuilt",
       "no-pivot": "noPivotDenied",
       "no-pivot-head-unchanged": "noPivotHeadUnchanged",
@@ -39,6 +40,7 @@ describe("case source contract", { tags: ["unit"] }, () => {
       "read-request-excluded": "signedRequest",
       "approve-excluded": "approvalSucceeded",
       "members-after-excluded": "memberApproved",
+      "excluded-copy-note": "succeeds",
       "excluded-build-note": "noteBuilt",
       "activate-excluded": "activated",
       "excluded-ready": "pivotReady",
@@ -63,12 +65,16 @@ describe("case source contract", { tags: ["unit"] }, () => {
       "writer-warm-get",
       "writer-warm-verify",
       "owner-disable-pivot",
+      "writer-copy-note",
+      "writer-build-note",
       "no-pivot",
       "no-pivot-head-unchanged",
       "owner-only-grant",
       "owner-pivot",
       "owner-ready",
       "approve-excluded",
+      "excluded-copy-note",
+      "excluded-build-note",
       "excluded-ready",
       "writer-publish",
       "exclude-rotate",
@@ -124,6 +130,42 @@ describe("case source contract", { tags: ["unit"] }, () => {
     expect(writerVerify && "run" in writerVerify && writerVerify.run).toContain(
       "ipab --json bundle build /home/lab/received --output /home/lab/received.car --no-import",
     );
+    const expectedCopies: Record<string, { from: string; to: string }> = {
+      "config-writer": {
+        from: "client://owner/home/lab/creation.json",
+        to: "client://writer/home/lab/creation.json",
+      },
+      "request-copy-writer": {
+        from: "client://writer/home/lab/writer-request.json",
+        to: "client://owner/home/lab/writer-request.json",
+      },
+      "writer-copy-note": {
+        from: "bundle:///fixtures/note",
+        to: "client://writer/home/lab/content",
+      },
+      "config-excluded": {
+        from: "client://owner/home/lab/creation.json",
+        to: "client://excluded/home/lab/creation.json",
+      },
+      "request-copy-excluded": {
+        from: "client://excluded/home/lab/excluded-request.json",
+        to: "client://owner/home/lab/excluded-request.json",
+      },
+      "excluded-copy-note": {
+        from: "bundle:///fixtures/note",
+        to: "client://excluded/home/lab/content",
+      },
+    };
+    for (const [id, expectedCopy] of Object.entries(expectedCopies)) {
+      const s = byId.get(id);
+      expect(s && "copy" in s && s.copy).toEqual(expectedCopy);
+    }
+    for (const buildId of ["writer-build-note", "excluded-build-note"]) {
+      const s = byId.get(buildId);
+      expect(s && "run" in s && s.run).toBe(
+        "ipab --json bundle build /home/lab/content --output /home/lab/note.car",
+      );
+    }
     for (const step of testcase.steps) {
       if ("run" in step) {
         expect(step.run).not.toContain("node -e");

@@ -10,8 +10,23 @@ describe("case source contract", { tags: ["unit"] }, () => {
     });
     expect(
       testcase.steps.filter((step) => "copy" in step).map((step) => step.id),
-    ).toEqual(["handoff-config", "handoff-request"]);
+    ).toEqual([
+      "handoff-config",
+      "handoff-request",
+      "copy-template",
+      "copy-app",
+      "copy-content-type",
+      "copy-skill",
+    ]);
+    const memberCopies = testcase.steps.filter(
+      (step) => "copy" in step && step.copy.to.startsWith("client://member/"),
+    );
+    expect(memberCopies.map((step) => step.id)).toEqual(["handoff-config"]);
     for (const step of testcase.steps) {
+      if ("copy" in step) {
+        expect(step.copy.from).toMatch(/^(bundle:\/\/\/|client:\/\/)/);
+        expect(step.copy.to).toMatch(/^client:\/\/(owner|member)\/home\/lab\//);
+      }
       if ("run" in step) {
         expect(step.run).not.toContain("node -e");
         expect(step.run).not.toContain("base64 -d");
@@ -20,7 +35,17 @@ describe("case source contract", { tags: ["unit"] }, () => {
     }
     const steps = testcase.steps.map((step) => step.id);
     expect(steps.indexOf("baseline")).toBeLessThan(
+      steps.indexOf("copy-template"),
+    );
+    expect(steps.indexOf("copy-template")).toBeLessThan(
       steps.indexOf("build-template"),
+    );
+    expect(steps.indexOf("copy-app")).toBeLessThan(steps.indexOf("build-app"));
+    expect(steps.indexOf("copy-content-type")).toBeLessThan(
+      steps.indexOf("build-app"),
+    );
+    expect(steps.indexOf("copy-skill")).toBeLessThan(
+      steps.indexOf("build-skill"),
     );
     expect(steps.indexOf("build-template")).toBeLessThan(
       steps.indexOf("publish"),

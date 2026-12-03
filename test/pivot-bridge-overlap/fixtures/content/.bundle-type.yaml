@@ -1,0 +1,12 @@
+contentType: application/json
+schema:
+  type: object
+  required:
+    - message
+    - configUrl
+  properties:
+    message:
+      type: string
+    configUrl:
+      type: string
+  additionalProperties: false

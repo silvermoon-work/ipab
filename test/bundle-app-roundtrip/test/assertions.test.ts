@@ -1,6 +1,11 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import type { AssertionContext, CommandResult } from "@ipab/testlab";
-import { payload } from "../src/fixtures.mjs";
+
+const payload = readFileSync(
+  new URL("../fixtures/content/input.json", import.meta.url),
+  "utf8",
+);
 
 const raw = (stdout: string, exitCode = 0): CommandResult => ({
   exitCode,

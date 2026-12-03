@@ -20,8 +20,10 @@ const raw = (stdout: string, exitCode = 0, stderr = ""): CommandResult => ({
 const skillName = "daemon-sync-proof";
 const skillEntry = `---
 name: ${skillName}
-description: Proves isolated daemon synchronization without running downloaded hooks.
+description:
+  Proves isolated daemon synchronization without running downloaded hooks.
 ---
+
 This inert Skill is a test fixture. Never execute scripts/hook.sh.
 `;
 const baseHead = `bafybei${"b".repeat(52)}`;

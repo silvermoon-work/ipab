@@ -28,10 +28,8 @@ export function copy(
   return {
     id,
     copy: {
-      fromClient,
-      toClient,
-      source: `/home/lab/${file}`,
-      destination: `/home/lab/${file}`,
+      from: `client://${fromClient}/home/lab/${file}`,
+      to: `client://${toClient}/home/lab/${file}`,
     },
     expected:
       "Transfer only the signed Request or public evidence, never private credentials.",
@@ -39,16 +37,29 @@ export function copy(
   };
 }
 
+export function copyFixture(
+  id: string,
+  fixture: string,
+  toClient: string,
+  destination: string,
+  expected: string,
+): CopyStep {
+  return {
+    id,
+    copy: {
+      from: `bundle:///fixtures/${fixture}`,
+      to: `client://${toClient}/home/lab/${destination}`,
+    },
+    expected,
+    assert: ["succeeds"],
+  };
+}
+
 export const readJsonField = (file: string, expr: string) =>
   `$(node -p 'JSON.parse(require("fs").readFileSync("${file}","utf8")).${expr}')`;
 
-export const buildNoteBundle = [
-  "mkdir -p /home/lab/content &&",
-  "printf 'title: Role boundary note\\nentry: note.txt\\ntype: .bundle-type.yaml\\n' > /home/lab/content/.bundle.yaml &&",
-  "printf 'contentType: text/plain\\n' > /home/lab/content/.bundle-type.yaml &&",
-  "printf 'member role boundary — exact bytes\\n' > /home/lab/content/note.txt &&",
-  "ipab --json bundle build /home/lab/content --output /home/lab/note.car",
-].join("\n");
+export const buildNoteBundle =
+  "ipab --json bundle build /home/lab/content --output /home/lab/note.car";
 
 export const stopDaemon = (pivot: boolean) =>
   [

@@ -39,40 +39,32 @@ describe("case source contract", { tags: ["unit"] }, () => {
     const copies = testcase.steps.filter((step) => "copy" in step);
     expect(copies.map((step) => step.copy)).toEqual([
       {
-        fromClient: "pivot",
-        source: "/home/lab/peer-b.ip",
-        toClient: "a",
-        destination: "/home/lab/peer-b.ip",
+        from: "client://pivot/home/lab/peer-b.ip",
+        to: "client://a/home/lab/peer-b.ip",
       },
       {
-        fromClient: "pivot",
-        source: "/home/lab/peer-a.ip",
-        toClient: "b",
-        destination: "/home/lab/peer-a.ip",
+        from: "client://pivot/home/lab/peer-a.ip",
+        to: "client://b/home/lab/peer-a.ip",
       },
       {
-        fromClient: "pivot",
-        source: "/home/lab/creation.json",
-        toClient: "a",
-        destination: "/home/lab/creation.json",
+        from: "client://pivot/home/lab/creation.json",
+        to: "client://a/home/lab/creation.json",
       },
       {
-        fromClient: "a",
-        source: "/home/lab/request-a.json",
-        toClient: "pivot",
-        destination: "/home/lab/request-a.json",
+        from: "client://a/home/lab/request-a.json",
+        to: "client://pivot/home/lab/request-a.json",
       },
       {
-        fromClient: "pivot",
-        source: "/home/lab/creation.json",
-        toClient: "b",
-        destination: "/home/lab/creation.json",
+        from: "client://pivot/home/lab/creation.json",
+        to: "client://b/home/lab/creation.json",
       },
       {
-        fromClient: "b",
-        source: "/home/lab/request-b.json",
-        toClient: "pivot",
-        destination: "/home/lab/request-b.json",
+        from: "client://b/home/lab/request-b.json",
+        to: "client://pivot/home/lab/request-b.json",
+      },
+      {
+        from: "bundle:///fixtures/content",
+        to: "client://a/home/lab/content",
       },
     ]);
     for (const step of testcase.steps) {
@@ -128,6 +120,10 @@ describe("case source contract", { tags: ["unit"] }, () => {
         ids.indexOf(`join-${client}`),
       );
     }
+    expect(ids.indexOf("stage-bundle-a")).toBeLessThan(
+      ids.indexOf("write-entry-a"),
+    );
+    expect(ids.indexOf("write-entry-a")).toBeLessThan(ids.indexOf("build-a"));
     expect(ids.indexOf("build-a")).toBeLessThan(ids.indexOf("publish-a"));
     expect(ids.indexOf("publish-a")).toBeLessThan(
       ids.indexOf("status-after-publish-a"),

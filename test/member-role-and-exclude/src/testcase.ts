@@ -2,6 +2,7 @@ import type { TestCase } from "@ipab/testlab/case";
 import {
   buildNoteBundle,
   copy,
+  copyFixture,
   readJsonField,
   step,
   stopDaemon,
@@ -121,6 +122,13 @@ export const testcase: TestCase = {
       "Require zero Pivot candidates and unchanged epoch, HEAD ID, and root.",
       "pivotDisabledStatus",
     ),
+    copyFixture(
+      "writer-copy-note",
+      "note",
+      "writer",
+      "content",
+      "Copy the note Content Bundle fixture onto the ordinary writer.",
+    ),
     step(
       "writer-build-note",
       "writer",
@@ -187,6 +195,13 @@ export const testcase: TestCase = {
       "Poll swarm status until the restored Owner Pivot daemon is current and self-declared.",
     ),
     ...applicant("excluded", true),
+    copyFixture(
+      "excluded-copy-note",
+      "note",
+      "excluded",
+      "content",
+      "Copy the note Content Bundle fixture onto the excluded Pivot candidate.",
+    ),
     step(
       "excluded-build-note",
       "excluded",

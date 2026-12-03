@@ -1,3 +1,5 @@
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import {
   Testlab,
@@ -169,6 +171,119 @@ describe("Docker lifecycle and command contract", { tags: ["mock"] }, () => {
     await expect(
       f.lab.copy("a", "/home/lab/x", "b", "/home/lab/y"),
     ).rejects.toThrow("Copy write failed");
+  });
+
+  test("copies host files and directories into a client and rejects unsafe inputs", async () => {
+    await mkdir(".test-work", { recursive: true });
+    const dir = await mkdtemp(resolve(".test-work", "copy-host-"));
+    try {
+      const single = join(dir, "hello.txt");
+      await writeFile(single, "hello world");
+
+      const f1 = fixture();
+      await f1.lab.copyFromHost(single, "a", "/home/lab/hello.txt");
+      const execs1 = f1.runner.mock.calls.filter(
+        ([args]) => args[0] === "exec",
+      );
+      expect(execs1).toHaveLength(1);
+      expect(JSON.parse(execs1[0]![0].at(-1)!)).toMatchObject({
+        argv: ["node", "/opt/testlab/file.mjs", "write", "/home/lab/hello.txt"],
+      });
+      expect(execs1[0]![1]?.stdin).toBe(
+        Buffer.from("hello world").toString("base64"),
+      );
+
+      // Nested single file creates parent directory first.
+      const f2 = fixture();
+      await f2.lab.copyFromHost(single, "a", "/home/lab/nested/hello.txt");
+      const execs2 = f2.runner.mock.calls.filter(
+        ([args]) => args[0] === "exec",
+      );
+      expect(execs2).toHaveLength(2);
+      expect(JSON.parse(execs2[0]![0].at(-1)!)).toMatchObject({
+        argv: ["mkdir", "-p", "/home/lab/nested"],
+      });
+      expect(JSON.parse(execs2[1]![0].at(-1)!)).toMatchObject({
+        argv: [
+          "node",
+          "/opt/testlab/file.mjs",
+          "write",
+          "/home/lab/nested/hello.txt",
+        ],
+      });
+
+      // Directory tree: single mkdir -p for all unique dirs, then write each file.
+      const tree = join(dir, "app");
+      await mkdir(join(tree, "sub"), { recursive: true });
+      await writeFile(join(tree, "a.txt"), "alpha");
+      await writeFile(join(tree, "sub", "b.txt"), "beta");
+      const f3 = fixture();
+      await f3.lab.copyFromHost(tree, "b", "/home/lab/app");
+      const execs3 = f3.runner.mock.calls.filter(
+        ([args]) => args[0] === "exec",
+      );
+      expect(execs3).toHaveLength(3);
+      expect(JSON.parse(execs3[0]![0].at(-1)!)).toMatchObject({
+        argv: ["mkdir", "-p", "/home/lab/app", "/home/lab/app/sub"],
+      });
+      expect(JSON.parse(execs3[1]![0].at(-1)!)).toMatchObject({
+        argv: ["node", "/opt/testlab/file.mjs", "write", "/home/lab/app/a.txt"],
+      });
+      expect(execs3[1]![1]?.stdin).toBe(
+        Buffer.from("alpha").toString("base64"),
+      );
+      expect(JSON.parse(execs3[2]![0].at(-1)!)).toMatchObject({
+        argv: [
+          "node",
+          "/opt/testlab/file.mjs",
+          "write",
+          "/home/lab/app/sub/b.txt",
+        ],
+      });
+      expect(execs3[2]![1]?.stdin).toBe(Buffer.from("beta").toString("base64"));
+
+      // Invalid destination paths.
+      await expect(
+        f3.lab.copyFromHost(single, "a", "/etc/passwd"),
+      ).rejects.toThrow("Copy paths");
+      await expect(
+        f3.lab.copyFromHost(single, "a", "/home/lab/"),
+      ).rejects.toThrow("Copy paths");
+
+      // Symlink/junction as root or inside directory is rejected.
+      const linkRoot = join(dir, "link-root");
+      await symlink(tree, linkRoot, "junction");
+      await expect(
+        f3.lab.copyFromHost(linkRoot, "a", "/home/lab/out"),
+      ).rejects.toThrow("symlink");
+      await symlink(tree, join(tree, "inner-link"), "junction");
+      await expect(
+        f3.lab.copyFromHost(tree, "a", "/home/lab/out"),
+      ).rejects.toThrow("symlink");
+      await rm(join(tree, "inner-link"), { recursive: true, force: true });
+
+      // Oversized file (> 8 MiB) is rejected.
+      const big = join(dir, "big.bin");
+      await writeFile(big, Buffer.alloc(8 * 1024 * 1024 + 1));
+      await expect(
+        f3.lab.copyFromHost(big, "a", "/home/lab/big.bin"),
+      ).rejects.toThrow("8 MiB");
+
+      // mkdir and write failures surface clearly.
+      const fFail = fixture();
+      fFail.result({ exitCode: 1, stdout: "", stderr: "disk full" });
+      await expect(
+        fFail.lab.copyFromHost(single, "a", "/home/lab/sub/hello.txt"),
+      ).rejects.toThrow("Copy mkdir failed");
+      await expect(
+        fFail.lab.copyFromHost(single, "a", "/home/lab/hello.txt"),
+      ).rejects.toThrow("Copy write failed");
+      await expect(
+        fFail.lab.copyFromHost(tree, "a", "/home/lab/app"),
+      ).rejects.toThrow("Copy mkdir failed");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("rejects unsafe inputs and malformed infrastructure responses", async () => {

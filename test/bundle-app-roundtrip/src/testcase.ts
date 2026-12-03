@@ -1,13 +1,4 @@
-import { appSchema } from "@ipab/cli/devtools";
 import type { RunStep, StepRetry, TestCase } from "@ipab/testlab/case";
-import {
-  appManifest,
-  appMetadata,
-  appSource,
-  contentType,
-  manifest,
-  payload,
-} from "./fixtures.mjs";
 
 const step = (
   id: string,
@@ -25,31 +16,6 @@ const step = (
   timeout: options.timeout ?? 90_000,
   ...(options.retry ? { retry: options.retry } : {}),
 });
-
-const heredoc = (path: string, content: string) =>
-  `cat <<'EOF' > ${path}\n${content.trimEnd()}\nEOF`;
-
-const buildContent = [
-  "set -e",
-  "mkdir -p /home/lab/content",
-  heredoc("/home/lab/content/.bundle.yaml", JSON.stringify(manifest)),
-  heredoc("/home/lab/content/.bundle-type.yaml", JSON.stringify(contentType)),
-  heredoc("/home/lab/content/input.json", payload),
-  "ipab --json bundle build /home/lab/content --no-import --output /home/lab/content.car > /home/lab/content-build.json",
-  "cat /home/lab/content-build.json",
-].join("\n");
-
-const buildApp = [
-  "set -e",
-  "mkdir -p /home/lab/app/resources",
-  heredoc("/home/lab/app/.bundle.yaml", JSON.stringify(appManifest)),
-  heredoc("/home/lab/app/.bundle-type.yaml", JSON.stringify(appSchema)),
-  heredoc("/home/lab/app/app.json", JSON.stringify(appMetadata)),
-  heredoc("/home/lab/app/resources/app.cjs", appSource),
-  "ipab --json bundle build /home/lab/content/.bundle-type.yaml --schema-only --no-import --output /home/lab/app/resources/supported-schemas.car > /dev/null",
-  "ipab --json bundle build /home/lab/app --no-import --output /home/lab/app.car > /home/lab/app-build.json",
-  "cat /home/lab/app-build.json",
-].join("\n");
 
 export const testcase: TestCase = {
   version: 1,
@@ -84,10 +50,8 @@ export const testcase: TestCase = {
     {
       id: "handoff-config",
       copy: {
-        fromClient: "owner",
-        source: "/home/lab/creation.json",
-        toClient: "consumer",
-        destination: "/home/lab/creation.json",
+        from: "client://owner/home/lab/creation.json",
+        to: "client://consumer/home/lab/creation.json",
       },
       expected: "Only the public Config URL crosses to the consumer.",
       assert: ["succeeds"],
@@ -107,10 +71,8 @@ export const testcase: TestCase = {
     {
       id: "handoff-request",
       copy: {
-        fromClient: "consumer",
-        source: "/home/lab/request.json",
-        toClient: "owner",
-        destination: "/home/lab/request.json",
+        from: "client://consumer/home/lab/request.json",
+        to: "client://owner/home/lab/request.json",
       },
       expected: "Transfer the signed membership Request to the owner.",
       assert: ["succeeds"],
@@ -123,17 +85,38 @@ export const testcase: TestCase = {
       "pivotReady",
       { retry: { timeout: 60_000, interval: 1_000 } },
     ),
+    {
+      id: "stage-content",
+      copy: {
+        from: "bundle:///fixtures/content",
+        to: "client://owner/home/lab/content",
+      },
+      expected: "Stage the typed JSON Content Bundle source files in owner.",
+      assert: ["succeeds"],
+    },
     step(
       "build-content",
       "owner",
-      buildContent,
+      "ipab --json bundle build /home/lab/content --no-import --output /home/lab/content.car > /home/lab/content-build.json && cat /home/lab/content-build.json",
       "Build the typed JSON Content Bundle CAR inside the owner container.",
       "builtContent",
     ),
+    {
+      id: "stage-app",
+      copy: {
+        from: "bundle:///fixtures/app",
+        to: "client://owner/home/lab/app",
+      },
+      expected: "Stage the Node calculator App Bundle source files in owner.",
+      assert: ["succeeds"],
+    },
     step(
       "build-app",
       "owner",
-      buildApp,
+      [
+        "ipab --json bundle build /home/lab/content/.bundle-type.yaml --schema-only --no-import --output /home/lab/app/resources/supported-schemas.car > /dev/null &&",
+        "ipab --json bundle build /home/lab/app --no-import --output /home/lab/app.car > /home/lab/app-build.json && cat /home/lab/app-build.json",
+      ].join("\n"),
       "Build the Node calculator App Bundle CAR with its supported schema inside the owner container.",
       "builtApp",
     ),

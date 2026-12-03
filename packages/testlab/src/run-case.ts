@@ -2,7 +2,12 @@ import { protectAccountOnly } from "@ipab/bundle/pointer/protected-files";
 import { mkdir, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { assertionWorker, type AssertionResult } from "./assertions.js";
-import { loadCase, type CaseStep } from "./case.js";
+import {
+  confinedCopySource,
+  loadCase,
+  parseCopyUri,
+  type CaseStep,
+} from "./case.js";
 import { Testlab, type LabState } from "./lab.js";
 import type { CommandResult } from "./process.js";
 import type { ShellSession } from "./shell.js";
@@ -82,7 +87,7 @@ export async function runCase(
   const sessions = new Map<string, ShellSession>();
   try {
     options.signal?.throwIfAborted();
-    const { testcase, module } = await loadCase(source);
+    const { directory, testcase, module } = await loadCase(source);
     report.title = testcase.title;
     const names = [...new Set(testcase.steps.flatMap((step) => step.assert))];
     const invalid = await assertionWorker(
@@ -137,12 +142,18 @@ export async function runCase(
               ...(options.signal ? { signal: options.signal } : {}),
             });
           } else {
-            await activeLab.copy(
-              step.copy.fromClient,
-              step.copy.source,
-              step.copy.toClient,
-              step.copy.destination,
-            );
+            const from = parseCopyUri(step.copy.from);
+            const to = parseCopyUri(step.copy.to);
+            if (to.kind !== "client")
+              throw new Error(
+                `Copy destination "${step.copy.to}" must be a client:// URI; bundle:/// is read-only.`,
+              );
+            if (from.kind === "bundle") {
+              const hostPath = await confinedCopySource(directory, from.path);
+              await activeLab.copyFromHost(hostPath, to.client, to.path);
+            } else {
+              await activeLab.copy(from.client, from.path, to.client, to.path);
+            }
             item.actual = { exitCode: 0, stdout: "", stderr: "" };
           }
           for (const name of step.assert) {

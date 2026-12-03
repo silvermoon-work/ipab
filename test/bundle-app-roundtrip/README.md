@@ -8,7 +8,10 @@ Test Case Template CAR
 
 One LAN contains `owner` (authorized solo Pivot) and ordinary `consumer`. Only
 the public Config URL (`creation.json`) and signed membership Request
-(`request.json`) cross via Testlab `copy`. All published App/Content bytes reach
+(`request.json`) cross between clients via Testlab `copy` (`client://` URIs).
+Static Content and App source fixtures live under `fixtures/content/` and
+`fixtures/app/` and are staged into `owner` via `bundle:///fixtures/...` copy
+steps (`stage-content` and `stage-app`). All published App/Content bytes reach
 the consumer through real Swarm/Pivot content transport, not fixture copying or
 host assertions. Step `run` commands use ordinary shell and `ipab` commands,
 Testlab step `retry` replaces shell polling loops for `pivot-ready` and
@@ -17,14 +20,15 @@ dynamically across completed steps via `context.steps`.
 
 The owner builds both CAR fixtures directly inside the container with
 `ipab --json bundle build` (`build-content` and `build-app`, including the
-supported-schema CAR via `--schema-only --no-import`), eliminating embedded
-base64 blobs and host-side CAR re-encoding in assertions. The owner publishes
-both Bundles and performs `register set TYPE_CID APP_CID`. No project
-compiler/install, download or hook is needed inside the offline containers.
-Publication and indexing finish **before** the ordinary consumer is approved:
-the supported solo self-Pivot path only applies while the owner is the sole
-member. Once a second member joins, owner publication would require a distinct
-authorized Pivot. This case performs no further writes after consumer approval.
+supported-schema CAR via `--schema-only --no-import`), eliminating inline
+heredocs, embedded base64 blobs and host-side CAR re-encoding in assertions. The
+owner publishes both Bundles and performs `register set TYPE_CID APP_CID`. No
+project compiler/install, download or hook is needed inside the offline
+containers. Publication and indexing finish **before** the ordinary consumer is
+approved: the supported solo self-Pivot path only applies while the owner is the
+sole member. Once a second member joins, owner publication would require a
+distinct authorized Pivot. This case performs no further writes after consumer
+approval.
 
 The consumer queries the remote Pivot index at the actual published HEAD,
 retrieves and checks exact UTF-8 bytes, then runs:

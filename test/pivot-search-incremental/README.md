@@ -11,14 +11,15 @@ publish anything.
 - One LAN, owner `pivot` and ordinary `member`. Owner creates a fresh v7 UnixFS
   Swarm. The member's signed ordinary-role Request crosses a Testlab `copy` step
   and is approved by its owner.
-- The member creates a readable nested Content Bundle fixture directory in the
-  container, builds it with `ipab --json bundle build`, and publishes it with
-  `--snapshot` at `docs/design`. It contains a nested Bundle at
-  `docs/design/sub/spec`. Initial `search design` returns exactly six indexed
-  paths: `docs/design`, its `entry.json`, `notes.txt`, `sub`, `sub/spec`, and
-  `sub/spec/entry.json`. Assertions dynamically verify `docs/design`'s CID, both
-  Bundle titles, and both Bundle `schemaCid`s against the `build-design` step
-  output via `context.steps`.
+- The member receives the nested Content Bundle fixture directory from the test
+  case Bundle (`bundle:///fixtures/design` → `client://member/home/lab/design`),
+  builds it with `ipab --json bundle build`, and publishes it with `--snapshot`
+  at `docs/design`. It contains a nested Bundle at `docs/design/sub/spec`.
+  Initial `search design` returns exactly six indexed paths: `docs/design`, its
+  `entry.json`, `notes.txt`, `sub`, `sub/spec`, and `sub/spec/entry.json`.
+  Assertions dynamically verify `docs/design`'s CID, both Bundle titles, and
+  both Bundle `schemaCid`s against the `build-design` step output via
+  `context.steps`.
 - Remote `q=needle`, `prefix=docs/design`, `kind=bundle`, and exact `schemaCid`
   (from `build-design`) return exactly the two Bundles. Independent dir/file
   prefix filters and zero-result filters are checked. CLI spelling for
@@ -31,9 +32,10 @@ publish anything.
   descendants and old title/description hits. `get` and `cat` verify both the
   Artifact target/payload CIDs (via `context.steps["update-design"]`) and exact
   `updated search content\n` bytes.
-- The **supported deletion interface** is exercised: the member prepares a
-  standard Template reusing `/workspace/templates/check/.bundle-type.yaml`,
-  builds it with `ipab --json bundle build`, publishes it via
+- The **supported deletion interface** is exercised: the member receives the
+  standard Template fixture from the test case Bundle
+  (`bundle:///fixtures/template` → `client://member/home/lab/template`), builds
+  it with `ipab --json bundle build`, publishes it via
   `templates set prune/only`, and then runs
   `templates remove prune/only --expect EXACT_TARGET_CID` to remove its Name and
   empty `prune` parent. Searching `prune` at the new indexed HEAD returns zero
@@ -62,10 +64,12 @@ proves observable subtree removal/empty-parent pruning, not internal SQLite read
 counts, changed-block counts, or unchanged-subtree optimization; those belong to
 `apps/cli/test/pivot-search.test.ts`.
 
-The fixture reuses the repository's exact `templates/check/.bundle-type.yaml`
-Template type. It builds its own tiny Template and nested Content CARs; no
-prepared fixture import, registration or dependency install is needed. Native
-shell commands pass the run-scoped `TESTLAB_API_KEY` into
+The bundled `fixtures/template/.bundle-type.yaml` matches the repository's exact
+`templates/check/.bundle-type.yaml` Template type, and `scripts/build.mjs`
+copies `fixtures/` into `dist/case/fixtures/` before `loadCase` validates the
+`bundle:///` copy sources. The case builds its own tiny Template and nested
+Content CARs; no prepared fixture import, registration or dependency install is
+needed. Native shell commands pass the run-scoped `TESTLAB_API_KEY` into
 `IPAB_POINTERS_API_KEY` without printing its value.
 
 ## Build, validate, explicitly run

@@ -8,20 +8,24 @@ independently owned source workspace changes when editing the case.
 ## Implemented scope
 
 One isolated LAN contains `owner` and `member`, both authorized Pivots. Testlab
-`copy` steps transfer only the public `creation.json` (Config URL) and the
-signed Request for ordinary `swarm approve --pivot`; no CAR, payload or CID
-evidence is copied to the member. This second authority is required: solo-owner
-direct publication is supported only while the Swarm has exactly one member.
-Once another member joins, the owner must obtain a receipt from an independent
-Pivot. This case therefore does not claim acceptance of ordinary non-Pivot
-member synchronization.
+`copy` steps (`copy: { from, to }`) use `client://` URIs to transfer only the
+public `creation.json` (Config URL) and the signed Request for ordinary
+`swarm approve --pivot`, and `bundle:///fixtures/...` URIs to stage static
+fixture sources onto `owner`; no CAR, payload or CID evidence is copied to the
+member. This second authority is required: solo-owner direct publication is
+supported only while the Swarm has exactly one member. Once another member
+joins, the owner must obtain a receipt from an independent Pivot. This case
+therefore does not claim acceptance of ordinary non-Pivot member
+synchronization.
 
-After a successful member daemon baseline, the owner builds self-contained
-standard Template, executable Node App (with supported schema CAR) and exact
-Agent Skill CARs in-container using `ipab --json bundle build`, publishes all
-three snapshots, and registers the App's exact supported Content type. No
-pre-encoded base64 CARs are embedded in `testcase.yaml`, and no download,
-project install, App execution or hook occurs during build.
+After a successful member daemon baseline, static fixture directories under
+`fixtures/` (`template/`, `app/`, `skill/`, and `content-type.yaml`) are copied
+into `owner` via `bundle:///` URIs, and the owner builds self-contained standard
+Template, executable Node App (with supported schema CAR) and exact Agent Skill
+CARs in-container using `ipab --json bundle build`, publishes all three
+snapshots, and registers the App's exact supported Content type. No pre-encoded
+base64 CARs are embedded in `testcase.yaml`, and no download, project install,
+App execution or hook occurs during build.
 
 The member performs no foreground get/search/skills sync after publication.
 Single-command steps with `@ipab/testlab` `retry` wait for background daemon

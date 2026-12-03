@@ -1,5 +1,5 @@
 import type { RunStep, StepRetry, TestCase } from "@ipab/testlab/case";
-import { content, manifest, name, type } from "./fixtures.mjs";
+import { manifest, name } from "./fixtures.mjs";
 
 const step = (
   id: string,
@@ -19,14 +19,6 @@ const step = (
 });
 
 const readyRetry: StepRetry = { timeout: 60_000, interval: 1_000 };
-
-const createContent = [
-  "mkdir -p /home/lab/content",
-  `cat <<'EOF' > /home/lab/content/.bundle.yaml\n${JSON.stringify(manifest)}\nEOF`,
-  `cat <<'EOF' > /home/lab/content/.bundle-type.yaml\n${JSON.stringify(type)}\nEOF`,
-  `cat <<'EOF' > /home/lab/content/note.json\n${content.trimEnd()}\nEOF`,
-  "ls -A /home/lab/content",
-].join("\n");
 
 export const testcase: TestCase = {
   version: 1,
@@ -74,10 +66,8 @@ export const testcase: TestCase = {
     {
       id: "handoff-config",
       copy: {
-        fromClient: "owner",
-        source: "/home/lab/creation.json",
-        toClient: "member",
-        destination: "/home/lab/creation.json",
+        from: "client://owner/home/lab/creation.json",
+        to: "client://member/home/lab/creation.json",
       },
       expected: "Only the public creation result crosses to the applicant.",
       assert: ["succeeds"],
@@ -105,10 +95,8 @@ export const testcase: TestCase = {
     {
       id: "handoff-request",
       copy: {
-        fromClient: "member",
-        source: "/home/lab/request.json",
-        toClient: "owner",
-        destination: "/home/lab/request.json",
+        from: "client://member/home/lab/request.json",
+        to: "client://owner/home/lab/request.json",
       },
       expected:
         "The signed Request is transferred by Testlab copy, not a join shortcut.",
@@ -150,13 +138,16 @@ export const testcase: TestCase = {
       "memberReady",
       { retry: readyRetry },
     ),
-    step(
-      "create-content",
-      "member",
-      createContent,
-      "Member writes a real schema-validated Content Bundle with exact UTF-8 bytes.",
-      "contentCreated",
-    ),
+    {
+      id: "copy-content",
+      copy: {
+        from: "bundle:///fixtures/content",
+        to: "client://member/home/lab/content",
+      },
+      expected:
+        "Member receives the schema-validated Content Bundle fixture with exact UTF-8 bytes.",
+      assert: ["succeeds"],
+    },
     step(
       "build-content",
       "member",

@@ -29,6 +29,9 @@ await writeFile(
 await writeFile(join(output, ".bundle-type.yaml"), stringify(testcaseType));
 await writeFile(join(output, "testcase.yaml"), stringify(testcase));
 await cp(join(root, "src", "assertions.mjs"), join(output, "assertions.mjs"));
+await cp(join(root, "fixtures"), join(output, "fixtures"), {
+  recursive: true,
+});
 await loadCase(output);
 const car = await encodeBundleCar(await filesystemTree(output));
 try {

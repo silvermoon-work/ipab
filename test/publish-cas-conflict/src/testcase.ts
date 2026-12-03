@@ -1,5 +1,12 @@
 import type { TestCase } from "@ipab/testlab/case";
-import { buildPayload, copyStep, launchRace, runStep } from "./scenario.js";
+import {
+  buildHistoryPayload,
+  buildPayload,
+  copyStep,
+  fixtureStep,
+  launchRace,
+  runStep,
+} from "./scenario.js";
 
 const applicant = (client: string) => [
   copyStep(`config-${client}`, "pivot", client, "creation.json"),
@@ -37,10 +44,11 @@ const applicant = (client: string) => [
     "Activate the independently initialized member and fetch a verified root.",
     "activated",
   ),
+  fixtureStep(`fixture-${client}`, client, client),
   runStep(
     `content-${client}`,
     client,
-    buildPayload(client),
+    buildPayload,
     "Build distinct deterministic contender content.",
     "built",
   ),
@@ -77,10 +85,11 @@ export const testcase: TestCase = {
       "pivotReady",
       { timeout: 60_000, interval: 1_000 },
     ),
+    fixtureStep("history-fixture", "history", "pivot"),
     runStep(
       "history-content",
       "pivot",
-      buildPayload("history"),
+      buildHistoryPayload,
       "Build a distinct unrelated payload before any applicant joins.",
       "built",
     ),

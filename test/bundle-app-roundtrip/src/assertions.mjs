@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { payload } from "./fixtures.mjs";
+import { existsSync, readFileSync } from "node:fs";
+
+const payloadUrl = [
+  new URL("./fixtures/content/input.json", import.meta.url),
+  new URL("../fixtures/content/input.json", import.meta.url),
+].find((url) => existsSync(url));
+assert.ok(payloadUrl, "expected fixtures/content/input.json");
+const payload = readFileSync(payloadUrl, "utf8");
 
 const cidPattern = /^bafybei[a-z2-7]{52}$/;
 const schemaCidPattern = /^bafyrei[a-z2-7]{52}$/;

@@ -9,7 +9,38 @@ describe("remote incremental search contract", { tags: ["unit"] }, () => {
       clients: ["pivot", "member"],
       networks: { lan: { clients: ["pivot", "member"] } },
     });
-    expect(testcase.steps.filter((step) => "copy" in step)).toHaveLength(2);
+    const copies = testcase.steps.filter((step) => "copy" in step);
+    expect(copies).toHaveLength(4);
+    expect(copies.map((step) => [step.id, step.copy])).toEqual([
+      [
+        "copy-config",
+        {
+          from: "client://pivot/home/lab/creation.json",
+          to: "client://member/home/lab/creation.json",
+        },
+      ],
+      [
+        "copy-request",
+        {
+          from: "client://member/home/lab/request.json",
+          to: "client://pivot/home/lab/request.json",
+        },
+      ],
+      [
+        "copy-design",
+        {
+          from: "bundle:///fixtures/design",
+          to: "client://member/home/lab/design",
+        },
+      ],
+      [
+        "copy-template",
+        {
+          from: "bundle:///fixtures/template",
+          to: "client://member/home/lab/template",
+        },
+      ],
+    ]);
     const runs = testcase.steps.filter((step) => "run" in step);
     expect(runs.every((step) => !step.run.includes("spawnSync"))).toBe(true);
     expect(runs.every((step) => !step.run.includes("assert/strict"))).toBe(
@@ -25,9 +56,6 @@ describe("remote incremental search contract", { tags: ["unit"] }, () => {
     );
     expect(byId("publish-design")?.run).toContain(
       "ipab --json publish docs/design /home/lab/design.car --snapshot",
-    );
-    expect(byId("prepare-template")?.run).toContain(
-      "/workspace/templates/check/.bundle-type.yaml",
     );
     expect(byId("build-template")?.run).toContain(
       "ipab --json bundle build /home/lab/template --output /home/lab/template.car",
@@ -58,7 +86,7 @@ describe("remote incremental search contract", { tags: ["unit"] }, () => {
     const invalid = structuredClone(testcase);
     const copy = invalid.steps.find((step) => "copy" in step);
     if (!copy || !("copy" in copy)) throw new Error("Missing Request transfer");
-    copy.copy.toClient = "outsider";
+    copy.copy.to = "client://outsider/home/lab/creation.json";
     await expect(parseTestCase(invalid)).rejects.toThrow("Unknown client");
   });
 });

@@ -28,10 +28,8 @@ export function copyStep(
   return {
     id,
     copy: {
-      fromClient,
-      toClient,
-      source: `/home/lab/${file}`,
-      destination: `/home/lab/${file}`,
+      from: `client://${fromClient}/home/lab/${file}`,
+      to: `client://${toClient}/home/lab/${file}`,
     },
     expected:
       "Copy signed onboarding or public race evidence, never payloads or private credentials.",
@@ -39,15 +37,27 @@ export function copyStep(
   };
 }
 
-export function buildPayload(client: string): string {
-  return [
-    "mkdir -p /home/lab/content &&",
-    `printf 'title: CAS ${client}\\nentry: note.txt\\ntype: .bundle-type.yaml\\n' > /home/lab/content/.bundle.yaml &&`,
-    "printf 'contentType: text/plain\\n' > /home/lab/content/.bundle-type.yaml &&",
-    `printf 'CAS contender ${client} — exact bytes\\n' > /home/lab/content/note.txt &&`,
-    "ipab --json bundle build /home/lab/content --output /home/lab/note.car > /home/lab/build.json && cat /home/lab/build.json",
-  ].join("\n");
+export function fixtureStep(
+  id: string,
+  fixture: string,
+  client: string,
+): CopyStep {
+  return {
+    id,
+    copy: {
+      from: `bundle:///fixtures/${fixture}`,
+      to: `client://${client}/home/lab/content`,
+    },
+    expected: `Copy static ${fixture} payload fixture into ${client}.`,
+    assert: ["succeeds"],
+  };
 }
+
+export const buildPayload =
+  "ipab --json bundle build /home/lab/content --output /home/lab/note.car";
+
+export const buildHistoryPayload =
+  "ipab --json bundle build /home/lab/content --output /home/lab/note.car > /home/lab/build.json && cat /home/lab/build.json";
 
 export const launchRace = [
   'gate=$(cat /home/lab/gate.txt) && test "$gate" -gt "$(date +%s%3N)" && {',

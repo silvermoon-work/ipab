@@ -2076,7 +2076,7 @@ describe(
         ).message,
       ).toContain("operation failed");
     });
-    it("restarts verified nodes only when pivot startup candidates or role change, clears peering and refuses epoch rollback", async () => {
+    it("reconciles Bootstrap live via RPC without restarting Kubo, and restarts only on role, epoch or static config change", async () => {
       const prepared = await node(),
         file = join(prepared.repo, "config"),
         self = prepared.peerId;
@@ -2085,6 +2085,47 @@ describe(
           ...peer,
           Addrs: [...peer.Addrs, "/ip4/127.0.0.1/tcp/4002"],
         };
+      const baseFetch = ports.fetch.getMockImplementation()!;
+      const rpcCalls: string[] = [];
+      let failBootstrap: "list" | "invalid" | "rm" | "add" | null = null;
+      ports.fetch.mockImplementation(async (input, init) => {
+        const url = urlOf(input);
+        if (url.includes("/bootstrap/")) {
+          rpcCalls.push(url);
+          const parsed = new URL(url);
+          const args = parsed.searchParams.getAll("arg");
+          const current = JSON.parse(await readFile(file, "utf8")) as {
+            Bootstrap?: string[] | null;
+          };
+          const list = Array.isArray(current.Bootstrap)
+            ? [...current.Bootstrap]
+            : [];
+          if (url.includes("/bootstrap/list")) {
+            if (failBootstrap === "list")
+              return new Response("boom", { status: 500 });
+            if (failBootstrap === "invalid")
+              return Response.json({ Peers: [123] });
+            return Response.json({ Peers: current.Bootstrap ?? [] });
+          }
+          if (url.includes("/bootstrap/rm")) {
+            if (failBootstrap === "rm")
+              return new Response("boom", { status: 500 });
+            expect(parsed.searchParams.get("all")).toBeNull();
+            const removed = list.filter((addr) => args.includes(addr));
+            current.Bootstrap = list.filter((addr) => !args.includes(addr));
+            await writeFile(file, JSON.stringify(current));
+            return Response.json({ Peers: removed });
+          }
+          if (url.includes("/bootstrap/add")) {
+            if (failBootstrap === "add")
+              return new Response("boom", { status: 500 });
+            current.Bootstrap = [...new Set([...list, ...args])];
+            await writeFile(file, JSON.stringify(current));
+            return Response.json({ Peers: args });
+          }
+        }
+        return baseFetch(input, init);
+      });
       const start = (peers: PeeringPeer[], epoch = 1, pivot = false) =>
         startNode(root, scope, "c".repeat(64), epoch, "lan", {
           self,
@@ -2102,12 +2143,15 @@ describe(
         Peering: { Peers: [] },
         Bootstrap: ["/ip4/10.0.0.1/tcp/4001/p2p/Other"],
         Swarm: {
-          RelayClient: { StaticRelays: ["/ip4/10.0.0.1/tcp/4001/p2p/Other"] },
+          EnableHolePunching: false,
+          RelayClient: { Enabled: false, StaticRelays: [] },
+          RelayService: { Enabled: false },
         },
       });
       expect(ports.spawn).toHaveBeenCalledTimes(1);
       await start([peer]);
       expect(ports.spawn).toHaveBeenCalledTimes(1);
+      expect(rpcCalls).toEqual([]);
       const reordered = JSON.parse(await readFile(file, "utf8")) as {
         Routing: Record<string, unknown>;
       };
@@ -2117,17 +2161,76 @@ describe(
       await writeFile(file, JSON.stringify(reordered));
       await start([peer]);
       expect(ports.spawn).toHaveBeenCalledTimes(1);
+      expect(rpcCalls).toEqual([]);
+
+      // Live Bootstrap update (add address) keeps Kubo running without restart.
       await start([changed]);
-      expect(ports.spawn).toHaveBeenCalledTimes(2);
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+        Bootstrap: [
+          "/ip4/10.0.0.1/tcp/4001/p2p/Other",
+          "/ip4/127.0.0.1/tcp/4002/p2p/Other",
+        ],
+      });
+      // Cooldown removal clears Bootstrap via diff rm without all=true or restart.
       await start([]);
-      expect(ports.spawn).toHaveBeenCalledTimes(3);
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+        Bootstrap: [],
+      });
+      // Null Bootstrap in persisted config is equivalent to [] and avoids RPC/restart.
+      const nullBootstrap = JSON.parse(await readFile(file, "utf8")) as {
+        Bootstrap: string[] | null;
+      };
+      nullBootstrap.Bootstrap = null;
+      await writeFile(file, JSON.stringify(nullBootstrap));
+      const beforeNullCalls = rpcCalls.length;
+      await start([]);
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
+      expect(rpcCalls.length).toBe(beforeNullCalls);
+
+      // Recovery from cooldown adds Bootstrap back live without restart.
+      await start([peer]);
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+        Bootstrap: ["/ip4/10.0.0.1/tcp/4001/p2p/Other"],
+      });
+
+      // RPC failures invalidate topology and fail closed without restarting Kubo.
+      failBootstrap = "add";
+      await expect(start([changed])).rejects.toThrow(
+        "Owned Kubo bootstrap reconciliation failed",
+      );
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(await readFile(recordFile, "utf8"))).not.toHaveProperty(
+        "topology",
+      );
+      failBootstrap = "rm";
+      await expect(start([])).rejects.toThrow(
+        "Owned Kubo bootstrap reconciliation failed",
+      );
+      failBootstrap = "list";
+      await expect(start([])).rejects.toThrow(
+        "Owned Kubo bootstrap reconciliation failed",
+      );
+      failBootstrap = "invalid";
+      await expect(start([])).rejects.toThrow(
+        "Invalid owned Kubo bootstrap response",
+      );
+      expect(ports.spawn).toHaveBeenCalledTimes(1);
+      failBootstrap = null;
+
+      // Role change mutates static config (Routing.Type) and triggers controlled restart.
       await start([], 1, true);
-      expect(ports.spawn).toHaveBeenCalledTimes(4);
+      expect(ports.spawn).toHaveBeenCalledTimes(2);
       expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
         Routing: { Type: "dhtserver" },
-        Swarm: { RelayService: { Enabled: true } },
+        Peering: { Peers: [] },
+        Swarm: { RelayService: { Enabled: false } },
       });
+      // Epoch change triggers controlled restart and rejects rollback.
       await start([peer], 2);
+      expect(ports.spawn).toHaveBeenCalledTimes(3);
       await expect(start([peer], 1)).rejects.toThrow("older Swarm epoch");
       expect(
         ports.fetch.mock.calls.some(([url]) =>
@@ -2140,7 +2243,7 @@ describe(
           ? Promise.reject(new Error("offline datastore failure"))
           : run(file, args, options),
       );
-      await expect(start([changed], 2)).rejects.toThrow(
+      await expect(start([changed], 2, true)).rejects.toThrow(
         "offline datastore failure",
       );
       expect(JSON.parse(await readFile(recordFile, "utf8"))).not.toHaveProperty(

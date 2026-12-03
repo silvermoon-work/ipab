@@ -96,6 +96,7 @@ const timestamp = (value: unknown): value is number =>
 const nullableError = (value: unknown): value is string | null =>
   value === null || (typeof value === "string" && value.length <= 2048);
 function sameAddresses(value: unknown, expected: readonly string[]): boolean {
+  if (value === null || value === undefined) return expected.length === 0;
   if (!Array.isArray(value)) return false;
   const addresses = value as unknown[];
   return (
@@ -325,25 +326,13 @@ export async function readNetworkingSnapshot(
       );
       const selected = snapshot.pivots.filter((pivot) => pivot.selected);
       const bootstrap = selected.flatMap(({ addresses }) => addresses).sort();
-      const relays = selected
-        .flatMap(({ addresses }) => (addresses[0] ? [addresses[0]] : []))
-        .sort();
-      const swarm = object(
-        config?.Swarm ?? {},
-        "local Kubo Swarm configuration",
-      );
-      const relayClient = object(
-        swarm.RelayClient ?? {},
-        "local Kubo relay configuration",
-      );
       if (
         !config ||
         object(config.Identity, "local Kubo identity").PeerID !== peerId ||
-        !sameAddresses(config.Bootstrap, bootstrap) ||
-        !sameAddresses(relayClient.StaticRelays, relays)
+        !sameAddresses(config.Bootstrap, bootstrap)
       )
         topologyError =
-          "Current Bootstrap/StaticRelays differ from the observed applied selection.";
+          "Current Bootstrap differs from the observed applied selection.";
     }
   } else topologyError = "No existing managed node.";
   return {

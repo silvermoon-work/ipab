@@ -1,6 +1,24 @@
 import { object } from "./errors.js";
 import type { PeeringPeer } from "./kubo-peering.js";
 
+export function bootstrapAddresses(peers: readonly PeeringPeer[]): string[] {
+  return [
+    ...new Set(
+      peers.flatMap(({ ID, Addrs }) =>
+        Addrs.map((address) => `${address}/p2p/${ID}`),
+      ),
+    ),
+  ].sort();
+}
+
+export function withoutBootstrap(
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  const rest = { ...config };
+  delete rest.Bootstrap;
+  return rest;
+}
+
 export function topologyConfig(
   config: Record<string, unknown>,
   pivot: boolean,
@@ -8,17 +26,10 @@ export function topologyConfig(
   loopback: boolean,
 ): Record<string, unknown> {
   const swarm = object(config.Swarm, "Kubo Swarm configuration");
-  const addresses = peers
-    .flatMap(({ ID, Addrs }) => Addrs.map((address) => `${address}/p2p/${ID}`))
-    .sort();
   return {
     ...config,
-    Bootstrap: addresses,
-    Peering: {
-      Peers: pivot
-        ? peers.map(({ ID, Addrs }) => ({ ID, Addrs: [...Addrs] }))
-        : [],
-    },
+    Bootstrap: bootstrapAddresses(peers),
+    Peering: { Peers: [] },
     AutoConf: { Enabled: false },
     AutoTLS: { Enabled: false },
     AutoNAT: { ServiceMode: "disabled" },
@@ -33,8 +44,7 @@ export function topologyConfig(
     },
     Internal: {
       ...object(config.Internal ?? {}, "Kubo Internal configuration"),
-      // Private swarms cannot use public AutoNAT to activate their hop service.
-      // This is a role declaration, not a verified Internet reachability claim.
+      // Private swarms cannot use public AutoNAT; keep static role declaration.
       Libp2pForceReachability: pivot ? "public" : "private",
       NonPublicAddrPublishing: true,
     },
@@ -45,21 +55,14 @@ export function topologyConfig(
     Discovery: { MDNS: { Enabled: false } },
     Swarm: {
       ...swarm,
-      EnableHolePunching: true,
+      EnableHolePunching: false,
       RelayClient: {
-        Enabled: true,
-        // libp2p counts static entries before grouping candidates by PeerID.
-        // One entry per ID avoids a three-minute wait for duplicate candidates;
-        // Bootstrap supplies the complete address set to the same peerstore.
-        StaticRelays: peers
-          .flatMap(({ ID, Addrs }) =>
-            Addrs[0] ? [`${Addrs[0]}/p2p/${ID}`] : [],
-          )
-          .sort(),
+        Enabled: false,
+        StaticRelays: [],
       },
       RelayService: {
         ...object(swarm.RelayService ?? {}, "Kubo relay service"),
-        Enabled: pivot,
+        Enabled: false,
       },
     },
   };

@@ -2421,8 +2421,8 @@ export async function swarmDaemon(
                 },
               );
               session.healthy = healthy;
-              // Startup-captured relay/bootstrap options must be removed immediately
-              // when a candidate enters cooldown, not merely changed through config RPC.
+              // Reconcile active Pivot Bootstrap candidates via live Kubo RPC
+              // without restarting the daemon unless startup-only config changed.
               const record = session.record!;
               const self = record.config!.members.find(
                 (member) => member.publicKey === record.account,

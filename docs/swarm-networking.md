@@ -118,11 +118,11 @@ Members JSON retains `configUrl` and each member's `publicKey`, `role`, `name`,
 - `pivot: boolean`: public declaration, never a health or selection boolean.
 - `localStatus: null | "selected" | "cooldown" | "unknown" | "self" | "candidate"`:
   always null for ordinary members. `selected` means included in successfully
-  applied local Bootstrap/StaticRelays, **not** successful dialing. `cooldown`
-  means the daemon's failure threshold/backoff is active. `self` identifies this
-  account's declared Pivot. `candidate` is a known Pivot not selected/cooling
-  (for example one with no usable addresses). `unknown` means local evidence is
-  absent, stale, mismatched or cannot prove application.
+  applied local `Bootstrap` configuration, **not** successful dialing.
+  `cooldown` means the daemon's failure threshold/backoff is active. `self`
+  identifies this account's declared Pivot. `candidate` is a known Pivot not
+  selected/cooling (for example one with no usable addresses). `unknown` means
+  local evidence is absent, stale, mismatched or cannot prove application.
 - Top-level `local` is `{status, updatedAt, verifiedAt, error}`. Status is
   `"current" | "stale" | "unavailable"`; timestamps are ISO strings or null,
   error is a string or null. Failure to inspect local state is explicit
@@ -160,15 +160,15 @@ validated public profiles. An account inferred from a daemon snapshot is not
 used to label a Pivot as self if that snapshot's binding no longer matches.
 Successful topology application records a digest in the managed node record;
 readers require that digest, epoch and self PeerID to match before trusting
-selection, and compare the existing protected Bootstrap/StaticRelays
-configuration with the snapshot. The applied digest is invalidated before a
-topology change; a later activation with different topology invalidates old
-selection. Normal activation honors a current, fully bound daemon cooldown.
-Missing/stale observations are never used as health evidence. The daemon samples
-its own authenticated connections during its existing management cycle; sampling
-itself performs no dials or reconfiguration. Older snapshots without
-account/connection metadata report unavailable until a new daemon observation is
-collected. Public cache reading never initializes or reads HOME identity.
+selection, and compare the existing protected `Bootstrap` configuration with the
+snapshot. The applied digest is invalidated before a topology change; a later
+activation with different topology invalidates old selection. Normal activation
+honors a current, fully bound daemon cooldown. Missing/stale observations are
+never used as health evidence. The daemon samples its own authenticated
+connections during its existing management cycle; sampling itself performs no
+dials or reconfiguration. Older snapshots without account/connection metadata
+report unavailable until a new daemon observation is collected. Public cache
+reading never initializes or reads HOME identity.
 
 Exit/removal marks observations stopped. Crash detection checks the daemon PID;
 missing liveness, snapshots older than 90 seconds, or control-plane validation
@@ -218,9 +218,12 @@ limited circuit-v2 Bitswap case documented below and in
    Variables 承载成员授权与 Pivot 候选声明；IPAB 守护进程负责发现、探活、降级与
    Kubo 配置协调；节点间发现、中继 reservation、打洞升级与 Bitswap 数据传输交给
    Kubo。
-4. **成员不等于常驻连接**
-   不建立普通成员全互联；仅骨干 Pivot 之间按可用候选配置 `Peering.Peers`。
-   普通节点通过可达 Pivot 接入私网；骨干推荐由运营者通过 Tailscale 互联。
+4. **成员不等于常驻连接（纯 Bootstrap 拓扑）**
+   不建立普通成员全互联，也不在 `Peering.Peers` 或
+   `Swarm.RelayClient.StaticRelays` 中写入动态候选；所有数据均持久化在 Pivot
+   节点上，不再需要发现或通过中继反向拨通 NAT 后面的普通节点。Pivot ↔ Pivot
+   与普通节点 → Pivot 均通过 `Bootstrap` 列表与守护进程周期性 `probePeer`
+   维持连通；骨干推荐由运营者通过 Tailscale 或可达网络互联。
 5. **发布候选快照，不承诺全网可达**
    节点自身无法可靠证明某个地址在所有外部网络均可入站。Pivot 发布当前监听地址快
    照，连通性由调用方通过实际拨号判断。
@@ -273,8 +276,9 @@ limited circuit-v2 Bitswap case documented below and in
   `0.0.0.0/8`、非组播/保留段（首字节 `< 224`）且排除常见容器网桥的 IPv4 地址
   （包含公网 IPv4、私网 LAN 与 CGNAT/VPN）；`swarm.listen = loopback` 模式下保持
   仅 `127.0.0.1` 以支持同机测试且避免 Windows 防火墙弹窗。
-- 发现到的健康 Pivot 地址同时用于配置 Kubo 的 `Bootstrap` 与
-  `Swarm.RelayClient.StaticRelays`。
+- 发现到的健康 Pivot 地址用于配置 Kubo 的 `Bootstrap`
+  列表（在线通过 RPC 热更新，
+  不再写入 `Peering.Peers` 或 `Swarm.RelayClient.StaticRelays`）。
 
 ### 3.3 IPAB 协调守护进程
 
@@ -291,8 +295,8 @@ limited circuit-v2 Bitswap case documented below and in
   2. **单节点刷新**：拨号失败时，先重新拉取该成员的 Profile Variable；若地址已变
      化，则立即替换候选并重置失败计数。
   3. **本地降级与冷却**：若地址未变化且连续失败达到阈值（3 次），将该 Pivot 从本
-     机活跃 `Bootstrap` 与 `StaticRelays` 中移除并进入指数退避加抖动冷却（1–15
-     分钟）。不修改远端任何其他成员的 Variable。
+     机活跃 `Bootstrap` 列表中通过 Kubo RPC 热移除并进入指数退避加抖动冷却（1–15
+     分钟），不重启 Kubo 进程，也不修改远端任何其他成员的 Variable。
   4. **按 PeerID 计数**：健康 Pivot 数量按 PeerID 统计，同一 PeerID 的多个地址不
      重复计为多个 Pivot。
   5. **周期与低健康重发现**：存在健康 Pivot 时，按较长周期（如 2 分钟）重新扫描全
@@ -342,36 +346,49 @@ Member Profile Variable 在既有结构上增加可选布尔字段 `pivot`：
 对受控 Kubo repo 的 `config` 进行统一收敛，保留 `Identity` 与监听/API/Gateway 端
 口不变（不重绑已有节点身份与监听模式）：
 
-| Kubo 配置项                           | Pivot 节点                    | 普通节点                      | 说明                                                          |
-| ------------------------------------- | ----------------------------- | ----------------------------- | ------------------------------------------------------------- |
-| `Peering.Peers`                       | 其他可用 Pivot                | `[]`                          | 仅骨干互联，普通成员不全互联                                  |
-| `Bootstrap`                           | 其他健康 Pivot 的全部候选地址 | 其他健康 Pivot 的全部候选地址 | 排除自身，地址按字典序稳定排序                                |
-| `Routing.Type`                        | `"dhtserver"`                 | `"dhtclient"`                 | 启用私网双栈 WAN/LAN DHT（传输仍受 `swarm.key` PSK 保护）     |
-| `Routing.DelegatedRouters`            | `[]`                          | `[]`                          | 禁用公共 HTTP 路由                                            |
-| `Routing.LoopbackAddressesOnLanDHT`   | `listen === "loopback"`       | `listen === "loopback"`       | 仅回环测试模式开启，支持同机多节点私网路由                    |
-| `Ipns.DelegatedPublishers`            | `[]`                          | `[]`                          | 禁用公共 IPNS 委派发布                                        |
-| `AutoConf.Enabled`                    | `false`                       | `false`                       | 禁用公网自动配置                                              |
-| `AutoTLS.Enabled`                     | `false`                       | `false`                       | 禁用公共 AutoTLS                                              |
-| `AutoNAT.ServiceMode`                 | `"disabled"`                  | `"disabled"`                  | 禁用公共 AutoNAT 服务                                         |
-| `Discovery.MDNS.Enabled`              | `false`                       | `false`                       | 保持显式私网发现，不依赖局域网广播                            |
-| `Internal.Libp2pForceReachability`    | `"public"`                    | `"private"`                   | 角色声明（见第 5.1 节），非公网可达证明                       |
-| `Internal.NonPublicAddrPublishing`    | `true`                        | `true`                        | 允许私网/非公网地址留在签名 peer record 中                    |
-| `Swarm.EnableHolePunching`            | `true`                        | `true`                        | 允许通过中继协调 DCUtR 直连打洞                               |
-| `Swarm.RelayClient.Enabled`           | `true`                        | `true`                        | 启用中继客户端                                                |
-| `Swarm.RelayClient.StaticRelays`      | 每个健康 Pivot 取首条候选地址 | 每个健康 Pivot 取首条候选地址 | 见第 5.2 节；完整多地址由 `Bootstrap` 注入同一 peerstore      |
-| `Swarm.RelayService.Enabled`          | `true`                        | `false`                       | 仅 Pivot 开启 circuit-v2 中继服务（保留默认资源限制，不归零） |
-| `Addresses.API` / `Addresses.Gateway` | 回环 + Bearer 鉴权            | 回环 + Bearer 鉴权            | 与既有隔离边界完全一致                                        |
+| Kubo 配置项                           | Pivot 节点                             | 普通节点                               | 说明                                                      |
+| ------------------------------------- | -------------------------------------- | -------------------------------------- | --------------------------------------------------------- |
+| `Peering.Peers`                       | `[]`                                   | `[]`                                   | 不再动态写入候选 Pivot；拓扑收敛为纯 `Bootstrap`          |
+| `Bootstrap`                           | 其他健康 Pivot 的全部候选地址          | 其他健康 Pivot 的全部候选地址          | 排除自身，字典序稳定排序；在线通过 `bootstrap` RPC 热更新 |
+| `Routing.Type`                        | `"dhtserver"`                          | `"dhtclient"`                          | 启用私网双栈 WAN/LAN DHT（传输仍受 `swarm.key` PSK 保护） |
+| `Routing.DelegatedRouters`            | `[]`                                   | `[]`                                   | 禁用公共 HTTP 路由                                        |
+| `Routing.LoopbackAddressesOnLanDHT`   | `listen === "loopback"`                | `listen === "loopback"`                | 仅回环测试模式开启，支持同机多节点私网路由                |
+| `Ipns.DelegatedPublishers`            | `[]`                                   | `[]`                                   | 禁用公共 IPNS 委派发布                                    |
+| `AutoConf.Enabled`                    | `false`                                | `false`                                | 禁用公网自动配置                                          |
+| `AutoTLS.Enabled`                     | `false`                                | `false`                                | 禁用公共 AutoTLS                                          |
+| `AutoNAT.ServiceMode`                 | `"disabled"`                           | `"disabled"`                           | 禁用公共 AutoNAT 服务                                     |
+| `Discovery.MDNS.Enabled`              | `false`                                | `false`                                | 保持显式私网发现，不依赖局域网广播                        |
+| `Internal.Libp2pForceReachability`    | `"public"`                             | `"private"`                            | 静态角色声明（不随候选列表变化），非公网可达证明          |
+| `Internal.NonPublicAddrPublishing`    | `true`                                 | `true`                                 | 允许私网/非公网地址留在签名 peer record 中                |
+| `Experimental.Libp2pStreamMounting`   | `true`                                 | `true`                                 | 保障 `/x/ipab-pivot/1.0.0` P2P stream 挂载与转发          |
+| `Swarm.EnableHolePunching`            | `false`                                | `false`                                | 不再经由中继协调 NAT 后普通节点间打洞                     |
+| `Swarm.RelayClient`                   | `{ Enabled: false, StaticRelays: [] }` | `{ Enabled: false, StaticRelays: [] }` | 移除动态中继候选与 AutoRelay 客户端                       |
+| `Swarm.RelayService.Enabled`          | `false`                                | `false`                                | 不再运行 circuit-v2 中继服务（保留其余默认字段）          |
+| `Addresses.API` / `Addresses.Gateway` | 回环 + Bearer 鉴权                     | 回环 + Bearer 鉴权                     | 与既有隔离边界完全一致                                    |
 
-### 4.3 启动期配置生效与受控重启
+### 4.3 运行期 `Bootstrap` 热更新与受控重启边界
 
-在 Kubo 0.43.2 中，`Routing.Type`、`RelayService`、`RelayClient.StaticRelays`、
-`Internal.Libp2pForceReachability` 均在 libp2p host 启动时构造，不能假定通过
-`config` RPC 即可热生效。因此节点协调遵循以下规则：
+在 Kubo 0.43.2 中，`Routing.Type`、`Internal.Libp2pForceReachability`、
+`Swarm.RelayService` 与 `Swarm.RelayClient` 属于启动期静态配置，而 `Bootstrap`
+支持通过
+`/api/v0/bootstrap/list`、`/api/v0/bootstrap/rm`、`/api/v0/bootstrap/add`
+在线热更新并同步持久化到 repo `config`。因此节点协调遵循以下规则：
 
-1. 将当前 repo `config` 与目标配置做结构化比较，忽略 JSON 对象键顺序。
-   Kubo 的配置 RPC 会重新序列化配置；仅键顺序变化不构成拓扑变化，不应触发重启。
-2. **完全一致时绝不重启**：日常巡检无变更时不打断现有连接和 Bitswap 传输。
-3. **存在配置变更或 epoch 切换时**：
+1. 将当前 repo `config` 与目标配置拆分为“启动期静态配置（剥离 `Bootstrap`）”与
+   “规范化后的 `Bootstrap` 列表（`null`/`undefined` 归一化为 `[]`）”分别做结构化
+   比较，忽略 JSON 对象键顺序。
+2. **完全一致时绝不重启也不写盘**：日常巡检无变更时不打断现有连接和 Bitswap 传
+   输。
+3. **仅 `Bootstrap` 变化且节点在线时（免重启热更新）**：
+   - 先使 `node.json` 中的 `topology` 摘要失效；
+   - 调用 `bootstrap/list` 与差量 `bootstrap/rm?arg=...` /
+     `bootstrap/add?arg=...`
+     在线更新（绝不调用 `bootstrap/rm?all=true`，避免短暂清空健康 Pivot 或将
+     `config.Bootstrap` 写为 `null`）；
+   - 保持 Kubo 进程运行（PID 不变），不中断既有连接、Bitswap 传输或已挂载的
+     `/x/ipab-pivot/1.0.0` 监听；
+   - 若 RPC 失败，保持 `topology` 摘要失效并显式报错，绝不静默吞错或隐式重启。
+4. **存在静态启动配置变更、角色切换或 `epoch` 切换时（受控重启）**：
    - 先验证目标本地 API 的 Bearer 鉴权与 `PeerID` 归属。
    - 仅停止该受控节点，原子写入新 `config`（及轮换后的 `swarm.key`）。
    - 在 repo 离线状态下通过
@@ -481,6 +498,19 @@ Kubo 0.43.2 的 `swarm/disconnect /p2p/<peerId>` 对仅有受限中继连接的�
 应传入完整的 `/ip4/.../tcp/.../p2p/<pivot>/p2p-circuit/p2p/<peerId>` 地址，
 并检查命令结果而不只检查 HTTP 状态。集成测试随后检查实际直连地址与内容字节，
 不能将仍停留在中继上的重试当作直连恢复。
+
+### 5.6 纯 Bootstrap 热更新与 `bootstrap/rm?all=true` 边界
+
+- 随着已发布数据统一持久化在 Pivot 节点，IPAB 不再需要发现或通过 circuit-v2
+  中继反向拨通 NAT 后面的普通节点；`Peering.Peers` 与
+  `Swarm.RelayClient.StaticRelays`
+  已从动态拓扑配置中移除，Pivot 与普通节点均统一
+  通过 `Bootstrap` 列表维持连通。
+- 在 Kubo 0.43.2 中，`/api/v0/bootstrap/add` 与 `/api/v0/bootstrap/rm?arg=...`
+  会立即将变更持久化到 repo `config.Bootstrap` 数组（逐项移除最后一个条目后写回
+  `[]`），而 `/api/v0/bootstrap/rm?all=true` 会将 `config.Bootstrap` 写为 `null`
+  （`bootstrap/list` 返回 `{"Peers":null}`）。IPAB 仅使用差量 `rm`/`add`
+  热更新，并在读取与观测校验中将 `null`/`undefined` 防御性归一化为 `[]`。
 
 ---
 

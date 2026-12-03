@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { PivotCandidates, topologyConfig } from "../src/kubo-topology.js";
+import {
+  PivotCandidates,
+  bootstrapAddresses,
+  topologyConfig,
+  withoutBootstrap,
+} from "../src/kubo-topology.js";
 import { parseValue, effectiveConfig } from "../src/config.js";
 import { parse, help } from "../src/cli.js";
 import {
@@ -28,28 +33,69 @@ describe("private pivot topology", { tags: ["unit"] }, () => {
       Bootstrap: ["/ip4/8.8.8.8/tcp/4001/p2p/pivot"],
       Peering: { Peers: [] },
       Routing: { Type: "dhtclient", DelegatedRouters: [] },
-      Internal: { Libp2pForceReachability: "private" },
+      Internal: {
+        Libp2pForceReachability: "private",
+        NonPublicAddrPublishing: true,
+      },
       Experimental: { Libp2pStreamMounting: true },
       Swarm: {
-        RelayClient: { StaticRelays: ["/ip4/8.8.8.8/tcp/4001/p2p/pivot"] },
+        RelayClient: { Enabled: false, StaticRelays: [] },
         RelayService: { Enabled: false },
-        EnableHolePunching: true,
+        EnableHolePunching: false,
       },
     });
     expect(ordinary.Routing).not.toHaveProperty("Routers");
     const pivot = topologyConfig(ordinary, true, [], true);
     expect(pivot).toMatchObject({
       Bootstrap: [],
+      Peering: { Peers: [] },
       Routing: { Type: "dhtserver", LoopbackAddressesOnLanDHT: true },
-      Internal: { Libp2pForceReachability: "public" },
+      Internal: {
+        Libp2pForceReachability: "public",
+        NonPublicAddrPublishing: true,
+      },
       Experimental: { Libp2pStreamMounting: true },
-      Swarm: { RelayService: { Enabled: true } },
+      Swarm: {
+        RelayClient: { Enabled: false, StaticRelays: [] },
+        RelayService: { Enabled: false },
+        EnableHolePunching: false,
+      },
     });
     expect(topologyConfig(pivot, true, [], true)).toEqual(pivot);
     expect(topologyConfig(pivot, true, peers, true)).toMatchObject({
-      Peering: { Peers: peers },
+      Peering: { Peers: [] },
       Bootstrap: ["/ip4/8.8.8.8/tcp/4001/p2p/pivot"],
+      Swarm: {
+        RelayClient: { Enabled: false, StaticRelays: [] },
+        RelayService: { Enabled: false },
+      },
     });
+  });
+
+  it("normalizes bootstrap addresses and strips Bootstrap without mutating input", () => {
+    expect(
+      bootstrapAddresses([
+        {
+          ID: "peerB",
+          Addrs: ["/ip4/10.0.0.2/tcp/4001", "/ip4/10.0.0.2/tcp/4001"],
+        },
+        {
+          ID: "peerA",
+          Addrs: ["/ip4/10.0.0.1/tcp/4002", "/ip4/10.0.0.1/tcp/4001"],
+        },
+      ]),
+    ).toEqual([
+      "/ip4/10.0.0.1/tcp/4001/p2p/peerA",
+      "/ip4/10.0.0.1/tcp/4002/p2p/peerA",
+      "/ip4/10.0.0.2/tcp/4001/p2p/peerB",
+    ]);
+    const original: Record<string, unknown> = {
+      Bootstrap: ["/ip4/10.0.0.1/tcp/4001/p2p/peerA"],
+      Routing: { Type: "dhtclient" },
+    };
+    const stripped = withoutBootstrap(original);
+    expect(stripped).toEqual({ Routing: { Type: "dhtclient" } });
+    expect(original.Bootstrap).toEqual(["/ip4/10.0.0.1/tcp/4001/p2p/peerA"]);
   });
 
   it("cools down by PeerID, retries identical addresses and resets changed addresses without reviving removed peers", () => {

@@ -31,7 +31,11 @@ import {
 import { HostError, object } from "./errors.js";
 import { nodeError } from "./authoring.js";
 import { peerArguments, type PeeringPeer } from "./kubo-peering.js";
-import { topologyConfig } from "./kubo-topology.js";
+import {
+  bootstrapAddresses,
+  topologyConfig,
+  withoutBootstrap,
+} from "./kubo-topology.js";
 
 import { kuboBinary, withKuboProgram } from "./kubo-install.js";
 export { kuboBinary };
@@ -430,6 +434,59 @@ async function ready(node: KuboNode, signal?: AbortSignal): Promise<boolean> {
     return false;
   }
 }
+function normalizeAddresses(value: unknown): string[] | null {
+  if (value === null || value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const items = value as unknown[];
+  if (!items.every((item) => typeof item === "string")) return null;
+  return [...new Set(items)].sort();
+}
+async function reconcileBootstrap(
+  node: KuboNode,
+  desired: readonly string[],
+  signal?: AbortSignal,
+): Promise<void> {
+  const listResponse = await rpc(node, "bootstrap/list", signal, 5_000);
+  if (!listResponse.ok) {
+    await listResponse.body?.cancel();
+    throw new HostError(
+      `Owned Kubo bootstrap reconciliation failed (HTTP ${listResponse.status}); retry Swarm activation.`,
+    );
+  }
+  const listed = object(
+    JSON.parse(await boundedText(listResponse)) as unknown,
+    "owned Kubo bootstrap response",
+  );
+  const actual = normalizeAddresses(listed.Peers);
+  if (actual === null)
+    throw new HostError("Invalid owned Kubo bootstrap response.");
+  const actualSet = new Set(actual);
+  const desiredSet = new Set(desired);
+  const toRemove = actual.filter((address) => !desiredSet.has(address));
+  const toAdd = desired.filter((address) => !actualSet.has(address));
+  if (toRemove.length) {
+    const query = toRemove
+      .map((address) => `arg=${encodeURIComponent(address)}`)
+      .join("&");
+    const response = await rpc(node, `bootstrap/rm?${query}`, signal, 5_000);
+    await response.body?.cancel();
+    if (!response.ok)
+      throw new HostError(
+        `Owned Kubo bootstrap reconciliation failed (HTTP ${response.status}); retry Swarm activation.`,
+      );
+  }
+  if (toAdd.length) {
+    const query = toAdd
+      .map((address) => `arg=${encodeURIComponent(address)}`)
+      .join("&");
+    const response = await rpc(node, `bootstrap/add?${query}`, signal, 5_000);
+    await response.body?.cancel();
+    if (!response.ok)
+      throw new HostError(
+        `Owned Kubo bootstrap reconciliation failed (HTTP ${response.status}); retry Swarm activation.`,
+      );
+  }
+}
 export async function stopNode(node: KuboNode): Promise<void> {
   if (!(await ready(node))) return;
   await (await rpc(node, "shutdown")).body?.cancel();
@@ -526,13 +583,29 @@ export async function startNode(
           desired,
           listen === "loopback",
         );
-        if (!isDeepStrictEqual(config, nextConfig)) {
+        const staticChanged = !isDeepStrictEqual(
+          withoutBootstrap(config),
+          withoutBootstrap(nextConfig),
+        );
+        const desiredBootstrap = bootstrapAddresses(desired);
+        const currentBootstrap = normalizeAddresses(config.Bootstrap);
+        const bootstrapChanged =
+          currentBootstrap === null ||
+          !isDeepStrictEqual(currentBootstrap, desiredBootstrap);
+        if (staticChanged) {
           await invalidateTopology();
           if (online) {
             await stopNode(node);
             online = false;
           }
           await writePrivate(node.repo, "config", nextConfig);
+        } else if (bootstrapChanged) {
+          await invalidateTopology();
+          if (online) {
+            await reconcileBootstrap(node, desiredBootstrap, signal);
+          } else {
+            await writePrivate(node.repo, "config", nextConfig);
+          }
         }
         const keyPath = join(node.repo, "swarm.key");
         if (record.epoch === epoch) {

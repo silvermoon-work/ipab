@@ -41,9 +41,9 @@ import {
   buildBundle,
   inspectBundle,
   importBundle,
-  localBundleDirectory,
   nodeError,
-  snapshotBundle,
+  resolveLocalBundleInput,
+  snapshotLocalBundle,
 } from "./authoring.js";
 import { initApp } from "./app-authoring.js";
 import { assembleBundle } from "./assembly.js";
@@ -197,7 +197,7 @@ const commands: Record<string, string> = {
   build: "build [SOURCE] [OPTIONS]",
   "bundle build": "bundle build SOURCE [OPTIONS]",
   "bundle inspect": "bundle inspect SOURCE",
-  "bundle import": "bundle import FILE.car",
+  "bundle import": "bundle import SOURCE",
   exec: "exec [--log] [--refresh | --no-refresh] APP [APP_ARGS...]",
   open: "open [--log] [--raw] [--refresh | --no-refresh] CONTENT",
   pin: "pin REF [--refresh | --no-refresh]",
@@ -738,17 +738,25 @@ const commandHelp: Record<
     notes: ["Does not execute Apps, import content or create pins."],
   },
   "bundle import": {
-    summary: "Validate and import a CAR into the configured Store",
-    arguments: ["FILE.car  Self-contained single-root Bundle or type CAR."],
-    examples: ["ipab bundle import hello\\dist\\app.car"],
+    summary:
+      "Validate and import a CAR or Bundle directory into the configured Store",
+    arguments: [
+      "SOURCE  Self-contained single-root CAR or local Content Bundle directory.",
+    ],
+    examples: [
+      "ipab bundle import hello\\dist\\app.car",
+      "ipab bundle import .",
+    ],
     notes: [
+      "Directories must contain valid Bundle metadata; .bundle-ignore is honored without writing CAR files.",
       "Repeated imports are safe; no App execution or daemon startup.",
       "Does not pin or retain content. Use pin CID for persistent retention.",
     ],
   },
   exec: {
-    summary: "Run an App by exact CID or Swarm IPAB URI",
+    summary: "Run an App by CID, Swarm IPAB URI, local CAR or Bundle directory",
     arguments: [
+      "APP       App CID, Swarm IPAB URI, local App .car file or assembled App Bundle directory.",
       "APP_ARGS  Everything after APP is passed verbatim, including --help.",
     ],
     options: [
@@ -757,12 +765,13 @@ const commandHelp: Record<
       "--no-refresh  Override swarm.forceRefresh; must precede APP.",
     ],
     examples: [
-      "ipab exec reader",
-      "ipab exec --log reader",
+      "ipab exec APP_CID",
+      "ipab exec .\\dist\\app.car --help",
       "ipab exec ipab://work/apps/hello --help",
     ],
     notes: [
       "Apps are NOT sandboxed; run only Apps you trust.",
+      "Local App directories must already contain valid assembled Bundle metadata; exec does not compile source, pin or modify the directory.",
       "ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH selects its own swarm; ipab:///PATH uses --swarm or swarm.default.",
       "History stores argv by default; do not put secrets in arguments.",
       "Logs may contain secrets; stdin is never logged. Logging makes output non-TTY.",
@@ -772,7 +781,7 @@ const commandHelp: Record<
   open: {
     summary: "Open content with its registered App",
     arguments: [
-      "CONTENT  Local Bundle directory, Bundle CID, packaged builtin reference or Swarm IPAB URI.",
+      "CONTENT  Local Bundle directory or .car file, Bundle CID, packaged builtin reference or Swarm IPAB URI.",
     ],
     options: [
       "--log  Record stdout/stderr; requires history enabled.",
@@ -782,12 +791,12 @@ const commandHelp: Record<
     ],
     examples: [
       "ipab open .",
+      "ipab open .\\dist\\bundle.car",
       "ipab open --log --refresh ipab:///documents/readme",
-      "ipab open ipab:///",
     ],
     notes: [
       "Requires a saved registration and App support for the exact content type.",
-      "Local directories must contain valid Bundle metadata; quote paths with spaces. Snapshots honor .bundle-ignore without compiling, publishing, pinning, writing CAR files or updating the source.",
+      "Local directories and .car files must contain a valid Content Bundle; quote paths with spaces. Directory snapshots honor .bundle-ignore without compiling, publishing, pinning, writing CAR files or updating the source.",
       "An empty URI Name (ipab:/// or ipab://ALIAS/) resolves to that Swarm's verified root State CID, not its publication CID. The root binding cannot be overwritten.",
       "Uses only the content URI's Swarm, otherwise --swarm, otherwise swarm.default. A selected Swarm is required.",
       "A registered App's retrieval, compatibility or execution failure never triggers fallback.",
@@ -860,7 +869,7 @@ const commandHelp: Record<
     summary: "Associate a content type with an App",
     arguments: [
       "SCHEMA    Exact type CID or builtin:node-app.v1.",
-      "APP       App CID or Swarm IPAB URI; the exact CID is saved.",
+      "APP       App CID, Swarm IPAB URI, local App .car file or assembled App Bundle directory.",
     ],
     options: [
       "--replace  Allow changing an existing association.",
@@ -868,10 +877,12 @@ const commandHelp: Record<
     ],
     examples: [
       "ipab register set SCHEMA_CID APP_CID",
+      "ipab register set SCHEMA_CID .\\dist\\app.car --swarm work",
       "ipab register set SCHEMA_CID ipab:///apps/reader --swarm work --swarm team",
     ],
     notes: [
       "Writes the Name META.registryPath/TYPE_CID directly to the App CID. Open passes only the content CID.",
+      "Local App .car files or assembled App Bundle directories are snapshotted into the local Store once and published into each selected Swarm registry without compiling or pinning.",
       "Custom per-association argv is unsupported; adapt the App or use ipab exec APP_CID ARGS.",
       "Does not verify App type support; open checks it before execution.",
       "Without explicit --swarm, writes the saved default Swarm. Swarm writes require HEAD write access.",
@@ -2050,65 +2061,91 @@ async function performCli(
       const completed: string[] = [];
       const human: string[] = [];
       store = new IpfsStore(await storeConfiguration(value("store.gateway")));
-      for (const configUrl of targets) {
-        const context = swarmContext();
-        try {
-          if (parsed.path === "register list") {
-            const items = await swarmRegistrations(context, configUrl);
-            const alias = state
-              .allSwarms()
-              .find((swarm) => swarm.cid === configUrl)?.alias;
-            results.push({ items });
-            human.push(
-              `Swarm: ${alias ? printable(alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nAssociations: ${items.length}\n\n${table(
-                ["TYPE CID", "APP CID"],
-                items.map((item) => [item.schemaCid, item.appCid]),
-                "No associations registered in this Swarm.\nRegister an App: ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS",
-              )}`,
-            );
-          } else if (parsed.path === "register set") {
-            const appCid = parseNameReference(second!)
-              ? (
-                  await resolveReference(
-                    context,
-                    second!,
-                    configUrl,
-                    (reference) => state!.resolve(reference),
-                  )
-                ).cid
-              : state.resolve(second!);
-            const association = await setSwarmAssociation(
-              context,
-              configUrl,
-              createAssociation(schema!, appCid, parsed.template ?? ["%"]),
-              Boolean(parsed.options.replace),
-            );
-            results.push({ association });
-            human.push(
-              `${configUrl}: ${association.schemaCid} → ${association.appCid} ${JSON.stringify(association.argv)}`,
-            );
-          } else {
-            const removed = await removeSwarmAssociation(
-              context,
-              configUrl,
-              schema!,
-            );
-            results.push({ removed: [removed] });
-            human.push(`${configUrl}: removed association for ${removed}.`);
-          }
-          completed.push(configUrl);
-        } catch (cause) {
-          throw new HostError(
-            parsed.path === "register list"
-              ? `Cannot list associations for Swarm ${configUrl}: ${message(cause)}`
-              : `Registry operation failed for ${configUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
-            cause instanceof HostError ? cause.exitCode : 1,
-            cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
-            "publication",
+      const localApp =
+        parsed.path === "register set" && !parseNameReference(second!)
+          ? await resolveLocalBundleInput(second!)
+          : undefined;
+      let registerOwner: Ownership | undefined;
+      let localAppCid: string | undefined;
+      try {
+        if (localApp) {
+          const session = `register:${randomUUID()}`;
+          registerOwner = await Ownership.create(
+            state,
+            store,
+            `register:${randomUUID()}`,
+            session,
           );
-        } finally {
-          await context.finishRead?.();
+          localAppCid = await snapshotLocalBundle(
+            localApp,
+            registerOwner,
+            session,
+          );
         }
+        for (const configUrl of targets) {
+          const context = swarmContext();
+          try {
+            if (parsed.path === "register list") {
+              const items = await swarmRegistrations(context, configUrl);
+              const alias = state
+                .allSwarms()
+                .find((swarm) => swarm.cid === configUrl)?.alias;
+              results.push({ items });
+              human.push(
+                `Swarm: ${alias ? printable(alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nAssociations: ${items.length}\n\n${table(
+                  ["TYPE CID", "APP CID"],
+                  items.map((item) => [item.schemaCid, item.appCid]),
+                  "No associations registered in this Swarm.\nRegister an App: ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS",
+                )}`,
+              );
+            } else if (parsed.path === "register set") {
+              const appCid =
+                localAppCid ??
+                (parseNameReference(second!)
+                  ? (
+                      await resolveReference(
+                        context,
+                        second!,
+                        configUrl,
+                        (reference) => state!.resolve(reference),
+                      )
+                    ).cid
+                  : state.resolve(second!));
+              const association = await setSwarmAssociation(
+                context,
+                configUrl,
+                createAssociation(schema!, appCid, parsed.template ?? ["%"]),
+                Boolean(parsed.options.replace),
+              );
+              results.push({ association });
+              human.push(
+                `${configUrl}: ${association.schemaCid} → ${association.appCid} ${JSON.stringify(association.argv)}`,
+              );
+            } else {
+              const removed = await removeSwarmAssociation(
+                context,
+                configUrl,
+                schema!,
+              );
+              results.push({ removed: [removed] });
+              human.push(`${configUrl}: removed association for ${removed}.`);
+            }
+            completed.push(configUrl);
+          } catch (cause) {
+            throw new HostError(
+              parsed.path === "register list"
+                ? `Cannot list associations for Swarm ${configUrl}: ${message(cause)}`
+                : `Registry operation failed for ${configUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
+              cause instanceof HostError ? cause.exitCode : 1,
+              cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
+              "publication",
+            );
+          } finally {
+            await context.finishRead?.();
+          }
+        }
+      } finally {
+        await registerOwner?.release();
       }
       emit(
         {
@@ -2951,7 +2988,11 @@ async function performCli(
                 : "Validating and building bundle...",
             );
           if (parsed.path === "bundle import")
-            io.err("Validating and importing CAR into Store...");
+            io.err(
+              first!.toLowerCase().endsWith(".car")
+                ? "Validating and importing CAR into Store..."
+                : "Validating and importing Bundle into Store...",
+            );
           const result =
             parsed.path === "templates render"
               ? await initApp(second!, parsed.positional[2], {
@@ -3014,7 +3055,7 @@ async function performCli(
           else if (result.kind === "bundle-import")
             emit(
               result,
-              `Imported CID: ${result.cid}\nSchema CID: ${result.schemaCid}\nBlocks: ${result.blocks}\nCAR: ${result.source}\nEntry validation: ${result.validation?.status ?? "not-applicable"}`,
+              `Imported CID: ${result.cid}\nSchema CID: ${result.schemaCid}\nBlocks: ${result.blocks}\n${result.source.toLowerCase().endsWith(".car") ? "CAR" : "Source"}: ${result.source}\nEntry validation: ${result.validation?.status ?? "not-applicable"}`,
             );
           else if (result.kind === "project-init") {
             emit(
@@ -3266,11 +3307,8 @@ async function performCli(
         store = new IpfsStore(await storeConfiguration(value("store.gateway")));
         const context = swarmContext();
         readContext = context;
-        const directory =
-          parsed.path === "open"
-            ? await localBundleDirectory(first!)
-            : undefined;
-        const target = directory
+        const localInput = await resolveLocalBundleInput(first!);
+        const target = localInput
           ? undefined
           : (
               await resolveReference(
@@ -3345,7 +3383,7 @@ async function performCli(
         let appCid: string;
         let appArgv: string[];
         if (parsed.path === "open") {
-          const session = directory ? `open:${randomUUID()}` : null;
+          const session = localInput ? `open:${randomUUID()}` : null;
           const owner = await Ownership.create(
             state,
             store,
@@ -3353,8 +3391,8 @@ async function performCli(
             session,
           );
           try {
-            const root = directory
-              ? await snapshotBundle(directory, owner, session!)
+            const root = localInput
+              ? await snapshotLocalBundle(localInput, owner, session!)
               : target!;
             const content = await validatedBundle(root, store, owner);
             const schema = content.schemaKey;
@@ -3408,6 +3446,37 @@ async function performCli(
               },
             );
             appExitCode = result.exitCode;
+            return appExitCode;
+          } finally {
+            await owner.release();
+          }
+        } else if (localInput) {
+          const session = `exec:${randomUUID()}`;
+          const owner = await Ownership.create(
+            state,
+            store,
+            `exec:${randomUUID()}`,
+            session,
+          );
+          try {
+            appCid = await snapshotLocalBundle(localInput, owner, session);
+            appArgv = parsed.positional.slice(1);
+            appExitCode = (
+              await execute(
+                state,
+                store,
+                { origin: "exec", appCid, argv: appArgv },
+                {
+                  resolveBundleReference,
+                  history: Boolean(value("history.enabled")),
+                  retain: value("output.retention") === "history",
+                  log: Boolean(parsed.options.log),
+                  diagnostic: (text) => {
+                    io.err(text);
+                  },
+                },
+              )
+            ).exitCode;
             return appExitCode;
           } finally {
             await owner.release();

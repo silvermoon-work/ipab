@@ -241,17 +241,21 @@ Open 固定将内容 CID 作为唯一参数。旧关联 argv／`-- TEMPLATE...` 
   `swarm list` 保留当前项的 `*`，`search` 保留每项的获取命令；
   自动化请使用 `--json`，其结果结构不受对齐影响。
 - `exec APP` 后的所有参数原样传入，包括 `--help`、`--json` 和 `--`。
+  `APP` 接受 App CID、Swarm IPAB URI、本地 App `.car` 文件或已组装的 App
+  Bundle 目录（不自动编译源码、不自动 pin、不修改源目录）。
   `exec --help` 是宿主帮助；`exec APP --help` 是应用参数。
   可用 `exec --log APP [APP_ARGS...]` 或 `open --log CONTENT` 按次记录
   stdout／stderr；exec 的宿主 `--log` 必须在 APP 之前。
 - `open CONTENT`
   接受 Bundle CID、既有 builtin 引用、Swarm IPAB URI，或本地 Content Bundle
-  目录（`ipab open .`、加引号的相对／绝对路径）。本地目录必须包含有效的
+  目录／`.car`
+  文件（`ipab open .`、`ipab open .\dist\bundle.car`、加引号的相对／绝对路径）。本地目录必须包含有效的
   `.bundle.yaml`、类型定义和入口，沿用 `.bundle-ignore` 与 Bundle 编码器校验，
-  将不可变快照导入本地 Store 后再打开；文件、无效目录或缺失路径明确报错，
+  将不可变快照导入本地 Store 后再打开；纯 Schema
+  CAR、普通文件、无效目录或缺失路径明确报错，
   不猜测类型或回退解析。不会编译、在源目录生成 CAR、发布、自动 pin 或回写源目录。
   临时保留保护导入与执行，结束后按既有执行／历史规则释放。
-  `--raw` 不改变目录快照；刷新选项仍作用于 Swarm 注册表查询。
+  `--raw` 不改变本地快照；刷新选项仍作用于 Swarm 注册表查询。
   校验存储完整性、路径、纯类型定义和入口数据，从 `.bundle.yaml` 引用的类型文件
   计算准确类型 CID，使用保存的
   Meta.registryPath 下准确 Schema CID → App CID 的 Names 映射。
@@ -272,6 +276,9 @@ Open 固定将内容 CID 作为唯一参数。旧关联 argv／`-- TEMPLATE...` 
   也接受离线内置类型 alias
   `builtin:node-app.v1`，set/remove 都解析并保存准确 CID。
   不接受 UnixFS 目录 CID 或旧 builtin 注册键；builtin 不是 App 执行目标。
+  `APP` 接受 App CID、Swarm IPAB URI，或本地 App `.car` 文件／已组装的 App
+  Bundle 目录；本地输入仅快照导入一次并由临时保留保护，在校验为合法 App Bundle
+  后发布到所选 Swarm 注册表，不编译、不自动 pin、不修改源目录。
 - `register list/set/remove` 仅操作 Swarm 注册表；省略显式 `--swarm` 时使用
   保存的 `swarm.default`。无选择则明确报错，需传入 `--swarm` 或执行
   `ipab swarm use`。

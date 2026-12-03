@@ -12,6 +12,28 @@ pnpm install
 pnpm check
 ```
 
+### 推送前检查
+
+每次 clone 后显式安装本地 Git hook：
+
+```sh
+pnpm install-hooks
+```
+
+`pre-push` 会执行根 `pnpm check`，失败则阻止推送；只检查，不自动修改文件。
+它检查当前工作区，而非仅待推送的提交，因此推送前应先保存并提交预期改动。
+Git for Windows 使用自带的 shell 执行 hook；Node 和 pnpm 必须在 Git 进程的
+PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构建和测试。
+
+安装命令可重复执行，不修改 `core.hooksPath` 或其他 hooks，保留已有 Silvermoon
+`pre-commit`。若存在其他 `pre-push` 或自定义 `core.hooksPath`，安装会失败并提示
+手工整合 `.githooks/pre-push`，不会覆盖。默认 hooks 目录由同一仓库的 worktrees
+共享，安装一次即可；转发脚本始终读取推送所在 worktree 的 `.githooks/pre-push`，
+切回尚未包含该文件的旧分支会明确失败。
+
+这是本地提前反馈，不替代远端 CI 和 Node 兼容矩阵；Git 仍允许通过
+`--no-verify` 绕过，不能将 hook 作为强制质量门禁。
+
 根 check 依次执行格式、构建、类型、全仓库 lint、成员 unit/mock 测试
 和交付包检查，是提交前的日常质量验证，与 CI 使用的 check-ci 范围一致。
 真实构建／执行链路和服务／持久存储集成测试只在发布前完整验证中执行；

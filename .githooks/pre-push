@@ -1,0 +1,4 @@
+#!/bin/sh
+
+printf '%s\n' 'Running pnpm check before push...' >&2
+exec pnpm check </dev/null

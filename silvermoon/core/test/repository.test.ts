@@ -758,9 +758,14 @@ describe(
         new Set([fixture.ideaId]),
       );
       expect(stagedProj.ideas.has(fixture.ideaId)).toBe(true);
-      expect(snapshotDigest({ ...headProj, modes: undefined })).toMatch(
-        /^sha256:/,
-      );
+      expect(
+        snapshotDigest({
+          root: headProj.root,
+          files: headProj.files,
+          config: headProj.config,
+          ideas: headProj.ideas,
+        }),
+      ).toMatch(/^sha256:/);
       const byId = await readIdeaProject(
         fixture.repoRoot,
         fixture.ideaId,

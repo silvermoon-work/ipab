@@ -2080,6 +2080,11 @@ async function performCli(
             localApp,
             registerOwner,
             session,
+            {
+              diagnostic: (text) => {
+                io.err(text);
+              },
+            },
           );
         }
         for (const configUrl of targets) {
@@ -3392,7 +3397,11 @@ async function performCli(
           );
           try {
             const root = localInput
-              ? await snapshotLocalBundle(localInput, owner, session!)
+              ? await snapshotLocalBundle(localInput, owner, session!, {
+                  diagnostic: (text) => {
+                    io.err(text);
+                  },
+                })
               : target!;
             const content = await validatedBundle(root, store, owner);
             const schema = content.schemaKey;
@@ -3429,6 +3438,7 @@ async function performCli(
                 "Custom per-association argv is unsupported; adapt the App to accept only the content CID or use ipab exec APP_CID ARGS.",
               );
             appArgv = [root];
+            io.err("Starting App...");
             // execute owns the App/input context before this validation owner's eventual release.
             const result = await execute(
               state,
@@ -3459,8 +3469,13 @@ async function performCli(
             session,
           );
           try {
-            appCid = await snapshotLocalBundle(localInput, owner, session);
+            appCid = await snapshotLocalBundle(localInput, owner, session, {
+              diagnostic: (text) => {
+                io.err(text);
+              },
+            });
             appArgv = parsed.positional.slice(1);
+            io.err("Starting App...");
             appExitCode = (
               await execute(
                 state,

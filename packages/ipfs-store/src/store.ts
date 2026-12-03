@@ -35,6 +35,13 @@ export interface IpfsReadOptions {
   hints?: readonly string[];
   allowGateway?: (url: URL) => boolean;
 }
+export interface StagedBlock {
+  cid: CID;
+  bytes: Uint8Array;
+}
+export interface ImportBlocksOptions extends IpfsReadOptions {
+  onRetained?: () => Promise<void> | void;
+}
 export interface StoreUsage {
   cachedBytes: number;
   pinnedBytes: number;
@@ -454,6 +461,21 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       signal,
     );
   }
+  async stageBlocks(
+    session: string,
+    blocks: readonly StagedBlock[],
+    options: IpfsReadOptions = {},
+  ): Promise<void> {
+    const signal = this.signal(options);
+    return this.coordinator().stageBatch(
+      session,
+      blocks.map(({ cid, bytes }) => ({
+        cid: cid.toString(),
+        write: () => this.backend.put(cid, bytes, { signal }),
+      })),
+      signal,
+    );
+  }
   async finishImport(
     session: string,
     root: CID | string,
@@ -465,6 +487,26 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       root.toString(),
       owner,
       this.signal(options),
+    );
+  }
+  async importBlocks(
+    session: string,
+    blocks: readonly StagedBlock[],
+    root: CID | string,
+    owner?: string,
+    options: ImportBlocksOptions = {},
+  ): Promise<void> {
+    const signal = this.signal(options);
+    return this.coordinator().importBatch(
+      session,
+      blocks.map(({ cid, bytes }) => ({
+        cid: cid.toString(),
+        write: () => this.backend.put(cid, bytes, { signal }),
+      })),
+      root.toString(),
+      owner,
+      signal,
+      options.onRetained,
     );
   }
   async discardImport(

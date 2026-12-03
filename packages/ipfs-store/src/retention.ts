@@ -329,6 +329,23 @@ export class Retention {
       signal,
     );
   }
+  private decrementIntent(
+    owner: string,
+    root: string,
+    intentTable: "intents" | "direct_intents" = "intents",
+  ): void {
+    const row = this.db
+      .prepare(`SELECT count FROM ${intentTable} WHERE id=? AND cid=?`)
+      .get(owner, root);
+    if (row && Number(row.count) > 1)
+      this.db
+        .prepare(`UPDATE ${intentTable} SET count=count-1 WHERE id=? AND cid=?`)
+        .run(owner, root);
+    else
+      this.db
+        .prepare(`DELETE FROM ${intentTable} WHERE id=? AND cid=?`)
+        .run(owner, root);
+  }
   private confirmInTable(
     owner: string,
     roots: readonly string[],
@@ -340,19 +357,7 @@ export class Retention {
       this.transaction(() => {
         this.publish(owner, roots, false, ownerTable);
         for (const root of this.roots(roots)) {
-          const row = this.db
-            .prepare(`SELECT count FROM ${intentTable} WHERE id=? AND cid=?`)
-            .get(owner, root);
-          if (row && Number(row.count) > 1)
-            this.db
-              .prepare(
-                `UPDATE ${intentTable} SET count=count-1 WHERE id=? AND cid=?`,
-              )
-              .run(owner, root);
-          else
-            this.db
-              .prepare(`DELETE FROM ${intentTable} WHERE id=? AND cid=?`)
-              .run(owner, root);
+          this.decrementIntent(owner, root, intentTable);
         }
       });
     });
@@ -399,6 +404,61 @@ export class Retention {
       });
     });
   }
+  private async stageEntries(
+    session: string,
+    entries: readonly { root: string; write: () => Promise<unknown> }[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const uniqueRoots = [...new Set(entries.map((entry) => entry.root))];
+    const alreadyPinned = new Set<string>();
+    for (const root of uniqueRoots) {
+      if (
+        this.db.prepare("SELECT phase FROM pins WHERE cid=?").get(root)
+          ?.phase === "pinned"
+      ) {
+        alreadyPinned.add(root);
+      }
+    }
+    this.transaction(() => {
+      const insertStage = this.db.prepare(
+        "INSERT OR IGNORE INTO stages VALUES (?,?)",
+      );
+      for (const root of uniqueRoots) {
+        insertStage.run(session, root);
+        this.phase(root, "stage-pending");
+      }
+    });
+    const written = new Set<string>();
+    let failedRoot: string | undefined;
+    try {
+      for (const entry of entries) {
+        signal?.throwIfAborted();
+        failedRoot = entry.root;
+        written.delete(entry.root);
+        await entry.write();
+        written.add(entry.root);
+        failedRoot = undefined;
+      }
+    } catch (error) {
+      this.transaction(() => {
+        for (const root of written) {
+          this.phase(root, alreadyPinned.has(root) ? "pinned" : "staged");
+        }
+        for (const root of alreadyPinned) {
+          if (!written.has(root) && root !== failedRoot) {
+            this.phase(root, "pinned");
+          }
+        }
+      });
+      throw error;
+    }
+    this.transaction(() => {
+      for (const root of uniqueRoots) {
+        this.phase(root, alreadyPinned.has(root) ? "pinned" : "staged");
+      }
+    });
+  }
   stage(
     session: string,
     root: string,
@@ -406,19 +466,22 @@ export class Retention {
     signal?: AbortSignal,
   ): Promise<void> {
     root = this.roots([root])[0]!;
-    return this.locked(signal, async () => {
-      const alreadyPinned =
-        this.db.prepare("SELECT phase FROM pins WHERE cid=?").get(root)
-          ?.phase === "pinned";
-      this.transaction(() => {
-        this.db
-          .prepare("INSERT OR IGNORE INTO stages VALUES (?,?)")
-          .run(session, root);
-        this.phase(root, "stage-pending");
-      });
-      await write();
-      this.phase(root, alreadyPinned ? "pinned" : "staged");
-    });
+    return this.locked(signal, () =>
+      this.stageEntries(session, [{ root, write }], signal),
+    );
+  }
+  stageBatch(
+    session: string,
+    entries: readonly { cid: string; write: () => Promise<unknown> }[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const normalized = entries.map((entry) => ({
+      root: this.roots([entry.cid])[0]!,
+      write: entry.write,
+    }));
+    return this.locked(signal, () =>
+      this.stageEntries(session, normalized, signal),
+    );
   }
   finish(
     session: string,
@@ -436,6 +499,39 @@ export class Retention {
       }
       await this.ensure(root, signal);
       this.db.prepare("DELETE FROM stages WHERE id=?").run(session);
+    });
+  }
+  importBatch(
+    session: string,
+    entries: readonly { cid: string; write: () => Promise<unknown> }[],
+    root: string,
+    owner?: string,
+    signal?: AbortSignal,
+    onRetained?: () => Promise<void> | void,
+  ): Promise<void> {
+    root = this.roots([root])[0]!;
+    const normalized = entries.map((entry) => ({
+      root: this.roots([entry.cid])[0]!,
+      write: entry.write,
+    }));
+    return this.locked(signal, async () => {
+      await this.stageEntries(session, normalized, signal);
+      signal?.throwIfAborted();
+      if (owner) {
+        this.transaction(() => {
+          this.publish(owner, [root]);
+          this.intent(owner, root);
+        });
+      }
+      await this.ensure(root, signal);
+      this.db.prepare("DELETE FROM stages WHERE id=?").run(session);
+      if (owner && onRetained) {
+        signal?.throwIfAborted();
+        await onRetained();
+        this.transaction(() => {
+          this.decrementIntent(owner, root);
+        });
+      }
     });
   }
   private remove(

@@ -145,6 +145,8 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
             : ".";
       const cwd =
         path === "." ? vi.spyOn(process, "cwd").mockReturnValue(source) : null;
+      const stageBlockSpy = vi.spyOn(IpfsStore.prototype, "stageBlock");
+      const importBlocksSpy = vi.spyOn(IpfsStore.prototype, "importBlocks");
       try {
         const result = await cli(state.directory, [
           "--swarm",
@@ -156,9 +158,16 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
         ]);
         expect(result.code, result.err).toBe(0);
         expect(result.out).toBe("");
+        expect(result.err).toContain(
+          "Validating and packing local Bundle directory...",
+        );
+        expect(result.err).toContain("Importing local Bundle snapshot...");
+        expect(result.err).toContain("Starting App...");
       } finally {
         cwd?.mockRestore();
       }
+      expect(stageBlockSpy).not.toHaveBeenCalled();
+      expect(importBlocksSpy).toHaveBeenCalledOnce();
       expect(references).not.toHaveBeenCalled();
       expect(lookup).toHaveBeenCalledOnce();
       expect(lookup).toHaveBeenLastCalledWith(
@@ -216,16 +225,18 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
   });
 
   it("releases staged blocks on import failure and releases the snapshot on missing registration or App failure", async () => {
-    const original = Object.getOwnPropertyDescriptor(
-      IpfsStore.prototype,
-      "stageBlock",
-    )!.value as IpfsStore["stageBlock"];
-    let staged = 0;
     const staging = vi
-      .spyOn(IpfsStore.prototype, "stageBlock")
-      .mockImplementation(async function (this: IpfsStore, ...args) {
-        await original.apply(this, args);
-        if (++staged === 2) throw new Error("snapshot import failed");
+      .spyOn(IpfsStore.prototype, "importBlocks")
+      .mockImplementation(async function (
+        this: IpfsStore,
+        session,
+        blocks,
+        _root,
+        _owner,
+        options,
+      ) {
+        await this.stageBlocks(session, blocks.slice(0, 1), options);
+        throw new Error("snapshot import failed");
       });
     const run = execution();
     const lookup = vi
@@ -346,6 +357,10 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     );
     const opened = await cli(state.directory, ["open", carPath]);
     expect(opened.code, opened.err).toBe(0);
+    expect(opened.out).toBe("");
+    expect(opened.err).toContain("Validating local Bundle CAR...");
+    expect(opened.err).toContain("Importing local Bundle snapshot...");
+    expect(opened.err).toContain("Starting App...");
     expect(references).not.toHaveBeenCalled();
     expect(lookup).toHaveBeenCalledOnce();
     expect(openedRoot).not.toBe("");

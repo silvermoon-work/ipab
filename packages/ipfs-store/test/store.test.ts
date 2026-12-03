@@ -1221,3 +1221,195 @@ test(
     assert.equal(completed, true);
   },
 );
+
+test(
+  "stageBlocks and importBlocks acquire mutex.sqlite once and preserve GC protection",
+  { tags: ["unit"] },
+  async (t) => {
+    const directory = resolve(".cache", `batch-import-${randomUUID()}`);
+    const store = new IpfsStore({ dataDir: directory });
+    t.onTestFinished(async () => {
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    const childBytes = Buffer.from("batch child");
+    const child = CID.createV1(0x55, await sha256.digest(childBytes));
+    const parentBytes = encodeDagCbor({ child });
+    const parent = CID.createV1(0x71, await sha256.digest(parentBytes));
+
+    // stageBlocks protects staged blocks from GC until discardImport.
+    await store.stageBlocks("stage-session", [
+      { cid: parent, bytes: parentBytes },
+      { cid: child, bytes: childBytes },
+    ]);
+    assert.deepEqual(await store.gc(), { removedBlocks: 0, reclaimedBytes: 0 });
+    await store.discardImport("stage-session");
+    assert.deepEqual(await store.gc(), {
+      removedBlocks: 2,
+      reclaimedBytes: parentBytes.length + childBytes.length,
+    });
+
+    // importBlocks stages, pins, retains, runs onRetained, and confirms under one lock.
+    let onRetainedSawLock = false;
+    await store.importBlocks(
+      "import-session",
+      [
+        { cid: parent, bytes: parentBytes },
+        { cid: child, bytes: childBytes },
+      ],
+      parent,
+      "batch-owner",
+      {
+        onRetained: () => {
+          const probe = new DatabaseSync(
+            join(directory, "retention", "mutex.sqlite"),
+          );
+          probe.exec("PRAGMA busy_timeout=0");
+          try {
+            probe.exec("BEGIN IMMEDIATE");
+            probe.exec("ROLLBACK");
+          } catch (error) {
+            if ((error as { errcode?: number }).errcode === 5)
+              onRetainedSawLock = true;
+          } finally {
+            probe.close();
+          }
+        },
+      },
+    );
+    assert.equal(onRetainedSawLock, true);
+    assert.deepEqual(store.pins(), [parent.toString()]);
+    assert.deepEqual(await store.gc(), { removedBlocks: 0, reclaimedBytes: 0 });
+
+    const db = new DatabaseSync(
+      join(directory, "retention", "retention.sqlite"),
+    );
+    try {
+      assert.equal(db.prepare("SELECT * FROM stages").all().length, 0);
+      assert.equal(db.prepare("SELECT * FROM intents").all().length, 0);
+    } finally {
+      db.close();
+    }
+
+    await store.recoverOwner("batch-owner", []);
+    await store.reconcile("batch-owner", []);
+    assert.deepEqual(await store.gc(), {
+      removedBlocks: 2,
+      reclaimedBytes: parentBytes.length + childBytes.length,
+    });
+  },
+);
+
+test(
+  "importBlocks preserves recovery on block failure, onRetained failure, and AbortSignal cancellation",
+  { tags: ["unit"] },
+  async (t) => {
+    const directory = resolve(".cache", `batch-failure-${randomUUID()}`);
+    const store = new IpfsStore({ dataDir: directory });
+    t.onTestFinished(async () => {
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    const existingBytes = Buffer.from("already pinned");
+    const existing = CID.createV1(0x55, await sha256.digest(existingBytes));
+    await store.put(existing, existingBytes);
+    await store.retain("existing-owner", [existing.toString()]);
+    await store.confirmRetained("existing-owner", [existing.toString()]);
+
+    const goodBytes = Buffer.from("good block");
+    const good = CID.createV1(0x55, await sha256.digest(goodBytes));
+    const expectedBadBytes = Buffer.from("expected");
+    const badCid = CID.createV1(0x55, await sha256.digest(expectedBadBytes));
+    const corruptBytes = Buffer.from("corrupt!");
+
+    // Corrupt block fails batch, skips onRetained, preserves already-pinned block, and protects staged block until discardImport.
+    let onRetainedCalled = false;
+    await assert.rejects(
+      store.importBlocks(
+        "corrupt-session",
+        [
+          { cid: good, bytes: goodBytes },
+          { cid: badCid, bytes: corruptBytes },
+          { cid: existing, bytes: existingBytes },
+        ],
+        good,
+        "corrupt-owner",
+        {
+          onRetained: () => {
+            onRetainedCalled = true;
+          },
+        },
+      ),
+      { code: "retention_unfinished" },
+    );
+    assert.equal(onRetainedCalled, false);
+    assert.deepEqual(store.pins(), [existing.toString()]);
+    assert.deepEqual(await store.gc(), { removedBlocks: 0, reclaimedBytes: 0 });
+    await store.discardImport("corrupt-session");
+    assert.deepEqual(await store.gc(), {
+      removedBlocks: 1,
+      reclaimedBytes: goodBytes.length,
+    });
+
+    // onRetained failure leaves durable owner/intent so GC protects the root until recovery.
+    await assert.rejects(
+      store.importBlocks(
+        "commit-fail-session",
+        [{ cid: good, bytes: goodBytes }],
+        good,
+        "commit-fail-owner",
+        {
+          onRetained: () => {
+            throw new Error("state commit failed");
+          },
+        },
+      ),
+      { code: "retention_unfinished" },
+    );
+    assert.deepEqual(await store.gc(), { removedBlocks: 0, reclaimedBytes: 0 });
+    await store.recoverOwner("commit-fail-owner", []);
+    await store.reconcile("commit-fail-owner", []);
+    assert.deepEqual(await store.gc(), {
+      removedBlocks: 1,
+      reclaimedBytes: goodBytes.length,
+    });
+
+    // AbortSignal cancellation aborts immediately when pre-aborted and preserves abort reason mid-batch.
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("pre-aborted"));
+    await assert.rejects(
+      store.stageBlocks("abort-session", [{ cid: good, bytes: goodBytes }], {
+        signal: preAborted.signal,
+      }),
+      /pre-aborted/,
+    );
+
+    const midBatch = new AbortController();
+    const coord = new Retention(join(directory, "mid-abort"), {
+      prepare: () => Promise.resolve(),
+    });
+    t.onTestFinished(() => coord.close());
+    await assert.rejects(
+      coord.stageBatch(
+        "mid-session",
+        [
+          {
+            cid: good.toString(),
+            write: () => {
+              midBatch.abort(new Error("mid-batch abort"));
+              return Promise.resolve();
+            },
+          },
+          {
+            cid: badCid.toString(),
+            write: () => Promise.resolve(),
+          },
+        ],
+        midBatch.signal,
+      ),
+      /mid-batch abort/,
+    );
+  },
+);

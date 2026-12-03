@@ -16,6 +16,8 @@ export {
   IpfsStore,
   type IpfsStoreOptions,
   type IpfsReadOptions,
+  type StagedBlock,
+  type ImportBlocksOptions,
   type UnixfsNode,
   type StoreConfiguration,
   type StoreUsage,

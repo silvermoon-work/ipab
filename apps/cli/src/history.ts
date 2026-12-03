@@ -1,4 +1,10 @@
-import { IpfsStore, type StoreConfiguration } from "@ipab/ipfs-store";
+import {
+  IpfsStore,
+  type IpfsReadOptions,
+  type StagedBlock,
+  type StoreConfiguration,
+} from "@ipab/ipfs-store";
+import { CID } from "multiformats/cid";
 import type { SQLInputValue } from "node:sqlite";
 import { HostError, message, syntax } from "./errors.js";
 import type { Hold, RunRecord, State } from "./state.js";
@@ -207,6 +213,25 @@ export class Ownership {
       added,
       signal ? { signal } : {},
     );
+  }
+  async importBlocks(
+    session: string,
+    blocks: readonly StagedBlock[],
+    root: CID | string,
+    options: IpfsReadOptions = {},
+  ): Promise<string> {
+    const cid = CID.parse(root.toString()).toV1().toString();
+    await this.store.importBlocks(session, blocks, cid, this.owner, {
+      ...options,
+      onRetained: () => {
+        const latest = this.state.hold(this.owner)!;
+        this.state.saveHold({
+          ...latest,
+          roots: [...new Set([...latest.roots, cid])],
+        });
+      },
+    });
+    return cid;
   }
   async release(): Promise<void> {
     const hold = this.state.hold(this.owner);

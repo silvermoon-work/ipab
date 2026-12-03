@@ -115,10 +115,15 @@ Reconciliation verifies all participating roots before releasing unreferenced
 pins. Failures preserve retry metadata; removed-pin counts are not disk bytes.
 
 `stageBlock(session, cid, bytes)` records and publishes individual local blocks,
-including CAR parents before children. `finishImport(session, root, owner?)`
-verifies and recursively pins the complete DAG before dropping staging
-responsibility. `discardImport` drops that session's responsibility. Interrupted
-imports retain retry metadata and never claim a complete root.
+including CAR parents before children. `stageBlocks(session, blocks)` stages a
+batch of blocks under a single coordination lock.
+`finishImport(session, root, owner?)` verifies and recursively pins the complete
+DAG before dropping staging responsibility.
+`importBlocks(session, blocks, root, owner?, options?)` stages the batch,
+finishes the import, pins/retains the root for `owner`, and optionally runs
+`onRetained` before confirming the owner intent—all within one `mutex.sqlite`
+lock acquisition. `discardImport` drops that session's responsibility.
+Interrupted imports retain retry metadata and never claim a complete root.
 
 Synchronous metadata updates within one retention phase commit atomically. Owner
 references and intents are durable before acquisition, and staged block

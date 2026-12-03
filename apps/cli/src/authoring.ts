@@ -45,7 +45,7 @@ import {
 } from "@ipab/bundle-builder";
 import type { EncodedBundleCar } from "@ipab/bundle-builder";
 import { filesystemTree } from "@ipab/bundle-builder/node";
-import type { IpfsStore } from "@ipab/ipfs-store";
+import type { IpfsStore, StagedBlock } from "@ipab/ipfs-store";
 import { HostError, message } from "./errors.js";
 import type { Ownership } from "./history.js";
 import { builtinAppSchema, schemaAlias } from "./app-definition.js";
@@ -288,25 +288,25 @@ export async function snapshotLocalBundle(
 ): Promise<string> {
   try {
     if (input.kind === "car") {
+      options.diagnostic?.("Validating local Bundle CAR...");
       const car = await readCar(input.path, options);
       const loaded = await fromRoot(car.root, car.resolveCid, "car", options);
       if (loaded.kind !== "content-bundle")
         throw new HostError(
           "CAR contains a Bundle type schema, not a Content or App Bundle.",
         );
+      const blocks: StagedBlock[] = [];
       for (const [key, blockBytes] of car.blocks)
-        await owner.store.stageBlock(
-          session,
-          CID.parse(key),
-          blockBytes,
-          options,
-        );
-      const rootCid = car.root.toV1();
-      await owner.store.finishImport(session, rootCid, owner.owner, options);
-      const cid = rootCid.toString();
-      await owner.retain([cid], options.signal);
-      return cid;
+        blocks.push({ cid: CID.parse(key), bytes: blockBytes });
+      options.diagnostic?.("Importing local Bundle snapshot...");
+      return await owner.importBlocks(
+        session,
+        blocks,
+        car.root.toV1(),
+        options,
+      );
     }
+    options.diagnostic?.("Validating and packing local Bundle directory...");
     const encoded = await encodeBundleCar(
       await selectedTree(input.path, undefined, undefined, options),
       options,
@@ -315,17 +315,11 @@ export async function snapshotLocalBundle(
       const iterator = await CarBlockIterator.fromIterable(
         streamChunks(encoded.stream, options),
       );
+      const blocks: StagedBlock[] = [];
       for await (const block of iterator)
-        await owner.store.stageBlock(session, block.cid, block.bytes, options);
-      await owner.store.finishImport(
-        session,
-        encoded.cid,
-        owner.owner,
-        options,
-      );
-      const cid = encoded.cid.toString();
-      await owner.retain([cid], options.signal);
-      return cid;
+        blocks.push({ cid: block.cid, bytes: block.bytes });
+      options.diagnostic?.("Importing local Bundle snapshot...");
+      return await owner.importBlocks(session, blocks, encoded.cid, options);
     } finally {
       await encoded.close();
     }

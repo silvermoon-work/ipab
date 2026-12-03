@@ -331,6 +331,40 @@ describe("listening Open interfaces", { tags: ["release-e2e"] }, () => {
     }
   });
 
+  it("forwards web.readResource to the underlying web-app /resources/* route", async () => {
+    const app = await startOpenApp({
+      context,
+      bundleCid: cid,
+      onDescriptor: vi.fn(),
+      web: {
+        frontendRoot: "web",
+        handlers: {},
+        openBrowser: false,
+        readResource(path) {
+          if (path === "hello.txt") {
+            return Promise.resolve({
+              contentType: "text/plain; charset=utf-8",
+              body: "streamed-from-open-sdk",
+            });
+          }
+          return Promise.resolve(null);
+        },
+      },
+    });
+    try {
+      const response = await fetch(
+        new URL("resources/hello.txt", app.descriptor.interfaces.web!.url),
+      );
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("streamed-from-open-sdk");
+      expect(response.headers.get("content-security-policy")).toBe(
+        "default-src 'none'; sandbox",
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
   it("cleans up transport failure after headers and cancellation during startup without publishing dead endpoints", async () => {
     const published = vi.fn();
     const controller = new AbortController();

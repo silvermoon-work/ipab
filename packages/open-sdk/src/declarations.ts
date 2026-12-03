@@ -9,7 +9,11 @@ import type { OpenSession } from "./session.js";
 
 export type OpenWebInterface = Pick<
   RunWebAppOptions,
-  "frontendRoot" | "handlers" | "renderFrontend" | "openBrowser"
+  | "frontendRoot"
+  | "handlers"
+  | "readResource"
+  | "renderFrontend"
+  | "openBrowser"
 >;
 
 /** Name a shared parser instance for an editor's unified runtime model. */

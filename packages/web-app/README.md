@@ -73,17 +73,23 @@ app.close();
 
 Both runtime parsers are mandatory and run before/after the handler. The
 `defineWebAppMethod` helper keeps handler input/output typed; responses and
-events must be finite plain JSON. Transport permits at most 64 KiB, 4096 JSON
-nodes, 16 nesting levels, 32 outstanding calls/session and 32 live sessions.
-Events are bounded to 64 queued messages and 64 KiB total. Invalid method
-requests receive fixed errors without backend exception text. There is no
-filesystem or CID proxy. Backend code explicitly decides what content to read or
-expose.
+events must be finite plain JSON. By default, transport permits at most 64 KiB,
+4096 JSON nodes, 16 nesting levels, 32 outstanding calls/session and 32 live
+sessions. Individual methods may opt into larger responses via
+`maxResponseBytes` (up to 8 MiB) and `maxResponseNodes` (up to 65,536) while
+keeping requests bounded to 64 KiB. Oversized method payloads return fixed
+`RequestTooLarge` or `ResponseTooLarge` errors without exposing backend
+exception text. Events are bounded to 64 queued messages and 64 KiB total. There
+is no generic filesystem or CID proxy: Apps that serve dynamic images, media, or
+downloads opt into `readResource` (exposed at `GET /resources/<path>` with
+`Content-Security-Policy: default-src 'none'; sandbox` and streaming
+backpressure), and browser frontends may request host-mediated attachment
+downloads via `connection.download("/resources/...")`.
 
-The author frame permits local `blob:` image and audio/video playback so Apps
-can display Bundle media received through explicit chunked handlers. It does not
-permit remote media URLs, arbitrary fetches, workers or nested frames. The host
-uses a device-width viewport so responsive layouts inside the opaque frame
+The author frame permits same-origin and `blob:` image and audio/video playback
+so Apps can stream Bundle media via `readResource` or explicit handlers. It does
+not permit remote media URLs, arbitrary fetches, workers or nested frames. The
+host uses a device-width viewport so responsive layouts inside the opaque frame
 receive the actual mobile width rather than a scaled desktop viewport.
 
 `runWebApp` binds `127.0.0.1` at a random port and returns `Promise<void>`. Its

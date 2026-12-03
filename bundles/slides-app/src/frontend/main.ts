@@ -47,7 +47,6 @@ export interface FrontendDeckState {
     readonly template: string;
     readonly sectionId: string;
     readonly sectionTitle: string;
-    readonly html: string;
     readonly notes?: string;
   }[];
   readonly sections: readonly FrontendOutlineSection[];
@@ -55,6 +54,7 @@ export interface FrontendDeckState {
 
 export interface FrontendWebConnection {
   request(method: string, input: unknown): Promise<unknown>;
+  download?(resourcePath: string): void;
   close(): void;
 }
 
@@ -83,6 +83,13 @@ function parseDeckState(value: unknown): FrontendDeckState {
     throw new Error("Malformed deck state payload");
   }
   return value as unknown as FrontendDeckState;
+}
+
+function parseDeckRevision(value: unknown): number {
+  if (!isObject(value) || typeof value.revision !== "number") {
+    throw new Error("Invalid deck revision response");
+  }
+  return value.revision;
 }
 
 function parseSavedSnapshot(value: unknown): {
@@ -577,6 +584,11 @@ export async function mountSlidesApp(
 
   btnExport.addEventListener("click", () => {
     void runAction(async () => {
+      if (typeof connection.download === "function") {
+        connection.download("/resources/export.html");
+        showStatus("Exporting HTML...");
+        return;
+      }
       const exported = parseExportHtml(
         await connection.request("exportHtml", null),
       );
@@ -629,6 +641,10 @@ export async function mountSlidesApp(
   const pollOnce = async () => {
     if (busy || isStopped()) return;
     try {
+      const nextRevision = parseDeckRevision(
+        await connection.request("getDeckRevision", null),
+      );
+      if (isStopped() || nextRevision === currentRevision) return;
       const next = parseDeckState(
         await connection.request("getDeckState", null),
       );

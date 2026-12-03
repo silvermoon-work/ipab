@@ -1,20 +1,28 @@
 import type { OpenSession } from "@ipab/open-sdk";
-import { defineWebAppMethod } from "@ipab/web-app";
+import { normalizeAssetPath } from "@ipab/slides-spec";
+import {
+  defineWebAppMethod,
+  MAX_METHOD_RESPONSE_BYTES,
+  type WebAppResource,
+} from "@ipab/web-app";
 import { z } from "zod";
 import {
+  mimeTypeForPath,
   readDeckOutputSchema,
   renderDeckOutputSchema,
   slidesModel,
   stripUndefinedReveal,
-  templateSummarySchema,
 } from "./model.js";
 import {
   buildStandaloneHtml,
   readBundleAsset,
   resolveDeckAssets,
+  resolveDeckAssetUrls,
   type CachedAsset,
   type RenderedDeckPayload,
 } from "./render.js";
+
+const DECK_STATE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 const deckOutlineSlideSchema = z
   .object({
@@ -35,12 +43,29 @@ const deckOutlineSectionSchema = z
   })
   .strict();
 
+const deckStateSlideSchema = z
+  .object({
+    id: z.string().min(1),
+    template: z.string().min(1),
+    sectionId: z.string().min(1),
+    sectionTitle: z.string().min(1),
+    notes: z.string().optional(),
+  })
+  .strict();
+
 const deckStateResponseSchema = renderDeckOutputSchema
+  .omit({ slides: true })
   .extend({
     description: z.string().optional(),
     plan: z.string().optional(),
+    slides: z.array(deckStateSlideSchema),
     sections: z.array(deckOutlineSectionSchema),
-    templates: z.array(templateSummarySchema),
+  })
+  .strict();
+
+const deckRevisionResponseSchema = z
+  .object({
+    revision: z.number().int().nonnegative(),
   })
   .strict();
 
@@ -84,16 +109,10 @@ function slugifyFilename(title: string): string {
 export function slidesWeb(session: OpenSession<unknown>) {
   const assetCache = new Map<string, CachedAsset>();
 
-  async function renderWithAssets(signal?: AbortSignal): Promise<{
-    readonly rendered: RenderedDeckPayload;
-  }> {
-    const model = slidesModel.parse(session.model);
-    const assetMap = await resolveDeckAssets(
-      session.bundle,
-      model,
-      assetCache,
-      signal,
-    );
+  async function renderWithAssetMap(
+    assetMap: Readonly<Record<string, string>>,
+    signal?: AbortSignal,
+  ): Promise<{ readonly rendered: RenderedDeckPayload }> {
     const raw = renderDeckOutputSchema.parse(
       await session.invoke(
         "renderDeck",
@@ -120,14 +139,84 @@ export function slidesWeb(session: OpenSession<unknown>) {
     return { rendered };
   }
 
+  async function renderWithInlineAssets(signal?: AbortSignal): Promise<{
+    readonly rendered: RenderedDeckPayload;
+  }> {
+    const model = slidesModel.parse(session.model);
+    const assetMap = await resolveDeckAssets(
+      session.bundle,
+      model,
+      assetCache,
+      signal,
+    );
+    return renderWithAssetMap(assetMap, signal);
+  }
+
+  async function renderWithResourceUrls(signal?: AbortSignal): Promise<{
+    readonly rendered: RenderedDeckPayload;
+  }> {
+    const model = slidesModel.parse(session.model);
+    const assetMap = resolveDeckAssetUrls(
+      session.bundle,
+      model,
+      session.revision,
+    );
+    return renderWithAssetMap(assetMap, signal);
+  }
+
+  async function readResource(
+    path: string,
+    options: { signal: AbortSignal },
+  ): Promise<WebAppResource | null> {
+    if (path === "export.html") {
+      const { rendered } = await renderWithInlineAssets(options.signal);
+      return {
+        contentType: "text/html; charset=utf-8",
+        body: buildStandaloneHtml(rendered),
+        filename: slugifyFilename(rendered.title),
+        cacheControl: "no-store",
+      };
+    }
+    if (path.startsWith("bundle/")) {
+      const rawPath = path.slice("bundle/".length);
+      let normalized: string;
+      try {
+        normalized = normalizeAssetPath(rawPath);
+      } catch {
+        return null;
+      }
+      if (!session.bundle.files.includes(normalized)) {
+        return null;
+      }
+      const stream = await session.bundle.readFile(normalized, {
+        signal: options.signal,
+      });
+      return {
+        contentType: mimeTypeForPath(normalized),
+        body: stream,
+        cacheControl: "no-store",
+      };
+    }
+    return null;
+  }
+
   return {
     frontendRoot: "resources/web",
+    readResource,
     handlers: {
+      getDeckRevision: defineWebAppMethod({
+        request: z.null(),
+        response: deckRevisionResponseSchema,
+        handle() {
+          return { revision: session.revision };
+        },
+      }),
       getDeckState: defineWebAppMethod({
         request: z.null(),
         response: z.json(),
+        maxResponseBytes: DECK_STATE_MAX_RESPONSE_BYTES,
         async handle(_input, { signal }) {
-          const { rendered } = await renderWithAssets(signal);
+          const { rendered } = await renderWithResourceUrls(signal);
           const read = readDeckOutputSchema.parse(
             await session.invoke("readDeck", {}, signal),
           );
@@ -151,13 +240,24 @@ export function slidesWeb(session: OpenSession<unknown>) {
             }),
           }));
           const payload = deckStateResponseSchema.parse({
-            ...rendered,
+            title: rendered.title,
+            revision: rendered.revision,
+            reveal: rendered.reveal,
+            themeCss: rendered.themeCss,
+            templateStyles: rendered.templateStyles,
+            sectionsHtml: rendered.sectionsHtml,
+            slides: rendered.slides.map((slide) => ({
+              id: slide.id,
+              template: slide.template,
+              sectionId: slide.sectionId,
+              sectionTitle: slide.sectionTitle,
+              ...(slide.notes !== undefined ? { notes: slide.notes } : {}),
+            })),
             ...(read.deck.description !== undefined
               ? { description: read.deck.description }
               : {}),
             ...(read.deck.plan !== undefined ? { plan: read.deck.plan } : {}),
             sections,
-            templates: read.templates,
           });
           return z.json().parse(payload);
         },
@@ -165,6 +265,7 @@ export function slidesWeb(session: OpenSession<unknown>) {
       readAsset: defineWebAppMethod({
         request: readAssetRequestSchema,
         response: readAssetResponseSchema,
+        maxResponseBytes: MAX_METHOD_RESPONSE_BYTES,
         async handle(input, { signal }) {
           const asset = await readBundleAsset(
             session.bundle,
@@ -208,8 +309,9 @@ export function slidesWeb(session: OpenSession<unknown>) {
       exportHtml: defineWebAppMethod({
         request: z.null(),
         response: exportHtmlResponseSchema,
+        maxResponseBytes: MAX_METHOD_RESPONSE_BYTES,
         async handle(_input, { signal }) {
-          const { rendered } = await renderWithAssets(signal);
+          const { rendered } = await renderWithInlineAssets(signal);
           return {
             filename: slugifyFilename(rendered.title),
             html: buildStandaloneHtml(rendered),

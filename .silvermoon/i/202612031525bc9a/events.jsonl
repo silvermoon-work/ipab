@@ -20,3 +20,4 @@
 {"at":"2026-12-03T15:52:09.000Z","authority":"delegate","object":"test-spec","revision":"b25b43e6addfcd2f2d035f74a32775bda17596fd","type":"accept","upstream":"e2b65a9495ce4a064843b9dd8a4397c70be464fa"}
 {"at":"2026-12-03T16:07:00.000Z","object":"implementation","revision":"ae7ab78125b3765f2146e82d98bbda47d4b84b3b","type":"submit","upstream":"b25b43e6addfcd2f2d035f74a32775bda17596fd"}
 {"at":"2026-12-03T16:07:01.000Z","authority":"delegate","object":"implementation","revision":"ae7ab78125b3765f2146e82d98bbda47d4b84b3b","type":"accept","upstream":"b25b43e6addfcd2f2d035f74a32775bda17596fd"}
+{"at":"2026-12-03T16:17:00.000Z","object":"deployment","revision":"e5f2da1fd10ca82179147b3fdb36c110080bbe2d","type":"submit","upstream":"ae7ab78125b3765f2146e82d98bbda47d4b84b3b"}

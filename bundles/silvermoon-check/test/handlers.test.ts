@@ -20,6 +20,14 @@ import {
   type SilvermoonInput,
   type StageId,
 } from "../src/index.js";
+import {
+  absent,
+  observeRepository,
+  protectedPath,
+  readIdeaProject,
+  readProject,
+  readRepository,
+} from "../src/repository.js";
 
 const execFileAsync = promisify(execFile);
 const testWorkRoot = fileURLToPath(new URL("../.test-work", import.meta.url));
@@ -202,7 +210,7 @@ afterAll(async () => {
 
 describe(
   "silvermoon-check handlers",
-  { tags: ["unit"], timeout: 30_000 },
+  { tags: ["unit"], timeout: 60_000 },
   () => {
     it("checks repository root, attached branch, and clean worktree", async () => {
       const fixture = await createIdeaFixture();
@@ -517,6 +525,559 @@ describe(
       if (!abandoned.pass) {
         expect(abandoned.problems[0].code).toBe("idea-folder-active");
       }
+    });
+
+    it("covers repository/branch/silvermoon-folder/idea-folder error paths and worktree/staged/alias reads", async () => {
+      // Missing, non-existent, non-git, subdirectory, dirty, detached repoRoot
+      expect(
+        (
+          await checkRepository(
+            { repoRoot: "", idea: "202605011000abcd" },
+            makeContext("repository"),
+          )
+        ).pass,
+      ).toBe(false);
+      expect(
+        (
+          await checkRepository(
+            {
+              repoRoot: join(testWorkRoot, "missing-silvermoon-check"),
+              idea: "202605011000abcd",
+            },
+            makeContext("repository"),
+          )
+        ).pass,
+      ).toBe(false);
+      const nonGit = await makeTempDir("non-git-sc-");
+      expect(
+        (
+          await checkRepository(
+            { repoRoot: nonGit, idea: "202605011000abcd" },
+            makeContext("repository"),
+          )
+        ).pass,
+      ).toBe(false);
+
+      const fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const input: SilvermoonInput = {
+        repoRoot: fixture.repoRoot,
+        idea: fixture.ideaId,
+      };
+
+      expect(
+        (
+          await checkRepository(
+            {
+              repoRoot: join(fixture.repoRoot, ".silvermoon"),
+              idea: fixture.ideaId,
+            },
+            makeContext("repository"),
+          )
+        ).pass,
+      ).toBe(false);
+
+      await writeFile(join(fixture.repoRoot, "dirty.txt"), "x\n");
+      const dirtyRes = await checkRepository(input, makeContext("repository"));
+      expect(dirtyRes.pass).toBe(false);
+      await rm(join(fixture.repoRoot, "dirty.txt"));
+
+      const headSha = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      await runGit(fixture.repoRoot, ["checkout", "--detach", headSha]);
+      const detachedRes = await checkRepository(
+        input,
+        makeContext("repository"),
+      );
+      expect(detachedRes.pass).toBe(false);
+      await runGit(fixture.repoRoot, ["checkout", "main"]);
+
+      // Add alias event, commit & push so we can test alias selection and worktree/staged/HEAD readProject
+      const eventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+      await writeFile(
+        eventsPath,
+        [
+          {
+            at: fixture.createdAt,
+            type: "created",
+            idea: fixture.ideaId,
+            eventSchemaCid,
+          },
+          {
+            at: "2026-05-01T10:00:01.000Z",
+            type: "setAlias",
+            alias: "demo-alias",
+          },
+        ]
+          .map((e) => jcs(e))
+          .join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "add alias"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+
+      // readProject worktree (with & without ids), staged, HEAD, readIdeaProject by alias
+      const wtAll = await readProject(fixture.repoRoot, "worktree");
+      expect(wtAll.ideas.has(fixture.ideaId)).toBe(true);
+      const wtOne = await readProject(
+        fixture.repoRoot,
+        "worktree",
+        undefined,
+        new Set([fixture.ideaId]),
+      );
+      expect(wtOne.ideas.has(fixture.ideaId)).toBe(true);
+      const stagedAll = await readProject(fixture.repoRoot, "staged");
+      expect(stagedAll.ideas.has(fixture.ideaId)).toBe(true);
+      const headAll = await readProject(fixture.repoRoot, "HEAD");
+      expect(headAll.ideas.has(fixture.ideaId)).toBe(true);
+      const byAlias = await readIdeaProject(
+        fixture.repoRoot,
+        "demo-alias",
+        "worktree",
+      );
+      expect(byAlias.ideas.has(fixture.ideaId)).toBe(true);
+      const headRepo = await readRepository(fixture.repoRoot, "HEAD");
+      expect(headRepo.config.primaryBranch).toBe("main");
+      await expect(
+        protectedPath(fixture.repoRoot, join(fixture.repoRoot, "..", "out")),
+      ).rejects.toThrow(/escapes/);
+      await expect(
+        protectedPath(
+          fixture.repoRoot,
+          join(fixture.repoRoot, ".silvermoon", "missing.yaml"),
+          true,
+        ),
+      ).resolves.toBeUndefined();
+      expect(await absent(join(fixture.repoRoot, ".silvermoon", "nope"))).toBe(
+        true,
+      );
+
+      const repoRes = await checkRepository(input, makeContext("repository"));
+      if (!repoRes.pass) throw new Error("expected repo pass");
+      const repoOut = repoRes.output as RepositoryOutput;
+
+      // SILVERMOON_CHECK_REFRESH=0
+      process.env.SILVERMOON_CHECK_REFRESH = "0";
+      const branchNoRefresh = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      expect(branchNoRefresh.pass).toBe(true);
+      delete process.env.SILVERMOON_CHECK_REFRESH;
+      if (!branchNoRefresh.pass) throw new Error("expected branch pass");
+      const branchOut = branchNoRefresh.output as BranchOutput;
+
+      // checkIdeaFolder by alias passes; unknown idea fails idea-folder-data-valid
+      const aliasCheck = await checkIdeaFolder(
+        { repoRoot: fixture.repoRoot, idea: "demo-alias" },
+        makeContext("idea-folder", {
+          repository: repoOut,
+          branch: branchOut,
+          "silvermoon-folder": undefined,
+        }),
+      );
+      expect(aliasCheck.pass).toBe(true);
+      const unknownIdea = await checkIdeaFolder(
+        { repoRoot: fixture.repoRoot, idea: "no-such-alias" },
+        makeContext("idea-folder", {
+          repository: repoOut,
+          branch: branchOut,
+          "silvermoon-folder": undefined,
+        }),
+      );
+      expect(unknownIdea.pass).toBe(false);
+      if (!unknownIdea.pass) {
+        expect(unknownIdea.problems[0].code).toBe("idea-folder-data-valid");
+      }
+
+      // checkIdeaFolder history mismatch (head has truncated events vs primary tip)
+      const prevTip = branchOut.observed.tip;
+      await writeFile(
+        eventsPath,
+        jcs({
+          at: fixture.createdAt,
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        }) + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "truncate events"]);
+      const truncHead = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      const histMismatch = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: { root: fixture.repoRoot, head: truncHead },
+          branch: {
+            ...branchOut,
+            observed: { ...branchOut.observed, head: truncHead, tip: prevTip },
+          },
+          "silvermoon-folder": undefined,
+        }),
+      );
+      expect(histMismatch.pass).toBe(false);
+      if (!histMismatch.pass) {
+        expect(histMismatch.problems[0].code).toBe(
+          "idea-folder-event-history-append-only",
+        );
+      }
+
+      // checkIdeaFolder identity mismatch (head has mutated created.at vs primary tip)
+      await writeFile(
+        eventsPath,
+        jcs({
+          at: "2026-05-01T10:00:30.000Z",
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        }) + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "mutate created at"]);
+      const mutatedHead = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      const idMismatch = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: { root: fixture.repoRoot, head: mutatedHead },
+          branch: {
+            ...branchOut,
+            observed: {
+              ...branchOut.observed,
+              head: mutatedHead,
+              tip: prevTip,
+            },
+          },
+          "silvermoon-folder": undefined,
+        }),
+      );
+      expect(idMismatch.pass).toBe(false);
+      if (!idMismatch.pass) {
+        expect(idMismatch.problems[0].code).toBe(
+          "idea-folder-identity-immutable",
+        );
+      }
+
+      // Reset to prevTip for branch & folder error checks
+      await runGit(fixture.repoRoot, ["reset", "--hard", prevTip]);
+
+      // checkIdeaFolder with idea.json rethrows migration-required; invalid JSON returns idea-folder-data-valid
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "i", fixture.ideaId, "idea.json"),
+        "{}\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "legacy idea.json"]);
+      const legacyHead = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      await expect(
+        checkIdeaFolder(
+          input,
+          makeContext("idea-folder", {
+            repository: { root: fixture.repoRoot, head: legacyHead },
+            branch: {
+              ...branchOut,
+              observed: {
+                ...branchOut.observed,
+                head: legacyHead,
+                tip: prevTip,
+              },
+            },
+            "silvermoon-folder": undefined,
+          }),
+        ),
+      ).rejects.toThrow(/migration/);
+      await runGit(fixture.repoRoot, ["reset", "--hard", prevTip]);
+
+      await writeFile(eventsPath, "{bad-json\n");
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "bad json"]);
+      const badJsonHead = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      const badJsonIdea = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: { root: fixture.repoRoot, head: badJsonHead },
+          branch: {
+            ...branchOut,
+            observed: {
+              ...branchOut.observed,
+              head: badJsonHead,
+              tip: prevTip,
+            },
+          },
+          "silvermoon-folder": undefined,
+        }),
+      );
+      expect(badJsonIdea.pass).toBe(false);
+      if (!badJsonIdea.pass) {
+        expect(badJsonIdea.problems[0].code).toBe("idea-folder-data-valid");
+      }
+    });
+
+    it("covers branch, remote, and silvermoon-folder error paths", async () => {
+      const fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const input: SilvermoonInput = {
+        repoRoot: fixture.repoRoot,
+        idea: fixture.ideaId,
+      };
+      const headRepo = await readRepository(fixture.repoRoot, "HEAD");
+      const repoRes = await checkRepository(input, makeContext("repository"));
+      if (!repoRes.pass) throw new Error("expected repo pass");
+      const repoOut = repoRes.output as RepositoryOutput;
+      process.env.SILVERMOON_CHECK_REFRESH = "0";
+      const branchNoRefresh = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      delete process.env.SILVERMOON_CHECK_REFRESH;
+      if (!branchNoRefresh.pass) throw new Error("expected branch pass");
+      const branchOut = branchNoRefresh.output as BranchOutput;
+
+      // SSH_AUTH_SOCK branch in inGit
+      const savedSock = process.env.SSH_AUTH_SOCK;
+      process.env.SSH_AUTH_SOCK = join(fixture.repoRoot, "agent.sock");
+      try {
+        expect(
+          (await checkRepository(input, makeContext("repository"))).pass,
+        ).toBe(true);
+      } finally {
+        if (savedSock === undefined) delete process.env.SSH_AUTH_SOCK;
+        else process.env.SSH_AUTH_SOCK = savedSock;
+      }
+
+      // Staged rename triggers SilvermoonError("git-status") rethrow in checkBranch
+      await writeFile(join(fixture.repoRoot, "ren-a.txt"), "same\n");
+      await runGit(fixture.repoRoot, ["add", "ren-a.txt"]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "add ren-a"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+      const afterRen = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      await runGit(fixture.repoRoot, ["mv", "ren-a.txt", "ren-b.txt"]);
+      await expect(
+        checkBranch(
+          input,
+          makeContext("branch", {
+            repository: { root: fixture.repoRoot, head: afterRen },
+          }),
+        ),
+      ).rejects.toThrow(/Renames, conflicts/);
+      await runGit(fixture.repoRoot, ["reset", "--hard", "HEAD"]);
+
+      // Non-existent remote URL triggers non-SilvermoonError rethrow in checkBranch
+      const brokenRemote = join(testWorkRoot, "missing-sc-remote.git");
+      await runGit(fixture.repoRoot, [
+        "remote",
+        "set-url",
+        "origin",
+        brokenRemote,
+      ]);
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = brokenRemote;
+      await expect(
+        checkBranch(
+          input,
+          makeContext("branch", {
+            repository: { root: fixture.repoRoot, head: afterRen },
+          }),
+        ),
+      ).rejects.toThrow();
+      await runGit(fixture.repoRoot, [
+        "remote",
+        "set-url",
+        "origin",
+        fixture.bareRemote,
+      ]);
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+
+      // Update repoOut head to afterRen for remaining branch checks
+      const curRepoOut: RepositoryOutput = {
+        root: fixture.repoRoot,
+        head: afterRen,
+      };
+
+      // Wrong remote URL -> branch-upstream-aligned
+      delete process.env.SILVERMOON_CHECK_LOCAL_REMOTE;
+      const wrongRemote = await checkBranch(
+        input,
+        makeContext("branch", { repository: curRepoOut }),
+      );
+      expect(wrongRemote.pass).toBe(false);
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+
+      // Missing remote primary branch -> branch-primary-present
+      await runGit(fixture.bareRemote, [
+        "--git-dir=.",
+        "symbolic-ref",
+        "HEAD",
+        "refs/heads/other",
+      ]);
+      await runGit(fixture.bareRemote, [
+        "--git-dir=.",
+        "update-ref",
+        "-d",
+        "refs/heads/main",
+      ]);
+      const missingPrimary = await checkBranch(
+        input,
+        makeContext("branch", { repository: curRepoOut }),
+      );
+      expect(missingPrimary.pass).toBe(false);
+      if (!missingPrimary.pass) {
+        expect(missingPrimary.problems[0].code).toBe("branch-primary-present");
+      }
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+      await runGit(fixture.bareRemote, [
+        "--git-dir=.",
+        "symbolic-ref",
+        "HEAD",
+        "refs/heads/main",
+      ]);
+
+      // Dirty worktree during observeRepository -> concurrent-edit
+      await writeFile(join(fixture.repoRoot, "c.txt"), "dirty\n");
+      await expect(
+        checkBranch(input, makeContext("branch", { repository: curRepoOut })),
+      ).rejects.toThrow(/Repository changed/);
+      const obs = await observeRepository(headRepo, {
+        fetch: false,
+        localRemote: fixture.bareRemote,
+      });
+      expect(obs.changes).toContain("c.txt");
+      await rm(join(fixture.repoRoot, "c.txt"));
+
+      // Unset upstream -> branch-upstream-aligned
+      await runGit(fixture.repoRoot, ["branch", "--unset-upstream"]);
+      const noUpstream = await checkBranch(
+        input,
+        makeContext("branch", { repository: curRepoOut }),
+      );
+      expect(noUpstream.pass).toBe(false);
+
+      // Invalid config.yaml, non-UTF8 config.yaml, missing config.yaml, absent .silvermoon/i, missing .silvermoon
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        "version: 1\n",
+      );
+      expect(
+        (
+          await checkBranch(
+            input,
+            makeContext("branch", { repository: curRepoOut }),
+          )
+        ).pass,
+      ).toBe(false);
+
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        new Uint8Array([0xff, 0xfe]),
+      );
+      expect(
+        (
+          await checkBranch(
+            input,
+            makeContext("branch", { repository: curRepoOut }),
+          )
+        ).pass,
+      ).toBe(false);
+
+      await rm(join(fixture.repoRoot, ".silvermoon", "config.yaml"));
+      expect(
+        (
+          await checkBranch(
+            input,
+            makeContext("branch", { repository: curRepoOut }),
+          )
+        ).pass,
+      ).toBe(false);
+      expect(
+        (
+          await checkSilvermoonFolder(
+            input,
+            makeContext("silvermoon-folder", {
+              repository: curRepoOut,
+              branch: branchOut,
+            }),
+          )
+        ).pass,
+      ).toBe(false);
+
+      await rm(join(fixture.repoRoot, ".silvermoon"), {
+        recursive: true,
+        force: true,
+      });
+      expect(
+        (
+          await checkSilvermoonFolder(
+            input,
+            makeContext("silvermoon-folder", {
+              repository: curRepoOut,
+              branch: branchOut,
+            }),
+          )
+        ).pass,
+      ).toBe(false);
+
+      await writeFile(join(fixture.repoRoot, ".silvermoon"), "file\n");
+      expect(
+        (
+          await checkSilvermoonFolder(
+            input,
+            makeContext("silvermoon-folder", {
+              repository: curRepoOut,
+              branch: branchOut,
+            }),
+          )
+        ).pass,
+      ).toBe(false);
+      await rm(join(fixture.repoRoot, ".silvermoon"));
+
+      // .silvermoon without i/ passes checkSilvermoonFolder and readProject worktree
+      await mkdir(join(fixture.repoRoot, ".silvermoon"), { recursive: true });
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        "version: 2\nprimaryRepository: example/project\nprimaryBranch: main\n",
+      );
+      expect(
+        (
+          await checkSilvermoonFolder(
+            input,
+            makeContext("silvermoon-folder", {
+              repository: curRepoOut,
+              branch: branchOut,
+            }),
+          )
+        ).pass,
+      ).toBe(true);
+      const emptyWt = await readProject(fixture.repoRoot, "worktree");
+      expect(emptyWt.ideas.size).toBe(0);
+
+      // .silvermoon/i as file fails silvermoon-folder-ideas-directory-valid
+      await writeFile(join(fixture.repoRoot, ".silvermoon", "i"), "file\n");
+      const badIdeas = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: curRepoOut,
+          branch: branchOut,
+        }),
+      );
+      expect(badIdeas.pass).toBe(false);
+      if (!badIdeas.pass) {
+        expect(badIdeas.problems[0].code).toBe(
+          "silvermoon-folder-ideas-directory-valid",
+        );
+      }
+
+      // Relative root rethrows in checkBranch
+      await expect(
+        checkBranch(
+          input,
+          makeContext("branch", {
+            repository: { root: "relative/path", head: repoOut.head },
+          }),
+        ),
+      ).rejects.toThrow(/absolute normalized path/);
     });
   },
 );

@@ -22,6 +22,12 @@ import {
   type ProjectCheckInput,
   type RepositoryOutput,
 } from "../src/index.js";
+import {
+  absent,
+  observeRepository,
+  protectedPath,
+  readRepository,
+} from "../src/repository.js";
 
 const execFileAsync = promisify(execFile);
 const testWorkRoot = fileURLToPath(new URL("../.test-work", import.meta.url));
@@ -363,6 +369,391 @@ describe(
         expect(badIdeas.problems[0].code).toBe(
           "silvermoon-folder-ideas-directory-valid",
         );
+      }
+    });
+
+    it("covers missing/invalid repoRoot, branch error paths, silvermoon-folder errors, and repository helpers", async () => {
+      // Missing repoRoot
+      const missingRoot = await checkRepository(
+        { repoRoot: "" },
+        makeContext("repository"),
+      );
+      expect(missingRoot.pass).toBe(false);
+      if (!missingRoot.pass) {
+        expect(missingRoot.problems[0].code).toBe("repository-root-valid");
+      }
+
+      // Non-existent repoRoot
+      const nonExistent = await checkRepository(
+        { repoRoot: join(testWorkRoot, "does-not-exist-xyz") },
+        makeContext("repository"),
+      );
+      expect(nonExistent.pass).toBe(false);
+      if (!nonExistent.pass) {
+        expect(nonExistent.problems[0].code).toBe("repository-root-valid");
+      }
+
+      // Non-git directory
+      const nonGit = await makeTempDir("non-git-");
+      const nonGitRes = await checkRepository(
+        { repoRoot: nonGit },
+        makeContext("repository"),
+      );
+      expect(nonGitRes.pass).toBe(false);
+      if (!nonGitRes.pass) {
+        expect(nonGitRes.problems[0].code).toBe("repository-root-valid");
+      }
+
+      const fixture = await createProjectFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const input: ProjectCheckInput = { repoRoot: fixture.repoRoot };
+
+      const repoRes = await checkRepository(input, makeContext("repository"));
+      if (!repoRes.pass) throw new Error("expected repo pass");
+      const repoOut = repoRes.output as RepositoryOutput;
+
+      // SILVERMOON_CHECK_REFRESH=0 skips fetch
+      process.env.SILVERMOON_CHECK_REFRESH = "0";
+      const noRefreshRes = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      expect(noRefreshRes.pass).toBe(true);
+      delete process.env.SILVERMOON_CHECK_REFRESH;
+
+      // Repository helpers: staged, HEAD, invalid snapshot, protectedPath, absent
+      const stagedRepo = await readRepository(fixture.repoRoot, "staged");
+      expect(stagedRepo.config.primaryRepository).toBe("example/project");
+      const headRepo = await readRepository(fixture.repoRoot, "HEAD");
+      expect(headRepo.config.primaryBranch).toBe("main");
+      await expect(
+        readRepository(fixture.repoRoot, "invalid-ref"),
+      ).rejects.toThrow(/Use HEAD/);
+      await expect(
+        protectedPath(fixture.repoRoot, join(fixture.repoRoot, "..", "escape")),
+      ).rejects.toThrow(/escapes/);
+      await expect(
+        protectedPath(
+          fixture.repoRoot,
+          join(fixture.repoRoot, ".silvermoon", "missing.yaml"),
+          true,
+        ),
+      ).resolves.toBeUndefined();
+      expect(await absent(join(fixture.repoRoot, ".silvermoon", "nope"))).toBe(
+        true,
+      );
+      expect(
+        await absent(join(fixture.repoRoot, ".silvermoon", "config.yaml")),
+      ).toBe(false);
+
+      // Valid .silvermoon/i directory passes silvermoon-folder
+      await mkdir(join(fixture.repoRoot, ".silvermoon", "i"), {
+        recursive: true,
+      });
+      const validFolder = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: repoOut,
+          branch: noRefreshRes.pass ? noRefreshRes.output : undefined,
+        }),
+      );
+      expect(validFolder.pass).toBe(true);
+
+      // Non-UTF8 pre-commit hook and directory pre-commit hook fail pre-commit-hook-configured
+      const hookFile = join(fixture.repoRoot, ".git", "hooks", "pre-commit");
+      await writeFile(hookFile, new Uint8Array([0xff, 0xfe]));
+      const nonUtf8Hook = await checkPreCommit(
+        input,
+        makeContext("pre-commit", {
+          repository: repoOut,
+          "silvermoon-folder": undefined,
+        }),
+      );
+      expect(nonUtf8Hook.pass).toBe(false);
+      await rm(hookFile);
+      await mkdir(hookFile, { recursive: true });
+      const dirHook = await checkPreCommit(
+        input,
+        makeContext("pre-commit", {
+          repository: repoOut,
+          "silvermoon-folder": undefined,
+        }),
+      );
+      expect(dirHook.pass).toBe(false);
+      await rm(hookFile, { recursive: true });
+
+      // Wrong remote URL fails branch-upstream-aligned
+      delete process.env.SILVERMOON_CHECK_LOCAL_REMOTE;
+      const wrongRemote = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      expect(wrongRemote.pass).toBe(false);
+      if (!wrongRemote.pass) {
+        expect(wrongRemote.problems[0].code).toBe("branch-upstream-aligned");
+      }
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+
+      // Missing remote primary branch fails branch-primary-present
+      await runGit(fixture.bareRemote, [
+        "--git-dir=.",
+        "symbolic-ref",
+        "HEAD",
+        "refs/heads/other",
+      ]);
+      await runGit(fixture.bareRemote, [
+        "--git-dir=.",
+        "update-ref",
+        "-d",
+        "refs/heads/main",
+      ]);
+      const missingPrimary = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      expect(missingPrimary.pass).toBe(false);
+      if (!missingPrimary.pass) {
+        expect(missingPrimary.problems[0].code).toBe("branch-primary-present");
+      }
+
+      // Restore remote primary branch, test concurrent-edit when worktree is dirty during observeRepository
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+      await runGit(fixture.bareRemote, [
+        "--git-dir=.",
+        "symbolic-ref",
+        "HEAD",
+        "refs/heads/main",
+      ]);
+      await writeFile(join(fixture.repoRoot, "concurrent.txt"), "dirty\n");
+      await expect(
+        checkBranch(input, makeContext("branch", { repository: repoOut })),
+      ).rejects.toThrow(/Repository changed/);
+      const obs = await observeRepository(headRepo, {
+        fetch: false,
+        localRemote: fixture.bareRemote,
+      });
+      expect(obs.changes).toContain("concurrent.txt");
+      await rm(join(fixture.repoRoot, "concurrent.txt"));
+
+      // Staged rename hits SilvermoonError("git-status") rethrow in checkBranch
+      await writeFile(join(fixture.repoRoot, "rename-a.txt"), "same content\n");
+      await runGit(fixture.repoRoot, ["add", "rename-a.txt"]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "add rename source"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+      const afterRenameCommit = await runGit(fixture.repoRoot, [
+        "rev-parse",
+        "HEAD",
+      ]);
+      await runGit(fixture.repoRoot, ["mv", "rename-a.txt", "rename-b.txt"]);
+      await expect(
+        checkBranch(
+          input,
+          makeContext("branch", {
+            repository: { root: fixture.repoRoot, head: afterRenameCommit },
+          }),
+        ),
+      ).rejects.toThrow(/Renames, conflicts/);
+      await runGit(fixture.repoRoot, ["reset", "--hard", "HEAD"]);
+
+      // Non-existent local remote URL causes non-SilvermoonError rethrow in observeRepository/checkBranch
+      const brokenRemote = join(testWorkRoot, "missing-bare-remote.git");
+      await runGit(fixture.repoRoot, [
+        "remote",
+        "set-url",
+        "origin",
+        brokenRemote,
+      ]);
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = brokenRemote;
+      await expect(
+        checkBranch(
+          input,
+          makeContext("branch", {
+            repository: { root: fixture.repoRoot, head: afterRenameCommit },
+          }),
+        ),
+      ).rejects.toThrow();
+      await runGit(fixture.repoRoot, [
+        "remote",
+        "set-url",
+        "origin",
+        fixture.bareRemote,
+      ]);
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+
+      // Unset upstream fails branch-upstream-aligned
+      await runGit(fixture.repoRoot, ["branch", "--unset-upstream"]);
+      const noUpstream = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      expect(noUpstream.pass).toBe(false);
+      if (!noUpstream.pass) {
+        expect(noUpstream.problems[0].code).toBe("branch-upstream-aligned");
+      }
+
+      // Invalid config.yaml (bad YAML, non-UTF8, missing) fails branch-silvermoon-config-valid
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        "version: 1\n",
+      );
+      const invalidCfg = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      expect(invalidCfg.pass).toBe(false);
+      if (!invalidCfg.pass) {
+        expect(invalidCfg.problems[0].code).toBe(
+          "branch-silvermoon-config-valid",
+        );
+      }
+
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        new Uint8Array([0xff, 0xfe]),
+      );
+      const nonUtf8Cfg = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      expect(nonUtf8Cfg.pass).toBe(false);
+      if (!nonUtf8Cfg.pass) {
+        expect(nonUtf8Cfg.problems[0].code).toBe(
+          "branch-silvermoon-config-valid",
+        );
+      }
+
+      await rm(join(fixture.repoRoot, ".silvermoon", "config.yaml"));
+      const missingCfgBranch = await checkBranch(
+        input,
+        makeContext("branch", { repository: repoOut }),
+      );
+      expect(missingCfgBranch.pass).toBe(false);
+      if (!missingCfgBranch.pass) {
+        expect(missingCfgBranch.problems[0].code).toBe(
+          "branch-silvermoon-config-valid",
+        );
+      }
+
+      // Missing config.yaml fails silvermoon-folder-config-file-valid
+      const missingCfgFolder = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: repoOut,
+          branch: noRefreshRes.pass ? noRefreshRes.output : undefined,
+        }),
+      );
+      expect(missingCfgFolder.pass).toBe(false);
+      if (!missingCfgFolder.pass) {
+        expect(missingCfgFolder.problems[0].code).toBe(
+          "silvermoon-folder-config-file-valid",
+        );
+      }
+
+      // Missing .silvermoon directory fails silvermoon-folder-path-valid
+      await rm(join(fixture.repoRoot, ".silvermoon"), {
+        recursive: true,
+        force: true,
+      });
+      const missingDirFolder = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: repoOut,
+          branch: noRefreshRes.pass ? noRefreshRes.output : undefined,
+        }),
+      );
+      expect(missingDirFolder.pass).toBe(false);
+      if (!missingDirFolder.pass) {
+        expect(missingDirFolder.problems[0].code).toBe(
+          "silvermoon-folder-path-valid",
+        );
+      }
+
+      // .silvermoon as a regular file hits SilvermoonError branch in checkSilvermoonFolder
+      await writeFile(join(fixture.repoRoot, ".silvermoon"), "not-a-dir\n");
+      const fileSilvermoon = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: repoOut,
+          branch: noRefreshRes.pass ? noRefreshRes.output : undefined,
+        }),
+      );
+      expect(fileSilvermoon.pass).toBe(false);
+      if (!fileSilvermoon.pass) {
+        expect(fileSilvermoon.problems[0].code).toBe(
+          "silvermoon-folder-path-valid",
+        );
+      }
+      await rm(join(fixture.repoRoot, ".silvermoon"));
+
+      // .silvermoon/config.yaml as a directory hits SilvermoonError branch in checkSilvermoonFolder
+      await mkdir(join(fixture.repoRoot, ".silvermoon", "config.yaml"), {
+        recursive: true,
+      });
+      const dirConfigFolder = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: repoOut,
+          branch: noRefreshRes.pass ? noRefreshRes.output : undefined,
+        }),
+      );
+      expect(dirConfigFolder.pass).toBe(false);
+      if (!dirConfigFolder.pass) {
+        expect(dirConfigFolder.problems[0].code).toBe(
+          "silvermoon-folder-config-file-valid",
+        );
+      }
+
+      // checkBranch rethrows SilvermoonError with code "root"
+      await expect(
+        checkBranch(
+          input,
+          makeContext("branch", {
+            repository: { root: "relative/root", head: repoOut.head },
+          }),
+        ),
+      ).rejects.toThrow(/absolute normalized path/);
+
+      // Aborted signal rethrows in checkRepository and checkPreCommit
+      const aborted = new AbortController();
+      aborted.abort(new Error("aborted"));
+      const abortedCtx = (
+        id: string,
+        outputs: Record<string, unknown> = {},
+      ): CheckpointHandlerContext => ({
+        signal: aborted.signal,
+        checkpoint: { id },
+        outputOf<T>(key: string): T {
+          return outputs[key] as T;
+        },
+      });
+      await expect(
+        checkRepository(input, abortedCtx("repository")),
+      ).rejects.toThrow();
+      await expect(
+        checkBranch(input, abortedCtx("branch", { repository: repoOut })),
+      ).rejects.toThrow();
+      await expect(
+        checkPreCommit(
+          input,
+          abortedCtx("pre-commit", {
+            repository: repoOut,
+            "silvermoon-folder": undefined,
+          }),
+        ),
+      ).rejects.toThrow();
+
+      // SSH_AUTH_SOCK branch in inGit
+      const savedSock = process.env.SSH_AUTH_SOCK;
+      process.env.SSH_AUTH_SOCK = join(fixture.repoRoot, "agent.sock");
+      try {
+        const withSock = await checkRepository(
+          input,
+          makeContext("repository"),
+        );
+        expect(withSock.pass).toBe(false); // dirty due to config.yaml dir
+      } finally {
+        if (savedSock === undefined) delete process.env.SSH_AUTH_SOCK;
+        else process.env.SSH_AUTH_SOCK = savedSock;
       }
     });
   },

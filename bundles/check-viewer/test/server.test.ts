@@ -4,8 +4,20 @@ import { join } from "node:path";
 import { checkSpecDefinition } from "@ipab/check-spec/bundle";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCheckWebApp } from "../src/server/web-host.js";
-import { parseCliArgs, runCli } from "../src/server/cli.js";
-import { bytesStream, type CheckAppHostContext } from "../src/server/source.js";
+import {
+  parseCliArgs,
+  parseSingleJsonUtf8,
+  readInputFile,
+  runCli,
+} from "../src/server/cli.js";
+import {
+  bytesStream,
+  createFolderSnapshot,
+  loadCheckBundle,
+  readStreamBytes,
+  resolveCheckSource,
+  type CheckAppHostContext,
+} from "../src/server/source.js";
 
 vi.mock("../src/server/web-host.js", () => ({ runCheckWebApp: vi.fn() }));
 vi.mock("../src/shared/viewer.js", () => ({ viewer: vi.fn() }));
@@ -268,5 +280,110 @@ describe("Check CLI run mode", { tags: ["unit"] }, () => {
       }),
     ).rejects.toThrow(/1048576|1 MiB/);
     expect(writeFileSpy).not.toHaveBeenCalled();
+  });
+
+  it("covers CLI argument errors, parseSingleJsonUtf8, readInputFile, and source helpers", async () => {
+    // parseCliArgs edge cases
+    expect(() => parseCliArgs(["run", "--folder"])).toThrow(/Missing path/);
+    expect(() => parseCliArgs(["run", "--input"])).toThrow(/Missing file path/);
+    expect(() =>
+      parseCliArgs(["run", "--input", "a.json", "--input", "b.json", "cid"]),
+    ).toThrow(/Duplicate --input/);
+    expect(() => parseCliArgs(["run", "a", "--folder", "b"])).toThrow(
+      /Expected exactly one/,
+    );
+    expect(() => parseCliArgs(["run", "--folder", "a", "b"])).toThrow(
+      /Expected exactly one/,
+    );
+    expect(() => parseCliArgs(["--folder"])).toThrow(/Expected one folder/);
+
+    // runCli view mode without context throws
+    await expect(runCli(["bafy123"])).rejects.toThrow(/requires the IPAB host/);
+
+    // parseSingleJsonUtf8 oversized
+    const tooBig = new Uint8Array(1024 * 1024 + 1);
+    expect(() => parseSingleJsonUtf8(tooBig)).toThrow(/exceeds 1 MiB/);
+
+    // readInputFile on directory & oversized file
+    const folder = await makeRunnableFolder();
+    const ac = new AbortController();
+    await expect(readInputFile(folder, ac.signal)).rejects.toThrow(
+      /not a regular file/,
+    );
+    const bigFile = join(folder, "big.json");
+    await writeFile(bigFile, new Uint8Array(1024 * 1024 + 5));
+    await expect(readInputFile(bigFile, ac.signal)).rejects.toThrow(
+      /exceeds 1 MiB/,
+    );
+
+    // resolveCheckSource edge cases
+    await expect(resolveCheckSource("")).rejects.toThrow(/1\.\.4096/);
+    await expect(resolveCheckSource("has spaces")).rejects.toThrow(
+      /Unknown check folder/,
+    );
+    await expect(resolveCheckSource(bigFile)).rejects.toThrow(
+      /not a directory/,
+    );
+    expect(await resolveCheckSource(folder)).toEqual({
+      kind: "folder",
+      folder,
+    });
+    expect(await resolveCheckSource("bafy12345")).toEqual({
+      kind: "cid",
+      contentCid: "bafy12345",
+    });
+
+    // readStreamBytes maxBytes
+    await expect(
+      readStreamBytes(bytesStream(new Uint8Array([1, 2, 3, 4])), ac.signal, 2),
+    ).rejects.toThrow(/exceeds 2 bytes/);
+
+    // createFolderSnapshot error paths & verify detecting modification
+    await expect(createFolderSnapshot(bigFile, ac.signal)).rejects.toThrow(
+      /must be a real directory/,
+    );
+    const snap = await createFolderSnapshot(folder, ac.signal);
+    const subDir = join(folder, "subdir");
+    await import("node:fs/promises").then((fs) =>
+      fs.mkdir(subDir, { recursive: true }),
+    );
+    await expect(snap.readFile("subdir")).rejects.toThrow(/regular file/);
+    const checkStream = await snap.readFile("check.yaml");
+    expect(
+      (await readStreamBytes(checkStream, ac.signal)).byteLength,
+    ).toBeGreaterThan(0);
+    await expect(snap.verify()).resolves.toBeUndefined();
+    await writeFile(join(folder, "check.yaml"), "changed\n");
+    await expect(snap.verify()).rejects.toThrow(/changed during loading/);
+
+    // loadCheckBundle by CID without context throws
+    await expect(
+      loadCheckBundle(
+        { kind: "cid", contentCid: "bafy123" },
+        undefined,
+        ac.signal,
+      ),
+    ).rejects.toThrow(/host context is required/);
+
+    // runCli using positional folder source, default stdout, and explicit signal
+    const folder2 = await makeRunnableFolder();
+    const stdoutChunks: string[] = [];
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation((chunk) => {
+        stdoutChunks.push(String(chunk));
+        return true;
+      });
+    try {
+      await runCli(["run", folder2], {
+        stdin: bytesStream(
+          new TextEncoder().encode(JSON.stringify({ value: 2 })),
+        ),
+        signal: ac.signal,
+      });
+    } finally {
+      writeSpy.mockRestore();
+    }
+    expect(JSON.parse(stdoutChunks.join(""))).toMatchObject({ pass: true });
   });
 });

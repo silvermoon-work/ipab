@@ -2208,5 +2208,195 @@ describe(
         ),
       ).toBe(true);
     });
+
+    it("samples Pivot readiness immediately on direct connect even when the first daemon cycle had no online peers", async () => {
+      await joined("pivot");
+      await updateProfile(member, url, { pivot: true });
+      const organization = config().value as unknown as Organization;
+      const target = organization.members[1]!;
+      const headCid = (
+        variables.get(organization.headId)!.value as { root: string }
+      ).root;
+      const read = await daemonObservation();
+
+      let now = 1_700_000_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      ports.probe.mockResolvedValue(false);
+      ports.connections.mockResolvedValue([]);
+      const rpc = vi
+        .spyOn(pivotRpc, "pivotReadinessOverP2p")
+        .mockResolvedValue({
+          v: 1,
+          ready: true,
+          headCid,
+          indexedHeadCid: headCid,
+          syncError: null,
+        });
+
+      const controller = new AbortController();
+      let cycle = 0;
+      let cycle1Snapshot: NetworkingSnapshot | undefined;
+      let cycle2Snapshot: NetworkingSnapshot | undefined;
+      vi.mocked(delay).mockImplementation(async () => {
+        cycle++;
+        if (cycle === 1) {
+          cycle1Snapshot = await read();
+          // Advance only 10s (< 60s syncInterval) and bring the Pivot online via direct connection.
+          now += 10_000;
+          ports.connections.mockResolvedValue([
+            {
+              peerId: target.peerId,
+              address: "/ip4/10.0.0.2/tcp/4001",
+              transport: "direct",
+            },
+          ]);
+          return;
+        }
+        cycle2Snapshot = await read();
+        controller.abort();
+        controller.signal.throwIfAborted();
+      });
+
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        { name: "AbortError" },
+      );
+
+      expect(cycle1Snapshot?.readiness?.[target.peerId]).toBeUndefined();
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(cycle2Snapshot?.connections?.peers).toEqual([
+        {
+          peerId: target.peerId,
+          address: "/ip4/10.0.0.2/tcp/4001",
+          transport: "direct",
+        },
+      ]);
+      expect(cycle2Snapshot?.readiness?.[target.peerId]).toMatchObject({
+        observedAt: 1_700_000_010_000,
+        status: { ready: true, headCid },
+        error: null,
+      });
+    });
+
+    it("refreshes Pivot readiness within the 90s freshness window across 30-45s daemon cycles and keeps local Pivot sync throttled by syncInterval", async () => {
+      await joined("pivot");
+      await updateProfile(member, url, { pivot: true });
+      const organization = config().value as unknown as Organization;
+      const target = organization.members[1]!;
+      const headCid = (
+        variables.get(organization.headId)!.value as { root: string }
+      ).root;
+      const read = await daemonObservation();
+
+      let now = 1_700_000_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      ports.probe.mockResolvedValue(true);
+      ports.connections.mockResolvedValue([
+        {
+          peerId: target.peerId,
+          address: "/ip4/10.0.0.2/tcp/4001",
+          transport: "direct",
+        },
+      ]);
+      const rpc = vi
+        .spyOn(pivotRpc, "pivotReadinessOverP2p")
+        .mockResolvedValue({
+          v: 1,
+          ready: true,
+          headCid,
+          indexedHeadCid: headCid,
+          syncError: null,
+        });
+
+      const controller = new AbortController();
+      let cycle = 0;
+      const observedAtByCycle: Array<number | undefined> = [];
+      let ageBeforeCycle3: number | undefined;
+      vi.mocked(delay).mockImplementation(async () => {
+        cycle++;
+        const snapshot = await read();
+        const observedAt = snapshot.readiness?.[target.peerId]?.observedAt;
+        observedAtByCycle.push(observedAt);
+        if (cycle === 1) {
+          // 45s later: before the 60s syncInterval, readiness must still refresh so it never ages past 90s.
+          now += 45_000;
+          return;
+        }
+        if (cycle === 2) {
+          // Advance past 90s from cycle 1 (90.5s total, 45.5s since cycle 2) before cycle 3 runs.
+          now += 45_500;
+          ageBeforeCycle3 =
+            observedAt === undefined ? undefined : now - observedAt;
+          return;
+        }
+        controller.abort();
+        controller.signal.throwIfAborted();
+      });
+
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        { name: "AbortError" },
+      );
+
+      expect(rpc).toHaveBeenCalledTimes(3);
+      expect(observedAtByCycle).toEqual([
+        1_700_000_000_000, 1_700_000_045_000, 1_700_000_090_500,
+      ]);
+      expect(ageBeforeCycle3).toBe(45_500);
+      expect(ageBeforeCycle3!).toBeLessThanOrEqual(90_000);
+
+      // Local Pivot with 0 online peers still throttles syncPivotPublications by syncInterval
+      // while refreshing its own readiness after 45s.
+      await updateProfile(member, url, {
+        pivot: true,
+        addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${target.peerId}`],
+      });
+      await updateProfile(owner, url, { pivot: true });
+      ports.probe.mockResolvedValue(false);
+      ports.connections.mockResolvedValue([]);
+      vi.spyOn(pivotRpc, "mountPivotServer").mockResolvedValue({
+        port: 12346,
+        address: "/ip4/127.0.0.1/tcp/12346",
+        listening: true,
+        close: () => Promise.resolve(),
+      });
+      vi.spyOn(pivotRpc, "ensurePivotListener").mockResolvedValue(false);
+      const pin = vi
+        .spyOn(pivotService, "pinPublication")
+        .mockRejectedValue(new Error("Remote Pivot offline"));
+      vi.spyOn(kubo, "isRecursivelyPinned").mockResolvedValue(false);
+
+      now = 1_700_001_000_000;
+      const pivotController = new AbortController();
+      let pivotCycle = 0;
+      const selfObservedAt: Array<number | undefined> = [];
+      const pinCounts: number[] = [];
+      vi.mocked(delay).mockImplementation(async () => {
+        pivotCycle++;
+        selfObservedAt.push(
+          (await read()).readiness?.[owner.node!.peerId]?.observedAt,
+        );
+        pinCounts.push(pin.mock.calls.length);
+        if (pivotCycle === 1) {
+          // 45s later (< 60s syncInterval): refresh self readiness without re-running syncPivotPublications.
+          now += 45_000;
+          return;
+        }
+        if (pivotCycle === 2) {
+          // 20s later (65s total >= 60s syncInterval): syncPivotPublications runs again.
+          now += 20_000;
+          return;
+        }
+        pivotController.abort();
+        pivotController.signal.throwIfAborted();
+      });
+
+      await expect(
+        swarmDaemon({ ...owner, syncInterval: 60 }, pivotController.signal),
+      ).rejects.toMatchObject({ name: "AbortError" });
+
+      expect(selfObservedAt).toEqual([
+        1_700_001_000_000, 1_700_001_045_000, 1_700_001_065_000,
+      ]);
+      expect(pinCounts).toEqual([1, 1, 2]);
+    });
   },
 );

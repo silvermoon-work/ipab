@@ -129,19 +129,30 @@ async function writeInjectionState(
   await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
 }
 
-async function currentLocalCid(
+interface LocalEntry {
+  readonly cid: string;
+  readonly expectCid: string;
+}
+
+async function currentLocalEntry(
   runner: IpabRunner,
   localName: string,
   stateDir: string,
-): Promise<string | undefined> {
+): Promise<LocalEntry | undefined> {
   const res = await runner.run(
     ["--swarm", "local", "--json", "get", `ipab://local/${localName}`],
     { stateDir },
   );
   if (res.code !== 0) return undefined;
   try {
-    const parsed = JSON.parse(res.stdout) as { cid?: unknown };
-    return typeof parsed.cid === "string" ? parsed.cid : undefined;
+    const parsed = JSON.parse(res.stdout) as {
+      cid?: unknown;
+      targetCid?: unknown;
+    };
+    if (typeof parsed.cid !== "string") return undefined;
+    const expectCid =
+      typeof parsed.targetCid === "string" ? parsed.targetCid : parsed.cid;
+    return { cid: parsed.cid, expectCid };
   } catch {
     return undefined;
   }
@@ -173,8 +184,8 @@ export async function ensureBuiltins(options: {
 
   for (const key of BUILTIN_KEYS) {
     const asset = manifest[key];
-    const existing = await currentLocalCid(runner, asset.localName, stateDir);
-    if (existing === asset.cid) {
+    const existing = await currentLocalEntry(runner, asset.localName, stateDir);
+    if (existing?.cid === asset.cid) {
       nextInjected[key] = asset.cid;
       unchanged.push(key);
       continue;
@@ -207,7 +218,7 @@ export async function ensureBuiltins(options: {
     }
 
     const lastOwned = prior.injected[key];
-    if (lastOwned && existing === lastOwned) {
+    if (lastOwned && existing.cid === lastOwned) {
       const pubRes = await runner.run(
         [
           "--swarm",
@@ -216,7 +227,7 @@ export async function ensureBuiltins(options: {
           asset.localName,
           asset.cid,
           "--expect",
-          lastOwned,
+          existing.expectCid,
         ],
         { stateDir },
       );
@@ -231,7 +242,7 @@ export async function ensureBuiltins(options: {
       skippedConflicts.push({
         key,
         localName: asset.localName,
-        existingCid: existing,
+        existingCid: existing.cid,
         expectedCid: asset.cid,
       });
     }

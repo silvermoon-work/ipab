@@ -2,17 +2,19 @@
 name: silvermoon
 description: >-
   在 IPAB 体系下操作 Silvermoon 平级目录与 Check 驱动的提交／接受工作流，涵盖
-  Idea 创建、阶段推进、提交前检查与共识／委托接受纪律。
+  Idea 创建、阶段推进、提交前检查、事件日志追加与共识／委托接受纪律。
 license: MIT
 compatibility: >-
-  Requires the IPAB CLI connected to a Swarm with the generic Check Runner App.
+  Requires the self-contained silvermoon CLI (Node.js >=22.20.0, bundled IPAB
+  local Swarm; works offline without any online Swarm).
 ---
 
 # Silvermoon 工作流
 
-在 IPAB 体系下，Silvermoon 通过标准 Template Bundle 创建 Idea，通过通用 Check
-Runner App（例如 `ipab:///apps/check`）执行项目、Idea 与提交前 Check，围绕 7
-个平级目录与只追加事件日志推进工作。
+Silvermoon 通过自包含的 `silvermoon` CLI（内置 IPAB 运行时、Check Runner、三个
+Check Bundles、Idea 模板与本 Skill，按需幂等同步至本机
+`ipab://local/.silvermoon/...`）驱动 7 个平级目录与只追加 `events.jsonl`
+事件日志的工作流。
 
 ## 前置条件
 
@@ -80,15 +82,127 @@ primaryBranch: main
 
 `events.jsonl` 必须严格遵循只追加（append-only）纪律：
 
-- 首行且唯一一条事件为 `created`，声明不可变的 `idea`、`at`、`eventSchemaCid`
-  以及可选的 `language`。
-- 后续事件必须以完整 canonical JCS UTF-8 JSON（UTF-16 键序、无多余空白、LF
-  结尾）直接追加在原文件末尾，完整保留原有 UTF-8 字节前缀。
-- 严禁改写、删除、重排或截断历史事件；事件不包含 `id` 或 `version` 字段，仅允许
-  7 种类型：`created`、`submit`、`accept`、`setAlias`、`setLanguage`、`abandon`、
-  `resume`。
-- 追加前须核对当前前缀与 primary 状态，遇并发冲突按正常流程整合；单日志受 1 MiB
-  / 4096 行上限约束。
+- 首行且唯一一条事件为 `created`（由 `silvermoon create-idea`
+  生成），声明不可变的
+  `idea`、`at`、`eventSchemaCid` 以及可选的 `language`。
+- 后续事件必须以完整 **canonical JCS UTF-8 JSON**（键名按 UTF-16
+  字典序严格升序、冒号/逗号后无多余空格、单行、以单个 LF `\n`
+  结尾、无 BOM）直接追加在原文件末尾，完整保留原有 UTF-8 字节前缀。
+- 严禁改写、删除、重排或截断历史事件；所有事件均
+  `additionalProperties: false`（不包含
+  `id` 或 `version` 字段），单日志受 1 MiB / 4096 行上限约束。
+- 追加前须核对当前前缀与 primary 状态，遇并发冲突按正常流程整合；写入后须运行
+  `silvermoon check-changes --worktree` / `--staged` 验证格式与前缀合法性。
+
+### 7 种事件的精确契约与 JCS 示例
+
+> 所有示例的键顺序均已严格符合 JCS 规范，可直接按相同键序构造；`at` 必须是合法的
+> RFC 3339 / ISO-8601 UTC 时间戳（如 `2026-12-03T10:00:00.000Z`）。
+
+1. **`created`**（仅首行且唯一，由 `silvermoon create-idea`
+   自动生成，勿手写覆盖）
+   - 必填：`at`、`eventSchemaCid`、`idea`、`type: "created"`；可选：`language`（规范 BCP
+     47 标签）。
+
+   ```json
+   {
+     "at": "2026-12-03T10:00:00.000Z",
+     "eventSchemaCid": "bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4",
+     "idea": "202612031000abcd",
+     "type": "created"
+   }
+   ```
+
+2. **`submit`**（提交某阶段当前目录树与直接前置目录树）
+   - 必填：`at`、`object`（7 个阶段 ID 之一）、`revision`（40/64 位小写十六进制真实 Git
+     tree ID）、`type: "submit"`、`upstream`（直接前置阶段的真实 Git tree
+     ID，`requirements` 阶段必须为 `null`）。
+
+   ```json
+   {
+     "at": "2026-12-03T10:05:00.000Z",
+     "object": "requirements",
+     "revision": "<40-hex-tree-id>",
+     "type": "submit",
+     "upstream": null
+   }
+   ```
+
+   ```json
+   {
+     "at": "2026-12-03T10:20:00.000Z",
+     "object": "research-scope",
+     "revision": "<40-hex-tree-id>",
+     "type": "submit",
+     "upstream": "<requirements-40-hex-tree-id>"
+   }
+   ```
+
+3. **`accept`**（接受与目标 `submit` 完全一致的元组）
+   - 必填：`at`、`authority`（`"user"` 或
+     `"delegate"`）、`object`、`revision`、`type: "accept"`、`upstream`。
+
+   ```json
+   {
+     "at": "2026-12-03T10:10:00.000Z",
+     "authority": "user",
+     "object": "requirements",
+     "revision": "<40-hex-tree-id>",
+     "type": "accept",
+     "upstream": null
+   }
+   ```
+
+4. **`setAlias`**（设置或清除 Idea 别名）
+   - 必填：`alias`（匹配 `^[a-z][a-z0-9-]{0,63}$` 的字符串，或 `null`
+     表示清除）、`at`、`type: "setAlias"`。
+
+   ```json
+   {
+     "alias": "my-feature",
+     "at": "2026-12-03T10:01:00.000Z",
+     "type": "setAlias"
+   }
+   ```
+
+5. **`setLanguage`**（设置或清除 Idea 内容语言）
+   - 必填：`at`、`language`（规范 BCP 47 标签如 `"zh-CN"` / `"en-US"`，或 `null`
+     表示清除）、`type: "setLanguage"`。
+
+   ```json
+   {
+     "at": "2026-12-03T10:02:00.000Z",
+     "language": "zh-CN",
+     "type": "setLanguage"
+   }
+   ```
+
+6. **`abandon`**（显式废弃 Idea；`reason` 为必填非空字符串）
+   - 必填：`at`、`reason`（非空说明）、`type: "abandon"`。
+
+   ```json
+   {
+     "at": "2026-12-03T11:00:00.000Z",
+     "reason": "Superseded by another approach.",
+     "type": "abandon"
+   }
+   ```
+
+7. **`resume`**（经授权恢复已废弃的 Idea；不允许额外字段）
+   - 必填：`at`、`type: "resume"`。
+   ```json
+   { "at": "2026-12-03T11:05:00.000Z", "type": "resume" }
+   ```
+
+### 获取真实 Git Tree ID
+
+先将阶段目录内的文档变更正常提交（或通过 `silvermoon check-idea <id>` 报告的
+`result.json` 读取），再通过 Git 读取该目录的真实 tree ID（绝不用 commit
+ID 冒充）：
+
+```sh
+git rev-parse HEAD:.silvermoon/i/<idea-id>/<stage>
+```
 
 ## 真实 Git Tree 元组与接受策略
 

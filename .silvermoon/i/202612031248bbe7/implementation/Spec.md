@@ -6,7 +6,12 @@
 
 ## 1. 实现提交与变更文件清单
 
-- **实现 Commit**：`1f8008319ba3b5257e3346b413a859b412b35b50`（`feat(slides): add sections structure and authoring plan notes across slides-spec and slides-app`）
+- **实现 Commit（主实现）**：`1f8008319ba3b5257e3346b413a859b412b35b50`（`feat(slides): add sections structure and authoring plan notes across slides-spec and slides-app`）
+- **实现 Commit（验收迭代）**：`4ecd2c77794616502c6414e028488b8f12e192c9`（`feat(slides): refine Author View split layout and fix two-column Overview nesting`——将 Plan
+  & Outline 改为右侧分栏 + 左侧下方 Speaker Notes 的 Author View、HUD 改为
+  `Author View` <-> `Play View` toggle 并移除冗余 `Notes (S)` 按钮、Hide
+  HUD 自动恢复全屏 Play View、修复 `two-column` 模板内 `<section>`
+  嵌套导致 Overview 拆页）
 
 ### 1.1 `packages/slides-spec`
 
@@ -111,12 +116,9 @@
   **100%**）。
 - **`@ipab/slides-app`**：`build`（含 Vite 前端打包与 `dist/app.car` 校验）+
   `typecheck` + `test-coverage` **PASS**（16/16 tests；Statements
-  **98.40%**、Branches **93.26%**、Functions **97.72%**、Lines **99.58%**）。
+  **98.55%**、Branches **93.62%**、Functions **97.74%**、Lines **99.58%**）。
 - **`@ipab/slide-template-viewer`**：`test` **PASS**（26/26
   tests，零改动回归通过）。
 - **全仓 `pnpm check`**（`format-check` + `build` + `lint-package` +
-  `typecheck` + `lint --max-warnings=0` +
-  `test-ci`）：所有代码与测试文件均已通过；备注：前置已接受的 5 份
-  `.silvermoon/i/202612031248bbe7/*/Spec.md`
-  存在 Prettier 格式提示，为避免未经确认改动已接受阶段目录的 Git tree
-  ID，已保留原状并在 `deployment` 阶段交由用户决策。
+  `typecheck` + `lint --max-warnings=0` + `test-ci`）：**100% PASS**（含全部 41
+  个 workspace 项目及 `.silvermoon` 规格文档）。

@@ -42,22 +42,17 @@ export async function inspectCidPath(
   const normalized = normalizeInspectPath(relativePath);
   const target = normalized ? `${rootCid}/${normalized}` : rootCid;
   const store = new IpfsStore(await readContentConfiguration());
+  const readOpts = options.signal ? { signal: options.signal } : {};
   try {
-    const node = await store.read(target, {
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    const node = await store.read(target, readOpts);
     if (node.type === "directory") {
       const entries: {
         name: string;
         type: "file" | "directory" | "other";
         cid: string;
       }[] = [];
-      for await (const entry of node.entries({
-        ...(options.signal ? { signal: options.signal } : {}),
-      })) {
-        const child = await store.read(entry.cid, {
-          ...(options.signal ? { signal: options.signal } : {}),
-        });
+      for await (const entry of node.entries(readOpts)) {
+        const child = await store.read(entry.cid, readOpts);
         entries.push({
           name: entry.name,
           type: child.type === "directory" ? "directory" : "file",
@@ -75,9 +70,7 @@ export async function inspectCidPath(
 
     const chunks: Uint8Array[] = [];
     let total = 0;
-    for await (const chunk of node.content({
-      ...(options.signal ? { signal: options.signal } : {}),
-    })) {
+    for await (const chunk of node.content(readOpts)) {
       total += chunk.byteLength;
       if (total > MAX_INSPECT_BYTES) {
         throw new Error(

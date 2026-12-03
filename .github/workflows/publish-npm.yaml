@@ -7,6 +7,7 @@ on:
       - "@ipab/bundle-builder@*"
       - "@ipab/ipfs-store@*"
       - "@ipab/web-app@*"
+      - "silvermoon@*"
   workflow_dispatch:
     inputs:
       package:
@@ -19,6 +20,7 @@ on:
           - "@ipab/bundle-builder"
           - "@ipab/web-app"
           - "@ipab/cli"
+          - "silvermoon"
       version:
         description: Exact version matching package.json
         required: true

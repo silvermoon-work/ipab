@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import {
   loadBuiltinManifest,
@@ -32,6 +33,10 @@ export interface CliOptions {
     path: string | undefined,
   ) => Promise<InspectResult>;
 }
+
+const { version: CLI_VERSION } = createRequire(import.meta.url)(
+  "../package.json",
+) as { readonly version: string };
 
 const HELP_TEXT = `silvermoon — Self-contained Silvermoon CLI backed by IPAB local Swarm
 
@@ -105,6 +110,13 @@ function generateIdeaId(now: Date): string {
   return `${stamp}${randomBytes(2).toString("hex")}`;
 }
 
+function runnerFailure(
+  res: { stderr: string; stdout: string },
+  fallback: string,
+): string {
+  return res.stderr || res.stdout || fallback;
+}
+
 async function runCheckCommand(options: {
   readonly checkKey: Extract<
     BuiltinKey,
@@ -147,9 +159,7 @@ async function runCheckCommand(options: {
     },
   );
   if (execRes.code !== 0) {
-    options.io.err(
-      execRes.stderr || execRes.stdout || "Check runner execution failed.\n",
-    );
+    options.io.err(runnerFailure(execRes, "Check runner execution failed.\n"));
     return 1;
   }
 
@@ -159,9 +169,10 @@ async function runCheckCommand(options: {
   );
   if (historyRes.code !== 0) {
     options.io.err(
-      historyRes.stderr ||
-        historyRes.stdout ||
+      runnerFailure(
+        historyRes,
         "Failed to read IPAB execution history for outputCid.\n",
+      ),
     );
     return 1;
   }
@@ -206,7 +217,7 @@ export async function runCli(
   }
 
   if (parsed.flags.get("--version")) {
-    io.out("silvermoon 0.0.0\n");
+    io.out(`${CLI_VERSION}\n`);
     return 0;
   }
   if (parsed.flags.get("--help") || !parsed.command) {
@@ -253,20 +264,23 @@ export async function runCli(
 
     const manifest = options.manifest ?? (await loadBuiltinManifest());
     const runner = options.runner ?? createProcessIpabRunner();
+    const shared = {
+      json,
+      stateDir,
+      manifest,
+      runner,
+      io,
+      ...(options.carPathOf ? { carPathOf: options.carPathOf } : {}),
+      ...(options.inspectReader
+        ? { inspectReader: options.inspectReader }
+        : {}),
+    };
 
     if (parsed.command === "check-project") {
       return await runCheckCommand({
+        ...shared,
         checkKey: "projectCheck",
         input: { repoRoot },
-        json,
-        stateDir,
-        manifest,
-        runner,
-        io,
-        ...(options.carPathOf ? { carPathOf: options.carPathOf } : {}),
-        ...(options.inspectReader
-          ? { inspectReader: options.inspectReader }
-          : {}),
       });
     }
 
@@ -277,17 +291,9 @@ export async function runCli(
         return 2;
       }
       return await runCheckCommand({
+        ...shared,
         checkKey: "ideaCheck",
         input: { repoRoot, idea },
-        json,
-        stateDir,
-        manifest,
-        runner,
-        io,
-        ...(options.carPathOf ? { carPathOf: options.carPathOf } : {}),
-        ...(options.inspectReader
-          ? { inspectReader: options.inspectReader }
-          : {}),
       });
     }
 
@@ -302,25 +308,16 @@ export async function runCli(
               ? "commit"
               : "worktree";
       const allowDelete = Boolean(parsed.flags.get("--allow-delete"));
-      const allowDeleteIds = parsed.positional;
       return await runCheckCommand({
+        ...shared,
         checkKey: "commitCheck",
         input: {
           repoRoot,
           snapshot,
-          ...(allowDelete && allowDeleteIds.length > 0
-            ? { allowDelete: allowDeleteIds }
+          ...(allowDelete && parsed.positional.length > 0
+            ? { allowDelete: parsed.positional }
             : {}),
         },
-        json,
-        stateDir,
-        manifest,
-        runner,
-        io,
-        ...(options.carPathOf ? { carPathOf: options.carPathOf } : {}),
-        ...(options.inspectReader
-          ? { inspectReader: options.inspectReader }
-          : {}),
       });
     }
 
@@ -353,9 +350,7 @@ export async function runCli(
       ];
       const renderRes = await runner.run(renderArgs, { stateDir, cwd });
       if (renderRes.code !== 0) {
-        io.err(
-          renderRes.stderr || renderRes.stdout || "Failed to render Idea.\n",
-        );
+        io.err(runnerFailure(renderRes, "Failed to render Idea.\n"));
         return 1;
       }
       io.out(`Created Idea ${ideaId} at ${targetDir}\n`);

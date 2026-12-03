@@ -1,24 +1,46 @@
 {
   "name": "silvermoon",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.5.0-rc.0",
+  "private": false,
   "type": "module",
   "description": "Self-contained Silvermoon CLI shell backed by IPAB local Swarm and built-in Check Bundles.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/silvermoon-work/ipab.git",
+    "directory": "silvermoon/cli"
+  },
+  "homepage": "https://github.com/silvermoon-work/ipab#readme",
+  "bugs": {
+    "url": "https://github.com/silvermoon-work/ipab/issues"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
   "engines": {
     "node": ">=22.20.0"
   },
   "bin": {
     "silvermoon": "dist/main.js"
   },
+  "files": [
+    "assets",
+    "dist",
+    "src",
+    "README.zh-CN.md"
+  ],
   "exports": {
     ".": {
       "types": "./dist/cli.d.ts",
       "import": "./dist/cli.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
+    "prepublishOnly": "publish-gate check --workflow ci.yaml --workflow release-validation.yaml",
     "build": "node scripts/build.mjs",
+    "lint-package": "publint --strict",
     "typecheck": "tsc --noEmit --project tsconfig.json",
     "test": "vitest run --root . --config ../../vitest.config.ts",
     "test-ci": "vitest run --root . --config ../../vitest.config.ts --tags-filter \"(unit or mock) and !release-e2e\"",
@@ -28,7 +50,6 @@
     "@ipab/bundle": "workspace:*",
     "@ipab/cli": "workspace:*",
     "@ipab/ipfs-store": "workspace:*",
-    "@silvermoon-work/silvermoon-core": "workspace:*",
     "multiformats": "catalog:",
     "yaml": "catalog:"
   },

@@ -1487,9 +1487,6 @@ importers:
       '@ipab/ipfs-store':
         specifier: workspace:*
         version: link:../../packages/ipfs-store
-      '@silvermoon-work/silvermoon-core':
-        specifier: workspace:*
-        version: link:../core
       multiformats:
         specifier: 'catalog:'
         version: 14.0.5

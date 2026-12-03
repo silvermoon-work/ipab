@@ -98,6 +98,10 @@ export interface EnsureBuiltinsOutcome {
   }[];
 }
 
+function failureDetail(res: IpabExecResult): string {
+  return res.stderr || res.stdout || `exit code ${res.code}`;
+}
+
 interface InjectionState {
   readonly injected: Partial<Record<BuiltinKey, string>>;
 }
@@ -183,7 +187,7 @@ export async function ensureBuiltins(options: {
     });
     if (importRes.code !== 0) {
       throw new Error(
-        `Failed to import built-in ${key} (${asset.file}): ${importRes.stderr || importRes.stdout}`,
+        `Failed to import built-in ${key} (${asset.file}): ${failureDetail(importRes)}`,
       );
     }
 
@@ -194,7 +198,7 @@ export async function ensureBuiltins(options: {
       );
       if (pubRes.code !== 0) {
         throw new Error(
-          `Failed to publish built-in ${key} to ipab://local/${asset.localName}: ${pubRes.stderr || pubRes.stdout}`,
+          `Failed to publish built-in ${key} to ipab://local/${asset.localName}: ${failureDetail(pubRes)}`,
         );
       }
       nextInjected[key] = asset.cid;
@@ -218,7 +222,7 @@ export async function ensureBuiltins(options: {
       );
       if (pubRes.code !== 0) {
         throw new Error(
-          `Failed to update built-in ${key} at ipab://local/${asset.localName}: ${pubRes.stderr || pubRes.stdout}`,
+          `Failed to update built-in ${key} at ipab://local/${asset.localName}: ${failureDetail(pubRes)}`,
         );
       }
       nextInjected[key] = asset.cid;

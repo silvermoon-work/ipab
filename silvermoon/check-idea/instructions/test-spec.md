@@ -1,4 +1,5 @@
-完成 `test-spec/Spec.md`：明确前置条件、操作步骤与预期结果。本阶段默认采用
+完成 `test-spec/Spec.md`（测试用例索引）及各独立用例文件（例如
+`test-spec/cases/<case-id>.md`）：每个测试用例单独一个文件，写明前置条件、操作步骤与预期结果。本阶段默认采用
 `delegated` 接受策略。`Spec.md` 是主入口提示，而非机器强制的模板要求。
 
 追加最小化的 `submit` 事件 `{at, type, object, revision, upstream}`；`accept` 在

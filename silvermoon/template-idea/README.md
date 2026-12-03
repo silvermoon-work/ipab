@@ -1,7 +1,10 @@
 # Silvermoon Idea 模板
 
 用于创建新的 Silvermoon Idea 目录骨架，生成规范的 `events.jsonl`（单行
-canonical JCS UTF-8 JSON，LF 结尾）与 7 个平级阶段目录及其 `Spec.md` 入口提示。
+canonical JCS UTF-8 JSON，LF 结尾）与 7 个平级阶段目录及其入口模板（前 5
+个规格阶段为 `Spec.md`，其中 `technical-spec` 配套 `Supplemental.md`，
+`test-spec` 为索引并配套独立用例模板 `cases/TC-01.md`；后 2
+个交付记录阶段为 `Ledger.md`）。
 
 ## 参数
 

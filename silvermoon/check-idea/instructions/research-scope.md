@@ -1,5 +1,6 @@
-完成 `research-scope/Spec.md`：明确待调研的问题、不确定点以及需要核实的事实。
-`Spec.md` 是主入口提示，而非机器强制的模板要求。
+完成
+`research-scope/Spec.md`：只列出需要调研的关键问题列表（不需要写技术风险、不确定点或调研结论），用表格标注「用户关注」项，由用户确认其中哪些是用户关注的问题并补充其他关注的问题。`Spec.md`
+是主入口提示，而非机器强制的模板要求。
 
 追加最小化的 `submit` 事件 `{at, type, object, revision, upstream}`；`accept` 在
 此基础上增加 `authority=user|delegate`，且必须匹配完全相同的元组。默认仅

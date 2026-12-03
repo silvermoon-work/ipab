@@ -119,13 +119,312 @@ export async function listUnixfsDirectory(
   store: IpfsStore,
   dirCid: CID,
 ): Promise<Map<string, CID>> {
+  const links = await listUnixfsDirectoryLinks(store, dirCid);
+  const result = new Map<string, CID>();
+  for (const [name, entry] of links) result.set(name, entry.cid);
+  return result;
+}
+
+/**
+ * Reads direct entries of a single UnixFS directory block (including Tsize) without fetching children.
+ */
+export async function listUnixfsDirectoryLinks(
+  store: IpfsStore,
+  dirCid: CID,
+): Promise<Map<string, { cid: CID; tsize: number | undefined }>> {
   if (dirCid.code !== dagPb.code)
     throw new HostError("Expected a UnixFS directory CID.");
   const bytes = await store.block.get(dirCid.toV1().toString());
   const dir = decodeUnixfsDirectory(bytes);
-  const result = new Map<string, CID>();
-  for (const [name, link] of dir.links) result.set(name, link.Hash.toV1());
+  const result = new Map<string, { cid: CID; tsize: number | undefined }>();
+  for (const [name, link] of dir.links) {
+    result.set(name, {
+      cid: link.Hash.toV1(),
+      tsize: link.Tsize,
+    });
+  }
   return result;
+}
+
+export type UnixfsMutation =
+  { op: "set"; path: string; targetCid: CID } | { op: "delete"; path: string };
+
+export interface ApplyUnixfsMutationsResult {
+  newRootCid: CID;
+  changed: boolean;
+  createdDirCids: string[];
+  removedCids: Map<string, CID>;
+}
+
+function compareSegments(a: readonly string[], b: readonly string[]): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i]! < b[i]!) return -1;
+    if (a[i]! > b[i]!) return 1;
+  }
+  return a.length - b.length;
+}
+
+interface MutableDirNode {
+  originalCid: CID | undefined;
+  links: Map<string, dagPb.PBLink>;
+  children: Map<string, MutableDirNode>;
+  dirty: boolean;
+  encodedCid?: CID;
+  newlyWritten?: boolean;
+}
+
+/**
+ * Batch O(affected depth) atomic UnixFS tree mutation: applies all set/delete
+ * operations and empty parent pruning on an in-memory overlay tree, then encodes
+ * and writes each modified directory block at most once.
+ */
+export async function applyUnixfsMutations(
+  store: IpfsStore,
+  rootCid: CID,
+  mutations: readonly UnixfsMutation[],
+): Promise<ApplyUnixfsMutationsResult> {
+  const canonicalRoot = rootCid.toV1();
+  if (mutations.length === 0) {
+    return {
+      newRootCid: canonicalRoot,
+      changed: false,
+      createdDirCids: [],
+      removedCids: new Map(),
+    };
+  }
+
+  // 1. Validate all paths and check for duplicates or ancestor/descendant conflicts.
+  const parsed = mutations.map((mutation) => ({
+    mutation,
+    segments: splitPath(mutation.path),
+  }));
+  const sorted = [...parsed].sort((a, b) =>
+    compareSegments(a.segments, b.segments),
+  );
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i]!;
+    const b = sorted[i + 1]!;
+    if (
+      a.segments.length === b.segments.length &&
+      a.segments.every((seg, idx) => seg === b.segments[idx])
+    ) {
+      throw new HostError(`Duplicate UnixFS mutation path: ${a.mutation.path}`);
+    }
+    if (
+      a.segments.length < b.segments.length &&
+      a.segments.every((seg, idx) => seg === b.segments[idx])
+    ) {
+      throw new HostError(
+        `Conflicting ancestor/descendant UnixFS mutation paths: ${a.mutation.path} and ${b.mutation.path}`,
+      );
+    }
+  }
+
+  // 2. Pre-resolve all set target blocks before modifying any directory blocks.
+  const resolvedTargets = new Map<string, { cid: CID; tsize: number }>();
+  for (const { mutation } of parsed) {
+    if (mutation.op !== "set") continue;
+    const canonicalTarget = mutation.targetCid.toV1();
+    const tsize = await nodeTsize(store, canonicalTarget);
+    resolvedTargets.set(mutation.path, { cid: canonicalTarget, tsize });
+  }
+
+  // 3. Load root directory block on demand.
+  let rootDir: DecodedUnixfsDirectory;
+  if (canonicalRoot.code !== dagPb.code) {
+    const first = parsed[0]!.mutation;
+    throw new HostError(
+      first.op === "delete"
+        ? `Path does not exist: ${first.path}`
+        : `Cannot write path '${first.path}': ancestor '' is not a directory.`,
+    );
+  }
+  const rootBytes = await store.block.get(canonicalRoot.toString());
+  try {
+    rootDir = decodeUnixfsDirectory(rootBytes);
+  } catch {
+    const first = parsed[0]!.mutation;
+    throw new HostError(
+      first.op === "delete"
+        ? `Path does not exist: ${first.path}`
+        : `Cannot write path '${first.path}': ancestor '' is not a directory.`,
+    );
+  }
+
+  const rootNode: MutableDirNode = {
+    originalCid: canonicalRoot,
+    links: rootDir.links,
+    children: new Map(),
+    dirty: false,
+  };
+
+  // 4. Apply all mutations onto the in-memory overlay tree.
+  const removedCids = new Map<string, CID>();
+  for (const { mutation, segments } of parsed) {
+    const trail: MutableDirNode[] = [rootNode];
+    let current = rootNode;
+
+    if (mutation.op === "set") {
+      for (let i = 0; i < segments.length - 1; i++) {
+        const seg = segments[i]!;
+        let child = current.children.get(seg);
+        if (!child) {
+          const existingLink = current.links.get(seg);
+          if (existingLink) {
+            const childCid = existingLink.Hash.toV1();
+            if (childCid.code !== dagPb.code) {
+              throw new HostError(
+                `Cannot write path '${mutation.path}': ancestor '${segments.slice(0, i + 1).join("/")}' is not a directory.`,
+              );
+            }
+            const childBytes = await store.block.get(childCid.toString());
+            let decoded: DecodedUnixfsDirectory;
+            try {
+              decoded = decodeUnixfsDirectory(childBytes);
+            } catch {
+              throw new HostError(
+                `Cannot write path '${mutation.path}': ancestor '${segments.slice(0, i + 1).join("/")}' is not a directory.`,
+              );
+            }
+            child = {
+              originalCid: childCid,
+              links: decoded.links,
+              children: new Map(),
+              dirty: false,
+            };
+          } else {
+            child = {
+              originalCid: undefined,
+              links: new Map(),
+              children: new Map(),
+              dirty: true,
+            };
+          }
+          current.children.set(seg, child);
+        }
+        current = child;
+        trail.push(current);
+      }
+
+      const leaf = segments[segments.length - 1]!;
+      const target = resolvedTargets.get(mutation.path)!;
+      current.links.set(leaf, {
+        Name: leaf,
+        Hash: target.cid,
+        Tsize: target.tsize,
+      });
+      for (const node of trail) node.dirty = true;
+    } else {
+      for (let i = 0; i < segments.length - 1; i++) {
+        const seg = segments[i]!;
+        let child = current.children.get(seg);
+        if (!child) {
+          const existingLink = current.links.get(seg);
+          if (!existingLink)
+            throw new HostError(`Path does not exist: ${mutation.path}`);
+          const childCid = existingLink.Hash.toV1();
+          if (childCid.code !== dagPb.code)
+            throw new HostError(`Path does not exist: ${mutation.path}`);
+          const childBytes = await store.block.get(childCid.toString());
+          let decoded: DecodedUnixfsDirectory;
+          try {
+            decoded = decodeUnixfsDirectory(childBytes);
+          } catch {
+            throw new HostError(`Path does not exist: ${mutation.path}`);
+          }
+          child = {
+            originalCid: childCid,
+            links: decoded.links,
+            children: new Map(),
+            dirty: false,
+          };
+          current.children.set(seg, child);
+        }
+        current = child;
+        trail.push(current);
+      }
+
+      const leaf = segments[segments.length - 1]!;
+      const existing = current.links.get(leaf);
+      if (!existing)
+        throw new HostError(`Path does not exist: ${mutation.path}`);
+      removedCids.set(mutation.path, existing.Hash.toV1());
+      current.links.delete(leaf);
+      for (const node of trail) node.dirty = true;
+    }
+  }
+
+  // 5. Single bottom-up pass: prune empty non-root directories and encode dirty blocks once.
+  const finalize = async (
+    node: MutableDirNode,
+    isRoot: boolean,
+  ): Promise<{ pruned: true } | { pruned: false; cid: CID; tsize: number }> => {
+    const childNames = [...node.children.keys()].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const childName of childNames) {
+      const child = node.children.get(childName)!;
+      if (!child.dirty) continue;
+      const result = await finalize(child, false);
+      if (result.pruned) {
+        node.links.delete(childName);
+        node.children.delete(childName);
+      } else {
+        node.links.set(childName, {
+          Name: childName,
+          Hash: result.cid,
+          Tsize: result.tsize,
+        });
+      }
+    }
+
+    if (!isRoot && node.links.size === 0) {
+      return { pruned: true };
+    }
+
+    const encoded = await encodeUnixfsDirectory(node.links.values());
+    if (!node.originalCid || !encoded.cid.equals(node.originalCid)) {
+      await store.put(encoded.cid, encoded.bytes);
+      node.newlyWritten = true;
+      node.encodedCid = encoded.cid;
+    } else {
+      node.newlyWritten = false;
+      node.encodedCid = node.originalCid;
+    }
+    return { pruned: false, cid: node.encodedCid, tsize: encoded.tsize };
+  };
+
+  const rootResult = await finalize(rootNode, true);
+  const finalRootCid = rootResult.pruned ? canonicalRoot : rootResult.cid;
+  const changed = !finalRootCid.equals(canonicalRoot);
+
+  // 6. Collect newly written directory CIDs in deterministic pre-order (root first, deduplicated).
+  const createdDirCids: string[] = [];
+  const seen = new Set<string>();
+  const collect = (node: MutableDirNode): void => {
+    if (node.newlyWritten && node.encodedCid) {
+      const key = node.encodedCid.toString();
+      if (!seen.has(key)) {
+        seen.add(key);
+        createdDirCids.push(key);
+      }
+    }
+    const childNames = [...node.children.keys()].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const name of childNames) {
+      collect(node.children.get(name)!);
+    }
+  };
+  if (changed) collect(rootNode);
+
+  return {
+    newRootCid: finalRootCid,
+    changed,
+    createdDirCids,
+    removedCids,
+  };
 }
 
 /**
@@ -397,5 +696,151 @@ export async function walkUnixfsNames(
 
   await visit(rootCid.toV1(), "", 0, false);
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return { entries, truncated, skippedSubtrees };
+}
+
+export interface WalkUnixfsTreeOptions {
+  /** Root-level metadata files to skip (e.g. .bundle.yaml, .bundle-type.yaml, entry.json). */
+  skipRootFiles?: ReadonlySet<string>;
+  /** Prefix prepended to discovered paths when walking a subtree. */
+  prefix?: string;
+  /** Maximum directory traversal depth (default: 16). */
+  maxDepth?: number;
+  /** Maximum directory blocks visited (default: 2048). */
+  maxNodes?: number;
+}
+
+export interface WalkUnixfsTreeEntry {
+  path: string;
+  name: string;
+  cid: string;
+  size: number | undefined;
+  kind: "directory" | "file" | "raw" | "other";
+}
+
+export interface WalkUnixfsTreeResult {
+  entries: WalkUnixfsTreeEntry[];
+  truncated: boolean;
+  skippedSubtrees: number;
+}
+
+function classifyDagPbBlock(bytes: Uint8Array): "directory" | "file" | "other" {
+  let node: dagPb.PBNode;
+  try {
+    node = dagPb.decode(bytes);
+  } catch {
+    return "other";
+  }
+  if (!node.Data) return "other";
+  try {
+    const unixfs = UnixFS.unmarshal(node.Data);
+    if (unixfs.type === "directory") return "directory";
+    if (unixfs.type === "file" || unixfs.type === "raw") return "file";
+    return "other";
+  } catch {
+    return "other";
+  }
+}
+
+/**
+ * Pure UnixFS bounded recursive traversal: does not fold or skip files inside
+ * directories containing `.bundle.yaml`. Unreachable children are counted in
+ * `skippedSubtrees` rather than failing or fabricating a node kind.
+ */
+export async function walkUnixfsTree(
+  store: IpfsStore,
+  rootCid: CID,
+  options: WalkUnixfsTreeOptions = {},
+): Promise<WalkUnixfsTreeResult> {
+  const skipRoot = options.skipRootFiles ?? new Set<string>();
+  const prefix = options.prefix ?? "";
+  const maxDepth = options.maxDepth ?? 16;
+  const maxNodes = options.maxNodes ?? 2048;
+
+  const entries: WalkUnixfsTreeEntry[] = [];
+  let visitedNodes = 0;
+  let truncated = false;
+  let skippedSubtrees = 0;
+
+  const visit = async (
+    dirCid: CID,
+    currentPath: string,
+    depth: number,
+  ): Promise<void> => {
+    if (depth > maxDepth || visitedNodes >= maxNodes) {
+      truncated = true;
+      skippedSubtrees++;
+      return;
+    }
+    visitedNodes++;
+    let bytes: Uint8Array;
+    try {
+      bytes = await store.block.get(dirCid.toV1().toString());
+    } catch {
+      skippedSubtrees++;
+      return;
+    }
+    let dir: DecodedUnixfsDirectory;
+    try {
+      dir = decodeUnixfsDirectory(bytes);
+    } catch {
+      return;
+    }
+
+    const isRoot = currentPath === "";
+    const sortedNames = [...dir.links.keys()].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const name of sortedNames) {
+      if (isRoot && skipRoot.has(name)) continue;
+      const link = dir.links.get(name)!;
+      const childCid = link.Hash.toV1();
+      const childPath = currentPath ? `${currentPath}/${name}` : name;
+      const fullPath = prefix ? `${prefix}/${childPath}` : childPath;
+
+      if (childCid.code === 0x55) {
+        entries.push({
+          path: fullPath,
+          name,
+          cid: childCid.toString(),
+          size: link.Tsize,
+          kind: "raw",
+        });
+        continue;
+      }
+      if (childCid.code !== dagPb.code) {
+        entries.push({
+          path: fullPath,
+          name,
+          cid: childCid.toString(),
+          size: link.Tsize,
+          kind: "other",
+        });
+        continue;
+      }
+
+      let childBytes: Uint8Array;
+      try {
+        childBytes = await store.block.get(childCid.toString());
+      } catch {
+        skippedSubtrees++;
+        continue;
+      }
+      const kind = classifyDagPbBlock(childBytes);
+      entries.push({
+        path: fullPath,
+        name,
+        cid: childCid.toString(),
+        size: link.Tsize,
+        kind,
+      });
+      if (kind === "directory") {
+        await visit(childCid, childPath, depth + 1);
+      }
+    }
+  };
+
+  await visit(rootCid.toV1(), "", 0);
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return { entries, truncated, skippedSubtrees };
 }

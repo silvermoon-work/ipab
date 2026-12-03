@@ -478,6 +478,42 @@ occupied Name 必须显式
 不支持覆盖。发布成功后相关 Name 订阅同步；同步失败会报告非零和 stale，
 即使 HEAD 已经提交，也不能把订阅失败误报成 HEAD 未提交。
 
+### Swarm UnixFS 路径操作（`ipab fs`）
+
+自 State v7 起，Swarm HEAD 直接指向 UnixFS 根目录（`dag-pb`）。`ipab fs`
+提供面向路径的基础树操作，均支持全局 `--swarm`（默认当前 Swarm）与 `--json`：
+
+```sh
+ipab fs ls [PATH] [--all] [--recursive] [--refresh | --no-refresh]
+ipab fs stat PATH [--refresh | --no-refresh]
+ipab fs set PATH CID [--expect OLD_CID | --replace]
+ipab fs rm PATH [--expect OLD_CID]
+```
+
+- **`fs ls [PATH]`**：列举目录直接子项（默认不拉取子块，`kind` 为
+  `"unknown"`）；
+  根目录默认隐藏受保护的 v7 根元数据文件，传 `--all` 时显示并标注
+  `protected: true`；传 `--recursive` 按有界深度／节点数递归遍历（不因
+  `.bundle.yaml` 折叠目录），截断或跳过不可达子树时在 `stderr` 提示而不污染
+  `stdout`。
+- **`fs stat PATH`**：查看单路径元数据（`CID`、`Kind`、`Size`，目录额外提供
+  `Bundle` 与 `Entries`）。
+- **`fs set PATH CID`**：将本地 `IpfsStore` 中已存在的规范 CID 挂载到路径
+  `PATH`（不自动打包本地文件，本地缺块返回
+  `CONTENT_NOT_FOUND`）；目标路径已有不同
+  CID 且未传 `--expect` 或 `--replace` 时返回退出码 `3`（`EDIT_CONFLICT`）；目标
+  CID 与当前一致时幂等返回 `changed: false`（`Unchanged`）。
+- **`fs rm PATH`**：删除路径并自动裁剪空父目录（永不删除根目录 `/`）；传
+  `--expect OLD_CID` 时要求当前 CID 匹配，不匹配或缺失均返回退出码 `3`。
+- **根元数据保护**：v7 根下的 `.bundle.yaml`、`typeFile`（默认
+  `.bundle-type.yaml`）与 `entryFile`（默认
+  `swarm-root.json`）及其一级前缀禁止通过
+  `fs set`/`fs rm` 改写或删除（`PROTECTED_PATH`，退出码 `1`）。
+- **旧版 Swarm（v2–v6）边界**：`fs ls` 与 `fs stat` 基于 `snapshot.names`
+  提供只读虚拟视图（`virtual: true, readOnly: true, snapshotVersion: "legacy"`）；
+  `fs set` 与 `fs rm` 明确报错拒绝（`UNSUPPORTED_SWARM_VERSION`，退出码
+  `1`），不执行隐式数据迁移。
+
 ## App 开发（上层 Node profile）
 
 Node App 的旧 `ipab.resolvePin` 和对应 IPC 操作已移除；按准确 CID 读取，

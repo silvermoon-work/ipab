@@ -412,7 +412,10 @@ describe("built Check viewer App", { tags: ["release-e2e"] }, () => {
         ],
         { env },
       );
-      expect(JSON.parse(passEntry.stdout)).toEqual({
+      const passDir = passEntry.stdout.trim();
+      expect(
+        JSON.parse(await readFile(join(passDir, "result.json"), "utf8")),
+      ).toEqual({
         check: "check",
         checkpoint: "step",
         pass: true,
@@ -485,7 +488,10 @@ describe("built Check viewer App", { tags: ["release-e2e"] }, () => {
         ],
         { env },
       );
-      expect(JSON.parse(failEntry.stdout)).toEqual({
+      const failDir = failEntry.stdout.trim();
+      expect(
+        JSON.parse(await readFile(join(failDir, "result.json"), "utf8")),
+      ).toEqual({
         check: "check",
         checkpoint: "step",
         pass: false,

@@ -64,19 +64,27 @@ import {
   isReservedLocalHost,
   swarmUrl as canonicalSwarmUrl,
 } from "./config.js";
+import { bundleJson, contentCar, provideContent } from "./content-provider.js";
+import { setUnixfsPath, walkUnixfsNames } from "./unixfs-tree.js";
 import {
-  bundleJson,
-  contentCar,
-  provideContent,
-  provideShallowContent,
-} from "./content-provider.js";
-import {
-  deleteUnixfsPath,
-  listUnixfsDirectory,
-  resolveUnixfsPath,
-  setUnixfsPath,
-  walkUnixfsNames,
-} from "./unixfs-tree.js";
+  assertWritableSwarmFsPath,
+  createSwarmFs,
+  isV7Snapshot,
+  listSubtreeNames,
+  normalizeSwarmFsPath,
+  resolveSnapshotName,
+  v7RootSkipFiles,
+  type BoundHead,
+  type SwarmFsTransport,
+} from "./swarm-fs-core.js";
+
+export {
+  isV7Snapshot,
+  listSubtreeNames,
+  resolveSnapshotName,
+  v7RootSkipFiles,
+  type BoundHead,
+};
 import {
   parsePublicationPins,
   pinPublication,
@@ -3042,11 +3050,6 @@ async function readyMembership(
   }
   return record;
 }
-export interface BoundHead {
-  read(): Promise<Variable & { root: string; etag: string }>;
-  write(root: string, cid: string, key: string): Promise<Variable>;
-  writeWithReceipt(receipt: ScopeWriteReceipt): Promise<Variable>;
-}
 function headValue(head: Variable): Variable & { root: string; etag: string } {
   const value = object(head.value, "HEAD");
   if (Object.keys(value).join() !== "root" || typeof value.root !== "string")
@@ -4007,57 +4010,6 @@ async function writeV7RootBundle(
     skillPath: meta.skillPath,
   });
   return jsonBundle(store, swarmRootType, value);
-}
-export function isV7Snapshot(snapshot: Snapshot): boolean {
-  return snapshot.stateBundle?.unixfsRoot?.version === 7;
-}
-export function v7RootSkipFiles(snapshot: Snapshot): Set<string> {
-  const root = snapshot.stateBundle?.unixfsRoot;
-  if (!root) return new Set();
-  return new Set([".bundle.yaml", root.typeFile, root.entryFile]);
-}
-export async function resolveSnapshotName(
-  store: IpfsStore,
-  snapshot: Snapshot,
-  name: string,
-): Promise<CID | undefined> {
-  if (isV7Snapshot(snapshot))
-    return resolveUnixfsPath(store, CID.parse(snapshot.stateBundle!.cid), name);
-  return Object.hasOwn(snapshot.names, name) ? snapshot.names[name] : undefined;
-}
-export async function listSubtreeNames(
-  store: IpfsStore,
-  snapshot: Snapshot,
-  prefix: string,
-  flatOnly = false,
-): Promise<Array<{ name: string; cid: CID }>> {
-  if (isV7Snapshot(snapshot)) {
-    const dirCid = await resolveUnixfsPath(
-      store,
-      CID.parse(snapshot.stateBundle!.cid),
-      prefix,
-    );
-    if (!dirCid) return [];
-    if (flatOnly) {
-      const entries = await listUnixfsDirectory(store, dirCid);
-      return [...entries.entries()]
-        .map(([child, cid]) => ({ name: `${prefix}/${child}`, cid }))
-        .sort((a, b) => a.name.localeCompare(b.name));
-    }
-    const walked = await walkUnixfsNames(store, dirCid, {
-      prefix,
-      stopAtBundle: true,
-    });
-    return walked.entries.map((entry) => ({
-      name: entry.name,
-      cid: CID.parse(entry.targetCid),
-    }));
-  }
-  const needle = `${prefix}/`;
-  return Object.entries(snapshot.names)
-    .filter(([name]) => name.startsWith(needle))
-    .map(([name, cid]) => ({ name, cid }))
-    .sort((a, b) => a.name.localeCompare(b.name));
 }
 async function readV7Root(store: IpfsStore, cid: CID): Promise<Snapshot> {
   const canonical = cid.toV1();
@@ -6857,6 +6809,19 @@ function hasMeta(snapshot: Snapshot): boolean {
     snapshot.stateBundle !== undefined || Object.hasOwn(snapshot.names, "ipab")
   );
 }
+export const swarmFsTransport: SwarmFsTransport = {
+  pointer,
+  writeNamesHead,
+  readSnapshot,
+  swarmHeader,
+  localHeader,
+  lazyPrivateSource,
+  invalidateSwarmHeader,
+  prepareNamesPublication,
+  missingContent,
+};
+const swarmFs = createSwarmFs(swarmFsTransport);
+
 export interface SharedSkill {
   name: string;
   cid: string;
@@ -6868,15 +6833,11 @@ export async function swarmSkills(
   requested: readonly string[],
   owner: string,
 ): Promise<SharedSkill[]> {
-  const warm = await localHeader(context, configUrl);
-  if (warm && !warm.header.localSourceReady)
-    await lazyPrivateSource(
-      context,
-      configUrl,
-      warm.account,
-      warm.header.config,
-    );
-  let header = warm?.header ?? (await swarmHeader(context, configUrl));
+  let ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
+    mode: "active",
+    preferLocalCache: true,
+    shouldRefresh: (current) => !hasMeta(current.snapshot),
+  });
   const roots = new Set<string>();
   const protect = async (cid: string) => {
     roots.add(cid);
@@ -6885,32 +6846,28 @@ export async function swarmSkills(
     await context.store.confirmRetained(owner, values);
   };
   for (let attempt = 0; ; attempt++) {
-    if (!hasMeta(header.snapshot) && header.source === "cache" && !attempt) {
-      header = await swarmHeader(context, configUrl, true);
-      continue;
-    }
-    if (hasMeta(header.snapshot)) {
-      if (isV7Snapshot(header.snapshot)) {
+    if (hasMeta(ctx.snapshot)) {
+      if (ctx.isV7) {
         if (context.store.supportsRetention) {
-          const rootId = metaCid(header.snapshot);
+          const rootId = metaCid(ctx.snapshot);
           await context.store.retainDirect(owner, [rootId]);
           await context.store.confirmDirectRetained(owner, [rootId]);
         }
       } else {
-        await protect(metaCid(header.snapshot));
+        await protect(metaCid(ctx.snapshot));
       }
     }
-    const meta = await swarmMeta(context, header);
+    const meta = await swarmMeta(context, ctx.header);
     if (!meta.skillPath)
       throw new HostError(
-        header.snapshot.stateBundle
+        ctx.snapshot.stateBundle
           ? "This Swarm uses the earlier exact State Bundle type without skillPath. There is no in-place root-configuration migration command. Create a new seeded Swarm and explicitly republish reviewed Names. Publishing a user Name ipab never overrides root configuration; upgrades never rewrite it."
-          : `This Swarm uses the legacy exact Meta type without skillPath. Explicitly build and publish a new typed Meta Bundle with templatePath and registryPath preserved and skillPath chosen, then run ipab publish ipab META_SOURCE --expect ${metaCid(header.snapshot)}. Upgrades never overwrite Meta.`,
+          : `This Swarm uses the legacy exact Meta type without skillPath. Explicitly build and publish a new typed Meta Bundle with templatePath and registryPath preserved and skillPath chosen, then run ipab publish ipab META_SOURCE --expect ${metaCid(ctx.snapshot)}. Upgrades never overwrite Meta.`,
       );
     const prefix = `${meta.skillPath}/`;
     const entries = await listSubtreeNames(
       context.store,
-      header.snapshot,
+      ctx.snapshot,
       meta.skillPath,
       true,
     );
@@ -6949,8 +6906,11 @@ export async function swarmSkills(
           (skill) => skill.name === reference || skill.identity === reference,
         ),
     );
-    if (missing.length && !attempt && header.source === "cache") {
-      header = await swarmHeader(context, configUrl, true);
+    if (missing.length && !attempt && ctx.source === "cache" && !ctx.isLocal) {
+      ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
+        mode: "active",
+        forceRefresh: true,
+      });
       continue;
     }
     if (missing.length)
@@ -6966,32 +6926,42 @@ export async function resolveTemplateSelector(
   configUrl: string,
 ): Promise<string> {
   formalName(selector);
-  const warm = await localHeader(context, configUrl);
-  if (warm && !warm.header.localSourceReady)
-    await lazyPrivateSource(
-      context,
-      configUrl,
-      warm.account,
-      warm.header.config,
-    );
-  let header = warm?.header ?? (await swarmHeader(context, configUrl));
-  if (!hasMeta(header.snapshot) && header.source === "cache")
-    header = await swarmHeader(context, configUrl, true);
-  for (let attempt = 0; ; attempt++) {
-    const meta = await swarmMeta(context, header);
-    const name = formalName(`${meta.templatePath}/${selector}`);
-    const target = await resolveSnapshotName(
-      context.store,
-      header.snapshot,
-      name,
-    );
-    if (target) return artifactValue(context.store, target.toString());
-    if (attempt || header.source !== "cache")
-      throw new HostError(
-        `Template Name "${name}" was not found after refreshing HEAD.`,
+  let cachedHeader: SwarmHeader | undefined;
+  let cachedName: string | undefined;
+  let cachedTarget: CID | undefined;
+  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
+    mode: "active",
+    preferLocalCache: true,
+    shouldRefresh: async (current) => {
+      if (!hasMeta(current.snapshot)) return true;
+      await current.ensureLocalSource();
+      const meta = await swarmMeta(context, current.header);
+      const name = formalName(`${meta.templatePath}/${selector}`);
+      const target = await resolveSnapshotName(
+        context.store,
+        current.snapshot,
+        name,
       );
-    header = await swarmHeader(context, configUrl, true);
+      cachedHeader = current.header;
+      cachedName = name;
+      cachedTarget = target;
+      return !target;
+    },
+  });
+  let name: string;
+  let target: CID | undefined;
+  if (ctx.header === cachedHeader) {
+    name = cachedName!;
+    target = cachedTarget;
+  } else {
+    const meta = await swarmMeta(context, ctx.header);
+    name = formalName(`${meta.templatePath}/${selector}`);
+    target = await resolveSnapshotName(context.store, ctx.snapshot, name);
   }
+  if (target) return artifactValue(context.store, target.toString());
+  throw new HostError(
+    `Template Name "${name}" was not found after refreshing HEAD.`,
+  );
 }
 async function templateEntry(
   context: SwarmContext,
@@ -7161,52 +7131,38 @@ export async function swarmTemplates(
   selector?: string,
 ) {
   if (selector !== undefined) templateName(selector);
-  const warm = await localHeader(context, configUrl);
-  if (warm && !warm.header.localSourceReady)
-    await lazyPrivateSource(
-      context,
-      configUrl,
-      warm.account,
-      warm.header.config,
-    );
-  let header =
-    warm?.header ??
-    (await swarmHeader(context, configUrl, undefined, "local-first"));
-  for (let attempt = 0; ; attempt++) {
-    if (!hasMeta(header.snapshot) && header.source === "cache" && !attempt) {
-      header = await swarmHeader(context, configUrl, true, "local-first");
-      continue;
-    }
-    const meta = await swarmMeta(context, header);
-    const name =
-      selector === undefined
-        ? undefined
-        : formalName(`${meta.templatePath}/${selector}`);
-    if (
-      name &&
-      !(await resolveSnapshotName(context.store, header.snapshot, name)) &&
-      header.source === "cache" &&
-      !attempt
-    ) {
-      header = await swarmHeader(context, configUrl, true, "local-first");
-      continue;
-    }
-    const selectors =
-      selector === undefined
-        ? (
-            await listSubtreeNames(
-              context.store,
-              header.snapshot,
-              meta.templatePath,
-              false,
-            )
-          ).map((entry) => entry.name.slice(meta.templatePath.length + 1))
-        : [selector];
-    const items = [];
-    for (const item of selectors)
-      items.push(await templateEntry(context, configUrl, header, item));
-    return items;
-  }
+  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
+    mode: "local-first",
+    preferLocalCache: true,
+    shouldRefresh: async (current) => {
+      if (!hasMeta(current.snapshot)) return true;
+      if (selector === undefined) return false;
+      await current.ensureLocalSource();
+      const meta = await swarmMeta(context, current.header);
+      const name = formalName(`${meta.templatePath}/${selector}`);
+      return !(await resolveSnapshotName(
+        context.store,
+        current.snapshot,
+        name,
+      ));
+    },
+  });
+  const meta = await swarmMeta(context, ctx.header);
+  const selectors =
+    selector === undefined
+      ? (
+          await listSubtreeNames(
+            context.store,
+            ctx.snapshot,
+            meta.templatePath,
+            false,
+          )
+        ).map((entry) => entry.name.slice(meta.templatePath.length + 1))
+      : [selector];
+  const items = [];
+  for (const item of selectors)
+    items.push(await templateEntry(context, configUrl, ctx.header, item));
+  return items;
 }
 export async function setSwarmTemplate(
   context: SwarmContext,
@@ -7216,7 +7172,7 @@ export async function setSwarmTemplate(
   expect?: string,
 ) {
   templateName(selector);
-  await pointer(context, configUrl);
+  await swarmFsTransport.pointer(context, configUrl);
   const content = await templatePublicationSource(source, context.store);
   const details = await inspectTemplate(context.store, content);
   let location:
@@ -7257,87 +7213,58 @@ export async function removeSwarmTemplate(
 ) {
   templateName(selector);
   const expected = exactCid(expect);
-  const head = await pointer(context, configUrl);
   let basis: string | undefined;
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const currentHead = await head.read();
-    const current = await readSnapshot(
-      context.store,
-      currentHead.root,
-      configUrl,
-    );
-    const meta = await swarmMeta(context, { snapshot: current });
-    const name = formalName(`${meta.templatePath}/${selector}`);
-    if (basis !== undefined && basis !== name)
-      throw new HostError(
-        "Template Meta path changed during removal; inspect and retry.",
-        3,
-        "EDIT_CONFLICT",
-        "publication",
-      );
-    basis = name;
-    const old = (
-      await resolveSnapshotName(context.store, current, name)
-    )?.toString();
-    if (!old)
-      throw new HostError(
-        `Template Name "${name}" is missing; nothing was removed.`,
-      );
-    if (old !== expected)
-      throw new HostError(
-        `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
-        3,
-        "EDIT_CONFLICT",
-        "publication",
-      );
-    let next: string;
-    if (isV7Snapshot(current)) {
-      next = await prepareV7PathDelete(context, configUrl, current, name);
-    } else {
-      const names = { ...current.names };
-      delete names[name];
-      next = await prepareNamesPublication(
-        context,
-        configUrl,
-        current,
-        names,
-        [],
-      );
-    }
-    try {
-      await writeNamesHead(context, configUrl, head, next, currentHead.cid);
-    } catch (cause) {
-      if (cause instanceof HostError && cause.code === "PIVOT_PIN_FAILED")
-        throw cause;
-      if (cause instanceof ScopeApiError && cause.status === 412) continue;
-      throw new HostError(
+  const committed = await swarmFs.commitSwarmPaths(context, configUrl, {
+    allowLegacyNames: true,
+    refreshAfterCommit: true,
+    plan: async (planCtx) => {
+      const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
+      const name = formalName(`${meta.templatePath}/${selector}`);
+      if (basis !== undefined && basis !== name)
+        throw new HostError(
+          "Template Meta path changed during removal; inspect and retry.",
+          3,
+          "EDIT_CONFLICT",
+          "publication",
+        );
+      basis = name;
+      const old = (await planCtx.resolve(name))?.toString();
+      if (!old)
+        throw new HostError(
+          `Template Name "${name}" is missing; nothing was removed.`,
+        );
+      if (old !== expected)
+        throw new HostError(
+          `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
+          3,
+          "EDIT_CONFLICT",
+          "publication",
+        );
+      return {
+        kind: "commit",
+        operations: [{ op: "delete", path: name }],
+        recursiveRoots: [],
+        retainedRecursive: [],
+        result: {
+          swarm: configUrl,
+          templatePath: meta.templatePath,
+          metaCid: metaCid(planCtx.snapshot),
+          selector,
+          name,
+          reference: formatNameReference(configUrl, name),
+          targetCid: old,
+        },
+      };
+    },
+    messages: {
+      unconfirmed: (cause) =>
         `Template removal unconfirmed: ${message(cause)}. Inspect HEAD before retry.`,
-        1,
-        "HEAD_UNCONFIRMED",
-        "publication",
-      );
-    }
-    try {
-      await swarmHeader(context, configUrl, true);
-    } catch (cause) {
-      throw new HostError(
+      pinStale: (cause) =>
         `Template removal committed, but HEAD/subscription refresh failed: ${message(cause)}. No content was deleted.`,
-        1,
-        "PIN_STALE",
-        "publication",
-      );
-    }
-    return {
-      swarm: configUrl,
-      templatePath: meta.templatePath,
-      metaCid: metaCid(current),
-      selector,
-      name,
-      reference: formatNameReference(configUrl, name),
-      targetCid: old,
-    };
-  }
-  throw new HostError("HEAD is busy; retry the template removal.");
+      headBusy: () => "HEAD is busy; retry the template removal.",
+    },
+  });
+  return committed.result;
 }
 async function registryAssociations(
   context: SwarmContext,
@@ -7370,10 +7297,11 @@ export async function swarmRegistrations(
   context: SwarmContext,
   configUrl: string,
 ): Promise<Association[]> {
-  let header = await swarmHeader(context, configUrl);
-  if (!hasMeta(header.snapshot) && header.source === "cache")
-    header = await swarmHeader(context, configUrl, true);
-  return registryAssociations(context, header);
+  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
+    mode: "active",
+    shouldRefresh: (current) => !hasMeta(current.snapshot),
+  });
+  return registryAssociations(context, ctx.header);
 }
 export async function swarmAssociation(
   context: SwarmContext,
@@ -7381,18 +7309,6 @@ export async function swarmAssociation(
   schemaCid: string,
   mode: "active" | "local-first" = "active",
 ): Promise<Association | undefined> {
-  const warm =
-    mode === "local-first" ? await localHeader(context, configUrl) : undefined;
-  if (warm && !warm.header.localSourceReady)
-    await lazyPrivateSource(
-      context,
-      configUrl,
-      warm.account,
-      warm.header.config,
-    );
-  let header = warm?.header ?? (await swarmHeader(context, configUrl));
-  if (!hasMeta(header.snapshot) && header.source === "cache")
-    header = await swarmHeader(context, configUrl, true);
   const findAssociation = async (
     current: SwarmHeader,
   ): Promise<Association | undefined> => {
@@ -7411,72 +7327,22 @@ export async function swarmAssociation(
       (item) => item.schemaCid === schemaCid,
     );
   };
-  let association = await findAssociation(header);
-  if (!association && header.source === "cache") {
-    header = await swarmHeader(context, configUrl, true);
-    association = await findAssociation(header);
-  }
-  return association;
-}
-async function prepareV7PathSet(
-  context: SwarmContext,
-  configUrl: string,
-  current: Snapshot,
-  name: string,
-  targetCid: CID,
-  roots: Iterable<string>,
-  retainedRoots?: Iterable<string>,
-): Promise<string> {
-  const { newRootCid, createdDirCids } = await setUnixfsPath(
-    context.store,
-    CID.parse(current.stateBundle!.cid),
-    name,
-    targetCid,
-  );
-  if (isLocalSwarm(configUrl)) return newRootCid.toString();
-  const recursiveRoots = [...new Set(roots)];
-  const retainedRecursive = [...new Set(retainedRoots ?? roots)];
-  await provideShallowContent(context.store, {
-    directBlocks: createdDirCids,
-    recursiveRoots,
-    retainedDirect: createdDirCids,
-    retainedRecursive,
-    endpoint: context.node!.api,
-    ...(context.fetch ? { fetcher: context.fetch } : {}),
-    authorizationToken: context.node!.auth,
-    owner: `publication:${newRootCid.toString()}`,
+  let cachedHeader: SwarmHeader | undefined;
+  let cachedResult: Association | undefined;
+  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
+    mode: "active",
+    preferLocalCache: mode === "local-first",
+    shouldRefresh: async (current) => {
+      if (!hasMeta(current.snapshot)) return true;
+      await current.ensureLocalSource();
+      cachedHeader = current.header;
+      cachedResult = await findAssociation(current.header);
+      return !cachedResult;
+    },
   });
-  withState(context, (state) => {
-    state.invalidateSwarmHeader(configUrl);
-  });
-  return newRootCid.toString();
-}
-async function prepareV7PathDelete(
-  context: SwarmContext,
-  configUrl: string,
-  current: Snapshot,
-  name: string,
-): Promise<string> {
-  const { newRootCid, createdDirCids } = await deleteUnixfsPath(
-    context.store,
-    CID.parse(current.stateBundle!.cid),
-    name,
-  );
-  if (isLocalSwarm(configUrl)) return newRootCid.toString();
-  await provideShallowContent(context.store, {
-    directBlocks: createdDirCids,
-    recursiveRoots: [],
-    retainedDirect: createdDirCids,
-    retainedRecursive: [],
-    endpoint: context.node!.api,
-    ...(context.fetch ? { fetcher: context.fetch } : {}),
-    authorizationToken: context.node!.auth,
-    owner: `publication:${newRootCid.toString()}`,
-  });
-  withState(context, (state) => {
-    state.invalidateSwarmHeader(configUrl);
-  });
-  return newRootCid.toString();
+  return ctx.header === cachedHeader
+    ? cachedResult
+    : findAssociation(ctx.header);
 }
 export async function prepareNamesPublication(
   context: SwarmContext,
@@ -7513,7 +7379,7 @@ async function editSwarmAssociation(
   association: Association | undefined,
   replace: boolean,
 ): Promise<void> {
-  const head = await pointer(context, configUrl);
+  await swarmFsTransport.pointer(context, configUrl);
   if (association) {
     const app = await openBundle(CID.parse(association.appCid), {
       resolveCid: (cid) => context.store.block.get(cid.toString()),
@@ -7526,71 +7392,46 @@ async function editSwarmAssociation(
   const roots = association
     ? await dependencies(context.store, association.appCid)
     : new Set<string>();
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const currentHead = await head.read();
-    const current = await readSnapshot(
-      context.store,
-      currentHead.root,
-      configUrl,
-    );
-    assertNamesRegistry(current);
-    const meta = await swarmMeta(context, { snapshot: current });
-    const name = formalName(`${meta.registryPath}/${schemaCid}`);
-    const oldCid = (
-      await resolveSnapshotName(context.store, current, name)
-    )?.toString();
-    if (association) {
-      if (oldCid === association.appCid) return;
-      if (oldCid && !replace)
-        throw new HostError("Schema has another association; use --replace.");
-    } else if (!oldCid) {
-      throw new HostError(
-        "No association exists for this Schema. Run ipab register list --swarm URL_OR_ALIAS.",
-      );
-    }
-    let next: string;
-    if (isV7Snapshot(current)) {
-      next = association
-        ? await prepareV7PathSet(
-            context,
-            configUrl,
-            current,
-            name,
-            CID.parse(association.appCid),
-            roots,
-          )
-        : await prepareV7PathDelete(context, configUrl, current, name);
-    } else {
-      const names = { ...current.names };
-      if (association) names[name] = CID.parse(association.appCid);
-      else delete names[name];
-      next = await prepareNamesPublication(
-        context,
-        configUrl,
-        current,
-        names,
-        roots,
-      );
-    }
-    try {
-      await writeNamesHead(context, configUrl, head, next, currentHead.cid);
-      return;
-    } catch (cause) {
-      if (cause instanceof HostError && cause.code === "PIVOT_PIN_FAILED")
-        throw cause;
-      if (!(cause instanceof ScopeApiError) || cause.status !== 412)
+  await swarmFs.commitSwarmPaths(context, configUrl, {
+    allowLegacyNames: true,
+    refreshAfterCommit: false,
+    plan: async (planCtx) => {
+      assertNamesRegistry(planCtx.snapshot);
+      const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
+      const name = formalName(`${meta.registryPath}/${schemaCid}`);
+      const oldCid = (await planCtx.resolve(name))?.toString();
+      if (association) {
+        if (oldCid === association.appCid)
+          return { kind: "noop", result: undefined };
+        if (oldCid && !replace)
+          throw new HostError("Schema has another association; use --replace.");
+        return {
+          kind: "commit",
+          operations: [
+            { op: "set", path: name, targetCid: CID.parse(association.appCid) },
+          ],
+          recursiveRoots: roots,
+          result: undefined,
+        };
+      }
+      if (!oldCid)
         throw new HostError(
-          `Registry publication unconfirmed for ${configUrl}: ${message(cause)}. Inspect the Swarm registry before retry.`,
-          1,
-          "HEAD_UNCONFIRMED",
-          "publication",
+          "No association exists for this Schema. Run ipab register list --swarm URL_OR_ALIAS.",
         );
-      continue;
-    }
-  }
-  throw new HostError(
-    `HEAD is busy for ${configUrl}; retry the registry edit.`,
-  );
+      return {
+        kind: "commit",
+        operations: [{ op: "delete", path: name }],
+        recursiveRoots: [],
+        retainedRecursive: [],
+        result: undefined,
+      };
+    },
+    messages: {
+      unconfirmed: (cause, url) =>
+        `Registry publication unconfirmed for ${url}: ${message(cause)}. Inspect the Swarm registry before retry.`,
+      headBusy: (url) => `HEAD is busy for ${url}; retry the registry edit.`,
+    },
+  });
 }
 export async function setSwarmAssociation(
   context: SwarmContext,
@@ -7745,64 +7586,38 @@ export async function unpublish(
     );
   const name = formalName(options.name);
   const expected = exactCid(options.expect);
-  const head = await pointer(context, options.swarm);
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const currentHead = await head.read();
-    const current = await readSnapshot(
-      context.store,
-      currentHead.root,
-      options.swarm,
-    );
-    const old = (
-      await resolveSnapshotName(context.store, current, name)
-    )?.toString();
-    if (!old)
-      throw new HostError(`Name "${name}" is missing; nothing was removed.`);
-    if (old !== expected)
-      throw new HostError(
-        `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
-        3,
-        "EDIT_CONFLICT",
-        "publication",
-      );
-    let next: string;
-    if (isV7Snapshot(current)) {
-      next = await prepareV7PathDelete(context, options.swarm, current, name);
-    } else {
-      const names = { ...current.names };
-      delete names[name];
-      next = await prepareNamesPublication(
-        context,
-        options.swarm,
-        current,
-        names,
-        [],
-      );
-    }
-    try {
-      await head.write(next, currentHead.cid, uniqueId());
-    } catch (cause) {
-      if (cause instanceof ScopeApiError && cause.status === 412) continue;
-      throw new HostError(
+  const committed = await swarmFs.commitSwarmPaths(context, options.swarm, {
+    allowLegacyNames: true,
+    refreshAfterCommit: true,
+    plan: async (planCtx) => {
+      assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(name));
+      const old = (await planCtx.resolve(name))?.toString();
+      if (!old)
+        throw new HostError(`Name "${name}" is missing; nothing was removed.`);
+      if (old !== expected)
+        throw new HostError(
+          `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
+          3,
+          "EDIT_CONFLICT",
+          "publication",
+        );
+      return {
+        kind: "commit",
+        operations: [{ op: "delete", path: name }],
+        recursiveRoots: [],
+        retainedRecursive: [],
+        result: { name, targetCid: old },
+      };
+    },
+    messages: {
+      unconfirmed: (cause) =>
         `Unpublish unconfirmed: ${message(cause)}. Inspect HEAD before retry.`,
-        1,
-        "HEAD_UNCONFIRMED",
-        "publication",
-      );
-    }
-    try {
-      await swarmHeader(context, options.swarm, true);
-    } catch (cause) {
-      throw new HostError(
+      pinStale: (cause) =>
         `Unpublish committed, but HEAD/subscription refresh failed: ${message(cause)}. No content was deleted.`,
-        1,
-        "PIN_STALE",
-        "publication",
-      );
-    }
-    return { name, targetCid: old };
-  }
-  throw new HostError("HEAD is busy; retry unpublish.");
+      headBusy: () => "HEAD is busy; retry unpublish.",
+    },
+  });
+  return committed.result;
 }
 export async function publish(
   context: SwarmContext,
@@ -7831,7 +7646,7 @@ async function publishContent(
     throw new HostError(
       "Publication requires a selected Swarm configuration URL or alias.",
     );
-  const head = await pointer(context, options.swarm);
+  await swarmFsTransport.pointer(context, options.swarm);
   const roots = await dependencies(context.store, content);
   const currentRoots = [...(await currentDependencies(context.store, content))];
   await withStateAsync(context, (state) =>
@@ -7860,84 +7675,52 @@ async function publishContent(
           timestamp: new Date().toISOString(),
         });
   roots.add(candidate);
-  if (expected)
-    for (const root of await dependencies(context.store, expected))
-      roots.add(root);
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const currentHead = await head.read(),
-      current = await readSnapshot(
-        context.store,
-        currentHead.root,
-        options.swarm,
-      );
-    if (nameForSnapshot) {
-      name = await nameForSnapshot(current);
-      if (resolvedName !== undefined && resolvedName !== name)
+  const expectedDeps = expected
+    ? await dependencies(context.store, expected)
+    : undefined;
+  if (expectedDeps) for (const root of expectedDeps) roots.add(root);
+  const retained = [candidate, ...(expectedDeps ?? [])];
+  const committed = await swarmFs.commitSwarmPaths(context, options.swarm, {
+    allowLegacyNames: true,
+    refreshAfterCommit: true,
+    plan: async (planCtx) => {
+      if (nameForSnapshot) {
+        name = await nameForSnapshot(planCtx.snapshot);
+        if (resolvedName !== undefined && resolvedName !== name)
+          throw new HostError(
+            "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
+            3,
+            "EDIT_CONFLICT",
+            "publication",
+          );
+        resolvedName = name;
+      }
+      assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(name));
+      const existing = (await planCtx.resolve(name))?.toString();
+      if (existing !== expected)
         throw new HostError(
-          "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
+          `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_CID (the old Artifact CID when applicable); inspect the current Name before retrying.`,
           3,
           "EDIT_CONFLICT",
           "publication",
         );
-      resolvedName = name;
-    }
-    const existing = (
-      await resolveSnapshotName(context.store, current, name)
-    )?.toString();
-    if (existing !== expected)
-      throw new HostError(
-        `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_CID (the old Artifact CID when applicable); inspect the current Name before retrying.`,
-        3,
-        "EDIT_CONFLICT",
-        "publication",
-      );
-    const retained = [
-      candidate,
-      ...(expected ? await dependencies(context.store, expected) : []),
-    ];
-    const next = isV7Snapshot(current)
-      ? await prepareV7PathSet(
-          context,
-          options.swarm,
-          current,
-          name,
-          CID.parse(candidate),
-          roots,
-          retained,
-        )
-      : await prepareNamesPublication(
-          context,
-          options.swarm,
-          current,
-          { ...current.names, [name]: CID.parse(candidate) },
-          roots,
-          retained,
-        );
-    try {
-      await writeNamesHead(context, options.swarm, head, next, currentHead.cid);
-    } catch (cause) {
-      if (cause instanceof HostError && cause.code === "PIVOT_PIN_FAILED")
-        throw cause;
-      if (!(cause instanceof ScopeApiError) || cause.status !== 412)
-        throw new HostError(
-          `HEAD publication unconfirmed: ${message(cause)}. Candidate ${candidate} remains retained; inspect HEAD before retry.`,
-          1,
-          "HEAD_UNCONFIRMED",
-          "publication",
-        );
-      continue;
-    }
-    try {
-      await swarmHeader(context, options.swarm, true);
-    } catch (cause) {
-      throw new HostError(
+      return {
+        kind: "commit",
+        operations: [
+          { op: "set", path: name, targetCid: CID.parse(candidate) },
+        ],
+        recursiveRoots: roots,
+        retainedRecursive: retained,
+        result: candidate,
+      };
+    },
+    messages: {
+      unconfirmed: (cause) =>
+        `HEAD publication unconfirmed: ${message(cause)}. Candidate ${candidate} remains retained; inspect HEAD before retry.`,
+      pinStale: (cause) =>
         `Publication committed as ${candidate}, but its HEAD/subscription refresh failed: ${message(cause)}. Published content remains pinned; inspect HEAD and retry the affected Name pin.`,
-        1,
-        "PIN_STALE",
-        "publication",
-      );
-    }
-    return candidate;
-  }
-  throw new HostError(`HEAD is busy; candidate ${candidate} remains retained.`);
+      headBusy: () => `HEAD is busy; candidate ${candidate} remains retained.`,
+    },
+  });
+  return committed.result;
 }

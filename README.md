@@ -311,6 +311,8 @@ ipab get ipab:///apps/hello
 [获取 Bundle](docs/reference.md#获取-bundle-与命令组合)。
 `swarm use` 不需要设置环境变量；`swarm remove work` 只移除本机登记，
 不删除证书、内容或远程成员资格。
+`swarm list` 只读本机登记和当前选择，不联网、不启动节点，也不加载内容校验、
+应用执行或 Swarm 网络模块；全新状态目录仍须先完成本机私有存储初始化。
 `ipab swarm set work CONFIG_URL` 仅保存本机登记与短名；无需联网、本机身份
 或成员审批，不会申请或授予成员资格。同一映射重复设置无副作用；每个 URL
 保留一个 alias，设置新 alias 会替换该 URL 的旧 alias。将已有 alias 改指向

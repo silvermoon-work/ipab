@@ -1135,9 +1135,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       spy.mockRestore();
     }
   });
-  it("covers unpublish conflicts/retries, syncPivotPublications/Index guards, inspectLocalMembership errors, and v7 Pivot search failover", async () => {
-    const { inspectLocalMembership, syncPivotPublications } =
-      await import("../src/swarm.js");
+  it("rejects inconsistent local membership identities, URLs and encryption bindings", async () => {
+    const { inspectLocalMembership } = await import("../src/swarm.js");
     const ownerPub = ports.identities.get("owner")!.publicKey;
     const memberPub = ports.identities.get("member")!.publicKey;
 
@@ -1199,8 +1198,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         ownerPub,
       ),
     ).rejects.toThrow();
-
-    // unpublish error branches
+  });
+  it("rejects unpublish without a Swarm, missing Names, conflicts and unconfirmed writes", async () => {
     const doc = await jsonBundle(
       store,
       { contentType: "application/json" },
@@ -1237,8 +1236,9 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       }),
     ).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED" });
     fail = undefined;
-
-    // syncPivotPublications guards
+  });
+  it("requires an active Pivot node before synchronizing publications", async () => {
+    const { syncPivotPublications } = await import("../src/swarm.js");
     await expect(
       syncPivotPublications(
         { ...owner, pivot: false },
@@ -1255,8 +1255,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     await expect(
       syncPivotPublications(owner, url, AbortSignal.timeout(5_000)),
     ).resolves.toBeUndefined();
-
-    // syncPivotReplicationAndIndex: pivot=false early return, and previousHead != headCid triggers pinRm
+  });
+  it("updates the Pivot index when HEAD changes and skips ordinary nodes", async () => {
     const h1 = await swarmHeader(owner, url, true);
     await syncPivotReplicationAndIndex({ ...owner, pivot: false }, url, h1);
     await syncPivotReplicationAndIndex({ ...owner, pivot: true }, url, h1);
@@ -1268,8 +1268,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     await publish(owner, doc2, { swarm: url, name: "docs/unpub-test-2" });
     const h2 = await swarmHeader(owner, url, true);
     await syncPivotReplicationAndIndex({ ...owner, pivot: true }, url, h2);
-
-    // v7 Pivot search: selfIsPivot with unindexed state reports selfIsPivot message; remote Pivot candidate fails over
+  });
+  it("reports an unready local Pivot index and diagnoses remote Pivot search failure", async () => {
     const unindexedPivot = {
       ...owner,
       pivot: true,
@@ -1299,8 +1299,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     expect(remoteFailOwner.diagnostic).toHaveBeenCalledWith(
       expect.stringContaining("Pivot search failover"),
     );
-
-    // Exercise swarmDaemon daemonReady status snapshot callback (before & during active pivot session)
+  });
+  it("exposes daemon status snapshots before and during an active Pivot session", async () => {
     const snapshots: DaemonStatusSnapshot[] = [];
     const dCtrl = new AbortController();
     const dOwner: SwarmContext = {
@@ -1333,8 +1333,11 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       if (origDelay) vi.mocked(delay).mockImplementation(origDelay);
     }
     expect(snapshots.length).toBeGreaterThanOrEqual(2);
-
-    // grantPivotAuthority, updateProfile, requestMembership, and createSwarm(pivot:true) validation branches
+  });
+  it("validates Pivot authority targets and retries a conflicting grant", async () => {
+    const ownerPub = ports.identities.get("owner")!.publicKey;
+    const memberPub = ports.identities.get("member")!.publicKey;
+    await joined("pivot");
     await expect(grantPivotAuthority(owner, url, "bad-key")).rejects.toThrow();
     await expect(grantPivotAuthority(owner, url, ownerPub)).rejects.toThrow();
     const stranger = await generateKeyPair();
@@ -1354,7 +1357,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     };
     await grantPivotAuthority(owner, url, memberPub);
     fail = undefined;
-
+  });
+  it("validates profile and membership changes and permits Pivot role updates", async () => {
     await expect(
       updateProfile(owner, url, { name: "nope" } as unknown as Parameters<
         typeof updateProfile
@@ -1369,7 +1373,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         typeof requestMembership
       >[2]),
     ).rejects.toThrow();
-
+  });
+  it("creates a Pivot Swarm and treats observations without a managed node as stale", async () => {
     const pivotSwarm = await createSwarm(
       { ...owner, pivot: true },
       { alias: "pivot-created" },
@@ -1412,8 +1417,8 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       org.members[0]!.peerId,
     );
     expect(noNodeRead.status).toBe("stale");
-
-    // Non-bundle raw file & chunked dag-pb file in v7 Swarm -> dependencies & currentDependencies branches
+  });
+  it("retains and indexes raw and chunked files and discovers the local Pivot role", async () => {
     const rawBytes = new TextEncoder().encode("raw-v7-blob");
     const rawCid = CID.createV1(0x55, await sha256.digest(rawBytes));
     await store.put(rawCid, rawBytes);
@@ -1469,8 +1474,13 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       { cid: url, alias: "work" },
     ]);
     expect(autoRes.matches.some((m) => m.name === "blobs/raw.bin")).toBe(true);
-
-    // searchNames when context.node is absent activates node and fails over on remote Pivot
+  });
+  it("activates a missing search node and reports remote Pivot failure", async () => {
+    await joined("pivot");
+    await updateProfile(member, url, {
+      pivot: true,
+      addresses: [`/ip4/127.0.0.1/tcp/4001/p2p/${member.node!.peerId}`],
+    });
     await updateProfile(owner, url, { pivot: false });
     const noNodeSearch: SwarmContext = {
       ...owner,

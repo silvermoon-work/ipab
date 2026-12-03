@@ -121,6 +121,11 @@ Builder 的各测试任务将 Skill 示例
 
 `format-check` 使用 Prettier 的内容缓存，缓存保存在忽略的
 `node_modules/.cache/` 中，不依赖文件时间戳。
+共享 Vitest 配置将每个成员限制为最多两个 worker，避免根测试并行执行成员时，
+文件密集型用例因磁盘争用超时；不增加用例时限或自动重试。
+测试内调用 CLI 时使用独立临时 `--state-dir`，不读写开发者默认状态目录，
+并在清理目录前等待仍在执行的调用结束。纯数量上限测试优先模拟目录枚举，
+不要为触发一个边界实际创建、读取数千个空文件。
 `lint` 通过 Turbo 的根任务 `lint-workspace` 执行同一条全仓库 type-aware
 ESLint 命令。缓存输入包含整个仓库的非忽略文件和所有代码成员构建后的
 `dist/**/*.d.{ts,cts,mts}`，以及 Node 路径和影响解析的 Node 环境变量；

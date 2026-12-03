@@ -1,7 +1,6 @@
 import { createInterface } from "node:readline/promises";
 import { lstat, readFile } from "node:fs/promises";
-import { ContentError, IpfsStore } from "@ipab/ipfs-store";
-import { ContentBundleError } from "@ipab/bundle";
+import type { IpfsStore } from "@ipab/ipfs-store";
 import { randomUUID } from "node:crypto";
 import { CID } from "multiformats/cid";
 import stringWidth from "string-width";
@@ -18,17 +17,8 @@ import {
   visibleConfig,
   type GlobalOptions,
 } from "./config.js";
-import { HostError, message, object, syntax } from "./errors.js";
-import {
-  filters,
-  listHistory,
-  selectedIds,
-  Ownership,
-  recoverInactive,
-  removeHistory,
-} from "./history.js";
-import { execute } from "./runtime.js";
-import { validatedBundle } from "./space.js";
+import { HostError, object, syntax } from "./host-error.js";
+import type { Ownership as HistoryOwnership } from "./history.js";
 import {
   createAssociation,
   exactCid,
@@ -37,74 +27,14 @@ import {
   type Association,
   type RunRecord,
 } from "./state.js";
+import type { searchNames, SwarmContext } from "./swarm.js";
 import {
-  buildBundle,
-  inspectBundle,
-  importBundle,
-  nodeError,
-  resolveLocalBundleInput,
-  snapshotLocalBundle,
-} from "./authoring.js";
-import { initApp } from "./app-authoring.js";
-import { assembleBundle } from "./assembly.js";
-import { getBundle } from "./get.js";
-import { doctorDevice, doctorText } from "./doctor.js";
-import {
-  daemonEndpoint,
-  ensureDaemon,
-  openLoopbackUrl,
-  serveDaemon,
-} from "./daemon.js";
-import { keyId } from "@ipab/bundle/pointer/crypto";
-import {
-  createSwarm,
-  swarmDaemon,
-  requestMembership,
-  approveMembership,
-  grantPivotAuthority,
-  exportRequest,
-  removeMember,
-  resumeRemoval,
-  updateProfile,
-  accountProfile,
-  updateAccountProfile,
-  swarmMembers,
-  inspectSwarmStatus,
-  verifiedRequest,
-  verifiedRequestStream,
-  membershipRequestSummary,
-  updateSwarm,
-  searchNames,
   formatNameReference,
-  resolveReference,
   parseNameReference,
   formalName,
-  publish,
-  pinNameSubscription,
-  pinReference,
-  swarmRegistrations,
-  swarmAssociation,
-  setSwarmAssociation,
-  removeSwarmAssociation,
-  resolveTemplateSelector,
   templateName,
-  swarmTemplates,
-  setSwarmTemplate,
-  removeSwarmTemplate,
-  type SwarmContext,
-} from "./swarm.js";
-import { schemaAlias } from "./app-definition.js";
-import { unpin, pinDetails } from "./pins.js";
-import { publicationSource } from "./publish-source.js";
-import {
-  templateRenderExample,
-  templateOutputTree,
-  templateParameterRows,
-} from "./template-presentation.js";
-import { logFiles } from "./logs.js";
-import { builtinContent } from "./builtins.js";
+} from "./name-reference.js";
 import { readSecretStream } from "./config-secret.js";
-import { manageSkills, syncDaemonSwarm } from "./skills.js";
 
 export interface IO {
   out(text: string): void;
@@ -1221,6 +1151,7 @@ async function closeStore(
   try {
     await store?.close();
   } catch (error) {
+    const { message } = await import("./errors.js");
     throw new HostError(
       `Store cleanup failed: ${message(error)}`,
       appExitCode || 1,
@@ -1740,6 +1671,7 @@ async function performCli(
     if (parsed.path === "history remove" && !parsed.options.yes && !io.tty)
       syntax("Non-interactive history remove requires --yes.");
     if (parsed.path === "doctor") {
+      const { doctorDevice, doctorText } = await import("./doctor.js");
       const controller = new AbortController();
       const interrupt = () => {
         controller.abort(new HostError("Doctor interrupted.", 130, "ABORTED"));
@@ -1772,6 +1704,7 @@ async function performCli(
       }
     }
     if (parsed.path === "daemon ui") {
+      const { daemonEndpoint, openLoopbackUrl } = await import("./daemon.js");
       const stateDir = stateLocation(parsed.flags, env).path;
       const endpoint = await daemonEndpoint(stateDir);
       if (!endpoint)
@@ -1789,7 +1722,10 @@ async function performCli(
       );
       return 0;
     }
-    const builtins = await builtinContent();
+    const builtins =
+      parsed.path === "swarm list"
+        ? { pins: [], blocks: new Map<string, Uint8Array>() }
+        : await (await import("./builtins.js")).builtinContent();
     state = new State(
       stateLocation(parsed.flags, env).path,
       builtins.pins,
@@ -1888,9 +1824,6 @@ async function performCli(
         ? { pointerApiKey: String(value("pointers.apiKey")) }
         : {}),
     });
-    const filter = parsed.path.startsWith("history ")
-      ? filters(state, parsed.options)
-      : {};
     const selection = () => {
       const saved = state!.config({ includeSecrets: false });
       const current = effectiveConfig(saved, parsed.flags, env, (reference) =>
@@ -1912,6 +1845,123 @@ async function performCli(
       io.err(
         `Legacy local pin names are inactive: ${state.legacyPinCount} records are preserved in legacy_named_pins under ${state.directory}. Retention and original Store owners are unchanged; inspect ipab pin list and release intended archived holders with ipab unpin EXACT_CID.`,
       );
+    if (parsed.path === "swarm list") {
+      const result = { swarms: state.allSwarms(), ...selection() };
+      emit(
+        {
+          ...result,
+          swarms: result.swarms.map((entry) => ({
+            configUrl: entry.cid,
+            alias: entry.alias,
+            local: Boolean(entry.local),
+          })),
+        },
+        [
+          ...alignedRows(
+            result.swarms.map((entry) => [
+              `${entry.cid === result.effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}${entry.local ? " [local]" : ""}`,
+              entry.cid,
+            ]),
+          ),
+          ...(result.source === "flag" &&
+          result.effectiveCurrent !== result.savedCurrent
+            ? [
+                `Selected via --swarm: ${printable(String(result.swarms.find((entry) => entry.cid === result.effectiveCurrent)?.alias ?? result.effectiveCurrent ?? "(none)"))}; saved default: ${printable(String(result.swarms.find((entry) => entry.cid === result.savedCurrent)?.alias ?? result.savedCurrent ?? "(none)"))}.`,
+              ]
+            : []),
+        ].join("\n"),
+      );
+      return 0;
+    }
+    const [
+      { ContentError, IpfsStore },
+      { ContentBundleError },
+      { message },
+      {
+        filters,
+        listHistory,
+        selectedIds,
+        Ownership,
+        recoverInactive,
+        removeHistory,
+      },
+      { execute },
+      { validatedBundle },
+      {
+        buildBundle,
+        inspectBundle,
+        importBundle,
+        nodeError,
+        resolveLocalBundleInput,
+        snapshotLocalBundle,
+      },
+      { initApp },
+      { assembleBundle },
+      { getBundle },
+      { ensureDaemon, serveDaemon },
+      { keyId },
+      {
+        createSwarm,
+        swarmDaemon,
+        requestMembership,
+        approveMembership,
+        grantPivotAuthority,
+        exportRequest,
+        removeMember,
+        resumeRemoval,
+        updateProfile,
+        accountProfile,
+        updateAccountProfile,
+        swarmMembers,
+        inspectSwarmStatus,
+        verifiedRequest,
+        verifiedRequestStream,
+        membershipRequestSummary,
+        updateSwarm,
+        searchNames,
+        resolveReference,
+        publish,
+        pinNameSubscription,
+        pinReference,
+        swarmRegistrations,
+        swarmAssociation,
+        setSwarmAssociation,
+        removeSwarmAssociation,
+        resolveTemplateSelector,
+        swarmTemplates,
+        setSwarmTemplate,
+        removeSwarmTemplate,
+      },
+      { schemaAlias },
+      { unpin, pinDetails },
+      { publicationSource },
+      { templateRenderExample, templateOutputTree, templateParameterRows },
+      { logFiles },
+      { manageSkills, syncDaemonSwarm },
+    ] = await Promise.all([
+      import("@ipab/ipfs-store"),
+      import("@ipab/bundle"),
+      import("./errors.js"),
+      import("./history.js"),
+      import("./runtime.js"),
+      import("./space.js"),
+      import("./authoring.js"),
+      import("./app-authoring.js"),
+      import("./assembly.js"),
+      import("./get.js"),
+      import("./daemon.js"),
+      import("@ipab/bundle/pointer/crypto"),
+      import("./swarm.js"),
+      import("./app-definition.js"),
+      import("./pins.js"),
+      import("./publish-source.js"),
+      import("./template-presentation.js"),
+      import("./logs.js"),
+      import("./skills.js"),
+    ]);
+    const filter = parsed.path.startsWith("history ")
+      ? filters(state, parsed.options)
+      : {};
     if (
       parsed.path.startsWith("templates ") &&
       parsed.path !== "templates render"
@@ -2065,7 +2115,7 @@ async function performCli(
         parsed.path === "register set" && !parseNameReference(second!)
           ? await resolveLocalBundleInput(second!)
           : undefined;
-      let registerOwner: Ownership | undefined;
+      let registerOwner: HistoryOwnership | undefined;
       let localAppCid: string | undefined;
       try {
         if (localApp) {
@@ -2202,34 +2252,6 @@ async function performCli(
             return 1;
           }
         }
-        break;
-      }
-      case "swarm list": {
-        const result = { swarms: state.allSwarms(), ...selection() };
-        emit(
-          {
-            ...result,
-            swarms: result.swarms.map((entry) => ({
-              configUrl: entry.cid,
-              alias: entry.alias,
-              local: Boolean(entry.local),
-            })),
-          },
-          [
-            ...alignedRows(
-              result.swarms.map((entry) => [
-                `${entry.cid === result.effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}${entry.local ? " [local]" : ""}`,
-                entry.cid,
-              ]),
-            ),
-            ...(result.source === "flag" &&
-            result.effectiveCurrent !== result.savedCurrent
-              ? [
-                  `Selected via --swarm: ${printable(String(result.swarms.find((entry) => entry.cid === result.effectiveCurrent)?.alias ?? result.effectiveCurrent ?? "(none)"))}; saved default: ${printable(String(result.swarms.find((entry) => entry.cid === result.savedCurrent)?.alias ?? result.savedCurrent ?? "(none)"))}.`,
-                ]
-              : []),
-          ].join("\n"),
-        );
         break;
       }
       case "swarm use": {
@@ -3523,6 +3545,7 @@ async function performCli(
     }
     return 0;
   } catch (error) {
+    const { message } = await import("./errors.js");
     io.err(`Error: ${message(error)}`);
     return error instanceof HostError ? error.exitCode : 1;
   } finally {
@@ -3546,6 +3569,7 @@ export async function runCli(
   try {
     return await performCli(argv, io, env);
   } catch (error) {
+    const { message } = await import("./errors.js");
     io.err(`Error: ${message(error)}`);
     return error instanceof HostError ? error.exitCode : 1;
   }

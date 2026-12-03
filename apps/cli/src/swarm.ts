@@ -2059,6 +2059,8 @@ async function privateSource(
     ),
   };
 }
+const pivotReadinessRefreshIntervalMs = 45_000;
+
 export async function swarmDaemon(
   context: SwarmContext,
   signal: AbortSignal,
@@ -2084,6 +2086,7 @@ export async function swarmDaemon(
           nextDiscovery: number;
           nextSync: number;
           nextReplication?: number;
+          nextPivotSync?: number;
           healthy: number;
           record?: LocalMembership;
           node?: KuboNode;
@@ -2643,20 +2646,50 @@ export async function swarmDaemon(
               } else {
                 await stopPivotServer(session);
               }
-              if (Date.now() >= (session.nextReplication ?? 0)) {
-                session.nextReplication =
-                  Date.now() + (context.syncInterval ?? 60) * 1000;
-                const online = new Set([
-                  ...[...session.candidates.observations()]
-                    .filter(([, value]) => value.probe === "success")
-                    .map(([peerId]) => peerId),
-                  ...session.connections.peers.map((peer) => peer.peerId),
-                ]);
+              const now = Date.now();
+              const replicationIntervalMs = (context.syncInterval ?? 60) * 1000;
+              const knownRemotePivots = session.candidates.observations();
+              const online = new Set([
+                ...[...knownRemotePivots]
+                  .filter(([, value]) => value.probe === "success")
+                  .map(([peerId]) => peerId),
+                ...session.connections.peers.map((peer) => peer.peerId),
+              ]);
+              const remoteOnline = [...online].filter(
+                (peerId) => peerId !== session.node!.peerId,
+              );
+              const onlineRemotePivots = remoteOnline.filter((peerId) =>
+                knownRemotePivots.has(peerId),
+              );
+              const remoteReadinessDue = onlineRemotePivots.some((peerId) => {
+                const entry = session.context.pivotReadiness?.[peerId];
+                return (
+                  !entry ||
+                  now - entry.observedAt >= pivotReadinessRefreshIntervalMs
+                );
+              });
+              const replicationDue = now >= (session.nextReplication ?? 0);
+              if (
+                (onlineRemotePivots.length > 0 &&
+                  (remoteReadinessDue || replicationDue)) ||
+                (remoteOnline.length > 0 && replicationDue)
+              ) {
+                session.nextReplication = now + replicationIntervalMs;
                 await replicateSwarm(session.context, url, signal, {
                   automatic: true,
                   onlinePeers: online,
                 });
-                if (session.pivot) {
+              }
+              if (session.pivot) {
+                const pivotSyncDue = now >= (session.nextPivotSync ?? 0);
+                const selfReadiness =
+                  session.context.pivotReadiness?.[session.node.peerId];
+                const selfReadinessDue =
+                  !selfReadiness ||
+                  now - selfReadiness.observedAt >=
+                    pivotReadinessRefreshIntervalMs;
+                if (pivotSyncDue) {
+                  session.nextPivotSync = now + replicationIntervalMs;
                   try {
                     await syncPivotPublications(session.context, url, signal);
                   } finally {
@@ -2674,6 +2707,18 @@ export async function swarmDaemon(
                       };
                     }
                   }
+                } else if (selfReadinessDue) {
+                  const status = await pivotStatus(
+                    session.context,
+                    url,
+                    signal,
+                  );
+                  session.context.pivotReadiness ??= {};
+                  session.context.pivotReadiness[session.node.peerId] = {
+                    observedAt: Date.now(),
+                    status,
+                    error: null,
+                  };
                 }
               }
             } catch (cause) {

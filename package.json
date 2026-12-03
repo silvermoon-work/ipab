@@ -32,6 +32,7 @@
     "lint-workspace": "node --max-old-space-size=8192 ./node_modules/eslint/bin/eslint.js . --max-warnings=0",
     "lint-package": "turbo run lint-package",
     "link-cli": "node scripts/link-cli.mjs",
+    "prepare": "node scripts/prepare.mjs",
     "test": "turbo run test --concurrency=1",
     "test-ci": "turbo run test-ci --concurrency=2",
     "test-package-smoke": "package-smoke --verify scripts/package-smoke.mjs --allow-build esbuild",

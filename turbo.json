@@ -56,6 +56,10 @@
       "dependsOn": ["build"],
       "outputs": []
     },
+    "silvermoon#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
     "dev": {
       "cache": false,
       "persistent": true

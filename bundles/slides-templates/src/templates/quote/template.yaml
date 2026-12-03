@@ -1,0 +1,46 @@
+version: 1
+id: quote
+title: Quote & Thesis
+description:
+  Prominent pull-quote or core thesis callout with attribution, optional role,
+  and context.
+whenToUse:
+  Use to emphasize a customer quote, architectural principle, or memorable
+  closing thesis.
+runtime:
+  react: "^19"
+implementation:
+  entry: impl/index.mjs
+  styles:
+    - impl/style.css
+schema:
+  type: object
+  additionalProperties: false
+  required:
+    - quote
+    - attribution
+  properties:
+    quote:
+      type: string
+      minLength: 1
+      description: Main quotation or thesis statement.
+    attribution:
+      type: string
+      minLength: 1
+      description: Person, team, or document credited for the quote.
+    role:
+      type: string
+      minLength: 1
+      description: Optional title, organization, or role of the attribution.
+    context:
+      type: string
+      minLength: 1
+      description: Optional short label providing context above the quote.
+example:
+  context: Design Principle
+  quote:
+    Presentations should outlive any single cloud service—when content and
+    templates travel together in one verifiable bundle, every deck stays open
+    and editable.
+  attribution: IPAB HTML Slides Specification
+  role: Open Format Working Group

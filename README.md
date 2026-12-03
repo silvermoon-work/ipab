@@ -23,6 +23,15 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 复现步骤、预期／实际结果均可携带图片和视频，支持产品、优先级与严重度，
 并提供创建新报告的 Swarm 模板。
 
+[Slides App](bundles/slides-app/README.md) 与
+[Slide Template Viewer](bundles/slide-template-viewer/README.md) 提供轻量的
+HTML Slides 开放文档协议（`@ipab/slides-spec`）：内容与版式分离，每个单页版式是
+独立的 `slide-template` Bundle（YAML 清单 + 注入 React 的单文件工厂 JS +
+CSS），演示文稿 `slide-deck` Bundle 通过 UnixFS 将所用模板直接挂载于
+`templates/<alias>/` 保证 DAG 自包含，并由基于 reveal.js + MCP 的 Open App
+协作播放与编辑；[Slides Templates](bundles/slides-templates) 提供 5 个基础版式
+模板与自包含示例文稿。
+
 [Test Case Template](bundles/testcase-template/README.md) 是 private Template
 Bundle workspace：模板源码 → Template CAR → `test/<name>` 测试源码 package →
 Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实生成的项目为

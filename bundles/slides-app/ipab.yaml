@@ -1,0 +1,12 @@
+entry: app.cjs
+resources:
+  - web
+build:
+  includeSource: true
+  strategy: ipab-prebuild
+  typecheck:
+    - config: tsconfig.server.json
+      entry: src/main.ts
+    - config: tsconfig.web.json
+      entry: src/frontend/main.ts
+app: {}

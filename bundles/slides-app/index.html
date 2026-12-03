@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>IPAB Slides</title>
+  </head>
+  <body>
+    <header id="slides-hud" class="slides-hud">
+      <div class="slides-hud-left">
+        <span id="hud-title" class="hud-title">Loading deck…</span>
+        <span id="hud-slide-count" class="hud-badge">0 slides</span>
+        <span id="hud-revision" class="hud-badge">rev 0</span>
+      </div>
+      <div class="slides-hud-actions">
+        <button type="button" id="btn-overview" title="Toggle overview (O)">
+          Overview (O)
+        </button>
+        <button type="button" id="btn-notes" title="Speaker notes (S)">
+          Notes (S)
+        </button>
+        <button type="button" id="btn-export" title="Download standalone HTML">
+          Export HTML
+        </button>
+        <button
+          type="button"
+          id="btn-checkpoint"
+          title="Save immutable snapshot"
+        >
+          Checkpoint
+        </button>
+        <button
+          type="button"
+          id="btn-finish"
+          class="hud-primary"
+          title="Save final bundle and close"
+        >
+          Finish
+        </button>
+        <button
+          type="button"
+          id="btn-toggle-hud"
+          class="hud-icon-btn"
+          title="Hide toolbar (H)"
+        >
+          Hide
+        </button>
+      </div>
+    </header>
+    <button
+      type="button"
+      id="btn-show-hud"
+      class="hud-reveal-btn"
+      hidden
+      title="Show toolbar (H)"
+    >
+      Slides HUD
+    </button>
+    <div
+      id="hud-status"
+      class="hud-status"
+      role="status"
+      aria-live="polite"
+      hidden
+    ></div>
+    <div id="reveal-root" class="reveal">
+      <div id="slides-container" class="slides"></div>
+    </div>
+    <script type="module" src="./src/frontend/main.ts"></script>
+  </body>
+</html>

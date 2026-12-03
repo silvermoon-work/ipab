@@ -1,0 +1,69 @@
+version: 1
+id: bullets
+title: Structured Bullets
+description:
+  Numbered or structured talking points with optional lead summary and footnote.
+whenToUse:
+  Use to present 3 to 5 key takeaways, design principles, agenda items, or
+  step-by-step highlights.
+runtime:
+  react: "^19"
+implementation:
+  entry: impl/index.mjs
+  styles:
+    - impl/style.css
+schema:
+  type: object
+  additionalProperties: false
+  required:
+    - heading
+    - items
+  properties:
+    heading:
+      type: string
+      minLength: 1
+      description: Main slide heading.
+    lead:
+      type: string
+      minLength: 1
+      description: Optional short lead sentence framing the talking points.
+    items:
+      type: array
+      minItems: 1
+      items:
+        type: object
+        additionalProperties: false
+        required:
+          - title
+        properties:
+          title:
+            type: string
+            minLength: 1
+            description: Concise point title.
+          detail:
+            type: string
+            minLength: 1
+            description: Optional supporting explanation for the point.
+    footnote:
+      type: string
+      minLength: 1
+      description: Optional footer note or source citation.
+example:
+  heading: Why Self-Contained Slide Bundles Matter
+  lead:
+    Every deck carries its own schema-validated templates and assets without
+    external CDN lock-in.
+  items:
+    - title: Content-Addressed Portability
+      detail:
+        Decks and templates travel as standard UnixFS CAR archives with
+        verifiable CIDs.
+    - title: Host-Injected React 19
+      detail:
+        Template modules stay tiny because the host runtime supplies React and
+        JSX helpers.
+    - title: Schema-Driven Authoring
+      detail:
+        Humans and AI agents validate every slide against its template JSON
+        Schema before render.
+  footnote: All templates share a unified CSS custom property theme contract.

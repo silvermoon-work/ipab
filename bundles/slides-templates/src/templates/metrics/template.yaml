@@ -1,0 +1,74 @@
+version: 1
+id: metrics
+title: Key Metrics
+description:
+  Grid of KPI or benchmark cards highlighting quantitative outcomes with
+  optional deltas and notes.
+whenToUse:
+  Use to spotlight 2 to 4 headline numbers, performance benchmarks, adoption
+  metrics, or measurable milestones.
+runtime:
+  react: "^19"
+implementation:
+  entry: impl/index.mjs
+  styles:
+    - impl/style.css
+schema:
+  type: object
+  additionalProperties: false
+  required:
+    - heading
+    - metrics
+  properties:
+    heading:
+      type: string
+      minLength: 1
+      description: Main slide heading.
+    subtitle:
+      type: string
+      minLength: 1
+      description: Optional supporting context below the heading.
+    metrics:
+      type: array
+      minItems: 1
+      items:
+        type: object
+        additionalProperties: false
+        required:
+          - label
+          - value
+        properties:
+          label:
+            type: string
+            minLength: 1
+            description: Short metric name.
+          value:
+            type: string
+            minLength: 1
+            description: Formatted headline metric value.
+          delta:
+            type: string
+            minLength: 1
+            description: Optional trend or comparison badge.
+          note:
+            type: string
+            minLength: 1
+            description: Optional explanatory note under the value.
+example:
+  heading: Lightweight by Design
+  subtitle:
+    Typical footprint of a self-contained HTML Slides deck built on
+    host-injected React 19.
+  metrics:
+    - label: Template Bundle Size
+      value: < 4 KB
+      delta: No React bundled
+      note: Host runtime injects React and jsx-runtime at render time.
+    - label: Schema Validation
+      value: 100%
+      delta: Draft 2020-12
+      note: Every slide payload is validated before Reveal.js rendering.
+    - label: Offline Readiness
+      value: 0 CDNs
+      delta: Self-contained
+      note: Templates, CSS, and SVG assets live inside one UnixFS CAR.

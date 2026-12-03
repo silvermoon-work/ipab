@@ -1424,22 +1424,31 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
 require("node:fs").writeFileSync(process.argv[2],"ready"); setInterval(()=>{},1000);`,
       );
       const controller = new AbortController();
-      const ready = (async () => {
-        for await (const event of watch(work.root, {
-          signal: AbortSignal.any([
-            controller.signal,
-            AbortSignal.timeout(10000),
-          ]),
-        })) {
+      const watchController = new AbortController();
+      // Start the async iterator before spawning so the OS watcher is active
+      // immediately, and check the marker directly to avoid missing fast writes.
+      const iterator = watch(work.root, {
+        signal: AbortSignal.any([
+          controller.signal,
+          watchController.signal,
+          AbortSignal.timeout(10000),
+        ]),
+      })[Symbol.asyncIterator]();
+      let nextEvent = iterator.next();
+      void nextEvent.catch(() => {});
+      const isReady = async (): Promise<boolean> => {
+        try {
+          return (await readFile(marker, "utf8")) === "ready";
+        } catch (cause) {
           if (
-            event.filename === "ready" &&
-            (await readFile(marker, "utf8")) === "ready"
-          ) {
-            return;
-          }
+            cause instanceof Error &&
+            "code" in cause &&
+            cause.code === "ENOENT"
+          )
+            return false;
+          throw cause;
         }
-        throw new Error("App did not create its readiness marker.");
-      })();
+      };
       const stopping = work.execute(
         state,
         { origin: "exec", appCid: root, argv: [marker] },
@@ -1450,6 +1459,26 @@ require("node:fs").writeFileSync(process.argv[2],"ready"); setInterval(()=>{},10
           diagnostic: () => {},
         },
       );
+      const ready = (async () => {
+        try {
+          if (await isReady()) return;
+          for (let step = await nextEvent; !step.done; step = await nextEvent) {
+            if (
+              (step.value.filename === null ||
+                step.value.filename === "ready") &&
+              (await isReady())
+            ) {
+              return;
+            }
+            nextEvent = iterator.next();
+            void nextEvent.catch(() => {});
+          }
+          if (await isReady()) return;
+          throw new Error("App did not create its readiness marker.");
+        } finally {
+          watchController.abort();
+        }
+      })();
       try {
         await Promise.race([
           ready,

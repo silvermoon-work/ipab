@@ -7,12 +7,15 @@ import {
 } from "@ipab/bundle/swarm-state";
 import { valueCid } from "@ipab/bundle/pointer/scope";
 import * as dagCbor from "@ipld/dag-cbor";
+import * as dagPb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import {
   checkCurrent,
   explorerMethods,
   loadSnapshot,
+  listDirectory,
   readText,
   type ExplorerContext,
 } from "../src/server/explorer.js";
@@ -75,6 +78,105 @@ function service(
   });
 }
 describe("bounded State reads and exact types", { tags: ["unit"] }, () => {
+  it("enforces directory budgets and reports unsupported or corrupt UnixFS content", async () => {
+    const blocks = new Map<string, Uint8Array>();
+    async function block(
+      data: Uint8Array | undefined,
+      names: Array<[string, string]> = [],
+    ) {
+      const bytes = dagPb.encode(
+        dagPb.prepare({
+          ...(data ? { Data: data } : {}),
+          Links: names.map(([Name, hash]) => ({ Name, Hash: CID.parse(hash) })),
+        }),
+      );
+      const key = CID.createV1(
+        dagPb.code,
+        await sha256.digest(bytes),
+      ).toString();
+      blocks.set(key, bytes);
+      return key;
+    }
+    const directoryData = new UnixFS({ type: "directory" }).marshal();
+    const ctx = {
+      ...context(),
+      readBlock: vi
+        .fn<NonNullable<ExplorerContext["readBlock"]>>()
+        .mockImplementation((key) => Promise.resolve(blocks.get(key)!)),
+    };
+    await expect(
+      listDirectory(
+        { inspectBundle: ctx.inspectBundle, readFile: ctx.readFile },
+        cid,
+        "",
+        signal,
+      ),
+    ).rejects.toThrow("readBlock");
+    const empty = await block(directoryData);
+    expect((await listDirectory(ctx, empty, "", signal)).entries).toEqual([]);
+    await expect(
+      listDirectory(ctx, await block(undefined), "", signal),
+    ).rejects.toThrow("Missing UnixFS");
+    await expect(
+      listDirectory(
+        ctx,
+        await block(new UnixFS({ type: "hamt-sharded-directory" }).marshal()),
+        "",
+        signal,
+      ),
+    ).rejects.toThrow("HAMT");
+    const file = await block(
+      new UnixFS({ type: "file", data: new Uint8Array(1000) }).marshal(),
+    );
+    const root = await block(directoryData, [["large.txt", file]]);
+    expect((await listDirectory(ctx, root, "", signal)).entries[0]!.kind).toBe(
+      "file",
+    );
+    await expect(
+      listDirectory(
+        ctx,
+        await block(
+          directoryData,
+          Array.from({ length: 1001 }, (_, index) => [`file-${index}`, cid]),
+        ),
+        "",
+        signal,
+      ),
+    ).rejects.toThrow("1000-entry");
+    await expect(
+      listDirectory(
+        ctx,
+        await block(
+          directoryData,
+          Array.from({ length: 400 }, (_, index) => [
+            `file-${index}-${"x".repeat(90)}`,
+            cid,
+          ]),
+        ),
+        "",
+        signal,
+      ),
+    ).rejects.toThrow("48 KiB");
+    const bigChildren: Array<[string, string]> = [];
+    for (let index = 0; index < 71; index++) {
+      const data = new Uint8Array(60000);
+      data[0] = index;
+      bigChildren.push([
+        `file-${index}`,
+        await block(new UnixFS({ type: "file", data }).marshal()),
+      ]);
+    }
+    await expect(
+      listDirectory(ctx, await block(directoryData, bigChildren), "", signal),
+    ).rejects.toThrow("block-read limit");
+    ctx.readBlock.mockResolvedValue(new Uint8Array(65537));
+    await expect(listDirectory(ctx, empty, "", signal)).rejects.toThrow(
+      "block-read limit",
+    );
+    await expect(
+      explorerMethods(context(), snapshot).list.invoke("", call),
+    ).rejects.toThrow("requires a v7");
+  });
   it("loads immutable content without contacting its embedded locator or targets", async () => {
     const ctx = context();
     const network = vi.spyOn(globalThis, "fetch");
@@ -411,6 +513,11 @@ describe(
         [leafBundle.cid.toString(), leafBundle.bytes],
       ]);
       const v7Cid = rootDir.cid.toString();
+      const readBlocks = vi.fn((blockCid: string) => {
+        const bytes = blocks.get(blockCid);
+        if (!bytes) return Promise.reject(new Error("missing"));
+        return Promise.resolve(bytes);
+      });
       const ctx: ExplorerContext = {
         inspectBundle: vi.fn((reference: string) =>
           Promise.resolve({
@@ -427,11 +534,7 @@ describe(
         readFile: vi.fn(() =>
           Promise.resolve(new Response(JSON.stringify(v7Entry)).body!),
         ),
-        readBlock: vi.fn((blockCid: string) => {
-          const b = blocks.get(blockCid);
-          if (!b) return Promise.reject(new Error("missing"));
-          return Promise.resolve(b);
-        }),
+        readBlock: readBlocks,
       };
 
       const loaded = await loadSnapshot(ctx, v7Cid, signal);
@@ -439,11 +542,72 @@ describe(
         cid: v7Cid,
         state: {
           ...v7Entry,
-          names: { "docs/note": leafBundle.cid.toString() },
+          names: {},
+        },
+        directory: {
+          path: "",
+          cid: v7Cid,
+          entries: [
+            { name: ".bundle.yaml", cid: manifestCid.toString(), kind: "file" },
+            { name: "state.json", cid: manifestCid.toString(), kind: "file" },
+            { name: "docs", cid: docsDir.cid.toString(), kind: "directory" },
+          ],
         },
         canInspect: true,
         canCheck: true,
       });
+      expect(readBlocks).not.toHaveBeenCalledWith(
+        leafBundle.cid.toString(),
+        expect.anything(),
+      );
+      const methods = explorerMethods(ctx, loaded);
+      await expect(methods.inspect.invoke("docs/note", call)).rejects.toThrow(
+        "does not exist",
+      );
+      const docs = await methods.list.invoke("docs", call);
+      expect(docs).toMatchObject({
+        entries: [
+          { name: "note", cid: leafBundle.cid.toString(), kind: "bundle" },
+        ],
+      });
+      expect(await methods.inspect.invoke("docs/note", call)).toMatchObject({
+        cid: leafBundle.cid.toString(),
+      });
+      const nested = await listDirectory(ctx, v7Cid, "docs/note", signal);
+      expect(nested.entries[0]!.name).toBe(".bundle.yaml");
+      await expect(
+        listDirectory(ctx, v7Cid, "../docs", signal),
+      ).rejects.toThrow("safe relative");
+      await expect(
+        listDirectory(ctx, v7Cid, "missing", signal),
+      ).rejects.toThrow("does not exist");
+      await expect(
+        listDirectory(ctx, v7Cid, "state.json", signal),
+      ).rejects.toThrow("not a supported");
+      const readBlock = ctx.readBlock!.bind(ctx);
+      await expect(
+        listDirectory(
+          { ...ctx, readBlock: () => Promise.resolve(Uint8Array.of(1)) },
+          v7Cid,
+          "",
+          signal,
+        ),
+      ).rejects.toThrow("does not match");
+      await expect(
+        listDirectory(
+          {
+            ...ctx,
+            readBlock: () => Promise.reject(new Error("Missing block")),
+          },
+          v7Cid,
+          "",
+          signal,
+        ),
+      ).rejects.toThrow("Missing block");
+      const aborted = AbortSignal.abort();
+      await expect(
+        listDirectory({ ...ctx, readBlock }, v7Cid, "", aborted),
+      ).rejects.toThrow();
 
       const current = await checkCurrent(
         ctx,

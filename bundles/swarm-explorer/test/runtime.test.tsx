@@ -32,30 +32,22 @@ describe("real content SSR hydration", { tags: ["release-e2e"] }, () => {
       });
       expect(recover).not.toHaveBeenCalled();
       const select = [
-        ...document.querySelectorAll<HTMLButtonElement>(".names-list button"),
+        ...document.querySelectorAll<HTMLButtonElement>(".file-row"),
       ].find(
-        (button) =>
-          button.querySelector(".name-path")?.textContent ===
-          "notes/field-notes",
+        (button) => button.querySelector(".file-name")?.textContent === "notes",
       )!;
       await act(async () => {
         select.click();
         await Promise.resolve();
       });
       expect(document.querySelector(".inspector")!.textContent).toContain(
-        fixture.target,
+        snapshot.directory!.entries.find((entry) => entry.name === "notes")!
+          .cid,
       );
-      const templates = [
-        ...document.querySelectorAll<HTMLButtonElement>("nav button"),
-      ].find((button) => button.textContent === "Templates1")!;
-      await act(async () => {
-        templates.click();
-        await Promise.resolve();
-      });
-      expect(document.querySelectorAll(".names-list li")).toHaveLength(1);
-      expect(document.querySelector(".name-path")!.textContent).toBe(
-        "ipab/template/web-app",
+      expect(document.querySelector(".folder-sidebar")!.textContent).toContain(
+        "Templates",
       );
+      expect(document.querySelectorAll(".file-list li")).toHaveLength(4);
     } finally {
       await act(async () => {
         root?.unmount();

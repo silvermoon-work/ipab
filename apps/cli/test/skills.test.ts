@@ -318,6 +318,8 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       await skillFingerprint(join(home, ".agents", "skills", "hello")),
     ).toBeNull();
   });
+  // TODO(flaky): Windows full checks hit the 5s timeout and SQLite EBUSY on cleanup;
+  // isolated reruns pass. Investigate concurrency before changing this gate.
   it("requires non-TTY consent and defaults to the universal directory regardless of detected agents", async () => {
     port.catalog = () => Promise.resolve({ supported, detected: supported });
     await expect(
@@ -994,6 +996,8 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
           ),
         );
     });
+    // TODO(flaky): Windows full checks hit the 5s timeout; isolated reruns pass.
+    // Investigate filesystem contention without weakening the inventory limit.
     it("refuses an oversized file inventory instead of returning a partial ownership fingerprint", async () => {
       await expect(skillFingerprint(path)).rejects.toThrow("file limit");
     });

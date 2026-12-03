@@ -6,6 +6,7 @@ import {
   parseCurrent,
   parseInspection,
   parseSnapshot,
+  parseDirectory,
   text,
   type Actions,
 } from "../shared/model.js";
@@ -18,6 +19,8 @@ void (async () => {
   const initialSnapshot = parseSnapshot(JSON.parse(state.textContent));
   const connection = await connectWebApp();
   const actions: Actions = {
+    list: async (path, signal) =>
+      parseDirectory(await connection.request("list", path, { signal })),
     inspect: async (name, signal) =>
       parseInspection(await connection.request("inspect", name, { signal })),
     check: async (signal) =>

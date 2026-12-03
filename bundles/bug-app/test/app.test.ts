@@ -108,7 +108,7 @@ describe("real Bug App CAR", { tags: ["release-e2e"] }, () => {
         const frame = await fetch(`${url}frame/index.html`);
         expect(await frame.text()).toContain("Example: a draft");
         expect(frame.headers.get("content-security-policy")).toContain(
-          "media-src blob:",
+          `media-src ${new URL(url).origin} blob:`,
         );
         expect(frame.headers.get("content-security-policy")).toContain(
           "connect-src 'none'",

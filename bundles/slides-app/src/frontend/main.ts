@@ -125,7 +125,7 @@ function upsertStyleElement(document: Document, id: string, css: string): void {
 
 function toRevealConfig(config: FrontendRevealConfig): RevealConfig {
   return {
-    embedded: false,
+    embedded: true,
     hash: false,
     controls: config.controls ?? true,
     progress: config.progress ?? true,
@@ -295,22 +295,24 @@ export async function mountSlidesApp(
   const slideCountEl = document.getElementById("hud-slide-count");
   const revisionEl = document.getElementById("hud-revision");
   const statusEl = document.getElementById("hud-status");
+  const workspaceEl = document.getElementById("slides-workspace");
   const revealRoot = document.getElementById("reveal-root");
   const slidesContainer = document.getElementById("slides-container");
   const emptyDeckView = document.getElementById("empty-deck-view");
   const emptyDeckTitle = document.getElementById("empty-deck-title");
   const emptyDeckSummary = document.getElementById("empty-deck-summary");
   const btnEmptyOpenPlan = document.getElementById("btn-empty-open-plan");
+  const authorNotesBar = document.getElementById("author-notes-bar");
+  const authorNotesBody = document.getElementById("author-notes-body");
   const planPanel = document.getElementById("plan-panel");
   const planPanelBody = document.getElementById("plan-panel-body");
   const btnClosePlan = document.getElementById("btn-close-plan");
   const btnOverview = document.getElementById(
     "btn-overview",
   ) as HTMLButtonElement | null;
-  const btnNotes = document.getElementById(
-    "btn-notes",
+  const btnAuthorView = document.getElementById(
+    "btn-author-view",
   ) as HTMLButtonElement | null;
-  const btnPlan = document.getElementById("btn-plan");
   const btnExport = document.getElementById("btn-export");
   const btnCheckpoint = document.getElementById("btn-checkpoint");
   const btnFinish = document.getElementById("btn-finish");
@@ -324,18 +326,20 @@ export async function mountSlidesApp(
     !slideCountEl ||
     !revisionEl ||
     !statusEl ||
+    !workspaceEl ||
     !revealRoot ||
     !slidesContainer ||
     !emptyDeckView ||
     !emptyDeckTitle ||
     !emptyDeckSummary ||
     !btnEmptyOpenPlan ||
+    !authorNotesBar ||
+    !authorNotesBody ||
     !planPanel ||
     !planPanelBody ||
     !btnClosePlan ||
     !btnOverview ||
-    !btnNotes ||
-    !btnPlan ||
+    !btnAuthorView ||
     !btnExport ||
     !btnCheckpoint ||
     !btnFinish ||
@@ -403,6 +407,8 @@ export async function mountSlidesApp(
       sectionEl.hidden = false;
       currentSlideIndex = -1;
       currentSlideId = undefined;
+      authorNotesBody.textContent = "No slides yet.";
+      authorNotesBody.classList.add("is-empty");
     } else {
       const bounded = Math.max(0, Math.min(currentSlideIndex, slideCount - 1));
       currentSlideIndex = bounded;
@@ -410,6 +416,13 @@ export async function mountSlidesApp(
       currentSlideId = activeSlide.id;
       sectionEl.textContent = activeSlide.sectionTitle;
       sectionEl.hidden = false;
+      if (activeSlide.notes !== undefined && activeSlide.notes.length > 0) {
+        authorNotesBody.textContent = activeSlide.notes;
+        authorNotesBody.classList.remove("is-empty");
+      } else {
+        authorNotesBody.textContent = "No speaker notes for this slide.";
+        authorNotesBody.classList.add("is-empty");
+      }
     }
     renderPlanPanelContent(
       document,
@@ -439,7 +452,6 @@ export async function mountSlidesApp(
     emptyDeckView.hidden = !isEmpty;
     revealRoot.hidden = isEmpty;
     btnOverview.disabled = isEmpty;
-    btnNotes.disabled = isEmpty;
     emptyDeckTitle.textContent = state.title;
     const secCount = state.sections.length;
     emptyDeckSummary.textContent = `Outline mode: ${secCount} ${secCount === 1 ? "section" : "sections"}, 0 slides yet.`;
@@ -480,13 +492,25 @@ export async function mountSlidesApp(
   };
   revealEvents.on?.("slidechanged", onSlideChanged);
 
+  const setAuthorView = (enabled: boolean) => {
+    const wasEnabled = !planPanel.hidden;
+    planPanel.hidden = !enabled;
+    authorNotesBar.hidden = !enabled;
+    workspaceEl.classList.toggle("author-view", enabled);
+    btnAuthorView.setAttribute("aria-pressed", String(enabled));
+    btnAuthorView.classList.toggle("is-active", enabled);
+    btnAuthorView.textContent = enabled ? "Play View" : "Author View";
+    if (enabled !== wasEnabled && currentState.slides.length > 0) {
+      reveal.layout();
+    }
+  };
+
   const setHudVisible = (visible: boolean) => {
     hud.hidden = !visible;
     btnShowHud.hidden = visible;
-  };
-
-  const setPlanPanelVisible = (visible: boolean) => {
-    planPanel.hidden = !visible;
+    if (!visible) {
+      setAuthorView(false);
+    }
   };
 
   btnToggleHud.addEventListener("click", () => {
@@ -495,21 +519,22 @@ export async function mountSlidesApp(
   btnShowHud.addEventListener("click", () => {
     setHudVisible(true);
   });
-  btnPlan.addEventListener("click", () => {
-    setPlanPanelVisible(Boolean(planPanel.hidden));
+  btnAuthorView.addEventListener("click", () => {
+    setAuthorView(Boolean(planPanel.hidden));
   });
   btnClosePlan.addEventListener("click", () => {
-    setPlanPanelVisible(false);
+    setAuthorView(false);
   });
   btnEmptyOpenPlan.addEventListener("click", () => {
-    setPlanPanelVisible(true);
+    setHudVisible(true);
+    setAuthorView(true);
   });
 
   const onKeyDownCapture = (event: KeyboardEvent) => {
     if (event.key === "Escape" && !planPanel.hidden) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      setPlanPanelVisible(false);
+      setAuthorView(false);
     }
   };
   window.addEventListener("keydown", onKeyDownCapture, true);
@@ -533,17 +558,6 @@ export async function mountSlidesApp(
   btnOverview.addEventListener("click", () => {
     if (currentState.slides.length === 0) return;
     reveal.toggleOverview();
-  });
-
-  btnNotes.addEventListener("click", () => {
-    if (currentState.slides.length === 0) return;
-    const notesPlugin = reveal.getPlugin("notes") as
-      { open?: () => void } | undefined;
-    if (notesPlugin && typeof notesPlugin.open === "function") {
-      notesPlugin.open();
-    } else {
-      showStatus("Speaker notes plugin is unavailable.");
-    }
   });
 
   const runAction = async (operation: () => Promise<void>) => {

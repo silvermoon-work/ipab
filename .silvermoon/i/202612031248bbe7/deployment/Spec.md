@@ -2,8 +2,8 @@
 
 > Idea: `202612031248bbe7` (`slides-sections-and-notes`)
 > 阶段: `deployment`
-> 上游依据: `implementation/Spec.md`（实现 Commit
-> `1f8008319ba3b5257e3346b413a859b412b35b50`）
+> 上游依据: `implementation/Spec.md`（实现 Commits
+> `1f8008319ba3b5257e3346b413a859b412b35b50`、`4ecd2c77794616502c6414e028488b8f12e192c9`）
 
 ## 1. 部署与交付物形态
 
@@ -13,11 +13,12 @@
   Schema、`SlideDeckSection`、`flattenDeckSlides`、章节渲染元数据与打包组装能力。
 - **`@ipab/slides-templates`**（`bundles/slides-templates/dist/example-deck` 与
   `dist/example-deck.car`）：已升级为 `version: 2` + 3 章节 + 三层 `plan`
-  的自包含示例 Deck Bundle。
+  的自包含示例 Deck Bundle（并修复 `two-column` 模板在 Reveal.js Overview 下的
+  `<section>` 嵌套拆页问题）。
 - **`@ipab/slides-app`**（`bundles/slides-app/dist/app.car`）：已通过 Vite 前端构建、`prepareApp`
   派生 `supportedTypes`（匹配新 `slideDeckType` Schema CID）与 Bundle
   Entry 校验的自包含 Open App
-  Bundle（本次构建 CID：`bafybeierbuxnbfjxj6ktwzmssbxibkstkrjgn7l2xobi62hcgmtchvjidq`）。
+  Bundle（本次构建 CID：`bafybeiapjd75u7wb4xnlqinqi7tpoyhsdpwos3tkisfyksgwvnpoaxz6um`）。
 
 ## 2. Agent 本地自验结果
 
@@ -37,24 +38,19 @@
    - 全仓 `build` / `lint-package` / `typecheck` / `lint --max-warnings=0` /
      `test-ci`：**PASS**
 
-## 3. 用户亲手验收指引
+## 3. 用户亲手验收结果
 
-您可以通过以下方式直接体验与验证实际产物：
+用户已通过本地实时运行的 `ipab open` 实例亲手操作验证升级后的
+`example-deck.car` 与 `slides-app`，确认以下体验后明确验收通过：
 
-1. **查看升级后的示例 Deck**：打开
-   `bundles/slides-templates/example/deck.yaml`，确认 `version: 2`、`sections`
-   组织结构以及 Deck / Section / Slide 三层 `plan` 与单页 `notes` 的清晰分离。
-2. **使用 Open App 打开示例 Deck**（如 `ipab open` 加载
-   `bundles/slides-app/dist/app.car` 与
-   `bundles/slides-templates/dist/example-deck.car`）：
-   - 在 Web UI 顶部 HUD 观察当前章节名称随翻页实时切换；
-   - 点击 **Plan & Outline** 打开只读抽屉查看三层 `plan` 与章节大纲（按 `Esc`
-     关闭不误触发 Overview），点击章节或页面条目快速跳转；
-   - 点击 **Notes (S)** 与 **Export HTML**，确认演讲者提词正常且不包含任何层级的
-     `plan`；
-   - 通过 MCP 调用 `upsert_section` / `upsert_slide` / `reorder_sections` /
-     `reorder_slides` / `delete_section`
-     体验从空章节大纲逐步细化页面并实时热重载同步。
-
-待您亲手验收并明确同意后，我将记录 `deployment` 阶段的
-`accept`（`authority: "user"`），完成本 Idea 的全部 Silvermoon 生命周期闭环。
+- 顶部 HUD 章节上下文随翻页实时切换；
+- `Author View` <-> `Play View` 视图切换：Author View 左侧缩小显示
+  slide、下方同步展示当前页 Speaker Notes、右侧侧边栏展示 Deck / Section /
+  Slide 三层 `plan` 与章节大纲并支持点击跳转；Hide HUD 时自动退出 Author View
+  恢复全屏 Play View；
+- `two-column` 模板在 Reveal.js Overview
+  下不再出现嵌套拆页问题（更进一步的 Overview 体验优化留待后续独立演进）；
+- 演讲者提词与 Export HTML 严格隔离 `plan` 内容；
+- 全仓 `pnpm check`（含
+  `format-check`、`build`、`lint-package`、`typecheck`、`lint`、`test-ci`）100%
+  PASS。

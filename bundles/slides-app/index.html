@@ -17,15 +17,13 @@
         <button type="button" id="btn-overview" title="Toggle overview (O)">
           Overview (O)
         </button>
-        <button type="button" id="btn-notes" title="Speaker notes (S)">
-          Notes (S)
-        </button>
         <button
           type="button"
-          id="btn-plan"
-          title="Toggle deck plan and outline"
+          id="btn-author-view"
+          aria-pressed="false"
+          title="Switch between Play View and Author View (Plan, Outline & Speaker Notes)"
         >
-          Plan &amp; Outline
+          Author View
         </button>
         <button type="button" id="btn-export" title="Download standalone HTML">
           Export HTML
@@ -71,36 +69,55 @@
       aria-live="polite"
       hidden
     ></div>
-    <section id="empty-deck-view" class="empty-deck-view" hidden>
-      <div class="empty-deck-card">
-        <h1 id="empty-deck-title" class="empty-deck-title"></h1>
-        <p id="empty-deck-summary" class="empty-deck-summary"></p>
-        <button type="button" id="btn-empty-open-plan" class="hud-primary">
-          Open Plan &amp; Outline
-        </button>
-      </div>
-    </section>
-    <aside
-      id="plan-panel"
-      class="plan-panel"
-      aria-label="Deck plan and outline"
-      hidden
-    >
-      <div class="plan-panel-header">
-        <span class="plan-panel-title">Plan &amp; Outline</span>
-        <button
-          type="button"
-          id="btn-close-plan"
-          class="plan-panel-close"
-          title="Close plan panel (Esc)"
+    <div id="slides-workspace" class="slides-workspace">
+      <div class="slides-main-column">
+        <div class="slides-stage-wrap">
+          <section id="empty-deck-view" class="empty-deck-view" hidden>
+            <div class="empty-deck-card">
+              <h1 id="empty-deck-title" class="empty-deck-title"></h1>
+              <p id="empty-deck-summary" class="empty-deck-summary"></p>
+              <button
+                type="button"
+                id="btn-empty-open-plan"
+                class="hud-primary"
+              >
+                Open Author View
+              </button>
+            </div>
+          </section>
+          <div id="reveal-root" class="reveal">
+            <div id="slides-container" class="slides"></div>
+          </div>
+        </div>
+        <section
+          id="author-notes-bar"
+          class="author-notes-bar"
+          aria-label="Current slide speaker notes"
+          hidden
         >
-          Close
-        </button>
+          <div class="author-notes-header">Speaker Notes</div>
+          <p id="author-notes-body" class="author-notes-body"></p>
+        </section>
       </div>
-      <div id="plan-panel-body" class="plan-panel-body"></div>
-    </aside>
-    <div id="reveal-root" class="reveal">
-      <div id="slides-container" class="slides"></div>
+      <aside
+        id="plan-panel"
+        class="plan-panel"
+        aria-label="Deck plan and outline"
+        hidden
+      >
+        <div class="plan-panel-header">
+          <span class="plan-panel-title">Plan &amp; Outline</span>
+          <button
+            type="button"
+            id="btn-close-plan"
+            class="plan-panel-close"
+            title="Close author view (Esc)"
+          >
+            Close
+          </button>
+        </div>
+        <div id="plan-panel-body" class="plan-panel-body"></div>
+      </aside>
     </div>
     <script type="module" src="./src/frontend/main.ts"></script>
   </body>

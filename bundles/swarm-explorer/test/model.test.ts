@@ -55,6 +55,36 @@ describe("flat Name presentation", { tags: ["unit"] }, () => {
       parseCurrent({ stateCid: cid, publicationCid: cid, owner: "owner" })
         .stateCid,
     ).toBe(cid);
+    expect(parseCurrent({ stateCid: cid, owner: "owner" })).toEqual({
+      stateCid: cid,
+      owner: "owner",
+    });
+    const v7Snapshot = {
+      cid,
+      state: {
+        v: 7 as const,
+        configUrl: snapshot.state.configUrl!,
+        templatePath: "ipab/template",
+        registryPath: "ipab/registry",
+        skillPath: "ipab/skills",
+        names: { "docs/note": cid },
+      },
+      canInspect: true,
+      canCheck: true,
+    };
+    expect(parseSnapshot(v7Snapshot)).toEqual(v7Snapshot);
+    expect(() =>
+      parseSnapshot({
+        ...v7Snapshot,
+        state: { ...v7Snapshot.state, names: { "docs/note": "not-cid" } },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseSnapshot({
+        ...v7Snapshot,
+        state: { ...v7Snapshot.state, names: { "docs/note": 123 } },
+      }),
+    ).toThrow("canonical CIDs");
     for (const value of [null, [], 1]) expect(() => record(value)).toThrow();
     expect(() => text("too long", 1)).toThrow();
     expect(() => text(null)).toThrow();

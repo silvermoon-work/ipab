@@ -455,6 +455,187 @@ describe(
         stateCid: v7Cid,
         owner,
       });
+
+      // Origin mismatch on v7 dag-pb HEAD is rejected
+      await expect(
+        checkCurrent(
+          ctx,
+          {
+            ...loaded,
+            state: {
+              ...loaded.state,
+              configUrl:
+                "https://other.invalid/v1/0123456789abcdef/fedcba9876543210",
+            },
+          },
+          signal,
+          service({ head: { root: v7Cid } }),
+        ),
+      ).rejects.toThrow("same Config URL");
+
+      // Without readBlock, v7 snapshot discovers empty names and disables check
+      const noBlockLoaded = await loadSnapshot(
+        {
+          inspectBundle: (ref, opts) => ctx.inspectBundle(ref, opts),
+          readFile: (c, p, opts) => ctx.readFile(c, p, opts),
+        },
+        v7Cid,
+        signal,
+      );
+      expect(noBlockLoaded.state.names).toEqual({});
+      expect(noBlockLoaded.canCheck).toBe(false);
+    });
+    it("handles v7 UnixFS directory edge cases, non-directory blocks, and concurrent check guard", async () => {
+      const v7Entry = {
+        v: 7 as const,
+        configUrl: snapshot.state.configUrl!,
+        templatePath: "ipab/templates",
+        registryPath: "ipab/registry",
+        skillPath: "ipab/skills",
+      };
+      const encodeVarint = (n: number): number[] => {
+        const out: number[] = [];
+        let v = n;
+        while (v >= 0x80) {
+          out.push((v & 0x7f) | 0x80);
+          v = Math.floor(v / 128);
+        }
+        out.push(v);
+        return out;
+      };
+      const fieldBytes = (field: number, data: Uint8Array) =>
+        Uint8Array.from([
+          ...encodeVarint((field << 3) | 2),
+          ...encodeVarint(data.length),
+          ...data,
+        ]);
+      const dirBlock = async (
+        entries: Array<[string, CID, number?]>,
+        extraData?: Uint8Array,
+      ) => {
+        const parts: Uint8Array[] = [];
+        for (const [name, hash, tsize] of entries) {
+          const linkParts = [
+            ...fieldBytes(1, hash.bytes),
+            ...fieldBytes(2, new TextEncoder().encode(name)),
+            ...(tsize !== undefined
+              ? [...encodeVarint((3 << 3) | 0), ...encodeVarint(tsize)]
+              : []),
+          ];
+          parts.push(fieldBytes(2, Uint8Array.from(linkParts)));
+        }
+        const unixfsData =
+          extraData ?? Uint8Array.of(0x08, 0x01, 0x12, 0x00, 0x18, 0x00);
+        parts.push(fieldBytes(1, unixfsData));
+        const bytes = Buffer.concat(parts);
+        const blockCid = CID.createV1(0x70, await sha256.digest(bytes));
+        return { cid: blockCid, bytes: Uint8Array.from(bytes) };
+      };
+      // UnixFS file block (Type = 2, not Directory)
+      const fileBytes = Uint8Array.from([
+        ...fieldBytes(1, Uint8Array.of(0x08, 0x02)),
+      ]);
+      const fileCid = CID.createV1(0x70, await sha256.digest(fileBytes));
+      const rawCid = CID.createV1(
+        0x55,
+        await sha256.digest(new TextEncoder().encode("raw-leaf")),
+      );
+      const manifestCid = CID.createV1(
+        0x55,
+        await sha256.digest(new TextEncoder().encode("manifest")),
+      );
+      // Bundle with .bundle.yaml, .bundle-type.yaml, and nested file (nested file skipped inside bundle)
+      const bundleDir = await dirBlock([
+        [".bundle.yaml", manifestCid, 8],
+        [".bundle-type.yaml", manifestCid, 8],
+        ["inner.txt", rawCid, 8],
+      ]);
+      const missingDagPbCid = CID.createV1(
+        0x70,
+        await sha256.digest(new TextEncoder().encode("missing-dir")),
+      );
+      const rootDir = await dirBlock([
+        [".bundle.yaml", manifestCid],
+        ["state.json", manifestCid],
+        ["a-raw", rawCid, 8],
+        ["b-file", fileCid, 4],
+        ["c-bundle", bundleDir.cid, 16],
+        ["d-missing", missingDagPbCid, 1],
+      ]);
+      const blocks = new Map<string, Uint8Array>([
+        [rootDir.cid.toString(), rootDir.bytes],
+        [bundleDir.cid.toString(), bundleDir.bytes],
+        [fileCid.toString(), fileBytes],
+      ]);
+      const v7Cid = rootDir.cid.toString();
+      const ctx: ExplorerContext = {
+        inspectBundle: vi.fn((reference: string) =>
+          Promise.resolve({
+            cid: reference,
+            targetCid: reference,
+            title: "Swarm v7",
+            description: "",
+            entry: "state.json",
+            contentType: "application/json",
+            schemaCid: swarmRootSchema.cid.toString(),
+            files: [".bundle.yaml", ".bundle-type.yaml", "state.json"],
+          }),
+        ),
+        readFile: vi.fn(() =>
+          Promise.resolve(new Response(JSON.stringify(v7Entry)).body!),
+        ),
+        readBlock: vi.fn((blockCid: string) => {
+          const b = blocks.get(blockCid);
+          if (!b) return Promise.reject(new Error("missing"));
+          return Promise.resolve(b);
+        }),
+      };
+
+      const loaded = await loadSnapshot(ctx, v7Cid, signal);
+      expect(loaded.state.names).toEqual({
+        "a-raw": rawCid.toString(),
+        "b-file": fileCid.toString(),
+        "c-bundle": bundleDir.cid.toString(),
+      });
+
+      // Corrupt/oversized block returns empty names cleanly
+      const badCtx: ExplorerContext = {
+        ...ctx,
+        readBlock: vi.fn().mockResolvedValue(new Uint8Array(65537)),
+      };
+      expect((await loadSnapshot(badCtx, v7Cid, signal)).state.names).toEqual(
+        {},
+      );
+      const mismatchCtx: ExplorerContext = {
+        ...ctx,
+        readBlock: vi.fn().mockResolvedValue(new Uint8Array([1, 2, 3])),
+      };
+      expect(
+        (await loadSnapshot(mismatchCtx, v7Cid, signal)).state.names,
+      ).toEqual({});
+
+      // Concurrent check guard in explorerMethods
+      const releases: Array<() => void> = [];
+      const slowFetch = vi.fn<typeof fetch>().mockImplementation(
+        () =>
+          new Promise<Response>((resolve) => {
+            releases.push(() => {
+              resolve(Response.json({ owner }));
+            });
+          }),
+      );
+      vi.stubGlobal("fetch", slowFetch);
+      try {
+        const methods = explorerMethods(context(), snapshot);
+        const first = methods.check.invoke(null, call);
+        await expect(methods.check.invoke(null, call)).rejects.toThrow(
+          "already in progress",
+        );
+        for (const release of releases) release();
+        await first.catch(() => {});
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   },
 );

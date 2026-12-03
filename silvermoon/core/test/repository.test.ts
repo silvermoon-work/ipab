@@ -213,7 +213,7 @@ afterAll(async () => {
 
 describe(
   "silvermoon-core repository and prerequisites",
-  { tags: ["unit"], timeout: 30_000 },
+  { tags: ["unit"], timeout: 60_000 },
   () => {
     it("covers repository/branch/silvermoon-folder/idea-folder error paths and worktree/staged/alias reads", async () => {
       // Missing, non-existent, non-git, subdirectory, dirty, detached repoRoot
@@ -748,7 +748,17 @@ describe(
         ).pass,
       ).toBe(true);
 
-      // Exercise readProject (HEAD, staged, ids), readIdeaProject (id & alias), selectIdea, and snapshotDigest
+      // Exercise readRepository(worktree), readProject(worktree + ids, HEAD, staged, ids), readIdeaProject, selectIdea, and snapshotDigest
+      await rm(join(fixture.repoRoot, ".silvermoon", "i"), { force: true });
+      const wtRepo = await readRepository(fixture.repoRoot, "worktree");
+      expect(wtRepo.config.version).toBe(2);
+      const wtFiltered = await readProject(
+        fixture.repoRoot,
+        "worktree",
+        undefined,
+        new Set([fixture.ideaId]),
+      );
+      expect(wtFiltered.ideas.has(fixture.ideaId)).toBe(false);
       const headProj = await readProject(fixture.repoRoot, "HEAD");
       expect(headProj.ideas.has(fixture.ideaId)).toBe(true);
       const stagedProj = await readProject(

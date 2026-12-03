@@ -12,6 +12,7 @@ let closeViewer: (() => void) | undefined;
 beforeEach(() => {
   vi.mocked(connectWebApp).mockResolvedValue({
     close: closeConnection,
+    download: vi.fn(),
     request: vi.fn(),
     onEvent: vi.fn(),
   });
@@ -66,6 +67,7 @@ describe("isomorphic hydration", { tags: ["mock"] }, () => {
     );
     vi.mocked(connectWebApp).mockResolvedValue({
       close: closeConnection,
+      download: vi.fn(),
       request,
       onEvent: vi.fn(),
     });
@@ -118,6 +120,7 @@ describe("isomorphic hydration", { tags: ["mock"] }, () => {
     const request = vi.fn().mockRejectedValue(new Error("Disconnected"));
     vi.mocked(connectWebApp).mockResolvedValue({
       close: closeConnection,
+      download: vi.fn(),
       request,
       onEvent: vi.fn(),
     });
@@ -184,6 +187,7 @@ describe("isomorphic hydration", { tags: ["mock"] }, () => {
       controller.abort();
       return Promise.resolve({
         close: closeConnection,
+        download: vi.fn(),
         request: vi.fn(),
         onEvent: vi.fn(),
       });

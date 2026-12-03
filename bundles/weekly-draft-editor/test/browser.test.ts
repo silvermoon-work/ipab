@@ -82,6 +82,7 @@ function fixture() {
   const close = vi.fn();
   vi.mocked(connectWebApp).mockResolvedValue({
     request,
+    download: vi.fn(),
     close,
     onEvent: vi.fn(),
   });

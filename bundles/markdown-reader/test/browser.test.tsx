@@ -42,6 +42,7 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.mocked(connectWebApp).mockResolvedValue({
     request,
+    download: vi.fn(),
     close,
     onEvent: vi.fn(),
   });

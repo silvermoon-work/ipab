@@ -1117,7 +1117,10 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "No App registered",
       );
       expect(finishRead).toHaveBeenCalledTimes(3);
-      expect((await cli(work.stateDir, ["exec", "unknown"])).code).toBe(1);
+      expect(
+        (await cli(work.stateDir, ["exec", "ipab://missing-swarm/unknown"]))
+          .code,
+      ).toBe(1);
       expect(finishRead).toHaveBeenCalledTimes(4);
       const originalClose = Object.getOwnPropertyDescriptor(
         IpfsStore.prototype,

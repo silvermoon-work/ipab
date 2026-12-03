@@ -347,11 +347,10 @@ CLI 构建保留四种 Swarm seed 模板和 Skill 源码，不读取 `apps/cli/t
 只改 CLI 测试或夹具会使测试缓存失效，但不需要重建 CLI。
 CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageManager`。
 
-CLI 的 `test/onboarding.test.ts` 在收集时动态导入 variables-worker 的
-`test/mvp.test.ts`。三个测试任务都将该模块、两个本地 helper、Worker 服务源码、
-包配置和 Vitest 别名指向的 `test/cloudflare-workers.ts` 纳入缓存键。
-`test-ci` 需要收集这些模块，但标签过滤不会执行真实 Kubo 旅程；只有 `test` 和
-`test-coverage` 执行它，并继承 `IPAB_TEST_KUBO_ARCHIVE`。
+完整 Kubo / Worker 真实设备旅程由 `@ipab/variables-worker` 的
+`test/mvp.test.ts` 独立执行一次，不再由 `@ipab/cli` 重复导入；`@ipab/cli` 的
+`test`、`test-ci` 和 `test-coverage` 缓存键不再依赖
+`bundles/variables-worker/`。
 
 ### 发布前完整验证（只读）
 

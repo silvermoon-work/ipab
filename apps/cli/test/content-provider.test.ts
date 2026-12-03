@@ -4,7 +4,12 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CarBlockIterator } from "@ipld/car/iterator";
-import { contentCar, provideContent } from "../src/content-provider.js";
+import {
+  contentCar,
+  provideContent,
+  provideShallowContent,
+  shallowContentCar,
+} from "../src/content-provider.js";
 import { pinPublication, parsePublicationPins } from "../src/pivot-service.js";
 import { frozenPublicationClosure, jsonBundle } from "../src/swarm.js";
 import { swarmStateType } from "../src/swarm-meta.js";
@@ -176,5 +181,85 @@ describe("selected-node CAR publication", { tags: ["mock"] }, () => {
     ).toMatchObject({
       publicationPins: { ["A".repeat(43)]: { root, epoch: 2 } },
     });
+  });
+
+  it("handles shallowContentCar DAG-CBOR recursion and provideShallowContent error branches", async () => {
+    const cborBytes = dagCbor.encode({
+      items: [{ ref: CID.parse(root) }, "plain"],
+      obj: { nested: CID.parse(root) },
+    });
+    const cborCid = CID.createV1(dagCbor.code, await sha256.digest(cborBytes));
+    await store.put(cborCid, cborBytes);
+
+    const car = await shallowContentCar(
+      store,
+      [root, cborCid.toString()],
+      [cborCid.toString()],
+      AbortSignal.timeout(5_000),
+    );
+    const reader = await CarBlockIterator.fromBytes(car);
+    const cids: string[] = [];
+    for await (const block of reader) cids.push(block.cid.toV1().toString());
+    expect(cids).toContain(root);
+    expect(cids).toContain(cborCid.toString());
+
+    vi.spyOn(store, "retainDirect").mockResolvedValue();
+    vi.spyOn(store, "confirmDirectRetained").mockResolvedValue();
+
+    // Rejects non-HTTPS non-loopback endpoint
+    await expect(
+      provideShallowContent(store, {
+        directBlocks: [root],
+        recursiveRoots: [cborCid.toString()],
+        endpoint: "http://10.0.0.1:5001",
+      }),
+    ).rejects.toThrow("HTTPS");
+
+    // Rejects HTTP failure on dag/import
+    await expect(
+      provideShallowContent(store, {
+        directBlocks: [root],
+        recursiveRoots: [],
+        endpoint: "http://127.0.0.1:5001",
+        authorizationToken: "secret-tok",
+        signal: AbortSignal.timeout(5_000),
+        fetcher: () => Promise.resolve(new Response("fail", { status: 500 })),
+      }),
+    ).rejects.toThrow("import failed");
+
+    // Rejects ErrMsg in dag/import response
+    await expect(
+      provideShallowContent(store, {
+        directBlocks: [root],
+        recursiveRoots: [],
+        endpoint: "http://127.0.0.1:5001",
+        fetcher: () =>
+          Promise.resolve(
+            new Response(JSON.stringify({ ErrMsg: "corrupt car" }) + "\n", {
+              status: 200,
+            }),
+          ),
+      }),
+    ).rejects.toThrow("failed to import shallow blocks");
+
+    // Rejects pin failure
+    await expect(
+      provideShallowContent(store, {
+        directBlocks: [root],
+        recursiveRoots: [cborCid.toString()],
+        endpoint: "http://127.0.0.1:5001",
+        authorizationToken: "secret-tok",
+        fetcher: (input) => {
+          const u = input instanceof Request ? input.url : input.toString();
+          if (u.includes("dag/import"))
+            return Promise.resolve(
+              new Response(JSON.stringify({ Root: {} }) + "\n", {
+                status: 200,
+              }),
+            );
+          return Promise.resolve(new Response("pin denied", { status: 503 }));
+        },
+      }),
+    ).rejects.toThrow("pin failed");
   });
 });

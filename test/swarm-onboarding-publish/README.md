@@ -9,35 +9,44 @@ Docker; build, typecheck and unit checks do not import assertion modules.
 - One isolated `lan` connects independent `owner` and `member` clients to the
   prepared Variables service. Owner declares Pivot; member remains ordinary.
 - Owner creates the Swarm. Member generates a v2 signed ordinary-member Request;
-  Testlab `copy` hands the actual Request file to owner for
-  `swarm approve --yes`. Host assertions independently verify its Ed25519
-  signature and identity binding.
+  Testlab `copy` (`client://member/...` to `client://owner/...`) hands the
+  actual Request file to owner for `swarm approve --yes`. Host assertions
+  independently verify its Ed25519 signature and identity binding.
 - Member activates its own managed node and downloads the root. Assertions
   require the exact v7 type/schema, UnixFS CID, configured paths and absence of
-  legacy inline Names. Both daemons must report completed sync; owner must
-  expose the active unified Receipt RPC, while member must not.
-- Member locally builds/imports a schema-validated UTF-8 Content Bundle, then
-  publishes `notes/onboarding` with `--snapshot` through the independent owner
-  Pivot (a direct Content Bundle target, not a mutable Artifact wrapper).
-  Successful ordinary-member HEAD publication requires production Receipt
-  authorization; the case does not generate certificates or write HEAD directly.
-  CLI `publish.cid` is the published snapshot target, not the Swarm HEAD; a
-  separate refreshed `swarm status.root` supplies the exact HEAD evidence.
-- Owner's daemon is polled until completed sync/index reaches the exact
-  published HEAD. The ordinary member then performs **remote Pivot search** with
-  title, prefix, kind and exact schema filters. Assertions require exactly one
-  match and reject wrong HEAD, path, reference, title, description, CID or
-  pagination.
-- Owner gets the published Bundle by Swarm Name. Only public JSON CID evidence
-  is copied to owner, never the payload. Every exported filename and byte, type,
-  manifest and rebuilt Content Bundle CID must match the member's original.
+  legacy inline Names. Both daemons are observed through ordinary
+  `ipab --json swarm status --refresh` polling; owner must report current
+  observations as self-Pivot, while member must report current observations with
+  selected direct Pivot connectivity and no Pivot authority.
+- Testlab copies the bundled UTF-8 Content Bundle fixture
+  (`bundle:///fixtures/content` to `client://member/home/lab/content`); member
+  locally builds/imports the schema-validated Content Bundle, then publishes
+  `notes/onboarding` with `--snapshot` through the independent owner Pivot (a
+  direct Content Bundle target, not a mutable Artifact wrapper). Successful
+  ordinary-member HEAD publication requires production Receipt authorization;
+  the case does not generate certificates or write HEAD directly. CLI
+  `publish.cid` is the published snapshot target, not the Swarm HEAD; a separate
+  refreshed `swarm status.root` supplies the exact HEAD evidence.
+- Owner's local Pivot search index is polled with `ipab --json search --refresh`
+  until `headCid` reaches the exact published HEAD. The ordinary member then
+  performs **remote Pivot search** with title, prefix, kind and exact schema
+  filters. Assertions require exactly one match and reject wrong HEAD, path,
+  reference, title, description, CID or pagination.
+- Owner gets the published Bundle by Swarm Name (`owner-get`), then inspects and
+  rebuilds `/home/lab/received` (`owner-verify-cid`). Host assertions compare
+  cross-step outputs via `context.steps` without copying evidence JSON files to
+  owner, and matching the rebuilt Content Bundle CID cryptographically proves
+  exact filename and byte integrity.
 
-Daemon/search readiness uses bounded real probes, not fixed sleeps, silent
-fallback or unconditional retry success. All run steps have explicit deadlines
-(30–90 seconds); each readiness loop has its own 60-second deadline and bounded
-HTTP attempts. The real search command has its own 90-second deadline, without
-swallowing failed commands. Infrastructure startup has the Testlab default
-120-second deadline, independently adjustable with `--startup-timeout`.
+Daemon/search readiness uses Testlab's built-in `retry` (`timeout: 60_000`,
+`interval: 1_000`) around single ordinary CLI commands
+(`ipab --json swarm status --refresh` and `ipab --json search --refresh`), with
+all readiness checks in `src/assertions.mjs` — no shell polling loops, fixed
+sleeps, internal daemon HTTP endpoints, silent fallback or unconditional retry
+success. All run steps have explicit deadlines (30–90 seconds). The real search
+command has its own 90-second deadline, without swallowing failed commands.
+Infrastructure startup has the Testlab default 120-second deadline,
+independently adjustable with `--startup-timeout`.
 
 ## Exact manual commands
 

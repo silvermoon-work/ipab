@@ -28,6 +28,7 @@ import {
   indexV7UnixfsSwarm,
   parseSearchApiResponse,
   queryLocalSearchIndex,
+  validateSearchParams,
 } from "../src/search-index.js";
 import {
   SEARCH_PROTOCOL,
@@ -38,8 +39,23 @@ import {
 import {
   PIVOT_PROTOCOL,
   PIVOT_RECEIPT_PROTOCOL,
+  MAX_PIVOT_RPC_BYTES,
+  mountPivotReceiptServer,
+  mountPivotServer,
+  parsePivotReceiptRequest,
+  parsePivotReceiptResponse,
+  requestPivotReceiptOverP2p,
+  signPivotReceiptRequest,
   startPivotHttpServer,
+  startPivotReceiptHttpServer,
+  verifyPivotReceiptRequest,
+  withPivotP2pForward,
 } from "../src/pivot-rpc.js";
+import { parsePublicationPins, pinPublication } from "../src/pivot-service.js";
+import { HostError } from "../src/errors.js";
+import { ServiceError } from "@ipab/bundle/pointer/protocol";
+import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { signScopeWriteReceipt } from "@ipab/bundle/pointer/scope";
 import { p2pForward, p2pListen, type KuboNode } from "../src/kubo.js";
 import { parse } from "../src/cli.js";
 import type { NetworkingSnapshot } from "../src/swarm-observations.js";
@@ -799,6 +815,704 @@ describe(
       expect(afterFailure?.matches).toEqual([
         { path: "docs/initial.txt", cid: f1.toString(), kind: "file" },
       ]);
+    });
+
+    it("validates Pivot receipt requests, responses, HTTP error paths, and mount/RPC helpers", async () => {
+      const memberPair = await generateKeyPair();
+      const pivotPair = await generateKeyPair();
+      const memberKeys = {
+        publicKey: memberPair.publicRaw,
+        privateKey: memberPair.privatePkcs8,
+      };
+      const pivotKeys = {
+        publicKey: pivotPair.publicRaw,
+        privateKey: pivotPair.privatePkcs8,
+      };
+      const rootCid =
+        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      const ifCid =
+        "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+      const peerId = "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE";
+      const nowSec = 1_750_000_000;
+
+      const signed = await signPivotReceiptRequest(
+        {
+          service: "https://scope.example",
+          scopeId: "abc1234567890123",
+          headId: "def1234567890123",
+          epoch: 2,
+          root: rootCid,
+          ifCid,
+          idempotencyKey: "idem_key_1234567890",
+          member: memberKeys.publicKey,
+          timestamp: nowSec,
+          nonce: "aaaaaaaaaaaaaaaaaaaaaaaa",
+          addresses: [`/ip4/127.0.0.1/tcp/4001/p2p/${peerId}`],
+        },
+        memberKeys.privateKey,
+      );
+
+      await expect(
+        verifyPivotReceiptRequest(signed, peerId, nowSec),
+      ).resolves.toBeUndefined();
+      await expect(
+        verifyPivotReceiptRequest(signed, peerId, nowSec + 120),
+      ).rejects.toThrow("within 60 seconds");
+      await expect(
+        verifyPivotReceiptRequest(
+          { ...signed, signature: "A".repeat(86) },
+          peerId,
+          nowSec,
+        ),
+      ).rejects.toThrow("Invalid member signature");
+
+      expect(() =>
+        parsePivotReceiptRequest({
+          ...signed,
+          service: "https://SCOPE.example",
+        }),
+      ).toThrow("Invalid Pivot receipt request");
+      expect(() =>
+        parsePivotReceiptRequest({ ...signed, root: "not-a-cid" }),
+      ).toThrow("Invalid Pivot receipt request");
+      expect(() =>
+        parsePivotReceiptRequest({
+          ...signed,
+          root: "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+        }),
+      ).toThrow("Invalid Pivot receipt root CID");
+      expect(() =>
+        parsePivotReceiptRequest({ ...signed, ifCid: "not-a-cid" }),
+      ).toThrow("Invalid Pivot receipt request");
+      expect(() => parsePivotReceiptRequest({ ...signed, v: 2 })).toThrow(
+        "Invalid Pivot receipt request",
+      );
+
+      const receipt = await signScopeWriteReceipt({
+        service: "https://scope.example",
+        scopeId: signed.scopeId,
+        variableId: signed.headId,
+        value: { root: signed.root, epoch: signed.epoch },
+        ifCid: signed.ifCid,
+        idempotencyKey: signed.idempotencyKey,
+        signer: pivotKeys,
+        timestamp: nowSec,
+        nonce: "bbbbbbbbbbbbbbbbbbbbbbbb",
+      });
+      expect(parsePivotReceiptResponse({ v: 1, receipt }).receipt).toEqual(
+        receipt,
+      );
+      expect(() => parsePivotReceiptResponse({ v: 2, receipt })).toThrow(
+        "Invalid Pivot receipt response",
+      );
+
+      // Exercise HTTP server error status codes on /v1/search, /v1/receipt, and unknown routes
+      const diagnostics: string[] = [];
+      let receiptBehavior: "ok" | "unauth" | "host" | "service" | "boom" = "ok";
+      let searchBehavior: "null" | "throw" = "null";
+      const server = await startPivotHttpServer({
+        diagnostic: (text) => diagnostics.push(text),
+        search: () => {
+          if (searchBehavior === "throw") throw new Error("search exploded");
+          return null;
+        },
+        receipt: () => {
+          if (receiptBehavior === "unauth")
+            throw new HostError("denied", 1, "PIVOT_UNAUTHORIZED");
+          if (receiptBehavior === "host") throw new HostError("bad input");
+          if (receiptBehavior === "service")
+            throw new ServiceError(409, "conflict", "stale");
+          if (receiptBehavior === "boom") throw new Error("unexpected crash");
+          return Promise.resolve(receipt);
+        },
+      });
+      try {
+        const base = `http://127.0.0.1:${server.port}`;
+        // 414 URI too long
+        expect(
+          (await fetch(`${base}/v1/search?q=${"a".repeat(5000)}`)).status,
+        ).toBe(414);
+        // 405 on /v1/search
+        expect(
+          (await fetch(`${base}/v1/search?q=x`, { method: "POST" })).status,
+        ).toBe(405);
+        // 400 on /v1/search invalid params
+        expect((await fetch(`${base}/v1/search`)).status).toBe(400);
+        // 503 when search returns null
+        expect((await fetch(`${base}/v1/search?q=hello`)).status).toBe(503);
+        // 500 when search throws
+        searchBehavior = "throw";
+        expect((await fetch(`${base}/v1/search?q=hello`)).status).toBe(500);
+        expect(diagnostics.some((d) => d.includes("search exploded"))).toBe(
+          true,
+        );
+
+        // 405 on /v1/receipt
+        expect((await fetch(`${base}/v1/receipt`)).status).toBe(405);
+        // 400 invalid JSON
+        expect(
+          (
+            await fetch(`${base}/v1/receipt`, {
+              method: "POST",
+              body: "{bad",
+            })
+          ).status,
+        ).toBe(400);
+        // 413 body too large
+        expect(
+          (
+            await fetch(`${base}/v1/receipt`, {
+              method: "POST",
+              body: "x".repeat(MAX_PIVOT_RPC_BYTES + 10),
+            })
+          ).status,
+        ).toBe(413);
+        // 200 ok
+        const okRes = await fetch(`${base}/v1/receipt`, {
+          method: "POST",
+          body: JSON.stringify(signed),
+        });
+        expect(okRes.status).toBe(200);
+        // 403 PIVOT_UNAUTHORIZED
+        receiptBehavior = "unauth";
+        expect(
+          (
+            await fetch(`${base}/v1/receipt`, {
+              method: "POST",
+              body: JSON.stringify(signed),
+            })
+          ).status,
+        ).toBe(403);
+        // 400 HostError
+        receiptBehavior = "host";
+        expect(
+          (
+            await fetch(`${base}/v1/receipt`, {
+              method: "POST",
+              body: JSON.stringify(signed),
+            })
+          ).status,
+        ).toBe(400);
+        // 409 ServiceError
+        receiptBehavior = "service";
+        expect(
+          (
+            await fetch(`${base}/v1/receipt`, {
+              method: "POST",
+              body: JSON.stringify(signed),
+            })
+          ).status,
+        ).toBe(409);
+        // 500 unknown error
+        receiptBehavior = "boom";
+        expect(
+          (
+            await fetch(`${base}/v1/receipt`, {
+              method: "POST",
+              body: JSON.stringify(signed),
+            })
+          ).status,
+        ).toBe(500);
+        // 404 unknown route
+        expect((await fetch(`${base}/v1/unknown`)).status).toBe(404);
+      } finally {
+        await server.close();
+      }
+
+      const receiptOnly = await startPivotReceiptHttpServer(() =>
+        Promise.resolve(receipt),
+      );
+      await receiptOnly.close();
+
+      // mountPivotServer / mountPivotReceiptServer success + listen failure cleanup
+      const node: KuboNode = {
+        repo: "",
+        gateway: "http://127.0.0.1:8080",
+        api: "http://127.0.0.1:5001",
+        auth: "tok",
+        peerId,
+        addresses: [],
+      };
+      const urlText = (input: Parameters<typeof fetch>[0]) =>
+        input instanceof Request ? input.url : input.toString();
+      const calls: string[] = [];
+      const okFetcher: typeof fetch = (input) => {
+        calls.push(urlText(input));
+        return Promise.resolve(new Response("", { status: 200 }));
+      };
+      const mounted = await mountPivotReceiptServer(
+        node,
+        () => Promise.resolve(receipt),
+        okFetcher,
+      );
+      await mounted.close();
+      expect(calls.some((u) => u.includes("p2p/listen"))).toBe(true);
+      expect(calls.some((u) => u.includes("p2p/close"))).toBe(true);
+
+      const failListenFetcher: typeof fetch = (input) => {
+        const u = urlText(input);
+        if (u.includes("p2p/listen"))
+          return Promise.resolve(
+            new Response("listen denied", { status: 500 }),
+          );
+        return Promise.resolve(new Response("", { status: 200 }));
+      };
+      await expect(
+        mountPivotServer(node, {}, failListenFetcher),
+      ).rejects.toThrow("p2p/listen failed");
+
+      // requestPivotReceiptOverP2p via mocked Kubo p2p/forward + receipt responses
+      const makeRpcFetcher = (
+        receiptResponse: () => Response,
+      ): typeof fetch => {
+        return (input) => {
+          const u = urlText(input);
+          if (u.includes("/v1/receipt"))
+            return Promise.resolve(receiptResponse());
+          return Promise.resolve(new Response("", { status: 200 }));
+        };
+      };
+      const got = await requestPivotReceiptOverP2p(
+        node,
+        peerId,
+        [],
+        signed,
+        AbortSignal.timeout(5_000),
+        makeRpcFetcher(
+          () =>
+            new Response(JSON.stringify({ v: 1, receipt }), { status: 200 }),
+        ),
+      );
+      expect(got).toEqual(receipt);
+
+      await expect(
+        requestPivotReceiptOverP2p(
+          node,
+          peerId,
+          [],
+          signed,
+          AbortSignal.timeout(5_000),
+          makeRpcFetcher(() => new Response("not json", { status: 502 })),
+        ),
+      ).rejects.toThrow("non-JSON");
+
+      await expect(
+        requestPivotReceiptOverP2p(
+          node,
+          peerId,
+          [],
+          signed,
+          AbortSignal.timeout(5_000),
+          makeRpcFetcher(
+            () =>
+              new Response(
+                JSON.stringify({ error: { message: "forbidden" } }),
+                {
+                  status: 403,
+                },
+              ),
+          ),
+        ),
+      ).rejects.toMatchObject({ code: "PIVOT_UNAUTHORIZED" });
+
+      await expect(
+        requestPivotReceiptOverP2p(
+          node,
+          peerId,
+          [],
+          signed,
+          AbortSignal.timeout(5_000),
+          makeRpcFetcher(
+            () => new Response(JSON.stringify({}), { status: 500 }),
+          ),
+        ),
+      ).rejects.toThrow("HTTP 500");
+
+      // withPivotP2pForward fallback path without p2pForwardFn
+      const forwardResult = await withPivotP2pForward(
+        { node, pivotPeerId: peerId, fetcher: okFetcher },
+        ({ host, port }) => Promise.resolve(`${host}:${port}`),
+      );
+      expect(forwardResult).toMatch(/^127\.0\.0\.1:\d+$/);
+    });
+
+    it("validates publication pins, search API response errors, and remote search error bodies", async () => {
+      const rootCid =
+        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      const memberKey = "A".repeat(43);
+
+      expect(
+        parsePublicationPins({
+          publicationPin: {
+            root: rootCid,
+            epoch: 1,
+            addresses: ["/ip4/127.0.0.1/tcp/4001"],
+          },
+          publicationPins: { [memberKey]: { root: rootCid, epoch: 1 } },
+        }),
+      ).toEqual({
+        publicationPin: {
+          root: rootCid,
+          epoch: 1,
+          addresses: ["/ip4/127.0.0.1/tcp/4001"],
+        },
+        publicationPins: { [memberKey]: { root: rootCid, epoch: 1 } },
+      });
+      expect(() =>
+        parsePublicationPins({
+          publicationPin: { root: rootCid, epoch: 0, addresses: [] },
+        }),
+      ).toThrow("Invalid publication pin");
+      expect(() =>
+        parsePublicationPins({
+          publicationPin: { root: rootCid, epoch: 1, addresses: [123] },
+        }),
+      ).toThrow("Invalid publication pin request");
+      expect(() =>
+        parsePublicationPins({
+          publicationPins: { badkey: { root: rootCid, epoch: 1 } },
+        }),
+      ).toThrow("Invalid publication pin member");
+      expect(() =>
+        parsePublicationPins({
+          publicationPins: {
+            [memberKey]: { root: rootCid, epoch: 1, extra: true },
+          },
+        }),
+      ).toThrow("Invalid publication pin confirmation");
+      const tooMany: Record<string, unknown> = {};
+      for (let i = 0; i < 257; i++) {
+        tooMany[String(i).padStart(43, "a")] = { root: rootCid, epoch: 1 };
+      }
+      expect(() => parsePublicationPins({ publicationPins: tooMany })).toThrow(
+        "Too many publication pin confirmations",
+      );
+
+      // pinPublication: dag-pb single root calls pin/add
+      const { store } = await createHarness();
+      const pinCalls: string[] = [];
+      const pinNode: KuboNode = {
+        repo: "",
+        gateway: "http://127.0.0.1:8080",
+        api: "http://127.0.0.1:5001",
+        auth: "tok",
+        peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+        addresses: [],
+      };
+      await pinPublication(
+        store,
+        [rootCid],
+        pinNode,
+        AbortSignal.timeout(5_000),
+        (input) => {
+          pinCalls.push(
+            input instanceof Request ? input.url : input.toString(),
+          );
+          return Promise.resolve(
+            new Response(JSON.stringify({ Pins: [rootCid] }), {
+              status: 200,
+            }),
+          );
+        },
+      );
+      expect(pinCalls.some((u) => u.includes("pin/add"))).toBe(true);
+
+      // queryRemotePivotSearch error body variants
+      const fakeForward = () =>
+        Promise.resolve({
+          listenAddress: "/ip4/127.0.0.1/tcp/19999",
+          host: "127.0.0.1",
+          port: 19999,
+          close: () => Promise.resolve(),
+        });
+      for (const [body, status, expected] of [
+        [JSON.stringify({ error: "index busy" }), 503, "index busy"],
+        [
+          JSON.stringify({ error: { message: "object detail" } }),
+          500,
+          "object detail",
+        ],
+        ["plain text failure", 502, "HTTP 502"],
+        ["{not-json", 200, "invalid JSON"],
+      ] as const) {
+        await expect(
+          queryRemotePivotSearch({
+            node: pinNode,
+            pivotPeerId: pinNode.peerId,
+            params: {
+              q: "test",
+              prefix: "docs",
+              kind: "file",
+              schemaCid: rootCid,
+            },
+            signal: AbortSignal.timeout(5_000),
+            p2pForwardFn: fakeForward,
+            fetcher: () => Promise.resolve(new Response(body, { status })),
+          }),
+        ).rejects.toThrow(expected);
+      }
+
+      // rankPivotCandidates without snapshot and with tie-breakers
+      expect(rankPivotCandidates(["b", "a", "b"], null)).toEqual(["a", "b"]);
+      const tieNow = 1_750_000_000_000;
+      expect(
+        rankPivotCandidates(
+          ["peer-b", "peer-a", "peer-c", "peer-d"],
+          {
+            v: 1,
+            binding: {
+              configUrl: SWARM_URL,
+              owner: "A".repeat(43),
+              epoch: 1,
+              members: [],
+            },
+            pid: 1,
+            running: true,
+            updatedAt: tieNow,
+            verifiedAt: tieNow,
+            error: null,
+            topology: null,
+            account: "A".repeat(43),
+            pivots: [
+              {
+                peerId: "peer-a",
+                addresses: [],
+                selected: true,
+                failures: 2,
+                retryAt: 0,
+                probe: "failure",
+                probedAt: tieNow,
+                error: null,
+              },
+              {
+                peerId: "peer-b",
+                addresses: [],
+                selected: true,
+                failures: 1,
+                retryAt: 0,
+                probe: "failure",
+                probedAt: tieNow,
+                error: null,
+              },
+              {
+                peerId: "peer-c",
+                addresses: [],
+                selected: false,
+                failures: 0,
+                retryAt: tieNow + 1000,
+                probe: "failure",
+                probedAt: tieNow,
+                error: null,
+              },
+              {
+                peerId: "peer-d",
+                addresses: [],
+                selected: false,
+                failures: 0,
+                retryAt: tieNow + 500,
+                probe: "failure",
+                probedAt: tieNow,
+                error: null,
+              },
+            ],
+            connections: {
+              observedAt: tieNow,
+              error: null,
+              peers: [
+                {
+                  peerId: "peer-a",
+                  address: "/p2p/r/p2p-circuit/p2p/peer-a",
+                  transport: "relay",
+                },
+                {
+                  peerId: "peer-a",
+                  address: "/ip4/10.0.0.1/tcp/4001",
+                  transport: "direct",
+                },
+              ],
+            },
+          } as unknown as NetworkingSnapshot,
+          tieNow,
+        ),
+      ).toEqual(["peer-a", "peer-b", "peer-d", "peer-c"]);
+
+      // parseSearchApiResponse validation edge cases
+      const validBase = {
+        v: 1,
+        headCid: rootCid,
+        indexedAt: "2026-12-02T15:00:00.000Z",
+        query: "x",
+        offset: 0,
+        limit: 20,
+        total: 0,
+        hasMore: false,
+        nextOffset: null,
+        matches: [],
+      };
+      expect(() => parseSearchApiResponse({ ...validBase, v: 2 })).toThrow(
+        "version",
+      );
+      expect(() =>
+        parseSearchApiResponse({ ...validBase, headCid: 123 }),
+      ).toThrow("missing headCid");
+      expect(() =>
+        parseSearchApiResponse({ ...validBase, headCid: "bad" }),
+      ).toThrow("malformed headCid");
+      expect(() =>
+        parseSearchApiResponse({ ...validBase, indexedAt: "" }),
+      ).toThrow("missing indexedAt");
+      expect(() => parseSearchApiResponse({ ...validBase, query: 1 })).toThrow(
+        "missing query",
+      );
+      expect(() =>
+        parseSearchApiResponse({ ...validBase, offset: -1 }),
+      ).toThrow("invalid offset");
+      expect(() => parseSearchApiResponse({ ...validBase, limit: 0 })).toThrow(
+        "invalid limit",
+      );
+      expect(() => parseSearchApiResponse({ ...validBase, total: -1 })).toThrow(
+        "invalid total",
+      );
+      expect(() =>
+        parseSearchApiResponse({ ...validBase, hasMore: "no" }),
+      ).toThrow("invalid hasMore");
+      expect(() =>
+        parseSearchApiResponse({ ...validBase, nextOffset: -1 }),
+      ).toThrow("invalid nextOffset");
+      expect(() =>
+        parseSearchApiResponse({ ...validBase, matches: "bad" }),
+      ).toThrow("invalid matches");
+      expect(() =>
+        parseSearchApiResponse({
+          ...validBase,
+          matches: [{ path: "", cid: rootCid, kind: "file" }],
+        }),
+      ).toThrow("match entry");
+      expect(() =>
+        parseSearchApiResponse({
+          ...validBase,
+          matches: [{ path: "a", cid: "bad", kind: "file" }],
+        }),
+      ).toThrow("match CID");
+      expect(() =>
+        parseSearchApiResponse({
+          ...validBase,
+          matches: [{ path: "a", cid: rootCid, kind: "other" }],
+        }),
+      ).toThrow("match kind");
+      expect(() =>
+        parseSearchApiResponse({
+          ...validBase,
+          matches: [
+            {
+              path: "a",
+              cid: rootCid,
+              kind: "file",
+              bundle: { title: "t", description: "d", schemaCid: rootCid },
+            },
+          ],
+        }),
+      ).toThrow("non-bundle");
+      expect(() =>
+        parseSearchApiResponse({
+          ...validBase,
+          matches: [
+            {
+              path: "a",
+              cid: rootCid,
+              kind: "bundle",
+              bundle: { title: 1, description: "d", schemaCid: rootCid },
+            },
+          ],
+        }),
+      ).toThrow("bundle metadata");
+      expect(() =>
+        parseSearchApiResponse({
+          ...validBase,
+          matches: [
+            {
+              path: "a",
+              cid: rootCid,
+              kind: "bundle",
+              bundle: { title: "t", description: "d", schemaCid: "bad" },
+            },
+          ],
+        }),
+      ).toThrow("schemaCid");
+
+      // search-index validation and diff edge cases
+      expect(() =>
+        validateSearchParams({ q: "x", prefix: "\x00bad" }),
+      ).toThrow();
+      const { store: idxStore, state: idxState } = await createHarness();
+      const rawA = await putRawFile(idxStore, "raw-a");
+      const rawB = await putRawFile(idxStore, "raw-b");
+      await expect(
+        indexV7UnixfsSwarm(idxState, idxStore, SWARM_URL, rawA.toString()),
+      ).rejects.toThrow();
+
+      const emptyDir = await encodeUnixfsDirectory([]);
+      await idxStore.put(emptyDir.cid, emptyDir.bytes);
+      // Root with file at "item" and root file "top.txt"
+      let h1 = (await setUnixfsPath(idxStore, emptyDir.cid, "item", rawA))
+        .newRootCid;
+      h1 = (await setUnixfsPath(idxStore, h1, "top.txt", rawB)).newRootCid;
+      const sig = AbortSignal.timeout(5_000);
+      await indexV7UnixfsSwarm(idxState, idxStore, SWARM_URL, h1.toString(), {
+        signal: sig,
+      });
+      // Re-index same head -> unchanged early path
+      const sameRes = await indexV7UnixfsSwarm(
+        idxState,
+        idxStore,
+        SWARM_URL,
+        h1.toString(),
+        { signal: sig },
+      );
+      expect(sameRes.headCid).toBe(h1.toString());
+
+      // Replace file "item" with directory "item/sub.txt" and delete root file "top.txt"
+      let h2 = (await deleteUnixfsPath(idxStore, h1, "item")).newRootCid;
+      h2 = (await deleteUnixfsPath(idxStore, h2, "top.txt")).newRootCid;
+      h2 = (await setUnixfsPath(idxStore, h2, "item/sub.txt", rawA)).newRootCid;
+      await indexV7UnixfsSwarm(idxState, idxStore, SWARM_URL, h2.toString(), {
+        signal: sig,
+      });
+
+      // Replace directory "item" back with a raw file and then with a chunked dag-pb file
+      let h3 = (await deleteUnixfsPath(idxStore, h2, "item/sub.txt"))
+        .newRootCid;
+      h3 = (await setUnixfsPath(idxStore, h3, "item", rawB)).newRootCid;
+      await indexV7UnixfsSwarm(idxState, idxStore, SWARM_URL, h3.toString(), {
+        signal: sig,
+      });
+      const dagPb = await import("@ipld/dag-pb");
+      const { UnixFS } = await import("ipfs-unixfs");
+      const pbFileBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: new UnixFS({
+            type: "file",
+            data: new TextEncoder().encode("pb-file"),
+          }).marshal(),
+          Links: [],
+        }),
+      );
+      const pbFileCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(pbFileBytes),
+      );
+      await idxStore.put(pbFileCid, pbFileBytes);
+      const h4 = (
+        await setUnixfsPath(idxStore, emptyDir.cid, "dir/nested.txt", rawA)
+      ).newRootCid;
+      await indexV7UnixfsSwarm(idxState, idxStore, SWARM_URL, h4.toString(), {
+        signal: sig,
+      });
+      const h5 = (await setUnixfsPath(idxStore, emptyDir.cid, "dir", pbFileCid))
+        .newRootCid;
+      await indexV7UnixfsSwarm(idxState, idxStore, SWARM_URL, h5.toString(), {
+        signal: sig,
+      });
     });
   },
 );

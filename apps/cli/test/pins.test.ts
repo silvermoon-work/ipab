@@ -85,6 +85,65 @@ describe("pin input contract", { tags: ["unit"] }, () => {
     ])
       expect(() => parse(args)).toThrow();
   });
+  it("formats builtin pinDetails and guards missing or active pin holds", async () => {
+    const { pinDetails } = await import("../src/pins.js");
+    const builtin: NamedPin = {
+      name: "builtin:test",
+      owner: "package",
+      cid,
+      status: "ready",
+      builtin: true,
+      metadata: { kind: "bundle", title: "Test", schemaCid: cid },
+    };
+    expect(pinDetails(builtin)).toMatchObject({ builtin: true });
+    const nonBuiltin: NamedPin = {
+      name: "regular",
+      owner: "package",
+      cid,
+      status: "ready",
+      metadata: builtin.metadata,
+    };
+    expect(pinDetails(nonBuiltin)).not.toHaveProperty("builtin");
+
+    const w = await fixture();
+    const st = new State(w.stateDir);
+    try {
+      // unpin on missing pin returns cleanly
+      await expect(unpin(st, cid, () => w.store)).resolves.toMatchObject({
+        releasedOwners: [],
+      });
+
+      // reserve a real pin, then delete its hold to test missing hold guard
+      const reserved = reservePin(st, cid, w.store.configuration);
+      const savedHold = st.hold(reserved.owner)!;
+      st.deleteHold(reserved.owner);
+      expect(() => reservePin(st, cid, w.store.configuration)).toThrow(
+        "metadata is missing",
+      );
+      await expect(unpin(st, cid, () => w.store)).rejects.toThrow(
+        "metadata is missing",
+      );
+
+      // pin with active pid hold blocks reservePin and unpin
+      st.saveHold({ ...savedHold, pid: process.pid });
+      expect(() => reservePin(st, cid, w.store.configuration)).toThrow(
+        "active operation",
+      );
+      await expect(unpin(st, cid, () => w.store)).rejects.toThrow(
+        "active operation",
+      );
+
+      // pin with status="deleting" blocks reservePin
+      st.saveHold({ ...savedHold, pid: null });
+      st.saveContentPin({ ...reserved, status: "deleting" });
+      expect(() => reservePin(st, cid, w.store.configuration)).toThrow(
+        "deletion is incomplete",
+      );
+    } finally {
+      st.close();
+      await w.cleanup();
+    }
+  });
 });
 
 describe(

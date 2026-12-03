@@ -1,24 +1,51 @@
 import type { TestCase } from "@ipab/testlab/case";
-import { content, copy, ready, step, stopDaemon } from "./scenario.js";
+import {
+  buildNoteBundle,
+  copy,
+  copyFixture,
+  readJsonField,
+  step,
+  stopDaemon,
+  waitDaemonStopped,
+  waitPivotReady,
+} from "./scenario.js";
 
 const applicant = (client: string, pivot: boolean) => [
   copy(`config-${client}`, "owner", client, "creation.json"),
   step(
     `request-${client}`,
     client,
-    `json(["config","set","swarm.pivot",${JSON.stringify(String(pivot))}]);json(["config","set","swarm.syncInterval","1"]);
-     json(["swarm","set","work",read("creation.json").configUrl]);
-     const result=json(["swarm","request","work",${pivot ? '"--pivot",' : ""}"--output","/home/lab/${client}-request.json"]);
-     console.log(JSON.stringify({kind:"request",result,request:read("${client}-request.json")}));`,
+    [
+      `config_url=${readJsonField("/home/lab/creation.json", "configUrl")} &&`,
+      `ipab --json config set swarm.pivot ${String(pivot)} >/dev/null &&`,
+      "ipab --json config set swarm.syncInterval 1 >/dev/null &&",
+      'ipab --json swarm set work "$config_url" >/dev/null &&',
+      `ipab --json swarm request work${pivot ? " --pivot" : ""} --output /home/lab/${client}-request.json`,
+    ].join("\n"),
     "Register locally and export a member-signed role-specific Request.",
+    "requestCreated",
+  ),
+  step(
+    `read-request-${client}`,
+    client,
+    `cat /home/lab/${client}-request.json`,
+    "Verify the member-signed Request JSON and Ed25519 signature.",
+    "signedRequest",
   ),
   copy(`request-copy-${client}`, client, "owner", `${client}-request.json`),
   step(
     `approve-${client}`,
     "owner",
-    `const result=json(["swarm","approve","/home/lab/${client}-request.json",${pivot ? '"--pivot",' : ""}"--yes"]);
-     console.log(JSON.stringify({kind:"approval",result,config:await publicConfig(),request:read("${client}-request.json")}));`,
+    `ipab --json swarm approve /home/lab/${client}-request.json${pivot ? " --pivot" : ""} --yes`,
     "Owner approval grants ordinary profile-only or explicit Pivot authority.",
+    "approvalSucceeded",
+  ),
+  step(
+    `members-after-${client}`,
+    "owner",
+    "ipab --json swarm members --refresh",
+    "Verify approved membership and Pivot authority in refreshed Config v3.",
+    "memberApproved",
   ),
 ];
 
@@ -36,128 +63,236 @@ export const testcase: TestCase = {
     step(
       "create",
       "owner",
-      `
-      process.env.IPAB_POINTERS_API_KEY=process.env.TESTLAB_API_KEY;
-      json(["config","set","swarm.pivot","true"]);json(["config","set","swarm.syncInterval","1"]);
-      const result=json(["swarm","create","--name","Roles","--alias","work"]);save("creation.json",result);
-      console.log(JSON.stringify({kind:"created",result}));`,
+      [
+        'export IPAB_POINTERS_API_KEY="$TESTLAB_API_KEY"',
+        "ipab --json config set swarm.pivot true >/dev/null &&",
+        "ipab --json config set swarm.syncInterval 1 >/dev/null &&",
+        "ipab --json swarm create --name Roles --alias work > /home/lab/creation.json &&",
+        "cat /home/lab/creation.json",
+      ].join("\n"),
       "Create a fresh Swarm whose Owner is an authorized, declared Pivot.",
+      "created",
     ),
-    step(
+    waitPivotReady(
       "owner-initial-ready",
       "owner",
-      ready,
-      "Require the real initial Owner Pivot Receipt RPC and successful sync before onboarding.",
+      "Require the initial Owner Pivot daemon to be current and self-declared before onboarding.",
     ),
     ...applicant("writer", false),
     step(
-      "writer-warm-head",
+      "writer-warm-get",
       "writer",
-      `
-      const before=status();
-      const result=json(["get","--refresh","ipab://work/","--output","/home/lab/warm-root"]);
-      const rebuilt=json(["bundle","build","/home/lab/warm-root","--output","/home/lab/warm-root.car","--no-import"]);
-      const inspect=json(["bundle","inspect","/home/lab/warm-root"]),state=read("warm-root/"+inspect.manifest.entry);
-      const after=status();save("warm-head.json",{root:result.targetCid});
-      console.log(JSON.stringify({kind:"warm",result,rebuilt,state,configUrl:read("creation.json").configUrl,before,after}));`,
-      "The ordinary writer legitimately fetches the complete exact v7 HEAD over the LAN and rebuilds its CID before Pivot shutdown.",
+      "ipab --json get --refresh ipab://work/ --output /home/lab/warm-root",
+      "The ordinary writer fetches the complete exact HEAD over the LAN before Pivot shutdown.",
+      "warmHeadFetched",
     ),
+    step(
+      "writer-warm-verify",
+      "writer",
+      "ipab --json bundle build /home/lab/warm-root --output /home/lab/warm-root.car --no-import",
+      "Rebuilding the fetched HEAD directory reproduces the exact HEAD CID.",
+      "warmHeadVerified",
+    ),
+    step(
+      "owner-stop-for-disable",
+      "owner",
+      stopDaemon(false),
+      "Configure Owner non-Pivot and signal its owned daemon to stop.",
+      "succeeds",
+    ),
+    waitDaemonStopped("owner-stopped-disable", "owner"),
     step(
       "owner-disable-pivot",
       "owner",
-      `
-      const before=status();json(["config","set","swarm.pivot","false"]);
-      ${stopDaemon}
-      const result=json(["swarm","profile","--pivot","false"]),config=await publicConfig(),after=status();
-      console.log(JSON.stringify({kind:"disabled",result,config,before,after,stoppedPid:endpoint.pid,daemonStopped}));`,
-      "Stop only the authenticated owned daemon before the profile command can reactivate it as ordinary; require no authorized Pivots and unchanged HEAD.",
+      "ipab --json swarm profile --pivot false",
+      "Set the Owner public profile to non-Pivot after daemon shutdown.",
+      "pivotProfileDisabled",
+    ),
+    step(
+      "members-pivot-disabled",
+      "owner",
+      "ipab --json swarm members --refresh",
+      "Require both approved members to be non-Pivot in refreshed Config v3.",
+      "noPivotMembers",
+    ),
+    step(
+      "status-pivot-disabled",
+      "owner",
+      "ipab --json swarm status --refresh",
+      "Require zero Pivot candidates and unchanged epoch, HEAD ID, and root.",
+      "pivotDisabledStatus",
+    ),
+    copyFixture(
+      "writer-copy-note",
+      "note",
+      "writer",
+      "content",
+      "Copy the note Content Bundle fixture onto the ordinary writer.",
+    ),
+    step(
+      "writer-build-note",
+      "writer",
+      buildNoteBundle,
+      "Build the test note Content Bundle on the ordinary writer.",
+      "noteBuilt",
     ),
     step(
       "no-pivot",
       "writer",
-      `
-      ${content}
-      const before=status();const result=cli(["publish","notes/no-pivot","/home/lab/note.car","--snapshot"],false);const after=status();
-      console.log(JSON.stringify({kind:"denied",reason:"no-pivot",result,before,after,warm:read("warm-head.json")}));`,
-      "The warmed ordinary writer must reach explicit No Pivot nodes rejection, with zero candidates and the exact warmed HEAD unchanged.",
+      "ipab --json publish notes/no-pivot /home/lab/note.car --snapshot",
+      "The warmed ordinary writer must reach explicit No Pivot nodes rejection.",
+      "noPivotDenied",
+    ),
+    step(
+      "no-pivot-head-unchanged",
+      "writer",
+      "ipab --json swarm status --refresh",
+      "Require zero Pivot candidates and the exact warmed HEAD unchanged after rejection.",
+      "noPivotHeadUnchanged",
     ),
     step(
       "owner-only-grant",
       "writer",
-      `
-      const before=status();const result=cli(["swarm","pivot","grant",read("writer-request.json").member,"--yes"],false);const after=status();
-      console.log(JSON.stringify({kind:"denied",reason:"owner",result,before,after}));`,
+      [
+        `member=${readJsonField("/home/lab/writer-request.json", "member")} &&`,
+        'ipab --json swarm pivot grant "$member" --yes',
+      ].join("\n"),
       "An ordinary writer cannot grant itself HEAD authority.",
+      "ownerOnlyGrantDenied",
     ),
+    step(
+      "grant-head-unchanged",
+      "writer",
+      "ipab --json swarm status --refresh",
+      "HEAD remains unchanged after denied self-grant.",
+      "grantHeadUnchanged",
+    ),
+    step(
+      "owner-stop-for-restore",
+      "owner",
+      stopDaemon(true),
+      "Configure Owner Pivot true and signal its owned daemon to stop before restart.",
+      "succeeds",
+    ),
+    waitDaemonStopped("owner-stopped-restore", "owner"),
     step(
       "owner-pivot",
       "owner",
-      `
-      json(["config","set","swarm.pivot","true"]);
-      ${stopDaemon}
-      const result=json(["swarm","profile","--pivot","true"]);
-      json(["get","--refresh","ipab://work/","--output","/home/lab/owner-root"]);
-      console.log(JSON.stringify({kind:"profile",result}));`,
-      "Restore Owner Pivot authority and reactivate its own daemon with the new configuration for later publication and exclusion.",
+      "ipab --json swarm profile --pivot true",
+      "Restore Owner Pivot profile declaration.",
+      "pivotProfileEnabled",
     ),
     step(
+      "owner-activate-pivot",
+      "owner",
+      "ipab --json get --refresh ipab://work/ --output /home/lab/owner-root",
+      "Reactivate the Owner daemon with the restored Pivot configuration.",
+      "succeeds",
+    ),
+    waitPivotReady(
       "owner-ready",
       "owner",
-      ready,
-      "Poll authenticated local daemon state until Receipt RPC and sync are ready.",
+      "Poll swarm status until the restored Owner Pivot daemon is current and self-declared.",
     ),
     ...applicant("excluded", true),
+    copyFixture(
+      "excluded-copy-note",
+      "note",
+      "excluded",
+      "content",
+      "Copy the note Content Bundle fixture onto the excluded Pivot candidate.",
+    ),
+    step(
+      "excluded-build-note",
+      "excluded",
+      buildNoteBundle,
+      "Build the test note Content Bundle on the excluded Pivot candidate.",
+      "noteBuilt",
+    ),
     step(
       "activate-excluded",
       "excluded",
-      `
-      ${content}
-      const result=json(["get","--refresh","ipab://work/","--output","/home/lab/root"]);
-      console.log(JSON.stringify({kind:"activated",result}));`,
+      "ipab --json get --refresh ipab://work/ --output /home/lab/root",
       "The explicitly authorized Pivot activates its independent private node.",
+      "activated",
     ),
-    step(
+    waitPivotReady(
       "excluded-ready",
       "excluded",
-      ready,
-      "The authorized Pivot serves Receipt RPC after real synchronization.",
+      "The authorized Pivot daemon is current and self-declared after synchronization.",
     ),
     step(
       "writer-publish",
       "writer",
-      `
-      const result=cli(["publish","notes/writer","/home/lab/note.car","--snapshot"]);
-      const published=JSON.parse(result.stdout),head=status();
-      console.log(JSON.stringify({kind:"published",result,published,build:read("build.json"),head}));`,
-      "An ordinary writer publishes only through a Pivot-signed Receipt; payload CID differs from HEAD.",
+      "ipab --json publish notes/writer /home/lab/note.car --snapshot",
+      "An ordinary writer publishes only through a Pivot-signed Receipt.",
+      "publishedViaReceipt",
+    ),
+    step(
+      "head-after-publish",
+      "writer",
+      "ipab --json swarm status --refresh",
+      "HEAD root differs from the published payload CID.",
+      "headDiffersFromPayload",
     ),
     step(
       "exclude-rotate",
       "owner",
-      `
-      const before=await publicConfig(),request=read("excluded-request.json");
-      const result=json(["swarm","exclude",request.member,"--yes"]);const after=await publicConfig();
-      save("rotation.json",{before,after,member:request.member});
-      console.log(JSON.stringify({kind:"rotated",result,before,after,member:request.member}));`,
-      "Owner excludes the authorized Pivot, rotates epoch and HEAD ID, and removes its membership.",
+      [
+        `member=${readJsonField("/home/lab/excluded-request.json", "member")} &&`,
+        'ipab --json swarm exclude "$member" --yes',
+      ].join("\n"),
+      "Owner excludes the authorized Pivot and rotates Swarm authority.",
+      "excludeCompleted",
     ),
-    copy("rotation-evidence", "owner", "excluded", "rotation.json"),
+    step(
+      "status-after-rotation",
+      "owner",
+      "ipab --json swarm status --refresh",
+      "Verify epoch incremented and HEAD ID rotated after exclusion.",
+      "epochAndHeadRotated",
+    ),
+    step(
+      "verify-rotated-members",
+      "owner",
+      "ipab --json swarm members --refresh",
+      "Verify the excluded member is removed from Config v3.",
+      "excludedMemberRemoved",
+    ),
+    step(
+      "excluded-status-before",
+      "excluded",
+      "ipab --json swarm status --refresh",
+      "Excluded client observes the rotated epoch and HEAD ID.",
+      "excludedSeesRotation",
+    ),
     step(
       "excluded-denied",
       "excluded",
-      `
-      const before=status();const result=cli(["publish","notes/forbidden","/home/lab/note.car","--snapshot"],false);const after=status();
-      console.log(JSON.stringify({kind:"denied",reason:"excluded",result,before,after,rotation:read("rotation.json")}));`,
-      "Excluded identity cannot publish to the rotated HEAD; exact fresh HEAD remains unchanged.",
+      "ipab --json publish notes/forbidden /home/lab/note.car --snapshot",
+      "Excluded identity cannot publish to the rotated HEAD.",
+      "excludedPublishDenied",
     ),
     step(
-      "writer-after-rotation",
+      "excluded-head-unchanged",
+      "excluded",
+      "ipab --json swarm status --refresh",
+      "Exact fresh HEAD remains unchanged after excluded publish denial.",
+      "excludedHeadUnchanged",
+    ),
+    step(
+      "writer-get",
       "writer",
-      `
-      const result=json(["get","--refresh","ipab://work/notes/writer","--output","/home/lab/received"]);
-      const rebuilt=json(["bundle","build","/home/lab/received","--output","/home/lab/received.car","--no-import"]);
-      console.log(JSON.stringify({kind:"download",result,rebuilt,build:read("build.json"),content:fs.readFileSync("/home/lab/received/note.txt","utf8")}));`,
-      "The remaining ordinary writer still resolves the exact published CID and bytes after rotation.",
+      "ipab --json get --refresh ipab://work/notes/writer --output /home/lab/received",
+      "The remaining ordinary writer still resolves the exact published CID after rotation.",
+      "postRotationFetched",
+    ),
+    step(
+      "writer-verify-cid",
+      "writer",
+      "ipab --json bundle build /home/lab/received --output /home/lab/received.car --no-import",
+      "Rebuilding the downloaded directory reproduces the exact published CID.",
+      "postRotationCidMatches",
     ),
   ],
 };

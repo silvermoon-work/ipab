@@ -12,9 +12,11 @@ import { join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { encodeSchema, openBundle } from "@ipab/bundle";
+import { encodeBundleCar, encodeSchemaCar } from "@ipab/bundle-builder";
 import { CID } from "multiformats/cid";
 import { State } from "../src/state.js";
 import { appSchemaCid, bytes } from "../src/space.js";
+import * as authoring from "../src/authoring.js";
 import * as runtime from "../src/runtime.js";
 import * as swarm from "../src/swarm.js";
 import { cli, content, record } from "./helpers.js";
@@ -187,7 +189,7 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     for (const [path, error] of [
       [join(source, "data.json"), "not a file"],
       [join(work, "missing"), "does not exist"],
-      [empty, "Cannot open local Bundle directory"],
+      [empty, "Cannot load local Bundle directory"],
     ]) {
       const result = await cli(state.directory, ["open", path!]);
       expect(result.code).toBe(1);
@@ -204,8 +206,8 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       if (value === JSON.stringify(definition)) continue;
       const result = await cli(state.directory, ["open", source]);
       expect(result.code).toBe(1);
-      expect(result.err).toContain("Cannot open local Bundle directory");
-      expect(result.err).toContain("valid Content Bundle");
+      expect(result.err).toContain("Cannot load local Bundle directory");
+      expect(result.err).toContain("valid Content or App Bundle");
       expect(state.holds()).toEqual([]);
     }
     expect(references).not.toHaveBeenCalled();
@@ -287,11 +289,11 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
         expect.anything(),
       );
     }
-    const result = await cli(state.directory, ["exec", source, "--help"]);
+    const result = await cli(state.directory, ["exec", input.root, "--help"]);
     expect(result.code, result.err).toBe(0);
     expect(references).toHaveBeenLastCalledWith(
       expect.anything(),
-      source,
+      input.root,
       defaultSwarm,
       expect.any(Function),
       false,
@@ -303,5 +305,171 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       expect.objectContaining({ origin: "exec", argv: ["--help"] }),
       expect.anything(),
     );
+  });
+
+  it("opens a local .car Bundle and rejects a schema-only .car explicitly", async () => {
+    const schema = (await encodeSchema(definition)).cid.toString();
+    const carPath = join(work, "bundle.car");
+    await authoring.writeCar(
+      await encodeBundleCar(
+        await authoring.selectedTree(source, undefined, undefined, {}),
+      ),
+      carPath,
+      false,
+    );
+    const schemaCarPath = join(work, "schema.car");
+    await authoring.writeCar(
+      await encodeSchemaCar(definition),
+      schemaCarPath,
+      false,
+    );
+    const lookup = vi.spyOn(swarm, "swarmAssociation").mockResolvedValue({
+      schemaCid: schema,
+      appCid: appSchemaCid.toString(),
+      argv: ["%"],
+    });
+    const references = vi.spyOn(swarm, "resolveReference");
+    let openedRoot = "";
+    vi.spyOn(runtime, "execute").mockImplementation(
+      async (_state, inputStore, input, options) => {
+        openedRoot = input.argv[0]!;
+        expect(options.inputSchema).toBe(schema);
+        const bundle = await openBundle(CID.parse(openedRoot), {
+          resolveCid: (cid) => inputStore.block.get(cid.toString()),
+        });
+        expect(bundle.schemaKey).toBe(schema);
+        return {
+          exitCode: 0,
+          record: record("mock-open-car", input.appCid, input),
+        };
+      },
+    );
+    const opened = await cli(state.directory, ["open", carPath]);
+    expect(opened.code, opened.err).toBe(0);
+    expect(references).not.toHaveBeenCalled();
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(openedRoot).not.toBe("");
+    expect(state.holds()).toEqual([]);
+    expect(state.pins()).toEqual([]);
+
+    const rejected = await cli(state.directory, ["open", schemaCarPath]);
+    expect(rejected.code).toBe(1);
+    expect(rejected.err).toContain("Cannot load local Bundle CAR");
+    expect(rejected.err).toContain("type schema");
+    expect(state.holds()).toEqual([]);
+  });
+
+  it("executes a local App directory or .car while passing APP_ARGS verbatim and releasing temporary ownership", async () => {
+    const carPath = join(work, "app.car");
+    await authoring.writeCar(
+      await encodeBundleCar(
+        await authoring.selectedTree(source, undefined, undefined, {}),
+      ),
+      carPath,
+      false,
+    );
+    const references = vi.spyOn(swarm, "resolveReference");
+    const executed: { appCid: string; argv: string[] }[] = [];
+    vi.spyOn(runtime, "execute").mockImplementation(
+      async (_state, inputStore, input) => {
+        expect(input.origin).toBe("exec");
+        expect(
+          state.holds().some((hold) => hold.roots.includes(input.appCid)),
+        ).toBe(true);
+        const bundle = await openBundle(CID.parse(input.appCid), {
+          resolveCid: (cid) => inputStore.block.get(cid.toString()),
+        });
+        expect(bundle.manifest.title).toBe("Local note");
+        executed.push({ appCid: input.appCid, argv: input.argv });
+        return {
+          exitCode: 0,
+          record: record("mock-exec", input.appCid, input),
+        };
+      },
+    );
+    for (const target of [source, carPath]) {
+      const result = await cli(state.directory, [
+        "exec",
+        target,
+        "--help",
+        "--flag",
+      ]);
+      expect(result.code, result.err).toBe(0);
+      expect(state.holds()).toEqual([]);
+      expect(state.pins()).toEqual([]);
+    }
+    expect(references).not.toHaveBeenCalled();
+    expect(executed).toHaveLength(2);
+    expect(executed[0]!.appCid).toBe(executed[1]!.appCid);
+    expect(executed[0]!.argv).toEqual(["--help", "--flag"]);
+    expect(executed[1]!.argv).toEqual(["--help", "--flag"]);
+  });
+
+  it("registers a local App .car or directory across multiple Swarms with one snapshot and no automatic pin", async () => {
+    const schema = (await encodeSchema(definition)).cid.toString();
+    const carPath = join(work, "app.car");
+    await authoring.writeCar(
+      await encodeBundleCar(
+        await authoring.selectedTree(source, undefined, undefined, {}),
+      ),
+      carPath,
+      false,
+    );
+    const snapshotSpy = vi.spyOn(authoring, "snapshotLocalBundle");
+    const references = vi.spyOn(swarm, "resolveReference");
+    const setAssociation = vi
+      .spyOn(swarm, "setSwarmAssociation")
+      .mockImplementation(async (context, _configUrl, association) => {
+        expect(
+          state.holds().some((hold) => hold.roots.includes(association.appCid)),
+        ).toBe(true);
+        await openBundle(CID.parse(association.appCid), {
+          resolveCid: (cid) => context.store.block.get(cid.toString()),
+        });
+        return association;
+      });
+    for (const target of [source, carPath]) {
+      snapshotSpy.mockClear();
+      setAssociation.mockClear();
+      const result = await cli(state.directory, [
+        "register",
+        "set",
+        schema,
+        target,
+        "--swarm",
+        "work",
+        "--swarm",
+        "team",
+      ]);
+      expect(result.code, result.err).toBe(0);
+      expect(snapshotSpy).toHaveBeenCalledOnce();
+      expect(setAssociation).toHaveBeenCalledTimes(2);
+      expect(state.holds()).toEqual([]);
+      expect(state.pins()).toEqual([]);
+    }
+    expect(references).not.toHaveBeenCalled();
+  });
+
+  it("imports a local Bundle directory into the Store without creating a CAR or pinning", async () => {
+    const before = await sourceFiles();
+    const imported = await cli(state.directory, [
+      "--json",
+      "bundle",
+      "import",
+      source,
+    ]);
+    expect(imported.code, imported.err).toBe(0);
+    const payload = JSON.parse(imported.out) as authoring.ImportResult;
+    expect(payload.kind).toBe("bundle-import");
+    expect(payload.source).toBe(resolve(source));
+    expect(payload.blocks).toBeGreaterThan(0);
+    expect(payload.bytes).toBeGreaterThan(0);
+    const bundle = await openBundle(CID.parse(payload.cid), {
+      resolveCid: (cid) => store.block.get(cid.toString()),
+    });
+    expect(bundle.manifest.title).toBe("Local note");
+    expect(await sourceFiles()).toEqual(before);
+    expect(state.holds()).toEqual([]);
+    expect(state.pins()).toEqual([]);
   });
 });

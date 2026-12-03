@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import {
+  cp,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { stringify } from "yaml";
 import { describe, expect, test } from "vitest";
@@ -15,8 +23,9 @@ describe(
   { tags: ["release-e2e"] },
   () => {
     test("named ESM exports, thrown mismatch, missing exports, infinite loops, crashes and cancellation", async () => {
-      await mkdir(".test-work", { recursive: true });
-      const dir = await mkdtemp(resolve(".test-work", "assertions-"));
+      const dir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-testlab-assertions-"),
+      );
       try {
         const module = join(dir, "assertions.mjs");
         await writeFile(
@@ -100,7 +109,12 @@ export function noisy() { console.log("not JSON output"); console.error("diagnos
           "module import failed",
         );
       } finally {
-        await rm(dir, { recursive: true, force: true });
+        await rm(dir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 200,
+        });
       }
     });
   },
@@ -111,8 +125,9 @@ describe("offline Content Bundle execution", { tags: ["release-e2e"] }, () => {
     "CLI success, native shell state, failure reports, shell loss and process-group cleanup",
     { timeout: 240_000 },
     async () => {
-      await mkdir(".test-work", { recursive: true });
-      const dir = await mkdtemp(resolve(".test-work", "case-docker-"));
+      const dir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-testlab-case-docker-"),
+      );
       const assertClean = async (report: CaseReport) => {
         expect(report.cleanup.status).toBe("passed");
         for (const kind of ["container", "network"]) {
@@ -217,7 +232,12 @@ describe("offline Content Bundle execution", { tags: ["release-e2e"] }, () => {
         expect(died.steps[0]?.actual.stdout).toBe("before exit");
         await assertClean(died);
       } finally {
-        await rm(dir, { recursive: true, force: true });
+        await rm(dir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 200,
+        });
       }
     },
   );

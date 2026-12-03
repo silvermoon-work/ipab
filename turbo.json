@@ -34,6 +34,25 @@
       "outputs": ["coverage/**"]
     },
     "lint-package": {
+      "outputs": []
+    },
+    "@ipab/bundle#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
+    "@ipab/bundle-builder#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
+    "@ipab/cli#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
+    "@ipab/ipfs-store#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
+    "@ipab/web-app#lint-package": {
       "dependsOn": ["build"],
       "outputs": []
     },

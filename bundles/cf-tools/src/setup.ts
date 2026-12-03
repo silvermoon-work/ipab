@@ -253,6 +253,7 @@ export async function withInstallation<T>(
   reinstall: boolean,
   use: (directory: string) => Promise<T>,
   install = runNode,
+  resolvePnpm = pnpmEntry,
 ): Promise<T> {
   const cid = CID.parse(files.appCid).toV1().toString();
   const root = resolve(
@@ -312,7 +313,7 @@ export async function withInstallation<T>(
           "Installing App dependencies with pnpm and the active registry.",
         );
         await install(
-          await pnpmEntry(),
+          await resolvePnpm(),
           [
             "--config.manage-package-manager-versions=false",
             "install",

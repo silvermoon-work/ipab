@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
@@ -48,9 +49,8 @@ test(
     timeout: 240_000,
   },
   async () => {
-    const base = resolve(".test-work");
-    await mkdir(base, { recursive: true });
-    const root = await mkdtemp(join(base, "pivot-pin-"));
+    const base = await realpath(tmpdir());
+    const root = await mkdtemp(join(base, "ipab-pivot-pin-"));
     await secureNew(root, true);
     const nodes: KuboNode[] = [];
     const stores: IpfsStore[] = [];
@@ -172,7 +172,12 @@ test(
       controller.abort();
       for (const store of stores) await store.close();
       for (const node of nodes) await stopNode(node);
-      await rm(root, { recursive: true, force: true });
+      await rm(root, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 200,
+      });
     }
   },
 );
@@ -184,9 +189,8 @@ test(
     timeout: 180_000,
   },
   async () => {
-    const base = resolve(".test-work");
-    await mkdir(base, { recursive: true });
-    const root = await mkdtemp(join(base, "pivot-p2p-"));
+    const base = await realpath(tmpdir());
+    const root = await mkdtemp(join(base, "ipab-pivot-p2p-"));
     await secureNew(root, true);
     const nodes: KuboNode[] = [];
     const scopes = ["e".repeat(64), "f".repeat(64)];
@@ -298,7 +302,12 @@ test(
       controller.abort();
       await mounted?.close();
       for (const node of nodes) await stopNode(node);
-      await rm(root, { recursive: true, force: true });
+      await rm(root, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 200,
+      });
     }
   },
 );

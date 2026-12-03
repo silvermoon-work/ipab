@@ -119,17 +119,37 @@ export function pidAlive(pid: number): boolean {
     throw cause;
   }
 }
-export function terminateOwnedPid(pid: number): void {
+function killOwnedPid(pid: number, signal: NodeJS.Signals): void {
   const process = processObject(),
     kill = process.kill;
   if (typeof kill !== "function")
     throw new Error("Node PID termination is unavailable");
-  Reflect.apply(kill, process, [pid, "SIGTERM"]);
+  try {
+    Reflect.apply(kill, process, [pid, signal]);
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ESRCH")
+      return;
+    throw cause;
+  }
 }
-export async function waitOwnedPid(pid: number): Promise<void> {
-  for (let attempt = 0; attempt < 150; attempt++) {
-    if (!pidAlive(pid)) return;
+export function terminateOwnedPid(pid: number): void {
+  killOwnedPid(pid, "SIGTERM");
+}
+async function pollPidExit(pid: number, attempts: number): Promise<boolean> {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (!pidAlive(pid)) return true;
     await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return !pidAlive(pid);
+}
+export async function waitOwnedPid(
+  pid: number,
+  options: { escalateToKill?: boolean } = {},
+): Promise<void> {
+  if (await pollPidExit(pid, 150)) return;
+  if (options.escalateToKill ?? true) {
+    killOwnedPid(pid, "SIGKILL");
+    if (await pollPidExit(pid, 50)) return;
   }
   throw new Error(`Owned PID ${pid} did not exit`);
 }

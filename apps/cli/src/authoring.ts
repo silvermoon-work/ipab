@@ -250,11 +250,15 @@ function cidInput(source: string): CID | undefined {
     return undefined;
   }
 }
-export async function localBundleDirectory(
+export interface LocalBundleInput {
+  kind: "directory" | "car";
+  path: string;
+}
+export async function resolveLocalBundleInput(
   source: string,
-): Promise<string | undefined> {
+): Promise<LocalBundleInput | undefined> {
   if (
-    source.startsWith("ipab:") ||
+    /^(ipab|name):/i.test(source) ||
     source.startsWith("builtin:") ||
     cidInput(source)
   )
@@ -263,23 +267,48 @@ export async function localBundleDirectory(
   const stat = await existing(path);
   if (!stat)
     throw new HostError(
-      `Local open input does not exist: ${path}. Pass a Content Bundle directory containing .bundle.yaml, a Bundle CID or an IPAB URI.`,
+      `Local bundle input does not exist: ${path}. Pass a Bundle directory containing .bundle.yaml, a .car file, a Bundle CID or an IPAB URI.`,
     );
-  if (!stat.isDirectory() || stat.isSymbolicLink())
+  if (stat.isSymbolicLink())
     throw new HostError(
-      `Local open input must be a regular Content Bundle directory, not a file or symbolic link: ${path}.`,
+      `Local bundle input must be a regular Bundle directory or .car file, not a symbolic link: ${path}.`,
     );
-  return path;
+  if (stat.isDirectory()) return { kind: "directory", path };
+  if (stat.isFile() && path.toLowerCase().endsWith(".car"))
+    return { kind: "car", path };
+  throw new HostError(
+    `Local bundle input must be a regular Bundle directory or .car file, not a file: ${path}.`,
+  );
 }
-export async function snapshotBundle(
-  source: string,
+export async function snapshotLocalBundle(
+  input: LocalBundleInput,
   owner: Ownership,
   session: string,
   options: AuthoringOptions = {},
 ): Promise<string> {
   try {
+    if (input.kind === "car") {
+      const car = await readCar(input.path, options);
+      const loaded = await fromRoot(car.root, car.resolveCid, "car", options);
+      if (loaded.kind !== "content-bundle")
+        throw new HostError(
+          "CAR contains a Bundle type schema, not a Content or App Bundle.",
+        );
+      for (const [key, blockBytes] of car.blocks)
+        await owner.store.stageBlock(
+          session,
+          CID.parse(key),
+          blockBytes,
+          options,
+        );
+      const rootCid = car.root.toV1();
+      await owner.store.finishImport(session, rootCid, owner.owner, options);
+      const cid = rootCid.toString();
+      await owner.retain([cid], options.signal);
+      return cid;
+    }
     const encoded = await encodeBundleCar(
-      await selectedTree(source, undefined, undefined, options),
+      await selectedTree(input.path, undefined, undefined, options),
       options,
     );
     try {
@@ -302,7 +331,9 @@ export async function snapshotBundle(
     }
   } catch (cause) {
     throw new HostError(
-      `Cannot open local Bundle directory ${source}: ${message(cause)} Ensure .bundle.yaml, its type definition and entry form a valid Content Bundle.`,
+      input.kind === "car"
+        ? `Cannot load local Bundle CAR ${input.path}: ${message(cause)} Ensure the CAR contains a valid single-root Content or App Bundle.`
+        : `Cannot load local Bundle directory ${input.path}: ${message(cause)} Ensure .bundle.yaml, its type definition and entry form a valid Content or App Bundle.`,
     );
   }
 }
@@ -433,12 +464,47 @@ export async function importBundle(
 ): Promise<ImportResult> {
   const path = resolve(source);
   const stat = await lstat(path);
-  if (
-    !stat.isFile() ||
-    stat.isSymbolicLink() ||
-    !path.toLowerCase().endsWith(".car")
-  )
-    throw new HostError("Import requires a regular .car file.");
+  if (stat.isSymbolicLink())
+    throw new HostError(
+      "Import requires a regular .car file or Bundle directory, not a symbolic link.",
+    );
+  if (stat.isDirectory()) {
+    const encoded = await encodeBundleCar(
+      await selectedTree(path, undefined, undefined, options),
+      options,
+    );
+    try {
+      options.signal?.throwIfAborted();
+      const store = await getStore();
+      let blocks = 0;
+      let bytes = 0;
+      const iterator = await CarBlockIterator.fromIterable(
+        streamChunks(encoded.stream, options),
+      );
+      for await (const block of iterator) {
+        options.signal?.throwIfAborted();
+        await store.put(block.cid.toV1(), block.bytes, options);
+        blocks++;
+        bytes += block.bytes.length;
+      }
+      options.signal?.throwIfAborted();
+      return {
+        kind: "bundle-import",
+        cid: encoded.cid.toV1().toString(),
+        schemaCid: encoded.schema.cid.toString(),
+        source: path,
+        validation: encoded.validation,
+        blocks,
+        bytes,
+      };
+    } finally {
+      await encoded.close();
+    }
+  }
+  if (!stat.isFile() || !path.toLowerCase().endsWith(".car"))
+    throw new HostError(
+      "Import requires a regular .car file or Bundle directory.",
+    );
   const car = await readCar(path, options);
   const loaded = await fromRoot(car.root, car.resolveCid, "car", options);
   options.signal?.throwIfAborted();

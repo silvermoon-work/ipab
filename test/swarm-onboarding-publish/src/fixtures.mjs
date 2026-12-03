@@ -1,22 +1,34 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
+
+const contentCandidates = [
+  "./fixtures/content",
+  "../fixtures/content",
+  "../../fixtures/content",
+];
+
+/** @returns {string} */
+function findContentDir() {
+  for (const rel of contentCandidates) {
+    const dir = fileURLToPath(new URL(rel, import.meta.url));
+    if (existsSync(dir)) return dir;
+  }
+  throw new Error("Missing fixtures/content directory");
+}
+
 export const name = "notes/onboarding";
-export const manifest = {
-  title: "LAN onboarding receipt note",
-  description:
-    "Published by an approved ordinary member through the owner Pivot.",
-  entry: "note.json",
-  type: ".bundle-type.yaml",
-};
-export const type = {
-  contentType: "application/json",
-  schema: {
-    type: "object",
-    properties: {
-      message: { type: "string", const: "Hello from the LAN member — v7" },
-      version: { type: "integer", const: 7 },
-    },
-    required: ["message", "version"],
-    additionalProperties: false,
-  },
-};
-export const content =
-  '{"message":"Hello from the LAN member — v7","version":7}\n';
+export const contentDir = findContentDir();
+
+/** @type {{ title: string; description: string; entry: string; type: string }} */
+export const manifest =
+  /** @type {{ title: string; description: string; entry: string; type: string }} */ (
+    parse(readFileSync(join(contentDir, ".bundle.yaml"), "utf8"))
+  );
+
+/** @type {{ contentType: string; schema: Record<string, unknown> }} */
+export const type =
+  /** @type {{ contentType: string; schema: Record<string, unknown> }} */ (
+    parse(readFileSync(join(contentDir, ".bundle-type.yaml"), "utf8"))
+  );

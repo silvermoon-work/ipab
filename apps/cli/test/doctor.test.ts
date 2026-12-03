@@ -885,6 +885,42 @@ describe("doctor command", { tags: ["mock"] }, () => {
     expect(ports.identity).not.toHaveBeenCalled();
     expect(confirm).not.toHaveBeenCalled();
   });
+  it("handles malformed public Pivot responses, missing HOME, and explicit signal in doctorDevice", async () => {
+    await registerPivotFixture();
+    const signal = AbortSignal.timeout(5_000);
+    for (const badBody of [
+      null,
+      [],
+      { v: 99, members: [] },
+      { v: 2, members: [{ publicKey: "owner", memberId: "1111111111111111" }] },
+    ]) {
+      const report = await doctorDevice(
+        state,
+        { USERPROFILE: home },
+        {
+          ...options(),
+          signal,
+          fetch: vi.fn<typeof fetch>().mockImplementation((input) => {
+            const u = input instanceof Request ? input.url : input.toString();
+            if (u === registryUrl)
+              return Promise.resolve(Response.json(badBody));
+            return Promise.resolve(
+              Response.json({
+                publicKey: "wrong-key",
+                profileId: "2222222222222222",
+              }),
+            );
+          }),
+        },
+      );
+      expect(
+        report.checks.find((item) => item.id === `swarm-pivots:${registryUrl}`),
+      ).toBeDefined();
+    }
+    const missingHome = join(root, "does-not-exist-home");
+    const r2 = await doctorDevice(state, { HOME: missingHome }, options());
+    expect(r2.checks.find((c) => c.id === "identity")?.status).toBe("invalid");
+  });
   it.each([false, true])(
     "healthy current components need no prompt, repair or download (fix=%s)",
     async (fix) => {

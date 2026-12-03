@@ -7,30 +7,36 @@ independently owned source workspace changes when editing the case.
 
 ## Implemented scope
 
-One isolated LAN contains `owner` and `member`, both authorized Pivots. The
-public Config URL is exchanged by a tiny LAN HTTP server exposing **only** that
-URL. The sole Testlab copy step transfers the signed Request for ordinary
-`swarm approve --pivot`; no CAR, payload or CID evidence is copied to the
+One isolated LAN contains `owner` and `member`, both authorized Pivots. Testlab
+`copy` steps (`copy: { from, to }`) use `client://` URIs to transfer only the
+public `creation.json` (Config URL) and the signed Request for ordinary
+`swarm approve --pivot`, and `bundle:///fixtures/...` URIs to stage static
+fixture sources onto `owner`; no CAR, payload or CID evidence is copied to the
 member. This second authority is required: solo-owner direct publication is
 supported only while the Swarm has exactly one member. Once another member
 joins, the owner must obtain a receipt from an independent Pivot. This case
 therefore does not claim acceptance of ordinary non-Pivot member
 synchronization.
 
-After a successful member daemon baseline, the owner publishes self-contained
-standard Template, executable Node App and exact Agent Skill CARs, then
-registers the App's exact supported Content type. Fixtures are authored locally
-in `src/fixtures.mjs` using the shared Builder and CLI App contract; no
-download, project install, App execution or hook occurs during build.
+After a successful member daemon baseline, static fixture directories under
+`fixtures/` (`template/`, `app/`, `skill/`, and `content-type.yaml`) are copied
+into `owner` via `bundle:///` URIs, and the owner builds self-contained standard
+Template, executable Node App (with supported schema CAR) and exact Agent Skill
+CARs in-container using `ipab --json bundle build`, publishes all three
+snapshots, and registers the App's exact supported Content type. No pre-encoded
+base64 CARs are embedded in `testcase.yaml`, and no download, project install,
+App execution or hook occurs during build.
 
-The member performs no foreground get/search/skills sync after publication. A
-bounded read-only daemon-status poll requires a later successful cycle, changed
-HEAD and successful Template/Registry/Skill synchronization. Supported local
-Store GC followed by **local-only `bundle inspect CID`** proves all three exact
-CIDs remain retained. The test compares the daemon HEAD with the publicly
-refreshed HEAD, renders the exact Template CID and checks installed Skill bytes,
-universal HOME destination and protected attribution. Both template lifecycle
-and Skill script markers must remain absent.
+The member performs no foreground get/search/skills sync after publication.
+Single-command steps with `@ipab/testlab` `retry` wait for background daemon
+synchronization (`sync-status`, `sync-templates`, `sync-registry`,
+`sync-skills`), comparing dynamically built CIDs and HEAD across prior steps via
+`AssertionContext.steps`. Supported local Store GC followed by **local-only
+`bundle inspect CID`** proves all three exact CIDs remain retained. The test
+compares the synchronized HEAD with the publicly refreshed HEAD, renders the
+exact Template CID and checks installed Skill bytes, universal HOME destination
+and protected attribution. Both template lifecycle and Skill script markers must
+remain absent.
 
 The image includes `skills@1.9.1` as the CLI's dependency. The case first
 resolves that real package and invokes official
@@ -82,4 +88,4 @@ node packages\testlab\dist\bin.js run test\daemon-sync-assets\dist\case --image 
 The runner accepts `dist/case/`, not the transport/viewer CAR. Review trusted
 shell and host assertions before `--trust`; IPAB Apps and the official installer
 are not sandboxes. Fresh reports and `dist/` are ignored, source is tracked. The
-Config-only HTTP server and managed nodes die with this run's containers.
+managed nodes die with this run's containers.

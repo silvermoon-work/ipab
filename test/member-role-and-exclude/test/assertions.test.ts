@@ -1,11 +1,13 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, expect, test } from "vitest";
+import type { AssertionContext, CommandResult } from "@ipab/testlab";
 
 const cid = "bafybei" + "a".repeat(52);
 const other = "bafybei" + "b".repeat(52);
 const configUrl =
   "https://variables.test:8787/v1/abcdef1234567890/abcdef1234567890";
-function request(role = "ordinary") {
+
+function makeRequest(role = "ordinary") {
   const pair = generateKeyPairSync("ed25519");
   const body = {
     v: 2,
@@ -24,240 +26,536 @@ function request(role = "ordinary") {
     ).toString("base64url"),
   };
 }
-const result = (value: unknown) => ({
-  exitCode: 0,
-  stdout: JSON.stringify(value),
-  stderr: "",
+
+function makeStatus(overrides: Record<string, unknown> = {}) {
+  return {
+    configUrl,
+    owner: "owner",
+    epoch: 1,
+    headId: "old",
+    root: cid,
+    networking: {
+      daemon: {
+        status: "current",
+        verifiedAt: "2026-12-02T00:00:00.000Z",
+        error: null,
+      },
+      pivots: [],
+    },
+    ...overrides,
+  };
+}
+
+const cmd = (stdout: string, stderr = "", exitCode = 0): CommandResult => ({
+  exitCode,
+  stdout,
+  stderr,
 });
-describe("role boundary evidence", { tags: ["release-e2e"] }, () => {
-  test("accepts each meaningful proof and rejects altered authorization, signatures, HEAD and bytes", async () => {
-    const { evidence, succeeds } = await import("../src/assertions.mjs");
-    const ordinary = request(),
-      pivot = request("pivot");
-    const before = {
-      epoch: 1,
-      headId: "old",
-      members: [{ publicKey: "owner" }, { publicKey: pivot.member }],
-      root: cid,
-      networking: { pivots: [] },
-    };
-    const after = {
-      epoch: 2,
-      headId: "new",
-      members: [{ publicKey: "owner" }],
-      root: cid,
-      networking: { pivots: [] },
-    };
-    const examples = [
-      { kind: "created", result: { configUrl } },
-      ...[ordinary, pivot].map((r) => ({
-        kind: "request",
-        request: r,
-        result: {
-          member: r.member,
-          file: `/home/lab/${r.role === "pivot" ? "excluded" : "writer"}-request.json`,
+
+const jsonCmd = (value: unknown, stderr = "", exitCode = 0): CommandResult =>
+  cmd(JSON.stringify(value), stderr, exitCode);
+
+const ctx = (
+  id: string,
+  steps: Record<string, CommandResult> = {},
+): AssertionContext => ({
+  step: { id, client: "owner", run: "true", expected: "test", assert: ["ok"] },
+  steps,
+});
+
+describe("role boundary assertions", { tags: ["release-e2e"] }, () => {
+  test("accepts valid raw CLI outputs and rejects forged or altered evidence", async () => {
+    const assertions = await import("../src/assertions.mjs");
+    const ordinary = makeRequest("ordinary");
+    const pivot = makeRequest("pivot");
+    const selfPivotStatus = makeStatus({
+      networking: {
+        daemon: {
+          status: "current",
+          verifiedAt: "2026-12-02T00:00:00.000Z",
+          error: null,
         },
-      })),
-      ...[ordinary, pivot].map((r) => ({
-        kind: "approval",
-        request: r,
-        result: { configUrl },
-        config: {
-          v: 3,
-          members: [
-            {
-              publicKey: r.member,
-              role: r.role,
-              pivotAuthority: r.role === "pivot" ? {} : undefined,
-            },
-          ],
-        },
-      })),
-      { kind: "profile", result: { pivot: true } },
-      {
-        kind: "ready",
-        swarm: {
-          running: true,
-          role: "pivot",
-          receiptRpc: { active: true },
-          sync: { lastSuccessAt: "2026-12-02T00:00:00Z" },
-        },
+        pivots: [{ publicKey: "owner", pivot: true, localStatus: "self" }],
       },
-      {
-        kind: "activated",
-        result: { cid, targetCid: cid, directory: "/home/lab/root" },
-      },
-      {
-        kind: "warm",
-        result: { cid, targetCid: cid, directory: "/home/lab/warm-root" },
-        rebuilt: { cid },
-        before,
-        after: before,
-        state: { v: 7, configUrl },
-        configUrl,
-      },
-      {
-        kind: "disabled",
-        result: { pivot: false },
-        config: {
-          v: 3,
-          owner: "owner",
-          members: [
-            { publicKey: "owner", role: "ordinary" },
-            { publicKey: ordinary.member, role: "ordinary" },
-          ],
-        },
-        stoppedPid: 123,
-        daemonStopped: true,
-        before,
-        after: before,
-      },
-      {
-        kind: "published",
-        result: {
-          exitCode: 0,
-          stderr: "Received HEAD write receipt from Pivot",
-        },
-        published: { cid, contentCid: cid },
-        build: { cid },
-        head: { root: other },
-      },
-      {
-        kind: "rotated",
-        result: { completed: true },
-        before,
-        after,
-        member: pivot.member,
-      },
-      ...[
-        ["no-pivot", "No Pivot nodes"],
-        ["owner", "Only the pinned Owner"],
-        ["excluded", "membership removed"],
-      ].map(([reason, stderr]) => ({
-        kind: "denied",
-        reason,
-        result: { exitCode: 1, stderr },
-        before,
-        after,
-        warm: { root: cid },
-      })),
-      {
-        kind: "download",
-        result: { cid, targetCid: cid },
-        build: { cid },
-        rebuilt: { cid },
-        content: "member role boundary — exact bytes\n",
-      },
-    ];
-    for (const example of examples)
-      expect(() => {
-        evidence(result(example));
-      }).not.toThrow();
-    const invalid = [
-      null,
-      { kind: "unknown" },
-      {
-        kind: "warm",
-        result: { cid, targetCid: cid, directory: "/home/lab/warm-root" },
-        rebuilt: { cid: other },
-        before,
-        after: before,
-        state: { v: 7, configUrl },
-        configUrl,
-      },
-      {
-        kind: "disabled",
-        result: { pivot: false },
-        config: {
-          v: 3,
-          owner: "owner",
-          members: [
-            { publicKey: "owner", role: "pivot" },
-            { publicKey: ordinary.member, role: "ordinary" },
-          ],
-        },
-        stoppedPid: 123,
-        daemonStopped: true,
-        before,
-        after: before,
-      },
-      ...[
-        {
-          stderr: "Content acquisition timed out for block " + cid,
-          pivots: [],
-        },
-        { stderr: "No Pivot nodes", pivots: [{ publicKey: "still-declared" }] },
-      ].map(({ stderr, pivots }) => ({
-        kind: "denied",
-        reason: "no-pivot",
-        result: { exitCode: 1, stderr },
-        before: { ...before, networking: { pivots } },
-        after,
-        warm: { root: cid },
-      })),
-      {
-        kind: "request",
-        request: { ...ordinary, signature: "forged" },
-        result: {},
-      },
-      {
-        kind: "approval",
-        request: ordinary,
-        result: { configUrl },
-        config: { members: [] },
-      },
-      {
-        kind: "approval",
-        request: ordinary,
-        result: { configUrl },
-        config: {
-          members: [
-            { publicKey: ordinary.member, role: "pivot", pivotAuthority: {} },
-          ],
-        },
-      },
-      {
-        kind: "denied",
-        reason: "no-pivot",
-        result: { exitCode: 0, stderr: "No Pivot nodes" },
-        before,
-        after,
-      },
-      {
-        kind: "denied",
-        reason: "excluded",
-        result: { exitCode: 1, stderr: "membership removed" },
-        before,
-        after: { ...after, root: other },
-      },
-      {
-        kind: "rotated",
-        result: { completed: true },
-        before,
-        after: { ...after, headId: "old" },
-        member: pivot.member,
-      },
-      {
-        kind: "published",
-        result: { exitCode: 0, stderr: "" },
-        published: { cid, contentCid: cid },
-        build: { cid },
-        head: { root: cid },
-      },
-      {
-        kind: "download",
-        result: { cid, targetCid: cid },
-        build: { cid },
-        rebuilt: { cid },
-        content: "wrong bytes",
-      },
-    ];
-    for (const example of invalid)
-      expect(() => {
-        evidence(result(example));
-      }).toThrow();
+    });
+    const noPivotStatus = makeStatus();
+    const rotatedStatus = makeStatus({ epoch: 2, headId: "new" });
+
+    // succeeds
     expect(() => {
-      succeeds({ ...result({}), exitCode: 1, stderr: "diagnostic" });
+      assertions.succeeds(cmd(""));
+    }).not.toThrow();
+    expect(() => {
+      assertions.succeeds(cmd("", "diagnostic", 1));
     }).toThrow("diagnostic");
+
+    // created
+    expect(() => {
+      assertions.created(jsonCmd({ configUrl }));
+    }).not.toThrow();
+    expect(() => {
+      assertions.created(cmd("null"));
+    }).toThrow();
+    expect(() => {
+      assertions.created(jsonCmd({ configUrl: "http://bad" }));
+    }).toThrow();
+
+    // pivotReady
+    expect(() => {
+      assertions.pivotReady(jsonCmd(selfPivotStatus));
+    }).not.toThrow();
+    expect(() => {
+      assertions.pivotReady(jsonCmd(noPivotStatus));
+    }).toThrow();
+    expect(() => {
+      assertions.pivotReady(
+        jsonCmd(
+          makeStatus({
+            networking: {
+              daemon: { status: "stale", verifiedAt: null, error: "stale" },
+              pivots: [{ pivot: true, localStatus: "self" }],
+            },
+          }),
+        ),
+      );
+    }).toThrow();
+
+    // requestCreated & signedRequest
+    for (const [client, req] of [
+      ["writer", ordinary],
+      ["excluded", pivot],
+    ] as const) {
+      const reqResult = {
+        member: req.member,
+        file: `/home/lab/${client}-request.json`,
+      };
+      expect(() => {
+        assertions.requestCreated(jsonCmd(reqResult), ctx(`request-${client}`));
+      }).not.toThrow();
+      expect(() => {
+        assertions.signedRequest(
+          jsonCmd(req),
+          ctx(`read-request-${client}`, {
+            create: jsonCmd({ configUrl }),
+            [`request-${client}`]: jsonCmd(reqResult),
+          }),
+        );
+      }).not.toThrow();
+    }
+    expect(() => {
+      assertions.requestCreated(
+        jsonCmd({ member: "", file: "/home/lab/writer-request.json" }),
+        ctx("request-writer"),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.requestCreated(
+        jsonCmd({ member: ordinary.member, file: "/home/lab/wrong.json" }),
+        ctx("request-other"),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.signedRequest(
+        jsonCmd({ ...ordinary, signature: "forged" }),
+        ctx("read-request-writer", {
+          create: jsonCmd({ configUrl }),
+          "request-writer": jsonCmd({
+            member: ordinary.member,
+            file: "/home/lab/writer-request.json",
+          }),
+        }),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.signedRequest(jsonCmd(ordinary), ctx("read-request-writer"));
+    }).toThrow(/Missing prior step output: create/);
+
+    // approvalSucceeded & memberApproved
+    expect(() => {
+      assertions.approvalSucceeded(
+        jsonCmd({ configUrl }),
+        ctx("approve-writer", { create: jsonCmd({ configUrl }) }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.approvalSucceeded(
+        jsonCmd({ configUrl: "https://variables.test:8787/v1/other/other" }),
+        ctx("approve-writer", { create: jsonCmd({ configUrl }) }),
+      );
+    }).toThrow();
+    for (const [client, req] of [
+      ["writer", ordinary],
+      ["excluded", pivot],
+    ] as const) {
+      expect(() => {
+        assertions.memberApproved(
+          jsonCmd({
+            configUrl,
+            members: [
+              { publicKey: "owner", role: "owner", pivot: true },
+              {
+                publicKey: req.member,
+                role: "member",
+                pivot: req.role === "pivot",
+              },
+            ],
+          }),
+          ctx(`members-after-${client}`, {
+            [`read-request-${client}`]: jsonCmd(req),
+          }),
+        );
+      }).not.toThrow();
+    }
+    expect(() => {
+      assertions.memberApproved(
+        jsonCmd({
+          configUrl,
+          members: [
+            { publicKey: ordinary.member, role: "member", pivot: true },
+          ],
+        }),
+        ctx("members-after-writer", {
+          "read-request-writer": jsonCmd(ordinary),
+        }),
+      );
+    }).toThrow();
+
+    // warmHeadFetched & warmHeadVerified
+    const warmGetResult = {
+      cid,
+      targetCid: cid,
+      directory: "/home/lab/warm-root",
+    };
+    expect(() => {
+      assertions.warmHeadFetched(
+        jsonCmd(warmGetResult),
+        ctx("writer-warm-get", {
+          "owner-initial-ready": jsonCmd(selfPivotStatus),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.warmHeadFetched(
+        jsonCmd({ ...warmGetResult, cid: other }),
+        ctx("writer-warm-get", {
+          "owner-initial-ready": jsonCmd(selfPivotStatus),
+        }),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.warmHeadVerified(
+        jsonCmd({ cid }),
+        ctx("writer-warm-verify", {
+          "writer-warm-get": jsonCmd(warmGetResult),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.warmHeadVerified(
+        jsonCmd({ cid: other }),
+        ctx("writer-warm-verify", {
+          "writer-warm-get": jsonCmd(warmGetResult),
+        }),
+      );
+    }).toThrow();
+
+    // pivotProfileDisabled, noPivotMembers, pivotDisabledStatus
+    expect(() => {
+      assertions.pivotProfileDisabled(jsonCmd({ pivot: false }));
+    }).not.toThrow();
+    expect(() => {
+      assertions.pivotProfileDisabled(jsonCmd({ pivot: true }));
+    }).toThrow();
+    expect(() => {
+      assertions.noPivotMembers(
+        jsonCmd({
+          configUrl,
+          members: [
+            { publicKey: "owner", role: "owner", pivot: false },
+            { publicKey: ordinary.member, role: "member", pivot: false },
+          ],
+        }),
+        ctx("members-pivot-disabled", {
+          "owner-initial-ready": jsonCmd(selfPivotStatus),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.noPivotMembers(
+        jsonCmd({
+          configUrl,
+          members: [
+            { publicKey: "owner", role: "owner", pivot: true },
+            { publicKey: ordinary.member, role: "member", pivot: false },
+          ],
+        }),
+        ctx("members-pivot-disabled", {
+          "owner-initial-ready": jsonCmd(selfPivotStatus),
+        }),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.pivotDisabledStatus(
+        jsonCmd(noPivotStatus),
+        ctx("status-pivot-disabled", {
+          "owner-initial-ready": jsonCmd(selfPivotStatus),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.pivotDisabledStatus(
+        jsonCmd(selfPivotStatus),
+        ctx("status-pivot-disabled", {
+          "owner-initial-ready": jsonCmd(selfPivotStatus),
+        }),
+      );
+    }).toThrow();
+
+    // noteBuilt, noPivotDenied, noPivotHeadUnchanged
+    expect(() => {
+      assertions.noteBuilt(jsonCmd({ cid }));
+    }).not.toThrow();
+    expect(() => {
+      assertions.noteBuilt(jsonCmd({ cid: "not-a-cid" }));
+    }).toThrow();
+    expect(() => {
+      assertions.noPivotDenied(
+        cmd("", "Error: No Pivot nodes are declared.", 1),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.noPivotDenied(
+        cmd("", "Error: No Pivot nodes are declared.", 0),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.noPivotDenied(
+        cmd("", `Content acquisition timed out for block ${cid}`, 1),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.noPivotHeadUnchanged(
+        jsonCmd(noPivotStatus),
+        ctx("no-pivot-head-unchanged", {
+          "writer-warm-get": jsonCmd(warmGetResult),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.noPivotHeadUnchanged(
+        jsonCmd(selfPivotStatus),
+        ctx("no-pivot-head-unchanged", {
+          "writer-warm-get": jsonCmd(warmGetResult),
+        }),
+      );
+    }).toThrow();
+
+    // ownerOnlyGrantDenied & grantHeadUnchanged
+    expect(() => {
+      assertions.ownerOnlyGrantDenied(
+        cmd("", "Error: Only the pinned Owner can manage membership.", 1),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.ownerOnlyGrantDenied(
+        cmd("", "Error: Only the pinned Owner can manage membership.", 0),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.grantHeadUnchanged(
+        jsonCmd(noPivotStatus),
+        ctx("grant-head-unchanged", {
+          "no-pivot-head-unchanged": jsonCmd(noPivotStatus),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.grantHeadUnchanged(
+        jsonCmd(makeStatus({ root: other })),
+        ctx("grant-head-unchanged", {
+          "no-pivot-head-unchanged": jsonCmd(noPivotStatus),
+        }),
+      );
+    }).toThrow();
+
+    // pivotProfileEnabled & activated
+    expect(() => {
+      assertions.pivotProfileEnabled(jsonCmd({ pivot: true }));
+    }).not.toThrow();
+    expect(() => {
+      assertions.pivotProfileEnabled(jsonCmd({ pivot: false }));
+    }).toThrow();
+    expect(() => {
+      assertions.activated(
+        jsonCmd({ cid, targetCid: cid, directory: "/home/lab/root" }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.activated(
+        jsonCmd({ cid, targetCid: other, directory: "/home/lab/root" }),
+      );
+    }).toThrow();
+
+    // publishedViaReceipt & headDiffersFromPayload
+    expect(() => {
+      assertions.publishedViaReceipt(
+        jsonCmd(
+          { cid, contentCid: cid },
+          "Received HEAD write receipt from Pivot",
+        ),
+        ctx("writer-publish", { "writer-build-note": jsonCmd({ cid }) }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.publishedViaReceipt(
+        jsonCmd({ cid, contentCid: cid }, ""),
+        ctx("writer-publish", { "writer-build-note": jsonCmd({ cid }) }),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.headDiffersFromPayload(
+        jsonCmd(makeStatus({ root: other })),
+        ctx("head-after-publish", { "writer-build-note": jsonCmd({ cid }) }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.headDiffersFromPayload(
+        jsonCmd(makeStatus({ root: cid })),
+        ctx("head-after-publish", { "writer-build-note": jsonCmd({ cid }) }),
+      );
+    }).toThrow();
+
+    // excludeCompleted, epochAndHeadRotated, excludedMemberRemoved
+    expect(() => {
+      assertions.excludeCompleted(jsonCmd({ completed: true }));
+    }).not.toThrow();
+    expect(() => {
+      assertions.excludeCompleted(jsonCmd({ completed: false }));
+    }).toThrow();
+    expect(() => {
+      assertions.epochAndHeadRotated(
+        jsonCmd(rotatedStatus),
+        ctx("status-after-rotation", {
+          "owner-ready": jsonCmd(selfPivotStatus),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.epochAndHeadRotated(
+        jsonCmd(makeStatus({ epoch: 2, headId: "old" })),
+        ctx("status-after-rotation", {
+          "owner-ready": jsonCmd(selfPivotStatus),
+        }),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.excludedMemberRemoved(
+        jsonCmd({
+          configUrl,
+          members: [{ publicKey: "owner", role: "owner", pivot: true }],
+        }),
+        ctx("verify-rotated-members", {
+          "members-after-excluded": jsonCmd({
+            configUrl,
+            members: [
+              { publicKey: "owner", role: "owner", pivot: true },
+              { publicKey: pivot.member, role: "member", pivot: true },
+            ],
+          }),
+          "read-request-excluded": jsonCmd(pivot),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.excludedMemberRemoved(
+        jsonCmd({
+          configUrl,
+          members: [
+            { publicKey: "owner", role: "owner", pivot: true },
+            { publicKey: pivot.member, role: "member", pivot: true },
+          ],
+        }),
+        ctx("verify-rotated-members", {
+          "members-after-excluded": jsonCmd({
+            configUrl,
+            members: [
+              { publicKey: "owner", role: "owner", pivot: true },
+              { publicKey: pivot.member, role: "member", pivot: true },
+            ],
+          }),
+          "read-request-excluded": jsonCmd(pivot),
+        }),
+      );
+    }).toThrow();
+
+    // excludedSeesRotation, excludedPublishDenied, excludedHeadUnchanged
+    expect(() => {
+      assertions.excludedSeesRotation(
+        jsonCmd(rotatedStatus),
+        ctx("excluded-status-before", {
+          "status-after-rotation": jsonCmd(rotatedStatus),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.excludedSeesRotation(
+        jsonCmd(noPivotStatus),
+        ctx("excluded-status-before", {
+          "status-after-rotation": jsonCmd(rotatedStatus),
+        }),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.excludedPublishDenied(cmd("", "Error: membership removed", 1));
+    }).not.toThrow();
+    expect(() => {
+      assertions.excludedPublishDenied(cmd("", "Error: membership removed", 0));
+    }).toThrow();
+    expect(() => {
+      assertions.excludedHeadUnchanged(
+        jsonCmd(rotatedStatus),
+        ctx("excluded-head-unchanged", {
+          "excluded-status-before": jsonCmd(rotatedStatus),
+        }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.excludedHeadUnchanged(
+        jsonCmd(makeStatus({ epoch: 2, headId: "new", root: other })),
+        ctx("excluded-head-unchanged", {
+          "excluded-status-before": jsonCmd(rotatedStatus),
+        }),
+      );
+    }).toThrow();
+
+    // postRotationFetched & postRotationCidMatches
+    expect(() => {
+      assertions.postRotationFetched(
+        jsonCmd({ cid, targetCid: cid, directory: "/home/lab/received" }),
+        ctx("writer-get", { "writer-build-note": jsonCmd({ cid }) }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.postRotationFetched(
+        jsonCmd({
+          cid: other,
+          targetCid: cid,
+          directory: "/home/lab/received",
+        }),
+        ctx("writer-get", { "writer-build-note": jsonCmd({ cid }) }),
+      );
+    }).toThrow();
+    expect(() => {
+      assertions.postRotationCidMatches(
+        jsonCmd({ cid }),
+        ctx("writer-verify-cid", { "writer-build-note": jsonCmd({ cid }) }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      assertions.postRotationCidMatches(
+        jsonCmd({ cid: other }),
+        ctx("writer-verify-cid", { "writer-build-note": jsonCmd({ cid }) }),
+      );
+    }).toThrow();
   });
 });

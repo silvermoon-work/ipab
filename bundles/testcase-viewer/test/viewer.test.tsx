@@ -16,6 +16,15 @@ const value = (): TestCase => ({
   assertions: "assertions.mjs",
   steps: [
     {
+      id: "seed",
+      copy: {
+        from: "bundle:///fixtures/app",
+        to: "client://a/home/lab/app",
+      },
+      expected: "Seed fixture from bundle.",
+      assert: ["succeeds"],
+    },
+    {
       id: "first",
       client: "a",
       run: "token=one",
@@ -25,10 +34,8 @@ const value = (): TestCase => ({
     {
       id: "copy",
       copy: {
-        fromClient: "a",
-        source: "/home/lab/a",
-        toClient: "b",
-        destination: "/home/lab/b",
+        from: "client://a/home/lab/a",
+        to: "client://b/home/lab/b",
       },
       expected: "Explicit handoff.",
       assert: ["succeeds"],
@@ -102,8 +109,11 @@ describe("case review interface", { tags: ["unit"] }, () => {
     };
     choose("b");
     expect(host.querySelectorAll("article")).toHaveLength(2);
-    expect(host.querySelectorAll("li")[0]?.value).toBe(2);
+    expect(host.querySelectorAll("li")[0]?.value).toBe(3);
     expect(host.querySelector("article")?.textContent).toContain("a → b");
+    expect(host.querySelector("article")?.textContent).toContain(
+      "client://a/home/lab/a\n→ client://b/home/lab/b",
+    );
     const link = host.querySelector<HTMLAnchorElement>(".assertions a")!;
     act(() => {
       link.click();
@@ -120,11 +130,15 @@ describe("case review interface", { tags: ["unit"] }, () => {
       "没有执行步骤",
     );
     choose("a");
-    expect(host.querySelectorAll("article")).toHaveLength(2);
+    expect(host.querySelectorAll("article")).toHaveLength(3);
+    expect(host.querySelector("article")?.textContent).toContain("bundle → a");
+    expect(host.querySelector("article")?.textContent).toContain(
+      "bundle:///fixtures/app\n→ client://a/home/lab/app",
+    );
     const next = value();
     next.topology.clients = ["b", "unused"];
     next.topology.networks = {};
-    next.steps = [next.steps[2]!];
+    next.steps = [next.steps[3]!];
     render(next);
     expect(host.querySelector("select")!.value).toBe("");
     expect(host.textContent).toContain("未声明数据网络");

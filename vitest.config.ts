@@ -34,7 +34,6 @@ export default defineConfig({
       },
     ],
     coverage: {
-      autoAttachSubprocess: true,
       include: ["src/**/*.{ts,tsx,mjs}"],
       provider: "v8",
       reporter: ["text", "json", "html"],

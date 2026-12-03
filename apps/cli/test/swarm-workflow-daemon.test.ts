@@ -1,0 +1,1651 @@
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type MockInstance,
+} from "vitest";
+import { mkdir, readFile, writeFile, lstat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import type * as TimersModule from "node:timers/promises";
+import * as dagCbor from "@ipld/dag-cbor";
+import { basename, join } from "node:path";
+import type * as Sqlite from "node:sqlite";
+import { IpfsStore } from "@ipab/ipfs-store";
+import { encodeSchema } from "@ipab/bundle";
+import type { DaemonStatusSnapshot } from "../src/daemon-ui.js";
+import { appSchema } from "../src/app-definition.js";
+import {
+  generateKeyPair,
+  signEd25519,
+  importPrivateKeyPkcs8,
+  type KeyPair,
+} from "@ipab/bundle/pointer/crypto";
+import {
+  uniqueId,
+  uniqueResourceId,
+  valueCid,
+  ScopeClient,
+  issueScopeCertificate,
+  type Variable,
+} from "@ipab/bundle/pointer/scope";
+import type * as IdentityModule from "../src/identity.js";
+import type * as KuboModule from "../src/kubo.js";
+import type * as ProviderModule from "../src/content-provider.js";
+import type * as StateModule from "../src/state.js";
+import type { Identity } from "../src/identity.js";
+import { type KuboNode } from "../src/kubo.js";
+import { State } from "../src/state.js";
+import {
+  encryptionIdentity,
+  sealApproval,
+  sealApprovalV2,
+} from "../src/swarm-envelope.js";
+import {
+  approveMembership,
+  grantPivotAuthority,
+  handlePivotReceiptRequest,
+  createSwarm,
+  swarmDaemon,
+  jsonBundle,
+  publish,
+  removeMember,
+  requestMembership,
+  resolveReference,
+  formatNameReference,
+  swarmHeader,
+  sharedSwarmStatus,
+  setSwarmAssociation,
+  removeSwarmAssociation,
+  swarmSkills,
+  syncSwarmTemplates,
+  syncSwarmRegistry,
+  updateProfile,
+  swarmMembers,
+  inspectSwarmStatus,
+  type SwarmContext,
+  type Organization,
+} from "../src/swarm.js";
+import { type NetworkingSnapshot } from "../src/swarm-observations.js";
+
+import { object } from "../src/errors.js";
+import * as pivotService from "../src/pivot-service.js";
+
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import type * as pinModule from "../src/pins.js";
+
+import type { WorkflowPorts } from "./swarm-workflow-mocks.js";
+import {
+  createWorkflowHarness,
+  localName,
+  type FailHandler,
+  type Resource,
+} from "./swarm-workflow-harness.js";
+
+const ports: WorkflowPorts = vi.hoisted(() => ({
+  resetStates: () => {},
+  identities: new Map<string, Identity>(),
+  nodes: new Map<string, { node: KuboNode; key: KeyPair }>(),
+  provide: vi.fn<typeof ProviderModule.provideContent>(),
+  prepare: vi.fn<(state: string) => Promise<KuboNode>>(),
+  start: vi.fn<typeof KuboModule.startNode>(),
+  probe: vi.fn<typeof KuboModule.probePeer>(),
+  connections: vi.fn<typeof KuboModule.nodeConnections>(),
+}));
+vi.mock("../src/identity.js", async () => ({
+  ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
+  accountIdentity: (env: NodeJS.ProcessEnv) => {
+    const identity = ports.identities.get(env.HOME ?? "");
+    return identity
+      ? Promise.resolve(identity)
+      : Promise.reject(new Error("missing identity"));
+  },
+  protectedPath: async (path: string) => {
+    await lstat(path);
+  },
+  secureNew: () => Promise.resolve(),
+}));
+vi.mock("../src/kubo.js", async () => ({
+  ...(await vi.importActual<typeof KuboModule>("../src/kubo.js")),
+  prepareNode: (state: string) => {
+    void ports.prepare(state);
+    return Promise.resolve(ports.nodes.get(state)!.node);
+  },
+  startNode: ports.start,
+  probePeer: ports.probe,
+  nodeConnections: ports.connections,
+  p2pListen: vi.fn(() => Promise.resolve()),
+  p2pClose: vi.fn(() => Promise.resolve()),
+  pinAdd: vi.fn(() => Promise.resolve()),
+  pinRm: vi.fn(() => Promise.resolve()),
+  peerProof: (node: KuboNode, message: string) => {
+    const record = [...ports.nodes.values()].find(
+      (record) => record.node === node,
+    )!;
+    return signEd25519(record.key.privateKey, message).then((signature) => ({
+      publicKey: record.key.publicRaw,
+      signature,
+    }));
+  },
+}));
+vi.mock("../src/content-provider.js", async () => ({
+  ...(await vi.importActual<typeof ProviderModule>(
+    "../src/content-provider.js",
+  )),
+  provideContent: ports.provide,
+  provideShallowContent: (
+    store: IpfsStore,
+    options: Parameters<typeof ProviderModule.provideShallowContent>[1],
+  ) =>
+    ports.provide(
+      store,
+      [...new Set([...options.directBlocks, ...options.recursiveRoots])],
+      options.endpoint,
+      options.fetcher,
+      options.authorizationToken,
+      [
+        ...new Set([
+          ...(options.retainedDirect ?? options.directBlocks),
+          ...(options.retainedRecursive ?? options.recursiveRoots),
+        ]),
+      ],
+    ),
+}));
+vi.mock("../src/pins.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof pinModule>()),
+  pinCid: vi.fn(() => Promise.resolve()),
+}));
+vi.mock("node:timers/promises", async (importOriginal) => {
+  const timers = await importOriginal<typeof TimersModule>();
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) };
+});
+vi.mock("node:sqlite", async (importOriginal) => {
+  const { DatabaseSync } = await importOriginal<typeof Sqlite>();
+  return {
+    DatabaseSync: class extends DatabaseSync {
+      constructor(path: string) {
+        super(basename(path) === "operation.sqlite" ? ":memory:" : path);
+      }
+    },
+  };
+});
+vi.mock("../src/state.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof StateModule>()),
+  State: (await import("./swarm-workflow-mocks.js")).createMockStateClass(
+    ports,
+  ),
+}));
+
+describe(
+  "swarm workflow: pivot, daemon, and config scaling",
+  { tags: ["mock"] },
+  () => {
+    const harness = createWorkflowHarness(ports);
+    const { snapshotNames, saved, request, joined, config, changeConfig } =
+      harness;
+    let root: string,
+      store: IpfsStore,
+      owner: SwarmContext,
+      member: SwarmContext,
+      url: string,
+      configId: string;
+    let variables: Map<string, Resource>;
+    let fail: FailHandler | undefined;
+    let scopeOwner: string;
+
+    beforeAll(async () => {
+      await harness.init();
+    });
+
+    beforeEach(async () => {
+      fail = undefined;
+      ({ root, store, owner, member, url, configId, variables } =
+        await harness.reset({
+          getFail: () => fail,
+          getScopeOwner: () => scopeOwner,
+          setScopeOwner: (value) => {
+            scopeOwner = value;
+          },
+        }));
+    });
+
+    afterEach(async () => {
+      await harness.cleanup();
+    });
+
+    it("refuses publication without any Pivot instead of silently degrading to a local-only pin", async () => {
+      delete owner.confirmPublication;
+      const organization = config().value as unknown as Organization;
+      const head = variables.get(organization.headId)!;
+      const original = head.cid;
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { message: "no replica" },
+      );
+      const attempt = publish(owner, payload, {
+        swarm: url,
+        name: "unreplicated",
+      });
+      await expect(attempt).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+      await expect(attempt).rejects.toThrow("No Pivot nodes");
+      expect(head.cid).toBe(original);
+    });
+
+    it("allows a solo self-Pivot owner to publish directly without a remote Pivot receipt", async () => {
+      delete owner.confirmPublication;
+      await updateProfile(owner, url, { pivot: true });
+      const organization = config().value as unknown as Organization;
+      const head = variables.get(organization.headId)!;
+      const original = head.cid;
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { message: "solo-self-pivot" },
+      );
+      await publish(owner, payload, { swarm: url, name: "solo" });
+      expect(head.cid).not.toBe(original);
+      expect(
+        (
+          await resolveReference(
+            owner,
+            formatNameReference(url, "solo"),
+            url,
+            (value) => value,
+          )
+        ).cid,
+      ).toBe(payload);
+    });
+
+    it("scopes ordinary member certificates to profile-only, grants Pivot HEAD authority, and submits HEAD via Pivot-signed receipt", async () => {
+      delete owner.confirmPublication;
+      await joined();
+      const organization = config().value as unknown as Organization;
+      const ownerMember = organization.members[0]!;
+      const pivotMember = organization.members[1]!;
+      // Ordinary approval must not grant HEAD write access.
+      const savedMember = await saved(member);
+      const initialCert = (
+        savedMember.secret as { certificate: { body: { write: string[] } } }
+      ).certificate;
+      expect(initialCert.body.write).toEqual([pivotMember.profileId]);
+      await updateProfile(member, url, { pivot: true });
+      const pin = vi.spyOn(pivotService, "pinPublication").mockResolvedValue();
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { message: "receipt-verified" },
+      );
+      // Before Owner grants Pivot authority, Pivot refuses to sign HEAD receipts.
+      owner.requestPivotReceipt = (_pivot, request, signal) =>
+        handlePivotReceiptRequest(member, url, request, signal);
+      await expect(
+        publish(owner, payload, { swarm: url, name: "before-grant" }),
+      ).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+      expect(pin).not.toHaveBeenCalled();
+
+      // Owner explicitly grants Pivot HEAD receipt authority without rotating epoch.
+      const granted = await grantPivotAuthority(
+        owner,
+        url,
+        pivotMember.publicKey,
+      );
+      expect(granted).toEqual({
+        configUrl: url,
+        member: pivotMember.publicKey,
+        headId: organization.headId,
+      });
+      expect((config().value as unknown as Organization).epoch).toBe(
+        organization.epoch,
+      );
+
+      const previous = variables.get(organization.headId)!.cid;
+      let putSubject: string | null = null;
+      let putHasCert = false;
+      fail = (request) => {
+        const id = new URL(request.url).pathname.split("/").at(-1);
+        if (id === organization.headId && request.method === "PUT") {
+          putSubject = request.headers.get("x-ipab-subject");
+          putHasCert = request.headers.has("x-ipab-certificate");
+        }
+        return undefined;
+      };
+      await publish(owner, payload, { swarm: url, name: "stored" });
+      expect(pin).toHaveBeenCalledOnce();
+      expect(variables.get(organization.headId)!.cid).not.toBe(previous);
+      expect(putSubject).toBe(pivotMember.publicKey);
+      expect(putHasCert).toBe(true);
+      const latest = await swarmHeader(owner, url, true);
+      expect(latest.snapshot.stateBundle?.unixfsRoot?.version).toBe(7);
+      expect(
+        (
+          await resolveReference(
+            owner,
+            formatNameReference(url, "stored"),
+            url,
+            (value) => value,
+          )
+        ).cid,
+      ).toBe(payload);
+      expect(ownerMember.publicKey).toBeTruthy();
+    });
+
+    it("rejects failed pins, spoofed publication writers, and self-only Pivot publishing", async () => {
+      delete member.confirmPublication;
+      delete owner.confirmPublication;
+      await joined();
+      const organization = config().value as unknown as Organization;
+      const pivotMember = organization.members[1]!;
+      await updateProfile(member, url, { pivot: true });
+      await grantPivotAuthority(owner, url, pivotMember.publicKey);
+      const head = variables.get(organization.headId)!;
+      const original = head.cid;
+
+      // 1. Pivot fails to pin -> refuses to sign receipt, HEAD stays unchanged.
+      vi.spyOn(pivotService, "pinPublication").mockRejectedValueOnce(
+        new Error("disk full"),
+      );
+      owner.requestPivotReceipt = (_pivot, request, signal) =>
+        handlePivotReceiptRequest(member, url, request, signal);
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { message: "unconfirmed" },
+      );
+      await expect(
+        publish(owner, payload, { swarm: url, name: "unconfirmed" }),
+      ).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+      expect(head.cid).toBe(original);
+
+      // 2. Spoofed writer in publication DAG-CBOR is rejected by Pivot.
+      const stateCid = (await swarmHeader(owner, url, true)).stateCid;
+      const spoofedBytes = dagCbor.encode({
+        v: 1,
+        state: CID.parse(stateCid),
+        writer: pivotMember.publicKey,
+      });
+      const spoofedCid = CID.createV1(
+        dagCbor.code,
+        await sha256.digest(spoofedBytes),
+      );
+      await store.put(spoofedCid, spoofedBytes);
+      const ownerIdentity = ports.identities.get("owner")!;
+      const { signPivotReceiptRequest } = await import("../src/pivot-rpc.js");
+      const spoofedRequest = await signPivotReceiptRequest(
+        {
+          service: "https://scope.example",
+          scopeId: organization.scopeId,
+          headId: organization.headId,
+          epoch: organization.epoch,
+          root: spoofedCid.toString(),
+          ifCid: head.cid,
+          idempotencyKey: uniqueId(),
+          member: ownerIdentity.publicKey,
+          addresses: [],
+        },
+        ownerIdentity.privateKey,
+      );
+      await expect(
+        handlePivotReceiptRequest(
+          member,
+          url,
+          spoofedRequest,
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow("writer does not match");
+
+      // 3. Sole Pivot cannot count itself as an independent replica.
+      await expect(
+        publish(member, payload, { swarm: url, name: "self-only" }),
+      ).rejects.toThrow("independent Pivot");
+      expect(head.cid).toBe(original);
+    });
+
+    it("rejects mismatched Pivot receipts before HEAD PUT without mutating HEAD", async () => {
+      delete owner.confirmPublication;
+      await joined();
+      const organization = config().value as unknown as Organization;
+      const pivotMember = organization.members[1]!;
+      await updateProfile(member, url, { pivot: true });
+      await grantPivotAuthority(owner, url, pivotMember.publicKey);
+      const head = variables.get(organization.headId)!;
+      const original = head.cid;
+      const { signScopeWriteReceipt } =
+        await import("@ipab/bundle/pointer/scope");
+      const memberIdentity = ports.identities.get("member")!;
+      owner.requestPivotReceipt = (_pivot, request) =>
+        signScopeWriteReceipt({
+          service: request.service,
+          scopeId: request.scopeId,
+          variableId: request.headId,
+          value: { root: String(object(head.value, "head").root) }, // wrong root!
+          ifCid: request.ifCid,
+          idempotencyKey: request.idempotencyKey,
+          signer: memberIdentity,
+        });
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { message: "mismatched" },
+      );
+      const attempt = publish(owner, payload, { swarm: url, name: "pending" });
+      await expect(attempt).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+      await expect(attempt).rejects.toThrow("does not match this publication");
+      expect(head.cid).toBe(original);
+    });
+    it("publishes only pivot snapshots on changes and preserves explicit manual hints", async () => {
+      const self = (config().value as { members: { profileId: string }[] })
+        .members[0]!;
+      const profile = () =>
+        variables.get(self.profileId)!.value as {
+          pivot?: boolean;
+          addresses: string[];
+          updatedAt: string;
+        };
+      const snapshot = `/ip4/8.8.8.8/tcp/4001/p2p/${owner.node!.peerId}`;
+      owner.node!.addresses = [snapshot];
+      const activate = async () => {
+        const fresh = { ...owner };
+        delete fresh.node;
+        await swarmHeader(fresh, url, true);
+      };
+      await activate();
+      expect(profile().addresses).toEqual([]);
+      expect(profile().pivot).toBe(false);
+      owner.pivot = true;
+      await activate();
+      expect(profile()).toMatchObject({ pivot: true, addresses: [snapshot] });
+      const unchanged = structuredClone(profile());
+      await activate();
+      expect(profile()).toEqual(unchanged);
+      const manual = `/ip4/9.9.9.9/tcp/4001/p2p/${owner.node!.peerId}`;
+      await updateProfile(owner, url, { addresses: [manual] });
+      await activate();
+      expect(profile().addresses).toEqual([snapshot, manual].sort());
+      const replacement = snapshot.replace("8.8.8.8", "1.1.1.1");
+      owner.node!.addresses = [replacement];
+      await activate();
+      expect(profile().addresses).toEqual([replacement, manual].sort());
+    });
+
+    it("discovers only approved explicit pivots, never legacy address records", async () => {
+      await joined();
+      const members = (
+        config().value as { members: { profileId: string; peerId: string }[] }
+      ).members;
+      const pivot = members[0]!;
+      const resource = variables.get(pivot.profileId)!;
+      const address = `/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`;
+      resource.value = {
+        ...(resource.value as Record<string, Variable["value"]>),
+        addresses: [address],
+      };
+      resource.cid = await valueCid(resource.value);
+      const activate = async () => {
+        const fresh = { ...member };
+        delete fresh.node;
+        await swarmHeader(fresh, url, true);
+      };
+      await activate();
+      expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([]);
+      await updateProfile(owner, url, { pivot: true });
+      await activate();
+      expect(ports.start.mock.lastCall?.[5]?.peers).toEqual([
+        {
+          ID: pivot.peerId,
+          Addrs: ["/ip4/8.8.8.8/tcp/4001"],
+        },
+      ]);
+    });
+
+    it("starts a manager only after actual network activation, not public inspections", async () => {
+      await joined();
+      const ensureDaemon = vi.fn<() => Promise<void>>().mockResolvedValue();
+      const fresh = { ...member, ensureDaemon };
+      delete fresh.node;
+      await swarmMembers(fresh, url);
+      await inspectSwarmStatus(fresh, url);
+      expect(ensureDaemon).not.toHaveBeenCalled();
+      await swarmHeader(fresh, url, true);
+      expect(ensureDaemon).toHaveBeenCalled();
+      ensureDaemon.mockRejectedValue(new Error("daemon startup failed"));
+      delete fresh.node;
+      await expect(swarmHeader(fresh, url, true)).rejects.toThrow(
+        "daemon startup failed",
+      );
+    });
+
+    it("foreground daemon probes an existing node and drains cancellation without editing the pivot profile", async () => {
+      await joined("pivot");
+      const pivot = (
+        config().value as { members: { profileId: string; peerId: string }[] }
+      ).members[1]!;
+      const resource = variables.get(pivot.profileId)!;
+      resource.value = {
+        ...(resource.value as Record<string, Variable["value"]>),
+        pivot: true,
+        addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`],
+      };
+      resource.cid = await valueCid(resource.value);
+      const original = structuredClone(resource);
+      const parsed = new URL(url);
+      const scope = createHash("sha256")
+        .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+        .digest("hex");
+      const managed = join(owner.stateDir, "swarm-nodes", scope);
+      await mkdir(managed, { recursive: true });
+      await writeFile(join(managed, "node.json"), "{}");
+      const controller = new AbortController();
+      const closeReadiness = vi.fn<() => Promise<void>>().mockResolvedValue();
+      let readStatus: (() => DaemonStatusSnapshot) | undefined;
+      owner.daemonReady = vi.fn<NonNullable<SwarmContext["daemonReady"]>>(
+        (status, onListen) => {
+          readStatus = status;
+          onListen?.({ port: 43210, url: "http://127.0.0.1:43210/" });
+          return Promise.resolve(closeReadiness);
+        },
+      );
+      let liveStatus: DaemonStatusSnapshot | undefined;
+      ports.probe.mockResolvedValue(true);
+      ports.connections.mockImplementation(() => {
+        liveStatus = readStatus?.();
+        controller.abort();
+        return Promise.resolve([
+          {
+            peerId: pivot.peerId,
+            address: "/ip4/8.8.8.8/tcp/4001",
+            transport: "direct",
+          },
+          {
+            peerId: pivot.peerId,
+            address: `/ip4/9.9.9.9/tcp/4001/p2p/${owner.node!.peerId}/p2p-circuit`,
+            transport: "relay",
+          },
+        ]);
+      });
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        {
+          name: "AbortError",
+        },
+      );
+      expect(ports.probe).toHaveBeenCalledOnce();
+      expect(owner.daemonReady).toHaveBeenCalledOnce();
+      expect(liveStatus).toMatchObject({
+        v: 1,
+        pid: process.pid,
+        uiUrl: "http://127.0.0.1:43210/",
+        swarms: [
+          {
+            url,
+            role: "member",
+            pivots: [{ peerId: pivot.peerId, probe: "success", failures: 0 }],
+          },
+        ],
+      });
+      expect(liveStatus?.logs.length).toBeGreaterThan(0);
+      expect(closeReadiness).toHaveBeenCalledOnce();
+      expect(resource).toEqual(original);
+      const snapshot = JSON.parse(
+        await readFile(
+          join(owner.stateDir, "swarm-observations", localName(url)),
+          "utf8",
+        ),
+      ) as NetworkingSnapshot;
+      expect(snapshot).toMatchObject({
+        running: false,
+        pivots: [{ peerId: pivot.peerId, probe: "success", failures: 0 }],
+        account: ports.identities.get("owner")!.publicKey,
+        connections: {
+          error: null,
+          peers: [
+            { peerId: pivot.peerId, transport: "direct" },
+            { peerId: pivot.peerId, transport: "relay" },
+          ],
+        },
+      });
+      expect(snapshot.connections!.observedAt).toBeGreaterThanOrEqual(
+        snapshot.verifiedAt!,
+      );
+      expect(snapshot.connections!.observedAt).toBeLessThanOrEqual(
+        snapshot.updatedAt,
+      );
+      expect(ports.connections).toHaveBeenCalledWith(
+        owner.node,
+        controller.signal,
+      );
+      const secret = (await saved(owner)).secret as { swarmKey: string };
+      expect(JSON.stringify(snapshot)).not.toContain(secret.swarmKey);
+    });
+
+    it("persists failed daemon connection sampling as unavailable, without probing ordinary members", async () => {
+      const parsed = new URL(url);
+      const scope = createHash("sha256")
+        .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+        .digest("hex");
+      const managed = join(owner.stateDir, "swarm-nodes", scope);
+      await mkdir(managed, { recursive: true });
+      await writeFile(join(managed, "node.json"), "{}");
+      ports.connections.mockRejectedValue(
+        new Error("connection sampling failed"),
+      );
+      const controller = new AbortController();
+      const read = async () =>
+        JSON.parse(
+          await readFile(
+            join(owner.stateDir, "swarm-observations", localName(url)),
+            "utf8",
+          ),
+        ) as NetworkingSnapshot;
+      vi.mocked(delay).mockImplementationOnce(() => {
+        const stopped = new DOMException("Test stopped", "AbortError");
+        controller.abort();
+        return Promise.reject(stopped);
+      });
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        {
+          name: "AbortError",
+        },
+      );
+      expect((await read()).connections).toEqual({
+        observedAt: null,
+        error: "connection sampling failed",
+        peers: [],
+      });
+      expect((await read()).running).toBe(false);
+      expect(ports.connections).toHaveBeenCalledOnce();
+      expect(ports.probe).not.toHaveBeenCalled();
+    });
+
+    it("retains the last successful connection sample and its timestamp when a later sample fails", async () => {
+      const parsed = new URL(url);
+      const scope = createHash("sha256")
+        .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+        .digest("hex");
+      const managed = join(owner.stateDir, "swarm-nodes", scope);
+      await mkdir(managed, { recursive: true });
+      await writeFile(join(managed, "node.json"), "{}");
+      const peers: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+        {
+          peerId: owner.node!.peerId,
+          address: "/ip4/8.8.8.8/tcp/4001",
+          transport: "direct",
+        },
+      ];
+      ports.connections
+        .mockResolvedValueOnce(peers)
+        .mockRejectedValueOnce(new Error("later sampling failed"));
+      const controller = new AbortController();
+      let observedAt: number | null | undefined;
+      const read = async () =>
+        JSON.parse(
+          await readFile(
+            join(owner.stateDir, "swarm-observations", localName(url)),
+            "utf8",
+          ),
+        ) as NetworkingSnapshot;
+      vi.mocked(delay)
+        .mockImplementationOnce(async () => {
+          observedAt = (await read()).connections!.observedAt;
+        })
+        .mockImplementationOnce(async () => {
+          expect((await read()).connections).toEqual({
+            observedAt,
+            error: "later sampling failed",
+            peers,
+          });
+          controller.abort();
+          controller.signal.throwIfAborted();
+        });
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        {
+          name: "AbortError",
+        },
+      );
+      expect(observedAt).toEqual(expect.any(Number));
+      expect(ports.connections).toHaveBeenCalledTimes(2);
+      expect((await read()).connections).toEqual({
+        observedAt,
+        error: "later sampling failed",
+        peers,
+      });
+    });
+
+    async function daemonObservation() {
+      const parsed = new URL(url);
+      const scope = createHash("sha256")
+        .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+        .digest("hex");
+      const managed = join(owner.stateDir, "swarm-nodes", scope);
+      await mkdir(managed, { recursive: true });
+      await writeFile(join(managed, "node.json"), "{}");
+      const path = join(owner.stateDir, "swarm-observations", localName(url));
+      return async () =>
+        JSON.parse(await readFile(path, "utf8")) as NetworkingSnapshot;
+    }
+
+    it.each([undefined, 7])(
+      "schedules daemon sync after completion with interval %s, retries failures and closes its isolated Store",
+      async (interval) => {
+        await daemonObservation();
+        const controller = new AbortController();
+        if (interval !== undefined) owner.syncInterval = interval;
+        const diagnostic = vi.fn();
+        owner.diagnostic = diagnostic;
+        const start = Date.now();
+        let now = start;
+        vi.spyOn(Date, "now").mockImplementation(() => now);
+        const calls: number[] = [];
+        let close: MockInstance<SwarmContext["store"]["close"]> | undefined;
+        const synchronize = vi.fn((scoped: SwarmContext, target: string) => {
+          expect(target).toBe(url);
+          expect(scoped.store).not.toBe(owner.store);
+          expect(scoped.forceRefresh).toBe(true);
+          close ??= vi.spyOn(scoped.store, "close");
+          calls.push(now - start);
+          now += 5000;
+          if (calls.length === 1)
+            return Promise.reject(new Error("temporary Skills failure"));
+          if (calls.length === 3) controller.abort();
+          return Promise.resolve();
+        });
+        vi.mocked(delay).mockImplementation((milliseconds) => {
+          controller.signal.throwIfAborted();
+          now += Math.ceil(Number(milliseconds));
+          return Promise.resolve();
+        });
+        try {
+          await expect(
+            swarmDaemon(owner, controller.signal, synchronize),
+          ).rejects.toMatchObject({ name: "AbortError" });
+          const period = (interval ?? 60) * 1000 + 5000;
+          expect(calls).toEqual([0, period, period * 2]);
+          expect(diagnostic).toHaveBeenCalledWith(
+            expect.stringContaining("temporary Skills failure"),
+          );
+          expect(close).toHaveBeenCalledOnce();
+          expect(ports.connections.mock.calls.length).toBeGreaterThanOrEqual(3);
+        } finally {
+          vi.restoreAllMocks();
+        }
+      },
+    );
+
+    it("does not synchronize a registered Swarm without an activated managed node", async () => {
+      const controller = new AbortController();
+      const synchronize =
+        vi.fn<NonNullable<Parameters<typeof swarmDaemon>[2]>>();
+      owner.diagnostic = vi.fn();
+      vi.mocked(delay).mockImplementationOnce(() => {
+        controller.abort();
+        controller.signal.throwIfAborted();
+        return Promise.resolve();
+      });
+      await expect(
+        swarmDaemon(owner, controller.signal, synchronize),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(synchronize).not.toHaveBeenCalled();
+      expect(owner.diagnostic).toHaveBeenCalledWith(
+        expect.stringContaining("No existing managed node"),
+      );
+    });
+
+    it("isolates synchronization failures and Store lifetimes across registered Swarms", async () => {
+      const second = await createSwarm(owner, {
+        properties: { name: "Second Organization", description: "" },
+        alias: "second",
+      });
+      for (const target of [url, second]) {
+        const parsed = new URL(target);
+        const scope = createHash("sha256")
+          .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+          .digest("hex");
+        const managed = join(owner.stateDir, "swarm-nodes", scope);
+        await mkdir(managed, { recursive: true });
+        await writeFile(join(managed, "node.json"), "{}");
+      }
+      const controller = new AbortController();
+      const stores = new Map<string, SwarmContext["store"]>();
+      const closes: MockInstance<SwarmContext["store"]["close"]>[] = [];
+      owner.diagnostic = vi.fn();
+      const synchronize = vi.fn((scoped: SwarmContext, target: string) => {
+        stores.set(target, scoped.store);
+        closes.push(vi.spyOn(scoped.store, "close"));
+        if (target === url)
+          return Promise.reject(new Error("first Swarm sync failed"));
+        return Promise.resolve();
+      });
+      vi.mocked(delay).mockImplementationOnce(() => {
+        controller.abort();
+        controller.signal.throwIfAborted();
+        return Promise.resolve();
+      });
+      await expect(
+        swarmDaemon(owner, controller.signal, synchronize),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect([...stores.keys()].sort()).toEqual([url, second].sort());
+      expect(stores.get(url)).not.toBe(stores.get(second));
+      for (const close of closes) expect(close).toHaveBeenCalledOnce();
+      expect(owner.diagnostic).toHaveBeenCalledWith(
+        expect.stringContaining("first Swarm sync failed"),
+      );
+    });
+
+    it("syncs templates and registry App Bundles from a verified header and reconciles retention", async () => {
+      const schemaCid = (
+        await encodeSchema({ contentType: "text/plain" })
+      ).cid.toString();
+      const appCid = await jsonBundle(store, appSchema, {
+        name: "Daemon Registry App",
+        version: "1.0.0",
+        entry: "resources/app.cjs",
+      });
+      await setSwarmAssociation(owner, url, {
+        schemaCid,
+        appCid,
+        argv: ["%"],
+      });
+      const header = await swarmHeader(owner, url, true);
+      const headerNames = await snapshotNames(header);
+      const retained = new Map<string, string[]>();
+      const directRetained = new Map<string, string[]>();
+      const retain = vi.fn(() => Promise.resolve());
+      const confirmRetained = vi.fn(() => Promise.resolve());
+      const reconcile = vi.fn((ownerId: string, roots: readonly string[]) => {
+        retained.set(ownerId, [...roots]);
+        return Promise.resolve(0);
+      });
+      const retainedStore = {
+        supportsRetention: true,
+        block: store.block,
+        recoverOwner: vi.fn(() => Promise.resolve()),
+        retain,
+        retainDirect: vi.fn((ownerId: string, roots: readonly string[]) => {
+          directRetained.set(ownerId, [...roots]);
+          return Promise.resolve();
+        }),
+        confirmRetained,
+        confirmDirectRetained: vi.fn(() => Promise.resolve()),
+        reconcile,
+      } as unknown as IpfsStore;
+      const syncedContext: SwarmContext = { ...owner, store: retainedStore };
+
+      await syncSwarmTemplates(syncedContext, url, header);
+      const templateOwner = `daemon-templates:${createHash("sha256").update(url).digest("hex")}`;
+      const templateRoots = retained.get(templateOwner) ?? [];
+      expect(directRetained.get(templateOwner)).toContain(header.stateCid);
+      for (const selector of ["node", "web-app", "check", "bundle-viewer"]) {
+        expect(templateRoots).toContain(
+          headerNames[`ipab/templates/${selector}`]!.toString(),
+        );
+      }
+      expect(retain).toHaveBeenCalledWith(templateOwner, templateRoots);
+      expect(confirmRetained).toHaveBeenCalledWith(
+        templateOwner,
+        templateRoots,
+      );
+
+      await syncSwarmRegistry(syncedContext, url, header);
+      const registryOwner = `daemon-registry:${createHash("sha256").update(url).digest("hex")}`;
+      expect(retained.get(registryOwner)).toEqual([appCid]);
+      expect(directRetained.get(registryOwner)).toContain(header.stateCid);
+      expect(retain).toHaveBeenCalledWith(registryOwner, [appCid]);
+
+      await removeSwarmAssociation(owner, url, schemaCid);
+      const emptyHeader = await swarmHeader(owner, url, true);
+      await syncSwarmRegistry(syncedContext, url, emptyHeader);
+      expect(retained.get(registryOwner)).toEqual([]);
+      expect(reconcile).toHaveBeenLastCalledWith(registryOwner, []);
+
+      const prepare = vi.spyOn(store, "prepare").mockResolvedValue();
+      await syncSwarmTemplates(owner, url, header);
+      await syncSwarmRegistry(owner, url, header);
+      expect(prepare).toHaveBeenCalledWith(appCid);
+      prepare.mockRestore();
+
+      const noMetaHeader = {
+        ...header,
+        snapshot: { v: 2 as const, names: {} },
+      };
+      await syncSwarmTemplates(syncedContext, url, noMetaHeader);
+      await syncSwarmRegistry(syncedContext, url, noMetaHeader);
+    });
+
+    it("serializes concurrent multi-Swarm daemon template, registry, and skill retention on one local store", async () => {
+      const dataDir = join(root, "daemon-shared-store");
+      const header = await swarmHeader(owner, url, true);
+      const baseStore = new IpfsStore({ dataDir });
+      const sessionContexts: SwarmContext[] = [0, 1, 2, 3].map(() => ({
+        ...owner,
+        store: baseStore.withLocalSource(store),
+      }));
+      try {
+        await sessionContexts[0]!.store.prepare(header.stateCid);
+        await Promise.all(
+          sessionContexts.map(async (sessionContext, index) => {
+            const swarmUrl = `${url}?swarm=${index}`;
+            await syncSwarmTemplates(sessionContext, swarmUrl, header);
+            await syncSwarmRegistry(sessionContext, swarmUrl, header);
+            await swarmSkills(
+              sessionContext,
+              url,
+              [],
+              `daemon-skills-${index}`,
+            );
+          }),
+        );
+        expect(baseStore.pins().length).toBeGreaterThan(0);
+        expect(baseStore.directPins()).toContain(header.stateCid);
+      } finally {
+        await Promise.allSettled([
+          ...sessionContexts.map((sessionContext) =>
+            sessionContext.store.close(),
+          ),
+          baseStore.close(),
+        ]);
+      }
+    });
+
+    it("persists jittered Pivot cooldown and continues managing after three failed probes", async () => {
+      await joined("pivot");
+      const organization = config().value as unknown as Organization;
+      const pivot = organization.members[1]!;
+      const profile = variables.get(pivot.profileId)!;
+      profile.value = {
+        ...(profile.value as Record<string, Variable["value"]>),
+        pivot: true,
+        addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`],
+      };
+      profile.cid = await valueCid(profile.value);
+      const read = await daemonObservation();
+      const controller = new AbortController();
+      ports.probe.mockRejectedValue(
+        new DOMException("Dial timed out", "TimeoutError"),
+      );
+      const random = vi.spyOn(Math, "random").mockReturnValue(0.123456789);
+      let ticks = 0;
+      vi.mocked(delay).mockImplementation(async () => {
+        ticks++;
+        if (ticks < 3) return;
+        const snapshot = await read();
+        expect(snapshot.running).toBe(true);
+        expect(snapshot.error).toBeNull();
+        expect(snapshot.pivots[0]).toMatchObject({
+          peerId: pivot.peerId,
+          failures: 3,
+          probe: "failure",
+          selected: false,
+          error: "Dial timed out",
+        });
+        expect(Number.isSafeInteger(snapshot.pivots[0]!.retryAt)).toBe(true);
+        expect(snapshot.pivots[0]!.retryAt).toBeGreaterThan(snapshot.updatedAt);
+        if (ticks === 4) {
+          controller.abort();
+          controller.signal.throwIfAborted();
+        }
+      });
+      try {
+        await expect(
+          swarmDaemon(owner, controller.signal),
+        ).rejects.toMatchObject({ name: "AbortError" });
+        expect(ticks).toBe(4);
+        expect(ports.probe).toHaveBeenCalledTimes(3);
+        expect((await read()).running).toBe(false);
+      } finally {
+        random.mockRestore();
+      }
+    });
+
+    it("retains the successful connection sample and verification time across a control-plane outage", async () => {
+      const read = await daemonObservation();
+      const controller = new AbortController();
+      const peers: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+        {
+          peerId: owner.node!.peerId,
+          address: "/ip4/8.8.8.8/tcp/4001",
+          transport: "direct",
+        },
+      ];
+      ports.connections.mockResolvedValue(peers);
+      let before: NetworkingSnapshot | undefined;
+      let stale: NetworkingSnapshot | undefined;
+      vi.mocked(delay)
+        .mockImplementationOnce(async () => {
+          before = await read();
+          fail = (request) =>
+            request.url.endsWith(configId)
+              ? Response.json(
+                  {
+                    error: {
+                      code: "unavailable",
+                      message: "Control plane offline",
+                    },
+                  },
+                  { status: 503 },
+                )
+              : undefined;
+        })
+        .mockImplementationOnce(async () => {
+          stale = await read();
+          controller.abort();
+          controller.signal.throwIfAborted();
+        });
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        {
+          name: "AbortError",
+        },
+      );
+      expect(stale!.running).toBe(true);
+      expect(stale!.error).toContain("HTTP 503");
+      expect(stale!.connections).toEqual(before!.connections);
+      expect(stale!.verifiedAt).toBe(before!.verifiedAt);
+      const stopped = await read();
+      expect(stopped.running).toBe(false);
+      expect(stopped.connections!.peers).toEqual(peers);
+      expect(stopped.error).toContain("HTTP 503");
+      expect(ports.connections).toHaveBeenCalledOnce();
+    });
+
+    it("discards another membership binding's connections before sampling and recovers after a failed first sample", async () => {
+      const read = await daemonObservation();
+      const controller = new AbortController();
+      const previous: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+        {
+          peerId: owner.node!.peerId,
+          address: "/ip4/8.8.8.8/tcp/4001",
+          transport: "direct",
+        },
+      ];
+      const recovered: Awaited<ReturnType<typeof KuboModule.nodeConnections>> =
+        [{ ...previous[0]!, address: "/ip4/1.1.1.1/tcp/4001" }];
+      ports.connections
+        .mockResolvedValueOnce(previous)
+        .mockRejectedValueOnce(new Error("New binding sampling unavailable"))
+        .mockResolvedValueOnce(recovered);
+      let initialBinding: string | undefined;
+      let changed: NetworkingSnapshot | undefined;
+      let current: NetworkingSnapshot | undefined;
+      vi.mocked(delay)
+        .mockImplementationOnce(async () => {
+          initialBinding = (await read()).binding;
+          await joined();
+        })
+        .mockImplementationOnce(async () => {
+          changed = await read();
+        })
+        .mockImplementationOnce(async () => {
+          current = await read();
+          controller.abort();
+          controller.signal.throwIfAborted();
+        });
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        {
+          name: "AbortError",
+        },
+      );
+      expect(changed!.binding).not.toBe(initialBinding);
+      expect(changed!.error).toBeNull();
+      expect(changed!.connections).toEqual({
+        observedAt: null,
+        error: "New binding sampling unavailable",
+        peers: [],
+      });
+      expect(current!.connections!.observedAt).toEqual(expect.any(Number));
+      expect(current!.connections!.error).toBeNull();
+      expect(current!.connections!.peers).toEqual(recovered);
+      expect(ports.connections).toHaveBeenCalledTimes(3);
+      expect((await read()).connections!.peers).toEqual(recovered);
+    });
+
+    it("redacts failed probes, retains approved pivots through profile failure and drains cancelled connection sampling", async () => {
+      await joined("pivot");
+      const organization = config().value as unknown as Organization;
+      const pivot = organization.members[1]!;
+      const profile = variables.get(pivot.profileId)!;
+      const address = `/ip4/8.8.8.8/tcp/4001/p2p/${pivot.peerId}`;
+      profile.value = {
+        ...(profile.value as Record<string, Variable["value"]>),
+        pivot: true,
+        addresses: [address],
+      };
+      profile.cid = await valueCid(profile.value);
+      const read = await daemonObservation();
+      const controller = new AbortController();
+      const secret = (await saved(owner)).secret as { swarmKey: string };
+      const secrets = [
+        secret.swarmKey,
+        owner.node!.auth,
+        ports.identities.get("owner")!.privateKey,
+      ];
+      ports.probe
+        .mockRejectedValueOnce(new Error(`Dial failed: ${secrets.join(" ")}`))
+        .mockResolvedValueOnce(true);
+      const peers: Awaited<ReturnType<typeof KuboModule.nodeConnections>> = [
+        { peerId: pivot.peerId, address, transport: "direct" },
+      ];
+      ports.connections
+        .mockResolvedValueOnce(peers)
+        .mockImplementationOnce(() => {
+          controller.abort();
+          return Promise.reject(controller.signal.reason as Error);
+        });
+      let failed: NetworkingSnapshot | undefined;
+      vi.mocked(delay).mockImplementationOnce(async () => {
+        failed = await read();
+        fail = (request) =>
+          request.url.endsWith(pivot.profileId)
+            ? Response.json(
+                { error: { code: "unavailable", message: "Profile offline" } },
+                { status: 503 },
+              )
+            : undefined;
+      });
+      await expect(swarmDaemon(owner, controller.signal)).rejects.toMatchObject(
+        {
+          name: "AbortError",
+        },
+      );
+      expect(failed!.pivots[0]).toMatchObject({
+        peerId: pivot.peerId,
+        probe: "failure",
+        failures: 1,
+        error: "Dial failed: [redacted] [redacted] [redacted]",
+      });
+      for (const value of secrets)
+        expect(JSON.stringify(failed)).not.toContain(value);
+      const stopped = await read();
+      expect(stopped.running).toBe(false);
+      expect(stopped.error).toContain(`Profile ${pivot.peerId}:`);
+      expect(stopped.error).toContain("HTTP 503");
+      expect(stopped.pivots[0]).toMatchObject({
+        peerId: pivot.peerId,
+        addresses: [address],
+        selected: true,
+        probe: "success",
+        failures: 0,
+        error: null,
+      });
+      expect(stopped.connections).toEqual({
+        observedAt: failed!.connections!.observedAt,
+        error: null,
+        peers,
+      });
+      expect(ports.probe).toHaveBeenCalledTimes(2);
+      expect(ports.connections).toHaveBeenCalledTimes(2);
+    });
+
+    it("fits 256 members with maximum organization text and bootstrap into 64 KiB, skips approval reads, and bounds profile reads", async () => {
+      const path = await request();
+      const original = config().value as Record<string, unknown>;
+      const identity = ports.identities.get("owner")!;
+      const scopeId = original.scopeId as string,
+        headId = original.headId as string;
+      const api = new ScopeClient({
+        service: "https://scope.example",
+        fetch: owner.fetch!,
+        signer: identity,
+      });
+      const entries = structuredClone(
+        (variables.get(configId)!.value as Record<string, unknown>).members,
+      ) as {
+        publicKey: string;
+        role: "ordinary" | "pivot";
+        profileId: string;
+        approvalId: string | null;
+      }[];
+      const approvalIds = new Set<string>();
+      const ownerPeer = ports.nodes.get(owner.stateDir)!.node.peerId;
+      const { peerId } =
+        await vi.importActual<typeof KuboModule>("../src/kubo.js");
+      for (let index = 0; index < 254; index++) {
+        const keys = await generateKeyPair();
+        const profile = await api.create(
+          scopeId,
+          {
+            name: "Member",
+            addresses: [],
+            updatedAt: new Date().toISOString(),
+          },
+          uniqueId(),
+        );
+        const certificate = await issueScopeCertificate(
+          {
+            v: 1,
+            service: "https://scope.example",
+            scopeId,
+            subject: keys.publicRaw,
+            write: [profile.id],
+          },
+          await importPrivateKeyPkcs8(identity.privateKey),
+        );
+        const approval = sealApprovalV2(
+          {
+            configUrl: url,
+            owner: identity.publicKey,
+            member: keys.publicRaw,
+            role: "ordinary",
+            profileId: profile.id,
+            headId,
+            epoch: 1,
+          },
+          { certificate, swarmKey: "1".repeat(64) },
+          identity,
+        );
+        const record = await api.create(scopeId, approval, uniqueId());
+        approvalIds.add(record.id);
+        entries.push({
+          publicKey: keys.publicRaw,
+          role: "ordinary",
+          profileId: profile.id,
+          approvalId: record.id,
+        });
+      }
+      const directory = {
+        ...original,
+        v: 3,
+        name: "名".repeat(256),
+        description: "述".repeat(2048),
+        bootstrap: Array.from(
+          { length: 64 },
+          () => `/ip4/192.168.1.254/tcp/65535/p2p/${ownerPeer}`,
+        ),
+        members: entries,
+      };
+      await api.write(
+        scopeId,
+        configId,
+        directory,
+        variables.get(configId)!.cid,
+        uniqueId(),
+      );
+      await approveMembership(owner, path);
+      const value = variables.get(configId)!.value as Record<string, unknown>;
+      const rawMembers = value.members as {
+        publicKey: string;
+        role: "ordinary" | "pivot";
+        profileId: string;
+        approvalId: string | null;
+      }[];
+      expect(value.v).toBe(3);
+      expect(rawMembers.length).toBe(256);
+      expect(Object.keys(rawMembers[0]!).sort().join()).toBe(
+        "approvalId,profileId,publicKey,role",
+      );
+      expect(rawMembers[0]!.approvalId).toBeNull();
+      const joinedApprovalId = rawMembers.at(-1)!.approvalId!;
+      expect(typeof joinedApprovalId).toBe("string");
+      approvalIds.add(joinedApprovalId);
+      expect(
+        Object.keys(
+          variables.get(joinedApprovalId)!.value as Record<string, unknown>,
+        )
+          .sort()
+          .join(),
+      ).toBe("ciphertext,v");
+      expect(Buffer.byteLength(JSON.stringify(value))).toBeLessThanOrEqual(
+        65536,
+      );
+      expect(dagCbor.encode(value).length).toBeLessThanOrEqual(65536);
+      await expect(valueCid(value)).resolves.toBe(variables.get(configId)!.cid);
+      let active = 0,
+        maximum = 0;
+      const approvalReads: string[] = [];
+      const fetcher = owner.fetch!;
+      owner.fetch = async (input, init) => {
+        const target =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const resourceId = target.split("/").at(-1) ?? "";
+        if (approvalIds.has(resourceId)) approvalReads.push(resourceId);
+        active++;
+        maximum = Math.max(maximum, active);
+        try {
+          return await fetcher(input, init);
+        } finally {
+          active--;
+        }
+      };
+      expect((await swarmHeader(owner, url, true)).config.members.length).toBe(
+        256,
+      );
+      expect((await swarmMembers(owner, url, true)).members.length).toBe(256);
+      expect(approvalReads).toEqual([]);
+      expect(maximum).toBeLessThanOrEqual(16);
+      const extraKeys = await generateKeyPair();
+      const extraState = join(root, "extra");
+      await mkdir(extraState);
+      ports.identities.set(extraState, {
+        publicKey: extraKeys.publicRaw,
+        privateKey: extraKeys.privatePkcs8,
+      });
+      ports.nodes.set(extraState, {
+        node: {
+          ...ports.nodes.get(member.stateDir)!.node,
+          repo: join(extraState, "repo"),
+          peerId: peerId(extraKeys.publicRaw),
+        },
+        key: extraKeys,
+      });
+      const extra: SwarmContext = {
+        ...member,
+        stateDir: extraState,
+        env: { HOME: extraState },
+        state: new State(extraState),
+      };
+      delete extra.identity;
+      delete extra.node;
+      const extraPath = join(root, "extra-request.json");
+      await requestMembership(extra, url, {
+        output: extraPath,
+      });
+      await expect(approveMembership(owner, extraPath)).rejects.toThrow(
+        "member limit is 256",
+      );
+      expect(
+        (
+          (variables.get(configId)!.value as Record<string, unknown>)
+            .members as unknown[]
+        ).length,
+      ).toBe(256);
+      const overflow = {
+        ...value,
+        members: [
+          ...(value.members as unknown[]),
+          {
+            publicKey: (await generateKeyPair()).publicRaw,
+            role: "ordinary",
+            profileId: uniqueResourceId(),
+            approvalId: uniqueResourceId(),
+          },
+        ],
+      };
+      await api.write(
+        scopeId,
+        configId,
+        overflow,
+        variables.get(configId)!.cid,
+        uniqueId(),
+      );
+      await expect(sharedSwarmStatus(owner, url)).rejects.toThrow(
+        "Invalid Scope organization configuration",
+      );
+    }, 20000);
+    it("upgrades existing Config v1 and v2 to Config v3 + pure Approval Variables without replacing configUrl or HEAD", async () => {
+      const previous = config().value as Record<string, unknown>;
+      const { peerId } =
+        await vi.importActual<typeof KuboModule>("../src/kubo.js");
+      const ownerEntry = (
+        previous.members as {
+          publicKey: string;
+          profileId: string;
+        }[]
+      )[0]!;
+      const ownerInline = {
+        publicKey: ownerEntry.publicKey,
+        encryptionKey: encryptionIdentity().publicKey,
+        peerId: peerId(ownerEntry.publicKey),
+        profileId: ownerEntry.profileId,
+        requestId: uniqueId(),
+        approval: null,
+      };
+      await changeConfig({ ...previous, v: 1, members: [ownerInline] });
+      const path = await request();
+      await approveMembership(owner, path);
+      const upgradedFromV1 = variables.get(configId)!.value as {
+        v: number;
+        headId: string;
+        scopeId: string;
+        members: {
+          publicKey: string;
+          profileId: string;
+          approvalId: string | null;
+        }[];
+      };
+      expect(upgradedFromV1.v).toBe(3);
+      expect(upgradedFromV1.headId).toBe(previous.headId);
+      expect(upgradedFromV1.members.length).toBe(2);
+      expect(upgradedFromV1.members[0]!.approvalId).toBeNull();
+      expect(typeof upgradedFromV1.members[1]!.approvalId).toBe("string");
+      expect((await swarmHeader(member, url, true)).config.members.length).toBe(
+        2,
+      );
+
+      // Now simulate a Config v2 Swarm (with Member Variables) and verify read-only compatibility + migration to v3.
+      const ownerIdentity = ports.identities.get("owner")!;
+      const memberEncryption = encryptionIdentity();
+      const memberRequestId = uniqueId();
+      const memberPeer = peerId(upgradedFromV1.members[1]!.publicKey);
+      const legacyCert = await issueScopeCertificate(
+        {
+          v: 1,
+          service: "https://scope.example",
+          scopeId: upgradedFromV1.scopeId,
+          subject: upgradedFromV1.members[1]!.publicKey,
+          write: [upgradedFromV1.headId, upgradedFromV1.members[1]!.profileId],
+        },
+        await importPrivateKeyPkcs8(ownerIdentity.privateKey),
+      );
+      const legacyApproval = await sealApproval(
+        {
+          configUrl: url,
+          scopeId: upgradedFromV1.scopeId,
+          owner: ownerIdentity.publicKey,
+          member: upgradedFromV1.members[1]!.publicKey,
+          requestId: memberRequestId,
+          peerId: memberPeer,
+          profileId: upgradedFromV1.members[1]!.profileId,
+          headId: upgradedFromV1.headId,
+          epoch: 1,
+          encryptionKey: memberEncryption.publicKey,
+        },
+        { certificate: legacyCert, swarmKey: "2".repeat(64) },
+        ownerIdentity,
+      );
+      const ownerMemberId = uniqueResourceId();
+      const memberMemberId = uniqueResourceId();
+      const ownerMemberVal = ownerInline;
+      const memberMemberVal = {
+        publicKey: upgradedFromV1.members[1]!.publicKey,
+        encryptionKey: memberEncryption.publicKey,
+        peerId: memberPeer,
+        profileId: upgradedFromV1.members[1]!.profileId,
+        requestId: memberRequestId,
+        approval: legacyApproval,
+      };
+      variables.set(ownerMemberId, {
+        id: ownerMemberId,
+        value: ownerMemberVal,
+        cid: await valueCid(ownerMemberVal),
+        status: "writable",
+      });
+      variables.set(memberMemberId, {
+        id: memberMemberId,
+        value: memberMemberVal as unknown as Variable["value"],
+        cid: await valueCid(memberMemberVal),
+        status: "writable",
+      });
+      const v2Config = {
+        ...upgradedFromV1,
+        v: 2,
+        members: [
+          { publicKey: ownerEntry.publicKey, memberId: ownerMemberId },
+          {
+            publicKey: upgradedFromV1.members[1]!.publicKey,
+            memberId: memberMemberId,
+          },
+        ],
+      };
+      const configResource = variables.get(configId)!;
+      configResource.value = v2Config;
+      configResource.cid = await valueCid(v2Config);
+      expect((await swarmMembers(member, url, true)).members.length).toBe(2);
+      await approveMembership(owner, path, { again: true });
+      const upgradedFromV2 = variables.get(configId)!.value as {
+        v: number;
+        headId: string;
+        members: { approvalId: string | null }[];
+      };
+      expect(upgradedFromV2.v).toBe(3);
+      expect(upgradedFromV2.headId).toBe(previous.headId);
+      expect(upgradedFromV2.members[0]!.approvalId).toBeNull();
+      expect(typeof upgradedFromV2.members[1]!.approvalId).toBe("string");
+      expect(variables.get(ownerMemberId)!.status).toBe("deleted");
+      expect(variables.get(memberMemberId)!.status).toBe("deleted");
+      expect((await swarmHeader(member, url, true)).config.members.length).toBe(
+        2,
+      );
+    });
+    it("uses 2N+1 live Variables, never reads other members' Approval Variables during inspection/daemon, and re-unseals only on epoch change", async () => {
+      const liveCount = () =>
+        [...variables.values()].filter((item) => item.status !== "deleted")
+          .length;
+      // Newly created 1-member (Owner-only) Swarm: 1 Config + 1 HEAD + 1 Profile + 0 Approval = 3
+      expect(liveCount()).toBe(3);
+      const rawInitial = variables.get(configId)!.value as {
+        v: number;
+        members: { approvalId: string | null }[];
+      };
+      expect(rawInitial.v).toBe(3);
+      expect(rawInitial.members[0]!.approvalId).toBeNull();
+
+      // Add member (N = 2 -> 2*2 + 1 = 5 live Variables)
+      await joined();
+      expect(liveCount()).toBe(5);
+
+      // Add a third member (N = 3 -> 2*3 + 1 = 7 live Variables)
+      const { peerId } =
+        await vi.importActual<typeof KuboModule>("../src/kubo.js");
+      const thirdKeys = await generateKeyPair();
+      const thirdState = join(root, "third");
+      await mkdir(thirdState);
+      ports.identities.set(thirdState, {
+        publicKey: thirdKeys.publicRaw,
+        privateKey: thirdKeys.privatePkcs8,
+      });
+      ports.nodes.set(thirdState, {
+        node: {
+          ...ports.nodes.get(member.stateDir)!.node,
+          repo: join(thirdState, "repo"),
+          peerId: peerId(thirdKeys.publicRaw),
+        },
+        key: thirdKeys,
+      });
+      const third: SwarmContext = {
+        ...member,
+        stateDir: thirdState,
+        env: { HOME: thirdState },
+        state: new State(thirdState),
+      };
+      delete third.identity;
+      delete third.node;
+      third.state!.registerSwarm(url, "work");
+      const thirdReqPath = join(root, "third-request.json");
+      await requestMembership(third, url, { output: thirdReqPath });
+      await approveMembership(owner, thirdReqPath);
+      await swarmHeader(third, url, true);
+      expect(liveCount()).toBe(7);
+
+      const rawConfig = variables.get(configId)!.value as {
+        members: { publicKey: string; approvalId: string | null }[];
+      };
+      const memberApprovalId = rawConfig.members.find(
+        (item) => item.publicKey === ports.identities.get("member")!.publicKey,
+      )!.approvalId!;
+      const thirdApprovalId = rawConfig.members.find(
+        (item) => item.publicKey === thirdKeys.publicRaw,
+      )!.approvalId!;
+
+      // Track Approval Variable reads for member: steady-state inspection, status, and header must make 0 approval reads.
+      const memberApprovalReads: string[] = [];
+      const baseMemberFetch = member.fetch!;
+      member.fetch = async (input, init) => {
+        const target =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const resourceId = target.split("/").at(-1) ?? "";
+        if (resourceId === memberApprovalId || resourceId === thirdApprovalId)
+          memberApprovalReads.push(resourceId);
+        return baseMemberFetch(input, init);
+      };
+      await swarmMembers(member, url, true);
+      await inspectSwarmStatus(member, url, true);
+      await swarmHeader(member, url, true);
+      const memberScope = createHash("sha256")
+        .update(`https://scope.example/v1/${url.split("/").at(-2)!}`)
+        .digest("hex");
+      await mkdir(join(member.stateDir, "swarm-nodes", memberScope), {
+        recursive: true,
+      });
+      await writeFile(
+        join(member.stateDir, "swarm-nodes", memberScope, "node.json"),
+        JSON.stringify({
+          v: 1,
+          scope: memberScope,
+          peerId: member.node!.peerId,
+          epoch: 1,
+        }),
+      );
+      const daemonStop = new AbortController();
+      await expect(
+        swarmDaemon(member, daemonStop.signal, () => {
+          daemonStop.abort();
+          return Promise.resolve();
+        }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(memberApprovalReads).toEqual([]);
+
+      // Remove third member -> epoch rotates from 1 to 2; live Variables drop back to 2*2 + 1 = 5.
+      await removeMember(owner, url, thirdKeys.publicRaw);
+      expect(liveCount()).toBe(5);
+      expect(variables.get(thirdApprovalId)!.status).toBe("deleted");
+      expect(variables.get(memberApprovalId)!.status).toBe("deleted");
+
+      const rotatedConfig = variables.get(configId)!.value as {
+        v: number;
+        epoch: number;
+        members: { publicKey: string; approvalId: string | null }[];
+      };
+      expect(rotatedConfig.v).toBe(3);
+      expect(rotatedConfig.epoch).toBe(2);
+      const newMemberApprovalId = rotatedConfig.members.find(
+        (item) => item.publicKey === ports.identities.get("member")!.publicKey,
+      )!.approvalId!;
+      expect(newMemberApprovalId).not.toBe(memberApprovalId);
+
+      // On epoch change, member reads ONLY its own new Approval Variable once, then 0 times on subsequent steady-state refresh.
+      const rotatedReads: string[] = [];
+      member.fetch = async (input, init) => {
+        const target =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const resourceId = target.split("/").at(-1) ?? "";
+        if (
+          resourceId === newMemberApprovalId ||
+          resourceId === memberApprovalId ||
+          resourceId === thirdApprovalId
+        )
+          rotatedReads.push(resourceId);
+        return baseMemberFetch(input, init);
+      };
+      expect((await swarmHeader(member, url, true)).config.epoch).toBe(2);
+      expect(rotatedReads).toEqual([newMemberApprovalId]);
+      rotatedReads.length = 0;
+      expect((await swarmHeader(member, url, true)).config.epoch).toBe(2);
+      expect(rotatedReads).toEqual([]);
+      third.state!.close();
+    });
+  },
+);

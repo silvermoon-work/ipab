@@ -840,5 +840,66 @@ describe(
       });
       await server.close();
     });
+
+    it("rejects invalid IPC inspectBundle, deriveBundle, submitBundleResult, and post-close frames", async () => {
+      expect(
+        (
+          await raw(transport, 3001, "inspectBundle", {
+            reference: "demo",
+            swarm: 123,
+          })
+        ).error,
+      ).toContain("Invalid Bundle inspection Swarm");
+      expect(
+        (
+          await raw(transport, 3002, "inspectBundle", {
+            reference: "demo",
+            swarm: "x".repeat(2049),
+          })
+        ).error,
+      ).toContain("Invalid Bundle inspection Swarm");
+      expect(
+        (await raw(transport, 3003, "inspectBundle", { reference: "demo" }))
+          .error,
+      ).toContain("unavailable in this context");
+      expect(
+        (
+          await raw(transport, 3004, "deriveBundle", {
+            inputCid: 42,
+            replacements: {},
+          })
+        ).error,
+      ).toBeDefined();
+      expect(
+        (await raw(transport, 3005, "submitBundleResult", 42)).error,
+      ).toBeDefined();
+      expect(
+        (
+          await raw(transport, 3006, "beginOpenSession", {
+            cid: "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+          })
+        ).error,
+      ).toBeDefined();
+
+      // OutputSpace edge cases: unsupported link codec, submitBundleResult after output write
+      const cborCid = appSchemaCid.toString();
+      await expect(
+        client.context.output.link("cbor-link", cborCid),
+      ).rejects.toThrow();
+      const s = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Mix",
+          entry: "a.txt",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({ contentType: "text/plain" }),
+        "a.txt": "hi",
+      });
+      await client.context.output.writeFile(
+        "written.txt",
+        ReadableStream.from([new TextEncoder().encode("x")]),
+      );
+      await expect(client.context.submitBundleResult(s)).rejects.toThrow();
+    });
   },
 );

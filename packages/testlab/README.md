@@ -166,9 +166,12 @@ UTF-8, limited to 16 MiB per command. Keep individual polling operations
 bounded; `waitFor` also bounds the overall wait.
 
 `lab.copy(fromClient, source, toClient, destination)` transfers a regular file
-(up to 8 MiB, binary-safe) between absolute paths under `/home/lab/`. It does
-not mount host files or execute shell commands; destination creation is
-exclusive. This supports real signed Request file handoff to an Owner.
+(up to 8 MiB, binary-safe) between absolute paths under `/home/lab/`.
+`lab.copyFromHost(hostPath, toClient, destination)` transfers a local regular
+file or directory tree (each regular file up to 8 MiB, rejecting symlinks) into
+a client path under `/home/lab/`. Neither mounts host files or executes shell
+commands; destination file creation is exclusive. This supports real signed
+Request file handoff to an Owner and seeding fixtures from a Test Case Bundle.
 `lab.address(client, network)` returns that client's data-network IPv4 address
 for direct transport assertions. `lab.state` can be persisted and attached with
 `new Testlab(state)`; ownership is rechecked before exec/copy/cleanup.
@@ -248,11 +251,13 @@ resources**. `--trust` is explicit authorization, not a sandbox: shell runs
 inside the clients, while assertion ESM runs on the **host under your OS
 account** with filesystem, environment and network access. Review imports and
 code, too. Each assertion invocation gets a fresh worker, `actual` (`exitCode`,
-`stdout`, `stderr`) and `{step}`. Throw/reject or return `false` to fail; other
-returned values pass. No assertion-module state persists between invocations.
-Workers are terminated on completion, cancellation or deadline, including
-infinite loops. Their stdout/stderr cannot corrupt the CLI JSON stream. There is
-no AI service or natural-language interpretation in execution.
+`stdout`, `stderr`) and `{step, steps}` (where `steps` maps each completed prior
+step ID to its `{exitCode, stdout, stderr}` result). Throw/reject or return
+`false` to fail; other returned values pass. No assertion-module state persists
+between invocations. Workers are terminated on completion, cancellation or
+deadline, including infinite loops. Their stdout/stderr cannot corrupt the CLI
+JSON stream. There is no AI service or natural-language interpretation in
+execution.
 
 Each client gets one actual persistent POSIX `/bin/sh` process per case, via
 `docker exec -i`, without a TTY. Unexported variables, cwd, functions and shell
@@ -269,31 +274,44 @@ loss aborts the case. Random per-command binary delimiters preserve Unicode,
 missing trailing newlines, and marker-like output independently on both streams.
 
 Case bounds: `timeout` defaults to 30000 ms (1–3600000, per-run-step override);
-`maxOutput` defaults to 1048576 bytes combined stdout/stderr (1–16777216);
-`assertionTimeout` defaults to 2000 ms (1–30000, includes module import). There
-are at most 256 steps and 32 named assertions per step. Existing bounded Worker
-startup/readiness and copy limits still apply. Timeout, cancellation and closure
-kill the owned shell process group, including command descendants. On
-cancellation during startup, existing bounded startup finishes/rolls back before
-cleanup; no further scenario step starts.
+`retry` on a run step accepts `{timeout: 1..3600000, interval?: 50..60000}`
+(default `interval` 1000 ms) to repeat the command and assertions until all
+assertions pass or the deadline expires; `maxOutput` defaults to 1048576 bytes
+combined stdout/stderr (1–16777216); `assertionTimeout` defaults to 2000 ms
+(1–30000, includes module import). There are at most 256 steps and 32 named
+assertions per step. Existing bounded Worker startup/readiness and copy limits
+still apply. Timeout, cancellation and closure kill the owned shell process
+group, including command descendants. On cancellation during startup, existing
+bounded startup finishes/rolls back before cleanup; no further scenario step
+starts.
 
-For Request approval, an explicit `copy` step replaces `client`/`run`:
+For Request approval or fixture seeding, an explicit `copy` step replaces
+`client`/`run` using URI endpoints `{ from, to }`:
 
 ```yaml
+- id: seed-fixture
+  copy:
+    from: bundle:///fixtures/app
+    to: client://owner/home/lab/app
+  expected: The fixture directory is copied from the Test Case Bundle.
+  assert: [succeeds]
 - id: request-handoff
   copy:
-    fromClient: member
-    source: /home/lab/request.json
-    toClient: owner
-    destination: /home/lab/request.json
+    from: client://member/home/lab/request.json
+    to: client://owner/home/lab/request.json
   expected: The signed Request reaches the owner without shared environment.
   assert: [succeeds]
 ```
 
-Copy uses the existing bounded regular-file primitive. Its successful `actual`
-is `{exitCode:0,stdout:"",stderr:""}`; verify content in a subsequent run step.
-Topology remains only clients and network groups: configure identities, Swarms,
-approval and Pivot roles explicitly in shell commands, as the example does.
+`from` accepts either `bundle:///<relpath>` (a regular file or directory inside
+the Test Case Bundle, confined without symlinks escaping the bundle) or
+`client://<clientId>/home/lab/<path>`. `to` must be
+`client://<clientId>/home/lab/<path>` (`bundle:///` is read-only). Copy uses the
+existing bounded regular-file primitive (up to 8 MiB per file). Its successful
+`actual` is `{exitCode:0,stdout:"",stderr:""}`; verify content in a subsequent
+run step. Topology remains only clients and network groups: configure
+identities, Swarms, approval and Pivot roles explicitly in shell commands, as
+the example does.
 
 Reports retain each step's natural-language `expected`, actual command/client
 (or copy operands), exit/stdout/stderr, and independent named assertion

@@ -1,7 +1,16 @@
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 import { describe, expect, test } from "vitest";
-import { appSource, payload } from "../src/fixtures.mjs";
+
+const appSource = readFileSync(
+  new URL("../fixtures/app/resources/app.cjs", import.meta.url),
+  "utf8",
+);
+const payload = readFileSync(
+  new URL("../fixtures/content/input.json", import.meta.url),
+  "utf8",
+);
 
 describe("calculator's mocked runtime contract", { tags: ["mock"] }, () => {
   test("reads actual IPC entry bytes, calculates and submits the derived Bundle", async () => {

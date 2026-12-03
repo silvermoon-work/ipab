@@ -19,9 +19,11 @@
   "packageManager": "pnpm@11.28.12",
   "scripts": {
     "build": "turbo run build",
-    "check": "run-s format-check build typecheck lint test-ci lint-package",
-    "check-ci": "run-s format-check build typecheck lint test-ci lint-package",
-    "check-release": "run-s format-check build typecheck lint test-coverage lint-package test-package-smoke",
+    "check": "run-s check-prepare check-static lint test-ci",
+    "check-ci": "run-s check-prepare check-static lint test-ci",
+    "check-prepare": "run-p format-check build",
+    "check-release": "run-s check-prepare check-static lint test-coverage test-package-smoke",
+    "check-static": "run-p lint-package typecheck",
     "clean": "rimraf --glob \"{dist,coverage,.turbo}\" \"{apps,bundles,packages,silvermoon,test}/*/{dist,coverage,.turbo}\"",
     "format": "prettier --write .",
     "format-check": "prettier --check . --cache --cache-strategy content",
@@ -30,7 +32,7 @@
     "lint-package": "turbo run lint-package",
     "link-cli": "node scripts/link-cli.mjs",
     "test": "turbo run test --concurrency=1",
-    "test-ci": "turbo run test-ci --concurrency=1",
+    "test-ci": "turbo run test-ci --concurrency=2",
     "test-package-smoke": "package-smoke --verify scripts/package-smoke.mjs --allow-build esbuild",
     "test-coverage": "turbo run test-coverage --concurrency=1",
     "typecheck": "tsc --noEmit --project tsconfig.json && turbo run typecheck"

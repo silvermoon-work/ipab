@@ -2787,3 +2787,579 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     }
   });
 });
+
+describe(
+  "CLI option, status, pin-show, and approve branches",
+  { tags: ["mock"] },
+  () => {
+    let work: Awaited<ReturnType<typeof fixture>>;
+    beforeEach(async () => {
+      work = await fixture();
+      const storeConfig = join(work.root, "store.json");
+      await writeFile(storeConfig, JSON.stringify(work.store.configuration));
+      vi.stubEnv("TASK_CONTENT_CONFIG", storeConfig);
+    });
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await work.cleanup();
+    });
+
+    it("forwards search filter options, reports swarm use overrides, and formats pin show states", async () => {
+      const first =
+        "https://pointer.example/v1/1111111111111111/2222222222222222";
+      const second =
+        "https://pointer.example/v1/3333333333333333/4444444444444444";
+      const state = new State(work.stateDir);
+      state.registerSwarm(first, "alpha");
+      state.registerSwarm(second, "beta");
+      state.close();
+
+      const search = vi
+        .spyOn(swarmModule, "searchNames")
+        .mockResolvedValue({ matches: [], swarms: [] });
+      const res1 = await cli(work.stateDir, [
+        "--json",
+        "search",
+        "docs",
+        "--prefix",
+        "guides",
+        "--kind",
+        "bundle",
+        "--schema",
+        "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        "--limit",
+        "15",
+        "--offset",
+        "5",
+      ]);
+      expect(res1.code, res1.err).toBe(0);
+      expect(search.mock.lastCall?.[3]).toEqual({
+        prefix: "guides",
+        kind: "bundle",
+        schemaCid:
+          "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        limit: 15,
+        offset: 5,
+      });
+
+      const res2 = await cli(work.stateDir, [
+        "--json",
+        "search",
+        "docs",
+        "--limit",
+        "10",
+        "--offset",
+        "bad",
+      ]);
+      expect(res2.code, res2.err).toBe(0);
+      expect(search.mock.lastCall?.[3]?.limit).toBe(10);
+      expect(Number.isNaN(search.mock.lastCall?.[3]?.offset)).toBe(true);
+
+      // swarm use overridden by --swarm flag
+      const useFlag = await cli(work.stateDir, [
+        "--swarm",
+        "beta",
+        "swarm",
+        "use",
+        "alpha",
+      ]);
+      expect(useFlag.code, useFlag.err).toBe(0);
+      expect(useFlag.err).toContain("overridden by flag");
+
+      // swarm set updating existing alias requires --yes and logs change
+      const setUpdateBlocked = await cli(work.stateDir, [
+        "swarm",
+        "set",
+        "alpha",
+        second,
+      ]);
+      expect(setUpdateBlocked.code).toBe(1);
+      expect(setUpdateBlocked.err).toContain(`${first} -> ${second}`);
+
+      const setUpdate = await cli(work.stateDir, [
+        "swarm",
+        "set",
+        "alpha",
+        second,
+        "--yes",
+      ]);
+      expect(setUpdate.code, setUpdate.err).toBe(0);
+      expect(setUpdate.err).toContain(`${first} -> ${second}`);
+
+      // pin show: missing, archived, and content pin
+      const cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      const missingPin = await cli(work.stateDir, ["pin", "show", cid]);
+      expect(missingPin.code).toBe(1);
+      expect(missingPin.err).toContain("does not exist");
+
+      const st2 = new State(work.stateDir);
+      seedDisplayPin(st2, "legacy-pin", cid);
+      st2.close();
+      const archivedShow = await cli(work.stateDir, [
+        "--json",
+        "pin",
+        "show",
+        cid,
+      ]);
+      expect(archivedShow.code, archivedShow.err).toBe(0);
+      expect(JSON.parse(archivedShow.out)).toMatchObject({
+        pin: null,
+        archived: [{ cid }],
+      });
+    });
+
+    it("enforces swarm approve confirmation gates and formats swarm status diagnostics", async () => {
+      const url =
+        "https://pointer.example/v1/1111111111111111/2222222222222222";
+      const otherUrl =
+        "https://pointer.example/v1/3333333333333333/4444444444444444";
+      const state = new State(work.stateDir);
+      state.registerSwarm(url, "team");
+      state.close();
+
+      // stdin "-" without --yes fails with syntax error
+      const stdinNoYes = await cli(work.stateDir, ["swarm", "approve", "-"]);
+      expect(stdinNoYes.code).toBe(2);
+      expect(stdinNoYes.err).toContain("requires explicit --yes");
+
+      const fakeRequest = {
+        v: 2 as const,
+        configUrl: otherUrl,
+        member: "A".repeat(43),
+        peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+        role: "pivot" as const,
+        name: "Alice",
+        addresses: [],
+        timestamp: 1_750_000_000,
+        nonce: "n".repeat(24),
+        signature: "s".repeat(86),
+      };
+      vi.spyOn(swarmModule, "verifiedRequest").mockResolvedValue(
+        fakeRequest as unknown as Awaited<
+          ReturnType<typeof swarmModule.verifiedRequest>
+        >,
+      );
+      vi.spyOn(swarmModule, "membershipRequestSummary").mockResolvedValue(
+        "Request summary",
+      );
+
+      // Mismatched swarm URL
+      const wrongSwarm = await cli(work.stateDir, [
+        "swarm",
+        "approve",
+        "req.json",
+        "--yes",
+      ]);
+      expect(wrongSwarm.code).toBe(2);
+      expect(wrongSwarm.err).toContain("belongs to");
+
+      // Matching swarm URL, non-tty without --yes
+      vi.spyOn(swarmModule, "verifiedRequest").mockResolvedValue({
+        ...fakeRequest,
+        configUrl: url,
+      } as unknown as Awaited<ReturnType<typeof swarmModule.verifiedRequest>>);
+      const noConfirm = await cli(work.stateDir, [
+        "swarm",
+        "approve",
+        "req.json",
+      ]);
+      expect(noConfirm.code).toBe(1);
+      expect(noConfirm.err).toContain("explicit --yes or interactive");
+
+      // Interactive confirm returns false
+      const declined = await cli(
+        work.stateDir,
+        ["swarm", "approve", "req.json"],
+        { tty: true, confirm: () => Promise.resolve(false) },
+      );
+      expect(declined.code).toBe(1);
+
+      // Interactive confirm returns true
+      const approveSpy = vi
+        .spyOn(swarmModule, "approveMembership")
+        .mockResolvedValue(url);
+      const accepted = await cli(
+        work.stateDir,
+        ["--json", "swarm", "approve", "req.json", "--pivot"],
+        { tty: true, confirm: () => Promise.resolve(true) },
+      );
+      expect(accepted.code, accepted.err).toBe(0);
+      expect(approveSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ configUrl: url }),
+        { again: false, pivot: true },
+      );
+
+      // swarm status human formatting with lastWriter, daemon error, connection error, and pivot probe error
+      const headCid =
+        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      vi.spyOn(swarmModule, "inspectSwarmStatus").mockResolvedValue({
+        head: { root: headCid, cid: headCid },
+        config: {
+          owner: "A".repeat(43),
+          epoch: 3,
+          scopeId: "1111111111111111",
+          headId: "2222222222222222",
+          name: "Team Swarm",
+          description: "",
+        },
+        cache: {
+          source: "cache",
+          freshness: "fresh",
+          updatedAt: "2026-12-01T00:00:00Z",
+        },
+        lastWriter: {
+          name: null,
+          subject: "W".repeat(43),
+          peerId: null,
+          updatedAt: "2026-12-01T00:00:00Z",
+        },
+        state: { status: "missing", error: "not cached locally" },
+        networking: {
+          daemon: {
+            status: "running",
+            updatedAt: "2026-12-01T00:00:00Z",
+            verifiedAt: null,
+            error: "daemon warning",
+          },
+          connections: {
+            observedAt: null,
+            freshness: "stale",
+            error: "conn err",
+            peers: [],
+          },
+          pivots: [
+            {
+              peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+              localStatus: null,
+              probe: {
+                result: "failed",
+                freshness: "fresh",
+                at: null,
+                error: "dial timeout",
+              },
+              failures: null,
+              retryAt: null,
+              connection: { status: "disconnected" },
+            },
+          ],
+        },
+      } as unknown as Awaited<
+        ReturnType<typeof swarmModule.inspectSwarmStatus>
+      >);
+      const statusHuman = await cli(work.stateDir, ["swarm", "status"]);
+      expect(statusHuman.code, statusHuman.err).toBe(0);
+      expect(statusHuman.out).toContain("profile name unavailable");
+      expect(statusHuman.out).toContain("Observation error: daemon warning");
+      expect(statusHuman.out).toContain("Connection error: conn err");
+      expect(statusHuman.out).toContain("probe error: dial timeout");
+
+      // parse() flag conflicts & missing values
+      expect(() => parse(["--swarm"])).toThrow("--swarm needs a value");
+      expect(() => parse(["--swarm", "-x"])).toThrow("--swarm needs a value");
+      expect(() =>
+        parse(["build", ".", "--with-source", "--without-source"]),
+      ).toThrow();
+      expect(() =>
+        parse(["publish", "a", headCid, "--expect", headCid, "--snapshot"]),
+      ).toThrow();
+
+      // --json daemon is rejected cleanly
+      const jsonDaemon = await cli(work.stateDir, ["--json", "daemon"]);
+      expect(jsonDaemon.code).toBe(2);
+
+      // swarm list with unregistered --swarm URL and no saved default
+      const stReset = new State(work.stateDir);
+      stReset.resetConfig("swarm.default");
+      stReset.close();
+      const unregList = await cli(work.stateDir, [
+        "--swarm",
+        otherUrl,
+        "swarm",
+        "list",
+      ]);
+      expect(unregList.code, unregList.err).toBe(0);
+      expect(unregList.out).toContain(`Selected via --swarm: ${otherUrl}`);
+
+      // swarm remove when default is null
+      const rem = await cli(work.stateDir, [
+        "--json",
+        "swarm",
+        "remove",
+        "team",
+      ]);
+      expect(rem.code, rem.err).toBe(0);
+      expect(JSON.parse(rem.out)).toMatchObject({ savedCurrent: null });
+
+      // swarm status with loopback, pivot, pointerService, pointerApiKey configured
+      const stCfg = new State(work.stateDir);
+      stCfg.registerSwarm(url, "team");
+      stCfg.setConfig("swarm.listen", "loopback");
+      stCfg.setConfig("swarm.pivot", true);
+      stCfg.setConfig("pointers.service", "https://pointer.example");
+      stCfg.setConfig("pointers.apiKey", "A".repeat(43));
+      stCfg.close();
+      const statusConfigured = await cli(work.stateDir, ["swarm", "status"]);
+      expect(statusConfigured.code, statusConfigured.err).toBe(0);
+
+      // swarm members with local.error
+      vi.spyOn(swarmModule, "swarmMembers").mockResolvedValue({
+        cache: {
+          source: "cache",
+          freshness: "fresh",
+          updatedAt: "2026-12-01T00:00:00Z",
+        },
+        local: { status: "unavailable", error: "daemon not running" },
+        members: [],
+      } as unknown as Awaited<ReturnType<typeof swarmModule.swarmMembers>>);
+      const membersRes = await cli(work.stateDir, ["swarm", "members"]);
+      expect(membersRes.code, membersRes.err).toBe(0);
+      expect(membersRes.out + membersRes.err).toContain("daemon not running");
+
+      // swarm approve ordinary request interactive confirm (false)
+      vi.spyOn(swarmModule, "verifiedRequest").mockResolvedValue({
+        ...fakeRequest,
+        configUrl: url,
+        role: "ordinary",
+      } as unknown as Awaited<ReturnType<typeof swarmModule.verifiedRequest>>);
+      const ordDeclined = await cli(
+        work.stateDir,
+        ["swarm", "approve", "req.json"],
+        { tty: true, confirm: () => Promise.resolve(false) },
+      );
+      expect(ordDeclined.code).toBe(1);
+
+      // swarm create with --service and --resume (human output)
+      vi.spyOn(swarmModule, "createSwarm").mockResolvedValue(url);
+      const created = await cli(work.stateDir, [
+        "swarm",
+        "create",
+        "--service",
+        "https://pointer.example",
+        "--resume",
+        "op-123",
+      ]);
+      expect(created.code, created.err).toBe(0);
+      expect(created.err).toContain("Registered swarm");
+
+      // swarm request with --pivot
+      vi.spyOn(swarmModule, "requestMembership").mockResolvedValue({
+        ownerFingerprint: "fp-1",
+        file: null,
+        request: fakeRequest,
+      } as unknown as Awaited<
+        ReturnType<typeof swarmModule.requestMembership>
+      >);
+      const reqRes = await cli(work.stateDir, [
+        "--json",
+        "swarm",
+        "request",
+        url,
+        "--pivot",
+      ]);
+      expect(reqRes.code, reqRes.err).toBe(0);
+
+      // swarm status with lastWriter.name, numeric failures, and connected peers
+      vi.spyOn(swarmModule, "inspectSwarmStatus").mockResolvedValue({
+        head: { root: headCid, cid: headCid },
+        config: {
+          owner: "A".repeat(43),
+          epoch: 3,
+          scopeId: "1111111111111111",
+          headId: "2222222222222222",
+          name: "Team Swarm",
+          description: "Desc",
+        },
+        cache: {
+          source: "cache",
+          freshness: "fresh",
+          updatedAt: "2026-12-01T00:00:00Z",
+        },
+        lastWriter: {
+          name: "Alice",
+          subject: "W".repeat(43),
+          peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+          updatedAt: "2026-12-01T00:00:00Z",
+        },
+        state: { status: "ready", error: "" },
+        networking: {
+          daemon: {
+            status: "running",
+            updatedAt: "2026-12-01T00:00:00Z",
+            verifiedAt: "2026-12-01T00:00:00Z",
+            error: null,
+          },
+          connections: {
+            observedAt: "2026-12-01T00:00:00Z",
+            freshness: "fresh",
+            error: null,
+            peers: [
+              {
+                peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+                transport: "direct",
+                address: "/ip4/10.0.0.1/tcp/4001",
+              },
+            ],
+          },
+          pivots: [
+            {
+              peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
+              localStatus: "selected",
+              probe: {
+                result: "ok",
+                freshness: "fresh",
+                at: "2026-12-01T00:00:00Z",
+                error: null,
+              },
+              failures: 2,
+              retryAt: "2026-12-01T00:01:00Z",
+              connection: { status: "direct" },
+            },
+          ],
+        },
+      } as unknown as Awaited<
+        ReturnType<typeof swarmModule.inspectSwarmStatus>
+      >);
+      const statusRich = await cli(work.stateDir, ["swarm", "status"]);
+      expect(statusRich.code, statusRich.err).toBe(0);
+      expect(statusRich.out).toContain("Alice");
+      expect(statusRich.out).toContain("/ip4/10.0.0.1/tcp/4001");
+
+      // pin list human output with a pending following shared Name pin with error and null cid
+      const stPin = new State(work.stateDir);
+      stPin.saveContentPin({
+        reference: `ipab://${url}/docs/guide`,
+        owner: `ipab:${stPin.identity}:pin:test-1`,
+        cid: null,
+        targetCid: null,
+        swarm: url,
+        name: "docs/guide",
+        status: "pending",
+        freshness: "stale",
+        error: "fetch failed",
+      });
+      stPin.close();
+      const pinListHuman = await cli(work.stateDir, ["pin", "list"]);
+      expect(pinListHuman.code, pinListHuman.err).toBe(0);
+      expect(pinListHuman.out).toContain("(none)");
+      expect(pinListHuman.out).toContain("fetch failed");
+      expect(pinListHuman.out).toContain("following shared Name");
+
+      // Additional cli.ts & state.ts guards
+      expect(
+        (await cli(work.stateDir, ["swarm", "remove-member", "A".repeat(43)]))
+          .code,
+      ).not.toBe(0);
+      expect((await cli(work.stateDir, ["swarm", "resume"])).code).not.toBe(0);
+      expect(
+        (await cli(work.stateDir, ["swarm", "request-export"])).code,
+      ).not.toBe(0);
+
+      const stErr = new State(work.stateDir);
+      try {
+        expect(() => stErr.registerSwarm(LOCAL_SWARM_URL, "bad")).toThrow();
+        expect(() => stErr.registerSwarm(otherUrl, "local")).toThrow();
+        expect(() => stErr.setSwarm("team", otherUrl, otherUrl)).toThrow();
+        stErr.setConfig("history.enabled", false);
+      } finally {
+        stErr.close();
+      }
+      const logDisabled = await cli(work.stateDir, ["exec", "--log", headCid]);
+      expect(logDisabled.code).not.toBe(0);
+
+      // history list with MAX_SAFE_INTEGER limit, history remove with positional id, templates list/show formatting
+      const maxLim = await cli(work.stateDir, [
+        "--json",
+        "history",
+        "list",
+        "--limit",
+        String(Number.MAX_SAFE_INTEGER),
+      ]);
+      expect(maxLim.code, maxLim.err).toBe(0);
+
+      const remById = await cli(work.stateDir, [
+        "--json",
+        "history",
+        "remove",
+        "nonexistent-run",
+        "--yes",
+      ]);
+      expect(remById.code).not.toBe(0);
+
+      vi.spyOn(swarmModule, "swarmTemplates").mockResolvedValue([
+        {
+          swarm: otherUrl,
+          templatePath: "ipab/templates",
+          selector: "empty-desc",
+          name: "ipab/templates/empty-desc",
+          targetCid: headCid,
+          templateCid: headCid,
+          metaCid: headCid,
+          title: "Empty",
+          description: "",
+          parameters: {},
+          definition: { parameters: {} },
+          files: [],
+        },
+      ] as unknown as Awaited<ReturnType<typeof swarmModule.swarmTemplates>>);
+      const tplList = await cli(work.stateDir, [
+        "--swarm",
+        otherUrl,
+        "templates",
+        "list",
+      ]);
+      expect(tplList.code, tplList.err).toBe(0);
+      expect(tplList.out).toContain("(no local alias)");
+      vi.spyOn(templatePresentation, "templateOutputTree").mockResolvedValue({
+        entries: [],
+        truncated: undefined,
+      });
+      const tplShow = await cli(work.stateDir, [
+        "--swarm",
+        otherUrl,
+        "templates",
+        "show",
+        "empty-desc",
+      ]);
+      expect(tplShow.code, tplShow.err).toBe(0);
+      expect(tplShow.out).toContain("(No description.)");
+      expect(tplShow.out).toContain("(no output files)");
+
+      // swarm set when default is null
+      const stNullDef = new State(work.stateDir);
+      stNullDef.resetConfig("swarm.default");
+      stNullDef.close();
+      const setNullDef = await cli(work.stateDir, [
+        "--json",
+        "swarm",
+        "set",
+        "brandnew",
+        otherUrl,
+      ]);
+      expect(setNullDef.code, setNullDef.err).toBe(0);
+
+      // register set with named app reference (ipab://...)
+      vi.spyOn(swarmModule, "resolveReference").mockResolvedValue({
+        cid: headCid,
+        targetCid: headCid,
+      });
+      vi.spyOn(swarmModule, "setSwarmAssociation").mockResolvedValue({
+        schemaCid:
+          "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        appCid: headCid,
+        argv: ["%"],
+      });
+      const regNamed = await cli(work.stateDir, [
+        "--json",
+        "register",
+        "set",
+        "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        "ipab://team/apps/reader",
+        "--swarm",
+        url,
+      ]);
+      expect(regNamed.code, regNamed.err).toBe(0);
+    });
+  },
+);

@@ -1,136 +1,136 @@
 import { describe, expect, test } from "vitest";
+import type { AssertionContext, CommandResult } from "@ipab/testlab";
+
+const designCid = "bafybeihw2pnqhqqkpz32gg5ce3xgitkmj462rc3uq5x6iezfzqh5qfefve";
+const designSchema =
+  "bafyreiabfzbswfpkkxsnpo2ejpivwxllzgf2bak6bdojysu6gqwrkxgrya";
+const templateCid =
+  "bafybeitemplatecid2345672345672345672345672345672345672345";
+const templateSchema =
+  "bafyreitemplateschema234567234567234567234567234567234567234";
+
+const headInitial =
+  "bafybeiaaaaa2345672345672345672345672345672345672345672345";
+const headPublished =
+  "bafybeibbbbb2345672345672345672345672345672345672345672345";
+const headUpdated =
+  "bafybeiccccc2345672345672345672345672345672345672345672345";
+const headPruned = "bafybeiddddd2345672345672345672345672345672345672345672345";
+
+const actual = (value: unknown, stderr = ""): CommandResult => ({
+  exitCode: 0,
+  stdout: JSON.stringify(value) + "\n",
+  stderr,
+});
+
+const lines = (values: unknown[], stderr = ""): CommandResult => ({
+  exitCode: 0,
+  stdout: values.map((v) => JSON.stringify(v)).join("\n") + "\n",
+  stderr,
+});
+
+const ctx = (steps: Record<string, CommandResult> = {}): AssertionContext => ({
+  step: {
+    id: "synthetic",
+    client: "member",
+    run: "true",
+    expected: "synthetic",
+    assert: ["succeeds"],
+  },
+  steps,
+});
+
+const match = (
+  name: string,
+  targetCid: string,
+  kind = "file",
+  title = "",
+  schemaCid = designSchema,
+) => ({
+  name,
+  targetCid,
+  reference: `ipab://https%3A%2F%2Fvariables.test/${name}`,
+  kind,
+  bundle: { title, schemaCid },
+});
+
+const searchResponse = (
+  matches: ReturnType<typeof match>[],
+  headCid: string,
+  offset = 0,
+  total = matches.length,
+  limit = 100,
+) => ({
+  matches,
+  swarms: [
+    {
+      headCid,
+      root: headCid,
+      indexedAt: "2026-12-02T00:00:00Z",
+      total,
+      offset,
+      limit,
+      hasMore: offset + matches.length < total,
+      nextOffset:
+        offset + matches.length < total ? offset + matches.length : null,
+    },
+  ],
+});
+
+const baseSteps = (): Record<string, CommandResult> => ({
+  "status-initial": actual({ root: headInitial }),
+  "build-design": actual({
+    kind: "content-bundle",
+    cid: designCid,
+    schemaCid: designSchema,
+  }),
+  "publish-design": actual({ cid: designCid, contentCid: designCid }),
+  "build-template": actual({
+    kind: "content-bundle",
+    cid: templateCid,
+    schemaCid: templateSchema,
+  }),
+  "status-published": actual({ root: headPublished }),
+  "update-design": actual({ cid: "bafyartifact", contentCid: "bafypayload" }),
+  "status-updated": actual({ root: headUpdated }),
+  "status-pruned": actual({ root: headPruned }),
+});
 
 describe("trusted search assertions", { tags: ["release-e2e"] }, () => {
-  test("requires exact initial CIDs, stale-descendant removal, retrieved payload and preserved sibling after pruning", async () => {
+  test("validates configuration, provisioning, signed Request, status and shutdown", async () => {
     const checks = await import("../src/assertions.mjs");
-    const actual = (value: unknown) => ({
-      exitCode: 0,
-      stdout: JSON.stringify(value),
-      stderr: "",
-    });
-    const match = (name: string, targetCid: string, title = "") => ({
-      name,
-      targetCid,
-      reference: `ipab://https%3A%2F%2Fvariables.test/${name}`,
-      kind: title ? "bundle" : "file",
-      bundle: { title },
-    });
-    const response = (matches: ReturnType<typeof match>[]) => ({
-      matches,
-      swarms: [
-        {
-          headCid: "bafynew",
-          root: "bafynew",
-          indexedAt: "2026-12-02T00:00:00Z",
-          total: matches.length,
-        },
-      ],
-    });
-    const rootCid =
-      "bafybeihw2pnqhqqkpz32gg5ce3xgitkmj462rc3uq5x6iezfzqh5qfefve";
     expect(() => {
-      checks.ready(actual({ initialSearch: response([]) }));
+      checks.pivotConfigured(
+        lines([
+          { key: "swarm.pivot", value: true },
+          { key: "swarm.syncInterval", value: 2 },
+        ]),
+      );
     }).not.toThrow();
-    const initial = {
-      published: { cid: rootCid, contentCid: rootCid },
-      removable: { name: "ipab/templates/prune/only" },
-      all: response([
-        match("docs/design", rootCid, "Design Overview"),
-        match(
-          "docs/design/entry.json",
-          "bafkreigykyfxmwghsk655vuyg6yflyxnkryixzqshn53jte7vxzgd2qjd4",
-        ),
-        match(
-          "docs/design/notes.txt",
-          "bafkreifkuryi5gkeewemuxzps7wtdkxicxmc4er7hih6ayi6fd7msxrgzi",
-        ),
-        match(
-          "docs/design/sub",
-          "bafybeiclveiad64m76e3eb2mhnalixnd732d5lnquo3hlklyhmgc35xham",
-        ),
-        match(
-          "docs/design/sub/spec",
-          "bafybeidwbu7ruulzmggqns2ect2skeqkbf4kvyk5wmwojtwkujj723fzte",
-          "Nested Specification",
-        ),
-        match(
-          "docs/design/sub/spec/entry.json",
-          "bafkreigtgncownykvuzgiga6357klzeqz5inmw522szwcwknieaaljkuoa",
-        ),
-      ]),
-      pruning: response([
-        match("ipab/templates/prune", "bafyabc"),
-        match("ipab/templates/prune/only", "bafyabc"),
-        match("ipab/templates/prune/only/entry.json", "bafyabc"),
-      ]),
-    };
     expect(() => {
-      checks.initial(actual(initial));
+      checks.memberConfigured(
+        lines([
+          { key: "swarm.pivot", value: false },
+          { key: "swarm.syncInterval", value: 86400 },
+        ]),
+      );
     }).not.toThrow();
-    const note = initial.all.matches[2];
-    if (!note) throw new Error("Missing file");
-    note.targetCid = "bafywrong";
     expect(() => {
-      checks.initial(actual(initial));
+      checks.pivotConfigured(lines([{ key: "swarm.pivot", value: true }]));
     }).toThrow();
-    const changed = {
-      before: "bafyold",
-      head: "bafynew",
-      published: { cid: "bafyartifact", contentCid: "bafypayload" },
-      got: { cid: "bafypayload", targetCid: "bafyartifact" },
-      all: response([
-        match("docs/design", "bafyartifact"),
-        match("docs/design/entry.json", "bafyentry"),
-      ]),
-      stale: response([]),
-      content: "updated search content\n",
-    };
-    expect(() => {
-      checks.updated(actual(changed));
-    }).not.toThrow();
-    changed.content = "old content";
-    expect(() => {
-      checks.updated(actual(changed));
-    }).toThrow();
-    const pruned = {
-      before: "bafyold",
-      head: "bafynew",
-      gone: response([]),
-      retained: changed.all,
-    };
-    expect(() => {
-      checks.pruned(actual(pruned));
-    }).not.toThrow();
-    pruned.gone = response([match("ipab/templates/prune", "bafyabc")]);
-    expect(() => {
-      checks.pruned(actual(pruned));
-    }).toThrow();
-  });
-
-  test("checks provisioning, signed Request shape and shutdown evidence", async () => {
-    const checks = await import("../src/assertions.mjs");
-    const actual = (value: unknown) => ({
-      exitCode: 0,
-      stderr: "",
-      stdout: JSON.stringify(value),
-    });
     expect(() => {
       checks.created(
         actual({ configUrl: "https://variables.test:8787/v1/scope/config" }),
       );
     }).not.toThrow();
     expect(() => {
-      checks.created({
-        ...actual({ configUrl: "https://variables.test:8787/v1/scope/config" }),
-        stderr: '[pivot-search] ["swarm","create"]\n',
-      });
+      checks.registered(
+        actual({
+          alias: "work",
+          configUrl: "https://variables.test:8787/v1/scope/config",
+        }),
+      );
     }).not.toThrow();
-    expect(() => {
-      checks.created({
-        ...actual({ configUrl: "https://variables.test:8787/v1/scope/config" }),
-        stderr: "unexpected CLI diagnostic",
-      });
-    }).toThrow();
     expect(() => {
       checks.requested(
         actual({
@@ -140,21 +140,160 @@ describe("trusted search assertions", { tags: ["release-e2e"] }, () => {
       );
     }).not.toThrow();
     expect(() => {
-      checks.approved(actual({ approved: true }));
-    }).not.toThrow();
-    expect(() => {
-      checks.disabled(actual({ disabled: true }));
-    }).not.toThrow();
-    expect(() => {
       checks.requested(actual({ member: "ordinary-member-identity" }));
     }).toThrow();
     expect(() => {
-      checks.disabled(actual({ disabled: false }));
+      checks.approved(
+        actual({ configUrl: "https://variables.test:8787/v1/scope/config" }),
+      );
+    }).not.toThrow();
+    expect(() => {
+      checks.swarmStatus(actual({ root: headInitial }));
+    }).not.toThrow();
+    expect(() => {
+      checks.headAdvancedFromInitial(
+        actual({ root: headPublished }),
+        ctx(baseSteps()),
+      );
+    }).not.toThrow();
+    expect(() => {
+      checks.headAdvancedFromInitial(
+        actual({ root: headInitial }),
+        ctx(baseSteps()),
+      );
+    }).toThrow();
+    expect(() => {
+      checks.headAdvancedFromPublished(
+        actual({ root: headUpdated }),
+        ctx(baseSteps()),
+      );
+    }).not.toThrow();
+    expect(() => {
+      checks.headAdvancedFromUpdated(
+        actual({ root: headPruned }),
+        ctx(baseSteps()),
+      );
+    }).not.toThrow();
+    expect(() => {
+      checks.disabled(actual({ key: "swarm.pivot", value: false }));
+    }).not.toThrow();
+    expect(() => {
+      checks.disabled(actual({ key: "swarm.pivot", value: true }));
     }).toThrow();
   });
 
-  test("requires all three real pages, exact filters and matching indexed HEAD", async () => {
-    const { filtered } = await import("../src/assertions.mjs");
+  test("verifies built CARs, dynamic CIDs, titles and prunable template entries", async () => {
+    const checks = await import("../src/assertions.mjs");
+    const steps = baseSteps();
+
+    expect(() => {
+      checks.builtBundle(steps["build-design"]!);
+    }).not.toThrow();
+    expect(() => {
+      checks.builtBundle(
+        actual({
+          kind: "bundle-schema",
+          cid: designCid,
+          schemaCid: designSchema,
+        }),
+      );
+    }).toThrow();
+    expect(() => {
+      checks.emptyAtInitialHead(
+        actual(searchResponse([], headInitial)),
+        ctx(steps),
+      );
+    }).not.toThrow();
+    expect(() => {
+      checks.emptyAtInitialHead(
+        actual(searchResponse([], headPublished)),
+        ctx(steps),
+      );
+    }).toThrow();
+    expect(() => {
+      checks.publishedDesign(
+        actual({ cid: designCid, contentCid: designCid }),
+        ctx(steps),
+      );
+    }).not.toThrow();
+    expect(() => {
+      checks.publishedDesign(
+        actual({ cid: "bafywrong", contentCid: designCid }),
+        ctx(steps),
+      );
+    }).toThrow();
+    expect(() => {
+      checks.templateSet(
+        actual({
+          name: "ipab/templates/prune/only",
+          targetCid: "bafytarget",
+          templateCid,
+          typeCid: templateSchema,
+        }),
+        ctx(steps),
+      );
+    }).not.toThrow();
+    expect(() => {
+      checks.templateSet(
+        actual({
+          name: "ipab/templates/prune/only",
+          targetCid: "bafytarget",
+          templateCid: "bafywrong",
+          typeCid: templateSchema,
+        }),
+        ctx(steps),
+      );
+    }).toThrow();
+
+    const designMatches = [
+      match("docs/design", designCid, "bundle", "Design Overview"),
+      match("docs/design/entry.json", "bafkreientry"),
+      match("docs/design/notes.txt", "bafkreinotes"),
+      match("docs/design/sub", "bafybeisubdir", "dir"),
+      match(
+        "docs/design/sub/spec",
+        "bafybeinested",
+        "bundle",
+        "Nested Specification",
+      ),
+      match("docs/design/sub/spec/entry.json", "bafkreinestedentry"),
+    ];
+    expect(() => {
+      checks.initialDesign(
+        actual(searchResponse(designMatches, headPublished)),
+        ctx(steps),
+      );
+    }).not.toThrow();
+
+    const wrongRoot = structuredClone(designMatches);
+    wrongRoot[0]!.targetCid = "bafywrong";
+    expect(() => {
+      checks.initialDesign(
+        actual(searchResponse(wrongRoot, headPublished)),
+        ctx(steps),
+      );
+    }).toThrow();
+
+    expect(() => {
+      checks.initialPrune(
+        actual(
+          searchResponse(
+            [
+              match("ipab/templates/prune", "bafyabc", "dir"),
+              match("ipab/templates/prune/only", "bafyabc", "bundle"),
+              match("ipab/templates/prune/only/entry.json", "bafyabc", "file"),
+            ],
+            headPublished,
+          ),
+        ),
+        ctx(steps),
+      );
+    }).not.toThrow();
+  });
+
+  test("validates three explicit pagination steps and bundle/dir/file/empty filters", async () => {
+    const checks = await import("../src/assertions.mjs");
+    const steps = baseSteps();
     const names = [
       "docs/design",
       "docs/design/entry.json",
@@ -163,127 +302,178 @@ describe("trusted search assertions", { tags: ["release-e2e"] }, () => {
       "docs/design/sub/spec",
       "docs/design/sub/spec/entry.json",
     ];
-    const schemaCid =
-      "bafyreiabfzbswfpkkxsnpo2ejpivwxllzgf2bak6bdojysu6gqwrkxgrya";
-    const match = (name: string, kind = "file") => ({
-      name,
-      kind,
-      targetCid: "bafyabc",
-      reference: `ipab://https%3A%2F%2Fvariables.test/${name}`,
-      bundle: { title: "Test", schemaCid },
-    });
-    const response = (
-      matches: ReturnType<typeof match>[],
-      offset = 0,
-      total = matches.length,
-      limit = 100,
-    ) => ({
-      matches,
-      swarms: [
-        {
-          headCid: "bafyhead",
-          root: "bafyhead",
-          indexedAt: "2026-12-02T00:00:00Z",
-          total,
-          offset,
-          limit,
-          hasMore: offset + matches.length < total,
-          nextOffset:
-            offset + matches.length < total ? offset + matches.length : null,
-        },
-      ],
-    });
-    const value = {
-      pages: [0, 2, 4].map((offset) =>
-        response(
-          names.slice(offset, offset + 2).map((name) => match(name)),
+    const [p1, p2, p3] = [0, 2, 4].map((offset) =>
+      actual(
+        searchResponse(
+          names.slice(offset, offset + 2).map((name) => match(name, "bafyabc")),
+          headPublished,
           offset,
           6,
           2,
         ),
       ),
-      bundles: response([
-        match("docs/design", "bundle"),
-        match("docs/design/sub/spec", "bundle"),
-      ]),
-      dirs: response([match("docs/design/sub", "dir")]),
-      files: response([match("docs/design/sub/spec/entry.json")]),
-      empty: response([]),
-      wrongSchema: response([]),
-    };
-    const actual = () => ({
-      exitCode: 0,
-      stderr: "",
-      stdout: JSON.stringify(value),
-    });
+    );
     expect(() => {
-      filtered(actual());
+      checks.page1(p1!, ctx(steps));
+      checks.page2(p2!, ctx(steps));
+      checks.page3(
+        p3!,
+        ctx({ ...steps, "search-page-1": p1!, "search-page-2": p2! }),
+      );
     }).not.toThrow();
-    const page = value.pages.at(-1);
-    if (!page) throw new Error("Missing terminal page");
-    page.matches[0] = match("docs/design");
+
+    const duplicate = actual(
+      searchResponse(
+        [
+          match("docs/design", "bafyabc"),
+          match("docs/design/sub/spec/entry.json", "bafyabc"),
+        ],
+        headPublished,
+        4,
+        6,
+        2,
+      ),
+    );
     expect(() => {
-      filtered(actual());
+      checks.page3(
+        duplicate,
+        ctx({ ...steps, "search-page-1": p1!, "search-page-2": p2! }),
+      );
     }).toThrow();
-    page.matches[0] = match("docs/design/sub/spec");
-    const bundle = value.bundles.matches[0];
-    if (!bundle) throw new Error("Missing Bundle match");
-    bundle.bundle.schemaCid = "bafyincorrect";
+
+    const bundleMatches = [
+      match("docs/design", "bafyabc", "bundle", "Design Overview"),
+      match("docs/design/sub/spec", "bafyabc", "bundle", "Nested"),
+    ];
     expect(() => {
-      filtered(actual());
+      checks.filteredBundles(
+        actual(searchResponse(bundleMatches, headPublished)),
+        ctx(steps),
+      );
+    }).not.toThrow();
+    const badBundle = structuredClone(bundleMatches);
+    badBundle[0]!.bundle.schemaCid = "bafyincorrect";
+    expect(() => {
+      checks.filteredBundles(
+        actual(searchResponse(badBundle, headPublished)),
+        ctx(steps),
+      );
     }).toThrow();
+
+    expect(() => {
+      checks.filteredDirs(
+        actual(
+          searchResponse(
+            [match("docs/design/sub", "bafyabc", "dir")],
+            headPublished,
+          ),
+        ),
+        ctx(steps),
+      );
+      checks.filteredFiles(
+        actual(
+          searchResponse(
+            [match("docs/design/sub/spec/entry.json", "bafyabc", "file")],
+            headPublished,
+          ),
+        ),
+        ctx(steps),
+      );
+      checks.emptySearch(actual(searchResponse([], headPublished)), ctx(steps));
+    }).not.toThrow();
   });
 
-  test("rejects successful local fallback and unrelated failures", async () => {
-    const { unavailable, succeeds } = await import("../src/assertions.mjs");
-    const actual = {
-      exitCode: 0,
-      stderr: "",
-      stdout: JSON.stringify({
+  test("validates update, get payload, template removal, pruning and retained sibling", async () => {
+    const checks = await import("../src/assertions.mjs");
+    const steps = baseSteps();
+
+    expect(() => {
+      checks.updatedPublish(
+        actual({ cid: "bafyartifact", contentCid: "bafypayload" }),
+        ctx(steps),
+      );
+    }).not.toThrow();
+    expect(() => {
+      checks.updatedPublish(
+        actual({ cid: designCid, contentCid: "bafypayload" }),
+        ctx(steps),
+      );
+    }).toThrow();
+
+    const updatedMatches = [
+      match("docs/design", "bafyartifact", "bundle"),
+      match("docs/design/entry.json", "bafyentry", "file"),
+    ];
+    expect(() => {
+      checks.updatedSearch(
+        actual(searchResponse(updatedMatches, headUpdated)),
+        ctx(steps),
+      );
+      checks.emptyAtUpdatedHead(
+        actual(searchResponse([], headUpdated)),
+        ctx(steps),
+      );
+      checks.updatedGet(
+        actual({ cid: "bafypayload", targetCid: "bafyartifact" }),
+        ctx(steps),
+      );
+      checks.updatedContent({
+        exitCode: 0,
+        stdout: "updated search content\n",
+        stderr: "",
+      });
+    }).not.toThrow();
+    expect(() => {
+      checks.updatedContent({
+        exitCode: 0,
+        stdout: "old content\n",
+        stderr: "",
+      });
+    }).toThrow();
+
+    expect(() => {
+      checks.templateRemoved(
+        actual({ removed: { name: "ipab/templates/prune/only" } }),
+      );
+      checks.emptyAtPrunedHead(
+        actual(searchResponse([], headPruned)),
+        ctx(steps),
+      );
+      checks.retainedDesign(
+        actual(searchResponse(updatedMatches, headPruned)),
+        ctx(steps),
+      );
+    }).not.toThrow();
+  });
+
+  test("rejects successful local fallback, missing prior steps and unrelated failures", async () => {
+    const checks = await import("../src/assertions.mjs");
+    expect(() => {
+      checks.unavailable({
         exitCode: 1,
         stdout: "",
         stderr: "No Pivot search service is available for Swarm",
-      }),
-    };
-    expect(() => {
-      unavailable(actual);
+      });
     }).not.toThrow();
     expect(() => {
-      unavailable({
-        ...actual,
-        stdout: JSON.stringify({
-          exitCode: 0,
-          stdout: '{"matches":[]}',
-          stderr: "",
-        }),
+      checks.unavailable({
+        exitCode: 0,
+        stdout: '{"matches":[]}',
+        stderr: "",
       });
     }).toThrow();
     expect(() => {
-      unavailable({
-        ...actual,
-        stdout: JSON.stringify({
-          exitCode: 1,
-          stdout: "",
-          stderr: "network failure",
-        }),
+      checks.unavailable({
+        exitCode: 1,
+        stdout: "",
+        stderr: "network failure",
       });
     }).toThrow();
     expect(() => {
-      succeeds({ ...actual, exitCode: 1 });
-    }).toThrow();
-  });
-
-  test("rejects stale indexed HEAD and incomplete pagination", async () => {
-    const { filtered, pruned, updated } = await import("../src/assertions.mjs");
-    const actual = { exitCode: 0, stdout: '{"pages":[]}', stderr: "" };
-    expect(() => {
-      filtered(actual);
+      checks.succeeds({ exitCode: 1, stdout: "", stderr: "boom" });
     }).toThrow();
     expect(() => {
-      pruned({ ...actual, stdout: '{"before":"same","head":"same"}' });
-    }).toThrow();
-    expect(() => {
-      updated({ ...actual, stdout: '{"before":"bafyabc","head":"bafyabc"}' });
-    }).toThrow();
+      checks.emptySearch(actual(searchResponse([], headPublished)), ctx());
+    }).toThrow(/Missing prior step/);
   });
 });

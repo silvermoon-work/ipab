@@ -1,6 +1,7 @@
 import { test, expect } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { secureNew } from "../src/identity.js";
@@ -21,9 +22,8 @@ test(
     timeout: 300_000,
   },
   async () => {
-    const base = resolve(".test-work");
-    await mkdir(base, { recursive: true });
-    const root = await mkdtemp(join(base, "pivot-"));
+    const base = await realpath(tmpdir());
+    const root = await mkdtemp(join(base, "ipab-pivot-"));
     await secureNew(root, true);
     const scopes = [1, 2, 3].map((n) => n.toString().repeat(64));
     const key = randomBytes(32).toString("hex");
@@ -260,7 +260,7 @@ test(
         recursive: true,
         force: true,
         maxRetries: 5,
-        retryDelay: 100,
+        retryDelay: 200,
       });
     }
   },

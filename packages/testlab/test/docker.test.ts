@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { Testlab, waitFor, type CommandResult } from "../src/index.js";
@@ -28,8 +29,9 @@ describe(
       { timeout: 240_000 },
       async () => {
         // Missing Docker/image is a failure, never an implicit download or skip.
-        await mkdir(".test-work", { recursive: true });
-        const dir = await mkdtemp(resolve(".test-work", "docker-"));
+        const dir = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-testlab-docker-"),
+        );
         const lab = await Testlab.up(
           {
             clients: ["a", "b", "c", "service-only"],
@@ -319,6 +321,7 @@ describe(
               diagnostics[client] = String(failure);
             }
           }
+          await mkdir(resolve(".test-work"), { recursive: true });
           await writeFile(
             resolve(".test-work", `failure-${lab.state.runId}.json`),
             JSON.stringify(diagnostics, null, 2),
@@ -328,7 +331,12 @@ describe(
           try {
             await lab.down();
           } finally {
-            await rm(dir, { recursive: true, force: true });
+            await rm(dir, {
+              recursive: true,
+              force: true,
+              maxRetries: 5,
+              retryDelay: 200,
+            });
           }
         }
       },

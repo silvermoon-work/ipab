@@ -1,6 +1,22 @@
 import { createElement, useState } from "react";
 import type { BundleViewer } from "@ipab/bundle-viewer/browser";
+import { parseCopyUri, type CopyEndpoint } from "@ipab/testlab/case";
 import type { CaseViewData } from "./model.js";
+
+function copyEndpointLabel(endpoint: CopyEndpoint): string {
+  return endpoint.kind === "bundle" ? "bundle" : endpoint.client;
+}
+
+function copyStepMatchesClient(
+  from: CopyEndpoint,
+  to: CopyEndpoint,
+  client: string,
+): boolean {
+  return (
+    (from.kind === "client" && from.client === client) ||
+    (to.kind === "client" && to.client === client)
+  );
+}
 
 export function CaseViewer({ testcase, assertionSource }: CaseViewData) {
   const [selectedClient, setClient] = useState("");
@@ -11,13 +27,15 @@ export function CaseViewer({ testcase, assertionSource }: CaseViewData) {
   const networks = Object.entries(testcase.topology.networks);
   const steps = testcase.steps
     .map((step, index) => ({ step, index }))
-    .filter(({ step }) =>
-      !activeClient
-        ? true
-        : "run" in step
-          ? step.client === activeClient
-          : [step.copy.fromClient, step.copy.toClient].includes(activeClient),
-    );
+    .filter(({ step }) => {
+      if (!activeClient) return true;
+      if ("run" in step) return step.client === activeClient;
+      return copyStepMatchesClient(
+        parseCopyUri(step.copy.from),
+        parseCopyUri(step.copy.to),
+        activeClient,
+      );
+    });
   return (
     <main className="case-view">
       <header className="case-header">
@@ -119,7 +137,7 @@ export function CaseViewer({ testcase, assertionSource }: CaseViewData) {
                   <span className="client-tag">
                     {"run" in step
                       ? step.client
-                      : `${step.copy.fromClient} → ${step.copy.toClient}`}
+                      : `${copyEndpointLabel(parseCopyUri(step.copy.from))} → ${copyEndpointLabel(parseCopyUri(step.copy.to))}`}
                   </span>
                 </header>
                 <div className="step-body">
@@ -129,7 +147,7 @@ export function CaseViewer({ testcase, assertionSource }: CaseViewData) {
                       <code>
                         {"run" in step
                           ? step.run
-                          : `${step.copy.fromClient}:${step.copy.source}\n→ ${step.copy.toClient}:${step.copy.destination}`}
+                          : `${step.copy.from}\n→ ${step.copy.to}`}
                       </code>
                     </pre>
                     {"run" in step && (

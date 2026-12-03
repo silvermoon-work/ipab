@@ -36,10 +36,8 @@ steps:
     assert: [independent]
   - id: handoff
     copy:
-      fromClient: a
-      source: /home/lab/request.txt
-      toClient: b
-      destination: /home/lab/request.txt
+      from: client://a/home/lab/request.txt
+      to: client://b/home/lab/request.txt
     expected: A file can be explicitly handed off, as with a signed Request.
     assert: [succeeds]
   - id: received

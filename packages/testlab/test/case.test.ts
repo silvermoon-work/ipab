@@ -9,7 +9,7 @@ import {
 import { join, resolve } from "node:path";
 import { stringify } from "yaml";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { loadCase, type TestCase } from "../src/case.js";
+import { loadCase, parseCopyUri, type TestCase } from "../src/case.js";
 import { testcaseType } from "../src/case-schema.js";
 import { Testlab, type LabState } from "../src/lab.js";
 import { runCase } from "../src/run-case.js";
@@ -64,6 +64,17 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
     expect((await loadCase("examples/shell-case")).testcase.steps).toHaveLength(
       6,
     );
+    const withRetry = value();
+    withRetry.steps = [
+      { ...withRetry.steps[0]!, retry: { timeout: 5000 } },
+      {
+        ...withRetry.steps[0]!,
+        id: "second",
+        retry: { timeout: 10_000, interval: 250 },
+      },
+    ];
+    await bundle(withRetry);
+    expect((await loadCase(dir)).testcase).toEqual(withRetry);
   });
   test.each([
     ["unknown field", (v: TestCase) => ({ ...v, surprise: true })],
@@ -121,10 +132,25 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
             expected: "intent",
             assert: ["matches"],
             copy: {
-              fromClient: "a",
-              toClient: "c",
-              source: "/home/lab/a",
-              destination: "/home/lab/b",
+              from: "client://a/home/lab/a",
+              to: "client://c/home/lab/b",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "undeclared copy source client",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            copy: {
+              from: "client://missing/home/lab/a",
+              to: "client://b/home/lab/b",
             },
           },
         ],
@@ -140,10 +166,98 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
             expected: "intent",
             assert: ["matches"],
             copy: {
-              fromClient: "a",
-              toClient: "b",
-              source: "/home/lab/../a",
-              destination: "/home/lab/b",
+              from: "client://a/home/lab/../a",
+              to: "client://b/home/lab/b",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "bundle copy destination",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            copy: {
+              from: "client://a/home/lab/a",
+              to: "bundle:///out.txt",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "bundle copy traversal",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            copy: {
+              from: "bundle:///../outside.txt",
+              to: "client://b/home/lab/b",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "bundle copy unsupported scheme",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            copy: {
+              from: "http://example.com/a",
+              to: "client://b/home/lab/b",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "retry missing timeout",
+      (v: TestCase) => ({
+        ...v,
+        steps: [{ ...v.steps[0], retry: { interval: 200 } }],
+      }),
+    ],
+    [
+      "retry negative interval",
+      (v: TestCase) => ({
+        ...v,
+        steps: [{ ...v.steps[0], retry: { timeout: 1000, interval: -1 } }],
+      }),
+    ],
+    [
+      "retry unknown field",
+      (v: TestCase) => ({
+        ...v,
+        steps: [{ ...v.steps[0], retry: { timeout: 1000, extra: true } }],
+      }),
+    ],
+    [
+      "retry on copy step",
+      (v: TestCase) => ({
+        ...v,
+        steps: [
+          {
+            id: "copy",
+            expected: "intent",
+            assert: ["matches"],
+            retry: { timeout: 1000 },
+            copy: {
+              from: "client://a/home/lab/a",
+              to: "client://b/home/lab/b",
             },
           },
         ],
@@ -185,6 +299,93 @@ describe("strict local Content Bundle loading", { tags: ["unit"] }, () => {
     );
     await expect(loadCase(dir)).rejects.toThrow("escapes");
   });
+  test("parses copy URIs and validates bundle copy sources at load time", async () => {
+    expect(parseCopyUri("bundle:///fixtures/app")).toEqual({
+      kind: "bundle",
+      path: "fixtures/app",
+    });
+    expect(parseCopyUri("client://owner/home/lab/app")).toEqual({
+      kind: "client",
+      client: "owner",
+      path: "/home/lab/app",
+    });
+    for (const invalid of [
+      "bundle:///",
+      "bundle:////abs",
+      "bundle:///a\\b",
+      "bundle:///a:b",
+      "bundle:///a\0b",
+      "bundle:///a/../b",
+      "client://a",
+      "client://BAD/home/lab/a",
+      "client://a/etc/passwd",
+      "client://a/home/lab/",
+      "client://a/home/lab/../a",
+      "client://a/home/lab/a:b",
+      "file:///home/lab/a",
+    ])
+      expect(() => parseCopyUri(invalid)).toThrow();
+
+    await mkdir(join(dir, "fixtures", "app"), { recursive: true });
+    await writeFile(join(dir, "fixtures", "note.txt"), "hello");
+    await writeFile(join(dir, "fixtures", "app", "index.txt"), "world");
+    const v = value();
+    v.steps.push(
+      {
+        id: "seed-file",
+        copy: {
+          from: "bundle:///fixtures/note.txt",
+          to: "client://a/home/lab/note.txt",
+        },
+        expected: "Copy single bundle file",
+        assert: ["matches"],
+      },
+      {
+        id: "seed-dir",
+        copy: {
+          from: "bundle:///fixtures/app",
+          to: "client://b/home/lab/app",
+        },
+        expected: "Copy bundle directory",
+        assert: ["matches"],
+      },
+    );
+    await bundle(v);
+    expect((await loadCase(dir)).testcase).toEqual(v);
+
+    // Missing bundle source fails at load time.
+    const missing = value();
+    missing.steps.push({
+      id: "missing",
+      copy: {
+        from: "bundle:///fixtures/nope.txt",
+        to: "client://a/home/lab/nope.txt",
+      },
+      expected: "Missing source",
+      assert: ["matches"],
+    });
+    await bundle(missing);
+    await expect(loadCase(dir)).rejects.toThrow();
+
+    // Symlink/junction escaping bundle directory fails at load time.
+    await symlink(
+      resolve("examples/shell-case"),
+      join(dir, "fixtures", "escape"),
+      "junction",
+    );
+    const escaped = value();
+    escaped.steps.push({
+      id: "escaped",
+      copy: {
+        from: "bundle:///fixtures/escape",
+        to: "client://a/home/lab/escape",
+      },
+      expected: "Escaped source",
+      assert: ["matches"],
+    });
+    await bundle(escaped);
+    await expect(loadCase(dir)).rejects.toThrow("escapes");
+  });
 });
 
 describe("case execution orchestration", { tags: ["mock"] }, () => {
@@ -203,6 +404,7 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
     const session = { run, close } as unknown as ShellSession;
     const shell = vi.spyOn(lab, "shell").mockResolvedValue(session);
     const copy = vi.spyOn(lab, "copy").mockResolvedValue();
+    const copyFromHost = vi.spyOn(lab, "copyFromHost").mockResolvedValue();
     const down = vi.spyOn(lab, "down").mockResolvedValue();
     const up = vi
       .spyOn(Testlab, "up")
@@ -210,7 +412,7 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
         await options?.onCreate?.(state);
         return lab;
       });
-    return { lab, shell, run, close, copy, down, up };
+    return { lab, shell, run, close, copy, copyFromHost, down, up };
   }
   test("requires explicit trust before filesystem, import or allocation", async () => {
     const f = lab();
@@ -219,18 +421,27 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
     expect(assertionWorker).not.toHaveBeenCalled();
   });
   test("runs ordered steps, reuses sessions, transfers files and protects reports", async () => {
+    await mkdir(join(dir, "fixtures", "app"), { recursive: true });
+    await writeFile(join(dir, "fixtures", "app", "a.txt"), "data");
     const v = value();
     v.steps.push(
       { ...v.steps[0]!, id: "again" },
+      {
+        id: "seed",
+        expected: "seed fixture",
+        assert: ["matches"],
+        copy: {
+          from: "bundle:///fixtures/app",
+          to: "client://a/home/lab/app",
+        },
+      },
       {
         id: "copy",
         expected: "handoff",
         assert: ["matches"],
         copy: {
-          fromClient: "a",
-          source: "/home/lab/request",
-          toClient: "b",
-          destination: "/home/lab/request",
+          from: "client://a/home/lab/request",
+          to: "client://b/home/lab/request",
         },
       },
     );
@@ -252,6 +463,11 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
       }),
     );
     expect(f.shell).toHaveBeenCalledTimes(1);
+    expect(f.copyFromHost).toHaveBeenCalledWith(
+      expect.stringMatching(/fixtures[\\/]app$/),
+      "a",
+      "/home/lab/app",
+    );
     expect(f.copy).toHaveBeenCalledWith(
       "a",
       "/home/lab/request",
@@ -373,5 +589,166 @@ describe("case execution orchestration", { tags: ["mock"] }, () => {
       ["run", dir, "--state", "x"],
     ])
       expect(await runCli(argv, io)).toBe(1);
+  });
+  test("passes completed prior steps in assertion context", async () => {
+    const v = value();
+    v.steps.push(
+      {
+        id: "copy",
+        expected: "handoff",
+        assert: ["matches"],
+        copy: {
+          from: "client://a/home/lab/a",
+          to: "client://b/home/lab/b",
+        },
+      },
+      { ...v.steps[0]!, id: "second", client: "b", run: "echo two" },
+    );
+    await bundle(v);
+    const f = lab();
+    f.run
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "one", stderr: "" })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "two", stderr: "" });
+    const seen: Record<string, unknown>[] = [];
+    vi.mocked(assertionWorker).mockImplementation((...args) => {
+      if (args[5]) seen.push(structuredClone(args[6] ?? {}));
+      return Promise.resolve(undefined);
+    });
+    const report = await runCase(dir, { trust: true });
+    expect(report.status).toBe("passed");
+    expect(seen).toEqual([
+      {},
+      { first: { exitCode: 0, stdout: "one", stderr: "" } },
+      {
+        first: { exitCode: 0, stdout: "one", stderr: "" },
+        copy: { exitCode: 0, stdout: "", stderr: "" },
+      },
+    ]);
+  });
+  test("retries a run step until assertions pass and preserves last attempt on expiry", async () => {
+    const v = value();
+    v.steps = [
+      {
+        id: "poll",
+        client: "a",
+        run: "check",
+        retry: { timeout: 2000, interval: 50 },
+        expected: "Eventual consistency",
+        assert: ["matches"],
+      },
+      {
+        id: "after",
+        client: "a",
+        run: "done",
+        expected: "Uses passed retry output",
+        assert: ["matches"],
+      },
+    ];
+    await bundle(v);
+    const f = lab();
+    f.run
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "pending", stderr: "" })
+      .mockRejectedValueOnce(new Error("transient error"))
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "ready", stderr: "" })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "final", stderr: "" });
+    const seen: Record<string, unknown>[] = [];
+    vi.mocked(assertionWorker)
+      .mockResolvedValueOnce(undefined) // preflight
+      .mockResolvedValueOnce("not ready yet") // poll attempt 1
+      .mockImplementationOnce((...args) => {
+        seen.push(structuredClone(args[6] ?? {}));
+        return Promise.resolve(undefined);
+      }) // poll attempt 3
+      .mockImplementationOnce((...args) => {
+        seen.push(structuredClone(args[6] ?? {}));
+        return Promise.resolve(undefined);
+      }); // after
+    const passed = await runCase(dir, { trust: true });
+    expect(passed.status).toBe("passed");
+    expect(passed.steps[0]).toMatchObject({
+      status: "passed",
+      actual: { exitCode: 0, stdout: "ready", stderr: "" },
+      assertions: [{ name: "matches", status: "passed" }],
+    });
+    expect(passed.steps[0]?.error).toBeUndefined();
+    expect(seen).toEqual([
+      {},
+      { poll: { exitCode: 0, stdout: "ready", stderr: "" } },
+    ]);
+
+    // Expiry retains the last attempt's actual and assertions.
+    v.steps = [
+      {
+        id: "expire",
+        client: "a",
+        run: "check",
+        retry: { timeout: 80, interval: 50 },
+        expected: "Times out",
+        assert: ["matches"],
+      },
+    ];
+    await bundle(v);
+    let attempt = 0;
+    f.run.mockReset().mockImplementation(() => {
+      attempt += 1;
+      return Promise.resolve({
+        exitCode: 0,
+        stdout: `attempt-${attempt}`,
+        stderr: "",
+      });
+    });
+    vi.mocked(assertionWorker)
+      .mockReset()
+      .mockResolvedValueOnce(undefined)
+      .mockImplementation(() => Promise.resolve(`still-failing-${attempt}`));
+    const expired = await runCase(dir, { trust: true });
+    expect(expired.status).toBe("failed");
+    expect(attempt).toBeGreaterThanOrEqual(2);
+    expect(expired.steps[0]).toMatchObject({
+      status: "failed",
+      actual: { exitCode: 0, stdout: `attempt-${attempt}`, stderr: "" },
+      assertions: [
+        {
+          name: "matches",
+          status: "failed",
+          error: `still-failing-${attempt}`,
+        },
+      ],
+    });
+
+    // Aborting during retry sleep stops retrying immediately.
+    v.steps = [
+      {
+        id: "abort-retry",
+        client: "a",
+        run: "check",
+        retry: { timeout: 5000, interval: 5000 },
+        expected: "Aborted during sleep",
+        assert: ["matches"],
+      },
+    ];
+    await bundle(v);
+    const controller = new AbortController();
+    f.run.mockReset().mockResolvedValue({
+      exitCode: 0,
+      stdout: "first",
+      stderr: "",
+    });
+    vi.mocked(assertionWorker)
+      .mockReset()
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => {
+        setTimeout(() => {
+          controller.abort(new Error("stop retry"));
+        }, 20);
+        return Promise.resolve("not yet");
+      });
+    const aborted = await runCase(dir, {
+      trust: true,
+      signal: controller.signal,
+    });
+    expect(aborted.status).toBe("failed");
+    expect(aborted.steps[0]?.error).toBe("stop retry");
+    expect(f.run).toHaveBeenCalledTimes(1);
   });
 });

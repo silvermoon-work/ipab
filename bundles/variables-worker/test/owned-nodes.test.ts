@@ -1,7 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { ownedNodes } from "./owned-nodes.ts";
+import { ownedNodes, waitOwnedPid } from "./owned-nodes.ts";
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 describe("owned-node cleanup inventory", { tags: ["unit"] }, () => {
   it("permits an absent registry only before any managed node has been discovered", async () => {
@@ -44,5 +49,36 @@ describe("owned-node cleanup inventory", { tags: ["unit"] }, () => {
     } finally {
       await rm(state, { recursive: true, force: true });
     }
+  });
+  it("escalates to SIGKILL when an owned PID survives the graceful wait", async () => {
+    vi.useFakeTimers();
+    let killed = false;
+    const signals: unknown[] = [];
+    vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+      signals.push(signal);
+      if (signal === "SIGKILL") {
+        killed = true;
+        return true;
+      }
+      if (killed) {
+        const error = Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+        throw error;
+      }
+      return true;
+    });
+    const waiting = waitOwnedPid(999999);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await waiting;
+    expect(signals).toContain("SIGKILL");
+  });
+  it("throws if an owned PID still does not exit after SIGKILL", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+    const waiting = waitOwnedPid(999999);
+    const rejection = expect(waiting).rejects.toThrow(
+      "Owned PID 999999 did not exit",
+    );
+    await vi.advanceTimersByTimeAsync(20_000);
+    await rejection;
   });
 });

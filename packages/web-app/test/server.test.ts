@@ -390,7 +390,7 @@ describe("local server", { tags: ["release-e2e"] }, () => {
       { type: "event", name: "greeting", data: "hello" },
     ]);
     const poll = app.post("/poll", { session: a });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 50));
     expect((await app.post("/poll", { session: a })).status).toBe(400);
     await app.post("/call", {
       session: a,
@@ -402,7 +402,7 @@ describe("local server", { tags: ["release-e2e"] }, () => {
       { type: "event", name: "greeting", data: "again" },
     ]);
     const untouched = app.post("/poll", { session: b });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 50));
     await app.post("/disconnect", { session: b });
     expect((await untouched).body.events).toEqual([]);
     await app.post("/disconnect", { session: a });
@@ -505,17 +505,17 @@ describe("local server", { tags: ["release-e2e"] }, () => {
   });
 
   it("waits for a first session and closes only after the last reconnect grace", async () => {
-    const app = await start();
+    const app = await start({ disconnectGraceMs: 150 });
     let closed = false;
     void app.finished.then(() => {
       closed = true;
     });
-    await new Promise((resolve) => setTimeout(resolve, 3100));
+    await new Promise((resolve) => setTimeout(resolve, 250));
     expect(closed).toBe(false);
     const a = await app.session();
     const b = await app.session();
     await app.post("/disconnect", { session: a });
-    await new Promise((resolve) => setTimeout(resolve, 3100));
+    await new Promise((resolve) => setTimeout(resolve, 250));
     expect(closed).toBe(false);
     await app.post("/disconnect", { session: b });
     await app.finished;
@@ -645,10 +645,19 @@ describe("local server", { tags: ["release-e2e"] }, () => {
   });
 
   it("bounds simultaneous calls and aborts them when a tab disconnects", async () => {
+    let active = 0;
+    let allActive!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      allActive = resolve;
+    });
     const slow = defineWebAppMethod({
       request: { parse: string },
       response: { parse: string },
-      handle: () => new Promise<string>(() => {}),
+      handle: () => {
+        active++;
+        if (active === 32) allActive();
+        return new Promise<string>(() => {});
+      },
     });
     const app = await start({ handlers: { slow } });
     const session = await app.session();
@@ -660,7 +669,7 @@ describe("local server", { tags: ["release-e2e"] }, () => {
         input: "",
       }),
     );
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await ready;
     expect(
       (
         await app.post("/call", {

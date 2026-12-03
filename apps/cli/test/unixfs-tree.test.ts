@@ -300,4 +300,124 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("handles malformed UnixFS blocks, invalid paths, missing subtrees, and dag-pb files", async () => {
+    const { decodeUnixfsDirectory } = await import("../src/unixfs-tree.js");
+    const dagPb = await import("@ipld/dag-pb");
+    const { UnixFS } = await import("ipfs-unixfs");
+    const { sha256 } = await import("multiformats/hashes/sha2");
+    const { CID } = await import("multiformats/cid");
+
+    // decodeUnixfsDirectory error cases
+    expect(() => decodeUnixfsDirectory(new Uint8Array([0xff, 0xff]))).toThrow(
+      "Invalid UnixFS directory block",
+    );
+    expect(() => decodeUnixfsDirectory(dagPb.encode({ Links: [] }))).toThrow(
+      "missing UnixFS metadata",
+    );
+    expect(() =>
+      decodeUnixfsDirectory(
+        dagPb.encode({ Data: new Uint8Array([0xff, 0xff]), Links: [] }),
+      ),
+    ).toThrow("Invalid UnixFS metadata");
+    const filePbBytes = dagPb.encode(
+      dagPb.prepare({
+        Data: new UnixFS({
+          type: "file",
+          data: new TextEncoder().encode("chunked"),
+        }).marshal(),
+        Links: [],
+      }),
+    );
+    expect(() => decodeUnixfsDirectory(filePbBytes)).toThrow(
+      "Expected a UnixFS directory node",
+    );
+
+    const dir = resolve(".cache", `unixfs-tree-err-${randomUUID()}`);
+    const store = new IpfsStore({ dataDir: dir });
+    try {
+      const filePbCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(filePbBytes),
+      );
+      await store.put(filePbCid, filePbBytes);
+
+      const missingCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(new TextEncoder().encode("missing-dir-block")),
+      );
+      const rootDir = await encodeUnixfsDirectory([
+        { Name: "chunked.bin", Hash: filePbCid, Tsize: filePbBytes.byteLength },
+        { Name: "missing-sub", Hash: missingCid, Tsize: 10 },
+      ]);
+      await store.put(rootDir.cid, rootDir.bytes);
+
+      // Invalid path segments
+      await expect(
+        resolveUnixfsPath(store, rootDir.cid, "../escape"),
+      ).rejects.toThrow("Invalid UnixFS path");
+      await expect(resolveUnixfsPath(store, rootDir.cid, "")).rejects.toThrow(
+        "Invalid UnixFS path",
+      );
+
+      // Resolving through a dag-pb file returns undefined
+      expect(
+        await resolveUnixfsPath(store, rootDir.cid, "chunked.bin/child"),
+      ).toBeUndefined();
+      // Resolving a missing entry returns undefined
+      expect(
+        await resolveUnixfsPath(store, rootDir.cid, "nope"),
+      ).toBeUndefined();
+
+      // walkUnixfsNames reports chunked dag-pb file and counts missing subtree
+      const walked = await walkUnixfsNames(store, rootDir.cid, {
+        prefix: "p",
+      });
+      expect(walked.entries).toEqual([
+        { name: "p/chunked.bin", targetCid: filePbCid.toString() },
+      ]);
+      expect(walked.skippedSubtrees).toBe(1);
+
+      // encodeUnixfsDirectory without Tsize, non-dagPb errors, missing delete path, and walk limits
+      const rawBytes = new TextEncoder().encode("raw-leaf");
+      const rawCid = CID.createV1(0x55, await sha256.digest(rawBytes));
+      await store.put(rawCid, rawBytes);
+      const rawBytes2 = new TextEncoder().encode("raw-leaf-2");
+      const rawCid2 = CID.createV1(0x55, await sha256.digest(rawBytes2));
+      await store.put(rawCid2, rawBytes2);
+
+      const noTsizeDir = await encodeUnixfsDirectory([
+        { Name: "z.txt", Hash: rawCid },
+        { Name: "a.txt", Hash: rawCid2 },
+      ]);
+      await store.put(noTsizeDir.cid, noTsizeDir.bytes);
+      expect(decodeUnixfsDirectory(noTsizeDir.bytes).links.size).toBe(2);
+
+      expect(await resolveUnixfsPath(store, rawCid, "a")).toBeUndefined();
+      await expect(
+        setUnixfsPath(store, rawCid, "a", rawCid2),
+      ).rejects.toThrow();
+      await expect(deleteUnixfsPath(store, rawCid, "a")).rejects.toThrow();
+      await expect(
+        deleteUnixfsPath(store, noTsizeDir.cid, "missing"),
+      ).rejects.toThrow("Path does not exist");
+
+      const noPrefixWalk = await walkUnixfsNames(store, noTsizeDir.cid);
+      expect(noPrefixWalk.entries.map((e) => e.name)).toEqual([
+        "a.txt",
+        "z.txt",
+      ]);
+      const depthLimited = await walkUnixfsNames(store, noTsizeDir.cid, {
+        maxDepth: -1,
+      });
+      expect(depthLimited.truncated).toBe(true);
+      const nodeLimited = await walkUnixfsNames(store, noTsizeDir.cid, {
+        maxNodes: 0,
+      });
+      expect(nodeLimited.truncated).toBe(true);
+    } finally {
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

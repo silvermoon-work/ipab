@@ -21,10 +21,8 @@ export const testcase = (): TestCase => ({
     {
       id: "handoff",
       copy: {
-        fromClient: "a",
-        source: "/home/lab/a",
-        toClient: "b",
-        destination: "/home/lab/b",
+        from: "client://a/home/lab/a",
+        to: "client://b/home/lab/b",
       },
       expected: "Explicit file handoff.",
       assert: ["same"],

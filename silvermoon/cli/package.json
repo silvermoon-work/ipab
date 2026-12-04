@@ -58,6 +58,7 @@
     "@silvermoon-work/check.silvermoon-commit": "workspace:*",
     "@silvermoon-work/check.silvermoon-idea": "workspace:*",
     "@silvermoon-work/check.silvermoon-project": "workspace:*",
+    "@silvermoon-work/silvermoon-core": "workspace:*",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "typescript": "catalog:",

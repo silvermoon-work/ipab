@@ -6,8 +6,14 @@ import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { CheckpointHandlerContext } from "@ipab/check-spec/bundle";
 import { chmod } from "node:fs/promises";
-import { jcs } from "../src/domain.js";
-import { directoryTree, eventSchemaCid } from "../src/flat.js";
+import { SilvermoonError, jcs } from "../src/domain.js";
+import {
+  directoryTree,
+  eventSchemaCid,
+  flatIdea,
+  legacyEventSchemaCid,
+} from "../src/flat.js";
+import { verifyIdeaHistory } from "../src/repository.js";
 import {
   checkBranch,
   checkPreCommit,
@@ -850,6 +856,89 @@ describe(
           "silvermoon-folder-config-file-valid",
         );
       }
+    });
+
+    it("preserves append-only prefix and v1 bootstrap identity across upgradeEventSchema (TC-02.7)", () => {
+      const ideaId = "202612031120fc2f";
+      const createdAt = "2026-12-03T11:20:00.000Z";
+      const makeFiles = (events: readonly Record<string, unknown>[]) => {
+        const files = new Map<string, Uint8Array>([
+          [
+            "events.jsonl",
+            Buffer.from(events.map((e) => jcs(e)).join("\n") + "\n", "utf8"),
+          ],
+        ]);
+        for (const stage of STAGE_IDS) {
+          files.set(`${stage}/Spec.md`, Buffer.from(`# ${stage}\n`, "utf8"));
+        }
+        return files;
+      };
+
+      const prevEvents = [
+        {
+          at: createdAt,
+          type: "created",
+          idea: ideaId,
+          eventSchemaCid: legacyEventSchemaCid,
+        },
+        {
+          at: "2026-12-03T11:21:00.000Z",
+          type: "setAlias",
+          alias: "legacy-idea",
+        },
+      ];
+      const prevFiles = makeFiles(prevEvents);
+      const previous = flatIdea(prevFiles, ideaId);
+
+      const currEvents = [
+        ...prevEvents,
+        {
+          at: "2026-12-03T11:25:00.000Z",
+          type: "upgradeEventSchema",
+          fromEventSchemaCid: legacyEventSchemaCid,
+          eventSchemaCid,
+        },
+        {
+          at: "2026-12-03T11:26:00.000Z",
+          type: "setCheckpointAcceptance",
+          object: "technical-spec",
+          mode: "delegated",
+        },
+      ];
+      const currFiles = makeFiles(currEvents);
+      const current = flatIdea(currFiles, ideaId);
+
+      expect(() => {
+        verifyIdeaHistory(current, previous);
+      }).not.toThrow();
+      expect(current.bootstrap.eventSchemaCid).toBe(legacyEventSchemaCid);
+      expect(previous.bootstrap.eventSchemaCid).toBe(legacyEventSchemaCid);
+      expect(current.activeEventSchemaCid).toBe(eventSchemaCid);
+
+      const prevBytes = prevFiles.get("events.jsonl")!;
+      const currBytes = currFiles.get("events.jsonl")!;
+      expect(
+        Buffer.compare(currBytes.subarray(0, prevBytes.length), prevBytes),
+      ).toBe(0);
+
+      const tamperedFiles = makeFiles([
+        {
+          at: createdAt,
+          type: "created",
+          idea: ideaId,
+          eventSchemaCid,
+        },
+        prevEvents[1]!,
+      ]);
+      const tampered = flatIdea(tamperedFiles, ideaId);
+      let caught: unknown;
+      try {
+        verifyIdeaHistory(tampered, previous);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(SilvermoonError);
+      expect((caught as SilvermoonError).code).toBe("identity");
     });
   },
 );

@@ -40,8 +40,10 @@ checkpoints:
     rules:
       - code: commit-snapshot-valid
         description:
-          指定候选快照中发生变更的 Ideas 的配置、路径、平级材料、created-first
-          可信 Schema、事件及真实文件夹 Git tree/mode
+          指定候选快照中发生变更的 Ideas
+          的配置、路径、平级材料、多版本受信任不可变 Schema（含显式
+          upgradeEventSchema 单向升级与
+          setCheckpointAcceptance）、事件及真实文件夹 Git tree/mode
           必须符合当前协议和容量约束；历史
           bootstrap/用例索引/机器证据仅按原契约只读核验，不混用于新
           Ideas。暂存区只读取索引，不混入工作区；不检查测试/CI/报告真实性、用例完整性或
@@ -74,8 +76,9 @@ checkpoints:
       - code: commit-history-idea-identity-immutable
         description:
           新平级协议保留 created 的 idea、at、eventSchemaCid
-          身份及原始事件字节；历史契约保留原 bootstrap 的
-          version/id/checkCid/createdAt，不能静默替换 Schema 或执行 CID。只有
+          身份及原始事件字节（旧 v1 Idea 须通过显式追加 upgradeEventSchema
+          升级， 绝不改写首行 created.eventSchemaCid）；历史契约保留原 bootstrap
+          的 version/id/checkCid/createdAt，不能静默替换 Schema 或执行 CID。只有
           allowDelete 中显式授权的既有 Idea 可整体删除，部分删除不适用。
       - code: commit-history-event-history-append-only
         description:

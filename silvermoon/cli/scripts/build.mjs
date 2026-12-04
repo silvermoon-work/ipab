@@ -9,6 +9,10 @@ import {
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  computeRawCidV1,
+  trustedEventSchemas,
+} from "@silvermoon-work/silvermoon-core";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
@@ -136,6 +140,26 @@ try {
       localName: item.localName,
     };
   }
+
+  const eventSchemas = [];
+  for (const entry of trustedEventSchemas()) {
+    const computedCid = computeRawCidV1(entry.bytes);
+    if (computedCid !== entry.cid) {
+      throw new Error(
+        `Event schema ${entry.version} CID mismatch: expected ${entry.cid}, computed ${computedCid}`,
+      );
+    }
+    const file = `schema.events.${entry.version}.json`;
+    writeFileSync(join(builtinsDir, file), entry.bytes);
+    eventSchemas.push({
+      version: entry.version,
+      file,
+      cid: entry.cid,
+      localName: entry.localName,
+    });
+  }
+  manifest.eventSchemas = eventSchemas;
+  manifest.currentEventSchemaLocalName = ".silvermoon/schemas/events/current";
 
   writeFileSync(
     join(builtinsDir, "manifest.json"),

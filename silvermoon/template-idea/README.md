@@ -13,7 +13,7 @@ canonical JCS UTF-8 JSON，LF 结尾）与 7 个平级阶段目录及其入口�
 - `at`（必填）：UTC ISO-8601 创建时间（例如 `2026-12-02T22:00:00.000Z`）。
 - `language`（可选，默认 `zh-CN`）：内容语言标签；传空字符串时省略该字段。
 - `eventSchemaCid`（可选，默认
-  `bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4`）：事件 Schema
+  `bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e`）：事件 Schema
   CID。
 - `description`（可选，默认 `""`）：模板标准描述参数。
 

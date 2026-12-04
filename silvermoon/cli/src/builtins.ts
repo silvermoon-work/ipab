@@ -16,7 +16,19 @@ export interface BuiltinAsset {
   readonly localName: string;
 }
 
-export type BuiltinManifest = Record<BuiltinKey, BuiltinAsset>;
+export interface BuiltinEventSchemaAsset {
+  readonly version: string;
+  readonly file: string;
+  readonly cid: string;
+  readonly localName: string;
+}
+
+export const BUILTIN_EVENT_SCHEMA_OWNER = "silvermoon:builtin:event-schemas";
+
+export type BuiltinManifest = Record<BuiltinKey, BuiltinAsset> & {
+  readonly eventSchemas: readonly BuiltinEventSchemaAsset[];
+  readonly currentEventSchemaLocalName: string;
+};
 
 export const BUILTIN_KEYS: readonly BuiltinKey[] = [
   "checkRunner",
@@ -33,6 +45,13 @@ export function builtinsDirectory(): string {
 
 export function builtinCarPath(asset: BuiltinAsset): string {
   return join(builtinsDirectory(), asset.file);
+}
+
+export function builtinEventSchemaPath(
+  asset: BuiltinEventSchemaAsset,
+  dir: string = builtinsDirectory(),
+): string {
+  return join(dir, asset.file);
 }
 
 export async function loadBuiltinManifest(

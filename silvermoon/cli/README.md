@@ -145,14 +145,26 @@ across seven explicit, Git-verified stages under `.silvermoon/i/<id>/`:
 4. `test-scope` — verification scope
 5. `test-spec` — concrete test specification (delegated by default)
 6. `implementation` — delivered code and verified tests (delegated by default)
-7. `deployment` — real-world verification and explicit user acceptance
+7. `deployment` — real-world verification (`consensus` by default; when
+   explicitly authorized as `delegated` for a project or Idea, an Agent may
+   record `delegate` acceptance after real deployment verification with retained
+   evidence, while independent operational authorizations remain separate)
 
 > 道心立志，内景化形，现世求真。
 
 Each stage advances through `submit → accept → synchronization` bound to the
-exact Git tree ID of its directory and its direct upstream. Humans own consensus
-acceptance; Agents own continuation, hygiene, and delegated verification.
-Context belongs to the project, not to a fleeting conversation.
+exact Git tree ID of its directory and its direct upstream. Checkpoint
+acceptance policies resolve in order
+`per-idea override (setCheckpointAcceptance) > project .silvermoon/config.yaml > built-in defaults`
+and are evaluated per event in append order (non-retroactive). Legacy v1 Ideas
+preserve their immutable `created.eventSchemaCid` and history prefix, and opt
+into per-idea overrides only via an explicit append-only `upgradeEventSchema`
+event. If an older `silvermoon` CLI fails closed on a newer `eventSchemaCid` or
+`upgradeEventSchema` / `setCheckpointAcceptance` event, explicitly upgrade
+`silvermoon` yourself — Silvermoon never auto-installs or auto-rewrites existing
+Ideas. Humans own consensus acceptance and policy authorization; Agents own
+continuation, hygiene, and delegated verification. Context belongs to the
+project, not to a fleeting conversation.
 
 ## Image Copyright Disclaimer
 

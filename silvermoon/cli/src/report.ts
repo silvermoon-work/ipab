@@ -114,6 +114,31 @@ export async function buildProgressiveReport(
   };
 }
 
+function formatPolicyLine(
+  stage: string,
+  context?: Record<string, unknown>,
+): string | undefined {
+  if (!context) return undefined;
+  const modes = context.acceptanceModes;
+  const sources = context.acceptanceSources;
+  if (
+    !modes ||
+    typeof modes !== "object" ||
+    Array.isArray(modes) ||
+    !sources ||
+    typeof sources !== "object" ||
+    Array.isArray(sources)
+  ) {
+    return undefined;
+  }
+  const mode = (modes as Record<string, unknown>)[stage];
+  const source = (sources as Record<string, unknown>)[stage];
+  if (typeof mode !== "string" || typeof source !== "string") {
+    return undefined;
+  }
+  return `  Policy: ${stage} = ${mode} (source: ${source})`;
+}
+
 export function formatProgressiveReport(report: ProgressiveReport): string {
   const lines: string[] = [];
   const status = report.pass ? "PASS" : "FAIL";
@@ -132,6 +157,10 @@ export function formatProgressiveReport(report: ProgressiveReport): string {
             ? JSON.stringify(problem.context)
             : undefined;
       lines.push(`- ${problem.code}${msg ? `: ${msg}` : ""}`);
+      const policyLine = formatPolicyLine(report.checkpoint, problem.context);
+      if (policyLine) {
+        lines.push(policyLine);
+      }
       if (problem.ruleDescription) {
         lines.push(`  Rule: ${problem.ruleDescription}`);
       }

@@ -3,13 +3,17 @@ description:
   先检查项目及 Idea 的标准化前提，再按七个平级文件夹推进 submit → accept →
   synchronization。revision 是当前文件夹真实 Git tree ID，upstream
   是直接前置文件夹真实 tree ID，根为 null；不构造复合或递归依赖版本树。默认
-  test-spec 和 implementation delegated，其他 consensus；consensus 仅认可
-  user，delegated 认可 user/delegate。Check
+  test-spec 和 implementation 为 delegated，其余（含 deployment）默认
+  consensus，支持项目配置与按 Idea 粒度（setCheckpointAcceptance）双向覆盖；
+  consensus 仅认可 user，delegated 认可 user/delegate；每条 accept
+  按其发生位置的生效策略固化资格且不追溯。Check
   只判断事件状态、当前版本/前置、权限模式、历史/协议、标准化和同步，不判断测试、CI、报告真实性、用例完整性、受测代码或声明的提交路径绑定。实现提交材料由
   Agent 记录增删改 TEST CASES 和提交 commit，接受前 Agent 验证包含该 commit
-  的本地测试或 CI 通过；部署由 Agent 自验真实结果后用户实际操作并明确
-  accept，无独立 user-acceptance。created-first 固定可信不可变 Schema
-  CID，与执行 Check CID 分离；新 Ideas 无
+  的本地测试或 CI 通过；deployment 默认 consensus
+  须用户验收，经用户显式授权调整为 delegated 后允许 Agent
+  真实验证部署结果并保留证据后以 delegate 接受，无独立
+  user-acceptance。created-first 固定多版本受信任不可变 Schema CID（旧 v1
+  可显式追加 upgradeEventSchema 升级至 v2），与执行 Check CID 分离；新 Ideas 无
   idea.json/id/version，旧数据只读检查，不自动迁移。
 implementation:
   entry: impl/index.mjs
@@ -143,8 +147,9 @@ checkpoints:
           LF 结尾事件行。
       - code: idea-folder-data-valid
         description:
-          可信不可变 Schema、安全平级目录结构、有界规范历史及直接真实 Git 文件夹
-          tree 均须合法；不包含证据或语义内容谓词。
+          多版本受信任不可变 Schema（含显式 upgradeEventSchema 单向升级与
+          setCheckpointAcceptance）、安全平级目录结构、有界规范历史及直接真实
+          Git 文件夹 tree 均须合法；不包含证据或语义内容谓词。
       - code: idea-folder-active
         description: 显式废弃后必须经授权执行 resume 才能恢复，绝不自动恢复。
     output:
@@ -153,13 +158,15 @@ checkpoints:
         - name: state
           description:
             七个真实文件夹的 revision、当前已提交/已接受的元组及 authority、
-            生效的 acceptanceModes、首个归属层级以及 submit / accept /
-            synchronization 步骤；仅当全部认可接受且已同步至 primary
+            生效的 acceptanceModes 与 acceptanceSources（idea / project /
+            default）、结构化 diagnostic 诊断、首个归属层级以及 submit / accept
+            / synchronization 步骤；仅当全部认可接受且已同步至 primary
             后才视为完成。
         - name: brief
           description:
-            受控的状态摘要、事件摘要、primary 及执行 Check CID，不含原始材料，
-            也不宣称测试或部署已成功。
+            受控的状态摘要（含
+            acceptanceModes、acceptanceSources、diagnostic）、 事件摘要、primary
+            及执行 Check CID，不含原始材料， 也不宣称测试或部署已成功。
   - id: requirements
     title: 需求规格
     description:

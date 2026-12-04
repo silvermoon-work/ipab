@@ -9,7 +9,9 @@ import {
   directoryTree,
   eventSchemaCid,
   jcs,
+  legacyEventSchemaCid,
   readProject,
+  reduceFlat,
   SilvermoonError,
 } from "@silvermoon-work/silvermoon-core";
 import {
@@ -649,6 +651,388 @@ describe(
           }),
         ),
       ).toThrow(/bad protocol/);
+    });
+
+    it("validates worktree, staged (ignoring dirty worktree), and committed candidate policy/upgrade changes (TC-07.6)", async () => {
+      const fixture = await createCommitFixture();
+
+      // Add a legacy v1 Idea alongside the default v2 Idea and commit
+      const v1Id = "2026050110051111";
+      const v1CreatedAt = "2026-05-01T10:05:00.000Z";
+      const v1Dir = join(fixture.repoRoot, ".silvermoon", "i", v1Id);
+      for (const stage of STAGE_IDS) {
+        await mkdir(join(v1Dir, stage), { recursive: true });
+        await writeFile(join(v1Dir, stage, "Spec.md"), `# ${stage}\n`);
+      }
+      const v1BaseEvents: Record<string, unknown>[] = [
+        {
+          at: v1CreatedAt,
+          type: "created",
+          idea: v1Id,
+          eventSchemaCid: legacyEventSchemaCid,
+        },
+      ];
+      await writeFile(
+        join(v1Dir, "events.jsonl"),
+        v1BaseEvents.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "add v1 idea"]);
+
+      const v2EventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+      const v2BaseEvents: Record<string, unknown>[] = [
+        {
+          at: fixture.createdAt,
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        },
+        {
+          at: "2026-05-01T10:00:01.000Z",
+          type: "submit",
+          object: "requirements",
+          revision: fixture.revisions.requirements,
+          upstream: null,
+        },
+      ];
+
+      // 1. worktree: v2 appends setCheckpointAcceptance, v1 appends upgradeEventSchema + setCheckpointAcceptance
+      const v2Updated = [
+        ...v2BaseEvents,
+        {
+          at: "2026-05-01T10:00:05.000Z",
+          type: "setCheckpointAcceptance",
+          object: "technical-spec",
+          mode: "delegated",
+        },
+      ];
+      const v1Upgraded = [
+        ...v1BaseEvents,
+        {
+          at: "2026-05-01T10:06:00.000Z",
+          type: "upgradeEventSchema",
+          fromEventSchemaCid: legacyEventSchemaCid,
+          eventSchemaCid,
+        },
+        {
+          at: "2026-05-01T10:06:01.000Z",
+          type: "setCheckpointAcceptance",
+          object: "requirements",
+          mode: "delegated",
+        },
+      ];
+      await writeFile(
+        v2EventsPath,
+        v2Updated.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await writeFile(
+        join(v1Dir, "events.jsonl"),
+        v1Upgraded.map((e) => jcs(e)).join("\n") + "\n",
+      );
+
+      const wtInput: CommitCheckInput = {
+        repoRoot: fixture.repoRoot,
+        snapshot: "worktree",
+      };
+      const wtSnap = await checkCommitSnapshot(
+        wtInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(wtSnap.pass).toBe(true);
+      if (!wtSnap.pass) throw new Error("expected wtSnap pass");
+      const wtHist = await checkCommitHistory(
+        wtInput,
+        makeContext("commit-history", {
+          "commit-snapshot": wtSnap.output as CommitSnapshotOutput,
+        }),
+      );
+      expect(wtHist).toEqual({ pass: true, output: undefined });
+
+      // 2. staged: stage valid changes, then corrupt worktree file -> staged still passes
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await writeFile(v2EventsPath, "{corrupt-worktree-only\n");
+
+      const stagedInput: CommitCheckInput = {
+        repoRoot: fixture.repoRoot,
+        snapshot: "staged",
+      };
+      const stagedSnap = await checkCommitSnapshot(
+        stagedInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(stagedSnap.pass).toBe(true);
+      if (!stagedSnap.pass) throw new Error("expected stagedSnap pass");
+      const stagedHist = await checkCommitHistory(
+        stagedInput,
+        makeContext("commit-history", {
+          "commit-snapshot": stagedSnap.output as CommitSnapshotOutput,
+        }),
+      );
+      expect(stagedHist).toEqual({ pass: true, output: undefined });
+
+      // 3. commit: commit staged changes and check commit SHA
+      await runGit(fixture.repoRoot, ["commit", "-m", "policy and upgrade"]);
+      await runGit(fixture.repoRoot, ["checkout", "--", "."]);
+      const commitSha = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+      const commitInput: CommitCheckInput = {
+        repoRoot: fixture.repoRoot,
+        snapshot: commitSha,
+      };
+      const commitSnap = await checkCommitSnapshot(
+        commitInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(commitSnap.pass).toBe(true);
+      if (!commitSnap.pass) throw new Error("expected commitSnap pass");
+      const commitHist = await checkCommitHistory(
+        commitInput,
+        makeContext("commit-history", {
+          "commit-snapshot": commitSnap.output as CommitSnapshotOutput,
+        }),
+      );
+      expect(commitHist).toEqual({ pass: true, output: undefined });
+    });
+
+    it("rejects invalid candidate policy, unknown schema CID, identity tamper, prefix rewrite, and null project config (TC-07.7)", async () => {
+      const fixture = await createCommitFixture();
+      const v1Id = "2026050110052222";
+      const v1CreatedAt = "2026-05-01T10:05:00.000Z";
+      const v1Dir = join(fixture.repoRoot, ".silvermoon", "i", v1Id);
+      for (const stage of STAGE_IDS) {
+        await mkdir(join(v1Dir, stage), { recursive: true });
+        await writeFile(join(v1Dir, stage, "Spec.md"), `# ${stage}\n`);
+      }
+      const v1Created = {
+        at: v1CreatedAt,
+        type: "created",
+        idea: v1Id,
+        eventSchemaCid: legacyEventSchemaCid,
+      };
+      const v1EventsPath = join(v1Dir, "events.jsonl");
+      await writeFile(v1EventsPath, `${jcs(v1Created)}\n`);
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "add v1 baseline"]);
+
+      const wtInput: CommitCheckInput = {
+        repoRoot: fixture.repoRoot,
+        snapshot: "worktree",
+      };
+
+      // 1. Unupgraded v1 appends setCheckpointAcceptance -> commit-snapshot-valid
+      await writeFile(
+        v1EventsPath,
+        [
+          jcs(v1Created),
+          jcs({
+            at: "2026-05-01T10:05:05.000Z",
+            type: "setCheckpointAcceptance",
+            object: "requirements",
+            mode: "delegated",
+          }),
+        ].join("\n") + "\n",
+      );
+      const res1 = await checkCommitSnapshot(
+        wtInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(res1.pass).toBe(false);
+      if (!res1.pass) {
+        expect(res1.problems[0].code).toBe("commit-snapshot-valid");
+      }
+
+      // 2. Unknown eventSchemaCid in upgradeEventSchema -> commit-snapshot-valid
+      await writeFile(
+        v1EventsPath,
+        [
+          jcs(v1Created),
+          jcs({
+            at: "2026-05-01T10:05:05.000Z",
+            type: "upgradeEventSchema",
+            fromEventSchemaCid: legacyEventSchemaCid,
+            eventSchemaCid:
+              "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          }),
+        ].join("\n") + "\n",
+      );
+      const res2 = await checkCommitSnapshot(
+        wtInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(res2.pass).toBe(false);
+      if (!res2.pass) {
+        expect(res2.problems[0].code).toBe("commit-snapshot-valid");
+      }
+
+      // 3. Tamper created.eventSchemaCid (v1 -> v2) -> commit-history-idea-identity-immutable
+      await writeFile(
+        v1EventsPath,
+        `${jcs({ ...v1Created, eventSchemaCid })}\n`,
+      );
+      const snap3 = await checkCommitSnapshot(
+        wtInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(snap3.pass).toBe(true);
+      if (!snap3.pass) throw new Error("expected snap3 pass");
+      const hist3 = await checkCommitHistory(
+        wtInput,
+        makeContext("commit-history", {
+          "commit-snapshot": snap3.output as CommitSnapshotOutput,
+        }),
+      );
+      expect(hist3.pass).toBe(false);
+      if (!hist3.pass) {
+        expect(hist3.problems[0].code).toBe(
+          "commit-history-idea-identity-immutable",
+        );
+      }
+
+      // 4. Rewrite existing events.jsonl prefix -> commit-history-event-history-append-only
+      await runGit(fixture.repoRoot, ["checkout", "--", "."]);
+      const v2EventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+      await writeFile(
+        v2EventsPath,
+        `${jcs({ at: fixture.createdAt, type: "created", idea: fixture.ideaId, eventSchemaCid })}\n`,
+      );
+      const snap4 = await checkCommitSnapshot(
+        wtInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(snap4.pass).toBe(true);
+      if (!snap4.pass) throw new Error("expected snap4 pass");
+      const hist4 = await checkCommitHistory(
+        wtInput,
+        makeContext("commit-history", {
+          "commit-snapshot": snap4.output as CommitSnapshotOutput,
+        }),
+      );
+      expect(hist4.pass).toBe(false);
+      if (!hist4.pass) {
+        expect(hist4.problems[0].code).toBe(
+          "commit-history-event-history-append-only",
+        );
+      }
+
+      // 5. Project config with null or unknown stage in checkpointAcceptance -> commit-snapshot-valid
+      await runGit(fixture.repoRoot, ["checkout", "--", "."]);
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        [
+          "version: 2",
+          "primaryRepository: example/project",
+          "primaryBranch: main",
+          "checkpointAcceptance:",
+          "  technical-spec: null",
+          "",
+        ].join("\n"),
+      );
+      const res5a = await checkCommitSnapshot(
+        wtInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(res5a.pass).toBe(false);
+      if (!res5a.pass) {
+        expect(res5a.problems[0].code).toBe("commit-snapshot-valid");
+      }
+
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        [
+          "version: 2",
+          "primaryRepository: example/project",
+          "primaryBranch: main",
+          "checkpointAcceptance:",
+          "  unknown-stage: delegated",
+          "",
+        ].join("\n"),
+      );
+      const res5b = await checkCommitSnapshot(
+        wtInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(res5b.pass).toBe(false);
+      if (!res5b.pass) {
+        expect(res5b.problems[0].code).toBe("commit-snapshot-valid");
+      }
+    });
+
+    it("distinguishes check-commit pass from stage acceptance (TC-07.8)", async () => {
+      const fixture = await createCommitFixture();
+      const eventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+      const events: Record<string, unknown>[] = [
+        {
+          at: fixture.createdAt,
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        },
+        {
+          at: "2026-05-01T10:00:01.000Z",
+          type: "submit",
+          object: "requirements",
+          revision: fixture.revisions.requirements,
+          upstream: null,
+        },
+        {
+          at: "2026-05-01T10:00:02.000Z",
+          type: "accept",
+          object: "requirements",
+          revision: fixture.revisions.requirements,
+          upstream: null,
+          authority: "delegate",
+        },
+      ];
+      await writeFile(eventsPath, events.map((e) => jcs(e)).join("\n") + "\n");
+
+      const wtInput: CommitCheckInput = {
+        repoRoot: fixture.repoRoot,
+        snapshot: "worktree",
+      };
+      const snap = await checkCommitSnapshot(
+        wtInput,
+        makeContext("commit-snapshot"),
+      );
+      expect(snap.pass).toBe(true);
+      if (!snap.pass) throw new Error("expected snap pass");
+      const hist = await checkCommitHistory(
+        wtInput,
+        makeContext("commit-history", {
+          "commit-snapshot": snap.output as CommitSnapshotOutput,
+        }),
+      );
+      expect(hist).toEqual({ pass: true, output: undefined });
+
+      // Even though check-commit passed, the stage itself is NOT accepted under consensus
+      const idea = (snap.output as CommitSnapshotOutput).project.ideas.get(
+        fixture.ideaId,
+      )!;
+      const state = reduceFlat(idea, {
+        policy:
+          (snap.output as CommitSnapshotOutput).project.config
+            .checkpointAcceptance ?? {},
+        primary: idea,
+      });
+      expect(state.level).toBe("requirements");
+      expect(state.step).toBe("accept");
+      expect(state.diagnostic?.kind).toBe("accept-insufficient-authority");
     });
   },
 );

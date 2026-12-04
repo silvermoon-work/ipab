@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import {
   loadBuiltinManifest,
   type BuiltinAsset,
+  type BuiltinEventSchemaAsset,
   type BuiltinKey,
   type BuiltinManifest,
 } from "./builtins.js";
@@ -11,6 +12,7 @@ import { inspectCidPath, type InspectResult } from "./inspect.js";
 import {
   createProcessIpabRunner,
   defaultIpabStateDir,
+  ensureBuiltinEventSchemaBlocks,
   ensureBuiltins,
   type IpabRunner,
 } from "./ipab-bridge.js";
@@ -28,6 +30,8 @@ export interface CliOptions {
   readonly runner?: IpabRunner;
   readonly manifest?: BuiltinManifest;
   readonly carPathOf?: (asset: BuiltinAsset) => string;
+  readonly schemaPathOf?: (asset: BuiltinEventSchemaAsset) => string;
+  readonly ensureSchemaBlocks?: () => Promise<void>;
   readonly inspectReader?: (
     cid: string,
     path: string | undefined,
@@ -129,6 +133,8 @@ async function runCheckCommand(options: {
   readonly runner: IpabRunner;
   readonly io: CliIo;
   readonly carPathOf?: (asset: BuiltinAsset) => string;
+  readonly schemaPathOf?: (asset: BuiltinEventSchemaAsset) => string;
+  readonly ensureSchemaBlocks?: () => Promise<void>;
   readonly inspectReader?: (
     cid: string,
     path: string | undefined,
@@ -139,6 +145,10 @@ async function runCheckCommand(options: {
     runner: options.runner,
     stateDir: options.stateDir,
     ...(options.carPathOf ? { carPathOf: options.carPathOf } : {}),
+    ...(options.schemaPathOf ? { schemaPathOf: options.schemaPathOf } : {}),
+    ...(options.ensureSchemaBlocks
+      ? { ensureSchemaBlocks: options.ensureSchemaBlocks }
+      : {}),
   });
   for (const conflict of ensured.skippedConflicts) {
     options.io.err(
@@ -243,6 +253,22 @@ export async function runCli(
         return 2;
       }
       const relativePath = parsed.positional[1];
+      if (!relativePath) {
+        const manifest = options.manifest ?? (await loadBuiltinManifest());
+        const trimmedCid = cid.trim();
+        if (manifest.eventSchemas.some((entry) => entry.cid === trimmedCid)) {
+          if (options.ensureSchemaBlocks) {
+            await options.ensureSchemaBlocks();
+          } else {
+            await ensureBuiltinEventSchemaBlocks({
+              manifest,
+              ...(options.schemaPathOf
+                ? { schemaPathOf: options.schemaPathOf }
+                : {}),
+            });
+          }
+        }
+      }
       const inspected = options.inspectReader
         ? await options.inspectReader(cid, relativePath)
         : await inspectCidPath(cid, relativePath, { stateDir });
@@ -271,6 +297,10 @@ export async function runCli(
       runner,
       io,
       ...(options.carPathOf ? { carPathOf: options.carPathOf } : {}),
+      ...(options.schemaPathOf ? { schemaPathOf: options.schemaPathOf } : {}),
+      ...(options.ensureSchemaBlocks
+        ? { ensureSchemaBlocks: options.ensureSchemaBlocks }
+        : {}),
       ...(options.inspectReader
         ? { inspectReader: options.inspectReader }
         : {}),
@@ -322,12 +352,21 @@ export async function runCli(
     }
 
     if (parsed.command === "create-idea") {
-      await ensureBuiltins({
+      const ensured = await ensureBuiltins({
         manifest,
         runner,
         stateDir,
         ...(options.carPathOf ? { carPathOf: options.carPathOf } : {}),
+        ...(options.schemaPathOf ? { schemaPathOf: options.schemaPathOf } : {}),
+        ...(options.ensureSchemaBlocks
+          ? { ensureSchemaBlocks: options.ensureSchemaBlocks }
+          : {}),
       });
+      for (const conflict of ensured.skippedConflicts) {
+        io.err(
+          `Warning: ipab://local/${conflict.localName} points to ${conflict.existingCid} (not managed by silvermoon); preserving it and running built-in ${conflict.expectedCid}.\n`,
+        );
+      }
       const now = new Date();
       const ideaId = parsed.positional[0] ?? generateIdeaId(now);
       const atFlag = parsed.flags.get("--at");

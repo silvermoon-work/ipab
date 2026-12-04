@@ -18,6 +18,7 @@ import {
   type FlatIdea,
   type FlatState,
   type SilvermoonInput,
+  type StageId,
 } from "@silvermoon-work/silvermoon-core";
 
 export {
@@ -116,6 +117,33 @@ export const checkIdeaFolder: CheckpointHandler<
   return { pass: true, output: { state, brief } };
 };
 
+export function formatStageDiagnosticMessage(
+  id: StageId,
+  brief: IdeaBrief,
+): string {
+  const diag = brief.diagnostic;
+  if (!diag) {
+    return `Stage "${id}" is pending ${brief.step ?? "completion"}.`;
+  }
+  switch (diag.kind) {
+    case "submit-missing": {
+      const mode = brief.acceptanceModes[id];
+      const source = brief.acceptanceSources[id];
+      return `Stage "${id}" has not been submitted yet; current mode is ${mode} (source: ${source}).`;
+    }
+    case "submit-stale":
+      return `Stage "${id}" submission is stale (${diag.reason}); re-submit the current directory tree before acceptance.`;
+    case "accept-missing":
+      return `Stage "${id}" is awaiting acceptance; current mode is ${diag.currentMode} (source: ${diag.currentSource}).`;
+    case "accept-insufficient-authority": {
+      const latest = diag.latestRejectedAccept;
+      return `Stage "${id}" has no authorized acceptance: latest ${latest.authority} acceptance at ${latest.at} was evaluated under ${latest.effectiveModeAtAccept} (source: ${latest.effectiveSourceAtAccept}) and cannot be revived retroactively; current mode is ${diag.currentMode} (source: ${diag.currentSource}), so a new acceptance after real review is required.`;
+    }
+    case "synchronization-pending":
+      return `Stage "${id}" accepted state is not yet synchronized with primary (${diag.reason}).`;
+  }
+}
+
 export const checkStage: CheckpointHandler<SilvermoonInput, undefined> = (
   _input,
   context,
@@ -133,6 +161,14 @@ export const checkStage: CheckpointHandler<SilvermoonInput, undefined> = (
         : `${id}-synchronized`;
   return {
     pass: false,
-    problems: [{ code, context: brief }],
+    problems: [
+      {
+        code,
+        context: {
+          ...brief,
+          message: formatStageDiagnosticMessage(id, brief),
+        },
+      },
+    ],
   };
 };

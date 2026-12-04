@@ -7,6 +7,7 @@ export {
   eventSchema,
   eventSchemaBytes,
   eventSchemaCid,
+  legacyEventSchemaCid,
   STAGE_IDS,
   type AcceptanceMode,
   type AcceptancePolicy,

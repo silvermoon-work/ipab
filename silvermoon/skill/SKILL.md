@@ -126,15 +126,15 @@ Idea 已被 `abandon`，需经授权追加 `resume` 事件后再继续。
 个交付记录阶段为
 `Ledger.md`；仅作为主入口提示，非机器强制模板，可按需调整或增设支撑文档）。标识符、事件字段名、目录路径与机器契约保持原样，不翻译。
 
-| 阶段目录         | 名词标题   | 默认接受    | 交付物要写什么／共识重点                                                                                                                                                                                                            |
-| ---------------- | ---------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `requirements`   | 需求规格   | `consensus` | 问题背景、目标与预期结果、范围与非目标、验收标准；与用户对齐“做什么、不做什么、怎样算完成”。                                                                                                                                        |
-| `research-scope` | 调研范围   | `consensus` | **只列待调研的关键问题表格**（含「用户关注」勾选列与调研问题，不写技术风险、不确定点或结论）；请用户确认哪些是用户关注的，并补充其他关注的问题。                                                                                    |
-| `technical-spec` | 技术规格   | `consensus` | 针对 `research-scope` 记录的问题给出调研结果，**拆成两篇文档**：核心设计 `Spec.md`（用户关注的问题）与补充设计 `Supplemental.md`（Agent 认为有必要调研但不在用户关注范围内的其他问题）。                                            |
-| `test-scope`     | 测试范围   | `consensus` | 以「实现测试（自动化）」与「部署测试（端到端／手工）」为顶层主标题，其下用类似 BDD（`describe` / `test`）的树形结构逐层分组，叶子节点列出测试用例（**只列用例名称和简短描述，不列具体内容**；细节留到 `test-spec`），对齐“测什么”。 |
-| `test-spec`      | 测试规格   | `delegated` | `Spec.md` 作为测试用例索引，**每个测试用例单独一个文件**（如 `cases/<case-id>.md`），在各自文件内写明前置条件、操作步骤与预期结果；默认由 Agent 真实评审后接受。                                                                    |
-| `implementation` | 实现交付物 | `delegated` | 记录在 `Ledger.md`（台账而非 Spec）：做了哪些实现改动、增删改的测试用例清单及对应 commit、验了哪些本地测试或 CI 真实通过事实。                                                                                                      |
-| `deployment`     | 部署交付物 | `consensus` | 记录在 `Ledger.md`（台账而非 Spec）：部署了哪些版本与环境、Agent 自测验了哪些实际部署结果及用户验收指引；由用户亲手操作验证并明确接受。                                                                                             |
+| 阶段目录         | 名词标题   | 默认接受    | 交付物要写什么／共识重点                                                                                                                                                                                                                                                                 |
+| ---------------- | ---------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `requirements`   | 需求规格   | `consensus` | 问题背景、目标与预期结果、范围与非目标、验收标准；与用户对齐“做什么、不做什么、怎样算完成”。                                                                                                                                                                                             |
+| `research-scope` | 调研范围   | `consensus` | **只列待调研的关键问题表格**（含「用户关注」勾选列与调研问题，不写技术风险、不确定点或结论）；请用户确认哪些是用户关注的，并补充其他关注的问题。                                                                                                                                         |
+| `technical-spec` | 技术规格   | `consensus` | 针对 `research-scope` 记录的问题给出调研结果，**拆成两篇文档**：核心设计 `Spec.md`（用户关注的问题）与补充设计 `Supplemental.md`（Agent 认为有必要调研但不在用户关注范围内的其他问题）。                                                                                                 |
+| `test-scope`     | 测试范围   | `consensus` | 以「实现测试（自动化）」与「部署测试（端到端／手工）」为顶层主标题，其下用类似 BDD（`describe` / `test`）的树形结构逐层分组，叶子节点列出测试用例（**只列用例名称和简短描述，不列具体内容**；细节留到 `test-spec`），对齐“测什么”。                                                      |
+| `test-spec`      | 测试规格   | `delegated` | `Spec.md` 作为测试用例索引，**每个测试用例单独一个文件**（如 `cases/<case-id>.md`），在各自文件内写明前置条件、操作步骤与预期结果；默认由 Agent 真实评审后接受。                                                                                                                         |
+| `implementation` | 实现交付物 | `delegated` | 记录在 `Ledger.md`（台账而非 Spec）：做了哪些实现改动、增删改的测试用例清单及对应 commit、验了哪些本地测试或 CI 真实通过事实。                                                                                                                                                           |
+| `deployment`     | 部署交付物 | `consensus` | 记录在 `Ledger.md`（台账而非 Spec）：部署了哪些版本与环境、Agent 自测验了哪些实际部署结果及验收证据。默认 `consensus`（由用户亲手操作验证并明确接受），支持按项目或单 Idea 覆盖为 `delegated`（经用户显式授权后，Agent 真实验证部署结果并保留证据后可以 `authority: "delegate"` 接受）。 |
 
 CLI **不提供**写入事件的子命令，Agent 须直接以只追加（append-only）方式编辑
 `events.jsonl`：
@@ -148,14 +148,26 @@ CLI **不提供**写入事件的子命令，Agent 须直接以只追加（append
 - `at` 必须为严格毫秒级 UTC ISO-8601 字符串（`YYYY-MM-DDTHH:mm:ss.sssZ`，与
   `new Date().toISOString()` 一致；不可省略毫秒或使用非 `Z` 时区偏移）。
 - 严禁改写、删除、重排或截断历史事件；所有事件均
-  `additionalProperties: false`（不包含 `id` 或 `version` 字段），仅允许 7
-  种类型：`created`、`submit`、`accept`、`setAlias`、`setLanguage`、`abandon`、
-  `resume`。
+  `additionalProperties: false`（不包含 `id` 或 `version` 字段）。当前 v2
+  Schema 允许 9 种类型：`created`、`submit`、`accept`、`setAlias`、
+  `setLanguage`、`abandon`、`resume`、`setCheckpointAcceptance`、
+  `upgradeEventSchema`（冻结的旧版 v1 Schema 仅允许前 7 种，不含后 2 种）。
+- **旧 v1 Idea 显式升级协议（D1）**：若既有 Idea 首行 `created.eventSchemaCid`
+  为旧版 v1
+  CID（`bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4`），
+  在保持只读或仅追加 v1 事件时无需升级；如需为其启用 `setCheckpointAcceptance`，
+  必须在**非废弃态**经用户明确授权后，先向 `events.jsonl` 末尾显式追加一条单向
+  `v1 -> v2` 的 `upgradeEventSchema` 事件，再追加策略事件。绝不改写首行
+  `created.eventSchemaCid`
+  或任何既有历史字节，也不允许降级、重复升级或跳过升级。
+  若旧版 `silvermoon` CLI 因尚未内置 v2 Schema 而对新 Idea 或升级后的 Idea 报
+  `schema-trust`／未知 `eventSchemaCid` 失败，应提示用户升级 `silvermoon` CLI
+  至支持 v2 Schema 的版本，绝不尝试改写或降级事件日志。
 - 追加前须核对当前前缀与 `primary` 状态，遇并发冲突按正常 Git
   流程整合；单日志受 1 MiB / 4096 行上限约束；写入后须运行
   `silvermoon check-changes --worktree` / `--staged` 验证格式与前缀合法性。
 
-6 种可追加事件的 canonical JCS 单行示例（严格键序、可直接按同格式构造）：
+8 种可追加事件的 canonical JCS 单行示例（严格键序、可直接按同格式构造）：
 
 ```jsonl
 {"at":"2026-12-03T10:30:00.000Z","object":"requirements","revision":"<40-or-64-hex-tree-id>","type":"submit","upstream":null}
@@ -165,11 +177,19 @@ CLI **不提供**写入事件的子命令，Agent 须直接以只追加（append
 {"at":"2026-12-03T10:42:00.000Z","language":"zh-CN","type":"setLanguage"}
 {"at":"2026-12-03T10:43:00.000Z","reason":"Superseded by new plan","type":"abandon"}
 {"at":"2026-12-03T10:44:00.000Z","type":"resume"}
+{"at":"2026-12-03T10:45:00.000Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","fromEventSchemaCid":"bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4","type":"upgradeEventSchema"}
+{"at":"2026-12-03T10:46:00.000Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-03T10:47:00.000Z","mode":null,"object":"technical-spec","type":"setCheckpointAcceptance"}
 ```
 
 - `setAlias.alias` 须匹配 `^[a-z][a-z0-9-]{0,63}$`，或填 `null` 清除别名。
 - `setLanguage.language` 须为非空 BCP-47 标签，或填 `null` 清除覆盖。
 - `abandon.reason` 须为非空字符串。
+- `setCheckpointAcceptance` 必填 `at`、`mode`（`"consensus"`、`"delegated"`
+  或 `null` 清除覆盖）、`object`（7 个合法阶段 ID 之一）、`type`。
+- `upgradeEventSchema` 必填 `at`、`eventSchemaCid`（目标受信任 CID）、
+  `fromEventSchemaCid`（当前活跃 Schema CID）、`type`；仅允许合法单向升级
+  （`v1 -> v2`），废弃态下禁止追加。
 
 ## 真实 Git Tree 元组与接受策略
 
@@ -180,28 +200,57 @@ CLI **不提供**写入事件的子命令，Agent 须直接以只追加（append
   必须是直接前置目录的完整真实 Git tree ID（`requirements` 阶段为 `null`）。从
   Check 报告中读取完整 ID，绝不编造复合哈希、递归依赖树、用 commit 冒充
   tree、缩写 ID 或虚拟 Git 引用。
-- 相同元组重复提交是幂等的，不会重置匹配的接受记录；目录内容变化、直接前置变化或上游失效时，旧接受自然失效，不会在新上下文中被复用。
-- 可选项目配置 `checkpointAcceptance` 仅接受上述 7 个阶段 ID，取值为 `consensus`
-  或 `delegated`。默认 `test-spec` 与 `implementation` 为 `delegated`，其余 5
-  个阶段为 `consensus`。
-- `consensus` 仅认可 `authority: "user"`；`delegated` 认可 `user` 或
-  `delegate`。收紧策略后旧的 `delegate`
-  接受自然失效；绝不改写历史 `authority`、在等待用户时放宽策略或伪造用户信号。
+- 相同元组重复提交是幂等的，不会重置匹配的接受记录；目录内容变化、直接前置变化或上游失效时，旧接受自然失效，不会在新上下文中被复用（放宽策略不能恢复已失效的元组）。
+- **三级优先级与项目配置快照基线**：每个阶段的生效接受模式按
+  **Idea 级覆盖（`setCheckpointAcceptance`） > 项目配置基线（`.silvermoon/config.yaml`
+  的 `checkpointAcceptance`） > 内置默认**
+  求值。项目配置 `checkpointAcceptance` 仅接受 7 个阶段 ID，取值为
+  `consensus` 或 `delegated`（**项目配置不支持 `null`**）；默认 `test-spec`
+  与 `implementation` 为 `delegated`，其余 5 个阶段（含 `deployment`）为
+  `consensus`。单 Idea 中 `mode: null` 清除该阶段覆盖并回退继承项目配置或默认。
+- **D2 逐事件时序归约（不追溯）**：`consensus` 仅认可 `authority: "user"`；
+  `delegated` 认可 `user` 或 `delegate`。状态机严格按 `events.jsonl` 追加行序
+  逐事件求值，每条 `accept` 在其发生位置按当时生效策略固化授权资格且**不追溯**：
+  - **先放宽后收紧（场景 A）**：旧的合法 `delegate` 接受仍保持有效，收紧仅约束
+    后续新提交／新接受；
+  - **先拒绝后放宽（场景 B）**：在 `consensus` 下权限不足的旧 `delegate` 接受
+    **不会**因后续放宽而自动复活，必须在真实评审后追加一条新的 `accept`；
+  - **项目配置快照基线交互**：若某条历史 `accept` 发生时不存在 Idea 级覆盖而依赖
+    项目配置基线，则随当前检查快照中的 `.silvermoon/config.yaml` 重新求值；若该
+    `accept` 发生位置存在显式 Idea 覆盖，则不受后续项目配置变化影响。
+- **策略调整授权纪律**：
+  - **逐项显式授权**：追加任何 `setCheckpointAcceptance`（放宽、收紧或 `null`
+    清除覆盖）或 `upgradeEventSchema`
+    之前，必须取得用户对**目标 Idea、目标阶段、
+    目标值**的明确授权。
+  - **清除覆盖前置预览**：提议 `mode: null` 之前，Agent 必须先向用户展示清除后按
+    当前所检查快照继承的实际生效结果（例如“清除后将继承项目配置／内置默认成为
+    `delegated`”），绝不能把 `null` 描述为必然收紧。
+  - **严格防越权**：绝不从一般工作授权、沉默、已有委托接受或卡在等待审批的状态推断
+    策略调整授权；严禁为解除阻塞自行将阶段改为 `delegated`、改写历史 `authority`
+    或伪造用户信号。
 
 ## 真实测试与部署的责任边界
 
-**Check 只验证事件状态、当前目录 revision 与直接 upstream、接受策略、历史与协议规范、标准化及同步状态。Check 不判断测试、CI、报告真实性、用例完整性、受测代码或声明的提交／路径绑定。**
+**Check 只验证事件状态、当前目录 revision 与直接 upstream、接受策略、历史与协议规范、标准化及同步状态。Check 不判断测试、CI、报告真实性、用例完整性、受测代码、自然语言授权真实性或声明的提交／路径绑定；新事件不构成身份认证或密码学用户证明。**
 绝不能将机器检查通过等同于语义批准。
 
-- **需求、调研、技术与测试范围（`requirements`、`research-scope`、`technical-spec`、`test-scope`）**：整理材料、提交准确元组、向用户展示当前内容，并在
-  `consensus` 策略下获得用户明确接受。
+- **需求、调研、技术与测试范围（`requirements`、`research-scope`、`technical-spec`、`test-scope`）**：整理材料、提交准确元组、向用户展示当前内容；在
+  `consensus` 策略下获得用户明确接受，若经用户显式授权覆盖为 `delegated`
+  则须完成真实评审后记录 `delegate` 接受。
 - **测试规格（`test-spec`）**：默认 `delegated`
   允许 Agent 在真实评审后完成接受，但仍须依次记录 `submit` 与
-  `accept`；若项目配置为 `consensus`，仍须由用户接受。
+  `accept`；若项目配置或 Idea 覆盖为 `consensus`，仍须由用户接受。
 - **实现交付物（`implementation`）**：在本目录的支撑文档中明确记录新增、删除或修改了哪些测试用例以及提交到了哪个 commit（不要把这些说明塞进事件体）。在记录
   `delegated`
   接受之前，Agent 必须实际验证包含该 commit 的本地测试或 CI 通过；未运行或失败的测试绝不授权 Agent 声称通过。
-- **部署交付物（`deployment`）**：在既有运维授权下先由 Agent 自测实际部署结果并准备部署支撑材料，提交准确元组后，请用户亲手操作验证真实部署结果并明确接受，再记录
-  `deployment` 的
-  `accept`（`authority: "user"`），不存在独立的 user-acceptance 阶段。绝不将沉默、一般反馈、演示、自测或 Git 提交推断为用户接受。
-- **同步与授权边界**：在既有 Git 授权下正常同步已接受的材料与事件，并重新观察同一 Idea。绝不静默执行 reset、clean、force-push 或擅自 stage、commit、push；生产变更、发布、付费、破坏性操作与安装仍需各自独立授权。需要人类或外部决策时应停止等待，不要轮询未变化的 Check 结果。
+- **部署交付物（`deployment`，D3 委托边界）**：在既有运维授权下先由 Agent 自测实际部署结果并准备部署支撑材料（`Ledger.md`）。`deployment`
+  默认采用
+  `consensus`，提交准确元组后须请用户亲手操作验证真实部署结果并明确接受，再记录
+  `accept`（`authority: "user"`）；仅在用户显式授权将该 Idea 的 `deployment`
+  调整为 `delegated` 后，Agent 方可在真实验证实际部署结果并保留可核查证据后记录
+  `accept`（`authority: "delegate"`），不存在独立的 user-acceptance 阶段。绝不将沉默、一般反馈、演示、未验证部署或 Git 提交推断为接受。
+- **独立运维授权边界保持不变**：即使 `deployment` 被授权设为
+  `delegated`，也仅授权 Agent 在真实验证部署结果并保留证据后记录
+  `accept`（`authority: "delegate"`），**不自动授予**生产环境变更、版本发布、付费操作、破坏性操作、Git 推送／强制操作或工具安装权限；这些操作仍须各自取得独立明确授权。
+- **同步与授权边界**：在既有 Git 授权下正常同步已接受的材料与事件，并重新观察同一 Idea。绝不静默执行 reset、clean、force-push 或擅自 stage、commit、push；需要人类或外部决策时应停止等待，不要轮询未变化的 Check 结果。

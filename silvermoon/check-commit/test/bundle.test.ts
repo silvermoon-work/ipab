@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { runCli } from "@ipab/cli";
-import { eventSchemaCid } from "../src/index.js";
+import { eventSchemaCid, legacyEventSchemaCid } from "../src/index.js";
 
 const bundleRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -62,9 +62,24 @@ describe(
       }
     });
 
-    it("computes the immutable trusted Silvermoon eventSchemaCid", () => {
-      expect(eventSchemaCid).toBe(
+    it("computes the immutable trusted Silvermoon v1/v2 eventSchemaCid and matches template-idea default (TC-07.9, TC-07.10)", async () => {
+      expect(legacyEventSchemaCid).toBe(
         "bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4",
+      );
+      expect(eventSchemaCid).toBe(
+        "bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e",
+      );
+      expect(eventSchemaCid).not.toBe(legacyEventSchemaCid);
+
+      const templateRaw = await readFile(
+        join(bundleRoot, "..", "template-idea", "template.yaml"),
+        "utf8",
+      );
+      const templateSpec = parse(templateRaw) as {
+        parameters?: { eventSchemaCid?: { default?: string } };
+      };
+      expect(templateSpec.parameters?.eventSchemaCid?.default).toBe(
+        eventSchemaCid,
       );
     });
 

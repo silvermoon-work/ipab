@@ -9,6 +9,7 @@ import {
   directoryTree,
   eventSchemaCid,
   jcs,
+  legacyEventSchemaCid,
 } from "@silvermoon-work/silvermoon-core";
 import {
   checkBranch,
@@ -16,8 +17,10 @@ import {
   checkRepository,
   checkSilvermoonFolder,
   checkStage,
+  formatStageDiagnosticMessage,
   STAGE_IDS,
   type BranchOutput,
+  type IdeaBrief,
   type IdeaFolderOutput,
   type RepositoryOutput,
   type SilvermoonFolderOutput,
@@ -751,6 +754,996 @@ describe(
         pass: false,
         problems: [{ code: "requirements-synchronized" }],
       });
+    });
+
+    it("ignores uncommitted worktree policy edits and checks only committed synced state (TC-07.1)", async () => {
+      const fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const input: SilvermoonInput = {
+        repoRoot: fixture.repoRoot,
+        idea: fixture.ideaId,
+      };
+      const eventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+      const baseEvents: Record<string, unknown>[] = [
+        {
+          at: fixture.createdAt,
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        },
+        {
+          at: "2026-05-01T10:00:01.000Z",
+          type: "submit",
+          object: "requirements",
+          revision: fixture.revisions.requirements,
+          upstream: null,
+        },
+        {
+          at: "2026-05-01T10:00:02.000Z",
+          type: "accept",
+          object: "requirements",
+          revision: fixture.revisions.requirements,
+          upstream: null,
+          authority: "delegate",
+        },
+      ];
+      await writeFile(
+        eventsPath,
+        baseEvents.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, [
+        "commit",
+        "-m",
+        "submit and delegate accept",
+      ]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+
+      const repoRes = await checkRepository(input, makeContext("repository"));
+      if (!repoRes.pass) throw new Error("expected repo pass");
+      const repoOut = repoRes.output as RepositoryOutput;
+      const folderRes = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", { repository: repoOut }),
+      );
+      if (!folderRes.pass) throw new Error("expected folder pass");
+      const folderOut = folderRes.output as SilvermoonFolderOutput;
+      const branchClean = await checkBranch(
+        input,
+        makeContext("branch", {
+          repository: repoOut,
+          "silvermoon-folder": folderOut,
+        }),
+      );
+      if (!branchClean.pass) throw new Error("expected clean branch pass");
+      const branchOut = branchClean.output as BranchOutput;
+
+      // Modify uncommitted worktree events.jsonl & config.yaml to relax requirements
+      await writeFile(
+        eventsPath,
+        [
+          ...baseEvents,
+          {
+            at: "2026-05-01T10:00:03.000Z",
+            type: "setCheckpointAcceptance",
+            object: "requirements",
+            mode: "delegated",
+          },
+          {
+            at: "2026-05-01T10:00:04.000Z",
+            type: "accept",
+            object: "requirements",
+            revision: fixture.revisions.requirements,
+            upstream: null,
+            authority: "delegate",
+          },
+        ]
+          .map((e) => jcs(e))
+          .join("\n") + "\n",
+      );
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        [
+          "version: 2",
+          "primaryRepository: example/project",
+          "primaryBranch: main",
+          "checkpointAcceptance:",
+          "  requirements: delegated",
+          "",
+        ].join("\n"),
+      );
+
+      // checkBranch rejects dirty worktree
+      const dirtyBranch = await checkBranch(
+        input,
+        makeContext("branch", {
+          repository: repoOut,
+          "silvermoon-folder": folderOut,
+        }),
+      );
+      expect(dirtyBranch.pass).toBe(false);
+
+      // checkIdeaFolder / checkStage read HEAD snapshot only, ignoring uncommitted edits
+      const ideaRes = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: repoOut,
+          "silvermoon-folder": folderOut,
+          branch: branchOut,
+        }),
+      );
+      expect(ideaRes.pass).toBe(true);
+      if (!ideaRes.pass) throw new Error("expected idea pass");
+      const ideaOut = ideaRes.output as IdeaFolderOutput;
+      expect(ideaOut.brief.acceptanceModes.requirements).toBe("consensus");
+      expect(ideaOut.brief.acceptanceSources.requirements).toBe("default");
+      const stageRes = await checkStage(
+        input,
+        makeContext("requirements", { "idea-folder": ideaOut }),
+      );
+      expect(stageRes.pass).toBe(false);
+    });
+
+    it("outputs structured acceptanceSources, diagnostic, and readable message in checkStage (TC-07.2)", async () => {
+      const fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const input: SilvermoonInput = {
+        repoRoot: fixture.repoRoot,
+        idea: fixture.ideaId,
+      };
+      const eventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+
+      const runUpToIdea = async () => {
+        const repoRes = await checkRepository(input, makeContext("repository"));
+        if (!repoRes.pass) throw new Error("expected repo pass");
+        const repoOut = repoRes.output as RepositoryOutput;
+        const folderRes = await checkSilvermoonFolder(
+          input,
+          makeContext("silvermoon-folder", { repository: repoOut }),
+        );
+        if (!folderRes.pass) throw new Error("expected folder pass");
+        const folderOut = folderRes.output as SilvermoonFolderOutput;
+        const branchRes = await checkBranch(
+          input,
+          makeContext("branch", {
+            repository: repoOut,
+            "silvermoon-folder": folderOut,
+          }),
+        );
+        if (!branchRes.pass) throw new Error("expected branch pass");
+        const branchOut = branchRes.output as BranchOutput;
+        const ideaRes = await checkIdeaFolder(
+          input,
+          makeContext("idea-folder", {
+            repository: repoOut,
+            "silvermoon-folder": folderOut,
+            branch: branchOut,
+          }),
+        );
+        if (!ideaRes.pass) throw new Error("expected idea pass");
+        return ideaRes.output as IdeaFolderOutput;
+      };
+
+      // Prefix: requirements + research-scope accepted
+      const prefixEvents: Record<string, unknown>[] = [
+        {
+          at: fixture.createdAt,
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        },
+        {
+          at: "2026-05-01T10:00:01.000Z",
+          type: "submit",
+          object: "requirements",
+          revision: fixture.revisions.requirements,
+          upstream: null,
+        },
+        {
+          at: "2026-05-01T10:00:02.000Z",
+          type: "accept",
+          object: "requirements",
+          revision: fixture.revisions.requirements,
+          upstream: null,
+          authority: "user",
+        },
+        {
+          at: "2026-05-01T10:00:03.000Z",
+          type: "submit",
+          object: "research-scope",
+          revision: fixture.revisions["research-scope"],
+          upstream: fixture.revisions.requirements,
+        },
+        {
+          at: "2026-05-01T10:00:04.000Z",
+          type: "accept",
+          object: "research-scope",
+          revision: fixture.revisions["research-scope"],
+          upstream: fixture.revisions.requirements,
+          authority: "user",
+        },
+      ];
+
+      // Scenario 1: technical-spec awaiting acceptance under delegated (idea)
+      const s1Events = [
+        ...prefixEvents,
+        {
+          at: "2026-05-01T10:00:05.000Z",
+          type: "setCheckpointAcceptance",
+          object: "technical-spec",
+          mode: "delegated",
+        },
+        {
+          at: "2026-05-01T10:00:06.000Z",
+          type: "submit",
+          object: "technical-spec",
+          revision: fixture.revisions["technical-spec"],
+          upstream: fixture.revisions["research-scope"],
+        },
+      ];
+      await writeFile(
+        eventsPath,
+        s1Events.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "scenario 1"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+
+      const s1Out = await runUpToIdea();
+      expect(s1Out.brief.acceptanceModes["technical-spec"]).toBe("delegated");
+      expect(s1Out.brief.acceptanceSources["technical-spec"]).toBe("idea");
+      expect(s1Out.brief.diagnostic).toEqual({
+        kind: "accept-missing",
+        currentMode: "delegated",
+        currentSource: "idea",
+      });
+      const s1Stage = await checkStage(
+        input,
+        makeContext("technical-spec", { "idea-folder": s1Out }),
+      );
+      expect(s1Stage.pass).toBe(false);
+      if (!s1Stage.pass) {
+        const ctx = s1Stage.problems[0].context as IdeaBrief & {
+          message: string;
+        };
+        expect(ctx.message).toContain("technical-spec");
+        expect(ctx.message).toContain("delegated");
+        expect(ctx.message).toContain("source: idea");
+      }
+
+      // Scenario 2: D2 Scenario B on technical-spec (delegate under consensus, then relax to delegated)
+      const s2Fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = s2Fixture.bareRemote;
+      const s2Input: SilvermoonInput = {
+        repoRoot: s2Fixture.repoRoot,
+        idea: s2Fixture.ideaId,
+      };
+      const s2EventsPath = join(
+        s2Fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        s2Fixture.ideaId,
+        "events.jsonl",
+      );
+      const s2Events = [
+        ...prefixEvents,
+        {
+          at: "2026-05-01T10:00:05.000Z",
+          type: "submit",
+          object: "technical-spec",
+          revision: s2Fixture.revisions["technical-spec"],
+          upstream: s2Fixture.revisions["research-scope"],
+        },
+        {
+          at: "2026-05-01T10:00:06.000Z",
+          type: "accept",
+          object: "technical-spec",
+          revision: s2Fixture.revisions["technical-spec"],
+          upstream: s2Fixture.revisions["research-scope"],
+          authority: "delegate",
+        },
+        {
+          at: "2026-05-01T10:00:07.000Z",
+          type: "setCheckpointAcceptance",
+          object: "technical-spec",
+          mode: "delegated",
+        },
+      ];
+      await writeFile(
+        s2EventsPath,
+        s2Events.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await runGit(s2Fixture.repoRoot, ["add", "."]);
+      await runGit(s2Fixture.repoRoot, ["commit", "-m", "scenario 2"]);
+      await runGit(s2Fixture.repoRoot, ["push", "origin", "main"]);
+
+      const r2 = await checkRepository(s2Input, makeContext("repository"));
+      if (!r2.pass) throw new Error("expected r2 pass");
+      const f2 = await checkSilvermoonFolder(
+        s2Input,
+        makeContext("silvermoon-folder", {
+          repository: r2.output as RepositoryOutput,
+        }),
+      );
+      if (!f2.pass) throw new Error("expected f2 pass");
+      const b2 = await checkBranch(
+        s2Input,
+        makeContext("branch", {
+          repository: r2.output as RepositoryOutput,
+          "silvermoon-folder": f2.output as SilvermoonFolderOutput,
+        }),
+      );
+      if (!b2.pass) throw new Error("expected b2 pass");
+      const i2 = await checkIdeaFolder(
+        s2Input,
+        makeContext("idea-folder", {
+          repository: r2.output as RepositoryOutput,
+          "silvermoon-folder": f2.output as SilvermoonFolderOutput,
+          branch: b2.output as BranchOutput,
+        }),
+      );
+      if (!i2.pass) throw new Error("expected i2 pass");
+      const s2Stage = await checkStage(
+        s2Input,
+        makeContext("technical-spec", { "idea-folder": i2.output }),
+      );
+      expect(s2Stage.pass).toBe(false);
+      if (!s2Stage.pass) {
+        const ctx = s2Stage.problems[0].context as IdeaBrief & {
+          message: string;
+        };
+        expect(ctx.diagnostic?.kind).toBe("accept-insufficient-authority");
+        expect(ctx.message).toContain("consensus (source: default)");
+        expect(ctx.message).toContain("cannot be revived retroactively");
+        expect(ctx.message).toContain("delegated (source: idea)");
+      }
+
+      // Scenario 3: technical-spec directory modified without re-submit -> submit-stale (revision-changed)
+      await writeFile(
+        join(
+          s2Fixture.repoRoot,
+          ".silvermoon",
+          "i",
+          s2Fixture.ideaId,
+          "technical-spec",
+          "Spec.md",
+        ),
+        "# technical-spec updated\n",
+      );
+      await runGit(s2Fixture.repoRoot, ["add", "."]);
+      await runGit(s2Fixture.repoRoot, ["commit", "-m", "scenario 3"]);
+      await runGit(s2Fixture.repoRoot, ["push", "origin", "main"]);
+
+      const r3 = await checkRepository(s2Input, makeContext("repository"));
+      if (!r3.pass) throw new Error("expected r3 pass");
+      const f3 = await checkSilvermoonFolder(
+        s2Input,
+        makeContext("silvermoon-folder", {
+          repository: r3.output as RepositoryOutput,
+        }),
+      );
+      if (!f3.pass) throw new Error("expected f3 pass");
+      const b3 = await checkBranch(
+        s2Input,
+        makeContext("branch", {
+          repository: r3.output as RepositoryOutput,
+          "silvermoon-folder": f3.output as SilvermoonFolderOutput,
+        }),
+      );
+      if (!b3.pass) throw new Error("expected b3 pass");
+      const i3 = await checkIdeaFolder(
+        s2Input,
+        makeContext("idea-folder", {
+          repository: r3.output as RepositoryOutput,
+          "silvermoon-folder": f3.output as SilvermoonFolderOutput,
+          branch: b3.output as BranchOutput,
+        }),
+      );
+      if (!i3.pass) throw new Error("expected i3 pass");
+      const s3Stage = await checkStage(
+        s2Input,
+        makeContext("technical-spec", { "idea-folder": i3.output }),
+      );
+      expect(s3Stage.pass).toBe(false);
+      if (!s3Stage.pass) {
+        const ctx = s3Stage.problems[0].context as IdeaBrief & {
+          message: string;
+        };
+        expect(ctx.diagnostic?.kind).toBe("submit-stale");
+        expect(ctx.message).toContain("revision-changed");
+        expect(ctx.message).toContain("re-submit");
+      }
+
+      // Also verify formatStageDiagnosticMessage handles synchronization-pending
+      const syncMsg = formatStageDiagnosticMessage("requirements", {
+        ...(i3.output as IdeaFolderOutput).brief,
+        diagnostic: {
+          kind: "synchronization-pending",
+          reason: "accept-unsynchronized",
+        },
+      });
+      expect(syncMsg).toContain("accept-unsynchronized");
+    });
+
+    it("supports legacy v1 Idea regression and explicit v1 -> v2 upgrade progression (TC-07.3)", async () => {
+      const fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const v1IdeaId = "2026050110051111";
+      const v1CreatedAt = "2026-05-01T10:05:00.000Z";
+      const v1Dir = join(fixture.repoRoot, ".silvermoon", "i", v1IdeaId);
+      const revisions = {} as Record<StageId, string>;
+      for (const stage of STAGE_IDS) {
+        await mkdir(join(v1Dir, stage), { recursive: true });
+        const content = `# v1 ${stage}\n`;
+        await writeFile(join(v1Dir, stage, "Spec.md"), content);
+        revisions[stage] = directoryTree(
+          new Map([["Spec.md", Buffer.from(content, "utf8")]]),
+        );
+      }
+      const v1Events: Record<string, unknown>[] = [
+        {
+          at: v1CreatedAt,
+          type: "created",
+          idea: v1IdeaId,
+          eventSchemaCid: legacyEventSchemaCid,
+        },
+        {
+          at: "2026-05-01T10:05:01.000Z",
+          type: "submit",
+          object: "requirements",
+          revision: revisions.requirements,
+          upstream: null,
+        },
+        {
+          at: "2026-05-01T10:05:02.000Z",
+          type: "accept",
+          object: "requirements",
+          revision: revisions.requirements,
+          upstream: null,
+          authority: "user",
+        },
+      ];
+      await writeFile(
+        join(v1Dir, "events.jsonl"),
+        v1Events.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "add legacy v1 idea"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+
+      const input: SilvermoonInput = {
+        repoRoot: fixture.repoRoot,
+        idea: v1IdeaId,
+      };
+      const r1 = await checkRepository(input, makeContext("repository"));
+      if (!r1.pass) throw new Error("expected r1 pass");
+      const f1 = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: r1.output as RepositoryOutput,
+        }),
+      );
+      if (!f1.pass) throw new Error("expected f1 pass");
+      const b1 = await checkBranch(
+        input,
+        makeContext("branch", {
+          repository: r1.output as RepositoryOutput,
+          "silvermoon-folder": f1.output as SilvermoonFolderOutput,
+        }),
+      );
+      if (!b1.pass) throw new Error("expected b1 pass");
+      const i1 = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: r1.output as RepositoryOutput,
+          "silvermoon-folder": f1.output as SilvermoonFolderOutput,
+          branch: b1.output as BranchOutput,
+        }),
+      );
+      expect(i1.pass).toBe(true);
+      if (!i1.pass) throw new Error("expected i1 pass");
+      expect(
+        (
+          await checkStage(
+            input,
+            makeContext("requirements", { "idea-folder": i1.output }),
+          )
+        ).pass,
+      ).toBe(true);
+
+      // Fixture B: append upgradeEventSchema(v1 -> v2) + setCheckpointAcceptance(research-scope, delegated) + delegate accept
+      const upgradedEvents = [
+        ...v1Events,
+        {
+          at: "2026-05-01T10:06:00.000Z",
+          type: "upgradeEventSchema",
+          fromEventSchemaCid: legacyEventSchemaCid,
+          eventSchemaCid,
+        },
+        {
+          at: "2026-05-01T10:06:01.000Z",
+          type: "setCheckpointAcceptance",
+          object: "research-scope",
+          mode: "delegated",
+        },
+        {
+          at: "2026-05-01T10:06:02.000Z",
+          type: "submit",
+          object: "research-scope",
+          revision: revisions["research-scope"],
+          upstream: revisions.requirements,
+        },
+        {
+          at: "2026-05-01T10:06:03.000Z",
+          type: "accept",
+          object: "research-scope",
+          revision: revisions["research-scope"],
+          upstream: revisions.requirements,
+          authority: "delegate",
+        },
+      ];
+      await writeFile(
+        join(v1Dir, "events.jsonl"),
+        upgradedEvents.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, [
+        "commit",
+        "-m",
+        "upgrade v1 to v2 and delegate research-scope",
+      ]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+
+      const r2 = await checkRepository(input, makeContext("repository"));
+      if (!r2.pass) throw new Error("expected r2 pass");
+      const f2 = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: r2.output as RepositoryOutput,
+        }),
+      );
+      if (!f2.pass) throw new Error("expected f2 pass");
+      const b2 = await checkBranch(
+        input,
+        makeContext("branch", {
+          repository: r2.output as RepositoryOutput,
+          "silvermoon-folder": f2.output as SilvermoonFolderOutput,
+        }),
+      );
+      if (!b2.pass) throw new Error("expected b2 pass");
+      const i2 = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: r2.output as RepositoryOutput,
+          "silvermoon-folder": f2.output as SilvermoonFolderOutput,
+          branch: b2.output as BranchOutput,
+        }),
+      );
+      expect(i2.pass).toBe(true);
+      if (!i2.pass) throw new Error("expected i2 pass");
+      expect(
+        (
+          await checkStage(
+            input,
+            makeContext("research-scope", { "idea-folder": i2.output }),
+          )
+        ).pass,
+      ).toBe(true);
+      expect((i2.output as IdeaFolderOutput).state.level).toBe(
+        "technical-spec",
+      );
+    });
+
+    it("supports delegated deployment acceptance and blocks tightened/consensus deployment (TC-07.4)", async () => {
+      const fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const input: SilvermoonInput = {
+        repoRoot: fixture.repoRoot,
+        idea: fixture.ideaId,
+      };
+      const eventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+
+      const firstSixEvents: Record<string, unknown>[] = [
+        {
+          at: fixture.createdAt,
+          type: "created",
+          idea: fixture.ideaId,
+          eventSchemaCid,
+        },
+      ];
+      let sec = 1;
+      let upstream: string | null = null;
+      for (const stage of STAGE_IDS.slice(0, 6)) {
+        const rev = fixture.revisions[stage];
+        firstSixEvents.push(
+          {
+            at: `2026-05-01T10:00:${String(sec++).padStart(2, "0")}.000Z`,
+            type: "submit",
+            object: stage,
+            revision: rev,
+            upstream,
+          },
+          {
+            at: `2026-05-01T10:00:${String(sec++).padStart(2, "0")}.000Z`,
+            type: "accept",
+            object: stage,
+            revision: rev,
+            upstream,
+            authority:
+              stage === "test-spec" || stage === "implementation"
+                ? "delegate"
+                : "user",
+          },
+        );
+        upstream = rev;
+      }
+
+      // Fixture A: delegate deployment
+      const delegatedDeployEvents = [
+        ...firstSixEvents,
+        {
+          at: `2026-05-01T10:00:${String(sec++).padStart(2, "0")}.000Z`,
+          type: "setCheckpointAcceptance",
+          object: "deployment",
+          mode: "delegated",
+        },
+        {
+          at: `2026-05-01T10:00:${String(sec++).padStart(2, "0")}.000Z`,
+          type: "submit",
+          object: "deployment",
+          revision: fixture.revisions.deployment,
+          upstream,
+        },
+        {
+          at: `2026-05-01T10:00:${String(sec).padStart(2, "0")}.000Z`,
+          type: "accept",
+          object: "deployment",
+          revision: fixture.revisions.deployment,
+          upstream,
+          authority: "delegate",
+        },
+      ];
+      await writeFile(
+        eventsPath,
+        delegatedDeployEvents.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "delegated deployment"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+
+      const rA = await checkRepository(input, makeContext("repository"));
+      if (!rA.pass) throw new Error("expected rA pass");
+      const fA = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: rA.output as RepositoryOutput,
+        }),
+      );
+      if (!fA.pass) throw new Error("expected fA pass");
+      const bA = await checkBranch(
+        input,
+        makeContext("branch", {
+          repository: rA.output as RepositoryOutput,
+          "silvermoon-folder": fA.output as SilvermoonFolderOutput,
+        }),
+      );
+      if (!bA.pass) throw new Error("expected bA pass");
+      const iA = await checkIdeaFolder(
+        input,
+        makeContext("idea-folder", {
+          repository: rA.output as RepositoryOutput,
+          "silvermoon-folder": fA.output as SilvermoonFolderOutput,
+          branch: bA.output as BranchOutput,
+        }),
+      );
+      if (!iA.pass) throw new Error("expected iA pass");
+      expect((iA.output as IdeaFolderOutput).state.level).toBe("completed");
+      expect(
+        (
+          await checkStage(
+            input,
+            makeContext("deployment", { "idea-folder": iA.output }),
+          )
+        ).pass,
+      ).toBe(true);
+
+      // Fixture B: consensus deployment rejects delegate accept
+      const fixtureB = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixtureB.bareRemote;
+      const inputB: SilvermoonInput = {
+        repoRoot: fixtureB.repoRoot,
+        idea: fixtureB.ideaId,
+      };
+      const eventsPathB = join(
+        fixtureB.repoRoot,
+        ".silvermoon",
+        "i",
+        fixtureB.ideaId,
+        "events.jsonl",
+      );
+      const consensusDeployEvents = [
+        ...firstSixEvents,
+        {
+          at: "2026-05-01T10:00:30.000Z",
+          type: "submit",
+          object: "deployment",
+          revision: fixtureB.revisions.deployment,
+          upstream,
+        },
+        {
+          at: "2026-05-01T10:00:31.000Z",
+          type: "accept",
+          object: "deployment",
+          revision: fixtureB.revisions.deployment,
+          upstream,
+          authority: "delegate",
+        },
+      ];
+      await writeFile(
+        eventsPathB,
+        consensusDeployEvents.map((e) => jcs(e)).join("\n") + "\n",
+      );
+      await runGit(fixtureB.repoRoot, ["add", "."]);
+      await runGit(fixtureB.repoRoot, ["commit", "-m", "consensus deployment"]);
+      await runGit(fixtureB.repoRoot, ["push", "origin", "main"]);
+
+      const rB = await checkRepository(inputB, makeContext("repository"));
+      if (!rB.pass) throw new Error("expected rB pass");
+      const fB = await checkSilvermoonFolder(
+        inputB,
+        makeContext("silvermoon-folder", {
+          repository: rB.output as RepositoryOutput,
+        }),
+      );
+      if (!fB.pass) throw new Error("expected fB pass");
+      const bB = await checkBranch(
+        inputB,
+        makeContext("branch", {
+          repository: rB.output as RepositoryOutput,
+          "silvermoon-folder": fB.output as SilvermoonFolderOutput,
+        }),
+      );
+      if (!bB.pass) throw new Error("expected bB pass");
+      const iB = await checkIdeaFolder(
+        inputB,
+        makeContext("idea-folder", {
+          repository: rB.output as RepositoryOutput,
+          "silvermoon-folder": fB.output as SilvermoonFolderOutput,
+          branch: bB.output as BranchOutput,
+        }),
+      );
+      if (!iB.pass) throw new Error("expected iB pass");
+      const deployB = await checkStage(
+        inputB,
+        makeContext("deployment", { "idea-folder": iB.output }),
+      );
+      expect(deployB.pass).toBe(false);
+      if (!deployB.pass) {
+        expect(deployB.problems[0].code).toBe("deployment-acceptance-valid");
+        expect(
+          (deployB.problems[0].context as IdeaBrief).diagnostic?.kind,
+        ).toBe("accept-insufficient-authority");
+      }
+    });
+
+    it("maps schema-trust, unupgraded v1 policy, identity tamper, prefix rewrite, and null project config to exact problem codes (TC-07.5)", async () => {
+      const fixture = await createIdeaFixture();
+      process.env.SILVERMOON_CHECK_LOCAL_REMOTE = fixture.bareRemote;
+      const input: SilvermoonInput = {
+        repoRoot: fixture.repoRoot,
+        idea: fixture.ideaId,
+      };
+      const eventsPath = join(
+        fixture.repoRoot,
+        ".silvermoon",
+        "i",
+        fixture.ideaId,
+        "events.jsonl",
+      );
+
+      // Start with a valid v1 idea in primary
+      const v1Id = "2026050110052222";
+      const v1CreatedAt = "2026-05-01T10:05:00.000Z";
+      const v1Dir = join(fixture.repoRoot, ".silvermoon", "i", v1Id);
+      for (const stage of STAGE_IDS) {
+        await mkdir(join(v1Dir, stage), { recursive: true });
+        await writeFile(join(v1Dir, stage, "Spec.md"), `# ${stage}\n`);
+      }
+      const v1Created = {
+        at: v1CreatedAt,
+        type: "created",
+        idea: v1Id,
+        eventSchemaCid: legacyEventSchemaCid,
+      };
+      await writeFile(join(v1Dir, "events.jsonl"), `${jcs(v1Created)}\n`);
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "add v1 baseline"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+
+      const r0 = await checkRepository(input, makeContext("repository"));
+      if (!r0.pass) throw new Error("expected r0 pass");
+      const f0 = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: r0.output as RepositoryOutput,
+        }),
+      );
+      if (!f0.pass) throw new Error("expected f0 pass");
+      const b0 = await checkBranch(
+        input,
+        makeContext("branch", {
+          repository: r0.output as RepositoryOutput,
+          "silvermoon-folder": f0.output as SilvermoonFolderOutput,
+        }),
+      );
+      if (!b0.pass) throw new Error("expected b0 pass");
+      const baseBranch = b0.output as BranchOutput;
+      const baseTip = baseBranch.observed.tip;
+
+      const checkAgainstBase = async (targetIdea: string) => {
+        const head = await runGit(fixture.repoRoot, ["rev-parse", "HEAD"]);
+        return checkIdeaFolder(
+          { repoRoot: fixture.repoRoot, idea: targetIdea },
+          makeContext("idea-folder", {
+            repository: { root: fixture.repoRoot, head },
+            "silvermoon-folder": f0.output as SilvermoonFolderOutput,
+            branch: {
+              ...baseBranch,
+              observed: { ...baseBranch.observed, head, tip: baseTip },
+            },
+          }),
+        );
+      };
+
+      // 1. Unknown eventSchemaCid -> idea-folder-data-valid
+      await writeFile(
+        eventsPath,
+        `${jcs({ at: fixture.createdAt, type: "created", idea: fixture.ideaId, eventSchemaCid: "bwrongcid" })}\n`,
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "unknown cid"]);
+      const res1 = await checkAgainstBase(fixture.ideaId);
+      expect(res1.pass).toBe(false);
+      if (!res1.pass) {
+        expect(res1.problems[0].code).toBe("idea-folder-data-valid");
+      }
+
+      // 2. Unupgraded v1 appending setCheckpointAcceptance -> idea-folder-data-valid
+      await runGit(fixture.repoRoot, ["reset", "--hard", baseTip]);
+      await writeFile(
+        join(v1Dir, "events.jsonl"),
+        [
+          jcs(v1Created),
+          jcs({
+            at: "2026-05-01T10:05:05.000Z",
+            type: "setCheckpointAcceptance",
+            object: "requirements",
+            mode: "delegated",
+          }),
+        ].join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "unupgraded v1 policy"]);
+      const res2 = await checkAgainstBase(v1Id);
+      expect(res2.pass).toBe(false);
+      if (!res2.pass) {
+        expect(res2.problems[0].code).toBe("idea-folder-data-valid");
+      }
+
+      // 3. Tampering created.eventSchemaCid (v1 -> v2) -> idea-folder-identity-immutable
+      await runGit(fixture.repoRoot, ["reset", "--hard", baseTip]);
+      await writeFile(
+        join(v1Dir, "events.jsonl"),
+        `${jcs({ ...v1Created, eventSchemaCid })}\n`,
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "tamper schema cid"]);
+      const res3 = await checkAgainstBase(v1Id);
+      expect(res3.pass).toBe(false);
+      if (!res3.pass) {
+        expect(res3.problems[0].code).toBe("idea-folder-identity-immutable");
+      }
+
+      // 4. Rewriting/truncating events.jsonl prefix -> idea-folder-event-history-append-only
+      await runGit(fixture.repoRoot, ["reset", "--hard", baseTip]);
+      await writeFile(
+        join(v1Dir, "events.jsonl"),
+        [
+          jcs(v1Created),
+          jcs({
+            at: "2026-05-01T10:05:01.000Z",
+            type: "setAlias",
+            alias: "v1-a",
+          }),
+        ].join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "append alias"]);
+      await runGit(fixture.repoRoot, ["push", "origin", "main"]);
+      const tipWithAlias = await runGit(fixture.repoRoot, [
+        "rev-parse",
+        "HEAD",
+      ]);
+      await writeFile(
+        join(v1Dir, "events.jsonl"),
+        [
+          jcs(v1Created),
+          jcs({
+            at: "2026-05-01T10:05:01.000Z",
+            type: "setAlias",
+            alias: "v1-b",
+          }),
+        ].join("\n") + "\n",
+      );
+      await runGit(fixture.repoRoot, ["add", "."]);
+      await runGit(fixture.repoRoot, ["commit", "-m", "rewrite alias"]);
+      const rewrittenHead = await runGit(fixture.repoRoot, [
+        "rev-parse",
+        "HEAD",
+      ]);
+      const res4 = await checkIdeaFolder(
+        { repoRoot: fixture.repoRoot, idea: v1Id },
+        makeContext("idea-folder", {
+          repository: { root: fixture.repoRoot, head: rewrittenHead },
+          "silvermoon-folder": f0.output as SilvermoonFolderOutput,
+          branch: {
+            ...baseBranch,
+            observed: {
+              ...baseBranch.observed,
+              head: rewrittenHead,
+              tip: tipWithAlias,
+            },
+          },
+        }),
+      );
+      expect(res4.pass).toBe(false);
+      if (!res4.pass) {
+        expect(res4.problems[0].code).toBe(
+          "idea-folder-event-history-append-only",
+        );
+      }
+
+      // 5. Project config with null in checkpointAcceptance -> silvermoon-folder-config-valid
+      await runGit(fixture.repoRoot, ["reset", "--hard", tipWithAlias]);
+      await writeFile(
+        join(fixture.repoRoot, ".silvermoon", "config.yaml"),
+        [
+          "version: 2",
+          "primaryRepository: example/project",
+          "primaryBranch: main",
+          "checkpointAcceptance:",
+          "  technical-spec: null",
+          "",
+        ].join("\n"),
+      );
+      const res5 = await checkSilvermoonFolder(
+        input,
+        makeContext("silvermoon-folder", {
+          repository: { root: fixture.repoRoot, head: tipWithAlias },
+        }),
+      );
+      expect(res5.pass).toBe(false);
+      if (!res5.pass) {
+        expect(res5.problems[0].code).toBe("silvermoon-folder-config-valid");
+      }
     });
   },
 );

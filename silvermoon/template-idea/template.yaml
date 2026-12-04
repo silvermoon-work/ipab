@@ -17,4 +17,4 @@ parameters:
     default: "zh-CN"
   eventSchemaCid:
     type: string
-    default: "bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4"
+    default: "bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e"

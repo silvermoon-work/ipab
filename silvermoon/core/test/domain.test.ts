@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { projectConfig } from "../src/domain.js";
+import { SilvermoonError, projectConfig } from "../src/domain.js";
 
 describe("projectConfig field-level diagnostics", { tags: ["unit"] }, () => {
   it("reports missing version: 2 explicitly", () => {
@@ -56,5 +56,41 @@ describe("projectConfig field-level diagnostics", { tags: ["unit"] }, () => {
         implementation: "consensus",
       },
     });
+  });
+
+  it("rejects null, unknown stage key, and invalid mode in project checkpointAcceptance (TC-05.1)", () => {
+    const cases = [
+      [
+        "version: 2",
+        "primaryRepository: owner/repo",
+        "primaryBranch: main",
+        "checkpointAcceptance:",
+        "  technical-spec: null",
+      ].join("\n"),
+      [
+        "version: 2",
+        "primaryRepository: owner/repo",
+        "primaryBranch: main",
+        "checkpointAcceptance:",
+        "  unknown-stage: delegated",
+      ].join("\n"),
+      [
+        "version: 2",
+        "primaryRepository: owner/repo",
+        "primaryBranch: main",
+        "checkpointAcceptance:",
+        "  requirements: inherit",
+      ].join("\n"),
+    ];
+    for (const yamlSource of cases) {
+      let caught: unknown;
+      try {
+        projectConfig(yamlSource);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(SilvermoonError);
+      expect((caught as SilvermoonError).code).toBe("config");
+    }
   });
 });

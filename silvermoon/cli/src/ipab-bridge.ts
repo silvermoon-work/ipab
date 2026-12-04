@@ -3,13 +3,21 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { IpfsStore, type StoreConfiguration } from "@ipab/ipfs-store";
+import { readContentConfiguration } from "@ipab/ipfs-store/node";
+import { CID } from "multiformats/cid";
 import {
+  BUILTIN_EVENT_SCHEMA_OWNER,
   BUILTIN_KEYS,
   builtinCarPath,
+  builtinEventSchemaPath,
   type BuiltinAsset,
+  type BuiltinEventSchemaAsset,
   type BuiltinKey,
   type BuiltinManifest,
 } from "./builtins.js";
+
+const RAW_CODEC = 0x55;
 
 export interface IpabExecResult {
   readonly code: number;
@@ -86,16 +94,23 @@ export function createProcessIpabRunner(
   };
 }
 
+export interface BuiltinConflict {
+  readonly key: string;
+  readonly localName: string;
+  readonly existingCid: string;
+  readonly expectedCid: string;
+}
+
 export interface EnsureBuiltinsOutcome {
   readonly injected: readonly BuiltinKey[];
   readonly updated: readonly BuiltinKey[];
   readonly unchanged: readonly BuiltinKey[];
-  readonly skippedConflicts: readonly {
-    readonly key: BuiltinKey;
-    readonly localName: string;
-    readonly existingCid: string;
-    readonly expectedCid: string;
-  }[];
+  readonly eventSchemas: {
+    readonly injected: readonly string[];
+    readonly updated: readonly string[];
+    readonly unchanged: readonly string[];
+  };
+  readonly skippedConflicts: readonly BuiltinConflict[];
 }
 
 function failureDetail(res: IpabExecResult): string {
@@ -104,20 +119,32 @@ function failureDetail(res: IpabExecResult): string {
 
 interface InjectionState {
   readonly injected: Partial<Record<BuiltinKey, string>>;
+  readonly eventSchemas?: Record<string, string>;
 }
 
 async function readInjectionState(statePath: string): Promise<InjectionState> {
   try {
     const raw = await readFile(statePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<InjectionState>;
+    const eventSchemas: Record<string, string> = {};
+    if (
+      parsed.eventSchemas &&
+      typeof parsed.eventSchemas === "object" &&
+      !Array.isArray(parsed.eventSchemas)
+    ) {
+      for (const [k, v] of Object.entries(parsed.eventSchemas)) {
+        if (typeof v === "string") eventSchemas[k] = v;
+      }
+    }
     return {
       injected:
         parsed.injected && typeof parsed.injected === "object"
           ? parsed.injected
           : {},
+      eventSchemas,
     };
   } catch {
-    return { injected: {} };
+    return { injected: {}, eventSchemas: {} };
   }
 }
 
@@ -158,11 +185,63 @@ async function currentLocalEntry(
   }
 }
 
+async function currentLocalFsCid(
+  runner: IpabRunner,
+  localName: string,
+  stateDir: string,
+): Promise<string | undefined> {
+  const res = await runner.run(
+    ["--swarm", "local", "--json", "fs", "stat", localName],
+    { stateDir },
+  );
+  if (res.code !== 0) return undefined;
+  try {
+    const parsed = JSON.parse(res.stdout) as { cid?: unknown };
+    return typeof parsed.cid === "string" ? parsed.cid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function ensureBuiltinEventSchemaBlocks(options: {
+  readonly manifest: Pick<BuiltinManifest, "eventSchemas">;
+  readonly schemaPathOf?: (asset: BuiltinEventSchemaAsset) => string;
+  readonly storeConfig?: StoreConfiguration;
+}): Promise<void> {
+  const { manifest } = options;
+  if (manifest.eventSchemas.length === 0) return;
+  const schemaPathOf = options.schemaPathOf ?? builtinEventSchemaPath;
+  const store = new IpfsStore(
+    options.storeConfig ?? (await readContentConfiguration()),
+  );
+  try {
+    const allCids: string[] = [];
+    for (const entry of manifest.eventSchemas) {
+      const cid = CID.parse(entry.cid);
+      if (cid.code !== RAW_CODEC) {
+        throw new Error(
+          `Built-in event schema ${entry.version} CID ${entry.cid} must use raw codec 0x55.`,
+        );
+      }
+      const bytes = await readFile(schemaPathOf(entry));
+      await store.put(cid, bytes);
+      allCids.push(cid.toString());
+    }
+    await store.retainDirect(BUILTIN_EVENT_SCHEMA_OWNER, allCids);
+    await store.confirmDirectRetained(BUILTIN_EVENT_SCHEMA_OWNER, allCids);
+  } finally {
+    await store.close();
+  }
+}
+
 export async function ensureBuiltins(options: {
   readonly manifest: BuiltinManifest;
   readonly runner: IpabRunner;
   readonly stateDir: string;
   readonly carPathOf?: (asset: BuiltinAsset) => string;
+  readonly schemaPathOf?: (asset: BuiltinEventSchemaAsset) => string;
+  readonly storeConfig?: StoreConfiguration;
+  readonly ensureSchemaBlocks?: () => Promise<void>;
 }): Promise<EnsureBuiltinsOutcome> {
   const { manifest, runner, stateDir } = options;
   const carPathOf = options.carPathOf ?? builtinCarPath;
@@ -171,16 +250,17 @@ export async function ensureBuiltins(options: {
   const nextInjected: Partial<Record<BuiltinKey, string>> = {
     ...prior.injected,
   };
+  const nextEventSchemas: Record<string, string> = {
+    ...(prior.eventSchemas ?? {}),
+  };
 
   const injected: BuiltinKey[] = [];
   const updated: BuiltinKey[] = [];
   const unchanged: BuiltinKey[] = [];
-  const skippedConflicts: {
-    key: BuiltinKey;
-    localName: string;
-    existingCid: string;
-    expectedCid: string;
-  }[] = [];
+  const eventSchemasInjected: string[] = [];
+  const eventSchemasUpdated: string[] = [];
+  const eventSchemasUnchanged: string[] = [];
+  const skippedConflicts: BuiltinConflict[] = [];
 
   for (const key of BUILTIN_KEYS) {
     const asset = manifest[key];
@@ -248,6 +328,107 @@ export async function ensureBuiltins(options: {
     }
   }
 
-  await writeInjectionState(statePath, { injected: nextInjected });
-  return { injected, updated, unchanged, skippedConflicts };
+  if (manifest.eventSchemas.length > 0) {
+    const ensureSchemas =
+      options.ensureSchemaBlocks ??
+      (() =>
+        ensureBuiltinEventSchemaBlocks({
+          manifest,
+          ...(options.schemaPathOf
+            ? { schemaPathOf: options.schemaPathOf }
+            : {}),
+          ...(options.storeConfig ? { storeConfig: options.storeConfig } : {}),
+        }));
+    await ensureSchemas();
+
+    const latestSchema =
+      manifest.eventSchemas[manifest.eventSchemas.length - 1]!;
+    const schemaBindings: readonly { localName: string; cid: string }[] = [
+      ...manifest.eventSchemas.map((entry) => ({
+        localName: entry.localName,
+        cid: entry.cid,
+      })),
+      {
+        localName: manifest.currentEventSchemaLocalName,
+        cid: latestSchema.cid,
+      },
+    ];
+
+    for (const binding of schemaBindings) {
+      const existingCid = await currentLocalFsCid(
+        runner,
+        binding.localName,
+        stateDir,
+      );
+      if (existingCid === binding.cid) {
+        nextEventSchemas[binding.localName] = binding.cid;
+        eventSchemasUnchanged.push(binding.localName);
+        continue;
+      }
+
+      if (existingCid === undefined) {
+        const setRes = await runner.run(
+          ["--swarm", "local", "fs", "set", binding.localName, binding.cid],
+          { stateDir },
+        );
+        if (setRes.code !== 0) {
+          throw new Error(
+            `Failed to bind built-in event schema at ipab://local/${binding.localName}: ${failureDetail(setRes)}`,
+          );
+        }
+        nextEventSchemas[binding.localName] = binding.cid;
+        eventSchemasInjected.push(binding.localName);
+        continue;
+      }
+
+      const priorOwnedCid = prior.eventSchemas?.[binding.localName];
+      if (priorOwnedCid && existingCid === priorOwnedCid) {
+        const setRes = await runner.run(
+          [
+            "--swarm",
+            "local",
+            "fs",
+            "set",
+            binding.localName,
+            binding.cid,
+            "--expect",
+            existingCid,
+          ],
+          { stateDir },
+        );
+        if (setRes.code !== 0) {
+          throw new Error(
+            `Failed to update built-in event schema at ipab://local/${binding.localName}: ${failureDetail(setRes)}`,
+          );
+        }
+        nextEventSchemas[binding.localName] = binding.cid;
+        eventSchemasUpdated.push(binding.localName);
+      } else {
+        skippedConflicts.push({
+          key: binding.localName,
+          localName: binding.localName,
+          existingCid,
+          expectedCid: binding.cid,
+        });
+      }
+    }
+  }
+
+  await writeInjectionState(statePath, {
+    injected: nextInjected,
+    ...(Object.keys(nextEventSchemas).length > 0
+      ? { eventSchemas: nextEventSchemas }
+      : {}),
+  });
+  return {
+    injected,
+    updated,
+    unchanged,
+    eventSchemas: {
+      injected: eventSchemasInjected,
+      updated: eventSchemasUpdated,
+      unchanged: eventSchemasUnchanged,
+    },
+    skippedConflicts,
+  };
 }

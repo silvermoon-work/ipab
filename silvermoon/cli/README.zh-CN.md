@@ -126,12 +126,21 @@ Silvermoon 把这些变成项目自身的一部分。
 4. `test-scope`（测试范围）
 5. `test-spec`（测试规格，默认 `delegated`）
 6. `implementation`（实现交付物，默认 `delegated`）
-7. `deployment`（部署交付物，由用户亲手验证并明确接受）
+7. `deployment`（部署交付物，默认 `consensus`；经用户显式授权调整为
+   `delegated` 后，Agent 可在真实验证部署结果并保留证据后以 `delegate`
+   接受，独立运维授权边界保持不变）
 
 > 道心立志，内景化形，现世求真。
 
 每个阶段都围绕真实 Git tree 元组依次推进 `submit → accept → synchronization`。
-人负责共识拍板，Agent 负责持续推进、仓库卫生与委托验证。
+接受策略按「单 Idea 覆盖（`setCheckpointAcceptance`）> 项目配置
+（`.silvermoon/config.yaml`）> 内置默认」三级优先级生效，并按日志追加顺序逐事件判定（不追溯历史接受）。
+既有 v1 Idea 保持首行 `created.eventSchemaCid` 与历史字节前缀不可变，需显式追加
+`upgradeEventSchema` 后方可启用单 Idea 策略覆盖。若旧版 `silvermoon` CLI
+遇到新版 `eventSchemaCid` 或 `upgradeEventSchema` / `setCheckpointAcceptance`
+时明确报错失败，请由用户显式升级 `silvermoon` CLI，
+Silvermoon 绝不自动安装或自动改写旧 Idea。
+人负责共识拍板与策略授权，Agent 负责持续推进、仓库卫生与委托验证。
 上下文属于项目，而不属于某次转瞬即逝的对话。
 
 ## 图片版权声明

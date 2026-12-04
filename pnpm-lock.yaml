@@ -1509,6 +1509,9 @@ importers:
       '@silvermoon-work/check.silvermoon-project':
         specifier: workspace:*
         version: link:../check-project
+      '@silvermoon-work/silvermoon-core':
+        specifier: workspace:*
+        version: link:../core
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.6

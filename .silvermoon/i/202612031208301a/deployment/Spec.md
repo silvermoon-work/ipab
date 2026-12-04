@@ -1,7 +1,27 @@
-# 部署交付物
+# 部署交付物：Swarm UnixFS 操作层与 `ipab fs` 命令
 
-本文件仅作为部署交付物阶段的主入口提示，而非机器强制模板；可根据需要自由组织本目录内的具体支撑文档。
+## 交付状态
 
-请在既有运维授权下先由 Agent 自测实际部署结果并记录部署支撑材料，提交准确元组后由用户亲手操作验证真实部署结果并明确接受，再记录
-`deployment` 的
-`accept`（`authority: "user"`）。Check 不会判断部署报告或运行结果的真实性。
+- 已合入 `origin/main`（实现提交
+  `a1590269ae25d8f4c69d491d3fb8e186b99d53c4`），全仓库
+  `format-check`、`build`、`typecheck`、`lint`、`test-ci`、`lint-package`
+  全部通过。
+- 本 Idea 仅涉及本地 CLI 交付（不涉及远程服务或 npm 正式发版，npm 发布由独立发布流程触发）。
+
+## Agent 真实构建自测结果
+
+已使用构建产物 `node apps/cli/dist/main.js` 配合独立临时 `--state-dir` 在默认
+`local` Swarm 下实测：
+
+- `ipab fs ls` 成功列出根目录 `ipab` 节点（自动隐藏 v7 根元数据文件）；
+- `ipab fs ls ipab/skills/types`
+  成功列出类型绑定目录下的真实 UnixFS 链接、CID 与 Tsize；
+- `pnpm --filter @ipab/cli lint-package`（`publint --strict`）通过。
+
+## 用户亲手验收参考命令
+
+```sh
+node apps/cli/dist/main.js --state-dir <临时不存在目录> fs ls
+node apps/cli/dist/main.js --state-dir <临时不存在目录> fs ls --all
+node apps/cli/dist/main.js --state-dir <临时不存在目录> fs stat ipab/skills/global/ipab
+```

@@ -25,9 +25,19 @@ export const skillType: BundleType = {
   },
 };
 export const skillSchema = await encodeSchema(skillType);
-export async function skillIdentity(
+
+export interface SkillMetadata {
+  name: string;
+  description: string;
+  license?: string;
+  compatibility?: string;
+  metadata?: Record<string, string>;
+  allowedTools?: string;
+}
+
+export async function inspectSkillBundle(
   bundle: Awaited<ReturnType<typeof openBundle>>,
-): Promise<string> {
+): Promise<SkillMetadata> {
   if (
     bundle.schemaKey !== skillSchema.cid.toString() ||
     bundle.manifest.entry !== "SKILL.md" ||
@@ -49,5 +59,37 @@ export async function skillIdentity(
     metadata.name.length > 64
   )
     throw new HostError("Invalid Skill frontmatter name.");
-  return metadata.name;
+  if (
+    typeof metadata.description !== "string" ||
+    metadata.description.length === 0 ||
+    metadata.description.length > 1024
+  )
+    throw new HostError("Invalid Skill frontmatter description.");
+  const result: SkillMetadata = {
+    name: metadata.name,
+    description: metadata.description,
+  };
+  if (typeof metadata.license === "string") result.license = metadata.license;
+  if (typeof metadata.compatibility === "string")
+    result.compatibility = metadata.compatibility;
+  if (
+    metadata.metadata &&
+    typeof metadata.metadata === "object" &&
+    !Array.isArray(metadata.metadata)
+  ) {
+    const entries = Object.entries(
+      metadata.metadata as Record<string, unknown>,
+    );
+    if (entries.every(([, value]) => typeof value === "string"))
+      result.metadata = Object.fromEntries(entries as [string, string][]);
+  }
+  if (typeof metadata["allowed-tools"] === "string")
+    result.allowedTools = metadata["allowed-tools"];
+  return result;
+}
+
+export async function skillIdentity(
+  bundle: Awaited<ReturnType<typeof openBundle>>,
+): Promise<string> {
+  return (await inspectSkillBundle(bundle)).name;
 }

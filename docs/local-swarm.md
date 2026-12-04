@@ -115,7 +115,7 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
 - **Seed 内容**：
   - 复用 `createSwarm`
     现有的 seed 逻辑：导入 4 个内置模板 CAR（`seedTemplateNames`）和内置 `ipab`
-    Skill（`ipab/skills/ipab`）；
+    Skill（`ipab/skills/global/ipab`）；
   - 不预置任何 App 注册；
   - 使用 `writeV7RootBundle(store, LOCAL_SWARM_URL, defaultSwarmMeta(), names)`
     写入标准 v7 UnixFS 根；
@@ -221,7 +221,7 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
 1. **全新环境开箱即用（无 HOME 身份、无 Kubo、无网络、无 pointers 配置）**：
    - `ipab swarm list` 显示 `local` 且标记为默认和本地内置；
    - `ipab templates list` 自动懒初始化并列出 4 个内置模板；
-   - `ipab skills list` 列出内置 `ipab/skills/ipab`；
+   - `ipab skills list` 列出内置 `ipab/skills/global/ipab`；
    - `ipab publish` / `ipab get ipab:///...` / `ipab unpublish` 完整闭环；
    - `ipab fs ls` / `ipab fs stat` / `ipab fs set` /
      `ipab fs rm`（含根元数据保护与空父目录自动裁剪）在 `local`

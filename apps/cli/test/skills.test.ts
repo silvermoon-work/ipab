@@ -24,7 +24,20 @@ import type * as FileSystem from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import { openBundle } from "@ipab/bundle";
+import {
+  encodeBundleCar,
+  memoryTree,
+  streamChunks,
+} from "@ipab/bundle-builder";
+import { CarBlockIterator } from "@ipld/car";
+import { stringify } from "yaml";
 import type { SwarmContext, SharedSkill } from "../src/swarm.js";
+import {
+  inspectSkillBundle,
+  skillIdentity,
+  skillType,
+} from "../src/skill-definition.js";
 import {
   manageSkills,
   syncDaemonSkills,
@@ -50,6 +63,7 @@ const mocks = vi.hoisted(() => ({
   sources: new Map<string, string>(),
   discovery: vi.fn(),
   header: vi.fn<() => Promise<unknown>>(),
+  syncTypeSkills: vi.fn<() => Promise<number>>(() => Promise.resolve(0)),
   syncTemplates: vi.fn<() => Promise<void>>(),
   syncRegistry: vi.fn<() => Promise<void>>(),
   syncPivot: vi.fn<() => Promise<void>>(() => Promise.resolve()),
@@ -83,8 +97,10 @@ vi.mock("node:fs/promises", async (original) => {
 vi.mock("../src/swarm.js", () => ({
   swarmHeader: mocks.header,
   syncPivotReplicationAndIndex: mocks.syncPivot,
+  syncSwarmTypeSkills: mocks.syncTypeSkills,
   syncSwarmTemplates: mocks.syncTemplates,
   syncSwarmRegistry: mocks.syncRegistry,
+  swarmTypeSkills: vi.fn(() => Promise.resolve([])),
   swarmSkills: (...args: unknown[]) => {
     mocks.discovery(...args);
     return Promise.resolve(mocks.discovered);
@@ -127,13 +143,19 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     mocks.header
       .mockReset()
       .mockResolvedValue({ snapshot: { v: 2, names: {} } });
+    mocks.syncTypeSkills.mockReset().mockResolvedValue(0);
     mocks.syncTemplates.mockReset().mockResolvedValue();
     mocks.syncRegistry.mockReset().mockResolvedValue();
     root = resolve(".test-work", randomUUID());
     home = join(root, "home");
     await mkdir(home, { recursive: true });
     mocks.discovered = [
-      { name: "ipab/skills/hello", identity: "hello", cid: payload1 },
+      {
+        name: "ipab/skills/global/hello",
+        identity: "hello",
+        cid: payload1,
+        description: "Hello",
+      },
     ];
     mocks.sources.clear();
     const source = join(root, "source");
@@ -304,6 +326,7 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       "local-first",
     );
     expect(mocks.discovery).toHaveBeenCalledOnce();
+    expect(mocks.syncTypeSkills).toHaveBeenCalledWith(context, swarm, header);
     expect(mocks.syncTemplates).toHaveBeenCalledWith(context, swarm, header);
     expect(mocks.syncRegistry).toHaveBeenCalledWith(context, swarm, header);
 
@@ -323,6 +346,65 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     expect(mocks.syncTemplates).toHaveBeenCalledTimes(2);
     expect(mocks.syncRegistry).toHaveBeenCalledTimes(2);
   });
+  it("TC-S3: isolates skills and typeSkills slots bidirectionally in syncDaemonSwarm", async () => {
+    context.diagnostic = vi.fn();
+    const header = { snapshot: { v: 2, names: {} } };
+    mocks.header.mockResolvedValue(header);
+    mocks.syncTypeSkills.mockResolvedValue(2);
+
+    // 1. Normal sync: skills counts global/*, typeSkills counts types/*, port only gets global/*
+    const summary1 = await syncDaemonSwarm(context, swarm, port);
+    expect(summary1.skills).toEqual({ status: "ok", count: 1, error: null });
+    expect(summary1.typeSkills).toEqual({
+      status: "ok",
+      count: 2,
+      error: null,
+    });
+    expect(port.install).toHaveBeenCalledTimes(1);
+
+    // 2. Global skills slot fails (local edit conflict), typeSkills/templates/registry still succeed
+    await writeFile(
+      join(home, ".agents", "skills", "hello", "SKILL.md"),
+      "local-edit-conflict",
+    );
+    let capturedSummary: unknown;
+    await expect(
+      syncDaemonSwarm(context, swarm, port, (s) => {
+        capturedSummary = s;
+      }),
+    ).rejects.toThrow("skills:");
+    expect(capturedSummary).toMatchObject({
+      skills: { status: "error", count: 0 },
+      typeSkills: { status: "ok", count: 2, error: null },
+      templates: { status: "ok", error: null },
+      registry: { status: "ok", error: null },
+    });
+
+    // 3. Restore global skill, fail typeSkills slot -> global skills/templates/registry still succeed
+    await writeFile(
+      join(home, ".agents", "skills", "hello", "SKILL.md"),
+      "---\nname: hello\ndescription: Hello\n---\nContent\n",
+    );
+    mocks.syncTypeSkills.mockRejectedValueOnce(
+      new Error("invalid type skill artifact"),
+    );
+    capturedSummary = undefined;
+    await expect(
+      syncDaemonSwarm(context, swarm, port, (s) => {
+        capturedSummary = s;
+      }),
+    ).rejects.toThrow("typeSkills: invalid type skill artifact");
+    expect(capturedSummary).toMatchObject({
+      skills: { status: "ok", count: 1, error: null },
+      typeSkills: {
+        status: "error",
+        count: 0,
+        error: "invalid type skill artifact",
+      },
+      templates: { status: "ok", error: null },
+      registry: { status: "ok", error: null },
+    });
+  });
   it("previews exact source, changes, installer and agents without invoking npx or installing files", async () => {
     const result = await manageSkills(
       context,
@@ -331,9 +413,10 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       port,
     );
     expect(result.items[0]).toMatchObject({
-      name: "ipab/skills/hello",
+      name: "ipab/skills/global/hello",
       cid: payload1,
       identity: "hello",
+      description: "Hello",
       status: "not installed",
     });
     expect(options.preview).toHaveBeenCalledWith(
@@ -383,9 +466,10 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
   });
   it("uses explicit agent directories, including canonical-read exceptions, and synchronizes only named Skills", async () => {
     mocks.discovered.push({
-      name: "ipab/skills/other",
+      name: "ipab/skills/global/other",
       identity: "other",
       cid: payload2,
+      description: "Other",
     });
     const result = await manageSkills(
       context,
@@ -617,7 +701,7 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       { ...options, sync: false },
       port,
     );
-    expect(removed.orphaned[0]?.name).toBe("ipab/skills/hello");
+    expect(removed.orphaned[0]?.name).toBe("ipab/skills/global/hello");
     expect(await readFile(path, "utf8")).toBe("My local edits");
     expect(port.install).toHaveBeenCalledTimes(1);
   });
@@ -802,9 +886,10 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
   it("reports an old identity as source removed when its shared Name now publishes a different identity", async () => {
     await manageSkills(context, swarm, options, port);
     mocks.discovered[0] = {
-      name: "ipab/skills/hello",
+      name: "ipab/skills/global/hello",
       identity: "replacement",
       cid: payload2,
+      description: "Replacement",
     };
     const listed = await manageSkills(
       context,
@@ -813,7 +898,7 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
       port,
     );
     expect(listed.orphaned[0]).toMatchObject({
-      name: "ipab/skills/hello",
+      name: "ipab/skills/global/hello",
       identity: "hello",
       status: "source removed",
     });
@@ -1025,6 +1110,162 @@ describe("Swarm Skills synchronization", { tags: ["mock"] }, () => {
     });
     it("refuses an oversized path inventory instead of returning a partial ownership fingerprint", async () => {
       await expect(skillFingerprint(path)).rejects.toThrow("file limit");
+    });
+  });
+  describe("inspectSkillBundle & skillIdentity (TC-S1, TC-S2)", () => {
+    const buildInMemoryBundle = async (
+      files: Record<string, string | Uint8Array>,
+    ) => {
+      const encoded = await encodeBundleCar(
+        memoryTree(
+          new Map(
+            Object.entries(files).map(([name, content]) => [
+              name,
+              typeof content === "string"
+                ? new TextEncoder().encode(content)
+                : content,
+            ]),
+          ),
+        ),
+      );
+      const blocks = new Map<string, Uint8Array>();
+      try {
+        const reader = await CarBlockIterator.fromIterable(
+          streamChunks(encoded.stream),
+        );
+        for await (const block of reader)
+          blocks.set(block.cid.toV1().toString(), block.bytes);
+      } finally {
+        await encoded.close();
+      }
+      return openBundle(encoded.cid, {
+        resolveCid: (cid) => {
+          const bytes = blocks.get(cid.toV1().toString());
+          if (!bytes)
+            return Promise.reject(new Error(`Missing ${cid.toString()}`));
+          return Promise.resolve(bytes);
+        },
+      });
+    };
+
+    it("TC-S1: extracts full and minimal SkillMetadata and keeps skillIdentity aligned", async () => {
+      const fullBundle = await buildInMemoryBundle({
+        ".bundle.yaml": stringify({
+          title: "full-skill",
+          type: ".bundle-type.yaml",
+          entry: "SKILL.md",
+        }),
+        ".bundle-type.yaml": stringify(skillType),
+        "SKILL.md": [
+          "---",
+          "name: full-skill",
+          "description: Full skill description",
+          "license: MIT",
+          "compatibility: Node >=22.20",
+          "allowed-tools: Bash Read",
+          "metadata:",
+          "  owner: team-a",
+          "---",
+          "",
+          "# Full Skill",
+        ].join("\n"),
+      });
+      expect(await inspectSkillBundle(fullBundle)).toEqual({
+        name: "full-skill",
+        description: "Full skill description",
+        license: "MIT",
+        compatibility: "Node >=22.20",
+        allowedTools: "Bash Read",
+        metadata: { owner: "team-a" },
+      });
+      expect(await skillIdentity(fullBundle)).toBe("full-skill");
+
+      const minimalBundle = await buildInMemoryBundle({
+        ".bundle.yaml": stringify({
+          title: "min-skill",
+          type: ".bundle-type.yaml",
+          entry: "SKILL.md",
+        }),
+        ".bundle-type.yaml": stringify(skillType),
+        "SKILL.md": "---\nname: min-skill\ndescription: Minimal\n---\n\nBody\n",
+      });
+      const minimal = await inspectSkillBundle(minimalBundle);
+      expect(minimal).toEqual({
+        name: "min-skill",
+        description: "Minimal",
+      });
+      expect(minimal.license).toBeUndefined();
+      expect(minimal.compatibility).toBeUndefined();
+      expect(minimal.metadata).toBeUndefined();
+      expect(minimal.allowedTools).toBeUndefined();
+    });
+
+    it("TC-S2: rejects missing/invalid description, invalid name, and non-Skill bundles", async () => {
+      const validBundle = await buildInMemoryBundle({
+        ".bundle.yaml": stringify({
+          title: "valid",
+          type: ".bundle-type.yaml",
+          entry: "SKILL.md",
+        }),
+        ".bundle-type.yaml": stringify(skillType),
+        "SKILL.md": "---\nname: valid-name\ndescription: ok\n---\nBody\n",
+      });
+      const withMd = (skillMd: string) => ({
+        ...validBundle,
+        readFile: () =>
+          Promise.resolve(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(skillMd));
+                controller.close();
+              },
+            }),
+          ),
+      });
+
+      for (const badDesc of [
+        "---\nname: valid-name\n---\nBody\n",
+        '---\nname: valid-name\ndescription: ""\n---\nBody\n',
+        "---\nname: valid-name\ndescription: 123\n---\nBody\n",
+        `---\nname: valid-name\ndescription: ${"a".repeat(1025)}\n---\nBody\n`,
+      ]) {
+        const bundle = withMd(badDesc) as unknown as Awaited<
+          ReturnType<typeof openBundle>
+        >;
+        await expect(inspectSkillBundle(bundle)).rejects.toThrow(
+          "Invalid Skill frontmatter description.",
+        );
+        await expect(skillIdentity(bundle)).rejects.toThrow(
+          "Invalid Skill frontmatter description.",
+        );
+      }
+
+      for (const badName of [
+        "---\nname: BadName\ndescription: ok\n---\nBody\n",
+        "---\nname: bad_name\ndescription: ok\n---\nBody\n",
+        "---\nname: bad--name\ndescription: ok\n---\nBody\n",
+        `---\nname: ${"a".repeat(65)}\ndescription: ok\n---\nBody\n`,
+      ]) {
+        const bundle = withMd(badName) as unknown as Awaited<
+          ReturnType<typeof openBundle>
+        >;
+        await expect(inspectSkillBundle(bundle)).rejects.toThrow(
+          "Invalid Skill frontmatter name.",
+        );
+      }
+
+      const wrongEntry = await buildInMemoryBundle({
+        ".bundle.yaml": stringify({
+          title: "wrong-entry",
+          type: ".bundle-type.yaml",
+          entry: "OTHER.md",
+        }),
+        ".bundle-type.yaml": stringify(skillType),
+        "OTHER.md": "---\nname: ok\ndescription: ok\n---\nBody\n",
+      });
+      await expect(inspectSkillBundle(wrongEntry)).rejects.toThrow(
+        "Skill must use the exact Skill type and a validated root SKILL.md entry.",
+      );
     });
   });
 });

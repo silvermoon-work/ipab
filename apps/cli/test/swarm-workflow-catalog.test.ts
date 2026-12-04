@@ -47,6 +47,10 @@ import {
   setSwarmTemplate,
   removeSwarmTemplate,
   swarmSkills,
+  swarmTypeSkills,
+  swarmTypeSkill,
+  setSwarmSkill,
+  removeSwarmSkill,
   writeSnapshot,
   type SwarmContext,
 } from "../src/swarm.js";
@@ -266,7 +270,9 @@ describe(
       expect(vi.mocked(pinModule.pinCid).mock.lastCall?.[3]).toEqual(
         expect.arrayContaining([initial.stateCid, ...seeded]),
       );
-      expect(closure).toContain(initialNames["ipab/skills/ipab"]!.toString());
+      expect(closure).toContain(
+        initialNames["ipab/skills/global/ipab"]!.toString(),
+      );
       expect(await resolveTemplateSelector(owner, "node", url)).toBe(seeded[0]);
       const metaCid = await jsonBundle(store, swarmMetaType, {
         templatePath: "custom/templates",
@@ -1010,7 +1016,7 @@ describe(
         expect.arrayContaining([
           legacy.stateCid,
           node,
-          initialNames["ipab/skills/ipab"]!.toString(),
+          initialNames["ipab/skills/global/ipab"]!.toString(),
         ]),
       );
       await publish(owner, legacy.stateCid, { swarm: url, name: "states/old" });
@@ -1034,19 +1040,31 @@ describe(
     it("discovers exact Skill payloads and frontmatter identities from one selected verified snapshot", async () => {
       const registered = mockSkillRetention();
       const header = await swarmHeader(owner, url, true);
-      const cid = (await snapshotNames(header))["ipab/skills/ipab"]!.toString();
-      expect(await swarmSkills(owner, url, [], "test-skills")).toEqual([
-        { name: "ipab/skills/ipab", cid, identity: "ipab" },
+      const cid = (await snapshotNames(header))[
+        "ipab/skills/global/ipab"
+      ]!.toString();
+      expect(await swarmSkills(owner, url, [], "test-skills")).toMatchObject([
+        {
+          name: "ipab/skills/global/ipab",
+          cid,
+          identity: "ipab",
+        },
       ]);
-      expect(await swarmSkills(owner, url, ["ipab"], "test-skills")).toEqual([
-        { name: "ipab/skills/ipab", cid, identity: "ipab" },
+      expect(
+        await swarmSkills(owner, url, ["ipab"], "test-skills"),
+      ).toMatchObject([
+        {
+          name: "ipab/skills/global/ipab",
+          cid,
+          identity: "ipab",
+        },
       ]);
       expect(registered).toHaveBeenCalledWith(
         "test-skills",
         expect.arrayContaining([cid]),
       );
       await expect(
-        swarmSkills(owner, url, ["ipab/skills/missing"], "test-skills"),
+        swarmSkills(owner, url, ["ipab/skills/global/missing"], "test-skills"),
       ).rejects.toThrow("not found");
       const fetcher = vi.fn(owner.fetch);
       owner.fetch = fetcher;
@@ -1090,30 +1108,52 @@ describe(
         expect: legacy,
       });
       expect(await swarmSkills(owner, url, [], "test-skills")).toEqual([]);
-      const cid = seededNames["ipab/skills/ipab"]!.toString();
+      const cid = seededNames["ipab/skills/global/ipab"]!.toString();
       const artifact = await publish(owner, cid, {
         swarm: url,
-        name: "custom/skills/ipab",
+        name: "custom/skills/global/ipab",
       });
       expect(artifact).not.toBe(cid);
       expect(
-        await swarmSkills(owner, url, ["custom/skills/ipab"], "test-skills"),
-      ).toEqual([{ name: "custom/skills/ipab", cid, identity: "ipab" }]);
-      expect(await swarmSkills(owner, url, ["ipab"], "test-skills")).toEqual([
-        { name: "custom/skills/ipab", cid, identity: "ipab" },
+        await swarmSkills(
+          owner,
+          url,
+          ["custom/skills/global/ipab"],
+          "test-skills",
+        ),
+      ).toMatchObject([
+        {
+          name: "custom/skills/global/ipab",
+          cid,
+          identity: "ipab",
+        },
+      ]);
+      expect(
+        await swarmSkills(owner, url, ["ipab"], "test-skills"),
+      ).toMatchObject([
+        {
+          name: "custom/skills/global/ipab",
+          cid,
+          identity: "ipab",
+        },
       ]);
     });
     it("rejects duplicate install names, non-Skill types and a non-root SKILL.md without invoking any downloaded content", async () => {
       mockSkillRetention();
       const header = await swarmHeader(owner, url, true);
-      const cid = (await snapshotNames(header))["ipab/skills/ipab"]!.toString();
-      await publish(owner, cid, { swarm: url, name: "ipab/skills/alias" });
+      const cid = (await snapshotNames(header))[
+        "ipab/skills/global/ipab"
+      ]!.toString();
+      await publish(owner, cid, {
+        swarm: url,
+        name: "ipab/skills/global/alias",
+      });
       await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
         "Duplicate Skill",
       );
       const duplicate = (
         await snapshotNames(await swarmHeader(owner, url, true))
-      )["ipab/skills/alias"]!.toString();
+      )["ipab/skills/global/alias"]!.toString();
       const wrong = await jsonBundle(
         store,
         { contentType: "application/json" },
@@ -1121,7 +1161,7 @@ describe(
       );
       await publish(owner, wrong, {
         swarm: url,
-        name: "ipab/skills/alias",
+        name: "ipab/skills/global/alias",
         expect: duplicate,
       });
       await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
@@ -1159,10 +1199,10 @@ describe(
       }
       const occupied = (
         await snapshotNames(await swarmHeader(owner, url, true))
-      )["ipab/skills/alias"]!.toString();
+      )["ipab/skills/global/alias"]!.toString();
       await publish(owner, markdown, {
         swarm: url,
-        name: "ipab/skills/alias",
+        name: "ipab/skills/global/alias",
         expect: occupied,
       });
       await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
@@ -1634,6 +1674,212 @@ describe(
       );
       fail = undefined;
       expect(await swarmRegistrations(owner, url)).toEqual([]);
+    });
+
+    it("TC-C1..C5: manages global and type Skill associations atomically with conflict/idempotency/validation guarantees", async () => {
+      mockSkillRetention();
+      const buildSkill = async (name: string, description: string) => {
+        const files = {
+          ".bundle.yaml": JSON.stringify({
+            title: name,
+            entry: "SKILL.md",
+            type: ".bundle-type.yaml",
+          }),
+          ".bundle-type.yaml": JSON.stringify(skillType),
+          "SKILL.md": `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n`,
+        };
+        const encoded = await encodeBundleCar(
+          memoryTree(
+            new Map(
+              Object.entries(files).map(([path, value]) => [
+                path,
+                new TextEncoder().encode(value),
+              ]),
+            ),
+          ),
+        );
+        const cid = encoded.cid.toString();
+        try {
+          const blocks = await CarBlockIterator.fromIterable(
+            streamChunks(encoded.stream),
+          );
+          for await (const block of blocks)
+            await store.put(block.cid, block.bytes);
+        } finally {
+          await encoded.close();
+        }
+        return cid;
+      };
+
+      const skillA = await buildSkill("alpha", "Alpha description");
+      const skillB = await buildSkill("beta", "Beta description");
+      const schema1 = (
+        await encodeSchema({
+          contentType: "application/json",
+          schema: { type: "object", properties: { s: { const: 1 } } },
+        })
+      ).cid.toString();
+      const schema2 = (
+        await encodeSchema({
+          contentType: "application/json",
+          schema: { type: "object", properties: { s: { const: 2 } } },
+        })
+      ).cid.toString();
+      const schema3 = (
+        await encodeSchema({
+          contentType: "application/json",
+          schema: { type: "object", properties: { s: { const: 3 } } },
+        })
+      ).cid.toString();
+
+      // TC-C5: Seed path is ipab/skills/global/ipab, types/ missing returns []
+      const initialHeader = await swarmHeader(owner, url, true);
+      const initialNames = await snapshotNames(initialHeader);
+      expect(initialNames["ipab/skills/global/ipab"]).toBeDefined();
+      expect(initialNames["ipab/skills/ipab"]).toBeUndefined();
+      expect(await swarmTypeSkills(owner, url)).toEqual([]);
+
+      // TC-C1: legacy flat entry directly under ipab/skills/ is silently ignored
+      await publish(owner, skillA, {
+        swarm: url,
+        name: "ipab/skills/legacy-flat",
+        snapshot: true,
+      });
+      expect(await swarmTypeSkills(owner, url)).toEqual([]);
+      expect(
+        (await swarmSkills(owner, url, [], "test-skills")).map((s) => s.name),
+      ).toEqual(["ipab/skills/global/ipab"]);
+
+      // TC-C3: single HEAD CAS multi-target atomic write with dedup + sort
+      const headerBefore = await swarmHeader(owner, url, true);
+      const set1 = await setSwarmSkill(owner, url, {
+        skillCid: skillA,
+        global: true,
+        types: [schema2, schema1, schema1],
+        replace: false,
+      });
+      expect(set1.changed).toBe(true);
+      expect(set1.previousRootCid).toBe(headerBefore.head.root);
+      expect(set1.previousHeadCid).toBe(headerBefore.head.cid);
+      expect(set1.rootCid).not.toBe(headerBefore.head.root);
+      expect(set1.identity).toBe("alpha");
+      expect(set1.description).toBe("Alpha description");
+      expect(set1.targets).toHaveLength(3);
+      expect(set1.targets.every((t) => t.changed)).toBe(true);
+
+      // Idempotent noop
+      const setNoop = await setSwarmSkill(owner, url, {
+        skillCid: skillA,
+        global: true,
+        types: [schema1, schema2],
+        replace: false,
+      });
+      expect(setNoop.changed).toBe(false);
+      expect(setNoop.headCid).toBe(set1.headCid);
+      expect(setNoop.previousHeadCid).toBe(set1.headCid);
+
+      // Conflict without --replace aborts entire batch (exitCode 3, EDIT_CONFLICT)
+      await expect(
+        setSwarmSkill(owner, url, {
+          skillCid: skillB,
+          global: false,
+          types: [schema1, schema3],
+          replace: false,
+        }),
+      ).rejects.toMatchObject({ exitCode: 3, code: "EDIT_CONFLICT" });
+      expect(await swarmTypeSkill(owner, url, schema3)).toBeUndefined();
+
+      // With --replace overwrites schema1 and creates schema3 atomically
+      const setReplace = await setSwarmSkill(owner, url, {
+        skillCid: skillB,
+        global: false,
+        types: [schema1, schema3],
+        replace: true,
+      });
+      expect(setReplace.changed).toBe(true);
+      expect(
+        setReplace.targets.find((t) => t.schemaCid === schema1)?.previousCid,
+      ).toBe(skillA);
+      expect(
+        setReplace.targets.find((t) => t.schemaCid === schema3)?.previousCid,
+      ).toBeNull();
+
+      // Partial idempotency: schema1 unchanged, global/beta created
+      const setPartial = await setSwarmSkill(owner, url, {
+        skillCid: skillB,
+        global: true,
+        types: [schema1],
+        replace: false,
+      });
+      expect(setPartial.changed).toBe(true);
+      expect(
+        setPartial.targets.find((t) => t.scope === "global")?.changed,
+      ).toBe(true);
+      expect(
+        setPartial.targets.find((t) => t.schemaCid === schema1)?.changed,
+      ).toBe(false);
+
+      // TC-C5: swarmTypeSkills sorted by schemaCid & swarmTypeSkill lookup
+      const listedTypes = await swarmTypeSkills(owner, url);
+      expect(listedTypes.map((t) => t.schemaCid)).toEqual(
+        [schema1, schema2, schema3].sort(),
+      );
+      expect(await swarmTypeSkill(owner, url, schema1)).toMatchObject({
+        schemaCid: schema1,
+        cid: skillB,
+        identity: "beta",
+        description: "Beta description",
+      });
+
+      // TC-C2: setSwarmSkill rejects Artifact & non-Skill before CAS
+      const artifactCid = await publish(owner, skillA, {
+        swarm: url,
+        name: "artifacts/skill-a",
+      });
+      await expect(
+        setSwarmSkill(owner, url, {
+          skillCid: artifactCid,
+          global: false,
+          types: [schema1],
+          replace: true,
+        }),
+      ).rejects.toThrow("must directly reference an exact Skill type Bundle");
+
+      // TC-C4: removeSwarmSkill missing target aborts entire batch
+      const missingSchema = (
+        await encodeSchema({
+          contentType: "application/json",
+          schema: { type: "object", properties: { s: { const: 99 } } },
+        })
+      ).cid.toString();
+      await expect(
+        removeSwarmSkill(owner, url, {
+          globalName: "alpha",
+          types: [schema1, missingSchema],
+        }),
+      ).rejects.toMatchObject({ exitCode: 1, code: "SKILL_NOT_FOUND" });
+      expect(await swarmTypeSkill(owner, url, schema1)).toBeDefined();
+
+      // Atomic multi-target removal
+      const removed = await removeSwarmSkill(owner, url, {
+        globalName: "alpha",
+        types: [schema1, schema2, schema3],
+      });
+      expect(removed.changed).toBe(true);
+      expect(removed.removed).toHaveLength(4);
+      expect(await swarmTypeSkills(owner, url)).toEqual([]);
+
+      // TC-C2: types/* strictly rejects Artifact
+      await publish(owner, skillA, {
+        swarm: url,
+        name: `ipab/skills/types/${schema1}`,
+      });
+      await expect(swarmTypeSkills(owner, url)).rejects.toThrow(
+        "must directly reference an exact Skill type Bundle",
+      );
+      await expect(swarmTypeSkill(owner, url, schema1)).rejects.toThrow(
+        "must directly reference an exact Skill type Bundle",
+      );
     });
   },
 );

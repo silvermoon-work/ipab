@@ -18,6 +18,7 @@ export interface DaemonSyncSummary {
   headCid: string | null;
   stateCid: string | null;
   skills: DaemonSyncSection;
+  typeSkills: DaemonSyncSection;
   templates: DaemonSyncSection;
   registry: DaemonSyncSection;
 }
@@ -97,6 +98,7 @@ export function emptySyncState(): DaemonSyncState {
     headCid: null,
     stateCid: null,
     skills: { status: "skipped", count: 0, error: null },
+    typeSkills: { status: "skipped", count: 0, error: null },
     templates: { status: "skipped", count: 0, error: null },
     registry: { status: "skipped", count: 0, error: null },
   };
@@ -639,6 +641,7 @@ tr.clickable:hover td{background:var(--surface-2)}
     syncRow.append(
       badge("Sync: " + s.sync.status, s.sync.status === "ok" ? "ok" : s.sync.status === "error" ? "err" : "muted"),
       renderSyncPill("Skills", s.sync.skills),
+      renderSyncPill("Type Skills", s.sync.typeSkills),
       renderSyncPill("Templates", s.sync.templates),
       renderSyncPill("Registry", s.sync.registry),
     );

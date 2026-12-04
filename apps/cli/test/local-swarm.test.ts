@@ -314,6 +314,9 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         items: { name: string; identity: string }[];
       };
       expect(skillPayload.items.map((item) => item.name)).toContain(
+        "ipab/skills/global/ipab",
+      );
+      expect(skillPayload.items.map((item) => item.name)).not.toContain(
         "ipab/skills/ipab",
       );
 
@@ -460,6 +463,8 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         local: {
           templates: seedTemplateNames.length,
           skills: 1,
+          globalSkills: 1,
+          typeSkills: 0,
           registrations: 1,
         },
       });
@@ -762,7 +767,7 @@ describe(
           items: { name: string; identity: string }[];
         };
         expect(skillPayload.items.map((item) => item.name)).toContain(
-          "ipab/skills/ipab",
+          "ipab/skills/global/ipab",
         );
 
         const note = await content(work.store, "local-note-e2e", {
@@ -808,5 +813,62 @@ describe(
         expect(existsSync(join(env.HOME!, ".ipab", "identity"))).toBe(false);
       },
     );
+
+    it("TC-M2: counts globalSkills and typeSkills separately in swarm status and ignores legacy flat entries", async () => {
+      const note = await content(work.store, "status-count-note", {
+        title: "Count Note",
+        description: "For status counting",
+      });
+      const seededSkills = await cli(
+        work.stateDir,
+        ["--json", "skills", "list"],
+        { env },
+      );
+      expect(seededSkills.code, seededSkills.err).toBe(0);
+      const seedCid = (
+        JSON.parse(seededSkills.out) as {
+          items: { name: string; cid: string }[];
+        }
+      ).items.find((item) => item.name === "ipab/skills/global/ipab")!.cid;
+
+      // Add a second global entry, one type entry, and one legacy flat entry under ipab/skills/
+      const setSecondGlobal = await cli(
+        work.stateDir,
+        ["--json", "fs", "set", "ipab/skills/global/second", seedCid],
+        { env },
+      );
+      expect(setSecondGlobal.code, setSecondGlobal.err).toBe(0);
+      const setType = await cli(
+        work.stateDir,
+        ["--json", "skills", "set", seedCid, "--type", note.schema],
+        { env },
+      );
+      expect(setType.code, setType.err).toBe(0);
+      const setLegacy = await cli(
+        work.stateDir,
+        ["--json", "fs", "set", "ipab/skills/legacy-flat", seedCid],
+        { env },
+      );
+      expect(setLegacy.code, setLegacy.err).toBe(0);
+
+      const textStatus = await cli(work.stateDir, ["swarm", "status"], { env });
+      expect(textStatus.code, textStatus.err).toBe(0);
+      expect(textStatus.out).toContain("Skills: 3 [global: 2, types: 1]");
+
+      const jsonStatus = await cli(
+        work.stateDir,
+        ["--json", "swarm", "status"],
+        { env },
+      );
+      expect(jsonStatus.code, jsonStatus.err).toBe(0);
+      expect(JSON.parse(jsonStatus.out)).toMatchObject({
+        mode: "local",
+        local: {
+          skills: 3,
+          globalSkills: 2,
+          typeSkills: 1,
+        },
+      });
+    });
   },
 );

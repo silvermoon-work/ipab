@@ -111,9 +111,9 @@ owner。
 本机内容别名不再恢复。register 和历史保存准确 CID，
 不随 pin 改名重写。
 
-包内 IPAB Skill 仅用于新 Swarm 首个 HEAD 的普通 `ipab/skills/ipab` seed；
-运行时通过 Meta.skillPath 与 `skills list/sync` 发现／显式安装，不再暴露 builtin
-pin。
+包内 IPAB Skill 仅用于新 Swarm 首个 HEAD 的普通 `ipab/skills/global/ipab` seed；
+运行时通过 Meta.skillPath（`global/` 与 `types/`）与
+`skills list/show/set/remove/sync` 发现／管理／显式安装，不再暴露 builtin pin。
 App／Template 的准确类型 alias 仍用于类型检查，不是可运行 Bundle pin。
 默认模板 CAR 仅是新 Swarm 的初始化 seed，模板没有 builtin pin 或运行时回退。
 安装内容按相同协议计算并验证 CID，已缓存的准确 Skill CID 支持离线读取；

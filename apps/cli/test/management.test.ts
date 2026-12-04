@@ -64,6 +64,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const state = new State(work.stateDir);
     state.setConfig("swarm.default", current);
     state.close();
+    vi.spyOn(swarmModule, "swarmTypeSkills").mockResolvedValue([]);
     const managed = vi
       .spyOn(skillsModule, "manageSkills")
       .mockImplementation((_context, swarm, options) => {

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CarBlockIterator } from "@ipld/car/iterator";
@@ -103,7 +105,10 @@ function createTestEnv(): {
   context: SwarmContext;
   cleanup: () => Promise<void>;
 } {
-  const dir = resolve(".cache", `cmd-unixfs-${randomUUID()}`);
+  const dir = join(
+    realpathSync.native(tmpdir()),
+    `ipab-cmd-unixfs-${randomUUID()}`,
+  );
   const store = new IpfsStore({ dataDir: join(dir, "store") });
   const state = new State(join(dir, "state"));
   const context: SwarmContext = {

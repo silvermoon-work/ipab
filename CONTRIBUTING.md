@@ -299,12 +299,38 @@ pnpm exec turbo run test --filter=<package-name>
 
 ## CI 与交付
 
-### rc.11 发布候选
+### rc.12 发布候选
 
-本轮候选为 CLI `0.1.0-rc.11` 与 Web App `0.1.0-rc.6`，尚未发布；Store
+候选为 CLI `0.1.0-rc.12`、Store `0.1.0-rc.6`、Bundle／Builder `0.1.0-rc.10`
+和 Web App `0.1.0-rc.7`，尚未发布。
+Store 与 Web
+App 有交付源码变更；Bundle／Builder 随 workspace 运行时依赖重新交付，
+不改变其 Bundle／CAR 语义。发布顺序为 Store → Bundle → Builder → Web App → CLI，
+每包发布后确认 registry 依赖可用，再推进下一包；不发布 private
+workspace 或 Silvermoon。
+开发 Node 仍为 26.14.0，消费者最低 Node 保持 22.20.0。
+
+`release/rc12` 从 `03da623318217fafdda3c38fc8e4bdedbe216e23` 的最新
+`origin/main` 建立，包含 Swarm UnixFS 文件操作、Pivot 就绪观测与主动复制、
+Store 批量保留及 Web App 协议更新。所有门禁修复留在该 release 分支；
+准确最终提交须通过日常 CI、三环境完整 Release validation 和聚合检查，
+再合并回 `main` 并逐包授权 Trusted Publishing，仅使用 `rc`，不改动 `latest`。
+此前完整验证的 CLI 分支覆盖率为 89.84%，低于既有 90% 门槛；
+不能复用失败提交或降低门槛作为本轮发布证据。
+本轮补齐 Pivot 复制请求与就绪响应的行为测试。Skills CLI 测试同时用
+`TASK_CONTENT_CONFIG` 隔离内容 Store，不能把 `--state-dir` 或传给 `runCli`
+的 HOME 当作内容 Store 隔离；内容配置读取进程环境。UnixFS 测试夹具使用系统
+临时目录，Windows 同步路径通过 `realpathSync.native` 消除短文件名别名。
+测试断言、超时和覆盖率门槛保持不变。
+
+### rc.11 已发布
+
+CLI `0.1.0-rc.11` 与 Web App `0.1.0-rc.6` 已发布至 `rc`；Store
 `0.1.0-rc.5`、Bundle `0.1.0-rc.9`、Builder `0.1.0-rc.9` 交付源码未变化，
-继续复用已发布版本。发布顺序为 Web App → CLI，确认 Web App 在 registry
-可用后再发布 CLI；private workspace 不发布。
+继续复用已发布版本。准确提交为 `a20dbe0f6815044c60d8f44dcf32c3ac6a053ede`，
+[Web App 发布](https://github.com/silvermoon-work/ipab/actions/runs/47068555423)
+与 [CLI 发布](https://github.com/silvermoon-work/ipab/actions/runs/47069049710)
+均成功；private workspace 未发布。
 Node 最低版本保持 22.20.0，开发 Node 保持根 `.node-version`。
 本轮包含内置单机 `local` Swarm、本地 Bundle 目录快照打开、Template Viewer
 文件树与 solo self-Pivot 发布、Web App `disconnectGraceMs` 配置以及测试／CI

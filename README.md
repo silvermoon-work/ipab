@@ -41,11 +41,26 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
-### rc.11 发布候选
+### rc.12 发布候选
 
-CLI `0.1.0-rc.11` 正在 `release/rc11` 分支准备，尚未发布。配套候选为 Web App
-`0.1.0-rc.6`；Bundle／Builder 复用已发布 `0.1.0-rc.9`，Store 复用已发布
-`0.1.0-rc.5`，最低 Node 仍为 22.20.0。
+CLI `0.1.0-rc.12` 正在 `release/rc12` 分支准备，尚未发布。配套候选为 Web App
+`0.1.0-rc.7`、Store `0.1.0-rc.6`、Bundle／Builder `0.1.0-rc.10`，
+最低 Node 仍为 22.20.0。
+
+- Swarm UnixFS 文件操作与命令集成，以及 Pivot 就绪观测和主动复制。
+- Store 增加批量保留更新；Bundle／Builder 随准确 workspace 运行时依赖重新交付。
+- Web App 更新浏览器桥接和会话协议；随包 IPAB Skill 同步更新。
+
+候选版本不代表发布成功。准确提交须通过日常 CI、三环境完整 Release validation，
+合并回 `main` 后再逐包 Trusted Publishing，仅使用 `rc` 通道，不修改 `latest`。
+
+### rc.11 已发布
+
+CLI `0.1.0-rc.11` 与 Web App `0.1.0-rc.6` 已发布至 `rc`，
+准确提交为 `a20dbe0f6815044c60d8f44dcf32c3ac6a053ede`：
+[CLI 发布](https://github.com/silvermoon-work/ipab/actions/runs/47069049710)、
+[Web App 发布](https://github.com/silvermoon-work/ipab/actions/runs/47068555423)。
+Bundle／Builder 复用 `0.1.0-rc.9`，Store 复用 `0.1.0-rc.5`。
 
 - 内置单机 `local` Swarm：无需配置 Variable 服务、Kubo、daemon 或 HOME 身份即可
   使用核心内容与模板／Skill 能力。

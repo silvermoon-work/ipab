@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
@@ -253,7 +255,10 @@ function createLocalEnv(): {
   context: SwarmModule.SwarmContext;
   cleanup: () => Promise<void>;
 } {
-  const dir = resolve(".cache", `swarm-fs-${randomUUID()}`);
+  const dir = join(
+    realpathSync.native(tmpdir()),
+    `ipab-swarm-fs-${randomUUID()}`,
+  );
   const stateDir = join(dir, "state");
   const store = new IpfsStore({ dataDir: join(dir, "blocks") });
   const state = new State(stateDir);

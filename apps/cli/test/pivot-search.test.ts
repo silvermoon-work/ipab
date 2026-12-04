@@ -54,6 +54,8 @@ import {
   signPivotReplicateRequest,
   verifyPivotReplicateRequest,
   parsePivotReplicateRequest,
+  parsePivotStatus,
+  pivotReadinessOverP2p,
 } from "../src/pivot-rpc.js";
 import { parsePublicationPins, pinPublication } from "../src/pivot-service.js";
 import { HostError } from "../src/errors.js";
@@ -219,6 +221,172 @@ describe(
       replicate.mockRejectedValueOnce(new Error("Source disconnected"));
       expect((await post(JSON.stringify(request))).status).toBe(500);
       expect((await fetch(`${base}/v1/status`)).status).toBe(200);
+    });
+
+    it("validates signed replication fields before accepting a request", async () => {
+      const { store } = await createHarness();
+      const headCid = (await putRawFile(store, "replication-head")).toString();
+      const key = await generateKeyPair();
+      const request = await signPivotReplicateRequest(
+        {
+          service: "https://scope.example",
+          scopeId: "abc1234567890123",
+          headId: "def1234567890123",
+          epoch: 1,
+          headCid,
+          member: key.publicRaw,
+        },
+        key.privatePkcs8,
+      );
+      for (const patch of [
+        { extra: true },
+        { v: 2 },
+        { service: 1 },
+        { service: "https://scope.example/" },
+        { scopeId: 1 },
+        { scopeId: "short" },
+        { headId: 1 },
+        { headId: "short" },
+        { epoch: "1" },
+        { epoch: 1.5 },
+        { epoch: 0 },
+        { headCid: null },
+        { member: "invalid" },
+        { timestamp: "1" },
+        { timestamp: 1.5 },
+        { timestamp: -1 },
+        { nonce: 1 },
+        { nonce: "short" },
+        { signature: 1 },
+        { signature: "short" },
+      ]) {
+        expect(() =>
+          parsePivotReplicateRequest({ ...request, ...patch }),
+        ).toThrow();
+      }
+      await expect(
+        verifyPivotReplicateRequest({
+          ...request,
+          epoch: request.epoch + 1,
+        }),
+      ).rejects.toMatchObject({ code: "PIVOT_UNAUTHORIZED" });
+      await expect(
+        verifyPivotReplicateRequest(request, request.timestamp - 61),
+      ).rejects.toThrow("60 seconds");
+    });
+
+    it("validates readiness responses and closes P2P forwards on success, failure and cancellation", async () => {
+      const { store } = await createHarness();
+      const headCid = (await putRawFile(store, "ready-head")).toString();
+      const otherCid = (await putRawFile(store, "other-head")).toString();
+      const status = {
+        v: 1,
+        ready: true,
+        headCid,
+        indexedHeadCid: headCid,
+        syncError: null,
+      };
+      for (const patch of [
+        { v: 2 },
+        { ready: "yes" },
+        { headCid: 1 },
+        { indexedHeadCid: 1 },
+        { syncError: false },
+        { headCid: null },
+      ]) {
+        expect(() => parsePivotStatus({ ...status, ...patch })).toThrow(
+          "Invalid Pivot status",
+        );
+      }
+      expect(
+        parsePivotStatus({
+          ...status,
+          ready: false,
+          indexedHeadCid: null,
+          syncError: "Index pending",
+        }),
+      ).toMatchObject({ ready: false, syncError: "Index pending" });
+
+      const node: KuboNode = {
+        repo: "",
+        gateway: "http://127.0.0.1:8080",
+        api: "http://127.0.0.1:5001",
+        auth: "tok",
+        peerId: "Qm" + "A".repeat(44),
+        addresses: [],
+      };
+      const close = vi.fn(() => Promise.resolve());
+      const forward = vi.fn<typeof p2pForward>().mockResolvedValue({
+        listenAddress: "/ip4/127.0.0.1/tcp/43210",
+        host: "127.0.0.1",
+        port: 43210,
+        close,
+      });
+      const fetcher = vi.fn<typeof fetch>();
+      const options = {
+        node,
+        pivotPeerId: node.peerId,
+        p2pForwardFn: forward,
+        fetcher,
+      };
+      fetcher.mockResolvedValueOnce(Response.json(status));
+      await expect(pivotReadinessOverP2p(options)).resolves.toEqual(status);
+      expect(fetcher).toHaveBeenLastCalledWith(
+        "http://127.0.0.1:43210/v1/status",
+        expect.objectContaining({ method: "GET" }),
+      );
+      const key = await generateKeyPair();
+      const request = await signPivotReplicateRequest(
+        {
+          service: "https://scope.example",
+          scopeId: "abc1234567890123",
+          headId: "def1234567890123",
+          epoch: 1,
+          headCid,
+          member: key.publicRaw,
+        },
+        key.privatePkcs8,
+      );
+      fetcher.mockResolvedValueOnce(Response.json({ ready: true, headCid }));
+      await expect(
+        pivotReadinessOverP2p(
+          { ...options, signal: new AbortController().signal },
+          request,
+        ),
+      ).resolves.toEqual({ ready: true, headCid });
+      expect(fetcher).toHaveBeenLastCalledWith(
+        "http://127.0.0.1:43210/v1/replicate",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify(request),
+        }),
+      );
+      for (const result of [
+        { ready: false, headCid },
+        { ready: true, headCid: otherCid },
+      ]) {
+        fetcher.mockResolvedValueOnce(Response.json(result));
+        await expect(pivotReadinessOverP2p(options, request)).rejects.toThrow(
+          "did not confirm the requested HEAD",
+        );
+      }
+      for (const input of [undefined, request]) {
+        fetcher.mockResolvedValueOnce(
+          new Response("Not supported", { status: 404 }),
+        );
+        await expect(pivotReadinessOverP2p(options, input)).rejects.toThrow(
+          /HTTP 404.*version supporting/,
+        );
+      }
+      fetcher.mockResolvedValueOnce(new Response("not JSON"));
+      await expect(pivotReadinessOverP2p(options)).rejects.toThrow(SyntaxError);
+      expect(close).toHaveBeenCalledTimes(7);
+      const controller = new AbortController();
+      controller.abort(new Error("Cancelled readiness"));
+      await expect(
+        pivotReadinessOverP2p({ ...options, signal: controller.signal }),
+      ).rejects.toThrow("Cancelled readiness");
+      expect(forward).toHaveBeenCalledTimes(7);
     });
 
     it("incrementally indexes v7 UnixFS trees, skips unchanged subtrees on CID diff, and indexes files, dirs, bundles, and nested bundles", async () => {

@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdir, rm, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
   encodeBundleCar,
@@ -82,6 +82,7 @@ describe(
     const cleanupDirs: string[] = [];
 
     afterEach(async () => {
+      vi.unstubAllEnvs();
       while (cleanupDirs.length) {
         const dir = cleanupDirs.pop()!;
         await rm(dir, { recursive: true, force: true });
@@ -89,8 +90,9 @@ describe(
     });
 
     const tempWork = async () => {
-      const dir = resolve(".test-work", `skills-cli-${randomUUID()}`);
-      await mkdir(dir, { recursive: true });
+      const dir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-skills-cli-"),
+      );
       cleanupDirs.push(dir);
       return dir;
     };
@@ -233,6 +235,12 @@ describe(
           HOME: home,
           USERPROFILE: home,
         };
+        const contentConfig = join(dir, "content-config.json");
+        await writeFile(
+          contentConfig,
+          JSON.stringify({ backend: "local", dataDir: join(dir, "blocks") }),
+        );
+        vi.stubEnv("TASK_CONTENT_CONFIG", contentConfig);
 
         const noteSchemaCid = (await encodeSchema(NOTE_TYPE)).cid.toString();
         const unmappedSchemaCid = (

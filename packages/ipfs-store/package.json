@@ -1,6 +1,6 @@
 {
   "name": "@ipab/ipfs-store",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.6",
   "private": false,
   "description": "Verified bounded UnixFS content acquisition and shared block storage.",
   "type": "module",

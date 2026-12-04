@@ -1,2 +1,4 @@
 {"at":"2026-12-03T14:55:07.062Z","eventSchemaCid":"bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4","idea":"202612031455037f","language":"zh-CN","type":"created"}
 {"alias":"store-retention-lock-contention","at":"2026-12-03T14:56:00.000Z","type":"setAlias"}
+{"at":"2026-12-04T23:36:15.921Z","object":"requirements","revision":"7ccf60c8af1e5cdbba2fbb7e74b29dc0e2eecf68","type":"submit","upstream":null}
+{"at":"2026-12-04T23:36:16.921Z","authority":"user","object":"requirements","revision":"7ccf60c8af1e5cdbba2fbb7e74b29dc0e2eecf68","type":"accept","upstream":null}

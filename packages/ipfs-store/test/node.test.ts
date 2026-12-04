@@ -167,6 +167,60 @@ test(
 );
 
 test(
+  "content configuration helpers honor explicit env overrides instead of host process.env",
+  { tags: ["unit"] },
+  async (t) => {
+    const directory = resolve(".cache", `env-isolation-${randomUUID()}`);
+    await mkdir(directory, { recursive: true });
+    t.onTestFinished(async () => {
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    const explicitHome = join(directory, "home");
+    const explicitConfig = join(directory, "custom-store.json");
+    const explicitBlocks = join(directory, "custom-blocks");
+    await writeFile(
+      explicitConfig,
+      JSON.stringify({ backend: "local", dataDir: explicitBlocks }),
+    );
+
+    assert.equal(
+      contentConfigPath({ TASK_CONTENT_CONFIG: explicitConfig }),
+      explicitConfig,
+    );
+    const resolvedFromConfig = await readContentConfiguration({}, undefined, {
+      TASK_CONTENT_CONFIG: explicitConfig,
+    });
+    assert.equal(resolvedFromConfig.dataDir, explicitBlocks);
+
+    const homeOnlyEnv = { HOME: explicitHome };
+    assert.equal(contentConfigPath(homeOnlyEnv).startsWith(explicitHome), true);
+    const resolvedFromHome = await readContentConfiguration(
+      {},
+      undefined,
+      homeOnlyEnv,
+    );
+    assert.equal(
+      resolvedFromHome.dataDir,
+      join(explicitHome, ".silvermoon.work", "content"),
+    );
+
+    const fallbackConfig = contentConfigPath({});
+    assert.match(fallbackConfig, /[\\/]config\.json$/);
+
+    const store = await createConfiguredContent(
+      {},
+      { TASK_CONTENT_CONFIG: explicitConfig },
+    );
+    try {
+      assert.equal(store.configuration.dataDir, explicitBlocks);
+    } finally {
+      await store.close();
+    }
+  },
+);
+
+test(
   "configuration validation rejects invalid paths, URLs, limits and conflicting fields",
   { tags: ["unit"] },
   () => {

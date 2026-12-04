@@ -3,22 +3,26 @@ import { bundledSkillSource } from "./skill-source.js";
 import {
   inspectBundledSkill,
   manageSkills,
-  officialSkillsPort,
+  officialSkillsPortFor,
   bundledSkillOrigin,
   type SkillsPort,
 } from "./skills.js";
 import { HostError } from "./errors.js";
 
 export async function inspectBundledSkills(
-  port: SkillsPort = officialSkillsPort,
+  port?: SkillsPort,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
-  return inspectBundledSkill(await bundledSkillSource(), port);
+  return inspectBundledSkill(
+    await bundledSkillSource(),
+    port ?? officialSkillsPortFor(env),
+  );
 }
 
 export async function installBundledSkills(
   env: NodeJS.ProcessEnv,
   preview: (text: string) => void,
-  port: SkillsPort = officialSkillsPort,
+  port: SkillsPort = officialSkillsPortFor(env),
 ) {
   const catalog = await port.catalog();
   const agents = catalog.detected

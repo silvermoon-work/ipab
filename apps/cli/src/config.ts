@@ -321,6 +321,11 @@ export function validateUserConfig(
   return result;
 }
 
+function resolveHome(env: NodeJS.ProcessEnv): string {
+  const value = env.HOME || env.USERPROFILE;
+  return value ? resolve(value) : homedir();
+}
+
 export function stateLocation(
   flags: GlobalOptions,
   env: NodeJS.ProcessEnv = process.env,
@@ -333,11 +338,11 @@ export function stateLocation(
       value ??
         (process.platform === "win32"
           ? join(
-              env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"),
+              env.LOCALAPPDATA ?? join(resolveHome(env), "AppData", "Local"),
               "ipab",
             )
           : join(
-              env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"),
+              env.XDG_DATA_HOME ?? join(resolveHome(env), ".local", "share"),
               "ipab",
             )),
     ),
@@ -413,9 +418,12 @@ export function effectiveConfig(
 
 export async function storeConfiguration(
   gateway: ConfigValue,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<StoreConfiguration> {
   const config = await readContentConfiguration(
     gateway === null ? {} : { gateway: publicUrl(String(gateway)) },
+    undefined,
+    env,
   );
   const urls = config.gateway
     ? typeof config.gateway === "string"

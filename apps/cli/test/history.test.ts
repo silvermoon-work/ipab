@@ -1,3 +1,4 @@
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -28,9 +29,13 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
   let state: State;
   beforeEach(async () => {
     work = await fixture();
+    const storeConfig = join(work.root, "store.json");
+    await writeFile(storeConfig, JSON.stringify(work.store.configuration));
+    vi.stubEnv("TASK_CONTENT_CONFIG", storeConfig);
     state = new State(work.stateDir);
   });
   afterEach(async () => {
+    vi.unstubAllEnvs();
     state.close();
     await work.cleanup();
     vi.restoreAllMocks();

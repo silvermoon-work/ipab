@@ -241,6 +241,15 @@ export async function cli(
 ): Promise<{ code: number; out: string; err: string }> {
   const out: string[] = [],
     err: string[] = [];
+  const inheritedTaskConfig =
+    process.env.TASK_CONTENT_CONFIG !== undefined
+      ? { TASK_CONTENT_CONFIG: process.env.TASK_CONTENT_CONFIG }
+      : {};
+  const env: NodeJS.ProcessEnv = options.env
+    ? Object.hasOwn(options.env, "TASK_CONTENT_CONFIG")
+      ? options.env
+      : { ...inheritedTaskConfig, ...options.env }
+    : inheritedTaskConfig;
   const code = await runCli(
     ["--state-dir", directory, ...args],
     {
@@ -259,7 +268,7 @@ export async function cli(
       ...(options.readSecret ? { readSecret: options.readSecret } : {}),
       ...(options.requestInput ? { requestInput: options.requestInput } : {}),
     },
-    options.env ?? {},
+    env,
   );
   return { code, out: out.join("\n"), err: err.join("\n") };
 }

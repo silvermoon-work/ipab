@@ -185,6 +185,7 @@ test(
         },
         {
           ...runtime.process.env,
+          TASK_CONTENT_CONFIG: join(homes[who], "content.json"),
           HOME: homes[who],
           USERPROFILE: homes[who],
           IPAB_STATE_DIR: join(homes[who], "state"),
@@ -263,6 +264,7 @@ test(
         }),
         env: {
           ...runtime.process.env,
+          TASK_CONTENT_CONFIG: join(homes[who], "content.json"),
           HOME: homes[who],
           USERPROFILE: homes[who],
           IPAB_STATE_DIR: join(homes[who], "state"),

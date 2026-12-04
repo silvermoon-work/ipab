@@ -92,7 +92,7 @@ async function createCliWorkspace(): Promise<{
   const stateDir = join(root, "state");
   const blocksDir = join(root, "blocks");
   const homeDir = join(root, "home");
-  await mkdir(root, { recursive: true });
+  await mkdir(homeDir, { recursive: true });
   const contentConfig = join(root, "content-config.json");
   await writeFile(
     contentConfig,

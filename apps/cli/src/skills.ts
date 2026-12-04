@@ -102,8 +102,22 @@ async function npxCommand(): Promise<{ command: string; prefix: string[] }> {
     "Cannot locate npm's npx-cli.js. Install npm alongside Node before synchronizing Skills.",
   );
 }
+function resolveSkillsHome(env: NodeJS.ProcessEnv = process.env): string {
+  const value = env.HOME || env.USERPROFILE;
+  return value ? resolve(value) : homedir();
+}
+export function officialSkillsPortFor(
+  env: NodeJS.ProcessEnv = process.env,
+): SkillsPort {
+  const home = resolveSkillsHome(env);
+  return home === officialSkillsPort.home
+    ? officialSkillsPort
+    : { ...officialSkillsPort, home };
+}
 export const officialSkillsPort: SkillsPort = {
-  home: homedir(),
+  get home() {
+    return resolveSkillsHome(process.env);
+  },
   async catalog() {
     requireSkillsNode();
     const api = await import("skills");
@@ -541,7 +555,7 @@ export interface SkillsOptions {
 export async function syncDaemonSkills(
   context: SwarmContext,
   swarm: string,
-  port: SkillsPort = officialSkillsPort,
+  port: SkillsPort = officialSkillsPortFor(context.env),
   refresh = true,
 ): Promise<number> {
   if (refresh) await swarmHeader(context, swarm, true, "local-first");
@@ -575,7 +589,7 @@ export async function syncDaemonSkills(
 export async function syncDaemonSwarm(
   context: SwarmContext,
   swarm: string,
-  port: SkillsPort = officialSkillsPort,
+  port: SkillsPort = officialSkillsPortFor(context.env),
   report?: (summary: DaemonSyncSummary) => void,
 ): Promise<DaemonSyncSummary> {
   const header = await swarmHeader(context, swarm, true, "local-first");
@@ -684,7 +698,7 @@ export async function listSwarmSkills(
   context: SwarmContext,
   swarm: string,
   options: SkillsOptions,
-  port: SkillsPort = officialSkillsPort,
+  port: SkillsPort = officialSkillsPortFor(context.env),
   refresh?: { forceRefresh?: boolean },
 ): Promise<SkillsListResult> {
   const result = await manageSkills(context, swarm, options, port);
@@ -793,7 +807,7 @@ export async function manageSkills(
       },
   swarm: string,
   options: SkillsOptions,
-  port: SkillsPort = officialSkillsPort,
+  port: SkillsPort = officialSkillsPortFor(context.env),
 ): Promise<SkillsResult> {
   const catalog = await port.catalog();
   const supported = catalog.supported.filter(

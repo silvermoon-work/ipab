@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { IpfsStore, type IpfsStoreOptions } from "@ipab/ipfs-store";
@@ -34,6 +41,12 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
     await mkdir(resolve(".test-work"), { recursive: true });
     work = await mkdtemp(join(resolve(".test-work"), "get-mock-"));
     stateDir = join(work, "state");
+    const storeConfig = join(work, "store.json");
+    await writeFile(
+      storeConfig,
+      JSON.stringify({ backend: "local", dataDir: join(work, "blocks") }),
+    );
+    vi.stubEnv("TASK_CONTENT_CONFIG", storeConfig);
     store = IpfsStore.fromClient({
       block: { get: () => Promise.reject(new Error("Missing mocked content")) },
     });
@@ -41,6 +54,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
     vi.spyOn(store, "close").mockResolvedValue(undefined);
   });
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     ports.store = undefined;
     await store.close();

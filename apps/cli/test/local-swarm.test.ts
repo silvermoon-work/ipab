@@ -226,10 +226,12 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       }),
     );
     vi.stubEnv("TASK_CONTENT_CONFIG", contentConfig);
+    const isolatedHome = join(work.root, "isolated-home");
+    await mkdir(isolatedHome, { recursive: true });
     env = {
       ...process.env,
-      HOME: join(work.root, "isolated-home"),
-      USERPROFILE: join(work.root, "isolated-home"),
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
     };
   });
 
@@ -723,10 +725,12 @@ describe(
         }),
       );
       vi.stubEnv("TASK_CONTENT_CONFIG", contentConfig);
+      const isolatedHome = join(work.root, "isolated-home");
+      await mkdir(isolatedHome, { recursive: true });
       env = {
         ...process.env,
-        HOME: join(work.root, "isolated-home"),
-        USERPROFILE: join(work.root, "isolated-home"),
+        HOME: isolatedHome,
+        USERPROFILE: isolatedHome,
       };
     });
 

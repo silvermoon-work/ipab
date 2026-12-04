@@ -18,6 +18,7 @@ export default defineConfig({
   },
   test: {
     maxWorkers: 2,
+    setupFiles: [fileURLToPath(new URL("./vitest.setup.ts", import.meta.url))],
     tags: [
       {
         name: "unit",

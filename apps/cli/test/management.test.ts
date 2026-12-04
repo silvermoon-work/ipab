@@ -2831,6 +2831,22 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       ...work.store.configuration,
       gateway: "http://localhost:8080/",
     });
+    const isolatedHome = join(work.root, "isolated-home");
+    expect(
+      stateLocation({ json: false }, { HOME: isolatedHome }).path.startsWith(
+        isolatedHome,
+      ),
+    ).toBe(true);
+    expect(
+      (
+        await storeConfiguration(null, {
+          TASK_CONTENT_CONFIG: configPath,
+        })
+      ).dataDir,
+    ).toBe(work.store.configuration.dataDir);
+    expect(
+      (await storeConfiguration(null, { HOME: isolatedHome })).dataDir,
+    ).toBe(join(isolatedHome, ".silvermoon.work", "content"));
     expect(
       message(new Error("http://user:secret@localhost/?token=secret")),
     ).not.toContain("secret");
@@ -2841,7 +2857,14 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     let err = "";
     expect(
       await runCli(
-        ["--store-gateway", "http://user:secret@localhost", "exec", schema],
+        [
+          "--state-dir",
+          work.stateDir,
+          "--store-gateway",
+          "http://user:secret@localhost",
+          "exec",
+          schema,
+        ],
         {
           out() {},
           err(text) {

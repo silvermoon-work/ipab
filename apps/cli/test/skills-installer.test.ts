@@ -15,7 +15,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as ChildProcess from "node:child_process";
 import type * as Fs from "node:fs/promises";
-import { officialSkillsPort, requireSkillsNode } from "../src/skills.js";
+import {
+  officialSkillsPort,
+  officialSkillsPortFor,
+  requireSkillsNode,
+} from "../src/skills.js";
 
 const mocks = vi.hoisted(() => ({
   spawn: vi.fn<typeof ChildProcess.spawn>(),
@@ -49,6 +53,13 @@ describe("Official Skills installer boundary", { tags: ["mock"] }, () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+  it("isolates officialSkillsPortFor to injected HOME/USERPROFILE", () => {
+    const customHome = resolve(".test-work", "skills-home-custom");
+    const customPort = officialSkillsPortFor({ HOME: customHome });
+    expect(customPort.home).toBe(customHome);
+    expect(customPort).not.toBe(officialSkillsPort);
+    expect(officialSkillsPortFor({})).toBe(officialSkillsPort);
   });
   it("uses the exact npx package and safe argv, disables telemetry/audits/hooks and parses no shell", async () => {
     let supported = true;

@@ -469,7 +469,7 @@ export class DaemonService {
         const gateway = items.find(
           (item) => item.key === "store.gateway",
         )?.value;
-        const baseConfig = await storeConfiguration(gateway ?? null);
+        const baseConfig = await storeConfiguration(gateway ?? null, this.env);
         const created = new IpfsStore({
           ...baseConfig,
           singleProcessCoordination: true,

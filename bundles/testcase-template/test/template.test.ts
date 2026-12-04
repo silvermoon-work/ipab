@@ -7,6 +7,7 @@ import {
   readdir,
   rm,
   symlink,
+  writeFile,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +60,11 @@ describe(
       // Two-level layout intentionally matches test/<name> for shared tooling.
       const project = `${work}-project`;
       try {
+        const storeConfig = join(work, "store.json");
+        await writeFile(
+          storeConfig,
+          JSON.stringify({ backend: "local", dataDir: join(work, "blocks") }),
+        );
         await promisify(execFile)(
           process.execPath,
           [
@@ -77,7 +83,7 @@ describe(
             cwd: root,
             env: {
               ...process.env,
-              TASK_CONTENT_CONFIG: join(work, "store.json"),
+              TASK_CONTENT_CONFIG: storeConfig,
             },
           },
         );

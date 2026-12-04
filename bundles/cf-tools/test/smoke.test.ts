@@ -81,8 +81,14 @@ describe("Worker Bundle execution", { tags: ["release-e2e"] }, () => {
       await mkdtemp(join(tmpdir(), "ipab-cf-smoke-")),
     );
     const state = join(temp, "state");
+    const storeConfig = join(temp, "store.json");
+    await writeFile(
+      storeConfig,
+      JSON.stringify({ backend: "local", dataDir: join(temp, "blocks") }),
+    );
     const env = {
       ...process.env,
+      TASK_CONTENT_CONFIG: storeConfig,
       IPAB_APP_INSTALL_ROOT: join(temp, "installs"),
       TEMP: temp,
       TMP: temp,

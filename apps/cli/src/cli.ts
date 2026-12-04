@@ -2288,7 +2288,7 @@ async function performCli(
       const val = (key: ConfigKey) =>
         items.find((item) => item.key === key)!.value;
       daemonStore = new IpfsStore(
-        await storeConfiguration(val("store.gateway")),
+        await storeConfiguration(val("store.gateway"), env),
       );
       const context: SwarmContext = {
         get store() {

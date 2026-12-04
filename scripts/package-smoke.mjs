@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -28,6 +28,14 @@ for (const name of names) {
         join(await realpath(tmpdir()), "ipab-builtin-smoke-"),
       );
       try {
+        const storeConfig = join(stateDir, "store.json");
+        await writeFile(
+          storeConfig,
+          JSON.stringify({
+            backend: "local",
+            dataDir: join(stateDir, "blocks"),
+          }),
+        );
         const pins = spawnSync(
           process.execPath,
           [
@@ -38,7 +46,12 @@ for (const name of names) {
             "pin",
             "list",
           ],
-          { encoding: "utf8", shell: false, timeout: 30_000 },
+          {
+            encoding: "utf8",
+            shell: false,
+            timeout: 30_000,
+            env: { ...process.env, TASK_CONTENT_CONFIG: storeConfig },
+          },
         );
         if (pins.error) throw pins.error;
         assert.equal(pins.status, 0, pins.stderr);

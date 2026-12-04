@@ -85,7 +85,12 @@ describe(
       vi.unstubAllEnvs();
       while (cleanupDirs.length) {
         const dir = cleanupDirs.pop()!;
-        await rm(dir, { recursive: true, force: true });
+        await rm(dir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        });
       }
     });
 
@@ -229,11 +234,21 @@ describe(
         const dir = await tempWork();
         const stateDir = join(dir, "state");
         const home = join(dir, "home");
+        const localAppData = join(dir, "localappdata");
+        const xdgDataHome = join(dir, "xdg-data");
+        const contentConfig = join(dir, "store.json");
         await mkdir(home, { recursive: true });
+        await writeFile(
+          contentConfig,
+          JSON.stringify({ backend: "local", dataDir: join(dir, "blocks") }),
+        );
         const env: NodeJS.ProcessEnv = {
           ...process.env,
           HOME: home,
           USERPROFILE: home,
+          LOCALAPPDATA: localAppData,
+          XDG_DATA_HOME: xdgDataHome,
+          TASK_CONTENT_CONFIG: contentConfig,
         };
         const contentConfig = join(dir, "content-config.json");
         await writeFile(

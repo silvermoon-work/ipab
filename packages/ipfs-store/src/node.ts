@@ -9,30 +9,38 @@ import {
 
 export { SharedContent } from "./storage.js";
 export type ContentConfiguration = StoreConfiguration;
-export function contentConfigPath(): string {
+function resolveHome(env: NodeJS.ProcessEnv): string {
+  const value = env.HOME || env.USERPROFILE;
+  return value ? resolve(value) : homedir();
+}
+export function contentConfigPath(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   return (
-    process.env.TASK_CONTENT_CONFIG ??
+    env.TASK_CONTENT_CONFIG ??
     (process.platform === "win32"
       ? join(
-          process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"),
+          env.LOCALAPPDATA ?? join(resolveHome(env), "AppData", "Local"),
           "TaskContent",
           "config.json",
         )
-      : join(homedir(), ".config", "task-content", "config.json"))
+      : join(resolveHome(env), ".config", "task-content", "config.json"))
   );
 }
 export async function readContentConfiguration(
   overrides: Partial<ContentConfiguration> = {},
-  path = contentConfigPath(),
+  path?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<ContentConfiguration> {
+  const configPath = path ?? contentConfigPath(env);
   let value: unknown = {};
   try {
-    value = JSON.parse(await readFile(path, "utf8"));
+    value = JSON.parse(await readFile(configPath, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error(`Invalid public content configuration: ${path}`);
+    throw new Error(`Invalid public content configuration: ${configPath}`);
   const record = value as Record<string, unknown>;
   const overrideBackend: unknown = overrides.backend;
   if (record.backend === "kubo" || overrideBackend === "kubo")
@@ -46,7 +54,7 @@ export async function readContentConfiguration(
       : "local");
   const defaults =
     backend === "local"
-      ? { dataDir: join(homedir(), ".silvermoon.work", "content") }
+      ? { dataDir: join(resolveHome(env), ".silvermoon.work", "content") }
       : {};
   // Validate both the file and merged value: overrides cannot hide malformed file fields.
   try {
@@ -62,22 +70,30 @@ export async function readContentConfiguration(
         "Backend overrides must replace the configuration file explicitly.",
       );
     if (config.coordinationDir)
-      config.coordinationDir = resolve(dirname(path), config.coordinationDir);
+      config.coordinationDir = resolve(
+        dirname(configPath),
+        config.coordinationDir,
+      );
     config.dataDir = isAbsolute(config.dataDir)
       ? resolve(config.dataDir)
-      : resolve(dirname(path), config.dataDir);
+      : resolve(dirname(configPath), config.dataDir);
     return config;
   } catch {
     throw new Error(
-      `Invalid public content configuration: ${path}; check backend-specific fields.`,
+      `Invalid public content configuration: ${configPath}; check backend-specific fields.`,
     );
   }
 }
 /** Explicit host helper; never called as a library import side effect. */
 export async function createConfiguredContent(
   overrides: Partial<ContentConfiguration> = {},
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<IpfsStore & { configuration: ContentConfiguration }> {
-  const configuration = await readContentConfiguration(overrides);
+  const configuration = await readContentConfiguration(
+    overrides,
+    undefined,
+    env,
+  );
   const { IpfsStore } = await import("./store.js");
   return new IpfsStore(configuration);
 }

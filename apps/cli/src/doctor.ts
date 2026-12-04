@@ -840,7 +840,7 @@ async function inspect(
       ),
     );
   try {
-    const skill = await inspectBundledSkills(options.skillsPort);
+    const skill = await inspectBundledSkills(options.skillsPort, env);
     checks.push(
       check(
         "ipab-skill",

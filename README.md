@@ -41,18 +41,25 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
-### rc.12 发布候选
+### rc.12 已发布
 
-CLI `0.1.0-rc.12` 正在 `release/rc12` 分支准备，尚未发布。配套候选为 Web App
-`0.1.0-rc.7`、Store `0.1.0-rc.6`、Bundle／Builder `0.1.0-rc.10`，
+CLI `0.1.0-rc.12` 已发布至 `rc`。配套版本为 Web App `0.1.0-rc.7`、Store
+`0.1.0-rc.6`、Bundle／Builder `0.1.0-rc.10`，
 最低 Node 仍为 22.20.0。
+准确发布提交为 `d38cb77323c24e129e8da3b58a596b1516694375`：
+[CLI 发布](https://github.com/silvermoon-work/ipab/actions/runs/47333226955)、
+[Web App 发布](https://github.com/silvermoon-work/ipab/actions/runs/47332565453)。
 
 - Swarm UnixFS 文件操作与命令集成，以及 Pivot 就绪观测和主动复制。
 - Store 增加批量保留更新；Bundle／Builder 随准确 workspace 运行时依赖重新交付。
 - Web App 更新浏览器桥接和会话协议；随包 IPAB Skill 同步更新。
 
-候选版本不代表发布成功。准确提交须通过日常 CI、三环境完整 Release validation，
-合并回 `main` 后再逐包 Trusted Publishing，仅使用 `rc` 通道，不修改 `latest`。
+该提交已通过
+[三环境完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/47327886234)
+及
+[main-push CI](https://github.com/silvermoon-work/ipab/actions/runs/47329924707)，
+五包按依赖顺序完成 Trusted Publishing。仅更新 `rc`，未修改 `latest`；
+registry 镜像可能需要时间同步新版本。
 
 ### rc.11 已发布
 

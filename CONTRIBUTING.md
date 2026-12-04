@@ -299,10 +299,11 @@ pnpm exec turbo run test --filter=<package-name>
 
 ## CI 与交付
 
-### rc.12 发布候选
+### rc.12 已发布
 
-候选为 CLI `0.1.0-rc.12`、Store `0.1.0-rc.6`、Bundle／Builder `0.1.0-rc.10`
-和 Web App `0.1.0-rc.7`，尚未发布。
+CLI `0.1.0-rc.12`、Store `0.1.0-rc.6`、Bundle／Builder `0.1.0-rc.10`
+和 Web App `0.1.0-rc.7` 已从准确提交
+`d38cb77323c24e129e8da3b58a596b1516694375` 发布至 `rc`。
 Store 与 Web
 App 有交付源码变更；Bundle／Builder 随 workspace 运行时依赖重新交付，
 不改变其 Bundle／CAR 语义。发布顺序为 Store → Bundle → Builder → Web App → CLI，
@@ -322,6 +323,23 @@ Store 批量保留及 Web App 协议更新。所有门禁修复留在该 release
 的 HOME 当作内容 Store 隔离；内容配置读取进程环境。UnixFS 测试夹具使用系统
 临时目录，Windows 同步路径通过 `realpathSync.native` 消除短文件名别名。
 测试断言、超时和覆盖率门槛保持不变。
+
+该准确提交的
+[release 分支 CI](https://github.com/silvermoon-work/ipab/actions/runs/47327884273)、
+[三环境完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/47327886234)
+及
+[main-push CI](https://github.com/silvermoon-work/ipab/actions/runs/47329924707)
+均已成功，包括原四项 90% 覆盖率门槛、真实 E2E 和五包安装检查。
+已按顺序完成
+[Store](https://github.com/silvermoon-work/ipab/actions/runs/47330767249) →
+[Bundle](https://github.com/silvermoon-work/ipab/actions/runs/47331459474) →
+[Builder](https://github.com/silvermoon-work/ipab/actions/runs/47332150511) →
+[Web App](https://github.com/silvermoon-work/ipab/actions/runs/47332565453) →
+[CLI](https://github.com/silvermoon-work/ipab/actions/runs/47333226955)
+的 Trusted Publishing，未修改 `latest`。
+新版本元数据曾短暂尚不可见；等待同步后，仅重试后继包的只读 dry-run 门禁，
+确认依赖可用才推下一个准确 tag，未移动 tag、跳过生命周期检查或重新发布已成功的包。
+本发布记录是后续文档更新，不改变冻结发布提交和 tag。
 
 ### rc.11 已发布
 

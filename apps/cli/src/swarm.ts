@@ -2239,6 +2239,17 @@ export async function swarmDaemon(
         logBuffer.push(text, collectSecrets());
         context.diagnostic?.(text);
       };
+      const dirtyDiscovery = new Set<string>();
+      const wakeState = { dirtyAllDiscovery: false, wakeRequested: false };
+      let wakeSleep: (() => void) | undefined;
+      const wakeDaemonLoop = (url?: string) => {
+        if (url) dirtyDiscovery.add(url);
+        else wakeState.dirtyAllDiscovery = true;
+        wakeState.wakeRequested = true;
+        const resolveWake = wakeSleep;
+        wakeSleep = undefined;
+        resolveWake?.();
+      };
       const daemonService = await DaemonService.create({
         stateDir: context.stateDir,
         env: context.env,
@@ -2247,6 +2258,11 @@ export async function swarmDaemon(
         telemetry,
         inProcessMutex,
         diagnostic: emitDiagnostic,
+        ensureDaemon: () => {
+          wakeDaemonLoop();
+          return Promise.resolve();
+        },
+        onSwarmChange: wakeDaemonLoop,
         ...(context.fetch ? { fetch: context.fetch } : {}),
       });
       const shutdownController = new AbortController();
@@ -2476,6 +2492,17 @@ export async function swarmDaemon(
       };
       try {
         while (!effectiveSignal.aborted) {
+          if (wakeState.dirtyAllDiscovery) {
+            for (const session of sessions.values()) session.nextDiscovery = 0;
+            wakeState.dirtyAllDiscovery = false;
+            dirtyDiscovery.clear();
+          } else if (dirtyDiscovery.size > 0) {
+            for (const dirtyUrl of dirtyDiscovery) {
+              const session = sessions.get(dirtyUrl);
+              if (session) session.nextDiscovery = 0;
+            }
+            dirtyDiscovery.clear();
+          }
           const registrations = withState(daemonContext, (state) =>
             state.swarms(),
           );
@@ -2572,6 +2599,8 @@ export async function swarmDaemon(
                       delete session.node;
                     }
                     session.record = record;
+                    if (context.pivot === undefined)
+                      delete session.context.pivot;
                     const result = await privateSource(
                       session.context,
                       record,
@@ -3030,6 +3059,15 @@ export async function swarmDaemon(
           );
           if (shutdownRequested()) break;
           signal.throwIfAborted();
+          if (wakeState.wakeRequested) {
+            wakeState.wakeRequested = false;
+            continue;
+          }
+          const sleepController = new AbortController();
+          const onWake = () => {
+            sleepController.abort();
+          };
+          wakeSleep = onWake;
           try {
             const nextSync = synchronize
               ? Math.min(
@@ -3043,11 +3081,19 @@ export async function swarmDaemon(
             await delay(
               Math.min(30_000 + Math.random() * 15_000, nextSync),
               undefined,
-              { signal: effectiveSignal },
+              {
+                signal: AbortSignal.any([
+                  effectiveSignal,
+                  sleepController.signal,
+                ]),
+              },
             );
           } catch {
             if (shutdownRequested()) break;
             signal.throwIfAborted();
+          } finally {
+            if (wakeSleep === onWake) wakeSleep = undefined;
+            wakeState.wakeRequested = false;
           }
         }
       } finally {

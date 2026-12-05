@@ -10,6 +10,7 @@ import {
 } from "vitest";
 import { mkdir, readFile, writeFile, lstat } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import type * as TimersModule from "node:timers/promises";
 import * as dagCbor from "@ipld/dag-cbor";
@@ -2432,6 +2433,152 @@ describe(
         1_700_001_000_000, 1_700_001_045_000, 1_700_001_065_000,
       ]);
       expect(pinCounts).toEqual([1, 1, 2]);
+    });
+
+    it("wakes the sleeping daemon loop immediately when DaemonService mutates swarm topology or profile", async () => {
+      await joined();
+      const parsed = new URL(url);
+      const ownerScope = createHash("sha256")
+        .update(`${parsed.origin}/v1/${parsed.pathname.split("/")[2]!}`)
+        .digest("hex");
+      await mkdir(join(owner.stateDir, "swarm-nodes", ownerScope), {
+        recursive: true,
+      });
+      await writeFile(
+        join(owner.stateDir, "swarm-nodes", ownerScope, "node.json"),
+        JSON.stringify({
+          v: 1,
+          scope: ownerScope,
+          peerId: owner.node!.peerId,
+          epoch: 1,
+        }),
+      );
+      ports.connections.mockResolvedValue([]);
+      vi.spyOn(pivotRpc, "mountPivotServer").mockResolvedValue({
+        port: 12349,
+        address: "/ip4/127.0.0.1/tcp/12349",
+        listening: true,
+        close: () => Promise.resolve(),
+      });
+      vi.spyOn(pivotRpc, "ensurePivotListener").mockResolvedValue(false);
+
+      const controller = new AbortController();
+      let latestSnapshot: (() => DaemonStatusSnapshot) | undefined;
+      let apiPort = 0;
+      let apiServer: ReturnType<typeof createServer> | undefined;
+      let sleepCount = 0;
+      let phase: "initial" | "waiting-pivot" | "waiting-remove" | "done" =
+        "initial";
+      let sawPivotActive = false;
+      let sawSwarmRemoved = false;
+
+      const postApi = async (path: string, body: Record<string, unknown>) => {
+        const res = await fetch(`http://127.0.0.1:${apiPort}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        expect(res.ok, await res.text()).toBe(true);
+      };
+
+      vi.mocked(delay).mockImplementation((_ms, _value, options) => {
+        sleepCount++;
+        const snapshot = latestSnapshot?.();
+        const swarm = snapshot?.swarms.find((s) => s.url === url);
+        const sleepSignal = options?.signal;
+        if (phase === "initial") {
+          expect(swarm?.receiptRpc.active).toBe(false);
+          phase = "waiting-pivot";
+          // While daemon is asleep, mutate profile to pivot=true via DaemonService.
+          // Without waking the sleep loop, this promise would never resolve.
+          return new Promise((_resolve, reject) => {
+            sleepSignal?.addEventListener(
+              "abort",
+              () => {
+                reject(
+                  Object.assign(new Error("aborted"), { name: "AbortError" }),
+                );
+              },
+              { once: true },
+            );
+            void postApi("/v1/swarms/governance/profile", {
+              swarm: url,
+              pivot: true,
+              addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${owner.node!.peerId}`],
+            });
+          });
+        }
+        if (phase === "waiting-pivot") {
+          if (swarm?.receiptRpc.active) {
+            sawPivotActive = true;
+            phase = "waiting-remove";
+            // Trigger dirtyAllDiscovery + wake via swarm remove.
+            return new Promise((_resolve, reject) => {
+              sleepSignal?.addEventListener(
+                "abort",
+                () => {
+                  reject(
+                    Object.assign(new Error("aborted"), { name: "AbortError" }),
+                  );
+                },
+                { once: true },
+              );
+              void postApi("/v1/swarms/remove", { swarm: url });
+            });
+          }
+          // Wait for the wake triggered after updateProfile finishes writing.
+          return new Promise((_resolve, reject) => {
+            sleepSignal?.addEventListener(
+              "abort",
+              () => {
+                reject(
+                  Object.assign(new Error("aborted"), { name: "AbortError" }),
+                );
+              },
+              { once: true },
+            );
+          });
+        }
+        if (phase === "waiting-remove") {
+          sawSwarmRemoved = swarm === undefined;
+          phase = "done";
+        }
+        controller.abort();
+        return Promise.reject(
+          Object.assign(new Error("aborted"), { name: "AbortError" }),
+        );
+      });
+
+      const ownerContext: SwarmContext = {
+        ...owner,
+        daemonReady: async (snapshot, _onListen, extra) => {
+          latestSnapshot = snapshot;
+          apiServer = createServer((req, res) => {
+            if (!extra?.apiHandler?.(req, res)) {
+              res.writeHead(404).end();
+            }
+          });
+          await new Promise<void>((resolve) => {
+            apiServer!.listen(0, "127.0.0.1", resolve);
+          });
+          const addr = apiServer.address();
+          apiPort = typeof addr === "object" && addr ? addr.port : 0;
+          return () =>
+            new Promise<void>((resolve) => {
+              apiServer?.close(() => {
+                resolve();
+              });
+            });
+        },
+      };
+
+      await expect(
+        swarmDaemon(ownerContext, controller.signal),
+      ).rejects.toMatchObject({ name: "AbortError" });
+
+      expect(sleepCount).toBeGreaterThanOrEqual(3);
+      expect(sawPivotActive).toBe(true);
+      expect(sawSwarmRemoved).toBe(true);
     });
   },
 );

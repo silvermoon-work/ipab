@@ -150,6 +150,7 @@ export interface DaemonServiceOptions {
   fetch?: typeof fetch;
   diagnostic?: (text: string) => void;
   ensureDaemon?: () => Promise<void>;
+  onSwarmChange?: (url?: string) => void;
   inProcessMutex?: InProcessKeyedMutex;
 }
 
@@ -384,6 +385,7 @@ export class DaemonService {
   private readonly customFetch: typeof fetch | undefined;
   private readonly diagnostic: ((text: string) => void) | undefined;
   private readonly ensureDaemonFn: (() => Promise<void>) | undefined;
+  private readonly onSwarmChange: ((url?: string) => void) | undefined;
   private readonly activeRuns = new Map<string, ActiveRunSession>();
   private readonly activeRequests = new Map<AbortController, Promise<void>>();
 
@@ -400,6 +402,7 @@ export class DaemonService {
     customFetch?: typeof fetch,
     diagnostic?: (text: string) => void,
     ensureDaemonFn?: () => Promise<void>,
+    onSwarmChange?: (url?: string) => void,
   ) {
     this.stateDir = stateDir;
     this.env = env;
@@ -413,6 +416,7 @@ export class DaemonService {
     this.customFetch = customFetch;
     this.diagnostic = diagnostic;
     this.ensureDaemonFn = ensureDaemonFn;
+    this.onSwarmChange = onSwarmChange;
   }
 
   static async create(options: DaemonServiceOptions): Promise<DaemonService> {
@@ -445,6 +449,7 @@ export class DaemonService {
       options.fetch,
       options.diagnostic,
       options.ensureDaemon,
+      options.onSwarmChange,
     );
   }
 
@@ -977,6 +982,7 @@ export class DaemonService {
             expectedTarget = previous?.cid ?? null;
           }
           const entry = this.state.setSwarm(alias, url, expectedTarget);
+          this.onSwarmChange?.(entry.cid);
           return {
             configUrl: entry.cid,
             alias: entry.alias,
@@ -994,6 +1000,7 @@ export class DaemonService {
         handler: ({ body }) => {
           const swarm = requireSwarmParam(body);
           const removed = this.state.removeSwarm(swarm);
+          this.onSwarmChange?.();
           return {
             removed,
             savedCurrent:
@@ -1092,14 +1099,14 @@ export class DaemonService {
           const url = this.state.resolveSwarm(swarm);
           const name = optionalString(body, "name");
           const description = optionalString(body, "description");
-          return this.withSwarmContext(
-            (ctx) =>
-              updateSwarm(ctx, url, {
-                ...(name !== undefined ? { name } : {}),
-                ...(description !== undefined ? { description } : {}),
-              }),
-            diagnostic,
-          );
+          return this.withSwarmContext(async (ctx) => {
+            const updated = await updateSwarm(ctx, url, {
+              ...(name !== undefined ? { name } : {}),
+              ...(description !== undefined ? { description } : {}),
+            });
+            this.onSwarmChange?.(url);
+            return updated;
+          }, diagnostic);
         },
       };
     }
@@ -2399,6 +2406,7 @@ export class DaemonService {
               description: description ?? "",
             },
           });
+          this.onSwarmChange?.(configUrl);
           return {
             configUrl,
             alias: this.state.registeredSwarm(configUrl).alias,
@@ -2443,13 +2451,16 @@ export class DaemonService {
             input as Parameters<typeof approveMembership>[1],
             defined({ again, pivot }),
           );
+          this.onSwarmChange?.();
           return { approved };
         }
         case "pivot-grant": {
           const swarm = requireSwarmParam(body);
           const url = this.state.resolveSwarm(swarm);
           const member = requireString(body, "member");
-          return grantPivotAuthority(ctx, url, member);
+          const granted = await grantPivotAuthority(ctx, url, member);
+          this.onSwarmChange?.(url);
+          return granted;
         }
         case "export": {
           const swarm = requireSwarmParam(body);
@@ -2463,12 +2474,14 @@ export class DaemonService {
           const url = this.state.resolveSwarm(swarm);
           const member = requireString(body, "member");
           await removeMember(ctx, url, member);
+          this.onSwarmChange?.(url);
           return { swarm: url, excluded: member };
         }
         case "resume": {
           const swarm = requireSwarmParam(body);
           const url = this.state.resolveSwarm(swarm);
           await resumeRemoval(ctx, url);
+          this.onSwarmChange?.(url);
           return { swarm: url, resumed: true };
         }
         case "profile": {
@@ -2477,11 +2490,22 @@ export class DaemonService {
             const url = this.state.resolveSwarm(swarm);
             const addresses = optionalStringArray(body, "addresses");
             const pivot = optionalBoolean(body, "pivot");
-            return updateProfile(ctx, url, defined({ addresses, pivot }));
+            const updated = await updateProfile(
+              ctx,
+              url,
+              defined({ addresses, pivot }),
+            );
+            this.onSwarmChange?.(url);
+            return updated;
           }
           const name = optionalString(body, "name");
           const description = optionalString(body, "description");
-          return updateAccountProfile(ctx, defined({ name, description }));
+          const updated = await updateAccountProfile(
+            ctx,
+            defined({ name, description }),
+          );
+          this.onSwarmChange?.();
+          return updated;
         }
         default:
           throw new HostError(

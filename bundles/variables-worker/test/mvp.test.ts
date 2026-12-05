@@ -188,6 +188,7 @@ test(
           HOME: homes[who],
           USERPROFILE: homes[who],
           IPAB_STATE_DIR: join(homes[who], "state"),
+          TASK_CONTENT_CONFIG: join(homes[who], "content.json"),
           // Windows Firewall creates an inbound rule for every program that
           // listens off-loopback, so a real LAN listener in each fresh
           // kubo-bin path would prompt for authorization and stall automated

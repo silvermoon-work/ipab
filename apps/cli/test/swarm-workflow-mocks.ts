@@ -66,6 +66,20 @@ export function createMockStateClass(ports: WorkflowPorts) {
     contentPins() {
       return [];
     }
+    config() {
+      return {};
+    }
+    setSwarm(alias: string, url: string) {
+      this.aliases.set(alias, url);
+      return { alias, cid: url };
+    }
+    removeSwarm(reference: string) {
+      const target = this.resolveSwarm(reference);
+      for (const [alias, cid] of [...this.aliases]) {
+        if (alias === reference || cid === target) this.aliases.delete(alias);
+      }
+      return { alias: reference, cid: target };
+    }
     checkSwarmAlias(alias: string, url?: string) {
       if (this.aliases.has(alias) && this.aliases.get(alias) !== url)
         throw new Error("alias conflict");

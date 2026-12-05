@@ -10,7 +10,7 @@ import {
   type GlobalOptions,
 } from "./config.js";
 import { requestFrame, type Reply } from "./context.js";
-import { daemonClientEndpoint, serveDaemon } from "./daemon.js";
+import { daemonClientEndpoint, ensureDaemon, serveDaemon } from "./daemon.js";
 import { DaemonClient, type PreparedRun } from "./daemon-client.js";
 import { HostError } from "./host-error.js";
 import { parseNameReference } from "./name-reference.js";
@@ -142,9 +142,14 @@ export async function openCliClient(
     }
     const { createDaemonApiHandler, DaemonService } =
       await import("./daemon-api.js");
+    let promoteToPersistentDaemon = false;
     const service = await DaemonService.create({
       stateDir,
       env: effectiveEnv,
+      ensureDaemon: () => {
+        promoteToPersistentDaemon = true;
+        return Promise.resolve();
+      },
     });
     let closeServer: (() => Promise<void>) | undefined;
     try {
@@ -179,6 +184,11 @@ export async function openCliClient(
             await closeServer?.();
           } finally {
             await service.close();
+          }
+          if (promoteToPersistentDaemon) {
+            await ensureDaemon(stateDir, effectiveEnv, (text) => {
+              onDiagnostic(text);
+            });
           }
         },
       };

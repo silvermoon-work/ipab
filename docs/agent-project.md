@@ -1,5 +1,14 @@
 # Project Guidelines
 
+2026-12-05 单 Pivot 写入：普通 Name／Template／Registry 更新只要求一份授权
+Pivot 的持久 Pin Receipt，不再要求独立设备。发布者本身为已声明且有 HEAD
+权限的 Pivot 时，优先将成员签名请求交给既有 `handlePivotReceiptRequest`
+本机处理，完整验证成员、签名、根内容、递归 Pin 与 Pin 后权限／epoch，再签发
+标准 `ScopeWriteReceipt` 提交准确 `ifCid` CAS。替代旧单成员 Owner 直写特例；
+普通成员仍走远端授权 Pivot，不自动提权、不绕过签名、成员与并发保护。
+本机 Receipt 只确认该 Pivot 存储，不承诺独立副本；离线 Pivot 不阻塞发布，
+其他 Pivot 的后台 HEAD 复制保持不变。此条取代下文普通发布须独立 Pivot 的约定。
+
 2026-12-05 薄 CLI 包装层 + Daemon 五域回环 HTTP API + 无锁两阶段 Retention +
 统一可观测性：CLI（`cli.ts` / `cli-daemon.ts`）退化为薄客户端，常规命令均经由
 `127.0.0.1` 回环 HTTP API 按需拉起并复用同 `state-dir` 单实例 Daemon（不配置

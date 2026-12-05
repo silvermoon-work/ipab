@@ -8,8 +8,16 @@ import {
   secureNew,
   type ProtectedPath,
 } from "./identity.js";
-import { nodeError } from "./authoring.js";
-import { HostError } from "./errors.js";
+import { HostError } from "./host-error.js";
+
+function nodeError(cause: unknown, code: string): boolean {
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "code" in cause &&
+    (cause as { code?: unknown }).code === code
+  );
+}
 
 export async function privateDirectory(
   parent: string,

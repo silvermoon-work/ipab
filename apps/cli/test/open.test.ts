@@ -15,11 +15,11 @@ import { encodeSchema, openBundle } from "@ipab/bundle";
 import { encodeBundleCar, encodeSchemaCar } from "@ipab/bundle-builder";
 import { CID } from "multiformats/cid";
 import { State } from "../src/state.js";
-import { appSchemaCid, bytes } from "../src/space.js";
+import { appSchema, bytes } from "../src/space.js";
 import * as authoring from "../src/authoring.js";
-import * as runtime from "../src/runtime.js";
+import * as cliDaemon from "../src/cli-daemon.js";
 import * as swarm from "../src/swarm.js";
-import { cli, content, record } from "./helpers.js";
+import { app as makeAppBundle, cli, content, schemaCar } from "./helpers.js";
 
 describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
   const defaultSwarm =
@@ -35,13 +35,21 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     },
   };
   let work: string, source: string, state: State, store: IpfsStore;
+  let testAppCid: string;
   const execution = () =>
-    vi.spyOn(runtime, "execute").mockImplementation((_state, _store, input) =>
-      Promise.resolve({
-        exitCode: 0,
-        record: record("mock-open", input.appCid, input),
-      }),
-    );
+    vi
+      .spyOn(cliDaemon, "runPreparedApp")
+      .mockImplementation(async (client, prepared, diagnostic) => {
+        if (prepared.origin === "open" || prepared.localInput) {
+          diagnostic("Starting App...");
+        }
+        const finished = await client.runs.finish(
+          prepared.runId,
+          { code: 0 },
+          { ndjson: true, onDiagnostic: diagnostic },
+        );
+        return finished.exitCode;
+      });
   async function sourceFiles() {
     const files = await readdir(source, { recursive: true });
     return Promise.all(
@@ -81,6 +89,24 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     state.registerSwarm(defaultSwarm, "work");
     state.registerSwarm(selectedSwarm, "team");
     state.setConfig("swarm.default", defaultSwarm);
+    state.setConfig("history.enabled", false);
+    const encodedNote = await encodeSchema(definition);
+    const encodedDefault = await encodeSchema({
+      contentType: "application/json",
+      schema: { type: "object" },
+    });
+    const supported = schemaCar(
+      [encodedNote.cid, encodedDefault.cid],
+      [
+        { cid: encodedNote.cid, bytes: encodedNote.bytes },
+        { cid: encodedDefault.cid, bytes: encodedDefault.bytes },
+      ],
+    );
+    testAppCid = await makeAppBundle(
+      store,
+      "module.exports = () => {};",
+      supported,
+    );
   });
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -98,26 +124,31 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       const schema = (await encodeSchema(definition)).cid.toString();
       const lookup = vi.spyOn(swarm, "swarmAssociation").mockResolvedValue({
         schemaCid: schema,
-        appCid: appSchemaCid.toString(),
+        appCid: testAppCid,
         argv: ["%"],
       });
       const references = vi.spyOn(swarm, "resolveReference");
       let root = "";
-      vi.spyOn(runtime, "execute").mockImplementation(
-        async (_state, inputStore, input, options) => {
-          expect(input).toMatchObject({
+      const stageBlockSpy = vi.spyOn(IpfsStore.prototype, "stageBlock");
+      const importBlocksSpy = vi.spyOn(IpfsStore.prototype, "importBlocks");
+      let stageCallsBeforeFinish = -1;
+      vi.spyOn(cliDaemon, "runPreparedApp").mockImplementation(
+        async (client, prepared, diagnostic) => {
+          diagnostic("Starting App...");
+          stageCallsBeforeFinish = stageBlockSpy.mock.calls.length;
+          expect(prepared).toMatchObject({
             origin: "open",
-            appCid: appSchemaCid.toString(),
+            appCid: testAppCid,
           });
-          expect(input.argv).toHaveLength(1);
-          expect(options.inputSchema).toBe(schema);
-          root = input.argv[0]!;
+          expect(prepared.argv).toHaveLength(1);
+          expect(prepared.inputSchema).toBe(schema);
+          root = prepared.argv[0]!;
           expect(state.holds().some((hold) => hold.roots.includes(root))).toBe(
             true,
           );
           await store.gc();
           const bundle = await openBundle(CID.parse(root), {
-            resolveCid: (cid) => inputStore.block.get(cid.toString()),
+            resolveCid: (cid) => store.block.get(cid.toString()),
           });
           expect(bundle.schemaKey).toBe(schema);
           expect(
@@ -131,10 +162,12 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
               await bytes(await bundle.readFile("source.ts"), 1024),
             ),
           ).toBe("not compilable TypeScript");
-          return {
-            exitCode: 0,
-            record: record("mock-open", input.appCid, input),
-          };
+          const finished = await client.runs.finish(
+            prepared.runId,
+            { code: 0 },
+            { ndjson: true, onDiagnostic: diagnostic },
+          );
+          return finished.exitCode;
         },
       );
       const path =
@@ -145,8 +178,6 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
             : ".";
       const cwd =
         path === "." ? vi.spyOn(process, "cwd").mockReturnValue(source) : null;
-      const stageBlockSpy = vi.spyOn(IpfsStore.prototype, "stageBlock");
-      const importBlocksSpy = vi.spyOn(IpfsStore.prototype, "importBlocks");
       try {
         const result = await cli(state.directory, [
           "--swarm",
@@ -166,7 +197,7 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       } finally {
         cwd?.mockRestore();
       }
-      expect(stageBlockSpy).not.toHaveBeenCalled();
+      expect(stageCallsBeforeFinish).toBe(0);
       expect(importBlocksSpy).toHaveBeenCalledOnce();
       expect(references).not.toHaveBeenCalled();
       expect(lookup).toHaveBeenCalledOnce();
@@ -255,10 +286,16 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     expect(missing.err).toContain("No App registered");
     lookup.mockResolvedValue({
       schemaCid: (await encodeSchema(definition)).cid.toString(),
-      appCid: appSchemaCid.toString(),
+      appCid: testAppCid,
       argv: ["%"],
     });
-    run.mockRejectedValue(new Error("App execution failed"));
+    run.mockImplementation(async (client, prepared) => {
+      await client.runs.cancel(prepared.runId, {
+        exitCode: 1,
+        reason: "App execution failed",
+      });
+      throw new Error("App execution failed");
+    });
     const appFailure = await cli(state.directory, ["open", source]);
     expect(appFailure.code).toBe(1);
     expect(appFailure.err).toContain("App execution failed");
@@ -268,13 +305,17 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
 
   it("keeps CID, builtin and IPAB URI resolution and exec arguments on the existing path", async () => {
     const input = await content(store);
-    const references = vi.spyOn(swarm, "resolveReference").mockResolvedValue({
-      cid: input.root,
-      targetCid: input.root,
-    });
+    const references = vi
+      .spyOn(swarm, "resolveReference")
+      .mockImplementation((_ctx, ref) =>
+        Promise.resolve({
+          cid: ref === testAppCid ? testAppCid : input.root,
+          targetCid: ref === testAppCid ? testAppCid : input.root,
+        }),
+      );
     vi.spyOn(swarm, "swarmAssociation").mockResolvedValue({
       schemaCid: input.schema,
-      appCid: appSchemaCid.toString(),
+      appCid: testAppCid,
       argv: ["%"],
     });
     const run = execution();
@@ -295,16 +336,15 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       );
       expect(run).toHaveBeenLastCalledWith(
         expect.anything(),
-        expect.anything(),
         expect.objectContaining({ origin: "open", argv: [input.root] }),
-        expect.anything(),
+        expect.any(Function),
       );
     }
-    const result = await cli(state.directory, ["exec", input.root, "--help"]);
+    const result = await cli(state.directory, ["exec", testAppCid, "--help"]);
     expect(result.code, result.err).toBe(0);
     expect(references).toHaveBeenLastCalledWith(
       expect.anything(),
-      input.root,
+      testAppCid,
       defaultSwarm,
       expect.any(Function),
       false,
@@ -312,9 +352,8 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     );
     expect(run).toHaveBeenLastCalledWith(
       expect.anything(),
-      expect.anything(),
       expect.objectContaining({ origin: "exec", argv: ["--help"] }),
-      expect.anything(),
+      expect.any(Function),
     );
   });
 
@@ -336,23 +375,26 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     );
     const lookup = vi.spyOn(swarm, "swarmAssociation").mockResolvedValue({
       schemaCid: schema,
-      appCid: appSchemaCid.toString(),
+      appCid: testAppCid,
       argv: ["%"],
     });
     const references = vi.spyOn(swarm, "resolveReference");
     let openedRoot = "";
-    vi.spyOn(runtime, "execute").mockImplementation(
-      async (_state, inputStore, input, options) => {
-        openedRoot = input.argv[0]!;
-        expect(options.inputSchema).toBe(schema);
+    vi.spyOn(cliDaemon, "runPreparedApp").mockImplementation(
+      async (client, prepared, diagnostic) => {
+        diagnostic("Starting App...");
+        openedRoot = prepared.argv[0]!;
+        expect(prepared.inputSchema).toBe(schema);
         const bundle = await openBundle(CID.parse(openedRoot), {
-          resolveCid: (cid) => inputStore.block.get(cid.toString()),
+          resolveCid: (cid) => store.block.get(cid.toString()),
         });
         expect(bundle.schemaKey).toBe(schema);
-        return {
-          exitCode: 0,
-          record: record("mock-open-car", input.appCid, input),
-        };
+        const finished = await client.runs.finish(
+          prepared.runId,
+          { code: 0 },
+          { ndjson: true, onDiagnostic: diagnostic },
+        );
+        return finished.exitCode;
       },
     );
     const opened = await cli(state.directory, ["open", carPath]);
@@ -375,34 +417,63 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
   });
 
   it("executes a local App directory or .car while passing APP_ARGS verbatim and releasing temporary ownership", async () => {
+    const appSource = join(work, "local-app");
+    await mkdir(join(appSource, "resources"), { recursive: true });
+    await writeFile(
+      join(appSource, ".bundle.yaml"),
+      JSON.stringify({
+        title: "Local App",
+        entry: "app.json",
+        type: ".bundle-type.yaml",
+      }),
+    );
+    await writeFile(
+      join(appSource, ".bundle-type.yaml"),
+      JSON.stringify(appSchema),
+    );
+    await writeFile(
+      join(appSource, "app.json"),
+      JSON.stringify({
+        name: "Local App",
+        version: "0.0.0",
+        description: "",
+        entry: "resources/app.cjs",
+      }),
+    );
+    await writeFile(
+      join(appSource, "resources", "app.cjs"),
+      "module.exports = () => {};\n",
+    );
     const carPath = join(work, "app.car");
     await authoring.writeCar(
       await encodeBundleCar(
-        await authoring.selectedTree(source, undefined, undefined, {}),
+        await authoring.selectedTree(appSource, undefined, undefined, {}),
       ),
       carPath,
       false,
     );
     const references = vi.spyOn(swarm, "resolveReference");
     const executed: { appCid: string; argv: string[] }[] = [];
-    vi.spyOn(runtime, "execute").mockImplementation(
-      async (_state, inputStore, input) => {
-        expect(input.origin).toBe("exec");
+    vi.spyOn(cliDaemon, "runPreparedApp").mockImplementation(
+      async (client, prepared, diagnostic) => {
+        expect(prepared.origin).toBe("exec");
         expect(
-          state.holds().some((hold) => hold.roots.includes(input.appCid)),
+          state.holds().some((hold) => hold.roots.includes(prepared.appCid)),
         ).toBe(true);
-        const bundle = await openBundle(CID.parse(input.appCid), {
-          resolveCid: (cid) => inputStore.block.get(cid.toString()),
+        const bundle = await openBundle(CID.parse(prepared.appCid), {
+          resolveCid: (cid) => store.block.get(cid.toString()),
         });
-        expect(bundle.manifest.title).toBe("Local note");
-        executed.push({ appCid: input.appCid, argv: input.argv });
-        return {
-          exitCode: 0,
-          record: record("mock-exec", input.appCid, input),
-        };
+        expect(bundle.manifest.title).toBe("Local App");
+        executed.push({ appCid: prepared.appCid, argv: prepared.argv });
+        const finished = await client.runs.finish(
+          prepared.runId,
+          { code: 0 },
+          { ndjson: true, onDiagnostic: diagnostic },
+        );
+        return finished.exitCode;
       },
     );
-    for (const target of [source, carPath]) {
+    for (const target of [appSource, carPath]) {
       const result = await cli(state.directory, [
         "exec",
         target,

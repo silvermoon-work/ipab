@@ -1,8 +1,15 @@
 import { defaultContentLimits, type ContentLimits } from "./dag.js";
+import type {
+  RetentionCoordinationEvent,
+  RetentionSqlEvent,
+} from "./retention.js";
 
 interface CommonConfiguration {
   limits?: Partial<ContentLimits>;
   coordinationDir?: string;
+  singleProcessCoordination?: boolean;
+  onCoordinationEvent?: (event: RetentionCoordinationEvent) => void;
+  onSqlEvent?: (event: RetentionSqlEvent) => void;
 }
 export interface StoreConfiguration extends CommonConfiguration {
   backend: "local";
@@ -26,7 +33,16 @@ export function validateConfiguration(value: unknown): StoreConfiguration {
     );
   const fields =
     backend === "local"
-      ? ["backend", "dataDir", "gateway", "limits", "coordinationDir"]
+      ? [
+          "backend",
+          "dataDir",
+          "gateway",
+          "limits",
+          "coordinationDir",
+          "singleProcessCoordination",
+          "onCoordinationEvent",
+          "onSqlEvent",
+        ]
       : [];
   if (
     !fields.length ||
@@ -40,6 +56,21 @@ export function validateConfiguration(value: unknown): StoreConfiguration {
     )
       if (typeof record[key] !== "string" || !record[key].trim())
         throw new Error(`IPFS store ${key} must be a nonempty directory path.`);
+  if (
+    record.singleProcessCoordination !== undefined &&
+    typeof record.singleProcessCoordination !== "boolean"
+  )
+    throw new Error("IPFS store singleProcessCoordination must be a boolean.");
+  if (
+    record.onCoordinationEvent !== undefined &&
+    typeof record.onCoordinationEvent !== "function"
+  )
+    throw new Error("IPFS store onCoordinationEvent must be a function.");
+  if (
+    record.onSqlEvent !== undefined &&
+    typeof record.onSqlEvent !== "function"
+  )
+    throw new Error("IPFS store onSqlEvent must be a function.");
   const url = (value: unknown) => {
     if (typeof value !== "string" || !value.trim())
       throw new Error("Invalid IPFS URL.");

@@ -50,6 +50,24 @@ export function refreshPinClaim(
   });
 }
 
+function persistentStoreBackend(
+  configuration: IpfsStore["configuration"],
+): IpfsStore["configuration"] {
+  return {
+    backend: configuration.backend,
+    dataDir: configuration.dataDir,
+    ...(configuration.coordinationDir !== undefined
+      ? { coordinationDir: configuration.coordinationDir }
+      : {}),
+    ...(configuration.gateway !== undefined
+      ? { gateway: configuration.gateway }
+      : {}),
+    ...(configuration.limits !== undefined
+      ? { limits: configuration.limits }
+      : {}),
+  };
+}
+
 export function reservePin(
   state: State,
   reference: string,
@@ -78,7 +96,7 @@ export function reservePin(
     state.saveContentPin(pin);
     state.saveHold({
       owner: pin.owner,
-      backend: configuration,
+      backend: persistentStoreBackend(configuration),
       roots: [],
       pid: process.pid,
       session: null,
@@ -99,14 +117,16 @@ export async function retainPin(
   let base: IpfsStore | undefined;
   let original: IpfsStore | undefined;
   try {
-    if (JSON.stringify(backend) !== JSON.stringify(store.configuration)) {
+    if (
+      JSON.stringify(persistentStoreBackend(backend)) !==
+      JSON.stringify(persistentStoreBackend(store.configuration))
+    ) {
       base = new IpfsStore(backend);
       original = base.withLocalSource({
         block: { get: (cid, options) => store.block.get(cid, options) },
       });
     }
     const retainedStore = original ?? store;
-    await base?.close();
     await retainedStore.recoverOwner(
       pin.owner,
       () => state.hold(pin.owner)!.roots,

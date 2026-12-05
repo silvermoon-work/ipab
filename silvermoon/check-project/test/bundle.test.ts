@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -66,16 +66,25 @@ describe(
 
       const out: string[] = [];
       const err: string[] = [];
-      const code = await runCli(["--json", "bundle", "inspect", carPath], {
-        out: (text) => {
-          out.push(text);
-        },
-        err: (text) => {
-          err.push(text);
-        },
-        tty: false,
-        confirm: () => Promise.resolve(false),
-      });
+      const tempStateDir = await mkdtemp(join(bundleRoot, ".test-state-"));
+      let code: number;
+      try {
+        code = await runCli(
+          ["--state-dir", tempStateDir, "--json", "bundle", "inspect", carPath],
+          {
+            out: (text) => {
+              out.push(text);
+            },
+            err: (text) => {
+              err.push(text);
+            },
+            tty: false,
+            confirm: () => Promise.resolve(false),
+          },
+        );
+      } finally {
+        await rm(tempStateDir, { recursive: true, force: true });
+      }
       expect(code, err.join("\n")).toBe(0);
       const inspected = JSON.parse(out.join("\n")) as {
         kind: string;

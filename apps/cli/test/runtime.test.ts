@@ -21,7 +21,7 @@ import {
   CHUNK_BYTES,
 } from "../src/space.js";
 import { Ownership } from "../src/history.js";
-import * as runtimeModule from "../src/runtime.js";
+import * as cliDaemonModule from "../src/cli-daemon.js";
 import { pinCid } from "../src/pins.js";
 import { ExecutionLogs, logFiles } from "../src/logs.js";
 import { parse } from "../src/cli.js";
@@ -33,7 +33,6 @@ import {
   fixture,
   importFiles,
   schemaCar,
-  record,
 } from "./helpers.js";
 
 async function invalidBlock(store: IpfsStore): Promise<CID> {
@@ -1173,13 +1172,23 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
             return Promise.resolve({ cid: root, targetCid: root });
           },
         );
-        vi.spyOn(runtimeModule, "execute").mockImplementation(
-          async (_state, _store, _invocation, options) => {
-            await options.resolveBundleReference!(
-              "ipab:///notes/example",
-              new AbortController().signal,
-            );
-            throw new Error("fixture execution stopped");
+        vi.spyOn(cliDaemonModule, "runPreparedApp").mockImplementation(
+          async (client, prepared) => {
+            try {
+              await client.runs.ipc(prepared.runId, "inspectBundle", {
+                reference: "ipab:///notes/example",
+              });
+              throw new Error("fixture execution stopped");
+            } catch (cause) {
+              await client.runs
+                .cancel(prepared.runId, {
+                  exitCode: 1,
+                  reason:
+                    cause instanceof Error ? cause.message : String(cause),
+                })
+                .catch(() => {});
+              throw cause;
+            }
           },
         );
         const result = await cli(work.stateDir, ["exec", root]);
@@ -1188,10 +1197,10 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
           failure ? "nested resolution failed" : "fixture execution stopped",
         );
         expect(events).toEqual([
-          "finish:nested",
-          "close:nested",
           "finish:main",
           "close:main",
+          "finish:nested",
+          "close:nested",
         ]);
       },
     );
@@ -1265,6 +1274,12 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
 
     it("selects the Open registry from URI, explicit and default Swarms and requires selection", async () => {
       const input = await content(work.store);
+      const schema = await encodeSchema(input.definition);
+      const testAppCid = await app(
+        work.store,
+        "process.exitCode = 0;",
+        schemaCar([schema.cid], [schema]),
+      );
       const first = registryUrl;
       const second =
         "https://pointer.example/v1/3333333333333333/4444444444444444";
@@ -1274,15 +1289,17 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         cid: input.root,
         targetCid: input.root,
       });
-      const lookup = registration(input.schema, appSchemaCid.toString(), ["%"]);
+      const lookup = registration(input.schema, testAppCid, ["%"]);
       const execution = vi
-        .spyOn(runtimeModule, "execute")
-        .mockImplementation((_state, _store, invocation) =>
-          Promise.resolve({
-            exitCode: 0,
-            record: record("mock-open", invocation.appCid, invocation),
-          }),
-        );
+        .spyOn(cliDaemonModule, "runPreparedApp")
+        .mockImplementation(async (client, prepared, diagnostic) => {
+          const finished = await client.runs.finish(
+            prepared.runId,
+            { code: 0 },
+            { ndjson: true, onDiagnostic: diagnostic },
+          );
+          return finished.exitCode;
+        });
       expect(
         (
           await cli(work.stateDir, [
@@ -1358,7 +1375,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       );
       expect(execution).toHaveBeenCalledTimes(4);
       lookup.mockResolvedValue(
-        createAssociation(input.schema, appSchemaCid.toString(), ["%"]),
+        createAssociation(input.schema, testAppCid, ["%"]),
       );
       expect(
         (await cli(work.stateDir, ["open", "ipab://team/notes/example"])).code,

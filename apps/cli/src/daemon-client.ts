@@ -1,0 +1,975 @@
+import { request as httpRequest } from "node:http";
+import {
+  daemonClientEndpoint,
+  ensureDaemon,
+  type DaemonClientEndpointInfo,
+} from "./daemon.js";
+import {
+  decodeIpcValue,
+  encodeIpcValue,
+  type DaemonErrorPayload,
+  type DaemonNdjsonFrame,
+} from "./daemon-protocol.js";
+import { HostError } from "./host-error.js";
+import type { ConfigItem, ConfigKey, ConfigValue } from "./config.js";
+import type {
+  ContentPin,
+  NamedPin,
+  RegisteredSwarm,
+  RunRecord,
+} from "./state.js";
+import type {
+  RemoveSwarmFsPathResult,
+  SetSwarmFsPathResult,
+  SwarmFsListResult,
+  SwarmFsStatResult,
+} from "./swarm-fs-core.js";
+
+export interface DaemonClientOptions {
+  stateDir: string;
+  env?: NodeJS.ProcessEnv;
+  endpoint?: DaemonClientEndpointInfo;
+  autoStart?: boolean;
+  onDiagnostic?: (text: string, progress?: boolean) => void;
+  onAbortRequest?: (reason: Error) => void;
+  fetch?: typeof fetch;
+}
+
+export interface DaemonRequestOptions {
+  signal?: AbortSignal;
+  ndjson?: boolean;
+  onDiagnostic?: (text: string, progress?: boolean) => void;
+}
+
+export interface PreparedRun {
+  runId: string;
+  origin: "open" | "exec";
+  appCid: string;
+  entryPath: string;
+  argv: string[];
+  localInput?: boolean;
+  targetCid?: string;
+  inputSchema?: string;
+  supportedSchemas: string[];
+  logConfig:
+    { enabled: false } | { enabled: true; stateDir: string; runId: string };
+}
+
+function toHostError(payload: unknown, fallbackStatus: number): HostError {
+  if (payload && typeof payload === "object") {
+    const record = payload as Partial<DaemonErrorPayload>;
+    if (typeof record.message === "string") {
+      return new HostError(
+        record.message,
+        typeof record.exitCode === "number" ? record.exitCode : 1,
+        typeof record.code === "string" ? record.code : "DAEMON_ERROR",
+        typeof record.phase === "string" ? record.phase : "daemon",
+      );
+    }
+  }
+  return new HostError(
+    `Daemon request failed with HTTP ${fallbackStatus}.`,
+    1,
+    "DAEMON_ERROR",
+    "daemon",
+  );
+}
+
+export class DaemonClient {
+  private readonly stateDir: string;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly autoStart: boolean;
+  private readonly onDiagnostic:
+    ((text: string, progress?: boolean) => void) | undefined;
+  private readonly onAbortRequest: ((reason: Error) => void) | undefined;
+  private readonly customFetcher: typeof fetch | undefined;
+  private cachedEndpoint: DaemonClientEndpointInfo | undefined;
+
+  constructor(options: DaemonClientOptions) {
+    this.stateDir = options.stateDir;
+    this.env = options.env ?? process.env;
+    this.autoStart = options.autoStart ?? true;
+    this.onDiagnostic = options.onDiagnostic;
+    this.onAbortRequest = options.onAbortRequest;
+    this.customFetcher = options.fetch;
+    this.cachedEndpoint = options.endpoint;
+  }
+
+  async resolveEndpoint(): Promise<DaemonClientEndpointInfo> {
+    if (this.cachedEndpoint) return this.cachedEndpoint;
+    let endpoint = await daemonClientEndpoint(this.stateDir);
+    if (!endpoint && this.autoStart) {
+      await ensureDaemon(this.stateDir, this.env, (text) => {
+        this.onDiagnostic?.(text);
+      });
+      endpoint = await daemonClientEndpoint(this.stateDir);
+    }
+    if (!endpoint) {
+      throw new HostError(
+        "IPAB daemon is not running and could not be reached.",
+        1,
+        "DAEMON_UNAVAILABLE",
+        "daemon",
+      );
+    }
+    this.cachedEndpoint = endpoint;
+    return endpoint;
+  }
+
+  invalidateEndpoint(): void {
+    this.cachedEndpoint = undefined;
+  }
+
+  async request<T = unknown>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: unknown,
+    options: DaemonRequestOptions = {},
+  ): Promise<T> {
+    const endpoint = await this.resolveEndpoint();
+    const headers: Record<string, string> = {
+      host: `127.0.0.1:${endpoint.port}`,
+      authorization: `Bearer ${endpoint.token}`,
+      accept: options.ndjson
+        ? "application/x-ndjson, application/json"
+        : "application/json",
+    };
+    let serializedBody: string | undefined;
+    if (body !== undefined && method !== "GET" && method !== "DELETE") {
+      headers["content-type"] = "application/json";
+      serializedBody = JSON.stringify(body);
+    }
+
+    if (this.customFetcher) {
+      const url = `http://127.0.0.1:${endpoint.port}${path}`;
+      const init: RequestInit = {
+        method,
+        headers,
+        redirect: "error",
+        cache: "no-store",
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+      };
+      const response = await this.customFetcher(url, init);
+      const contentType = (
+        response.headers.get("content-type") ?? ""
+      ).toLowerCase();
+
+      if (contentType.includes("application/x-ndjson")) {
+        return this.readNdjsonResponse<T>(
+          response,
+          options.onDiagnostic ?? this.onDiagnostic,
+        );
+      }
+
+      const text = await response.text();
+      return this.parseJsonResponse<T>(text, response.ok, response.status);
+    }
+
+    return this.requestLoopbackHttp<T>(
+      endpoint,
+      method,
+      path,
+      headers,
+      serializedBody,
+      options,
+    );
+  }
+
+  private parseJsonResponse<T>(text: string, ok: boolean, status: number): T {
+    let parsed: unknown;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        if (!ok) {
+          throw new HostError(
+            text || `Daemon request failed with HTTP ${status}.`,
+            1,
+            "DAEMON_ERROR",
+            "daemon",
+          );
+        }
+        throw new HostError(
+          "Daemon returned invalid JSON.",
+          1,
+          "DAEMON_PROTOCOL_ERROR",
+          "daemon",
+        );
+      }
+    }
+    if (!ok) {
+      throw toHostError(parsed, status);
+    }
+    return parsed as T;
+  }
+
+  private requestLoopbackHttp<T>(
+    endpoint: DaemonClientEndpointInfo,
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    headers: Record<string, string>,
+    serializedBody: string | undefined,
+    options: DaemonRequestOptions,
+  ): Promise<T> {
+    if (options.signal?.aborted) {
+      return Promise.reject(
+        options.signal.reason instanceof Error
+          ? options.signal.reason
+          : new HostError("Request cancelled.", 130, "CANCELLED", "daemon"),
+      );
+    }
+    const onDiagnostic = options.onDiagnostic ?? this.onDiagnostic;
+    if (serializedBody !== undefined) {
+      headers["content-length"] = String(Buffer.byteLength(serializedBody));
+    }
+    return new Promise<T>((accept, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        options.signal?.removeEventListener("abort", onAbort);
+        fn();
+      };
+
+      const req = httpRequest(
+        {
+          host: "127.0.0.1",
+          port: endpoint.port,
+          path,
+          method,
+          headers,
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          const ok = status >= 200 && status < 300;
+          const contentType = String(
+            res.headers["content-type"] ?? "",
+          ).toLowerCase();
+
+          if (contentType.includes("application/x-ndjson")) {
+            const decoder = new TextDecoder("utf-8");
+            let buffer = "";
+            const outcome: { hasResult: boolean; data: unknown } = {
+              hasResult: false,
+              data: undefined,
+            };
+            const processLine = (line: string) => {
+              const trimmed = line.trim();
+              if (!trimmed) return;
+              let frame: DaemonNdjsonFrame;
+              try {
+                frame = JSON.parse(trimmed) as DaemonNdjsonFrame;
+              } catch {
+                throw new HostError(
+                  "Daemon emitted invalid NDJSON frame.",
+                  1,
+                  "DAEMON_PROTOCOL_ERROR",
+                  "daemon",
+                );
+              }
+              if (frame.type === "diagnostic") {
+                onDiagnostic?.(frame.text, frame.progress);
+              } else if (frame.type === "result") {
+                outcome.hasResult = true;
+                outcome.data = frame.data;
+              } else {
+                throw toHostError(frame, status);
+              }
+            };
+            res.on("data", (chunk: Buffer) => {
+              if (settled) return;
+              try {
+                buffer += decoder.decode(chunk, { stream: true });
+                for (;;) {
+                  const newlineIndex = buffer.indexOf("\n");
+                  if (newlineIndex === -1) break;
+                  const line = buffer.slice(0, newlineIndex);
+                  buffer = buffer.slice(newlineIndex + 1);
+                  processLine(line);
+                }
+              } catch (cause) {
+                res.destroy();
+                done(() => {
+                  reject(
+                    cause instanceof Error ? cause : new Error(String(cause)),
+                  );
+                });
+              }
+            });
+            res.on("end", () => {
+              if (settled) return;
+              try {
+                buffer += decoder.decode();
+                if (buffer.trim()) processLine(buffer);
+                if (!outcome.hasResult) {
+                  throw new HostError(
+                    "Daemon NDJSON stream ended without a result.",
+                    1,
+                    "DAEMON_PROTOCOL_ERROR",
+                    "daemon",
+                  );
+                }
+                done(() => {
+                  accept(outcome.data as T);
+                });
+              } catch (cause) {
+                done(() => {
+                  reject(
+                    cause instanceof Error ? cause : new Error(String(cause)),
+                  );
+                });
+              }
+            });
+            res.on("error", (cause) => {
+              done(() => {
+                reject(cause);
+              });
+            });
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            if (settled) return;
+            try {
+              const text = Buffer.concat(chunks).toString("utf8");
+              const parsed = this.parseJsonResponse<T>(text, ok, status);
+              done(() => {
+                accept(parsed);
+              });
+            } catch (cause) {
+              done(() => {
+                reject(
+                  cause instanceof Error ? cause : new Error(String(cause)),
+                );
+              });
+            }
+          });
+          res.on("error", (cause) => {
+            done(() => {
+              reject(cause);
+            });
+          });
+        },
+      );
+
+      const onAbort = () => {
+        const reason =
+          options.signal?.reason instanceof Error
+            ? options.signal.reason
+            : new HostError("Request cancelled.", 130, "CANCELLED", "daemon");
+        this.onAbortRequest?.(reason);
+        req.destroy(reason);
+        done(() => {
+          reject(reason);
+        });
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      req.on("error", (cause) => {
+        done(() => {
+          reject(cause);
+        });
+      });
+      if (serializedBody !== undefined) {
+        req.write(serializedBody);
+      }
+      req.end();
+    });
+  }
+
+  private async readNdjsonResponse<T>(
+    response: Response,
+    onDiagnostic?: (text: string, progress?: boolean) => void,
+  ): Promise<T> {
+    if (!response.body) {
+      throw new HostError(
+        "Daemon NDJSON response had no body.",
+        1,
+        "DAEMON_PROTOCOL_ERROR",
+        "daemon",
+      );
+    }
+    const reader =
+      response.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    const outcome: { hasResult: boolean; data: unknown } = {
+      hasResult: false,
+      data: undefined,
+    };
+
+    const processLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let frame: DaemonNdjsonFrame;
+      try {
+        frame = JSON.parse(trimmed) as DaemonNdjsonFrame;
+      } catch {
+        throw new HostError(
+          "Daemon emitted invalid NDJSON frame.",
+          1,
+          "DAEMON_PROTOCOL_ERROR",
+          "daemon",
+        );
+      }
+      if (frame.type === "diagnostic") {
+        onDiagnostic?.(frame.text, frame.progress);
+      } else if (frame.type === "result") {
+        outcome.hasResult = true;
+        outcome.data = frame.data;
+      } else {
+        throw toHostError(frame, response.status);
+      }
+    };
+
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        for (;;) {
+          const newlineIndex = buffer.indexOf("\n");
+          if (newlineIndex === -1) break;
+          const line = buffer.slice(0, newlineIndex);
+          buffer = buffer.slice(newlineIndex + 1);
+          processLine(line);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) processLine(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (!outcome.hasResult) {
+      throw new HostError(
+        "Daemon NDJSON stream ended without a result.",
+        1,
+        "DAEMON_PROTOCOL_ERROR",
+        "daemon",
+      );
+    }
+    return outcome.data as T;
+  }
+
+  // ---- 1. /v1/store/* ----
+
+  readonly store = {
+    inspect: (
+      params: { ref: string; swarm?: string | undefined },
+      options?: DaemonRequestOptions,
+    ) => this.request("POST", "/v1/store/inspect", params, options),
+
+    import: (
+      params: {
+        path?: string | undefined;
+        mode?: "car" | "snapshot" | "build" | "assemble";
+        schemaOnly?: boolean | undefined;
+        output?: string | undefined;
+        outputDir?: string | undefined;
+        replace?: boolean | undefined;
+        autoImport?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) => this.request("POST", "/v1/store/import", params, options),
+
+    export: (
+      params: {
+        mode?: "get" | "render-template";
+        ref?: string | undefined;
+        destination?: string | undefined;
+        swarm?: string | undefined;
+        raw?: boolean | undefined;
+        refresh?: boolean | undefined;
+        template?: string | undefined;
+        name?: string | undefined;
+        parameters?: string[] | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{ cid: string; destination: string; directory?: string }>(
+        "POST",
+        "/v1/store/export",
+        params,
+        options,
+      ),
+
+    listPins: (options?: DaemonRequestOptions) =>
+      this.request<{
+        pins: ContentPin[];
+        archived: NamedPin[];
+        builtins: Record<string, unknown>[];
+      }>("GET", "/v1/store/pins", undefined, options),
+
+    getPin: (
+      ref: string,
+      params: {
+        swarm?: string | undefined;
+        details?: boolean | undefined;
+      } = {},
+      options?: DaemonRequestOptions,
+    ) => {
+      const qs = new URLSearchParams();
+      if (params.swarm) qs.set("swarm", params.swarm);
+      if (params.details) qs.set("details", "true");
+      const suffix = qs.size ? `?${qs.toString()}` : "";
+      return this.request<ContentPin | NamedPin | Record<string, unknown>>(
+        "GET",
+        `/v1/store/pins/${encodeURIComponent(ref)}${suffix}`,
+        undefined,
+        options,
+      );
+    },
+
+    addPin: (
+      params: {
+        ref: string;
+        swarm?: string | undefined;
+        refresh?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) => this.request<ContentPin>("POST", "/v1/store/pins", params, options),
+
+    removePin: (
+      ref: string,
+      params: { swarm?: string | undefined } = {},
+      options?: DaemonRequestOptions,
+    ) => {
+      const qs = new URLSearchParams();
+      if (params.swarm) qs.set("swarm", params.swarm);
+      const suffix = qs.size ? `?${qs.toString()}` : "";
+      return this.request<{
+        reference: string;
+        releasedOwners: string[];
+        retentionClaimsReleased: boolean;
+        garbageCollectionGuaranteed: boolean;
+      }>(
+        "DELETE",
+        `/v1/store/pins/${encodeURIComponent(ref)}${suffix}`,
+        undefined,
+        options,
+      );
+    },
+
+    usage: (options?: DaemonRequestOptions) =>
+      this.request<{ cachedBytes: number; pinnedBytes: number }>(
+        "GET",
+        "/v1/store/usage",
+        undefined,
+        options,
+      ),
+
+    gc: (options?: DaemonRequestOptions) =>
+      this.request<{ removedBlocks: number; reclaimedBytes: number }>(
+        "POST",
+        "/v1/store/gc",
+        {},
+        options,
+      ),
+  };
+
+  // ---- 2. /v1/swarms/* ----
+
+  readonly swarms = {
+    list: (options?: DaemonRequestOptions) =>
+      this.request<{ swarms: RegisteredSwarm[] }>(
+        "GET",
+        "/v1/swarms",
+        undefined,
+        options,
+      ),
+
+    identity: (options?: DaemonRequestOptions) =>
+      this.request("GET", "/v1/swarms/identity", undefined, options),
+
+    meta: (
+      ref: string,
+      params: { refresh?: boolean } = {},
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request(
+        "GET",
+        `/v1/swarms/${encodeURIComponent(ref)}/meta${params.refresh ? "?refresh=true" : ""}`,
+        undefined,
+        options,
+      ),
+
+    set: (
+      params: { alias: string; url: string; expectedTarget?: string | null },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        configUrl: string;
+        alias: string | null;
+        savedCurrent: string | null;
+      }>("POST", "/v1/swarms/set", params, options),
+
+    remove: (params: { swarm: string }, options?: DaemonRequestOptions) =>
+      this.request<{ removed: string; savedCurrent: string | null }>(
+        "POST",
+        "/v1/swarms/remove",
+        params,
+        options,
+      ),
+
+    fsLs: (
+      params: {
+        swarm: string;
+        kind?: "fs" | "templates" | "register" | "skills";
+        path?: string | undefined;
+        recursive?: boolean | undefined;
+        all?: boolean | undefined;
+        refresh?: boolean | undefined;
+        names?: string[] | undefined;
+        agents?: string[] | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<SwarmFsListResult>(
+        "POST",
+        "/v1/swarms/fs/ls",
+        params,
+        options,
+      ),
+
+    fsStat: (
+      params: {
+        swarm: string;
+        kind?: "fs" | "template" | "skill";
+        path?: string | undefined;
+        name?: string | undefined;
+        ref?: string | undefined;
+        refresh?: boolean | undefined;
+        includeTree?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<SwarmFsStatResult>(
+        "POST",
+        "/v1/swarms/fs/stat",
+        params,
+        options,
+      ),
+
+    fsSet: (
+      params: {
+        swarm: string;
+        swarms?: string[] | undefined;
+        kind?: "fs" | "publish" | "template" | "register" | "skill";
+        path?: string | undefined;
+        cid?: string | undefined;
+        name?: string | undefined;
+        source?: string | undefined;
+        expect?: string | undefined;
+        replace?: boolean | undefined;
+        snapshot?: boolean | undefined;
+        wrapArtifact?: boolean | undefined;
+        validator?: "template" | "app" | "bundle" | undefined;
+        schema?: string | undefined;
+        app?: string | undefined;
+        argv?: string[] | undefined;
+        skill?: string | undefined;
+        global?: boolean | undefined;
+        types?: string[] | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<SetSwarmFsPathResult>(
+        "POST",
+        "/v1/swarms/fs/set",
+        params,
+        options,
+      ),
+
+    fsRm: (
+      params: {
+        swarm: string;
+        kind?: "fs" | "template" | "register" | "skill";
+        path?: string | undefined;
+        name?: string | undefined;
+        expect?: string | undefined;
+        schema?: string | undefined;
+        globalName?: string | undefined;
+        types?: string[] | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<RemoveSwarmFsPathResult>(
+        "POST",
+        "/v1/swarms/fs/rm",
+        params,
+        options,
+      ),
+
+    search: (
+      params: {
+        swarm?: string | undefined;
+        swarms?: string[] | undefined;
+        q: string;
+        prefix?: string | undefined;
+        kind?: "all" | "bundle" | "dir" | "file" | undefined;
+        schemaCid?: string | undefined;
+        limit?: number | string | undefined;
+        offset?: number | string | undefined;
+        refresh?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) => this.request("POST", "/v1/swarms/search", params, options),
+
+    members: (
+      params: { swarm: string; refresh?: boolean | undefined },
+      options?: DaemonRequestOptions,
+    ) => this.request("POST", "/v1/swarms/members", params, options),
+
+    status: (
+      params: { swarm: string; refresh?: boolean | undefined },
+      options?: DaemonRequestOptions,
+    ) => this.request("POST", "/v1/swarms/status", params, options),
+
+    update: (
+      params: {
+        swarm: string;
+        name?: string | undefined;
+        description?: string | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) => this.request("POST", "/v1/swarms/update", params, options),
+
+    replicate: (
+      params: { swarm: string; pivot?: string | undefined },
+      options?: DaemonRequestOptions,
+    ) => this.request("POST", "/v1/swarms/replicate", params, options),
+
+    governance: (
+      action:
+        | "create"
+        | "request"
+        | "approve"
+        | "pivot-grant"
+        | "export"
+        | "exclude"
+        | "resume"
+        | "profile",
+      params: Record<string, unknown>,
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request(
+        "POST",
+        `/v1/swarms/governance/${encodeURIComponent(action)}`,
+        params,
+        options,
+      ),
+  };
+
+  // ---- 3. /v1/runs/* ----
+
+  readonly runs = {
+    prepare: (
+      params: {
+        origin: "open" | "exec";
+        target?: string | undefined;
+        appCid?: string | undefined;
+        argv?: string[] | undefined;
+        swarm?: string | undefined;
+        history?: boolean | undefined;
+        retain?: boolean | undefined;
+        log?: boolean | undefined;
+        raw?: boolean | undefined;
+        refresh?: boolean | undefined;
+        inputSchema?: string | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) => this.request<PreparedRun>("POST", "/v1/runs/prepare", params, options),
+
+    ipc: async (
+      runId: string,
+      operation: string,
+      args?: unknown,
+      options?: DaemonRequestOptions,
+    ): Promise<unknown> => {
+      const response = await this.request<{ result: unknown }>(
+        "POST",
+        `/v1/runs/${encodeURIComponent(runId)}/ipc`,
+        { operation, args: encodeIpcValue(args) },
+        options,
+      );
+      return decodeIpcValue(response.result);
+    },
+
+    finish: (
+      runId: string,
+      params: {
+        code: number | null;
+        signal?: NodeJS.Signals | null;
+        logComplete?: boolean;
+        logFailure?: string | null;
+        fatalError?: string | null;
+        cancellation?: number;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{ exitCode: number; record: RunRecord }>(
+        "POST",
+        `/v1/runs/${encodeURIComponent(runId)}/finish`,
+        params,
+        options,
+      ),
+
+    cancel: (
+      runId: string,
+      params: { exitCode?: number; reason?: string } = {},
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{ exitCode: number; record: RunRecord }>(
+        "POST",
+        `/v1/runs/${encodeURIComponent(runId)}/cancel`,
+        params,
+        options,
+      ),
+
+    list: (
+      params: {
+        app?: string;
+        status?: RunRecord["status"];
+        since?: string;
+        until?: string;
+        limit?: number;
+        before?: string;
+      } = {},
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        items: Omit<
+          RunRecord,
+          "origin" | "appExitCode" | "error" | "retention"
+        >[];
+        nextBefore: string | null;
+        shortNextBefore?: string | null;
+        pinNames?: Record<string, string>;
+      }>("POST", "/v1/runs/list", params, options),
+
+    show: (runId: string, options?: DaemonRequestOptions) =>
+      this.request<
+        RunRecord & { logs?: { stdout: string | null; stderr: string | null } }
+      >("GET", `/v1/runs/${encodeURIComponent(runId)}`, undefined, options),
+
+    remove: (
+      params: {
+        ids?: string[];
+        app?: string;
+        status?: RunRecord["status"];
+        since?: string;
+        until?: string;
+        dryRun?: boolean;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        ids?: string[];
+        removed?: string[];
+        retentionClaimsReleased?: true;
+        garbageCollectionGuaranteed?: false;
+      }>("POST", "/v1/runs/remove", params, options),
+  };
+
+  // ---- 4. /v1/host/* ----
+
+  readonly host = {
+    getConfig: ((
+      key?: ConfigKey,
+      options?: DaemonRequestOptions & { includeSecrets?: boolean },
+    ) => {
+      const qs = new URLSearchParams();
+      if (key) qs.set("key", key);
+      if (options?.includeSecrets === false) qs.set("includeSecrets", "false");
+      const suffix = qs.size ? `?${qs.toString()}` : "";
+      return this.request(
+        "GET",
+        `/v1/host/config${suffix}`,
+        undefined,
+        options,
+      );
+    }) as {
+      (
+        key: ConfigKey,
+        options?: DaemonRequestOptions & { includeSecrets?: boolean },
+      ): Promise<ConfigItem>;
+      (
+        key?: undefined,
+        options?: DaemonRequestOptions & { includeSecrets?: boolean },
+      ): Promise<{
+        items: ConfigItem[];
+        saved?: Partial<Record<ConfigKey, ConfigValue>>;
+        legacyPinCount?: number;
+        legacyRegistrationCount?: number;
+        stateDir?: string;
+      }>;
+    },
+
+    setConfig: (
+      key: ConfigKey,
+      value: ConfigValue,
+      options?: DaemonRequestOptions & { fromString?: boolean },
+    ) =>
+      this.request<
+        ConfigItem & {
+          effectiveSource?: ConfigItem["source"];
+          effectiveValue?: ConfigValue;
+        }
+      >(
+        "PUT",
+        `/v1/host/config/${encodeURIComponent(key)}`,
+        {
+          value,
+          ...(options?.fromString !== undefined
+            ? { fromString: options.fromString }
+            : {}),
+        },
+        options,
+      ),
+
+    resetConfig: (
+      key: ConfigKey | "store.rpc",
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<ConfigItem & { legacyReset?: boolean }>(
+        "DELETE",
+        `/v1/host/config/${encodeURIComponent(key)}`,
+        undefined,
+        options,
+      ),
+
+    syncSkills: (
+      params: {
+        swarm: string;
+        names?: string[] | undefined;
+        agents?: string[] | undefined;
+        overrideExisting?: boolean | undefined;
+        dryRun?: boolean | undefined;
+        yes?: boolean | undefined;
+        refresh?: boolean | undefined;
+        quietPreview?: boolean | undefined;
+        daemonSync?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) => this.request("POST", "/v1/host/skills/sync", params, options),
+  };
+
+  // ---- 5. /v1/daemon/* ----
+
+  readonly daemon = {
+    shutdown: async (options?: DaemonRequestOptions): Promise<{ ok: true }> => {
+      const result = await this.request<{ ok: true }>(
+        "POST",
+        "/v1/daemon/shutdown",
+        {},
+        options,
+      );
+      this.invalidateEndpoint();
+      return result;
+    },
+  };
+}

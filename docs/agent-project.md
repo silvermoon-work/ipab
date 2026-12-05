@@ -1,5 +1,21 @@
 # Project Guidelines
 
+2026-12-05 薄 CLI 包装层 + Daemon 五域回环 HTTP API + 无锁两阶段 Retention +
+统一可观测性：CLI（`cli.ts` / `cli-daemon.ts`）退化为薄客户端，常规命令均经由
+`127.0.0.1` 回环 HTTP API 按需拉起并复用同 `state-dir` 单实例 Daemon（不配置
+系统／登录自启）；`--help`/`--version`、`doctor`、前台 `daemon`、
+`config reset store.rpc`、`build --no-import` 以及纯本地 `.car` 文件的
+`bundle inspect` 保持免 Daemon／无状态直跑。Daemon 提供 5 域回环 API
+（`/v1/{store,swarms,runs,host,daemon}`，`daemon-api.ts` / `daemon-client.ts` /
+`daemon-protocol.ts`），复用受保护 `endpoint.json` Bearer token 及
+`Host`/`Origin` 校验，`/health` 返回 `{ pid, stateDir, api: "v1" }` 以在连接旧
+Daemon 时明确报 `DAEMON_VERSION_MISMATCH`，长操作以 NDJSON 流式返回进度与结果。
+Daemon 保持无状态，Swarm 作用域接口强制要求显式 `swarm`（缺省返回 400）。
+`@ipab/ipfs-store` 的 `Retention` 改为无锁两阶段 prepare（`retention.ts`），
+Daemon 内启用单进程协调以消除跨进程文件锁阻塞。统一 `DaemonTelemetry`
+（`daemon-telemetry.ts`）采集 API 请求、SQL 与协调指标，并在 Daemon 只读状态
+WebUI（`daemon-ui.ts` / `/api/status`）新增可观测性面板。
+
 2026-12-03 Pivot 就绪与破冰复制：同一 `/x/ipab-pivot/1.0.0` 新增只读
 `GET /v1/status` 及成员签名的幂等 `POST /v1/replicate`。仅复制当前已验证
 HEAD，完成递归 Pin、Store 保留和原子索引后确认；不修改 HEAD，不放宽 Receipt。

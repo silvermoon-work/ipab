@@ -22,6 +22,10 @@ export {
   type StoreConfiguration,
   type StoreUsage,
   type StoreGcResult,
+  type RetentionCoordinationEvent,
+  type RetentionOptions,
+  type RetentionSqlEvent,
+  type RetentionTelemetry,
 } from "./store.js";
 
 class GatewayCleanupError extends ContentError {

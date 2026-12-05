@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { effectiveConfig, parseValue } from "../src/config.js";
 import { daemonEndpoint, openLoopbackUrl, serveDaemon } from "../src/daemon.js";
+import { DaemonTelemetry } from "../src/daemon-telemetry.js";
 import {
   DaemonLogBuffer,
   emptySyncState,
@@ -73,7 +74,7 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     stateDir = resolve(".test-work", `daemon-ui-${randomUUID()}`);
-    await mkdir(stateDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
   });
 
   afterEach(async () => {
@@ -127,6 +128,23 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
   it("serves read-only HTML and JSON on 127.0.0.1 with strict Host/Origin validation and no CORS", async () => {
     let listened: { port: number; url: string } | undefined;
     let secretToken = "";
+    const telemetry = new DaemonTelemetry({ slowSqlMs: 0 });
+    await telemetry.runWithContext(
+      {
+        source: "cli",
+        operation: "GET /v1/config",
+        requestId: "req-ui-01",
+      },
+      () => {
+        telemetry.recordSql({
+          db: "state",
+          op: "get",
+          sql: "SELECT value FROM config WHERE key = ?",
+          durationMs: 4.5,
+        });
+      },
+    );
+
     const snapshot = (): DaemonStatusSnapshot => ({
       v: 1,
       pid: process.pid,
@@ -162,6 +180,7 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
         },
       ],
       logs: [],
+      observability: telemetry.snapshot(secretToken ? [secretToken] : []),
     });
 
     close = await serveDaemon(stateDir, {
@@ -202,6 +221,12 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
     );
     expect(html.headers["access-control-allow-origin"]).toBeUndefined();
     expect(html.body).toContain("IPAB Daemon");
+    expect(html.body).toContain("Overview & Observability");
+    expect(html.body).toContain("Active Tasks");
+    expect(html.body).toContain("Recent Requests");
+    expect(html.body).toContain("Slow Events (SQL / Coordination / Errors)");
+    expect(html.body).toContain("SQL Fingerprint Stats (Top)");
+    expect(html.body).toContain("Slow / Errors only");
     expect(html.body).toContain(
       'renderSyncPill("Type Skills", s.sync.typeSkills)',
     );
@@ -233,9 +258,25 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
     expect(api.headers["access-control-allow-origin"]).toBeUndefined();
     expect(api.body).not.toContain(secretToken);
     const parsed = JSON.parse(api.body) as DaemonStatusSnapshot;
+    expect(parsed.v).toBe(1);
     expect(parsed.swarms[0]?.role).toBe("pivot");
     expect(parsed.swarms[0]?.receiptRpc.active).toBe(true);
     expect(parsed.swarms[0]?.error).toBe("leaked [redacted]");
+    expect(parsed.observability).toBeDefined();
+    expect(parsed.observability?.activeTasks).toEqual([]);
+    expect(parsed.observability?.recentRequests[0]).toMatchObject({
+      requestId: "req-ui-01",
+      source: "cli",
+      operation: "GET /v1/config",
+      sqlCount: 1,
+    });
+    expect(parsed.observability?.slowEvents).toHaveLength(1);
+    expect(parsed.observability?.sqlStats[0]).toMatchObject({
+      db: "state",
+      op: "get",
+      fingerprint: "SELECT value FROM config WHERE key = ?",
+      count: 1,
+    });
 
     // Anti-DNS-rebinding & Origin checks
     const badHost = await rawRequest({
@@ -316,7 +357,7 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
     ).toEqual({ key: "daemon.uiPort", value: 19090, source: "env" });
   });
 
-  it("supports ipab daemon ui [--open] without starting a daemon and rejects non-loopback browser URLs", async () => {
+  it("supports ipab daemon ui [--open] via on-demand daemon and rejects non-loopback browser URLs", async () => {
     expect(() => {
       openLoopbackUrl("https://evil.example/");
     }).toThrow("non-loopback");
@@ -330,13 +371,13 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
       confirm: () => Promise.resolve(false),
     };
 
-    const notRunningCode = await runCli(
+    const autoStartCode = await runCli(
       ["--state-dir", stateDir, "daemon", "ui"],
       io,
       {},
     );
-    expect(notRunningCode).toBe(1);
-    expect(err.join("\n")).toContain("IPAB daemon is not running");
+    expect(autoStartCode, err.join("\n")).toBe(0);
+    expect(out[0]).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
     expect(mocks.spawn).not.toHaveBeenCalled();
 
     let port = 0;

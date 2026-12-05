@@ -190,6 +190,8 @@ import {
   queryRemotePivotSearch,
   rankPivotCandidates,
 } from "./search-service.js";
+import { DaemonTelemetry, telemetryLogFilename } from "./daemon-telemetry.js";
+import type { DaemonApiHandler } from "./daemon.js";
 import {
   DaemonLogBuffer,
   emptySyncState,
@@ -316,12 +318,22 @@ interface LegacyMembershipRequest {
   peerSignature: string;
   signature: string;
 }
+export interface InProcessKeyedMutex {
+  run<T>(key: string, action: () => Promise<T>): Promise<T>;
+}
+
 export interface SwarmContext {
   ensureDaemon?: () => Promise<void>;
   daemonReady?: (
     status?: () => DaemonStatusSnapshot,
     onListen?: (info: { port: number; url: string }) => void,
+    options?: {
+      apiHandler?: DaemonApiHandler;
+      onShutdown?: () => void;
+      hasActiveWork?: () => boolean;
+    },
   ) => Promise<() => Promise<void>>;
+  inProcessMutex?: InProcessKeyedMutex;
   confirmPublication?: (url: string, root: string) => Promise<void>;
   requestPivotReceipt?: (
     pivot: { member: Member; profile: Profile },
@@ -460,6 +472,20 @@ export interface Artifact {
   value: string;
   previous?: string;
   timestamp: string;
+}
+function withSwarmLock<T>(
+  context: SwarmContext,
+  lockDir: string,
+  action: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (context.inProcessMutex) {
+    return context.inProcessMutex.run(lockDir, async () => {
+      signal?.throwIfAborted();
+      return action();
+    });
+  }
+  return withPrivateLock(lockDir, action, signal);
 }
 function withState<T>(
   context: SwarmContext,
@@ -1080,7 +1106,8 @@ async function inspection(context: SwarmContext, url: string, refresh = false) {
       ]);
   let snapshot: InspectionSnapshot;
   if (saved === undefined) {
-    snapshot = await withPrivateLock(
+    snapshot = await withSwarmLock(
+      context,
       await privateDirectory(context.stateDir, "swarm-inspections"),
       async () => {
         const { config, variable } = await fetchConfig(context, url);
@@ -1572,7 +1599,7 @@ async function ensureAccountProfile(
 ) {
   const identity = await contextIdentity(context);
   const dir = await accountProfileDirectory(context, identity.publicKey);
-  return withPrivateLock(dir, async () => {
+  return withSwarmLock(context, dir, async () => {
     const existing = await storedAccountProfile(context);
     if (
       existing &&
@@ -2165,6 +2192,42 @@ export async function swarmDaemon(
         }
         return secrets;
       };
+      const telemetry = new DaemonTelemetry({
+        env: context.env,
+        logPath: join(context.stateDir, "swarm-daemon", telemetryLogFilename),
+        secrets: () => collectSecrets(),
+      });
+      const [
+        { builtinContent },
+        { DaemonService, KeyedMutex, createDaemonApiHandler },
+      ] = await Promise.all([
+        import("./builtins.js"),
+        import("./daemon-api.js"),
+      ]);
+      const ownsDaemonState = !context.state;
+      const builtins = ownsDaemonState ? await builtinContent() : undefined;
+      const daemonState =
+        context.state ??
+        new State(context.stateDir, builtins?.pins ?? [], context.env, (db) =>
+          telemetry.wrapDatabase(db, "state"),
+        );
+      const daemonStore = new IpfsStore({
+        ...context.store.configuration,
+        singleProcessCoordination: true,
+        onCoordinationEvent: (event) => {
+          telemetry.recordCoordination(event);
+        },
+        onSqlEvent: (event) => {
+          telemetry.recordSql(event);
+        },
+      });
+      const inProcessMutex = context.inProcessMutex ?? new KeyedMutex();
+      const daemonContext: SwarmContext = {
+        ...context,
+        state: daemonState,
+        store: daemonStore,
+        inProcessMutex,
+      };
       const redact = (
         error: string | null,
         session?: NonNullable<ReturnType<typeof sessions.get>>,
@@ -2176,6 +2239,22 @@ export async function swarmDaemon(
         logBuffer.push(text, collectSecrets());
         context.diagnostic?.(text);
       };
+      const daemonService = await DaemonService.create({
+        stateDir: context.stateDir,
+        env: context.env,
+        state: daemonState,
+        store: daemonStore,
+        telemetry,
+        inProcessMutex,
+        diagnostic: emitDiagnostic,
+        ...(context.fetch ? { fetch: context.fetch } : {}),
+      });
+      const shutdownController = new AbortController();
+      const shutdownRequested = () => shutdownController.signal.aborted;
+      const effectiveSignal = AbortSignal.any([
+        signal,
+        shutdownController.signal,
+      ]);
       const buildStatusSnapshot = (): DaemonStatusSnapshot => {
         const now = Date.now();
         const urls = [...new Set([...knownAliases.keys(), ...sessions.keys()])];
@@ -2281,12 +2360,27 @@ export async function swarmDaemon(
           syncInterval: context.syncInterval ?? 60,
           swarms,
           logs: logBuffer.entries(),
+          observability: telemetry.snapshot(collectSecrets()),
         };
       };
       const closeReadiness = await context.daemonReady?.(
         buildStatusSnapshot,
         ({ url }) => {
           uiUrl = url;
+        },
+        {
+          apiHandler: createDaemonApiHandler(daemonService),
+          onShutdown: () => {
+            shutdownController.abort(
+              new HostError(
+                "Daemon shutdown requested.",
+                0,
+                "SHUTDOWN",
+                "daemon",
+              ),
+            );
+          },
+          hasActiveWork: () => daemonService.hasActiveRuns(),
         },
       );
       emitDiagnostic(
@@ -2309,7 +2403,9 @@ export async function swarmDaemon(
           try {
             await session.context.finishRead?.();
           } finally {
-            await session.context.store.close();
+            if (session.context.store !== daemonStore) {
+              await session.context.store.close();
+            }
           }
         }
       };
@@ -2379,8 +2475,10 @@ export async function swarmDaemon(
         await writeNetworkingSnapshot(context.stateDir, url, snapshot);
       };
       try {
-        while (!signal.aborted) {
-          const registrations = withState(context, (state) => state.swarms());
+        while (!effectiveSignal.aborted) {
+          const registrations = withState(daemonContext, (state) =>
+            state.swarms(),
+          );
           knownAliases = new Map(
             registrations.map((entry) => [entry.cid, entry.alias]),
           );
@@ -2392,345 +2490,413 @@ export async function swarmDaemon(
               await closeSession(session);
               sessions.delete(url);
             }
-          await boundedMap(registrations, async ({ cid: url }) => {
-            let session = sessions.get(url);
-            if (!session) {
-              session = {
-                context: {
-                  ...context,
-                  diagnostic: emitDiagnostic,
-                  store: new IpfsStore(context.store.configuration),
-                  forceRefresh: true,
-                },
-                candidates: new PivotCandidates(),
-                nextDiscovery: 0,
-                nextSync: 0,
-                healthy: 0,
-                selected: new Set(),
-                verifiedAt: null,
-                updatedAt: null,
-                running: false,
-                error: null,
-                sync: emptySyncState(),
-              };
-              sessions.set(url, session);
-            }
-            let pivotListenerVerified = false;
-            try {
-              if (session.record?.config && context.pivot === undefined) {
-                const self = session.record.config.members.find(
-                  (member) => member.publicKey === session.record!.account,
-                )!;
-                const c = coordinates(url);
-                const profile = parseProfile(
-                  (
-                    await client(session.context, c.service).read(
-                      c.scopeId,
-                      self.profileId,
-                      { signal },
-                    )
-                  ).value,
-                  self.peerId,
-                );
-                if ((profile.pivot ?? false) !== session.pivot)
-                  session.nextDiscovery = 0;
-              }
-              if (Date.now() >= session.nextDiscovery || session.healthy < 1) {
-                const record = await approvedMembership(
-                  session.context,
-                  url,
-                  signal,
-                );
-                const c = coordinates(url);
-                const scope = nodeScope(c.service, record.config!.scopeId);
-                const existing = await readPrivate<unknown>(
-                  join(context.stateDir, "swarm-nodes", scope),
-                  "node.json",
-                );
-                if (!existing)
-                  throw new HostError(
-                    "No existing managed node; activate this membership before running daemon.",
-                  );
-                await saveLocal(session.context, record);
-                if (
-                  !session.record?.config ||
-                  networkingBinding(url, record.account, record.config!) !==
-                    networkingBinding(
-                      url,
-                      session.record.account,
-                      session.record.config,
-                    )
-                ) {
-                  session.candidates.reconcile(new Map());
-                  session.selected.clear();
-                  session.verifiedAt = null;
-                  delete session.connections;
-                  delete session.node;
-                }
-                session.record = record;
-                const result = await privateSource(
-                  session.context,
-                  record,
-                  signal,
-                  session.candidates,
-                );
-                session.node = result.node;
-                session.pivot = result.pivot;
-                session.context.pivot = result.pivot;
-                session.selected = new Set(result.selectedPeers);
-                session.error = result.observationError;
-                if (!session.error) session.verifiedAt = Date.now();
-                session.context.node = result.node;
-                session.nextDiscovery = Date.now() + 120_000;
-                await persist(url, session, true);
-              }
-              if (!session.node) return;
-              const currentRecord = session.record!;
-              const currentSelf = currentRecord.config!.members.find(
-                (member) => member.publicKey === currentRecord.account,
-              )!;
-              if (
-                !(await nodeReady(session.node, signal, session.context.fetch))
-              ) {
-                if (session.pivotServer) session.pivotServer.listening = false;
-                const currentDesired = memberPeers(
-                  currentSelf.peerId,
-                  session.candidates.active(),
-                  [],
-                );
-                session.node = await startNode(
-                  context.stateDir,
-                  nodeScope(
-                    coordinates(url).service,
-                    currentRecord.config!.scopeId,
-                  ),
-                  currentRecord.secret!.swarmKey,
-                  currentRecord.config!.epoch,
-                  context.listen,
-                  {
-                    self: currentSelf.peerId,
-                    pivot: session.pivot ?? false,
-                    peers: currentDesired,
-                    signal,
-                  },
-                );
-                session.selected = new Set(currentDesired.map(({ ID }) => ID));
-                session.context.node = session.node;
-                emitDiagnostic(
-                  `[${url}] Managed Kubo was offline; restarted before probing peers.`,
-                );
-              }
-              let healthy = 0;
-              await boundedMap(
-                [...session.candidates.active()],
-                async ([id, addresses]) => {
-                  let success = false;
-                  let error: string | null = null;
-                  try {
-                    success = await probePeer(
-                      session.node!,
-                      id,
-                      addresses,
-                      signal,
-                    );
-                  } catch (cause) {
-                    signal.throwIfAborted();
-                    error = message(cause);
-                    emitDiagnostic(
-                      `[${url}] Pivot probe ${id}: ${message(cause)}`,
-                    );
-                  }
-                  session.candidates.result(
-                    id,
-                    success,
-                    Date.now(),
-                    Math.random(),
-                    success ? null : (error ?? "Pivot dial failed."),
-                  );
-                  if (success) healthy++;
-                  else {
-                    session.nextDiscovery = 0;
-                    emitDiagnostic(
-                      `[${url}] Pivot ${id} dial failed; refreshing profile, with cooldown after repeated failure.`,
-                    );
-                  }
-                },
-              );
-              session.healthy = healthy;
-              // Reconcile active Pivot Bootstrap candidates via live Kubo RPC
-              // without restarting the daemon unless startup-only config changed.
-              const record = session.record!;
-              const self = record.config!.members.find(
-                (member) => member.publicKey === record.account,
-              )!;
-              const desired = memberPeers(
-                self.peerId,
-                session.candidates.active(),
-                [],
-              );
-              session.node = await startNode(
-                context.stateDir,
-                nodeScope(coordinates(url).service, record.config!.scopeId),
-                record.secret!.swarmKey,
-                record.config!.epoch,
-                context.listen,
-                {
-                  self: self.peerId,
-                  pivot: session.pivot ?? false,
-                  peers: desired,
-                  signal,
-                },
-              );
-              session.selected = new Set(desired.map(({ ID }) => ID));
-              session.context.node = session.node;
-              try {
-                const peers = await nodeConnections(session.node, signal);
-                session.connections = {
-                  observedAt: Date.now(),
-                  error: null,
-                  peers,
-                };
-              } catch (cause) {
-                signal.throwIfAborted();
-                session.connections = {
-                  observedAt: session.connections?.observedAt ?? null,
-                  error: message(cause).slice(0, 2048),
-                  peers: session.connections?.peers ?? [],
-                };
-              }
-              // Persist connectivity before potentially slow content acquisition.
-              await persist(url, session, true);
-              if (session.pivot) {
-                if (
-                  !session.pivotServer ||
-                  !session.pivotServer.server.listening ||
-                  session.pivotServer.nodeApi !== session.node.api ||
-                  session.pivotServer.epoch !== record.config!.epoch ||
-                  session.pivotServer.headId !== record.config!.headId
-                ) {
-                  await stopPivotServer(session);
-                  const pivotNode = session.node;
-                  const mounted = await mountPivotServer(
-                    pivotNode,
-                    {
-                      status: (requestSignal) =>
-                        pivotStatus(
-                          { ...session.context, node: pivotNode },
-                          url,
-                          requestSignal,
-                        ),
-                      replicate: async (request, requestSignal) => {
-                        const requestContext = {
-                          ...session.context,
-                          node: pivotNode,
-                        };
-                        try {
-                          return await handlePivotReplicateRequest(
-                            requestContext,
-                            url,
-                            request,
-                            requestSignal,
-                          );
-                        } finally {
-                          session.context.pivotSyncError =
-                            requestContext.pivotSyncError ?? null;
-                        }
-                      },
-                      receipt: (receiptRequest, requestSignal) =>
-                        handlePivotReceiptRequest(
-                          { ...session.context, node: pivotNode },
-                          url,
-                          receiptRequest,
-                          requestSignal,
-                        ),
-                      search: (params) =>
-                        withState(session.context, (state) =>
-                          queryLocalSearchIndex(state, url, params),
-                        ),
-                      ...(context.diagnostic
-                        ? { diagnostic: context.diagnostic }
-                        : {}),
+          await boundedMap(registrations, async ({ cid: url }) =>
+            telemetry.runWithContext(
+              { source: "daemon-bg", operation: "swarm-tick", swarm: url },
+              async () => {
+                let session = sessions.get(url);
+                if (!session) {
+                  session = {
+                    context: {
+                      ...daemonContext,
+                      diagnostic: emitDiagnostic,
+                      store: daemonStore.scope(),
+                      forceRefresh: true,
                     },
-                    session.context.fetch,
-                    signal,
-                  );
-                  session.pivotServer = {
-                    server: mounted,
-                    nodeApi: session.node.api,
-                    epoch: record.config!.epoch,
-                    headId: record.config!.headId,
-                    listening: true,
+                    candidates: new PivotCandidates(),
+                    nextDiscovery: 0,
+                    nextSync: 0,
+                    healthy: 0,
+                    selected: new Set(),
+                    verifiedAt: null,
+                    updatedAt: null,
+                    running: false,
+                    error: null,
+                    sync: emptySyncState(),
                   };
-                } else {
-                  const remounted = await ensurePivotListener(
-                    session.node,
-                    session.pivotServer.server.address,
-                    signal,
-                    session.context.fetch,
-                  );
-                  session.pivotServer.listening = true;
-                  if (remounted) {
+                  sessions.set(url, session);
+                }
+                let pivotListenerVerified = false;
+                try {
+                  if (session.record?.config && context.pivot === undefined) {
+                    const self = session.record.config.members.find(
+                      (member) => member.publicKey === session.record!.account,
+                    )!;
+                    const c = coordinates(url);
+                    const profile = parseProfile(
+                      (
+                        await client(session.context, c.service).read(
+                          c.scopeId,
+                          self.profileId,
+                          { signal: effectiveSignal },
+                        )
+                      ).value,
+                      self.peerId,
+                    );
+                    if ((profile.pivot ?? false) !== session.pivot)
+                      session.nextDiscovery = 0;
+                  }
+                  if (
+                    Date.now() >= session.nextDiscovery ||
+                    session.healthy < 1
+                  ) {
+                    const record = await approvedMembership(
+                      session.context,
+                      url,
+                      effectiveSignal,
+                    );
+                    const c = coordinates(url);
+                    const scope = nodeScope(c.service, record.config!.scopeId);
+                    const existing = await readPrivate<unknown>(
+                      join(context.stateDir, "swarm-nodes", scope),
+                      "node.json",
+                    );
+                    if (!existing)
+                      throw new HostError(
+                        "No existing managed node; activate this membership before running daemon.",
+                      );
+                    await saveLocal(session.context, record);
+                    if (
+                      !session.record?.config ||
+                      networkingBinding(url, record.account, record.config!) !==
+                        networkingBinding(
+                          url,
+                          session.record.account,
+                          session.record.config,
+                        )
+                    ) {
+                      session.candidates.reconcile(new Map());
+                      session.selected.clear();
+                      session.verifiedAt = null;
+                      delete session.connections;
+                      delete session.node;
+                    }
+                    session.record = record;
+                    const result = await privateSource(
+                      session.context,
+                      record,
+                      effectiveSignal,
+                      session.candidates,
+                    );
+                    session.node = result.node;
+                    session.pivot = result.pivot;
+                    session.context.pivot = result.pivot;
+                    session.selected = new Set(result.selectedPeers);
+                    session.error = result.observationError;
+                    if (!session.error) session.verifiedAt = Date.now();
+                    session.context.node = result.node;
+                    session.nextDiscovery = Date.now() + 120_000;
+                    await persist(url, session, true);
+                  }
+                  if (!session.node) return;
+                  const currentRecord = session.record!;
+                  const currentSelf = currentRecord.config!.members.find(
+                    (member) => member.publicKey === currentRecord.account,
+                  )!;
+                  if (
+                    !(await nodeReady(
+                      session.node,
+                      effectiveSignal,
+                      session.context.fetch,
+                    ))
+                  ) {
+                    if (session.pivotServer)
+                      session.pivotServer.listening = false;
+                    const currentDesired = memberPeers(
+                      currentSelf.peerId,
+                      session.candidates.active(),
+                      [],
+                    );
+                    session.node = await startNode(
+                      context.stateDir,
+                      nodeScope(
+                        coordinates(url).service,
+                        currentRecord.config!.scopeId,
+                      ),
+                      currentRecord.secret!.swarmKey,
+                      currentRecord.config!.epoch,
+                      context.listen,
+                      {
+                        self: currentSelf.peerId,
+                        pivot: session.pivot ?? false,
+                        peers: currentDesired,
+                        signal: effectiveSignal,
+                      },
+                    );
+                    session.selected = new Set(
+                      currentDesired.map(({ ID }) => ID),
+                    );
+                    session.context.node = session.node;
                     emitDiagnostic(
-                      `[${url}] Re-mounted Pivot P2P listener ${pivotReceiptProtocol} -> ${session.pivotServer.server.address}.`,
+                      `[${url}] Managed Kubo was offline; restarted before probing peers.`,
                     );
                   }
-                }
-                pivotListenerVerified = true;
-              } else {
-                await stopPivotServer(session);
-              }
-              const now = Date.now();
-              const replicationIntervalMs = (context.syncInterval ?? 60) * 1000;
-              const knownRemotePivots = session.candidates.observations();
-              const online = new Set([
-                ...[...knownRemotePivots]
-                  .filter(([, value]) => value.probe === "success")
-                  .map(([peerId]) => peerId),
-                ...session.connections.peers.map((peer) => peer.peerId),
-              ]);
-              const remoteOnline = [...online].filter(
-                (peerId) => peerId !== session.node!.peerId,
-              );
-              const onlineRemotePivots = remoteOnline.filter((peerId) =>
-                knownRemotePivots.has(peerId),
-              );
-              const remoteReadinessDue = onlineRemotePivots.some((peerId) => {
-                const entry = session.context.pivotReadiness?.[peerId];
-                return (
-                  !entry ||
-                  now - entry.observedAt >= pivotReadinessRefreshIntervalMs
-                );
-              });
-              const replicationDue = now >= (session.nextReplication ?? 0);
-              if (
-                (onlineRemotePivots.length > 0 &&
-                  (remoteReadinessDue || replicationDue)) ||
-                (remoteOnline.length > 0 && replicationDue)
-              ) {
-                session.nextReplication = now + replicationIntervalMs;
-                await replicateSwarm(session.context, url, signal, {
-                  automatic: true,
-                  onlinePeers: online,
-                });
-              }
-              if (session.pivot) {
-                const pivotSyncDue = now >= (session.nextPivotSync ?? 0);
-                const selfReadiness =
-                  session.context.pivotReadiness?.[session.node.peerId];
-                const selfReadinessDue =
-                  !selfReadiness ||
-                  now - selfReadiness.observedAt >=
-                    pivotReadinessRefreshIntervalMs;
-                if (pivotSyncDue) {
-                  session.nextPivotSync = now + replicationIntervalMs;
+                  let healthy = 0;
+                  await boundedMap(
+                    [...session.candidates.active()],
+                    async ([id, addresses]) => {
+                      let success = false;
+                      let error: string | null = null;
+                      try {
+                        success = await probePeer(
+                          session.node!,
+                          id,
+                          addresses,
+                          effectiveSignal,
+                        );
+                      } catch (cause) {
+                        effectiveSignal.throwIfAborted();
+                        error = message(cause);
+                        emitDiagnostic(
+                          `[${url}] Pivot probe ${id}: ${message(cause)}`,
+                        );
+                      }
+                      session.candidates.result(
+                        id,
+                        success,
+                        Date.now(),
+                        Math.random(),
+                        success ? null : (error ?? "Pivot dial failed."),
+                      );
+                      if (success) healthy++;
+                      else {
+                        session.nextDiscovery = 0;
+                        emitDiagnostic(
+                          `[${url}] Pivot ${id} dial failed; refreshing profile, with cooldown after repeated failure.`,
+                        );
+                      }
+                    },
+                  );
+                  session.healthy = healthy;
+                  // Reconcile active Pivot Bootstrap candidates via live Kubo RPC
+                  // without restarting the daemon unless startup-only config changed.
+                  const record = session.record!;
+                  const self = record.config!.members.find(
+                    (member) => member.publicKey === record.account,
+                  )!;
+                  const desired = memberPeers(
+                    self.peerId,
+                    session.candidates.active(),
+                    [],
+                  );
+                  session.node = await startNode(
+                    context.stateDir,
+                    nodeScope(coordinates(url).service, record.config!.scopeId),
+                    record.secret!.swarmKey,
+                    record.config!.epoch,
+                    context.listen,
+                    {
+                      self: self.peerId,
+                      pivot: session.pivot ?? false,
+                      peers: desired,
+                      signal: effectiveSignal,
+                    },
+                  );
+                  session.selected = new Set(desired.map(({ ID }) => ID));
+                  session.context.node = session.node;
                   try {
-                    await syncPivotPublications(session.context, url, signal);
-                  } finally {
-                    if (!signal.aborted) {
+                    const peers = await nodeConnections(
+                      session.node,
+                      effectiveSignal,
+                    );
+                    session.connections = {
+                      observedAt: Date.now(),
+                      error: null,
+                      peers,
+                    };
+                  } catch (cause) {
+                    effectiveSignal.throwIfAborted();
+                    session.connections = {
+                      observedAt: session.connections?.observedAt ?? null,
+                      error: message(cause).slice(0, 2048),
+                      peers: session.connections?.peers ?? [],
+                    };
+                  }
+                  // Persist connectivity before potentially slow content acquisition.
+                  await persist(url, session, true);
+                  if (session.pivot) {
+                    if (
+                      !session.pivotServer ||
+                      !session.pivotServer.server.listening ||
+                      session.pivotServer.nodeApi !== session.node.api ||
+                      session.pivotServer.epoch !== record.config!.epoch ||
+                      session.pivotServer.headId !== record.config!.headId
+                    ) {
+                      await stopPivotServer(session);
+                      const pivotNode = session.node;
+                      const mounted = await mountPivotServer(
+                        pivotNode,
+                        {
+                          status: (requestSignal) =>
+                            telemetry.runWithContext(
+                              {
+                                source: "pivot-rpc",
+                                operation: "GET /v1/status",
+                                swarm: url,
+                              },
+                              () =>
+                                pivotStatus(
+                                  { ...session.context, node: pivotNode },
+                                  url,
+                                  requestSignal,
+                                ),
+                            ),
+                          replicate: (request, requestSignal) =>
+                            telemetry.runWithContext(
+                              {
+                                source: "pivot-rpc",
+                                operation: "POST /v1/replicate",
+                                swarm: url,
+                              },
+                              async () => {
+                                const requestContext = {
+                                  ...session.context,
+                                  node: pivotNode,
+                                };
+                                try {
+                                  return await handlePivotReplicateRequest(
+                                    requestContext,
+                                    url,
+                                    request,
+                                    requestSignal,
+                                  );
+                                } finally {
+                                  session.context.pivotSyncError =
+                                    requestContext.pivotSyncError ?? null;
+                                }
+                              },
+                            ),
+                          receipt: (receiptRequest, requestSignal) =>
+                            telemetry.runWithContext(
+                              {
+                                source: "pivot-rpc",
+                                operation: "POST /v1/receipt",
+                                swarm: url,
+                              },
+                              () =>
+                                handlePivotReceiptRequest(
+                                  { ...session.context, node: pivotNode },
+                                  url,
+                                  receiptRequest,
+                                  requestSignal,
+                                ),
+                            ),
+                          search: (params) =>
+                            withState(session.context, (state) =>
+                              queryLocalSearchIndex(state, url, params),
+                            ),
+                          ...(context.diagnostic
+                            ? { diagnostic: context.diagnostic }
+                            : {}),
+                        },
+                        session.context.fetch,
+                        effectiveSignal,
+                      );
+                      session.pivotServer = {
+                        server: mounted,
+                        nodeApi: session.node.api,
+                        epoch: record.config!.epoch,
+                        headId: record.config!.headId,
+                        listening: true,
+                      };
+                    } else {
+                      const remounted = await ensurePivotListener(
+                        session.node,
+                        session.pivotServer.server.address,
+                        effectiveSignal,
+                        session.context.fetch,
+                      );
+                      session.pivotServer.listening = true;
+                      if (remounted) {
+                        emitDiagnostic(
+                          `[${url}] Re-mounted Pivot P2P listener ${pivotReceiptProtocol} -> ${session.pivotServer.server.address}.`,
+                        );
+                      }
+                    }
+                    pivotListenerVerified = true;
+                  } else {
+                    await stopPivotServer(session);
+                  }
+                  const now = Date.now();
+                  const replicationIntervalMs =
+                    (context.syncInterval ?? 60) * 1000;
+                  const knownRemotePivots = session.candidates.observations();
+                  const online = new Set([
+                    ...[...knownRemotePivots]
+                      .filter(([, value]) => value.probe === "success")
+                      .map(([peerId]) => peerId),
+                    ...session.connections.peers.map((peer) => peer.peerId),
+                  ]);
+                  const remoteOnline = [...online].filter(
+                    (peerId) => peerId !== session.node!.peerId,
+                  );
+                  const onlineRemotePivots = remoteOnline.filter((peerId) =>
+                    knownRemotePivots.has(peerId),
+                  );
+                  const remoteReadinessDue = onlineRemotePivots.some(
+                    (peerId) => {
+                      const entry = session.context.pivotReadiness?.[peerId];
+                      return (
+                        !entry ||
+                        now - entry.observedAt >=
+                          pivotReadinessRefreshIntervalMs
+                      );
+                    },
+                  );
+                  const replicationDue = now >= (session.nextReplication ?? 0);
+                  if (
+                    (onlineRemotePivots.length > 0 &&
+                      (remoteReadinessDue || replicationDue)) ||
+                    (remoteOnline.length > 0 && replicationDue)
+                  ) {
+                    session.nextReplication = now + replicationIntervalMs;
+                    await replicateSwarm(
+                      session.context,
+                      url,
+                      effectiveSignal,
+                      {
+                        automatic: true,
+                        onlinePeers: online,
+                      },
+                    );
+                  }
+                  if (session.pivot) {
+                    const pivotSyncDue = now >= (session.nextPivotSync ?? 0);
+                    const selfReadiness =
+                      session.context.pivotReadiness?.[session.node.peerId];
+                    const selfReadinessDue =
+                      !selfReadiness ||
+                      now - selfReadiness.observedAt >=
+                        pivotReadinessRefreshIntervalMs;
+                    if (pivotSyncDue) {
+                      session.nextPivotSync = now + replicationIntervalMs;
+                      try {
+                        await syncPivotPublications(
+                          session.context,
+                          url,
+                          effectiveSignal,
+                        );
+                      } finally {
+                        if (!effectiveSignal.aborted) {
+                          const status = await pivotStatus(
+                            session.context,
+                            url,
+                            effectiveSignal,
+                          );
+                          session.context.pivotReadiness ??= {};
+                          session.context.pivotReadiness[session.node.peerId] =
+                            {
+                              observedAt: Date.now(),
+                              status,
+                              error: null,
+                            };
+                        }
+                      }
+                    } else if (selfReadinessDue) {
                       const status = await pivotStatus(
                         session.context,
                         url,
-                        signal,
+                        effectiveSignal,
                       );
                       session.context.pivotReadiness ??= {};
                       session.context.pivotReadiness[session.node.peerId] = {
@@ -2740,136 +2906,130 @@ export async function swarmDaemon(
                       };
                     }
                   }
-                } else if (selfReadinessDue) {
-                  const status = await pivotStatus(
-                    session.context,
-                    url,
-                    signal,
-                  );
-                  session.context.pivotReadiness ??= {};
-                  session.context.pivotReadiness[session.node.peerId] = {
-                    observedAt: Date.now(),
-                    status,
-                    error: null,
-                  };
-                }
-              }
-            } catch (cause) {
-              if (signal.aborted) return;
-              if (!pivotListenerVerified && session.pivotServer)
-                session.pivotServer.listening = false;
-              session.error = message(cause);
-              session.nextDiscovery = 0;
-              emitDiagnostic(
-                `[${url}] Daemon refresh failed (last-known local candidates retained): ${message(cause)}`,
-              );
-              if (
-                cause instanceof HostError &&
-                /membership removed|identity was removed|epoch rollback|Pinned Owner changed/.test(
-                  cause.message,
-                )
-              ) {
-                await stopPivotServer(session);
-                if (session.node) await stopNode(session.node);
-                session.candidates.reconcile(new Map());
-                delete session.node;
-                session.selected.clear();
-                await persist(url, session, false);
-                delete session.record;
-              }
-            }
-            if (
-              synchronize &&
-              session.node &&
-              !signal.aborted &&
-              Date.now() >= session.nextSync
-            ) {
-              let deferIsolatedPivot = false;
-              if (
-                session.pivot &&
-                (session.connections?.peers.length ?? 0) === 0 &&
-                session.candidates.active().size === 0 &&
-                session.record?.config
-              ) {
-                try {
-                  const c = coordinates(url);
-                  const head = headValue(
-                    await client(session.context, c.service).read(
-                      c.scopeId,
-                      session.record.config.headId,
-                      { signal },
-                    ),
-                  );
-                  deferIsolatedPivot = !(await hasLocalBlock(
-                    session.context.store,
-                    head.root,
-                  ));
                 } catch (cause) {
-                  signal.throwIfAborted();
+                  if (effectiveSignal.aborted) return;
+                  if (!pivotListenerVerified && session.pivotServer)
+                    session.pivotServer.listening = false;
+                  session.error = message(cause);
+                  session.nextDiscovery = 0;
                   emitDiagnostic(
-                    `[${url}] Isolated Pivot HEAD check failed: ${message(cause)}`,
+                    `[${url}] Daemon refresh failed (last-known local candidates retained): ${message(cause)}`,
                   );
-                }
-              }
-              if (deferIsolatedPivot) {
-                session.nextSync = Date.now() + 5_000;
-                session.sync.nextSyncAt = new Date(
-                  session.nextSync,
-                ).toISOString();
-              } else {
-                const attemptAt = new Date().toISOString();
-                session.sync.lastAttemptAt = attemptAt;
-                let reported: DaemonSyncSummary | undefined;
-                try {
-                  const summary = await raceAbort(
-                    synchronize(session.context, url, (partial) => {
-                      reported = partial;
-                    }),
-                    signal,
-                  );
-                  const applied = summary ?? reported;
-                  if (applied) {
-                    session.sync = {
-                      ...session.sync,
-                      ...applied,
-                      lastAttemptAt: attemptAt,
-                      lastSuccessAt: new Date().toISOString(),
-                      status: "ok",
-                      error: null,
-                    };
-                  } else {
-                    session.sync = {
-                      ...session.sync,
-                      lastAttemptAt: attemptAt,
-                      lastSuccessAt: new Date().toISOString(),
-                      status: "ok",
-                      error: null,
-                    };
+                  if (
+                    cause instanceof HostError &&
+                    /membership removed|identity was removed|epoch rollback|Pinned Owner changed/.test(
+                      cause.message,
+                    )
+                  ) {
+                    await stopPivotServer(session);
+                    if (session.node) await stopNode(session.node);
+                    session.candidates.reconcile(new Map());
+                    delete session.node;
+                    session.selected.clear();
+                    await persist(url, session, false);
+                    delete session.record;
                   }
-                } catch (cause) {
-                  signal.throwIfAborted();
-                  const detail = message(cause);
-                  emitDiagnostic(
-                    `[${url}] Swarm sync failed; will retry next interval: ${detail}`,
-                  );
-                  session.sync = {
-                    ...session.sync,
-                    ...(reported ?? {}),
-                    lastAttemptAt: attemptAt,
-                    status: "error",
-                    error: redact(detail, session),
-                  };
-                } finally {
-                  session.nextSync =
-                    Date.now() + (context.syncInterval ?? 60) * 1000;
-                  session.sync.nextSyncAt = new Date(
-                    session.nextSync,
-                  ).toISOString();
                 }
-              }
-            }
-            await persist(url, session, true);
-          });
+                if (
+                  synchronize &&
+                  session.node &&
+                  !effectiveSignal.aborted &&
+                  Date.now() >= session.nextSync
+                ) {
+                  let deferIsolatedPivot = false;
+                  if (
+                    session.pivot &&
+                    (session.connections?.peers.length ?? 0) === 0 &&
+                    session.candidates.active().size === 0 &&
+                    session.record?.config
+                  ) {
+                    try {
+                      const c = coordinates(url);
+                      const head = headValue(
+                        await client(session.context, c.service).read(
+                          c.scopeId,
+                          session.record.config.headId,
+                          { signal: effectiveSignal },
+                        ),
+                      );
+                      deferIsolatedPivot = !(await hasLocalBlock(
+                        session.context.store,
+                        head.root,
+                      ));
+                    } catch (cause) {
+                      if (shutdownController.signal.aborted) return;
+                      signal.throwIfAborted();
+                      emitDiagnostic(
+                        `[${url}] Isolated Pivot HEAD check failed: ${message(cause)}`,
+                      );
+                    }
+                  }
+                  if (deferIsolatedPivot) {
+                    session.nextSync = Date.now() + 5_000;
+                    session.sync.nextSyncAt = new Date(
+                      session.nextSync,
+                    ).toISOString();
+                  } else {
+                    const attemptAt = new Date().toISOString();
+                    session.sync.lastAttemptAt = attemptAt;
+                    let reported: DaemonSyncSummary | undefined;
+                    try {
+                      const summary = await raceAbort(
+                        synchronize(session.context, url, (partial) => {
+                          reported = partial;
+                        }),
+                        effectiveSignal,
+                      );
+                      const applied = summary ?? reported;
+                      if (applied) {
+                        session.sync = {
+                          ...session.sync,
+                          ...applied,
+                          lastAttemptAt: attemptAt,
+                          lastSuccessAt: new Date().toISOString(),
+                          status: "ok",
+                          error: null,
+                        };
+                      } else {
+                        session.sync = {
+                          ...session.sync,
+                          lastAttemptAt: attemptAt,
+                          lastSuccessAt: new Date().toISOString(),
+                          status: "ok",
+                          error: null,
+                        };
+                      }
+                    } catch (cause) {
+                      if (shutdownController.signal.aborted) return;
+                      signal.throwIfAborted();
+                      const detail = message(cause);
+                      emitDiagnostic(
+                        `[${url}] Swarm sync failed; will retry next interval: ${detail}`,
+                      );
+                      session.sync = {
+                        ...session.sync,
+                        ...(reported ?? {}),
+                        lastAttemptAt: attemptAt,
+                        status: "error",
+                        error: redact(detail, session),
+                      };
+                    } finally {
+                      session.nextSync =
+                        Date.now() + (context.syncInterval ?? 60) * 1000;
+                      session.sync.nextSyncAt = new Date(
+                        session.nextSync,
+                      ).toISOString();
+                    }
+                  }
+                }
+                if (!effectiveSignal.aborted) {
+                  await persist(url, session, true);
+                }
+              },
+            ),
+          );
+          if (shutdownRequested()) break;
+          signal.throwIfAborted();
           try {
             const nextSync = synchronize
               ? Math.min(
@@ -2883,23 +3043,40 @@ export async function swarmDaemon(
             await delay(
               Math.min(30_000 + Math.random() * 15_000, nextSync),
               undefined,
-              { signal },
+              { signal: effectiveSignal },
             );
           } catch {
+            if (shutdownRequested()) break;
             signal.throwIfAborted();
           }
         }
       } finally {
         try {
-          for (const [url, session] of sessions) {
+          await closeReadiness?.();
+        } finally {
+          try {
+            for (const [url, session] of sessions) {
+              try {
+                await persist(url, session, false);
+              } finally {
+                await closeSession(session);
+              }
+            }
+          } finally {
             try {
-              await persist(url, session, false);
+              await daemonService.close();
             } finally {
-              await closeSession(session);
+              try {
+                await telemetry.flush();
+              } finally {
+                try {
+                  await daemonStore.close();
+                } finally {
+                  if (ownsDaemonState) daemonState.close();
+                }
+              }
             }
           }
-        } finally {
-          await closeReadiness?.();
         }
       }
     },
@@ -2907,6 +3084,8 @@ export async function swarmDaemon(
     1,
   );
 }
+const derivedLocalStores = new WeakSet<IpfsStore>();
+
 async function activate(context: SwarmContext, record: LocalMembership) {
   const { node, peers, source } = await privateSource(context, record);
   if (
@@ -2914,9 +3093,13 @@ async function activate(context: SwarmContext, record: LocalMembership) {
     context.sourcePeers?.length !== peers.length ||
     peers.some((peer, i) => context.sourcePeers?.[i] !== peer)
   ) {
-    const store = context.store.withLocalSource(source);
-    await context.store.close();
+    const previous = context.store;
+    const store = previous.withLocalSource(source);
+    derivedLocalStores.add(store);
     context.store = store;
+    if (derivedLocalStores.has(previous)) {
+      await previous.close();
+    }
     context.sourcePeers = peers;
   }
   context.node = node;
@@ -3166,7 +3349,7 @@ export async function writeNamesHead(
     await directory(context),
     `state-pin-${createHash("sha256").update(url).digest("hex")}`,
   );
-  return withPrivateLock(lock, async () => {
+  return withSwarmLock(context, lock, async () => {
     if (context.confirmPublication) {
       try {
         await context.confirmPublication(url, root);
@@ -4789,9 +4972,10 @@ export async function lazyPrivateSource(
       return source;
     };
     // Same lock order as Owner rotation: credentials first, then the node.
-    return withPrivateLock(await directory(scoped), authorize, signal);
+    return withSwarmLock(context, await directory(scoped), authorize, signal);
   };
-  const store = context.store.withLocalSource({
+  const previous = context.store;
+  const store = previous.withLocalSource({
     block: {
       async get(cid, options = {}) {
         const signal = options.signal
@@ -4804,8 +4988,11 @@ export async function lazyPrivateSource(
       },
     },
   });
-  await context.store.close();
+  derivedLocalStores.add(store);
   context.store = store;
+  if (derivedLocalStores.has(previous)) {
+    await previous.close();
+  }
   delete context.node;
   delete context.sourcePeers;
   context.finishRead = async () => {
@@ -7641,7 +7828,8 @@ export async function syncPivotReplicationAndIndex(
     context.stateDir,
     `pivot-index-${createHash("sha256").update(configUrl).digest("hex")}`,
   );
-  return withPrivateLock(
+  return withSwarmLock(
+    context,
     lock,
     () => updatePivotReplicationAndIndex(context, configUrl, header, signal),
     signal,

@@ -262,9 +262,11 @@ export class State {
     directory: string,
     private readonly builtins: readonly NamedPin[] = [],
     env: NodeJS.ProcessEnv = process.env,
+    wrapDb?: (db: DatabaseSync) => DatabaseSync,
   ) {
     this.directory = resolve(directory);
-    this.db = new DatabaseSync(openStateStorage(this.directory, env));
+    const rawDb = new DatabaseSync(openStateStorage(this.directory, env));
+    this.db = wrapDb ? wrapDb(rawDb) : rawDb;
     try {
       enableWal(this.db);
       this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;

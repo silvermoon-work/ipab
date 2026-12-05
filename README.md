@@ -11,9 +11,9 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 - 通过 CID 或 Swarm 共享 Name 运行应用，用 pin 保留固定版本或跟随共享名称。
 - 为内容类型关联应用，使用 `ipab open` 打开内容。
 - 查看执行历史和输出 CID，按需记录运行日志。
-- 开箱即用的内置单机 `local` Swarm：无需配置 Variable 服务、Kubo、daemon 或
-  HOME 身份，默认即可直接使用 `publish`、`search`、`register`、`open`、
-  `templates` 与 `skills`，详见
+- 开箱即用的内置单机 `local` Swarm：无需配置 Variable 服务、Kubo 或 HOME
+  身份（CLI 按需拉起本机单实例 daemon，无需手动启动），默认即可直接使用
+  `publish`、`search`、`register`、`open`、`templates` 与 `skills`，详见
   [内置单机 Local Swarm 设计](docs/local-swarm.md)。
 
 > **安全提示：IPAB 不是沙箱。** 应用拥有当前用户的文件系统、网络和环境权限，
@@ -227,10 +227,11 @@ ipab config set store.gateway http://127.0.0.1:8080
 共享 Name 使用 Scope / Variable 服务与独立私网 Kubo。IPAB 按需校验下载安装
 Kubo（兼容范围
 `^0.43.2`），每个 Swarm 独立受保护 repo、密钥和端口，后台节点随 CLI 退出
-仍常驻；实际 Swarm 网络操作按需拉起后台 IPAB
-daemon，按 state-dir 单例并验证就绪。
-设备重启后首次网络使用恢复，不安装系统服务或登录自启；首次使用前不会自动在线。
-help／version、doctor、本地操作及 status／members 检查不拉起 daemon。
+仍常驻；CLI 常规命令通过受鉴权的 `127.0.0.1` `/v1/*` 回环 API 按需拉起并复用
+同 state-dir 单例后台 IPAB daemon，并校验 `/health` 版本与就绪状态。
+设备重启后首次命令使用时按需恢复，不安装系统服务或登录自启；首次使用前不会自动
+运行或在线。`--help`/`--version`、`doctor`、前台 `daemon`、`build --no-import`
+及纯本地 `.car` 的 `bundle inspect` 不拉起后台 daemon。
 daemon 负责全部已登记 Swarm 的三项核心职责：
 1）维护成员身份和网络拓扑；
 2）启动时及每轮结束后默认每 60 秒强制刷新 HEAD、更新 State／Names 并刷新跟随
@@ -242,8 +243,8 @@ Bundles 到本地 Store。
 并同时在 `127.0.0.1` 提供纯只读状态 WebUI（默认动态端口，可通过
 `daemon.uiPort`／`IPAB_DAEMON_UI_PORT` 指定固定端口；校验 `Host`/`Origin`
 防 DNS rebinding，不暴露私钥、`swarm.key` 或 Kubo Bearer token）。
-运行 `ipab daemon ui [--open]` 可查看或打开当前运行中 daemon 的本机状态页
-（不触发后台 daemon 启动）。
+运行 `ipab daemon ui [--open]` 可按需确保选定 state-dir 的本机 daemon 运行，并
+查看或打开其只读状态页（含实时可观测性面板）。
 可用 `ipab config set swarm.syncInterval 60` 或 `IPAB_SWARM_SYNC_INTERVAL`
 设置间隔秒数（1–86400），重启 daemon 生效。服务部署仍由运营者明确完成。
 私有网络保留 `swarm.key`，不加入公共 IPFS。可自行部署 Pivot 提供私网

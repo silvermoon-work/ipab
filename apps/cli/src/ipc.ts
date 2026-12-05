@@ -67,21 +67,17 @@ interface WriteStream {
   writing: boolean;
 }
 
-export class ContextServer {
-  private readonly requests = new Map<number, AbortController>();
+export class ContextHandler {
   private readonly reads = new Map<number, ReadStream>();
   private readonly writes = new Map<number, WriteStream>();
-  private readonly tasks = new Set<Promise<void>>();
   private readonly shallowRoots = new Set<string>();
   private openingReads = 0;
   private sequence = 0;
   private closed = false;
   constructor(
-    readonly child: ChildProcess,
     readonly store: IpfsStore,
     readonly owner: Ownership,
     readonly output: OutputSpace,
-    readonly fatal: (error: Error) => void,
     readonly appCid: string,
     readonly resolveBundleReference?: (
       reference: string,
@@ -89,74 +85,8 @@ export class ContextServer {
       swarm?: string,
     ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>,
     readonly supportedTypes?: ReadonlySet<string>,
-  ) {
-    child.on("message", this.receive);
-  }
-  private reply(frame: Reply): void {
-    if (this.child.connected)
-      this.child.send(frame, (error) => {
-        if (error && !this.closed) this.fatal(error);
-      });
-  }
-  private receive = (frame: unknown): void => {
-    if (!requestFrame(frame)) {
-      this.fatal(new HostError("Invalid IPAB context frame."));
-      return;
-    }
-    if (this.closed) {
-      this.reply({
-        version: 1,
-        id: frame.id,
-        error: "Context server is closed.",
-      });
-      return;
-    }
-    if (frame.operation === "cancel") {
-      this.requests
-        .get(Number(frame.args))
-        ?.abort(new HostError("Context operation cancelled."));
-      return;
-    }
-    if (this.requests.size >= 32 || this.requests.has(frame.id)) {
-      this.fatal(
-        new HostError("Context request capacity or identity violation."),
-      );
-      return;
-    }
-    const controller = new AbortController();
-    this.requests.set(frame.id, controller);
-    const task = this.handle(frame.operation, frame.args, controller.signal)
-      .then(async (result) => {
-        if (controller.signal.aborted) {
-          if (frame.operation === "read")
-            await this.cancelRead(Number(result), controller.signal.reason);
-          if (
-            ["link", "beginOpenSession", "cancelOpenSession"].includes(
-              frame.operation,
-            )
-          )
-            this.output.fail(controller.signal.reason);
-          if (frame.operation === "submitBundleResult")
-            this.output.discardBundleResult();
-          controller.signal.throwIfAborted();
-        }
-        return result;
-      })
-      .then(
-        (result) => {
-          this.reply({ version: 1, id: frame.id, result });
-        },
-        (error: unknown) => {
-          this.reply({ version: 1, id: frame.id, error: message(error) });
-        },
-      )
-      .finally(() => {
-        this.requests.delete(frame.id);
-        this.tasks.delete(task);
-      });
-    this.tasks.add(task);
-  };
-  private async cancelRead(id: number, reason: unknown): Promise<void> {
+  ) {}
+  async cancelRead(id: number, reason: unknown): Promise<void> {
     const stream = this.reads.get(id);
     if (!stream) return;
     stream.controller.abort(reason);
@@ -166,11 +96,12 @@ export class ContextServer {
       this.reads.delete(id);
     }
   }
-  private async handle(
+  async handle(
     operation: string,
     args: unknown,
     signal: AbortSignal,
   ): Promise<unknown> {
+    if (this.closed) throw new HostError("Context handler is closed.");
     signal.throwIfAborted();
     if (operation === "identity") return this.appCid;
     if (operation === "readBlock") {
@@ -483,11 +414,8 @@ export class ContextServer {
     }
     throw new HostError("Unknown context operation.");
   }
-  async close(): Promise<void> {
+  async close(extraTasks: Iterable<Promise<void>> = []): Promise<void> {
     this.closed = true;
-    this.child.off("message", this.receive);
-    for (const request of this.requests.values())
-      request.abort(new HostError("App finished."));
     for (const stream of this.writes.values()) {
       const error = new HostError(
         "App exited with unfinished output writes.",
@@ -501,7 +429,7 @@ export class ContextServer {
     for (const stream of this.reads.values())
       stream.controller.abort(new HostError("App finished."));
     await Promise.allSettled([
-      ...this.tasks,
+      ...extraTasks,
       ...[...this.writes.values()].map((stream) => stream.task),
     ]);
     await Promise.all(
@@ -511,5 +439,111 @@ export class ContextServer {
     );
     this.reads.clear();
     this.writes.clear();
+  }
+}
+
+export class ContextServer {
+  private readonly requests = new Map<number, AbortController>();
+  private readonly tasks = new Set<Promise<void>>();
+  private readonly handler: ContextHandler;
+  private closed = false;
+  constructor(
+    readonly child: ChildProcess,
+    readonly store: IpfsStore,
+    readonly owner: Ownership,
+    readonly output: OutputSpace,
+    readonly fatal: (error: Error) => void,
+    readonly appCid: string,
+    readonly resolveBundleReference?: (
+      reference: string,
+      signal: AbortSignal,
+      swarm?: string,
+    ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>,
+    readonly supportedTypes?: ReadonlySet<string>,
+  ) {
+    this.handler = new ContextHandler(
+      store,
+      owner,
+      output,
+      appCid,
+      resolveBundleReference,
+      supportedTypes,
+    );
+    child.on("message", this.receive);
+  }
+  private reply(frame: Reply): void {
+    if (this.child.connected)
+      this.child.send(frame, (error) => {
+        if (error && !this.closed) this.fatal(error);
+      });
+  }
+  private receive = (frame: unknown): void => {
+    if (!requestFrame(frame)) {
+      this.fatal(new HostError("Invalid IPAB context frame."));
+      return;
+    }
+    if (this.closed) {
+      this.reply({
+        version: 1,
+        id: frame.id,
+        error: "Context server is closed.",
+      });
+      return;
+    }
+    if (frame.operation === "cancel") {
+      this.requests
+        .get(Number(frame.args))
+        ?.abort(new HostError("Context operation cancelled."));
+      return;
+    }
+    if (this.requests.size >= 32 || this.requests.has(frame.id)) {
+      this.fatal(
+        new HostError("Context request capacity or identity violation."),
+      );
+      return;
+    }
+    const controller = new AbortController();
+    this.requests.set(frame.id, controller);
+    const task = this.handler
+      .handle(frame.operation, frame.args, controller.signal)
+      .then(async (result) => {
+        if (controller.signal.aborted) {
+          if (frame.operation === "read")
+            await this.handler.cancelRead(
+              Number(result),
+              controller.signal.reason,
+            );
+          if (
+            ["link", "beginOpenSession", "cancelOpenSession"].includes(
+              frame.operation,
+            )
+          )
+            this.output.fail(controller.signal.reason);
+          if (frame.operation === "submitBundleResult")
+            this.output.discardBundleResult();
+          controller.signal.throwIfAborted();
+        }
+        return result;
+      })
+      .then(
+        (result) => {
+          this.reply({ version: 1, id: frame.id, result });
+        },
+        (error: unknown) => {
+          this.reply({ version: 1, id: frame.id, error: message(error) });
+        },
+      )
+      .finally(() => {
+        this.requests.delete(frame.id);
+        this.tasks.delete(task);
+      });
+    this.tasks.add(task);
+  };
+  async close(): Promise<void> {
+    this.closed = true;
+    this.child.off("message", this.receive);
+    for (const request of this.requests.values())
+      request.abort(new HostError("App finished."));
+    await this.handler.close(this.tasks);
   }
 }

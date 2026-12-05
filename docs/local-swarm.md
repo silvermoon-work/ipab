@@ -7,14 +7,17 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
 
 本方案引入**设备级全局唯一内置的 `local` Swarm**（一等公民单机 Swarm），目标：
 
-- **开箱即用、零外部依赖**：无需 Variable Service、无需
-  `pointers.service`/`apiKey`、无需 Kubo、无需后台 daemon、无需 HOME
-  Ed25519 身份。
+- **开箱即用、零外部依赖**：无需 Variable 服务、无需
+  `pointers.service`/`apiKey`、无需 Kubo、无需手动配置远端 daemon、无需 HOME
+  Ed25519 身份（CLI 常规命令统一经同 `state-dir` 按需拉起的本机单实例 daemon
+  回环 API 执行，不安装系统／登录自启；`--help`/`--version`、`doctor`、前台
+  `daemon`、`build --no-import` 及纯本地 `.car` 的 `bundle inspect` 不拉起后台
+  daemon）。
 - **完全复用 v7 Swarm 协议与数据模型**：底层仍是标准 v7
   UnixFS 根树（`dag-pb`）和本机 Local
   Store（`@ipab/ipfs-store`），上层命令语义与远端 Swarm 保持一致。
 - **清晰边界**：明确隔离单机 Swarm 与远端协作 Swarm，绝不向 `.invalid`
-  发起任何网络请求或启动 Kubo/daemon。
+  发起任何网络请求或启动 Kubo，daemon 远端同步循环也完全跳过 `local`。
 
 ## 2. 核心设计约定
 

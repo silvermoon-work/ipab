@@ -1,8 +1,8 @@
 import { createInterface } from "node:readline/promises";
+import { existsSync } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import { randomUUID } from "node:crypto";
-import { CID } from "multiformats/cid";
 import stringWidth from "string-width";
 import {
   LOCAL_SWARM_ALIAS,
@@ -15,19 +15,37 @@ import {
   storeConfiguration,
   swarmUrl,
   visibleConfig,
+  type ConfigKey,
   type GlobalOptions,
 } from "./config.js";
 import { HostError, object, syntax } from "./host-error.js";
-import type { Ownership as HistoryOwnership } from "./history.js";
 import {
-  createAssociation,
   exactCid,
   swarmAlias,
   State,
   type Association,
+  type RegisteredSwarm,
   type RunRecord,
 } from "./state.js";
-import type { searchNames, SwarmContext } from "./swarm.js";
+import type {
+  inspectSwarmStatus,
+  searchNames,
+  swarmMembers,
+  swarmTemplates,
+  updateAccountProfile,
+  updateSwarm,
+  replicateSwarm,
+  requestMembership,
+  grantPivotAuthority,
+  setSwarmTemplate,
+  removeSwarmTemplate,
+  setSwarmSkill,
+  removeSwarmSkill,
+  swarmTypeSkills,
+  SwarmContext,
+} from "./swarm.js";
+import type { manageSkills } from "./skills.js";
+import type { templateOutputTree } from "./template-presentation.js";
 import {
   formatNameReference,
   parseNameReference,
@@ -36,6 +54,13 @@ import {
 } from "./name-reference.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import { readSecretStream } from "./config-secret.js";
+import {
+  openCliClient,
+  resolveLocalPathIfPresent,
+  resolveSwarmFromList,
+  runPreparedApp,
+  type CliClientHandle,
+} from "./cli-daemon.js";
 
 export interface IO {
   out(text: string): void;
@@ -209,7 +234,7 @@ const commandHelp: Record<
       "ipab --json daemon ui",
     ],
     notes: [
-      "Inspects the protected loopback endpoint for the selected state-dir without starting a daemon.",
+      "Ensures the local daemon is running for the selected state-dir, then shows or opens its protected loopback status WebUI.",
       "The WebUI binds strictly to 127.0.0.1, validates Host/Origin headers against DNS rebinding, and never exposes private keys, swarm.key or Kubo Bearer tokens.",
     ],
   },
@@ -1912,10 +1937,8 @@ async function performCli(
   io: IO,
   env: NodeJS.ProcessEnv,
 ): Promise<number> {
-  let state: State | undefined;
-  let store: IpfsStore | undefined;
-  let appExitCode: number | undefined;
-  let readContext: SwarmContext | undefined;
+  let cliHandle: CliClientHandle | undefined;
+  let daemonStore: IpfsStore | undefined;
   try {
     const parsed = parse(argv);
     if (parsed.help) {
@@ -1936,6 +1959,10 @@ async function performCli(
     }
     if (parsed.path === "history remove" && !parsed.options.yes && !io.tty)
       syntax("Non-interactive history remove requires --yes.");
+
+    const stateDir = stateLocation(parsed.flags, env).path;
+
+    // Exempt command #3: doctor (never auto-starts Daemon)
     if (parsed.path === "doctor") {
       const { doctorDevice, doctorText } = await import("./doctor.js");
       const controller = new AbortController();
@@ -1948,20 +1975,16 @@ async function performCli(
       process.once("SIGINT", interrupt);
       process.once("SIGTERM", terminate);
       try {
-        const result = await doctorDevice(
-          stateLocation(parsed.flags, env).path,
-          env,
-          {
-            diagnostic: (text, progress) => {
-              io.err(text, progress);
-            },
-            signal: controller.signal,
-            fix: Boolean(parsed.options.fix),
-            yes: Boolean(parsed.options.yes),
-            tty: io.tty,
-            confirm: (text, signal) => io.confirm(text, signal),
+        const result = await doctorDevice(stateDir, env, {
+          diagnostic: (text, progress) => {
+            io.err(text, progress);
           },
-        );
+          signal: controller.signal,
+          fix: Boolean(parsed.options.fix),
+          yes: Boolean(parsed.options.yes),
+          tty: io.tty,
+          confirm: (text, signal) => io.confirm(text, signal),
+        });
         io.out(parsed.flags.json ? JSON.stringify(result) : doctorText(result));
         return result.ready ? 0 : 1;
       } finally {
@@ -1969,39 +1992,110 @@ async function performCli(
         process.removeListener("SIGTERM", terminate);
       }
     }
-    if (parsed.path === "daemon ui") {
-      const { daemonEndpoint, openLoopbackUrl } = await import("./daemon.js");
-      const stateDir = stateLocation(parsed.flags, env).path;
-      const endpoint = await daemonEndpoint(stateDir);
-      if (!endpoint)
-        throw new HostError(
-          "IPAB daemon is not running for this state directory. Start it with `ipab daemon` or run a Swarm network command.",
+
+    // Exempt command #4: daemon (foreground daemon host itself)
+    if (parsed.path === "daemon") {
+      if (parsed.flags.json)
+        syntax(
+          "--json is not supported for daemon; diagnostics are written to stderr.",
         );
-      const opened = Boolean(parsed.options.open);
-      if (opened) openLoopbackUrl(endpoint.url);
-      io.out(
-        parsed.flags.json
-          ? JSON.stringify({ ...endpoint, opened })
-          : opened
-            ? `Opened daemon status UI: ${endpoint.url}`
-            : endpoint.url,
+      const [
+        { IpfsStore },
+        { builtinContent },
+        { serveDaemon },
+        { swarmDaemon },
+        { syncDaemonSwarm },
+      ] = await Promise.all([
+        import("@ipab/ipfs-store"),
+        import("./builtins.js"),
+        import("./daemon.js"),
+        import("./swarm.js"),
+        import("./skills.js"),
+      ]);
+      const builtins = await builtinContent();
+      const bootState = new State(stateDir, builtins.pins, env);
+      let items;
+      try {
+        items = effectiveConfig(
+          bootState.config({ includeSecrets: true }),
+          parsed.flags,
+          env,
+          (reference) => bootState.resolveSwarm(reference),
+        );
+      } finally {
+        bootState.close();
+      }
+      const val = (key: ConfigKey) =>
+        items.find((item) => item.key === key)!.value;
+      daemonStore = new IpfsStore(
+        await storeConfiguration(val("store.gateway")),
       );
+      const context: SwarmContext = {
+        get store() {
+          return daemonStore!;
+        },
+        set store(next) {
+          daemonStore = next;
+        },
+        env,
+        stateDir,
+        cacheTtl: Number(val("swarm.cacheTtl")),
+        syncInterval: Number(val("swarm.syncInterval")),
+        listen: val("swarm.listen") === "loopback" ? "loopback" : "lan",
+        ...(items.find((item) => item.key === "swarm.pivot")!.source ===
+        "default"
+          ? {}
+          : { pivot: Boolean(val("swarm.pivot")) }),
+        daemonReady: (status, onListen, extra) =>
+          serveDaemon(stateDir, {
+            port: Number(val("daemon.uiPort")),
+            env,
+            ...(status ? { status } : {}),
+            ...(onListen ? { onListen } : {}),
+            ...(extra ?? {}),
+          }),
+        forceRefresh: Boolean(val("swarm.forceRefresh")),
+        diagnostic: (text) => {
+          io.err(text);
+        },
+        ...(typeof val("pointers.service") === "string"
+          ? { pointerService: String(val("pointers.service")) }
+          : {}),
+        ...(typeof val("pointers.apiKey") === "string"
+          ? { pointerApiKey: String(val("pointers.apiKey")) }
+          : {}),
+      };
+      const controller = new AbortController();
+      const interrupt = () => {
+        controller.abort();
+      };
+      process.once("SIGINT", interrupt);
+      process.once("SIGTERM", interrupt);
+      try {
+        await swarmDaemon(context, controller.signal, (ctx, url, report) =>
+          syncDaemonSwarm(ctx, url, undefined, report),
+        );
+      } catch (cause) {
+        if (!controller.signal.aborted) throw cause;
+      } finally {
+        process.removeListener("SIGINT", interrupt);
+        process.removeListener("SIGTERM", interrupt);
+      }
       return 0;
     }
-    const builtins =
-      parsed.path === "swarm list"
-        ? { pins: [], blocks: new Map<string, Uint8Array>() }
-        : await (await import("./builtins.js")).builtinContent();
-    state = new State(
-      stateLocation(parsed.flags, env).path,
-      builtins.pins,
-      env,
-    );
+
+    // Exempt recovery: config reset store.rpc runs directly on local State so
+    // legacy store.rpc recovery is never blocked by Daemon startup calling state.config().
     if (
       parsed.path === "config reset" &&
       parsed.positional[0] === "store.rpc"
     ) {
-      state.resetConfig("store.rpc");
+      const localState = new State(stateDir, [], env);
+      try {
+        localState.resetConfig("store.rpc");
+      } finally {
+        localState.close();
+      }
       io.out(
         parsed.flags.json
           ? JSON.stringify({ reset: ["store.rpc"] })
@@ -2009,29 +2103,251 @@ async function performCli(
       );
       return 0;
     }
-    const items = effectiveConfig(
-      state.config({
-        includeSecrets: ![
-          "swarm members",
-          "profile",
-          "swarm status",
-          "swarm set",
-        ].includes(parsed.path),
-      }),
-      parsed.flags,
+
+    // Stateless local build when --no-import is set (never touches IpfsStore or spawns a Daemon).
+    if (
+      (parsed.path === "build" || parsed.path === "bundle build") &&
+      Boolean(parsed.options["no-import"])
+    ) {
+      const [{ assembleBundle }, { buildBundle }, { message }] =
+        await Promise.all([
+          import("./assembly.js"),
+          import("./authoring.js"),
+          import("./errors.js"),
+        ]);
+      let savedConfig: Partial<
+        Record<ConfigKey, string | number | boolean | null>
+      > = {};
+      if (existsSync(join(stateDir, "state.sqlite"))) {
+        const localState = new State(stateDir, [], env);
+        try {
+          savedConfig = localState.config({ includeSecrets: false });
+        } finally {
+          localState.close();
+        }
+      }
+      const outputDirOpt = String(
+        effectiveConfig(savedConfig, parsed.flags, env).find(
+          (item) => item.key === "bundle.outputDir",
+        )!.value,
+      );
+      const outputOpt =
+        typeof parsed.options.output === "string"
+          ? resolve(parsed.options.output)
+          : undefined;
+      const controller = new AbortController();
+      let cancelled = 0;
+      const interrupt = () => {
+        cancelled = 130;
+        controller.abort(new Error("Interrupted."));
+      };
+      const terminate = () => {
+        cancelled = 143;
+        controller.abort(new Error("Terminated."));
+      };
+      process.once("SIGINT", interrupt);
+      process.once("SIGTERM", terminate);
+      try {
+        const commonOpts = {
+          signal: controller.signal,
+          diagnostic: (text: string) => {
+            io.err(text);
+          },
+          replace: Boolean(parsed.options.replace),
+          ...(outputOpt !== undefined ? { output: outputOpt } : {}),
+          outputDir: outputDirOpt,
+        };
+        let built;
+        if (parsed.path === "build") {
+          const sourcePath = parsed.positional[0]
+            ? resolve(parsed.positional[0])
+            : process.cwd();
+          io.err("Assembling and validating Bundle (no compilation)...");
+          built = await assembleBundle(sourcePath, commonOpts);
+        } else {
+          const sourcePath = await resolveLocalPathIfPresent(
+            parsed.positional[0]!,
+          );
+          io.err("Validating and building bundle...");
+          built = await buildBundle(sourcePath, {
+            ...commonOpts,
+            schemaOnly: Boolean(parsed.options["schema-only"]),
+          });
+        }
+        controller.signal.throwIfAborted();
+        const result = { ...built, imported: false };
+        const validation = (
+          result as { validation?: { status?: string } | null }
+        ).validation;
+        const human = `CID: ${result.cid}\nSchema CID: ${result.schemaCid}\nCAR: ${result.output}${validation !== undefined ? `\nEntry validation: ${validation?.status ?? "not-applicable"}` : ""}\nStore: not imported (--no-import)`;
+        io.out(parsed.flags.json ? JSON.stringify(result) : human);
+        return 0;
+      } catch (cause) {
+        if (cancelled) {
+          io.err(message(cause));
+          return cancelled;
+        }
+        throw cause;
+      } finally {
+        process.removeListener("SIGINT", interrupt);
+        process.removeListener("SIGTERM", terminate);
+      }
+    }
+
+    // Stateless local CAR inspection (never touches state.sqlite, IpfsStore, or spawns a Daemon).
+    if (parsed.path === "bundle inspect") {
+      const target = parsed.positional[0]!;
+      const looksLikeCarPath =
+        !target.startsWith("ipab://") &&
+        !target.startsWith("builtin:") &&
+        target.toLowerCase().endsWith(".car");
+      if (looksLikeCarPath) {
+        const resolvedCar = resolve(target);
+        let isLocalFile = false;
+        try {
+          isLocalFile = (await lstat(resolvedCar)).isFile();
+        } catch {
+          isLocalFile = false;
+        }
+        if (isLocalFile) {
+          const [{ inspectBundle }, { message }] = await Promise.all([
+            import("./authoring.js"),
+            import("./errors.js"),
+          ]);
+          const controller = new AbortController();
+          let cancelled = 0;
+          const interrupt = () => {
+            cancelled = 130;
+            controller.abort(new Error("Interrupted."));
+          };
+          const terminate = () => {
+            cancelled = 143;
+            controller.abort(new Error("Terminated."));
+          };
+          process.once("SIGINT", interrupt);
+          process.once("SIGTERM", terminate);
+          try {
+            const result = await inspectBundle(resolvedCar, {
+              signal: controller.signal,
+              diagnostic: (text: string) => {
+                io.err(text);
+              },
+            });
+            controller.signal.throwIfAborted();
+            const manifest = result.manifest;
+            const human = `Kind: ${result.kind}\n${manifest ? `Title: ${printable(manifest.title)}\nEntry: ${manifest.entry}\nType file: ${manifest.type}\n` : ""}Type CID: ${result.schemaCid}\nContent type: ${result.type.contentType}\nDefinition validation: passed\nStorage verification: ${result.validation.storage}\nEntry validation: ${result.validation.entry?.status ?? "not-applicable"}`;
+            io.out(parsed.flags.json ? JSON.stringify(result) : human);
+            return 0;
+          } catch (cause) {
+            if (cancelled) {
+              io.err(message(cause));
+              return cancelled;
+            }
+            throw cause;
+          } finally {
+            process.removeListener("SIGINT", interrupt);
+            process.removeListener("SIGTERM", terminate);
+          }
+        }
+      }
+    }
+
+    // All remaining commands go through the local Daemon HTTP loopback API.
+    cliHandle = await openCliClient(
+      stateDir,
       env,
-      (reference) => state!.resolveSwarm(reference),
+      parsed.flags,
+      (text, prog) => {
+        io.err(text, prog);
+      },
+      { lightweight: parsed.path === "swarm list" },
     );
-    const value = (key: string) =>
-      items.find((item) => item.key === key)!.value;
+    const { client } = cliHandle;
     const emit = (result: unknown, human: string) => {
       io.out(parsed.flags.json ? JSON.stringify(result) : human);
     };
-    const [first, second] = parsed.positional;
-    const selectedSwarm =
-      value("swarm.default") === null
-        ? undefined
-        : String(value("swarm.default"));
+
+    if (parsed.path === "daemon ui") {
+      const { openLoopbackUrl } = await import("./daemon.js");
+      const live = await client.resolveEndpoint();
+      const endpoint = {
+        pid: live.pid,
+        port: live.port,
+        url: live.url,
+        stateDir: live.stateDir,
+      };
+      const opened = Boolean(parsed.options.open);
+      if (opened) openLoopbackUrl(endpoint.url);
+      emit(
+        { ...endpoint, opened },
+        opened ? `Opened daemon status UI: ${endpoint.url}` : endpoint.url,
+      );
+      return 0;
+    }
+
+    const includeConfigSecrets = ![
+      "swarm members",
+      "profile",
+      "swarm status",
+      "swarm set",
+    ].includes(parsed.path);
+    const [configSnapshot, swarmsSnapshot] = await Promise.all([
+      client.host.getConfig(undefined, {
+        includeSecrets: includeConfigSecrets,
+      }),
+      client.swarms.list(),
+    ]);
+    const registeredSwarms: RegisteredSwarm[] = swarmsSnapshot.swarms;
+    const resolveSwarm = (reference: string) =>
+      resolveSwarmFromList(registeredSwarms, reference);
+
+    const savedConfig = configSnapshot.saved ?? {};
+    const computedItems = effectiveConfig(
+      savedConfig,
+      parsed.flags,
+      env,
+      resolveSwarm,
+    );
+    const items = computedItems.map((item) => {
+      if (item.key === "pointers.apiKey") {
+        const fromDaemon = configSnapshot.items.find(
+          (entry) => entry.key === "pointers.apiKey",
+        );
+        if (fromDaemon && item.source === "default") return fromDaemon;
+      }
+      return visibleConfig(item);
+    });
+    const value = (key: ConfigKey) =>
+      items.find((item) => item.key === key)!.value;
+
+    const selection = (
+      savedOverride?: string | null,
+    ): {
+      savedCurrent: string | null;
+      effectiveCurrent: string | null;
+      source: string;
+    } => {
+      const saved =
+        savedOverride !== undefined
+          ? { ...savedConfig, "swarm.default": savedOverride }
+          : savedConfig;
+      const current = effectiveConfig(
+        saved,
+        parsed.flags,
+        env,
+        resolveSwarm,
+      ).find((item) => item.key === "swarm.default")!;
+      return {
+        savedCurrent:
+          saved["swarm.default"] === undefined
+            ? null
+            : (saved["swarm.default"] as string | null),
+        effectiveCurrent: current.value === null ? null : String(current.value),
+        source: current.source,
+      };
+    };
+
+    const selectedSwarm = selection().effectiveCurrent ?? undefined;
     const requireSwarm = () => {
       if (!selectedSwarm)
         syntax(
@@ -2039,80 +2355,30 @@ async function performCli(
         );
       return selectedSwarm;
     };
-    const swarmContext = (): SwarmContext => ({
-      get store() {
-        return store!;
-      },
-      set store(next) {
-        store = next;
-      },
-      state: state!,
-      env,
-      stateDir: stateLocation(parsed.flags, env).path,
-      cacheTtl: Number(value("swarm.cacheTtl")),
-      syncInterval: Number(value("swarm.syncInterval")),
-      listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
-      ...(items.find((item) => item.key === "swarm.pivot")!.source === "default"
-        ? {}
-        : { pivot: Boolean(value("swarm.pivot")) }),
-      ...(parsed.path === "daemon"
-        ? {
-            daemonReady: (status, onListen) =>
-              serveDaemon(stateLocation(parsed.flags, env).path, {
-                port: Number(value("daemon.uiPort")),
-                ...(status ? { status } : {}),
-                ...(onListen ? { onListen } : {}),
-              }),
-          }
-        : {
-            ensureDaemon: () =>
-              ensureDaemon(
-                stateLocation(parsed.flags, env).path,
-                env,
-                (text) => {
-                  io.err(text);
-                },
-              ),
-          }),
-      forceRefresh:
-        parsed.options.refresh || parsed.options.force
-          ? true
-          : parsed.options["no-refresh"] || parsed.options["no-force"]
-            ? false
-            : Boolean(value("swarm.forceRefresh")),
-      diagnostic: (text) => {
-        io.err(text);
-      },
-      ...(typeof value("pointers.service") === "string"
-        ? { pointerService: String(value("pointers.service")) }
-        : {}),
-      ...(typeof value("pointers.apiKey") === "string"
-        ? { pointerApiKey: String(value("pointers.apiKey")) }
-        : {}),
-    });
-    const selection = () => {
-      const saved = state!.config({ includeSecrets: false });
-      const current = effectiveConfig(saved, parsed.flags, env, (reference) =>
-        state!.resolveSwarm(reference),
-      ).find((item) => item.key === "swarm.default")!;
-      return {
-        savedCurrent: saved["swarm.default"] ?? null,
-        effectiveCurrent: current.value,
-        source: current.source,
-      };
-    };
+
+    const explicitRefresh: boolean | undefined =
+      parsed.options.refresh || parsed.options.force
+        ? true
+        : parsed.options["no-refresh"] || parsed.options["no-force"]
+          ? false
+          : undefined;
+
+    const stateDirectory = configSnapshot.stateDir ?? stateDir;
     if (parsed.path === "open" || parsed.path.startsWith("register ")) {
-      if (state.legacyRegistrationCount)
+      if (configSnapshot.legacyRegistrationCount)
         io.err(
-          `Legacy User registrations are inactive. ${state.legacyRegistrationCount} entries are preserved in legacy_user_registrations in the state database under ${state.directory}; nothing was uploaded or deleted. Custom per-association argv is unsupported. Review the archived values and explicitly run ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS to publish only intended associations.`,
+          `Legacy User registrations are inactive. ${configSnapshot.legacyRegistrationCount} entries are preserved in legacy_user_registrations in the state database under ${stateDirectory}; nothing was uploaded or deleted. Custom per-association argv is unsupported. Review the archived values and explicitly run ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS to publish only intended associations.`,
         );
     }
-    if (state.legacyPinCount)
+    if (configSnapshot.legacyPinCount)
       io.err(
-        `Legacy local pin names are inactive: ${state.legacyPinCount} records are preserved in legacy_named_pins under ${state.directory}. Retention and original Store owners are unchanged; inspect ipab pin list and release intended archived holders with ipab unpin EXACT_CID.`,
+        `Legacy local pin names are inactive: ${configSnapshot.legacyPinCount} records are preserved in legacy_named_pins under ${stateDirectory}. Retention and original Store owners are unchanged; inspect ipab pin list and release intended archived holders with ipab unpin EXACT_CID.`,
       );
+
+    const [first, second] = parsed.positional;
+
     if (parsed.path === "swarm list") {
-      const result = { swarms: state.allSwarms(), ...selection() };
+      const result = { swarms: registeredSwarms, ...selection() };
       emit(
         {
           ...result,
@@ -2139,218 +2405,145 @@ async function performCli(
       );
       return 0;
     }
-    const [
-      { ContentError, IpfsStore },
-      { ContentBundleError, openBundle },
-      { message },
-      {
-        filters,
-        listHistory,
-        selectedIds,
-        Ownership,
-        recoverInactive,
-        removeHistory,
-      },
-      { execute },
-      { validatedBundle },
-      {
-        buildBundle,
-        inspectBundle,
-        importBundle,
-        nodeError,
-        resolveLocalBundleInput,
-        snapshotLocalBundle,
-      },
-      { initApp },
-      { assembleBundle },
-      { getBundle },
-      { ensureDaemon, serveDaemon },
-      { keyId },
-      {
-        createSwarm,
-        swarmDaemon,
-        requestMembership,
-        approveMembership,
-        grantPivotAuthority,
-        exportRequest,
-        removeMember,
-        resumeRemoval,
-        updateProfile,
-        accountProfile,
-        updateAccountProfile,
-        swarmMembers,
-        inspectSwarmStatus,
-        verifiedRequest,
-        verifiedRequestStream,
-        membershipRequestSummary,
-        updateSwarm,
-        searchNames,
-        resolveReference,
-        publish,
-        pinNameSubscription,
-        pinReference,
-        swarmRegistrations,
-        swarmAssociation,
-        setSwarmAssociation,
-        removeSwarmAssociation,
-        resolveTemplateSelector,
-        swarmTemplates,
-        setSwarmTemplate,
-        removeSwarmTemplate,
-        artifactValue,
-        swarmTypeSkills,
-        swarmTypeSkill,
-        setSwarmSkill,
-        removeSwarmSkill,
-      },
-      { schemaAlias },
-      { unpin, pinDetails },
-      { publicationSource },
-      { templateRenderExample, templateOutputTree, templateParameterRows },
-      { logFiles },
-      { manageSkills, syncDaemonSwarm },
-    ] = await Promise.all([
-      import("@ipab/ipfs-store"),
-      import("@ipab/bundle"),
-      import("./errors.js"),
-      import("./history.js"),
-      import("./runtime.js"),
-      import("./space.js"),
-      import("./authoring.js"),
-      import("./app-authoring.js"),
-      import("./assembly.js"),
-      import("./get.js"),
-      import("./daemon.js"),
-      import("@ipab/bundle/pointer/crypto"),
-      import("./swarm.js"),
-      import("./app-definition.js"),
-      import("./pins.js"),
-      import("./publish-source.js"),
-      import("./template-presentation.js"),
-      import("./logs.js"),
-      import("./skills.js"),
-    ]);
-    const filter = parsed.path.startsWith("history ")
-      ? filters(state, parsed.options)
-      : {};
+
     if (
       parsed.path.startsWith("templates ") &&
       parsed.path !== "templates render"
     ) {
       const configUrl = requireSwarm();
-      store = new IpfsStore(await storeConfiguration(value("store.gateway")));
-      const context = swarmContext();
       const expected =
         typeof parsed.options.expect === "string"
           ? parsed.options.expect
           : undefined;
-      try {
-        if (parsed.path === "templates list") {
-          const items = await swarmTemplates(context, configUrl);
-          const alias = state
-            .allSwarms()
-            .find((swarm) => swarm.cid === configUrl)?.alias;
-          emit(
-            { items },
-            `Swarm: ${alias ? printable(alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nTemplates: ${items.length}\n\n${table(
-              ["NAME", "TITLE", "TARGET CID", "TEMPLATE CID"],
-              items.map((item) => [
-                item.selector,
-                item.title,
-                item.targetCid,
-                item.templateCid,
-              ]),
-              "No templates registered in this Swarm.\nAdd a template: ipab templates set NAME SOURCE",
-            )}`,
-          );
-        } else if (parsed.path === "templates show") {
-          const item = (await swarmTemplates(context, configUrl, first))[0]!;
-          if (parsed.flags.json) io.out(JSON.stringify(item));
-          else {
-            const alias = state
-              .allSwarms()
-              .find((swarm) => swarm.cid === configUrl)?.alias;
-            const swarm = alias ?? configUrl;
-            const reference = formatNameReference(swarm, item.name);
-            const tree = await templateOutputTree(
-              context.store,
+      if (parsed.path === "templates list") {
+        const response = (await client.swarms.fsLs(
+          {
+            swarm: configUrl,
+            kind: "templates",
+            refresh: explicitRefresh,
+          },
+          { ndjson: true },
+        )) as unknown as {
+          items: Awaited<ReturnType<typeof swarmTemplates>>;
+          alias: string | null;
+        };
+        emit(
+          { items: response.items },
+          `Swarm: ${response.alias ? printable(response.alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nTemplates: ${response.items.length}\n\n${table(
+            ["NAME", "TITLE", "TARGET CID", "TEMPLATE CID"],
+            response.items.map((item) => [
+              item.selector,
+              item.title,
+              item.targetCid,
               item.templateCid,
-            );
-            const shell = process.platform === "win32" ? "powershell" : "posix";
-            io.out(
-              [
-                `${printable(item.selector)} — ${printable(item.title)}`,
-                printable(item.description) || "(No description.)",
-                "",
-                "Location",
-                `  Swarm: ${printable(swarm)}`,
-                `  Name: ${printable(item.name)}`,
-                "",
-                `Create a project (${shell === "powershell" ? "PowerShell" : "POSIX shell"})`,
-                `  ${templateRenderExample(reference, swarm, item.definition, shell)}`,
-                "  Replace example parameter values as needed. No code is run by show.",
-                "",
-                "Parameters",
-                table(
-                  ["NAME", "TYPE", "REQUIRED", "DEFAULT", "INPUT"],
-                  templateParameterRows(item.definition),
-                  "No parameters declared.",
-                ),
-                "Required means an input is needed when no default is declared.",
-                "",
-                "Output files (from project/)",
-                "  my-project/",
-                ...tree.entries.map(
-                  (entry) =>
-                    `${"  ".repeat(entry.path.split("/").length + 1)}${printable(entry.path.split("/").at(-1)!)}${entry.kind === "directory" ? "/" : ""}`,
-                ),
-                ...(tree.truncated
-                  ? [
-                      `  ... truncated: ${tree.truncated}; more files may exist.`,
-                    ]
-                  : tree.entries.length
-                    ? []
-                    : ["    (no output files)"]),
-                "",
-                "Versions",
-                `  Template CID: ${item.templateCid}`,
-                `  Reference: ${reference}`,
-                ...(item.targetCid !== item.templateCid
-                  ? [`  Target CID (--expect): ${item.targetCid}`]
-                  : []),
-              ].join("\n"),
-            );
-          }
-        } else if (parsed.path === "templates set") {
-          const item = await setSwarmTemplate(
-            context,
-            configUrl,
-            first!,
-            second!,
-            expected,
-          );
-          emit(
-            item,
-            `${item.reference} → ${item.targetCid} (Template ${item.templateCid})`,
-          );
-        } else {
-          const item = await removeSwarmTemplate(
-            context,
-            configUrl,
-            first!,
-            expected!,
-          );
-          emit(
-            { removed: item },
-            `Removed ${item.reference}; content and history are retained.`,
+            ]),
+            "No templates registered in this Swarm.\nAdd a template: ipab templates set NAME SOURCE",
+          )}`,
+        );
+      } else if (parsed.path === "templates show") {
+        const { templateRenderExample, templateParameterRows } =
+          await import("./template-presentation.js");
+        const response = (await client.swarms.fsStat(
+          {
+            swarm: configUrl,
+            kind: "template",
+            name: first!,
+            includeTree: !parsed.flags.json,
+            refresh: explicitRefresh,
+          },
+          { ndjson: true },
+        )) as unknown as {
+          item: Awaited<ReturnType<typeof swarmTemplates>>[number];
+          tree?: Awaited<ReturnType<typeof templateOutputTree>>;
+          alias: string | null;
+        };
+        const { item, tree, alias } = response;
+        if (parsed.flags.json) io.out(JSON.stringify(item));
+        else {
+          const previewTree = tree ?? { entries: [], truncated: null };
+          const swarm = alias ?? configUrl;
+          const reference = formatNameReference(swarm, item.name);
+          const shell = process.platform === "win32" ? "powershell" : "posix";
+          io.out(
+            [
+              `${printable(item.selector)} — ${printable(item.title)}`,
+              printable(item.description) || "(No description.)",
+              "",
+              "Location",
+              `  Swarm: ${printable(swarm)}`,
+              `  Name: ${printable(item.name)}`,
+              "",
+              `Create a project (${shell === "powershell" ? "PowerShell" : "POSIX shell"})`,
+              `  ${templateRenderExample(reference, swarm, item.definition, shell)}`,
+              "  Replace example parameter values as needed. No code is run by show.",
+              "",
+              "Parameters",
+              table(
+                ["NAME", "TYPE", "REQUIRED", "DEFAULT", "INPUT"],
+                templateParameterRows(item.definition),
+                "No parameters declared.",
+              ),
+              "Required means an input is needed when no default is declared.",
+              "",
+              "Output files (from project/)",
+              "  my-project/",
+              ...previewTree.entries.map(
+                (entry) =>
+                  `${"  ".repeat(entry.path.split("/").length + 1)}${printable(entry.path.split("/").at(-1)!)}${entry.kind === "directory" ? "/" : ""}`,
+              ),
+              ...(previewTree.truncated
+                ? [
+                    `  ... truncated: ${previewTree.truncated}; more files may exist.`,
+                  ]
+                : previewTree.entries.length
+                  ? []
+                  : ["    (no output files)"]),
+              "",
+              "Versions",
+              `  Template CID: ${item.templateCid}`,
+              `  Reference: ${reference}`,
+              ...(item.targetCid !== item.templateCid
+                ? [`  Target CID (--expect): ${item.targetCid}`]
+                : []),
+            ].join("\n"),
           );
         }
-      } finally {
-        await context.finishRead?.();
+      } else if (parsed.path === "templates set") {
+        const source = await resolveLocalPathIfPresent(second!);
+        const item = (await client.swarms.fsSet(
+          {
+            swarm: configUrl,
+            kind: "template",
+            name: first!,
+            source,
+            expect: expected,
+          },
+          { ndjson: true },
+        )) as unknown as Awaited<ReturnType<typeof setSwarmTemplate>>;
+        emit(
+          item,
+          `${item.reference} → ${item.targetCid} (Template ${item.templateCid})`,
+        );
+      } else {
+        const item = (await client.swarms.fsRm(
+          {
+            swarm: configUrl,
+            kind: "template",
+            name: first!,
+            expect: expected!,
+          },
+          { ndjson: true },
+        )) as unknown as Awaited<ReturnType<typeof removeSwarmTemplate>>;
+        emit(
+          { removed: item },
+          `Removed ${item.reference}; content and history are retained.`,
+        );
       }
       return 0;
     }
+
     if (parsed.path.startsWith("register ")) {
+      const { message } = await import("./errors.js");
       const references = parsed.registrySwarms?.length
         ? parsed.registrySwarms
         : selectedSwarm
@@ -2361,117 +2554,102 @@ async function performCli(
           "Register requires a selected Swarm. Pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS.",
         );
       const targets = [
-        ...new Set(
-          references.map((reference) => state!.resolveSwarm(reference)),
-        ),
+        ...new Set(references.map((reference) => resolveSwarm(reference))),
       ];
-      const schema = first
-        ? state.resolve(schemaAlias(first), true)
-        : undefined;
       const results: (
-        | {
-            items: Association[];
-          }
-        | {
-            association: Association;
-          }
-        | {
-            removed: string[];
-          }
+        | { items: Association[] }
+        | { association: Association }
+        | { removed: string[] }
       )[] = [];
       const completed: string[] = [];
       const human: string[] = [];
-      store = new IpfsStore(await storeConfiguration(value("store.gateway")));
-      const localApp =
-        parsed.path === "register set" && !parseNameReference(second!)
-          ? await resolveLocalBundleInput(second!)
+      const resolvedApp =
+        parsed.path === "register set"
+          ? await resolveLocalPathIfPresent(second!)
           : undefined;
-      let registerOwner: HistoryOwnership | undefined;
-      let localAppCid: string | undefined;
-      try {
-        if (localApp) {
-          const session = `register:${randomUUID()}`;
-          registerOwner = await Ownership.create(
-            state,
-            store,
-            `register:${randomUUID()}`,
-            session,
-          );
-          localAppCid = await snapshotLocalBundle(
-            localApp,
-            registerOwner,
-            session,
-            {
-              diagnostic: (text) => {
-                io.err(text);
-              },
-            },
+      if (parsed.path === "register set" && targets.length > 1) {
+        const batch = (await client.swarms.fsSet(
+          {
+            swarm: targets[0]!,
+            swarms: targets,
+            kind: "register",
+            schema: first!,
+            app: resolvedApp!,
+            argv: parsed.template ?? ["%"],
+            replace: Boolean(parsed.options.replace),
+          },
+          { ndjson: true },
+        )) as unknown as { associations: Association[] };
+        for (let i = 0; i < targets.length; i++) {
+          const association = batch.associations[i]!;
+          results.push({ association });
+          human.push(
+            `${targets[i]}: ${association.schemaCid} → ${association.appCid} ${JSON.stringify(association.argv)}`,
           );
         }
-        for (const configUrl of targets) {
-          const context = swarmContext();
-          try {
-            if (parsed.path === "register list") {
-              const items = await swarmRegistrations(context, configUrl);
-              const alias = state
-                .allSwarms()
-                .find((swarm) => swarm.cid === configUrl)?.alias;
-              results.push({ items });
-              human.push(
-                `Swarm: ${alias ? printable(alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nAssociations: ${items.length}\n\n${table(
-                  ["TYPE CID", "APP CID"],
-                  items.map((item) => [item.schemaCid, item.appCid]),
-                  "No associations registered in this Swarm.\nRegister an App: ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS",
-                )}`,
-              );
-            } else if (parsed.path === "register set") {
-              const appCid =
-                localAppCid ??
-                (parseNameReference(second!)
-                  ? (
-                      await resolveReference(
-                        context,
-                        second!,
-                        configUrl,
-                        (reference) => state!.resolve(reference),
-                      )
-                    ).cid
-                  : state.resolve(second!));
-              const association = await setSwarmAssociation(
-                context,
-                configUrl,
-                createAssociation(schema!, appCid, parsed.template ?? ["%"]),
-                Boolean(parsed.options.replace),
-              );
-              results.push({ association });
-              human.push(
-                `${configUrl}: ${association.schemaCid} → ${association.appCid} ${JSON.stringify(association.argv)}`,
-              );
-            } else {
-              const removed = await removeSwarmAssociation(
-                context,
-                configUrl,
-                schema!,
-              );
-              results.push({ removed: [removed] });
-              human.push(`${configUrl}: removed association for ${removed}.`);
-            }
-            completed.push(configUrl);
-          } catch (cause) {
-            throw new HostError(
-              parsed.path === "register list"
-                ? `Cannot list associations for Swarm ${configUrl}: ${message(cause)}`
-                : `Registry operation failed for ${configUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
-              cause instanceof HostError ? cause.exitCode : 1,
-              cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
-              "publication",
+        emit(
+          {
+            swarms: results.map((result, index) => ({
+              configUrl: targets[index],
+              ...result,
+            })),
+          },
+          human.join("\n\n"),
+        );
+        return 0;
+      }
+      for (const configUrl of targets) {
+        try {
+          if (parsed.path === "register list") {
+            const response = (await client.swarms.fsLs(
+              { swarm: configUrl, kind: "register" },
+              { ndjson: true },
+            )) as unknown as { items: Association[]; alias: string | null };
+            results.push({ items: response.items });
+            human.push(
+              `Swarm: ${response.alias ? printable(response.alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nAssociations: ${response.items.length}\n\n${table(
+                ["TYPE CID", "APP CID"],
+                response.items.map((item) => [item.schemaCid, item.appCid]),
+                "No associations registered in this Swarm.\nRegister an App: ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS",
+              )}`,
             );
-          } finally {
-            await context.finishRead?.();
+          } else if (parsed.path === "register set") {
+            const association = (await client.swarms.fsSet(
+              {
+                swarm: configUrl,
+                kind: "register",
+                schema: first!,
+                app: resolvedApp!,
+                argv: parsed.template ?? ["%"],
+                replace: Boolean(parsed.options.replace),
+              },
+              { ndjson: true },
+            )) as unknown as Association;
+            results.push({ association });
+            human.push(
+              `${configUrl}: ${association.schemaCid} → ${association.appCid} ${JSON.stringify(association.argv)}`,
+            );
+          } else {
+            const response = (await client.swarms.fsRm(
+              { swarm: configUrl, kind: "register", schema: first! },
+              { ndjson: true },
+            )) as unknown as { removed: string };
+            results.push({ removed: [response.removed] });
+            human.push(
+              `${configUrl}: removed association for ${response.removed}.`,
+            );
           }
+          completed.push(configUrl);
+        } catch (cause) {
+          throw new HostError(
+            parsed.path === "register list"
+              ? `Cannot list associations for Swarm ${configUrl}: ${message(cause)}`
+              : `Registry operation failed for ${configUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
+            cause instanceof HostError ? cause.exitCode : 1,
+            cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
+            "publication",
+          );
         }
-      } finally {
-        await registerOwner?.release();
       }
       emit(
         {
@@ -2484,10 +2662,9 @@ async function performCli(
       );
       return 0;
     }
+
     switch (parsed.path) {
       case "profile": {
-        const context = swarmContext();
-        readContext = context;
         const changes = {
           ...(typeof parsed.options.name === "string"
             ? { name: parsed.options.name }
@@ -2497,13 +2674,22 @@ async function performCli(
             : {}),
         };
         if (!Object.keys(changes).length) {
-          const profile = await accountProfile(context);
+          const profile = (await client.swarms.identity({
+            ndjson: true,
+          })) as {
+            name: string;
+            description: string;
+            publicKey: string;
+            updatedAt: string | null;
+          };
           emit(
             { profile, localPersisted: profile.updatedAt !== null },
             `Name: ${printable(profile.name)}\nDescription: ${printable(profile.description)}\nPublic key: ${profile.publicKey}`,
           );
         } else {
-          const result = await updateAccountProfile(context, changes);
+          const result = (await client.swarms.governance("profile", changes, {
+            ndjson: true,
+          })) as Awaited<ReturnType<typeof updateAccountProfile>>;
           emit(
             result,
             [
@@ -2526,8 +2712,19 @@ async function performCli(
         break;
       }
       case "swarm use": {
-        state.useSwarm(first!);
-        const result = selection();
+        const resolvedUrl = resolveSwarm(first!);
+        const registered = registeredSwarms.some(
+          (entry) => entry.cid === resolvedUrl,
+        );
+        if (!registered) {
+          throw new HostError(
+            `Unknown Swarm "${first!}". Run ipab swarm list or register it with ipab swarm set ALIAS CONFIG_URL.`,
+          );
+        }
+        await client.host.setConfig("swarm.default", resolvedUrl, {
+          fromString: true,
+        });
+        const result = selection(resolvedUrl);
         emit(result, `Saved current swarm: ${result.savedCurrent}`);
         if (result.source === "flag" || result.source === "env")
           io.err(
@@ -2536,21 +2733,19 @@ async function performCli(
         break;
       }
       case "swarm remove": {
-        const removed = state.removeSwarm(first!);
+        const result = await client.swarms.remove({ swarm: first! });
         emit(
-          {
-            removed,
-            savedCurrent:
-              state.config({ includeSecrets: false })["swarm.default"] ?? null,
-          },
-          `Removed registration ${removed}. Credentials, content and remote membership are unchanged.`,
+          result,
+          `Removed registration ${result.removed}. Credentials, content and remote membership are unchanged.`,
         );
         break;
       }
       case "swarm set": {
         swarmAlias(first!);
         const cid = swarmUrl(second!);
-        const previous = state.swarms().find((entry) => entry.alias === first);
+        const previous = registeredSwarms.find(
+          (entry) => entry.alias === first,
+        );
         if (previous && previous.cid !== cid) {
           io.err(`Swarm alias ${first}: ${previous.cid} -> ${cid}`);
           if (
@@ -2564,1109 +2759,888 @@ async function performCli(
               "Alias unchanged. Retargeting requires --yes or interactive confirmation.",
             );
         }
-        const entry = state.setSwarm(first!, cid, previous?.cid ?? null);
-        emit(
+        const entry = await client.swarms.set({
+          alias: first!,
+          url: cid,
+          expectedTarget: previous?.cid ?? null,
+        });
+        emit(entry, `Set local swarm alias ${entry.alias} (${cid}).`);
+        break;
+      }
+      case "fs ls": {
+        const result = await client.swarms.fsLs(
           {
-            configUrl: entry.cid,
-            alias: entry.alias,
-            savedCurrent:
-              state.config({ includeSecrets: false })["swarm.default"] ?? null,
+            swarm: requireSwarm(),
+            path: first,
+            all: Boolean(parsed.options.all),
+            recursive: Boolean(parsed.options.recursive),
+            refresh: explicitRefresh,
           },
-          `Set local swarm alias ${entry.alias} (${cid}).`,
+          { ndjson: true },
+        );
+        const text = result.entries.length
+          ? result.entries
+              .map(
+                (entry) =>
+                  `${result.recursive ? entry.path : entry.name}\t${entry.cid ?? "<dir>"}\t${entry.size !== null ? String(entry.size) : entry.kind}`,
+              )
+              .join("\n")
+          : "No entries.";
+        emit(result, text);
+        if (result.truncated || result.skippedSubtrees > 0) {
+          io.err(
+            `Listing incomplete: truncated=${String(result.truncated)}, skippedSubtrees=${String(result.skippedSubtrees)}.`,
+          );
+        }
+        break;
+      }
+      case "fs stat": {
+        const result = await client.swarms.fsStat(
+          {
+            swarm: requireSwarm(),
+            path: first!,
+            ...(explicitRefresh !== undefined
+              ? { refresh: explicitRefresh }
+              : {}),
+          },
+          { ndjson: true },
+        );
+        const lines = [
+          `Path: ${result.path || "/"}`,
+          `CID: ${result.cid ?? "(virtual)"}`,
+          `Kind: ${result.kind}`,
+          `Size: ${result.size !== null ? String(result.size) : "unavailable"}`,
+          ...(result.kind === "directory" && result.isBundle !== undefined
+            ? [`Bundle: ${result.isBundle ? "yes" : "no"}`]
+            : []),
+          ...(result.kind === "directory" && result.entryCount !== undefined
+            ? [`Entries: ${result.entryCount}`]
+            : []),
+          `Swarm: ${result.swarm}`,
+          `Snapshot: ${result.snapshotVersion === "legacy" ? "legacy (read-only virtual)" : "v7"}`,
+        ];
+        emit(result, lines.join("\n"));
+        break;
+      }
+      case "fs set": {
+        const result = await client.swarms.fsSet(
+          {
+            swarm: requireSwarm(),
+            path: first!,
+            cid: second!,
+            ...(typeof parsed.options.expect === "string"
+              ? { expect: parsed.options.expect }
+              : {}),
+            ...(parsed.options.replace ? { replace: true } : {}),
+          },
+          { ndjson: true },
+        );
+        emit(
+          result,
+          result.changed
+            ? `Set ${result.path} -> ${result.cid} (HEAD ${result.headCid})`
+            : `Unchanged ${result.path} -> ${result.cid} (HEAD ${result.headCid})`,
         );
         break;
       }
-      case "daemon": {
-        if (parsed.flags.json)
-          syntax(
-            "--json is not supported for daemon; diagnostics are written to stderr.",
-          );
-        store = new IpfsStore(await storeConfiguration(value("store.gateway")));
-        const controller = new AbortController();
-        const interrupt = () => {
-          controller.abort();
-        };
-        process.once("SIGINT", interrupt);
-        process.once("SIGTERM", interrupt);
-        try {
-          await swarmDaemon(
-            swarmContext(),
-            controller.signal,
-            (ctx, url, report) => syncDaemonSwarm(ctx, url, undefined, report),
-          );
-        } catch (cause) {
-          if (!controller.signal.aborted) throw cause;
-        } finally {
-          process.removeListener("SIGINT", interrupt);
-          process.removeListener("SIGTERM", interrupt);
-        }
+      case "fs rm": {
+        const result = await client.swarms.fsRm(
+          {
+            swarm: requireSwarm(),
+            path: first!,
+            ...(typeof parsed.options.expect === "string"
+              ? { expect: parsed.options.expect }
+              : {}),
+          },
+          { ndjson: true },
+        );
+        emit(
+          result,
+          `Removed ${result.path} (was ${result.removedCid}, HEAD ${result.headCid})`,
+        );
         break;
       }
-      case "swarm update":
-      case "search":
-      case "skills list":
-      case "skills show":
-      case "skills set":
-      case "skills remove":
-      case "skills sync":
-      case "swarm create":
-      case "swarm request":
-      case "swarm approve":
-      case "swarm pivot grant":
-      case "swarm export":
-      case "swarm exclude":
-      case "swarm resume":
-      case "swarm profile":
-      case "swarm members":
-      case "swarm status":
-      case "swarm replicate":
-      case "fs ls":
-      case "fs stat":
-      case "fs set":
-      case "fs rm":
-      case "publish":
-      case "pin":
-      case "get": {
-        store = new IpfsStore(await storeConfiguration(value("store.gateway")));
-        const context = swarmContext();
-        readContext = context;
-        if (parsed.path.startsWith("fs ")) {
-          const {
-            listSwarmFsPath,
-            removeSwarmFsPath,
-            setSwarmFsPath,
-            statSwarmFsPath,
-          } = await import("./swarm-fs.js");
-          const swarmUrlSelected = requireSwarm();
-          const explicitRefresh: boolean | undefined =
-            parsed.options.refresh || parsed.options.force
-              ? true
-              : parsed.options["no-refresh"] || parsed.options["no-force"]
-                ? false
-                : value("swarm.forceRefresh")
-                  ? true
-                  : undefined;
-
-          if (parsed.path === "fs ls") {
-            const result = await listSwarmFsPath(
-              context,
-              swarmUrlSelected,
-              first,
-              {
-                all: Boolean(parsed.options.all),
-                recursive: Boolean(parsed.options.recursive),
-                mode: "local-first",
-                ...(explicitRefresh !== undefined
-                  ? { forceRefresh: explicitRefresh }
-                  : {}),
-              },
-            );
-            store = context.store;
-            const text = result.entries.length
-              ? result.entries
-                  .map(
-                    (entry) =>
-                      `${result.recursive ? entry.path : entry.name}\t${entry.cid ?? "<dir>"}\t${entry.size !== null ? String(entry.size) : entry.kind}`,
-                  )
-                  .join("\n")
-              : "No entries.";
-            emit(result, text);
-            if (result.truncated || result.skippedSubtrees > 0) {
-              io.err(
-                `Listing incomplete: truncated=${String(result.truncated)}, skippedSubtrees=${String(result.skippedSubtrees)}.`,
-              );
-            }
-            break;
-          }
-
-          if (parsed.path === "fs stat") {
-            const result = await statSwarmFsPath(
-              context,
-              swarmUrlSelected,
-              first!,
-              {
-                mode: "local-first",
-                ...(explicitRefresh !== undefined
-                  ? { forceRefresh: explicitRefresh }
-                  : {}),
-              },
-            );
-            store = context.store;
-            const lines = [
-              `Path: ${result.path || "/"}`,
-              `CID: ${result.cid ?? "(virtual)"}`,
-              `Kind: ${result.kind}`,
-              `Size: ${result.size !== null ? String(result.size) : "unavailable"}`,
-              ...(result.kind === "directory" && result.isBundle !== undefined
-                ? [`Bundle: ${result.isBundle ? "yes" : "no"}`]
-                : []),
-              ...(result.kind === "directory" && result.entryCount !== undefined
-                ? [`Entries: ${result.entryCount}`]
-                : []),
-              `Swarm: ${result.swarm}`,
-              `Snapshot: ${result.snapshotVersion === "legacy" ? "legacy (read-only virtual)" : "v7"}`,
-            ];
-            emit(result, lines.join("\n"));
-            break;
-          }
-
-          if (parsed.path === "fs set") {
-            const result = await setSwarmFsPath(
-              context,
-              swarmUrlSelected,
-              first!,
-              second!,
-              {
-                ...(typeof parsed.options.expect === "string"
-                  ? { expect: parsed.options.expect }
-                  : {}),
-                ...(parsed.options.replace ? { replace: true } : {}),
-              },
-            );
-            store = context.store;
-            emit(
-              result,
-              result.changed
-                ? `Set ${result.path} -> ${result.cid} (HEAD ${result.headCid})`
-                : `Unchanged ${result.path} -> ${result.cid} (HEAD ${result.headCid})`,
-            );
-            break;
-          }
-
-          const result = await removeSwarmFsPath(
-            context,
-            swarmUrlSelected,
-            first!,
-            {
-              ...(typeof parsed.options.expect === "string"
-                ? { expect: parsed.options.expect }
-                : {}),
-            },
-          );
-          store = context.store;
-          emit(
-            result,
-            `Removed ${result.path} (was ${result.removedCid}, HEAD ${result.headCid})`,
-          );
-          break;
-        }
-        if (parsed.path === "swarm replicate") {
-          const { replicateSwarm } = await import("./swarm.js");
-          context.diagnostic = (text) => {
-            io.err(text);
-          };
-          const result = await replicateSwarm(
-            context,
-            requireSwarm(),
-            undefined,
-            {
-              ...(typeof parsed.options.pivot === "string"
-                ? { pivot: parsed.options.pivot }
-                : {}),
-            },
-          );
-          store = context.store;
-          emit(
-            result,
-            [
+      case "swarm replicate": {
+        const result = (await client.swarms.replicate(
+          {
+            swarm: requireSwarm(),
+            ...(typeof parsed.options.pivot === "string"
+              ? { pivot: parsed.options.pivot }
+              : {}),
+          },
+          { ndjson: true },
+        )) as Awaited<ReturnType<typeof replicateSwarm>>;
+        emit(
+          result,
+          [
+            `HEAD: ${result.headCid}`,
+            ...result.results.map(
+              (entry) =>
+                `${entry.peerId}: ${entry.status}${entry.error ? ` (${entry.error})` : ""}`,
+            ),
+          ].join("\n"),
+        );
+        break;
+      }
+      case "skills show": {
+        const named = parseNameReference(first!);
+        const targetSwarm = named?.swarm
+          ? resolveSwarm(named.swarm)
+          : requireSwarm();
+        const ref = await resolveLocalPathIfPresent(first!);
+        const payload = (await client.swarms.fsStat(
+          {
+            swarm: targetSwarm,
+            kind: "skill",
+            ref,
+            ...(explicitRefresh !== undefined
+              ? { refresh: explicitRefresh }
+              : {}),
+          },
+          { ndjson: true },
+        )) as unknown as {
+          swarm: string;
+          schemaCid: string;
+          resolvedFrom: string;
+          contentCid?: string;
+          reference?: string;
+          name: string;
+          cid: string;
+          identity: string;
+          description: string;
+        };
+        const lines = [
+          `Swarm: ${payload.swarm}`,
+          `Schema: ${payload.schemaCid}`,
+          ...(payload.contentCid ? [`Content CID: ${payload.contentCid}`] : []),
+          `Skill: ${payload.identity}`,
+          `Skill CID: ${payload.cid}`,
+          `Path: ${payload.name}`,
+          `Description: ${payload.description}`,
+        ];
+        emit(payload, lines.join("\n"));
+        break;
+      }
+      case "skills set": {
+        const targetSwarm = requireSwarm();
+        const skill = await resolveLocalPathIfPresent(first!);
+        const result = (await client.swarms.fsSet(
+          {
+            swarm: targetSwarm,
+            kind: "skill",
+            skill,
+            global: Boolean(parsed.options.global),
+            types: parsed.types ?? [],
+            replace: Boolean(parsed.options.replace),
+          },
+          { ndjson: true },
+        )) as unknown as Awaited<ReturnType<typeof setSwarmSkill>>;
+        const text = result.changed
+          ? [
+              `Skill: ${result.identity} (${result.cid})`,
               `HEAD: ${result.headCid}`,
-              ...result.results.map(
-                (entry) =>
-                  `${entry.peerId}: ${entry.status}${entry.error ? ` (${entry.error})` : ""}`,
-              ),
-            ].join("\n"),
-          );
-          break;
-        }
-        if (parsed.path.startsWith("skills ")) {
-          const explicitRefresh: boolean | undefined =
-            parsed.options.refresh || parsed.options.force
-              ? true
-              : parsed.options["no-refresh"] || parsed.options["no-force"]
-                ? false
-                : value("swarm.forceRefresh")
-                  ? true
-                  : undefined;
-          const refreshOption =
-            explicitRefresh !== undefined
-              ? { forceRefresh: explicitRefresh }
-              : {};
-
-          if (parsed.path === "skills show") {
-            const named = parseNameReference(first!);
-            let targetSwarm: string;
-            let schemaCid: string;
-            let resolvedFrom: "uri" | "local" | "schema" | "content";
-            let contentCid: string | undefined;
-            let reference: string | undefined;
-            let association:
-              Awaited<ReturnType<typeof swarmTypeSkill>> | undefined;
-
-            if (named) {
-              targetSwarm = named.swarm
-                ? state.resolveSwarm(named.swarm)
-                : requireSwarm();
-              const resolved = await resolveReference(
-                context,
-                first!,
-                targetSwarm,
-                (ref) => state!.resolve(ref),
-                false,
-                "local-first",
-              );
-              store = context.store;
-              contentCid = resolved.cid;
-              reference = first!;
-              const bundle = await openBundle(CID.parse(contentCid), {
-                resolveCid: (key) => context.store.block.get(key.toString()),
-              });
-              schemaCid = bundle.schemaKey;
-              resolvedFrom = "uri";
-              association = await swarmTypeSkill(
-                context,
-                targetSwarm,
-                schemaCid,
-                {
-                  mode: "local-first",
-                  ...refreshOption,
-                },
-              );
-            } else {
-              targetSwarm = requireSwarm();
-              const localInput = await resolveLocalBundleInput(first!);
-              if (localInput) {
-                const session = `skills-show:${randomUUID()}`;
-                const owner = await Ownership.create(
-                  state,
-                  store,
-                  `skills-show:${randomUUID()}`,
-                  session,
-                );
-                try {
-                  const root = await snapshotLocalBundle(
-                    localInput,
-                    owner,
-                    session,
-                    {
-                      diagnostic: (text) => {
-                        io.err(text);
-                      },
-                    },
-                  );
-                  contentCid = await artifactValue(store, root);
-                  const bundle = await openBundle(CID.parse(contentCid), {
-                    resolveCid: (key) => store!.block.get(key.toString()),
-                  });
-                  schemaCid = bundle.schemaKey;
-                  resolvedFrom = "local";
-                  association = await swarmTypeSkill(
-                    context,
-                    targetSwarm,
-                    schemaCid,
-                    {
-                      mode: "local-first",
-                      ...refreshOption,
-                    },
-                  );
-                } finally {
-                  await owner.release();
-                }
-              } else {
-                const resolved = state.resolve(schemaAlias(first!));
-                const parsedCid = CID.parse(resolved);
-                const isSchemaCid =
-                  parsedCid.code === 0x71 && parsedCid.multihash.code === 0x12;
-                schemaCid = resolved;
-                resolvedFrom = "schema";
-                if (isSchemaCid) {
-                  association = await swarmTypeSkill(
-                    context,
-                    targetSwarm,
-                    resolved,
-                    {
-                      mode: "local-first",
-                      ...refreshOption,
-                    },
-                  );
-                } else {
-                  const refResolved = await resolveReference(
-                    context,
-                    resolved,
-                    targetSwarm,
-                    (ref) => state!.resolve(ref),
-                    false,
-                    "local-first",
-                  );
-                  store = context.store;
-                  const bundle = await openBundle(CID.parse(refResolved.cid), {
-                    resolveCid: (key) =>
-                      context.store.block.get(key.toString()),
-                  });
-                  schemaCid = bundle.schemaKey;
-                  contentCid = refResolved.cid;
-                  resolvedFrom = "content";
-                  association = await swarmTypeSkill(
-                    context,
-                    targetSwarm,
-                    schemaCid,
-                    {
-                      mode: "local-first",
-                      ...refreshOption,
-                    },
-                  );
-                }
-              }
-            }
-            store = context.store;
-            if (!association)
-              throw new HostError(
-                `No Skill associated with Schema ${schemaCid} in Swarm ${targetSwarm}. Associate one with: ipab skills set SKILL --type ${schemaCid}`,
-                1,
-                "SKILL_NOT_FOUND",
-                "state",
-              );
-            const payload = {
-              swarm: targetSwarm,
-              schemaCid,
-              resolvedFrom,
-              ...(contentCid ? { contentCid } : {}),
-              ...(reference ? { reference } : {}),
-              name: association.name,
-              cid: association.cid,
-              identity: association.identity,
-              description: association.description,
-            };
-            const lines = [
-              `Swarm: ${targetSwarm}`,
-              `Schema: ${schemaCid}`,
-              ...(contentCid ? [`Content CID: ${contentCid}`] : []),
-              `Skill: ${association.identity}`,
-              `Skill CID: ${association.cid}`,
-              `Path: ${association.name}`,
-              `Description: ${association.description}`,
-            ];
-            emit(payload, lines.join("\n"));
-            break;
-          }
-
-          if (parsed.path === "skills set") {
-            const targetSwarm = requireSwarm();
-            const types = (parsed.types ?? []).map((schema) =>
-              state!.resolve(schemaAlias(schema), true),
-            );
-            const localSkill = !parseNameReference(first!)
-              ? await resolveLocalBundleInput(first!)
-              : undefined;
-            let skillOwner: HistoryOwnership | undefined;
-            try {
-              let skillCid: string;
-              if (localSkill) {
-                const session = `skills-set:${randomUUID()}`;
-                skillOwner = await Ownership.create(
-                  state,
-                  store,
-                  `skills-set:${randomUUID()}`,
-                  session,
-                );
-                skillCid = await snapshotLocalBundle(
-                  localSkill,
-                  skillOwner,
-                  session,
-                  {
-                    diagnostic: (text) => {
-                      io.err(text);
-                    },
-                  },
-                );
-              } else if (parseNameReference(first!)) {
-                skillCid = (
-                  await resolveReference(
-                    context,
-                    first!,
-                    targetSwarm,
-                    (ref) => state!.resolve(ref),
-                    false,
-                  )
-                ).cid;
-                store = context.store;
-              } else {
-                skillCid = state.resolve(first!);
-              }
-              const result = await setSwarmSkill(context, targetSwarm, {
-                skillCid,
-                global: Boolean(parsed.options.global),
-                types,
-                replace: Boolean(parsed.options.replace),
-              });
-              store = context.store;
-              const text = result.changed
-                ? [
-                    `Skill: ${result.identity} (${result.cid})`,
-                    `HEAD: ${result.headCid}`,
-                    ...result.targets.map((target) => {
-                      const status = !target.changed
-                        ? "unchanged"
-                        : target.previousCid
-                          ? "updated"
-                          : "created";
-                      return target.scope === "global"
-                        ? `  global -> ${target.name} (${status})`
-                        : `  type ${target.schemaCid} -> ${target.name} (${status})`;
-                    }),
-                  ].join("\n")
-                : `Unchanged: ${result.identity} (${result.cid}) (HEAD ${result.headCid})`;
-              emit(result, text);
-            } finally {
-              await skillOwner?.release();
-            }
-            break;
-          }
-
-          if (parsed.path === "skills remove") {
-            const targetSwarm = requireSwarm();
-            const types = (parsed.types ?? []).map((schema) =>
-              state!.resolve(schemaAlias(schema), true),
-            );
-            const globalName =
-              typeof parsed.options.global === "string"
-                ? parsed.options.global
-                : undefined;
-            const result = await removeSwarmSkill(context, targetSwarm, {
-              ...(globalName !== undefined ? { globalName } : {}),
-              types,
-            });
-            store = context.store;
-            const lines = [
-              `Removed ${result.removed.length} Skill association(s) (HEAD ${result.headCid}):`,
-              ...result.removed.map((entry) =>
-                entry.scope === "global"
-                  ? `  global ${entry.name} (was ${entry.removedCid})`
-                  : `  type ${entry.schemaCid} ${entry.name} (was ${entry.removedCid})`,
-              ),
-            ];
-            emit(result, lines.join("\n"));
-            break;
-          }
-
-          if (parsed.path === "skills list") {
-            const targetSwarm = requireSwarm();
-            const managed = await manageSkills(context, targetSwarm, {
-              sync: false,
-              names: parsed.positional,
-              agents: parsed.agents ?? [],
-              overrideExisting: false,
-              dryRun: false,
-              yes: false,
-              tty: io.tty,
-              confirm: (text) => io.confirm(text),
-              preview: (text) => {
-                io.err(text);
-              },
-            });
-            const typeSkills = await swarmTypeSkills(context, targetSwarm, {
-              mode: "local-first",
-              ...refreshOption,
-            });
-            const result = {
-              swarm: managed.swarm,
-              installer: managed.installer,
-              agents: managed.agents,
-              dryRun: managed.dryRun,
-              items: managed.items,
-              typeSkills,
-              orphaned: managed.orphaned,
-              results: managed.results,
-              ok: managed.ok,
-            };
-            store = context.store;
-            const globalLines = [
-              table(
-                ["NAME", "PAYLOAD CID", "INSTALL NAME", "STATUS"],
-                result.items.map((skill) => [
-                  skill.name,
-                  skill.cid,
-                  skill.identity,
-                  skill.status,
-                ]),
-                "No Global Skills.",
-              ),
-              ...result.items.flatMap((skill) => skill.problems),
-              ...result.orphaned.map(
-                (skill) =>
-                  `Source removed: ${skill.name} ${skill.cid} (${skill.path}); installation retained.`,
-              ),
-            ];
-            const typeLines = [
-              "Type Skills:",
-              table(
-                ["TYPE CID", "SKILL NAME", "SKILL CID"],
-                result.typeSkills.map((entry) => [
-                  entry.schemaCid,
-                  entry.identity,
-                  entry.cid,
-                ]),
-                "No Type Skills.",
-              ),
-            ];
-            emit(result, [...globalLines, "", ...typeLines].join("\n"));
-            if (!result.ok) return 1;
-            break;
-          }
-
-          const result = await manageSkills(context, requireSwarm(), {
-            sync: true,
+              ...result.targets.map((target) => {
+                const status = !target.changed
+                  ? "unchanged"
+                  : target.previousCid
+                    ? "updated"
+                    : "created";
+                return target.scope === "global"
+                  ? `  global -> ${target.name} (${status})`
+                  : `  type ${target.schemaCid} -> ${target.name} (${status})`;
+              }),
+            ].join("\n")
+          : `Unchanged: ${result.identity} (${result.cid}) (HEAD ${result.headCid})`;
+        emit(result, text);
+        break;
+      }
+      case "skills remove": {
+        const targetSwarm = requireSwarm();
+        const globalName =
+          typeof parsed.options.global === "string"
+            ? parsed.options.global
+            : undefined;
+        const result = (await client.swarms.fsRm(
+          {
+            swarm: targetSwarm,
+            kind: "skill",
+            ...(globalName !== undefined ? { globalName } : {}),
+            types: parsed.types ?? [],
+          },
+          { ndjson: true },
+        )) as unknown as Awaited<ReturnType<typeof removeSwarmSkill>>;
+        const lines = [
+          `Removed ${result.removed.length} Skill association(s) (HEAD ${result.headCid}):`,
+          ...result.removed.map((entry) =>
+            entry.scope === "global"
+              ? `  global ${entry.name} (was ${entry.removedCid})`
+              : `  type ${entry.schemaCid} ${entry.name} (was ${entry.removedCid})`,
+          ),
+        ];
+        emit(result, lines.join("\n"));
+        break;
+      }
+      case "skills list": {
+        const targetSwarm = requireSwarm();
+        const result = (await client.swarms.fsLs(
+          {
+            swarm: targetSwarm,
+            kind: "skills",
             names: parsed.positional,
             agents: parsed.agents ?? [],
-            overrideExisting: Boolean(parsed.options["override-existing"]),
-            dryRun: Boolean(parsed.options["dry-run"]),
-            yes: Boolean(parsed.options.yes),
-            tty: io.tty,
-            confirm: (text) => io.confirm(text),
-            preview: (text) => {
-              io.err(text);
+            refresh: explicitRefresh,
+          },
+          { ndjson: true },
+        )) as unknown as Awaited<ReturnType<typeof manageSkills>> & {
+          typeSkills: Awaited<ReturnType<typeof swarmTypeSkills>>;
+        };
+        const globalLines = [
+          table(
+            ["NAME", "PAYLOAD CID", "INSTALL NAME", "STATUS"],
+            result.items.map((skill) => [
+              skill.name,
+              skill.cid,
+              skill.identity,
+              skill.status,
+            ]),
+            "No Global Skills.",
+          ),
+          ...result.items.flatMap((skill) => skill.problems),
+          ...result.orphaned.map(
+            (skill) =>
+              `Source removed: ${skill.name} ${skill.cid} (${skill.path}); installation retained.`,
+          ),
+        ];
+        const typeLines = [
+          "Type Skills:",
+          table(
+            ["TYPE CID", "SKILL NAME", "SKILL CID"],
+            result.typeSkills.map((entry) => [
+              entry.schemaCid,
+              entry.identity,
+              entry.cid,
+            ]),
+            "No Type Skills.",
+          ),
+        ];
+        emit(result, [...globalLines, "", ...typeLines].join("\n"));
+        if (!result.ok) return 1;
+        break;
+      }
+      case "skills sync": {
+        const targetSwarm = requireSwarm();
+        const syncParams = {
+          swarm: targetSwarm,
+          names: parsed.positional,
+          agents: parsed.agents ?? [],
+          overrideExisting: Boolean(parsed.options["override-existing"]),
+          refresh: explicitRefresh,
+        };
+        let result: Awaited<ReturnType<typeof manageSkills>>;
+        if (parsed.options["dry-run"] || parsed.options.yes || !io.tty) {
+          result = (await client.host.syncSkills(
+            {
+              ...syncParams,
+              dryRun: Boolean(parsed.options["dry-run"]),
+              yes: Boolean(parsed.options.yes),
             },
-          });
-          store = context.store;
+            { ndjson: true },
+          )) as Awaited<ReturnType<typeof manageSkills>>;
+        } else {
+          const preview = (await client.host.syncSkills(
+            {
+              ...syncParams,
+              dryRun: true,
+              yes: false,
+            },
+            { ndjson: true },
+          )) as Awaited<ReturnType<typeof manageSkills>>;
+          if (!preview.ok) {
+            result = preview;
+          } else {
+            const selected = preview.items.filter(
+              (skill) =>
+                !parsed.positional.length ||
+                parsed.positional.includes(skill.name) ||
+                parsed.positional.includes(skill.identity),
+            );
+            const hasChanges = selected.some((skill) =>
+              skill.agents.some((agent) => agent.status !== "current"),
+            );
+            if (!selected.length) {
+              result = { ...preview, dryRun: false };
+            } else {
+              if (
+                hasChanges &&
+                !(await io.confirm(
+                  `Authorize ${preview.installer} and the changes above?`,
+                ))
+              ) {
+                throw new HostError(
+                  "Skill sync requires --yes or interactive consent. Use --override-existing to authorize replacing existing Skills; source and link conflicts remain protected.",
+                );
+              }
+              result = (await client.host.syncSkills(
+                {
+                  ...syncParams,
+                  dryRun: false,
+                  yes: true,
+                  quietPreview: true,
+                },
+                { ndjson: true },
+              )) as Awaited<ReturnType<typeof manageSkills>>;
+            }
+          }
+        }
+        emit(
+          result,
+          [
+            table(
+              ["NAME", "PAYLOAD CID", "INSTALL NAME", "STATUS"],
+              result.items.map((skill) => [
+                skill.name,
+                skill.cid,
+                skill.identity,
+                skill.status,
+              ]),
+              "No Skills.",
+            ),
+            ...result.items.flatMap((skill) => skill.problems),
+            ...result.orphaned.map(
+              (skill) =>
+                `Source removed: ${skill.name} ${skill.cid} (${skill.path}); installation retained.`,
+            ),
+            ...result.results.map(
+              (entry) =>
+                `${entry.name} / ${entry.agent}: ${entry.status}${entry.error ? `: ${entry.error}` : ""}`,
+            ),
+          ].join("\n"),
+        );
+        if (!result.ok) return 1;
+        break;
+      }
+      case "pin": {
+        io.err("Fetching, verifying and retaining content...");
+        const result = await client.store.addPin(
+          {
+            ref: first!,
+            swarm: selectedSwarm,
+            refresh: explicitRefresh,
+          },
+          { ndjson: true },
+        );
+        emit(
+          result,
+          `${result.reference} → ${result.cid}\nStatus: ${result.freshness}`,
+        );
+        break;
+      }
+      case "swarm members": {
+        const result = (await client.swarms.members(
+          {
+            swarm: requireSwarm(),
+            refresh: Boolean(parsed.options.refresh || parsed.options.force),
+          },
+          { ndjson: true },
+        )) as Awaited<ReturnType<typeof swarmMembers>>;
+        if (result.mode === "local") {
           emit(
             result,
             [
-              table(
-                ["NAME", "PAYLOAD CID", "INSTALL NAME", "STATUS"],
-                result.items.map((skill) => [
-                  skill.name,
-                  skill.cid,
-                  skill.identity,
-                  skill.status,
-                ]),
-                "No Skills.",
-              ),
-              ...result.items.flatMap((skill) => skill.problems),
-              ...result.orphaned.map(
-                (skill) =>
-                  `Source removed: ${skill.name} ${skill.cid} (${skill.path}); installation retained.`,
-              ),
-              ...result.results.map(
-                (entry) =>
-                  `${entry.name} / ${entry.agent}: ${entry.status}${entry.error ? `: ${entry.error}` : ""}`,
-              ),
+              "Swarm: local (Built-in single-machine Swarm)",
+              "Mode: local",
+              "Members: local user only (single-machine; no remote collaborators or HOME identity required)",
             ].join("\n"),
           );
-          if (!result.ok) return 1;
           break;
         }
-        if (parsed.path === "pin") {
-          io.err("Fetching, verifying and retaining content...");
-          const result = await pinNameSubscription(
-            context,
-            first!,
-            selectedSwarm,
+        emit(
+          result,
+          [
+            `Directory: ${result.cache.source} (${result.cache.freshness}), observed ${result.cache.updatedAt}`,
+            `Daemon: ${result.local.status}, observed ${result.local.updatedAt ?? "unknown"}; control-plane verified ${result.local.verifiedAt ?? "unknown"}`,
+            table(
+              ["NAME", "DESCRIPTION", "ROLE", "PIVOT", "PUBLIC KEY"],
+              result.members.map((member) => [
+                member.name,
+                member.description,
+                member.role,
+                member.pivot ? (member.localStatus ?? "candidate") : "-",
+                member.publicKey,
+              ]),
+              "No members.",
+            ),
+          ].join("\n"),
+        );
+        if (result.local.error)
+          io.err(
+            `Local Pivot observations (${result.local.status}): ${printable(result.local.error)}`,
           );
-          store = context.store;
-          emit(
-            result,
-            `${result.reference} → ${result.cid}\nStatus: ${result.freshness}`,
+        break;
+      }
+      case "swarm export": {
+        const output =
+          typeof parsed.options.output === "string"
+            ? resolve(parsed.options.output)
+            : "";
+        const result = (await client.swarms.governance(
+          "export",
+          { swarm: requireSwarm(), output },
+          { ndjson: true },
+        )) as { member: string };
+        emit({ member: result.member }, result.member);
+        break;
+      }
+      case "swarm pivot grant": {
+        const url = requireSwarm();
+        if (!parsed.options.yes)
+          syntax(
+            "Granting Pivot HEAD receipt authority requires --yes; revoking it requires swarm exclude.",
           );
-          break;
-        }
-        if (parsed.path === "swarm members") {
-          const result = await swarmMembers(
-            context,
-            requireSwarm(),
-            Boolean(parsed.options.refresh || parsed.options.force),
-          );
-          if (result.mode === "local") {
-            emit(
-              result,
-              [
-                "Swarm: local (Built-in single-machine Swarm)",
-                "Mode: local",
-                "Members: local user only (single-machine; no remote collaborators or HOME identity required)",
-              ].join("\n"),
-            );
-            break;
-          }
-          emit(
-            result,
-            [
-              `Directory: ${result.cache.source} (${result.cache.freshness}), observed ${result.cache.updatedAt}`,
-              `Daemon: ${result.local.status}, observed ${result.local.updatedAt ?? "unknown"}; control-plane verified ${result.local.verifiedAt ?? "unknown"}`,
-              table(
-                ["NAME", "DESCRIPTION", "ROLE", "PIVOT", "PUBLIC KEY"],
-                result.members.map((member) => [
-                  member.name,
-                  member.description,
-                  member.role,
-                  member.pivot ? (member.localStatus ?? "candidate") : "-",
-                  member.publicKey,
-                ]),
-                "No members.",
-              ),
-            ].join("\n"),
-          );
-          if (result.local.error)
-            io.err(
-              `Local Pivot observations (${result.local.status}): ${printable(result.local.error)}`,
-            );
-          break;
-        }
-        if (parsed.path === "swarm export") {
-          const member = await exportRequest(
-            context,
-            requireSwarm(),
-            String(parsed.options.output ?? ""),
-          );
-          emit({ member }, member);
-          break;
-        }
-        if (parsed.path === "swarm pivot grant") {
-          const url = requireSwarm();
-          if (!parsed.options.yes)
-            syntax(
-              "Granting Pivot HEAD receipt authority requires --yes; revoking it requires swarm exclude.",
-            );
-          const result = await grantPivotAuthority(context, url, first!);
-          store = context.store;
-          emit(
-            result,
-            `Granted Pivot HEAD authority to ${result.member} on ${result.configUrl} (HEAD ${result.headId}). Revoking Pivot HEAD authority requires swarm exclude.`,
-          );
-          break;
-        }
-        if (
-          ["swarm exclude", "swarm resume", "swarm profile"].includes(
-            parsed.path,
-          )
-        ) {
-          const url = requireSwarm();
-          if (parsed.path === "swarm exclude") {
-            if (!parsed.options.yes)
-              syntax("Member removal is irreversible; --yes required.");
-            await removeMember(context, url, first!);
-          } else if (parsed.path === "swarm resume")
-            await resumeRemoval(context, url);
-          else {
-            const profile = await updateProfile(context, url, {
-              ...(typeof parsed.options.address === "string"
-                ? { addresses: [parsed.options.address] }
-                : {}),
-              ...(typeof parsed.options.pivot === "string"
-                ? {
-                    pivot: Boolean(
-                      parseValue("swarm.pivot", parsed.options.pivot, true),
-                    ),
-                  }
-                : {}),
-            });
-            emit(profile, JSON.stringify(profile));
-            store = context.store;
-            break;
-          }
-          store = context.store;
-          emit(
-            { url, completed: true },
-            `Organization switch complete: ${url}`,
-          );
-          break;
-        }
-        if (parsed.path === "swarm update") {
-          const cid = requireSwarm();
-          const result = await updateSwarm(context, cid, {
+        const result = (await client.swarms.governance(
+          "pivot-grant",
+          { swarm: url, member: first! },
+          { ndjson: true },
+        )) as Awaited<ReturnType<typeof grantPivotAuthority>>;
+        emit(
+          result,
+          `Granted Pivot HEAD authority to ${result.member} on ${result.configUrl} (HEAD ${result.headId}). Revoking Pivot HEAD authority requires swarm exclude.`,
+        );
+        break;
+      }
+      case "swarm exclude": {
+        const url = requireSwarm();
+        if (!parsed.options.yes)
+          syntax("Member removal is irreversible; --yes required.");
+        await client.swarms.governance(
+          "exclude",
+          { swarm: url, member: first! },
+          { ndjson: true },
+        );
+        emit({ url, completed: true }, `Organization switch complete: ${url}`);
+        break;
+      }
+      case "swarm resume": {
+        const url = requireSwarm();
+        await client.swarms.governance(
+          "resume",
+          { swarm: url },
+          { ndjson: true },
+        );
+        emit({ url, completed: true }, `Organization switch complete: ${url}`);
+        break;
+      }
+      case "swarm profile": {
+        const url = requireSwarm();
+        const profile = await client.swarms.governance(
+          "profile",
+          {
+            swarm: url,
+            ...(typeof parsed.options.address === "string"
+              ? { addresses: [parsed.options.address] }
+              : {}),
+            ...(typeof parsed.options.pivot === "string"
+              ? {
+                  pivot: Boolean(
+                    parseValue("swarm.pivot", parsed.options.pivot, true),
+                  ),
+                }
+              : {}),
+          },
+          { ndjson: true },
+        );
+        emit(profile, JSON.stringify(profile));
+        break;
+      }
+      case "swarm update": {
+        const cid = requireSwarm();
+        const result = (await client.swarms.update(
+          {
+            swarm: cid,
             ...(typeof parsed.options.name === "string"
               ? { name: parsed.options.name }
               : {}),
             ...(typeof parsed.options.description === "string"
               ? { description: parsed.options.description }
               : {}),
-          });
-          emit(
-            result,
-            `Swarm: ${result.configUrl}\nName: ${printable(result.properties.name)}\nDescription: ${printable(result.properties.description)}\nHEAD ID: ${result.headId}\nConfig content CID: ${result.valueCid}`,
-          );
-          break;
-        }
-        if (parsed.path === "search") {
-          const registrations = state.allSwarms();
-          const scope = parsed.options.all
-            ? registrations
-            : [
-                {
-                  cid: requireSwarm(),
-                  alias:
-                    registrations.find((entry) => entry.cid === selectedSwarm)
-                      ?.alias ?? null,
-                },
-              ];
-          const searchOptions: Parameters<typeof searchNames>[3] = {};
-          if (typeof parsed.options.prefix === "string")
-            searchOptions.prefix = parsed.options.prefix;
-          if (typeof parsed.options.kind === "string")
-            searchOptions.kind = parsed.options.kind as Exclude<
-              NonNullable<Parameters<typeof searchNames>[3]>["kind"],
-              undefined
-            >;
-          if (typeof parsed.options.schema === "string")
-            searchOptions.schemaCid = parsed.options.schema;
-          if (typeof parsed.options.limit === "string")
-            searchOptions.limit = /^\d+$/.test(parsed.options.limit)
-              ? Number(parsed.options.limit)
-              : Number.NaN;
-          if (typeof parsed.options.offset === "string")
-            searchOptions.offset = /^\d+$/.test(parsed.options.offset)
-              ? Number(parsed.options.offset)
-              : Number.NaN;
-          const result = Object.keys(searchOptions).length
-            ? await searchNames(context, first!, scope, searchOptions)
-            : await searchNames(context, first!, scope);
-          emit(result, formatSearchResults(result.matches));
-          break;
-        }
-        if (parsed.path === "swarm status") {
-          const cid = requireSwarm();
-          const status = await inspectSwarmStatus(
-            context,
-            cid,
-            Boolean(parsed.options.refresh || parsed.options.force),
-          );
-          store = context.store;
-          if (status.mode === "local") {
-            emit(
-              {
-                mode: "local",
-                configUrl: cid,
-                root: status.head.root,
-                valueCid: status.head.cid,
-                properties: {
-                  name: status.config.name,
-                  description: status.config.description,
-                },
-                local: status.local,
-              },
-              [
-                "Swarm",
-                "  Mode: local (built-in single-machine Swarm)",
-                `  Name: ${printable(status.config.name)}`,
-                `  Description: ${printable(status.config.description)}`,
-                "  Config URL:",
-                `    ${cid}`,
-                "",
-                "Content",
-                "  HEAD (publication root):",
-                `    ${status.head.root}`,
-                "  Content CID (HEAD value):",
-                `    ${status.head.cid}`,
-                `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Registrations: ${status.local.registrations})`,
-              ].join("\n"),
-            );
-            break;
-          }
-          const {
-            head,
-            config,
-            networking,
-            cache,
-            lastWriter,
-            state: contentState,
-          } = status;
-          const fingerprint = await keyId(config.owner);
+          },
+          { ndjson: true },
+        )) as Awaited<ReturnType<typeof updateSwarm>>;
+        emit(
+          result,
+          `Swarm: ${result.configUrl}\nName: ${printable(result.properties.name)}\nDescription: ${printable(result.properties.description)}\nHEAD ID: ${result.headId}\nConfig content CID: ${result.valueCid}`,
+        );
+        break;
+      }
+      case "search": {
+        const result = (await client.swarms.search(
+          {
+            ...(parsed.options.all
+              ? { swarms: registeredSwarms.map((entry) => entry.cid) }
+              : { swarm: requireSwarm() }),
+            q: first!,
+            ...(typeof parsed.options.prefix === "string"
+              ? { prefix: parsed.options.prefix }
+              : {}),
+            ...(typeof parsed.options.kind === "string"
+              ? {
+                  kind: parsed.options.kind as
+                    "all" | "bundle" | "dir" | "file",
+                }
+              : {}),
+            ...(typeof parsed.options.schema === "string"
+              ? { schemaCid: parsed.options.schema }
+              : {}),
+            ...(typeof parsed.options.limit === "string"
+              ? { limit: parsed.options.limit }
+              : {}),
+            ...(typeof parsed.options.offset === "string"
+              ? { offset: parsed.options.offset }
+              : {}),
+            refresh: explicitRefresh,
+          },
+          { ndjson: true },
+        )) as Awaited<ReturnType<typeof searchNames>>;
+        emit(result, formatSearchResults(result.matches));
+        break;
+      }
+      case "swarm status": {
+        const { keyId } = await import("@ipab/bundle/pointer/crypto");
+        const cid = requireSwarm();
+        const status = (await client.swarms.status(
+          {
+            swarm: cid,
+            refresh: Boolean(parsed.options.refresh || parsed.options.force),
+          },
+          { ndjson: true },
+        )) as Awaited<ReturnType<typeof inspectSwarmStatus>>;
+        if (status.mode === "local") {
           emit(
             {
+              mode: "local",
               configUrl: cid,
-              owner: config.owner,
-              ownerFingerprint: fingerprint,
-              epoch: config.epoch,
-              scopeId: config.scopeId,
-              headId: config.headId,
-              cache,
-              state: contentState,
-              networking,
-              root: head.root,
-              valueCid: head.cid,
-              lastWriter,
+              root: status.head.root,
+              valueCid: status.head.cid,
               properties: {
-                name: config.name,
-                description: config.description,
+                name: status.config.name,
+                description: status.config.description,
               },
+              local: status.local,
             },
             [
               "Swarm",
-              `  Directory: ${cache.source} (${cache.freshness}), observed ${cache.updatedAt}`,
-              `  Name: ${printable(config.name)}`,
-              `  Description: ${config.description ? printable(config.description) : "(none)"}`,
+              "  Mode: local (built-in single-machine Swarm)",
+              `  Name: ${printable(status.config.name)}`,
+              `  Description: ${printable(status.config.description)}`,
               "  Config URL:",
               `    ${cid}`,
               "",
-              "Identity",
-              "  Owner fingerprint:",
-              `    ${fingerprint}`,
-              "",
               "Content",
               "  HEAD (publication root):",
-              `    ${head.root}`,
+              `    ${status.head.root}`,
               "  Content CID (HEAD value):",
-              `    ${head.cid}`,
-              ...(lastWriter
-                ? [
-                    `  Last HEAD writer: ${lastWriter.name ? printable(lastWriter.name) : "(profile name unavailable)"}`,
-                    `    Public key: ${lastWriter.subject}`,
-                    `    PeerID: ${lastWriter.peerId ?? "unknown"}`,
-                    `    Updated: ${lastWriter.updatedAt} (service time)`,
-                    "    Last writer is not a confirmed content holder or the only copy.",
-                  ]
-                : [
-                    "  Last HEAD writer/time: unknown (legacy record or service without update metadata).",
-                  ]),
-              `  State: ${contentState.status}. ${contentState.error}`,
-              "",
-              "Local networking",
-              `  Daemon observations: ${networking.daemon.status}`,
-              `  Updated: ${networking.daemon.updatedAt ?? "unknown"}`,
-              `  Control-plane verified: ${networking.daemon.verifiedAt ?? "unknown"}`,
-              ...(networking.daemon.error
-                ? [`  Observation error: ${printable(networking.daemon.error)}`]
-                : []),
-              `  Connections observed: ${networking.connections.observedAt ?? "unknown"} (${networking.connections.freshness})`,
-              ...(networking.connections.error
-                ? [
-                    `  Connection error: ${printable(networking.connections.error)}`,
-                  ]
-                : []),
-              table(
-                [
-                  "PIVOT PEER ID",
-                  "LOCAL",
-                  "PROBE",
-                  "PROBED AT",
-                  "FAILURES",
-                  "RETRY AT",
-                  "CONNECTION",
-                  "READINESS",
-                ],
-                networking.pivots.map((pivot) => [
-                  pivot.peerId,
-                  pivot.localStatus ?? "unknown",
-                  `${pivot.probe.result} (${pivot.probe.freshness})`,
-                  pivot.probe.at ?? "-",
-                  pivot.failures === null ? "-" : String(pivot.failures),
-                  pivot.retryAt ?? "-",
-                  pivot.connection.status,
-                  pivot.readiness.status,
-                ]),
-                "No declared Pivots.",
-              ),
-              ...networking.pivots.flatMap((pivot) =>
-                pivot.probe.error
-                  ? [
-                      `  ${pivot.peerId} probe error: ${printable(pivot.probe.error)}`,
-                    ]
-                  : [],
-              ),
-              ...(networking.connections.error
-                ? []
-                : [
-                    table(
-                      ["CONNECTED PEER ID", "TRANSPORT", "ADDRESS"],
-                      networking.connections.peers.map((peer) => [
-                        peer.peerId,
-                        peer.transport,
-                        peer.address,
-                      ]),
-                      "No observed peer connections.",
-                    ),
-                  ]),
-              "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
+              `    ${status.head.cid}`,
+              `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Registrations: ${status.local.registrations})`,
             ].join("\n"),
           );
           break;
         }
-        if (parsed.path === "get") {
-          const localCid = /^(ipab|name):/i.test(first!)
-            ? undefined
-            : state.resolve(first!);
-          const builtin = builtins.pins.find((pin) => pin.cid === localCid);
-          const selected = builtin
-            ? { cid: builtin.cid, targetCid: builtin.cid }
-            : await resolveReference(
-                context,
-                first!,
-                selectedSwarm,
-                (reference) => state!.resolve(reference),
-                Boolean(parsed.options.raw),
-                "local-first",
-              );
-          const contentStore = context.store;
-          const source = IpfsStore.fromClient(
-            {
-              block: {
-                get: (key, options) => {
-                  options?.signal?.throwIfAborted();
-                  const builtin = builtins.blocks.get(
-                    CID.parse(key).toV1().toString(),
-                  );
-                  return builtin
-                    ? Promise.resolve(builtin.slice())
-                    : contentStore.block.get(key, options);
-                },
-              },
+        const {
+          head,
+          config,
+          networking,
+          cache,
+          lastWriter,
+          state: contentState,
+        } = status;
+        const fingerprint = await keyId(config.owner);
+        emit(
+          {
+            configUrl: cid,
+            owner: config.owner,
+            ownerFingerprint: fingerprint,
+            epoch: config.epoch,
+            scopeId: config.scopeId,
+            headId: config.headId,
+            cache,
+            state: contentState,
+            networking,
+            root: head.root,
+            valueCid: head.cid,
+            lastWriter,
+            properties: {
+              name: config.name,
+              description: config.description,
             },
-            contentStore.limits,
-          );
-          let directory: string;
-          try {
-            directory = await getBundle(
-              source,
-              selected.cid,
-              typeof parsed.options.output === "string"
-                ? parsed.options.output
-                : undefined,
-            );
-          } finally {
-            await source.close();
-          }
-          try {
-            await context.finishRead?.();
-          } finally {
-            readContext = undefined;
-          }
-          const closing = store;
-          store = undefined;
-          await closeStore(closing, undefined);
-          state.close();
-          state = undefined;
-          emit({ ...selected, directory }, directory);
-          break;
-        }
-        let cid: string;
-        let contentCid: string | undefined;
-        if (parsed.path === "swarm create") {
-          cid = await createSwarm(context, {
+          },
+          [
+            "Swarm",
+            `  Directory: ${cache.source} (${cache.freshness}), observed ${cache.updatedAt}`,
+            `  Name: ${printable(config.name)}`,
+            `  Description: ${config.description ? printable(config.description) : "(none)"}`,
+            "  Config URL:",
+            `    ${cid}`,
+            "",
+            "Identity",
+            "  Owner fingerprint:",
+            `    ${fingerprint}`,
+            "",
+            "Content",
+            "  HEAD (publication root):",
+            `    ${head.root}`,
+            "  Content CID (HEAD value):",
+            `    ${head.cid}`,
+            ...(lastWriter
+              ? [
+                  `  Last HEAD writer: ${lastWriter.name ? printable(lastWriter.name) : "(profile name unavailable)"}`,
+                  `    Public key: ${lastWriter.subject}`,
+                  `    PeerID: ${lastWriter.peerId ?? "unknown"}`,
+                  `    Updated: ${lastWriter.updatedAt} (service time)`,
+                  "    Last writer is not a confirmed content holder or the only copy.",
+                ]
+              : [
+                  "  Last HEAD writer/time: unknown (legacy record or service without update metadata).",
+                ]),
+            `  State: ${contentState.status}. ${contentState.error}`,
+            "",
+            "Local networking",
+            `  Daemon observations: ${networking.daemon.status}`,
+            `  Updated: ${networking.daemon.updatedAt ?? "unknown"}`,
+            `  Control-plane verified: ${networking.daemon.verifiedAt ?? "unknown"}`,
+            ...(networking.daemon.error
+              ? [`  Observation error: ${printable(networking.daemon.error)}`]
+              : []),
+            `  Connections observed: ${networking.connections.observedAt ?? "unknown"} (${networking.connections.freshness})`,
+            ...(networking.connections.error
+              ? [
+                  `  Connection error: ${printable(networking.connections.error)}`,
+                ]
+              : []),
+            table(
+              [
+                "PIVOT PEER ID",
+                "LOCAL",
+                "PROBE",
+                "PROBED AT",
+                "FAILURES",
+                "RETRY AT",
+                "CONNECTION",
+                "READINESS",
+              ],
+              networking.pivots.map((pivot) => [
+                pivot.peerId,
+                pivot.localStatus ?? "unknown",
+                `${pivot.probe.result} (${pivot.probe.freshness})`,
+                pivot.probe.at ?? "-",
+                pivot.failures === null ? "-" : String(pivot.failures),
+                pivot.retryAt ?? "-",
+                pivot.connection.status,
+                pivot.readiness.status,
+              ]),
+              "No declared Pivots.",
+            ),
+            ...networking.pivots.flatMap((pivot) =>
+              pivot.probe.error
+                ? [
+                    `  ${pivot.peerId} probe error: ${printable(pivot.probe.error)}`,
+                  ]
+                : [],
+            ),
+            ...(networking.connections.error
+              ? []
+              : [
+                  table(
+                    ["CONNECTED PEER ID", "TRANSPORT", "ADDRESS"],
+                    networking.connections.peers.map((peer) => [
+                      peer.peerId,
+                      peer.transport,
+                      peer.address,
+                    ]),
+                    "No observed peer connections.",
+                  ),
+                ]),
+            "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
+          ].join("\n"),
+        );
+        break;
+      }
+      case "get": {
+        const destination =
+          typeof parsed.options.output === "string"
+            ? resolve(parsed.options.output)
+            : undefined;
+        const result = (await client.store.export(
+          {
+            mode: "get",
+            ref: first!,
+            ...(destination !== undefined ? { destination } : {}),
+            ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+            raw: Boolean(parsed.options.raw),
+            ...(explicitRefresh !== undefined
+              ? { refresh: explicitRefresh }
+              : {}),
+          },
+          { ndjson: true },
+        )) as unknown as Record<string, unknown> & { directory: string };
+        const payload = { ...result };
+        delete payload.destination;
+        const closing = cliHandle;
+        cliHandle = undefined;
+        await closing.close();
+        emit(payload, result.directory);
+        break;
+      }
+      case "swarm create": {
+        const created = (await client.swarms.governance(
+          "create",
+          {
             ...(typeof parsed.options.service === "string"
               ? { service: parsed.options.service }
               : {}),
             ...(typeof parsed.options.resume === "string"
               ? { resume: parsed.options.resume }
               : {}),
-            properties: {
-              name: String(parsed.options.name ?? ""),
-              description: String(parsed.options.description ?? ""),
-            },
+            name: String(parsed.options.name ?? ""),
+            description: String(parsed.options.description ?? ""),
             ...(typeof parsed.options.alias === "string"
               ? { alias: parsed.options.alias }
               : {}),
-          });
-        } else if (parsed.path === "swarm request") {
-          const result = await requestMembership(
-            context,
-            state.resolveSwarm(first!),
-            {
-              ...(typeof parsed.options.output === "string"
-                ? { output: parsed.options.output }
-                : {}),
-              ...(parsed.options.pivot ? { role: "pivot" as const } : {}),
-            },
+          },
+          { ndjson: true },
+        )) as {
+          configUrl: string;
+          alias: string | null;
+          savedCurrent: string | null;
+        };
+        io.err(
+          `Registered swarm ${created.alias ?? created.configUrl}. Saved current: ${created.savedCurrent ?? "(none)"}.`,
+        );
+        io.err(
+          "Pivot replication is not yet confirmed. Keep this member online until a Pivot is ready; daemon will replicate automatically. Manual retry: ipab swarm replicate. Inspect readiness with ipab swarm status.",
+        );
+        emit({ configUrl: created.configUrl }, created.configUrl);
+        break;
+      }
+      case "swarm request": {
+        const output =
+          typeof parsed.options.output === "string"
+            ? parsed.options.output
+            : undefined;
+        const result = (await client.swarms.governance(
+          "request",
+          {
+            swarm: first!,
+            ...(output !== undefined ? { output, cwd: process.cwd() } : {}),
+            ...(parsed.options.pivot ? { role: "pivot" } : {}),
+          },
+          { ndjson: true },
+        )) as Awaited<ReturnType<typeof requestMembership>>;
+        io.err(
+          `Owner fingerprint: ${result.ownerFingerprint}\nVerify this fingerprint through an independent trusted channel before manually sending the Request file to the Owner.`,
+        );
+        if (result.file === undefined)
+          io.out(JSON.stringify(result.request, null, 2));
+        else {
+          io.err(`Request saved to: ${result.file}`);
+          if (parsed.flags.json)
+            emit(
+              {
+                file: result.file,
+                member: result.request.member,
+                ownerFingerprint: result.ownerFingerprint,
+              },
+              "",
+            );
+        }
+        break;
+      }
+      case "swarm approve": {
+        const {
+          verifiedRequest,
+          verifiedRequestStream,
+          membershipRequestSummary,
+        } = await import("./swarm.js");
+        const selected = requireSwarm();
+        if (isLocalSwarm(selected))
+          throw new HostError(
+            `The built-in "${LOCAL_SWARM_ALIAS}" Swarm is a single-machine Swarm and does not support swarm approve.`,
           );
-          store = context.store;
-          io.err(
-            `Owner fingerprint: ${result.ownerFingerprint}\nVerify this fingerprint through an independent trusted channel before manually sending the Request file to the Owner.`,
+        if (first === "-" && !parsed.options.yes)
+          syntax(
+            "Reading a Request from stdin requires explicit --yes; no interactive confirmation is available.",
           );
-          if (result.file === undefined)
-            io.out(JSON.stringify(result.request, null, 2));
-          else {
-            io.err(`Request saved to: ${result.file}`);
-            if (parsed.flags.json)
-              emit(
-                {
-                  file: result.file,
-                  member: result.request.member,
-                  ownerFingerprint: result.ownerFingerprint,
-                },
-                "",
-              );
-          }
-          break;
-        } else if (parsed.path === "swarm approve") {
-          const selected = requireSwarm();
-          if (isLocalSwarm(selected))
-            throw new HostError(
-              `The built-in "${LOCAL_SWARM_ALIAS}" Swarm is a single-machine Swarm and does not support swarm approve.`,
-            );
-          if (first === "-" && !parsed.options.yes)
-            syntax(
-              "Reading a Request from stdin requires explicit --yes; no interactive confirmation is available.",
-            );
-          const request =
-            first === "-"
-              ? await verifiedRequestStream(
-                  (io.requestInput ?? processIO.requestInput!)(),
-                )
-              : await verifiedRequest(first!);
-          if (request.configUrl !== selected)
-            syntax(
-              `Request belongs to ${request.configUrl}, not the selected Swarm. Use ipab --swarm ${request.configUrl} swarm approve REQUEST_FILE --yes.`,
-            );
-          io.err(await membershipRequestSummary(request));
-          if (
-            !parsed.options.yes &&
-            (!io.tty ||
-              !(await io.confirm(
-                `Approve the verified ${parsed.options.pivot || request.role === "pivot" ? "pivot" : "ordinary"} Request from ${request.member} above? This grants ${parsed.options.pivot || request.role === "pivot" ? "current HEAD and " : ""}the member's profile write access; all reads are public.`,
-              )))
-          )
-            throw new HostError(
-              "Approval requires explicit --yes or interactive confirmation.",
-            );
-          cid = await approveMembership(context, request, {
+        const request =
+          first === "-"
+            ? await verifiedRequestStream(
+                (io.requestInput ?? processIO.requestInput!)(),
+              )
+            : await verifiedRequest(resolve(first!));
+        if (request.configUrl !== selected)
+          syntax(
+            `Request belongs to ${request.configUrl}, not the selected Swarm. Use ipab --swarm ${request.configUrl} swarm approve REQUEST_FILE --yes.`,
+          );
+        io.err(await membershipRequestSummary(request));
+        if (
+          !parsed.options.yes &&
+          (!io.tty ||
+            !(await io.confirm(
+              `Approve the verified ${parsed.options.pivot || request.role === "pivot" ? "pivot" : "ordinary"} Request from ${request.member} above? This grants ${parsed.options.pivot || request.role === "pivot" ? "current HEAD and " : ""}the member's profile write access; all reads are public.`,
+            )))
+        )
+          throw new HostError(
+            "Approval requires explicit --yes or interactive confirmation.",
+          );
+        const result = (await client.swarms.governance(
+          "approve",
+          {
+            request,
             again: Boolean(parsed.options.again),
             pivot: Boolean(parsed.options.pivot),
-          });
-        } else {
-          const content = await publicationSource(second!, store);
-          contentCid = content;
-          cid = await publish(context, content, {
-            ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+          },
+          { ndjson: true },
+        )) as { approved: string };
+        emit({ configUrl: result.approved }, result.approved);
+        break;
+      }
+      case "publish": {
+        const named = parseNameReference(first!);
+        const targetSwarm = named?.swarm
+          ? resolveSwarm(named.swarm)
+          : requireSwarm();
+        const source = await resolveLocalPathIfPresent(second!);
+        const result = (await client.swarms.fsSet(
+          {
+            swarm: targetSwarm,
+            kind: "publish",
             name: first!,
+            source,
             ...(typeof parsed.options.expect === "string"
               ? { expect: parsed.options.expect }
               : {}),
             snapshot: Boolean(parsed.options.snapshot),
-          });
-        }
-        store = context.store;
-        if (parsed.path === "swarm create") {
-          io.err(
-            `Registered swarm ${state.registeredSwarm(cid).alias ?? cid}. Saved current: ${state.config({ includeSecrets: false })["swarm.default"] ?? "(none)"}.`,
-          );
-          io.err(
-            "Pivot replication is not yet confirmed. Keep this member online until a Pivot is ready; daemon will replicate automatically. Manual retry: ipab swarm replicate. Inspect readiness with ipab swarm status.",
-          );
-        }
-        if (contentCid)
-          io.err(
-            `Locally protected payload: ${contentCid}. Use ipab unpin ${contentCid} to release this CID pin only; Name subscriptions and publication/history owners remain. --snapshot links payloads directly into retained publication history, so unpin cannot release that protection.`,
-          );
+          },
+          { ndjson: true },
+        )) as unknown as { cid: string; contentCid: string };
+        io.err(
+          `Locally protected payload: ${result.contentCid}. Use ipab unpin ${result.contentCid} to release this CID pin only; Name subscriptions and publication/history owners remain. --snapshot links payloads directly into retained publication history, so unpin cannot release that protection.`,
+        );
+        emit(result, result.cid);
+        break;
+      }
+      case "store usage": {
+        const result = await client.store.usage();
         emit(
-          parsed.path === "swarm create" || parsed.path === "swarm approve"
-            ? { configUrl: cid }
-            : { cid, ...(contentCid ? { contentCid } : {}) },
-          cid,
+          result,
+          `Cached blocks: ${storageBytes(result.cachedBytes)}\nPinned blocks (deduplicated): ${storageBytes(result.pinnedBytes)}`,
         );
         break;
       }
-      case "store usage":
       case "store gc": {
-        store = new IpfsStore(await storeConfiguration(value("store.gateway")));
-        if (parsed.path === "store usage") {
-          const result = await store.usage();
-          emit(
-            result,
-            `Cached blocks: ${storageBytes(result.cachedBytes)}\nPinned blocks (deduplicated): ${storageBytes(result.pinnedBytes)}`,
-          );
-        } else {
-          const result = await store.gc();
-          emit(
-            result,
-            `Removed ${result.removedBlocks} blocks; reclaimed ${storageBytes(result.reclaimedBytes)}.`,
-          );
-        }
+        const result = await client.store.gc({ ndjson: true });
+        emit(
+          result,
+          `Removed ${result.removedBlocks} blocks; reclaimed ${storageBytes(result.reclaimedBytes)}.`,
+        );
         break;
       }
       case "templates render":
@@ -3674,6 +3648,7 @@ async function performCli(
       case "bundle build":
       case "bundle inspect":
       case "bundle import": {
+        const { message } = await import("./errors.js");
         const controller = new AbortController();
         let cancelled = 0;
         const interrupt = () => {
@@ -3687,192 +3662,131 @@ async function performCli(
         process.once("SIGINT", interrupt);
         process.once("SIGTERM", terminate);
         try {
-          let pendingStore: Promise<IpfsStore> | undefined;
-          const getStore = () => {
-            pendingStore ??= storeConfiguration(value("store.gateway")).then(
-              (configuration) => {
-                store = new IpfsStore(configuration);
-                return store;
-              },
-            );
-            return pendingStore;
-          };
-          const request = {
-            signal: controller.signal,
-            diagnostic: (text: string) => {
-              io.err(text);
-            },
-            resolveCid: async (cid: CID, options: { signal?: AbortSignal }) => {
-              options.signal?.throwIfAborted();
-              const builtin = builtins.blocks.get(cid.toV1().toString());
-              if (builtin) return builtin.slice();
-              return (store ?? (await getStore())).block.get(
-                cid.toString(),
-                options,
-              );
-            },
-          };
-          const builtinSource = first ? state.pin(first) : undefined;
-          const source =
-            builtinSource?.builtin && builtinSource.metadata?.kind === "bundle"
-              ? builtinSource.cid
-              : first;
-          let selectedTemplate: string | undefined;
+          const requestOpts = { signal: controller.signal, ndjson: true };
+          const outputOpt =
+            typeof parsed.options.output === "string"
+              ? resolve(parsed.options.output)
+              : undefined;
+          const outputDirOpt = String(value("bundle.outputDir"));
+          let result: Record<string, unknown>;
           if (parsed.path === "templates render") {
-            const selector = first!;
-            selectedTemplate = selector;
-            if (parseNameReference(selector)) {
-              await getStore();
-              const context = swarmContext();
-              readContext = context;
-              selectedTemplate = (
-                await resolveReference(
-                  context,
-                  selector,
-                  selectedSwarm,
-                  (reference) => state!.resolve(reference),
-                  false,
-                  "local-first",
-                )
-              ).cid;
-              store = context.store;
-            } else {
-              let explicit = false;
-              try {
-                CID.parse(selector);
-                explicit = true;
-              } catch {
-                /* Not a CID. */
-              }
-              explicit ||= selector.toLowerCase().endsWith(".car");
-              if (!explicit) {
-                try {
-                  await lstat(selector);
-                  explicit = true;
-                } catch (cause) {
-                  if (
-                    !nodeError(cause, "ENOENT") &&
-                    !nodeError(cause, "ENOTDIR")
-                  )
-                    throw cause;
-                }
-              }
-              if (!explicit) {
-                templateName(selector);
-                if (!selectedSwarm)
-                  throw new HostError(
-                    "Template selectors require a selected Swarm. Use --swarm or swarm use, or supply an explicit Bundle directory, CAR, exact CID or IPAB URI.",
-                  );
-                await getStore();
-                const context = swarmContext();
-                readContext = context;
-                selectedTemplate = await resolveTemplateSelector(
-                  context,
-                  selector,
-                  selectedSwarm,
-                );
-                store = context.store;
-              }
-            }
-          }
-          if (parsed.path === "bundle build" || parsed.path === "build")
-            io.err(
-              parsed.path === "build"
-                ? "Assembling and validating Bundle (no compilation)..."
-                : "Validating and building bundle...",
+            const template = await resolveLocalPathIfPresent(first!);
+            const destination = resolve(parsed.positional[2] ?? second!);
+            const parameters = [
+              ...(parsed.parameters ?? []),
+              ...(typeof parsed.options.description === "string"
+                ? [`description=${parsed.options.description}`]
+                : []),
+            ];
+            result = await client.store.export(
+              {
+                mode: "render-template",
+                template,
+                name: second!,
+                destination,
+                parameters,
+                swarm: selectedSwarm,
+                refresh: explicitRefresh,
+              },
+              requestOpts,
             );
-          if (parsed.path === "bundle import")
-            io.err(
-              first!.toLowerCase().endsWith(".car")
-                ? "Validating and importing CAR into Store..."
-                : "Validating and importing Bundle into Store...",
-            );
-          const result =
-            parsed.path === "templates render"
-              ? await initApp(second!, parsed.positional[2], {
-                  ...request,
-                  ...(selectedTemplate ? { template: selectedTemplate } : {}),
-                  parameters: [
-                    ...(parsed.parameters ?? []),
-                    ...(typeof parsed.options.description === "string"
-                      ? [`description=${parsed.options.description}`]
-                      : []),
-                  ],
-                })
-              : parsed.path === "build"
-                ? await assembleBundle(first, {
-                    ...request,
-                    replace: Boolean(parsed.options.replace),
-                    ...(typeof parsed.options.output === "string"
-                      ? { output: parsed.options.output }
-                      : {}),
-                    outputDir: String(value("bundle.outputDir")),
-                  })
-                : parsed.path === "bundle build"
-                  ? await buildBundle(source!, {
-                      ...request,
-                      schemaOnly: Boolean(parsed.options["schema-only"]),
-                      replace: Boolean(parsed.options.replace),
-                      ...(typeof parsed.options.output === "string"
-                        ? { output: parsed.options.output }
-                        : {}),
-                      outputDir: String(value("bundle.outputDir")),
-                    })
-                  : parsed.path === "bundle import"
-                    ? await importBundle(first!, getStore, request)
-                    : await inspectBundle(source!, request);
-          const importing = "output" in result && !parsed.options["no-import"];
-          if (importing) {
-            io.err("Importing build result into Store (without pinning)...");
-            try {
-              await importBundle(result.output, getStore, request);
-            } catch (cause) {
-              throw new HostError(
-                `${message(cause)} CAR remains at ${JSON.stringify(result.output)}; retry with ipab bundle import ${JSON.stringify(result.output)}, or build with --no-import.`,
-                1,
-                "IMPORT_FAILED",
-                "authoring",
-              );
-            }
+          } else if (parsed.path === "build") {
+            const sourcePath = first ? resolve(first) : process.cwd();
+            result = (await client.store.import(
+              {
+                mode: "assemble",
+                path: sourcePath,
+                replace: Boolean(parsed.options.replace),
+                output: outputOpt,
+                outputDir: outputDirOpt,
+                autoImport: !parsed.options["no-import"],
+              },
+              requestOpts,
+            )) as Record<string, unknown>;
+          } else if (parsed.path === "bundle build") {
+            const sourcePath = await resolveLocalPathIfPresent(first!);
+            result = (await client.store.import(
+              {
+                mode: "build",
+                path: sourcePath,
+                schemaOnly: Boolean(parsed.options["schema-only"]),
+                replace: Boolean(parsed.options.replace),
+                output: outputOpt,
+                outputDir: outputDirOpt,
+                autoImport: !parsed.options["no-import"],
+              },
+              requestOpts,
+            )) as Record<string, unknown>;
+          } else if (parsed.path === "bundle import") {
+            const sourcePath = resolve(first!);
+            result = (await client.store.import(
+              { mode: "car", path: sourcePath },
+              requestOpts,
+            )) as Record<string, unknown>;
+          } else {
+            const sourceRef = await resolveLocalPathIfPresent(first!);
+            result = (await client.store.inspect(
+              {
+                ref: sourceRef,
+                swarm: selectedSwarm,
+              },
+              requestOpts,
+            )) as Record<string, unknown>;
           }
-          const closing = store;
-          store = undefined;
-          await closeStore(closing, undefined);
-          state.close();
-          state = undefined;
+
           controller.signal.throwIfAborted();
-          if ("output" in result)
-            emit(
-              { ...result, imported: importing },
-              `CID: ${result.cid}\nSchema CID: ${result.schemaCid}\nCAR: ${result.output}${result.validation !== undefined ? `\nEntry validation: ${result.validation?.status ?? "not-applicable"}` : ""}\nStore: ${importing ? "imported (not pinned)" : "not imported (--no-import)"}`,
-            );
-          else if (result.kind === "bundle-import")
-            emit(
-              result,
-              `Imported CID: ${result.cid}\nSchema CID: ${result.schemaCid}\nBlocks: ${result.blocks}\n${result.source.toLowerCase().endsWith(".car") ? "CAR" : "Source"}: ${result.source}\nEntry validation: ${result.validation?.status ?? "not-applicable"}`,
-            );
-          else if (result.kind === "project-init") {
+
+          if ("output" in result) {
+            const importing = Boolean(result.imported);
+            const validation = result.validation as
+              { status?: string } | null | undefined;
             emit(
               result,
-              `Created project: ${result.directory}${result.templateCid ? `\nTemplate CID: ${result.templateCid}` : ""}`,
+              `CID: ${String(result.cid)}\nSchema CID: ${String(result.schemaCid)}\nCAR: ${String(result.output)}${validation !== undefined ? `\nEntry validation: ${validation?.status ?? "not-applicable"}` : ""}\nStore: ${importing ? "imported (not pinned)" : "not imported (--no-import)"}`,
+            );
+          } else if (result.kind === "bundle-import") {
+            const source = String(result.source);
+            const validation = result.validation as
+              { status?: string } | null | undefined;
+            emit(
+              result,
+              `Imported CID: ${String(result.cid)}\nSchema CID: ${String(result.schemaCid)}\nBlocks: ${String(result.blocks)}\n${source.toLowerCase().endsWith(".car") ? "CAR" : "Source"}: ${source}\nEntry validation: ${validation?.status ?? "not-applicable"}`,
+            );
+          } else if (result.kind === "project-init") {
+            const directory = String(result.directory);
+            const files = Array.isArray(result.files)
+              ? (result.files as string[])
+              : [];
+            const templateCid =
+              typeof result.templateCid === "string"
+                ? result.templateCid
+                : undefined;
+            emit(
+              result,
+              `Created project: ${directory}${templateCid ? `\nTemplate CID: ${templateCid}` : ""}`,
             );
             if (
-              result.files.includes("package.json") &&
-              (result.files.includes("ipab.yaml") ||
-                result.files.includes("ipab.json"))
+              files.includes("package.json") &&
+              (files.includes("ipab.yaml") || files.includes("ipab.json"))
             )
               io.err(
-                `Next: install declared dependencies in ${JSON.stringify(result.directory)}; if your template does not declare @ipab/cli, add or link it as a development dependency. Run pnpm build to prepare and package the App. Root ipab build does not compile.`,
+                `Next: install declared dependencies in ${JSON.stringify(directory)}; if your template does not declare @ipab/cli, add or link it as a development dependency. Run pnpm build to prepare and package the App. Root ipab build does not compile.`,
               );
-            else if (result.files.includes(".bundle.yaml"))
-              io.err(
-                `Next: ipab bundle build ${JSON.stringify(result.directory)}`,
-              );
-          } else
+            else if (files.includes(".bundle.yaml"))
+              io.err(`Next: ipab bundle build ${JSON.stringify(directory)}`);
+          } else {
+            const manifest = result.manifest as
+              { title: string; entry: string; type: string } | undefined;
+            const type = result.type as { contentType: string };
+            const validation = result.validation as {
+              storage: string;
+              entry?: { status: string } | null;
+            };
             emit(
               result,
-              `Kind: ${result.kind}\n${result.manifest ? `Title: ${printable(result.manifest.title)}\nEntry: ${result.manifest.entry}\nType file: ${result.manifest.type}\n` : ""}Type CID: ${result.schemaCid}\nContent type: ${result.type.contentType}\nDefinition validation: passed\nStorage verification: ${result.validation.storage}\nEntry validation: ${result.validation.entry?.status ?? "not-applicable"}`,
+              `Kind: ${String(result.kind)}\n${manifest ? `Title: ${printable(manifest.title)}\nEntry: ${manifest.entry}\nType file: ${manifest.type}\n` : ""}Type CID: ${String(result.schemaCid)}\nContent type: ${type.contentType}\nDefinition validation: passed\nStorage verification: ${validation.storage}\nEntry validation: ${validation.entry?.status ?? "not-applicable"}`,
             );
+          }
         } catch (cause) {
           if (cancelled)
             throw new HostError(
@@ -3889,27 +3803,29 @@ async function performCli(
         break;
       }
       case "pin list": {
-        const listed = state.contentPins();
-        const archived = state.archivedPins();
-        const builtins = state.pins().map(pinDetails);
+        const listed = await client.store.listPins();
         emit(
-          { items: listed, builtins, archived },
+          {
+            items: listed.pins,
+            builtins: listed.builtins,
+            archived: listed.archived,
+          },
           table(
             ["REFERENCE", "CID", "STATUS", "SOURCE"],
             [
-              ...listed.map((pin) => [
+              ...listed.pins.map((pin) => [
                 pin.reference,
                 pin.cid ?? "(none)",
                 `${pin.status}/${pin.freshness}${pin.error ? `: ${pin.error}` : ""}`,
                 pin.swarm ? "following shared Name" : "fixed CID",
               ]),
-              ...builtins.map((pin) => [
-                pin.name,
-                pin.cid,
+              ...listed.builtins.map((pin) => [
+                String(pin.name),
+                String(pin.cid),
                 "read-only",
                 "built-in",
               ]),
-              ...archived.map((pin) => [
+              ...listed.archived.map((pin) => [
                 pin.cid,
                 pin.cid,
                 pin.status,
@@ -3922,47 +3838,27 @@ async function performCli(
         break;
       }
       case "unpin": {
-        const canonical = pinReference(state, first!, selectedSwarm);
-        const result = await unpin(state, canonical.reference);
+        const result = await client.store.removePin(first!, {
+          ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+        });
         emit(
           result,
-          `Unpinned ${canonical.reference}; released only its saved retention responsibility. No blocks deleted or GC requested.`,
+          `Unpinned ${result.reference}; released only its saved retention responsibility. No blocks deleted or GC requested.`,
         );
         break;
       }
       case "pin show": {
-        const builtin = first!.startsWith("builtin:")
-          ? state.pin(first!)
-          : undefined;
-        const canonical = builtin
-          ? undefined
-          : pinReference(state, first!, selectedSwarm);
-        const pin = canonical
-          ? state.contentPin(canonical.reference)
-          : undefined;
-        const archived = canonical
-          ? state
-              .archivedPins()
-              .filter((pin) => pin.cid === canonical.reference)
-          : [];
-        if (!pin && !builtin && !archived.length)
-          throw new HostError(
-            `Pin "${first}" does not exist. Run ipab pin list.`,
-          );
-        const result = builtin
-          ? pinDetails(builtin)
-          : {
-              pin: pin ?? null,
-              roots: pin ? state.hold(pin.owner)?.roots : [],
-              archived,
-            };
+        const result = await client.store.getPin(first!, {
+          details: true,
+          ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+        });
         emit(result, JSON.stringify(result, null, 2));
         break;
       }
       case "config get": {
-        const selected = (
-          first ? items.filter((item) => item.key === first) : items
-        ).map(visibleConfig);
+        const selected = first
+          ? items.filter((item) => item.key === first)
+          : items;
         emit(
           { items: selected },
           table(
@@ -3975,50 +3871,69 @@ async function performCli(
       }
       case "config set": {
         const key = configKey(first!);
-        const saved = parseValue(
-          key,
+        const rawInput =
           key === "pointers.apiKey"
             ? await (io.readSecret ?? processIO.readSecret!)()
-            : second,
-          true,
-        );
-        state.setConfig(key, saved);
-        const source = items.find((item) => item.key === key)!.source;
-        if (source === "env" || source === "flag")
-          io.err(`Warning: saved user value is masked by ${source}.`);
-        const display = visibleConfig({ key, value: saved, source: "user" });
+            : second!;
+        parseValue(key, rawInput, true);
+        const updated = await client.host.setConfig(key, rawInput, {
+          fromString: true,
+        });
+        const currentSource = items.find((item) => item.key === key)!.source;
+        const maskSource =
+          currentSource === "env" || currentSource === "flag"
+            ? currentSource
+            : updated.effectiveSource === "env" ||
+                updated.effectiveSource === "flag"
+              ? updated.effectiveSource
+              : undefined;
+        if (maskSource)
+          io.err(`Warning: saved user value is masked by ${maskSource}.`);
+        const display = {
+          key: updated.key,
+          value: updated.value,
+          source: updated.source,
+        };
         emit(
           display,
           `Saved ${key} = ${printable(String(display.value))} (user).`,
         );
         break;
       }
-      case "config reset":
-        state.resetConfig(configKey(first!));
+      case "config reset": {
+        await client.host.resetConfig(configKey(first!));
         emit({ reset: [first] }, `Reset user override: ${first}.`);
         break;
+      }
       case "history list": {
-        const page = listHistory(
-          state,
-          filter,
-          Number(parsed.options.limit ?? value("history.limit")),
-          typeof parsed.options.before === "string"
-            ? state.resolveRunId(parsed.options.before)
-            : undefined,
-        );
+        const page = await client.runs.list({
+          ...(typeof parsed.options.app === "string"
+            ? { app: parsed.options.app }
+            : {}),
+          ...(typeof parsed.options.status === "string"
+            ? { status: parsed.options.status as RunRecord["status"] }
+            : {}),
+          ...(typeof parsed.options.since === "string"
+            ? { since: parsed.options.since }
+            : {}),
+          ...(typeof parsed.options.until === "string"
+            ? { until: parsed.options.until }
+            : {}),
+          limit: Number(parsed.options.limit ?? value("history.limit")),
+          ...(typeof parsed.options.before === "string"
+            ? { before: parsed.options.before }
+            : {}),
+        });
+        const jsonPage = { items: page.items, nextBefore: page.nextBefore };
         if (parsed.flags.json) {
-          emit(page, "");
+          emit(jsonPage, "");
           break;
         }
-        const names = new Map<string, string>();
-        for (const pin of state.pins())
-          if (pin.status === "ready" && !names.has(pin.cid))
-            names.set(pin.cid, pin.name);
+        const pinNames = page.pinNames ?? {};
         const reference = (cid: string | null): string =>
           cid === null
             ? "none"
-            : cid + (names.has(cid) ? ` (${names.get(cid)!})` : "");
-        const shortId = state.shortRunId.bind(state);
+            : cid + (pinNames[cid] ? ` (${pinNames[cid]})` : "");
         const rows = page.items.length
           ? page.items
               .map((record) =>
@@ -4038,21 +3953,19 @@ async function performCli(
               .join("\n\n")
           : "No ended executions.";
         emit(
-          page,
+          jsonPage,
           rows +
             (page.nextBefore
-              ? `\nMore matches; use --before ${shortId(page.nextBefore)} with the same filters.`
+              ? `\nMore matches; use --before ${page.shortNextBefore ?? page.nextBefore} with the same filters.`
               : ""),
         );
         break;
       }
       case "history show": {
-        const record = state.run(state.resolveRunId(first!));
-        const logs = record.log
-          ? await logFiles(state.directory, record.id)
-          : undefined;
+        const record = await client.runs.show(first!);
+        const logs = record.logs;
         emit(
-          logs ? { ...record, logs } : record,
+          record,
           runDetails(record) +
             (logs
               ? `\nLog recording: ${record.log!}\nStdout log: ${printable(logs.stdout ?? "unavailable")}\nStderr log: ${printable(logs.stderr ?? "unavailable")}`
@@ -4061,24 +3974,46 @@ async function performCli(
         break;
       }
       case "history remove": {
-        const ids = parsed.positional.length
-          ? [...new Set(parsed.positional.map(state.resolveRunId.bind(state)))]
-          : selectedIds(state, filter);
-        for (const id of ids) state.run(id);
-        if (
-          ids.length &&
-          !parsed.options.yes &&
-          !(await io.confirm(
-            `Remove ${ids.length} ended records selected by ${JSON.stringify(
-              parsed.positional.length ? { ids } : parsed.options,
-            )}? Release only their retention; no GC or disk reclamation is guaranteed.`,
-          ))
-        )
-          throw new HostError("History removal cancelled.");
-        const result = await removeHistory(state, ids);
+        const removeParams = parsed.positional.length
+          ? { ids: parsed.positional }
+          : {
+              ...(typeof parsed.options.app === "string"
+                ? { app: parsed.options.app }
+                : {}),
+              ...(typeof parsed.options.status === "string"
+                ? { status: parsed.options.status as RunRecord["status"] }
+                : {}),
+              ...(typeof parsed.options.since === "string"
+                ? { since: parsed.options.since }
+                : {}),
+              ...(typeof parsed.options.until === "string"
+                ? { until: parsed.options.until }
+                : {}),
+            };
+        let idsToRemove: string[] | undefined;
+        if (!parsed.options.yes) {
+          const preview = await client.runs.remove({
+            ...removeParams,
+            dryRun: true,
+          });
+          const ids = preview.ids ?? [];
+          if (
+            ids.length &&
+            !(await io.confirm(
+              `Remove ${ids.length} ended records selected by ${JSON.stringify(
+                parsed.positional.length ? { ids } : parsed.options,
+              )}? Release only their retention; no GC or disk reclamation is guaranteed.`,
+            ))
+          )
+            throw new HostError("History removal cancelled.");
+          idsToRemove = ids;
+        }
+        const result = await client.runs.remove(
+          idsToRemove !== undefined ? { ids: idsToRemove } : removeParams,
+        );
         emit(
           result,
-          `Removed ${result.removed.length} records; garbage collection is not guaranteed.`,
+          `Removed ${(result.removed ?? []).length} records; garbage collection is not guaranteed.`,
         );
         break;
       }
@@ -4087,7 +4022,7 @@ async function performCli(
         const named =
           parsed.path === "open" ? parseNameReference(first!) : undefined;
         const registrySwarm = named?.swarm
-          ? state.resolveSwarm(named.swarm)
+          ? resolveSwarm(named.swarm)
           : selectedSwarm;
         if (parsed.path === "open" && !registrySwarm)
           throw new HostError(
@@ -4097,215 +4032,25 @@ async function performCli(
           throw new HostError(
             "Execution logging requires history.enabled=true.",
           );
-        await recoverInactive(state);
-        store = new IpfsStore(await storeConfiguration(value("store.gateway")));
-        const context = swarmContext();
-        readContext = context;
-        const localInput = await resolveLocalBundleInput(first!);
-        const target = localInput
-          ? undefined
-          : (
-              await resolveReference(
-                context,
-                first!,
-                selectedSwarm,
-                (reference) => state!.resolve(reference),
-                Boolean(parsed.options.raw),
-                "local-first",
-              )
-            ).cid;
-        store = context.store;
-        const resolveBundleReference = async (
-          reference: string,
-          signal: AbortSignal,
-          preferredSwarm?: string,
-        ) => {
-          signal.throwIfAborted();
-          const lookup: SwarmContext = {
-            ...swarmContext(),
-            store: new IpfsStore(
-              await storeConfiguration(value("store.gateway")),
-            ),
-          };
-          try {
-            const named = parseNameReference(reference);
-            const swarm = named?.swarm
-              ? state!.resolveSwarm(named.swarm)
-              : preferredSwarm
-                ? state!.resolveSwarm(preferredSwarm)
-                : selectedSwarm;
-            const resolve = (source: string | undefined) =>
-              resolveReference(
-                lookup,
-                reference,
-                source,
-                (input) => state!.resolve(input),
-                false,
-                "local-first",
-              );
-            let resolved;
-            try {
-              resolved = await resolve(named ? swarm : undefined);
-            } catch (cause) {
-              let failure: unknown = cause;
-              for (
-                let depth = 0;
-                depth < 8 && failure instanceof ContentBundleError;
-                depth++
-              )
-                failure = failure.cause;
-              if (
-                named ||
-                !swarm ||
-                !(failure instanceof ContentError) ||
-                failure.code !== "missing_block"
-              )
-                throw cause;
-              signal.throwIfAborted();
-              resolved = await resolve(swarm);
-            }
-            signal.throwIfAborted();
-            return { ...resolved, ...(swarm ? { swarm } : {}) };
-          } finally {
-            try {
-              await lookup.finishRead?.();
-            } finally {
-              await lookup.store.close();
-            }
-          }
-        };
-        let appCid: string;
-        let appArgv: string[];
-        if (parsed.path === "open") {
-          const session = localInput ? `open:${randomUUID()}` : null;
-          const owner = await Ownership.create(
-            state,
-            store,
-            `open:${randomUUID()}`,
-            session,
-          );
-          try {
-            const root = localInput
-              ? await snapshotLocalBundle(localInput, owner, session!, {
-                  diagnostic: (text) => {
-                    io.err(text);
-                  },
-                })
-              : target!;
-            const content = await validatedBundle(root, store, owner);
-            const schema = content.schemaKey;
-            let association: Association | undefined;
-            if (registrySwarm) {
-              const lookup: SwarmContext = {
-                ...swarmContext(),
-                store: new IpfsStore(
-                  await storeConfiguration(value("store.gateway")),
-                ),
-              };
-              try {
-                association = await swarmAssociation(
-                  lookup,
-                  registrySwarm,
-                  schema,
-                  "local-first",
-                );
-              } finally {
-                try {
-                  await lookup.finishRead?.();
-                } finally {
-                  await lookup.store.close();
-                }
-              }
-            }
-            if (!association)
-              throw new HostError(
-                `No App registered for Schema ${schema} in Swarm ${registrySwarm}. Use ipab register set ${schema} APP_CID --swarm ${registrySwarm} or ipab exec.`,
-              );
-            appCid = association.appCid;
-            if (association.argv.length !== 1 || association.argv[0] !== "%")
-              throw new HostError(
-                "Custom per-association argv is unsupported; adapt the App to accept only the content CID or use ipab exec APP_CID ARGS.",
-              );
-            appArgv = [root];
-            io.err("Starting App...");
-            // execute owns the App/input context before this validation owner's eventual release.
-            const result = await execute(
-              state,
-              store,
-              { origin: "open", appCid, argv: appArgv },
-              {
-                inputSchema: schema,
-                resolveBundleReference,
-                history: Boolean(value("history.enabled")),
-                retain: value("output.retention") === "history",
-                log: Boolean(parsed.options.log),
-                diagnostic: (text) => {
-                  io.err(text);
-                },
-              },
-            );
-            appExitCode = result.exitCode;
-            return appExitCode;
-          } finally {
-            await owner.release();
-          }
-        } else if (localInput) {
-          const session = `exec:${randomUUID()}`;
-          const owner = await Ownership.create(
-            state,
-            store,
-            `exec:${randomUUID()}`,
-            session,
-          );
-          try {
-            appCid = await snapshotLocalBundle(localInput, owner, session, {
-              diagnostic: (text) => {
-                io.err(text);
-              },
-            });
-            appArgv = parsed.positional.slice(1);
-            io.err("Starting App...");
-            appExitCode = (
-              await execute(
-                state,
-                store,
-                { origin: "exec", appCid, argv: appArgv },
-                {
-                  resolveBundleReference,
-                  history: Boolean(value("history.enabled")),
-                  retain: value("output.retention") === "history",
-                  log: Boolean(parsed.options.log),
-                  diagnostic: (text) => {
-                    io.err(text);
-                  },
-                },
-              )
-            ).exitCode;
-            return appExitCode;
-          } finally {
-            await owner.release();
-          }
-        } else {
-          appCid = target!;
-          appArgv = parsed.positional.slice(1);
-        }
-        appExitCode = (
-          await execute(
-            state,
-            store,
-            { origin: "exec", appCid, argv: appArgv },
-            {
-              resolveBundleReference,
-              history: Boolean(value("history.enabled")),
-              retain: value("output.retention") === "history",
-              log: Boolean(parsed.options.log),
-              diagnostic: (text) => {
-                io.err(text);
-              },
-            },
-          )
-        ).exitCode;
-        return appExitCode;
+        const resolvedFirst = await resolveLocalPathIfPresent(first!);
+        const prepared = await client.runs.prepare(
+          {
+            origin: parsed.path,
+            ...(parsed.path === "open"
+              ? { target: resolvedFirst }
+              : { appCid: resolvedFirst, argv: parsed.positional.slice(1) }),
+            swarm: selectedSwarm,
+            history: Boolean(value("history.enabled")),
+            retain: value("output.retention") === "history",
+            log: Boolean(parsed.options.log),
+            raw: Boolean(parsed.options.raw),
+            refresh: explicitRefresh,
+          },
+          { ndjson: true },
+        );
+        return await runPreparedApp(client, prepared, (text, prog) => {
+          io.err(text, prog);
+        });
       }
       default:
         syntax("Unknown command.");
@@ -4317,13 +4062,9 @@ async function performCli(
     return error instanceof HostError ? error.exitCode : 1;
   } finally {
     try {
-      try {
-        await readContext?.finishRead?.();
-      } finally {
-        await closeStore(store, appExitCode);
-      }
+      await cliHandle?.close();
     } finally {
-      state?.close();
+      await closeStore(daemonStore, undefined);
     }
   }
 }

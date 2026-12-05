@@ -23,13 +23,26 @@ import {
 import { SharedContent } from "./storage.js";
 import { ContentError } from "./errors.js";
 import { join } from "node:path";
-import { Retention } from "./retention.js";
+import {
+  Retention,
+  type RetentionPort,
+  type RetentionCoordinationEvent,
+  type RetentionOptions,
+  type RetentionSqlEvent,
+  type RetentionTelemetry,
+} from "./retention.js";
 import {
   validateConfiguration,
   type IpfsStoreOptions,
   type StoreConfiguration,
 } from "./configuration.js";
 export type { IpfsStoreOptions, StoreConfiguration } from "./configuration.js";
+export type {
+  RetentionCoordinationEvent,
+  RetentionOptions,
+  RetentionSqlEvent,
+  RetentionTelemetry,
+};
 export interface IpfsReadOptions {
   signal?: AbortSignal;
   hints?: readonly string[];
@@ -138,6 +151,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       source,
       this.limits.blockBytes,
     );
+    store.retentionStore = this.retentionStore ?? this;
     return store;
   }
   /** Independent reader budget/lifetime; closing it never closes the shared backing store. */
@@ -218,6 +232,25 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   ): Promise<void> {
     await this.backend.put(cid, bytes, { signal: this.signal(options) });
   }
+  private retentionPort(): RetentionPort {
+    return {
+      prepare: async (root, signal) => {
+        await prepareContent(this.backend, root, {
+          signal: signal ?? this.signal({}),
+          maxBlockBytes: this.limits.blockBytes,
+          maxDagBlocks: this.limits.blocks,
+          depth: this.limits.depth,
+          retentionBudget: { bytes: 0, limit: this.limits.bytes },
+          retainedBlocks: new Map(),
+        });
+      },
+      prepareDirect: async (root, signal) => {
+        await this.backend.readBlock(CID.parse(root).toString(), {
+          signal: signal ?? this.signal({}),
+        });
+      },
+    };
+  }
   private coordinator(): Retention {
     this.signal({}).throwIfAborted();
     if (!this.supportsRetention)
@@ -230,22 +263,14 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       const config = this.configuration;
       const directory =
         config.coordinationDir ?? join(config.dataDir, "retention");
-      this.retention = new Retention(directory, {
-        prepare: async (root, signal) => {
-          await prepareContent(this.backend, root, {
-            signal: signal ?? this.signal({}),
-            maxBlockBytes: this.limits.blockBytes,
-            maxDagBlocks: this.limits.blocks,
-            depth: this.limits.depth,
-            retentionBudget: { bytes: 0, limit: this.limits.bytes },
-            retainedBlocks: new Map(),
-          });
-        },
-        prepareDirect: async (root, signal) => {
-          await this.backend.readBlock(CID.parse(root).toString(), {
-            signal: signal ?? this.signal({}),
-          });
-        },
+      this.retention = new Retention(directory, this.retentionPort(), {
+        ...(config.singleProcessCoordination !== undefined
+          ? { singleProcessCoordination: config.singleProcessCoordination }
+          : {}),
+        ...(config.onCoordinationEvent
+          ? { onCoordinationEvent: config.onCoordinationEvent }
+          : {}),
+        ...(config.onSqlEvent ? { onSqlEvent: config.onSqlEvent } : {}),
       });
     }
     return this.retention;
@@ -281,14 +306,24 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().retain(owner, roots, this.signal(options));
+    return this.coordinator().retain(
+      owner,
+      roots,
+      this.signal(options),
+      this.retentionPort(),
+    );
   }
   async retainDirect(
     owner: string,
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().retainDirect(owner, roots, this.signal(options));
+    return this.coordinator().retainDirect(
+      owner,
+      roots,
+      this.signal(options),
+      this.retentionPort(),
+    );
   }
   async confirmRetained(
     owner: string,
@@ -321,7 +356,12 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[] | (() => readonly string[]),
     options: IpfsReadOptions = {},
   ): Promise<number> {
-    return this.coordinator().reconcile(owner, roots, this.signal(options));
+    return this.coordinator().reconcile(
+      owner,
+      roots,
+      this.signal(options),
+      this.retentionPort(),
+    );
   }
   async reconcileDirect(
     owner: string,
@@ -332,16 +372,25 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       owner,
       roots,
       this.signal(options),
+      this.retentionPort(),
     );
   }
   async pin(root: CID | string, options: IpfsReadOptions = {}): Promise<void> {
-    return this.coordinator().pin(root.toString(), this.signal(options));
+    return this.coordinator().pin(
+      root.toString(),
+      this.signal(options),
+      this.retentionPort(),
+    );
   }
   async pinDirect(
     root: CID | string,
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().pinDirect(root.toString(), this.signal(options));
+    return this.coordinator().pinDirect(
+      root.toString(),
+      this.signal(options),
+      this.retentionPort(),
+    );
   }
   async unpin(
     root: CID | string,
@@ -487,6 +536,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       root.toString(),
       owner,
       this.signal(options),
+      this.retentionPort(),
     );
   }
   async importBlocks(
@@ -507,6 +557,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       owner,
       signal,
       options.onRetained,
+      this.retentionPort(),
     );
   }
   async discardImport(

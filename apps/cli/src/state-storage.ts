@@ -266,7 +266,11 @@ function access(directory: string, initialize: boolean, sealed = false): void {
         join(directory, database),
         names.includes(`${database}-wal`),
       ));
-  if (!managed && entries.some((e) => e.name !== "kubo-bin")) unsafe();
+  if (
+    !managed &&
+    entries.some((e) => e.name !== "kubo-bin" && e.name !== "swarm-daemon")
+  )
+    unsafe();
 
   if (windows()) {
     if (

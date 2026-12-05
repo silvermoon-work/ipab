@@ -75,6 +75,83 @@ export interface DaemonSwarmStatus {
   sync: DaemonSyncState;
 }
 
+export type TelemetrySource = "cli" | "daemon-bg" | "pivot-rpc";
+
+export type TelemetryRequestStatus = "ok" | "error" | "cancelled";
+
+export type TelemetryDbName = "state" | "retention";
+
+export type TelemetryCoordinationPhase = "wait" | "hold" | "prepare" | "gc";
+
+export interface DaemonTelemetryThresholds {
+  slowSqlMs: number;
+  slowCoordMs: number;
+  slowOpMs: number;
+  traceSql: boolean;
+}
+
+export interface DaemonActiveTask {
+  requestId: string;
+  source: TelemetrySource;
+  operation: string;
+  swarm: string | null;
+  startedAt: string;
+  elapsedMs: number;
+  sqlCount: number;
+  sqlDurationMs: number;
+  prepareDurationMs: number;
+}
+
+export interface DaemonRequestSummary {
+  requestId: string;
+  source: TelemetrySource;
+  operation: string;
+  swarm: string | null;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  status: TelemetryRequestStatus;
+  sqlCount: number;
+  sqlDurationMs: number;
+  prepareDurationMs: number;
+  error: string | null;
+}
+
+export interface DaemonSlowEvent {
+  seq: number;
+  time: string;
+  kind: "sql" | "coordination" | "request";
+  requestId: string | null;
+  source: TelemetrySource | null;
+  operation: string;
+  swarm: string | null;
+  db: TelemetryDbName | null;
+  sqlOp: string | null;
+  phase: TelemetryCoordinationPhase | null;
+  fingerprint: string | null;
+  durationMs: number;
+  error: string | null;
+}
+
+export interface DaemonSqlStat {
+  db: TelemetryDbName;
+  op: string;
+  fingerprint: string;
+  count: number;
+  totalMs: number;
+  maxMs: number;
+  slowCount: number;
+  errorCount: number;
+}
+
+export interface DaemonObservabilitySnapshot {
+  activeTasks: DaemonActiveTask[];
+  recentRequests: DaemonRequestSummary[];
+  slowEvents: DaemonSlowEvent[];
+  sqlStats: DaemonSqlStat[];
+  thresholds: DaemonTelemetryThresholds;
+}
+
 export interface DaemonStatusSnapshot {
   v: 1;
   pid: number;
@@ -86,6 +163,7 @@ export interface DaemonStatusSnapshot {
   syncInterval: number;
   swarms: DaemonSwarmStatus[];
   logs: DaemonLogEntry[];
+  observability?: DaemonObservabilitySnapshot;
 }
 
 export function emptySyncState(): DaemonSyncState {
@@ -218,7 +296,10 @@ tr.clickable{cursor:pointer}
 tr.clickable:hover td{background:var(--surface-2)}
 .empty{color:var(--muted);font-size:13px;padding:4px 0}
 .log-bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
-.log-bar input{flex:1;min-width:180px}
+.log-bar input[type="search"]{flex:1;min-width:180px}
+.obs-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none}
+.obs-check input{margin:0;padding:0;width:auto}
+.sql-fp{max-width:420px;overflow-wrap:anywhere;word-break:break-word}
 .logs{max-height:360px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--bg);padding:8px}
 .log-line{display:grid;grid-template-columns:165px 1fr;gap:8px;padding:5px 6px;border-bottom:1px solid var(--border);font-family:var(--mono);font-size:12px}
 .log-line:last-child{border-bottom:none}
@@ -307,6 +388,8 @@ tr.clickable:hover td{background:var(--surface-2)}
   let selectedId = null;
   let logFilterText = "";
   let overviewLogSwarm = "";
+  let obsSourceFilter = "";
+  let obsSlowOnly = false;
 
   const liveBadge = document.getElementById("live-badge");
   const updatedAt = document.getElementById("updated-at");
@@ -334,10 +417,21 @@ tr.clickable:hover td{background:var(--surface-2)}
     overviewBtn.type = "button";
     const ovTop = el("div", "nav-item-top");
     const ovName = el("span", "nav-name");
-    ovName.append(el("span", "dot dot-ok"), document.createTextNode("Overview"));
+    const activeCount = data.observability ? data.observability.activeTasks.length : 0;
+    const slowCount = data.observability ? data.observability.slowEvents.length : 0;
+    ovName.append(
+      el("span", "dot " + (slowCount > 0 ? "dot-warn" : "dot-ok")),
+      document.createTextNode("Overview & Observability"),
+    );
     ovTop.append(
       ovName,
-      badge(totalPeers + " peer" + (totalPeers === 1 ? "" : "s"), "muted", true),
+      badge(
+        activeCount > 0
+          ? activeCount + " active"
+          : totalPeers + " peer" + (totalPeers === 1 ? "" : "s"),
+        activeCount > 0 ? "info" : "muted",
+        true,
+      ),
     );
     const ovSub = el("div", "nav-sub");
     ovSub.append(
@@ -507,12 +601,265 @@ tr.clickable:hover td{background:var(--surface-2)}
     return sec;
   };
 
+  const fmtMs = (ms) => {
+    if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+    if (ms >= 1000) return (ms / 1000).toFixed(2) + "s";
+    return ms.toFixed(ms < 10 ? 1 : 0) + "ms";
+  };
+
+  const sourceLabel = (src) => {
+    if (src === "cli") return "CLI";
+    if (src === "daemon-bg") return "Background";
+    if (src === "pivot-rpc") return "Pivot RPC";
+    return src || "—";
+  };
+
+  const sourceTone = (src) => {
+    if (src === "cli") return "info";
+    if (src === "pivot-rpc") return "ok";
+    return "muted";
+  };
+
+  const renderObservabilitySections = (obs) => {
+    const frag = document.createDocumentFragment();
+    const thresholds = obs.thresholds || { slowSqlMs: 50, slowCoordMs: 100, slowOpMs: 2000, traceSql: false };
+
+    // 1. Active Tasks
+    const activeSec = makeSection("Active Tasks", String(obs.activeTasks.length));
+    if (!obs.activeTasks.length) {
+      activeSec.append(el("div", "empty", "No active tasks in flight."));
+    } else {
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const h of ["Request ID", "Source", "Operation", "Swarm", "Elapsed", "SQL", "Prepare"])
+        hr.append(el("th", "", h));
+      thead.append(hr);
+      const tbody = el("tbody");
+      for (const task of obs.activeTasks) {
+        const tr = el("tr");
+        tr.append(el("td", "mono", task.requestId));
+        const srcTd = el("td");
+        srcTd.append(badge(sourceLabel(task.source), sourceTone(task.source), true));
+        tr.append(srcTd);
+        tr.append(el("td", "mono", task.operation));
+        tr.append(el("td", "mono", task.swarm || "—"));
+        tr.append(el("td", "mono", fmtMs(task.elapsedMs)));
+        tr.append(el("td", "mono", task.sqlCount + " (" + fmtMs(task.sqlDurationMs) + ")"));
+        tr.append(el("td", "mono", fmtMs(task.prepareDurationMs)));
+        tbody.append(tr);
+      }
+      tbl.append(thead, tbody);
+      activeSec.append(tbl);
+    }
+    frag.append(activeSec);
+
+    // 2. Recent Requests (with source & slow/error filters)
+    const reqSec = makeSection("Recent Requests", "");
+    const reqCountSpan = el("span", "mono");
+    reqSec.querySelector(".section-head").append(reqCountSpan);
+
+    const filterBar = el("div", "log-bar");
+    const srcSelect = el("select");
+    srcSelect.setAttribute("aria-label", "Filter requests by source");
+    for (const [val, label] of [
+      ["", "All sources"],
+      ["cli", "CLI"],
+      ["daemon-bg", "Background"],
+      ["pivot-rpc", "Pivot RPC"],
+    ]) {
+      const opt = el("option", "", label);
+      opt.value = val;
+      srcSelect.append(opt);
+    }
+    srcSelect.value = obsSourceFilter;
+
+    const slowLabel = el("label", "obs-check");
+    const slowCheck = el("input");
+    slowCheck.type = "checkbox";
+    slowCheck.checked = obsSlowOnly;
+    slowLabel.append(slowCheck, document.createTextNode("Slow / Errors only"));
+
+    filterBar.append(srcSelect, slowLabel);
+    reqSec.append(filterBar);
+
+    const reqBodyWrap = el("div");
+    reqSec.append(reqBodyWrap);
+
+    // 3. Slow Events (Slow SQL / Slow Coordination / Errors)
+    const slowSec = makeSection(
+      "Slow Events (SQL / Coordination / Errors)",
+      "SQL ≥ " + thresholds.slowSqlMs + "ms · Coord ≥ " + thresholds.slowCoordMs + "ms · Op ≥ " + thresholds.slowOpMs + "ms",
+    );
+    const slowBodyWrap = el("div");
+    slowSec.append(slowBodyWrap);
+
+    const populateFiltered = () => {
+      const filteredReqs = obs.recentRequests
+        .filter((r) => {
+          if (obsSourceFilter && r.source !== obsSourceFilter) return false;
+          if (obsSlowOnly && r.status === "ok" && r.durationMs < thresholds.slowOpMs) return false;
+          return true;
+        })
+        .slice()
+        .reverse();
+      reqCountSpan.textContent = filteredReqs.length + " / " + obs.recentRequests.length;
+      reqBodyWrap.replaceChildren();
+      if (!filteredReqs.length) {
+        reqBodyWrap.append(el("div", "empty", "No recent requests match the current filter."));
+      } else {
+        const tbl = el("table");
+        const thead = el("thead");
+        const hr = el("tr");
+        for (const h of ["Time", "Source", "Operation", "Request ID", "Duration", "SQL", "Prepare", "Status"])
+          hr.append(el("th", "", h));
+        thead.append(hr);
+        const tbody = el("tbody");
+        for (const r of filteredReqs) {
+          const tr = el("tr");
+          tr.append(el("td", "mono", fmtTime(r.finishedAt)));
+          const srcTd = el("td");
+          srcTd.append(badge(sourceLabel(r.source), sourceTone(r.source), true));
+          tr.append(srcTd);
+          const opTd = el("td", "mono");
+          opTd.append(document.createTextNode(r.operation));
+          if (r.error) {
+            const errLine = el("div", "", r.error);
+            errLine.style.color = "var(--err)";
+            opTd.append(errLine);
+          }
+          tr.append(opTd);
+          tr.append(el("td", "mono", r.requestId));
+          const isSlow = r.durationMs >= thresholds.slowOpMs;
+          const durTd = el("td", "mono");
+          durTd.append(
+            isSlow ? badge(fmtMs(r.durationMs), "warn", true) : document.createTextNode(fmtMs(r.durationMs)),
+          );
+          tr.append(durTd);
+          tr.append(el("td", "mono", r.sqlCount + " (" + fmtMs(r.sqlDurationMs) + ")"));
+          tr.append(el("td", "mono", fmtMs(r.prepareDurationMs)));
+          const stTd = el("td");
+          stTd.append(
+            badge(
+              r.status,
+              r.status === "ok" ? "ok" : r.status === "cancelled" ? "warn" : "err",
+              true,
+            ),
+          );
+          tr.append(stTd);
+          tbody.append(tr);
+        }
+        tbl.append(thead, tbody);
+        reqBodyWrap.append(tbl);
+      }
+
+      const filteredSlow = obs.slowEvents
+        .filter((ev) => {
+          if (obsSourceFilter && ev.source && ev.source !== obsSourceFilter) return false;
+          return true;
+        })
+        .slice()
+        .reverse();
+      slowBodyWrap.replaceChildren();
+      if (!filteredSlow.length) {
+        slowBodyWrap.append(el("div", "empty", "No slow SQL, slow coordination, or error events recorded."));
+      } else {
+        const tbl = el("table");
+        const thead = el("thead");
+        const hr = el("tr");
+        for (const h of ["Time", "Kind", "Operation", "Request ID", "Detail / SQL Fingerprint", "Duration", "Error"])
+          hr.append(el("th", "", h));
+        thead.append(hr);
+        const tbody = el("tbody");
+        for (const ev of filteredSlow) {
+          const tr = el("tr");
+          tr.append(el("td", "mono", fmtTime(ev.time)));
+          const kindTd = el("td");
+          kindTd.append(
+            badge(
+              ev.kind === "sql"
+                ? "SQL · " + (ev.db || "?")
+                : ev.kind === "coordination"
+                  ? "Coord · " + (ev.phase || "?")
+                  : "Request",
+              ev.error ? "err" : "warn",
+              true,
+            ),
+          );
+          tr.append(kindTd);
+          tr.append(el("td", "mono", ev.operation));
+          tr.append(el("td", "mono", ev.requestId || "—"));
+          tr.append(el("td", "mono sql-fp", ev.fingerprint || (ev.phase ? "phase=" + ev.phase : "—")));
+          tr.append(el("td", "mono", fmtMs(ev.durationMs)));
+          tr.append(el("td", "", ev.error || "—"));
+          tbody.append(tr);
+        }
+        tbl.append(thead, tbody);
+        slowBodyWrap.append(tbl);
+      }
+    };
+
+    srcSelect.addEventListener("change", () => {
+      obsSourceFilter = srcSelect.value;
+      populateFiltered();
+    });
+    slowCheck.addEventListener("change", () => {
+      obsSlowOnly = slowCheck.checked;
+      populateFiltered();
+    });
+    populateFiltered();
+
+    frag.append(reqSec);
+    frag.append(slowSec);
+
+    // 4. SQL Fingerprint Stats Top
+    const sqlSec = makeSection("SQL Fingerprint Stats (Top)", String(obs.sqlStats.length));
+    if (!obs.sqlStats.length) {
+      sqlSec.append(el("div", "empty", "No SQL statements recorded yet."));
+    } else {
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const h of ["DB", "Op", "SQL Fingerprint", "Count", "Total", "Max", "Slow", "Errors"])
+        hr.append(el("th", "", h));
+      thead.append(hr);
+      const tbody = el("tbody");
+      for (const stat of obs.sqlStats) {
+        const tr = el("tr");
+        const dbTd = el("td");
+        dbTd.append(badge(stat.db, stat.db === "state" ? "info" : "muted", true));
+        tr.append(dbTd);
+        tr.append(el("td", "mono", stat.op));
+        tr.append(el("td", "mono sql-fp", stat.fingerprint));
+        tr.append(el("td", "mono", String(stat.count)));
+        tr.append(el("td", "mono", fmtMs(stat.totalMs)));
+        tr.append(el("td", "mono", fmtMs(stat.maxMs)));
+        const slowTd = el("td", "mono");
+        slowTd.append(
+          stat.slowCount > 0 ? badge(String(stat.slowCount), "warn", true) : document.createTextNode("0"),
+        );
+        tr.append(slowTd);
+        const errTd = el("td", "mono");
+        errTd.append(
+          stat.errorCount > 0 ? badge(String(stat.errorCount), "err", true) : document.createTextNode("0"),
+        );
+        tr.append(errTd);
+        tbody.append(tr);
+      }
+      tbl.append(thead, tbody);
+      sqlSec.append(tbl);
+    }
+    frag.append(sqlSec);
+
+    return frag;
+  };
+
   const renderOverview = (data) => {
     const frag = document.createDocumentFragment();
     const head = el("div", "detail-head");
     const left = el("div");
     left.append(
-      el("h2", "detail-title", "Daemon Overview"),
+      el("h2", "detail-title", "Overview & Observability"),
       el("div", "detail-sub mono", data.stateDir),
     );
     head.append(left, badge("PID " + data.pid, "info"));
@@ -528,12 +875,22 @@ tr.clickable:hover td{background:var(--surface-2)}
       ["Kubo Peers", String(peers), false],
       ["Listen / Sync", data.listen + " · " + data.syncInterval + "s", false],
     ];
+    if (data.observability) {
+      stats.push(
+        ["Active Tasks", String(data.observability.activeTasks.length), true],
+        ["Slow / Error Events", String(data.observability.slowEvents.length), true],
+      );
+    }
     for (const [k, v, mono] of stats) {
       const box = el("div", "stat");
       box.append(el("div", "k", k), el("div", mono ? "v mono" : "v", v));
       grid.append(box);
     }
     frag.append(grid);
+
+    if (data.observability) {
+      frag.append(renderObservabilitySections(data.observability));
+    }
 
     const swSec = makeSection("Registered Swarms", String(data.swarms.length));
     if (!data.swarms.length) {

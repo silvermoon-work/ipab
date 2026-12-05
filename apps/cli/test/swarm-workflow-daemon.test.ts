@@ -955,8 +955,9 @@ describe(
       );
       expect(ports.connections).toHaveBeenCalledWith(
         owner.node,
-        controller.signal,
+        expect.any(AbortSignal),
       );
+      expect(ports.connections.mock.calls[0]?.[1]?.aborted).toBe(true);
       const secret = (await saved(owner)).secret as { swarmKey: string };
       expect(JSON.stringify(snapshot)).not.toContain(secret.swarmKey);
     });

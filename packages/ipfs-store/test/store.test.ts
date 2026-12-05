@@ -262,7 +262,7 @@ test(
 );
 
 test(
-  "GC serializes with another local participant's in-flight retain",
+  "GC protects in-flight retain safely and succeeds once acquisition completes",
   { tags: ["release-e2e"] },
   async (t) => {
     const directory = resolve(".cache", `gc-lock-${randomUUID()}`);
@@ -295,10 +295,15 @@ test(
     });
     const retaining = writer.retain("concurrent-owner", [cid.toString()]);
     await fetching;
-    const collecting = collector.gc();
+    // While cid is still being fetched (not yet on disk), durable owner+intent
+    // prevents GC from collecting blindly.
+    await assert.rejects(collector.gc(), { code: "retention_unfinished" });
     finish(block);
     await retaining;
-    assert.deepEqual(await collecting, { removedBlocks: 0, reclaimedBytes: 0 });
+    assert.deepEqual(await collector.gc(), {
+      removedBlocks: 0,
+      reclaimedBytes: 0,
+    });
     await collector.prepare(cid);
   },
 );
@@ -1033,38 +1038,24 @@ test(
     const storeA = new IpfsStore({ dataDir: directory });
     const storeB = new IpfsStore({ dataDir: directory });
     const storeC = new IpfsStore({ dataDir: directory });
-    let holdPrepare = () => {};
-    let enteredPrepare = () => {};
-    const prepareEntered = new Promise<void>((done) => {
-      enteredPrepare = done;
+    let holdLock = () => {};
+    let enteredLock = () => {};
+    const lockEntered = new Promise<void>((done) => {
+      enteredLock = done;
     });
-    const prepareGate = new Promise<void>((done) => {
-      holdPrepare = done;
+    const lockGate = new Promise<void>((done) => {
+      holdLock = done;
     });
     let activeLocks = 0;
     let maxConcurrentLocks = 0;
     const coordA = new Retention(coordinationDir, {
-      prepare: async () => {
-        activeLocks++;
-        maxConcurrentLocks = Math.max(maxConcurrentLocks, activeLocks);
-        enteredPrepare();
-        try {
-          await prepareGate;
-        } finally {
-          activeLocks--;
-        }
-      },
+      prepare: () => Promise.resolve(),
     });
     const coordB = new Retention(coordinationDir, {
-      prepare: () => {
-        activeLocks++;
-        maxConcurrentLocks = Math.max(maxConcurrentLocks, activeLocks);
-        activeLocks--;
-        return Promise.resolve();
-      },
+      prepare: () => Promise.resolve(),
     });
     t.onTestFinished(async () => {
-      holdPrepare();
+      holdLock();
       await Promise.allSettled([
         coordA.close(),
         coordB.close(),
@@ -1085,8 +1076,17 @@ test(
     );
     const [c1, c2, c3, c4] = blocks as [string, string, string, string];
 
-    const firstRetain = coordA.retain("swarm-1", [c1]);
-    await prepareEntered;
+    const firstMaintain = coordA.maintain(async () => {
+      activeLocks++;
+      maxConcurrentLocks = Math.max(maxConcurrentLocks, activeLocks);
+      enteredLock();
+      try {
+        await lockGate;
+      } finally {
+        activeLocks--;
+      }
+    });
+    await lockEntered;
 
     // Cross-process / sync contract: synchronous register fails immediately while mutex.sqlite is held.
     assert.throws(() => {
@@ -1102,18 +1102,29 @@ test(
       .then(() => {
         queuedOrder.push("registerDirect");
       });
-    const fourthRetain = coordB.retain("swarm-3", [c4]).then(() => {
-      queuedOrder.push("retain");
-    });
+    const fourthMaintain = coordB
+      .maintain(() => {
+        activeLocks++;
+        maxConcurrentLocks = Math.max(maxConcurrentLocks, activeLocks);
+        activeLocks--;
+        queuedOrder.push("maintain");
+        return Promise.resolve();
+      })
+      .then(() => coordB.retain("swarm-3", [c4]));
 
     await new Promise((done) => setTimeout(done, 25));
     assert.deepEqual(queuedOrder, []);
 
-    holdPrepare();
-    await Promise.all([firstRetain, secondRegister, thirdDirect, fourthRetain]);
+    holdLock();
+    await Promise.all([
+      firstMaintain,
+      secondRegister,
+      thirdDirect,
+      fourthMaintain,
+    ]);
     assert.equal(maxConcurrentLocks, 1);
-    assert.deepEqual(queuedOrder, ["register", "registerDirect", "retain"]);
-    assert.deepEqual(coordA.pins(), [c1, c4].sort());
+    assert.deepEqual(queuedOrder, ["register", "registerDirect", "maintain"]);
+    assert.deepEqual(coordA.pins(), [c4]);
 
     // Multi-store concurrent daemon pattern using IpfsStore public async methods.
     const activeSignal = new AbortController().signal;
@@ -1151,10 +1162,7 @@ test(
       releaseHolder = done;
     });
     const coordA = new Retention(directory, {
-      prepare: async () => {
-        holderEntered();
-        await gate;
-      },
+      prepare: () => Promise.resolve(),
     });
     const coordB = new Retention(directory, {
       prepare: () => Promise.resolve(),
@@ -1169,10 +1177,6 @@ test(
       await rm(directory, { recursive: true, force: true });
     });
 
-    const c1 = CID.createV1(
-      0x55,
-      await sha256.digest(Buffer.from("hold")),
-    ).toString();
     const c2 = CID.createV1(
       0x55,
       await sha256.digest(Buffer.from("aborted")),
@@ -1182,7 +1186,10 @@ test(
       await sha256.digest(Buffer.from("after")),
     ).toString();
 
-    const holder = coordA.retain("holder", [c1]);
+    const holder = coordA.maintain(async () => {
+      holderEntered();
+      await gate;
+    });
     await entered;
 
     const controller = new AbortController();

@@ -1,12 +1,16 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { open, unlink } from "node:fs/promises";
-import { createServer } from "node:http";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { lstat, mkdir, open, unlink } from "node:fs/promises";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { nodeError } from "./authoring.js";
-import { HostError, object } from "./errors.js";
+import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
 import { renderDaemonUiHtml, type DaemonStatusSnapshot } from "./daemon-ui.js";
 import {
@@ -15,6 +19,27 @@ import {
   withPrivateLock,
   writePrivate,
 } from "./swarm-files.js";
+
+function nodeError(cause: unknown, code: string): boolean {
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "code" in cause &&
+    (cause as { code?: unknown }).code === code
+  );
+}
+
+async function ensureStateDirectory(stateDir: string): Promise<string> {
+  const resolvedDir = resolve(stateDir);
+  try {
+    await lstat(resolvedDir);
+  } catch (cause) {
+    if (!nodeError(cause, "ENOENT")) throw cause;
+    await mkdir(resolvedDir, { recursive: true, mode: 0o700 });
+    await secureNew(resolvedDir, true);
+  }
+  return resolvedDir;
+}
 
 interface Endpoint {
   pid: number;
@@ -29,10 +54,43 @@ export interface DaemonEndpointInfo {
   stateDir: string;
 }
 
+export interface DaemonClientEndpointInfo extends DaemonEndpointInfo {
+  token: string;
+}
+
+export type DaemonApiHandler = (
+  request: IncomingMessage,
+  response: ServerResponse,
+) => Promise<boolean> | boolean;
+
 export interface ServeDaemonOptions {
   port?: number;
   status?: () => DaemonStatusSnapshot;
   onListen?: (info: { port: number; url: string }) => void;
+  apiHandler?: DaemonApiHandler;
+  onShutdown?: () => void;
+  hasActiveWork?: () => boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+function bearerMatches(
+  header: string | undefined,
+  expectedToken: string,
+): boolean {
+  if (!header) return false;
+  const expected = `Bearer ${expectedToken}`;
+  const a = Buffer.from(header, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function parseIdleTimeoutMs(env: NodeJS.ProcessEnv): number | null {
+  const raw = env.IPAB_DAEMON_IDLE_TIMEOUT_MS?.trim();
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
+  return parsed;
 }
 
 function allowedLoopbackHost(host: string | undefined, port: number): boolean {
@@ -55,9 +113,9 @@ function allowedLoopbackOrigin(
   );
 }
 
-export async function daemonEndpoint(
+export async function daemonClientEndpoint(
   stateDir: string,
-): Promise<DaemonEndpointInfo | null> {
+): Promise<DaemonClientEndpointInfo | null> {
   let raw: unknown;
   try {
     raw = await readPrivate<unknown>(
@@ -85,36 +143,83 @@ export async function daemonEndpoint(
   const resolvedDir = resolve(stateDir);
   const pid = Number(endpoint.pid);
   const port = Number(endpoint.port);
+  const token = endpoint.token;
+  let response: { status: number; body: string };
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/health`, {
-      headers: { authorization: `Bearer ${endpoint.token}` },
-      signal: AbortSignal.timeout(750),
-      redirect: "error",
-    });
-    if (!response.ok) return null;
-    if (
-      (await response.text()) !==
-      JSON.stringify({
-        pid,
-        stateDir: resolvedDir,
-      })
-    )
-      return null;
-    return {
-      pid,
-      port,
-      url: `http://127.0.0.1:${port}/`,
-      stateDir: resolvedDir,
-    };
-  } catch (cause) {
-    if (
-      cause instanceof TypeError ||
-      (cause instanceof Error &&
-        ["TimeoutError", "AbortError"].includes(cause.name))
-    )
-      return null;
-    throw cause;
+    response = await new Promise<{ status: number; body: string }>(
+      (accept, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/health",
+            method: "GET",
+            headers: {
+              host: `127.0.0.1:${port}`,
+              authorization: `Bearer ${token}`,
+            },
+            timeout: 750,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () => {
+              accept({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString("utf8"),
+              });
+            });
+            res.on("error", reject);
+          },
+        );
+        req.on("timeout", () => {
+          req.destroy(new Error("Health check timed out."));
+        });
+        req.on("error", reject);
+        req.end();
+      },
+    );
+  } catch {
+    return null;
   }
+  if (response.status < 200 || response.status >= 300) return null;
+  let health: unknown;
+  try {
+    health = JSON.parse(response.body);
+  } catch {
+    return null;
+  }
+  if (typeof health !== "object" || health === null || Array.isArray(health))
+    return null;
+  const record = health as Record<string, unknown>;
+  if (record.pid !== pid || record.stateDir !== resolvedDir) return null;
+  if (record.api !== "v1")
+    throw new HostError(
+      `An older IPAB daemon (pid ${pid}) is running for this state directory without the v1 loopback API. Stop or restart the daemon and retry.`,
+      1,
+      "DAEMON_VERSION_MISMATCH",
+      "daemon",
+    );
+  return {
+    pid,
+    port,
+    url: `http://127.0.0.1:${port}/`,
+    stateDir: resolvedDir,
+    token,
+  };
+}
+
+export async function daemonEndpoint(
+  stateDir: string,
+): Promise<DaemonEndpointInfo | null> {
+  const client = await daemonClientEndpoint(stateDir);
+  if (!client) return null;
+  return {
+    pid: client.pid,
+    port: client.port,
+    url: client.url,
+    stateDir: client.stateDir,
+  };
 }
 
 export async function daemonResponsive(stateDir: string): Promise<boolean> {
@@ -151,9 +256,9 @@ export async function serveDaemon(
     requestedPort > 65535
   )
     throw new HostError("Daemon UI port must be an integer from 0 to 65535.");
-  const directory = await privateDirectory(stateDir, "swarm-daemon");
+  const resolvedDir = await ensureStateDirectory(stateDir);
+  const directory = await privateDirectory(resolvedDir, "swarm-daemon");
   const token = randomBytes(32).toString("hex");
-  const resolvedDir = resolve(stateDir);
   const startedAt = new Date().toISOString();
   let boundPort = 0;
 
@@ -170,13 +275,74 @@ export async function serveDaemon(
     logs: [],
   });
 
+  const idleTimeoutMs = parseIdleTimeoutMs(options.env ?? process.env);
+  let activeRequests = 0;
+  let idleTimer: NodeJS.Timeout | undefined;
+  let shuttingDown = false;
+
+  const clearIdleTimer = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+  const scheduleIdleShutdown = () => {
+    clearIdleTimer();
+    if (idleTimeoutMs === null || shuttingDown) return;
+    if (activeRequests > 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      if (shuttingDown) return;
+      if (activeRequests > 0 || options.hasActiveWork?.()) {
+        scheduleIdleShutdown();
+        return;
+      }
+      shuttingDown = true;
+      options.onShutdown?.();
+    }, idleTimeoutMs);
+    idleTimer.unref();
+  };
+
+  const applyShortTimeout = (
+    request: IncomingMessage,
+    response: ServerResponse,
+  ) => {
+    const onTimeout = () => {
+      if (!response.headersSent) {
+        response
+          .writeHead(408, {
+            "content-type": "text/plain; charset=utf-8",
+            "cache-control": "no-store",
+          })
+          .end("Request Timeout");
+      } else if (!response.writableEnded) {
+        response.destroy();
+      }
+    };
+    request.setTimeout(5000, onTimeout);
+    response.setTimeout(5000, onTimeout);
+  };
+
   const server = createServer((request, response) => {
-    const pathname = (request.url ?? "").split("?", 1)[0];
+    activeRequests++;
+    clearIdleTimer();
+    let requestSettled = false;
+    const onRequestDone = () => {
+      if (requestSettled) return;
+      requestSettled = true;
+      activeRequests = Math.max(0, activeRequests - 1);
+      scheduleIdleShutdown();
+    };
+    response.once("finish", onRequestDone);
+    response.once("close", onRequestDone);
+
+    const pathname = (request.url ?? "").split("?", 1)[0] ?? "";
     if (pathname === "/health") {
+      applyShortTimeout(request, response);
       if (
         request.method !== "GET" ||
         request.url !== "/health" ||
-        request.headers.authorization !== `Bearer ${token}`
+        !bearerMatches(request.headers.authorization, token)
       ) {
         response.writeHead(403).end();
         return;
@@ -187,12 +353,14 @@ export async function serveDaemon(
         JSON.stringify({
           pid: process.pid,
           stateDir: resolvedDir,
+          api: "v1",
         }),
       );
       return;
     }
 
     if (pathname === "/" || pathname === "/api/status") {
+      applyShortTimeout(request, response);
       if (
         !allowedLoopbackHost(request.headers.host, boundPort) ||
         !allowedLoopbackOrigin(request.headers.origin, boundPort)
@@ -240,14 +408,134 @@ export async function serveDaemon(
       return;
     }
 
+    if (pathname.startsWith("/v1/")) {
+      if (
+        !allowedLoopbackHost(request.headers.host, boundPort) ||
+        !allowedLoopbackOrigin(request.headers.origin, boundPort) ||
+        !bearerMatches(request.headers.authorization, token)
+      ) {
+        response
+          .writeHead(403, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          })
+          .end(
+            JSON.stringify({
+              code: "FORBIDDEN",
+              message: "Forbidden: invalid authorization, Host, or Origin.",
+              exitCode: 1,
+              phase: "daemon",
+            }),
+          );
+        return;
+      }
+
+      if (pathname === "/v1/daemon/shutdown") {
+        if (request.method !== "POST") {
+          response
+            .writeHead(405, {
+              allow: "POST",
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            })
+            .end(
+              JSON.stringify({
+                code: "METHOD_NOT_ALLOWED",
+                message: "Method Not Allowed: expected POST.",
+                exitCode: 1,
+                phase: "daemon",
+              }),
+            );
+          return;
+        }
+        shuttingDown = true;
+        clearIdleTimer();
+        response.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        response.end(JSON.stringify({ ok: true }), () => {
+          options.onShutdown?.();
+        });
+        return;
+      }
+
+      if (!options.apiHandler) {
+        response
+          .writeHead(404, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          })
+          .end(
+            JSON.stringify({
+              code: "NOT_FOUND",
+              message: "Daemon API handler is not mounted.",
+              exitCode: 1,
+              phase: "daemon",
+            }),
+          );
+        return;
+      }
+
+      void Promise.resolve()
+        .then(() => options.apiHandler!(request, response))
+        .then((handled) => {
+          if (!handled && !response.headersSent) {
+            response
+              .writeHead(404, {
+                "content-type": "application/json; charset=utf-8",
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+              })
+              .end(
+                JSON.stringify({
+                  code: "NOT_FOUND",
+                  message: `Unknown daemon API endpoint: ${request.method ?? "GET"} ${pathname}`,
+                  exitCode: 1,
+                  phase: "daemon",
+                }),
+              );
+          }
+        })
+        .catch((cause: unknown) => {
+          const text = (cause instanceof Error ? cause.message : String(cause))
+            .split(token)
+            .join("[redacted]");
+          if (!response.headersSent) {
+            response
+              .writeHead(500, {
+                "content-type": "application/json; charset=utf-8",
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+              })
+              .end(
+                JSON.stringify({
+                  code: "DAEMON_ERROR",
+                  message: text,
+                  exitCode: 1,
+                  phase: "daemon",
+                }),
+              );
+          } else if (!response.writableEnded) {
+            response.end();
+          }
+        });
+      return;
+    }
+
     response.writeHead(403).end();
   });
-  server.requestTimeout = 5000;
+  server.requestTimeout = 0;
   server.headersTimeout = 5000;
   server.keepAliveTimeout = 5000;
-  server.maxConnections = 32;
+  server.maxConnections = 128;
   const close = () =>
     new Promise<void>((accept, reject) => {
+      clearIdleTimer();
       server.close((error) => {
         if (error) reject(error);
         else accept();
@@ -284,6 +572,7 @@ export async function serveDaemon(
       token,
     };
     await writePrivate(directory, "endpoint.json", endpoint);
+    scheduleIdleShutdown();
     options.onListen?.({
       port: boundPort,
       url: `http://127.0.0.1:${boundPort}/`,
@@ -293,8 +582,12 @@ export async function serveDaemon(
     throw cause;
   }
   return async () => {
+    shuttingDown = true;
+    clearIdleTimer();
     try {
-      await unlink(join(directory, "endpoint.json"));
+      await unlink(join(directory, "endpoint.json")).catch((cause: unknown) => {
+        if (!nodeError(cause, "ENOENT")) throw cause;
+      });
     } finally {
       await close();
     }
@@ -307,7 +600,8 @@ export async function ensureDaemon(
   diagnostic?: (text: string) => void,
 ): Promise<void> {
   if (await daemonResponsive(stateDir)) return;
-  const directory = await privateDirectory(stateDir, "swarm-daemon");
+  const resolvedStateDir = await ensureStateDirectory(stateDir);
+  const directory = await privateDirectory(resolvedStateDir, "swarm-daemon");
   const launch = await privateDirectory(directory, "launch");
   await withPrivateLock(launch, async () => {
     if (await daemonResponsive(stateDir)) return;

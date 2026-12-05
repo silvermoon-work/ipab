@@ -13,8 +13,16 @@ import {
   signEd25519,
   verifyEd25519,
 } from "@ipab/bundle/pointer/crypto";
-import { HostError, object } from "./errors.js";
-import { nodeError } from "./authoring.js";
+import { HostError, object } from "./host-error.js";
+
+function nodeError(cause: unknown, code: string): boolean {
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "code" in cause &&
+    (cause as { code?: unknown }).code === code
+  );
+}
 
 export interface Identity {
   publicKey: string;

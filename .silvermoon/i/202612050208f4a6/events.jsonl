@@ -8,3 +8,4 @@
 {"at":"2026-12-05T02:11:03.285Z","mode":"delegated","object":"deployment","type":"setCheckpointAcceptance"}
 {"at":"2026-12-05T05:42:24.157Z","object":"requirements","revision":"aeef741528dd1d1fc94b176b5175736f31dd362e","type":"submit","upstream":null}
 {"at":"2026-12-05T05:43:58.369Z","authority":"delegate","object":"requirements","revision":"aeef741528dd1d1fc94b176b5175736f31dd362e","type":"accept","upstream":null}
+{"at":"2026-12-05T05:50:18.010Z","object":"research-scope","revision":"8a83ddbd1fe03fe456cf52bc4aa31793ceb01599","type":"submit","upstream":"aeef741528dd1d1fc94b176b5175736f31dd362e"}

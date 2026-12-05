@@ -1792,17 +1792,39 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     skillSpy.mockRestore();
 
     // 5. runPreparedApp duplicate IPC id violation & IPC error reply
-    const dupIdApp = await makeAppBundle(
-      store!,
-      `process.send({ version: 1, id: 1, operation: "unknownOp", args: {} });
-       process.send({ version: 1, id: 1, operation: "unknownOp", args: {} });
-       setInterval(() => {}, 1000);`,
-    );
-    const prepDup = await client.runs.prepare({
-      origin: "exec",
-      appCid: dupIdApp,
-    });
-    expect(await runPreparedApp(client, prepDup, () => {})).toBe(1);
+    const origIpc = client.runs.ipc.bind(client.runs);
+    const ipcSpy = vi
+      .spyOn(client.runs, "ipc")
+      .mockImplementation((runId, op, args, options) => {
+        if (op === "hold") {
+          return new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              "abort",
+              () => {
+                reject(new Error("aborted"));
+              },
+              { once: true },
+            );
+          });
+        }
+        return origIpc(runId, op, args, options);
+      });
+    try {
+      const dupIdApp = await makeAppBundle(
+        store!,
+        `process.send({ version: 1, id: 99, operation: "unknownOp", args: {} });
+         process.send({ version: 1, id: 1, operation: "hold", args: {} });
+         process.send({ version: 1, id: 1, operation: "hold", args: {} });
+         setInterval(() => {}, 1000);`,
+      );
+      const prepDup = await client.runs.prepare({
+        origin: "exec",
+        appCid: dupIdApp,
+      });
+      expect(await runPreparedApp(client, prepDup, () => {})).toBe(1);
+    } finally {
+      ipcSpy.mockRestore();
+    }
   });
 
   it("covers remaining daemon routing, builtin pins, assemble/build defaults, IPC aborts, and runPreparedApp failures", async () => {

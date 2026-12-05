@@ -41,6 +41,33 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
+### rc.13 已发布
+
+CLI `0.1.0-rc.13` 已发布至 `rc`。配套版本为 Store `0.1.0-rc.7`、Bundle／Builder
+`0.1.0-rc.11`，Web App 复用 `0.1.0-rc.7`，最低 Node 仍为 22.20.0。
+准确发布提交为 `1f7adf8e19f7900f52ca16868a1fee0f340810c0`：
+[Store 发布](https://github.com/silvermoon-work/ipab/actions/runs/47481720436)、
+[Bundle 发布](https://github.com/silvermoon-work/ipab/actions/runs/47481934361)、
+[Builder 发布](https://github.com/silvermoon-work/ipab/actions/runs/47482157896)、
+[CLI 发布](https://github.com/silvermoon-work/ipab/actions/runs/47482472754)。
+
+- CLI 演进为 5 大顶级业务领域回环 HTTP
+  API（`/v1/{store,swarms,runs,host,daemon}`）
+  的薄包装层，除 `--help`/`--version`/`doctor`/前台 `daemon`
+  及无状态本地构建／CAR 检验外统一按需拉起本机 Daemon，Daemon 不维护隐式当前 Swarm。
+- Store `Retention` 拆分为短临界区元数据落盘与锁外并发
+  `prepare`，消除慢速同步期间
+  阻塞前台 `open`；`withLocalSource` 共享父级协调器并支持单进程快速路径。
+- Daemon 统一采集请求／协调／SQL 三层耗时与慢事件（脱敏轮转 `telemetry.log`），
+  并在自带只读回环 WebUI 新增「Overview & Observability」面板。
+
+该提交已通过
+[三环境完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/47480016726)
+及
+[main-push CI](https://github.com/silvermoon-work/ipab/actions/runs/47481132843)，
+四包按依赖顺序完成 Trusted Publishing。仅更新 `rc`，未修改 `latest`；
+registry 镜像可能需要时间同步新版本。
+
 ### rc.12 已发布
 
 CLI `0.1.0-rc.12` 已发布至 `rc`。配套版本为 Web App `0.1.0-rc.7`、Store

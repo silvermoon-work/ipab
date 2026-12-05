@@ -1,0 +1,8 @@
+{"at":"2026-12-05T02:08:26.383Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612050208f4a6","language":"zh-CN","type":"created"}
+{"at":"2026-12-05T02:11:03.283Z","mode":"delegated","object":"requirements","type":"setCheckpointAcceptance"}
+{"at":"2026-12-05T02:11:03.285Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-05T02:11:03.285Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-05T02:11:03.285Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-05T02:11:03.285Z","mode":"delegated","object":"test-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-05T02:11:03.285Z","mode":"delegated","object":"implementation","type":"setCheckpointAcceptance"}
+{"at":"2026-12-05T02:11:03.285Z","mode":"delegated","object":"deployment","type":"setCheckpointAcceptance"}

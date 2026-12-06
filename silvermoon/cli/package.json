@@ -1,6 +1,6 @@
 {
   "name": "silvermoon",
-  "version": "0.5.0-rc.1",
+  "version": "0.5.0-rc.2",
   "private": false,
   "type": "module",
   "description": "Self-contained Silvermoon CLI shell backed by IPAB local Swarm and built-in Check Bundles.",

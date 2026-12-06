@@ -12,7 +12,7 @@
   1. 可直接复用现有 `apps/cli/src/swarm-fs-core.ts`、`pivot-rpc.ts` 与 `@ipab/ipfs-store` 的全部 v7 UnixFS、签名校验与搜索索引逻辑，零协议漂移；
   2. 在 `tuanzi` 这类常在线设备上，只需要安装同一个 `ipab` CLI 即可初始化并拉起完整的 Hub 服务。
 - **底层存储与本地指针**：
-  - 全部持久状态——包括用户文件系统（`fsRootCid`）、Owner 签名的 Hub 授权列表（`authorityCid`）、当前成员表（`membershipCid`）与成员自签名的 Profile 映射（`profilesCid`）——构成无历史链式引用的不可变快照块 `snapshotCid`，再由顶层受授权 Hub 签名的版本包络块 `headCid`（`{ current: snapshotCid, history: snapshotCid[], hubPublicKey, signature }`，默认保留最近 30 个版本）统一写入 `@ipab/ipfs-store` 的 `SharedContent` Blockstore；同时保留将 `headCid` 闭包同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 接入 P2P 骨干网时只需同步一个 CID 即可无损复原当前状态及有界历史窗口；
+  - 全部持久状态——包括用户文件系统（`fsRootCid`）、Owner 签名的 Hub 授权列表（`authorityCid`）、当前成员表（`membershipCid`）与成员自签名的 Profile 映射（`profilesCid`）——构成无历史链式引用的不可变快照块 `snapshotCid`，再由顶层纯数据版本包络块 `headCid`（`{ current: snapshotCid, history: snapshotCid[] }`，**不含 `hubPublicKey` 或 Hub 签名**，默认保留最近 30 个版本）统一写入 `@ipab/ipfs-store` 的 `SharedContent` Blockstore；当前提供服务的 Hub 在 `GET /v1/info` 中对 `headCid` 进行实时背书签名。同时保留将 `headCid` 闭包同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 切中心时无需重写 `headCid`；
   - Hub 状态目录仅需原子持久化极轻量的本地头指针（`swarmId`、`owner` 锚点、当前 `head.seq` 与 `head.headCid`）及有界临时申请队列（`pendingRequests`，带 7 天 TTL），采用原子写盘（tmp + rename）防崩溃损坏。
 - **在 `tuanzi` 上暴露 HTTPS 与切换**：
   - Hub 进程默认监听回环地址 `127.0.0.1:<port>`，自身不处理 TLS 证书；
@@ -64,7 +64,7 @@
     3. 对照当前 `membershipCid` 核对 `key` 身份与 `read`/`write` 权限（成员管理与 `PUT /v1/authority` 仅允许 `owner` 公钥调用；`PUT /v1/authority` 额外校验 Owner 对新 `HubAuthority` 的签名且 `authorityEpoch` 严格 `+1`）；
     4. `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`member === key` 与独立签名（无需携带 `epoch`）。
 - **成员移除（`hub member remove`）后的失效边界**：
-  - Owner 调用 `DELETE /v1/membership/members/{publicKey}` 后，Hub 立即从 `membershipCid` 移除该公钥并签名推进 `headCid`，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，且不影响其他在线成员；若需吊销受损 Hub 节点本身，则由 Owner 签发 `authorityEpoch + 1` 的新 `HubAuthority`。
+  - Owner 调用 `DELETE /v1/membership/members/{publicKey}` 后，Hub 立即从 `membershipCid` 移除该公钥并推进 `headCid`，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，且不影响其他在线成员；若需吊销受损 Hub 节点本身，则由 Owner 签发 `authorityEpoch + 1` 的新 `HubAuthority`。
 
 ---
 

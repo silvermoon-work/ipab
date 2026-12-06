@@ -3,7 +3,8 @@
 **InterPlanetary Artifact Bundle**：通过内容标识符（CID）获取、运行和管理应用。
 
 项目愿景是让人与 Agent 跨设备共享、理解和演进 Artifact，详见
-[Vision](VISION.md)。下文描述当前已实现的应用运行与内容管理能力。
+[Vision](VISION.md)；正式版规划与仓库拆分见
+[正式版路线图](docs/release-roadmap.md)。下文描述当前已实现的应用运行与内容管理能力。
 
 IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和标准输入输出，
 并提供 IPFS 文件读取与可写输出空间。你可以：
@@ -19,18 +20,14 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
 > **安全提示：IPAB 不是沙箱。** 应用拥有当前用户的文件系统、网络和环境权限，
 > 只运行你信任的应用。
 
-[Bug desk](bundles/bug-app/README.md) 提供标准 Bug Bundle 类型与可编辑应用：
-复现步骤、预期／实际结果均可携带图片和视频，支持产品、优先级与严重度，
-并提供创建新报告的 Swarm 模板。
+领域扩展与应用生态已拆分至独立仓库，均基于已发布的 `@ipab/*` 核心 npm 包构建：
 
-[Slides App](bundles/slides-app/README.md) 与
-[Slide Template Viewer](bundles/slide-template-viewer/README.md) 提供轻量的
-HTML Slides 开放文档协议（`@ipab/slides-spec`）：内容与版式分离，每个单页版式是
-独立的 `slide-template` Bundle（YAML 清单 + 注入 React 的单文件工厂 JS +
-CSS），演示文稿 `slide-deck` Bundle 通过 UnixFS 将所用模板直接挂载于
-`templates/<alias>/` 保证 DAG 自包含，并由基于 reveal.js + MCP 的 Open App
-协作播放与编辑；[Slides Templates](bundles/slides-templates) 提供 5 个基础版式
-模板与自包含示例文稿。
+- [`silvermoon-work/silvermoon`](https://github.com/silvermoon-work/silvermoon)：Check 协议、SDK、Viewer、Check 模板与 Silvermoon 工作流 CLI。
+- [`silvermoon-work/ipab-slides`](https://github.com/silvermoon-work/ipab-slides)：轻量的 HTML
+  Slides 开放文档协议（`@ipab/slides-spec`）、5 个基础版式模板、Slide Template
+  Viewer 与基于 reveal.js + MCP 的协作 Slides App。
+- [`silvermoon-work/ipab-incubator`](https://github.com/silvermoon-work/ipab-incubator)：领域 App 孵化器，包含 Bug
+  Desk、Weekly Draft Editor、Markdown Reader 与 Office Opener。
 
 [Test Case Template](bundles/testcase-template/README.md) 是 private Template
 Bundle workspace：模板源码 → Template CAR → `test/<name>` 测试源码 package →
@@ -40,6 +37,29 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 [E2E Test Plan](test/TEST_PLAN.md)，这些 Docker 场景仅供手工触发。
 
 ## 安装
+
+### rc.16 与 `-sdk` 系列已发布
+
+CLI `0.1.0-rc.16` 及三个统一命名的 App SDK 包已发布至
+`rc`，最低 Node 仍为 22.20.0。
+准确发布提交为 `e87d5c5d991d97c2166f6911022b21cd28fd6218`：
+[`@ipab/web-app-sdk@0.1.0-rc.0`](https://github.com/silvermoon-work/ipab/actions/runs/47632820482)、
+[`@ipab/bundle-viewer-sdk@0.1.0-rc.0`](https://github.com/silvermoon-work/ipab/actions/runs/47632937941)、
+[`@ipab/open-sdk@0.1.0-rc.0`](https://github.com/silvermoon-work/ipab/actions/runs/47632937998)、
+[`@ipab/cli@0.1.0-rc.16`](https://github.com/silvermoon-work/ipab/actions/runs/47632938133)
+（`@ipab/ipfs-store@0.1.0-rc.7`、`@ipab/bundle@0.1.0-rc.11`、`@ipab/bundle-builder@0.1.0-rc.11`
+保持复用）。
+
+- 完成核心仓瘦身与领域扩展拆分（`silvermoon`、`ipab-slides`、`ipab-incubator`），
+  移除 CLI 对 `templates/check` 的内置 seed 耦合。
+- 将 `@ipab/web-app` 更名为 `@ipab/web-app-sdk`、`@ipab/bundle-viewer` 更名为
+  `@ipab/bundle-viewer-sdk`，并与 `@ipab/open-sdk` 一并作为核心 npm 交付包发布。
+
+该提交已通过
+[三环境完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/47631798551)
+及
+[main-push CI](https://github.com/silvermoon-work/ipab/actions/runs/47631797768)。
+仅更新 `rc`，未修改 `latest`。
 
 ### rc.14 修复候选
 
@@ -741,23 +761,20 @@ ipab --help
   保留原格式的 Checkpoint 和显式最终 Bundle 提交；
   [Open Note 双格式示例](bundles/open-note) 包含可编辑 UI、Agent 工具、真实
   App／Content CAR 及隔离 Store 的试用说明。
-- [Check Spec 查看器](bundles/check-viewer)：查看有序检查定义，长 Instructions
-  拆成 Bundle 内的 Markdown 文件；[示例](examples/check-spec)。
+- [正式版路线图与仓库拆分](docs/release-roadmap.md)：核心仓与独立扩展仓边界、M0–M4 里程碑与验收口径。
 - [Test Case Viewer](bundles/testcase-viewer)：只读查看 Testlab 用例的重叠网络、
   命令步骤、自然语言预期与断言源码；支持本地目录预览和准确 Bundle CID，
   不启动 Docker 或执行用例。执行器仍为独立的 `@ipab/testlab` 开发工具。
-- [Markdown Reader](bundles/markdown-reader)：用本地 Web App 只读查看 Issues、
-  Work Items 和其他 Markdown
-  Bundle，支持 IPAB/IPFS 链接、Bundle 内相对路径与历史导航。
 - [Swarm Explorer](bundles/swarm-explorer)：只读浏览 State Bundle 中的 Names、
   模板、Registry 与 Skills；通过快照记录的 Config
   Variable 地址显式检查当前状态。
   快照中的地址不是身份或写权限证明，检查失败不代表已是当前版本。
   具体范围、协议和后续写操作见[需求与设计](docs/swarm-explorer.md)。
-- [Office Opener](bundles/office-opener)：将 Word／Excel／PowerPoint Bundle
-  导出为独立本地副本，用系统默认应用打开；不自动回写或发布编辑结果。
-- [Check SDK](packages/check-sdk) 与 [Check App 模板](templates/check)：从 STDIN
-  校验 JSON、顺序组合 Checkpoints，输出链接原始 Check model 的 Result Bundle。
+- 外部领域仓库：[`silvermoon`](https://github.com/silvermoon-work/silvermoon)（Check
+  Spec/SDK/Viewer 与 Silvermoon
+  CLI）、[`ipab-slides`](https://github.com/silvermoon-work/ipab-slides)（HTML
+  Slides 生态）、[`ipab-incubator`](https://github.com/silvermoon-work/ipab-incubator)（Bug
+  Desk、Weekly Draft Editor、Markdown Reader、Office Opener）。
 - [Bundle 工具](docs/reference.md#bundle-开发底层)：构建、检查与导入；
   `ipab templates render TEMPLATE NAME [DIR]` 通过通用 Template
   Bundle 创建项目或内容。

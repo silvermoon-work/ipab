@@ -16,10 +16,10 @@ Node／Store 决定取代下文历史草案的单 CID 输入、apps 命令及临
 脚本模式执行可信项目代码，禁止隐式安装及额外 lifecycle hooks，并检测同项目递归。
 Swarm 内 `node`／`web-app`
 等普通模板及显式本地模板只负责 Init 脚手架，不改变 App 协议。
-private `@ipab/web-app` 在 App 子进程内提供本机 HTTP、宿主页／opaque iframe、
+`@ipab/web-app-sdk` 在 App 子进程内提供本机 HTTP、宿主页／opaque iframe、
 受限业务 RPC、事件及连接生命周期；不把 Node context 暴露给浏览器，也不是沙箱。
 完整构建契约、模板扩展和使用方式见 [命令与应用开发参考](reference.md)
-及 [Web App framework](../packages/web-app/README.md)。
+及 [Web App SDK](../packages/web-app-sdk/README.md)。
 
 **Space 是 UnixFS 目录及其原始字节文件树；Bundle 是通过对应描述／profile
 验证的 Space。** 普通 Space 不需要 `.bundle.yaml` 或 Schema。

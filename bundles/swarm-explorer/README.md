@@ -8,6 +8,12 @@ The details panel never executes files. You can explicitly check the State
 observed through its Config URL. Opening a snapshot never contacts that URL. No
 publication, registration, target execution or Swarm changes occur.
 
+The v7 interface fills the viewport with a fixed workspace. Folder shortcuts,
+the file list, selection details and expanded State/origin content scroll
+independently; navigation, column headings and the item count stay visible.
+Narrow screens stack the browser and details within the same fixed workspace.
+The legacy v5/v6 Names layout is unchanged.
+
 The file-explorer interface targets the latest v7 tree only. Exact v6 and both
 v5 State types retain the earlier flat Names interface without migration.
 Folders load on demand, not through a recursive scan. Read failures are reported

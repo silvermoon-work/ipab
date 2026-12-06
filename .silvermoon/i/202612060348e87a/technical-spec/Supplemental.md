@@ -8,16 +8,16 @@
 
 ### 补充问题 1：Hub 服务形态与自托管部署方式（含 `tuanzi`）
 
-- **服务形态**：作为 `ipab` CLI 内置的一等子命令运行（`ipab hub serve --swarm <name-or-url> [--listen 127.0.0.1:8787]`），而不是另起一套独立技术栈仓库。原因：
-  1. 可直接复用现有 `apps/cli/src/swarm.ts`、`swarm-fs-core.ts`、`pivot-rpc.ts` 与 `@ipab/ipfs-store` 的全部 v7 UnixFS、签名校验与搜索索引逻辑，零协议漂移；
-  2. 在 `tuanzi` 这类常在线设备上，只需要安装同一个 `ipab` CLI 并持有已授权的 Owner 或 Pivot 身份即可启动。
-- **底层存储**：
-  - 优先复用 `@ipab/ipfs-store` 的本地 `SharedContent` Blockstore（标准 CID 块存储），同时支持可选配置将持久 Pin 同步写入本机托管 Kubo（为后续 `backbone-hub-failover` 接入 P2P 骨干网保留零迁移通道）。
-  - 所有持久化数据均保持标准 UnixFS / CID 块格式，不引入私有专有存储格式。
-- **在 `tuanzi` 上暴露 HTTPS**：
-  - Hub 进程默认只监听回环地址 `127.0.0.1:<port>`，自身不处理 TLS 证书；
-  - 运维者通过 `cloudflared tunnel`（Cloudflare Tunnel）或 `tailscale serve` / `tailscale funnel` 将 `https://<your-domain>` 反向代理到 `http://127.0.0.1:<port>`；
-  - 再由 Owner 执行 `ipab swarm hub set https://<your-domain>` 更新 Variables 中的 `hubId` Pointer 即可生效。
+- **服务形态**：作为 `ipab` CLI 内置的一等子命令运行（`ipab hub init` 初始化本地 Hub Swarm 状态，`ipab hub serve --listen 127.0.0.1:8787` 启动 HTTP 服务），完全自包含、**不依赖外部 Variables 服务**。原因：
+  1. 可直接复用现有 `apps/cli/src/swarm-fs-core.ts`、`pivot-rpc.ts` 与 `@ipab/ipfs-store` 的全部 v7 UnixFS、签名校验与搜索索引逻辑，零协议漂移；
+  2. 在 `tuanzi` 这类常在线设备上，只需要安装同一个 `ipab` CLI 即可初始化并拉起完整的 Hub 服务。
+- **底层存储与本地元数据**：
+  - 块存储直接复用 `@ipab/ipfs-store` 的 `SharedContent` Blockstore（标准 UnixFS / CID 块格式），无需强制依赖 Kubo，同时保留将持久 Pin 同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 接入 P2P 骨干网时数据零迁移；
+  - Swarm 元信息（`swarmId`、`owner`、`epoch`、批准成员表、授权 Hub 列表、当前 `HEAD` 及提交日志）持久化在 Hub 状态目录中，采用原子写盘（tmp + rename）防崩溃损坏。
+- **在 `tuanzi` 上暴露 HTTPS 与切换**：
+  - Hub 进程默认监听回环地址 `127.0.0.1:<port>`，自身不处理 TLS 证书；
+  - 运维者通过 `cloudflared tunnel`（Cloudflare Tunnel）或 `tailscale serve` / `tailscale funnel` 将稳定域名 `https://<your-domain>` 反向代理到 `http://127.0.0.1:<port>`；
+  - 未来更换承载机器时，直接切换 DNS 或 Cloudflare Tunnel 指向新主机即可，客户端配置不变。
 
 ---
 
@@ -57,25 +57,24 @@
     ```text
     Authorization: IPAB-Ed25519 key="<publicKey>", ts="<unix-ms>", nonce="<hex>", sig="<base64url>"
     ```
-  - 签名覆盖规范化串：`METHOD + "\n" + PATH_AND_QUERY + "\n" + scopeId + "\n" + ts + "\n" + nonce + "\n" + bodySha256`；
+  - 签名覆盖规范化串：`METHOD + "\n" + PATH_AND_QUERY + "\n" + swarmId + "\n" + ts + "\n" + nonce + "\n" + bodySha256`；
   - Hub 校验：
     1. `|now - ts| <= 120s` 且 `(key, nonce)` 在窗口期内未重放（防重放攻击）；
     2. 校验 Ed25519 签名；
-    3. 核对 `key` 属于当前 Swarm Config 的已批准 `members`（读接口要求已批准成员；写接口 `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `epoch`、`member` 与独立签名）。
-- **成员踢出（`exclude`）后的失效边界**：
-  - 读请求：Hub 缓存 Swarm Config（短 TTL，如 30~60 秒），`exclude` 后至多一个缓存窗口即拒绝该成员读取；
-  - 写请求（`POST /v1/mutations`）：Hub 在提交 HEAD 前实时刷新／校验最新 Config 与 `epoch`，被踢出成员的写入立即被拒（`403 MEMBER_EXCLUDED`）。
+    3. 核对 `key` 属于 Hub 本地维护的已批准成员列表（读接口要求已批准成员；写接口 `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`epoch`、`member` 与独立签名）。
+- **成员移除（`exclude` / `hub member remove`）后的失效边界**：
+  - 因为成员表由 Hub 本地直接维护，移除成员并递增 `epoch` 后，**读写请求立即生效拒绝（`403 MEMBER_EXCLUDED`）**，不存在外部缓存延迟窗口。
 
 ---
 
 ### 补充问题 5：与现有 Swarm 及旧版 Pivot 模式的兼容边界
 
 - **本地 Swarm（`local`）**：保持原样，完全不依赖 Hub 或 Kubo。
-- **现有远端 P2P Swarm**：
-  - 未配置 `hubId` 的既有 Swarm 继续沿用现有 Kubo + Pivot 链路，确保升级 CLI 不破坏存量工作流；
-  - 既有 Swarm 可由 Owner 部署一台 Hub（如在 `tuanzi` 上）并执行 `ipab swarm hub set <url>` 平滑启用 Hub 模式；配置 `hubId` 后，新旧普通客户端均优先走无 Kubo 的 Hub 路径（无需重拉 Swarm 或重建历史）。
+- **现有远端 P2P Swarm**：继续沿用现有 Variables + Kubo + Pivot 链路，确保升级 CLI 不破坏存量工作流；Hub 模式作为独立的一等连接类型共存。
+- **与后续 Variable Service 二级发现的兼容性**：当未来在 `backbone-hub-failover` 中引入可选的 Variable Service 动态指针时，客户端只需把“通过 Variables 解析出 Hub URL”作为接入解析器的前置步骤，复用的仍是本 MVP 定义的同一套 Hub HTTP 协议与信任锚点校验逻辑。
 - **MVP 首批最小 CLI 基础操作清单**：
-  1. **Hub 运维**：`ipab hub serve`、`ipab swarm hub set <url>`、`ipab swarm hub status`；
-  2. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat` / `ipab search`（零 Kubo，按需拉块 + 本地 CID 校验）；
-  3. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/mutations`，支持路径级 `expectedCid` 乐观锁与自动合并）。
+  1. **Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list`；
+  2. **客户端接入**：`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`（绑定 Hub URL 与信任锚点，零 Kubo）；
+  3. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat` / `ipab search`（零 Kubo，按需拉块 + 本地 CID 校验）；
+  4. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/mutations`，支持路径级 `expectedCid` 乐观锁与自动合并）。
 

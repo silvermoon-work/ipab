@@ -35,7 +35,7 @@
 - **极简对称的批量块层（CARv1）+ 路径级 Mutation**：
   - 块层收敛为对称的 3 个批量端点：`blocks/has`（缺失块探测）、`blocks/get`（批量拉取 CARv1）、`blocks/put`（批量上传 CARv1），单块读写天然作为单元素批次处理，消除单块／批量双套代码路径；
   - 客户端读块后强制逐块执行 `verifyBlock(cid, bytes)` 校验 SHA-256 并本地解析 UnixFS 目录树；
-  - 写侧通过 `POST /v1/mutations` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。
+  - 写侧通过 `POST /v1/fs/mutate` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。
   - 面向纯浏览器 Web UI 的聚合 FS 读／检索接口（`fs/ls`、`fs/stat`、`fs/search` 等）拆分至独立后续 Idea（`hub-fs-api`）跟进。
 
 #### 统一状态根模型：版本包络 + 有界历史窗口 + 活状态同库分治（均入 IPFS）
@@ -60,7 +60,7 @@ headCid (DAG-CBOR, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hub �
 - **单 CID 可复制／可切主**：未来 `backbone-hub-failover` 中，骨干节点只需同步最新 `headCid`，即可一次性获得严格一致的**当前快照（文件系统 + Hub 授权 + 成员名单 + Profile）及最近有界历史窗口**（轻同步时也可仅拉取 `headCid.current`），切中心后新 Hub 直接在 `/v1/info` 中用自身密钥背书该 `headCid`，零数据重写、零数据库迁移。
 - **未审批申请不污染 DAG**：只有尚未通过审批的临时申请队列（`POST /v1/membership/requests/create`）停留在 Hub 本地有界队列（带 TTL 与防刷限流），审批通过后再由 Hub 写入 `membershipCid` 与 `profilesCid`。
 
-#### 端点一览（MVP 共 11 个端点：2 个纯读 `GET` + 9 个统一动作 `POST`）
+#### 端点一览（MVP 共 12 个端点：3 个纯读 `GET` + 9 个统一动作 `POST`）
 
 全接口采用统一 RPC 风格（所有写／操作类均走 `POST` 并在 JSON/CAR 请求体中传参，避免在 URL 路径中编码公钥或混用 `PUT`/`DELETE`）：
 
@@ -71,12 +71,13 @@ headCid (DAG-CBOR, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hub �
 | 申请（Request 级） | `POST /v1/membership/requests/create` | 非成员提交自签名加入申请（受 IP 限流、队列上限、TTL 与可选邀请码保护）；仅存 Hub 临时队列，不写入 IPFS | 申请人自签名（非成员可调） |
 | 申请（Request 级） | `GET /v1/membership/requests` | Owner 查看当前待审批的加入申请列表 | Owner 签名 |
 | 申请（Request 级） | `POST /v1/membership/requests/review` | Owner 统一处理加入申请：`{ requestId, decision: "approve" \| "reject", permissions?, reason? }`；批准时直接写入 `membershipCid` 并推进 `headCid`，驳回时清除该申请，均无需递增 `epoch` | Owner 签名 |
+| 成员（Member 级） | `GET /v1/membership/members` | 查看当前已批准成员列表及其最新 Profile 摘要（同时附 `membershipCid` / `profilesCid` 供按需块级核验） | 成员签名（`read`） |
 | 成员（Member 级） | `POST /v1/membership/members/mutate` | Owner 统一管理成员：`{ op: "set", publicKey, permissions }`（直接添加／改权）或 `{ op: "remove", publicKey }`（立即移除，不影响其他在线成员） | Owner 签名 |
 | 个人 Profile | `POST /v1/profile/update` | 已批准成员提交自签名的 `MemberProfile`（修改自己的 `name` / `description`）；Hub 验签后写入 IPFS、更新 `profilesCid` 并推进 `headCid`，**不动 `fsRootCid`** | 成员签名（仅改本人） |
 | 缺失块探测 | `POST /v1/blocks/has` | 批量查询 Hub 是否已持有指定 CID 列表，用于上传前去重 | 成员签名（`write`） |
 | 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块（同时支持读取 `headCid`、`fsRoot`、`authorityCid`、`membershipCid` 与 `profilesCid`），流式返回 CARv1 | 成员签名（`read`） |
 | 批量块上传 | `POST /v1/blocks/put` | 以 CARv1（`application/vnd.ipld.car; version=1`）幂等批量上传缺失块，Hub 逐块校验 SHA-256 并落盘 | 成员签名（`write`） |
-| 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更（无 `epoch` 负担），由 Hub 校验 `expectedCid`、自动合并 `fsRootCid` 并原子推进 `headCid`（同时滑动裁剪 `history`） | 成员签名（`write`） |
+| 路径级写入提交 | `POST /v1/fs/mutate` | 提交带成员签名的单路径／多路径原子变更（与 `members/mutate` 动词一致，无 `epoch` 负担），由 Hub 校验 `expectedCid`、自动合并 `fsRootCid` 并原子推进 `headCid`（同时滑动裁剪 `history`） | 成员签名（`write`） |
 
 > 注：除 `POST /v1/membership/requests/create` 仅要求申请人自签名以证明持有对应私钥外，其余所有端点均通过统一请求头携带已批准成员或 Owner 的 Ed25519 短时签名（详见 [Supplemental.md](./Supplemental.md) 补充问题 4）。
 
@@ -149,7 +150,7 @@ headCid (DAG-CBOR, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hub �
        "maxBlocksPutRequestBytes": 16777216,
        "maxMutationOps": 64
      },
-     "capabilities": ["blocks-car-v1", "mutations-v1", "hub-authority-v1"]
+     "capabilities": ["blocks-car-v1", "fs-mutate-v1", "hub-authority-v1"]
    }
    ```
 
@@ -168,7 +169,7 @@ headCid (DAG-CBOR, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hub �
    - 行为：Hub 流式解包并逐块校验 SHA-256 与声明的 CID 一致后幂等落盘；若任意块哈希不匹配返回 `400 BLOCK_HASH_MISMATCH`，超限返回 `413 PAYLOAD_TOO_LARGE` / `BLOCK_TOO_LARGE`。
    - Response：`200 OK` `{ "stored": ["bafk..."], "alreadyPresent": ["bafy..."] }`
 
-5. **`POST /v1/mutations`**（核心写入与无冲突自动合并）
+5. **`POST /v1/fs/mutate`**（核心写入与无冲突自动合并）
    - Request（不再需要 `epoch` 字段）：
      ```json
      {

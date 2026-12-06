@@ -41,7 +41,7 @@
   1. 客户端在本地通过 `IpfsStore`（无需 Kubo）将待发布文件／Bundle 切成 UnixFS DAG 块写入本地暂存，得到 `targetCid` 与块集合 `C`；
   2. 分批调用 `POST /v1/blocks/has`（每批最多 512 个 CID），过滤出 Hub 尚未持有的 `missing` 列表；
   3. 将 `missing` 块按 `maxBlocksPutRequestBytes`（16 MiB）与 `maxBlocksPutBatch`（128 块）打包为若干 CARv1，调用 `POST /v1/blocks/put` 上传；
-  4. 全部上传完成后调用 `POST /v1/mutations` 提交路径更新。
+  4. 全部上传完成后调用 `POST /v1/fs/mutate` 提交路径更新。
 - **Hub 侧暂存区、自动历史剪枝与防垃圾保护**：
   - 通过 `POST /v1/blocks/put` 上传但尚未被已提交 `headCid` 引用的块，记入 Hub 的“未引用暂存集”并附带写入时间；
   - 由于每个 `snapshotCid` 内部不包含历史链式 Link，仅由顶层 `headCid` 维护定长 `history` 列表（默认最近 30 个版本，每次更新自动滑动剪除超出窗口的最旧快照），Hub 定期执行 GC 即可自然回收滑出窗口的旧快照独占块以及超过保留窗口的未引用暂存块；
@@ -51,7 +51,7 @@
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`、`POST /v1/profile/update`）以及管理接口（`GET /v1/membership/requests`、`POST /v1/membership/requests/review`、`POST /v1/membership/members/mutate`、`POST /v1/authority/update`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests/create` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`GET /v1/membership/members`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/fs/mutate`、`POST /v1/profile/update`）以及管理接口（`GET /v1/membership/requests`、`POST /v1/membership/requests/review`、`POST /v1/membership/members/mutate`、`POST /v1/authority/update`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests/create` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text
@@ -62,7 +62,7 @@
     1. `|now - ts| <= 120s` 且 `(key, nonce)` 在窗口期内未重放（防重放攻击）；
     2. 校验请求头 Ed25519 签名；
     3. 对照当前 `membershipCid` 核对 `key` 身份与 `read`/`write` 权限（成员管理与 `POST /v1/authority/update` 仅允许 `owner` 公钥调用；`POST /v1/authority/update` 额外校验 Owner 对新 `HubAuthority` 的签名且 `authorityEpoch` 严格 `+1`）；
-    4. `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`member === key` 与独立签名（无需携带 `epoch`）。
+    4. `POST /v1/fs/mutate` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`member === key` 与独立签名（无需携带 `epoch`）。
 - **成员移除（`hub member remove`）后的失效边界**：
   - Owner 调用 `POST /v1/membership/members/mutate`（`op: "remove"`）后，Hub 立即从 `membershipCid` 移除该公钥并推进 `headCid`，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，且不影响其他在线成员；若需吊销受损 Hub 节点本身，则由 Owner 调用 `POST /v1/authority/update` 签发 `authorityEpoch + 1` 的新 `HubAuthority`。
 
@@ -77,5 +77,5 @@
   1. **Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list`；
   2. **客户端接入**：`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`（绑定 Hub URL 与信任锚点，零 Kubo）；
   3. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat`（零 Kubo，按需经 `POST /v1/blocks/get` 批量 CAR 拉块 + 本地 CID 校验与本地 UnixFS 解析）；
-  4. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/blocks/has` + `POST /v1/blocks/put` + `POST /v1/mutations`，支持路径级 `expectedCid` 乐观锁与自动合并）。
+  4. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/blocks/has` + `POST /v1/blocks/put` + `POST /v1/fs/mutate`，支持路径级 `expectedCid` 乐观锁与自动合并）。
 

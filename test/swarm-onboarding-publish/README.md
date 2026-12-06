@@ -21,12 +21,13 @@ Docker; build, typecheck and unit checks do not import assertion modules.
 - Testlab copies the bundled UTF-8 Content Bundle fixture
   (`bundle:///fixtures/content` to `client://member/home/lab/content`); member
   locally builds/imports the schema-validated Content Bundle, then publishes
-  `notes/onboarding` with `--snapshot` through the independent owner Pivot (a
-  direct Content Bundle target, not a mutable Artifact wrapper). Successful
-  ordinary-member HEAD publication requires production Receipt authorization;
-  the case does not generate certificates or write HEAD directly. CLI
-  `publish.cid` is the published snapshot target, not the Swarm HEAD; a separate
-  refreshed `swarm status.root` supplies the exact HEAD evidence.
+  `notes/onboarding` with `fs set notes/onboarding --source` through the
+  independent owner Pivot (a direct Content Bundle target, not a mutable
+  Artifact wrapper). Successful ordinary-member HEAD publication requires
+  production Receipt authorization; the case does not generate certificates or
+  write HEAD directly. CLI FS `result.cid` is the direct target, not the Swarm
+  HEAD; a separate refreshed `swarm status.root` supplies the exact HEAD
+  evidence.
 - Owner's local Pivot search index is polled with `ipab --json search --refresh`
   until `headCid` reaches the exact published HEAD. The ordinary member then
   performs **remote Pivot search** with title, prefix, kind and exact schema

@@ -207,7 +207,7 @@ export function publishedDesign(actual, context) {
   const value = singleJson(actual);
   const built = stepJson(context, "build-design");
   assert.equal(value.cid, built.cid);
-  assert.equal(value.contentCid, built.cid);
+  assert.equal(Object.hasOwn(value, "contentCid"), false);
 }
 
 /** @param {CommandResult} actual @param {AssertionContext} context */

@@ -55,7 +55,7 @@ describe("remote incremental search contract", { tags: ["unit"] }, () => {
       "ipab --json bundle build /home/lab/design --output /home/lab/design.car",
     );
     expect(byId("publish-design")?.run).toContain(
-      "ipab --json publish docs/design /home/lab/design.car --snapshot",
+      "ipab --json fs set docs/design --source /home/lab/design.car",
     );
     expect(byId("build-template")?.run).toContain(
       "ipab --json bundle build /home/lab/template --output /home/lab/template.car",

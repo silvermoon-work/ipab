@@ -27,7 +27,7 @@ const build = async () => ({
   kind: "content-bundle",
   output: "/home/lab/note.car",
 });
-const publish = { cid: payload, contentCid: payload };
+const publish = { cid: payload };
 const status = { root };
 const creation = { configUrl: url };
 

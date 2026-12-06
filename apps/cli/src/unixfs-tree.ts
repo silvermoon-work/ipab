@@ -183,6 +183,7 @@ export async function applyUnixfsMutations(
   store: IpfsStore,
   rootCid: CID,
   mutations: readonly UnixfsMutation[],
+  writeBlock?: (cid: CID, bytes: Uint8Array) => Promise<void>,
 ): Promise<ApplyUnixfsMutationsResult> {
   const canonicalRoot = rootCid.toV1();
   if (mutations.length === 0) {
@@ -385,7 +386,8 @@ export async function applyUnixfsMutations(
 
     const encoded = await encodeUnixfsDirectory(node.links.values());
     if (!node.originalCid || !encoded.cid.equals(node.originalCid)) {
-      await store.put(encoded.cid, encoded.bytes);
+      if (writeBlock) await writeBlock(encoded.cid, encoded.bytes);
+      else await store.put(encoded.cid, encoded.bytes);
       node.newlyWritten = true;
       node.encodedCid = encoded.cid;
     } else {

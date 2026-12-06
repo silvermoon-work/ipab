@@ -94,6 +94,7 @@ import { app as fixtureApp } from "./helpers.js";
 import type { WorkflowPorts } from "./swarm-workflow-mocks.js";
 import {
   createWorkflowHarness,
+  bindSource,
   localName,
   type FailHandler,
   type Resource,
@@ -236,6 +237,48 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await harness.cleanup();
   });
 
+  it("I05: resolves explicit URI authority before selected Swarm and never falls back from null/unknown selection", async () => {
+    const workCid = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { domain: "work" },
+    );
+    const teamCid = await jsonBundle(
+      store,
+      { contentType: "application/json" },
+      { domain: "team" },
+    );
+    await bindSource(owner, workCid, { swarm: url, name: "notes/selection" });
+    const team = await createSwarm(owner, {
+      properties: { name: "Selection team", description: "" },
+      alias: "Team",
+    });
+    await bindSource(owner, teamCid, {
+      swarm: team,
+      name: "notes/selection",
+    });
+    owner.state!.registerSwarm(url, "Work");
+    owner.env = { ...owner.env, IPAB_SWARM: team };
+    const resolve = (input: string) => owner.state!.resolveSwarm(input);
+    expect(
+      await resolveReference(
+        owner,
+        "ipab://Team/notes/selection",
+        url,
+        resolve,
+      ),
+    ).toMatchObject({ cid: teamCid, targetCid: teamCid });
+    expect(
+      await resolveReference(owner, "ipab:///notes/selection", url, resolve),
+    ).toMatchObject({ cid: workCid, targetCid: workCid });
+    await expect(
+      resolveReference(owner, "ipab:///notes/selection", undefined, resolve),
+    ).rejects.toThrow("Select");
+    await expect(
+      resolveReference(owner, "ipab://Unknown/notes/selection", url, resolve),
+    ).rejects.toThrow();
+  });
+
   it("resolves the search URI, case-sensitive alias and default Swarm to the same Name", async () => {
     const name = "notes/Hello #1";
     const content = await jsonBundle(
@@ -243,7 +286,7 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       { contentType: "application/json" },
       {},
     );
-    await publish(owner, content, { swarm: url, name, snapshot: true });
+    await bindSource(owner, content, { swarm: url, name });
     owner.state!.registerSwarm(url, "Work");
     const pivotOwner = { ...owner, pivot: true };
     await syncPivotReplicationAndIndex(
@@ -301,10 +344,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
     await expect(
       publish(owner, content, { swarm: url, name: "" }),
     ).rejects.toThrow();
-    await publish(owner, content, {
+    await bindSource(owner, content, {
       swarm: url,
       name: "notes/root-check",
-      snapshot: true,
     });
     const next = await swarmHeader(owner, url, true);
     expect(next.stateCid).not.toBe(initial.stateCid);
@@ -532,10 +574,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
       { contentType: "application/json" },
       { data: "fixture" },
     );
-    await publish(owner, value, {
+    await bindSource(owner, value, {
       swarm: url,
       name: "guarded",
-      snapshot: true,
     });
     await swarmHeader(owner, url, true);
     for (const scenario of ["cancel", "epoch"] as const) {
@@ -617,10 +658,9 @@ describe("onboarding recovery and authorization", { tags: ["mock"] }, () => {
             device.store,
             "process.stdout.write('cached execution');",
           );
-          await publish(device, appCid, {
+          await bindSource(device, appCid, {
             swarm: target,
             name: "apps/example",
-            snapshot: true,
           });
           await swarmHeader(device, target, true);
           const state = new RealState(device.stateDir);
@@ -903,10 +943,10 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         snapshot: true,
         expect: content,
       }),
-    ).rejects.toThrow("occupied");
-    await publish(owner, content, { swarm: url, name: "name", snapshot: true });
+    ).rejects.toThrow("--snapshot was removed");
+    await bindSource(owner, content, { swarm: url, name: "name" });
     await expect(
-      publish(owner, content, { swarm: url, name: "name", snapshot: true }),
+      publish(owner, content, { swarm: url, name: "name" }),
     ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
     ports.provide.mockRejectedValueOnce(new Error("import failed"));
     await expect(
@@ -915,7 +955,7 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
     fail = (request) =>
       request.method === "PUT" ? new TypeError("result unknown") : undefined;
     await expect(
-      publish(owner, content, { swarm: url, name: "new", snapshot: true }),
+      publish(owner, content, { swarm: url, name: "new" }),
     ).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED" });
     fail = (request) =>
       request.method === "PUT"
@@ -925,7 +965,7 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
           )
         : undefined;
     await expect(
-      publish(owner, content, { swarm: url, name: "new", snapshot: true }),
+      publish(owner, content, { swarm: url, name: "new" }),
     ).rejects.toThrow("busy");
   });
   it(
@@ -1675,7 +1715,7 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
       })();
       await pendingWorkflow;
     });
-    it("keeps explicitly snapshotted publication payloads after releasing their ordinary CID pins", async () => {
+    it("keeps directly source-bound remote payloads after releasing their ordinary CID pins", async () => {
       pendingWorkflow = (async () => {
         const snapshot = await jsonBundle(
           device.store,
@@ -1684,10 +1724,9 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         );
         vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
         ports.provide.mockImplementationOnce(provider.provideContent);
-        await publish(device, snapshot, {
+        await bindSource(device, snapshot, {
           swarm: target,
           name: "notes/snapshot",
-          snapshot: true,
         });
         await actualPins.unpin(state, snapshot);
         await device.store.gc();

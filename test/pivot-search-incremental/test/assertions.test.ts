@@ -84,7 +84,7 @@ const baseSteps = (): Record<string, CommandResult> => ({
     cid: designCid,
     schemaCid: designSchema,
   }),
-  "publish-design": actual({ cid: designCid, contentCid: designCid }),
+  "publish-design": actual({ cid: designCid }),
   "build-template": actual({
     kind: "content-bundle",
     cid: templateCid,
@@ -211,10 +211,7 @@ describe("trusted search assertions", { tags: ["release-e2e"] }, () => {
       );
     }).toThrow();
     expect(() => {
-      checks.publishedDesign(
-        actual({ cid: designCid, contentCid: designCid }),
-        ctx(steps),
-      );
+      checks.publishedDesign(actual({ cid: designCid }), ctx(steps));
     }).not.toThrow();
     expect(() => {
       checks.publishedDesign(

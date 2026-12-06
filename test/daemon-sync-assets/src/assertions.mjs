@@ -134,7 +134,7 @@ export function published(actual, context) {
   ]) {
     const item = object(publication);
     assert.equal(item.cid, cid);
-    assert.equal(item.contentCid, cid);
+    assert.equal(Object.hasOwn(item, "contentCid"), false);
     assert.notEqual(head.root, cid);
   }
   assert.match(String(head.root), bundleCid);

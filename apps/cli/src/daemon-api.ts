@@ -63,9 +63,13 @@ import {
 } from "./history.js";
 import { ContextHandler } from "./ipc.js";
 import { logFiles } from "./logs.js";
-import { parseNameReference, templateName } from "./name-reference.js";
+import {
+  formalName,
+  parseNameReference,
+  templateName,
+} from "./name-reference.js";
+import { normalizeSwarmFsPath } from "./swarm-fs-core.js";
 import { pinDetails, unpin } from "./pins.js";
-import { publicationSource } from "./publish-source.js";
 import {
   listSwarmFsPath,
   removeSwarmFsPath,
@@ -76,13 +80,13 @@ import {
   accountProfile,
   approveMembership,
   artifactValue,
+  bindPublicationSource,
   createSwarm,
   exportRequest,
   grantPivotAuthority,
   inspectSwarmStatus,
   pinNameSubscription,
   pinReference,
-  publish,
   removeMember,
   removeSwarmAssociation,
   removeSwarmSkill,
@@ -1030,8 +1034,8 @@ export class DaemonService {
       return {
         pattern: "/v1/swarms/fs/set",
         params: {},
-        handler: ({ body, diagnostic }) =>
-          this.handleSwarmFsSet(body, diagnostic),
+        handler: ({ body, signal, diagnostic }) =>
+          this.handleSwarmFsSet(body, diagnostic, signal),
       };
     }
     if (method === "POST" && pathname === "/v1/swarms/fs/rm") {
@@ -1982,27 +1986,63 @@ export class DaemonService {
   private async handleSwarmFsSet(
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
+    signal: AbortSignal,
   ): Promise<unknown> {
+    if (Object.hasOwn(body, "snapshot"))
+      syntax(
+        "--snapshot was removed. For a direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID].",
+      );
+    const kind = body.kind === undefined ? "fs" : requireString(body, "kind");
+    if (!["fs", "publish", "template", "register", "skill"].includes(kind))
+      syntax(`Unknown binding kind "${kind}".`);
+    if (kind === "fs") {
+      if (Object.hasOwn(body, "cid") === Object.hasOwn(body, "source"))
+        syntax("fs set requires exactly one cid or source.");
+      if (optionalBoolean(body, "wrapArtifact"))
+        syntax("Raw FS does not wrap Artifacts; use publish for a version.");
+      normalizeSwarmFsPath(requireString(body, "path"));
+      if (Object.hasOwn(body, "source")) requireString(body, "source");
+      else exactCid(requireString(body, "cid"));
+      const expect = optionalString(body, "expect");
+      if (expect !== undefined) exactCid(expect);
+      if (expect !== undefined && optionalBoolean(body, "replace"))
+        syntax("Options expect and replace are mutually exclusive.");
+    }
+    if (kind === "publish") {
+      if (
+        [
+          "replace",
+          "cid",
+          "path",
+          "wrapArtifact",
+          "validator",
+          "versioned",
+        ].some((field) => Object.hasOwn(body, field))
+      )
+        syntax(
+          "Publish accepts name, source and an exact expect baseline; raw/replacement/version flags are not supported.",
+        );
+      formalName(requireString(body, "name"));
+      requireString(body, "source");
+      const expect = optionalString(body, "expect");
+      if (expect !== undefined) exactCid(expect);
+    }
     const swarm = requireSwarmParam(body);
     const url = this.state.resolveSwarm(swarm);
-    const kind = optionalString(body, "kind") ?? "fs";
 
     if (kind === "publish") {
       const name = requireString(body, "name");
       const source = requireString(body, "source");
       const expect = optionalString(body, "expect");
-      const snapshot = optionalBoolean(body, "snapshot") ?? false;
       return this.mutex.run(`swarm-fs:${url}`, () =>
         this.withSwarmContext(async (ctx) => {
-          const store = await this.getStore();
-          const contentCid = await publicationSource(source, store);
-          const cid = await publish(ctx, contentCid, {
+          return bindPublicationSource(ctx, source, {
             swarm: url,
             name,
+            kind: "publish",
             ...(expect !== undefined ? { expect } : {}),
-            snapshot,
+            signal,
           });
-          return { cid, contentCid };
         }, diagnostic),
       );
     }
@@ -2192,15 +2232,35 @@ export class DaemonService {
     }
 
     const path = requireString(body, "path");
-    const cid = exactCid(requireString(body, "cid"));
     const expect = optionalString(body, "expect");
     const replace = optionalBoolean(body, "replace");
     const validator = optionalString(body, "validator");
-    const wrapArtifact = optionalBoolean(body, "wrapArtifact") ?? false;
 
     if (expect !== undefined && replace) {
       syntax("Options expect and replace are mutually exclusive.");
     }
+    if (Object.hasOwn(body, "source")) {
+      const source = requireString(body, "source");
+      if (validator !== undefined)
+        syntax(
+          "Source bindings validate a Content Bundle; validator is only supported with cid.",
+        );
+      return this.mutex.run(`swarm-fs:${url}`, () =>
+        this.withSwarmContext(
+          (ctx) =>
+            bindPublicationSource(ctx, source, {
+              kind: "fs",
+              swarm: url,
+              name: path,
+              ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
+              ...(replace !== undefined ? { replace } : {}),
+              signal,
+            }),
+          diagnostic,
+        ),
+      );
+    }
+    const cid = exactCid(requireString(body, "cid"));
 
     if (validator === "template") {
       const store = await this.getStore();
@@ -2225,12 +2285,6 @@ export class DaemonService {
       });
     } else if (validator !== undefined) {
       syntax(`Unknown validator "${validator}".`);
-    }
-
-    // If wrapArtifact is requested, validate the target exists as a block/bundle before committing.
-    if (wrapArtifact) {
-      const store = await this.getStore();
-      await store.block.get(cid);
     }
 
     return this.mutex.run(`swarm-fs:${url}`, () =>

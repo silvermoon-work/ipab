@@ -679,7 +679,9 @@ describe(
         ).manifest.entry,
       ).toBe("readme.md");
       expect(await publicationSource(root, work.store)).toBe(root);
-      const publish = vi.spyOn(swarmModule, "publish").mockResolvedValue(root);
+      const publish = vi
+        .spyOn(swarmModule, "bindPublicationSource")
+        .mockResolvedValue({ cid: root, contentCid: root });
       const published = await cli(work.stateDir, [
         "--json",
         "--swarm",
@@ -694,10 +696,11 @@ describe(
         contentCid: root,
       });
       expect(published.err).toContain(`ipab unpin ${root}`);
-      expect(publish).toHaveBeenCalledWith(expect.anything(), root, {
+      expect(publish).toHaveBeenCalledWith(expect.anything(), file, {
         swarm: url,
         name: "notes/readme",
-        snapshot: false,
+        kind: "publish",
+        signal: expect.any(AbortSignal) as unknown,
       });
       publish.mockRestore();
       const project = join(work.root, "project");

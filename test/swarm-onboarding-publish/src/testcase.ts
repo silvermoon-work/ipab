@@ -162,7 +162,7 @@ export const testcase: TestCase = {
     step(
       "publish",
       "member",
-      `ipab --json publish ${name} /home/lab/note.car --snapshot`,
+      `ipab --json fs set ${name} --source /home/lab/note.car`,
       "An ordinary member publishes through the independent authorized owner Pivot Receipt; no direct HEAD authority.",
       "published",
       { timeout: 90_000 },

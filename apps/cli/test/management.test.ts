@@ -38,6 +38,124 @@ import {
   seedDisplayPin,
 } from "./helpers.js";
 
+describe("CLI object semantics", { tags: ["unit"] }, () => {
+  const cid = appSchemaCid.toString();
+  it("I01: discovers all twenty roots once in operational object sections", () => {
+    const text = help();
+    const entries = [...text.matchAll(/^ {2}([a-z]+)\s+/gm)].map(
+      (entry) => entry[1],
+    );
+    const roots = [
+      "swarm",
+      "fs",
+      "publish",
+      "search",
+      "register",
+      "templates",
+      "skills",
+      "build",
+      "bundle",
+      "get",
+      "exec",
+      "open",
+      "pin",
+      "unpin",
+      "history",
+      "profile",
+      "config",
+      "store",
+      "doctor",
+      "daemon",
+    ];
+    expect(entries.sort()).toEqual(roots.sort());
+    expect(text).toContain("daemon ui [--open]");
+    expect(text).toContain("saved null never falls back");
+    expect(text).toContain("without Artifact wrapping");
+    for (const root of roots) expect(help(root)).toContain("Usage:");
+    expect(help("fs set")).toContain("--source SOURCE");
+    expect(help("publish")).toContain("Every valid Content Bundle");
+  });
+  it("I03: rejects snapshot at every publish position before execution", async () => {
+    for (const args of [
+      ["--snapshot", "note", "missing.car"],
+      ["note", "--snapshot", "missing.car"],
+      ["note", "missing.car", "--snapshot", "--expect", cid],
+    ]) {
+      const out: string[] = [],
+        err: string[] = [];
+      const result = await runCli(["--swarm", "unknown", "publish", ...args], {
+        out: (text) => {
+          out.push(text);
+        },
+        err: (text) => {
+          err.push(text);
+        },
+        tty: false,
+        confirm: () => Promise.resolve(false),
+      });
+      expect(result).toBe(2);
+      expect(out).toEqual([]);
+      expect(err.join("")).toContain(
+        "ipab fs set NAME --source SOURCE [--expect OLD_CID]",
+      );
+    }
+    for (const flag of [
+      "--versioned",
+      "--artifact",
+      "--adopt",
+      "--replace",
+      "--yes",
+    ])
+      expect(() => parse(["publish", "version", cid, flag])).toThrow();
+    expect(
+      parse(["publish", "version", cid, "--expect", cid]).positional,
+    ).toEqual(["version", cid]);
+  });
+  it("I04/I06: rejects repeated single-domain selection but preserves registry batches and opaque App tails", () => {
+    for (const args of [
+      ["fs", "ls"],
+      ["publish", "x", cid],
+      ["search", "x"],
+      ["templates", "list"],
+      ["skills", "sync"],
+      ["register", "list"],
+      ["swarm", "members"],
+      ["get", cid],
+      ["open", cid],
+      ["pin", cid],
+      ["exec", cid],
+    ])
+      expect(() =>
+        parse(["--swarm", "local", "--swarm", "local", ...args]),
+      ).toThrow("--swarm");
+    expect(() =>
+      parse(["--swarm", "local", "register", "list", "--swarm", "local"]),
+    ).toThrow();
+    expect(
+      parse(["--swarm", "a", "register", "set", cid, cid, "--swarm", "b"])
+        .registrySwarms,
+    ).toEqual(["a", "b"]);
+    const tail = [
+      "--swarm",
+      "tail",
+      "--source",
+      "x",
+      "--snapshot",
+      "--json",
+      "--help",
+      "",
+      "two words",
+      "--",
+    ];
+    expect(parse(["exec", "--no-refresh", cid, ...tail]).positional).toEqual([
+      cid,
+      ...tail,
+    ]);
+    expect(() => parse(["--json", "exec", cid])).toThrow();
+    expect(() => parse(["exec", "--refresh", "--no-force", cid])).toThrow();
+  });
+});
+
 describe("management contract", { tags: ["release-e2e"] }, () => {
   let work: Awaited<ReturnType<typeof fixture>>;
   let builtinPins: ReturnType<typeof pinDetails>[];

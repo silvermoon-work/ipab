@@ -499,8 +499,8 @@ HOME 下受保护的 `.ipab/skills`
 doctor 的来源标记为 `bundled:ipab`，与 Swarm 来源互斥，不静默接管彼此的安装。
 部分失败逐项报告并返回非零，可重试相同命令恢复。
 旧 v5 根无 skillPath 时须新建已播种 Swarm 并显式重发审查后的 Names，
-不能用发布用户 Name ipab 覆盖根配置；旧 v2/v3/v4 Meta 才可显式替换并核对
-`--expect`。两种迁移的完整步骤见
+不能用发布用户 Name ipab 覆盖根配置；旧 v2/v3/v4 direct Meta 也不能用新版
+Artifact 发布维护，须显式新建 v7 Swarm 并审查后转移路径。完整边界见
 [Swarm Meta](docs/swarm-meta.md#existing-swarms-and-migration)。
 
 ### 运行应用
@@ -527,12 +527,12 @@ ipab bundle import ./app.car
 
 导入不等于持久保留；需要保留内容时使用 `pin CID`。
 
-共享命名只有一个动作，名称和来源都必填：
+共享路径绑定与制品版本是两个独立动作：
 
 ```sh
-ipab --swarm work publish apps/reader ./app.car
+ipab --swarm work fs set apps/reader --source ./app.car
 ipab --swarm work publish notes/readme ./README.md
-ipab --swarm work publish apps/reader NEXT_APP_CID --expect OLD_APP_CID
+ipab --swarm work publish apps/reader NEXT_APP_CID --expect OLD_TARGET_CID
 ipab pin ipab://work/apps/reader
 ipab pin show ipab://work/apps/reader
 ipab unpin ipab://work/apps/reader
@@ -545,14 +545,23 @@ ipab unpin ipab://work/apps/reader
 发布自动建立本机 `pin CONTENT_CID` 保护，并在 Kubo 提供确认后提交 HEAD。
 已有 Name 必须显式提供准确旧 target CID（Artifact 或直接 Bundle
 CID），不能自动覆盖。
+所有有效 Content Bundle（包括 App／Meta）都建立 Artifact，结果
+`{cid:ARTIFACT_CID,contentCid:CONTENT_CID}`；准确旧 Artifact 或 direct Bundle
+原样成为 previous，不制造基线版本。相同 payload 也产生新版本。
+`fs set PATH CID` 直接绑定原始 CID，不解包／包装；互斥的 `--source SOURCE`
+复用上述来源准备并直接绑定内容，返回原 FS 字段，其中 `cid` 是内容 CID。
+来源、Artifact 与路径块由一次 Daemon 操作 stage，durable owner 接管后才释放。
+`--snapshot` 一律早期退出 2，迁移到 source FS；FS 相同 target 可 no-op，
+不再是旧 snapshot 的严格 initial-only。App／Meta Publish 会在 stderr
+明确诊断新 target CID 改变；需要 direct 时用 FS。
 Name pin 保存规范 Swarm 配置 URL 与准确 Name，在相关 HEAD 读取／同步时更新，
 不是持续后台监视。新版本校验保留成功后才释放订阅旧版本；
 失败保留最后版本并显示 stale，名称删除显示 missing，不自动删内容。
 `unpin REF` 只释放保存的实际 roots，不重新解析或修改共享 Name，不自动 GC；
 `unpin CONTENT_CID`
-仅释放普通 CID pin owner，合法历史／其他 owner 仍保护各自内容。`--snapshot`
-将 payload 直接链接进永久保留的 publication 历史，普通 unpin 不解除这份保护；
-目前没有释放 publication 历史的 CLI。
+仅释放普通 CID pin owner，合法 previous 历史／其他 owner 仍保护各自内容。
+当前 payload 不自动加入历史 owner；解除 Name 和普通 pin 后可被显式 GC 回收。
+目前没有释放 publication 历史的 CLI；`fs rm` 只解除路径，不 unpin 或 GC。
 本机内容别名和 `pin add/delete/rename` 已移除，Swarm Names 是唯一可变命名权威。
 旧具名 pins 原样归档为 `legacy_named_pins`，list 可审查，按准确 CID unpin 释放
 原 Store owner，不丢弃历史、身份或恢复数据。旧 Kubo RPC owner 仍需独立管理。

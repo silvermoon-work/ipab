@@ -76,9 +76,9 @@ const builtSkill = {
   schemaCid: skillSchemaCid,
 };
 const publishResult = ndjson(
-  { cid: templateCid, contentCid: templateCid },
-  { cid: appCid, contentCid: appCid },
-  { cid: skillCid, contentCid: skillCid },
+  { cid: templateCid },
+  { cid: appCid },
+  { cid: skillCid },
   { association: { schemaCid: supportedSchemaCid, appCid } },
   { root: head },
 );
@@ -199,9 +199,9 @@ describe("trusted daemon asset assertions", { tags: ["release-e2e"] }, () => {
     expect(() => {
       a.published(
         ndjson(
-          { cid: templateCid, contentCid: templateCid },
-          { cid: appCid, contentCid: appCid },
-          { cid: skillCid, contentCid: skillCid },
+          { cid: templateCid },
+          { cid: appCid },
+          { cid: skillCid },
           { association: { schemaCid: supportedSchemaCid, appCid } },
           { root: templateCid },
         ),

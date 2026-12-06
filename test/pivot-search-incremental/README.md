@@ -13,13 +13,13 @@ publish anything.
   and is approved by its owner.
 - The member receives the nested Content Bundle fixture directory from the test
   case Bundle (`bundle:///fixtures/design` → `client://member/home/lab/design`),
-  builds it with `ipab --json bundle build`, and publishes it with `--snapshot`
-  at `docs/design`. It contains a nested Bundle at `docs/design/sub/spec`.
-  Initial `search design` returns exactly six indexed paths: `docs/design`, its
-  `entry.json`, `notes.txt`, `sub`, `sub/spec`, and `sub/spec/entry.json`.
-  Assertions dynamically verify `docs/design`'s CID, both Bundle titles, and
-  both Bundle `schemaCid`s against the `build-design` step output via
-  `context.steps`.
+  builds it with `ipab --json bundle build`, and directly binds it with
+  `fs set docs/design --source` at `docs/design`. It contains a nested Bundle at
+  `docs/design/sub/spec`. Initial `search design` returns exactly six indexed
+  paths: `docs/design`, its `entry.json`, `notes.txt`, `sub`, `sub/spec`, and
+  `sub/spec/entry.json`. Assertions dynamically verify `docs/design`'s CID, both
+  Bundle titles, and both Bundle `schemaCid`s against the `build-design` step
+  output via `context.steps`.
 - Remote `q=needle`, `prefix=docs/design`, `kind=bundle`, and exact `schemaCid`
   (from `build-design`) return exactly the two Bundles. Independent dir/file
   prefix filters and zero-result filters are checked. CLI spelling for

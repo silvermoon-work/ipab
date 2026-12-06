@@ -112,7 +112,7 @@ standard exact Template type. App support is generated from its Format.
 Authorized operators can explicitly publish and register:
 
 ```sh
-ipab --swarm DAMoE publish apps/bug ./bundles/bug-app/dist/app.car
+ipab --swarm DAMoE fs set apps/bug --source ./bundles/bug-app/dist/app.car
 ipab --swarm DAMoE publish types/bug ./bundles/bug-app/dist/bug-contract.car
 ipab --swarm DAMoE publish ipab/template/bug ./bundles/bug-app/dist/bug-template.car
 ipab --swarm DAMoE publish examples/bug ./bundles/bug-app/dist/bug-example.car

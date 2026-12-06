@@ -64,7 +64,8 @@ describe("case source contract", { tags: ["unit"] }, () => {
         if (retryIds.has(step.id))
           expect(step.retry).toEqual({ timeout: 60_000, interval: 1_000 });
         if (step.id === "approve") expect(step.run).not.toContain("--pivot");
-        if (step.id === "publish") expect(step.run).toContain("--snapshot");
+        if (step.id === "publish")
+          expect(step.run).toContain("fs set notes/onboarding --source");
         if (step.id === "remote-search") {
           expect(step.client).toBe("member");
           expect(step.run).toContain("--schema");

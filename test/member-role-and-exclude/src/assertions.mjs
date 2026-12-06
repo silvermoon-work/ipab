@@ -14,7 +14,7 @@ import { createPublicKey, verify } from "node:crypto";
  * @typedef {{pivot:boolean}} ProfileOutput
  * @typedef {{cid:string,targetCid:string,directory:string}} GetOutput
  * @typedef {{cid:string}} BuildOutput
- * @typedef {{cid:string,contentCid:string}} PublishOutput
+ * @typedef {{cid:string}} PublishOutput
  * @typedef {{completed:boolean}} ExcludeOutput
  */
 
@@ -313,7 +313,7 @@ export function publishedViaReceipt(actual, context) {
     priorJson(context, "writer-build-note")
   );
   assert.equal(cid(published.cid), cid(build.cid));
-  assert.equal(published.contentCid, build.cid);
+  assert.equal(Object.hasOwn(published, "contentCid"), false);
   assert.match(actual.stderr, /Received HEAD write receipt from Pivot/);
 }
 

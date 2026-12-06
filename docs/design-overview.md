@@ -883,3 +883,14 @@ HTTP listening、App 启动、实际展示或任务完成是不同状态。
 
 这些设计应复用现有协议并保持最小边界，
 不因为追求统一入口而制造新的执行引擎、通用管理平台或多余配置层。
+
+## CLI 路径绑定与版本发布
+
+独立对象入口 `fs/publish/search/register/templates/skills` 不嵌套到
+Swarm／Host／Runs。`fs set PATH CID` 保持原始 target，互斥的 `--source SOURCE`
+只增加有效 Bundle 来源准备便利，不包装 Artifact。`publish NAME SOURCE`
+总生成一个 Artifact，包括 App／Meta；准确 `--expect E` 是原 target，直接
+Bundle E 原样作 previous。旧 snapshot flag 早期退出 2并指引 source FS。
+一次 Daemon Ownership/session 保护来源、Artifact、新路径块，持久归属确认后
+才释放。当前 payload 普通 pin 与 previous 历史 owner 分离；local 同样显式
+保留字符串历史，旧 v2–v6 FS 只读、普通版本发布保留原格式。

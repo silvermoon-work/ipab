@@ -356,7 +356,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
   });
 
   // TC-S2
-  it("protectedRootNames and assertWritableSwarmFsPath guard v7 root metadata and allow non-reserved or legacy paths", () => {
+  it("I12: guards current v7 root metadata including nested first segments, without reserving ipab or legacy paths", () => {
     const v7Default: SwarmModule.Snapshot = {
       v: 2,
       names: {},
@@ -398,6 +398,33 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       "custom-type.yaml",
     ]);
     expect(protectedRootNames(v6Legacy).size).toBe(0);
+    const nested: SwarmModule.Snapshot = {
+      ...v7Custom,
+      stateBundle: {
+        ...v7Custom.stateBundle!,
+        unixfsRoot: {
+          version: 7,
+          typeFile: "types/root.yaml",
+          entryFile: "meta/root.json",
+        },
+      },
+    };
+    expect([...protectedRootNames(nested)].sort()).toEqual([
+      ".bundle.yaml",
+      "meta",
+      "types",
+    ]);
+    for (const path of [
+      "types",
+      "types/root.yaml",
+      "types/user",
+      "meta",
+      "meta/root.json",
+      "meta/user",
+    ])
+      expect(() => {
+        assertWritableSwarmFsPath(nested, normalizeSwarmFsPath(path));
+      }).toThrow("protected");
 
     for (const bad of [
       normalizeSwarmFsPath("/", { allowRoot: true }),
@@ -1451,6 +1478,83 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
   });
 
   // TC-S9
+  it(
+    "I07/I10: provides explicit source dependencies without adding them to history or changing raw target identity",
+    { tags: ["release-e2e"] },
+    async () => {
+      const env = createLocalEnv();
+      try {
+        const target = (await putRaw(env.store, "source target")).toString();
+        const dependency = (
+          await putRaw(env.store, "source business dependency")
+        ).toString();
+        const v7 = await makeV7Root(env.store);
+        env.context.node = FAKE_NODE;
+        mockHooks.pointer = () =>
+          Promise.resolve({
+            read: () =>
+              Promise.resolve({
+                value: { root: v7.rootCid.toString() },
+                root: v7.rootCid.toString(),
+                cid: "bafyhead",
+                etag: '"bafyhead"',
+              }),
+            write: () => Promise.resolve({ value: {}, cid: "bafywritten" }),
+            writeWithReceipt: () =>
+              Promise.resolve({ value: {}, cid: "bafywritten" }),
+          });
+        mockHooks.readSnapshot = () => Promise.resolve(v7.snapshot);
+        mockHooks.writeNamesHead = (_ctx, _url, _head, root) =>
+          Promise.resolve({ value: { root }, cid: "bafywritten" });
+        mockHooks.swarmHeader = () =>
+          Promise.resolve(
+            makeFakeHeader(
+              v7.snapshot,
+              v7.rootCid.toString(),
+              "network",
+              "bafywritten",
+            ),
+          );
+        const provide = vi
+          .fn<typeof ContentProviderModule.provideShallowContent>()
+          .mockResolvedValue();
+        mockHooks.provideShallowContent = provide;
+        const prepared = await setSwarmFsPath(
+          env.context,
+          REMOTE_SWARM_URL,
+          "source/prepared",
+          target,
+          { recursiveRoots: [target, dependency] },
+        );
+        expect(prepared.cid).toBe(target);
+        expect(
+          (
+            await resolveUnixfsPath(
+              env.store,
+              CID.parse(prepared.rootCid),
+              "source/prepared",
+            )
+          )?.toString(),
+        ).toBe(target);
+        expect(provide.mock.calls[0]![1].recursiveRoots).toEqual([
+          target,
+          dependency,
+        ]);
+        expect(provide.mock.calls[0]![1].retainedRecursive).toEqual([target]);
+        await setSwarmFsPath(
+          env.context,
+          REMOTE_SWARM_URL,
+          "source/raw",
+          target,
+        );
+        expect(provide.mock.calls[1]![1].recursiveRoots).toEqual([target]);
+        expect(provide.mock.calls[1]![1].retainedRecursive).toEqual([target]);
+      } finally {
+        await env.cleanup();
+      }
+    },
+  );
+
   it("setSwarmFsPath validates local block presence and enforces expect/replace/idempotency matrix", async () => {
     const env = createLocalEnv();
     try {

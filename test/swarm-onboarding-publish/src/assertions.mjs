@@ -296,7 +296,7 @@ export async function published(actual, context) {
   const build = await buildResult(rawBuild);
   const pub = object(rawPublish);
   assert.equal(pub.cid, build.cid);
-  assert.equal(pub.contentCid, build.cid);
+  assert.equal(Object.hasOwn(pub, "contentCid"), false);
   assert.match(actual.stderr, /Requesting Pivot-signed HEAD write receipt/);
   assert.match(actual.stderr, /Received HEAD write receipt from Pivot/);
 }

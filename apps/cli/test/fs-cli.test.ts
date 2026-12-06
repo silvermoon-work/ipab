@@ -118,6 +118,30 @@ async function createCliWorkspace(): Promise<{
 }
 
 describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
+  it("I02: accepts exactly one raw CID or explicit source and preserves overwrite options", () => {
+    const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    for (const overwrite of [[], ["--expect", cid], ["--replace"]]) {
+      expect(
+        parse(["fs", "set", "notes/x", cid, ...overwrite]).positional,
+      ).toEqual(["notes/x", cid]);
+      expect(
+        parse(["fs", "set", "notes/x", "--source", "note.md", ...overwrite])
+          .options.source,
+      ).toBe("note.md");
+    }
+    for (const target of [
+      [],
+      [cid, "--source", "note.md"],
+      ["--source"],
+      ["--source", ""],
+      ["--source", "x", "--source", "x"],
+      ["note.md"],
+      ["--source", "x", "--expect", cid, "--replace"],
+    ])
+      expect(() => parse(["fs", "set", "notes/x", ...target])).toThrow();
+    for (const action of ["ls", "stat", "rm"])
+      expect(() => parse(["fs", action, "notes/x", "--source", "x"])).toThrow();
+  });
   afterEach(() => {
     resetHooks();
     vi.unstubAllEnvs();

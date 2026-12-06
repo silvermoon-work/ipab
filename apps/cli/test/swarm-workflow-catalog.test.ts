@@ -84,6 +84,7 @@ import { skillType } from "../src/skill-definition.js";
 import type { WorkflowPorts } from "./swarm-workflow-mocks.js";
 import {
   createWorkflowHarness,
+  bindSource,
   type FailHandler,
   type Resource,
 } from "./swarm-workflow-harness.js";
@@ -279,10 +280,9 @@ describe(
         registryPath: "custom/apps",
         skillPath: "custom/skills",
       });
-      await publish(owner, seeded[0]!, {
+      await bindSource(owner, seeded[0]!, {
         swarm: url,
         name: "ipab/templates/custom/node",
-        snapshot: true,
       });
       const schemaCid = (
         await encodeSchema({ contentType: "application/json" })
@@ -293,13 +293,13 @@ describe(
         entry: "resources/app.cjs",
       });
       expect(
-        await publish(owner, appCid, {
+        await bindSource(owner, appCid, {
           swarm: url,
           name: `ipab/registry/${schemaCid}`,
         }),
       ).toBe(appCid);
       expect(
-        await publish(owner, metaCid, {
+        await bindSource(owner, metaCid, {
           swarm: url,
           name: "notes/custom-meta",
         }),
@@ -510,8 +510,12 @@ describe(
             }
           },
         );
+        let published: string | undefined;
         if (operation === "publish")
-          await publish(owner, app, { swarm: url, name: "apps/reader" });
+          published = await publish(owner, app, {
+            swarm: url,
+            name: "apps/reader",
+          });
         else if (operation === "register")
           await setSwarmAssociation(owner, url, {
             schemaCid,
@@ -534,7 +538,11 @@ describe(
                 : registryName
           ]?.toString(),
         ).toBe(
-          operation === "publish" || operation === "register" ? app : undefined,
+          operation === "publish"
+            ? published
+            : operation === "register"
+              ? app
+              : undefined,
         );
         expect(get.mock.calls.some(([cid]) => cid === unavailable)).toBe(false);
         expect(ports.provide.mock.lastCall![1]).toEqual(
@@ -901,7 +909,6 @@ describe(
       await publish(owner, content, {
         swarm: url,
         name: "notes/compat",
-        snapshot: true,
       });
       const next = await swarmHeader(owner, url, true);
       const bundle = await openBundle(CID.parse(next.stateCid), {
@@ -942,7 +949,6 @@ describe(
         publish(owner, content, {
           swarm: url,
           name: "notes/foreign",
-          snapshot: true,
         }),
       ).rejects.toThrow("does not match");
       const state = owner.state!;
@@ -1077,7 +1083,7 @@ describe(
         ),
       ).toBe(true);
     });
-    it("keeps the legacy exact Meta working for templates and registry but requires an explicit typed skills migration", async () => {
+    it("keeps legacy direct Meta readable but does not treat version publication as a root migration", async () => {
       mockSkillRetention();
       const header = await swarmHeader(owner, url, true);
       const seededNames = await snapshotNames(header);
@@ -1086,26 +1092,40 @@ describe(
         templatePath: "ipab/templates",
         registryPath: "ipab/registry",
       });
-      await publish(owner, legacy, {
-        swarm: url,
-        name: "ipab",
+      await changeState({
+        v: 2,
+        names: { ...seededNames, ipab: CID.parse(legacy) },
       });
       expect(await resolveTemplateSelector(owner, "node", url)).toBe(
         seededNames["ipab/templates/node"]!.toString(),
       );
       expect(await swarmRegistrations(owner, url)).toEqual([]);
       await expect(swarmSkills(owner, url, [], "test-skills")).rejects.toThrow(
-        `--expect ${legacy}`,
+        "new seeded v7 Swarm",
       );
       const migrated = await jsonBundle(store, swarmMetaType, {
         templatePath: "ipab/templates",
         registryPath: "ipab/registry",
         skillPath: "custom/skills",
       });
-      await publish(owner, migrated, {
+      const version = await publish(owner, migrated, {
         swarm: url,
         name: "ipab",
         expect: legacy,
+      });
+      expect(version).not.toBe(migrated);
+      await expect(
+        swarmMeta(owner, await swarmHeader(owner, url, true)),
+      ).rejects.toThrow("direct typed Meta");
+      await changeState({
+        ...header.snapshot,
+        stateBundle: {
+          ...header.snapshot.stateBundle!,
+          meta: {
+            ...header.snapshot.stateBundle!.meta,
+            skillPath: "custom/skills",
+          },
+        },
       });
       expect(await swarmSkills(owner, url, [], "test-skills")).toEqual([]);
       const cid = seededNames["ipab/skills/global/ipab"]!.toString();
@@ -1265,10 +1285,9 @@ describe(
       const value = { schemaCid, appCid, argv: ["%"] };
       await swarmHeader(member, url);
       ports.provide.mockImplementationOnce(async () => {
-        await publish(member, named, {
+        await bindSource(member, named, {
           swarm: url,
           name: "notes/shared",
-          snapshot: true,
         });
       });
       expect(await setSwarmAssociation(owner, url, value)).toEqual(value);
@@ -1286,10 +1305,9 @@ describe(
       );
       const provided = ports.provide.mock.calls.flatMap(([, roots]) => roots);
       expect(provided).toEqual(expect.arrayContaining([appCid, source]));
-      await publish(member, named, {
+      await bindSource(member, named, {
         swarm: url,
         name: "notes/after-registration",
-        snapshot: true,
       });
       expect(await swarmRegistrations(member, url)).toEqual([value]);
       const registeredHead = await swarmHeader(owner, url, true);
@@ -1388,10 +1406,9 @@ describe(
       const warmNames = await snapshotNames(warm);
       const original = warmNames["ipab/templates/node"]!.toString();
       const replacement = warmNames["ipab/templates/web-app"]!.toString();
-      await publish(owner, replacement, {
+      await bindSource(owner, replacement, {
         swarm: url,
         name: "custom/node",
-        snapshot: true,
       });
       const before = await swarmHeader(owner, url, true);
       await changeState({
@@ -1740,10 +1757,9 @@ describe(
       expect(await swarmTypeSkills(owner, url)).toEqual([]);
 
       // TC-C1: legacy flat entry directly under ipab/skills/ is silently ignored
-      await publish(owner, skillA, {
+      await bindSource(owner, skillA, {
         swarm: url,
         name: "ipab/skills/legacy-flat",
-        snapshot: true,
       });
       expect(await swarmTypeSkills(owner, url)).toEqual([]);
       expect(

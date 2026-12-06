@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { IpfsStore } from "@ipab/ipfs-store";
@@ -12,7 +11,9 @@ import {
   trustedEventSchemas,
 } from "@silvermoon-work/silvermoon-core";
 import { CID } from "multiformats/cid";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DaemonClient } from "../../../apps/cli/src/daemon-client.js";
+import { daemonClientEndpoint } from "../../../apps/cli/src/daemon.js";
 import {
   builtinCarPath,
   builtinEventSchemaPath,
@@ -41,8 +42,13 @@ import {
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
+let pendingSmoke: Promise<void> | undefined;
 
 afterEach(async () => {
+  if (pendingSmoke) {
+    await Promise.allSettled([pendingSmoke]);
+    pendingSmoke = undefined;
+  }
   delete process.env.TASK_CONTENT_CONFIG;
   while (tempDirs.length > 0) {
     await rm(tempDirs.pop()!, { recursive: true, force: true });
@@ -50,8 +56,9 @@ afterEach(async () => {
 });
 
 async function makeTempDir(): Promise<string> {
+  await mkdir(resolve(".test-work"), { recursive: true });
   const dir = await mkdtemp(
-    join(await realpath(tmpdir()), "silvermoon-cli-test-"),
+    join(resolve(".test-work"), "silvermoon-cli-test-"),
   );
   tempDirs.push(dir);
   return dir;
@@ -60,32 +67,32 @@ async function makeTempDir(): Promise<string> {
 function fakeManifest(suffix = "v1"): BuiltinManifest {
   return {
     checkRunner: {
-      file: "app.check-runner.car",
+      file: `app.check-runner.${suffix}.car`,
       cid: `bafyrunner${suffix}`,
       localName: ".silvermoon/apps/check",
     },
     projectCheck: {
-      file: "check.project.car",
+      file: `check.project.${suffix}.car`,
       cid: `bafyproject${suffix}`,
       localName: ".silvermoon/checks/project",
     },
     ideaCheck: {
-      file: "check.idea.car",
+      file: `check.idea.${suffix}.car`,
       cid: `bafyidea${suffix}`,
       localName: ".silvermoon/checks/idea",
     },
     commitCheck: {
-      file: "check.commit.car",
+      file: `check.commit.${suffix}.car`,
       cid: `bafycommit${suffix}`,
       localName: ".silvermoon/checks/commit",
     },
     ideaTemplate: {
-      file: "template.idea.car",
+      file: `template.idea.${suffix}.car`,
       cid: `bafytemplate${suffix}`,
       localName: ".silvermoon/templates/idea",
     },
     silvermoonSkill: {
-      file: "skill.silvermoon.car",
+      file: `skill.silvermoon.${suffix}.car`,
       cid: `bafyskill${suffix}`,
       localName: ".silvermoon/skills/silvermoon",
     },
@@ -111,8 +118,8 @@ function createFakeIpabRunner(localNames: Map<string, string>): {
         return Promise.resolve({
           code: 0,
           stdout: JSON.stringify({
-            cid,
-            ...(name.includes("commit") ? { targetCid: `art-${cid}` } : {}),
+            cid: cid.startsWith("art-") ? cid.slice(4) : cid,
+            targetCid: cid,
           }),
           stderr: "",
         });
@@ -120,16 +127,39 @@ function createFakeIpabRunner(localNames: Map<string, string>): {
       if (args[0] === "bundle" && args[1] === "import") {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
       }
-      if (args[0] === "--swarm" && args[2] === "publish") {
-        const name = args[3]!;
-        const cid = args[4]!;
+      if (args[3] === "fs" && args[4] === "stat") {
+        const cid = localNames.get(args[5]!);
+        return Promise.resolve(
+          cid
+            ? { code: 0, stdout: JSON.stringify({ cid }), stderr: "" }
+            : { code: 1, stdout: "", stderr: "Not found" },
+        );
+      }
+      if (args[3] === "fs" && args[4] === "set") {
+        const name = args[5]!;
+        const source = args[7]!;
+        const suffix = /\.(v\d+)\.car$/.exec(source)?.[1] ?? "v1";
+        const manifest = fakeManifest(suffix);
+        const asset = [
+          manifest.checkRunner,
+          manifest.projectCheck,
+          manifest.ideaCheck,
+          manifest.commitCheck,
+          manifest.ideaTemplate,
+          manifest.silvermoonSkill,
+        ].find((item) => source.endsWith(item.file));
+        if (!asset)
+          return Promise.resolve({
+            code: 1,
+            stdout: "",
+            stderr: "Unknown mock source",
+          });
+        const cid = asset.cid;
         const expectIdx = args.indexOf("--expect");
         if (expectIdx !== -1) {
           const expected = args[expectIdx + 1]!;
           const prev = localNames.get(name);
-          const expectedPrev =
-            prev && name.includes("commit") ? `art-${prev}` : prev;
-          if (expectedPrev !== expected) {
+          if (prev !== expected) {
             return Promise.resolve({
               code: 1,
               stdout: "",
@@ -162,54 +192,378 @@ function createFakeIpabRunner(localNames: Map<string, string>): {
   return { runner, calls };
 }
 
+describe(
+  "built Silvermoon offline asset injection",
+  { tags: ["release-e2e"], timeout: 30_000 },
+  () => {
+    it("D02: injects exact direct assets, preserves old raw baselines and user changes, and runs a real offline Check", () => {
+      pendingSmoke = (async () => {
+        const root = await makeTempDir(),
+          stateDir = join(root, "state"),
+          home = join(root, "home"),
+          repo = join(root, "repo"),
+          config = join(root, "content.json");
+        await mkdir(join(repo, ".silvermoon"), { recursive: true });
+        await mkdir(home);
+        await writeFile(
+          config,
+          JSON.stringify({ backend: "local", dataDir: join(root, "blocks") }),
+        );
+        const env = {
+          PATH: process.env.PATH,
+          HOME: home,
+          USERPROFILE: home,
+          IPAB_STATE_DIR: stateDir,
+          TASK_CONTENT_CONFIG: config,
+        };
+        await execFileAsync("git", ["init", "-q", "-b", "main"], {
+          cwd: repo,
+          env,
+        });
+        const hooks = join(root, "hooks");
+        await mkdir(hooks);
+        await execFileAsync(
+          "git",
+          [
+            "-c",
+            `core.hooksPath=${hooks}`,
+            "-c",
+            "user.name=Smoke",
+            "-c",
+            "user.email=smoke@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Offline fixture\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+          ],
+          { cwd: repo, env },
+        );
+        const builtinDir = resolve("dist/builtins");
+        const manifest = await loadBuiltinManifest(builtinDir);
+        const silvermoon = createProcessIpabRunner(resolve("dist/main.js"));
+        const ipab = createProcessIpabRunner(resolveBundledIpabMain());
+        const run = async (
+          runner: IpabRunner,
+          args: string[],
+          expected = 0,
+        ) => {
+          const result = await runner.run(args, { stateDir, env });
+          expect(result.code, result.stderr).toBe(expected);
+          return result;
+        };
+        const check = async (verifyOutput = false) => {
+          const outcome = await run(
+            silvermoon,
+            ["check-project", "--repo", repo, "--json"],
+            1,
+          );
+          const report = JSON.parse(outcome.stdout) as {
+            outputCid: string;
+            problems: Array<{ code: string }>;
+          };
+          expect(report.problems.map((problem) => problem.code)).toContain(
+            "silvermoon-folder-config-file-valid",
+          );
+          if (!verifyOutput) return;
+          const result = JSON.parse(
+            (
+              await run(silvermoon, [
+                "inspect",
+                report.outputCid,
+                "result.json",
+              ])
+            ).stdout,
+          ) as { pass: boolean };
+          expect(result.pass).toBe(false);
+          const rootEntry = JSON.parse(
+            (await run(silvermoon, ["inspect", report.outputCid, "--json"]))
+              .stdout,
+          ) as { entries: Array<{ name: string; cid: string }> };
+          expect(
+            rootEntry.entries.find((entry) => entry.name === "check")?.cid,
+          ).toBe(manifest.projectCheck.cid);
+          const history = JSON.parse(
+            (await run(ipab, ["--json", "history", "list", "--limit", "1"]))
+              .stdout,
+          ) as { items: Array<{ appCid: string; argv: string[] }> };
+          expect(history.items[0]).toMatchObject({
+            appCid: manifest.checkRunner.cid,
+            argv: ["run", manifest.projectCheck.cid],
+          });
+        };
+        try {
+          for (const schema of manifest.eventSchemas) {
+            const actual = await run(silvermoon, ["inspect", schema.cid]);
+            expect(Buffer.from(actual.stdout)).toEqual(
+              await readFile(builtinEventSchemaPath(schema, builtinDir)),
+            );
+          }
+          await check(true);
+          const assets = [
+            manifest.checkRunner,
+            manifest.projectCheck,
+            manifest.ideaCheck,
+            manifest.commitCheck,
+            manifest.ideaTemplate,
+            manifest.silvermoonSkill,
+          ];
+          for (const asset of assets) {
+            const raw = JSON.parse(
+              (
+                await run(ipab, [
+                  "--swarm",
+                  "local",
+                  "--json",
+                  "fs",
+                  "stat",
+                  asset.localName,
+                ])
+              ).stdout,
+            ) as { cid: string };
+            expect(raw.cid).toBe(asset.cid);
+          }
+          const ledgerPath = join(stateDir, "silvermoon-injected.json");
+          const originalLedger = await readFile(ledgerPath, "utf8");
+          await check();
+          expect(await readFile(ledgerPath, "utf8")).toBe(originalLedger);
+          const setPrior = async () => {
+            const ledger = JSON.parse(await readFile(ledgerPath, "utf8")) as {
+              injected: Record<string, string>;
+            };
+            ledger.injected.projectCheck = manifest.ideaCheck.cid;
+            await writeFile(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+          };
+          await run(ipab, [
+            "--swarm",
+            "local",
+            "--json",
+            "fs",
+            "set",
+            manifest.projectCheck.localName,
+            "--source",
+            join(builtinDir, manifest.ideaCheck.file),
+            "--expect",
+            manifest.projectCheck.cid,
+          ]);
+          await setPrior();
+          await check();
+          const direct = JSON.parse(
+            (
+              await run(ipab, [
+                "--swarm",
+                "local",
+                "--json",
+                "fs",
+                "stat",
+                manifest.projectCheck.localName,
+              ])
+            ).stdout,
+          ) as { cid: string };
+          expect(direct.cid).toBe(manifest.projectCheck.cid);
+          await run(ipab, [
+            "--swarm",
+            "local",
+            "--json",
+            "publish",
+            manifest.projectCheck.localName,
+            join(builtinDir, manifest.ideaCheck.file),
+            "--expect",
+            manifest.projectCheck.cid,
+          ]);
+          await setPrior();
+          await check();
+          const adopted = JSON.parse(
+            (
+              await run(ipab, [
+                "--swarm",
+                "local",
+                "--json",
+                "fs",
+                "stat",
+                manifest.projectCheck.localName,
+              ])
+            ).stdout,
+          ) as { cid: string };
+          expect(adopted.cid).toBe(manifest.projectCheck.cid);
+          await run(ipab, [
+            "--swarm",
+            "local",
+            "--json",
+            "fs",
+            "set",
+            manifest.projectCheck.localName,
+            "--source",
+            join(builtinDir, manifest.commitCheck.file),
+            "--expect",
+            manifest.projectCheck.cid,
+          ]);
+          await setPrior();
+          await check(true);
+          const user = JSON.parse(
+            (
+              await run(ipab, [
+                "--swarm",
+                "local",
+                "--json",
+                "fs",
+                "stat",
+                manifest.projectCheck.localName,
+              ])
+            ).stdout,
+          ) as { cid: string };
+          expect(user.cid).toBe(manifest.commitCheck.cid);
+          const ledger = JSON.parse(await readFile(ledgerPath, "utf8")) as {
+            injected: Record<string, string>;
+          };
+          expect(ledger.injected.projectCheck).toBe(manifest.ideaCheck.cid);
+        } finally {
+          const endpoint = await daemonClientEndpoint(stateDir);
+          if (endpoint) {
+            const owned = new DaemonClient({
+              stateDir,
+              endpoint,
+              autoStart: false,
+            });
+            expect(await owned.request("GET", "/health")).toMatchObject({
+              pid: endpoint.pid,
+              stateDir,
+              api: "v1",
+            });
+            expect(
+              await owned.request("POST", "/v1/daemon/shutdown", {}),
+            ).toEqual({ ok: true });
+            await vi.waitFor(async () => {
+              expect(await daemonClientEndpoint(stateDir)).toBeNull();
+              try {
+                process.kill(endpoint.pid, 0);
+                throw new Error("Owned daemon is still running.");
+              } catch (cause) {
+                expect(cause).toMatchObject({ code: "ESRCH" });
+              }
+            });
+          }
+        }
+      })();
+      return pendingSmoke;
+    });
+  },
+);
+
 describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
-  it("injects built-ins lazily, stays idempotent, upgrades owned names, and never overwrites user conflicts", async () => {
-    const stateDir = await makeTempDir();
-    const localNames = new Map<string, string>();
-    const { runner } = createFakeIpabRunner(localNames);
+  it(
+    "I24: injects source FS lazily, upgrades exact raw/Artifact targets and preserves user conflicts",
+    { tags: ["mock"] },
+    async () => {
+      const stateDir = await makeTempDir();
+      const localNames = new Map<string, string>();
+      const { runner, calls } = createFakeIpabRunner(localNames);
 
-    const v1 = fakeManifest("v1");
-    const first = await ensureBuiltins({
-      manifest: v1,
-      runner,
-      stateDir,
-      carPathOf: (asset) => `/cars/${asset.file}`,
-    });
-    expect(first.injected).toHaveLength(6);
-    expect(first.skippedConflicts).toHaveLength(0);
-    expect(localNames.get(".silvermoon/checks/project")).toBe("bafyprojectv1");
+      const v1 = fakeManifest("v1");
+      const first = await ensureBuiltins({
+        manifest: v1,
+        runner,
+        stateDir,
+        carPathOf: (asset) => `/cars/${asset.file}`,
+      });
+      expect(first.injected).toHaveLength(6);
+      expect(first.skippedConflicts).toHaveLength(0);
+      expect(localNames.get(".silvermoon/checks/project")).toBe(
+        "bafyprojectv1",
+      );
 
-    // Second run is a pure no-op
-    const second = await ensureBuiltins({
-      manifest: v1,
-      runner,
-      stateDir,
-      carPathOf: (asset) => `/cars/${asset.file}`,
-    });
-    expect(second.unchanged).toHaveLength(6);
-    expect(second.injected).toHaveLength(0);
+      // Second run is a pure no-op
+      const second = await ensureBuiltins({
+        manifest: v1,
+        runner,
+        stateDir,
+        carPathOf: (asset) => `/cars/${asset.file}`,
+      });
+      expect(second.unchanged).toHaveLength(6);
+      expect(second.injected).toHaveLength(0);
 
-    // User modifies one local Name manually; upgrade must preserve it while updating owned ones
-    localNames.set(".silvermoon/checks/project", "bafyusercustom");
-    const v2 = fakeManifest("v2");
-    const upgraded = await ensureBuiltins({
-      manifest: v2,
-      runner,
-      stateDir,
-      carPathOf: (asset) => `/cars/${asset.file}`,
-    });
-    expect(upgraded.updated).toHaveLength(5);
-    expect(upgraded.skippedConflicts).toEqual([
-      {
-        key: "projectCheck",
-        localName: ".silvermoon/checks/project",
-        existingCid: "bafyusercustom",
-        expectedCid: "bafyprojectv2",
-      },
-    ]);
-    expect(localNames.get(".silvermoon/checks/project")).toBe("bafyusercustom");
-    expect(localNames.get(".silvermoon/checks/commit")).toBe("bafycommitv2");
-  });
+      // User modifies one local Name manually; upgrade must preserve it while updating owned ones
+      localNames.set(".silvermoon/checks/project", "bafyusercustom");
+      localNames.set(".silvermoon/checks/commit", "art-bafycommitv1");
+      const v2 = fakeManifest("v2");
+      const upgraded = await ensureBuiltins({
+        manifest: v2,
+        runner,
+        stateDir,
+        carPathOf: (asset) => `/cars/${asset.file}`,
+      });
+      expect(upgraded.updated).toHaveLength(5);
+      expect(upgraded.skippedConflicts).toEqual([
+        {
+          key: "projectCheck",
+          localName: ".silvermoon/checks/project",
+          existingCid: "bafyusercustom",
+          expectedCid: "bafyprojectv2",
+        },
+      ]);
+      expect(localNames.get(".silvermoon/checks/project")).toBe(
+        "bafyusercustom",
+      );
+      expect(localNames.get(".silvermoon/checks/commit")).toBe("bafycommitv2");
+      expect(calls.some((args) => args.includes("publish"))).toBe(false);
+      expect(
+        calls.some(
+          (args) =>
+            args.includes("--expect") && args.includes("art-bafycommitv1"),
+        ),
+      ).toBe(true);
+      expect(calls.filter((args) => args[0] === "bundle")).toHaveLength(1);
+      expect((await readdir(stateDir)).some((name) => name.startsWith("silvermoon-read-"))).toBe(false);
+    },
+  );
+
+  it(
+    "I24: rejects a raw target changed after ownership preview without replace or a false ledger update",
+    { tags: ["mock"] },
+    async () => {
+      const stateDir = await makeTempDir(),
+        names = new Map<string, string>();
+      const { runner, calls } = createFakeIpabRunner(names);
+      await ensureBuiltins({
+        manifest: fakeManifest("v1"),
+        runner,
+        stateDir,
+        carPathOf: (asset) => asset.file,
+      });
+      const before = await readFile(
+        join(stateDir, "silvermoon-injected.json"),
+        "utf8",
+      );
+      const concurrent: IpabRunner = {
+        run(args, options) {
+          if (
+            args[3] === "fs" &&
+            args[4] === "set" &&
+            args[5] === ".silvermoon/checks/project"
+          )
+            names.set(args[5], "bafy-user-race");
+          return runner.run(args, options);
+        },
+      };
+      await expect(
+        ensureBuiltins({
+          manifest: fakeManifest("v2"),
+          runner: concurrent,
+          stateDir,
+          carPathOf: (asset) => asset.file,
+        }),
+      ).rejects.toThrow("CAS mismatch");
+      expect(names.get(".silvermoon/checks/project")).toBe("bafy-user-race");
+      expect(
+        await readFile(join(stateDir, "silvermoon-injected.json"), "utf8"),
+      ).toBe(before);
+      expect(
+        calls.some(
+          (args) => args.includes("--replace") || args.includes("publish"),
+        ),
+      ).toBe(false);
+    },
+  );
 
   it("renders a compact progressive report and returns exit code 1 on business failure", async () => {
     const stateDir = await makeTempDir();
@@ -359,7 +713,7 @@ describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
     expect(await loadBuiltinManifest(dir)).toEqual(manifest);
     expect(builtinsDirectory()).toContain("builtins");
     expect(builtinCarPath(manifest.checkRunner)).toContain(
-      "app.check-runner.car",
+      manifest.checkRunner.file,
     );
 
     expect(defaultIpabStateDir({ IPAB_STATE_DIR: dir })).toBe(dir);

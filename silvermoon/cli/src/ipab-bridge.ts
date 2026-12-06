@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -165,23 +165,27 @@ async function currentLocalEntry(
   runner: IpabRunner,
   localName: string,
   stateDir: string,
+  knownDirect: readonly string[] = [],
 ): Promise<LocalEntry | undefined> {
-  const res = await runner.run(
-    ["--swarm", "local", "--json", "get", `ipab://local/${localName}`],
-    { stateDir },
-  );
-  if (res.code !== 0) return undefined;
+  const expectCid = await currentLocalFsCid(runner, localName, stateDir);
+  if (expectCid === undefined) return undefined;
+  if (knownDirect.includes(expectCid)) return { cid: expectCid, expectCid };
+  const destination = await mkdtemp(join(stateDir, "silvermoon-read-"));
   try {
-    const parsed = JSON.parse(res.stdout) as {
-      cid?: unknown;
-      targetCid?: unknown;
-    };
-    if (typeof parsed.cid !== "string") return undefined;
-    const expectCid =
-      typeof parsed.targetCid === "string" ? parsed.targetCid : parsed.cid;
-    return { cid: parsed.cid, expectCid };
-  } catch {
-    return undefined;
+    const res = await runner.run(
+      ["--swarm", "local", "--json", "get", `ipab://local/${localName}`, "--output", destination],
+      { stateDir },
+    );
+    if (res.code !== 0) return { cid: expectCid, expectCid };
+    try {
+      const parsed = JSON.parse(res.stdout) as { cid?: unknown };
+      if (typeof parsed.cid !== "string") return { cid: expectCid, expectCid };
+      return { cid: parsed.cid, expectCid };
+    } catch {
+      return { cid: expectCid, expectCid };
+    }
+  } finally {
+    await rm(destination, { recursive: true, force: true });
   }
 }
 
@@ -264,32 +268,36 @@ export async function ensureBuiltins(options: {
 
   for (const key of BUILTIN_KEYS) {
     const asset = manifest[key];
-    const existing = await currentLocalEntry(runner, asset.localName, stateDir);
+    const ownedCid = prior.injected[key];
+    const existing = await currentLocalEntry(
+      runner,
+      asset.localName,
+      stateDir,
+      [asset.cid, ...(ownedCid ? [ownedCid] : [])],
+    );
     if (existing?.cid === asset.cid) {
       nextInjected[key] = asset.cid;
       unchanged.push(key);
       continue;
     }
 
-    // Always import the built-in CAR into the local Store so execution can
-    // anchor directly to asset.cid even if the mutable local Name was modified.
-    const importRes = await runner.run(["bundle", "import", carPathOf(asset)], {
-      stateDir,
-    });
-    if (importRes.code !== 0) {
-      throw new Error(
-        `Failed to import built-in ${key} (${asset.file}): ${failureDetail(importRes)}`,
-      );
-    }
-
     if (existing === undefined) {
       const pubRes = await runner.run(
-        ["--swarm", "local", "publish", asset.localName, asset.cid],
+        [
+          "--swarm",
+          "local",
+          "--json",
+          "fs",
+          "set",
+          asset.localName,
+          "--source",
+          carPathOf(asset),
+        ],
         { stateDir },
       );
       if (pubRes.code !== 0) {
         throw new Error(
-          `Failed to publish built-in ${key} to ipab://local/${asset.localName}: ${failureDetail(pubRes)}`,
+          `Failed to bind built-in ${key} to ipab://local/${asset.localName}: ${failureDetail(pubRes)}`,
         );
       }
       nextInjected[key] = asset.cid;
@@ -303,9 +311,12 @@ export async function ensureBuiltins(options: {
         [
           "--swarm",
           "local",
-          "publish",
+          "--json",
+          "fs",
+          "set",
           asset.localName,
-          asset.cid,
+          "--source",
+          carPathOf(asset),
           "--expect",
           existing.expectCid,
         ],
@@ -319,6 +330,15 @@ export async function ensureBuiltins(options: {
       nextInjected[key] = asset.cid;
       updated.push(key);
     } else {
+      // Fixed-CID execution remains available without overwriting a user's Name.
+      const importRes = await runner.run(
+        ["bundle", "import", carPathOf(asset)],
+        { stateDir },
+      );
+      if (importRes.code !== 0)
+        throw new Error(
+          `Failed to import built-in ${key} (${asset.file}): ${failureDetail(importRes)}`,
+        );
       skippedConflicts.push({
         key,
         localName: asset.localName,

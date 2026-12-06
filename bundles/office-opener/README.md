@@ -42,7 +42,7 @@ Store or publishing to a Swarm.
 ## Publish and register explicitly
 
 ```sh
-ipab --json --swarm DAMoE publish apps/office-opener bundles/office-opener/dist/app.car
+ipab --json --swarm DAMoE fs set apps/office-opener --source bundles/office-opener/dist/app.car
 ipab --swarm DAMoE register set TYPE_CID ipab:///apps/office-opener
 ipab --swarm DAMoE register list
 ipab --swarm DAMoE open CONTENT_CID

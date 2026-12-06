@@ -1,5 +1,18 @@
 # Built-in Local Swarm Technical Design
 
+## 当前 CLI 写入语义
+
+`fs set PATH CID` 是原始绑定；互斥的 `fs set PATH --source SOURCE` 显式
+准备有效 Bundle 并直接绑定 `result.cid`。`publish NAME SOURCE [--expect E]`
+总是新 Artifact（包括 App／Meta），准确旧 target E 原样成为 previous，
+payload 相同也迭代。`--snapshot` 已移除，早期退出 2 并指引 source FS；
+FS same-target no-op 不等同于旧 initial-only snapshot。
+准备、stage 和路径提交由一次受保护 Daemon 操作完成，durable ownership
+接管后才释放临时归属。local HEAD owner 保护当前原生树；publication owner
+另保护准确 previous 历史／App source 字符串依赖。当前 payload 只有普通 CID
+pin，不因新 Artifact 自动永久保留；解除 Name／pin 后可显式 GC 回收。
+`fs rm` 不释放其他 owners 或 GC，不触及已有数据／远程协议／用户 daemon。
+
 ## 1. 背景与目标
 
 当前使用 IPAB 的核心能力（`publish`、`unpublish`、`search`、`register`、`open`、`templates`、`skills`、`pin ipab:///...`）必须先接入外部 HTTPS

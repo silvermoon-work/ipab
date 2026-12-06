@@ -163,12 +163,12 @@ export const testcase: TestCase = {
       "publish-design",
       "member",
       [
-        "out=$(ipab --json publish docs/design /home/lab/design.car --snapshot) &&",
+        "out=$(ipab --json fs set docs/design --source /home/lab/design.car) &&",
         `PUBLISHED_CID=$(printf '%s' "$out" | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).cid') &&`,
         "printf '%s\\n' \"$out\"",
       ].join("\n"),
       "publishedDesign",
-      "Ordinary member publishes the nested Content Bundle with --snapshot at docs/design.",
+      "Ordinary member directly binds the nested Content Bundle with source FS at docs/design.",
     ),
     {
       id: "copy-template",

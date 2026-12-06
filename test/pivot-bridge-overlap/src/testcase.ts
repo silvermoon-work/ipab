@@ -228,7 +228,7 @@ export const testcase: TestCase = {
     step(
       "publish-a",
       "a",
-      "ipab --json publish notes/overlap /home/lab/content --snapshot",
+      "ipab --json fs set notes/overlap --source /home/lab/content",
       "a publishes the built Bundle directly at notes/overlap via Receipt-backed CAS.",
       "published",
     ),

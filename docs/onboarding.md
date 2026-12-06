@@ -221,7 +221,7 @@ its private Kubo node and continues:
 ```sh
 ipab --swarm work swarm status --refresh
 ipab get ipab://work/notes/hello
-ipab --swarm work publish notes/new CONTENT_CID --snapshot
+ipab --swarm work fs set notes/new --source CONTENT_CID
 ipab profile --name Wei --description "Developer"
 ipab --swarm work swarm members --refresh
 ipab --swarm work swarm profile --address /ip4/192.168.1.12/tcp/PORT/p2p/PEER_ID

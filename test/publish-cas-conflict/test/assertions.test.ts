@@ -220,8 +220,7 @@ describe(
 
       const metaA = { started: 10, ended: 30, exitCode: 0 };
       const metaB = { started: 15, ended: 35, exitCode: 3 };
-      const conflictErr =
-        "Error: Edit conflict for notes/race; requires EXACT_OLD_CID";
+      const conflictErr = `Error: Path "notes/race" already exists with CID ${cid}; use --expect ${cid} or --replace.`;
 
       expect(() => {
         assertions.collected(ok(formatMeta(metaA)));
@@ -236,7 +235,7 @@ describe(
       ): Record<string, CommandResult> => ({
         "collect-a": ok(formatMeta(metaA)),
         "content-a": ok(JSON.stringify({ cid }) + "\n"),
-        "race-stdout-a": ok(JSON.stringify({ cid, contentCid: cid }) + "\n"),
+        "race-stdout-a": ok(JSON.stringify({ cid }) + "\n"),
         "race-stderr-a": ok(""),
         "collect-b": ok(formatMeta(metaB)),
         "content-b": ok(JSON.stringify({ cid: other }) + "\n"),

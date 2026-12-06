@@ -141,13 +141,15 @@ export async function listSubtreeNames(
 }
 
 /**
- * Returns the set of protected root metadata filenames for a v7 snapshot
- * (`.bundle.yaml`, `root.typeFile`, `root.entryFile`). Returns an empty set
+ * Returns protected root metadata path prefixes for a v7 snapshot: the first
+ * segment of `.bundle.yaml`, `root.typeFile`, and `root.entryFile`. Returns an empty set
  * for legacy (v2-v6) snapshots.
  */
 export function protectedRootNames(snapshot: Snapshot): ReadonlySet<string> {
   if (!isV7Snapshot(snapshot)) return new Set();
-  return v7RootSkipFiles(snapshot);
+  return new Set(
+    [...v7RootSkipFiles(snapshot)].map((path) => path.split("/")[0]!),
+  );
 }
 
 /**
@@ -284,6 +286,8 @@ export interface SwarmFsPlanContext {
 }
 
 export interface CommitSwarmPathsOptions<TResult> {
+  signal?: AbortSignal;
+  writeBlock?: (cid: CID, bytes: Uint8Array) => Promise<void>;
   maxAttempts?: number;
   allowLegacyNames?: boolean;
   refreshAfterCommit?: boolean;
@@ -309,6 +313,9 @@ export interface CommitSwarmPathsResult<TResult> {
 }
 
 export interface SetSwarmFsPathOptions {
+  signal?: AbortSignal;
+  writeBlock?: (cid: CID, bytes: Uint8Array) => Promise<void>;
+  recursiveRoots?: readonly string[];
   /** Expected current CIDv1 at path; mutually exclusive with replace. */
   expect?: string;
   /** Allow replacing an existing different CID; mutually exclusive with expect. */
@@ -1072,6 +1079,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
     const head = await transport.pointer(context, configUrl);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      options.signal?.throwIfAborted();
       const currentHead = await head.read();
       const snapshot = await transport.readSnapshot(
         context.store,
@@ -1100,6 +1108,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       };
 
       const planned = await options.plan(planCtx);
+      options.signal?.throwIfAborted();
       if (planned.kind === "noop") {
         return {
           swarm: configUrl,
@@ -1142,6 +1151,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
           context.store,
           CID.parse(snapshot.stateBundle!.cid),
           planned.operations,
+          options.writeBlock,
         );
         if (!applied.changed) {
           return {
@@ -1161,6 +1171,26 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
         removedCids = applied.removedCids;
         nextRoot = applied.newRootCid.toString();
 
+        if (
+          isLocal &&
+          planned.retainedRecursive !== undefined &&
+          context.store.supportsRetention
+        ) {
+          const retained = [...new Set(planned.retainedRecursive)];
+          const owner = `publication:${nextRoot}`;
+          if (retained.length) {
+            await context.store.retain(
+              owner,
+              retained,
+              options.signal ? { signal: options.signal } : {},
+            );
+          }
+          await context.store.confirmRetained(
+            owner,
+            retained,
+            options.signal ? { signal: options.signal } : {},
+          );
+        }
         if (!isLocal) {
           const recursiveRoots = [
             ...new Set(planned.recursiveRoots ?? defaultSetRoots),
@@ -1179,6 +1209,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
               ? { authorizationToken: context.node!.auth }
               : {}),
             owner: `publication:${nextRoot}`,
+            ...(options.signal ? { signal: options.signal } : {}),
           });
           transport.invalidateSwarmHeader(context, configUrl);
         }
@@ -1216,6 +1247,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       }
 
       let written: Variable;
+      options.signal?.throwIfAborted();
       try {
         written = await transport.writeNamesHead(
           context,
@@ -1239,7 +1271,9 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
 
       if (options.refreshAfterCommit !== false) {
         try {
+          options.signal?.throwIfAborted();
           await transport.swarmHeader(context, configUrl, true);
+          options.signal?.throwIfAborted();
         } catch (cause) {
           throw new HostError(
             options.messages?.pinStale?.(cause, configUrl) ??
@@ -1312,6 +1346,8 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       configUrl,
       {
         allowLegacyNames: false,
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(options?.writeBlock ? { writeBlock: options.writeBlock } : {}),
         refreshAfterCommit: true,
         plan: async (planCtx) => {
           assertWritableSwarmFsPath(planCtx.snapshot, normalized);
@@ -1358,6 +1394,14 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
                 targetCid: CID.parse(canonicalTarget),
               },
             ],
+            ...(options?.recursiveRoots
+              ? {
+                  recursiveRoots: [
+                    ...new Set([canonicalTarget, ...options.recursiveRoots]),
+                  ],
+                  retainedRecursive: planCtx.isLocal ? [] : [canonicalTarget],
+                }
+              : {}),
             result: { previousCid: existing ?? null },
           };
         },

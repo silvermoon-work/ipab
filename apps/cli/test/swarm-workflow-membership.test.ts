@@ -42,7 +42,6 @@ import {
   exportRequest,
   jsonBundle,
   pointer,
-  publish,
   removeMember,
   requestMembership,
   resolveReference,
@@ -72,6 +71,7 @@ import type * as pinModule from "../src/pins.js";
 import type { WorkflowPorts } from "./swarm-workflow-mocks.js";
 import {
   createWorkflowHarness,
+  bindSource,
   localName,
   type FailHandler,
   type Resource,
@@ -677,10 +677,9 @@ describe(
             ? await jsonBundle(store, { contentType: "application/json" }, {})
             : undefined;
         if (artifact)
-          await publish(owner, artifact, {
+          await bindSource(owner, artifact, {
             swarm: url,
             name: "unavailable",
-            snapshot: true,
           });
         const cfg = config().value as unknown as Organization;
         const head = variables.get(cfg.headId)!;

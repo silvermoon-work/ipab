@@ -400,26 +400,42 @@ footer {
 .file-workspace .reading-surface {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 280px;
-  grid-template-rows: minmax(0, 1fr) auto auto auto;
+  grid-template-rows: minmax(0, 1fr) auto auto;
   min-height: 0;
   border-color: var(--file-border);
   border-radius: 7px;
 }
 .file-workspace .inspector {
-  padding: 1.25rem;
   border-left: 1px solid var(--file-border);
-  border-top: 0;
   background: #fbfcfd;
+  padding: 1.25rem;
+  border-top: 0;
   min-width: 0;
   min-height: 0;
   overflow: auto;
   overflow-wrap: anywhere;
   overscroll-behavior: contain;
 }
-.file-workspace .state-disclosure {
-  max-height: 35dvh;
+.state-dialog {
+  position: fixed;
+  width: min(640px, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: 0;
+  color: inherit;
+  border: 1px solid var(--file-border);
+  border-radius: 7px;
   overflow: auto;
   overscroll-behavior: contain;
+}
+.state-dialog::backdrop {
+  background: rgb(23 50 77 / 35%);
+}
+.state-dialog .state-section {
+  border: 0;
+}
+.dialog-close {
+  float: right;
+  margin: 0.75rem;
 }
 .file-workspace .reading-surface > .activity,
 .file-workspace .reading-surface > .error {
@@ -678,7 +694,7 @@ footer {
 @media (max-width: 1100px) {
   .file-workspace .reading-surface {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) minmax(0, 0.45fr) auto auto auto;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 0.45fr) auto auto;
   }
   .file-workspace .inspector {
     border-left: 0;
@@ -690,10 +706,7 @@ footer {
     padding: 0 0.5rem;
   }
   .file-workspace .reading-surface {
-    grid-template-rows: minmax(0, 1fr) minmax(0, 0.2fr) auto auto auto;
-  }
-  .file-workspace .state-disclosure {
-    max-height: 20dvh;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 0.5fr) auto auto;
   }
   .file-browser {
     grid-template-columns: minmax(0, 1fr);

@@ -1,8 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { FileBrowser } from "./FileBrowser.js";
 import {
   categories,
   categoryFor,
+  isLocalSwarmUrl,
   type Actions,
   type Category,
   type Current,
@@ -13,6 +20,39 @@ import {
 
 function failure(cause: unknown): string {
   return cause instanceof Error ? cause.message : "The request failed";
+}
+function StateAndOrigin({
+  fileBrowser,
+  dialogRef,
+  children,
+}: {
+  fileBrowser: boolean;
+  dialogRef: RefObject<HTMLDialogElement | null>;
+  children: ReactNode;
+}) {
+  if (!fileBrowser)
+    return (
+      <details className="state-disclosure" open>
+        <summary>State and origin</summary>
+        {children}
+      </details>
+    );
+  return (
+    <dialog
+      ref={dialogRef}
+      className="state-dialog"
+      aria-labelledby="state-heading"
+    >
+      <button
+        type="button"
+        className="quiet dialog-close"
+        onClick={() => dialogRef.current?.close()}
+      >
+        Close
+      </button>
+      {children}
+    </dialog>
+  );
 }
 function CopyValue({ label, value }: { label: string; value: string }) {
   const [message, setMessage] = useState("");
@@ -63,8 +103,10 @@ export function Explorer({
   const [current, setCurrent] = useState<Current>();
   const [error, setError] = useState("");
   const [pending, setPending] = useState("");
+  const [stateRequest, setStateRequest] = useState(false);
   const [consent, setConsent] = useState(false);
   const request = useRef<AbortController | null>(null);
+  const stateDialog = useRef<HTMLDialogElement | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   const names = Object.keys(snapshot.state.names).sort((a, b) =>
     a < b ? -1 : a > b ? 1 : 0,
@@ -81,11 +123,13 @@ export function Explorer({
   async function perform(
     label: string,
     operation: (signal: AbortSignal) => Promise<void>,
+    origin = false,
   ) {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     setPending(label);
+    setStateRequest(origin);
     setError("");
     try {
       await operation(controller.signal);
@@ -95,6 +139,32 @@ export function Explorer({
       if (request.current === controller) setPending("");
     }
   }
+  const feedback = (
+    <>
+      {pending && (
+        <div className="activity">
+          <p role="status">{pending}…</p>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              request.current?.abort();
+              request.current = null;
+              setPending("");
+            }}
+          >
+            Cancel request
+          </button>
+        </div>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}. The displayed State is unchanged; current status is not
+          established by this failure.
+        </p>
+      )}
+    </>
+  );
   return (
     <div className={`workspace${isFileBrowser ? " file-workspace" : ""}`}>
       <header className="app-header">
@@ -105,6 +175,16 @@ export function Explorer({
             ? "Files at a fixed State CID"
             : "Names at a fixed State CID"}
         </p>
+        {isFileBrowser && (
+          <button
+            type="button"
+            className="quiet"
+            aria-haspopup="dialog"
+            onClick={() => stateDialog.current?.showModal()}
+          >
+            State and origin
+          </button>
+        )}
       </header>
       <div className="browser">
         {!isFileBrowser && (
@@ -334,128 +414,140 @@ export function Explorer({
               </p>
             )}
           </section>
-          <details
-            className="state-disclosure"
-            open={isFileBrowser ? undefined : true}
-          >
-            <summary>State and origin</summary>
+          <StateAndOrigin fileBrowser={isFileBrowser} dialogRef={stateDialog}>
             <section className="state-section" aria-labelledby="state-heading">
               <h2 id="state-heading">State and origin</h2>
               <dl>
                 <CopyValue label="State CID" value={snapshot.cid} />
               </dl>
               {snapshot.state.configUrl ? (
-                <>
-                  <dl>
-                    <CopyValue
-                      label="Config URL"
-                      value={snapshot.state.configUrl}
-                    />
-                  </dl>
-                  <p className="origin-warning">
-                    Origin unverified. The embedded URL is a locator, not proof
-                    of who published this State. Confirm it through a trusted
-                    channel.
+                isLocalSwarmUrl(snapshot.state.configUrl) ? (
+                  <p>
+                    Built-in local Swarm. This single-machine snapshot has no
+                    remote Variable service, so remote current-State checks do
+                    not apply.
                   </p>
-                  <label className="consent">
-                    <input
-                      type="checkbox"
-                      checked={consent}
-                      onChange={(event) => {
-                        setConsent(event.target.checked);
-                      }}
-                    />
-                    I recognize this Config URL and want to contact its service.
-                  </label>
-                  <div className="state-actions">
-                    <button
-                      type="button"
-                      disabled={
-                        !actions || !snapshot.canCheck || !consent || !!pending
-                      }
-                      onClick={() => {
-                        if (!actions) return;
-                        setCurrent(undefined);
-                        void perform(
-                          "Checking current State",
-                          async (signal) => {
-                            const result = await actions.check(signal);
-                            if (!signal.aborted) setCurrent(result);
-                          },
-                        );
-                      }}
-                    >
-                      Check current State
-                    </button>
-                    {current && current.stateCid !== snapshot.cid && (
+                ) : (
+                  <>
+                    <dl>
+                      <CopyValue
+                        label="Config URL"
+                        value={snapshot.state.configUrl}
+                      />
+                    </dl>
+                    <p className="origin-warning">
+                      Origin unverified. The embedded URL is a locator, not
+                      proof of who published this State. Confirm it through a
+                      trusted channel.
+                    </p>
+                    <label className="consent">
+                      <input
+                        type="checkbox"
+                        checked={consent}
+                        onChange={(event) => {
+                          setConsent(event.target.checked);
+                        }}
+                      />
+                      I recognize this Config URL and want to contact its
+                      service.
+                    </label>
+                    <div className="state-actions">
                       <button
                         type="button"
-                        className="quiet"
-                        disabled={!actions || !snapshot.canInspect || !!pending}
+                        disabled={
+                          !actions ||
+                          !snapshot.canCheck ||
+                          !consent ||
+                          !!pending
+                        }
                         onClick={() => {
                           if (!actions) return;
+                          setCurrent(undefined);
                           void perform(
-                            "Loading current State",
+                            "Checking current State",
                             async (signal) => {
-                              const next = await actions.view(
-                                current.stateCid,
-                                signal,
-                              );
-                              if (signal.aborted) return;
-                              setSnapshot(next);
-                              setSelected(undefined);
-                              setSelectedEntry(undefined);
-                              setInspection(undefined);
-                              setQuery("");
-                              setCategory("All");
+                              const result = await actions.check(signal);
+                              if (!signal.aborted) setCurrent(result);
                             },
+                            true,
                           );
                         }}
                       >
-                        View current State
+                        Check current State
                       </button>
-                    )}
-                  </div>
-                  {!snapshot.canCheck && (
-                    <p>
-                      Current-state checking is unavailable: this host needs
-                      bounded block-read support. The saved State remains
-                      readable.
-                    </p>
-                  )}
-                  {current ? (
-                    <div className="current-result">
-                      <p role="status">
-                        {current.stateCid === snapshot.cid
-                          ? "Current at last check."
-                          : "Different from current at last check. This does not establish version order."}{" "}
-                        Origin remains unverified.
-                      </p>
-                      <dl>
-                        <CopyValue
-                          label="Current State CID"
-                          value={current.stateCid}
-                        />
-                        {current.publicationCid && (
-                          <CopyValue
-                            label="Publication CID"
-                            value={current.publicationCid}
-                          />
-                        )}
-                      </dl>
-                      <p>
-                        {current.publicationCid
-                          ? "Config and HEAD were read through the public Scope service; the Publication and State were validated. No membership credentials were used."
-                          : "Config and HEAD were read through the public Scope service; the v7 UnixFS root State was validated directly. No membership credentials were used."}
-                      </p>
+                      {current && current.stateCid !== snapshot.cid && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={
+                            !actions || !snapshot.canInspect || !!pending
+                          }
+                          onClick={() => {
+                            if (!actions) return;
+                            void perform(
+                              "Loading current State",
+                              async (signal) => {
+                                const next = await actions.view(
+                                  current.stateCid,
+                                  signal,
+                                );
+                                if (signal.aborted) return;
+                                setSnapshot(next);
+                                setSelected(undefined);
+                                setSelectedEntry(undefined);
+                                setInspection(undefined);
+                                setQuery("");
+                                setCategory("All");
+                              },
+                              true,
+                            );
+                          }}
+                        >
+                          View current State
+                        </button>
+                      )}
                     </div>
-                  ) : (
-                    <p className="hint">
-                      Not checked. Opening this State does not contact its
-                      Config URL.
-                    </p>
-                  )}
-                </>
+                    {!snapshot.canCheck && (
+                      <p>
+                        Current-state checking is unavailable: this host needs
+                        bounded block-read support. The saved State remains
+                        readable.
+                      </p>
+                    )}
+                    {current ? (
+                      <div className="current-result">
+                        <p role="status">
+                          {current.stateCid === snapshot.cid
+                            ? "Current at last check."
+                            : "Different from current at last check. This does not establish version order."}{" "}
+                          Origin remains unverified.
+                        </p>
+                        <dl>
+                          <CopyValue
+                            label="Current State CID"
+                            value={current.stateCid}
+                          />
+                          {current.publicationCid && (
+                            <CopyValue
+                              label="Publication CID"
+                              value={current.publicationCid}
+                            />
+                          )}
+                        </dl>
+                        <p>
+                          {current.publicationCid
+                            ? "Config and HEAD were read through the public Scope service; the Publication and State were validated. No membership credentials were used."
+                            : "Config and HEAD were read through the public Scope service; the v7 UnixFS root State was validated directly. No membership credentials were used."}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="hint">
+                        Not checked. Opening this State does not contact its
+                        Config URL.
+                      </p>
+                    )}
+                  </>
+                )
               ) : (
                 <p>
                   Origin unavailable. This v5 State has no Config URL, so its
@@ -463,29 +555,9 @@ export function Explorer({
                 </p>
               )}
             </section>
-          </details>
-          {pending && (
-            <div className="activity">
-              <p role="status">{pending}…</p>
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => {
-                  request.current?.abort();
-                  request.current = null;
-                  setPending("");
-                }}
-              >
-                Cancel request
-              </button>
-            </div>
-          )}
-          {error && (
-            <p className="error" role="alert">
-              {error}. The displayed State is unchanged; current status is not
-              established by this failure.
-            </p>
-          )}
+            {isFileBrowser && stateRequest && feedback}
+          </StateAndOrigin>
+          {(!isFileBrowser || !stateRequest) && feedback}
         </main>
       </div>
       <footer>No writes, registration, publication or target execution.</footer>

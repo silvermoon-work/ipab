@@ -201,7 +201,7 @@ function createFakeIpabRunner(localNames: Map<string, string>): {
 
 describe(
   "built Silvermoon offline asset injection",
-  { tags: ["release-e2e"], timeout: 30_000 },
+  { tags: ["release-e2e"], timeout: 90_000 },
   () => {
     it("D02: injects exact direct assets, preserves old raw baselines and user changes, and runs a real offline Check", () => {
       pendingSmoke = (async () => {

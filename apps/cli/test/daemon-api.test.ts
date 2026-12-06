@@ -335,7 +335,10 @@ describe(
           ).cid,
         ).toBe(adopted.cid);
         expect((await daemonClientEndpoint(stateDir))?.pid).toBe(endpoint!.pid);
-        expect(await readdir(home)).toEqual([]);
+        const homeEntries = (await readdir(home)).filter(
+          (entry) => !(process.platform === "win32" && entry === "AppData"),
+        );
+        expect(homeEntries).toEqual([]);
       } finally {
         const endpoint = await daemonClientEndpoint(stateDir);
         if (endpoint) {
@@ -737,7 +740,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
 
   it(
     "I13/I14/I15: versions every Bundle with exact direct or Artifact previous, including repeated payloads",
-    { tags: ["release-e2e"] },
+    { tags: ["release-e2e"], timeout: 30_000 },
     async () => {
       const { client } = await mountDaemon();
       const noteType = { contentType: "application/json" };

@@ -1633,9 +1633,14 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
         ).cid.toString();
         const get = vi.spyOn(device.store.block, "get");
         ports.provide.mockImplementationOnce(provider.provideContent);
+        let expectedTarget = app;
         if (operation === "publish") {
           vi.mocked(pinModule.pinCid).mockImplementationOnce(actualPins.pinCid);
-          await publish(device, app, { swarm: target, name: "apps/reader" });
+          expectedTarget = await publish(device, app, {
+            swarm: target,
+            name: "apps/reader",
+          });
+          expect(expectedTarget).not.toBe(app);
         } else
           await setSwarmAssociation(device, target, {
             schemaCid,
@@ -1650,14 +1655,20 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(report)}, JSON.string
               ? "apps/reader"
               : `ipab/registry/${schemaCid}`
           ]?.toString(),
-        ).toBe(app);
+        ).toBe(expectedTarget);
         expect(get.mock.calls.some(([cid]) => cid === missing.toString())).toBe(
           false,
         );
         await device.store.gc();
         const reader = new IpfsStore({ dataDir });
         try {
-          for (const cid of [latest.head.root, latest.stateCid, app, source])
+          for (const cid of new Set([
+            latest.head.root,
+            latest.stateCid,
+            expectedTarget,
+            app,
+            source,
+          ]))
             expect(await reader.block.get(cid)).toBeInstanceOf(Uint8Array);
         } finally {
           await reader.close();

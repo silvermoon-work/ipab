@@ -25,10 +25,10 @@
 
 - **现有能力核查**：`packages/ipfs-store/src/store.ts` 已提供 `IpfsStore.fromClient(client)`，且 `packages/ipfs-store/src/dag.ts` 已实现 `acquireBlock` 与 `verifyBlock`（强制检查 SHA-256 与 CID 一致性，并限制单块 ≤ 2 MiB、超时可控）。
 - **MVP 适配方案**：
-  - 在 CLI 侧新增轻量的 `HubBlockClient`（实现 `IpfsClient` 所需的 `block.get(cid, { signal })`），内部以成员签名头请求 `GET {hubUrl}/v1/blocks/{cid}`；
-  - 读取路径走两级查找：**先查本地 `SharedContent` 块缓存 → 未命中再经 `HubBlockClient` 向 Hub 按需拉取 → 经 `verifyBlock` 校验通过后写入本地缓存**；
-  - 上层 `read` / `cat` / `ls` / `readSnapshot` / `readContent` 无需修改核心逻辑，天然具备“只拉当前路径涉及的目录块与目标文件块、绝不下载无关子树”的按需读取特性。
-- **后续扩展**：若后续有降低多块 RTT 或面向浏览器直接读树的需要，可在独立 Idea（`hub-fs-api`）中按需扩展 FS 聚合读接口或批量块／CAR 读取能力。
+  - 在 CLI 侧新增轻量的 `HubBlockClient`（实现 `IpfsClient` 所需的 `block.get(cid, { signal })` 以及批量预取方法 `fetchBlocks(cids, { signal })`）：单块请求走 `GET {hubUrl}/v1/blocks/{cid}`，多子块按需预取先过滤本地 `SharedContent` 已有块，再对剩余缺失 CID 列表一次请求 `POST {hubUrl}/v1/blocks/get`（流式解包 CARv1）；
+  - 读取路径走两级查找：**先查本地 `SharedContent` 块缓存 → 未命中再经 `HubBlockClient` 按需单块或批量拉取 → 逐块经 `verifyBlock` 校验通过后写入本地缓存**；
+  - 上层 `read` / `cat` / `ls` / `readSnapshot` / `readContent` 无需修改核心逻辑，天然具备“只拉当前路径涉及的缺失块、绝不下载无关子树、且多子块可一次 CAR 批量拉回”的能力。
+- **后续扩展**：面向纯浏览器 Web UI 的服务端目录聚合与检索能力，在独立 Idea（`hub-fs-api`）中跟进。
 
 ---
 
@@ -51,7 +51,7 @@
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/blocks/{cid}`、`GET /v1/info`）和写接口（`POST /v1/blocks/has`、`PUT /v1/blocks/{cid}`、`POST /v1/mutations`）都必须经过 Swarm 成员鉴权**，防止 CID 泄露或被扫描后发生未授权读取。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/blocks/{cid}`、`POST /v1/blocks/get`、`GET /v1/info`）和写接口（`POST /v1/blocks/has`、`PUT /v1/blocks/{cid}`、`POST /v1/mutations`）都必须经过 Swarm 成员鉴权**，防止 CID 泄露或被扫描后发生未授权读取。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text

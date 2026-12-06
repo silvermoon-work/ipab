@@ -34,12 +34,13 @@
 - **零外部 Variables 依赖**：Swarm 元信息、`HEAD` 指针与内容块均由 Hub 单点托管并持久化；客户端不再需要直连外部 Variables 服务。
 - **MVP 极简块层 + 路径级 Mutation**：读侧统一通过 `GET /v1/blocks/{cid}` 按需拉取原始块，客户端本地强制校验 CID SHA-256（复用 `@ipab/ipfs-store` 的 `verifyBlock`）并本地解析 UnixFS 目录树；写侧通过 `POST /v1/mutations` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。面向纯浏览器 Web UI 的聚合 FS 读／检索接口（`fs/ls`、`fs/stat`、`fs/search` 等）拆分至独立后续 Idea（`hub-fs-api`）跟进。
 
-#### 端点一览（MVP 共 5 个端点）
+#### 端点一览（MVP 共 6 个端点）
 
 | 类别 | 方法与路径 | 用途 | 鉴权 |
 | ---- | ---------- | ---- | ---- |
 | 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、`owner` 签名授权、当前 `head`（`seq`/`rootCid`）、能力与大小限制 | 成员签名 |
-| 原始块读取 | `GET /v1/blocks/{cid}` | 按需拉取单个原始块（`application/vnd.ipld.raw`），客户端本地校验 CID SHA-256 | 成员签名 |
+| 单块读取 | `GET /v1/blocks/{cid}` | 按需拉取单个原始块（`application/vnd.ipld.raw`），客户端本地校验 CID SHA-256 | 成员签名 |
+| 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块，流式返回 CARv1（`application/vnd.ipld.car; version=1`），避免重复拉取本地已有子节点并减少 RTT | 成员签名 |
 | 缺失块探测 | `POST /v1/blocks/has` | 批量查询 Hub 是否已持有指定 CID 列表，避免重复上传 | 成员签名 |
 | 原始块上传 | `PUT /v1/blocks/{cid}` | 幂等上传单个原始块（`application/vnd.ipld.raw`，≤ 2 MiB），Hub 校验 SHA-256 | 成员签名 |
 | 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更，由 Hub 校验 `expectedCid`、自动合并并原子推进本地 `HEAD` | 成员签名 + 写权限 |
@@ -67,27 +68,34 @@
      },
      "limits": {
        "maxBlockBytes": 2097152,
+       "maxBlocksGetBatch": 128,
+       "maxBlocksGetResponseBytes": 16777216,
        "maxBlocksHasBatch": 512,
        "maxMutationOps": 64
      },
-     "capabilities": ["blocks-v1", "mutations-v1"]
+     "capabilities": ["blocks-v1", "blocks-batch-car-v1", "mutations-v1"]
    }
    ```
 
 2. **`GET /v1/blocks/{cid}`**
-   - Response：`200 OK`，`Content-Type: application/vnd.ipld.raw`，`Cache-Control: public, max-age=31536000, immutable`（或私有缓存策略），Body 为对应 CID 的原始块字节；不存在返回 `404 BLOCK_NOT_FOUND`。
+   - Response：`200 OK`，`Content-Type: application/vnd.ipld.raw`，Body 为对应 CID 的原始块字节；不存在返回 `404 BLOCK_NOT_FOUND`。
    - 客户端收到字节后必须经 `verifyBlock(cid, bytes)` 验证 SHA-256 与 `{cid}` 一致后方可使用与缓存。
 
-3. **`POST /v1/blocks/has`**
+3. **`POST /v1/blocks/get`**（批量按需拉块，CARv1 流式响应）
+   - Request：`{ "cids": ["bafy...", "bafk..."] }`（单批上限 `maxBlocksGetBatch`，客户端先过滤本地缓存已有的 CID，仅请求缺失子块）
+   - Response：`200 OK`，`Content-Type: application/vnd.ipld.car; version=1`，流式返回 Hub 持有的请求块；单次响应字节上限 `maxBlocksGetResponseBytes`（默认 `16 MiB`，远低于 Cloudflare Tunnel 100 MiB 限制），达到字节上限时在完整块边界停止写出，客户端可对比已收到 CID 与请求列表，对剩余未返回块分批继续拉取（或对真正缺失块做报错）。
+   - 客户端逐块解析 CAR 后必须执行 `verifyBlock(cid, bytes)`，校验通过后写入本地缓存。
+
+4. **`POST /v1/blocks/has`**
    - Request：`{ "cids": ["bafy...", "bafk..."] }`（单批上限 `maxBlocksHasBatch`）
    - Response：`200` `{ "present": ["bafy..."], "missing": ["bafk..."] }`
 
-4. **`PUT /v1/blocks/{cid}`**
+5. **`PUT /v1/blocks/{cid}`**
    - Headers：`Content-Type: application/vnd.ipld.raw`
    - Body：原始块字节（≤ `2 MiB`，与 `@ipab/ipfs-store` 默认 `blockBytes` 对齐）
    - 行为：Hub 计算 SHA-256 验证与路径 `{cid}` 匹配后落盘（幂等，已存在直接返回 `200`）；哈希不匹配返回 `400 BLOCK_HASH_MISMATCH`，超限返回 `413 BLOCK_TOO_LARGE`。
 
-5. **`POST /v1/mutations`**（核心写入与无冲突自动合并）
+6. **`POST /v1/mutations`**（核心写入与无冲突自动合并）
    - Request：
      ```json
      {

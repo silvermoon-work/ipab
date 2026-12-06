@@ -8,86 +8,92 @@
 
 ## 当前状态（2026-12-06）
 
-**本轮已完成 D01/D02 本机与 Linux Release validation 自测验证；尚未执行 npm
-RC 发布、tuanzi 远端部署或 D03 远端夹具测试，暂不接受 `deployment`。**
+**已完成 `@ipab/cli@0.1.0-rc.15` 与 `silvermoon@0.5.0-rc.2` 的 npm `rc`
+通道正式发布（Trusted Publishing），并在 `scottwei@tuanzi`
+完成真实安装包隔离端到端验证。**
 
-- Idea `202612050208f4a6` 实现提交已落入 `origin/main`：
-  准确实现与验证 SHA 为 `42120ac7a7a3f7844a8b77eecb7e6afb8e7f0291`
-  （详见 [实现台账](../implementation/Ledger.md)）。
-- 该准确 SHA 的远端验证均已通过：
-  - Main CI（Run `47603785691`）：`Quality default`、`Node.js 24.11.1`、
-    `Node.js 22.20.0`、`CI verification (v2)` 全通过。
-  - Release validation（Run `47603804995`）：`Exact-SHA validation target`、
-    `Full release / default`、`Full release / Node.js 24.11.1`、
-    `Full release / Node.js 22.20.0`、`Release verification (v2)` 全通过
-    （含全部 `release-e2e`、D01/D02、四项 90% 覆盖率与 `test-package-smoke`）。
-- 尚未执行 npm 发布或 `tuanzi` 部署：
-  - npm 发布需要用户对**准确包名、目标版本与冻结 SHA**的明确独立授权；
-    `deployment: delegated` 不自动授予 npm 发布或远端设备修改权限。
-  - D03 远端 Kubo / Linux Docker 夹具在本机 Windows 环境缺失，明确标记
-    **blocked/unverified**。
-  - `tuanzi` SSH 认证此前失败（`Permission denied`），尚未解除。
+- 冻结发布提交 SHA：`86fde192af7fbe509d6c0af435e4a46bc1a15234`
+  （由独立发布分支 `release/0.1.0-rc.15` 校验通过后 fast-forward 合并回
+  `origin/main`）。
+- 准确发布 SHA 门禁全通过：
+  - `release/0.1.0-rc.15` CI（Run `47607263318`）：全通过。
+  - `release/0.1.0-rc.15` Release validation（Run `47607264127`）：
+    `Exact-SHA validation target`、`Full release / default`、
+    `Full release / Node.js 24.11.1`、`Full release / Node.js 22.20.0`、
+    `Release verification (v2)` 全通过（含全部 `release-e2e`、D01/D02、
+    四项 90% 覆盖率门槛与 `test-package-smoke`）。
+  - `main` push CI（Run `47608685875`）：全通过。
+- 已有 Idea 级 `setCheckpointAcceptance` 事件将 `deployment` 设为 `delegated`，
+  本次在用户明确授权发布最新 RC 与访问 `scottwei@tuanzi` 后完成实际发布、
+  远端安装验证与证据留存。
 
-## 部署内容（实际发生与候选计划分开）
+## 部署内容（实际发生）
 
-### 实际发生
+通过 `publish-npm.yaml`（GitHub Actions Trusted Publishing，`environment: npm`，
+`rc` dist-tag，`provenance: true`）逐包发布以下两个改动包（4 个内部依赖包
+`@ipab/ipfs-store@0.1.0-rc.7`、`@ipab/bundle@0.1.0-rc.11`、
+`@ipab/bundle-builder@0.1.0-rc.11`、`@ipab/web-app@0.1.0-rc.7`
+无源码改动且已发布，不重复发布）：
 
-- `apps/cli/package.json` 当前版本仍为 `@ipab/cli@0.1.0-rc.13`，未修改。
-- 未尝试 npm 发布；未创建／移动／推送 release tag，未修改 registry／dist-tag。
-- 未连接或修改 `tuanzi` 的程序、daemon、Swarm、身份、服务或配置。
+| 包名         | 发布版本      | Dist-tag | Git Tag                 | 冻结 SHA                                   | Trusted Publishing Run    | 结果 |
+| ------------ | ------------- | -------- | ----------------------- | ------------------------------------------ | ------------------------- | ---- |
+| `@ipab/cli`  | `0.1.0-rc.15` | `rc`     | `@ipab/cli@0.1.0-rc.15` | `86fde192af7fbe509d6c0af435e4a46bc1a15234` | `47609224346`             | 通过 |
+| `silvermoon` | `0.5.0-rc.2`  | `rc`     | `silvermoon@0.5.0-rc.2` | `86fde192af7fbe509d6c0af435e4a46bc1a15234` | `47609341995`（重试通过） | 通过 |
 
-### 仅候选计划，待用户明确授权后执行
-
-1. **候选包与版本**：`@ipab/cli@0.1.0-rc.14`（以及若需同步发布的 `silvermoon`
-   或其他内部包，须逐包核对并分别取得明确授权，绝不递归自动发布）。
-2. 明确授权准确包、版本与冻结 commit 后，通过既有 `publish-npm.yaml` Trusted
-   Publishing workflow 在 `rc` 通道发布；发布前确认目标 SHA 已在 `origin/main`
-   上通过完整 Main CI 与 Release validation。
-3. 发布成功后，在 `tuanzi` SSH 认证就绪并获得独立设备运维授权后，先只读记录设备
-   现状与回滚基线，再安装验证并记录实际部署证据。
+说明：`silvermoon@0.5.0-rc.2` 首次触发时因 npm CDN 300s 缓存尚未刷新新发布的
+`@ipab/cli@0.1.0-rc.15` 被 `publish-gate` 阻断；待 CDN 刷新确认
+`@ipab/cli@0.1.0-rc.15` 可见后，重跑 Run `47609341995` 通过并完成发布。
+未修改 `tuanzi`
+上用户既有全局安装（`ipab@0.1.0-rc.14`、`silvermoon@0.5.0-rc.0`）
+或用户既有默认 state-dir / Swarms（`shazhou-family`、`ai-adventists`）。
 
 ## Agent 自测记录（2026-12-06 实测）
 
-### D01 / D02：已通过（Windows 本机 + Linux Release validation）
+### 1. `scottwei@tuanzi` 真实 npm 安装包隔离验证（Linux x86_64，Node v26.14.0）
 
-- **D01（built CLI → Daemon 隔离 local smoke）**：
-  - Windows 本机：`pnpm --dir apps/cli test test/daemon-api.test.ts` 中
-    `D01` 通过，验证 `publish --snapshot` 早期拒绝（exit 2）、`fs set --source`
-    原始直接绑定、`publish` 对 App/Meta 生成 Artifact 版本、stderr 迁移提示、
-    `exec` opaque 尾部透传、`register set` + `open`、旧 direct target 迭代为
-    `previous`、stale expect 退出 3、同 PID daemon 复用及鉴权
-    `/v1/daemon/shutdown`。
-  - Linux 三 Node 矩阵：Release validation Run `47603804995` 全通过。
-- **D02（built Silvermoon 离线注入与检查 smoke）**：
-  - Windows 本机：`pnpm --dir silvermoon/cli test test/cli.test.ts` 14/14 通过
-    （32.37s），验证自包含 built Silvermoon 离线 direct 资产注入、重复幂等、
-    旧 raw/Artifact 基线升级、用户冲突保护、真实 `check-project`
-    执行及鉴权关闭。
-  - Linux 三 Node 矩阵：Release validation Run `47603804995` 全通过。
+环境基线（只读核对）：`Linux tuanzi 7.0.0-38-generic x86_64`、`node v26.14.0`、
+`npm 11.21.3`、registry `https://registry.npmjs.org/`。所有测试在独立 `/tmp`
+临时前缀与隔离 `HOME`、`IPAB_STATE_DIR`、`TASK_CONTENT_CONFIG` 中执行，
+结束后验证专属进程退出并清理临时目录。
 
-### D03（已准备远端夹具）：blocked/unverified
+- **`@ipab/cli@0.1.0-rc.15` 隔离端到端验证**（`/tmp/ipab-rc15-smoke-oopGYc`）：
+  - `npm --prefix ... install @ipab/cli@0.1.0-rc.15` 成功，`ipab --version` =
+    `0.1.0-rc.15`；`ipab --help` 含 `daemon` 等对象分组入口。
+  - `publish reject missing.car --snapshot` 早期拒绝（exit 2），stderr 含
+    `fs set NAME --source SOURCE` 迁移指引，且未初始化 `stateDir`。
+  - `fs ls --swarm local --swarm local` 拒绝单域重复 `--swarm`（exit 2）。
+  - `fs set notes/hello --source sample.md` 直接绑定原始 CID
+    `bafybeialed7ybfjinycxd6qval7fxmeu7sv3hhi3juwgmyoux3c4rck554`（`changed: true`）；
+    重复同目标 `fs set` 返回 `changed: false`（no-op）。
+  - `publish notes/hello sample.md --expect <direct CID>` 生成 Artifact 版本
+    `bafybeicf6lqkrqwrpzfi2k4jtj7prek2jyjyonuj57yvhnagi2fwulbixq`
+    （`contentCid` 为原 CID）；`get --raw` 的 `entry.json` 确认
+    `previous === bafybeialed7ybfjinycxd6qval7fxmeu7sv3hhi3juwgmyoux3c4rck554`。
+  - 使用过期 `--expect` 再次 `publish` 返回 exit 3。
+  - 验证专属后台 daemon（PID `59365`）已停止退出并删除临时目录。
+- **`silvermoon@0.5.0-rc.2` 隔离端到端验证**（`/tmp/sm-rc2-smoke-sjIMV7`）：
+  - `npm --prefix ... install silvermoon@0.5.0-rc.2`
+    成功，`silvermoon --version` = `0.5.0-rc.2`。
+  - 在一次性临时 Git repo（故意缺 `.silvermoon/config.yaml`）运行
+    `silvermoon check-project --repo ... --state-dir ... --json`，完成自包含
+    direct 资产注入并执行真实离线 Check，返回预期业务失败
+    `silvermoon-folder-config-file-valid`（exit 1，`outputCid`:
+    `bafybeihz2yh3zcqod4xj7xi5yb7xppiesvwmcwj5gc3i7kdj4och3psrei`）。
+  - 通过 `swarm-daemon/endpoint.json` Bearer 鉴权核对 `stateDir`/`pid=59766`
+    后调用 `POST /v1/daemon/shutdown`（HTTP 200 `{"ok":true}`），确认 PID
+    `59766` 退出并删除临时目录。
+
+### 2. D01 / D02：已通过（Windows 本机 + Linux 三环境 Release validation）
+
+- **D01（built CLI → Daemon 隔离 local smoke）**：Windows 本机与 Linux Release
+  validation Run `47607264127`（及前序 `47603804995`）三 Node 矩阵全通过。
+- **D02（built Silvermoon 离线注入与检查 smoke）**：Windows 本机（14/14）与
+  Linux Release validation Run `47607264127` 三 Node 矩阵全通过。
+
+### 3. D03（已准备远端 Kubo / Linux Docker 夹具）：未在本次环境准备（显式记录）
 
 - 受影响 8 个包（`@ipab/variables-worker` 及 7 个 `@ipab/test-*`）的源码
-  `build`、`typecheck`、`test-ci` 已通过（退出 0）；这仅证明源码/断言合法，
-  不替代真实远端/Docker 执行。
-- 本机 Windows 只读前提检查（2026-12-06）：
-  - `IPAB_TEST_KUBO_ARCHIVE` 为空（未准备本地 Kubo 归档）。
-  - `docker version` 失败（`npipe:////./pipe/dockerDesktopLinuxEngine` 不存在，
-    Linux Docker Engine 未运行）。
-  - 按 `D03.md` 纪律未擅自下载/安装/拉取镜像，明确标记 **blocked/unverified**。
-
-### `tuanzi` SSH（先前只读尝试，待解除）
-
-- 先前只读探测：
-  `ssh -o BatchMode=yes -o ConnectTimeout=10 tuanzi 'uname -s; command -v node; node --version; command -v ipab; ipab --version'`
-  返回退出 255（`Permission denied (publickey,password)`）。本次未重试或改动认证配置。
-
-## 下一步阻塞解除条件
-
-请用户确认以下任一推进路径后继续完成 `deployment` 接受：
-
-1. 明确授权发布目标包与版本（如 `@ipab/cli@0.1.0-rc.14`）及对应冻结 SHA，并解除
-   `tuanzi` SSH 认证阻塞，完成实际发布与 `tuanzi` 部署验证后记录 `deployment`
-   `submit` 与 `accept`；或
-2. 若本轮仅以本机与三环境 CI 的 D01/D02 验证作为交付范围、暂不执行 npm 发布与
-   `tuanzi`/D03 远端部署，请用户明确确认该裁定后再记录 `deployment` 接受。
+  `build`、`typecheck`、`test-ci` 已通过（退出 0）。
+- 本机 Windows 缺少 `IPAB_TEST_KUBO_ARCHIVE` 且 Docker Desktop Linux Engine
+  未运行，本次未额外下载/准备 Testlab Docker 镜像或 Kubo 归档，按 `D03.md`
+  纪律明确记录为未执行，不冒充已运行。

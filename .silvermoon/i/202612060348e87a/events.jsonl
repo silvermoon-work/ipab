@@ -2,3 +2,4 @@
 {"alias":"hub-client-mvp","at":"2026-12-06T04:16:59.787Z","type":"setAlias"}
 {"at":"2026-12-06T04:17:34.307Z","object":"requirements","revision":"c7f5c7372220d49b1d834f4b494b2ccc2d3adde5","type":"submit","upstream":null}
 {"at":"2026-12-06T04:19:44.669Z","authority":"user","object":"requirements","revision":"c7f5c7372220d49b1d834f4b494b2ccc2d3adde5","type":"accept","upstream":null}
+{"at":"2026-12-06T04:20:37.612Z","object":"research-scope","revision":"5c6f126e64209a1d0a9fa01388a078ad24d36a90","type":"submit","upstream":"c7f5c7372220d49b1d834f4b494b2ccc2d3adde5"}

@@ -9,7 +9,7 @@
 ### 补充问题 1：Hub 服务形态与自托管部署方式（含 `tuanzi`）
 
 - **服务形态**：作为 `ipab` CLI 内置的一等子命令运行（`ipab hub init` 初始化本地 Hub Swarm 状态，`ipab hub serve --listen 127.0.0.1:8787` 启动 HTTP 服务），完全自包含、**不依赖外部 Variables 服务**。原因：
-  1. 可直接复用现有 `apps/cli/src/swarm-fs-core.ts`、`pivot-rpc.ts` 与 `@ipab/ipfs-store` 的全部 v7 UnixFS、签名校验与搜索索引逻辑，零协议漂移；
+  1. 可直接复用现有 `apps/cli/src/swarm-fs-core.ts` 与 `@ipab/ipfs-store` 的全部 v7 UnixFS 与 Ed25519 签名校验逻辑，零协议漂移；
   2. 在 `tuanzi` 这类常在线设备上，只需要安装同一个 `ipab` CLI 即可初始化并拉起完整的 Hub 服务。
 - **底层存储与本地指针**：
   - 全部持久状态——包括用户文件系统（`fsRootCid`）、Owner 签名的 Hub 授权列表（`authorityCid`）、当前成员表（`membershipCid`）与成员自签名的 Profile 映射（`profilesCid`）——构成无历史链式引用的不可变快照块 `snapshotCid`，再由顶层纯数据版本包络块 `headCid`（`{ current: snapshotCid, history: snapshotCid[] }`，**不含 `hubPublicKey` 或 Hub 签名**，默认保留最近 30 个版本）统一写入 `@ipab/ipfs-store` 的 `SharedContent` Blockstore；当前提供服务的 Hub 在 `GET /v1/info` 中对 `headCid` 进行实时背书签名。同时保留将 `headCid` 闭包同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 切中心时无需重写 `headCid`；
@@ -61,8 +61,8 @@
   - Hub 校验流程（与 [Spec.md](./Spec.md) 中 Owner 委托 Hub 授权模型联动）：
     1. `|now - ts| <= 120s` 且 `(key, nonce)` 在窗口期内未重放（防重放攻击）；
     2. 校验请求头 Ed25519 签名；
-    3. 对照当前 `membershipCid` 核对 `key` 身份与 `read`/`write` 权限（成员管理与 `POST /v1/authority/update` 仅允许 `owner` 公钥调用；`POST /v1/authority/update` 额外校验 Owner 对新 `HubAuthority` 的签名且 `authorityEpoch` 严格 `+1`）；
-    4. `POST /v1/fs/mutate` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`member === key` 与独立签名（无需携带 `epoch`）。
+    3. 对照当前 `membershipCid` 核对 `key` 身份与 `read`/`write` 权限（成员管理与 `POST /v1/authority/update` 仅允许 `owner` 公钥调用）；
+    4. 对需要写入 IPFS 独立验真的对象接口（`POST /v1/authority/update` 与 `POST /v1/profile/update`）额外校验对象内签名与递增序（`authorityEpoch` / `profile.seq`）；其余 HTTP 动作接口（如 `POST /v1/fs/mutate`、`POST /v1/membership/requests/create`）直接复用请求头签名，不再重复在请求体内二次签名。
 - **成员移除（`hub member remove`）后的失效边界**：
   - Owner 调用 `POST /v1/membership/members/mutate`（`op: "remove"`）后，Hub 立即从 `membershipCid` 移除该公钥并推进 `headCid`，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，且不影响其他在线成员；若需吊销受损 Hub 节点本身，则由 Owner 调用 `POST /v1/authority/update` 签发 `authorityEpoch + 1` 的新 `HubAuthority`。
 
@@ -74,8 +74,8 @@
 - **现有远端 P2P Swarm**：继续沿用现有 Variables + Kubo + Pivot 链路，确保升级 CLI 不破坏存量工作流；Hub 模式作为独立的一等连接类型共存。
 - **与后续 Variable Service 二级发现的兼容性**：当未来在 `backbone-hub-failover` 中引入可选的 Variable Service 动态指针时，客户端只需把“通过 Variables 解析出 Hub URL”作为接入解析器的前置步骤，复用的仍是本 MVP 定义的同一套 Hub HTTP 协议与信任锚点校验逻辑。
 - **MVP 首批最小 CLI 基础操作清单**：
-  1. **Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list`；
-  2. **客户端接入**：`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`（绑定 Hub URL 与信任锚点，零 Kubo）；
-  3. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat`（零 Kubo，按需经 `POST /v1/blocks/get` 批量 CAR 拉块 + 本地 CID 校验与本地 UnixFS 解析）；
+  1. **Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub request list/review`、`ipab hub member list/add/remove`、`ipab hub authority update`；
+  2. **客户端接入与资料**：`ipab swarm join <hub-url> --owner <owner-pubkey> [...]`、`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`、`ipab swarm profile --name <name>`；
+  3. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat` / `ipab swarm members`（零 Kubo，按需经 `POST /v1/blocks/get` 批量 CAR 拉块 + 本地 CID 校验与本地 UnixFS 解析）；
   4. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/blocks/has` + `POST /v1/blocks/put` + `POST /v1/fs/mutate`，支持路径级 `expectedCid` 乐观锁与自动合并）。
 

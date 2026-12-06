@@ -10,7 +10,7 @@
 
 #### 设计结论：稳定 HTTPS URL + DNS/Tunnel 一级切换（MVP 零外部 Variables 依赖）
 
-在 MVP 阶段，**自托管 Hub 本身即作为该 Swarm 的完整 Single Source of Truth**（统一托管 Swarm 元信息、成员列表、`HEAD` 指针与 UnixFS 块存储），**不依赖外部 Variables 服务**：
+在 MVP 阶段，**自托管 Hub 本身即作为该 Swarm 的完整 Single Source of Truth**（统一托管 Swarm 元信息、成员列表、Profile、`HEAD` 指针与 UnixFS 块存储），**不依赖外部 Variables 服务**：
 
 1. **直接通过稳定 HTTPS URL 接入**：
    - 运维者在 `tuanzi`（或同类常在线设备）启动 Hub，并通过 Cloudflare Tunnel / Tailscale / 反向代理绑定一个稳定域名（例如 `https://hub.example.com`；仅本机调试允许 `http://127.0.0.1:<port>`）；
@@ -30,216 +30,221 @@
 
 #### 设计原则
 
-- **单端口、统一 `/v1/*` 标准 HTTP/HTTPS**：所有控制面与数据面接口统一挂载在 `/v1/*` 前缀下，天然兼容 Cloudflare Tunnel、Tailscale Serve/Funnel 与常见反向代理，不依赖非标端口或 libp2p。
-- **零外部 Variables 依赖**：Swarm 元信息、`HEAD` 指针与内容块均由 Hub 单点托管并持久化；客户端不再需要直连外部 Variables 服务。
-- **极简对称的批量块层（CARv1）+ 路径级 Mutation**：
-  - 块层收敛为对称的 3 个批量端点：`blocks/has`（缺失块探测）、`blocks/get`（批量拉取 CARv1）、`blocks/put`（批量上传 CARv1），单块读写天然作为单元素批次处理，消除单块／批量双套代码路径；
-  - 客户端读块后强制逐块执行 `verifyBlock(cid, bytes)` 校验 SHA-256 并本地解析 UnixFS 目录树；
-  - 写侧通过 `POST /v1/fs/mutate` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。
-  - 面向纯浏览器 Web UI 的聚合 FS 读／检索接口（`fs/ls`、`fs/stat`、`fs/search` 等）拆分至独立后续 Idea（`hub-fs-api`）跟进。
+- **单端口、统一 `/v1/*` 标准 HTTP/HTTPS**：所有控制面与数据面接口统一挂载在 `/v1/*` 前缀下，采用统一 RPC 风格（3 个纯读 `GET` + 9 个动作 `POST`，参数统一放 JSON/CAR 请求体，避免在 URL 路径中编码公钥或混用 `PUT`/`DELETE`），天然兼容 Cloudflare Tunnel、Tailscale Serve/Funnel 与常见反向代理。
+- **MVP 极简载荷与统一请求头鉴权**：所有 HTTP 请求均由统一 `Authorization: IPAB-Ed25519` 请求头完成身份认证与请求体完整性签名（覆盖 `METHOD + PATH_AND_QUERY + swarmId + ts + nonce + bodySha256`），HTTP 请求体不再重复嵌套签名或冗余元字段；仅需要存入 IPFS 并跨节点独立验真的持久化对象（`HubAuthority`、`MemberProfile`）保留对象级签名。
+- **对称批量块层（CARv1）+ 路径级 Mutation**：块层收敛为对称的 `blocks/has`、`blocks/get`、`blocks/put`（单块即 1-CID 批次）；文件系统写侧通过 `POST /v1/fs/mutate` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。面向纯浏览器 Web UI 的聚合 FS 读／检索接口（`fs/ls`、`fs/stat`、`fs/search` 等）拆分至独立后续 Idea `hub-fs-api`（`2026120607228415`）。
 
 #### 统一状态根模型：版本包络 + 有界历史窗口 + 活状态同库分治（均入 IPFS）
 
-为同时满足**单 CID 同步／切主**、**保留最近可回滚历史**、**自动剪枝防磁盘无限膨胀**以及**不污染用户文件系统**，Swarm 的所有持久权威状态统一存入同一 IPFS 块存储（DAG-CBOR / UnixFS），采用两层结构：
+Swarm 的所有持久权威状态统一存入同一 IPFS 块存储（DAG-CBOR / UnixFS），采用两层结构：
 
 ```text
-headCid (DAG-CBOR, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hub 签名)
-├── current  ──▶ snapshotCid (DAG-CBOR, 当前快照，内部不含任何历史 Link)
+headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hub 签名)
+├── current  ──▶ snapshotCid (DAG-CBOR v1, 当前快照，内部不含任何历史 Link)
 │                ├── seq
 │                ├── fsRootCid      ──▶ v7 UnixFS 用户文件系统树（ls / read / publish / rm 操作区）
 │                ├── authorityCid   ──▶ Owner 签名的 HubAuthority（authorizedHubKeys + authorityEpoch）
 │                ├── membershipCid  ──▶ 当前已批准成员表（DAG-CBOR: publicKey -> permissions，由授权 Hub 维护）
 │                └── profilesCid    ──▶ ProfilesMap（DAG-CBOR: publicKey -> profileCid）
-│                                       └── profileCid ──▶ 成员自签名的 MemberProfile（name / description）
+│                                       └── profileCid ──▶ 成员自签名的 MemberProfile（name / description / seq / sig）
 └── history  ──▶ [snapshotCid(seq-1), ..., snapshotCid(seq-K)]（原生 IPLD Link 有界列表，默认最近 30 个版本）
 ```
 
-- **不可变数据与当前宿主身份解耦**：`headCid` 与 `snapshotCid` 内部**不嵌入 `hubPublicKey` 或 Hub 签名**，完全独立于承载它的具体 Hub 机器；当前提供服务的 Hub 在 `GET /v1/info` 中返回自身 `hubPublicKey` 以及对当前 `(swarmId, seq, headCid, signedAt)` 的实时背书签名（`headSignature`）。切换 Hub（甚至旧 Hub 已退役／被吊销）时，无需重写或生成新的 `headCid`。
-- **文件系统纯净**：`fsRootCid` 与 `authorityCid` / `membershipCid` / `profilesCid` 平行挂载在 `snapshotCid` 下，用户日常 `ls` / `read` / `publish` 完全看不到内部治理、Profile 或历史对象。
-- **有界历史窗口 + 自动剪枝**：单个 `snapshotCid` 内部不包含指向旧版本的链式 Link；每次状态推进时，新的 `headCid` 令 `current = newSnapshotCid`，`history = [oldCurrent, ...oldHistory].slice(0, maxHistory - 1)`（默认窗口总计 30 个版本，支持 Hub 配置）。被滑出窗口的更旧快照自动脱离 `headCid` 闭包，GC 可安全回收其独占的旧数据块；窗口内未修改的文件与目录自动块级共享去重，几乎不占额外空间。
-- **单 CID 可复制／可切主**：未来 `backbone-hub-failover` 中，骨干节点只需同步最新 `headCid`，即可一次性获得严格一致的**当前快照（文件系统 + Hub 授权 + 成员名单 + Profile）及最近有界历史窗口**（轻同步时也可仅拉取 `headCid.current`），切中心后新 Hub 直接在 `/v1/info` 中用自身密钥背书该 `headCid`，零数据重写、零数据库迁移。
-- **未审批申请不污染 DAG**：只有尚未通过审批的临时申请队列（`POST /v1/membership/requests/create`）停留在 Hub 本地有界队列（带 TTL 与防刷限流），审批通过后再由 Hub 写入 `membershipCid` 与 `profilesCid`。
+- **不可变数据与当前宿主身份解耦**：`headCid` 与 `snapshotCid` 内部**不嵌入 `hubPublicKey` 或 Hub 签名**，当前 Hub 仅在 `GET /v1/info` 中实时签发 `headSignature`；切 Hub 零数据重写。
+- **文件系统纯净**：`fsRootCid` 与 `authorityCid` / `membershipCid` / `profilesCid` 平行挂载，用户日常 `ls` / `read` / `publish` 完全看不到内部治理、Profile 或历史对象。
+- **有界历史窗口 + 自动剪枝**：单个 `snapshotCid` 不含历史链式 Link；每次推进时新 `headCid` 令 `current = newSnapshotCid`，`history = [oldCurrent, ...oldHistory].slice(0, maxHistory - 1)`（默认窗口共 30 个版本，可配置）。滑出窗口的旧快照自动脱离闭包，GC 可回收其独占块；窗口内未改动的块自动去重共享。
+- **未审批申请不污染 DAG**：尚未审批的加入申请仅存 Hub 本地有界队列（带 IP 限流、64 条上限与 7 天 TTL），审批通过后再写入 `membershipCid`。
+
+#### 信任委托模型、成员管理与防 DoS 机制
+
+1. **1 层密码学委托：`Owner → Hub 授权密钥`（彻底消灭日常 `epoch`）**：
+   - Owner 持有不可变根公钥 `owner`，仅在初始化或新增／吊销 Hub 节点时签发 `HubAuthority`（DAG-CBOR，存为 `authorityCid`）：
+     `{ v: 1, swarmId, owner, authorityEpoch, authorizedHubKeys: string[], updatedAt, signature }`。
+   - `authorityEpoch` **仅用于吊销或轮换 Hub 节点**；日常 99% 的文件读写、成员审批、移除成员、修改 Profile **完全不需要 `epoch`**。
+   - **显式信任边界**：本委托模型信任受 Owner 授权的自托管 Hub（如 `tuanzi`）不会在未经 Owner 请求时擅自篡改成员表；若怀疑某台 Hub 泄露，Owner 签发 `authorityEpoch + 1` 的新 `HubAuthority` 移出该公钥即可彻底吊销其签发权。
+2. **Owner 成员管理（Request 级 + Member 级）与成员 Profile 解耦**：
+   - 非成员通过 `POST /v1/membership/requests/create` 提交加入申请；Owner 通过 `GET /v1/membership/requests` 查看，并用 `POST /v1/membership/requests/review` 统一批准或驳回；
+   - Owner 也可直接通过 `GET /v1/membership/members` 查看成员列表、用 `POST /v1/membership/members/mutate` 统一添加／改权／移除成员（移除后立即拒绝读写，且不影响其他在线成员）；
+   - 成员通过审批后，随时可通过 `POST /v1/profile/update`（CLI 复用 `ipab swarm profile --name <新名字>`）自助更新自签名 `MemberProfile`（`seq` 严格递增），写入 IPFS `profilesCid`，**无需重新申请、无需 Owner 介入、不动 `fsRootCid`**。
+3. **针对 `POST /v1/membership/requests/create` 的四层防 DoS 保护**（唯一对非成员开放的入口）：
+   - **按 IP 限流**：默认每 IP 每 10 分钟最多 5 次（超限 `429 RATE_LIMITED` + `Retry-After`）；默认取真实 socket IP，**仅显式开启 `--trust-proxy`（如 Cloudflare Tunnel）时才采信 `CF-Connecting-IP` / `X-Forwarded-For`**；
+   - **全局队列硬上限 + TTL 过期**：默认最多保留 64 条待审申请、7 天自动过期，满额返回 `429 REQUEST_QUEUE_FULL`；
+   - **请求体硬上限 + 同公钥幂等覆盖**：单请求 ≤ `4 KiB`（`name` ≤ 64 字符、`note` ≤ 256 字符），同一 `publicKey` 重复提交覆盖原槽位、不占新配额；
+   - **可选邀请码（`joinCode`）与开关**：支持配置可轮换 `joinCode`（不匹配返回 `403 INVALID_JOIN_CODE`），也支持 Owner 随时关闭在线申请入口。
 
 #### 端点一览（MVP 共 12 个端点：3 个纯读 `GET` + 9 个统一动作 `POST`）
 
-全接口采用统一 RPC 风格（所有写／操作类均走 `POST` 并在 JSON/CAR 请求体中传参，避免在 URL 路径中编码公钥或混用 `PUT`/`DELETE`）：
+| 域 | 方法与路径 | 用途 | 鉴权 |
+| -- | ---------- | ---- | ---- |
+| 元信息 | `GET /v1/info` | Swarm 身份、当前 `head`、限制与当前 Hub 实时 `headSignature` | 成员（`read`） |
+| 节点授权 | `POST /v1/authority/update` | Owner 更新 `HubAuthority`（仅增删／吊销 Hub 节点时升 `authorityEpoch`） | Owner |
+| Request 级 | `POST /v1/membership/requests/create` | 非成员提交加入申请（受防 DoS 保护，仅存本地队列） | 申请人自签名（非成员可调） |
+| Request 级 | `GET /v1/membership/requests` | Owner 查看待审批加入申请列表 | Owner |
+| Request 级 | `POST /v1/membership/requests/review` | Owner 统一批准或驳回一条加入申请 | Owner |
+| Member 级 | `GET /v1/membership/members` | 查看已批准成员列表及最新 Profile 摘要 | 成员（`read`） |
+| Member 级 | `POST /v1/membership/members/mutate` | Owner 统一添加／改权或移除成员 | Owner |
+| Profile | `POST /v1/profile/update` | 成员更新自己的自签名 `MemberProfile` | 成员（仅改本人） |
+| 块层 | `POST /v1/blocks/has` | 批量探测 Hub 已持有的 CID（上传前去重） | 成员（`write`） |
+| 块层 | `POST /v1/blocks/get` | 批量按需拉取缺失块（CARv1 流式响应） | 成员（`read`） |
+| 块层 | `POST /v1/blocks/put` | 批量幂等上传缺失块（CARv1 请求体） | 成员（`write`） |
+| 文件系统 | `POST /v1/fs/mutate` | 路径级乐观锁与无冲突自动合并 | 成员（`write`） |
 
-| 类别 | 方法与路径 | 用途与核心参数 | 鉴权 |
-| ---- | ---------- | -------------- | ---- |
-| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、当前 `head`（`seq`/`headCid`/`snapshotCid`/`fsRootCid`/`authorityCid`/`membershipCid`/`profilesCid`/`historyCount`）、`hubPublicKey` 与实时背书签名 `headSignature` | 成员签名（`read`） |
-| 节点授权更新 | `POST /v1/authority/update` | **仅在新增或吊销 Hub/Pivot 节点授权时使用**：Owner 提交递增 `authorityEpoch` 并由 Owner 私钥签名的 `HubAuthority` | Owner 签名 |
-| 申请（Request 级） | `POST /v1/membership/requests/create` | 非成员提交自签名加入申请（受 IP 限流、队列上限、TTL 与可选邀请码保护）；仅存 Hub 临时队列，不写入 IPFS | 申请人自签名（非成员可调） |
-| 申请（Request 级） | `GET /v1/membership/requests` | Owner 查看当前待审批的加入申请列表 | Owner 签名 |
-| 申请（Request 级） | `POST /v1/membership/requests/review` | Owner 统一处理加入申请：`{ requestId, decision: "approve" \| "reject", permissions?, reason? }`；批准时直接写入 `membershipCid` 并推进 `headCid`，驳回时清除该申请，均无需递增 `epoch` | Owner 签名 |
-| 成员（Member 级） | `GET /v1/membership/members` | 查看当前已批准成员列表及其最新 Profile 摘要（同时附 `membershipCid` / `profilesCid` 供按需块级核验） | 成员签名（`read`） |
-| 成员（Member 级） | `POST /v1/membership/members/mutate` | Owner 统一管理成员：`{ op: "set", publicKey, permissions }`（直接添加／改权）或 `{ op: "remove", publicKey }`（立即移除，不影响其他在线成员） | Owner 签名 |
-| 个人 Profile | `POST /v1/profile/update` | 已批准成员提交自签名的 `MemberProfile`（修改自己的 `name` / `description`）；Hub 验签后写入 IPFS、更新 `profilesCid` 并推进 `headCid`，**不动 `fsRootCid`** | 成员签名（仅改本人） |
-| 缺失块探测 | `POST /v1/blocks/has` | 批量查询 Hub 是否已持有指定 CID 列表，用于上传前去重 | 成员签名（`write`） |
-| 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块（同时支持读取 `headCid`、`fsRoot`、`authorityCid`、`membershipCid` 与 `profilesCid`），流式返回 CARv1 | 成员签名（`read`） |
-| 批量块上传 | `POST /v1/blocks/put` | 以 CARv1（`application/vnd.ipld.car; version=1`）幂等批量上传缺失块，Hub 逐块校验 SHA-256 并落盘 | 成员签名（`write`） |
-| 路径级写入提交 | `POST /v1/fs/mutate` | 提交带成员签名的单路径／多路径原子变更（与 `members/mutate` 动词一致，无 `epoch` 负担），由 Hub 校验 `expectedCid`、自动合并 `fsRootCid` 并原子推进 `headCid`（同时滑动裁剪 `history`） | 成员签名（`write`） |
+#### 全量接口最简请求／响应契约
 
-> 注：除 `POST /v1/membership/requests/create` 仅要求申请人自签名以证明持有对应私钥外，其余所有端点均通过统一请求头携带已批准成员或 Owner 的 Ed25519 短时签名（详见 [Supplemental.md](./Supplemental.md) 补充问题 4）。
-
-#### 信任委托模型、日常去 `epoch` 的成员管理与防 DoS 机制
-
-1. **1 层密码学委托：`Owner → Hub 授权密钥`（彻底消灭日常 `epoch`）**：
-   - Owner 持有 Swarm 根密钥（`owner` 公钥为不可变信任锚点），仅需在初始化或增删 Hub/Pivot 节点时签发一份轻量的 **`HubAuthority`（DAG-CBOR，存为 `authorityCid`）**：
-     ```json
-     {
-       "v": 1,
-       "swarmId": "<swarm-id>",
-       "owner": "<owner-ed25519-public-key>",
-       "authorityEpoch": 1,
-       "authorizedHubKeys": ["<hub-ed25519-public-key>"],
-       "updatedAt": "2026-12-06T07:45:00.000Z",
-       "signature": "<owner-ed25519-signature-over-canonical-authority>"
-     }
-     ```
-   - `authorityEpoch` **仅用于吊销或轮换受损／退役的 Hub 节点**（通过 `POST /v1/authority/update` 提交 `authorityEpoch + 1`）；日常 99% 的文件读写、成员审批、移除成员、修改 Profile **完全不需要、也不感知 `epoch`**。
-   - 受 Owner 授权的 Hub 节点持有自己的 Hub Ed25519 密钥对，每次更新文件系统、成员表或 Profile 后将纯数据块写入 IPFS 并推进 `headCid`；对外响应 `GET /v1/info` 时，由当前提供服务的 Hub 用自身密钥对 `(swarmId, head.seq, head.headCid, signedAt)` 实时签发背书签名 `headSignature`。
-2. **Owner 极简审批与成员管理（统一动作语义，Hub 仍无需存放 Owner 私钥）**：
-   - **成员提交申请（`POST /v1/membership/requests/create`）**：新成员提交自签名的申请体 `{ v: 1, swarmId, publicKey, name, note?, joinCode?, timestamp, nonce, signature }`，Hub 验签证明申请人持有 `publicKey` 对应私钥后返回 `202 Accepted` `{ requestId, status: "pending", expiresAt }`；同一 `publicKey` 重复申请幂等覆盖，已是成员返回 `409 ALREADY_MEMBER`。
-   - **Owner 统一审批与管理**：Owner 在自己常用设备上（或本机）只需用 Owner 私钥对 HTTP 请求头签名证明“我是 Owner”：
-     - **Request 级审核（批准／驳回统一接口）**：`POST /v1/membership/requests/review`，传入 `{ requestId, decision: "approve" | "reject", permissions?, reason? }`；批准时 Hub 直接将该成员写入 `membershipCid`、清理待审申请并推进 `headCid`，驳回时清除该申请；
-     - **Member 级变更（添加／改权／移除统一接口）**：`POST /v1/membership/members/mutate`，传入 `{ op: "set", publicKey, permissions }` 或 `{ op: "remove", publicKey }`；移除成员立即生效，且不中断其他任何在线成员。
-3. **成员 Profile 解耦（自签名入 IPFS）**：
-   - 成员通过审批后，随时可通过 `POST /v1/profile/update`（CLI 复用 `ipab swarm profile --name <新名字>`）提交自签名 `MemberProfile`（`{ v: 1, swarmId, publicKey, seq, name, description?, updatedAt, signature }`，`seq` 严格递增）；Hub 验签后更新 `profilesCid` 并推进 `headCid`，**无需重新申请、无需 Owner 介入、不动 `fsRootCid`**。
-4. **API 验签与信任边界**：
-   - **客户端与未来骨干节点验真（2 跳链）**：校验 `authorityCid` 由不可变 `owner` 公钥签名（且 `authorityEpoch` 未回滚）→ 确认 `/v1/info` 返回的 `hubPublicKey` 等于 `owner` 或在 `authorizedHubKeys` 中 → 校验 `/v1/info` 中的 `headSignature` 对当前 `(swarmId, seq, headCid, signedAt)` 有效。
-   - **逐请求鉴权（所有受保护端点）**：校验 HTTP `Authorization: IPAB-Ed25519` 请求头（`±120s` 时间窗、nonce 防重放、请求方法／路径／`swarmId`／请求体摘要的 Ed25519 签名）→ 对照当前 `membershipCid`（`owner` 天然具备全部管理与读写权限）判定接口权限；未在列表或权限不足立即返回 `403 MEMBER_EXCLUDED` / `FORBIDDEN`。
-   - **信任前提（显式边界）**：本委托模型信任受 Owner 授权的自托管 Hub（如 `tuanzi`）不会在未经 Owner 请求的情况下擅自篡改成员表；若怀疑某台 Hub 节点泄露，Owner 只需签发更高 `authorityEpoch` 的 `HubAuthority` 将该节点公钥移出 `authorizedHubKeys` 即可吊销其全部签发权。
-5. **针对 `POST /v1/membership/requests/create` 的防 DoS 与防刷机制**（唯一对非成员开放的入口）：
-   - **按 IP 限流**：对同一来源 IP 实施滑动窗口／令牌桶限流（默认每 IP 每 10 分钟最多 5 次，超限返回 `429 RATE_LIMITED` 并附 `Retry-After`）；默认取真实 socket 远端 IP，**仅在显式配置 `--trust-proxy`（如 Cloudflare Tunnel）时才读取受信任代理头（`CF-Connecting-IP` / `X-Forwarded-For`）**，防止客户端伪造 IP 头绕过限流；
-   - **待审队列容量硬上限 + TTL 过期**：全局待审申请数设硬上限（默认 `maxPendingRequests: 64`）与自动过期时间（默认 7 天），满额时拒绝新申请（`429 REQUEST_QUEUE_FULL`），避免内存或磁盘被刷爆；
-   - **请求体与字段硬上限 + 同公钥幂等覆盖**：单请求体 ≤ `4 KiB`（`name` ≤ 64 字符、`note` ≤ 256 字符），同一 `publicKey` 重复提交覆盖原槽位、不占新配额；
-   - **可选邀请码（`joinCode`）与开关**：Hub 支持配置可轮换的 `joinCode`（不匹配直接返回 `403 INVALID_JOIN_CODE`），也支持 Owner 随时关闭在线申请开关（仅允许线下 `hub member add`）。
-
-#### 核心接口数据结构
+> 所有端点均遵循：未特别说明时请求与响应均为 `application/json`；所有受保护端点均通过 `Authorization: IPAB-Ed25519` 请求头鉴权（详见 [Supplemental.md](./Supplemental.md) 补充问题 4），请求体不重复携带鉴权签名或时间戳。
 
 1. **`GET /v1/info`**
-   ```json
-   {
-     "v": 1,
-     "swarmId": "<swarm-id>",
-     "name": "team-workspace",
-     "owner": "<owner-ed25519-public-key>",
-     "authorityEpoch": 1,
-     "hubPublicKey": "<current-hub-ed25519-public-key>",
-     "signedAt": "2026-12-06T08:35:00.000Z",
-     "headSignature": "<current-hub-signature-over-swarmId-seq-headCid-signedAt>",
-     "head": {
-       "seq": 42,
-       "headCid": "<current-version-envelope-dag-cbor-cid>",
-       "snapshotCid": "<current-snapshot-dag-cbor-cid>",
-       "fsRootCid": "<current-v7-unixfs-root-cid>",
-       "authorityCid": "<current-owner-signed-hub-authority-cid>",
-       "membershipCid": "<current-membership-dag-cbor-cid>",
-       "profilesCid": "<current-profiles-map-cid>",
-       "historyCount": 29,
-       "maxHistory": 30,
-       "updatedAt": "2026-12-06T04:05:00.000Z",
-       "writer": "<last-writer-public-key>"
-     },
-     "limits": {
-       "maxBlockBytes": 2097152,
-       "maxBlocksHasBatch": 512,
-       "maxBlocksGetBatch": 128,
-       "maxBlocksGetResponseBytes": 16777216,
-       "maxBlocksPutBatch": 128,
-       "maxBlocksPutRequestBytes": 16777216,
-       "maxMutationOps": 64
-     },
-     "capabilities": ["blocks-car-v1", "fs-mutate-v1", "hub-authority-v1"]
-   }
-   ```
-
-2. **`POST /v1/blocks/has`**（缺失块探测）
-   - Request：`{ "cids": ["bafy...", "bafk..."] }`（单批上限 `maxBlocksHasBatch: 512`）
-   - Response：`200 OK` `{ "present": ["bafy..."], "missing": ["bafk..."] }`
-
-3. **`POST /v1/blocks/get`**（批量按需拉块，CARv1 流式响应）
-   - Request：`{ "cids": ["bafy...", "bafk..."] }`（单批上限 `maxBlocksGetBatch: 128`；客户端先过滤本地缓存已有的 CID，仅请求缺失子块；单块读取即 1 个 CID 的批次）
-   - Response：`200 OK`，`Content-Type: application/vnd.ipld.car; version=1`，流式返回 Hub 持有的请求块；单次响应字节上限 `maxBlocksGetResponseBytes`（默认 `16 MiB`，远低于 Cloudflare Tunnel 100 MiB 限制），达到上限时在完整块边界停止写出，客户端对比已收到 CID 与请求列表即可继续分批拉取或识别缺失块。
-   - 客户端逐块解析 CAR 后必须执行 `verifyBlock(cid, bytes)`，校验通过后写入本地缓存。
-
-4. **`POST /v1/blocks/put`**（批量上传缺失块，CARv1 请求体）
-   - Headers：`Content-Type: application/vnd.ipld.car; version=1`
-   - Body：CARv1 字节流（单批总字节 ≤ `maxBlocksPutRequestBytes`，默认 `16 MiB`；块数 ≤ `maxBlocksPutBatch: 128`；单块 ≤ `maxBlockBytes: 2 MiB`）。大文件或大目录由客户端自动切分为多个 ≤ `16 MiB` 的 CAR 批次并发上传。
-   - 行为：Hub 流式解包并逐块校验 SHA-256 与声明的 CID 一致后幂等落盘；若任意块哈希不匹配返回 `400 BLOCK_HASH_MISMATCH`，超限返回 `413 PAYLOAD_TOO_LARGE` / `BLOCK_TOO_LARGE`。
-   - Response：`200 OK` `{ "stored": ["bafk..."], "alreadyPresent": ["bafy..."] }`
-
-5. **`POST /v1/fs/mutate`**（核心写入与无冲突自动合并）
-   - Request（不再需要 `epoch` 字段）：
+   - Response `200`：
      ```json
      {
-       "v": 1,
        "swarmId": "<swarm-id>",
-       "member": "<member-ed25519-public-key>",
-       "idempotencyKey": "<uuid>",
-       "timestamp": "2026-12-06T04:05:00.000Z",
-       "nonce": "<random-hex>",
-       "ops": [
-         {
-           "op": "set",
-           "path": "docs/architecture",
-           "expectedCid": "bafy...old-or-null",
-           "targetCid": "bafy...new"
-         },
-         {
-           "op": "delete",
-           "path": "docs/obsolete",
-           "expectedCid": "bafy...old"
-         }
-       ],
-       "signature": "<ed25519-signature-over-canonical-payload>"
+       "name": "team-workspace",
+       "owner": "<owner-ed25519-public-key>",
+       "hubPublicKey": "<current-hub-ed25519-public-key>",
+       "signedAt": "2026-12-06T08:35:00.000Z",
+       "headSignature": "<current-hub-sig-over-swarmId-seq-headCid-signedAt>",
+       "head": {
+         "seq": 42,
+         "headCid": "<head-dag-cbor-cid>",
+         "snapshotCid": "<snapshot-dag-cbor-cid>",
+         "fsRootCid": "<v7-unixfs-root-cid>",
+         "authorityCid": "<owner-signed-hub-authority-cid>",
+         "membershipCid": "<membership-dag-cbor-cid>",
+         "profilesCid": "<profiles-map-cid>",
+         "historyCount": 29,
+         "updatedAt": "2026-12-06T08:30:00.000Z"
+       },
+       "limits": {
+         "maxBlockBytes": 2097152,
+         "maxBlocksHasBatch": 512,
+         "maxBlocksGetBatch": 128,
+         "maxBlocksGetResponseBytes": 16777216,
+         "maxBlocksPutBatch": 128,
+         "maxBlocksPutRequestBytes": 16777216,
+         "maxMutationOps": 64,
+         "maxHistory": 30
+       },
+       "capabilities": ["blocks-car-v1", "fs-mutate-v1", "hub-authority-v1"]
      }
      ```
-   - Hub 处理流程（单 Swarm 进程内串行事务队列执行）：
-     1. 校验请求结构、时间戳窗口、nonce 防重放、`swarmId`、成员当前在 `membershipCid` 批准列表内且具备 `write` 权限、以及成员对规范化请求体的 Ed25519 签名；若 `idempotencyKey` 已成功提交则幂等返回原结果；
-     2. 校验 `ops` 中每个 `path` 符合既有 `normalizeSwarmFsPath` / `assertWritableSwarmFsPath` 规则；
-     3. 校验所有 `set` 操作引用的 `targetCid` 及其完整 DAG 闭包已在 Hub 本地完整存在；若缺失，返回 `422 MISSING_BLOCKS`（附带缺失 CID 列表，客户端补传后重试）；
-     4. 读取当前最新 `HEAD` 对应的 v7 UnixFS Root，逐条校验 `resolveSnapshotName(currentRoot, op.path) === op.expectedCid`（`null` 表示要求目标路径当前不存在）；
-     5. 若任意一条不匹配，整批原子拒绝，返回 `409 Conflict`：
-        ```json
-        {
-          "error": {
-            "code": "PATH_CONFLICT",
-            "message": "One or more target paths changed since expectedCid.",
-            "details": {
-              "seq": 42,
-              "rootCid": "<latest-root-cid>",
-              "conflicts": [
-                {
-                  "path": "docs/architecture",
-                  "expectedCid": "bafy...old",
-                  "actualCid": "bafy...other"
-                }
-              ]
-            }
-          }
-        }
-        ```
-     6. 若全部匹配，直接调用既有 `applyUnixfsMutations` 生成新的 `fsRootCid`，在保持当前 `membershipCid` 与 `profilesCid` 不变的前提下构建新 `snapshotCid`，生成新 `headCid`（`current = newSnapshotCid`，`history` 滑动裁剪至最多 `maxHistory - 1` 条）写入 IPFS 块存储，并原子推进 Hub 本地 `HEAD`；
-     7. 成功后返回 `200 OK`：
-        ```json
-        {
-          "seq": 43,
-          "previousSeq": 42,
-          "headCid": "<new-head-cid>",
-          "snapshotCid": "<new-snapshot-cid>",
-          "fsRootCid": "<new-fs-root-cid>",
-          "previousFsRootCid": "<prev-fs-root-cid>",
-          "idempotencyKey": "<uuid>",
-          "appliedOps": 2
-        }
-        ```
+
+2. **`POST /v1/authority/update`**（Owner）
+   - Request：Owner 签名的完整 `HubAuthority` 对象（`{ v: 1, swarmId, owner, authorityEpoch, authorizedHubKeys, updatedAt, signature }`，要求 `authorityEpoch === current + 1`）
+   - Response `200`：`{ "seq": 43, "headCid": "...", "authorityCid": "...", "authorityEpoch": 2 }`
+
+3. **`POST /v1/membership/requests/create`**（非成员自签名头，Body ≤ 4 KiB）
+   - Request：`{ "name": "Alice", "note"?: "MacBook Pro", "joinCode"?: "..." }`
+   - Response `202`：`{ "requestId": "<id>", "status": "pending", "expiresAt": "2026-12-13T08:35:00.000Z" }`
+   - 说明：申请人公钥取自已验签的 `Authorization` 请求头；已是成员返回 `409 ALREADY_MEMBER`。
+
+4. **`GET /v1/membership/requests`**（Owner）
+   - Response `200`：
+     ```json
+     {
+       "requests": [
+         {
+           "requestId": "<id>",
+           "publicKey": "<applicant-pubkey>",
+           "name": "Alice",
+           "note": "MacBook Pro",
+           "createdAt": "2026-12-06T08:35:00.000Z",
+           "expiresAt": "2026-12-13T08:35:00.000Z"
+         }
+       ]
+     }
+     ```
+
+5. **`POST /v1/membership/requests/review`**（Owner）
+   - Request：`{ "requestId": "<id>", "decision": "approve" | "reject", "permissions"?: ["read", "write"], "reason"?: "..." }`（`approve` 时 `permissions` 默认 `["read", "write"]`）
+   - Response `200`：
+     - 批准：`{ "requestId": "<id>", "decision": "approved", "publicKey": "...", "seq": 43, "headCid": "...", "membershipCid": "..." }`
+     - 驳回：`{ "requestId": "<id>", "decision": "rejected" }`
+
+6. **`GET /v1/membership/members`**（成员 `read`）
+   - Response `200`：
+     ```json
+     {
+       "owner": "<owner-pubkey>",
+       "membershipCid": "<membership-cid>",
+       "profilesCid": "<profiles-cid>",
+       "members": [
+         {
+           "publicKey": "<member-pubkey>",
+           "permissions": ["read", "write"],
+           "profile": { "name": "Alice", "description": "Design", "seq": 2, "updatedAt": "..." }
+         }
+       ]
+     }
+     ```
+
+7. **`POST /v1/membership/members/mutate`**（Owner）
+   - Request：`{ "op": "set", "publicKey": "<pubkey>", "permissions": ["read", "write"] }` 或 `{ "op": "remove", "publicKey": "<pubkey>" }`
+   - Response `200`：`{ "seq": 44, "headCid": "...", "membershipCid": "..." }`
+
+8. **`POST /v1/profile/update`**（成员，仅改本人）
+   - Request：成员自签名的 `MemberProfile` 对象（`{ v: 1, swarmId, publicKey, seq, name, description?, updatedAt, signature }`，要求 `publicKey === 请求头 key` 且 `seq > currentSeq`）
+   - Response `200`：`{ "seq": 45, "headCid": "...", "profilesCid": "...", "profileCid": "..." }`
+
+9. **`POST /v1/blocks/has`**（成员 `write`）
+   - Request：`{ "cids": ["bafy...", "bafk..."] }`（≤ `maxBlocksHasBatch: 512`）
+   - Response `200`：`{ "present": ["bafy..."], "missing": ["bafk..."] }`
+
+10. **`POST /v1/blocks/get`**（成员 `read`）
+    - Request：`{ "cids": ["bafy...", "bafk..."] }`（≤ `maxBlocksGetBatch: 128`；客户端先剔除本地缓存已有的 CID）
+    - Response `200`：`Content-Type: application/vnd.ipld.car; version=1`，流式写出 Hub 持有的请求块，总字节上限 `maxBlocksGetResponseBytes`（默认 `16 MiB`），达上限时在完整块边界停止；客户端逐块执行 `verifyBlock(cid, bytes)` 校验后写入本地缓存，并对比请求列表决定是否继续分批拉取或报缺块。
+
+11. **`POST /v1/blocks/put`**（成员 `write`）
+    - Request：`Content-Type: application/vnd.ipld.car; version=1`，总字节 ≤ `16 MiB`、块数 ≤ `128`、单块 ≤ `2 MiB`；Hub 逐块校验 SHA-256 并幂等落盘。
+    - Response `200`：`{ "stored": 10, "alreadyPresent": 2 }`
+
+12. **`POST /v1/fs/mutate`**（成员 `write`，单 Swarm 串行事务队列）
+    - Request：
+      ```json
+      {
+        "idempotencyKey": "<uuid>",
+        "ops": [
+          { "op": "set", "path": "docs/architecture", "expectedCid": "bafy...old-or-null", "targetCid": "bafy...new" },
+          { "op": "delete", "path": "docs/obsolete", "expectedCid": "bafy...old" }
+        ]
+      }
+      ```
+    - Hub 处理流程：
+      1. 幂等查重（`idempotencyKey` 已成功提交则直接返回原结果）；校验 `ops` 数量（≤ `maxMutationOps: 64`）及各路径合法性（`normalizeSwarmFsPath` / `assertWritableSwarmFsPath`）；
+      2. 校验所有 `set` 引用的 `targetCid` 及其完整 DAG 闭包已在 Hub 本地完整存在；缺失则返回 `422 MISSING_BLOCKS`（`details.missingCids`）；
+      3. 读取当前 `fsRootCid`，逐条校验 `resolveSnapshotName(currentFsRoot, op.path) === op.expectedCid`（`null` 表示要求路径当前不存在）；
+      4. 任一条不匹配则整批原子拒绝，返回 `409 PATH_CONFLICT`：
+         ```json
+         {
+           "error": {
+             "code": "PATH_CONFLICT",
+             "message": "One or more target paths changed since expectedCid.",
+             "details": {
+               "seq": 42,
+               "fsRootCid": "<latest-fs-root-cid>",
+               "conflicts": [
+                 { "path": "docs/architecture", "expectedCid": "bafy...old", "actualCid": "bafy...other" }
+               ]
+             }
+           }
+         }
+         ```
+      5. 全部匹配则调用既有 `applyUnixfsMutations` 生成新 `fsRootCid`，保持 `authorityCid`、`membershipCid`、`profilesCid` 不变，构建新 `snapshotCid` 与新 `headCid`（`history` 滑动裁剪至最多 `maxHistory - 1` 条）写入 IPFS 并原子推进 `HEAD`。
+    - Response `200`：`{ "seq": 43, "headCid": "...", "snapshotCid": "...", "fsRootCid": "...", "appliedOps": 2 }`
 
 #### 统一错误格式与版本演进规范
 
 - **统一错误体**：所有 `4xx`/`5xx` 均返回 `{ "error": { "code": "<STABLE_CODE>", "message": "<human-readable>", "details"?: { ... } } }`。
-- **核心错误码**：`UNAUTHORIZED`（401）、`FORBIDDEN` / `MEMBER_EXCLUDED`（403）、`BLOCK_NOT_FOUND`（404）、`PATH_CONFLICT`（409）、`BLOCK_TOO_LARGE`（413）、`MISSING_BLOCKS`（422）、`RATE_LIMITED`（429）、`HUB_UNAVAILABLE`（503）。
-- **版本演进**：URL 前缀 `/v1/` 控制大版本不兼容变更；请求／响应体带 `v: 1`；增量能力通过 `/v1/info` 的 `capabilities` 数组协商。
+- **完整错误码表**：
+  - `400`：`INVALID_REQUEST`、`BLOCK_HASH_MISMATCH`
+  - `401`：`UNAUTHORIZED`（签名无效、过期或 nonce 重放）
+  - `403`：`FORBIDDEN`、`MEMBER_EXCLUDED`、`INVALID_JOIN_CODE`
+  - `404`：`NOT_FOUND`、`REQUEST_NOT_FOUND`
+  - `409`：`PATH_CONFLICT`、`ALREADY_MEMBER`、`INVALID_AUTHORITY_EPOCH`、`INVALID_PROFILE_SEQ`
+  - `413`：`PAYLOAD_TOO_LARGE`、`BLOCK_TOO_LARGE`
+  - `422`：`MISSING_BLOCKS`
+  - `429`：`RATE_LIMITED`（附 `Retry-After`）、`REQUEST_QUEUE_FULL`
+  - `503`：`HUB_UNAVAILABLE`
+- **版本演进**：URL 前缀 `/v1/` 控制大版本不兼容变更；IPFS 持久化对象内带 `v: 1`；增量能力通过 `GET /v1/info` 的 `capabilities` 数组协商。
 
 ---
 
@@ -248,16 +253,16 @@ headCid (DAG-CBOR, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hub �
 以下仅列出**用户层真实可见的变化**（日常 `read` / `cat` / `ls` / `publish` / `rm` / `status` 等命令用法不变、仅底层实现切换的部分不在此赘述）：
 
 1. **普通用户的 Swarm 加入与管理大幅简化**
-   - **在线一键申请接入**：普通用户执行 `ipab swarm join <hub-url> --owner <owner-pubkey> [--name <name>] [--code <join-code>] [--alias <name>]` 直接向 Hub 提交自签名加入申请（或由 Owner 预先放行后执行 `ipab swarm connect`），Owner 在线审批通过后即可直接读写，无需线下拷贝公钥或传递申请文件；
+   - **在线一键申请接入**：普通用户执行 `ipab swarm join <hub-url> --owner <owner-pubkey> [--name <name>] [--code <join-code>] [--alias <name>]` 直接向 Hub 提交加入申请（或由 Owner 预先放行后执行 `ipab swarm connect`），Owner 在线审批通过后即可直接读写，无需线下拷贝公钥或传递申请文件；
    - **移除大量前置概念与手工步骤**：不再需要 `swarm request` 导出申请文件、不再需要审批信封解密、不再需要维护个人 P2P multiaddr 地址列表，也不再需要理解 `PeerID`、`Pivot` 角色、`Variables` 服务或 `Tailscale` 组网；成员后续改展示名直接复用 `ipab swarm profile --name <新名字>`（通过 `POST /v1/profile/update` 更新到 IPFS 独立 `profilesCid`，无需重新申请）；
    - **日常 Swarm 管理只剩三件事**：加入／接入与移除连接（`swarm join` / `swarm connect` / `swarm remove`）、查看与切换别名（`swarm list` / `--swarm <alias>`）、日常读写发布。
 2. **首次安装与运行环境更轻量**
    - 普通客户端不再下载或启动 Kubo，不监听入站端口，Windows 下不再弹出防火墙放行提示。
 3. **新增命令**
    - **客户端接入**：`ipab swarm join <hub-url> --owner <owner-pubkey> [...]`、`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`；
-   - **Owner／Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub request list/approve/reject`、`ipab hub member add/remove/list`（均支持在 Hub 本机或由 Owner 从自己电脑远程调用；Owner 只需证明身份即可一键审批或增删成员，Hub 无需存放 Owner 私钥）。
+   - **Owner／Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub request list/review`、`ipab hub member list/add/remove`、`ipab hub authority update`（均支持在 Hub 本机或由 Owner 从自己电脑远程调用；Owner 只需证明身份即可一键审批或增删成员，Hub 无需存放 Owner 私钥）。
 4. **冲突与错误提示**
-   - 并发写入不同路径不再报全局 `HEAD CAS` 冲突失败；仅修改同一路径时报错，并直接列出具体冲突路径及线上最新 CID；
+   - 并发写入不同路径不再报全局 `HEAD CAS` 冲突失败；仅修改同一路径时报错，并直接列出具体冲突路径及线上最新 `fsRootCid` / `actualCid`；
    - 网络或权限异常时不再出现 `0 peers` / `Bitswap timeout` / `No authorized Pivot` 等 P2P 报错，改为直接提示当前 Hub URL 不可达、成员未授权或 HTTP 状态错误。
 5. **MVP 功能边界提示**
    - Hub 模式下服务端全文搜索（`search`）暂不在本 MVP 提供，留待独立 Idea `hub-fs-api`（`2026120607228415`）补齐。

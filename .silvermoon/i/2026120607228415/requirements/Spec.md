@@ -2,7 +2,7 @@
 
 ## 问题背景
 
-在单中心自托管 Hub 与去 Kubo 客户端 MVP（Idea `202612060348e87a`）中，Hub 仅暴露极简的 5 个 `/v1/` 端点（`GET /v1/info`、`GET /v1/blocks/{cid}`、`POST /v1/blocks/has`、`PUT /v1/blocks/{cid}`、`POST /v1/mutations`），由 CLI 客户端在本地按需拉块并解析 UnixFS 目录树。
+在单中心自托管 Hub 与去 Kubo 客户端 MVP（Idea `202612060348e87a`）中，Hub 的数据面仅暴露极简的批量块层（`POST /v1/blocks/has`、`POST /v1/blocks/get`、`POST /v1/blocks/put`）与路径级写入接口（`POST /v1/fs/mutate`），由 CLI 客户端在本地按需拉块并解析 UnixFS 目录树。
 
 当后续需要支持纯浏览器前端 Web UI、轻量化第三方客户端，或希望在深层路径列举／状态查询与全文检索场景下减少多跳块拉取 RTT 时，仅靠底层块接口会让前端和轻量客户端承担过重的 UnixFS 解析与索引负担。
 
@@ -28,12 +28,12 @@
 
 ### 非目标
 
-- 不替代或破坏 `hub-client-mvp`（Idea `202612060348e87a`）已确立的底层块层（`/v1/blocks/{cid}`）与路径级写入接口（`POST /v1/mutations`）。
+- 不替代或破坏 `hub-client-mvp`（Idea `202612060348e87a`）已确立的批量块层（`POST /v1/blocks/has|get|put`）与路径级写入接口（`POST /v1/fs/mutate`）。
 - 不涉及骨干网多节点 P2P 同步与中心切换（由 Idea `2026120604142a25` 独立跟进）。
 - 本阶段不锁定具体分页参数、索引持久化引擎或浏览器端认证交互细节（留待 `research-scope` 与 `technical-spec` 调研定稿）。
 
 ## 验收标准
 
-1. **单 RTT 路径浏览**：已授权客户端调用 Hub 的 FS `ls` / `stat` 接口，可在单次 HTTP 请求内获取深层目录列表或节点元信息及对应 `cid`，结果与基于同一 `rootCid` 本地解析 UnixFS 树的结果一致。
-2. **服务端检索可用**：已授权客户端可通过 Hub 搜索接口按关键字、路径前缀、类型或 `schemaCid` 检索 Swarm 内容，并在 `POST /v1/mutations` 推进 `HEAD` 后检索结果及时更新。
+1. **单 RTT 路径浏览**：已授权客户端调用 Hub 的 FS `ls` / `stat` 接口，可在单次 HTTP 请求内获取深层目录列表或节点元信息及对应 `cid`，结果与基于同一 `fsRootCid` 本地解析 UnixFS 树的结果一致。
+2. **服务端检索可用**：已授权客户端可通过 Hub 搜索接口按关键字、路径前缀、类型或 `schemaCid` 检索 Swarm 内容，并在 `POST /v1/fs/mutate` 推进 `HEAD` 后检索结果及时更新。
 3. **鉴权与能力协商一致**：新增 FS 端点沿用 Hub 统一的成员 Ed25519 鉴权与统一错误体，并通过 `GET /v1/info` 的 `capabilities` 显式宣告，未启用或旧版 Hub 上客户端可识别能力边界。

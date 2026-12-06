@@ -30,22 +30,19 @@
 
 #### 设计原则
 
-- **单端口标准 HTTP/HTTPS**：所有控制面与数据面接口挂载在同一个 HTTP origin 下，天然兼容 Cloudflare Tunnel、Tailscale Serve/Funnel 与常见反向代理，不依赖非标端口或 libp2p。
+- **单端口、统一 `/v1/*` 标准 HTTP/HTTPS**：所有控制面与数据面接口统一挂载在 `/v1/*` 前缀下，天然兼容 Cloudflare Tunnel、Tailscale Serve/Funnel 与常见反向代理，不依赖非标端口或 libp2p。
 - **零外部 Variables 依赖**：Swarm 元信息、`HEAD` 指针与内容块均由 Hub 单点托管并持久化；客户端不再需要直连外部 Variables 服务。
-- **读走标准 Trustless Gateway、写走 `/v1/` 结构化 API**：客户端按需拉取原始块／CAR 后，在本地强制校验 CID SHA-256（复用 `@ipab/ipfs-store` 的 `verifyBlock`），不盲信传输通道。
-- **路径级乐观锁 Mutation 取代客户端整树重算**：复用 `apps/cli/src/swarm-fs-core.ts` 中既有的 `applyUnixfsMutations` 路径操作语义，将合并与 `HEAD` 推进收敛到 Hub 内部串行执行。
+- **MVP 极简块层 + 路径级 Mutation**：读侧统一通过 `GET /v1/blocks/{cid}` 按需拉取原始块，客户端本地强制校验 CID SHA-256（复用 `@ipab/ipfs-store` 的 `verifyBlock`）并本地解析 UnixFS 目录树；写侧通过 `POST /v1/mutations` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。面向纯浏览器 Web UI 的聚合 FS 读／检索接口（`fs/ls`、`fs/stat`、`fs/search` 等）拆分至独立后续 Idea（`hub-fs-api`）跟进。
 
-#### 端点一览
+#### 端点一览（MVP 共 5 个端点）
 
 | 类别 | 方法与路径 | 用途 | 鉴权 |
 | ---- | ---------- | ---- | ---- |
-| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、`owner` 签名授权、当前 `head` / `rootCid`、能力与大小限制 | 成员签名 |
-| Trustless 读（单块） | `GET /ipfs/{cid}?format=raw` | 按需拉取单个原始块（`application/vnd.ipld.raw`），客户端本地校验 CID | 成员签名 |
-| Trustless 读（CAR） | `GET /ipfs/{cid}?format=car&dag-scope=...` | 按需以 CAR 流式拉取子树／文件，减少多块 RTT（支持 `block`/`entity`/`all`） | 成员签名 |
+| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、`owner` 签名授权、当前 `head`（`seq`/`rootCid`）、能力与大小限制 | 成员签名 |
+| 原始块读取 | `GET /v1/blocks/{cid}` | 按需拉取单个原始块（`application/vnd.ipld.raw`），客户端本地校验 CID SHA-256 | 成员签名 |
 | 缺失块探测 | `POST /v1/blocks/has` | 批量查询 Hub 是否已持有指定 CID 列表，避免重复上传 | 成员签名 |
 | 原始块上传 | `PUT /v1/blocks/{cid}` | 幂等上传单个原始块（`application/vnd.ipld.raw`，≤ 2 MiB），Hub 校验 SHA-256 | 成员签名 |
 | 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更，由 Hub 校验 `expectedCid`、自动合并并原子推进本地 `HEAD` | 成员签名 + 写权限 |
-| 搜索 | `GET /v1/search` | 复用现有 `pivot-rpc.ts` 的搜索参数与返回契约（`q`/`prefix`/`kind`/`schemaCid`/`limit`/`offset`） | 成员签名 |
 
 > 注：所有端点均通过统一请求头携带成员 Ed25519 短时签名（详见 [Supplemental.md](./Supplemental.md) 补充问题 4），保护私有 Swarm 内容不被公网匿名访问。
 
@@ -73,20 +70,24 @@
        "maxBlocksHasBatch": 512,
        "maxMutationOps": 64
      },
-     "capabilities": ["trustless-raw", "trustless-car", "mutations-v1", "search-v1"]
+     "capabilities": ["blocks-v1", "mutations-v1"]
    }
    ```
 
-2. **`POST /v1/blocks/has`**
+2. **`GET /v1/blocks/{cid}`**
+   - Response：`200 OK`，`Content-Type: application/vnd.ipld.raw`，`Cache-Control: public, max-age=31536000, immutable`（或私有缓存策略），Body 为对应 CID 的原始块字节；不存在返回 `404 BLOCK_NOT_FOUND`。
+   - 客户端收到字节后必须经 `verifyBlock(cid, bytes)` 验证 SHA-256 与 `{cid}` 一致后方可使用与缓存。
+
+3. **`POST /v1/blocks/has`**
    - Request：`{ "cids": ["bafy...", "bafk..."] }`（单批上限 `maxBlocksHasBatch`）
    - Response：`200` `{ "present": ["bafy..."], "missing": ["bafk..."] }`
 
-3. **`PUT /v1/blocks/{cid}`**
+4. **`PUT /v1/blocks/{cid}`**
    - Headers：`Content-Type: application/vnd.ipld.raw`
    - Body：原始块字节（≤ `2 MiB`，与 `@ipab/ipfs-store` 默认 `blockBytes` 对齐）
    - 行为：Hub 计算 SHA-256 验证与路径 `{cid}` 匹配后落盘（幂等，已存在直接返回 `200`）；哈希不匹配返回 `400 BLOCK_HASH_MISMATCH`，超限返回 `413 BLOCK_TOO_LARGE`。
 
-4. **`POST /v1/mutations`**（核心写入与无冲突自动合并）
+5. **`POST /v1/mutations`**（核心写入与无冲突自动合并）
    - Request：
      ```json
      {
@@ -164,7 +165,7 @@
 | 维度 | 改造前（全员 P2P + 本地 Kubo） | 改造后（Hub 模式普通客户端） | 用户可见变化 |
 | ---- | ------------------------------ | ---------------------------- | ------------ |
 | **安装与首次接入** | 首次连接远端 Swarm 时下载并解压 Kubo；Windows 弹防火墙放行提示；需配置 Variables 与 Pivot | **完全不下载、不启动 Kubo**，不监听任何入站端口，无防火墙弹窗；**零外部 Variables 依赖**，配一个 Hub HTTPS URL 即可接入 | 接入门槛大幅降低，像配置 Git remote 一样直接连自托管 URL |
-| **日常 CLI 读写命令** | `read` / `cat` / `ls` / `publish` / `rm` / `search` / `status` 等经由本地 Daemon + Kubo Bitswap | **命令名与主要参数完全保持不变**，底层自动走 Hub HTTPS 按需读写 | 现有脚本、Skills 与使用习惯无缝延续 |
+| **日常 CLI 读写命令** | `read` / `cat` / `ls` / `publish` / `rm` / `status` 等经由本地 Daemon + Kubo Bitswap | **命令名与主要参数完全保持不变**，底层自动走 Hub `/v1/blocks/{cid}` 按需拉块与 `/v1/mutations` 提交（服务端全文搜索与聚合 FS 接口留待 `hub-fs-api` Idea） | 现有脚本、Skills 与使用习惯无缝延续 |
 | **新增运维／接入命令** | 需理解 `swarm profile --pivot`、`swarm replicate`、`swarm pivot grant` | 新增面向 Hub 的命令：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list` 以及客户端接入命令（如 `ipab swarm connect <hub-url>`）；普通用户无需接触 Pivot 或 Variables 概念 | 普通用户心智极简；运维操作收口在 Hub 一侧 |
 | **并发写入体验** | 并发改不同路径也会触发全局 `HEAD CAS` 冲突重试或失败 | 不同路径由 Hub 自动合并；仅改同一路径时报错并列出具体冲突路径及线上最新 CID | 多设备／多 Agent 并发写入更顺畅，冲突提示更精准 |
 | **后台进程与磁盘占用** | 每个远端 Swarm 维护独立 Kubo repo 与常驻 Kubo 进程 | 普通 Hub 客户端不拉起 Kubo 子进程、不创建 Kubo repo；仅保留轻量 `SharedContent` 本地块缓存与元信息缓存 | 内存与磁盘占用明显下降，冷启动更快 |

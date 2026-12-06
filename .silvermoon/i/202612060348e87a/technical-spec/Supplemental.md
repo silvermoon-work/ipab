@@ -25,10 +25,10 @@
 
 - **现有能力核查**：`packages/ipfs-store/src/store.ts` 已提供 `IpfsStore.fromClient(client)`，且 `packages/ipfs-store/src/dag.ts` 已实现 `acquireBlock` 与 `verifyBlock`（强制检查 SHA-256 与 CID 一致性，并限制单块 ≤ 2 MiB、超时可控）。
 - **MVP 适配方案**：
-  - 在 CLI 侧新增轻量的 `HubBlockClient`（实现 `IpfsClient` 所需的 `block.get(cid, { signal })`），内部以成员签名头请求 `GET {hubUrl}/ipfs/{cid}?format=raw`；
+  - 在 CLI 侧新增轻量的 `HubBlockClient`（实现 `IpfsClient` 所需的 `block.get(cid, { signal })`），内部以成员签名头请求 `GET {hubUrl}/v1/blocks/{cid}`；
   - 读取路径走两级查找：**先查本地 `SharedContent` 块缓存 → 未命中再经 `HubBlockClient` 向 Hub 按需拉取 → 经 `verifyBlock` 校验通过后写入本地缓存**；
   - 上层 `read` / `cat` / `ls` / `readSnapshot` / `readContent` 无需修改核心逻辑，天然具备“只拉当前路径涉及的目录块与目标文件块、绝不下载无关子树”的按需读取特性。
-- **可选优化**：对单次拉取多块的文件／目录，后续可在 `HubBlockClient` 之上利用 `GET /ipfs/{cid}?format=car&dag-scope=entity` 做批量预热，同样逐块执行 `verifyBlock` 后入缓存。
+- **后续扩展**：若后续有降低多块 RTT 或面向浏览器直接读树的需要，可在独立 Idea（`hub-fs-api`）中按需扩展 FS 聚合读接口或批量块／CAR 读取能力。
 
 ---
 
@@ -51,7 +51,7 @@
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露 Trustless Gateway**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`/ipfs/{cid}`、`/v1/info`、`/v1/search`）和写接口都必须经过 Swarm 成员鉴权**，防止 CID 泄露或被扫描后发生未授权读取。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/blocks/{cid}`、`GET /v1/info`）和写接口（`POST /v1/blocks/has`、`PUT /v1/blocks/{cid}`、`POST /v1/mutations`）都必须经过 Swarm 成员鉴权**，防止 CID 泄露或被扫描后发生未授权读取。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text
@@ -75,6 +75,6 @@
 - **MVP 首批最小 CLI 基础操作清单**：
   1. **Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list`；
   2. **客户端接入**：`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`（绑定 Hub URL 与信任锚点，零 Kubo）；
-  3. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat` / `ipab search`（零 Kubo，按需拉块 + 本地 CID 校验）；
-  4. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/mutations`，支持路径级 `expectedCid` 乐观锁与自动合并）。
+  3. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat`（零 Kubo，按需经 `GET /v1/blocks/{cid}` 拉块 + 本地 CID 校验与本地 UnixFS 解析）；
+  4. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/blocks/has` + `PUT /v1/blocks/{cid}` + `POST /v1/mutations`，支持路径级 `expectedCid` 乐观锁与自动合并）。
 

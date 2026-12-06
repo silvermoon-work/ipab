@@ -38,17 +38,57 @@
   - 写侧通过 `POST /v1/mutations` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。
   - 面向纯浏览器 Web UI 的聚合 FS 读／检索接口（`fs/ls`、`fs/stat`、`fs/search` 等）拆分至独立后续 Idea（`hub-fs-api`）跟进。
 
-#### 端点一览（MVP 共 5 个端点）
+#### 端点一览（MVP 共 6 个端点）
 
 | 类别 | 方法与路径 | 用途 | 鉴权 |
 | ---- | ---------- | ---- | ---- |
-| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、`owner` 签名授权、当前 `head`（`seq`/`rootCid`）、能力与大小限制 | 成员签名 |
-| 缺失块探测 | `POST /v1/blocks/has` | 批量查询 Hub 是否已持有指定 CID 列表，用于上传前去重 | 成员签名 |
-| 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块，流式返回 CARv1（`application/vnd.ipld.car; version=1`） | 成员签名 |
-| 批量块上传 | `POST /v1/blocks/put` | 以 CARv1（`application/vnd.ipld.car; version=1`）幂等批量上传缺失块，Hub 逐块校验 SHA-256 并落盘 | 成员签名 |
-| 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更，由 Hub 校验 `expectedCid`、自动合并并原子推进本地 `HEAD` | 成员签名 + 写权限 |
+| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、`owner` 签名授权、当前 `head`（`seq`/`rootCid`）、能力与大小限制 | 成员签名（`read`） |
+| 成员名单更新 | `PUT /v1/membership` | 由 Owner 提交经 Owner 私钥签名的最新 Membership Manifest（增删成员、变更权限或授权 Hub），Hub 验签并校验 `epoch` 单调递增后原子生效 | Owner 签名 |
+| 缺失块探测 | `POST /v1/blocks/has` | 批量查询 Hub 是否已持有指定 CID 列表，用于上传前去重 | 成员签名（`write`） |
+| 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块，流式返回 CARv1（`application/vnd.ipld.car; version=1`） | 成员签名（`read`） |
+| 批量块上传 | `POST /v1/blocks/put` | 以 CARv1（`application/vnd.ipld.car; version=1`）幂等批量上传缺失块，Hub 逐块校验 SHA-256 并落盘 | 成员签名（`write`） |
+| 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更，由 Hub 校验 `expectedCid`、自动合并并原子推进本地 `HEAD` | 成员签名（`write`） |
 
 > 注：所有端点均通过统一请求头携带成员 Ed25519 短时签名（详见 [Supplemental.md](./Supplemental.md) 补充问题 4），保护私有 Swarm 内容不被公网匿名访问。
+
+#### Owner 成员身份管理与 API 验签机制
+
+1. **Owner 签名的 Membership Manifest（唯一成员权威源）**：
+   - 成员列表与授权 Hub 列表不采用 Hub 本地裸配置，而是由 **Owner 私钥签名的规范化（JCS）Membership Manifest** 承载：
+     ```json
+     {
+       "v": 1,
+       "swarmId": "<swarm-id>",
+       "owner": "<owner-ed25519-public-key>",
+       "epoch": 2,
+       "authorizedHubKeys": ["<hub-ed25519-public-key>"],
+       "members": [
+         {
+           "publicKey": "<member-ed25519-public-key>",
+           "name": "alice",
+           "permissions": ["read", "write"]
+         }
+       ],
+       "updatedAt": "2026-12-06T07:45:00.000Z",
+       "signature": "<owner-ed25519-signature-over-canonical-manifest>"
+     }
+     ```
+   - 每次新增成员、移除成员、调整权限或变更 `authorizedHubKeys` 时，Owner 将 `epoch` 递增 `+1` 并使用 Owner Ed25519 私钥对去除 `signature` 后的规范化 JSON 重新签名。
+2. **Owner 管理成员的两种等价方式**：
+   - **远端管理（推荐，Hub 机器无需存放 Owner 私钥）**：Owner 在自己常用设备上执行 `ipab hub member add/remove/list`，CLI 向 Hub 拉取当前 Manifest、在本地修改并递增 `epoch`、用本机 Owner 私钥签名后调用 `PUT /v1/membership` 推送给 Hub；
+   - **本机管理（Owner 与 Hub 同机部署，如都在 `tuanzi`）**：直接运行同一组命令，签发新 Manifest 并更新本地 Hub 状态。
+3. **API 如何验证 Owner 对成员身份的签发**：
+   - **Manifest 准入与防回滚验证（Hub 启动加载 & `PUT /v1/membership`）**：
+     1. 核对 `manifest.swarmId` 与 `manifest.owner` 与 Hub 绑定的不可变 Swarm 信任锚点一致；
+     2. 使用 `manifest.owner` 公钥校验 `manifest.signature` 对规范化（JCS）Manifest 的 Ed25519 签名；
+     3. 校验 `manifest.epoch` 严格大于当前生效 `epoch`（`PUT /v1/membership` 要求 `newEpoch === currentEpoch + 1`），防止旧 Manifest 重放导致已移除成员复活；
+     4. 校验通过后原子替换 Hub 当前生效的 Manifest。
+   - **逐请求成员鉴权（所有业务端点）**：
+     1. 验证 HTTP `Authorization: IPAB-Ed25519` 请求头（`±120s` 时间窗、nonce 防重放、请求方法／路径／`swarmId`／请求体摘要的 Ed25519 签名）；
+     2. 在**已通过 Owner 验签的当前 Manifest** 中查找请求者公钥 `key`（`key === manifest.owner` 天然具备完整读写与管理权限；普通成员须存在于 `manifest.members` 且具备对应接口所需的 `read` 或 `write` 权限）；
+     3. 不在当前 Manifest 中或权限不足时立即返回 `403 MEMBER_EXCLUDED` / `FORBIDDEN`；
+     4. `POST /v1/mutations` 额外校验请求体内的 `epoch === manifest.epoch`、`member === key` 以及成员对 Mutation payload 的独立签名，确保写操作与当前成员世代强绑定。
+   - **客户端反向验证 Hub 身份**：`GET /v1/info` 附带当前 Manifest 的 Owner 签名授权信息，客户端用本地信任锚点 `owner` 公钥验签，确认当前响应的 `hubPublicKey` 属于 `owner` 或 `authorizedHubKeys`。
 
 #### 核心接口数据结构
 
@@ -174,16 +214,19 @@
 
 以下仅列出**用户层真实可见的变化**（日常 `read` / `cat` / `ls` / `publish` / `rm` / `status` 等命令用法不变、仅底层实现切换的部分不在此赘述）：
 
-1. **首次接入与安装体验**
-   - 不再下载或启动 Kubo，不监听入站端口，Windows 下不再弹出防火墙放行提示；
-   - 不再要求普通用户配置 Tailscale、外部 Variables 服务或理解 Pivot 概念，只需配一个 Hub HTTPS URL 与信任锚点即可接入。
-2. **新增命令**
+1. **普通用户的 Swarm 加入与管理大幅简化**
+   - **接入流程从多步降为一步**：普通用户只需把自己的公钥给 Owner（由 Owner 签发加入 Hub 成员名单），自己执行一条 `ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]` 即可直接读写；
+   - **移除大量前置概念与手工步骤**：不再需要 `swarm request` 导出申请文件、不再需要审批信封解密、不再需要维护个人 Profile 地址列表（`swarm profile`），也不再需要理解 `PeerID`、`Pivot` 角色、`Variables` 服务或 `Tailscale` 组网；
+   - **日常 Swarm 管理只剩三件事**：接入／移除连接（`swarm connect` / `swarm remove`）、查看与切换别名（`swarm list` / `--swarm <alias>`）、日常读写发布。
+2. **首次安装与运行环境更轻量**
+   - 普通客户端不再下载或启动 Kubo，不监听入站端口，Windows 下不再弹出防火墙放行提示。
+3. **新增命令**
    - **客户端接入**：`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`；
-   - **Hub 运维（面向自托管者）**：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list`。
-3. **冲突与错误提示**
+   - **Owner／Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list`（支持在 Hub 本机或由 Owner 从自己电脑通过 `PUT /v1/membership` 远程管理成员，Hub 无需存放 Owner 私钥）。
+4. **冲突与错误提示**
    - 并发写入不同路径不再报全局 `HEAD CAS` 冲突失败；仅修改同一路径时报错，并直接列出具体冲突路径及线上最新 CID；
    - 网络或权限异常时不再出现 `0 peers` / `Bitswap timeout` / `No authorized Pivot` 等 P2P 报错，改为直接提示当前 Hub URL 不可达、成员未授权或 HTTP 状态错误。
-4. **MVP 功能边界提示**
+5. **MVP 功能边界提示**
    - Hub 模式下服务端全文搜索（`search`）暂不在本 MVP 提供，留待独立 Idea `hub-fs-api`（`2026120607228415`）补齐。
 
 

@@ -51,19 +51,20 @@
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）和写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`）都必须经过 Swarm 成员鉴权**，防止 CID 泄露或被扫描后发生未授权读取。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`）以及管理接口（`PUT /v1/membership`）都必须经过 Ed25519 签名鉴权**，防止 CID 泄露或未授权读写。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text
     Authorization: IPAB-Ed25519 key="<publicKey>", ts="<unix-ms>", nonce="<hex>", sig="<base64url>"
     ```
   - 签名覆盖规范化串：`METHOD + "\n" + PATH_AND_QUERY + "\n" + swarmId + "\n" + ts + "\n" + nonce + "\n" + bodySha256`；
-  - Hub 校验：
+  - Hub 校验流程（与 [Spec.md](./Spec.md) 中 Owner 签名的 Membership Manifest 联动）：
     1. `|now - ts| <= 120s` 且 `(key, nonce)` 在窗口期内未重放（防重放攻击）；
-    2. 校验 Ed25519 签名；
-    3. 核对 `key` 属于 Hub 本地维护的已批准成员列表（读接口要求已批准成员；写接口 `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`epoch`、`member` 与独立签名）。
-- **成员移除（`exclude` / `hub member remove`）后的失效边界**：
-  - 因为成员表由 Hub 本地直接维护，移除成员并递增 `epoch` 后，**读写请求立即生效拒绝（`403 MEMBER_EXCLUDED`）**，不存在外部缓存延迟窗口。
+    2. 校验请求头 Ed25519 签名；
+    3. 对照当前**已通过 Owner 验签的 Membership Manifest** 核对 `key` 身份与 `read`/`write` 权限（`PUT /v1/membership` 仅允许 `owner` 公钥调用，且须验签新 Manifest 并校验 `epoch` 严格 `+1`）；
+    4. `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`epoch === manifest.epoch`、`member === key` 与独立签名。
+- **成员移除（`hub member remove`）后的失效边界**：
+  - Owner 签发 `epoch + 1` 的新 Membership Manifest 并写入 Hub 后，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，不存在外部缓存延迟窗口，且旧 Manifest 因 `epoch` 过旧无法被重放恢复。
 
 ---
 

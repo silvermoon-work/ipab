@@ -17,8 +17,8 @@
    - 客户端接入 Swarm 时，在本地配置中记录该 Swarm 的 **Hub URL** 与 **信任锚点（`swarmId` + `owner` Ed25519 公钥）**；
    - 后续迁移或更换承载机器时，运维者**直接通过 DNS 解析或 Cloudflare Tunnel 路由切换后端主机**，客户端无需修改配置、无需变更 Swarm 身份即可无缝切换。
 2. **DNS 切换下的身份校验（防连错或劫持）**：
-   - 客户端连接 Hub 后调用 `GET /v1/info`，获取 `head.authorityCid`、当前 `hubPublicKey` 以及**当前 Hub 对 `(swarmId, head.seq, head.headCid, signedAt)` 的实时背书签名 `headSignature`**（并通过 `POST /v1/blocks/get` 拉取并缓存 `authorityCid` 对应的 Owner 签名 `HubAuthority` 块）；
-   - 客户端用本地信任锚点 `owner` 公钥校验 `HubAuthority` 签名，确认 `hubPublicKey` 等于 `owner` 或属于 `authorizedHubKeys` 集合，再校验 `headSignature` 有效；
+   - 客户端连接 Hub 后调用 `GET /v1/info`，获取 `seq`、`headCid`、当前宿主公钥 `hubPublicKey` 以及**当前 Hub 对 `(swarmId, seq, headCid, signedAt)` 的实时背书签名 `headSignature`**；
+   - 客户端通过 `POST /v1/blocks/get` 拉取 `headCid` → `snapshotCid` → `authorityCid`（本地缓存，仅在 `authorityCid` 变化时重拉），用本地信任锚点 `owner` 公钥校验 `HubAuthority` 签名，确认 `hubPublicKey` 等于 `owner` 或属于 `authorizedHubKeys` 集合，再校验 `headSignature` 有效；
    - **好处**：通过 DNS 切换到另一台已授权且已同步的骨干机器时，**无需改动 `headCid`、也无需拷贝旧机器私钥**，新 Hub 直接用自己的密钥在 `/v1/info` 中为同一个 `headCid` 背书即可，即使旧 Hub 已被吊销也不受影响。
 3. **与 Variable Service 二级发现的演进边界**：
    - Variable Service 本质上是面向“不想自行维护域名”或“需要自动故障切主”场景的**二级动态发现层（类似动态域名）**，**不作为本 MVP 的必选依赖**；
@@ -76,7 +76,7 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
 
 | 域 | 方法与路径 | 用途 | 鉴权 |
 | -- | ---------- | ---- | ---- |
-| 元信息 | `GET /v1/info` | Swarm 身份、当前 `head`、限制与当前 Hub 实时 `headSignature` | 成员（`read`） |
+| 元信息 | `GET /v1/info` | Swarm 身份、当前 `seq`/`headCid`、宿主实时背书签名 `headSignature` 与批次限制 | 成员（`read`） |
 | 节点授权 | `POST /v1/authority/update` | Owner 更新 `HubAuthority`（仅增删／吊销 Hub 节点时升 `authorityEpoch`） | Owner |
 | Request 级 | `POST /v1/membership/requests/create` | 非成员提交加入申请（受防 DoS 保护，仅存本地队列） | 申请人自签名（非成员可调） |
 | Request 级 | `GET /v1/membership/requests` | Owner 查看待审批加入申请列表 | Owner |
@@ -91,7 +91,11 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
 
 #### 全量接口最简请求／响应契约
 
-> 所有端点均遵循：未特别说明时请求与响应均为 `application/json`；所有受保护端点均通过 `Authorization: IPAB-Ed25519` 请求头鉴权（详见 [Supplemental.md](./Supplemental.md) 补充问题 4），请求体不重复携带鉴权签名或时间戳。
+> 统一约定：
+> - 未特别说明时请求与响应均为 `application/json`；
+> - 所有端点均由 `Authorization: IPAB-Ed25519` 请求头完成身份与请求体签名鉴权，请求体不重复携带鉴权元字段；
+> - 凡是在 `headCid -> snapshotCid` DAG 中已存在且可自校验的内部指针（`snapshotCid`、`fsRootCid`、`authorityCid`、`membershipCid`、`profilesCid`、`history`），**不在 HTTP JSON 响应中重复平铺展开**；
+> - **所有推进 Swarm 状态的 5 个 `POST` 接口统一返回相同的最简 2 字段回执：`{ "seq", "headCid" }`**。
 
 1. **`GET /v1/info`**
    - Response `200`：
@@ -100,41 +104,28 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
        "swarmId": "<swarm-id>",
        "name": "team-workspace",
        "owner": "<owner-ed25519-public-key>",
+       "seq": 42,
+       "headCid": "<head-dag-cbor-cid>",
        "hubPublicKey": "<current-hub-ed25519-public-key>",
        "signedAt": "2026-12-06T08:35:00.000Z",
        "headSignature": "<current-hub-sig-over-swarmId-seq-headCid-signedAt>",
-       "head": {
-         "seq": 42,
-         "headCid": "<head-dag-cbor-cid>",
-         "snapshotCid": "<snapshot-dag-cbor-cid>",
-         "fsRootCid": "<v7-unixfs-root-cid>",
-         "authorityCid": "<owner-signed-hub-authority-cid>",
-         "membershipCid": "<membership-dag-cbor-cid>",
-         "profilesCid": "<profiles-map-cid>",
-         "historyCount": 29,
-         "updatedAt": "2026-12-06T08:30:00.000Z"
-       },
        "limits": {
          "maxBlockBytes": 2097152,
-         "maxBlocksHasBatch": 512,
-         "maxBlocksGetBatch": 128,
-         "maxBlocksGetResponseBytes": 16777216,
-         "maxBlocksPutBatch": 128,
-         "maxBlocksPutRequestBytes": 16777216,
-         "maxMutationOps": 64,
-         "maxHistory": 30
-       },
-       "capabilities": ["blocks-car-v1", "fs-mutate-v1", "hub-authority-v1"]
+         "maxBatchCids": 128,
+         "maxBatchBytes": 16777216,
+         "maxMutationOps": 64
+       }
      }
      ```
+   - 说明：`hubPublicKey` / `signedAt` / `headSignature` 仅表达**当前宿主 Hub 对 `headCid` 的实时背书**；`fsRootCid`、`authorityCid`、`membershipCid`、`profilesCid` 与 `history` 均在 `headCid -> snapshotCid` 块中按需拉取并自校验，不在此处重复返回。
 
 2. **`POST /v1/authority/update`**（Owner）
-   - Request：Owner 签名的完整 `HubAuthority` 对象（`{ v: 1, swarmId, owner, authorityEpoch, authorizedHubKeys, updatedAt, signature }`，要求 `authorityEpoch === current + 1`）
-   - Response `200`：`{ "seq": 43, "headCid": "...", "authorityCid": "...", "authorityEpoch": 2 }`
+   - Request：Owner 签名的 `HubAuthority`（`{ v: 1, swarmId, owner, authorityEpoch, authorizedHubKeys, updatedAt, signature }`，要求 `authorityEpoch === current + 1`）
+   - Response `200`：`{ "seq": 43, "headCid": "..." }`
 
 3. **`POST /v1/membership/requests/create`**（非成员自签名头，Body ≤ 4 KiB）
    - Request：`{ "name": "Alice", "note"?: "MacBook Pro", "joinCode"?: "..." }`
-   - Response `202`：`{ "requestId": "<id>", "status": "pending", "expiresAt": "2026-12-13T08:35:00.000Z" }`
+   - Response `202`：`{ "requestId": "<id>", "expiresAt": "2026-12-13T08:35:00.000Z" }`
    - 说明：申请人公钥取自已验签的 `Authorization` 请求头；已是成员返回 `409 ALREADY_MEMBER`。
 
 4. **`GET /v1/membership/requests`**（Owner）
@@ -155,46 +146,44 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
      ```
 
 5. **`POST /v1/membership/requests/review`**（Owner）
-   - Request：`{ "requestId": "<id>", "decision": "approve" | "reject", "permissions"?: ["read", "write"], "reason"?: "..." }`（`approve` 时 `permissions` 默认 `["read", "write"]`）
+   - Request：`{ "requestId": "<id>", "decision": "approve" | "reject", "permissions"?: ["read", "write"] }`（`approve` 时 `permissions` 默认 `["read", "write"]`）
    - Response `200`：
-     - 批准：`{ "requestId": "<id>", "decision": "approved", "publicKey": "...", "seq": 43, "headCid": "...", "membershipCid": "..." }`
-     - 驳回：`{ "requestId": "<id>", "decision": "rejected" }`
+     - 批准：`{ "seq": 43, "headCid": "..." }`
+     - 驳回：`{ "ok": true }`
 
 6. **`GET /v1/membership/members`**（成员 `read`）
    - Response `200`：
      ```json
      {
-       "owner": "<owner-pubkey>",
-       "membershipCid": "<membership-cid>",
-       "profilesCid": "<profiles-cid>",
        "members": [
          {
            "publicKey": "<member-pubkey>",
            "permissions": ["read", "write"],
-           "profile": { "name": "Alice", "description": "Design", "seq": 2, "updatedAt": "..." }
+           "profile": { "name": "Alice", "description": "Design" }
          }
        ]
      }
      ```
+   - 说明：便捷聚合视图；需要强密码学核验时，客户端可由 `headCid -> snapshotCid` 读取原始 `membershipCid` 与 `profilesCid` 块。
 
 7. **`POST /v1/membership/members/mutate`**（Owner）
    - Request：`{ "op": "set", "publicKey": "<pubkey>", "permissions": ["read", "write"] }` 或 `{ "op": "remove", "publicKey": "<pubkey>" }`
-   - Response `200`：`{ "seq": 44, "headCid": "...", "membershipCid": "..." }`
+   - Response `200`：`{ "seq": 44, "headCid": "..." }`
 
 8. **`POST /v1/profile/update`**（成员，仅改本人）
-   - Request：成员自签名的 `MemberProfile` 对象（`{ v: 1, swarmId, publicKey, seq, name, description?, updatedAt, signature }`，要求 `publicKey === 请求头 key` 且 `seq > currentSeq`）
-   - Response `200`：`{ "seq": 45, "headCid": "...", "profilesCid": "...", "profileCid": "..." }`
+   - Request：成员自签名的 `MemberProfile`（`{ v: 1, swarmId, publicKey, seq, name, description?, updatedAt, signature }`，要求 `publicKey === 请求头 key` 且 `seq > currentSeq`）
+   - Response `200`：`{ "seq": 45, "headCid": "..." }`
 
 9. **`POST /v1/blocks/has`**（成员 `write`）
-   - Request：`{ "cids": ["bafy...", "bafk..."] }`（≤ `maxBlocksHasBatch: 512`）
+   - Request：`{ "cids": ["bafy...", "bafk..."] }`（≤ `limits.maxBatchCids`）
    - Response `200`：`{ "present": ["bafy..."], "missing": ["bafk..."] }`
 
 10. **`POST /v1/blocks/get`**（成员 `read`）
-    - Request：`{ "cids": ["bafy...", "bafk..."] }`（≤ `maxBlocksGetBatch: 128`；客户端先剔除本地缓存已有的 CID）
-    - Response `200`：`Content-Type: application/vnd.ipld.car; version=1`，流式写出 Hub 持有的请求块，总字节上限 `maxBlocksGetResponseBytes`（默认 `16 MiB`），达上限时在完整块边界停止；客户端逐块执行 `verifyBlock(cid, bytes)` 校验后写入本地缓存，并对比请求列表决定是否继续分批拉取或报缺块。
+    - Request：`{ "cids": ["bafy...", "bafk..."] }`（≤ `limits.maxBatchCids`；客户端先剔除本地缓存已有的 CID）
+    - Response `200`：`Content-Type: application/vnd.ipld.car; version=1`，流式写出 Hub 持有的请求块，总字节上限 `limits.maxBatchBytes`（默认 `16 MiB`），达上限时在完整块边界停止；客户端逐块执行 `verifyBlock(cid, bytes)` 校验后写入本地缓存，并对比请求列表决定是否继续分批拉取或报缺块。
 
 11. **`POST /v1/blocks/put`**（成员 `write`）
-    - Request：`Content-Type: application/vnd.ipld.car; version=1`，总字节 ≤ `16 MiB`、块数 ≤ `128`、单块 ≤ `2 MiB`；Hub 逐块校验 SHA-256 并幂等落盘。
+    - Request：`Content-Type: application/vnd.ipld.car; version=1`，总字节 ≤ `limits.maxBatchBytes`（`16 MiB`）、块数 ≤ `limits.maxBatchCids`（`128`）、单块 ≤ `limits.maxBlockBytes`（`2 MiB`）；Hub 逐块校验 SHA-256 并幂等落盘。
     - Response `200`：`{ "stored": 10, "alreadyPresent": 2 }`
 
 12. **`POST /v1/fs/mutate`**（成员 `write`，单 Swarm 串行事务队列）
@@ -209,7 +198,7 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
       }
       ```
     - Hub 处理流程：
-      1. 幂等查重（`idempotencyKey` 已成功提交则直接返回原结果）；校验 `ops` 数量（≤ `maxMutationOps: 64`）及各路径合法性（`normalizeSwarmFsPath` / `assertWritableSwarmFsPath`）；
+      1. 幂等查重（`idempotencyKey` 已成功提交则直接返回原 `{ seq, headCid }`）；校验 `ops` 数量（≤ `limits.maxMutationOps`）及各路径合法性（`normalizeSwarmFsPath` / `assertWritableSwarmFsPath`）；
       2. 校验所有 `set` 引用的 `targetCid` 及其完整 DAG 闭包已在 Hub 本地完整存在；缺失则返回 `422 MISSING_BLOCKS`（`details.missingCids`）；
       3. 读取当前 `fsRootCid`，逐条校验 `resolveSnapshotName(currentFsRoot, op.path) === op.expectedCid`（`null` 表示要求路径当前不存在）；
       4. 任一条不匹配则整批原子拒绝，返回 `409 PATH_CONFLICT`：
@@ -220,7 +209,7 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
              "message": "One or more target paths changed since expectedCid.",
              "details": {
                "seq": 42,
-               "fsRootCid": "<latest-fs-root-cid>",
+               "headCid": "<latest-head-cid>",
                "conflicts": [
                  { "path": "docs/architecture", "expectedCid": "bafy...old", "actualCid": "bafy...other" }
                ]
@@ -229,7 +218,7 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
          }
          ```
       5. 全部匹配则调用既有 `applyUnixfsMutations` 生成新 `fsRootCid`，保持 `authorityCid`、`membershipCid`、`profilesCid` 不变，构建新 `snapshotCid` 与新 `headCid`（`history` 滑动裁剪至最多 `maxHistory - 1` 条）写入 IPFS 并原子推进 `HEAD`。
-    - Response `200`：`{ "seq": 43, "headCid": "...", "snapshotCid": "...", "fsRootCid": "...", "appliedOps": 2 }`
+    - Response `200`：`{ "seq": 43, "headCid": "..." }`
 
 #### 统一错误格式与版本演进规范
 
@@ -244,7 +233,7 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
   - `422`：`MISSING_BLOCKS`
   - `429`：`RATE_LIMITED`（附 `Retry-After`）、`REQUEST_QUEUE_FULL`
   - `503`：`HUB_UNAVAILABLE`
-- **版本演进**：URL 前缀 `/v1/` 控制大版本不兼容变更；IPFS 持久化对象内带 `v: 1`；增量能力通过 `GET /v1/info` 的 `capabilities` 数组协商。
+- **版本演进**：URL 前缀 `/v1/` 控制大版本不兼容变更；IPFS 持久化对象内带 `v: 1`；后续扩展能力（如 `hub-fs-api`）再按需在 `/v1/info` 增设可选字段。
 
 ---
 
@@ -262,7 +251,7 @@ headCid (DAG-CBOR v1, 纯不可变版本包络 —— 不含 hubPublicKey 或 Hu
    - **客户端接入**：`ipab swarm join <hub-url> --owner <owner-pubkey> [...]`、`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`；
    - **Owner／Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub request list/review`、`ipab hub member list/add/remove`、`ipab hub authority update`（均支持在 Hub 本机或由 Owner 从自己电脑远程调用；Owner 只需证明身份即可一键审批或增删成员，Hub 无需存放 Owner 私钥）。
 4. **冲突与错误提示**
-   - 并发写入不同路径不再报全局 `HEAD CAS` 冲突失败；仅修改同一路径时报错，并直接列出具体冲突路径及线上最新 `fsRootCid` / `actualCid`；
+   - 并发写入不同路径不再报全局 `HEAD CAS` 冲突失败；仅修改同一路径时报错，并直接列出具体冲突路径及线上最新 `headCid` / `actualCid`；
    - 网络或权限异常时不再出现 `0 peers` / `Bitswap timeout` / `No authorized Pivot` 等 P2P 报错，改为直接提示当前 Hub URL 不可达、成员未授权或 HTTP 状态错误。
 5. **MVP 功能边界提示**
    - Hub 模式下服务端全文搜索（`search`）暂不在本 MVP 提供，留待独立 Idea `hub-fs-api`（`2026120607228415`）补齐。

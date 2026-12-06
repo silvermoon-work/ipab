@@ -39,8 +39,8 @@
   - 客户端将缺失块按批次打包为 CARv1（单批 ≤ `16 MiB` 且 ≤ `128` 块），通过 `POST /v1/blocks/put` 并发上传（例如并发 2~4 批）。既显著减少小文件／多块目录的 HTTP RTT，又严格避开 Cloudflare Tunnel（免费版单请求 100 MiB 上限）与常见反代的长连接超时限制，且单批失败可幂等重试，具备天然断点续传能力。
 - **上传前去重流程**：
   1. 客户端在本地通过 `IpfsStore`（无需 Kubo）将待发布文件／Bundle 切成 UnixFS DAG 块写入本地暂存，得到 `targetCid` 与块集合 `C`；
-  2. 分批调用 `POST /v1/blocks/has`（每批最多 512 个 CID），过滤出 Hub 尚未持有的 `missing` 列表；
-  3. 将 `missing` 块按 `maxBlocksPutRequestBytes`（16 MiB）与 `maxBlocksPutBatch`（128 块）打包为若干 CARv1，调用 `POST /v1/blocks/put` 上传；
+  2. 分批调用 `POST /v1/blocks/has`（每批最多 `limits.maxBatchCids` 个 CID），过滤出 Hub 尚未持有的 `missing` 列表；
+  3. 将 `missing` 块按 `limits.maxBatchBytes`（16 MiB）与 `limits.maxBatchCids`（128 块）打包为若干 CARv1，调用 `POST /v1/blocks/put` 上传；
   4. 全部上传完成后调用 `POST /v1/fs/mutate` 提交路径更新。
 - **Hub 侧暂存区、自动历史剪枝与防垃圾保护**：
   - 通过 `POST /v1/blocks/put` 上传但尚未被已提交 `headCid` 引用的块，记入 Hub 的“未引用暂存集”并附带写入时间；

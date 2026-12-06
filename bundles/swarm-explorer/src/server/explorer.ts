@@ -17,6 +17,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { BundleInspection } from "../../../../apps/cli/src/context-types.js";
 import {
+  isLocalSwarmUrl,
   parseCurrent,
   parseInspection,
   parseDirectory,
@@ -178,7 +179,9 @@ export async function loadSnapshot(
       directory,
       canInspect: typeof context.inspectBundle === "function",
       canCheck:
-        typeof context.readBlock === "function" && !!rootState.configUrl,
+        typeof context.readBlock === "function" &&
+        !!rootState.configUrl &&
+        !isLocalSwarmUrl(rootState.configUrl),
     };
   }
   const state = parseSwarmState(entryJson);
@@ -194,7 +197,10 @@ export async function loadSnapshot(
     cid: bundle.cid,
     state,
     canInspect: typeof context.inspectBundle === "function",
-    canCheck: typeof context.readBlock === "function" && !!state.configUrl,
+    canCheck:
+      typeof context.readBlock === "function" &&
+      !!state.configUrl &&
+      !isLocalSwarmUrl(state.configUrl),
   };
 }
 export async function checkCurrent(
@@ -205,6 +211,10 @@ export async function checkCurrent(
 ): Promise<Current> {
   if (!snapshot.state.configUrl)
     throw new Error("Origin unavailable: this v5 State has no Config URL");
+  if (isLocalSwarmUrl(snapshot.state.configUrl))
+    throw new Error(
+      "Current-state checks are unavailable for the built-in local Swarm",
+    );
   if (!context.readBlock)
     throw new Error("Current-state checks require host readBlock support");
   const url = new URL(snapshot.state.configUrl);

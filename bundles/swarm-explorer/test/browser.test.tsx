@@ -4,7 +4,11 @@ import { createRoot, hydrateRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Explorer } from "../src/shared/Explorer.js";
-import type { Actions, Snapshot } from "../src/shared/model.js";
+import {
+  LOCAL_SWARM_URL,
+  type Actions,
+  type Snapshot,
+} from "../src/shared/model.js";
 import { cid, other, publicationCid, snapshot } from "./data.js";
 
 let root: Root | undefined;
@@ -157,6 +161,36 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
       ssrWithoutActions: true,
     });
     expect(api.list).not.toHaveBeenCalled();
+    const dialog = document.querySelector<HTMLDialogElement>("dialog")!;
+    const showModal = vi.fn(() => {
+      dialog.open = true;
+    });
+    const closeDialog = vi.fn(() => {
+      dialog.open = false;
+    });
+    dialog.showModal = showModal;
+    dialog.close = closeDialog;
+    expect(dialog.open).toBe(false);
+    await click("State and origin");
+    expect(showModal).toHaveBeenCalledOnce();
+    expect(document.querySelector("dialog")!.textContent).toContain(state.cid);
+    expect(api.check).not.toHaveBeenCalled();
+    await click("Close");
+    expect(closeDialog).toHaveBeenCalledOnce();
+    api.check.mockRejectedValueOnce(new Error("Config service unavailable"));
+    await click("State and origin");
+    await act(async () => {
+      dialog.querySelector<HTMLInputElement>(".consent input")!.click();
+      await Promise.resolve();
+    });
+    await click("Check current State");
+    expect(dialog.querySelector('[role="alert"]')!.textContent).toContain(
+      "Config service unavailable",
+    );
+    expect(document.querySelector(".reading-surface > [role='alert']")).toBe(
+      null,
+    );
+    await click("Close");
     expect(document.querySelectorAll(".file-list li")).toHaveLength(2);
     expect(document.querySelector(".file-name")!.textContent).toBe("docs");
     await act(async () => {
@@ -536,6 +570,31 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
     );
     expect(button("Inspect selected target").disabled).toBe(true);
     expect(document.body.textContent).toContain("bounded block-read support");
+    await act(async () => {
+      root!.unmount();
+      await Promise.resolve();
+    });
+    root = undefined;
+    await mount({
+      state: {
+        ...snapshot,
+        state: {
+          v: 7,
+          configUrl: LOCAL_SWARM_URL,
+          templatePath: "templates",
+          registryPath: "apps",
+          skillPath: "skills",
+          names: {},
+        },
+        directory: { path: "", cid, entries: [] },
+        canCheck: false,
+      },
+    });
+    expect(document.querySelector("dialog")!.textContent).toContain(
+      "Built-in local Swarm",
+    );
+    expect(document.querySelector("dialog .consent")).toBeNull();
+    expect(document.querySelector("dialog .state-actions")).toBeNull();
   });
   it("cancels pending inspection when the user changes selection or closes the browser", async () => {
     const api = actions();

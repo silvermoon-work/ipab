@@ -5,6 +5,13 @@ import {
 } from "@ipab/bundle/swarm-state/contract";
 import { CID } from "multiformats/cid";
 
+export const LOCAL_SWARM_URL =
+  "https://example.invalid/v1/0000000000000000/0000000000000000";
+
+export function isLocalSwarmUrl(configUrl: string | undefined): boolean {
+  return configUrl === LOCAL_SWARM_URL;
+}
+
 export type State =
   | ReturnType<typeof parseSwarmState>
   | (ReturnType<typeof parseSwarmRootState> & {

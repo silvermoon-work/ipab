@@ -19,6 +19,7 @@ import {
   readText,
   type ExplorerContext,
 } from "../src/server/explorer.js";
+import { LOCAL_SWARM_URL } from "../src/shared/model.js";
 import { cid, other, publication, publicationCid, snapshot } from "./data.js";
 
 const signal = new AbortController().signal;
@@ -619,6 +620,21 @@ describe(
         stateCid: v7Cid,
         owner,
       });
+
+      const localEntry = { ...v7Entry, configUrl: LOCAL_SWARM_URL };
+      const localCtx = {
+        ...ctx,
+        readFile: vi.fn(() =>
+          Promise.resolve(new Response(JSON.stringify(localEntry)).body!),
+        ),
+      };
+      const localLoaded = await loadSnapshot(localCtx, v7Cid, signal);
+      expect(localLoaded.canCheck).toBe(false);
+      const fetcher = service();
+      await expect(
+        checkCurrent(localCtx, localLoaded, signal, fetcher),
+      ).rejects.toThrow("built-in local Swarm");
+      expect(fetcher).not.toHaveBeenCalled();
     });
   },
 );

@@ -25,9 +25,9 @@
 
 - **现有能力核查**：`packages/ipfs-store/src/store.ts` 已提供 `IpfsStore.fromClient(client)`，且 `packages/ipfs-store/src/dag.ts` 已实现 `acquireBlock` 与 `verifyBlock`（强制检查 SHA-256 与 CID 一致性，并限制单块 ≤ 2 MiB、超时可控）。
 - **MVP 适配方案**：
-  - 在 CLI 侧新增轻量的 `HubBlockClient`（实现 `IpfsClient` 所需的 `block.get(cid, { signal })` 以及批量预取方法 `fetchBlocks(cids, { signal })`）：单块请求走 `GET {hubUrl}/v1/blocks/{cid}`，多子块按需预取先过滤本地 `SharedContent` 已有块，再对剩余缺失 CID 列表一次请求 `POST {hubUrl}/v1/blocks/get`（流式解包 CARv1）；
-  - 读取路径走两级查找：**先查本地 `SharedContent` 块缓存 → 未命中再经 `HubBlockClient` 按需单块或批量拉取 → 逐块经 `verifyBlock` 校验通过后写入本地缓存**；
-  - 上层 `read` / `cat` / `ls` / `readSnapshot` / `readContent` 无需修改核心逻辑，天然具备“只拉当前路径涉及的缺失块、绝不下载无关子树、且多子块可一次 CAR 批量拉回”的能力。
+  - 在 CLI 侧新增轻量的 `HubBlockClient`（实现 `IpfsClient` 所需的 `block.get(cid, { signal })` 以及批量预取方法 `fetchBlocks(cids, { signal })`），统一调用 `POST {hubUrl}/v1/blocks/get`（流式解包 CARv1）；单块请求即 1 个 CID 的批次，多子块按需预取则先剔除本地 `SharedContent` 已有块，再将剩余缺失 CID 合并为单次批量请求；
+  - 读取路径走两级查找：**先查本地 `SharedContent` 块缓存 → 未命中再经 `HubBlockClient` 按需批量拉取 → 逐块经 `verifyBlock` 校验通过后写入本地缓存**；
+  - 上层 `read` / `cat` / `ls` / `readSnapshot` / `readContent` 无需修改核心逻辑，天然具备“只拉当前路径涉及的缺失块、绝不下载无关子树、且多子块一次 CAR 批量拉回”的能力。
 - **后续扩展**：面向纯浏览器 Web UI 的服务端目录聚合与检索能力，在独立 Idea（`hub-fs-api`）中跟进。
 
 ---
@@ -35,23 +35,23 @@
 ### 补充问题 3：增量块／CAR 上传与大文件传输边界
 
 - **大文件切片与反向代理兼容**：
-  - UnixFS 默认将文件切分为 ≤ 256 KiB–1 MiB 的 chunk（硬上限为 `@ipab/ipfs-store` 的 2 MiB `blockBytes`）；
-  - 通过单块 `PUT /v1/blocks/{cid}` 上传（配合有限并发，例如并发 4~8），每个 HTTP 请求体严格 ≤ 2 MiB，**完全避开 Cloudflare Tunnel（免费版单请求 100 MiB 上限）与常见反代的请求体大小和长连接超时限制**，且单块失败可精准重试，具备天然的断点续传能力。
+  - UnixFS 默认将文件切分为 ≤ 256 KiB–1 MiB 的 chunk（单块硬上限为 `@ipab/ipfs-store` 的 2 MiB `blockBytes`）；
+  - 客户端将缺失块按批次打包为 CARv1（单批 ≤ `16 MiB` 且 ≤ `128` 块），通过 `POST /v1/blocks/put` 并发上传（例如并发 2~4 批）。既显著减少小文件／多块目录的 HTTP RTT，又严格避开 Cloudflare Tunnel（免费版单请求 100 MiB 上限）与常见反代的长连接超时限制，且单批失败可幂等重试，具备天然断点续传能力。
 - **上传前去重流程**：
   1. 客户端在本地通过 `IpfsStore`（无需 Kubo）将待发布文件／Bundle 切成 UnixFS DAG 块写入本地暂存，得到 `targetCid` 与块集合 `C`；
   2. 分批调用 `POST /v1/blocks/has`（每批最多 512 个 CID），过滤出 Hub 尚未持有的 `missing` 列表；
-  3. 仅并发上传 `missing` 块（`PUT /v1/blocks/{cid}`）；
+  3. 将 `missing` 块按 `maxBlocksPutRequestBytes`（16 MiB）与 `maxBlocksPutBatch`（128 块）打包为若干 CARv1，调用 `POST /v1/blocks/put` 上传；
   4. 全部上传完成后调用 `POST /v1/mutations` 提交路径更新。
 - **Hub 侧暂存区与防垃圾保护**：
-  - 通过 `PUT /v1/blocks/{cid}` 上传但尚未被任何已提交 `HEAD` 引用的块，记入 Hub 的“未引用暂存集”并附带写入时间；
+  - 通过 `POST /v1/blocks/put` 上传但尚未被任何已提交 `HEAD` 引用的块，记入 Hub 的“未引用暂存集”并附带写入时间；
   - 定期清理超过保留窗口（如 24 小时）仍未被当前或历史 `HEAD` 引用的孤立块，防止中断上传或恶意上传耗尽磁盘；
-  - 同时对单请求体大小、并发上传数与单次 Mutation 的 `ops` 数量施加显式上限（在 `/v1/info` 中宣告）。
+  - 同时对单块字节、单批 CAR 字节／块数与单次 Mutation 的 `ops` 数量施加显式上限（在 `/v1/info` 中宣告）。
 
 ---
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/blocks/{cid}`、`POST /v1/blocks/get`、`GET /v1/info`）和写接口（`POST /v1/blocks/has`、`PUT /v1/blocks/{cid}`、`POST /v1/mutations`）都必须经过 Swarm 成员鉴权**，防止 CID 泄露或被扫描后发生未授权读取。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）和写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`）都必须经过 Swarm 成员鉴权**，防止 CID 泄露或被扫描后发生未授权读取。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text
@@ -75,6 +75,6 @@
 - **MVP 首批最小 CLI 基础操作清单**：
   1. **Hub 运维**：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list`；
   2. **客户端接入**：`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`（绑定 Hub URL 与信任锚点，零 Kubo）；
-  3. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat`（零 Kubo，按需经 `GET /v1/blocks/{cid}` 拉块 + 本地 CID 校验与本地 UnixFS 解析）；
-  4. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/blocks/has` + `PUT /v1/blocks/{cid}` + `POST /v1/mutations`，支持路径级 `expectedCid` 乐观锁与自动合并）。
+  3. **客户端只读**：`ipab status` / `ipab ls` / `ipab read` / `ipab cat`（零 Kubo，按需经 `POST /v1/blocks/get` 批量 CAR 拉块 + 本地 CID 校验与本地 UnixFS 解析）；
+  4. **客户端写入**：`ipab publish`（单路径新增／更新）、`ipab rm`（删除路径）、以及多路径原子更新（统一走 `POST /v1/blocks/has` + `POST /v1/blocks/put` + `POST /v1/mutations`，支持路径级 `expectedCid` 乐观锁与自动合并）。
 

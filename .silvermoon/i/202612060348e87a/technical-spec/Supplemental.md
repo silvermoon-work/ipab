@@ -12,8 +12,8 @@
   1. 可直接复用现有 `apps/cli/src/swarm-fs-core.ts`、`pivot-rpc.ts` 与 `@ipab/ipfs-store` 的全部 v7 UnixFS、签名校验与搜索索引逻辑，零协议漂移；
   2. 在 `tuanzi` 这类常在线设备上，只需要安装同一个 `ipab` CLI 即可初始化并拉起完整的 Hub 服务。
 - **底层存储与本地指针**：
-  - 全部持久状态——包括用户文件系统（`fsRootCid`）、Owner 签名的成员名单（`membershipCid`）与成员自签名的 Profile 映射（`profilesCid`）——统一以标准 UnixFS / DAG-CBOR 块写入 `@ipab/ipfs-store` 的 `SharedContent` Blockstore，由单一 `stateCid` 根块收敛；同时保留将 `stateCid` 闭包同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 接入 P2P 骨干网时只需同步一个 CID 即可无损复原全部治理与数据状态；
-  - Hub 状态目录仅需原子持久化极轻量的本地头指针（`swarmId`、`owner` 锚点、当前 `head.seq` 与 `head.stateCid`）及有界临时申请队列（`pendingRequests`，带 7 天 TTL），采用原子写盘（tmp + rename）防崩溃损坏。
+  - 全部持久状态——包括用户文件系统（`fsRootCid`）、Owner 签名的成员名单（`membershipCid`）与成员自签名的 Profile 映射（`profilesCid`）——构成无历史链式引用的不可变快照块 `snapshotCid`，再由顶层版本包络块 `headCid`（`{ current: snapshotCid, history: snapshotCid[] }`，默认保留最近 30 个版本）统一写入 `@ipab/ipfs-store` 的 `SharedContent` Blockstore；同时保留将 `headCid` 闭包同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 接入 P2P 骨干网时只需同步一个 CID 即可无损复原当前状态及有界历史窗口；
+  - Hub 状态目录仅需原子持久化极轻量的本地头指针（`swarmId`、`owner` 锚点、当前 `head.seq` 与 `head.headCid`）及有界临时申请队列（`pendingRequests`，带 7 天 TTL），采用原子写盘（tmp + rename）防崩溃损坏。
 - **在 `tuanzi` 上暴露 HTTPS 与切换**：
   - Hub 进程默认监听回环地址 `127.0.0.1:<port>`，自身不处理 TLS 证书；
   - 运维者通过 `cloudflared tunnel`（Cloudflare Tunnel）或 `tailscale serve` / `tailscale funnel` 将稳定域名 `https://<your-domain>` 反向代理到 `http://127.0.0.1:<port>`；
@@ -42,9 +42,9 @@
   2. 分批调用 `POST /v1/blocks/has`（每批最多 512 个 CID），过滤出 Hub 尚未持有的 `missing` 列表；
   3. 将 `missing` 块按 `maxBlocksPutRequestBytes`（16 MiB）与 `maxBlocksPutBatch`（128 块）打包为若干 CARv1，调用 `POST /v1/blocks/put` 上传；
   4. 全部上传完成后调用 `POST /v1/mutations` 提交路径更新。
-- **Hub 侧暂存区、历史剪枝与防垃圾保护**：
-  - 通过 `POST /v1/blocks/put` 上传但尚未被已提交 `stateCid` 引用的块，记入 Hub 的“未引用暂存集”并附带写入时间；
-  - 由于 `stateCid` 仅以原生 IPLD Link 引用当前活状态（`fsRootCid`、`membershipCid`、`profilesCid`），`previousStateCid` 仅为纯字符串弱引用，Hub 可按保留策略定期执行 GC，安全回收超过保留窗口的未引用暂存块以及过老历史 `stateCid` 中已不再被引用的旧大文件块；
+- **Hub 侧暂存区、自动历史剪枝与防垃圾保护**：
+  - 通过 `POST /v1/blocks/put` 上传但尚未被已提交 `headCid` 引用的块，记入 Hub 的“未引用暂存集”并附带写入时间；
+  - 由于每个 `snapshotCid` 内部不包含历史链式 Link，仅由顶层 `headCid` 维护定长 `history` 列表（默认最近 30 个版本，每次更新自动滑动剪除超出窗口的最旧快照），Hub 定期执行 GC 即可自然回收滑出窗口的旧快照独占块以及超过保留窗口的未引用暂存块；
   - 同时对单块字节、单批 CAR 字节／块数与单次 Mutation 的 `ops` 数量施加显式上限（在 `/v1/info` 中宣告）。
 
 ---

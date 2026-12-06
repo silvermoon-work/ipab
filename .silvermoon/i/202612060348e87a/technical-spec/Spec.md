@@ -38,39 +38,40 @@
   - 写侧通过 `POST /v1/mutations` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。
   - 面向纯浏览器 Web UI 的聚合 FS 读／检索接口（`fs/ls`、`fs/stat`、`fs/search` 等）拆分至独立后续 Idea（`hub-fs-api`）跟进。
 
-#### 统一状态根模型：文件系统与治理／Profile 同库分治（均入 IPFS）
+#### 统一状态根模型：版本包络 + 有界历史窗口 + 活状态同库分治（均入 IPFS）
 
-为保证未来骨干网 P2P 同步与中心 Hub 切换时**只需同步一个单一 CID 即可完整还原全部持久状态**，同时不污染用户文件系统，Swarm 的所有持久权威状态统一存入同一 IPFS 块存储（DAG-CBOR / UnixFS），由顶层不可变 **Swarm State 块（`stateCid`）** 平行引用三棵互不混杂的子对象：
+为同时满足**单 CID 同步／切主**、**保留最近可回滚历史**、**自动剪枝防磁盘无限膨胀**以及**不污染用户文件系统**，Swarm 的所有持久权威状态统一存入同一 IPFS 块存储（DAG-CBOR / UnixFS），采用两层结构：
 
 ```text
-stateCid (DAG-CBOR, Hub HEAD 唯一指针)
-├── fsRootCid          ──▶ v7 UnixFS 用户文件系统树（ls / read / publish / rm 操作区）
-├── membershipCid      ──▶ Owner 签名的 MembershipManifest（DAG-CBOR，只管授权与角色）
-├── profilesCid        ──▶ ProfilesMap（DAG-CBOR: publicKey -> profileCid）
-│                          └── profileCid ──▶ 成员自签名的 MemberProfile（DAG-CBOR: name / description）
-└── previousStateCid   (纯字符串弱引用，非 IPLD Link；不进入 DAG 闭包，允许随时 GC 剪除旧历史)
+headCid (DAG-CBOR, Hub HEAD 唯一版本包络指针)
+├── current  ──▶ snapshotCid (DAG-CBOR, 当前快照，内部不含任何历史 Link)
+│                ├── seq
+│                ├── fsRootCid      ──▶ v7 UnixFS 用户文件系统树（ls / read / publish / rm 操作区）
+│                ├── membershipCid  ──▶ Owner 签名的 MembershipManifest（DAG-CBOR，只管授权与角色）
+│                └── profilesCid    ──▶ ProfilesMap（DAG-CBOR: publicKey -> profileCid）
+│                                       └── profileCid ──▶ 成员自签名的 MemberProfile（name / description）
+└── history  ──▶ [snapshotCid(seq-1), ..., snapshotCid(seq-K)]（原生 IPLD Link 有界列表，默认最近 30 个版本）
 ```
 
-- **文件系统纯净**：`fsRootCid` 与 `membershipCid` / `profilesCid` 平行挂载在 `stateCid` 下，用户日常 `ls` / `read` / `publish` 完全看不到内部治理或 Profile 对象。
-- **单 CID 活状态可复制／可切主，且历史可自由 GC 剪枝**：`stateCid` 的原生 IPLD Link **仅指向当前活状态**（`fsRootCid`、`membershipCid`、`profilesCid`），`previousStateCid` 仅以纯字符串弱引用记录审计线索、绝不作为原生 IPLD Link 串联历史。因此：
-  - 未来骨干节点同步最新 `stateCid` 时只拉取当前活状态闭包，不会拖入已删除的历史大文件；
-  - Hub 可按独立保留策略（如仅保留当前版本或最近 K 个／N 天版本）自由 GC 剪除过老历史 `stateCid` 及其无引用的旧数据块。
+- **文件系统纯净**：`fsRootCid` 与 `membershipCid` / `profilesCid` 平行挂载在 `snapshotCid` 下，用户日常 `ls` / `read` / `publish` 完全看不到内部治理、Profile 或历史对象。
+- **有界历史窗口 + 自动剪枝**：单个 `snapshotCid` 内部不包含指向旧版本的链式 Link；每次状态推进时，新的 `headCid` 令 `current = newSnapshotCid`，`history = [oldCurrent, ...oldHistory].slice(0, maxHistory - 1)`（默认窗口总计 30 个版本，支持 Hub 配置）。被滑出窗口的更旧快照自动脱离 `headCid` 闭包，GC 可安全回收其独占的旧数据块；窗口内未修改的文件与目录自动块级共享去重，几乎不占额外空间。
+- **单 CID 可复制／可切主**：未来 `backbone-hub-failover` 中，骨干节点只需同步最新 `headCid`，即可一次性获得严格一致的**当前快照（文件系统 + 成员名单 + Profile）及最近有界历史窗口**（轻同步时也可仅拉取 `headCid.current`），切中心时零额外数据库迁移。
 - **未审批申请不污染 DAG**：只有尚未通过审批的临时申请队列（`POST /v1/membership/requests`）停留在 Hub 本地有界队列（带 TTL 与防刷限流），审批通过后再把成员写入 `membershipCid`、把展示信息写入 `profilesCid`。
 
 #### 端点一览（MVP 共 10 个端点）
 
 | 类别 | 方法与路径 | 用途 | 鉴权 |
 | ---- | ---------- | ---- | ---- |
-| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、当前 `head`（`seq`/`stateCid`/`fsRootCid`/`membershipCid`/`profilesCid`）、`hubPublicKey`、能力与限制 | 成员签名（`read`） |
+| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、当前 `head`（`seq`/`headCid`/`snapshotCid`/`fsRootCid`/`membershipCid`/`profilesCid`/`historyCount`）、`hubPublicKey`、能力与限制 | 成员签名（`read`） |
 | 提交加入申请 | `POST /v1/membership/requests` | 非成员提交自签名加入申请（受 IP 限流、队列上限、TTL 与可选邀请码保护）；仅存 Hub 临时队列，不写入 IPFS | 申请人自签名（非成员可调） |
 | 查看待审申请 | `GET /v1/membership/requests` | Owner 查看当前待审批的加入申请列表 | Owner 签名 |
 | 驳回加入申请 | `DELETE /v1/membership/requests/{requestId}` | Owner 驳回并清除一条待审申请 | Owner 签名 |
-| 成员名单更新 | `PUT /v1/membership` | Owner 提交经私钥签名的最新 Membership Manifest（审批通过、增删成员、改权限或授权 Hub）；Hub 验签并校验 `epoch` 递增后写入 IPFS 块存储并推进 `stateCid` | Owner 签名 |
-| 成员 Profile 更新 | `PUT /v1/profile` | 已批准成员提交自签名的 `MemberProfile`（修改自己的 `name` / `description`）；Hub 验签后写入 IPFS 块存储、更新 `profilesCid` 并推进 `stateCid`，**不动 `fsRootCid` 也不递增 `epoch`** | 成员签名（仅改本人） |
+| 成员名单更新 | `PUT /v1/membership` | Owner 提交经私钥签名的最新 Membership Manifest（审批通过、增删成员、改权限或授权 Hub）；Hub 验签并校验 `epoch` 递增后写入 IPFS 块存储并推进 `headCid` | Owner 签名 |
+| 成员 Profile 更新 | `PUT /v1/profile` | 已批准成员提交自签名的 `MemberProfile`（修改自己的 `name` / `description`）；Hub 验签后写入 IPFS 块存储、更新 `profilesCid` 并推进 `headCid`，**不动 `fsRootCid` 也不递增 `epoch`** | 成员签名（仅改本人） |
 | 缺失块探测 | `POST /v1/blocks/has` | 批量查询 Hub 是否已持有指定 CID 列表，用于上传前去重 | 成员签名（`write`） |
-| 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块（同时支持读取 `fsRoot`、`membershipCid` 与 `profilesCid`），流式返回 CARv1 | 成员签名（`read`） |
+| 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块（同时支持读取 `headCid`、`fsRoot`、`membershipCid` 与 `profilesCid`），流式返回 CARv1 | 成员签名（`read`） |
 | 批量块上传 | `POST /v1/blocks/put` | 以 CARv1（`application/vnd.ipld.car; version=1`）幂等批量上传缺失块，Hub 逐块校验 SHA-256 并落盘 | 成员签名（`write`） |
-| 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更，由 Hub 校验 `expectedCid`、自动合并 `fsRootCid` 并原子推进 `stateCid` | 成员签名（`write`） |
+| 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更，由 Hub 校验 `expectedCid`、自动合并 `fsRootCid` 并原子推进 `headCid`（同时滑动裁剪 `history`） | 成员签名（`write`） |
 
 > 注：除 `POST /v1/membership/requests` 仅要求申请人自签名以证明持有对应私钥外，其余所有端点均通过统一请求头携带已批准成员或 Owner 的 Ed25519 短时签名（详见 [Supplemental.md](./Supplemental.md) 补充问题 4），保护私有 Swarm 内容不被公网匿名访问。
 
@@ -120,11 +121,11 @@ stateCid (DAG-CBOR, Hub HEAD 唯一指针)
      1. 核对 `manifest.swarmId` 与 `manifest.owner` 与该 Swarm 不可变 `owner` 信任锚点一致；
      2. 使用 `manifest.owner` 公钥校验 `manifest.signature` 对规范化（JCS）Manifest 的 Ed25519 签名；
      3. 校验 `manifest.epoch` 严格大于当前生效 `epoch`（`PUT /v1/membership` 要求 `newEpoch === currentEpoch + 1`），防止旧 Manifest 重放导致已移除成员复活；
-     4. 校验通过后将该 Manifest 作为不可变 DAG-CBOR 块写入 IPFS 块存储得到 `membershipCid`，并原子推进 `stateCid`。
+     4. 校验通过后将该 Manifest 作为不可变 DAG-CBOR 块写入 IPFS 块存储得到 `membershipCid`，构建新 `snapshotCid` 并滑动更新 `headCid`（保留最近 `maxHistory` 个版本）。
    - **Profile 准入验证（`PUT /v1/profile` 与骨干同步时）**：
      1. 确认提交者是当前生效 `membershipCid` 中的已批准成员（或 `owner`）；
      2. 用提交者 `publicKey` 校验 `profile.signature` 且 `profile.seq > previousProfile.seq`；
-     3. 校验通过后将 `MemberProfile` 与更新后的 `ProfilesMap` 写入 IPFS 块存储得到新 `profilesCid`，并原子推进 `stateCid`。
+     3. 校验通过后将 `MemberProfile` 与更新后的 `ProfilesMap` 写入 IPFS 块存储得到新 `profilesCid`，构建新 `snapshotCid` 并滑动更新 `headCid`。
    - **逐请求成员鉴权（所有业务端点）**：
      1. 验证 HTTP `Authorization: IPAB-Ed25519` 请求头（`±120s` 时间窗、nonce 防重放、请求方法／路径／`swarmId`／请求体摘要的 Ed25519 签名）；
      2. 在**已通过 Owner 验签的当前 `membershipCid` Manifest** 中查找请求者公钥 `key`（`key === manifest.owner` 天然具备完整读写与管理权限；普通成员须存在于 `manifest.members` 且具备对应接口所需的 `read` 或 `write` 权限）；
@@ -150,10 +151,13 @@ stateCid (DAG-CBOR, Hub HEAD 唯一指针)
      "hubPublicKey": "<current-hub-ed25519-public-key>",
      "head": {
        "seq": 42,
-       "stateCid": "<current-swarm-state-dag-cbor-cid>",
+       "headCid": "<current-version-envelope-dag-cbor-cid>",
+       "snapshotCid": "<current-snapshot-dag-cbor-cid>",
        "fsRootCid": "<current-v7-unixfs-root-cid>",
        "membershipCid": "<current-owner-signed-membership-cid>",
        "profilesCid": "<current-profiles-map-cid>",
+       "historyCount": 29,
+       "maxHistory": 30,
        "updatedAt": "2026-12-06T04:05:00.000Z",
        "writer": "<last-writer-public-key>"
      },
@@ -237,13 +241,14 @@ stateCid (DAG-CBOR, Hub HEAD 唯一指针)
           }
         }
         ```
-     6. 若全部匹配，直接调用既有 `applyUnixfsMutations` 生成新的 `fsRootCid`，在保持当前 `membershipCid` 与 `profilesCid` 不变的前提下构建新 `SwarmState` 块（`stateCid`）写入 IPFS 块存储，并原子推进 Hub 本地 `HEAD`（`seq + 1`、`stateCid`、`fsRootCid`）；
+     6. 若全部匹配，直接调用既有 `applyUnixfsMutations` 生成新的 `fsRootCid`，在保持当前 `membershipCid` 与 `profilesCid` 不变的前提下构建新 `snapshotCid`，生成新 `headCid`（`current = newSnapshotCid`，`history` 滑动裁剪至最多 `maxHistory - 1` 条）写入 IPFS 块存储，并原子推进 Hub 本地 `HEAD`；
      7. 成功后返回 `200 OK`：
         ```json
         {
           "seq": 43,
           "previousSeq": 42,
-          "stateCid": "<new-state-cid>",
+          "headCid": "<new-head-cid>",
+          "snapshotCid": "<new-snapshot-cid>",
           "fsRootCid": "<new-fs-root-cid>",
           "previousFsRootCid": "<prev-fs-root-cid>",
           "idempotencyKey": "<uuid>",

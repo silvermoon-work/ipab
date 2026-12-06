@@ -6,6 +6,7 @@ import {
   rm,
   stat,
   symlink,
+  truncate,
   writeFile,
 } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
@@ -1875,5 +1876,818 @@ describe("Hub Owner Web UI (local loopback BFF)", { tags: ["unit"] }, () => {
       expect(snap.snapshot.storage.available).toBe(true);
       expect(snap.snapshot.storage.blockCount).toBe(baselineCount);
     }
+  });
+
+  it("covers hub-ui server option validation, local dir edge cases, HTTP/BFF guards, and upstream error snapshots", async () => {
+    const { root, hubDir, owner, server } = await setupHub();
+    const member = await newIdentity();
+    const extraHubKey = (await newIdentity()).publicKey;
+
+    // redactHubUiText empty/undefined secrets branch (hub-ui-html.ts 100% branch)
+    expect(redactHubUiText("hello world", [undefined, "", "secret"])).toBe(
+      "hello world",
+    );
+
+    // startHubOwnerUiServer option validation
+    await expect(
+      startHubOwnerUiServer({
+        identity: owner,
+        hubUrl: server.url,
+        expectedOwner: owner.publicKey,
+        host: "0.0.0.0",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(
+      startHubOwnerUiServer({
+        identity: owner,
+        hubUrl: server.url,
+        expectedOwner: owner.publicKey,
+        port: 99999,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(
+      startHubOwnerUiServer({
+        identity: owner,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+
+    // readLocalHubDirMetadata error & fallback branches
+    await expect(
+      readLocalHubDirMetadata(join(root, "missing-hub-dir")),
+    ).rejects.toThrow(/Unable to inspect Hub directory/);
+
+    const fileAsDir = join(root, "not-a-dir");
+    await writeFile(fileAsDir, "x", "utf8");
+    await expect(readLocalHubDirMetadata(fileAsDir)).rejects.toThrow(
+      /regular directory/,
+    );
+
+    const noStateDir = join(root, "no-state-dir");
+    await mkdir(noStateDir, { recursive: true });
+    await expect(readLocalHubDirMetadata(noStateDir)).rejects.toThrow(
+      /Unable to read Hub state/,
+    );
+
+    const stateAsDir = join(root, "state-as-dir");
+    await mkdir(join(stateAsDir, "hub-state.json"), { recursive: true });
+    await expect(readLocalHubDirMetadata(stateAsDir)).rejects.toThrow(
+      /regular file/,
+    );
+
+    const hugeStateDir = join(root, "huge-state-dir");
+    await mkdir(hugeStateDir, { recursive: true });
+    const hugeStatePath = join(hugeStateDir, "hub-state.json");
+    await writeFile(hugeStatePath, "", "utf8");
+    await truncate(hugeStatePath, 16 * 1024 * 1024 + 1);
+    await expect(readLocalHubDirMetadata(hugeStateDir)).rejects.toThrow(
+      /exceeds/,
+    );
+
+    const badJsonDir = join(root, "bad-json-dir");
+    await mkdir(badJsonDir, { recursive: true });
+    await writeFile(join(badJsonDir, "hub-state.json"), "{broken", "utf8");
+    await expect(readLocalHubDirMetadata(badJsonDir)).rejects.toThrow(
+      /Corrupted Hub state JSON/,
+    );
+
+    const arrayJsonDir = join(root, "array-json-dir");
+    await mkdir(arrayJsonDir, { recursive: true });
+    await writeFile(join(arrayJsonDir, "hub-state.json"), "[]", "utf8");
+    await expect(readLocalHubDirMetadata(arrayJsonDir)).rejects.toThrow(
+      /Invalid Hub state object/,
+    );
+
+    const incompleteDir = join(root, "incomplete-dir");
+    await mkdir(incompleteDir, { recursive: true });
+    await writeFile(
+      join(incompleteDir, "hub-state.json"),
+      JSON.stringify({ swarmId: "0123456789abcdef" }),
+      "utf8",
+    );
+    await expect(readLocalHubDirMetadata(incompleteDir)).rejects.toThrow(
+      /Incomplete Hub state metadata/,
+    );
+
+    // Local hub dir without blocks/ or blocks/blocks/ (ENOENT -> 0 blocks) and blocks as regular file
+    const noBlocksDir = join(root, "no-blocks-dir");
+    await mkdir(noBlocksDir, { recursive: true });
+    await writeFile(
+      join(noBlocksDir, "hub-state.json"),
+      JSON.stringify({
+        swarmId: server.engine.swarmId,
+        name: "No Blocks",
+        owner: owner.publicKey,
+        maxHistory: 0,
+      }),
+      "utf8",
+    );
+    expect((await readLocalHubDirMetadata(noBlocksDir)).maxHistory).toBe(30);
+    const noBlocksUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      hubDir: noBlocksDir,
+    });
+    const noBlocksSnap = await fetchUiSnapshot(noBlocksUi);
+    expect(noBlocksSnap.snapshot.storage.available).toBe(true);
+    expect(noBlocksSnap.snapshot.storage.blockCount).toBe(0);
+
+    const blocksFileDir = join(root, "blocks-file-dir");
+    await mkdir(blocksFileDir, { recursive: true });
+    await writeFile(
+      join(blocksFileDir, "hub-state.json"),
+      await readFile(join(hubDir, "hub-state.json"), "utf8"),
+      "utf8",
+    );
+    await writeFile(join(blocksFileDir, "blocks"), "not-a-dir", "utf8");
+    const blocksFileUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      hubDir: blocksFileDir,
+    });
+    expect(
+      (await fetchUiSnapshot(blocksFileUi)).snapshot.storage.available,
+    ).toBe(false);
+
+    // Advance history across all 4 change kinds (membership, profiles, fs, authority) so deriveSnapshotChanges hits every branch
+    const ownerClient = new HubClient({
+      url: server.url,
+      owner: owner.publicKey,
+      identity: owner,
+      cacheDir: join(root, "owner-changes-cache"),
+    });
+    await ownerClient.mutateMember({
+      op: "set",
+      publicKey: member.publicKey,
+      permissions: ["read", "write"],
+    });
+    await ownerClient.updateProfile({
+      name: "Owner Admin",
+      description: "Ops",
+    });
+    const rawBlk = {
+      cid: CID.createV1(
+        0x55,
+        await sha256.digest(new TextEncoder().encode("fs-change")),
+      ),
+      bytes: new TextEncoder().encode("fs-change"),
+    };
+    await ownerClient.putBlocksCar(encodeBlocksToCar([rawBlk]));
+    await ownerClient.mutateFs([
+      {
+        op: "set",
+        path: "hello.txt",
+        expectedCid: null,
+        targetCid: rawBlk.cid.toString(),
+      },
+    ]);
+
+    // Launch UI via custom targetResolver
+    const ui = await setupUi({
+      identity: owner,
+      targetResolver: {
+        resolve: () =>
+          Promise.resolve({
+            hubUrl: server.url,
+            expectedOwner: owner.publicKey,
+            source: "static",
+            alias: "resolved-alias",
+          }),
+      },
+    });
+    const { csrfToken } = await fetchUiHtml(ui);
+
+    // Verify HEAD on / and /assets/hub-ui.js, plus 405 and 404 routes
+    const headRoot = await rawLoopbackRequest({
+      port: ui.port,
+      method: "HEAD",
+      path: "/",
+      headers: { host: `127.0.0.1:${ui.port}` },
+    });
+    expect(headRoot.status).toBe(200);
+    expect(headRoot.body).toBe("");
+
+    const headAsset = await rawLoopbackRequest({
+      port: ui.port,
+      method: "HEAD",
+      path: "/assets/hub-ui.js",
+      headers: { host: `127.0.0.1:${ui.port}` },
+    });
+    expect(headAsset.status).toBe(200);
+    expect(headAsset.body).toBe("");
+
+    for (const [method, path, expectedStatus] of [
+      ["POST", "/", 405],
+      ["POST", "/assets/hub-ui.js", 405],
+      ["POST", "/api/snapshot", 405],
+      ["GET", "/api/unknown", 404],
+      ["GET", "/api/requests/review", 405],
+    ] as const) {
+      const r = await rawLoopbackRequest({
+        port: ui.port,
+        method,
+        path,
+        headers: {
+          host: `127.0.0.1:${ui.port}`,
+          ...(method === "POST"
+            ? { origin: `http://127.0.0.1:${ui.port}` }
+            : {}),
+        },
+      });
+      expect(r.status).toBe(expectedStatus);
+    }
+
+    // Content-Type 415, CSRF 403, empty/malformed/array/oversized bodies
+    expect(
+      (
+        await rawLoopbackRequest({
+          port: ui.port,
+          method: "POST",
+          path: "/api/requests/review",
+          headers: {
+            host: `127.0.0.1:${ui.port}`,
+            origin: `http://127.0.0.1:${ui.port}`,
+            "content-type": "text/plain",
+            "x-ipab-csrf-token": csrfToken,
+          },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(415);
+
+    expect(
+      (
+        await rawLoopbackRequest({
+          port: ui.port,
+          method: "POST",
+          path: "/api/requests/review",
+          headers: {
+            host: `127.0.0.1:${ui.port}`,
+            origin: `http://127.0.0.1:${ui.port}`,
+            "content-type": "application/json",
+            "x-ipab-csrf-token": "wrong-token",
+          },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(403);
+
+    for (const [body, status] of [
+      ["", 400],
+      ["{broken-json", 400],
+      ["[]", 400],
+      [JSON.stringify({ pad: "x".repeat(40 * 1024) }), 413],
+    ] as const) {
+      const r = await rawLoopbackRequest({
+        port: ui.port,
+        method: "POST",
+        path: "/api/requests/review",
+        headers: {
+          host: `127.0.0.1:${ui.port}`,
+          origin: `http://127.0.0.1:${ui.port}`,
+          "content-type": "application/json",
+          "x-ipab-csrf-token": csrfToken,
+        },
+        body,
+      });
+      expect(r.status).toBe(status);
+    }
+
+    // Validation errors on /api/requests/review, /api/members/mutate, /api/authority/update
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/requests/review", {
+          requestId: "",
+          decision: "maybe",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/members/mutate", {
+          op: "promote",
+          publicKey: "",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/members/mutate", {
+          op: "set",
+          publicKey: "not-a-valid-pubkey",
+          permissions: ["read"],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/authority/update", {
+          authorizedHubKeys: "not-array",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/authority/update", {
+          authorizedHubKeys: [123],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/authority/update", {
+          authorizedHubKeys: ["bad-key"],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/authority/update", {
+          authorizedHubKeys: [],
+        })
+      ).status,
+    ).toBe(400);
+    const activeHubKey = (await ownerClient.getInfo()).hubPublicKey;
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/authority/update", {
+          authorizedHubKeys: [activeHubKey],
+          expectedAuthorityEpoch: 0,
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/authority/update", {
+          authorizedHubKeys: [activeHubKey],
+          expectedAuthorityEpoch: 99,
+        })
+      ).status,
+    ).toBe(409);
+
+    // Deduplicated valid authority update advances authorityEpoch & shows "authority" change kind in snapshot history
+    const authRes = await postUiApi<{ authorityEpoch: number }>(
+      ui,
+      csrfToken,
+      "/api/authority/update",
+      {
+        authorizedHubKeys: [activeHubKey, activeHubKey, extraHubKey],
+        expectedAuthorityEpoch: 2,
+      },
+    );
+    expect(authRes.status).toBe(200);
+    expect(authRes.data.authorityEpoch).toBe(2);
+
+    const fullSnap = await fetchUiSnapshot(ui);
+    const allChanges = new Set(
+      fullSnap.snapshot.history.flatMap((h) => h.changes),
+    );
+    expect(allChanges.has("membership")).toBe(true);
+    expect(allChanges.has("profiles")).toBe(true);
+    expect(allChanges.has("fs")).toBe(true);
+    expect(allChanges.has("authority")).toBe(true);
+
+    // Upstream unreachable & non-JSON 500 error snapshots
+    const unreachableUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: () => Promise.reject(new Error("connect ECONNREFUSED")),
+    });
+    const unreachSnap = await fetchUiSnapshot(unreachableUi);
+    expect(unreachSnap.snapshot.upstreamError?.status).toBe(503);
+
+    const plainErrUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: () =>
+        Promise.resolve(new Response("upstream plain error", { status: 502 })),
+    });
+    const plainErrSnap = await fetchUiSnapshot(plainErrUi);
+    expect(plainErrSnap.snapshot.upstreamError?.status).toBe(502);
+
+    // Non-object limits rejected cleanly
+    const nonObjLimitsUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: async (input, init) => {
+        const res = await globalThis.fetch(input, init);
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (new URL(u).pathname === "/v1/info" && res.ok) {
+          const info = (await res.json()) as Record<string, unknown>;
+          info.limits = "bad";
+          return new Response(JSON.stringify(info), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return res;
+      },
+    });
+    expect(
+      (await fetchUiSnapshot(nonObjLimitsUi)).snapshot.trust.errorCode,
+    ).toBe("INVALID_LIMITS");
+
+    // inspectVerifiedHubState error branches: invalid swarmId, swarmId mismatch, invalid headCid, missing blocks, malformed head/snapshot, stale signedAt, epoch rollback, members/requests 500
+    const mockInfoFetch =
+      (mutator: (info: Record<string, unknown>) => void) =>
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const res = await globalThis.fetch(input, init);
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (new URL(u).pathname === "/v1/info" && res.ok) {
+          const info = (await res.json()) as Record<string, unknown>;
+          mutator(info);
+          return new Response(JSON.stringify(info), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return res;
+      };
+
+    // 1. Invalid swarmId
+    const badSwarmUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: mockInfoFetch((i) => {
+        i.swarmId = "not-16-hex";
+      }),
+    });
+    expect(
+      (await fetchUiSnapshot(badSwarmUi)).snapshot.upstreamError?.code,
+    ).toBe("INVALID_REQUEST");
+
+    // 2. Swarm ID mismatch
+    const swarmMismatchUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      swarmId: server.engine.swarmId,
+      fetchImpl: mockInfoFetch((i) => {
+        i.swarmId = "0000000000000000";
+      }),
+    });
+    expect(
+      (await fetchUiSnapshot(swarmMismatchUi)).snapshot.upstreamError?.code,
+    ).toBe("SWARM_ID_MISMATCH");
+
+    // 3. Invalid headCid
+    const badHeadCidUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: mockInfoFetch((i) => {
+        i.headCid = "not-a-cid";
+      }),
+    });
+    expect(
+      (await fetchUiSnapshot(badHeadCidUi)).snapshot.upstreamError?.code,
+    ).toBe("INVALID_REQUEST");
+
+    // 4. Missing HEAD / snapshot / authority blocks (empty CAR returned)
+    for (const dropAtCall of [1, 2, 3]) {
+      let blockGetCalls = 0;
+      const missingBlkUi = await setupUi({
+        identity: owner,
+        hubUrl: server.url,
+        expectedOwner: owner.publicKey,
+        fetchImpl: async (input, init) => {
+          const u =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (new URL(u).pathname === "/v1/blocks/get") {
+            blockGetCalls += 1;
+            if (blockGetCalls === dropAtCall) {
+              return new Response(Buffer.from(encodeBlocksToCar([])), {
+                status: 200,
+                headers: {
+                  "content-type": "application/vnd.ipld.car; version=1",
+                },
+              });
+            }
+          }
+          return globalThis.fetch(input, init);
+        },
+      });
+      expect(
+        (await fetchUiSnapshot(missingBlkUi)).snapshot.upstreamError?.code,
+      ).toBe("MISSING_BLOCKS");
+    }
+
+    // 5. Malformed HubHead (v: 2) and mismatched HubSnapshot (seq: 999)
+    const badHeadBlock = await encodeDagCborBlock({ v: 2, current: "bad" });
+    const badHeadUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: async (input, init) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const p = new URL(u).pathname;
+        if (p === "/v1/info") {
+          const res = await globalThis.fetch(input, init);
+          const info = (await res.json()) as Record<string, unknown>;
+          info.headCid = badHeadBlock.cid.toString();
+          return new Response(JSON.stringify(info), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (p === "/v1/blocks/get") {
+          return new Response(Buffer.from(encodeBlocksToCar([badHeadBlock])), {
+            status: 200,
+            headers: { "content-type": "application/vnd.ipld.car; version=1" },
+          });
+        }
+        return globalThis.fetch(input, init);
+      },
+    });
+    expect(
+      (await fetchUiSnapshot(badHeadUi)).snapshot.upstreamError?.code,
+    ).toBe("INVALID_REQUEST");
+
+    const badSnapBlock = await encodeDagCborBlock({ v: 1, seq: 999 });
+    const headToBadSnap = await encodeDagCborBlock({
+      v: 1,
+      current: badSnapBlock.cid,
+      history: [],
+    });
+    const badSnapUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: async (input, init) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const p = new URL(u).pathname;
+        if (p === "/v1/info") {
+          const res = await globalThis.fetch(input, init);
+          const info = (await res.json()) as Record<string, unknown>;
+          info.headCid = headToBadSnap.cid.toString();
+          return new Response(JSON.stringify(info), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (p === "/v1/blocks/get") {
+          return new Response(
+            Buffer.from(encodeBlocksToCar([headToBadSnap, badSnapBlock])),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/vnd.ipld.car; version=1",
+              },
+            },
+          );
+        }
+        return globalThis.fetch(input, init);
+      },
+    });
+    expect(
+      (await fetchUiSnapshot(badSnapUi)).snapshot.upstreamError?.code,
+    ).toBe("INVALID_REQUEST");
+
+    // 6. Stale headSignature signedAt -> STALE_HEAD_SIGNATURE
+    const staleUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      now: () => Date.now() + 300_000,
+    });
+    // Note: server uses real Date.now() so signedAt is 300s behind UI clock; override info fetch for stale check
+    const staleSnapUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: async (input, init) => {
+        const res = await globalThis.fetch(input, init);
+        return res;
+      },
+      knownAuthorityEpoch: 99,
+    });
+    expect((await fetchUiSnapshot(staleSnapUi)).snapshot.trust.errorCode).toBe(
+      "INVALID_AUTHORITY_EPOCH",
+    );
+    // Close unused staleUi cleanly via cleanup
+    expect(staleUi.url).toContain("127.0.0.1");
+
+    // 7. Members & requests upstream 500 after verified 2-hop trust
+    const partialErrUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      fetchImpl: async (input, init) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const p = new URL(u).pathname;
+        if (p === "/v1/membership/members" || p === "/v1/membership/requests") {
+          return new Response(
+            JSON.stringify({
+              error: { code: "INTERNAL", message: "db busy" },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        return globalThis.fetch(input, init);
+      },
+    });
+    const partialSnap = await fetchUiSnapshot(partialErrUi);
+    expect(partialSnap.snapshot.trust.verified).toBe(true);
+    expect(partialSnap.snapshot.members.available).toBe(false);
+    expect(partialSnap.snapshot.requests.available).toBe(false);
+
+    // 8. POST /api/requests/review with omitted permissions defaults to read+write
+    const applicant = await newIdentity();
+    const appClient = new HubClient({
+      url: server.url,
+      owner: owner.publicKey,
+      identity: applicant,
+      cacheDir: join(root, "app-default-perm-cache"),
+    });
+    const reqDefault = await appClient.join({ name: "DefaultPermUser" });
+    const approveDefault = await postUiApi<{ seq: number }>(
+      ui,
+      csrfToken,
+      "/api/requests/review",
+      { requestId: reqDefault.requestId, decision: "approve" },
+    );
+    expect(approveDefault.status).toBe(200);
+    expect(approveDefault.data.seq).toBeGreaterThan(0);
+
+    // 9. Additional BFF edge branches: missing Content-Type, declared Content-Length > 32KiB, non-string requestId/publicKey, empty key in authorizedHubKeys, omitted expectedAuthorityEpoch, non-owner write 403, stale signedAt, upstream error with details, and alias+hubDir on error snapshot
+    expect(
+      (
+        await rawLoopbackRequest({
+          port: ui.port,
+          method: "POST",
+          path: "/api/requests/review",
+          headers: {
+            host: `127.0.0.1:${ui.port}`,
+            origin: `http://127.0.0.1:${ui.port}`,
+            "x-ipab-csrf-token": csrfToken,
+          },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(415);
+
+    const oversized = JSON.stringify({ pad: "x".repeat(40 * 1024) });
+    expect(
+      (
+        await rawLoopbackRequest({
+          port: ui.port,
+          method: "POST",
+          path: "/api/requests/review",
+          headers: {
+            host: `127.0.0.1:${ui.port}`,
+            origin: `http://127.0.0.1:${ui.port}`,
+            "content-type": "application/json",
+            "content-length": String(Buffer.byteLength(oversized)),
+            "x-ipab-csrf-token": csrfToken,
+          },
+          body: oversized,
+        })
+      ).status,
+    ).toBe(413);
+
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/requests/review", {
+          requestId: 123,
+          decision: "reject",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/members/mutate", {
+          op: "remove",
+          publicKey: 123,
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUiApi(ui, csrfToken, "/api/authority/update", {
+          authorizedHubKeys: ["   "],
+        })
+      ).status,
+    ).toBe(400);
+    const authOmitEpoch = await postUiApi<{ authorityEpoch: number }>(
+      ui,
+      csrfToken,
+      "/api/authority/update",
+      { authorizedHubKeys: [activeHubKey] },
+    );
+    expect(authOmitEpoch.status).toBe(200);
+    expect(authOmitEpoch.data.authorityEpoch).toBe(3);
+
+    // Non-owner POST blocked with 403
+    const memberUi = await setupUi({
+      identity: member,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+    });
+    const memberCsrf = (await fetchUiHtml(memberUi)).csrfToken;
+    expect(
+      (
+        await postUiApi(memberUi, memberCsrf, "/api/requests/review", {
+          requestId: "r1",
+          decision: "reject",
+        })
+      ).status,
+    ).toBe(403);
+
+    // Multiple non-owner members exercises member comparator both branches
+    const snapMultiMembers = await fetchUiSnapshot(ui);
+    expect(
+      snapMultiMembers.snapshot.members.items.length,
+    ).toBeGreaterThanOrEqual(3);
+
+    // Error snapshot with alias + hubDir + upstream JSON error carrying details
+    const detailErrUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      alias: "my-alias",
+      hubDir,
+      fetchImpl: () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "UPSTREAM_CUSTOM",
+                message: "Upstream failed",
+                details: { hint: "retry" },
+              },
+            }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          ),
+        ),
+    });
+    const detailErrSnap = await fetchUiSnapshot(detailErrUi);
+    expect(detailErrSnap.snapshot.upstreamError?.code).toBe("UPSTREAM_CUSTOM");
+    expect(detailErrSnap.snapshot.target.alias).toBe("my-alias");
+    expect(detailErrSnap.snapshot.historyWindow.source).toBe("same-host-local");
+
+    // Stale signedAt (valid signature over an older signedAt timestamp -> STALE_HEAD_SIGNATURE)
+    let uiClock = Date.now();
+    let staleBlockCalls = 0;
+    const staleClockUi = await setupUi({
+      identity: owner,
+      hubUrl: server.url,
+      expectedOwner: owner.publicKey,
+      now: () => uiClock,
+      fetchImpl: async (input, init) => {
+        const res = await globalThis.fetch(input, init);
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (new URL(u).pathname === "/v1/blocks/get" && res.ok) {
+          staleBlockCalls += 1;
+          if (staleBlockCalls === 3) {
+            // Advance UI clock by 5 minutes AFTER the 3 verification blocks are fetched
+            uiClock = Date.now() + 300_000;
+          }
+        }
+        return res;
+      },
+    });
+    const staleClockSnap = await fetchUiSnapshot(staleClockUi);
+    expect(staleClockSnap.snapshot.trust.errorCode).toBe(
+      "STALE_HEAD_SIGNATURE",
+    );
   });
 });

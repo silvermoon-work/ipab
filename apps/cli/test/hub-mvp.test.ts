@@ -16,21 +16,40 @@ import {
   getDefaultHubSwarmAlias,
   saveHubSwarm,
 } from "../src/hub-client.js";
+import { runHubCommand, runHubSwarmOperation } from "../src/hub-cli.js";
 import {
   DEFAULT_HUB_LIMITS,
   HubError,
   NonceReplayCache,
+  bootstrapAuthScope,
   decodeBlocksFromCar,
   decodeDagCborBlock,
   encodeBlocksToCar,
+  encodeDagCborBlock,
+  normalizeHubUrl,
+  parseHubPermissions,
   signHubAuthority,
+  signHubHeadAttestation,
   signHubHttpRequest,
   signHubMemberProfile,
+  verifyCidBytes,
+  verifyHubAuthority,
+  verifyHubHeadAttestation,
+  verifyHubHttpRequest,
+  verifyHubHttpRequestSignature,
   verifyHubMemberProfile,
   type HubMemberProfile,
   type HubProfilesMap,
   type HubSnapshot,
 } from "../src/hub-protocol.js";
+import {
+  getHubSwarm,
+  hubSwarmsPath,
+  listHubSwarms,
+  removeHubSwarm,
+  resolveHubSwarm,
+  setDefaultHubSwarmAlias,
+} from "../src/hub-store.js";
 import {
   initHub,
   startHubServer,
@@ -2143,6 +2162,1951 @@ describe(
       };
       expect(listJson.effectiveCurrent).toBe(hub1.server.url);
       expect(listJson.source).toBe("flag");
+    });
+
+    it("covers hub-protocol and hub-store validation, replay, codec, and registry edge cases", async () => {
+      const owner = await newIdentity();
+      const other = await newIdentity();
+
+      // normalizeHubUrl
+      expect(normalizeHubUrl("https://hub.example.com/sub///")).toBe(
+        "https://hub.example.com/sub",
+      );
+      expect(normalizeHubUrl("http://localhost:8787/")).toBe(
+        "http://localhost:8787",
+      );
+      expect(normalizeHubUrl("http://[::1]:8787/")).toBe("http://[::1]:8787");
+      expect(() => normalizeHubUrl("not-a-url")).toThrow(HubError);
+      expect(() => normalizeHubUrl("http://remote.example.com")).toThrow(
+        HubError,
+      );
+      expect(() =>
+        normalizeHubUrl("https://user:pass@hub.example.com"),
+      ).toThrow(HubError);
+      expect(() => normalizeHubUrl("https://hub.example.com?q=1")).toThrow(
+        HubError,
+      );
+      expect(() => normalizeHubUrl("https://hub.example.com#frag")).toThrow(
+        HubError,
+      );
+
+      // bootstrapAuthScope & signHubHttpRequest
+      expect(bootstrapAuthScope(owner.publicKey, " LocalHost:8787 ")).toBe(
+        `${owner.publicKey}@localhost:8787`,
+      );
+      expect(() => bootstrapAuthScope("", "localhost")).toThrow(HubError);
+      expect(() => bootstrapAuthScope(owner.publicKey, "   ")).toThrow(
+        HubError,
+      );
+      await expect(
+        signHubHttpRequest({
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          bodyBytes: new Uint8Array(0),
+          identity: owner,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      await expect(
+        signHubHttpRequest({
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          swarmId: "0123456789abcdef",
+          bodyBytes: new Uint8Array(0),
+          identity: owner,
+          nonce: "bad nonce!",
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+
+      // NonceReplayCache pruning & maxEntries eviction + verifyHubHttpRequest
+      const cache = new NonceReplayCache(2, 100);
+      expect(cache.checkAndRecord("k1", "aaaaaaaa11111111", 1000, 50)).toBe(
+        true,
+      );
+      expect(cache.checkAndRecord("k1", "aaaaaaaa11111111", 1010, 50)).toBe(
+        false,
+      );
+      expect(cache.checkAndRecord("k1", "bbbbbbbb22222222", 1020, 500)).toBe(
+        true,
+      );
+      expect(cache.checkAndRecord("k1", "cccccccc33333333", 1030, 500)).toBe(
+        true,
+      );
+      expect(cache.size).toBe(2);
+      // After TTL expiry, pruneExpired clears old entries
+      expect(cache.checkAndRecord("k1", "dddddddd44444444", 2000, 500)).toBe(
+        true,
+      );
+      expect(cache.size).toBe(1);
+
+      const goodHeader = await signHubHttpRequest({
+        method: "GET",
+        pathAndQuery: "/v1/info",
+        swarmId: "0123456789abcdef",
+        bodyBytes: new Uint8Array(0),
+        identity: owner,
+        ts: 5000,
+        nonce: "abcdef0123456789",
+      });
+      const reqCache = new NonceReplayCache();
+      const verifiedReq = await verifyHubHttpRequest({
+        authorizationHeader: goodHeader,
+        method: "GET",
+        pathAndQuery: "/v1/info",
+        swarmId: "0123456789abcdef",
+        bodyBytes: new Uint8Array(0),
+        nowMs: 5000,
+        nonceCache: reqCache,
+      });
+      expect(verifiedReq.publicKey).toBe(owner.publicKey);
+      await expect(
+        verifyHubHttpRequest({
+          authorizationHeader: goodHeader,
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          swarmId: "0123456789abcdef",
+          bodyBytes: new Uint8Array(0),
+          nowMs: 5000,
+          nonceCache: reqCache,
+        }),
+      ).rejects.toMatchObject({ status: 401, code: "UNAUTHORIZED" });
+
+      // verifyHubHttpRequestSignature malformed headers
+      await expect(
+        verifyHubHttpRequestSignature({
+          authorizationHeader: "IPAB-Ed25519 broken-param",
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          swarmId: "0123456789abcdef",
+          bodyBytes: new Uint8Array(0),
+        }),
+      ).rejects.toMatchObject({ status: 401 });
+      await expect(
+        verifyHubHttpRequestSignature({
+          authorizationHeader: 'IPAB-Ed25519 key="abc", ts="notnum"',
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          swarmId: "0123456789abcdef",
+          bodyBytes: new Uint8Array(0),
+        }),
+      ).rejects.toMatchObject({ status: 401 });
+      await expect(
+        verifyHubHttpRequestSignature({
+          authorizationHeader:
+            'IPAB-Ed25519 key="not-valid-base64", ts="5000", nonce="abcdef0123456789", sig="bad"',
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          swarmId: "0123456789abcdef",
+          bodyBytes: new Uint8Array(0),
+          nowMs: 5000,
+        }),
+      ).rejects.toMatchObject({ status: 401 });
+
+      // verifyHubAuthority, verifyHubMemberProfile, verifyHubHeadAttestation
+      await expect(
+        verifyHubAuthority(
+          {
+            v: 1,
+            swarmId: "0123456789abcdef",
+            owner: owner.publicKey,
+            authorityEpoch: 0,
+            authorizedHubKeys: [],
+            updatedAt: new Date().toISOString(),
+            signature: "bad",
+          },
+          "0123456789abcdef",
+          owner.publicKey,
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        verifyHubMemberProfile(
+          {
+            v: 1,
+            swarmId: "0123456789abcdef",
+            publicKey: owner.publicKey,
+            seq: 0,
+            name: "   ",
+            updatedAt: new Date().toISOString(),
+            signature: "bad",
+          },
+          "0123456789abcdef",
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(
+        await verifyHubHeadAttestation(
+          {
+            swarmId: "0123456789abcdef",
+            seq: 1,
+            headCid: "bafy",
+            signedAt: new Date().toISOString(),
+          },
+          "not-a-pubkey",
+          "bad-sig",
+        ),
+      ).toBe(false);
+      const validHeadSig = await signHubHeadAttestation(
+        {
+          swarmId: "0123456789abcdef",
+          seq: 1,
+          headCid: "bafy",
+          signedAt: "2026-12-06T00:00:00.000Z",
+        },
+        owner.privateKey,
+      );
+      expect(
+        await verifyHubHeadAttestation(
+          {
+            swarmId: "0123456789abcdef",
+            seq: 1,
+            headCid: "bafy",
+            signedAt: "2026-12-06T00:00:00.000Z",
+          },
+          owner.publicKey,
+          validHeadSig,
+        ),
+      ).toBe(true);
+
+      // verifyCidBytes (unsupported multihash codec), decodeDagCborBlock (wrong codec), decodeBlocksFromCar (invalid)
+      const identityCid = CID.createV1(0x55, {
+        code: 0x00,
+        size: 3,
+        bytes: Uint8Array.from([0x00, 0x03, 1, 2, 3]),
+        digest: Uint8Array.from([1, 2, 3]),
+      });
+      await expect(
+        verifyCidBytes(identityCid, Uint8Array.from([1, 2, 3])),
+      ).rejects.toMatchObject({ code: "BLOCK_HASH_MISMATCH" });
+
+      const rawBlk = await makeRawBlock("plain");
+      expect(() => decodeDagCborBlock(rawBlk.cid, rawBlk.bytes)).toThrow(
+        HubError,
+      );
+      const emptyCar = encodeBlocksToCar([rawBlk], 1);
+      expect(await decodeBlocksFromCar(emptyCar, DEFAULT_HUB_LIMITS)).toEqual(
+        [],
+      );
+      await expect(
+        decodeBlocksFromCar(Uint8Array.from([1, 2, 3]), DEFAULT_HUB_LIMITS),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+
+      // parseHubPermissions
+      expect(parseHubPermissions(["write"])).toEqual(["read", "write"]);
+      expect(() => parseHubPermissions([])).toThrow(HubError);
+      expect(() => parseHubPermissions(["admin"])).toThrow(HubError);
+
+      // hub-store edge cases
+      const storeRoot = await createTempRoot("hub-store-edges");
+      cleanups.push(() => rm(storeRoot, { recursive: true, force: true }));
+      expect(await listHubSwarms(storeRoot)).toEqual([]);
+      expect(await getDefaultHubSwarmAlias(storeRoot)).toBeNull();
+      await expect(
+        setDefaultHubSwarmAlias(storeRoot, "missing"),
+      ).rejects.toThrow(/Unknown Hub Swarm alias/);
+
+      await expect(
+        saveHubSwarm(storeRoot, {
+          alias: "bad alias",
+          url: "http://127.0.0.1:8787",
+          owner: owner.publicKey,
+          knownAuthorityEpoch: 1,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      await expect(
+        saveHubSwarm(storeRoot, {
+          alias: "bad-url",
+          url: "http://example.com",
+          owner: owner.publicKey,
+          knownAuthorityEpoch: 1,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      await expect(
+        saveHubSwarm(storeRoot, {
+          alias: "bad-url-syntax",
+          url: "not a url",
+          owner: owner.publicKey,
+          knownAuthorityEpoch: 1,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      await expect(
+        saveHubSwarm(storeRoot, {
+          alias: "no-owner",
+          url: "http://127.0.0.1:8787",
+          owner: "   ",
+          knownAuthorityEpoch: 1,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+
+      const saved1 = await saveHubSwarm(storeRoot, {
+        alias: "alpha",
+        url: "http://127.0.0.1:8787/",
+        owner: owner.publicKey,
+        swarmId: "1111111111111111",
+        knownAuthorityEpoch: 0,
+      });
+      expect(saved1.knownAuthorityEpoch).toBe(1);
+      await expect(
+        saveHubSwarm(storeRoot, {
+          alias: "alpha",
+          url: "http://127.0.0.1:8787",
+          owner: owner.publicKey,
+          swarmId: "2222222222222222",
+          knownAuthorityEpoch: 2,
+        }),
+      ).rejects.toMatchObject({ code: "ALIAS_CONFLICT" });
+
+      expect((await getHubSwarm(storeRoot, "alpha"))?.alias).toBe("alpha");
+      expect(
+        (await resolveHubSwarm(storeRoot, "http://127.0.0.1:8787/"))?.alias,
+      ).toBe("alpha");
+      expect(
+        (await resolveHubSwarm(storeRoot, "1111111111111111"))?.alias,
+      ).toBe("alpha");
+      expect(await resolveHubSwarm(storeRoot, "unknown")).toBeUndefined();
+
+      await setDefaultHubSwarmAlias(storeRoot, "alpha");
+      expect(await getDefaultHubSwarmAlias(storeRoot)).toBe("alpha");
+      expect(await removeHubSwarm(storeRoot, "not-found")).toBeUndefined();
+      // Remove by URL clears defaultAlias
+      expect(
+        (await removeHubSwarm(storeRoot, "http://127.0.0.1:8787"))?.alias,
+      ).toBe("alpha");
+      expect(await getDefaultHubSwarmAlias(storeRoot)).toBeNull();
+
+      // Re-save with different owner after removal, then test setDefaultHubSwarmAlias(null) and corrupted file
+      await saveHubSwarm(storeRoot, {
+        alias: "beta",
+        url: "https://hub.example.com",
+        owner: other.publicKey,
+        knownAuthorityEpoch: 2,
+      });
+      await setDefaultHubSwarmAlias(storeRoot, "beta");
+      await setDefaultHubSwarmAlias(storeRoot, null);
+      expect(await getDefaultHubSwarmAlias(storeRoot)).toBeNull();
+
+      await writeFile(hubSwarmsPath(storeRoot), '{"bad":true}', "utf8");
+      await expect(listHubSwarms(storeRoot)).rejects.toThrow(/Corrupted/);
+    });
+
+    it("covers hub-client & hub-server error branches, exportTarget, setPathCid, uploadDag, and mutateFs validations", async () => {
+      const owner = await newIdentity();
+      const member = await newIdentity();
+      const otherOwner = await newIdentity();
+      const { root, server } = await startTestHub({
+        owner,
+        server: {
+          limits: {
+            maxBlockBytes: 4096,
+            maxBatchBytes: 8192,
+            maxBatchCids: 8,
+            maxMutationOps: 2,
+          },
+        },
+      });
+      await approveMember(server, owner, member, join(root, "owner-cache"));
+      const mClient = clientFor(server, owner, member, join(root, "m-cache"));
+      await mClient.fetchVerifiedInfo();
+      expect(mClient.swarmId).toBe(server.engine.swarmId);
+
+      // Server initHub validation
+      await expect(
+        initHub({
+          hubDir: join(root, "bad-init-1"),
+          name: "   ",
+          ownerIdentity: owner,
+        }),
+      ).rejects.toThrow();
+      await expect(
+        initHub({
+          hubDir: join(root, "bad-init-2"),
+          name: "ok",
+          ownerIdentity: owner,
+          maxHistory: 0,
+        }),
+      ).rejects.toThrow();
+
+      // listFsRootNames helper
+      expect((await server.engine.listFsRootNames()).size).toBeGreaterThan(0);
+
+      // Server raw HTTP validation: 404, 405, invalid JSON, malformed mutateFs / parseCidBatch bodies
+      const signedPost = async (path: string, bodyObj: unknown) => {
+        const bodyBytes = new TextEncoder().encode(JSON.stringify(bodyObj));
+        return fetch(`${server.url}${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: await signHubHttpRequest({
+              method: "POST",
+              pathAndQuery: path,
+              swarmId: server.engine.swarmId,
+              bodyBytes,
+              identity: member,
+            }),
+          },
+          body: bodyBytes,
+        });
+      };
+
+      expect((await signedPost("/v1/unknown", {})).status).toBe(404);
+      const delAuth = await signHubHttpRequest({
+        method: "DELETE",
+        pathAndQuery: "/v1/info",
+        swarmId: server.engine.swarmId,
+        bodyBytes: new Uint8Array(0),
+        identity: member,
+      });
+      expect(
+        (
+          await fetch(`${server.url}/v1/info`, {
+            method: "DELETE",
+            headers: { authorization: delAuth },
+          })
+        ).status,
+      ).toBe(404);
+
+      // parseCidBatch error branches
+      expect((await signedPost("/v1/blocks/has", [])).status).toBe(400);
+      expect(
+        (await signedPost("/v1/blocks/has", { cids: "not-array" })).status,
+      ).toBe(400);
+      expect((await signedPost("/v1/blocks/has", { cids: [123] })).status).toBe(
+        400,
+      );
+      expect(
+        (await signedPost("/v1/blocks/has", { cids: ["bad-cid"] })).status,
+      ).toBe(400);
+
+      // mutateFs validation branches
+      const b1 = await makeRawBlock("file-content-1");
+      expect((await signedPost("/v1/fs/mutate", [])).status).toBe(400);
+      expect(
+        (await signedPost("/v1/fs/mutate", { idempotencyKey: "", ops: [] }))
+          .status,
+      ).toBe(400);
+      expect(
+        (await signedPost("/v1/fs/mutate", { idempotencyKey: "k1", ops: [] }))
+          .status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k2",
+            ops: [{}, {}, {}],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k3",
+            ops: ["bad"],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k4",
+            ops: [{ op: "move", path: "a", expectedCid: null }],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k5",
+            ops: [{ op: "set", path: 123, expectedCid: null }],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k6",
+            ops: [{ op: "set", path: "../bad", expectedCid: null }],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k7",
+            ops: [
+              {
+                op: "set",
+                path: ".bundle.yaml",
+                expectedCid: null,
+                targetCid: b1.cid.toString(),
+              },
+            ],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k8",
+            ops: [{ op: "set", path: "a", expectedCid: "bad-cid" }],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k9",
+            ops: [{ op: "set", path: "a", expectedCid: 123 }],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k10",
+            ops: [{ op: "set", path: "a", expectedCid: null }],
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k11",
+            ops: [
+              {
+                op: "set",
+                path: "a",
+                expectedCid: null,
+                targetCid: "bad-cid",
+              },
+            ],
+          })
+        ).status,
+      ).toBe(400);
+      // Delete non-existent path -> 404
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k12",
+            ops: [{ op: "delete", path: "missing.txt", expectedCid: null }],
+          })
+        ).status,
+      ).toBe(404);
+      // Missing blocks -> 422
+      expect(
+        (
+          await signedPost("/v1/fs/mutate", {
+            idempotencyKey: "k13",
+            ops: [
+              {
+                op: "set",
+                path: "a.txt",
+                expectedCid: null,
+                targetCid: b1.cid.toString(),
+              },
+            ],
+          })
+        ).status,
+      ).toBe(422);
+
+      // Upload DAG-CBOR with nested CIDs + uploadDag limits + HubClient setPathCid / stat / ls / readFileBytes / exportTarget / removePath
+      const leafA = await makeRawBlock("leaf-a");
+      const cborNode = await encodeDagCborBlock({
+        arr: [leafA.cid],
+        obj: { ref: leafA.cid, bytes: Uint8Array.from([1, 2]) },
+      });
+      const localStore = new IpfsStore({ dataDir: join(root, "dag-store") });
+      cleanups.push(() => localStore.close());
+      await localStore.put(leafA.cid, leafA.bytes);
+      await localStore.put(cborNode.cid, cborNode.bytes);
+      const uploaded = await mClient.uploadDag(localStore, cborNode.cid);
+      expect(uploaded.totalBlocks).toBe(2);
+      expect(uploaded.uploadedBlocks).toBe(2);
+
+      // uploadDag BLOCK_TOO_LARGE
+      const hugeBlk = await makeRawBlock(randomBytes(5000));
+      await localStore.put(hugeBlk.cid, hugeBlk.bytes);
+      await expect(
+        mClient.uploadDag(localStore, hugeBlk.cid),
+      ).rejects.toMatchObject({ status: 413, code: "BLOCK_TOO_LARGE" });
+
+      // Client setPathCid via --source (Bundle), via raw file CID (plain file, unchanged & replace), stat (root, dir, file, missing), ls (recursive & missing), readFileBytes (file, dir, missing), exportTarget (bundle, plain file, plain dir, temp dir, missing), removePath (missing & expect)
+      const plainFile = join(root, "note.txt");
+      await writeFile(plainFile, "hello plain file", "utf8");
+      const rawFileBlk = await makeRawBlock("hello raw file");
+      await mClient.putBlocksCar(encodeBlocksToCar([rawFileBlk]));
+
+      const setBundle = await mClient.setPathCid("notes/bundle", {
+        source: plainFile,
+      });
+      expect(setBundle.changed).toBe(true);
+      const set1 = await mClient.setPathCid("notes/a.txt", {
+        cid: rawFileBlk.cid.toString(),
+      });
+      expect(set1.changed).toBe(true);
+      const setUnchanged = await mClient.setPathCid(
+        "notes/a.txt",
+        { cid: set1.cid },
+        { replace: true },
+      );
+      expect(setUnchanged.changed).toBe(false);
+      const set2 = await mClient.setPathCid(
+        "notes/b.txt",
+        { cid: set1.cid },
+        { expect: null },
+      );
+      expect(set2.changed).toBe(true);
+
+      const statRoot = await mClient.stat("");
+      expect(statRoot.kind).toBe("directory");
+      const statDir = await mClient.stat("notes");
+      expect(statDir.kind).toBe("directory");
+      expect(statDir.entryCount).toBe(3);
+      const statFile = await mClient.stat("notes/a.txt");
+      expect(statFile.kind).toBe("file");
+      await expect(mClient.stat("notes/nope")).rejects.toMatchObject({
+        status: 404,
+      });
+
+      const lsRec = await mClient.ls("", { recursive: true, all: true });
+      expect(lsRec.entries.some((e) => e.path === "notes/a.txt")).toBe(true);
+      await expect(mClient.ls("missing-dir")).rejects.toMatchObject({
+        status: 404,
+      });
+
+      expect(
+        new TextDecoder().decode(await mClient.readFileBytes("notes/a.txt")),
+      ).toBe("hello raw file");
+      await expect(mClient.readFileBytes("notes")).rejects.toMatchObject({
+        status: 400,
+      });
+      await expect(
+        mClient.readFileBytes("notes/missing"),
+      ).rejects.toMatchObject({ status: 404 });
+
+      // Export plain file to auto temp dir and plain dir (non-bundle) to explicit outputDir
+      const exportedFile = await mClient.exportTarget({ path: "notes/a.txt" });
+      cleanups.push(() =>
+        rm(exportedFile.directory, { recursive: true, force: true }),
+      );
+      expect(
+        await readFile(join(exportedFile.directory, "a.txt"), "utf8"),
+      ).toBe("hello raw file");
+
+      const dirOut = join(root, "export-notes-dir");
+      const exportedDir = await mClient.exportTarget({ path: "notes" }, dirOut);
+      expect(await readFile(join(exportedDir.directory, "b.txt"), "utf8")).toBe(
+        "hello raw file",
+      );
+
+      // Export by CID and missing path
+      const byCidOut = join(root, "export-by-cid");
+      const exportedByCid = await mClient.exportTarget(
+        { cid: set1.cid },
+        byCidOut,
+      );
+      expect(exportedByCid.cid).toBe(set1.cid);
+      await expect(
+        mClient.exportTarget({ path: "notes/does-not-exist" }),
+      ).rejects.toMatchObject({ status: 404 });
+
+      // Destination crossing a file is rejected
+      await expect(
+        mClient.exportTarget({ path: "notes/a.txt" }, join(plainFile, "sub")),
+      ).rejects.toThrow(/symlink or file/i);
+
+      // removePath missing & with expect
+      await expect(mClient.removePath("notes/nope")).rejects.toMatchObject({
+        status: 404,
+      });
+      const removedB = await mClient.removePath("notes/b.txt", {
+        expect: set2.cid,
+      });
+      expect(removedB.removedCid).toBe(set2.cid);
+
+      // createHubBlockClient missing block & already-cached prefetch
+      const bc = mClient.createBlockClient();
+      const missingBlk = await makeRawBlock("not-on-hub");
+      await expect(
+        bc.block.get(missingBlk.cid.toString()),
+      ).rejects.toMatchObject({ status: 404 });
+      const pre1 = await bc.prefetchBlocks([set1.cid]);
+      expect(pre1.fetched + pre1.cached).toBe(1);
+      const pre2 = await bc.prefetchBlocks([set1.cid]);
+      expect(pre2).toEqual({ fetched: 0, cached: 1, missing: [] });
+
+      // Client fetch failure, non-JSON error, retry-after, owner mismatch, swarmId mismatch, epoch rollback
+      const unreachableClient = new HubClient({
+        url: server.url,
+        owner: owner.publicKey,
+        identity: member,
+        cacheDir: join(root, "err-cache"),
+        fetchImpl: () => Promise.reject(new Error("boom-net")),
+      });
+      await expect(unreachableClient.getInfo()).rejects.toMatchObject({
+        status: 503,
+        code: "HUB_UNAVAILABLE",
+      });
+
+      const rateLimitedClient = new HubClient({
+        url: server.url,
+        owner: owner.publicKey,
+        identity: member,
+        cacheDir: join(root, "err-cache-2"),
+        fetchImpl: () =>
+          Promise.resolve(
+            new Response("plain rate limit", {
+              status: 429,
+              headers: { "retry-after": "15" },
+            }),
+          ),
+      });
+      await expect(rateLimitedClient.getInfo()).rejects.toMatchObject({
+        status: 429,
+        retryAfterSeconds: 15,
+      });
+
+      const wrongOwnerClient = clientFor(
+        server,
+        otherOwner,
+        member,
+        join(root, "wrong-owner-cache"),
+        { swarmId: server.engine.swarmId },
+      );
+      await expect(wrongOwnerClient.fetchVerifiedInfo()).rejects.toMatchObject({
+        status: 403,
+        code: "UNAUTHORIZED",
+      });
+
+      const wrongSwarmClient = clientFor(
+        server,
+        owner,
+        member,
+        join(root, "wrong-swarm-cache"),
+        {
+          swarmId: "0000000000000000",
+          fetchImpl: () =>
+            Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  owner: owner.publicKey,
+                  swarmId: "1111111111111111",
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              ),
+            ),
+        },
+      );
+      await expect(wrongSwarmClient.getInfo()).rejects.toMatchObject({
+        status: 403,
+        code: "UNAUTHORIZED",
+      });
+
+      const rollbackClient = clientFor(
+        server,
+        owner,
+        member,
+        join(root, "rollback-cache"),
+        { knownAuthorityEpoch: 99 },
+      );
+      await expect(rollbackClient.fetchVerifiedInfo()).rejects.toMatchObject({
+        status: 409,
+        code: "INVALID_AUTHORITY_EPOCH",
+      });
+
+      // Server engine validation branches: updateAuthority, createJoinRequest, reviewJoinRequest, mutateMember, updateProfile, expired request pruning
+      await expect(
+        server.engine.updateAuthority(owner.publicKey, []),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.createJoinRequest(otherOwner.publicKey, "127.0.0.1", []),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.createJoinRequest(otherOwner.publicKey, "127.0.0.1", {
+          name: "   ",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.createJoinRequest(otherOwner.publicKey, "127.0.0.1", {
+          name: "Valid",
+          note: 123,
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.createJoinRequest(member.publicKey, "127.0.0.1", {
+          name: "AlreadyMember",
+        }),
+      ).rejects.toMatchObject({ status: 409, code: "ALREADY_MEMBER" });
+      await expect(
+        server.engine.reviewJoinRequest(owner.publicKey, []),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.reviewJoinRequest(owner.publicKey, {
+          requestId: "",
+          decision: "bad",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.reviewJoinRequest(owner.publicKey, {
+          requestId: "missing-id",
+          decision: "approve",
+        }),
+      ).rejects.toMatchObject({ status: 404, code: "REQUEST_NOT_FOUND" });
+      await expect(
+        server.engine.mutateMember(owner.publicKey, []),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.mutateMember(owner.publicKey, {
+          op: "bad",
+          publicKey: "",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.mutateMember(owner.publicKey, {
+          op: "remove",
+          publicKey: owner.publicKey,
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        server.engine.updateProfile(member.publicKey, []),
+      ).rejects.toMatchObject({ status: 400 });
+
+      // Client fetchVerifiedInfo malformed HubHead / mismatched HubSnapshot / unauthorized hubKey / bad headSignature / non-object limits
+      const badHeadBlk = await encodeDagCborBlock({ v: 2, current: "bad" });
+      const badHeadClient = clientFor(
+        server,
+        owner,
+        member,
+        join(root, "bad-head-cache"),
+        {
+          fetchImpl: async (input, init) => {
+            const u =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            const p = new URL(u).pathname;
+            if (p === "/v1/info") {
+              const res = await fetch(input, init);
+              const info = (await res.json()) as Record<string, unknown>;
+              info.headCid = badHeadBlk.cid.toString();
+              return new Response(JSON.stringify(info), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (p === "/v1/blocks/get") {
+              return new Response(
+                Buffer.from(encodeBlocksToCar([badHeadBlk])),
+                {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/vnd.ipld.car; version=1",
+                  },
+                },
+              );
+            }
+            return fetch(input, init);
+          },
+        },
+      );
+      await expect(badHeadClient.fetchVerifiedInfo()).rejects.toMatchObject({
+        status: 400,
+      });
+
+      const badSnapBlk = await encodeDagCborBlock({ v: 1, seq: 999 });
+      const headBadSnap = await encodeDagCborBlock({
+        v: 1,
+        current: badSnapBlk.cid,
+        history: [],
+      });
+      const badSnapClient = clientFor(
+        server,
+        owner,
+        member,
+        join(root, "bad-snap-cache"),
+        {
+          fetchImpl: async (input, init) => {
+            const u =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            const p = new URL(u).pathname;
+            if (p === "/v1/info") {
+              const res = await fetch(input, init);
+              const info = (await res.json()) as Record<string, unknown>;
+              info.headCid = headBadSnap.cid.toString();
+              return new Response(JSON.stringify(info), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (p === "/v1/blocks/get") {
+              return new Response(
+                Buffer.from(encodeBlocksToCar([headBadSnap, badSnapBlk])),
+                {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/vnd.ipld.car; version=1",
+                  },
+                },
+              );
+            }
+            return fetch(input, init);
+          },
+        },
+      );
+      await expect(badSnapClient.fetchVerifiedInfo()).rejects.toMatchObject({
+        status: 400,
+      });
+
+      const unauthHubClient = clientFor(
+        server,
+        owner,
+        member,
+        join(root, "unauth-hub-cache"),
+        {
+          fetchImpl: async (input, init) => {
+            const res = await fetch(input, init);
+            const u =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            if (new URL(u).pathname === "/v1/info" && res.ok) {
+              const info = (await res.json()) as Record<string, unknown>;
+              info.hubPublicKey = otherOwner.publicKey;
+              return new Response(JSON.stringify(info), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return res;
+          },
+        },
+      );
+      await expect(unauthHubClient.fetchVerifiedInfo()).rejects.toMatchObject({
+        status: 403,
+        code: "FORBIDDEN",
+      });
+
+      const badSigClient = clientFor(
+        server,
+        owner,
+        member,
+        join(root, "bad-sig-cache"),
+        {
+          fetchImpl: async (input, init) => {
+            const res = await fetch(input, init);
+            const u =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            if (new URL(u).pathname === "/v1/info" && res.ok) {
+              const info = (await res.json()) as Record<string, unknown>;
+              info.headSignature = "AAAA".repeat(22);
+              return new Response(JSON.stringify(info), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return res;
+          },
+        },
+      );
+      await expect(badSigClient.fetchVerifiedInfo()).rejects.toMatchObject({
+        status: 401,
+        code: "UNAUTHORIZED",
+      });
+
+      // Client AbortSignal & publishSource with expect: null and expect: cid
+      const ac = new AbortController();
+      const pubExpectNull = await mClient.publishSource("pub/v1", plainFile, {
+        expect: null,
+        signal: ac.signal,
+      });
+      const pubExpectCid = await mClient.publishSource("pub/v1", plainFile, {
+        expect: pubExpectNull.cid,
+        signal: ac.signal,
+      });
+      expect(pubExpectCid.cid).toBe(pubExpectNull.cid);
+      await mClient.ls("pub", { signal: ac.signal });
+      await mClient.stat("pub/v1", { signal: ac.signal });
+      await mClient.setPathCid(
+        "pub/v2",
+        { cid: set1.cid },
+        { expect: null, signal: ac.signal },
+      );
+      await mClient.setPathCid(
+        "pub/v2",
+        { cid: set1.cid },
+        { expect: set1.cid, signal: ac.signal },
+      );
+      await mClient.readFileBytes("pub/v2", { signal: ac.signal });
+      await mClient.removePath("pub/v2", { signal: ac.signal });
+
+      // uploadDag single block exceeding maxBatchBytes (PAYLOAD_TOO_LARGE)
+      const tightClient = clientFor(
+        server,
+        owner,
+        member,
+        join(root, "tight-cache"),
+      );
+      tightClient.limits = {
+        maxBlockBytes: 4096,
+        maxBatchBytes: 200,
+        maxBatchCids: 4,
+        maxMutationOps: 2,
+      };
+      const mediumBlk = await makeRawBlock(randomBytes(300));
+      await localStore.put(mediumBlk.cid, mediumBlk.bytes);
+      await expect(
+        tightClient.uploadDag(localStore, mediumBlk.cid),
+      ).rejects.toMatchObject({ status: 413, code: "PAYLOAD_TOO_LARGE" });
+
+      // Multi-chunk UnixFS file (>256 KiB) readFileBytes with signal + multi-batch uploadDag + exportTarget root with signal + publishSource overwrite without expect
+      const bigStore = new IpfsStore({ dataDir: join(root, "big-file-store") });
+      cleanups.push(() => bigStore.close());
+      const bigFileBytes = randomBytes(300 * 1024);
+      const bigFileCid = await importUnixfsFile(bigStore, bigFileBytes);
+      const bigUploadClient = clientFor(
+        server,
+        owner,
+        member,
+        join(root, "big-upload-cache"),
+      );
+      expect(bigUploadClient.swarmId).toBeUndefined();
+      // Use a fresh hub with larger maxBlockBytes to test multi-chunk UnixFS + multi-batch uploadDag
+      const bigHub = await startTestHub({
+        owner,
+        server: {
+          limits: {
+            maxBlockBytes: 512 * 1024,
+            maxBatchBytes: 2 * 1024 * 1024,
+            maxBatchCids: 2,
+          },
+        },
+      });
+      await approveMember(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "owner-cache"),
+      );
+      const bigClient = clientFor(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "m-cache"),
+      );
+      await bigClient.fetchVerifiedInfo();
+      const multiBatch = await bigClient.uploadDag(bigStore, bigFileCid, {
+        signal: ac.signal,
+      });
+      expect(multiBatch.batches).toBeGreaterThanOrEqual(2);
+      await bigClient.setPathCid("files/z.bin", { cid: bigFileCid.toString() });
+      await bigClient.setPathCid("files/a.bin", { cid: bigFileCid.toString() });
+      const lsSorted = await bigClient.ls("files");
+      expect(lsSorted.entries.map((e) => e.name)).toEqual(["a.bin", "z.bin"]);
+      const readBig = await bigClient.readFileBytes("files/a.bin", {
+        signal: ac.signal,
+      });
+      expect(readBig.byteLength).toBe(bigFileBytes.byteLength);
+      const rootExportOut = join(bigHub.root, "root-export");
+      const rootExported = await bigClient.exportTarget(
+        { path: "" },
+        rootExportOut,
+        { signal: ac.signal },
+      );
+      expect(rootExported.directory).toBe(rootExportOut);
+
+      // publishSource overwrite without explicit expect (auto-reads current CID)
+      await bigClient.publishSource("docs/over", plainFile);
+      const overwriteRes = await bigClient.publishSource(
+        "docs/over",
+        plainFile,
+      );
+      expect(overwriteRes.expectedCid).toBeTruthy();
+
+      // fetchVerifiedInfo with non-object limits ("bad")
+      const nonObjLimitsClient = clientFor(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "nonobj-limits"),
+        {
+          fetchImpl: async (input, init) => {
+            const res = await fetch(input, init);
+            const u =
+              typeof input === "string"
+                ? input
+                : input instanceof URL
+                  ? input.toString()
+                  : input.url;
+            if (new URL(u).pathname === "/v1/info" && res.ok) {
+              const info = (await res.json()) as Record<string, unknown>;
+              info.limits = "bad";
+              return new Response(JSON.stringify(info), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return res;
+          },
+        },
+      );
+      await expect(
+        nonObjLimitsClient.fetchVerifiedInfo(),
+      ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+    });
+
+    it("covers hub-cli.ts human outputs, hub serve, hub ui, error wrapping, and argument validation", async () => {
+      const cliRoot = await createTempRoot("hub-cli-cov");
+      cleanups.push(() => rm(cliRoot, { recursive: true, force: true }));
+      const ownerHome = join(cliRoot, "owner-home");
+      const ownerState = join(cliRoot, "owner-state");
+      const bobHome = join(cliRoot, "bob-home");
+      const bobState = join(cliRoot, "bob-state");
+      const hubDir = join(cliRoot, "hub-data");
+      const ownerEnv: NodeJS.ProcessEnv = {
+        HOME: ownerHome,
+        USERPROFILE: ownerHome,
+      };
+      const bobEnv: NodeJS.ProcessEnv = {
+        HOME: bobHome,
+        USERPROFILE: bobHome,
+      };
+
+      const makeIo = (onOut?: (text: string) => void) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (t) => {
+            out.push(t);
+            onOut?.(t);
+          },
+          err: (t) => err.push(t),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        return { io, out, err };
+      };
+
+      const invoke = async (
+        args: string[],
+        stateDir: string,
+        env: NodeJS.ProcessEnv,
+      ) => {
+        const { io, out, err } = makeIo();
+        const code = await runCli(["--state-dir", stateDir, ...args], io, env);
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      // hub init validation + human output with --max-history
+      const badHist = await invoke(
+        ["hub", "init", "--dir", hubDir, "--max-history", "0"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(badHist.code).toBe(2);
+
+      const initHuman = await invoke(
+        [
+          "hub",
+          "init",
+          "--name",
+          "Human Hub",
+          "--dir",
+          hubDir,
+          "--max-history",
+          "12",
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(initHuman.code, initHuman.err).toBe(0);
+      expect(initHuman.out).toContain('Initialized Hub Swarm "Human Hub"');
+
+      // hub init with default --dir and default --name
+      const defaultInitState = join(cliRoot, "default-init-state");
+      const defaultInit = await invoke(
+        ["hub", "init"],
+        defaultInitState,
+        ownerEnv,
+      );
+      expect(defaultInit.code, defaultInit.err).toBe(0);
+
+      // hub serve invalid --listen errors
+      for (const badListen of [
+        "[::1]",
+        "nocolon",
+        "127.0.0.1:abc",
+        "127.0.0.1:99999",
+      ]) {
+        const badRes = await invoke(
+          ["hub", "serve", "--dir", hubDir, "--listen", badListen],
+          ownerState,
+          ownerEnv,
+        );
+        expect(badRes.code).toBe(2);
+      }
+
+      // hub serve real start & graceful SIGINT stop (human + IPv6 bracket parsing)
+      {
+        const { io, out } = makeIo((t) => {
+          if (t.includes("Hub listening on")) {
+            setImmediate(() => {
+              process.emit("SIGINT");
+            });
+          }
+        });
+        const serveCode = await runCli(
+          [
+            "--state-dir",
+            ownerState,
+            "hub",
+            "serve",
+            "--dir",
+            hubDir,
+            "--listen",
+            "127.0.0.1:0",
+            "--join-code",
+            "secret-code",
+          ],
+          io,
+          ownerEnv,
+        );
+        expect(serveCode).toBe(0);
+        expect(out.join("\n")).toContain("Hub listening on");
+      }
+
+      // Start persistent Hub for remaining CLI checks
+      const hub = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        joinCode: "join-2026",
+      });
+      cleanups.push(() => hub.close());
+
+      // hub ui validation errors
+      expect(
+        (await invoke(["hub", "ui", "--port", "abc"], ownerState, ownerEnv))
+          .code,
+      ).toBe(2);
+      expect(
+        (await invoke(["hub", "ui", "--port", "99999"], ownerState, ownerEnv))
+          .code,
+      ).toBe(2);
+      expect(
+        (
+          await invoke(
+            ["hub", "ui", hub.url, "--hub-url", "http://127.0.0.1:1234"],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(2);
+      expect(
+        (
+          await invoke(
+            ["--swarm", "a", "hub", "ui", "--swarm", "b"],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(2);
+      expect(
+        (await invoke(["hub", "ui", "--hub-dir", hubDir], ownerState, ownerEnv))
+          .code,
+      ).toBe(2);
+      expect(
+        (
+          await invoke(
+            ["hub", "ui", "--swarm", "nonexistent"],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).not.toBe(0);
+      expect((await invoke(["hub", "ui"], ownerState, ownerEnv)).code).toBe(2);
+
+      // hub ui real launch + graceful SIGINT stop (explicit URL + --hub-dir + --read-only)
+      {
+        const { io, out } = makeIo((t) => {
+          if (t.includes("IPAB Hub Owner UI listening on")) {
+            setImmediate(() => {
+              process.emit("SIGINT");
+            });
+          }
+        });
+        const uiCode = await runCli(
+          [
+            "--state-dir",
+            ownerState,
+            "hub",
+            "ui",
+            hub.url,
+            "--owner",
+            hub.engine.owner,
+            "--hub-dir",
+            hubDir,
+            "--port",
+            "0",
+            "--read-only",
+          ],
+          io,
+          ownerEnv,
+        );
+        expect(uiCode).toBe(0);
+        expect(out.join("\n")).toContain("IPAB Hub Owner UI listening on");
+      }
+
+      // resolveAdminTarget error branches
+      expect(
+        (await invoke(["hub", "request", "list"], ownerState, ownerEnv)).code,
+      ).toBe(2);
+      expect(
+        (
+          await invoke(
+            ["--swarm", "missing", "hub", "request", "list"],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(1);
+      expect(
+        (
+          await invoke(
+            ["hub", "request", "list", "--url", hub.url],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(2);
+
+      // Direct --url + --owner admin list (empty human output)
+      const emptyReqs = await invoke(
+        [
+          "hub",
+          "request",
+          "list",
+          "--url",
+          hub.url,
+          "--owner",
+          hub.engine.owner,
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(emptyReqs.code, emptyReqs.err).toBe(0);
+      expect(emptyReqs.out).toContain("No pending join requests.");
+
+      // swarm connect (human output, derived default alias, invalid --swarm-id)
+      expect(
+        (
+          await invoke(
+            [
+              "swarm",
+              "connect",
+              hub.url,
+              "--owner",
+              hub.engine.owner,
+              "--swarm-id",
+              "not-hex",
+            ],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(2);
+
+      const connHuman = await invoke(
+        ["swarm", "connect", hub.url, "--owner", hub.engine.owner],
+        ownerState,
+        ownerEnv,
+      );
+      expect(connHuman.code, connHuman.err).toBe(0);
+      expect(connHuman.out).toContain('Connected to Hub Swarm "Human Hub"');
+
+      // Alias conflict on swarm connect with different owner
+      const otherOwner = await newIdentity();
+      expect(
+        (
+          await invoke(
+            ["swarm", "connect", hub.url, "--owner", otherOwner.publicKey],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(1);
+
+      // Set default swarm (human) and launch hub ui via default swarm & --swarm
+      const useHuman = await invoke(
+        ["swarm", "use", "127-0-0-1"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(useHuman.code, useHuman.err).toBe(0);
+      expect(useHuman.out).toContain("Saved current Hub swarm:");
+
+      {
+        const { io, out } = makeIo((t) => {
+          if (t.includes('"url"')) {
+            setImmediate(() => {
+              process.emit("SIGINT");
+            });
+          }
+        });
+        const uiDefaultCode = await runCli(
+          ["--state-dir", ownerState, "--json", "hub", "ui", "--port", "0"],
+          io,
+          ownerEnv,
+        );
+        expect(uiDefaultCode).toBe(0);
+        expect(JSON.parse(out.join("\n"))).toMatchObject({
+          writable: true,
+          mode: "remote-proxy",
+        });
+      }
+
+      {
+        const { io } = makeIo((t) => {
+          if (t.includes("IPAB Hub Owner UI listening on")) {
+            setImmediate(() => {
+              process.emit("SIGINT");
+            });
+          }
+        });
+        const uiSwarmCode = await runCli(
+          [
+            "--state-dir",
+            ownerState,
+            "hub",
+            "ui",
+            "--swarm",
+            "127-0-0-1",
+            "--port",
+            "0",
+          ],
+          io,
+          ownerEnv,
+        );
+        expect(uiSwarmCode).toBe(0);
+      }
+
+      // Bob joins with --code, --note, derived default alias, human output
+      expect(
+        (
+          await invoke(
+            [
+              "swarm",
+              "join",
+              hub.url,
+              "--owner",
+              hub.engine.owner,
+              "--swarm-id",
+              "INVALID",
+            ],
+            bobState,
+            bobEnv,
+          )
+        ).code,
+      ).toBe(2);
+
+      const joinHuman = await invoke(
+        [
+          "swarm",
+          "join",
+          hub.url,
+          "--owner",
+          hub.engine.owner,
+          "--name",
+          "Bob",
+          "--note",
+          "Laptop",
+          "--code",
+          "join-2026",
+        ],
+        bobState,
+        bobEnv,
+      );
+      expect(joinHuman.code, joinHuman.err).toBe(0);
+      expect(joinHuman.out).toContain("Submitted join request");
+
+      // Alias conflict on swarm join with different owner
+      expect(
+        (
+          await invoke(
+            ["swarm", "join", hub.url, "--owner", otherOwner.publicKey],
+            bobState,
+            bobEnv,
+          )
+        ).code,
+      ).toBe(1);
+
+      // Owner lists requests (human), rejects Bob (human), Bob re-joins, Owner approves with invalid perm -> syntax, then valid --permissions read,write
+      const reqHuman = await invoke(
+        ["hub", "request", "list"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(reqHuman.code, reqHuman.err).toBe(0);
+      const firstReqId = reqHuman.out.split("\t")[0]!.trim();
+
+      const rejectHuman = await invoke(
+        ["hub", "request", "review", firstReqId, "--reject"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(rejectHuman.code, rejectHuman.err).toBe(0);
+      expect(rejectHuman.out).toContain(`Rejected request ${firstReqId}`);
+
+      await invoke(
+        [
+          "swarm",
+          "join",
+          hub.url,
+          "--owner",
+          hub.engine.owner,
+          "--name",
+          "Bob",
+          "--code",
+          "join-2026",
+        ],
+        bobState,
+        bobEnv,
+      );
+      const reqHuman2 = await invoke(
+        ["hub", "request", "list"],
+        ownerState,
+        ownerEnv,
+      );
+      const secondReqId = reqHuman2.out.split("\t")[0]!.trim();
+
+      expect(
+        (
+          await invoke(
+            [
+              "hub",
+              "request",
+              "review",
+              secondReqId,
+              "--approve",
+              "--permissions",
+              "bogus",
+            ],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(2);
+
+      const approveHuman = await invoke(
+        [
+          "hub",
+          "request",
+          "review",
+          secondReqId,
+          "--approve",
+          "--permissions",
+          "read,write",
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(approveHuman.code, approveHuman.err).toBe(0);
+      expect(approveHuman.out).toContain(`Approved request ${secondReqId}`);
+
+      // hub member list / add / remove & hub authority update (human output)
+      const memListHuman = await invoke(
+        ["hub", "member", "list"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(memListHuman.code, memListHuman.err).toBe(0);
+
+      const extraId = await newIdentity();
+      const memAddHuman = await invoke(
+        ["hub", "member", "add", extraId.publicKey, "--permissions", "read"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(memAddHuman.code, memAddHuman.err).toBe(0);
+      expect(memAddHuman.out).toContain("Added/updated member");
+
+      const memRmHuman = await invoke(
+        ["hub", "member", "remove", extraId.publicKey],
+        ownerState,
+        ownerEnv,
+      );
+      expect(memRmHuman.code, memRmHuman.err).toBe(0);
+      expect(memRmHuman.out).toContain("Removed member");
+
+      const initHubPubKey = /Hub Public Key:\s+(\S+)/.exec(initHuman.out)![1]!;
+      const authHuman = await invoke(
+        [
+          "hub",
+          "authority",
+          "update",
+          "--hub-key",
+          initHubPubKey,
+          "--hub-key",
+          extraId.publicKey,
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(authHuman.code, authHuman.err).toBe(0);
+      expect(authHuman.out).toContain("Updated HubAuthority to epoch");
+
+      // Human outputs for swarm operations: status, members, profile (missing --name & valid with --description), fs ls/stat/set/rm, publish (CID & path), get (CID & path), PATH_CONFLICT wrapHubError
+      expect(
+        (await invoke(["swarm", "status"], ownerState, ownerEnv)).out,
+      ).toContain("Mode: hub");
+      expect(
+        (await invoke(["swarm", "members"], ownerState, ownerEnv)).code,
+      ).toBe(0);
+      expect(
+        (await invoke(["swarm", "profile"], ownerState, ownerEnv)).code,
+      ).toBe(2);
+      const profHuman = await invoke(
+        [
+          "--swarm",
+          "127-0-0-1",
+          "swarm",
+          "profile",
+          "--name",
+          "Owner Name",
+          "--description",
+          "Lead",
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(profHuman.code, profHuman.err).toBe(0);
+      expect(profHuman.out).toContain('Updated Hub profile "Owner Name"');
+
+      expect((await invoke(["fs", "ls"], ownerState, ownerEnv)).out).toContain(
+        "No entries.",
+      );
+
+      const cliFile = join(cliRoot, "doc.txt");
+      await writeFile(cliFile, "CLI Hub Doc", "utf8");
+      const setHuman = await invoke(
+        ["fs", "set", "docs/doc.txt", "--source", cliFile],
+        ownerState,
+        ownerEnv,
+      );
+      expect(setHuman.code, setHuman.err).toBe(0);
+      expect(setHuman.out).toContain("Set docs/doc.txt ->");
+
+      const cidMatch = /->\s+(\S+)/.exec(setHuman.out);
+      const docCid = cidMatch![1]!;
+
+      // Unchanged fs set (human) + PATH_CONFLICT (exit code 3 via wrapHubError)
+      const setUnchangedHuman = await invoke(
+        ["fs", "set", "docs/doc.txt", docCid, "--replace"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(setUnchangedHuman.code, setUnchangedHuman.err).toBe(0);
+      expect(setUnchangedHuman.out).toContain("Unchanged docs/doc.txt ->");
+
+      const conflictRes = await invoke(
+        ["fs", "set", "docs/doc.txt", docCid],
+        ownerState,
+        ownerEnv,
+      );
+      expect(conflictRes.code).toBe(3);
+      expect(conflictRes.err).toContain("PATH_CONFLICT");
+
+      expect(
+        (await invoke(["fs", "ls", "--recursive"], ownerState, ownerEnv)).out,
+      ).toContain("docs/doc.txt");
+      expect(
+        (await invoke(["fs", "stat", "docs"], ownerState, ownerEnv)).out,
+      ).toContain("Bundle: no");
+      expect(
+        (await invoke(["fs", "stat", "docs/doc.txt"], ownerState, ownerEnv))
+          .out,
+      ).toContain("Bundle: yes");
+
+      const pubByCid = await invoke(
+        ["publish", "docs/copy.txt", docCid],
+        ownerState,
+        ownerEnv,
+      );
+      expect(pubByCid.code, pubByCid.err).toBe(0);
+      expect(pubByCid.out.trim()).toBe(docCid);
+
+      const getByCidOut = join(cliRoot, "get-by-cid");
+      const getByCid = await invoke(
+        ["get", docCid, "-o", getByCidOut],
+        ownerState,
+        ownerEnv,
+      );
+      expect(getByCid.code, getByCid.err).toBe(0);
+
+      const getByPathOut = join(cliRoot, "get-by-path");
+      const getByPath = await invoke(
+        ["get", "docs/doc.txt", "-o", getByPathOut],
+        ownerState,
+        ownerEnv,
+      );
+      expect(getByPath.code, getByPath.err).toBe(0);
+
+      const rmHuman = await invoke(
+        ["fs", "rm", "docs/copy.txt", "--expect", docCid],
+        ownerState,
+        ownerEnv,
+      );
+      expect(rmHuman.code, rmHuman.err).toBe(0);
+      expect(rmHuman.out).toContain("Removed docs/copy.txt");
+
+      const connPinned = await invoke(
+        [
+          "swarm",
+          "connect",
+          hub.url,
+          "--owner",
+          hub.engine.owner,
+          "--swarm-id",
+          hub.engine.swarmId,
+          "--alias",
+          "pinned-alias",
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(connPinned.code, connPinned.err).toBe(0);
+
+      // Additional hub-cli branches: root stat, publish with ipab:// name + --expect, get without -o, hub request review 404 wrapHubError, hub authority update without entry (--url + --owner) & empty keys, swarm join with valid --swarm-id
+      expect(
+        (await invoke(["fs", "stat", "/"], ownerState, ownerEnv)).out,
+      ).toContain("Path: /");
+      const pinnedEntry = (await getHubSwarm(ownerState, "pinned-alias"))!;
+      const pubNamedCode = await runHubSwarmOperation(
+        {
+          flags: { json: false },
+          path: "publish",
+          positional: ["ipab://pinned-alias/docs/named", docCid],
+          options: {},
+        },
+        pinnedEntry,
+        ownerState,
+        makeIo().io,
+        ownerEnv,
+      );
+      expect(pubNamedCode).toBe(0);
+
+      const pubExpect = await invoke(
+        ["publish", "docs/named", docCid, "--expect", docCid],
+        ownerState,
+        ownerEnv,
+      );
+      expect(pubExpect.code, pubExpect.err).toBe(0);
+
+      const getAutoTemp = await invoke(
+        ["get", "ipab://pinned-alias/docs/named"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(getAutoTemp.code, getAutoTemp.err).toBe(0);
+      cleanups.push(() =>
+        rm(getAutoTemp.out.trim(), { recursive: true, force: true }),
+      );
+
+      // Non-409 HubError wrapped as exit code 1
+      const reqNotFound = await invoke(
+        ["hub", "request", "review", "nonexistent-req-id", "--reject"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(reqNotFound.code).toBe(1);
+      expect(reqNotFound.err).toContain("REQUEST_NOT_FOUND");
+
+      // hub authority update with --url + --owner (no target.entry) and empty keys via runHubCommand
+      const authNoEntry = await invoke(
+        [
+          "hub",
+          "authority",
+          "update",
+          "--url",
+          hub.url,
+          "--owner",
+          hub.engine.owner,
+          initHubPubKey,
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(authNoEntry.code, authNoEntry.err).toBe(0);
+
+      await expect(
+        runHubCommand(
+          {
+            flags: { json: false },
+            path: "hub authority update",
+            positional: [],
+            options: { url: hub.url, owner: hub.engine.owner },
+            hubKeys: [],
+          },
+          ownerState,
+          makeIo().io,
+          ownerEnv,
+        ),
+      ).rejects.toThrow(/requires at least one Hub public key/);
+
+      // swarm join with valid --swarm-id
+      const carolHome = join(cliRoot, "carol-home");
+      const carolState = join(cliRoot, "carol-state");
+      const carolEnv: NodeJS.ProcessEnv = {
+        HOME: carolHome,
+        USERPROFILE: carolHome,
+      };
+      const carolJoin = await invoke(
+        [
+          "swarm",
+          "join",
+          hub.url,
+          "--owner",
+          hub.engine.owner,
+          "--swarm-id",
+          hub.engine.swarmId,
+          "--code",
+          "join-2026",
+          "--alias",
+          "carol-hub",
+        ],
+        carolState,
+        carolEnv,
+      );
+      expect(carolJoin.code, carolJoin.err).toBe(0);
+
+      // hub ui with explicit URL without --owner (falls back to hubDirMeta.owner, then identity.publicKey)
+      for (const extraArgs of [["--hub-dir", hubDir], []]) {
+        const { io } = makeIo((t) => {
+          if (t.includes("IPAB Hub Owner UI listening on")) {
+            setImmediate(() => {
+              process.emit("SIGINT");
+            });
+          }
+        });
+        const code = await runCli(
+          [
+            "--state-dir",
+            ownerState,
+            "hub",
+            "ui",
+            hub.url,
+            ...extraArgs,
+            "--port",
+            "0",
+          ],
+          io,
+          ownerEnv,
+        );
+        expect(code).toBe(0);
+      }
+
+      // Unknown runHubCommand & unsupported runHubSwarmOperation
+      const ownerEntry = (await getHubSwarm(ownerState, "127-0-0-1"))!;
+      await expect(
+        runHubCommand(
+          {
+            flags: { json: false },
+            path: "hub bogus",
+            positional: [],
+            options: {},
+          },
+          ownerState,
+          makeIo().io,
+          ownerEnv,
+        ),
+      ).rejects.toThrow(/Unknown Hub command/);
+
+      await expect(
+        runHubSwarmOperation(
+          {
+            flags: { json: false },
+            path: "swarm unsupported",
+            positional: [],
+            options: {},
+          },
+          ownerEntry,
+          ownerState,
+          makeIo().io,
+          ownerEnv,
+        ),
+      ).rejects.toThrow(/not supported on Hub Swarms/);
+
+      const rmSwarmHuman = await invoke(
+        ["swarm", "remove", "127-0-0-1"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(rmSwarmHuman.code, rmSwarmHuman.err).toBe(0);
+      expect(rmSwarmHuman.out).toContain("Removed Hub Swarm registration");
+
+      // hub ui against unreachable loopback port (startup snapshot fails gracefully, emits without swarmId)
+      {
+        const { io, out } = makeIo((t) => {
+          if (t.includes("IPAB Hub Owner UI listening on")) {
+            setImmediate(() => {
+              process.emit("SIGINT");
+            });
+          }
+        });
+        const unreachUiCode = await runCli(
+          [
+            "--state-dir",
+            ownerState,
+            "hub",
+            "ui",
+            "--hub-url",
+            "http://127.0.0.1:1",
+            "--owner",
+            hub.engine.owner,
+            "--port",
+            "0",
+          ],
+          io,
+          ownerEnv,
+        );
+        expect(unreachUiCode).toBe(0);
+        expect(out.join("\n")).toContain("IPAB Hub Owner UI listening on");
+      }
+
+      // hub serve IPv6 bracket listen syntax ([::1]:0)
+      {
+        const { io } = makeIo((t) => {
+          if (t.includes("Hub listening on")) {
+            setImmediate(() => {
+              process.emit("SIGINT");
+            });
+          }
+        });
+        await runCli(
+          [
+            "--state-dir",
+            ownerState,
+            "hub",
+            "serve",
+            "--dir",
+            hubDir,
+            "--listen",
+            "[::1]:0",
+          ],
+          io,
+          ownerEnv,
+        );
+      }
     });
   },
 );

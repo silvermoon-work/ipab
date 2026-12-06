@@ -1,0 +1,4 @@
+{
+  "extends": "../../src/hub-ui-app/tsconfig.json",
+  "include": ["./**/*.ts", "./**/*.tsx"]
+}

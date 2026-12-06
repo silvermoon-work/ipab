@@ -6,5 +6,5 @@
     "types": ["node", "vite/client"],
     "jsx": "react-jsx"
   },
-  "include": ["./**/*.ts", "./**/*.tsx"]
+  "include": ["./**/*.ts", "./**/*.tsx", "../../test/hub-ui-app/**/*.tsx"]
 }

@@ -303,6 +303,9 @@ importers:
       '@vitest/coverage-v8':
         specifier: 'catalog:'
         version: 5.1.0(vitest@5.1.0)
+      jsdom:
+        specifier: 'catalog:'
+        version: 26.1.0(supports-color@10.2.2)
       lucide-react:
         specifier: 'catalog:'
         version: 1.88.0(@types/react@19.3.0)(react@19.3.1)

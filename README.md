@@ -41,6 +41,17 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
+### rc.14 修复候选
+
+CLI `0.1.0-rc.14` 修复单台在线 Pivot 无法写入多成员 Swarm 的问题：
+已声明且有 HEAD 权限的 Owner/Pivot 或成员 Pivot 可复用完整本机 Receipt
+验证与持久 Pin 流程发布，不依赖第二台 Pivot 在线。普通成员仍需授权 Pivot；
+签名、内容校验、HEAD CAS 和后台复制保持不变。本机回执不承诺独立副本，
+详见 [Pivot 协议](docs/onboarding.md#pivot-backbone-and-persistent-pins)。
+
+此处仅为候选；准确提交通过日常 CI、完整 Release validation 并经授权
+Trusted Publishing 成功后才算发布。依赖包继续复用 rc.13 配套版本。
+
 ### rc.13 已发布
 
 CLI `0.1.0-rc.13` 已发布至 `rc`。配套版本为 Store `0.1.0-rc.7`、Bundle／Builder

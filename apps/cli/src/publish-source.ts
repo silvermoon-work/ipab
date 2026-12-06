@@ -68,17 +68,18 @@ export async function publicationSource(
     );
   if (stat.isFile() && extname(path).toLowerCase() === ".car") {
     if (!operation)
-      return (await importBundle(path, () => Promise.resolve(store), options)).cid;
+      return (await importBundle(path, () => Promise.resolve(store), options))
+        .cid;
     try {
       return await snapshotLocalBundle(
-          { kind: "car", path },
-          operation.owner,
-          operation.session,
-          {
-            ...options,
-            onImportFailure: operation.onImportFailure,
-          },
-        );
+        { kind: "car", path },
+        operation.owner,
+        operation.session,
+        {
+          ...options,
+          onImportFailure: operation.onImportFailure,
+        },
+      );
     } catch (cause) {
       options.signal?.throwIfAborted();
       throw cause;

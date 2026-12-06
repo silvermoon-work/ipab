@@ -524,10 +524,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       const finishedPromise = new Promise<void>((resolve) => {
         finished = resolve;
       });
-      const originalImport = Reflect.get(
-        Ownership.prototype,
-        "importBlocks",
-      ) as Ownership["importBlocks"];
+      const originalImport = Reflect.get(Ownership.prototype, "importBlocks");
       const importPort = vi.spyOn(Ownership.prototype, "importBlocks");
       importPort.mockImplementation(async function (this: Ownership, ...args) {
         const result = await originalImport.call(this, ...args);
@@ -583,26 +580,66 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     },
   );
 
-  it("I21: reports confirmed target when temporary cleanup fails and preserves an earlier unknown-CAS error", { tags: ["release-e2e"] }, async () => {
-    const { client } = await mountDaemon();
-    const source = join(workDir, "cleanup.txt");
-    await writeFile(source, "Cleanup failure fixture");
-    const discard = vi.spyOn(IpfsStore.prototype, "discardImport").mockRejectedValueOnce(new Error("cleanup sentinel"));
-    let failure: unknown;
-    try {
-      await client.swarms.fsSet({ kind: "publish", swarm: LOCAL_SWARM_URL, name: "cleanup/confirmed", source });
-    } catch (cause) { failure = cause; }
-    expect(failure).toMatchObject({ code: "OPERATION_FAILED", exitCode: 1 });
-    discard.mockRestore();
-    const confirmed = await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "cleanup/confirmed" });
-    expect(failure).toMatchObject({ message: expect.stringContaining(`Binding completed as ${confirmed.cid ?? ""}`) as unknown });
+  it(
+    "I21: reports confirmed target when temporary cleanup fails and preserves an earlier unknown-CAS error",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { client } = await mountDaemon();
+      const source = join(workDir, "cleanup.txt");
+      await writeFile(source, "Cleanup failure fixture");
+      const discard = vi
+        .spyOn(IpfsStore.prototype, "discardImport")
+        .mockRejectedValueOnce(new Error("cleanup sentinel"));
+      let failure: unknown;
+      try {
+        await client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "cleanup/confirmed",
+          source,
+        });
+      } catch (cause) {
+        failure = cause;
+      }
+      expect(failure).toMatchObject({ code: "OPERATION_FAILED", exitCode: 1 });
+      discard.mockRestore();
+      const confirmed = await client.swarms.fsStat({
+        swarm: LOCAL_SWARM_URL,
+        path: "cleanup/confirmed",
+      });
+      expect(failure).toMatchObject({
+        message: expect.stringContaining(
+          `Binding completed as ${confirmed.cid ?? ""}`,
+        ) as unknown,
+      });
 
-    const write = vi.spyOn(swarmFsTransport, "writeNamesHead").mockRejectedValueOnce(new Error("unknown CAS sentinel"));
-    const failedDiscard = vi.spyOn(IpfsStore.prototype, "discardImport").mockRejectedValueOnce(new Error("secondary cleanup sentinel"));
-    await expect(client.swarms.fsSet({ kind: "publish", swarm: LOCAL_SWARM_URL, name: "cleanup/unknown", source })).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED", message: expect.stringContaining("unknown CAS sentinel") as unknown });
-    write.mockRestore(); failedDiscard.mockRestore();
-    await expect(client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "cleanup/unknown" })).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
-  });
+      const write = vi
+        .spyOn(swarmFsTransport, "writeNamesHead")
+        .mockRejectedValueOnce(new Error("unknown CAS sentinel"));
+      const failedDiscard = vi
+        .spyOn(IpfsStore.prototype, "discardImport")
+        .mockRejectedValueOnce(new Error("secondary cleanup sentinel"));
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "cleanup/unknown",
+          source,
+        }),
+      ).rejects.toMatchObject({
+        code: "HEAD_UNCONFIRMED",
+        message: expect.stringContaining("unknown CAS sentinel") as unknown,
+      });
+      write.mockRestore();
+      failedDiscard.mockRestore();
+      await expect(
+        client.swarms.fsStat({
+          swarm: LOCAL_SWARM_URL,
+          path: "cleanup/unknown",
+        }),
+      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
+    },
+  );
 
   it(
     "I18: executes discriminated raw/source/version variants and rejects invalid modes early",
@@ -898,10 +935,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         source: oldCar,
       });
       expect(old.cid).toBe(oldCid);
-      const originalStage = Reflect.get(
-        IpfsStore.prototype,
-        "stageBlock",
-      ) as IpfsStore["stageBlock"];
+      const originalStage = Reflect.get(IpfsStore.prototype, "stageBlock");
       const stagePort = vi.spyOn(IpfsStore.prototype, "stageBlock");
       let stagedGc = 0;
       stagePort.mockImplementation(async function (
@@ -917,10 +951,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         expect(await store!.block.get(cid.toString())).toEqual(bytes);
         stagedGc++;
       });
-      const originalImport = Reflect.get(
-        Retention.prototype,
-        "importBatch",
-      ) as Retention["importBatch"];
+      const originalImport = Reflect.get(Retention.prototype, "importBatch");
       const importPort = vi.spyOn(Retention.prototype, "importBatch");
       let preparedGc = 0,
         importedGc = 0;
@@ -1256,10 +1287,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         path: "/",
       });
       const controller = new AbortController();
-      const originalImport = Reflect.get(
-        Ownership.prototype,
-        "importBlocks",
-      ) as Ownership["importBlocks"];
+      const originalImport = Reflect.get(Ownership.prototype, "importBlocks");
       const importPort = vi.spyOn(Ownership.prototype, "importBlocks");
       let imported!: () => void;
       let resume!: () => void;

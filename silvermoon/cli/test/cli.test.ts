@@ -1,5 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -513,7 +520,11 @@ describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
         ),
       ).toBe(true);
       expect(calls.filter((args) => args[0] === "bundle")).toHaveLength(1);
-      expect((await readdir(stateDir)).some((name) => name.startsWith("silvermoon-read-"))).toBe(false);
+      expect(
+        (await readdir(stateDir)).some((name) =>
+          name.startsWith("silvermoon-read-"),
+        ),
+      ).toBe(false);
     },
   );
 
@@ -733,7 +744,7 @@ describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
     expect(procRes.code).toBe(0);
     expect(procRes.stdout).toContain("--state-dir");
 
-    // Import failure
+    // Source import/binding failure
     await expect(
       ensureBuiltins({
         manifest,
@@ -742,7 +753,7 @@ describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
         runner: {
           run: (args) =>
             Promise.resolve(
-              args[0] === "bundle"
+              args[3] === "fs" && args[4] === "set"
                 ? { code: 1, stdout: "", stderr: "import boom" }
                 : { code: 1, stdout: "", stderr: "missing" },
             ),
@@ -750,7 +761,7 @@ describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
       }),
     ).rejects.toThrow(/import boom/);
 
-    // Publish failure on new entry
+    // Binding failure on new entry
     await expect(
       ensureBuiltins({
         manifest,
@@ -761,7 +772,7 @@ describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
             Promise.resolve(
               args[0] === "bundle"
                 ? { code: 0, stdout: "", stderr: "" }
-                : args[2] === "publish"
+                : args[3] === "fs" && args[4] === "set"
                   ? { code: 1, stdout: "", stderr: "publish boom" }
                   : { code: 1, stdout: "", stderr: "missing" },
             ),
@@ -785,7 +796,7 @@ describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
         carPathOf: (a) => a.file,
         runner: {
           run: (args) => {
-            if (args[2] === "publish")
+            if (args[3] === "fs" && args[4] === "set")
               return Promise.resolve({
                 code: 1,
                 stdout: "",
@@ -1153,7 +1164,7 @@ describe("silvermoon CLI shell", { tags: ["unit"], timeout: 30_000 }, () => {
         runner: {
           run: (args) =>
             Promise.resolve(
-              args[0] === "bundle"
+              args[3] === "fs" && args[4] === "set"
                 ? { code: 1, stdout: "stdout detail", stderr: "" }
                 : { code: 1, stdout: "", stderr: "" },
             ),

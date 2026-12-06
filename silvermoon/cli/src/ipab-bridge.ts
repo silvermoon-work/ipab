@@ -173,7 +173,15 @@ async function currentLocalEntry(
   const destination = await mkdtemp(join(stateDir, "silvermoon-read-"));
   try {
     const res = await runner.run(
-      ["--swarm", "local", "--json", "get", `ipab://local/${localName}`, "--output", destination],
+      [
+        "--swarm",
+        "local",
+        "--json",
+        "get",
+        `ipab://local/${localName}`,
+        "--output",
+        destination,
+      ],
       { stateDir },
     );
     if (res.code !== 0) return { cid: expectCid, expectCid };

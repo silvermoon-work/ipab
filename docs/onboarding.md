@@ -767,8 +767,8 @@ the CLI may supplement a slow read with one bounded connect per **disconnected**
 approved pivot, grouping all its addresses. A connected non-provider does not
 exclude other candidates. Unfinished supplemental RPCs are cancelled when the
 read ends. Failed reads report a peer count; `IPAB_SWARM_DIAL_DEBUG=1` opts into
-address-level stderr diagnostics. Ordinary publications also require an
-independent publication pin confirmation when Pivots are declared; see below.
+address-level stderr diagnostics. Ordinary publications also require a durable
+Pivot pin confirmation; see below.
 
 ### Pivot backbone and persistent pins
 
@@ -810,7 +810,9 @@ share the Swarm's single private PSK-protected libp2p service
 Kubo admin API. After providing its candidate through its own managed Kubo, the
 publishing member signs a `PivotReceiptRequest` (binding service, scope, HEAD,
 epoch, candidate root, `ifCid`, `idempotencyKey`, member key, timestamp, nonce,
-and PeerID-validated addresses) and sends it to an independent authorized Pivot.
+and PeerID-validated addresses) and sends it to an authorized Pivot. An
+authorized publishing Pivot processes the same signed request locally before
+trying remote Pivots; ordinary members still require a remote authorized Pivot.
 The Pivot verifies its own HEAD certificate, current membership, and member
 signature; for v7 UnixFS roots (`dag-pb`), it validates the Swarm Root Bundle
 for `configUrl` and recursively pins the full root tree in its managed Kubo,
@@ -836,15 +838,23 @@ existing publication history links, within the existing dependency/history and
 DAG budgets. JSON CID references are explicitly discovered, not mistaken for
 native DAG links. Unpublished private device files are never scanned or copied.
 
-Normal Name/template/Registry publication requires **one other authorized
-Pivot** to return a valid `ScopeWriteReceipt` before the client submits HEAD
-CAS. It does not wait for all Pivots. In a multi-member Swarm, a sole Pivot
-publishing its own update still needs another independent Pivot; in a
-single-member Swarm where the Owner is the only member and has declared itself
-as Pivot (`swarm profile --pivot true`), HEAD writes proceed directly without
-requiring a remote Pivot connection. A 90-second timeout, failed pin, or
-mismatched receipt does not advance HEAD; CAS contention recomputes and requests
-a fresh receipt. Same-device, same-Swarm publications serialize.
+Normal Name/template/Registry publication requires **one authorized Pivot** to
+return a valid `ScopeWriteReceipt` before the client submits HEAD CAS. A
+publishing Owner/Pivot or Owner-authorized member Pivot can issue this receipt
+locally, regardless of the number of ordinary members or offline authorized
+Pivots. Local issuance uses the same membership/signature verification, root
+validation, recursive durable pin, post-pin authorization recheck and signed
+HEAD CAS as remote issuance; it is not a direct unsigned write or a permission
+upgrade. Merely declaring `pivot:true` does not grant HEAD signing authority.
+The former independent-Pivot requirement ensured a second device held the
+candidate before publication, but unnecessarily blocked a single online Pivot. A
+local receipt confirms storage on that Pivot only, **not an independent
+replica**; other Pivots catch up through the existing background HEAD sync.
+Publishing does not wait for offline Pivots. A 90-second timeout, failed pin
+without another successful Pivot, or mismatched receipt does not advance HEAD;
+CAS contention recomputes and requests a fresh receipt. Same-device, same-Swarm
+publications serialize. The single-member Owner/Pivot case also uses this
+verified receipt path rather than the former direct-write exception.
 
 Initial creation has no independent existing member; Owner rotation retains its
 frozen-State recovery protocol. Neither is a new independent-replica promise. A

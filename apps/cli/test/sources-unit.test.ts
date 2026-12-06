@@ -400,18 +400,25 @@ describe("publicationSource edge cases", { tags: ["mock"] }, () => {
       encoded.cid.toString(),
     );
     const controller = new AbortController();
-    const canceled = new HostError("Canceled CAR source", 130, "CANCELLED", "publication");
-    await expect(publicationSource(carPath, store, {
-      owner: {
-        retain: () => Promise.resolve(),
-        importBlocks: () => {
-          controller.abort(canceled);
-          return Promise.reject(new Error("Wrapped import cancellation"));
+    const canceled = new HostError(
+      "Canceled CAR source",
+      130,
+      "CANCELLED",
+      "publication",
+    );
+    await expect(
+      publicationSource(carPath, store, {
+        owner: {
+          retain: () => Promise.resolve(),
+          importBlocks: () => {
+            controller.abort(canceled);
+            return Promise.reject(new Error("Wrapped import cancellation"));
+          },
         },
-      },
-      session: "car-cancellation",
-      options: { signal: controller.signal },
-    })).rejects.toBe(canceled);
+        session: "car-cancellation",
+        options: { signal: controller.signal },
+      }),
+    ).rejects.toBe(canceled);
 
     const dir = join(work, "mutating-dir");
     await mkdir(dir);

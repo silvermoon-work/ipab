@@ -4,6 +4,7 @@ import {
   KeyRound,
   Plus,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
 } from "lucide-react";
@@ -31,6 +32,9 @@ import {
   Tooltip,
 } from "../components/ui/primitives.js";
 
+const AUTHORITY_CONFLICT_MESSAGE =
+  "Authority list changed concurrently (revision mismatch). Refreshing…";
+
 export function AuthorityView({
   snapshot,
   csrfToken,
@@ -57,6 +61,14 @@ export function AuthorityView({
   const [replacing, setReplacing] = useState(false);
 
   const auth = snapshot.authority;
+  const authorityVerified =
+    snapshot.trust.authoritySignatureValid &&
+    snapshot.trust.errorCode !== "INVALID_AUTHORITY_EPOCH";
+  const activeHubStatusText = !authorityVerified
+    ? "Authority unverified"
+    : snapshot.trust.hubKeyAuthorized
+      ? "Active hub verified"
+      : "Active hub not authorized";
 
   const setReplaceModalOpen = (next: boolean) => {
     if (next !== replaceOpen) {
@@ -85,22 +97,19 @@ export function AuthorityView({
     }
     setAddingKey(true);
     try {
-      const receipt = await updateHubAuthority(csrfToken, {
+      await updateHubAuthority(csrfToken, {
         authorizedHubKeys: [...auth.authorizedHubKeys, key],
         expectedAuthorityEpoch: auth.authorityEpoch + 1,
       });
       setNewKeyInput("");
-      onToast(
-        `Authorized new Hub key (epoch ${receipt.authorityEpoch}).`,
-        "ok",
-      );
+      onToast("Authorized new Hub key.", "ok");
       await onRefresh();
     } catch (cause) {
       if (
         cause instanceof HubApiError &&
         cause.code === "INVALID_AUTHORITY_EPOCH"
       ) {
-        onToast(`${cause.message} Refreshing latest authority epoch.`, "err");
+        onToast(AUTHORITY_CONFLICT_MESSAGE, "err");
         await onRefresh();
       } else {
         onToast(cause instanceof Error ? cause.message : String(cause), "err");
@@ -130,23 +139,20 @@ export function AuthorityView({
     ];
     setReplacing(true);
     try {
-      const receipt = await updateHubAuthority(csrfToken, {
+      await updateHubAuthority(csrfToken, {
         authorizedHubKeys: nextKeys,
         expectedAuthorityEpoch: auth.authorityEpoch + 1,
       });
       setReplaceNewKey("");
       setReplaceModalOpen(false);
-      onToast(
-        `Replaced Hub key atomically (epoch ${receipt.authorityEpoch}).`,
-        "ok",
-      );
+      onToast("Replaced Hub key atomically.", "ok");
       await onRefresh();
     } catch (cause) {
       if (
         cause instanceof HubApiError &&
         cause.code === "INVALID_AUTHORITY_EPOCH"
       ) {
-        onToast(`${cause.message} Refreshing latest authority epoch.`, "err");
+        onToast(AUTHORITY_CONFLICT_MESSAGE, "err");
         setReplaceModalOpen(false);
         await onRefresh();
       } else {
@@ -162,7 +168,7 @@ export function AuthorityView({
     const nextKeys = auth.authorizedHubKeys.filter((k) => k !== publicKey);
     onConfirm({
       title: isActive ? "Revoke ACTIVE Hub Key" : "Revoke Authorized Hub Key",
-      description: `Authority Epoch ${auth.authorityEpoch} → ${auth.authorityEpoch + 1}`,
+      description: `Authorized keys: ${auth.authorizedHubKeys.length} → ${nextKeys.length}`,
       danger: true,
       confirmLabel: "Confirm Revoke",
       paragraphs: [
@@ -184,21 +190,18 @@ export function AuthorityView({
       ...(isActive ? { requireTypedMatch: publicKey.slice(-8) } : {}),
       onConfirm: async () => {
         try {
-          const receipt = await updateHubAuthority(csrfToken, {
+          await updateHubAuthority(csrfToken, {
             authorizedHubKeys: nextKeys,
             expectedAuthorityEpoch: auth.authorityEpoch + 1,
           });
-          onToast(`Revoked Hub key (epoch ${receipt.authorityEpoch}).`, "ok");
+          onToast("Revoked Hub key.", "ok");
           await onRefresh();
         } catch (cause) {
           if (
             cause instanceof HubApiError &&
             cause.code === "INVALID_AUTHORITY_EPOCH"
           ) {
-            onToast(
-              `${cause.message} Refreshing latest authority epoch.`,
-              "err",
-            );
+            onToast(AUTHORITY_CONFLICT_MESSAGE, "err");
             await onRefresh();
             return;
           }
@@ -220,17 +223,36 @@ export function AuthorityView({
             pointers.
           </p>
         </div>
-        {auth ? <Badge tone="info">Epoch {auth.authorityEpoch}</Badge> : null}
+        {auth ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge
+              tone={
+                authorityVerified && snapshot.trust.hubKeyAuthorized
+                  ? "success"
+                  : "danger"
+              }
+            >
+              {authorityVerified && snapshot.trust.hubKeyAuthorized ? (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              ) : (
+                <ShieldAlert className="h-3.5 w-3.5" />
+              )}
+              <span>{activeHubStatusText}</span>
+            </Badge>
+            <Badge tone="muted">
+              {auth.authorizedHubKeys.length} Authorized
+            </Badge>
+          </div>
+        ) : null}
       </div>
 
-      {/* Epoch Info Banner */}
+      {/* Authority Info Banner */}
       <div className="flex items-start gap-3 rounded-xl border border-blue-200/80 bg-blue-50/70 px-4 py-3 text-xs leading-relaxed text-blue-900 dark:border-blue-900/70 dark:bg-blue-950/40 dark:text-blue-200">
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
         <span>
-          <strong className="font-semibold">HubAuthority</strong> only
-          increments <code className="font-mono">authorityEpoch</code> when
-          adding, rotating, or revoking a Hub host key. Daily file and member
-          changes never touch <code className="font-mono">authorityEpoch</code>.
+          <strong className="font-semibold">Hub Authority</strong> is an
+          Owner-signed allowlist of Hub host keys permitted to attest swarm HEAD
+          updates. Daily file and member changes do not modify this allowlist.
         </span>
       </div>
 
@@ -238,7 +260,7 @@ export function AuthorityView({
         <Card>
           <CardContent className="flex items-center gap-3 py-8 text-sm text-slate-500 dark:text-slate-400">
             <KeyRound className="h-5 w-5 shrink-0 text-slate-400" />
-            <span>HubAuthority data is currently unavailable.</span>
+            <span>Hub Authority data is currently unavailable.</span>
           </CardContent>
         </Card>
       ) : (
@@ -269,18 +291,24 @@ export function AuthorityView({
             <div className="grid grid-cols-1 gap-4 border-b border-slate-100 px-5 py-4 sm:grid-cols-3 dark:border-slate-800/80">
               <div className="space-y-1">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                  Authority Epoch
+                  Authorized Keys
                 </div>
                 <div className="text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-50">
-                  Epoch {auth.authorityEpoch}
+                  {auth.authorizedHubKeys.length} Authorized
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {activeHubStatusText}
                 </div>
               </div>
               <div className="space-y-1">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                  Updated At
+                  Updated
                 </div>
                 <div className="text-xs tabular-nums text-slate-700 dark:text-slate-300">
                   {fmtTime(auth.updatedAt)}
+                </div>
+                <div className="text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                  Revision #{auth.authorityEpoch}
                 </div>
               </div>
               <div className="space-y-1">
@@ -360,7 +388,7 @@ export function AuthorityView({
                                   <span>Replace</span>
                                 </Button>
                                 {lastKeyGuard ? (
-                                  <Tooltip content="Cannot revoke the last authorized Hub key (anti-0-key lockout). Use Replace to rotate atomically in one epoch.">
+                                  <Tooltip content="Cannot revoke the last authorized Hub key (prevents 0-key lockout). Use Replace to rotate atomically.">
                                     <span className="inline-flex">
                                       <Button
                                         variant="destructive-outline"
@@ -405,8 +433,7 @@ export function AuthorityView({
                 <strong className="font-medium text-slate-700 dark:text-slate-300">
                   Replace
                 </strong>{" "}
-                to swap in one atomic{" "}
-                <code className="font-mono">authorityEpoch</code> step.
+                to swap keys in one atomic update.
               </div>
             ) : null}
           </Card>
@@ -416,9 +443,6 @@ export function AuthorityView({
             <Card>
               <CardHeader>
                 <CardTitle>Authorize New Hub Key</CardTitle>
-                <Badge tone="info" size="xs">
-                  Epoch {auth.authorityEpoch} → {auth.authorityEpoch + 1}
-                </Badge>
               </CardHeader>
               <CardContent>
                 <form
@@ -446,20 +470,14 @@ export function AuthorityView({
                     >
                       <Plus className="h-4 w-4" />
                       <span>
-                        {addingKey
-                          ? "Authorizing…"
-                          : `Authorize Key (Epoch ${auth.authorityEpoch + 1})`}
+                        {addingKey ? "Authorizing…" : "Authorize Key"}
                       </span>
                     </Button>
                   </div>
                   <p className="m-0 text-xs text-slate-500 dark:text-slate-400">
-                    Preview: <code className="font-mono">authorityEpoch</code>{" "}
-                    advances{" "}
-                    <strong className="font-medium text-slate-700 dark:text-slate-200">
-                      {auth.authorityEpoch} → {auth.authorityEpoch + 1}
-                    </strong>{" "}
-                    and adds 1 standby Hub host key signed by your local Owner
-                    identity.
+                    Adds 1 standby Hub host key signed by your local Owner
+                    identity (authorized keys: {auth.authorizedHubKeys.length} →{" "}
+                    {auth.authorizedHubKeys.length + 1}).
                   </p>
                 </form>
               </CardContent>
@@ -478,7 +496,7 @@ export function AuthorityView({
                 <span>Atomic Replace Hub Key</span>
               </span>
             }
-            description={`Atomically adds the replacement key and removes the old key in Epoch ${auth.authorityEpoch + 1} (prevents 0-key lockout).`}
+            description="Atomically adds the replacement key and removes the old key in a single update (prevents 0-key lockout)."
           >
             <form
               onSubmit={(e) => {
@@ -542,9 +560,7 @@ export function AuthorityView({
                   Cancel
                 </Button>
                 <Button variant="primary" type="submit" disabled={replacing}>
-                  {replacing
-                    ? "Replacing…"
-                    : `Replace in Epoch ${auth.authorityEpoch + 1}`}
+                  {replacing ? "Replacing…" : "Replace Key"}
                 </Button>
               </div>
             </form>

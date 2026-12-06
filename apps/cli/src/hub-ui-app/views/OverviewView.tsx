@@ -169,6 +169,9 @@ export function OverviewView({
   };
 
   const commands = buildCommands();
+  const authorityVerified =
+    snapshot.trust.authoritySignatureValid &&
+    snapshot.trust.errorCode !== "INVALID_AUTHORITY_EPOCH";
 
   return (
     <div className="space-y-6">
@@ -283,16 +286,24 @@ export function OverviewView({
           label="Hub Authority"
           value={
             snapshot.authority
-              ? `Epoch ${snapshot.authority.authorityEpoch}`
+              ? `${snapshot.authority.authorizedHubKeys.length} Authorized`
               : "—"
           }
           sub={
-            snapshot.authority
-              ? `${snapshot.authority.authorizedHubKeys.length} authorized key(s)`
-              : "Unavailable"
+            !snapshot.authority
+              ? "Unavailable"
+              : !authorityVerified
+                ? "Authority unverified"
+                : snapshot.trust.hubKeyAuthorized
+                  ? "Active hub verified"
+                  : "Active hub not authorized"
           }
           icon={<KeyRound className="h-3.5 w-3.5" />}
-          tone={snapshot.trust.hubKeyAuthorized ? "default" : "danger"}
+          tone={
+            authorityVerified && snapshot.trust.hubKeyAuthorized
+              ? "default"
+              : "danger"
+          }
           onClick={() => {
             onNavigate("authority");
           }}

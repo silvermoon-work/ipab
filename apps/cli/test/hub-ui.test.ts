@@ -711,6 +711,24 @@ describe("Hub Owner Web UI (local loopback BFF)", { tags: ["unit"] }, () => {
         /dangerouslySetInnerHTML|\binnerHTML\b|\bouterHTML\b/,
       );
     }
+
+    // Verify Owner UI surfaces authorized Hub counts rather than raw "Epoch" jargon while keeping protocol concurrency handling.
+    for (const rel of [
+      "src/hub-ui-app/App.tsx",
+      "src/hub-ui-app/views/OverviewView.tsx",
+      "src/hub-ui-app/views/AuthorityView.tsx",
+    ]) {
+      const srcText = await readFile(resolve(rel), "utf8");
+      expect(srcText).not.toMatch(/\bEpoch\s*[\d{]/);
+      expect(srcText).not.toContain("e${snapshot.authority.authorityEpoch}");
+    }
+    const authorityViewSrc = await readFile(
+      resolve("src/hub-ui-app/views/AuthorityView.tsx"),
+      "utf8",
+    );
+    expect(authorityViewSrc).toContain("Revision #{auth.authorityEpoch}");
+    expect(authorityViewSrc).toContain("INVALID_AUTHORITY_EPOCH");
+    expect(authorityViewSrc).toContain("expectedAuthorityEpoch");
   });
 
   it("TC-03: --read-only mode blocks all write BFF endpoints with 403 READ_ONLY_MODE while keeping read views intact", async () => {

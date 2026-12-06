@@ -372,12 +372,21 @@ export function App() {
       );
     }
     if (id === "authority") {
+      const authorityVerified =
+        snapshot.trust.authoritySignatureValid &&
+        snapshot.trust.errorCode !== "INVALID_AUTHORITY_EPOCH";
       return (
         <Badge
-          tone={snapshot.trust.hubKeyAuthorized ? "muted" : "danger"}
+          tone={
+            authorityVerified && snapshot.trust.hubKeyAuthorized
+              ? "muted"
+              : "danger"
+          }
           size="xs"
         >
-          {snapshot.authority ? `e${snapshot.authority.authorityEpoch}` : "—"}
+          {snapshot.authority
+            ? String(snapshot.authority.authorizedHubKeys.length)
+            : "—"}
         </Badge>
       );
     }

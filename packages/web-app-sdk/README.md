@@ -1,17 +1,7 @@
 # @ipab/web-app-sdk
 
-`0.1.0-rc.6` is a release candidate, not yet published. It adds the optional
-`disconnectGraceMs` option to `RunWebAppOptions` for configuring the grace
-period before closing after the last session disconnects. Node >=22.20.0 is
-unchanged.
-
-`0.1.0-rc.5` is published on the `rc` channel. It adds a mobile viewport and
-permits local blob images/media in the author frame. Node >=22.20.0 is
-unchanged.
-
-`0.1.0-rc.4` is published and requires Node >=22.20.0 and adds graceful draining
-of accepted replies for editable Open App completion. Explicit service ownership
-remains available to the private Open SDK.
+`0.1.0-rc.0` is published on the `rc` channel (renamed from `@ipab/web-app`,
+whose last published `rc` was `0.1.0-rc.7`). Node >=22.20.0 is unchanged.
 
 A small local browser bridge for **trusted Node IPAB Apps**. This is not a Node
 sandbox and does not make an untrusted application safe. The browser author page

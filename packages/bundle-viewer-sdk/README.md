@@ -1,4 +1,7 @@
-# @ipab/bundle-viewer-sdk (private)
+# @ipab/bundle-viewer-sdk
+
+`0.1.0-rc.0` is published on the `rc` channel (renamed from
+`@ipab/bundle-viewer`). Node >=22.20.0 is required.
 
 `runBundleViewer` accepts exactly one of `source`, `contentCid` or `folder`.
 `source` accepts an existing local directory or an exact CID. Directory access
@@ -38,7 +41,8 @@ entry/type validation and before the server starts. It may resolve explicit
 resources in the selected Content Bundle; errors reject startup. Its returned
 JSON is checked by the existing canonical-state budget, rendered in SSR and sent
 unchanged for hydration. This is not a browser file proxy or a second renderer
-callback. [Check Spec](../check-spec) uses it for Markdown instructions.
+callback. `[Check Spec](https://github.com/silvermoon-work/silvermoon)` uses it
+for Markdown instructions.
 
 React Content Bundle viewers layered on `@ipab/web-app-sdk`. One **isomorphic
 React component callback** is compiled into the Node App and browser entry. The

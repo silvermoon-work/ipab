@@ -1,9 +1,10 @@
 # Contributing
 
-[Weekly Draft Editor](bundles/weekly-draft-editor/README.md) 是 private Bundle
-workspace：一篇稿件一个 JSON Content Bundle，Web／MCP 共享编辑，
-构建仅生成 App／source／空白草稿 CAR，不导入、注册或向 Weekly 供稿。
-正文明确为纯文本；已有附件只读，供稿由外层 Agent 显式编排。
+本仓库为 IPAB 核心仓，包含 7 个 npm 交付包（`@ipab/ipfs-store`、`@ipab/bundle`、
+`@ipab/bundle-builder`、`@ipab/web-app-sdk`、`@ipab/bundle-viewer-sdk`、
+`@ipab/open-sdk`、`@ipab/cli`）、系统控制面 App Bundles 与核心自测框架
+（`@ipab/testlab` / `test/*`）。Check/Silvermoon、Slides 与孵化期领域 Apps
+已迁出至独立仓库，详见 [正式版路线图与仓库拆分](docs/release-roadmap.md)。
 
 使用 `.node-version` 指定的 Node 和根 `packageManager` 指定的 pnpm：
 
@@ -238,9 +239,9 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
   新 workspace 使用无冒号的同名 Node 脚本接口，不重构既有成员的直接工具脚本。
 - 新建成员按交付方式分类，不仅按是否可执行或是否 private 分类：
   - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
-    用于显式发布到 Swarm；包括 App、Worker 和其他 Bundle 产物。
-    当前成员为 bug-app、cf-tools、check-viewer、markdown-reader、office-opener、open-note、
-    swarm-explorer、testcase-template、testcase-viewer、variables-worker、weekly-draft-editor。
+    用于显式发布到 Swarm；包括系统控制面 App、Worker 和测试配套 Bundle 产物。
+    当前成员为 cf-tools、open-note、swarm-explorer、template-viewer、
+    testcase-template、testcase-viewer、variables-worker。
     构建不得自动导入设备 Store、发布到 Swarm 或 npm。
   - `packages/`：可复用代码库、SDK 和开发工具，无论是否 private。
     被 Bundle 引用、使用 esbuild 编译 JS 或名称含 bundle 都不是迁入

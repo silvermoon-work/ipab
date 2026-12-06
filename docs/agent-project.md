@@ -1,5 +1,16 @@
 # Project Guidelines
 
+2026-12-06 核心仓瘦身、独立生态拆仓与 `-sdk` 交付包统一：将领域扩展与上层生态
+拆至 3 个独立 Public 仓库（`silvermoon-work/silvermoon` 承接 Check 生态与
+Silvermoon；`silvermoon-work/ipab-slides` 承接 Slides 生态；
+`silvermoon-work/ipab-incubator` 承接孵化期领域 Apps），本仓收敛为内核 + App
+SDK + 系统控制面 App + 核心自测闭环（Test Lab）。`@ipab/web-app` 更名为
+`@ipab/web-app-sdk`，`@ipab/bundle-viewer` 更名为 `@ipab/bundle-viewer-sdk`，
+并与 `@ipab/open-sdk` 一并纳入核心 npm 交付清单（共 7 包，见
+`docs/release-roadmap.md`）。`templates/check` 随 Check 生态迁出并从 CLI
+内置 seed 列表移除；`apps/cli` 内置 seed 模板为 `node`、`web-app`、
+`bundle-viewer`。此条优先于下文旧五包交付清单及已迁出成员的历史记录。
+
 2026-12-05 CLI 对象语义：根 help 按六类操作对象组织全部 20 个既有入口（含
 daemon/ui），不新增 host/runs/swarm 包装。单域累计重复 `--swarm` 拒绝；
 仅 register set/remove 保留多目标，exec App 尾部仍 opaque。

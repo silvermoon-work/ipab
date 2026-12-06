@@ -1,0 +1,6 @@
+{"at":"2026-12-06T09:20:28.139Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"20261206092069e2","language":"zh-CN","type":"created"}
+{"alias":"hub-owner-ui","at":"2026-12-06T09:24:09.825Z","type":"setAlias"}
+{"at":"2026-12-06T10:15:00.001Z","mode":"delegated","object":"requirements","type":"setCheckpointAcceptance"}
+{"at":"2026-12-06T10:15:00.002Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-06T10:15:00.003Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-06T10:15:00.004Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

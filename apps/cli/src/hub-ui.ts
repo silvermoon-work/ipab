@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import {
   createServer,
@@ -8,6 +9,7 @@ import {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { CID } from "multiformats/cid";
 import { importPublicKeyRaw } from "@ipab/bundle/pointer/crypto";
 import { HostError } from "./host-error.js";
@@ -79,6 +81,39 @@ const MAX_HUB_STATE_FILE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15_000;
 const DEFAULT_BLOCK_CACHE_MAX_ENTRIES = 512;
 const DEFAULT_BLOCK_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+
+type HubUiAssetName = "hub-ui.js" | "hub-ui.css";
+
+const HUB_UI_ASSETS: Record<
+  string,
+  { fileName: HubUiAssetName; contentType: string }
+> = {
+  "/assets/hub-ui.js": {
+    fileName: "hub-ui.js",
+    contentType: "text/javascript; charset=utf-8",
+  },
+  "/assets/hub-ui.css": {
+    fileName: "hub-ui.css",
+    contentType: "text/css; charset=utf-8",
+  },
+};
+
+function resolveHubUiAssetPath(fileName: HubUiAssetName): string {
+  const candidates = [
+    fileURLToPath(new URL(`./hub-ui/${fileName}`, import.meta.url)),
+    fileURLToPath(new URL(`../dist/hub-ui/${fileName}`, import.meta.url)),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new HubError(
+    503,
+    "UI_ASSETS_MISSING",
+    `Hub Owner UI static asset "${fileName}" is missing. Run pnpm --filter @ipab/cli build first.`,
+  );
+}
 
 export interface HubResolvedTarget {
   hubUrl: string;
@@ -1485,10 +1520,34 @@ export async function startHubOwnerUiServer(
           ...baseSecurityHeaders(),
           "content-type": "text/html; charset=utf-8",
           "content-length": String(body.byteLength),
-          "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+          "content-security-policy": `default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
         });
         if (method === "HEAD") res.end();
         else res.end(body);
+        return;
+      }
+
+      const assetSpec = HUB_UI_ASSETS[pathname];
+      if (assetSpec !== undefined) {
+        if (method !== "GET" && method !== "HEAD") {
+          sendError(
+            res,
+            405,
+            "METHOD_NOT_ALLOWED",
+            `Only GET and HEAD are allowed on ${pathname}.`,
+            secrets,
+          );
+          return;
+        }
+        const assetPath = resolveHubUiAssetPath(assetSpec.fileName);
+        const assetBytes = await readFile(assetPath);
+        res.writeHead(200, {
+          ...baseSecurityHeaders(),
+          "content-type": assetSpec.contentType,
+          "content-length": String(assetBytes.byteLength),
+        });
+        if (method === "HEAD") res.end();
+        else res.end(assetBytes);
         return;
       }
 

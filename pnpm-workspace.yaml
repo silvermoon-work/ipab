@@ -17,6 +17,10 @@ catalog:
   zod: 4.6.7
   react: 19.3.1
   react-dom: 19.3.1
+  "lucide-react": 1.88.0
+  "radix-ui": 1.8.2
+  tailwindcss: 4.3.5
+  "@tailwindcss/vite": 4.3.5
   "reveal.js": 6.0.2
   "@types/react": 19.3.0
   "@types/react-dom": 19.3.0

@@ -10,7 +10,6 @@ import {
 } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { join, resolve } from "node:path";
-import { Script } from "node:vm";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -630,14 +629,88 @@ describe("Hub Owner Web UI (local loopback BFF)", { tags: ["unit"] }, () => {
 
     expect(first.res.body).not.toMatch(/\binnerHTML\b|\bouterHTML\b/i);
     expect(first.res.body).not.toMatch(/\bonclick\s*=|\bonerror\s*=/i);
-    expect(first.res.body).toContain("textContent");
-
-    // Verify embedded browser script parses cleanly as valid JavaScript.
-    const scriptMatch = /<script\s+nonce="[^"]+">([\s\S]*?)<\/script>/i.exec(
-      first.res.body,
+    expect(first.res.body).toContain(
+      '<link rel="stylesheet" href="/assets/hub-ui.css">',
     );
-    expect(scriptMatch?.[1]).toBeTruthy();
-    expect(() => new Script(scriptMatch![1]!)).not.toThrow();
+    expect(first.res.body).toContain(
+      `<script nonce="${first.scriptNonce}" type="module" src="/assets/hub-ui.js"></script>`,
+    );
+
+    // Verify bootstrap JSON parses cleanly and carries only safe non-secret config.
+    const bootstrapMatch =
+      /<script\s+id="ipab-hub-ui-bootstrap"\s+type="application\/json">([\s\S]*?)<\/script>/i.exec(
+        first.res.body,
+      );
+    expect(bootstrapMatch?.[1]).toBeTruthy();
+    const bootstrapJson = parseJson<{ mode: string; writable: boolean }>(
+      bootstrapMatch![1]!,
+    );
+    expect(bootstrapJson).toEqual({ mode: "same-host-local", writable: true });
+
+    // Verify static UI assets are served with strict loopback/security headers and zero secrets or eval.
+    const jsRes = await rawLoopbackRequest({
+      port: ui.port,
+      method: "GET",
+      path: "/assets/hub-ui.js",
+      headers: { host: `127.0.0.1:${ui.port}` },
+    });
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers["content-type"]).toBe(
+      "text/javascript; charset=utf-8",
+    );
+    expect(jsRes.headers["cache-control"]).toBe("no-store");
+    expect(jsRes.headers["x-content-type-options"]).toBe("nosniff");
+    expect(jsRes.headers["referrer-policy"]).toBe("no-referrer");
+    expect(jsRes.headers["x-frame-options"]).toBe("DENY");
+    expect(jsRes.body.length).toBeGreaterThan(1024);
+    expect(jsRes.body).not.toContain(owner.privateKey);
+    expect(jsRes.body).not.toContain(first.csrfToken);
+    expect(jsRes.body).not.toMatch(/\beval\s*\(|new\s+Function\s*\(/);
+
+    const cssRes = await rawLoopbackRequest({
+      port: ui.port,
+      method: "GET",
+      path: "/assets/hub-ui.css",
+      headers: { host: `127.0.0.1:${ui.port}` },
+    });
+    expect(cssRes.status).toBe(200);
+    expect(cssRes.headers["content-type"]).toBe("text/css; charset=utf-8");
+    expect(cssRes.headers["cache-control"]).toBe("no-store");
+    expect(cssRes.headers["x-content-type-options"]).toBe("nosniff");
+    expect(cssRes.body.length).toBeGreaterThan(512);
+
+    const badHostAsset = await rawLoopbackRequest({
+      port: ui.port,
+      method: "GET",
+      path: "/assets/hub-ui.js",
+      headers: { host: `evil.example:${ui.port}` },
+    });
+    expect(badHostAsset.status).toBe(403);
+
+    const unknownAsset = await rawLoopbackRequest({
+      port: ui.port,
+      method: "GET",
+      path: "/assets/unknown.js",
+      headers: { host: `127.0.0.1:${ui.port}` },
+    });
+    expect(unknownAsset.status).toBe(404);
+
+    // Verify React UI app source contains no unsafe HTML sinks.
+    const appSourceFiles = [
+      "src/hub-ui-app/App.tsx",
+      "src/hub-ui-app/views/OverviewView.tsx",
+      "src/hub-ui-app/views/RequestsView.tsx",
+      "src/hub-ui-app/views/MembersView.tsx",
+      "src/hub-ui-app/views/AuthorityView.tsx",
+      "src/hub-ui-app/components/ui/primitives.tsx",
+      "src/hub-ui-app/components/ConfirmDialog.tsx",
+    ];
+    for (const rel of appSourceFiles) {
+      const srcText = await readFile(resolve(rel), "utf8");
+      expect(srcText).not.toMatch(
+        /dangerouslySetInnerHTML|\binnerHTML\b|\bouterHTML\b/,
+      );
+    }
   });
 
   it("TC-03: --read-only mode blocks all write BFF endpoints with 403 READ_ONLY_MODE while keeping read views intact", async () => {

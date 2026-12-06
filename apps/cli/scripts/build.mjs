@@ -1,6 +1,8 @@
 import { chmodSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import tailwindcss from "@tailwindcss/vite";
+import { build as viteBuild } from "vite";
 
 const compilation = spawnSync(
   process.execPath,
@@ -14,6 +16,47 @@ const compilation = spawnSync(
 if (compilation.error) throw compilation.error;
 process.exitCode = compilation.status ?? 1;
 if (process.exitCode === 0) {
+  await viteBuild({
+    configFile: false,
+    root: fileURLToPath(new URL("../src/hub-ui-app/", import.meta.url)),
+    base: "/assets/",
+    logLevel: "warn",
+    plugins: [tailwindcss()],
+    resolve: {
+      dedupe: ["react", "react-dom"],
+    },
+    build: {
+      outDir: fileURLToPath(new URL("../dist/hub-ui", import.meta.url)),
+      emptyOutDir: true,
+      target: "es2022",
+      cssCodeSplit: false,
+      sourcemap: false,
+      assetsInlineLimit: 0,
+      rolldownOptions: {
+        input: fileURLToPath(
+          new URL("../src/hub-ui-app/main.tsx", import.meta.url),
+        ),
+        onwarn(warning, defaultHandler) {
+          if (
+            warning.code === "MODULE_LEVEL_DIRECTIVE" &&
+            warning.message.includes('"use client"')
+          ) {
+            return;
+          }
+          defaultHandler(warning);
+        },
+        output: {
+          format: "es",
+          codeSplitting: false,
+          entryFileNames: "hub-ui.js",
+          assetFileNames: (assetInfo) =>
+            assetInfo.names.some((name) => name.endsWith(".css"))
+              ? "hub-ui.css"
+              : "[name][extname]",
+        },
+      },
+    },
+  });
   const { buildBundle } = await import("../dist/authoring.js");
   const { seedTemplateSource, seedTemplateNames } =
     await import("../dist/template-source.js");

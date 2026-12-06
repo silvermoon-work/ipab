@@ -51,7 +51,7 @@
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`、`PUT /v1/profile`）以及管理接口（`GET/DELETE /v1/membership/requests`、`POST /v1/membership/requests/{id}/approve`、`POST/DELETE /v1/membership/members`、`PUT /v1/authority`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`、`POST /v1/profile/update`）以及管理接口（`GET /v1/membership/requests`、`POST /v1/membership/requests/review`、`POST /v1/membership/members/mutate`、`POST /v1/authority/update`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests/create` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text
@@ -61,10 +61,10 @@
   - Hub 校验流程（与 [Spec.md](./Spec.md) 中 Owner 委托 Hub 授权模型联动）：
     1. `|now - ts| <= 120s` 且 `(key, nonce)` 在窗口期内未重放（防重放攻击）；
     2. 校验请求头 Ed25519 签名；
-    3. 对照当前 `membershipCid` 核对 `key` 身份与 `read`/`write` 权限（成员管理与 `PUT /v1/authority` 仅允许 `owner` 公钥调用；`PUT /v1/authority` 额外校验 Owner 对新 `HubAuthority` 的签名且 `authorityEpoch` 严格 `+1`）；
+    3. 对照当前 `membershipCid` 核对 `key` 身份与 `read`/`write` 权限（成员管理与 `POST /v1/authority/update` 仅允许 `owner` 公钥调用；`POST /v1/authority/update` 额外校验 Owner 对新 `HubAuthority` 的签名且 `authorityEpoch` 严格 `+1`）；
     4. `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`member === key` 与独立签名（无需携带 `epoch`）。
 - **成员移除（`hub member remove`）后的失效边界**：
-  - Owner 调用 `DELETE /v1/membership/members/{publicKey}` 后，Hub 立即从 `membershipCid` 移除该公钥并推进 `headCid`，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，且不影响其他在线成员；若需吊销受损 Hub 节点本身，则由 Owner 签发 `authorityEpoch + 1` 的新 `HubAuthority`。
+  - Owner 调用 `POST /v1/membership/members/mutate`（`op: "remove"`）后，Hub 立即从 `membershipCid` 移除该公钥并推进 `headCid`，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，且不影响其他在线成员；若需吊销受损 Hub 节点本身，则由 Owner 调用 `POST /v1/authority/update` 签发 `authorityEpoch + 1` 的新 `HubAuthority`。
 
 ---
 

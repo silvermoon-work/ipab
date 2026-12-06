@@ -1,5 +1,6 @@
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
+import { openLoopbackUrl } from "./daemon.js";
 import { HubClient } from "./hub-client.js";
 import {
   HubError,
@@ -17,6 +18,11 @@ import {
   setDefaultHubSwarmAlias,
   type HubSwarmEntry,
 } from "./hub-store.js";
+import {
+  readLocalHubDirMetadata,
+  startHubOwnerUiServer,
+  type HubOwnerUiSnapshot,
+} from "./hub-ui.js";
 import { HostError, syntax } from "./host-error.js";
 import { accountIdentity } from "./identity.js";
 import { parseNameReference } from "./name-reference.js";
@@ -292,6 +298,191 @@ export async function runHubCommand(
           process.once("SIGTERM", stop);
         });
         await server.close();
+        return 0;
+      }
+
+      case "hub ui": {
+        const portRaw =
+          typeof parsed.options.port === "string"
+            ? parsed.options.port.trim()
+            : "0";
+        if (!/^\d+$/.test(portRaw)) {
+          syntax(`Invalid --port "${portRaw}". Expected integer 0..65535.`);
+        }
+        const port = Number(portRaw);
+        if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+          syntax(`--port must be between 0 and 65535 (got ${portRaw}).`);
+        }
+
+        const openBrowser = Boolean(parsed.options.open);
+        const readOnly = Boolean(parsed.options["read-only"]);
+        const hubDirOpt =
+          typeof parsed.options["hub-dir"] === "string"
+            ? resolve(parsed.options["hub-dir"])
+            : undefined;
+        const optOwner =
+          typeof parsed.options.owner === "string"
+            ? parsed.options.owner.trim()
+            : undefined;
+
+        const positionalUrl = parsed.positional[0];
+        const flagUrl =
+          typeof parsed.options["hub-url"] === "string"
+            ? parsed.options["hub-url"]
+            : undefined;
+        if (positionalUrl && flagUrl && positionalUrl !== flagUrl) {
+          syntax(
+            "Pass Hub URL either as a positional argument or via --hub-url, not both with different values.",
+          );
+        }
+        const explicitUrl = positionalUrl ?? flagUrl;
+
+        const optSwarm =
+          typeof parsed.options.swarm === "string"
+            ? parsed.options.swarm
+            : undefined;
+        if (optSwarm && parsed.flags.swarm && optSwarm !== parsed.flags.swarm) {
+          syntax("Conflicting --swarm options specified.");
+        }
+        const swarmRef = optSwarm ?? parsed.flags.swarm;
+
+        const hubDirMeta = hubDirOpt
+          ? await readLocalHubDirMetadata(hubDirOpt)
+          : undefined;
+
+        const identity = await accountIdentity(env, false);
+
+        let targetHubUrl: string;
+        let expectedOwner: string;
+        let targetSource: "static" | "swarm-config" = "static";
+        let alias: string | undefined;
+        let swarmId: string | undefined = hubDirMeta?.swarmId;
+        let knownAuthorityEpoch: number | undefined;
+
+        if (explicitUrl) {
+          targetHubUrl = normalizeHubUrl(explicitUrl);
+          expectedOwner = optOwner ?? hubDirMeta?.owner ?? identity.publicKey;
+          targetSource = "static";
+        } else if (swarmRef) {
+          const entry = await resolveHubSwarm(stateDir, swarmRef);
+          if (!entry) {
+            throw new HostError(
+              `Unknown Hub Swarm "${swarmRef}". Connect first with ipab swarm connect <hub-url> --owner <owner-pubkey> --alias <alias>.`,
+            );
+          }
+          targetHubUrl = entry.url;
+          expectedOwner = optOwner ?? entry.owner;
+          targetSource = "swarm-config";
+          alias = entry.alias;
+          swarmId = entry.swarmId ?? swarmId;
+          knownAuthorityEpoch = entry.knownAuthorityEpoch;
+        } else if (hubDirOpt) {
+          throw new HostError(
+            `--hub-dir requires an explicit Hub URL for the running local Hub (e.g. ipab hub ui --hub-dir ${hubDirOpt} --hub-url http://127.0.0.1:8787).`,
+            2,
+            "INVALID_ARGUMENT",
+          );
+        } else {
+          const defaultAlias = await getDefaultHubSwarmAlias(stateDir);
+          const defaultEntry = defaultAlias
+            ? await getHubSwarm(stateDir, defaultAlias)
+            : undefined;
+          if (defaultEntry && defaultEntry.owner === identity.publicKey) {
+            targetHubUrl = defaultEntry.url;
+            expectedOwner = optOwner ?? defaultEntry.owner;
+            targetSource = "swarm-config";
+            alias = defaultEntry.alias;
+            swarmId = defaultEntry.swarmId;
+            knownAuthorityEpoch = defaultEntry.knownAuthorityEpoch;
+          } else {
+            throw new HostError(
+              [
+                "Unable to resolve target Hub for ipab hub ui.",
+                "Examples:",
+                "  ipab hub ui https://hub.example.com --owner <owner-pubkey>",
+                "  ipab hub ui --swarm <alias>",
+                "  ipab hub ui --hub-dir ./hub-data --hub-url http://127.0.0.1:8787",
+              ].join("\n"),
+              2,
+              "INVALID_ARGUMENT",
+            );
+          }
+        }
+
+        const server = await startHubOwnerUiServer({
+          identity,
+          hubUrl: targetHubUrl,
+          expectedOwner,
+          targetSource,
+          ...(alias ? { alias } : {}),
+          ...(swarmId ? { swarmId } : {}),
+          ...(knownAuthorityEpoch !== undefined ? { knownAuthorityEpoch } : {}),
+          ...(hubDirOpt ? { hubDir: hubDirOpt } : {}),
+          port,
+          readOnly,
+        });
+
+        try {
+          let initialSnapshot: HubOwnerUiSnapshot | undefined;
+          try {
+            const res = await fetch(`${server.url}api/snapshot`, {
+              headers: { host: `127.0.0.1:${server.port}` },
+            });
+            if (res.ok) {
+              initialSnapshot = (await res.json()) as HubOwnerUiSnapshot;
+            }
+          } catch {
+            // Non-fatal: startup summary still works if remote Hub is momentarily unreachable.
+          }
+
+          const effectiveSwarmId =
+            initialSnapshot?.info?.swarmId ?? swarmId ?? null;
+          const effectiveName =
+            initialSnapshot?.info?.name ?? hubDirMeta?.name ?? alias ?? null;
+          const effectiveWritable =
+            initialSnapshot?.session.writable ??
+            (!readOnly && identity.publicKey === expectedOwner);
+
+          if (openBrowser) {
+            openLoopbackUrl(server.url);
+          }
+
+          const swarmLabel =
+            effectiveSwarmId && effectiveName
+              ? ` (swarm ${effectiveSwarmId} · ${effectiveName})`
+              : effectiveSwarmId
+                ? ` (swarm ${effectiveSwarmId})`
+                : "";
+          const idPrefix = `${identity.publicKey.slice(0, 12)}…`;
+
+          emit(
+            {
+              url: server.url,
+              hubUrl: targetHubUrl,
+              swarmId: effectiveSwarmId,
+              mode: server.mode,
+              writable: effectiveWritable,
+            },
+            [
+              `IPAB Hub Owner UI listening on ${server.url}`,
+              `Target Hub: ${targetHubUrl}${swarmLabel}`,
+              `Owner Identity: ${idPrefix} (${effectiveWritable ? "writable" : "read-only"})`,
+              "Press Ctrl+C to stop.",
+            ].join("\n"),
+          );
+
+          await new Promise<void>((resolveStop) => {
+            const stop = () => {
+              process.removeListener("SIGINT", stop);
+              process.removeListener("SIGTERM", stop);
+              resolveStop();
+            };
+            process.once("SIGINT", stop);
+            process.once("SIGTERM", stop);
+          });
+        } finally {
+          await server.close();
+        }
         return 0;
       }
 

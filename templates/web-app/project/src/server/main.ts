@@ -1,4 +1,4 @@
-import { defineWebAppMethod, runWebApp } from "@ipab/web-app";
+import { defineWebAppMethod, runWebApp } from "@ipab/web-app-sdk";
 import {
   parseGreetingReply,
   parseGreetingRequest,

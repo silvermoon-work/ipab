@@ -5,9 +5,10 @@ on:
       - "@ipab/cli@*"
       - "@ipab/bundle@*"
       - "@ipab/bundle-builder@*"
+      - "@ipab/bundle-viewer-sdk@*"
       - "@ipab/ipfs-store@*"
-      - "@ipab/web-app@*"
-      - "silvermoon@*"
+      - "@ipab/open-sdk@*"
+      - "@ipab/web-app-sdk@*"
   workflow_dispatch:
     inputs:
       package:
@@ -18,9 +19,10 @@ on:
           - "@ipab/ipfs-store"
           - "@ipab/bundle"
           - "@ipab/bundle-builder"
-          - "@ipab/web-app"
+          - "@ipab/bundle-viewer-sdk"
+          - "@ipab/web-app-sdk"
+          - "@ipab/open-sdk"
           - "@ipab/cli"
-          - "silvermoon"
       version:
         description: Exact version matching package.json
         required: true

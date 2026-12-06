@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
-import { runWebApp } from "@ipab/web-app";
+import { runWebApp } from "@ipab/web-app-sdk";
 import { Explorer } from "../shared/Explorer.js";
 import {
   explorerMethods,

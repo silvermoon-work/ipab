@@ -1,5 +1,5 @@
 import { createElement, useState } from "react";
-import type { BundleViewer } from "@ipab/bundle-viewer/browser";
+import type { BundleViewer } from "@ipab/bundle-viewer-sdk/browser";
 
 export const viewer: BundleViewer = ({ data }) => {
   const [expanded, setExpanded] = useState(false);

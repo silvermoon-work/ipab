@@ -1,4 +1,4 @@
-import { defineWebAppMethod } from "@ipab/web-app";
+import { defineWebAppMethod } from "@ipab/web-app-sdk";
 import {
   legacySwarmStateType,
   parseSwarmRootState,

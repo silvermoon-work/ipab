@@ -7,7 +7,7 @@ The path is a local Bundle directory containing its `.bundle.yaml`, referenced
 pure type file and entry/resources; it is not an arbitrary document directory.
 Rebuild/import the App once after upgrading the framework/template. Content
 edits need no build, import or pin. See the
-[folder contract](../../packages/bundle-viewer).
+[folder contract](../../packages/bundle-viewer-sdk).
 
 This is a standard **data-only Project Template Bundle**, selectable through the
 existing explicit directory/CAR/CID template interface. There is no runtime

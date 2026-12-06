@@ -17,7 +17,7 @@
     "test-coverage": "node scripts/test-coverage.mjs"
   },
   "dependencies": {
-    "@ipab/bundle-viewer": "workspace:*",
+    "@ipab/bundle-viewer-sdk": "workspace:*",
     "@ipab/testlab": "workspace:*",
     "react": "catalog:",
     "react-dom": "catalog:"

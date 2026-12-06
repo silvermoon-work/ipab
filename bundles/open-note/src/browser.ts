@@ -1,4 +1,4 @@
-import { connectWebApp } from "@ipab/web-app/browser";
+import { connectWebApp } from "@ipab/web-app-sdk/browser";
 import { NoteDraft } from "./browser-state.js";
 
 export async function mountNote(

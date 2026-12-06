@@ -1,7 +1,0 @@
-node_modules/
-dist/
-impl/
-.turbo/
-coverage/
-.test-work/
-.ipab-*/

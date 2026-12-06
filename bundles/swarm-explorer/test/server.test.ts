@@ -7,13 +7,13 @@ import {
   it,
   vi,
 } from "vitest";
-import { runWebApp } from "@ipab/web-app";
-import type * as WebApp from "@ipab/web-app";
+import { runWebApp } from "@ipab/web-app-sdk";
+import type * as WebApp from "@ipab/web-app-sdk";
 import { swarmStateSchema } from "@ipab/bundle/swarm-state";
 import type { ExplorerContext } from "../src/server/explorer.js";
 import { cid, snapshot } from "./data.js";
 
-vi.mock("@ipab/web-app", async (original) => ({
+vi.mock("@ipab/web-app-sdk", async (original) => ({
   ...(await original<typeof WebApp>()),
   runWebApp: vi.fn(),
 }));

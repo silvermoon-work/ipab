@@ -16,7 +16,7 @@ await rm(output, { recursive: true, force: true });
 await stageTemplate(
   join(root, "template"),
   fileURLToPath(
-    new URL("../../../templates/check/.bundle-type.yaml", import.meta.url),
+    new URL("../../../templates/node/.bundle-type.yaml", import.meta.url),
   ),
   output,
 );

@@ -230,7 +230,6 @@ describe(
       expect(Object.keys(await snapshotNames(header)).sort()).toEqual([
         "ipab/skills/global/ipab",
         "ipab/templates/bundle-viewer",
-        "ipab/templates/check",
         "ipab/templates/node",
         "ipab/templates/web-app",
       ]);

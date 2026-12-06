@@ -8,7 +8,6 @@ export default tseslint.config(
       "**/coverage/**",
       "**/dist/**",
       "bundles/*/impl/**",
-      "silvermoon/*/impl/**",
       "**/.test-work/**",
       "**/.cache/**",
       "**/.wrangler/**",

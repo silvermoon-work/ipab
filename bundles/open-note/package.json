@@ -20,7 +20,7 @@
   "dependencies": {
     "@ipab/open-sdk": "workspace:*",
     "@ipab/bundle": "workspace:*",
-    "@ipab/web-app": "workspace:*",
+    "@ipab/web-app-sdk": "workspace:*",
     "@modelcontextprotocol/sdk": "catalog:",
     "zod": "catalog:"
   },

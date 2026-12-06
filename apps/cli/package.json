@@ -1,6 +1,6 @@
 {
   "name": "@ipab/cli",
-  "version": "0.1.0-rc.15",
+  "version": "0.1.0-rc.16",
   "private": false,
   "description": "Node subprocess IPAB host.",
   "type": "module",
@@ -51,7 +51,7 @@
   "dependencies": {
     "@ipld/dag-cbor": "catalog:",
     "liquidjs": "catalog:",
-    "@ipab/web-app": "workspace:*",
+    "@ipab/web-app-sdk": "workspace:*",
     "esbuild": "catalog:",
     "@ipab/bundle-builder": "workspace:*",
     "@ipld/car": "catalog:",
@@ -68,7 +68,7 @@
     "yaml": "catalog:"
   },
   "devDependencies": {
-    "@ipab/bundle-viewer": "workspace:*",
+    "@ipab/bundle-viewer-sdk": "workspace:*",
     "vite": "catalog:",
     "@types/node": "catalog:",
     "typescript": "catalog:",

@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { connectWebApp, type WebAppConnection } from "@ipab/web-app/browser";
+import {
+  connectWebApp,
+  type WebAppConnection,
+} from "@ipab/web-app-sdk/browser";
 
-vi.mock("@ipab/web-app/browser", () => ({ connectWebApp: vi.fn() }));
+vi.mock("@ipab/web-app-sdk/browser", () => ({ connectWebApp: vi.fn() }));
 class Element extends EventTarget {
   value = "";
   textContent = "";

@@ -3,7 +3,7 @@ import {
   parseBundleManifest,
   parseBundleType,
 } from "@ipab/bundle/data";
-import type { WebAppContext } from "@ipab/web-app";
+import type { WebAppContext } from "@ipab/web-app-sdk";
 import type { OpenStorage } from "./session.js";
 
 /** Narrow host port. No environment, generic output space or Store configuration. */

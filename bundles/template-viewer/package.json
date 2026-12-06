@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@ipab/bundle": "workspace:*",
-    "@ipab/bundle-viewer": "workspace:*",
+    "@ipab/bundle-viewer-sdk": "workspace:*",
     "ignore": "catalog:",
     "liquidjs": "catalog:",
     "multiformats": "catalog:",

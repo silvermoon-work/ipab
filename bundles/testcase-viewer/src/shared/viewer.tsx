@@ -1,5 +1,5 @@
 import { createElement, useState } from "react";
-import type { BundleViewer } from "@ipab/bundle-viewer/browser";
+import type { BundleViewer } from "@ipab/bundle-viewer-sdk/browser";
 import { parseCopyUri, type CopyEndpoint } from "@ipab/testlab/case";
 import type { CaseViewData } from "./model.js";
 

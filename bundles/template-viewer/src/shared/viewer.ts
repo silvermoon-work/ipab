@@ -1,5 +1,5 @@
 import { createElement } from "react";
-import type { BundleViewer } from "@ipab/bundle-viewer/browser";
+import type { BundleViewer } from "@ipab/bundle-viewer-sdk/browser";
 import { isTemplateBundleViewData } from "./model.js";
 import { TemplateViewer } from "./TemplateViewer.js";
 

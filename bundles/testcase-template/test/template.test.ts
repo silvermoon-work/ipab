@@ -22,7 +22,7 @@ import { prepareCase } from "../../testcase-viewer/src/server/prepare.js";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const cli = join(root, "apps", "cli", "dist", "main.js");
-const canonicalType = join(root, "templates", "check", ".bundle-type.yaml");
+const canonicalType = join(root, "templates", "node", ".bundle-type.yaml");
 
 async function workdir() {
   await mkdir(join(root, ".test-work"), { recursive: true });

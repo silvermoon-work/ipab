@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@ipab/bundle": "workspace:*",
-    "@ipab/web-app": "workspace:*",
+    "@ipab/web-app-sdk": "workspace:*",
     "@ipld/dag-cbor": "catalog:",
     "@ipld/dag-pb": "catalog:",
     "ipfs-unixfs": "catalog:",

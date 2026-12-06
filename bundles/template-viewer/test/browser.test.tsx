@@ -424,7 +424,7 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
 
     // Non-Error rejection in web/main.ts
     vi.resetModules();
-    vi.doMock("@ipab/bundle-viewer/browser", () => ({
+    vi.doMock("@ipab/bundle-viewer-sdk/browser", () => ({
       hydrateBundleViewer: vi.fn().mockRejectedValue("plain-failure"),
     }));
     const consoleError = vi
@@ -437,7 +437,7 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
       );
     });
     expect(consoleError).toHaveBeenCalled();
-    vi.doUnmock("@ipab/bundle-viewer/browser");
+    vi.doUnmock("@ipab/bundle-viewer-sdk/browser");
   });
 
   it("renders nested folders as a collapsible tree and places preview before parameters sidebar", async () => {
@@ -546,7 +546,7 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
 
   it("reports browser startup errors in web/main.ts", async () => {
     vi.resetModules();
-    vi.doMock("@ipab/bundle-viewer/browser", () => ({
+    vi.doMock("@ipab/bundle-viewer-sdk/browser", () => ({
       hydrateBundleViewer: vi.fn().mockRejectedValue(new Error("boom")),
     }));
     const consoleError = vi
@@ -559,6 +559,6 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
       );
     });
     expect(consoleError).toHaveBeenCalled();
-    vi.doUnmock("@ipab/bundle-viewer/browser");
+    vi.doUnmock("@ipab/bundle-viewer-sdk/browser");
   });
 });

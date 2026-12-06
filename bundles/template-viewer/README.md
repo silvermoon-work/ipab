@@ -1,7 +1,7 @@
 # IPAB Template Viewer App
 
 A private IPAB Web App built on
-[`@ipab/bundle-viewer`](../../packages/bundle-viewer) for inspecting and
+[`@ipab/bundle-viewer-sdk`](../../packages/bundle-viewer-sdk) for inspecting and
 interactively previewing Project Template Content Bundles
 (`urn:ipab:project-template.v1`, canonical type CID
 `bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u`).

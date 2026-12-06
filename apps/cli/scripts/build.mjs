@@ -20,7 +20,7 @@ if (process.exitCode === 0) {
   const { renderTemplate } = await import("../dist/app-templates.js");
   const framework = JSON.parse(
     readFileSync(
-      fileURLToPath(import.meta.resolve("@ipab/web-app/package.json")),
+      fileURLToPath(import.meta.resolve("@ipab/web-app-sdk/package.json")),
       "utf8",
     ),
   );
@@ -43,11 +43,9 @@ if (process.exitCode === 0) {
       parameters:
         selector === "web-app"
           ? [`webAppDependency=${framework.version}`]
-          : selector === "check"
-            ? ["checkSdkDependency=workspace:*"]
-            : selector === "bundle-viewer"
-              ? ["bundleViewerDependency=workspace:*"]
-              : [],
+          : selector === "bundle-viewer"
+            ? ["bundleViewerDependency=workspace:*"]
+            : [],
     });
   }
   const skill = await buildBundle(

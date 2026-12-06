@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { runBundleViewer } from "@ipab/bundle-viewer";
-import { hydrateBundleViewer } from "@ipab/bundle-viewer/browser";
+import { runBundleViewer } from "@ipab/bundle-viewer-sdk";
+import { hydrateBundleViewer } from "@ipab/bundle-viewer-sdk/browser";
 
-vi.mock("@ipab/bundle-viewer", () => ({ runBundleViewer: vi.fn() }));
-vi.mock("@ipab/bundle-viewer/browser", () => ({
+vi.mock("@ipab/bundle-viewer-sdk", () => ({ runBundleViewer: vi.fn() }));
+vi.mock("@ipab/bundle-viewer-sdk/browser", () => ({
   hydrateBundleViewer: vi.fn(),
 }));
 const argv = process.argv;

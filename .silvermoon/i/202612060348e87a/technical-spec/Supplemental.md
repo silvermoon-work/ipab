@@ -11,9 +11,9 @@
 - **服务形态**：作为 `ipab` CLI 内置的一等子命令运行（`ipab hub init` 初始化本地 Hub Swarm 状态，`ipab hub serve --listen 127.0.0.1:8787` 启动 HTTP 服务），完全自包含、**不依赖外部 Variables 服务**。原因：
   1. 可直接复用现有 `apps/cli/src/swarm-fs-core.ts`、`pivot-rpc.ts` 与 `@ipab/ipfs-store` 的全部 v7 UnixFS、签名校验与搜索索引逻辑，零协议漂移；
   2. 在 `tuanzi` 这类常在线设备上，只需要安装同一个 `ipab` CLI 即可初始化并拉起完整的 Hub 服务。
-- **底层存储与本地元数据**：
-  - 块存储直接复用 `@ipab/ipfs-store` 的 `SharedContent` Blockstore（标准 UnixFS / CID 块格式），无需强制依赖 Kubo，同时保留将持久 Pin 同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 接入 P2P 骨干网时数据零迁移；
-  - Swarm 元信息（`swarmId`、`owner`、`epoch`、批准成员表、授权 Hub 列表、当前 `HEAD` 及提交日志）持久化在 Hub 状态目录中，采用原子写盘（tmp + rename）防崩溃损坏。
+- **底层存储与本地指针**：
+  - 全部持久状态——包括用户文件系统（`fsRootCid`）、Owner 签名的成员名单（`membershipCid`）与成员自签名的 Profile 映射（`profilesCid`）——统一以标准 UnixFS / DAG-CBOR 块写入 `@ipab/ipfs-store` 的 `SharedContent` Blockstore，由单一 `stateCid` 根块收敛；同时保留将 `stateCid` 闭包同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 接入 P2P 骨干网时只需同步一个 CID 即可无损复原全部治理与数据状态；
+  - Hub 状态目录仅需原子持久化极轻量的本地头指针（`swarmId`、`owner` 锚点、当前 `head.seq` 与 `head.stateCid`）及有界临时申请队列（`pendingRequests`，带 7 天 TTL），采用原子写盘（tmp + rename）防崩溃损坏。
 - **在 `tuanzi` 上暴露 HTTPS 与切换**：
   - Hub 进程默认监听回环地址 `127.0.0.1:<port>`，自身不处理 TLS 证书；
   - 运维者通过 `cloudflared tunnel`（Cloudflare Tunnel）或 `tailscale serve` / `tailscale funnel` 将稳定域名 `https://<your-domain>` 反向代理到 `http://127.0.0.1:<port>`；
@@ -51,7 +51,7 @@
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`）以及管理接口（`GET/DELETE /v1/membership/requests`、`PUT /v1/membership`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`、`PUT /v1/profile`）以及管理接口（`GET/DELETE /v1/membership/requests`、`PUT /v1/membership`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text

@@ -38,26 +38,44 @@
   - 写侧通过 `POST /v1/mutations` 复用 `apps/cli/src/swarm-fs-core.ts` 既有的 `applyUnixfsMutations` 在 Hub 端串行合并并推进 `HEAD`。
   - 面向纯浏览器 Web UI 的聚合 FS 读／检索接口（`fs/ls`、`fs/stat`、`fs/search` 等）拆分至独立后续 Idea（`hub-fs-api`）跟进。
 
-#### 端点一览（MVP 共 9 个端点）
+#### 统一状态根模型：文件系统与治理／Profile 同库分治（均入 IPFS）
+
+为保证未来骨干网 P2P 同步与中心 Hub 切换时**只需同步一个单一 CID 即可完整还原全部持久状态**，同时不污染用户文件系统，Swarm 的所有持久权威状态统一存入同一 IPFS 块存储（DAG-CBOR / UnixFS），由顶层不可变 **Swarm State 块（`stateCid`）** 平行引用三棵互不混杂的子对象：
+
+```text
+stateCid (DAG-CBOR, Hub HEAD 唯一指针)
+├── previousStateCid   ──▶ 上一版本 stateCid（或 null）
+├── fsRootCid          ──▶ v7 UnixFS 用户文件系统树（ls / read / publish / rm 操作区）
+├── membershipCid      ──▶ Owner 签名的 MembershipManifest（DAG-CBOR，只管授权与角色）
+└── profilesCid        ──▶ ProfilesMap（DAG-CBOR: publicKey -> profileCid）
+                           └── profileCid ──▶ 成员自签名的 MemberProfile（DAG-CBOR: name / description）
+```
+
+- **文件系统纯净**：`fsRootCid` 与 `membershipCid` / `profilesCid` 平行挂载在 `stateCid` 下，用户日常 `ls` / `read` / `publish` 完全看不到内部治理或 Profile 对象。
+- **单 CID 全量可复制／可切主**：未来 `backbone-hub-failover` 中，骨干节点只需通过 P2P 同步最新 `stateCid`，即可一次性获得严格一致的**文件系统 + Owner 签名成员名单 + 全体成员自签名 Profile**，切中心时零额外数据库迁移。
+- **未审批申请不污染 DAG**：只有尚未通过审批的临时申请队列（`POST /v1/membership/requests`）停留在 Hub 本地有界队列（带 TTL 与防刷限流），审批通过后再把成员写入 `membershipCid`、把展示信息写入 `profilesCid`。
+
+#### 端点一览（MVP 共 10 个端点）
 
 | 类别 | 方法与路径 | 用途 | 鉴权 |
 | ---- | ---------- | ---- | ---- |
-| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、`owner` 签名授权、当前 `head`（`seq`/`rootCid`）、能力与大小限制 | 成员签名（`read`） |
-| 提交加入申请 | `POST /v1/membership/requests` | 非成员提交自签名的加入申请（受 IP 限流、队列上限、TTL 与可选邀请码保护） | 申请人自签名（非成员可调） |
-| 查看待审申请 | `GET /v1/membership/requests` | Owner 查看当前待审批的成员加入申请列表 | Owner 签名 |
+| 发现与元信息 | `GET /v1/info` | 返回 Swarm 身份、当前 `head`（`seq`/`stateCid`/`fsRootCid`/`membershipCid`/`profilesCid`）、`hubPublicKey`、能力与限制 | 成员签名（`read`） |
+| 提交加入申请 | `POST /v1/membership/requests` | 非成员提交自签名加入申请（受 IP 限流、队列上限、TTL 与可选邀请码保护）；仅存 Hub 临时队列，不写入 IPFS | 申请人自签名（非成员可调） |
+| 查看待审申请 | `GET /v1/membership/requests` | Owner 查看当前待审批的加入申请列表 | Owner 签名 |
 | 驳回加入申请 | `DELETE /v1/membership/requests/{requestId}` | Owner 驳回并清除一条待审申请 | Owner 签名 |
-| 成员名单更新 | `PUT /v1/membership` | Owner 提交经私钥签名的最新 Membership Manifest（审批通过、增删成员、改权限或授权 Hub），Hub 验签并校验 `epoch` 递增后原子生效，同时自动清理已通过成员的待审申请 | Owner 签名 |
+| 成员名单更新 | `PUT /v1/membership` | Owner 提交经私钥签名的最新 Membership Manifest（审批通过、增删成员、改权限或授权 Hub）；Hub 验签并校验 `epoch` 递增后写入 IPFS 块存储并推进 `stateCid` | Owner 签名 |
+| 成员 Profile 更新 | `PUT /v1/profile` | 已批准成员提交自签名的 `MemberProfile`（修改自己的 `name` / `description`）；Hub 验签后写入 IPFS 块存储、更新 `profilesCid` 并推进 `stateCid`，**不动 `fsRootCid` 也不递增 `epoch`** | 成员签名（仅改本人） |
 | 缺失块探测 | `POST /v1/blocks/has` | 批量查询 Hub 是否已持有指定 CID 列表，用于上传前去重 | 成员签名（`write`） |
-| 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块，流式返回 CARv1（`application/vnd.ipld.car; version=1`） | 成员签名（`read`） |
+| 批量块读取 | `POST /v1/blocks/get` | 按客户端指定的缺失 CID 列表批量拉取块（同时支持读取 `fsRoot`、`membershipCid` 与 `profilesCid`），流式返回 CARv1 | 成员签名（`read`） |
 | 批量块上传 | `POST /v1/blocks/put` | 以 CARv1（`application/vnd.ipld.car; version=1`）幂等批量上传缺失块，Hub 逐块校验 SHA-256 并落盘 | 成员签名（`write`） |
-| 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更，由 Hub 校验 `expectedCid`、自动合并并原子推进本地 `HEAD` | 成员签名（`write`） |
+| 路径级写入提交 | `POST /v1/mutations` | 提交带成员签名的单路径／多路径原子变更，由 Hub 校验 `expectedCid`、自动合并 `fsRootCid` 并原子推进 `stateCid` | 成员签名（`write`） |
 
 > 注：除 `POST /v1/membership/requests` 仅要求申请人自签名以证明持有对应私钥外，其余所有端点均通过统一请求头携带已批准成员或 Owner 的 Ed25519 短时签名（详见 [Supplemental.md](./Supplemental.md) 补充问题 4），保护私有 Swarm 内容不被公网匿名访问。
 
-#### Owner 成员身份管理、申请审批与防 DoS 机制
+#### Owner 成员身份管理、Profile 解耦与防 DoS 机制
 
-1. **Owner 签名的 Membership Manifest（唯一成员权威源）**：
-   - 成员列表与授权 Hub 列表不采用 Hub 本地裸配置，而是由 **Owner 私钥签名的规范化（JCS）Membership Manifest** 承载：
+1. **授权（`membershipCid`）与展示信息（`profilesCid`）解耦，双双入 IPFS**：
+   - **Owner 签名的 `MembershipManifest`（DAG-CBOR，存为 `membershipCid`）** 只负责授权权威，不锁死成员展示名：
      ```json
      {
        "v": 1,
@@ -68,7 +86,6 @@
        "members": [
          {
            "publicKey": "<member-ed25519-public-key>",
-           "name": "alice",
            "permissions": ["read", "write"]
          }
        ],
@@ -76,25 +93,42 @@
        "signature": "<owner-ed25519-signature-over-canonical-manifest>"
      }
      ```
-   - 每次审批通过、直接新增成员、移除成员、调整权限或变更 `authorizedHubKeys` 时，Owner 将 `epoch` 递增 `+1` 并使用 Owner Ed25519 私钥对去除 `signature` 后的规范化 JSON 重新签名。
+   - **成员自签名的 `MemberProfile`（DAG-CBOR，挂在 `profilesCid[publicKey]`）** 负责成员展示名与简介：
+     ```json
+     {
+       "v": 1,
+       "swarmId": "<swarm-id>",
+       "publicKey": "<member-ed25519-public-key>",
+       "seq": 3,
+       "name": "Alice (MacBook)",
+       "description": "Design & docs",
+       "updatedAt": "2026-12-06T08:00:00.000Z",
+       "signature": "<member-ed25519-signature-over-canonical-profile>"
+     }
+     ```
+   - 申请时传入的 `name` 仅用于让 Owner 审批时识别申请人；成员通过审批后，**随时可通过 `PUT /v1/profile`（CLI 复用 `ipab swarm profile --name <新名字>`）自助改名，写入 IPFS 独立的 `profilesCid`，无需重新申请、无需 Owner 审批、也不递增 `membership.epoch`**。`MemberProfile.seq` 严格递增，防止旧 Profile 重放。
 2. **完整的在线申请 → Owner 审批闭环**：
    - **成员提交申请（`POST /v1/membership/requests`）**：新成员提交自签名的申请体 `{ v: 1, swarmId, publicKey, name, note?, joinCode?, timestamp, nonce, signature }`，Hub 验签证明申请人持有 `publicKey` 对应私钥后返回 `202 Accepted` `{ requestId, status: "pending", expiresAt }`；同一 `publicKey` 重复申请幂等覆盖原待审条目，已是成员则返回 `409 ALREADY_MEMBER`。
    - **Owner 查看与审批**：Owner（可在 Hub 本机，也可在自己电脑上远端操作，**Hub 无需存放 Owner 私钥**）通过 `GET /v1/membership/requests` 拉取待审列表：
      - **批准**：将目标 `publicKey` 加入本地新 Manifest、递增 `epoch`、用 Owner 私钥签名并调用 `PUT /v1/membership` 推送生效；Hub 自动清理对应待审记录；
      - **驳回**：调用 `DELETE /v1/membership/requests/{requestId}` 清除该申请；
      - **直接添加／移除**：同样支持不经申请直接 `ipab hub member add/remove` 签发新 Manifest。
-3. **API 如何验证 Owner 对成员身份的签发**：
-   - **Manifest 准入与防回滚验证（Hub 启动加载 & `PUT /v1/membership`）**：
-     1. 核对 `manifest.swarmId` 与 `manifest.owner` 与 Hub 绑定的不可变 Swarm 信任锚点一致；
+3. **API 如何验证 Owner 对成员身份的签发（及成员 Profile 签发）**：
+   - **Manifest 准入与防回滚验证（Hub 加载、`PUT /v1/membership` 以及未来骨干同步 `stateCid` 时）**：
+     1. 核对 `manifest.swarmId` 与 `manifest.owner` 与该 Swarm 不可变 `owner` 信任锚点一致；
      2. 使用 `manifest.owner` 公钥校验 `manifest.signature` 对规范化（JCS）Manifest 的 Ed25519 签名；
      3. 校验 `manifest.epoch` 严格大于当前生效 `epoch`（`PUT /v1/membership` 要求 `newEpoch === currentEpoch + 1`），防止旧 Manifest 重放导致已移除成员复活；
-     4. 校验通过后原子替换 Hub 当前生效的 Manifest。
+     4. 校验通过后将该 Manifest 作为不可变 DAG-CBOR 块写入 IPFS 块存储得到 `membershipCid`，并原子推进 `stateCid`。
+   - **Profile 准入验证（`PUT /v1/profile` 与骨干同步时）**：
+     1. 确认提交者是当前生效 `membershipCid` 中的已批准成员（或 `owner`）；
+     2. 用提交者 `publicKey` 校验 `profile.signature` 且 `profile.seq > previousProfile.seq`；
+     3. 校验通过后将 `MemberProfile` 与更新后的 `ProfilesMap` 写入 IPFS 块存储得到新 `profilesCid`，并原子推进 `stateCid`。
    - **逐请求成员鉴权（所有业务端点）**：
      1. 验证 HTTP `Authorization: IPAB-Ed25519` 请求头（`±120s` 时间窗、nonce 防重放、请求方法／路径／`swarmId`／请求体摘要的 Ed25519 签名）；
-     2. 在**已通过 Owner 验签的当前 Manifest** 中查找请求者公钥 `key`（`key === manifest.owner` 天然具备完整读写与管理权限；普通成员须存在于 `manifest.members` 且具备对应接口所需的 `read` 或 `write` 权限）；
+     2. 在**已通过 Owner 验签的当前 `membershipCid` Manifest** 中查找请求者公钥 `key`（`key === manifest.owner` 天然具备完整读写与管理权限；普通成员须存在于 `manifest.members` 且具备对应接口所需的 `read` 或 `write` 权限）；
      3. 不在当前 Manifest 中或权限不足时立即返回 `403 MEMBER_EXCLUDED` / `FORBIDDEN`；
      4. `POST /v1/mutations` 额外校验请求体内的 `epoch === manifest.epoch`、`member === key` 以及成员对 Mutation payload 的独立签名，确保写操作与当前成员世代强绑定。
-   - **客户端反向验证 Hub 身份**：`GET /v1/info` 附带当前 Manifest 的 Owner 签名授权信息，客户端用本地信任锚点 `owner` 公钥验签，确认当前响应的 `hubPublicKey` 属于 `owner` 或 `authorizedHubKeys`。
+   - **客户端反向验证 Hub 身份**：`GET /v1/info` 返回当前 `head.membershipCid` 与 `hubPublicKey`（客户端可通过 `POST /v1/blocks/get` 拉取 `membershipCid` 块并缓存），用本地信任锚点 `owner` 公钥验签 `MembershipManifest`，确认当前 `hubPublicKey` 属于 `owner` 或 `authorizedHubKeys`。
 4. **针对 `POST /v1/membership/requests` 的防 DoS 与防刷机制**（唯一对非成员开放的入口）：
    - **按 IP 限流**：对同一来源 IP 实施滑动窗口／令牌桶限流（默认每 IP 每 10 分钟最多 5 次，超限返回 `429 RATE_LIMITED` 并附 `Retry-After`）；默认取真实 socket 远端 IP，**仅在显式配置 `--trust-proxy`（如 Cloudflare Tunnel）时才读取受信任代理头（`CF-Connecting-IP` / `X-Forwarded-For`）**，防止客户端伪造 IP 头绕过限流；
    - **待审队列容量硬上限 + TTL 过期**：全局待审申请数设硬上限（默认 `maxPendingRequests: 64`）与自动过期时间（默认 7 天），满额时拒绝新申请（`429 REQUEST_QUEUE_FULL`），避免内存或磁盘被刷爆；
@@ -110,13 +144,14 @@
      "swarmId": "<swarm-id>",
      "name": "team-workspace",
      "owner": "<owner-ed25519-public-key>",
-     "epoch": 1,
+     "epoch": 2,
      "hubPublicKey": "<current-hub-ed25519-public-key>",
-     "authorizedHubKeys": ["<owner-or-authorized-hub-pubkeys>"],
-     "authoritySignature": "<owner-signature-over-swarmId-epoch-authorizedHubKeys>",
      "head": {
        "seq": 42,
-       "rootCid": "<current-v7-root-cid>",
+       "stateCid": "<current-swarm-state-dag-cbor-cid>",
+       "fsRootCid": "<current-v7-unixfs-root-cid>",
+       "membershipCid": "<current-owner-signed-membership-cid>",
+       "profilesCid": "<current-profiles-map-cid>",
        "updatedAt": "2026-12-06T04:05:00.000Z",
        "writer": "<last-writer-public-key>"
      },
@@ -129,7 +164,7 @@
        "maxBlocksPutRequestBytes": 16777216,
        "maxMutationOps": 64
      },
-     "capabilities": ["blocks-car-v1", "mutations-v1"]
+     "capabilities": ["blocks-car-v1", "mutations-v1", "membership-dag-v1"]
    }
    ```
 
@@ -200,14 +235,15 @@
           }
         }
         ```
-     6. 若全部匹配，直接调用既有 `applyUnixfsMutations` 生成 `newRootCid`，持久保存新根树并原子推进 Hub 本地 `HEAD`（`seq + 1`、`rootCid`、记录已签名的 Mutation 审计日志，并更新搜索索引）；
+     6. 若全部匹配，直接调用既有 `applyUnixfsMutations` 生成新的 `fsRootCid`，在保持当前 `membershipCid` 与 `profilesCid` 不变的前提下构建新 `SwarmState` 块（`stateCid`）写入 IPFS 块存储，并原子推进 Hub 本地 `HEAD`（`seq + 1`、`stateCid`、`fsRootCid`）；
      7. 成功后返回 `200 OK`：
         ```json
         {
           "seq": 43,
           "previousSeq": 42,
-          "rootCid": "<new-root-cid>",
-          "previousRootCid": "<prev-root-cid>",
+          "stateCid": "<new-state-cid>",
+          "fsRootCid": "<new-fs-root-cid>",
+          "previousFsRootCid": "<prev-fs-root-cid>",
           "idempotencyKey": "<uuid>",
           "appliedOps": 2
         }
@@ -227,7 +263,7 @@
 
 1. **普通用户的 Swarm 加入与管理大幅简化**
    - **在线一键申请接入**：普通用户执行 `ipab swarm join <hub-url> --owner <owner-pubkey> [--name <name>] [--code <join-code>] [--alias <name>]` 直接向 Hub 提交自签名加入申请（或由 Owner 预先放行后执行 `ipab swarm connect`），Owner 在线审批通过后即可直接读写，无需线下拷贝公钥或传递申请文件；
-   - **移除大量前置概念与手工步骤**：不再需要 `swarm request` 导出申请文件、不再需要审批信封解密、不再需要维护个人 Profile 地址列表（`swarm profile`），也不再需要理解 `PeerID`、`Pivot` 角色、`Variables` 服务或 `Tailscale` 组网；
+   - **移除大量前置概念与手工步骤**：不再需要 `swarm request` 导出申请文件、不再需要审批信封解密、不再需要维护个人 P2P multiaddr 地址列表，也不再需要理解 `PeerID`、`Pivot` 角色、`Variables` 服务或 `Tailscale` 组网；成员后续改展示名直接复用 `ipab swarm profile --name <新名字>`（通过 `PUT /v1/profile` 更新到 IPFS 独立 `profilesCid`，无需重新申请）；
    - **日常 Swarm 管理只剩三件事**：加入／接入与移除连接（`swarm join` / `swarm connect` / `swarm remove`）、查看与切换别名（`swarm list` / `--swarm <alias>`）、日常读写发布。
 2. **首次安装与运行环境更轻量**
    - 普通客户端不再下载或启动 Kubo，不监听入站端口，Windows 下不再弹出防火墙放行提示。

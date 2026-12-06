@@ -12,7 +12,7 @@
   1. 可直接复用现有 `apps/cli/src/swarm-fs-core.ts`、`pivot-rpc.ts` 与 `@ipab/ipfs-store` 的全部 v7 UnixFS、签名校验与搜索索引逻辑，零协议漂移；
   2. 在 `tuanzi` 这类常在线设备上，只需要安装同一个 `ipab` CLI 即可初始化并拉起完整的 Hub 服务。
 - **底层存储与本地指针**：
-  - 全部持久状态——包括用户文件系统（`fsRootCid`）、Owner 签名的成员名单（`membershipCid`）与成员自签名的 Profile 映射（`profilesCid`）——构成无历史链式引用的不可变快照块 `snapshotCid`，再由顶层版本包络块 `headCid`（`{ current: snapshotCid, history: snapshotCid[] }`，默认保留最近 30 个版本）统一写入 `@ipab/ipfs-store` 的 `SharedContent` Blockstore；同时保留将 `headCid` 闭包同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 接入 P2P 骨干网时只需同步一个 CID 即可无损复原当前状态及有界历史窗口；
+  - 全部持久状态——包括用户文件系统（`fsRootCid`）、Owner 签名的 Hub 授权列表（`authorityCid`）、当前成员表（`membershipCid`）与成员自签名的 Profile 映射（`profilesCid`）——构成无历史链式引用的不可变快照块 `snapshotCid`，再由顶层受授权 Hub 签名的版本包络块 `headCid`（`{ current: snapshotCid, history: snapshotCid[], hubPublicKey, signature }`，默认保留最近 30 个版本）统一写入 `@ipab/ipfs-store` 的 `SharedContent` Blockstore；同时保留将 `headCid` 闭包同步给本机 Kubo 的可选钩子，确保后续 `backbone-hub-failover` 接入 P2P 骨干网时只需同步一个 CID 即可无损复原当前状态及有界历史窗口；
   - Hub 状态目录仅需原子持久化极轻量的本地头指针（`swarmId`、`owner` 锚点、当前 `head.seq` 与 `head.headCid`）及有界临时申请队列（`pendingRequests`，带 7 天 TTL），采用原子写盘（tmp + rename）防崩溃损坏。
 - **在 `tuanzi` 上暴露 HTTPS 与切换**：
   - Hub 进程默认监听回环地址 `127.0.0.1:<port>`，自身不处理 TLS 证书；
@@ -51,20 +51,20 @@
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`、`PUT /v1/profile`）以及管理接口（`GET/DELETE /v1/membership/requests`、`PUT /v1/membership`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`、`PUT /v1/profile`）以及管理接口（`GET/DELETE /v1/membership/requests`、`POST /v1/membership/requests/{id}/approve`、`POST/DELETE /v1/membership/members`、`PUT /v1/authority`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text
     Authorization: IPAB-Ed25519 key="<publicKey>", ts="<unix-ms>", nonce="<hex>", sig="<base64url>"
     ```
   - 签名覆盖规范化串：`METHOD + "\n" + PATH_AND_QUERY + "\n" + swarmId + "\n" + ts + "\n" + nonce + "\n" + bodySha256`；
-  - Hub 校验流程（与 [Spec.md](./Spec.md) 中 Owner 签名的 Membership Manifest 联动）：
+  - Hub 校验流程（与 [Spec.md](./Spec.md) 中 Owner 委托 Hub 授权模型联动）：
     1. `|now - ts| <= 120s` 且 `(key, nonce)` 在窗口期内未重放（防重放攻击）；
     2. 校验请求头 Ed25519 签名；
-    3. 对照当前**已通过 Owner 验签的 Membership Manifest** 核对 `key` 身份与 `read`/`write` 权限（`PUT /v1/membership` 仅允许 `owner` 公钥调用，且须验签新 Manifest 并校验 `epoch` 严格 `+1`）；
-    4. `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`epoch === manifest.epoch`、`member === key` 与独立签名。
+    3. 对照当前 `membershipCid` 核对 `key` 身份与 `read`/`write` 权限（成员管理与 `PUT /v1/authority` 仅允许 `owner` 公钥调用；`PUT /v1/authority` 额外校验 Owner 对新 `HubAuthority` 的签名且 `authorityEpoch` 严格 `+1`）；
+    4. `POST /v1/mutations` 除请求头外还会校验 Mutation payload 内的 `swarmId`、`member === key` 与独立签名（无需携带 `epoch`）。
 - **成员移除（`hub member remove`）后的失效边界**：
-  - Owner 签发 `epoch + 1` 的新 Membership Manifest 并写入 Hub 后，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，不存在外部缓存延迟窗口，且旧 Manifest 因 `epoch` 过旧无法被重放恢复。
+  - Owner 调用 `DELETE /v1/membership/members/{publicKey}` 后，Hub 立即从 `membershipCid` 移除该公钥并签名推进 `headCid`，**被移除成员的读写请求立即被拒（`403 MEMBER_EXCLUDED`）**，且不影响其他在线成员；若需吊销受损 Hub 节点本身，则由 Owner 签发 `authorityEpoch + 1` 的新 `HubAuthority`。
 
 ---
 

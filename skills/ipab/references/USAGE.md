@@ -79,11 +79,14 @@ Swarm 位置参数，例如
 
 远端 Swarm 的普通 `swarm approve`
 仅授予成员 Profile 写权限；普通发布需要经 Owner
-授权的 Pivot（多人 Swarm 须独立 Pivot，由 Owner 以 `swarm approve --pivot --yes`
+授权的 Pivot（由 Owner 以 `swarm approve --pivot --yes`
 或
 `ipab --swarm work swarm pivot grant MEMBER_PUBLIC_KEY --yes` 授权，成员侧以
-`ipab --swarm work swarm profile --pivot true` 声明角色；单成员 Owner 对自己执行
-`swarm profile --pivot true` 后也可直接发布；撤销 Pivot 权限只能通过不可逆的
+`ipab --swarm work swarm profile --pivot true`
+声明角色；在线 Owner/Pivot 或已授权
+成员 Pivot 可在本机验证、递归 Pin 并签发 HEAD Receipt，不依赖第二台 Pivot 在线，
+普通成员仍需远端授权 Pivot。此路径只确认本机持久存储，不承诺独立副本，
+其他 Pivot 仍后台同步；仅声明角色不会授予 HEAD 权限。撤销 Pivot 权限只能通过不可逆的
 `ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes`）。无 Pivot 时远端发布失败
 （`local`
 Swarm 不需要 Pivot）。实际远端 Swarm 网络激活时，后台 daemon 按需自动启动并

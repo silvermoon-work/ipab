@@ -577,29 +577,169 @@ describe(
       expect(head.cid).toBe(original);
     });
 
-    it("allows a solo self-Pivot owner to publish directly without a remote Pivot receipt", async () => {
+    it.each([false, true])(
+      "uses a locally validated receipt for an Owner/Pivot with ordinary member=%s",
+      async (withMember) => {
+        delete owner.confirmPublication;
+        if (withMember) await joined();
+        await updateProfile(owner, url, { pivot: true });
+        const pin = vi
+          .spyOn(pivotService, "pinPublication")
+          .mockResolvedValue();
+        const organization = config().value as unknown as Organization;
+        const head = variables.get(organization.headId)!;
+        const original = head.cid;
+        let putSubject: string | null = null;
+        fail = (request) => {
+          if (
+            request.method === "PUT" &&
+            new URL(request.url).pathname.endsWith(`/${organization.headId}`)
+          ) {
+            expect(pin).toHaveBeenCalled();
+            putSubject = request.headers.get("x-ipab-subject");
+          }
+          return undefined;
+        };
+        const payload = await jsonBundle(
+          store,
+          { contentType: "application/json" },
+          { message: "solo-self-pivot" },
+        );
+        await publish(owner, payload, { swarm: url, name: "solo" });
+        expect(pin).toHaveBeenCalledOnce();
+        expect(putSubject).toBe(organization.owner);
+        expect(head.cid).not.toBe(original);
+        expect(
+          (
+            await resolveReference(
+              owner,
+              formatNameReference(url, "solo"),
+              url,
+              (value) => value,
+            )
+          ).cid,
+        ).toBe(payload);
+        if (withMember) {
+          const ordinary = await saved(member);
+          expect(
+            (ordinary.secret as { certificate: { body: { write: string[] } } })
+              .certificate.body.write,
+          ).toEqual([organization.members[1]!.profileId]);
+        }
+      },
+    );
+
+    it("does not wait for an offline authorized Pivot when the publisher is an Owner/Pivot", async () => {
       delete owner.confirmPublication;
+      await joined("pivot");
       await updateProfile(owner, url, { pivot: true });
+      await updateProfile(member, url, { pivot: true });
+      const rpc = vi.fn<NonNullable<SwarmContext["requestPivotReceipt"]>>(() =>
+        Promise.reject(new Error("fetch failed")),
+      );
+      owner.requestPivotReceipt = rpc;
+      vi.spyOn(pivotService, "pinPublication").mockResolvedValue();
       const organization = config().value as unknown as Organization;
       const head = variables.get(organization.headId)!;
       const original = head.cid;
       const payload = await jsonBundle(
         store,
         { contentType: "application/json" },
-        { message: "solo-self-pivot" },
+        { message: "offline-peer" },
       );
-      await publish(owner, payload, { swarm: url, name: "solo" });
+      await publish(owner, payload, { swarm: url, name: "available" });
       expect(head.cid).not.toBe(original);
-      expect(
-        (
-          await resolveReference(
-            owner,
-            formatNameReference(url, "solo"),
-            url,
-            (value) => value,
-          )
-        ).cid,
-      ).toBe(payload);
+      expect(rpc).not.toHaveBeenCalled();
+    });
+
+    it("refuses self-Pivot receipts with an invalid member signature or a non-Swarm root", async () => {
+      delete owner.confirmPublication;
+      await joined();
+      await updateProfile(owner, url, { pivot: true });
+      const pin = vi.spyOn(pivotService, "pinPublication").mockResolvedValue();
+      const organization = config().value as unknown as Organization;
+      const head = variables.get(organization.headId)!;
+      const original = head.cid;
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { message: "not-a-swarm-root" },
+      );
+      const identity = ports.identities.get("owner")!;
+      const request = await pivotRpc.signPivotReceiptRequest(
+        {
+          service: "https://scope.example",
+          scopeId: organization.scopeId,
+          headId: organization.headId,
+          epoch: organization.epoch,
+          root: payload,
+          ifCid: head.cid,
+          idempotencyKey: uniqueId(),
+          member: identity.publicKey,
+          addresses: [],
+        },
+        identity.privateKey,
+      );
+      await expect(
+        handlePivotReceiptRequest(
+          owner,
+          url,
+          { ...request, signature: "A".repeat(86) },
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow("Invalid member signature");
+      await expect(
+        handlePivotReceiptRequest(
+          owner,
+          url,
+          request,
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow();
+      expect(pin).not.toHaveBeenCalled();
+      expect(head.cid).toBe(original);
+    });
+
+    it("keeps HEAD unchanged when local Pivot pinning fails and recomputes after HEAD CAS contention", async () => {
+      delete owner.confirmPublication;
+      await joined();
+      await updateProfile(owner, url, { pivot: true });
+      const pin = vi.spyOn(pivotService, "pinPublication");
+      pin.mockRejectedValueOnce(new Error("disk full"));
+      const organization = config().value as unknown as Organization;
+      const head = variables.get(organization.headId)!;
+      const original = head.cid;
+      const payload = await jsonBundle(
+        store,
+        { contentType: "application/json" },
+        { message: "self-pivot-cas" },
+      );
+      await expect(
+        publish(owner, payload, { swarm: url, name: "contended" }),
+      ).rejects.toThrow("disk full");
+      expect(head.cid).toBe(original);
+      pin.mockResolvedValue();
+      let writes = 0;
+      const signatures: string[] = [];
+      fail = (request) => {
+        if (
+          request.method === "PUT" &&
+          new URL(request.url).pathname.endsWith(`/${organization.headId}`)
+        ) {
+          signatures.push(request.headers.get("authorization")!);
+          if (++writes === 1)
+            return Response.json(
+              { error: { code: "cas_conflict", message: "changed" } },
+              { status: 412 },
+            );
+        }
+        return undefined;
+      };
+      await publish(owner, payload, { swarm: url, name: "contended" });
+      expect(writes).toBe(2);
+      expect(new Set(signatures).size).toBe(2);
+      expect(pin).toHaveBeenCalledTimes(3);
+      expect(head.cid).not.toBe(original);
     });
 
     it("scopes ordinary member certificates to profile-only, grants Pivot HEAD authority, and submits HEAD via Pivot-signed receipt", async () => {
@@ -626,6 +766,10 @@ describe(
         handlePivotReceiptRequest(member, url, request, signal);
       await expect(
         publish(owner, payload, { swarm: url, name: "before-grant" }),
+      ).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
+      delete member.confirmPublication;
+      await expect(
+        publish(member, payload, { swarm: url, name: "unauthorized-self" }),
       ).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED" });
       expect(pin).not.toHaveBeenCalled();
 
@@ -675,7 +819,7 @@ describe(
       expect(ownerMember.publicKey).toBeTruthy();
     });
 
-    it("rejects failed pins, spoofed publication writers, and self-only Pivot publishing", async () => {
+    it("rejects failed pins and spoofed writers, but allows an authorized member Pivot to sign its own write", async () => {
       delete member.confirmPublication;
       delete owner.confirmPublication;
       await joined();
@@ -739,11 +883,9 @@ describe(
         ),
       ).rejects.toThrow("writer does not match");
 
-      // 3. Sole Pivot cannot count itself as an independent replica.
-      await expect(
-        publish(member, payload, { swarm: url, name: "self-only" }),
-      ).rejects.toThrow("independent Pivot");
-      expect(head.cid).toBe(original);
+      vi.mocked(pivotService.pinPublication).mockResolvedValue();
+      await publish(member, payload, { swarm: url, name: "self-only" });
+      expect(head.cid).not.toBe(original);
     });
 
     it("rejects mismatched Pivot receipts before HEAD PUT without mutating HEAD", async () => {

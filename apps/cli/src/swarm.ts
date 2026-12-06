@@ -3410,7 +3410,7 @@ export async function writeNamesHead(
       return head.write(root, cid, uniqueId());
     }
     const idempotencyKey = uniqueId();
-    let receipt: ScopeWriteReceipt | null;
+    let receipt: ScopeWriteReceipt;
     try {
       receipt = await requestPivotWriteReceipt(
         context,
@@ -3427,9 +3427,6 @@ export async function writeNamesHead(
         "publication",
       );
     }
-    if (receipt === null) {
-      return head.write(root, cid, idempotencyKey);
-    }
     return head.writeWithReceipt(receipt);
   });
 }
@@ -3440,7 +3437,7 @@ async function requestPivotWriteReceipt(
   root: string,
   ifCid: string,
   idempotencyKey: string,
-): Promise<ScopeWriteReceipt | null> {
+): Promise<ScopeWriteReceipt> {
   const record = await approvedMembership(context, url);
   const config = record.config!;
   const identity = await contextIdentity(context);
@@ -3450,26 +3447,21 @@ async function requestPivotWriteReceipt(
   );
   if (!pivots.length)
     throw new HostError(
-      "No Pivot nodes are declared. Declare an independent member with swarm profile --pivot true before publishing; HEAD was not changed.",
+      "No Pivot nodes are declared. Declare an authorized Pivot with swarm profile --pivot true before publishing; HEAD was not changed.",
     );
+  const self = pivots.find(
+    ({ member }) =>
+      member.publicKey === record.account &&
+      (record.account === config.owner ||
+        record.secret?.certificate.body.write.includes(config.headId)),
+  );
   const remote = pivots.filter(
     ({ member }) => member.publicKey !== record.account,
   );
-  if (!remote.length) {
-    if (
-      members.length === 1 &&
-      members[0]!.member.publicKey === record.account &&
-      record.account === config.owner
-    ) {
-      context.diagnostic?.(
-        `[${url}] Solo self-Pivot Swarm detected; publishing ${root} directly without remote Pivot receipt.`,
-      );
-      return null;
-    }
+  if (!self && !remote.length)
     throw new HostError(
-      "Publication requires an independent Pivot node. Declare another member with swarm profile --pivot true; HEAD was not changed.",
+      "Publication requires an authorized Pivot. Ask the Owner to grant Pivot HEAD authority; HEAD was not changed.",
     );
-  }
   const authorized = remote.filter(
     ({ member }) =>
       member.publicKey === config.owner ||
@@ -3477,7 +3469,7 @@ async function requestPivotWriteReceipt(
         ? member.role === "pivot"
         : member.pivotAuthority === true),
   );
-  const candidates = authorized.length
+  const remoteCandidates = authorized.length
     ? [
         ...authorized,
         ...remote.filter(
@@ -3488,6 +3480,7 @@ async function requestPivotWriteReceipt(
         ),
       ]
     : remote;
+  const candidates = self ? [self, ...remoteCandidates] : remoteCandidates;
   if (!context.requestPivotReceipt && !context.node)
     throw new HostError("State pin requires an active publishing node.");
   const c = coordinates(url);
@@ -3513,16 +3506,19 @@ async function requestPivotWriteReceipt(
   const errors: string[] = [];
   for (const pivot of candidates) {
     try {
-      const receipt = context.requestPivotReceipt
-        ? await context.requestPivotReceipt(pivot, request, signal)
-        : await requestPivotReceiptOverP2p(
-            context.node!,
-            pivot.member.peerId,
-            pivot.profile.addresses,
-            request,
-            signal,
-            context.fetch,
-          );
+      const local = pivot === self;
+      const receipt = local
+        ? await handlePivotReceiptRequest(context, url, request, signal)
+        : context.requestPivotReceipt
+          ? await context.requestPivotReceipt(pivot, request, signal)
+          : await requestPivotReceiptOverP2p(
+              context.node!,
+              pivot.member.peerId,
+              pivot.profile.addresses,
+              request,
+              signal,
+              context.fetch,
+            );
       if (
         JSON.stringify(receipt.value) !== JSON.stringify({ root }) ||
         receipt.ifCid !== ifCid ||
@@ -3533,7 +3529,7 @@ async function requestPivotWriteReceipt(
           `Pivot ${pivot.member.publicKey} returned a receipt that does not match this publication.`,
         );
       context.diagnostic?.(
-        `[${url}] Received HEAD write receipt from Pivot ${pivot.profile.name} (${pivot.member.publicKey}).`,
+        `[${url}] Received HEAD write receipt from ${local ? "local" : "remote"} Pivot ${pivot.profile.name} (${pivot.member.publicKey})${local ? "; no independent replica is confirmed" : ""}.`,
       );
       return receipt;
     } catch (cause) {
@@ -3545,7 +3541,7 @@ async function requestPivotWriteReceipt(
     }
   }
   throw new HostError(
-    `No authorized independent Pivot issued a HEAD write receipt for publication ${root} (${errors.join("; ")}); HEAD was not changed.`,
+    `No authorized Pivot issued a HEAD write receipt for publication ${root} (${errors.join("; ")}); HEAD was not changed.`,
   );
 }
 
@@ -3608,7 +3604,7 @@ export async function handlePivotReceiptRequest(
   );
   try {
     if (CID.parse(request.root).code === dagPb.code) {
-      if (peers.length > 0)
+      if (peers.length > 0 && member.peerId !== node.peerId)
         await probePeer(node, member.peerId, peers, signal).catch(() => false);
       await readSnapshot(source, request.root, url);
       await pinPublication(source, [request.root], node, signal, context.fetch);

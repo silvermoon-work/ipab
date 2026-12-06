@@ -1,12 +1,23 @@
 # 测试规格（索引）：面向 Swarm Owner 的 Hub 运维 Web UI
 
-本测试规格承接 [test-scope/Spec.md](../test-scope/Spec.md)、[technical-spec/Spec.md](../technical-spec/Spec.md) 与 [technical-spec/Supplemental.md](../technical-spec/Supplemental.md)，严格对齐 `hub-client-mvp`（`202612060348e87a`）的 12 端点 `/v1/*` 协议与统一状态根模型；全部实现与自动化测试严格内聚于核心包 `apps/cli`，不依赖外部前端 SDK 包或构建链。
+本测试规格承接
+[test-scope/Spec.md](../test-scope/Spec.md)、[technical-spec/Spec.md](../technical-spec/Spec.md)
+与 [technical-spec/Supplemental.md](../technical-spec/Supplemental.md)，严格对齐
+`hub-client-mvp`（`202612060348e87a`）的 12 端点 `/v1/*`
+协议与统一状态根模型；全部实现与自动化测试严格内聚于核心包
+`apps/cli`，不依赖外部前端 SDK 包或构建链。
 
 ## 公共测试环境与前置条件
 
-- Node.js 版本符合仓库 `.node-version` 要求，通过 Vitest 单次运行（`pnpm --filter @ipab/cli test` 或根 `pnpm test`）。
-- 自动化测试全部在隔离临时目录中启动真实 `HubServer`（`127.0.0.1:0`）与真实回环 BFF `HubOwnerUiServer`（`127.0.0.1:0`），全程不启动 Kubo、不依赖公网或外部 Variables 服务。
-- 使用真实 Ed25519 密钥对（Owner、Hub A / Hub B / 未授权 Hub C、已批准成员 M1、待加入申请人 U1 / U2、非成员外部身份）及真实 `@ipab/ipfs-store` / DAG-CBOR / CARv1 编解码。
+- Node.js 版本符合仓库 `.node-version`
+  要求，通过 Vitest 单次运行（`pnpm --filter @ipab/cli test` 或根
+  `pnpm test`）。
+- 自动化测试全部在隔离临时目录中启动真实
+  `HubServer`（`127.0.0.1:0`）与真实回环 BFF
+  `HubOwnerUiServer`（`127.0.0.1:0`），全程不启动 Kubo、不依赖公网或外部 Variables 服务。
+- 使用真实 Ed25519 密钥对（Owner、Hub A / Hub B / 未授权 Hub
+  C、已批准成员 M1、待加入申请人 U1 / U2、非成员外部身份）及真实
+  `@ipab/ipfs-store` / DAG-CBOR / CARv1 编解码。
 
 ## 实现测试（自动化）
 
@@ -28,4 +39,3 @@
 
 - **远程 `tuanzi` 自托管 Hub 真实浏览器运维**
   - [TC-10：真实浏览器 ipab hub ui --open 运维 tuanzi 远程 Hub 端到端闭环](./cases/TC-10.md)
-

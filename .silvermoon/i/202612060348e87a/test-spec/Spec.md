@@ -1,12 +1,18 @@
 # 测试规格（索引）：Swarm 单中心自托管 Hub 与去 Kubo 客户端（MVP）
 
-本测试规格承接 [test-scope/Spec.md](../test-scope/Spec.md) 与 [technical-spec/Spec.md](../technical-spec/Spec.md)，所有改动与自动化测试均收口于核心包（`apps/cli`，及按需的 `@ipab/ipfs-store`、`@ipab/bundle`），不涉及拆库中的非核心包。
+本测试规格承接 [test-scope/Spec.md](../test-scope/Spec.md) 与
+[technical-spec/Spec.md](../technical-spec/Spec.md)，所有改动与自动化测试均收口于核心包（`apps/cli`，及按需的
+`@ipab/ipfs-store`、`@ipab/bundle`），不涉及拆库中的非核心包。
 
 ## 公共测试环境与前置条件
 
-- Node.js 版本符合仓库 `.node-version` 要求，通过 Vitest 单次运行（`pnpm --filter @ipab/cli test` 或根 `pnpm test`）。
-- 自动化测试全部在隔离临时状态目录与 `127.0.0.1:0` 随机回环端口运行，**全程不启动、不下载 Kubo**，不依赖外部 Variables 服务或公网网络。
-- 使用真实 Ed25519 密钥对（Owner、Hub、Member A/B、未授权外部调用方）以及真实 `@ipab/ipfs-store` / UnixFS / DAG-CBOR / CARv1 编解码。
+- Node.js 版本符合仓库 `.node-version`
+  要求，通过 Vitest 单次运行（`pnpm --filter @ipab/cli test` 或根
+  `pnpm test`）。
+- 自动化测试全部在隔离临时状态目录与 `127.0.0.1:0`
+  随机回环端口运行，**全程不启动、不下载 Kubo**，不依赖外部 Variables 服务或公网网络。
+- 使用真实 Ed25519 密钥对（Owner、Hub、Member A/B、未授权外部调用方）以及真实
+  `@ipab/ipfs-store` / UnixFS / DAG-CBOR / CARv1 编解码。
 
 ## 实现测试（自动化）
 
@@ -31,4 +37,3 @@
 
 - **自托管 `tuanzi` HTTPS 接入与多设备协同**
   - [TC-12：tuanzi 自托管 Hub（Tunnel/Tailscale）与零 Kubo 客户端实网闭环](./cases/TC-12.md)
-

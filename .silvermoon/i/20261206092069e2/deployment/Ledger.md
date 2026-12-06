@@ -1,19 +1,51 @@
 # 部署记录（Ledger）
 
-> 本文件是 `deployment`
-> 阶段的主入口台账模板（非机器强制），用于记录“部署了哪些东西、验了哪些东西”，可按需调整或在本目录增设支撑文档。默认
-> `consensus`：先在既有运维授权下由 Agent
-> 自测实际部署结果，提交后由用户亲手操作验证并明确接受，再记录 `deployment` 的
-> `accept`（`authority: "user"`）。Check 不会判断部署报告或运行结果的真实性。
+## 部署版本与环境
 
-## 部署内容（部署了哪些东西）
+- **核心实现提交**：`322fdde75327557f6b97f6052888c9b30b23c3dd`（构建产物
+  `@ipab/cli@0.1.0-rc.16`，`apps/cli/dist/main.js`）
+- **边界与发布状态**：改动严格收口在 `apps/cli`，`ipab hub serve`
+  零 UI 路由，未向 npm 发布。
 
-<!-- 说明部署版本／commit、目标环境、关键变更、访问入口及必要的回滚说明。 -->
+## 自动化与包校验
 
-## Agent 自测记录（验了哪些东西）
+| 校验项                                             | 结果                                                             |
+| -------------------------------------------------- | ---------------------------------------------------------------- |
+| `pnpm --filter @ipab/cli lint-package`（publint）  | 通过                                                             |
+| `pnpm typecheck`                                   | 通过                                                             |
+| `pnpm lint`                                        | 通过                                                             |
+| `pnpm exec prettier --check apps/cli`              | 通过                                                             |
+| `pnpm --filter @ipab/cli test test/hub-ui.test.ts` | 14/14 通过（覆盖 `TC-01`–`TC-09` 及 7 项代码审查安全／交互回归） |
+| `pnpm --filter @ipab/cli test-ci`                  | 51 files / 688 passed / 0 failed                                 |
 
-<!-- 记录 Agent 对实际部署结果的真实自测步骤、对象与结论。 -->
+## 真实构建产物端到端实测（`TC-10` Agent 自测证据）
 
-## 用户验收指引
+### 本地实测
 
-<!-- 提供供用户亲手操作验证的入口、关键步骤与预期现象。 -->
+启动
+`node apps/cli/dist/main.js hub ui <hub-url> --owner <owner> --port 0`（严格绑定
+`127.0.0.1`）：
+
+- 连续两次 `GET /` 返回 `200` HTML 且每次 CSP nonce 独立（`18202450…` ≠
+  `4d63b5e6…`），响应中零私钥泄露。
+- `GET /api/snapshot` 返回
+  `trust.verified=true`、`session.writable=true`、`members`、`requests`、`authority`
+  与可复制 `invites.joinCommand`。
+- 携带 CSRF Token + `Origin` + `Sec-Fetch-Site: same-origin` 依次执行：
+  - `POST /api/requests/review`：批准 Client C，`seq=10`；
+  - `POST /api/members/mutate`：降级只读 `seq=11` 并移除 `seq=12`；
+  - `POST /api/authority/update`：授权第 2 个 Hub 公钥，`authorityEpoch=2`、`seq=13`，并经独立客户端
+    `swarm status` 确认。
+- 核实 `hub serve` 的 `GET /` 持续返回 `401`（无 UI 暴露）。
+
+### 跨机 `tuanzi` 联调
+
+- Windows 本地启动 `ipab hub ui` 连接通过 SSH 转发的 `tuanzi` 隔离 Hub，验证
+  `trust.verified=true`。
+- 在 BFF 中批准 Windows 零 Kubo 客户端加入（`seq=2`），并观察到后续发布推进至
+  `seq=3`。
+
+## 待用户最终验收事项
+
+请用户在浏览器亲自运行 `ipab hub ui --open`
+体验 4 个 Owner 视图交互并确认是否接受 `deployment`。

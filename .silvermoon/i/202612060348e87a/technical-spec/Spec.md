@@ -44,15 +44,17 @@
 
 ```text
 stateCid (DAG-CBOR, Hub HEAD 唯一指针)
-├── previousStateCid   ──▶ 上一版本 stateCid（或 null）
 ├── fsRootCid          ──▶ v7 UnixFS 用户文件系统树（ls / read / publish / rm 操作区）
 ├── membershipCid      ──▶ Owner 签名的 MembershipManifest（DAG-CBOR，只管授权与角色）
-└── profilesCid        ──▶ ProfilesMap（DAG-CBOR: publicKey -> profileCid）
-                           └── profileCid ──▶ 成员自签名的 MemberProfile（DAG-CBOR: name / description）
+├── profilesCid        ──▶ ProfilesMap（DAG-CBOR: publicKey -> profileCid）
+│                          └── profileCid ──▶ 成员自签名的 MemberProfile（DAG-CBOR: name / description）
+└── previousStateCid   (纯字符串弱引用，非 IPLD Link；不进入 DAG 闭包，允许随时 GC 剪除旧历史)
 ```
 
 - **文件系统纯净**：`fsRootCid` 与 `membershipCid` / `profilesCid` 平行挂载在 `stateCid` 下，用户日常 `ls` / `read` / `publish` 完全看不到内部治理或 Profile 对象。
-- **单 CID 全量可复制／可切主**：未来 `backbone-hub-failover` 中，骨干节点只需通过 P2P 同步最新 `stateCid`，即可一次性获得严格一致的**文件系统 + Owner 签名成员名单 + 全体成员自签名 Profile**，切中心时零额外数据库迁移。
+- **单 CID 活状态可复制／可切主，且历史可自由 GC 剪枝**：`stateCid` 的原生 IPLD Link **仅指向当前活状态**（`fsRootCid`、`membershipCid`、`profilesCid`），`previousStateCid` 仅以纯字符串弱引用记录审计线索、绝不作为原生 IPLD Link 串联历史。因此：
+  - 未来骨干节点同步最新 `stateCid` 时只拉取当前活状态闭包，不会拖入已删除的历史大文件；
+  - Hub 可按独立保留策略（如仅保留当前版本或最近 K 个／N 天版本）自由 GC 剪除过老历史 `stateCid` 及其无引用的旧数据块。
 - **未审批申请不污染 DAG**：只有尚未通过审批的临时申请队列（`POST /v1/membership/requests`）停留在 Hub 本地有界队列（带 TTL 与防刷限流），审批通过后再把成员写入 `membershipCid`、把展示信息写入 `profilesCid`。
 
 #### 端点一览（MVP 共 10 个端点）

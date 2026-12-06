@@ -42,9 +42,9 @@
   2. 分批调用 `POST /v1/blocks/has`（每批最多 512 个 CID），过滤出 Hub 尚未持有的 `missing` 列表；
   3. 将 `missing` 块按 `maxBlocksPutRequestBytes`（16 MiB）与 `maxBlocksPutBatch`（128 块）打包为若干 CARv1，调用 `POST /v1/blocks/put` 上传；
   4. 全部上传完成后调用 `POST /v1/mutations` 提交路径更新。
-- **Hub 侧暂存区与防垃圾保护**：
-  - 通过 `POST /v1/blocks/put` 上传但尚未被任何已提交 `HEAD` 引用的块，记入 Hub 的“未引用暂存集”并附带写入时间；
-  - 定期清理超过保留窗口（如 24 小时）仍未被当前或历史 `HEAD` 引用的孤立块，防止中断上传或恶意上传耗尽磁盘；
+- **Hub 侧暂存区、历史剪枝与防垃圾保护**：
+  - 通过 `POST /v1/blocks/put` 上传但尚未被已提交 `stateCid` 引用的块，记入 Hub 的“未引用暂存集”并附带写入时间；
+  - 由于 `stateCid` 仅以原生 IPLD Link 引用当前活状态（`fsRootCid`、`membershipCid`、`profilesCid`），`previousStateCid` 仅为纯字符串弱引用，Hub 可按保留策略定期执行 GC，安全回收超过保留窗口的未引用暂存块以及过老历史 `stateCid` 中已不再被引用的旧大文件块；
   - 同时对单块字节、单批 CAR 字节／块数与单次 Mutation 的 `ops` 数量施加显式上限（在 `/v1/info` 中宣告）。
 
 ---

@@ -18,7 +18,11 @@
   命令、参数处理与帮助信息。
 - 上述改动对应实现提交：初始实现
   `322fdde75327557f6b97f6052888c9b30b23c3dd`，组件库升级与审查修复
-  `fb0423036bf8a6f6a2e2bb3e4714ed9cad5abe0f`。
+  `fb0423036bf8a6f6a2e2bb3e4714ed9cad5abe0f`，Option A Owner
+  UI 精简（侧边栏、Overview KPI 与 Hub
+  Authority 视图以授权 Hub 数量与活跃状态替代主表面 Epoch 术语，同时保留底层
+  `authorityEpoch` 并发保护与次级 `Revision #N`
+  元数据）`6189de0d8fed10a3ee1b5ff4458b54312da18c3e`。
 - 范围严格收口于核心包 `apps/cli`（及工作区 `pnpm-workspace.yaml` /
   `pnpm-lock.yaml` 构建期 `devDependencies`）。`ipab hub serve`
   未挂载任何 UI 路由；TC-01 对此有回归断言。
@@ -49,21 +53,18 @@
 
 ## 验证记录
 
-以下命令均已在包含最新实现提交 `fb0423036bf8a6f6a2e2bb3e4714ed9cad5abe0f`
+以下命令均已在包含最新实现提交 `6189de0d8fed10a3ee1b5ff4458b54312da18c3e`
 的工作树中实际运行：
 
 - `pnpm --filter @ipab/cli build`：通过，生成 `dist/hub-ui/hub-ui.js`
-  （407,943 B）与 `dist/hub-ui/hub-ui.css`（59,077 B），零警告。
+  （408,264 B）与 `dist/hub-ui/hub-ui.css`（59,077 B），零警告。
 - `pnpm --filter @ipab/cli lint-package`（`publint --strict`）：通过，0 warnings
   / 0 errors。
-- `pnpm --filter @ipab/cli test test/hub-ui.test.ts`：14/14 passed（含升级后的
-  `TC-02` bootstrap JSON、静态资源安全头、Host/404 校验、零 `eval` 与零不安全
-  HTML 渲染槽断言）。
-- `pnpm --filter @ipab/cli test test/hub-mvp.test.ts`：12/12 passed。
 - `pnpm check`（全仓
   `format-check`、`build`、`check-static`、`lint`、`test-ci`）：48/48
   任务全部通过，其中 `@ipab/cli:test-ci` 51 个测试文件通过（688 passed、0
-  failed；15 个文件／383 个用例按套件标签跳过）。
+  failed；含 `test/hub-ui.test.ts` 14/14 及 Option A UI 表面与
+  `INVALID_AUTHORITY_EPOCH` 回归断言；15 个文件／383 个用例按套件标签跳过）。
 
 注：pnpm 命令输出了全局配置中 `globalPackagesConfig`
 未识别的提示；上述命令均以退出码 0 完成，该提示不是 lint 诊断。

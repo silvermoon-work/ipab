@@ -2,10 +2,12 @@
 
 ## 部署版本与环境
 
-- **核心实现提交**：`fb0423036bf8a6f6a2e2bb3e4714ed9cad5abe0f`（在初始实现
-  `322fdde75327557f6b97f6052888c9b30b23c3dd` 基础上升级为 React 19 + Radix UI +
-  Tailwind CSS v4 + Lucide React 离线构建产物，产出 `@ipab/cli@0.1.0-rc.16`
-  的 `apps/cli/dist/main.js`、`apps/cli/dist/hub-ui/hub-ui.js`（407,943 B）与
+- **核心实现提交**：`6189de0d8fed10a3ee1b5ff4458b54312da18c3e`（在初始实现
+  `322fdde75327557f6b97f6052888c9b30b23c3dd` 与组件库升级
+  `fb0423036bf8a6f6a2e2bb3e4714ed9cad5abe0f` 基础上应用 Option A
+  UI 精简，主表面以授权 Hub 数量与活跃状态替代 Epoch 术语并保留底层
+  `authorityEpoch` 并发保护，产出 `@ipab/cli@0.1.0-rc.16`
+  的 `apps/cli/dist/main.js`、`apps/cli/dist/hub-ui/hub-ui.js`（408,264 B）与
   `apps/cli/dist/hub-ui/hub-ui.css`（59,077 B））
 - **边界与发布状态**：改动严格收口在 `apps/cli`（所有前端 UI 依赖仅列于
   `devDependencies`），`ipab hub serve` 零 UI 路由，零外部 CDN/字体请求，未向
@@ -15,7 +17,7 @@
 
 | 校验项                                              | 结果                                                                      |
 | --------------------------------------------------- | ------------------------------------------------------------------------- |
-| `pnpm --filter @ipab/cli build`                     | 通过（生成 `dist/hub-ui/hub-ui.js` 407,943 B + `hub-ui.css` 59,077 B）    |
+| `pnpm --filter @ipab/cli build`                     | 通过（生成 `dist/hub-ui/hub-ui.js` 408,264 B + `hub-ui.css` 59,077 B）    |
 | `pnpm --filter @ipab/cli lint-package`（publint）   | 通过（0 warnings / 0 errors）                                             |
 | `pnpm --filter @ipab/cli test test/hub-ui.test.ts`  | 14/14 通过（覆盖 `TC-01`–`TC-09`、静态资源安全头及 7 项代码审查回归）     |
 | `pnpm --filter @ipab/cli test test/hub-mvp.test.ts` | 12/12 通过                                                                |

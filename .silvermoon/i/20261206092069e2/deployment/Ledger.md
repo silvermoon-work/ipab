@@ -2,21 +2,24 @@
 
 ## 部署版本与环境
 
-- **核心实现提交**：`322fdde75327557f6b97f6052888c9b30b23c3dd`（构建产物
-  `@ipab/cli@0.1.0-rc.16`，`apps/cli/dist/main.js`）
-- **边界与发布状态**：改动严格收口在 `apps/cli`，`ipab hub serve`
-  零 UI 路由，未向 npm 发布。
+- **核心实现提交**：`fb0423036bf8a6f6a2e2bb3e4714ed9cad5abe0f`（在初始实现
+  `322fdde75327557f6b97f6052888c9b30b23c3dd` 基础上升级为 React 19 + Radix UI +
+  Tailwind CSS v4 + Lucide React 离线构建产物，产出 `@ipab/cli@0.1.0-rc.16`
+  的 `apps/cli/dist/main.js`、`apps/cli/dist/hub-ui/hub-ui.js`（407,943 B）与
+  `apps/cli/dist/hub-ui/hub-ui.css`（59,077 B））
+- **边界与发布状态**：改动严格收口在 `apps/cli`（所有前端 UI 依赖仅列于
+  `devDependencies`），`ipab hub serve` 零 UI 路由，零外部 CDN/字体请求，未向
+  npm 发布。
 
 ## 自动化与包校验
 
-| 校验项                                             | 结果                                                             |
-| -------------------------------------------------- | ---------------------------------------------------------------- |
-| `pnpm --filter @ipab/cli lint-package`（publint）  | 通过                                                             |
-| `pnpm typecheck`                                   | 通过                                                             |
-| `pnpm lint`                                        | 通过                                                             |
-| `pnpm exec prettier --check apps/cli`              | 通过                                                             |
-| `pnpm --filter @ipab/cli test test/hub-ui.test.ts` | 14/14 通过（覆盖 `TC-01`–`TC-09` 及 7 项代码审查安全／交互回归） |
-| `pnpm --filter @ipab/cli test-ci`                  | 51 files / 688 passed / 0 failed                                 |
+| 校验项                                              | 结果                                                                      |
+| --------------------------------------------------- | ------------------------------------------------------------------------- |
+| `pnpm --filter @ipab/cli build`                     | 通过（生成 `dist/hub-ui/hub-ui.js` 407,943 B + `hub-ui.css` 59,077 B）    |
+| `pnpm --filter @ipab/cli lint-package`（publint）   | 通过（0 warnings / 0 errors）                                             |
+| `pnpm --filter @ipab/cli test test/hub-ui.test.ts`  | 14/14 通过（覆盖 `TC-01`–`TC-09`、静态资源安全头及 7 项代码审查回归）     |
+| `pnpm --filter @ipab/cli test test/hub-mvp.test.ts` | 12/12 通过                                                                |
+| `pnpm check`（全仓 format/build/static/lint/test）  | 通过（48/48 tasks；`@ipab/cli:test-ci` 51 files / 688 passed / 0 failed） |
 
 ## 真实构建产物端到端实测（`TC-10` Agent 自测证据）
 

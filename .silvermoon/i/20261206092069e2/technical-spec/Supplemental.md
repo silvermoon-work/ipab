@@ -8,41 +8,51 @@
 
 ## 其他补充问题（调研结果）
 
-### 补充问题 1：前端在核心 `apps/cli` 内的零构建交付与样式复用策略
+### 补充问题 1：前端在核心 `apps/cli` 内的构建期离线打包与样式策略
 
-#### 架构边界：严格内聚于 `apps/cli`，零非核心包依赖
+#### 架构边界：严格内聚于 `apps/cli`，零非核心包依赖与零运行时依赖膨胀
 
 主干已完成领域扩展（Check/Silvermoon、Slides、Incubator 等）向独立仓库的拆分，并将剩余前端 SDK 重命名为
-`@ipab/web-app-sdk` 与 `@ipab/bundle-viewer-sdk`。因此，Hub Owner Web
-UI 必须**严格内聚在核心 `apps/cli` 内**，**不依赖或修改**
-`@ipab/web-app-sdk`、`@ipab/bundle-viewer-sdk` 或 `templates/*`，也**不引入**
-React/Vue/Vite 等额外前端构建流水线，完全沿用 `apps/cli/src/daemon-ui.ts`
-已验证的零构建交付模式：
+`@ipab/web-app-sdk` 与 `@ipab/bundle-viewer-sdk`。因此，Hub Owner Web UI
+**严格内聚在核心 `apps/cli` 内**，**不依赖或修改**
+`@ipab/web-app-sdk`、`@ipab/bundle-viewer-sdk` 或 `templates/*`，并将所有 UI
+组件库依赖（`react`、`react-dom`、`radix-ui`、`tailwindcss`、`@tailwindcss/vite`、`lucide-react`）严格放在
+`apps/cli/package.json` 的 **`devDependencies`** 中，保持 `@ipab/cli`
+零新增运行时依赖：
 
 1. **模块划分（全部位于 `apps/cli/src/`）**：
-   - `apps/cli/src/hub-owner-ui.ts`：导出
-     `renderHubOwnerUiHtml({ csrfToken, scriptNonce, mode, writable })`
-     以及可单测的前端纯数据辅助类型（快照聚合接口
-     `HubOwnerUiSnapshot`、脱敏辅助函数）；
-   - `apps/cli/src/hub-owner-ui-server.ts`：实现本地回环 BFF
-     HTTP 服务、安全中间件（DNS-Rebinding / CSRF / CSP）、上游 Hub
-     v1 客户端封装、不可变 DAG 块 LRU 缓存以及同机本地只读统计采集；
-   - `apps/cli/src/cli.ts`：在 `ipab hub` 子命令族下挂载 `ipab hub ui`。
-2. **编译与产物一致性**：
-   - 仅依赖 `apps/cli` 既有的 `tsc --project tsconfig.build.json`（见
-     `apps/cli/scripts/build.mjs`），产出的 `dist/hub-owner-ui.js` 与
-     `dist/hub-owner-ui-server.js` 随 `@ipab/cli` 的 `files: ["dist", "src"]`
-     自然打包，零额外 npm 运行时依赖，不增加包体积负担。
-3. **视觉与 CSS Token 复用**：
-   - 复用 `apps/cli/src/daemon-ui.ts`
-     的整套基础 CSS 变量（`--bg`、`--surface`、`--surface-2`、`--border`、`--text`、`--muted`、`--ok`/`--ok-bg`、`--warn`/`--warn-bg`、`--err`/`--err-bg`、`--accent`/`--accent-bg`、`--mono`、`--sans`）与
-     `@media (prefers-color-scheme: dark)` 暗色自适应规则；
-   - 新增极少量 Owner 运维专用样式原语：`.btn-primary`、`.btn-danger`、`.modal-backdrop`
-     /
-     `dialog.confirm-dialog`、`.progress-bar`（队列水位条）、`.copy-btn`、`.toast-stack`；
-   - **纯 DOM API 渲染（禁止 `innerHTML`）**：沿用 `daemon-ui.ts` 的
-     `el(tag, cls, text)` + `textContent`
-     模式构造全部界面节点，彻底杜绝将不可信文本拼接为 HTML 字符串。
+   - `apps/cli/src/hub-ui-app/`：基于 React 19 + Radix UI + Tailwind CSS v4 +
+     Lucide
+     React 编写的控制台前端源码（`App.tsx`、`api.ts`、`styles.css`、`tsconfig.json`、`components/ui/primitives.tsx`、`components/{ToastStack,ConfirmDialog,ShortcutsDialog}.tsx`、`views/{Overview,Requests,Members,Authority}View.tsx`）；
+   - `apps/cli/src/hub-ui-html.ts`：导出轻量 HTML 壳渲染函数
+     `renderHubOwnerUiHtml({ csrfToken, scriptNonce, mode, writable })`（注入严格转义的
+     bootstrap JSON、CSRF `<meta>`、`/assets/hub-ui.css` 及带 nonce 的
+     `<script nonce="..." type="module" src="/assets/hub-ui.js">`）以及可单测的数据类型与脱敏函数
+     `redactHubUiText`；
+   - `apps/cli/src/hub-ui.ts`：实现本地回环 BFF
+     HTTP 服务、安全中间件（DNS-Rebinding / CSRF /
+     CSP）、受白名单保护的静态资源路由 `/assets/hub-ui.js` 与
+     `/assets/hub-ui.css`、上游 Hub v1 客户端封装、不可变 DAG 块 LRU
+     缓存以及同机本地只读统计采集；
+   - `apps/cli/src/hub-cli.ts` 与 `apps/cli/src/cli.ts`：挂载 `ipab hub ui`
+     子命令与帮助信息。
+2. **构建期离线单包交付与产物一致性**：
+   - `apps/cli/scripts/build.mjs` 在 `tsc --project tsconfig.build.json`
+     编译完成后调用 Vite 8 +
+     `@tailwindcss/vite`（`cssCodeSplit: false`、`codeSplitting: false`），将
+     `src/hub-ui-app/` 编译为离线自包含的 `dist/hub-ui/hub-ui.js` 与
+     `dist/hub-ui/hub-ui.css`（零外部 Google Fonts 或 CDN 请求，零 `eval` /
+     `new Function`），随
+     `@ipab/cli` 的 `files: ["dist", "src"]` 打包交付并通过 `publint --strict`；
+   - `apps/cli/src/hub-ui-app/tsconfig.json` 隔离浏览器 DOM/JSX 类型，不污染
+     Node CLI 的 `apps/cli/tsconfig.json`，由 `typecheck` 与 ESLint 同步覆盖。
+3. **视觉体系与安全渲染**：
+   - 采用亮／暗双主题（默认跟随系统偏好，顶栏提供显式主题切换按钮）、清晰的系统字体与等宽字体层级、Radix
+     UI 原语（`Dialog`、`Select`、`Tooltip`、`Separator`）与 Lucide 图标；
+   - **安全文本渲染（禁止 `dangerouslySetInnerHTML` /
+     `innerHTML`）**：所有不可信字段（申请人
+     `name`/`note`、自签名 Profile `name`/`description`）一律通过 React
+     安全文本节点渲染。
 
 ---
 
@@ -97,15 +107,17 @@ React/Vue/Vite 等额外前端构建流水线，完全沿用 `apps/cli/src/daemo
 
 #### 防线 4：Nonce 级严格 CSP 与安全响应头
 
-- 对所有响应附加：`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`；
-- 对 `GET /` 升级 `daemon.ts` 的 CSP，为每次页面响应生成独立 16 字节随机
-  `scriptNonce`：
+- 对所有响应（含 `/assets/hub-ui.js` 与
+  `/assets/hub-ui.css`）附加：`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`；
+- 对 `GET /` 为每次页面响应生成独立 16 字节随机 `scriptNonce`：
   ```text
-  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-<scriptNonce>'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+  Content-Security-Policy: default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'nonce-<scriptNonce>'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
   ```
-- 相比
-  `script-src 'unsafe-inline'`，Nonce 策略可阻止任何注入的内联事件处理器（如
-  `onclick=`）或 `<script>` 标签执行。
+- 脚本严格限制为 `script-src 'nonce-<scriptNonce>'`（禁用 `unsafe-inline` 与
+  `unsafe-eval`），外部样式表与 Radix Popper 浮层定位使用
+  `style-src 'self' 'unsafe-inline'`；静态资源路由仅白名单放行
+  `/assets/hub-ui.js`
+  与 `/assets/hub-ui.css` 并受同样的 `Host`/`Origin`/`Sec-Fetch-Site` 校验保护。
 
 #### 防线 5：输入限流、不可信内容防御与敏感信息脱敏
 
@@ -130,10 +142,9 @@ React/Vue/Vite 等额外前端构建流水线，完全沿用 `apps/cli/src/daemo
   `<main>`（主工作区）；
 - **状态同步**：当前选中导航项设置 `aria-current="page"`；顶部全局错误横幅使用
   `role="alert"`；操作结果 Toast 容器使用 `aria-live="polite"`；
-- **原生对话框焦点陷阱**：Remove 成员与 Revoke Hub
-  Key 的高危确认弹窗优先使用 HTML 原生
-  `<dialog>`（`showModal()`），天然提供焦点陷阱、`Esc`
-  关闭、背景惰化（inert）与关闭后焦点自动回还触发按钮；
+- **组件库对话框焦点陷阱**：Remove 成员、Add Member、Atomic Replace Key 与
+  Revoke Hub Key 的弹窗使用 Radix `Dialog` 原语，提供焦点陷阱、`Esc`
+  关闭、背景遮罩与关闭后焦点自动回还，并通过实时 DOM 浮层检测（`[role="dialog"][data-state="open"], [role="listbox"][data-state="open"]`）确保交互期间安全暂缓轮询覆盖且卸载不泄漏状态；
 - **对比度与数字对齐**：亮／暗两套主题的文字、徽章与边框对比度满足 WCAG 2.1
   AA（正文 ≥ 4.5:1）；`seq`、时间戳、字节数、队列占比统一启用
   `font-variant-numeric: tabular-nums` 防止轮询刷新时数字横向抖动。

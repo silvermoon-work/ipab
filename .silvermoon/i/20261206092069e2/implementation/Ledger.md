@@ -2,12 +2,25 @@
 
 ## 实现改动
 
-- `apps/cli/src/hub-ui.ts`：实现 Owner-facing loopback Hub UI 服务与 API。
-- `apps/cli/src/hub-ui-html.ts`：实现内嵌 UI 页面资源。
-- `apps/cli/src/hub-cli.ts`：接入 `ipab hub ui` 命令及其参数处理。
-- `apps/cli/src/cli.ts`：注册 CLI 命令入口及帮助信息。
-- 上述改动对应实现提交：`322fdde75327557f6b97f6052888c9b30b23c3dd`。
-- 范围严格收口于核心包 `apps/cli`。`ipab hub serve`
+- `apps/cli/src/hub-ui.ts`：实现 Owner-facing loopback Hub UI BFF 服务、API
+  与白名单静态资源路由（`/assets/hub-ui.js`、`/assets/hub-ui.css`）。
+- `apps/cli/src/hub-ui-html.ts`：实现轻量 HTML 壳（注入 CSRF token、转义
+  bootstrap JSON 与带 nonce 的外部模块脚本）并保留 `HubOwnerUiSnapshot` 与
+  `redactHubUiText` 导出。
+- `apps/cli/src/hub-ui-app/`：新增基于 **React 19 + Radix UI (`radix-ui`) +
+  Tailwind CSS v4 + Lucide React**
+  的现代化运维控制台组件树（`App.tsx`、`api.ts`、`styles.css`、`tsconfig.json`、`components/ui/primitives.tsx`、`components/{ToastStack,ConfirmDialog,ShortcutsDialog}.tsx`、`views/{Overview,Requests,Members,Authority}View.tsx`），修复弹窗进入动画定位、卸载浮层状态防泄漏、带标点姓名首字母提取与
+  `MonoValue` 单行排版。
+- `apps/cli/scripts/build.mjs`：在 `tsc --project tsconfig.build.json` 后集成
+  Vite 8 + `@tailwindcss/vite` 离线单包构建，输出 `dist/hub-ui/hub-ui.js` 与
+  `dist/hub-ui/hub-ui.css`（零运行时依赖、零外链 CDN/字体）。
+- `apps/cli/src/hub-cli.ts` / `apps/cli/src/cli.ts`：接入 `ipab hub ui`
+  命令、参数处理与帮助信息。
+- 上述改动对应实现提交：初始实现
+  `322fdde75327557f6b97f6052888c9b30b23c3dd`，组件库升级与审查修复
+  `fb0423036bf8a6f6a2e2bb3e4714ed9cad5abe0f`。
+- 范围严格收口于核心包 `apps/cli`（及工作区 `pnpm-workspace.yaml` /
+  `pnpm-lock.yaml` 构建期 `devDependencies`）。`ipab hub serve`
   未挂载任何 UI 路由；TC-01 对此有回归断言。
 
 ## 测试用例变更记录
@@ -36,17 +49,21 @@
 
 ## 验证记录
 
-以下命令均已在包含实现提交内容的工作树中实际运行：
+以下命令均已在包含最新实现提交 `fb0423036bf8a6f6a2e2bb3e4714ed9cad5abe0f`
+的工作树中实际运行：
 
-- `pnpm exec prettier --check apps/cli`：通过，所有匹配文件符合 Prettier 格式。
-- `pnpm --filter @ipab/cli typecheck`：通过。
-- `pnpm --filter @ipab/cli build`：通过。
-- `pnpm --filter @ipab/cli test test/hub-ui.test.ts`：14/14 passed。
-- `pnpm --filter @ipab/cli test-ci`：51 个测试文件通过，688 passed、0
-  failed；另有 15 个文件／383 个用例按套件配置跳过。
-- `pnpm lint`：通过，0 个 lint errors、0 个 lint
-  warnings（Turbo 报告任务缓存命中）。
-- 代码审查列出的 7 项安全／交互问题均已修复，并由上述新增回归覆盖。
+- `pnpm --filter @ipab/cli build`：通过，生成 `dist/hub-ui/hub-ui.js`
+  （407,943 B）与 `dist/hub-ui/hub-ui.css`（59,077 B），零警告。
+- `pnpm --filter @ipab/cli lint-package`（`publint --strict`）：通过，0 warnings
+  / 0 errors。
+- `pnpm --filter @ipab/cli test test/hub-ui.test.ts`：14/14 passed（含升级后的
+  `TC-02` bootstrap JSON、静态资源安全头、Host/404 校验、零 `eval` 与零不安全
+  HTML 渲染槽断言）。
+- `pnpm --filter @ipab/cli test test/hub-mvp.test.ts`：12/12 passed。
+- `pnpm check`（全仓
+  `format-check`、`build`、`check-static`、`lint`、`test-ci`）：48/48
+  任务全部通过，其中 `@ipab/cli:test-ci` 51 个测试文件通过（688 passed、0
+  failed；15 个文件／383 个用例按套件标签跳过）。
 
 注：pnpm 命令输出了全局配置中 `globalPackagesConfig`
 未识别的提示；上述命令均以退出码 0 完成，该提示不是 lint 诊断。

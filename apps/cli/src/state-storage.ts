@@ -26,6 +26,7 @@ const files = [
   `${database}-journal`,
   `${database}-wal`,
   `${database}-shm`,
+  "hub-swarms.json",
 ];
 const directories = [
   "runtime",
@@ -37,6 +38,8 @@ const directories = [
   "swarm-daemon",
   "swarm-inspections",
   "swarm-observations",
+  "hub",
+  "hub-cache",
 ];
 const windows = () => process.platform === "win32";
 function unsafe(reason?: string): never {

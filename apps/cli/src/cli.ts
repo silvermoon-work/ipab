@@ -6,6 +6,7 @@ import type { IpfsStore } from "@ipab/ipfs-store";
 import stringWidth from "string-width";
 import {
   LOCAL_SWARM_ALIAS,
+  LOCAL_SWARM_URL,
   configKey,
   effectiveConfig,
   isLocalSwarm,
@@ -18,6 +19,13 @@ import {
   type ConfigKey,
   type GlobalOptions,
 } from "./config.js";
+import {
+  getDefaultHubSwarmAlias,
+  getHubSwarm,
+  listHubSwarms,
+  resolveHubSwarm,
+  setDefaultHubSwarmAlias,
+} from "./hub-store.js";
 import { HostError, object, syntax } from "./host-error.js";
 import {
   exactCid,
@@ -147,6 +155,20 @@ const commands: Record<string, string> = {
   "swarm use": "swarm use URL_OR_ALIAS",
   "swarm remove": "swarm remove URL_OR_ALIAS",
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
+  "swarm join":
+    "swarm join HUB_URL --owner OWNER_PUBLIC_KEY [--swarm-id ID] [--name NAME] [--note TEXT] [--code JOIN_CODE] [--alias ALIAS]",
+  "swarm connect":
+    "swarm connect HUB_URL --owner OWNER_PUBLIC_KEY [--swarm-id ID] [--alias ALIAS]",
+  "hub init": "hub init [--name NAME] [--dir DIR] [--max-history N]",
+  "hub serve":
+    "hub serve [--dir DIR] [--listen HOST:PORT] [--trust-proxy] [--join-code CODE] [--no-join-requests]",
+  "hub request list": "hub request list",
+  "hub request review":
+    "hub request review REQUEST_ID (--approve | --reject) [--permissions PERMS]",
+  "hub member list": "hub member list",
+  "hub member add": "hub member add PUBLIC_KEY [--permissions PERMS]",
+  "hub member remove": "hub member remove PUBLIC_KEY",
+  "hub authority update": "hub authority update HUB_PUBLIC_KEY...",
   publish: "publish NAME SOURCE [--expect OLD_CID]",
   get: "get REF [--raw] [--refresh | --no-refresh] [-o DIRECTORY]",
   search:
@@ -189,6 +211,10 @@ const commands: Record<string, string> = {
 const groups: Record<string, string> = {
   skills: "Discover, associate, and synchronize Swarm Skills",
   swarm: "Create, authorize, select and manage personal swarms",
+  hub: "Initialize, serve, and administer a self-hosted Swarm Hub",
+  "hub request": "Inspect and review Hub join requests",
+  "hub member": "List, add, update, and remove Hub Swarm members",
+  "hub authority": "Update Owner-signed Hub authority keys",
   bundle: "Create, inspect and import content bundles",
   pin: "Retain an exact CID or follow a shared Swarm Name",
   register: "Associate content types with Apps",
@@ -618,6 +644,103 @@ const commandHelp: Record<
       "Content-CID CAS prevents overwriting concurrent organization changes.",
       "Shared name changes do not rename local registry aliases.",
     ],
+  },
+  "swarm join": {
+    summary: "Submit a signed join request to a self-hosted Hub Swarm",
+    arguments: ["HUB_URL  HTTPS Hub origin (HTTP allowed for loopback)."],
+    options: [
+      "--owner OWNER_PUBLIC_KEY  Pinned Owner Ed25519 trust anchor (required).",
+      "--name NAME               Applicant display name.",
+      "--note TEXT               Optional device or applicant note.",
+      "--code JOIN_CODE          Optional Hub invitation code.",
+      "--alias ALIAS             Local Hub Swarm alias.",
+    ],
+    examples: [
+      "ipab swarm join https://hub.example.com --owner OWNER_PUBKEY --name Alice --alias work",
+    ],
+    notes: [
+      "Zero-Kubo HTTP client operation; does not download or start Kubo or a local daemon.",
+    ],
+  },
+  "swarm connect": {
+    summary: "Verify and register an existing self-hosted Hub Swarm connection",
+    arguments: ["HUB_URL  HTTPS Hub origin (HTTP allowed for loopback)."],
+    options: [
+      "--owner OWNER_PUBLIC_KEY  Pinned Owner Ed25519 trust anchor (required).",
+      "--alias ALIAS             Local Hub Swarm alias.",
+    ],
+    examples: [
+      "ipab swarm connect https://hub.example.com --owner OWNER_PUBKEY --alias work",
+    ],
+    notes: [
+      "Verifies the 2-hop trust chain (Owner -> HubAuthority -> Hub headSignature) before saving.",
+    ],
+  },
+  "hub init": {
+    summary: "Initialize a self-hosted Swarm Hub state directory",
+    options: [
+      "--name NAME        Swarm display name (default: ipab-hub).",
+      "--dir DIR          Hub data directory (default: <state-dir>/hub).",
+      "--max-history N    Bounded snapshot history window (default: 30).",
+    ],
+    examples: ['ipab hub init --name "Team Hub" --dir ./hub-data'],
+  },
+  "hub serve": {
+    summary: "Start the self-hosted Swarm Hub HTTP server",
+    options: [
+      "--dir DIR             Hub data directory (default: <state-dir>/hub).",
+      "--listen HOST:PORT    Bind address (default: 127.0.0.1:8787).",
+      "--trust-proxy         Trust CF-Connecting-IP / X-Forwarded-For for join rate limiting.",
+      "--join-code CODE      Require an invitation code for join requests.",
+      "--no-join-requests    Disable public join requests.",
+    ],
+    examples: ["ipab hub serve --dir ./hub-data --listen 127.0.0.1:8787"],
+  },
+  "hub request list": {
+    summary: "List pending join requests on the selected Hub Swarm (Owner)",
+    options: [
+      "--url HUB_URL             Optional explicit Hub URL.",
+      "--owner OWNER_PUBLIC_KEY  Optional explicit Owner anchor.",
+    ],
+    examples: ["ipab --swarm work hub request list"],
+  },
+  "hub request review": {
+    summary: "Approve or reject a pending Hub join request (Owner)",
+    arguments: ["REQUEST_ID  Pending request ID from hub request list."],
+    options: [
+      "--approve              Approve the request and add the member.",
+      "--reject               Reject and remove the pending request.",
+      "--permissions PERMS    Comma-separated permissions (default: read,write).",
+    ],
+    examples: [
+      "ipab --swarm work hub request review REQ_ID --approve",
+      "ipab --swarm work hub request review REQ_ID --reject",
+    ],
+  },
+  "hub member list": {
+    summary: "List approved members on the selected Hub Swarm",
+    examples: ["ipab --swarm work hub member list"],
+  },
+  "hub member add": {
+    summary: "Add or update an approved Hub Swarm member (Owner)",
+    arguments: ["PUBLIC_KEY  Member Ed25519 public key."],
+    options: [
+      "--permissions PERMS  Comma-separated permissions (default: read,write).",
+    ],
+    examples: [
+      "ipab --swarm work hub member add MEMBER_PUBKEY --permissions read,write",
+    ],
+  },
+  "hub member remove": {
+    summary: "Remove an approved Hub Swarm member immediately (Owner)",
+    arguments: ["PUBLIC_KEY  Member Ed25519 public key."],
+    examples: ["ipab --swarm work hub member remove MEMBER_PUBKEY"],
+  },
+  "hub authority update": {
+    summary: "Rotate or revoke authorized Hub host keys (Owner)",
+    arguments: ["HUB_PUBLIC_KEY  Authorized Hub Ed25519 public key(s)."],
+    options: ["--hub-key KEY  Repeatable authorized Hub Ed25519 public key."],
+    examples: ["ipab --swarm work hub authority update NEW_HUB_PUBKEY"],
   },
   search: {
     summary: "Search formal Names in the current swarm",
@@ -1101,6 +1224,7 @@ Usage: ipab [GLOBAL_OPTIONS] COMMAND
 
 Swarm management:
   swarm     ${groups.swarm}
+  hub       ${groups.hub}
 
 Shared file tree and Artifacts:
   fs        ${groups.fs}
@@ -1329,6 +1453,7 @@ interface Parsed {
   registrySwarms?: string[];
   agents?: string[];
   types?: string[];
+  hubKeys?: string[];
   help: boolean;
   version: boolean;
 }
@@ -1471,6 +1596,7 @@ export function parse(argv: readonly string[]): Parsed {
         "history",
         "store",
         "swarm",
+        "hub",
         "skills",
         "fs",
       ].includes(group)
@@ -1487,12 +1613,17 @@ export function parse(argv: readonly string[]): Parsed {
       result.help = true;
       return result;
     } else result.path = `${group} ${tokens.shift()!}`;
-    if (result.path === "swarm pivot") {
+    if (
+      result.path === "swarm pivot" ||
+      result.path === "hub request" ||
+      result.path === "hub member" ||
+      result.path === "hub authority"
+    ) {
       if (!tokens.length || tokens[0] === "-h" || tokens[0] === "--help") {
         result.help = true;
         return result;
       }
-      result.path = `swarm pivot ${tokens.shift()!}`;
+      result.path = `${result.path} ${tokens.shift()!}`;
     }
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
@@ -1536,111 +1667,150 @@ export function parse(argv: readonly string[]): Parsed {
         : result.path === "skills remove"
           ? []
           : ["force", "no-force"]
-    : result.path === "fs ls"
-      ? ["all", "recursive", "force", "no-force"]
-      : result.path === "fs stat"
-        ? ["force", "no-force"]
-        : result.path === "fs set"
-          ? ["replace"]
-          : result.path === "doctor"
-            ? ["fix", "yes"]
-            : result.path === "bundle build"
-              ? ["replace", "schema-only", "no-import"]
-              : result.path === "build"
-                ? ["replace", "no-import"]
-                : result.path === "publish"
-                  ? ["snapshot"]
-                  : [
-                        "get",
-                        "templates render",
-                        "templates list",
-                        "templates show",
-                      ].includes(result.path)
-                    ? result.path === "templates render"
-                      ? ["force", "no-force"]
-                      : result.path === "get"
-                        ? ["raw", "force", "no-force"]
-                        : ["force", "no-force"]
-                    : result.path === "search"
-                      ? ["all", "current", "force", "no-force"]
-                      : result.path === "swarm request"
-                        ? ["pivot"]
-                        : result.path === "swarm approve"
-                          ? ["yes", "again", "pivot"]
-                          : ["swarm status", "swarm members"].includes(
-                                result.path,
-                              )
-                            ? ["local", "force", "no-force"]
-                            : [
-                                  "swarm exclude",
-                                  "swarm set",
-                                  "swarm pivot grant",
-                                ].includes(result.path)
-                              ? ["yes"]
-                              : result.path === "register set"
-                                ? ["replace"]
-                                : result.path === "history remove"
+    : result.path === "hub serve"
+      ? ["trust-proxy", "no-join-requests"]
+      : result.path === "hub request review"
+        ? ["approve", "reject"]
+        : result.path === "fs ls"
+          ? ["all", "recursive", "force", "no-force"]
+          : result.path === "fs stat"
+            ? ["force", "no-force"]
+            : result.path === "fs set"
+              ? ["replace"]
+              : result.path === "doctor"
+                ? ["fix", "yes"]
+                : result.path === "bundle build"
+                  ? ["replace", "schema-only", "no-import"]
+                  : result.path === "build"
+                    ? ["replace", "no-import"]
+                    : result.path === "publish"
+                      ? ["snapshot"]
+                      : [
+                            "get",
+                            "templates render",
+                            "templates list",
+                            "templates show",
+                          ].includes(result.path)
+                        ? result.path === "templates render"
+                          ? ["force", "no-force"]
+                          : result.path === "get"
+                            ? ["raw", "force", "no-force"]
+                            : ["force", "no-force"]
+                        : result.path === "search"
+                          ? ["all", "current", "force", "no-force"]
+                          : result.path === "swarm request"
+                            ? ["pivot"]
+                            : result.path === "swarm approve"
+                              ? ["yes", "again", "pivot"]
+                              : ["swarm status", "swarm members"].includes(
+                                    result.path,
+                                  )
+                                ? ["local", "force", "no-force"]
+                                : [
+                                      "swarm exclude",
+                                      "swarm set",
+                                      "swarm pivot grant",
+                                    ].includes(result.path)
                                   ? ["yes"]
-                                  : result.path === "open"
-                                    ? ["log", "raw", "force", "no-force"]
-                                    : result.path === "pin"
-                                      ? ["force", "no-force"]
-                                      : result.path === "daemon ui"
-                                        ? ["open"]
-                                        : [];
+                                  : result.path === "register set"
+                                    ? ["replace"]
+                                    : result.path === "history remove"
+                                      ? ["yes"]
+                                      : result.path === "open"
+                                        ? ["log", "raw", "force", "no-force"]
+                                        : result.path === "pin"
+                                          ? ["force", "no-force"]
+                                          : result.path === "daemon ui"
+                                            ? ["open"]
+                                            : [];
   if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
     result.path === "swarm create"
       ? ["service", "resume", "name", "description", "alias"]
-      : result.path === "swarm request"
-        ? ["output"]
-        : result.path === "swarm export"
-          ? ["output"]
-          : result.path === "swarm profile"
-            ? ["address", "pivot"]
-            : result.path === "swarm replicate"
-              ? ["pivot"]
-              : result.path === "swarm update" || result.path === "profile"
-                ? ["name", "description"]
-                : result.path === "swarm approve"
-                  ? []
-                  : [
-                        "publish",
-                        "templates set",
-                        "templates remove",
-                        "fs set",
-                        "fs rm",
-                      ].includes(result.path)
-                    ? result.path === "fs set"
-                      ? ["expect", "source"]
-                      : ["expect"]
-                    : result.path === "get"
+      : result.path === "swarm join"
+        ? ["owner", "swarm-id", "name", "note", "code", "alias"]
+        : result.path === "swarm connect"
+          ? ["owner", "swarm-id", "alias"]
+          : result.path === "hub init"
+            ? ["name", "dir", "max-history"]
+            : result.path === "hub serve"
+              ? ["dir", "listen", "join-code"]
+              : result.path === "hub request list" ||
+                  result.path === "hub member list" ||
+                  result.path === "hub member remove" ||
+                  result.path === "hub authority update"
+                ? ["url", "owner"]
+                : result.path === "hub request review" ||
+                    result.path === "hub member add"
+                  ? ["permissions", "url", "owner"]
+                  : result.path === "swarm request"
+                    ? ["output"]
+                    : result.path === "swarm export"
                       ? ["output"]
-                      : result.path === "search"
-                        ? ["prefix", "kind", "schema", "limit", "offset"]
-                        : result.path === "templates render"
-                          ? ["description"]
-                          : result.path === "bundle build" ||
-                              result.path === "build"
-                            ? ["output"]
-                            : result.path === "history list"
-                              ? [
-                                  "app",
-                                  "status",
-                                  "since",
-                                  "until",
-                                  "limit",
-                                  "before",
-                                ]
-                              : result.path === "history remove"
-                                ? ["app", "status", "since", "until"]
-                                : result.path === "skills remove"
-                                  ? ["global"]
-                                  : [];
+                      : result.path === "swarm profile"
+                        ? flags.swarm !== undefined
+                          ? ["address", "pivot", "name", "description"]
+                          : ["address", "pivot"]
+                        : result.path === "swarm replicate"
+                          ? ["pivot"]
+                          : result.path === "swarm update" ||
+                              result.path === "profile"
+                            ? ["name", "description"]
+                            : result.path === "swarm approve"
+                              ? []
+                              : [
+                                    "publish",
+                                    "templates set",
+                                    "templates remove",
+                                    "fs set",
+                                    "fs rm",
+                                  ].includes(result.path)
+                                ? result.path === "fs set"
+                                  ? ["expect", "source"]
+                                  : ["expect"]
+                                : result.path === "get"
+                                  ? ["output"]
+                                  : result.path === "search"
+                                    ? [
+                                        "prefix",
+                                        "kind",
+                                        "schema",
+                                        "limit",
+                                        "offset",
+                                      ]
+                                    : result.path === "templates render"
+                                      ? ["description"]
+                                      : result.path === "bundle build" ||
+                                          result.path === "build"
+                                        ? ["output"]
+                                        : result.path === "history list"
+                                          ? [
+                                              "app",
+                                              "status",
+                                              "since",
+                                              "until",
+                                              "limit",
+                                              "before",
+                                            ]
+                                          : result.path === "history remove"
+                                            ? [
+                                                "app",
+                                                "status",
+                                                "since",
+                                                "until",
+                                              ]
+                                            : result.path === "skills remove"
+                                              ? ["global"]
+                                              : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
-      result.path === "swarm exclude" &&
+      [
+        "swarm exclude",
+        "hub member add",
+        "hub member remove",
+        "hub authority update",
+      ].includes(result.path) &&
       /^--[A-Za-z0-9_-]{41}$/.test(value)
     ) {
       result.positional.push(value);
@@ -1650,6 +1820,16 @@ export function parse(argv: readonly string[]): Parsed {
         syntax(
           "daemon manages all registered Swarms and does not accept --swarm.",
         );
+      if (result.path === "hub authority update" && option === "hub-key") {
+        const input = tokens.shift();
+        if (
+          input === undefined ||
+          (input.startsWith("--") && !/^[A-Za-z0-9_-]{43}$/.test(input))
+        )
+          syntax("--hub-key needs a value.");
+        (result.hubKeys ??= []).push(input);
+        continue;
+      }
       if (result.path === "skills sync" && option === "agent") {
         const input = tokens.shift();
         if (!input || input.startsWith("-")) syntax("--agent needs a value.");
@@ -1701,7 +1881,10 @@ export function parse(argv: readonly string[]): Parsed {
         if (
           input === undefined ||
           (input.startsWith("--") &&
-            !(option === "resume" && /^[A-Za-z0-9_-]{43}$/.test(input))) ||
+            !(
+              (option === "resume" || option === "owner") &&
+              /^[A-Za-z0-9_-]{43}$/.test(input)
+            )) ||
           (input === "" &&
             !["swarm update", "profile", "templates render"].includes(
               result.path,
@@ -1790,6 +1973,16 @@ export function parse(argv: readonly string[]): Parsed {
     "swarm use": [1, 1],
     "swarm remove": [1, 1],
     "swarm update": [0, 0],
+    "swarm join": [1, 1],
+    "swarm connect": [1, 1],
+    "hub init": [0, 0],
+    "hub serve": [0, 0],
+    "hub request list": [0, 0],
+    "hub request review": [1, 1],
+    "hub member list": [0, 0],
+    "hub member add": [1, 1],
+    "hub member remove": [1, 1],
+    "hub authority update": [0, Number.MAX_SAFE_INTEGER],
     publish: [2, 2],
     get: [1, 1],
     search: [1, 1],
@@ -1942,6 +2135,25 @@ export function parse(argv: readonly string[]): Parsed {
     parseValue("history.limit", result.options.limit, true);
   if (result.options.output === "-")
     syntax("CAR output requires a file path; binary stdout is not supported.");
+  if (
+    (result.path === "swarm join" || result.path === "swarm connect") &&
+    typeof result.options.owner !== "string"
+  )
+    syntax(`${result.path} requires --owner OWNER_PUBLIC_KEY.`);
+  if (result.path === "hub request review") {
+    const approve = Boolean(result.options.approve);
+    const reject = Boolean(result.options.reject);
+    if (approve === reject)
+      syntax(
+        "hub request review requires exactly one of --approve or --reject.",
+      );
+  }
+  if (
+    result.path === "hub authority update" &&
+    result.positional.length === 0 &&
+    (result.hubKeys?.length ?? 0) === 0
+  )
+    syntax("hub authority update requires at least one Hub public key.");
   if (result.path === "doctor" && result.options.yes && !result.options.fix)
     syntax("doctor --yes requires --fix.");
   return result;
@@ -2267,6 +2479,124 @@ async function performCli(
       }
     }
 
+    // Hub commands and zero-Kubo Hub Swarm operations never start a local Daemon or Kubo.
+    if (
+      parsed.path.startsWith("hub ") ||
+      parsed.path === "swarm join" ||
+      parsed.path === "swarm connect"
+    ) {
+      const { runHubCommand } = await import("./hub-cli.js");
+      return await runHubCommand(parsed, stateDir, io, env);
+    }
+
+    if (parsed.path === "swarm remove" || parsed.path === "swarm use") {
+      const hubEntry = await resolveHubSwarm(stateDir, parsed.positional[0]!);
+      if (hubEntry) {
+        const { runHubSwarmOperation } = await import("./hub-cli.js");
+        return await runHubSwarmOperation(parsed, hubEntry, stateDir, io, env);
+      }
+    }
+
+    if (
+      [
+        "swarm status",
+        "swarm members",
+        "swarm profile",
+        "fs ls",
+        "fs stat",
+        "fs set",
+        "fs rm",
+        "publish",
+        "get",
+      ].includes(parsed.path)
+    ) {
+      const uriSwarm =
+        (parsed.path === "publish" || parsed.path === "get") &&
+        parsed.positional[0]
+          ? (() => {
+              try {
+                return parseNameReference(parsed.positional[0])?.swarm;
+              } catch {
+                return undefined;
+              }
+            })()
+          : undefined;
+      const candidateRef = uriSwarm ?? parsed.flags.swarm;
+      let hubEntry = candidateRef
+        ? await resolveHubSwarm(stateDir, candidateRef)
+        : undefined;
+      if (!hubEntry && candidateRef === undefined) {
+        const defaultHubAlias = await getDefaultHubSwarmAlias(stateDir);
+        if (defaultHubAlias) {
+          hubEntry = await getHubSwarm(stateDir, defaultHubAlias);
+        }
+      }
+      if (hubEntry) {
+        const { runHubSwarmOperation } = await import("./hub-cli.js");
+        return await runHubSwarmOperation(parsed, hubEntry, stateDir, io, env);
+      }
+      if (
+        parsed.path === "swarm profile" &&
+        (parsed.options.name !== undefined ||
+          parsed.options.description !== undefined)
+      ) {
+        syntax(
+          "Personal names are account-wide. Use ipab profile --name NAME instead. For network configuration, use ipab --swarm URL_OR_ALIAS swarm profile --address MULTIADDR.",
+        );
+      }
+    }
+
+    if (parsed.path === "swarm list") {
+      const hubSwarms = await listHubSwarms(stateDir);
+      if (hubSwarms.length > 0 && !existsSync(join(stateDir, "state.sqlite"))) {
+        const defaultHubAlias = await getDefaultHubSwarmAlias(stateDir);
+        const savedHub = defaultHubAlias
+          ? hubSwarms.find((entry) => entry.alias === defaultHubAlias)
+          : undefined;
+        const flagHub = parsed.flags.swarm
+          ? await resolveHubSwarm(stateDir, parsed.flags.swarm)
+          : undefined;
+        const savedCurrent = savedHub ? savedHub.url : null;
+        const effectiveCurrent = flagHub
+          ? flagHub.url
+          : parsed.flags.swarm === LOCAL_SWARM_ALIAS
+            ? LOCAL_SWARM_URL
+            : (savedCurrent ?? LOCAL_SWARM_URL);
+        const source = parsed.flags.swarm
+          ? "flag"
+          : savedCurrent
+            ? "user"
+            : "default";
+        const allSwarms = [
+          { configUrl: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS, local: true },
+          ...hubSwarms.map((entry) => ({
+            configUrl: entry.url,
+            alias: entry.alias,
+            local: false,
+            hub: true,
+            owner: entry.owner,
+            ...(entry.swarmId ? { swarmId: entry.swarmId } : {}),
+          })),
+        ];
+        io.out(
+          parsed.flags.json
+            ? JSON.stringify({
+                swarms: allSwarms,
+                savedCurrent,
+                effectiveCurrent,
+                source,
+              })
+            : alignedRows(
+                allSwarms.map((entry) => [
+                  `${entry.configUrl === effectiveCurrent ? "*" : " "} ${entry.alias}${entry.local ? " [local]" : " [hub]"}`,
+                  entry.configUrl,
+                ]),
+              ).join("\n"),
+        );
+        return 0;
+      }
+    }
+
     // All remaining commands go through the local Daemon HTTP loopback API.
     cliHandle = await openCliClient(
       stateDir,
@@ -2316,10 +2646,26 @@ async function performCli(
     const resolveSwarm = (reference: string) =>
       resolveSwarmFromList(registeredSwarms, reference);
 
+    const flagHubForList =
+      parsed.path === "swarm list" && parsed.flags.swarm !== undefined
+        ? await resolveHubSwarm(stateDir, parsed.flags.swarm)
+        : undefined;
+    const effectiveFlagsForDaemon: GlobalOptions = flagHubForList
+      ? {
+          json: parsed.flags.json,
+          ...(parsed.flags.stateDir !== undefined
+            ? { stateDir: parsed.flags.stateDir }
+            : {}),
+          ...(parsed.flags.storeGateway !== undefined
+            ? { storeGateway: parsed.flags.storeGateway }
+            : {}),
+        }
+      : parsed.flags;
+
     const savedConfig = configSnapshot.saved ?? {};
     const computedItems = effectiveConfig(
       savedConfig,
-      parsed.flags,
+      effectiveFlagsForDaemon,
       env,
       resolveSwarm,
     );
@@ -2348,7 +2694,7 @@ async function performCli(
           : savedConfig;
       const current = effectiveConfig(
         saved,
-        parsed.flags,
+        effectiveFlagsForDaemon,
         env,
         resolveSwarm,
       ).find((item) => item.key === "swarm.default")!;
@@ -2393,27 +2739,62 @@ async function performCli(
     const [first, second] = parsed.positional;
 
     if (parsed.path === "swarm list") {
+      const hubSwarms = await listHubSwarms(stateDir);
+      const defaultHubAlias = hubSwarms.length
+        ? await getDefaultHubSwarmAlias(stateDir)
+        : null;
       const result = { swarms: registeredSwarms, ...selection() };
+      const savedHub = defaultHubAlias
+        ? hubSwarms.find((entry) => entry.alias === defaultHubAlias)
+        : undefined;
+      const effectiveCurrent = flagHubForList
+        ? flagHubForList.url
+        : parsed.flags.swarm !== undefined
+          ? result.effectiveCurrent
+          : (savedHub?.url ?? result.effectiveCurrent);
+      const savedCurrent = savedHub?.url ?? result.savedCurrent;
+      const source = flagHubForList
+        ? "flag"
+        : savedHub && result.source === "default"
+          ? "user"
+          : result.source;
+      const jsonSwarms = [
+        ...result.swarms.map((entry) => ({
+          configUrl: entry.cid,
+          alias: entry.alias,
+          local: Boolean(entry.local),
+        })),
+        ...hubSwarms.map((entry) => ({
+          configUrl: entry.url,
+          alias: entry.alias,
+          local: false,
+          hub: true,
+          owner: entry.owner,
+          ...(entry.swarmId ? { swarmId: entry.swarmId } : {}),
+        })),
+      ];
       emit(
         {
           ...result,
-          swarms: result.swarms.map((entry) => ({
-            configUrl: entry.cid,
-            alias: entry.alias,
-            local: Boolean(entry.local),
-          })),
+          source,
+          savedCurrent,
+          effectiveCurrent,
+          swarms: jsonSwarms,
         },
         [
-          ...alignedRows(
-            result.swarms.map((entry) => [
-              `${entry.cid === result.effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}${entry.local ? " [local]" : ""}`,
+          ...alignedRows([
+            ...result.swarms.map((entry) => [
+              `${entry.cid === effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}${entry.local ? " [local]" : ""}`,
               entry.cid,
             ]),
-          ),
-          ...(result.source === "flag" &&
-          result.effectiveCurrent !== result.savedCurrent
+            ...hubSwarms.map((entry) => [
+              `${entry.url === effectiveCurrent ? "*" : " "} ${entry.alias} [hub]`,
+              entry.url,
+            ]),
+          ]),
+          ...(source === "flag" && effectiveCurrent !== savedCurrent
             ? [
-                `Selected via --swarm: ${printable(String(result.swarms.find((entry) => entry.cid === result.effectiveCurrent)?.alias ?? result.effectiveCurrent ?? "(none)"))}; saved default: ${printable(String(result.swarms.find((entry) => entry.cid === result.savedCurrent)?.alias ?? result.savedCurrent ?? "(none)"))}.`,
+                `Selected via --swarm: ${printable(String(jsonSwarms.find((entry) => entry.configUrl === effectiveCurrent)?.alias ?? effectiveCurrent ?? "(none)"))}; saved default: ${printable(String(jsonSwarms.find((entry) => entry.configUrl === savedCurrent)?.alias ?? savedCurrent ?? "(none)"))}.`,
               ]
             : []),
         ].join("\n"),
@@ -2739,6 +3120,9 @@ async function performCli(
         await client.host.setConfig("swarm.default", resolvedUrl, {
           fromString: true,
         });
+        if ((await getDefaultHubSwarmAlias(stateDir)) !== null) {
+          await setDefaultHubSwarmAlias(stateDir, null);
+        }
         const result = selection(resolvedUrl);
         emit(result, `Saved current swarm: ${result.savedCurrent}`);
         if (result.source === "flag" || result.source === "env")

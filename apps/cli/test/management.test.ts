@@ -40,13 +40,14 @@ import {
 
 describe("CLI object semantics", { tags: ["unit"] }, () => {
   const cid = appSchemaCid.toString();
-  it("I01: discovers all twenty roots once in operational object sections", () => {
+  it("I01: discovers all root commands once in operational object sections", () => {
     const text = help();
     const entries = [...text.matchAll(/^ {2}([a-z]+)\s+/gm)].map(
       (entry) => entry[1],
     );
     const roots = [
       "swarm",
+      "hub",
       "fs",
       "publish",
       "search",

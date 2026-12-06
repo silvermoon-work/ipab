@@ -1,0 +1,1741 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { blockLength, headerLength } from "@ipld/car/buffer-writer";
+import * as dagCbor from "@ipld/dag-cbor";
+import * as dagPb from "@ipld/dag-pb";
+import { CID } from "multiformats/cid";
+import { bundleLimits } from "@ipab/bundle";
+import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { parseSwarmRootState, swarmRootType } from "@ipab/bundle/swarm-state";
+import { IpfsStore } from "@ipab/ipfs-store";
+import { HostError } from "./host-error.js";
+import {
+  DEFAULT_HUB_LIMITS,
+  DEFAULT_MAX_HISTORY,
+  DEFAULT_MAX_PENDING_REQUESTS,
+  DEFAULT_REQUEST_RATE_LIMIT_MAX,
+  DEFAULT_REQUEST_RATE_LIMIT_WINDOW_MS,
+  DEFAULT_STAGING_TTL_MS,
+  MAX_JOIN_REQUEST_BODY_BYTES,
+  DEFAULT_REQUEST_TTL_MS,
+  HubError,
+  NonceReplayCache,
+  bootstrapAuthScope,
+  decodeBlocksFromCar,
+  decodeDagCborBlock,
+  encodeBlocksToCar,
+  encodeDagCborBlock,
+  parseHubPermissions,
+  signHubAuthority,
+  signHubHeadAttestation,
+  verifyHubAuthority,
+  verifyHubHttpRequestSignature,
+  verifyHubMemberProfile,
+  type HubAuthority,
+  type HubBlock,
+  type HubFsMutationOp,
+  type HubHead,
+  type HubHeadReceipt,
+  type HubInfoResponse,
+  type HubLimits,
+  type HubMemberProfile,
+  type HubMemberSummary,
+  type HubMembership,
+  type HubPathConflict,
+  type HubPendingRequest,
+  type HubPermission,
+  type HubProfilesMap,
+  type HubSnapshot,
+} from "./hub-protocol.js";
+import type { Identity } from "./identity.js";
+import { secureNew } from "./identity.js";
+import { jsonBundle } from "./swarm.js";
+import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
+import {
+  applyUnixfsMutations,
+  listUnixfsDirectory,
+  resolveUnixfsPath,
+  type UnixfsMutation,
+} from "./unixfs-tree.js";
+
+const DEFAULT_PROTECTED_ROOT_FILES = new Set([
+  ".bundle.yaml",
+  ".bundle-type.yaml",
+  "entry.json",
+  "index.json",
+  "data.json",
+]);
+
+interface PersistedHubState {
+  v: 1;
+  swarmId: string;
+  name: string;
+  owner: string;
+  hubPublicKey: string;
+  seq: number;
+  headCid: string;
+  maxHistory: number;
+  pendingRequests: HubPendingRequest[];
+  idempotency: Record<string, HubHeadReceipt>;
+}
+
+export interface InitHubOptions {
+  hubDir: string;
+  name: string;
+  ownerIdentity: Identity;
+  hubIdentity?: Identity;
+  authorizedHubKeys?: string[];
+  swarmId?: string;
+  maxHistory?: number;
+}
+
+export interface InitHubResult {
+  hubDir: string;
+  swarmId: string;
+  name: string;
+  owner: string;
+  hubPublicKey: string;
+  seq: number;
+  headCid: string;
+  authorityEpoch: number;
+}
+
+export interface HubServerOptions {
+  hubDir: string;
+  host?: string;
+  port?: number;
+  limits?: Partial<HubLimits>;
+  trustProxy?: boolean;
+  allowJoinRequests?: boolean;
+  joinCode?: string;
+  maxPendingRequests?: number;
+  requestTtlMs?: number;
+  rateLimitMax?: number;
+  rateLimitWindowMs?: number;
+  stagingTtlMs?: number;
+  now?: () => number;
+  hubIdentityOverride?: Identity;
+  onBlocksGet?: (cids: string[]) => void;
+}
+
+export interface RunningHubServer {
+  url: string;
+  host: string;
+  port: number;
+  engine: HubEngine;
+  close(): Promise<void>;
+}
+
+async function atomicWriteJson(path: string, value: unknown): Promise<void> {
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  await rename(tmp, path);
+}
+
+async function generateEd25519Identity(): Promise<Identity> {
+  const pair = await generateKeyPair();
+  return { publicKey: pair.publicRaw, privateKey: pair.privatePkcs8 };
+}
+
+export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
+  const name = options.name.trim();
+  if (!name || name.length > 120) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "Hub name must be 1..120 chars.",
+    );
+  }
+  const maxHistory = options.maxHistory ?? DEFAULT_MAX_HISTORY;
+  if (!Number.isSafeInteger(maxHistory) || maxHistory < 1) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "maxHistory must be a positive integer.",
+    );
+  }
+  const swarmId = options.swarmId ?? randomBytes(8).toString("hex");
+  if (!/^[a-f0-9]{16}$/u.test(swarmId)) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "swarmId must be 16 lowercase hexadecimal characters.",
+    );
+  }
+  const hubIdentity = options.hubIdentity ?? (await generateEd25519Identity());
+
+  await mkdir(options.hubDir, { recursive: true });
+  const identityPath = join(options.hubDir, "hub-identity.json");
+  await atomicWriteJson(identityPath, hubIdentity);
+  await secureNew(identityPath, false).catch(() => {});
+
+  const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
+  try {
+    const configUrl = `https://example.invalid/v1/${swarmId}/${swarmId}`;
+    const fsRootStr = await jsonBundle(
+      store,
+      swarmRootType,
+      parseSwarmRootState({
+        v: 7,
+        configUrl,
+        templatePath: "ipab/templates",
+        registryPath: "ipab/registry",
+        skillPath: "ipab/skills",
+      }),
+    );
+    const fsRootCid = CID.parse(fsRootStr).toV1();
+
+    const authorizedHubKeys = options.authorizedHubKeys?.length
+      ? [...new Set(options.authorizedHubKeys)]
+      : [hubIdentity.publicKey];
+    const nowIso = new Date().toISOString();
+    const authority = await signHubAuthority(
+      {
+        v: 1,
+        swarmId,
+        owner: options.ownerIdentity.publicKey,
+        authorityEpoch: 1,
+        authorizedHubKeys,
+        updatedAt: nowIso,
+      },
+      options.ownerIdentity.privateKey,
+    );
+    const authorityBlock = await encodeDagCborBlock(authority);
+    await store.put(authorityBlock.cid, authorityBlock.bytes);
+
+    const membership: HubMembership = { v: 1, members: {} };
+    const membershipBlock = await encodeDagCborBlock(membership);
+    await store.put(membershipBlock.cid, membershipBlock.bytes);
+
+    const profiles: HubProfilesMap = { v: 1, profiles: {} };
+    const profilesBlock = await encodeDagCborBlock(profiles);
+    await store.put(profilesBlock.cid, profilesBlock.bytes);
+
+    const snapshot: HubSnapshot = {
+      v: 1,
+      seq: 1,
+      fsRootCid,
+      authorityCid: authorityBlock.cid,
+      membershipCid: membershipBlock.cid,
+      profilesCid: profilesBlock.cid,
+      updatedAt: nowIso,
+    };
+    const snapshotBlock = await encodeDagCborBlock(snapshot);
+    await store.put(snapshotBlock.cid, snapshotBlock.bytes);
+
+    const head: HubHead = {
+      v: 1,
+      current: snapshotBlock.cid,
+      history: [],
+    };
+    const headBlock = await encodeDagCborBlock(head);
+    await store.put(headBlock.cid, headBlock.bytes);
+
+    const state: PersistedHubState = {
+      v: 1,
+      swarmId,
+      name,
+      owner: options.ownerIdentity.publicKey,
+      hubPublicKey: hubIdentity.publicKey,
+      seq: 1,
+      headCid: headBlock.cid.toString(),
+      maxHistory,
+      pendingRequests: [],
+      idempotency: {},
+    };
+    await atomicWriteJson(join(options.hubDir, "hub-state.json"), state);
+
+    return {
+      hubDir: options.hubDir,
+      swarmId,
+      name,
+      owner: state.owner,
+      hubPublicKey: state.hubPublicKey,
+      seq: state.seq,
+      headCid: state.headCid,
+      authorityEpoch: 1,
+    };
+  } finally {
+    await store.close();
+  }
+}
+
+class SlidingWindowRateLimiter {
+  private readonly hits = new Map<string, number[]>();
+
+  constructor(
+    private readonly maxRequests: number,
+    private readonly windowMs: number,
+  ) {}
+
+  consume(
+    key: string,
+    nowMs: number,
+  ): { allowed: boolean; retryAfterSeconds: number } {
+    const cutoff = nowMs - this.windowMs;
+    const list = (this.hits.get(key) ?? []).filter((t) => t > cutoff);
+    if (list.length >= this.maxRequests) {
+      const oldest = list[0]!;
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((oldest + this.windowMs - nowMs) / 1000),
+      );
+      this.hits.set(key, list);
+      return { allowed: false, retryAfterSeconds };
+    }
+    list.push(nowMs);
+    this.hits.set(key, list);
+    if (this.hits.size > 4096) {
+      for (const [k, entries] of this.hits) {
+        if (!entries.some((t) => t > cutoff)) this.hits.delete(k);
+      }
+    }
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+}
+
+export class HubEngine {
+  readonly limits: HubLimits;
+  readonly store: IpfsStore;
+  private state: PersistedHubState;
+  private readonly hubIdentity: Identity;
+  private readonly statePath: string;
+  private readonly nonceCache = new NonceReplayCache();
+  private readonly rateLimiter: SlidingWindowRateLimiter;
+  private readonly trustProxy: boolean;
+  private readonly allowJoinRequests: boolean;
+  private readonly joinCode: string | undefined;
+  private readonly maxPendingRequests: number;
+  private readonly requestTtlMs: number;
+  private readonly stagingTtlMs: number;
+  private readonly stagedBlocks = new Map<string, number>();
+  private readonly now: () => number;
+  private readonly onBlocksGet: ((cids: string[]) => void) | undefined;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  private constructor(
+    readonly hubDir: string,
+    state: PersistedHubState,
+    hubIdentity: Identity,
+    store: IpfsStore,
+    options: HubServerOptions,
+  ) {
+    this.state = state;
+    this.hubIdentity = options.hubIdentityOverride ?? hubIdentity;
+    this.store = store;
+    this.statePath = join(hubDir, "hub-state.json");
+    this.limits = { ...DEFAULT_HUB_LIMITS, ...(options.limits ?? {}) };
+    this.trustProxy = options.trustProxy ?? false;
+    this.allowJoinRequests = options.allowJoinRequests ?? true;
+    this.joinCode = options.joinCode;
+    this.maxPendingRequests =
+      options.maxPendingRequests ?? DEFAULT_MAX_PENDING_REQUESTS;
+    this.requestTtlMs = options.requestTtlMs ?? DEFAULT_REQUEST_TTL_MS;
+    this.stagingTtlMs = options.stagingTtlMs ?? DEFAULT_STAGING_TTL_MS;
+    this.now = options.now ?? (() => Date.now());
+    this.onBlocksGet = options.onBlocksGet;
+    this.rateLimiter = new SlidingWindowRateLimiter(
+      options.rateLimitMax ?? DEFAULT_REQUEST_RATE_LIMIT_MAX,
+      options.rateLimitWindowMs ?? DEFAULT_REQUEST_RATE_LIMIT_WINDOW_MS,
+    );
+  }
+
+  static async open(options: HubServerOptions): Promise<HubEngine> {
+    const stateText = await readFile(
+      join(options.hubDir, "hub-state.json"),
+      "utf8",
+    );
+    const state = JSON.parse(stateText) as PersistedHubState;
+    const identityText = await readFile(
+      join(options.hubDir, "hub-identity.json"),
+      "utf8",
+    );
+    const hubIdentity = JSON.parse(identityText) as Identity;
+    const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
+    return new HubEngine(options.hubDir, state, hubIdentity, store, options);
+  }
+
+  get swarmId(): string {
+    return this.state.swarmId;
+  }
+
+  get owner(): string {
+    return this.state.owner;
+  }
+
+  get headCid(): string {
+    return this.state.headCid;
+  }
+
+  get seq(): number {
+    return this.state.seq;
+  }
+
+  get nonceCacheSize(): number {
+    return this.nonceCache.size;
+  }
+
+  async close(): Promise<void> {
+    await this.writeChain.catch(() => {});
+    await this.store.close();
+  }
+
+  private async withReadStore<T>(
+    fn: (store: IpfsStore) => Promise<T>,
+  ): Promise<T> {
+    const scoped = this.store.scope();
+    try {
+      return await fn(scoped);
+    } finally {
+      await scoped.close();
+    }
+  }
+
+  private recordNonce(publicKey: string, nonce: string): void {
+    if (!this.nonceCache.checkAndRecord(publicKey, nonce, this.now())) {
+      throw new HubError(401, "UNAUTHORIZED", "Replayed request nonce.");
+    }
+  }
+
+  private async withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prev = this.writeChain;
+    this.writeChain = prev.then(() => gate);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async saveState(): Promise<void> {
+    await atomicWriteJson(this.statePath, this.state);
+  }
+
+  private async loadHeadAndSnapshot(): Promise<{
+    head: HubHead;
+    snapshot: HubSnapshot;
+    authority: HubAuthority;
+    membership: HubMembership;
+    profiles: HubProfilesMap;
+  }> {
+    return this.withReadStore(async (reader) => {
+      const headCid = CID.parse(this.state.headCid).toV1();
+      const head = decodeDagCborBlock<HubHead>(
+        headCid,
+        await reader.block.get(headCid.toString()),
+      );
+      const snapshotCid = head.current.toV1();
+      const snapshot = decodeDagCborBlock<HubSnapshot>(
+        snapshotCid,
+        await reader.block.get(snapshotCid.toString()),
+      );
+      const authorityCid = snapshot.authorityCid.toV1();
+      const authority = decodeDagCborBlock<HubAuthority>(
+        authorityCid,
+        await reader.block.get(authorityCid.toString()),
+      );
+      const membershipCid = snapshot.membershipCid.toV1();
+      const membership = decodeDagCborBlock<HubMembership>(
+        membershipCid,
+        await reader.block.get(membershipCid.toString()),
+      );
+      const profilesCid = snapshot.profilesCid.toV1();
+      const profiles = decodeDagCborBlock<HubProfilesMap>(
+        profilesCid,
+        await reader.block.get(profilesCid.toString()),
+      );
+      return { head, snapshot, authority, membership, profiles };
+    });
+  }
+
+  private async advanceSnapshot(patch: {
+    fsRootCid?: CID;
+    authorityCid?: CID;
+    membershipCid?: CID;
+    profilesCid?: CID;
+  }): Promise<HubHeadReceipt> {
+    const { head, snapshot } = await this.loadHeadAndSnapshot();
+    const nextSeq = this.state.seq + 1;
+    const nowIso = new Date(this.now()).toISOString();
+    const nextSnapshot: HubSnapshot = {
+      v: 1,
+      seq: nextSeq,
+      fsRootCid: (patch.fsRootCid ?? snapshot.fsRootCid).toV1(),
+      authorityCid: (patch.authorityCid ?? snapshot.authorityCid).toV1(),
+      membershipCid: (patch.membershipCid ?? snapshot.membershipCid).toV1(),
+      profilesCid: (patch.profilesCid ?? snapshot.profilesCid).toV1(),
+      updatedAt: nowIso,
+    };
+    const snapshotBlock = await encodeDagCborBlock(nextSnapshot);
+    await this.store.put(snapshotBlock.cid, snapshotBlock.bytes);
+
+    const maxHistoryEntries = Math.max(0, this.state.maxHistory - 1);
+    const nextHistory = [
+      head.current.toV1(),
+      ...head.history.map((c) => c.toV1()),
+    ].slice(0, maxHistoryEntries);
+    const nextHead: HubHead = {
+      v: 1,
+      current: snapshotBlock.cid,
+      history: nextHistory,
+    };
+    const headBlock = await encodeDagCborBlock(nextHead);
+    await this.store.put(headBlock.cid, headBlock.bytes);
+
+    this.state.seq = nextSeq;
+    this.state.headCid = headBlock.cid.toString();
+    await this.saveState();
+    return { seq: this.state.seq, headCid: this.state.headCid };
+  }
+
+  private async hasLocalBlock(cid: CID): Promise<boolean> {
+    const path = join(this.hubDir, "blocks", "blocks", cid.toV1().toString());
+    try {
+      const info = await stat(path);
+      return info.isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  private async requireMember(
+    publicKey: string,
+    permission: HubPermission | "owner",
+  ): Promise<void> {
+    if (permission === "owner") {
+      if (publicKey !== this.state.owner) {
+        throw new HubError(403, "FORBIDDEN", "Owner authorization required.");
+      }
+      return;
+    }
+    if (publicKey === this.state.owner) return;
+    const { membership } = await this.loadHeadAndSnapshot();
+    const perms = membership.members[publicKey];
+    if (!perms) {
+      throw new HubError(
+        403,
+        "MEMBER_EXCLUDED",
+        "Caller is not an approved Swarm member.",
+      );
+    }
+    if (!perms.includes(permission)) {
+      throw new HubError(
+        403,
+        "FORBIDDEN",
+        `Member lacks "${permission}" permission.`,
+      );
+    }
+  }
+
+  private pruneExpiredRequests(nowMs: number): void {
+    this.state.pendingRequests = this.state.pendingRequests.filter(
+      (req) => Date.parse(req.expiresAt) > nowMs,
+    );
+  }
+
+  async getInfo(callerPublicKey: string): Promise<HubInfoResponse> {
+    await this.requireMember(callerPublicKey, "read");
+    const { swarmId, name, owner, seq, headCid } = this.state;
+    const signedAt = new Date(this.now()).toISOString();
+    const headSignature = await signHubHeadAttestation(
+      {
+        swarmId,
+        seq,
+        headCid,
+        signedAt,
+      },
+      this.hubIdentity.privateKey,
+    );
+    return {
+      swarmId,
+      name,
+      owner,
+      seq,
+      headCid,
+      hubPublicKey: this.hubIdentity.publicKey,
+      signedAt,
+      headSignature,
+      limits: { ...this.limits },
+    };
+  }
+
+  async updateAuthority(
+    callerPublicKey: string,
+    body: unknown,
+  ): Promise<HubHeadReceipt> {
+    await this.requireMember(callerPublicKey, "owner");
+    return this.withWriteLock(async () => {
+      await this.requireMember(callerPublicKey, "owner");
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          "Expected HubAuthority JSON.",
+        );
+      }
+      const candidate = body as HubAuthority;
+      await verifyHubAuthority(candidate, this.state.swarmId, this.state.owner);
+      const { authority } = await this.loadHeadAndSnapshot();
+      if (candidate.authorityEpoch !== authority.authorityEpoch + 1) {
+        throw new HubError(
+          409,
+          "INVALID_AUTHORITY_EPOCH",
+          `Expected authorityEpoch ${authority.authorityEpoch + 1}, got ${candidate.authorityEpoch}.`,
+          { expectedAuthorityEpoch: authority.authorityEpoch + 1 },
+        );
+      }
+      const block = await encodeDagCborBlock(candidate);
+      await this.store.put(block.cid, block.bytes);
+      return this.advanceSnapshot({ authorityCid: block.cid });
+    });
+  }
+
+  async createJoinRequest(
+    applicantPublicKey: string,
+    clientIp: string,
+    body: unknown,
+    onRateLimitPassed?: () => void,
+  ): Promise<{ requestId: string; expiresAt: string }> {
+    const nowMs = this.now();
+    if (!this.allowJoinRequests) {
+      throw new HubError(
+        403,
+        "FORBIDDEN",
+        "Join requests are disabled on this Hub.",
+      );
+    }
+    const rate = this.rateLimiter.consume(clientIp, nowMs);
+    if (!rate.allowed) {
+      throw new HubError(
+        429,
+        "RATE_LIMITED",
+        "Too many join requests from this IP. Try again later.",
+        undefined,
+        rate.retryAfterSeconds,
+      );
+    }
+    onRateLimitPassed?.();
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HubError(400, "INVALID_REQUEST", "Expected JSON object body.");
+    }
+    const input = body as Record<string, unknown>;
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name || name.length > 64) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "name must be a non-empty string of at most 64 characters.",
+      );
+    }
+    const note =
+      input.note === undefined
+        ? undefined
+        : typeof input.note === "string"
+          ? input.note.trim()
+          : null;
+    if (note === null || (note !== undefined && note.length > 256)) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "note must be a string of at most 256 characters.",
+      );
+    }
+    if (this.joinCode !== undefined) {
+      if (
+        typeof input.joinCode !== "string" ||
+        input.joinCode !== this.joinCode
+      ) {
+        throw new HubError(
+          403,
+          "INVALID_JOIN_CODE",
+          "Invalid or missing joinCode.",
+        );
+      }
+    }
+
+    return this.withWriteLock(async () => {
+      const { membership } = await this.loadHeadAndSnapshot();
+      if (
+        applicantPublicKey === this.state.owner ||
+        Object.hasOwn(membership.members, applicantPublicKey)
+      ) {
+        throw new HubError(
+          409,
+          "ALREADY_MEMBER",
+          "Caller is already an approved Swarm member.",
+        );
+      }
+      this.pruneExpiredRequests(nowMs);
+      const existingIdx = this.state.pendingRequests.findIndex(
+        (req) => req.publicKey === applicantPublicKey,
+      );
+      if (
+        existingIdx === -1 &&
+        this.state.pendingRequests.length >= this.maxPendingRequests
+      ) {
+        throw new HubError(
+          429,
+          "REQUEST_QUEUE_FULL",
+          "Pending join request queue is full.",
+        );
+      }
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + this.requestTtlMs).toISOString();
+      const requestId =
+        existingIdx >= 0
+          ? this.state.pendingRequests[existingIdx]!.requestId
+          : randomUUID();
+      const entry: HubPendingRequest = {
+        requestId,
+        publicKey: applicantPublicKey,
+        name,
+        ...(note ? { note } : {}),
+        createdAt,
+        expiresAt,
+      };
+      if (existingIdx >= 0) {
+        this.state.pendingRequests[existingIdx] = entry;
+      } else {
+        this.state.pendingRequests.push(entry);
+      }
+      await this.saveState();
+      return { requestId, expiresAt };
+    });
+  }
+
+  async listJoinRequests(
+    callerPublicKey: string,
+  ): Promise<{ requests: HubPendingRequest[] }> {
+    await this.requireMember(callerPublicKey, "owner");
+    return this.withWriteLock(async () => {
+      const before = this.state.pendingRequests.length;
+      this.pruneExpiredRequests(this.now());
+      if (this.state.pendingRequests.length !== before) {
+        await this.saveState();
+      }
+      return { requests: [...this.state.pendingRequests] };
+    });
+  }
+
+  async reviewJoinRequest(
+    callerPublicKey: string,
+    body: unknown,
+  ): Promise<HubHeadReceipt | { ok: true }> {
+    await this.requireMember(callerPublicKey, "owner");
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HubError(400, "INVALID_REQUEST", "Expected JSON object body.");
+    }
+    const input = body as Record<string, unknown>;
+    const requestId =
+      typeof input.requestId === "string" ? input.requestId.trim() : "";
+    const decision = input.decision;
+    if (!requestId || (decision !== "approve" && decision !== "reject")) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        'Expected requestId and decision ("approve" | "reject").',
+      );
+    }
+    const permissions =
+      decision === "approve"
+        ? input.permissions === undefined
+          ? (["read", "write"] as HubPermission[])
+          : parseHubPermissions(input.permissions)
+        : undefined;
+
+    return this.withWriteLock(async () => {
+      await this.requireMember(callerPublicKey, "owner");
+      this.pruneExpiredRequests(this.now());
+      const idx = this.state.pendingRequests.findIndex(
+        (req) => req.requestId === requestId,
+      );
+      if (idx === -1) {
+        throw new HubError(
+          404,
+          "REQUEST_NOT_FOUND",
+          `Join request "${requestId}" not found.`,
+        );
+      }
+      const [req] = this.state.pendingRequests.splice(idx, 1);
+      if (decision === "reject") {
+        await this.saveState();
+        return { ok: true };
+      }
+      const { membership } = await this.loadHeadAndSnapshot();
+      const nextMembership: HubMembership = {
+        v: 1,
+        members: {
+          ...membership.members,
+          [req!.publicKey]: permissions!,
+        },
+      };
+      const block = await encodeDagCborBlock(nextMembership);
+      await this.store.put(block.cid, block.bytes);
+      return this.advanceSnapshot({ membershipCid: block.cid });
+    });
+  }
+
+  async listMembers(
+    callerPublicKey: string,
+  ): Promise<{ members: HubMemberSummary[] }> {
+    await this.requireMember(callerPublicKey, "read");
+    const { membership, profiles } = await this.loadHeadAndSnapshot();
+    const keys = [
+      this.state.owner,
+      ...Object.keys(membership.members)
+        .filter((k) => k !== this.state.owner)
+        .sort(),
+    ];
+    return this.withReadStore(async (reader) => {
+      const members: HubMemberSummary[] = [];
+      for (const publicKey of keys) {
+        const permissions: HubPermission[] =
+          publicKey === this.state.owner
+            ? ["read", "write"]
+            : membership.members[publicKey]!;
+        const profileCid = profiles.profiles[publicKey];
+        let profile: { name: string; description?: string } | undefined;
+        if (profileCid) {
+          const cid = profileCid.toV1();
+          const decoded = decodeDagCborBlock<HubMemberProfile>(
+            cid,
+            await reader.block.get(cid.toString()),
+          );
+          profile = {
+            name: decoded.name,
+            ...(decoded.description !== undefined
+              ? { description: decoded.description }
+              : {}),
+          };
+        }
+        members.push({
+          publicKey,
+          permissions,
+          ...(profile ? { profile } : {}),
+        });
+      }
+      return { members };
+    });
+  }
+
+  async mutateMember(
+    callerPublicKey: string,
+    body: unknown,
+  ): Promise<HubHeadReceipt> {
+    await this.requireMember(callerPublicKey, "owner");
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HubError(400, "INVALID_REQUEST", "Expected JSON object body.");
+    }
+    const input = body as Record<string, unknown>;
+    const op = input.op;
+    const publicKey =
+      typeof input.publicKey === "string" ? input.publicKey.trim() : "";
+    if (!publicKey || (op !== "set" && op !== "remove")) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        'Expected op ("set" | "remove") and publicKey.',
+      );
+    }
+    if (publicKey === this.state.owner) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "Owner membership cannot be modified or removed via members/mutate.",
+      );
+    }
+    const permissions =
+      op === "set" ? parseHubPermissions(input.permissions) : undefined;
+
+    return this.withWriteLock(async () => {
+      await this.requireMember(callerPublicKey, "owner");
+      const { membership } = await this.loadHeadAndSnapshot();
+      const nextMembers = { ...membership.members };
+      if (op === "set") {
+        nextMembers[publicKey] = permissions!;
+        this.state.pendingRequests = this.state.pendingRequests.filter(
+          (req) => req.publicKey !== publicKey,
+        );
+      } else {
+        delete nextMembers[publicKey];
+      }
+      const block = await encodeDagCborBlock({
+        v: 1,
+        members: nextMembers,
+      } satisfies HubMembership);
+      await this.store.put(block.cid, block.bytes);
+      return this.advanceSnapshot({ membershipCid: block.cid });
+    });
+  }
+
+  async updateProfile(
+    callerPublicKey: string,
+    body: unknown,
+  ): Promise<HubHeadReceipt> {
+    await this.requireMember(callerPublicKey, "read");
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "Expected MemberProfile JSON.",
+      );
+    }
+    const profile = body as HubMemberProfile;
+    if (profile.publicKey !== callerPublicKey) {
+      throw new HubError(
+        403,
+        "FORBIDDEN",
+        "Members can only update their own profile.",
+      );
+    }
+    await verifyHubMemberProfile(profile, this.state.swarmId);
+
+    return this.withWriteLock(async () => {
+      await this.requireMember(callerPublicKey, "read");
+      const { profiles } = await this.loadHeadAndSnapshot();
+      const existingCid = profiles.profiles[callerPublicKey];
+      if (existingCid) {
+        const cid = existingCid.toV1();
+        const prev = await this.withReadStore(async (reader) =>
+          decodeDagCborBlock<HubMemberProfile>(
+            cid,
+            await reader.block.get(cid.toString()),
+          ),
+        );
+        if (profile.seq <= prev.seq) {
+          throw new HubError(
+            409,
+            "INVALID_PROFILE_SEQ",
+            `Profile seq must be greater than ${prev.seq}.`,
+            { currentSeq: prev.seq },
+          );
+        }
+      }
+      const profileBlock = await encodeDagCborBlock(profile);
+      await this.store.put(profileBlock.cid, profileBlock.bytes);
+
+      const nextProfiles: HubProfilesMap = {
+        v: 1,
+        profiles: {
+          ...profiles.profiles,
+          [callerPublicKey]: profileBlock.cid,
+        },
+      };
+      const mapBlock = await encodeDagCborBlock(nextProfiles);
+      await this.store.put(mapBlock.cid, mapBlock.bytes);
+      return this.advanceSnapshot({ profilesCid: mapBlock.cid });
+    });
+  }
+
+  async hasBlocks(
+    callerPublicKey: string,
+    body: unknown,
+  ): Promise<{ present: string[]; missing: string[] }> {
+    await this.requireMember(callerPublicKey, "write");
+    const cids = this.parseCidBatch(body);
+    const present: string[] = [];
+    const missing: string[] = [];
+    for (const cid of cids) {
+      const key = cid.toV1().toString();
+      if (await this.hasLocalBlock(cid)) present.push(key);
+      else missing.push(key);
+    }
+    return { present, missing };
+  }
+
+  async getBlocksCar(
+    callerPublicKey: string,
+    body: unknown,
+  ): Promise<Uint8Array> {
+    await this.requireMember(callerPublicKey, "read");
+    const cids = this.parseCidBatch(body);
+    this.onBlocksGet?.(cids.map((cid) => cid.toV1().toString()));
+    return this.withReadStore(async (reader) => {
+      const blocks: HubBlock[] = [];
+      let totalBytes = headerLength({ roots: [] });
+      for (const cid of cids) {
+        const v1 = cid.toV1();
+        const key = v1.toString();
+        const blockPath = join(this.hubDir, "blocks", "blocks", key);
+        let fileSize: number;
+        try {
+          const info = await stat(blockPath);
+          if (!info.isFile()) continue;
+          fileSize = info.size;
+        } catch {
+          continue;
+        }
+        const estimatedEntryBytes = blockLength({
+          cid: v1,
+          bytes: { byteLength: fileSize } as Uint8Array,
+        });
+        if (totalBytes + estimatedEntryBytes > this.limits.maxBatchBytes) {
+          break;
+        }
+        const bytes = await reader.block.get(key);
+        const actualEntryBytes = blockLength({ cid: v1, bytes });
+        if (totalBytes + actualEntryBytes > this.limits.maxBatchBytes) {
+          break;
+        }
+        totalBytes += actualEntryBytes;
+        blocks.push({ cid: v1, bytes });
+      }
+      return encodeBlocksToCar(blocks, this.limits.maxBatchBytes);
+    });
+  }
+
+  async putBlocksCar(
+    callerPublicKey: string,
+    carBytes: Uint8Array,
+  ): Promise<{ stored: number; alreadyPresent: number }> {
+    await this.requireMember(callerPublicKey, "write");
+    if (carBytes.byteLength > this.limits.maxBatchBytes) {
+      throw new HubError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `CAR payload exceeds maxBatchBytes (${this.limits.maxBatchBytes}).`,
+      );
+    }
+    const blocks = await decodeBlocksFromCar(carBytes, this.limits);
+    const nowMs = this.now();
+    let stored = 0;
+    let alreadyPresent = 0;
+    for (const block of blocks) {
+      const key = block.cid.toV1().toString();
+      if (await this.hasLocalBlock(block.cid)) {
+        alreadyPresent += 1;
+        if (this.stagedBlocks.has(key)) {
+          this.stagedBlocks.set(key, nowMs);
+        }
+      } else {
+        await this.store.put(block.cid, block.bytes);
+        this.stagedBlocks.set(key, nowMs);
+        stored += 1;
+      }
+    }
+    return { stored, alreadyPresent };
+  }
+
+  private async verifyBlockClosurePresent(
+    reader: IpfsStore,
+    rootCid: CID,
+    missing: Set<string>,
+    visited: Set<string>,
+    depth = 0,
+  ): Promise<void> {
+    if (depth > bundleLimits.depth) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        `DAG depth exceeds limit (${bundleLimits.depth}).`,
+      );
+    }
+    const cid = rootCid.toV1();
+    const key = cid.toString();
+    if (visited.has(key)) return;
+    visited.add(key);
+    if (!(await this.hasLocalBlock(cid))) {
+      missing.add(key);
+      return;
+    }
+    const bytes = await reader.block.get(key);
+    if (cid.code === dagPb.code) {
+      let node: dagPb.PBNode;
+      try {
+        node = dagPb.decode(bytes);
+      } catch {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          `Invalid DAG-PB block ${key}.`,
+        );
+      }
+      for (const link of node.Links) {
+        await this.verifyBlockClosurePresent(
+          reader,
+          link.Hash,
+          missing,
+          visited,
+          depth + 1,
+        );
+      }
+    } else if (cid.code === dagCbor.code) {
+      let decoded: unknown;
+      try {
+        decoded = dagCbor.decode(bytes);
+      } catch {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          `Invalid DAG-CBOR block ${key}.`,
+        );
+      }
+      const scan = async (val: unknown, subDepth: number): Promise<void> => {
+        if (subDepth > bundleLimits.depth) {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            `DAG-CBOR nesting depth exceeds limit (${bundleLimits.depth}).`,
+          );
+        }
+        const linked = CID.asCID(val);
+        if (linked) {
+          await this.verifyBlockClosurePresent(
+            reader,
+            linked,
+            missing,
+            visited,
+            depth + 1,
+          );
+        } else if (Array.isArray(val)) {
+          for (const item of val) await scan(item, subDepth + 1);
+        } else if (
+          val &&
+          typeof val === "object" &&
+          !(val instanceof Uint8Array)
+        ) {
+          for (const item of Object.values(val)) await scan(item, subDepth + 1);
+        }
+      };
+      await scan(decoded, 0);
+    }
+  }
+
+  async mutateFs(
+    callerPublicKey: string,
+    body: unknown,
+  ): Promise<HubHeadReceipt> {
+    await this.requireMember(callerPublicKey, "write");
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HubError(400, "INVALID_REQUEST", "Expected JSON object body.");
+    }
+    const input = body as Record<string, unknown>;
+    const idempotencyKey =
+      typeof input.idempotencyKey === "string"
+        ? input.idempotencyKey.trim()
+        : "";
+    if (!idempotencyKey || idempotencyKey.length > 128) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "idempotencyKey must be a non-empty string (<= 128 chars).",
+      );
+    }
+    if (!Array.isArray(input.ops) || input.ops.length === 0) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "ops must be a non-empty array.",
+      );
+    }
+    if (input.ops.length > this.limits.maxMutationOps) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        `ops exceeds maxMutationOps (${this.limits.maxMutationOps}).`,
+      );
+    }
+
+    const parsedOps: Array<{
+      op: HubFsMutationOp;
+      normalizedPath: string;
+    }> = [];
+    for (const rawOp of input.ops) {
+      if (!rawOp || typeof rawOp !== "object" || Array.isArray(rawOp)) {
+        throw new HubError(400, "INVALID_REQUEST", "Invalid mutation op.");
+      }
+      const rec = rawOp as Record<string, unknown>;
+      if (rec.op !== "set" && rec.op !== "delete") {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          'Each op must have op "set" or "delete".',
+        );
+      }
+      if (typeof rec.path !== "string") {
+        throw new HubError(400, "INVALID_REQUEST", "op.path must be a string.");
+      }
+      let normalizedPath: string;
+      try {
+        normalizedPath = normalizeSwarmFsPath(rec.path, {
+          allowRoot: false,
+          allowTrailingSlash: false,
+        }).path;
+      } catch (cause) {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          cause instanceof Error ? cause.message : String(cause),
+        );
+      }
+      const firstSegment = normalizedPath.split("/")[0]!;
+      if (DEFAULT_PROTECTED_ROOT_FILES.has(firstSegment)) {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          `Protected root metadata path "${normalizedPath}" cannot be mutated.`,
+        );
+      }
+      let expectedCid: string | null;
+      if (rec.expectedCid === null) {
+        expectedCid = null;
+      } else if (typeof rec.expectedCid === "string") {
+        try {
+          expectedCid = CID.parse(rec.expectedCid).toV1().toString();
+        } catch {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            `Invalid expectedCid "${rec.expectedCid}".`,
+          );
+        }
+      } else {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          "op.expectedCid must be a CID string or null.",
+        );
+      }
+
+      if (rec.op === "set") {
+        if (typeof rec.targetCid !== "string") {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            "set op requires targetCid.",
+          );
+        }
+        let targetCid: string;
+        try {
+          targetCid = CID.parse(rec.targetCid).toV1().toString();
+        } catch {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            `Invalid targetCid "${rec.targetCid}".`,
+          );
+        }
+        parsedOps.push({
+          op: { op: "set", path: normalizedPath, expectedCid, targetCid },
+          normalizedPath,
+        });
+      } else {
+        parsedOps.push({
+          op: { op: "delete", path: normalizedPath, expectedCid },
+          normalizedPath,
+        });
+      }
+    }
+
+    return this.withWriteLock(async () => {
+      await this.requireMember(callerPublicKey, "write");
+      const scopedKey = `${callerPublicKey}:${idempotencyKey}`;
+      const existingReceipt = this.state.idempotency[scopedKey];
+      if (existingReceipt) {
+        return existingReceipt;
+      }
+
+      return this.withReadStore(async (reader) => {
+        // Verify full DAG closure exists locally for every set targetCid.
+        const missing = new Set<string>();
+        const visited = new Set<string>();
+        for (const { op } of parsedOps) {
+          if (op.op === "set") {
+            await this.verifyBlockClosurePresent(
+              reader,
+              CID.parse(op.targetCid),
+              missing,
+              visited,
+            );
+          }
+        }
+        if (missing.size > 0) {
+          throw new HubError(
+            422,
+            "MISSING_BLOCKS",
+            `Missing ${missing.size} referenced block(s) on Hub.`,
+            { missingCids: [...missing] },
+          );
+        }
+
+        const { snapshot } = await this.loadHeadAndSnapshot();
+        const currentFsRoot = snapshot.fsRootCid.toV1();
+
+        // Check per-path expectedCid optimistic locks atomically.
+        const conflicts: HubPathConflict[] = [];
+        const missingDeletes: string[] = [];
+        for (const { op, normalizedPath } of parsedOps) {
+          const actual = await resolveUnixfsPath(
+            reader,
+            currentFsRoot,
+            normalizedPath,
+          );
+          const actualCid = actual ? actual.toV1().toString() : null;
+          if (actualCid !== op.expectedCid) {
+            conflicts.push({
+              path: normalizedPath,
+              expectedCid: op.expectedCid,
+              actualCid,
+            });
+          } else if (op.op === "delete" && actualCid === null) {
+            missingDeletes.push(normalizedPath);
+          }
+        }
+        if (conflicts.length > 0) {
+          throw new HubError(
+            409,
+            "PATH_CONFLICT",
+            "One or more target paths changed since expectedCid.",
+            {
+              seq: this.state.seq,
+              headCid: this.state.headCid,
+              conflicts,
+            },
+          );
+        }
+        if (missingDeletes.length > 0) {
+          throw new HubError(
+            404,
+            "NOT_FOUND",
+            `Path "${missingDeletes[0]!}" does not exist.`,
+          );
+        }
+
+        const unixfsOps: UnixfsMutation[] = parsedOps.map(({ op }) =>
+          op.op === "set"
+            ? { op: "set", path: op.path, targetCid: CID.parse(op.targetCid) }
+            : { op: "delete", path: op.path },
+        );
+        let applied;
+        try {
+          applied = await applyUnixfsMutations(
+            reader,
+            currentFsRoot,
+            unixfsOps,
+          );
+        } catch (cause) {
+          if (cause instanceof HostError) {
+            throw new HubError(400, "INVALID_REQUEST", cause.message);
+          }
+          throw cause;
+        }
+        const receipt = await this.advanceSnapshot({
+          fsRootCid: applied.newRootCid.toV1(),
+        });
+        for (const committedCid of visited) {
+          this.stagedBlocks.delete(committedCid);
+        }
+        this.state.idempotency[scopedKey] = receipt;
+        // Keep idempotency map bounded.
+        const keys = Object.keys(this.state.idempotency);
+        if (keys.length > 512) {
+          for (const old of keys.slice(0, keys.length - 512)) {
+            delete this.state.idempotency[old];
+          }
+        }
+        await this.saveState();
+        return receipt;
+      });
+    });
+  }
+
+  /** Collect all blocks unreachable from the current headCid (current + bounded history) and not in active staging window. */
+  async gc(): Promise<{ removedBlocks: number; reclaimedBytes: number }> {
+    return this.withWriteLock(async () => {
+      const nowMs = this.now();
+      for (const [cidKey, uploadedAt] of this.stagedBlocks) {
+        if (nowMs - uploadedAt >= this.stagingTtlMs) {
+          this.stagedBlocks.delete(cidKey);
+        }
+      }
+      const reachable = new Set<string>();
+      const missing = new Set<string>();
+      await this.withReadStore(async (reader) => {
+        await this.verifyBlockClosurePresent(
+          reader,
+          CID.parse(this.state.headCid),
+          missing,
+          reachable,
+        );
+      });
+      const blocksDir = join(this.hubDir, "blocks", "blocks");
+      let entries: string[];
+      try {
+        entries = await readdir(blocksDir);
+      } catch {
+        return { removedBlocks: 0, reclaimedBytes: 0 };
+      }
+      let removedBlocks = 0;
+      let reclaimedBytes = 0;
+      for (const name of entries) {
+        if (reachable.has(name) || this.stagedBlocks.has(name)) continue;
+        let parsed: CID;
+        try {
+          parsed = CID.parse(name);
+        } catch {
+          continue;
+        }
+        if (parsed.toV1().toString() !== name) continue;
+        const full = join(blocksDir, name);
+        const info = await stat(full);
+        if (!info.isFile()) continue;
+        await unlink(full);
+        removedBlocks += 1;
+        reclaimedBytes += info.size;
+      }
+      return { removedBlocks, reclaimedBytes };
+    });
+  }
+
+  /** Helper for inspecting a directory on the current Hub fsRoot (useful in diagnostics/tests). */
+  async listFsRootNames(): Promise<Map<string, CID>> {
+    const { snapshot } = await this.loadHeadAndSnapshot();
+    return this.withReadStore((reader) =>
+      listUnixfsDirectory(reader, snapshot.fsRootCid.toV1()),
+    );
+  }
+
+  private parseCidBatch(body: unknown): CID[] {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HubError(400, "INVALID_REQUEST", "Expected JSON object body.");
+    }
+    const rawCids = (body as Record<string, unknown>).cids;
+    if (!Array.isArray(rawCids)) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "cids must be an array of CID strings.",
+      );
+    }
+    if (rawCids.length > this.limits.maxBatchCids) {
+      throw new HubError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `cids batch exceeds maxBatchCids (${this.limits.maxBatchCids}).`,
+      );
+    }
+    const cids: CID[] = [];
+    for (const item of rawCids) {
+      if (typeof item !== "string") {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          "Each CID must be a string.",
+        );
+      }
+      try {
+        cids.push(CID.parse(item).toV1());
+      } catch {
+        throw new HubError(400, "INVALID_REQUEST", `Invalid CID "${item}".`);
+      }
+    }
+    return cids;
+  }
+
+  private extractClientIp(req: IncomingMessage): string {
+    if (this.trustProxy) {
+      const cfIp = req.headers["cf-connecting-ip"];
+      if (typeof cfIp === "string" && cfIp.trim()) return cfIp.trim();
+      const xff = req.headers["x-forwarded-for"];
+      if (typeof xff === "string" && xff.trim()) {
+        const parts = xff
+          .split(",")
+          .map((part) => part.trim())
+          .filter(Boolean);
+        if (parts.length > 0) {
+          return parts[parts.length - 1]!;
+        }
+      }
+    }
+    return req.socket.remoteAddress ?? "unknown";
+  }
+
+  async handleHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    try {
+      const method = (req.method ?? "GET").toUpperCase();
+      const rawUrl = req.url ?? "/";
+      const parsed = new URL(rawUrl, "http://127.0.0.1");
+      const pathname = parsed.pathname;
+
+      const isJoinCreate =
+        method === "POST" && pathname === "/v1/membership/requests/create";
+      const isInfoGet = method === "GET" && pathname === "/v1/info";
+      const isBlocksPut = method === "POST" && pathname === "/v1/blocks/put";
+      const maxBodyBytes = isJoinCreate
+        ? MAX_JOIN_REQUEST_BODY_BYTES
+        : isBlocksPut
+          ? this.limits.maxBatchBytes
+          : 1024 * 1024;
+
+      const bodyBytes = await readBoundedBytes(req, maxBodyBytes);
+      const hostHeader =
+        typeof req.headers.host === "string" && req.headers.host.trim()
+          ? req.headers.host.trim()
+          : undefined;
+      const bootstrapScope =
+        (isJoinCreate || isInfoGet) && hostHeader
+          ? bootstrapAuthScope(this.state.owner, hostHeader)
+          : undefined;
+
+      const auth = await verifyHubHttpRequestSignature({
+        authorizationHeader:
+          typeof req.headers.authorization === "string"
+            ? req.headers.authorization
+            : undefined,
+        method,
+        pathAndQuery: rawUrl,
+        swarmId: this.state.swarmId,
+        ...(bootstrapScope !== undefined ? { bootstrapScope } : {}),
+        bodyBytes,
+        nowMs: this.now(),
+      });
+
+      const parseJsonBody = (): unknown => {
+        if (bodyBytes.byteLength === 0) return {};
+        try {
+          return JSON.parse(
+            new TextDecoder("utf-8", { fatal: true }).decode(bodyBytes),
+          );
+        } catch {
+          throw new HubError(400, "INVALID_REQUEST", "Invalid JSON body.");
+        }
+      };
+
+      const authorizeAndRecordNonce = async (
+        permission: HubPermission | "owner",
+      ): Promise<void> => {
+        await this.requireMember(auth.publicKey, permission);
+        this.recordNonce(auth.publicKey, auth.nonce);
+      };
+
+      if (isInfoGet) {
+        await authorizeAndRecordNonce("read");
+        sendJson(res, 200, await this.getInfo(auth.publicKey));
+        return;
+      }
+      if (method === "POST" && pathname === "/v1/authority/update") {
+        await authorizeAndRecordNonce("owner");
+        sendJson(
+          res,
+          200,
+          await this.updateAuthority(auth.publicKey, parseJsonBody()),
+        );
+        return;
+      }
+      if (isJoinCreate) {
+        const result = await this.createJoinRequest(
+          auth.publicKey,
+          this.extractClientIp(req),
+          parseJsonBody(),
+          () => {
+            this.recordNonce(auth.publicKey, auth.nonce);
+          },
+        );
+        sendJson(res, 202, result);
+        return;
+      }
+      if (method === "GET" && pathname === "/v1/membership/requests") {
+        await authorizeAndRecordNonce("owner");
+        sendJson(res, 200, await this.listJoinRequests(auth.publicKey));
+        return;
+      }
+      if (method === "POST" && pathname === "/v1/membership/requests/review") {
+        await authorizeAndRecordNonce("owner");
+        sendJson(
+          res,
+          200,
+          await this.reviewJoinRequest(auth.publicKey, parseJsonBody()),
+        );
+        return;
+      }
+      if (method === "GET" && pathname === "/v1/membership/members") {
+        await authorizeAndRecordNonce("read");
+        sendJson(res, 200, await this.listMembers(auth.publicKey));
+        return;
+      }
+      if (method === "POST" && pathname === "/v1/membership/members/mutate") {
+        await authorizeAndRecordNonce("owner");
+        sendJson(
+          res,
+          200,
+          await this.mutateMember(auth.publicKey, parseJsonBody()),
+        );
+        return;
+      }
+      if (method === "POST" && pathname === "/v1/profile/update") {
+        await authorizeAndRecordNonce("read");
+        sendJson(
+          res,
+          200,
+          await this.updateProfile(auth.publicKey, parseJsonBody()),
+        );
+        return;
+      }
+      if (method === "POST" && pathname === "/v1/blocks/has") {
+        await authorizeAndRecordNonce("write");
+        sendJson(
+          res,
+          200,
+          await this.hasBlocks(auth.publicKey, parseJsonBody()),
+        );
+        return;
+      }
+      if (method === "POST" && pathname === "/v1/blocks/get") {
+        await authorizeAndRecordNonce("read");
+        const car = await this.getBlocksCar(auth.publicKey, parseJsonBody());
+        res.writeHead(200, {
+          "content-type": "application/vnd.ipld.car; version=1",
+          "content-length": String(car.byteLength),
+          "cache-control": "no-store",
+        });
+        res.end(car);
+        return;
+      }
+      if (isBlocksPut) {
+        await authorizeAndRecordNonce("write");
+        sendJson(res, 200, await this.putBlocksCar(auth.publicKey, bodyBytes));
+        return;
+      }
+      if (method === "POST" && pathname === "/v1/fs/mutate") {
+        await authorizeAndRecordNonce("write");
+        sendJson(
+          res,
+          200,
+          await this.mutateFs(auth.publicKey, parseJsonBody()),
+        );
+        return;
+      }
+
+      throw new HubError(
+        404,
+        "NOT_FOUND",
+        `Unknown endpoint ${method} ${pathname}.`,
+      );
+    } catch (cause) {
+      if (cause instanceof HubError) {
+        const headers: Record<string, string> = {};
+        if (cause.retryAfterSeconds !== undefined) {
+          headers["retry-after"] = String(cause.retryAfterSeconds);
+        }
+        sendJson(
+          res,
+          cause.status,
+          {
+            error: {
+              code: cause.code,
+              message: cause.message,
+              ...(cause.details ? { details: cause.details } : {}),
+            },
+          },
+          headers,
+        );
+        return;
+      }
+      sendJson(res, 500, {
+        error: {
+          code: "HUB_UNAVAILABLE",
+          message: cause instanceof Error ? cause.message : String(cause),
+        },
+      });
+    }
+  }
+}
+
+async function readBoundedBytes(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : Buffer.from(chunk as Uint8Array);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new HubError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `Request body exceeds ${maxBytes} bytes.`,
+      );
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": String(body.byteLength),
+    "cache-control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+export async function startHubServer(
+  options: HubServerOptions,
+): Promise<RunningHubServer> {
+  const engine = await HubEngine.open(options);
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? 8787;
+  const server: Server = createServer((req, res) => {
+    void engine.handleHttpRequest(req, res);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const addr = server.address() as AddressInfo;
+  const actualPort = addr.port;
+  const url = `http://${host}:${actualPort}`;
+  return {
+    url,
+    host,
+    port: actualPort,
+    engine,
+    async close() {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+      await engine.close();
+    },
+  };
+}

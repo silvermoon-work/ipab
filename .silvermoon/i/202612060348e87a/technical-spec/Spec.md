@@ -172,16 +172,18 @@
 
 ### 问题 3：对现有 Client 的用户可见影响
 
-| 维度 | 改造前（全员 P2P + 本地 Kubo） | 改造后（Hub 模式普通客户端） | 用户可见变化 |
-| ---- | ------------------------------ | ---------------------------- | ------------ |
-| **安装与首次接入** | 首次连接远端 Swarm 时下载并解压 Kubo；Windows 弹防火墙放行提示；需配置 Variables 与 Pivot | **完全不下载、不启动 Kubo**，不监听任何入站端口，无防火墙弹窗；**零外部 Variables 依赖**，配一个 Hub HTTPS URL 即可接入 | 接入门槛大幅降低，像配置 Git remote 一样直接连自托管 URL |
-| **日常 CLI 读写命令** | `read` / `cat` / `ls` / `publish` / `rm` / `status` 等经由本地 Daemon + Kubo Bitswap | **命令名与主要参数完全保持不变**，底层自动走 Hub `/v1/blocks/*` 批量 CAR 读写与 `/v1/mutations` 提交（服务端全文搜索与聚合 FS 接口留待 `hub-fs-api` Idea） | 现有脚本、Skills 与使用习惯无缝延续 |
-| **新增运维／接入命令** | 需理解 `swarm profile --pivot`、`swarm replicate`、`swarm pivot grant` | 新增面向 Hub 的命令：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list` 以及客户端接入命令（如 `ipab swarm connect <hub-url>`）；普通用户无需接触 Pivot 或 Variables 概念 | 普通用户心智极简；运维操作收口在 Hub 一侧 |
-| **并发写入体验** | 并发改不同路径也会触发全局 `HEAD CAS` 冲突重试或失败 | 不同路径由 Hub 自动合并；仅改同一路径时报错并列出具体冲突路径及线上最新 CID | 多设备／多 Agent 并发写入更顺畅，冲突提示更精准 |
-| **后台进程与磁盘占用** | 每个远端 Swarm 维护独立 Kubo repo 与常驻 Kubo 进程 | 普通 Hub 客户端不拉起 Kubo 子进程、不创建 Kubo repo；仅保留轻量 `SharedContent` 本地块缓存与元信息缓存 | 内存与磁盘占用明显下降，冷启动更快 |
-| **离线与错误提示** | 断网或对端离线时常见 `0 peers` / `Bitswap timeout` / `No authorized Pivot` | 已缓存块仍可本地离线只读；未缓存块或写操作明确提示当前 Hub URL 不可达或认证失败 | 排障信息直白可读（标准 HTTP 状态与 Hub 地址） |
-| **Web UI（Daemon UI）** | 依赖 `ipab daemon ui` 启动本地 Daemon 与 Kubo | `ipab daemon ui` 对 Hub Swarm 无需拉起 Kubo 即可直接预览内容；标准 HTTPS Trustless Gateway 也为后续纯浏览器 Web App 直连打通协议 | 本地 UI 启动更轻快，并为纯前端接入铺路 |
+以下仅列出**用户层真实可见的变化**（日常 `read` / `cat` / `ls` / `publish` / `rm` / `status` 等命令用法不变、仅底层实现切换的部分不在此赘述）：
 
-> 补充说明：经代码库核查，当前仓库尚未包含独立的 `apps/web-app` 应用（现有界面入口为 `apps/cli` 提供的 `ipab daemon ui` 回环页面），因此本 MVP 的客户端可见影响主要体现在 `ipab` CLI、Daemon UI、本地状态目录及 `skills/ipab` 使用指引中。
+1. **首次接入与安装体验**
+   - 不再下载或启动 Kubo，不监听入站端口，Windows 下不再弹出防火墙放行提示；
+   - 不再要求普通用户配置 Tailscale、外部 Variables 服务或理解 Pivot 概念，只需配一个 Hub HTTPS URL 与信任锚点即可接入。
+2. **新增命令**
+   - **客户端接入**：`ipab swarm connect <hub-url> --owner <owner-pubkey> [--alias <name>]`；
+   - **Hub 运维（面向自托管者）**：`ipab hub init`、`ipab hub serve`、`ipab hub member add/remove/list`。
+3. **冲突与错误提示**
+   - 并发写入不同路径不再报全局 `HEAD CAS` 冲突失败；仅修改同一路径时报错，并直接列出具体冲突路径及线上最新 CID；
+   - 网络或权限异常时不再出现 `0 peers` / `Bitswap timeout` / `No authorized Pivot` 等 P2P 报错，改为直接提示当前 Hub URL 不可达、成员未授权或 HTTP 状态错误。
+4. **MVP 功能边界提示**
+   - Hub 模式下服务端全文搜索（`search`）暂不在本 MVP 提供，留待独立 Idea `hub-fs-api`（`2026120607228415`）补齐。
 
 

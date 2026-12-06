@@ -22,10 +22,10 @@ After a successful member daemon baseline, static fixture directories under
 `fixtures/` (`template/`, `app/`, `skill/`, and `content-type.yaml`) are copied
 into `owner` via `bundle:///` URIs, and the owner builds self-contained standard
 Template, executable Node App (with supported schema CAR) and exact Agent Skill
-CARs in-container using `ipab --json bundle build`, publishes all three
-snapshots, and registers the App's exact supported Content type. No pre-encoded
-base64 CARs are embedded in `testcase.yaml`, and no download, project install,
-App execution or hook occurs during build.
+CARs in-container using `ipab --json bundle build`, binds all three direct
+sources through FS, and registers the App's exact supported Content type. No
+pre-encoded base64 CARs are embedded in `testcase.yaml`, and no download,
+project install, App execution or hook occurs during build.
 
 The member performs no foreground get/search/skills sync after publication.
 Single-command steps with `@ipab/testlab` `retry` wait for background daemon
@@ -59,7 +59,7 @@ attempts used exactly `ipab-testlab:bundles-395ce4a6` and fresh rebuilt case
 output:
 
 - `.test-work/report-01.json`: 13/18 planned steps passed, then `publish` failed
-  on the first `ipab --json publish ipab/templates/sync-proof ... --snapshot`.
+  on the first `ipab --json fs set ipab/templates/sync-proof --source ...`.
   Stdout was empty; stderr said
   `Publication requires an independent Pivot node ... HEAD was not changed`.
   Periodic custom-asset synchronization, post-GC retention, custom Template

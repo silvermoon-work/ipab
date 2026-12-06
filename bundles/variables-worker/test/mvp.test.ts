@@ -782,10 +782,11 @@ test(
       await cli("a", [
         "--swarm",
         "work",
-        "publish",
+        "fs",
+        "set",
         "notes/a",
+        "--source",
         first.cid,
-        "--snapshot",
       ]);
       await activateSwarm("b", url);
       await cli("b", ["--swarm", "work", "swarm", "status", "--refresh"]);
@@ -889,10 +890,11 @@ test(
       await cli("b", [
         "--swarm",
         "work",
-        "publish",
+        "fs",
+        "set",
         "notes/b",
+        "--source",
         second.cid,
-        "--snapshot",
       ]);
       expect(await hasLocalBlock(a.api, second.cid)).toBe(false);
       expect(await storeHasBlock("a", second.cid)).toBe(false);
@@ -983,10 +985,11 @@ test(
       await cli("b", [
         "--swarm",
         "work",
-        "publish",
+        "fs",
+        "set",
         "notes/final",
+        "--source",
         last.cid,
-        "--snapshot",
       ]);
       expect(await hasLocalBlock(a.api, last.cid)).toBe(false);
       const appOld = await makeApp("app-old");
@@ -1119,10 +1122,11 @@ test(
       await cli("a", [
         "--swarm",
         "work",
-        "publish",
+        "fs",
+        "set",
         "notes/new",
+        "--source",
         third.cid,
-        "--snapshot",
       ]);
       await cli("b", ["--swarm", "work", "search", "new", "--force"], 1);
       await activateSwarm("c", url);
@@ -1145,10 +1149,11 @@ test(
       await cli("c", [
         "--swarm",
         "work",
-        "publish",
+        "fs",
+        "set",
         "notes/c",
+        "--source",
         fromC.cid,
-        "--snapshot",
       ]);
       // Explicit reapproval of the same old non-expiring Request is allowed.
       await cli("a", ["swarm", "approve", requestFile, "--yes", "--again"]);

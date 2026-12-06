@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { hydrateRoot } from "react-dom/client";
-import { connectWebApp } from "@ipab/web-app/browser";
+import { connectWebApp } from "@ipab/web-app-sdk/browser";
 import { Explorer } from "../shared/Explorer.js";
 import {
   parseCurrent,

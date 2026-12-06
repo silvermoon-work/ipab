@@ -1,7 +1,0 @@
-{
-  "extends": ["//"],
-  "tasks": {
-    "test": { "dependsOn": ["build"] },
-    "test-coverage": { "dependsOn": ["build"] }
-  }
-}

@@ -13,7 +13,7 @@ import {
   runWebApp,
   type RunWebAppOptions,
   type WebAppContext,
-} from "@ipab/web-app";
+} from "@ipab/web-app-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 

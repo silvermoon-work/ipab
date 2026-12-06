@@ -399,16 +399,13 @@ describe("role boundary assertions", { tags: ["release-e2e"] }, () => {
     // publishedViaReceipt & headDiffersFromPayload
     expect(() => {
       assertions.publishedViaReceipt(
-        jsonCmd(
-          { cid, contentCid: cid },
-          "Received HEAD write receipt from Pivot",
-        ),
+        jsonCmd({ cid }, "Received HEAD write receipt from Pivot"),
         ctx("writer-publish", { "writer-build-note": jsonCmd({ cid }) }),
       );
     }).not.toThrow();
     expect(() => {
       assertions.publishedViaReceipt(
-        jsonCmd({ cid, contentCid: cid }, ""),
+        jsonCmd({ cid }, ""),
         ctx("writer-publish", { "writer-build-note": jsonCmd({ cid }) }),
       );
     }).toThrow();

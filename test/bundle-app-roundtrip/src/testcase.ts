@@ -124,8 +124,8 @@ export const testcase: TestCase = {
       "publish",
       "owner",
       [
-        "ipab --json publish apps/calculator /home/lab/app.car --snapshot &&",
-        "ipab --json publish inputs/calculation /home/lab/content.car --snapshot &&",
+        "ipab --json fs set apps/calculator --source /home/lab/app.car &&",
+        "ipab --json fs set inputs/calculation --source /home/lab/content.car &&",
         'ipab --json register set "$(node -p \'require("/home/lab/content-build.json").schemaCid\')" "$(node -p \'require("/home/lab/app-build.json").cid\')" &&',
         "ipab --json swarm status --refresh",
       ].join("\n"),

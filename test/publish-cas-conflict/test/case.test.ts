@@ -100,7 +100,7 @@ describe("case source contract", { tags: ["unit"] }, () => {
       retry: { timeout: 85_000, interval: 200 },
     });
     expect(runOf("launch-a")).toContain(
-      "ipab --json publish notes/race /home/lab/note.car --snapshot",
+      "ipab --json fs set notes/race --source /home/lab/note.car",
     );
     expect(runOf("stale-cas-reject")).toContain(
       'ipab --json publish notes/race /home/lab/note.car --expect "$old_cid"',

@@ -4,7 +4,7 @@
     "build": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/templates/check/.bundle-type.yaml"
+        "$TURBO_ROOT$/templates/node/.bundle-type.yaml"
       ]
     },
     "test": { "dependsOn": ["build"] },

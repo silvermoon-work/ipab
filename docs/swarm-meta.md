@@ -364,13 +364,19 @@ using the same Names publication/CAS machinery and HEAD write permissions. There
 is no second authoritative registration index. `--replace` is required for a
 different existing App; equal registrations are idempotent.
 
-Generic `publish NAME SOURCE` remains the naming operation. App and Meta Bundles
-publish direct CID links, including outside these prefixes; other ordinary
-publications keep their Artifact records. Replacing a direct link uses
-`--expect EXACT_OLD_CID`; Artifact links use their exact old Artifact CID.
-`--snapshot` remains initial-only. Artifact version chains and current App
-source dependencies are preserved. Superseded State snapshots are not linked by
-new HEADs; existing independent Store owners and Kubo pins remain untouched.
+`publish NAME SOURCE` now creates an Artifact for every valid Content Bundle,
+including App and Meta. Iteration uses `--expect EXACT_OLD_TARGET_CID`; that
+exact Artifact or direct Bundle becomes `previous`, with no synthetic baseline.
+For direct binding use `fs set NAME --source SOURCE` or `fs set NAME CID`.
+`--snapshot` fails early with exit 2; FS permits same-target no-op rather than
+the former initial-only snapshot contract. App/Meta Publish emits an explicit
+stderr migration diagnostic. Registry and Type Skill bindings remain direct;
+Template set remains versioned. Legacy direct Meta cannot be maintained through
+Artifact Publish: create a new v7 Swarm and transfer reviewed paths explicitly.
+Current payload protection is an ordinary pin, while exact previous Bundle/App
+source history has independent durable owners, including local GC/reopen.
+Superseded State snapshots are not linked by new HEADs; existing independent
+Store owners and Kubo pins remain untouched.
 
 Open resolves Meta and the registry Name from the same verified snapshot, using
 the content URI's Swarm, then explicit `--swarm`, then the saved default. It

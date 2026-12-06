@@ -1,4 +1,4 @@
-import { runBundleViewer } from "@ipab/bundle-viewer";
+import { runBundleViewer } from "@ipab/bundle-viewer-sdk";
 import schema from "../../schemas/template.json" with { type: "json" };
 import { viewer } from "../shared/viewer.js";
 import {

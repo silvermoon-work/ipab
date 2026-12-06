@@ -1,10 +1,21 @@
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { createServer, request as httpRequest } from "node:http";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, rm, stat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeFile } from "node:fs/promises";
-import { encodeSchema } from "@ipab/bundle";
+import { encodeSchema, openBundle, type BundleType } from "@ipab/bundle";
+import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
+import { CID } from "multiformats/cid";
+import { appSchema } from "../src/space.js";
+import { artifactType, swarmFsTransport } from "../src/swarm.js";
+import { swarmMetaType } from "../src/swarm-meta.js";
+import { templateSchema } from "../src/template-definition.js";
+import { skillType } from "../src/skill-definition.js";
+import { Ownership } from "../src/history.js";
+import { Retention } from "../../../packages/ipfs-store/dist/retention.js";
 import { ScopeApiError } from "@ipab/bundle/pointer/scope";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
@@ -38,6 +49,323 @@ import {
   schemaCar,
 } from "./helpers.js";
 import type * as Identity from "../src/identity.js";
+
+async function writeBindingCar(
+  path: string,
+  type: BundleType,
+  value: string,
+  resources: Record<string, string> = {},
+) {
+  const tree = memoryTree(
+    new Map(
+      Object.entries({
+        ".bundle.yaml": JSON.stringify({
+          title: "Binding fixture",
+          entry: "entry.json",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify(type),
+        "entry.json": value,
+        ...resources,
+      }).map(([name, text]) => [name, new TextEncoder().encode(text)]),
+    ),
+  );
+  const encoded = await encodeBundleCar(tree);
+  try {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of encoded.stream) chunks.push(chunk);
+    await writeFile(path, Buffer.concat(chunks));
+    return encoded.cid.toString();
+  } finally {
+    await encoded.close();
+  }
+}
+
+function runBindingBinary(args: string[], env: NodeJS.ProcessEnv) {
+  return new Promise<{ code: number; stdout: string; stderr: string }>(
+    (accept, reject) => {
+      const child = spawn(
+        process.execPath,
+        [resolve("dist/main.js"), ...args],
+        { env, stdio: ["pipe", "pipe", "pipe"], shell: false },
+      );
+      const stdout: Buffer[] = [],
+        stderr: Buffer[] = [];
+      child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+      child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+      child.once("error", reject);
+      child.once("close", (code) => {
+        accept({
+          code: code ?? 1,
+          stdout: Buffer.concat(stdout).toString("utf8"),
+          stderr: Buffer.concat(stderr).toString("utf8"),
+        });
+      });
+      child.stdin.end();
+    },
+  );
+}
+
+describe(
+  "built CLI source and version smoke",
+  { tags: ["release-e2e"] },
+  () => {
+    it("D01: runs the built CLI through an isolated owned daemon, raw/payload reads and opaque App argv", async () => {
+      const root = resolve(".test-work", `binding-binary-${randomUUID()}`);
+      const stateDir = join(root, "state"),
+        home = join(root, "home"),
+        config = join(root, "content.json");
+      await mkdir(home, { recursive: true });
+      await writeFile(
+        config,
+        JSON.stringify({ backend: "local", dataDir: join(root, "blocks") }),
+      );
+      const env = {
+        PATH: process.env.PATH,
+        HOME: home,
+        USERPROFILE: home,
+        IPAB_STATE_DIR: stateDir,
+        TASK_CONTENT_CONFIG: config,
+      };
+      const run = async (args: string[], expected = 0) => {
+        const result = await runBindingBinary(
+          ["--state-dir", stateDir, ...args],
+          env,
+        );
+        expect(result.code, result.stderr).toBe(expected);
+        return result;
+      };
+      let owned: DaemonClient | undefined;
+      try {
+        const rejected = await run(
+          ["publish", "reject", "missing.car", "--snapshot"],
+          2,
+        );
+        expect(rejected.stdout).toBe("");
+        expect(rejected.stderr).toContain("fs set NAME --source SOURCE");
+        await expect(stat(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+        const note = join(root, "note.car"),
+          app = join(root, "app.car"),
+          meta = join(root, "meta.car");
+        const noteType = { contentType: "application/json" };
+        const noteCid = await writeBindingCar(note, noteType, '{"note":true}');
+        const schema = await encodeSchema(noteType);
+        const supported = schemaCar(
+          [schema.cid],
+          [{ cid: schema.cid, bytes: schema.bytes }],
+        );
+        const appTree = memoryTree(
+          new Map<string, Uint8Array>([
+            [
+              ".bundle.yaml",
+              new TextEncoder().encode(
+                JSON.stringify({
+                  title: "Echo",
+                  entry: "entry.json",
+                  type: ".bundle-type.yaml",
+                }),
+              ),
+            ],
+            [
+              ".bundle-type.yaml",
+              new TextEncoder().encode(JSON.stringify(appSchema)),
+            ],
+            [
+              "entry.json",
+              new TextEncoder().encode(
+                JSON.stringify({
+                  name: "Echo",
+                  version: "0.0.0",
+                  entry: "resources/app.cjs",
+                  supportedSchemas: "resources/supported-schemas.car",
+                }),
+              ),
+            ],
+            [
+              "resources/app.cjs",
+              new TextEncoder().encode(
+                "process.stdout.write(JSON.stringify(process.argv.slice(2)))",
+              ),
+            ],
+            ["resources/supported-schemas.car", supported],
+          ]),
+        );
+        const encoded = await encodeBundleCar(appTree);
+        let actualAppCid: string;
+        try {
+          const chunks: Uint8Array[] = [];
+          for await (const chunk of encoded.stream) chunks.push(chunk);
+          await writeFile(app, Buffer.concat(chunks));
+          actualAppCid = encoded.cid.toString();
+        } finally {
+          await encoded.close();
+        }
+        await writeBindingCar(
+          meta,
+          swarmMetaType,
+          JSON.stringify({
+            templatePath: "ipab/templates",
+            registryPath: "ipab/registry",
+            skillPath: "ipab/skills",
+          }),
+        );
+        const direct = JSON.parse(
+          (await run(["--json", "fs", "set", "apps/tool", "--source", app]))
+            .stdout,
+        ) as { cid: string; headCid: string };
+        expect(direct.cid).toBe(actualAppCid);
+        const endpoint = await daemonClientEndpoint(stateDir);
+        expect(endpoint?.pid).toBeGreaterThan(0);
+        owned = new DaemonClient({
+          stateDir,
+          endpoint: endpoint!,
+          autoStart: false,
+        });
+        expect(await owned.request("GET", "/health")).toMatchObject({
+          pid: endpoint!.pid,
+          stateDir,
+          api: "v1",
+        });
+        const appVersion = await run([
+          "--json",
+          "publish",
+          "versions/app",
+          app,
+        ]);
+        expect(appVersion.stderr).toContain(
+          "Publish now creates an Artifact version",
+        );
+        const version = JSON.parse(appVersion.stdout) as {
+          cid: string;
+          contentCid: string;
+        };
+        expect(version.contentCid).toBe(actualAppCid);
+        expect(version.cid).not.toBe(actualAppCid);
+        const metaVersion = await run([
+          "--json",
+          "publish",
+          "versions/meta",
+          meta,
+        ]);
+        expect(metaVersion.stderr).toContain(
+          "Publish now creates an Artifact version",
+        );
+        const tail = [
+          "--swarm",
+          "tail",
+          "--source",
+          "x",
+          "--snapshot",
+          "--json",
+          "--help",
+        ];
+        expect(
+          JSON.parse(
+            (await run(["exec", "ipab://local/versions/app", ...tail])).stdout,
+          ),
+        ).toEqual(tail);
+        await run(["--json", "fs", "set", "notes/x", "--source", note]);
+        await run([
+          "register",
+          "set",
+          schema.cid.toString(),
+          "ipab://local/versions/app",
+        ]);
+        expect(
+          JSON.parse((await run(["open", "ipab://local/notes/x"])).stdout),
+        ).toEqual([noteCid]);
+        const payloadDir = join(root, "payload"),
+          rawDir = join(root, "raw");
+        const payload = JSON.parse(
+          (
+            await run([
+              "--json",
+              "get",
+              "ipab://local/versions/app",
+              "--output",
+              payloadDir,
+            ])
+          ).stdout,
+        ) as { cid: string; targetCid: string };
+        expect(payload).toMatchObject({
+          cid: actualAppCid,
+          targetCid: version.cid,
+        });
+        await run([
+          "get",
+          "ipab://local/versions/app",
+          "--raw",
+          "--output",
+          rawDir,
+        ]);
+        const entry = JSON.parse(
+          await readFile(join(rawDir, "entry.json"), "utf8"),
+        ) as { value: string };
+        expect(entry.value).toBe(actualAppCid);
+        const adopted = JSON.parse(
+          (
+            await run([
+              "--json",
+              "publish",
+              "apps/tool",
+              app,
+              "--expect",
+              actualAppCid,
+            ])
+          ).stdout,
+        ) as { cid: string };
+        const oldDir = join(root, "adopted");
+        await run([
+          "get",
+          "ipab://local/apps/tool",
+          "--raw",
+          "--output",
+          oldDir,
+        ]);
+        expect(
+          JSON.parse(await readFile(join(oldDir, "entry.json"), "utf8")),
+        ).toMatchObject({ previous: actualAppCid });
+        await run(["publish", "apps/tool", app, "--expect", actualAppCid], 3);
+        expect(
+          (
+            await owned.swarms.fsStat({
+              swarm: LOCAL_SWARM_URL,
+              path: "apps/tool",
+            })
+          ).cid,
+        ).toBe(adopted.cid);
+        expect((await daemonClientEndpoint(stateDir))?.pid).toBe(endpoint!.pid);
+        const homeEntries = (await readdir(home)).filter(
+          (entry) => !(process.platform === "win32" && entry === "AppData"),
+        );
+        expect(homeEntries).toEqual([]);
+      } finally {
+        const endpoint = await daemonClientEndpoint(stateDir);
+        if (endpoint) {
+          owned ??= new DaemonClient({ stateDir, endpoint, autoStart: false });
+          expect(await owned.request("GET", "/health")).toMatchObject({
+            pid: endpoint.pid,
+            stateDir,
+            api: "v1",
+          });
+          expect(
+            await owned.request("POST", "/v1/daemon/shutdown", {}),
+          ).toEqual({ ok: true });
+          await vi.waitFor(async () => {
+            expect(await daemonClientEndpoint(stateDir)).toBeNull();
+            try {
+              process.kill(endpoint.pid, 0);
+              throw new Error("Owned daemon is still running.");
+            } catch (cause) {
+              expect(cause).toMatchObject({ code: "ESRCH" });
+            }
+          });
+        }
+        await rm(root, { recursive: true, force: true });
+      }
+    }, 30_000);
+  },
+);
 
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof Identity>();
@@ -160,6 +488,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await closeServer?.();
     closeServer = undefined;
     await service?.close();
@@ -170,6 +499,1008 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     telemetry = undefined;
     await rm(workDir, { recursive: true, force: true });
   });
+
+  it(
+    "I20: propagates real HTTP disconnect only to the owned source operation before CAS",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { client } = await mountDaemon();
+      const source = join(workDir, "http-cancel.txt");
+      await writeFile(source, "HTTP cancellation source");
+      const before = await client.swarms.fsStat({
+        swarm: LOCAL_SWARM_URL,
+        path: "/",
+      });
+      let imported!: () => void,
+        resume!: () => void,
+        aborted!: () => void,
+        finished!: () => void;
+      const importedPromise = new Promise<void>((resolve) => {
+        imported = resolve;
+      });
+      const resumePromise = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const abortedPromise = new Promise<void>((resolve) => {
+        aborted = resolve;
+      });
+      const finishedPromise = new Promise<void>((resolve) => {
+        finished = resolve;
+      });
+      const originalImport = Reflect.get(Ownership.prototype, "importBlocks");
+      const importPort = vi.spyOn(Ownership.prototype, "importBlocks");
+      importPort.mockImplementation(async function (this: Ownership, ...args) {
+        const result = await originalImport.call(this, ...args);
+        imported();
+        await resumePromise;
+        return result;
+      });
+      const originalBind = swarmModule.bindPublicationSource;
+      const bindPort = vi
+        .spyOn(swarmModule, "bindPublicationSource")
+        .mockImplementation(async (...args) => {
+          expect(args[2].signal).toBeDefined();
+          args[2].signal?.addEventListener("abort", aborted, { once: true });
+          try {
+            return await originalBind(...args);
+          } finally {
+            finished();
+          }
+        });
+      const controller = new AbortController();
+      const response = client.swarms
+        .fsSet(
+          {
+            kind: "publish",
+            swarm: LOCAL_SWARM_URL,
+            name: "http-cancel",
+            source,
+          },
+          { signal: controller.signal, ndjson: true },
+        )
+        .catch((cause: unknown) => cause);
+      await importedPromise;
+      expect(
+        (await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "/" }))
+          .headCid,
+      ).toBe(before.headCid);
+      controller.abort(
+        new HostError("HTTP cancellation", 130, "CANCELLED", "daemon"),
+      );
+      await abortedPromise;
+      resume();
+      await finishedPromise;
+      expect(await response).toMatchObject({ exitCode: 130 });
+      importPort.mockRestore();
+      bindPort.mockRestore();
+      expect(
+        (await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "/" }))
+          .headCid,
+      ).toBe(before.headCid);
+      await expect(
+        client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "http-cancel" }),
+      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
+    },
+  );
+
+  it(
+    "I21: reports confirmed target when temporary cleanup fails and preserves an earlier unknown-CAS error",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { client } = await mountDaemon();
+      const source = join(workDir, "cleanup.txt");
+      await writeFile(source, "Cleanup failure fixture");
+      const discard = vi
+        .spyOn(IpfsStore.prototype, "discardImport")
+        .mockRejectedValueOnce(new Error("cleanup sentinel"));
+      let failure: unknown;
+      try {
+        await client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "cleanup/confirmed",
+          source,
+        });
+      } catch (cause) {
+        failure = cause;
+      }
+      expect(failure).toMatchObject({ code: "OPERATION_FAILED", exitCode: 1 });
+      discard.mockRestore();
+      const confirmed = await client.swarms.fsStat({
+        swarm: LOCAL_SWARM_URL,
+        path: "cleanup/confirmed",
+      });
+      expect(failure).toMatchObject({
+        message: expect.stringContaining(
+          `Binding completed as ${confirmed.cid ?? ""}`,
+        ) as unknown,
+      });
+
+      const write = vi
+        .spyOn(swarmFsTransport, "writeNamesHead")
+        .mockRejectedValueOnce(new Error("unknown CAS sentinel"));
+      const failedDiscard = vi
+        .spyOn(IpfsStore.prototype, "discardImport")
+        .mockRejectedValueOnce(new Error("secondary cleanup sentinel"));
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "cleanup/unknown",
+          source,
+        }),
+      ).rejects.toMatchObject({
+        code: "HEAD_UNCONFIRMED",
+        message: expect.stringContaining("unknown CAS sentinel") as unknown,
+      });
+      write.mockRestore();
+      failedDiscard.mockRestore();
+      await expect(
+        client.swarms.fsStat({
+          swarm: LOCAL_SWARM_URL,
+          path: "cleanup/unknown",
+        }),
+      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
+    },
+  );
+
+  it(
+    "I18: executes discriminated raw/source/version variants and rejects invalid modes early",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { client } = await mountDaemon();
+      const source = join(workDir, "note.txt");
+      await writeFile(source, "API source");
+      const direct = await client.swarms.fsSet({
+        kind: "fs",
+        swarm: LOCAL_SWARM_URL,
+        path: "notes/direct",
+        source,
+      });
+      expect(Object.keys(direct).sort()).toEqual(
+        [
+          "swarm",
+          "path",
+          "cid",
+          "previousCid",
+          "headCid",
+          "previousHeadCid",
+          "rootCid",
+          "previousRootCid",
+          "changed",
+        ].sort(),
+      );
+      const raw = await client.swarms.fsSet({
+        swarm: LOCAL_SWARM_URL,
+        path: "notes/raw",
+        cid: direct.cid,
+      });
+      expect(raw.cid).toBe(direct.cid);
+      const version = await client.swarms.fsSet({
+        kind: "publish",
+        swarm: LOCAL_SWARM_URL,
+        name: "notes/version",
+        source,
+      });
+      expect(Object.keys(version).sort()).toEqual(["cid", "contentCid"]);
+      expect(version.contentCid).toBe(direct.cid);
+      expect(version.cid).not.toBe(direct.cid);
+      const absentCid =
+        "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+      for (const name of ["notes/version", "missing-version"])
+        await expect(
+          client.swarms.fsSet({
+            kind: "publish",
+            swarm: LOCAL_SWARM_URL,
+            name,
+            source,
+            expect: absentCid,
+          }),
+        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      expect(
+        (
+          await client.swarms.fsStat({
+            swarm: LOCAL_SWARM_URL,
+            path: "notes/version",
+          })
+        ).cid,
+      ).toBe(version.cid);
+      for (const invalid of [
+        { kind: "unknown" },
+        { kind: "fs" },
+        { kind: "fs", cid: direct.cid, source },
+        { kind: "fs", cid: direct.cid, wrapArtifact: true },
+        { kind: "publish", source, name: "x", replace: false },
+        { kind: "publish", source: "missing", name: "x", snapshot: true },
+        { kind: "fs", source: "missing", path: "x", snapshot: false },
+      ])
+        await expect(
+          client.request("POST", "/v1/swarms/fs/set", {
+            swarm: "sentinel-not-registered",
+            path: "x",
+            ...invalid,
+          }),
+        ).rejects.toMatchObject({ exitCode: 2, code: "INVALID_ARGUMENT" });
+      await expect(
+        client.request("POST", "/v1/swarms/fs/set", {
+          cid: direct.cid,
+          path: "x",
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/swarms/fs/set", {
+          swarm: LOCAL_SWARM_URL,
+          path: "notes/raw",
+          cid: direct.cid,
+          wrapArtifact: false,
+        }),
+      ).resolves.toMatchObject({ changed: false });
+    },
+  );
+
+  it(
+    "I13/I14/I15: versions every Bundle with exact direct or Artifact previous, including repeated payloads",
+    { tags: ["release-e2e"], timeout: 30_000 },
+    async () => {
+      const { client } = await mountDaemon();
+      const noteType = { contentType: "application/json" };
+      const noteCid = await writeBindingCar(
+        join(workDir, "note.car"),
+        noteType,
+        '{"note":true}',
+      );
+      const cases: Array<
+        [string, BundleType, string, Record<string, string>?]
+      > = [
+        ["note", noteType, '{"note":true}'],
+        [
+          "app",
+          appSchema,
+          JSON.stringify({
+            name: "App",
+            version: "0.0.0",
+            entry: "resources/app.cjs",
+          }),
+          { "resources/app.cjs": "console.log('app')" },
+        ],
+        [
+          "meta",
+          swarmMetaType,
+          JSON.stringify({
+            templatePath: "ipab/templates",
+            registryPath: "ipab/registry",
+            skillPath: "ipab/skills",
+          }),
+        ],
+        [
+          "template",
+          templateSchema,
+          JSON.stringify({
+            version: 1,
+            root: "project",
+            render: { suffix: ".liquid" },
+            parameters: {
+              name: { type: "string", required: true },
+              description: { type: "string", default: "" },
+            },
+          }),
+          { "project/README.md": "Template" },
+        ],
+        [
+          "skill",
+          skillType,
+          "---\nname: binding\ndescription: Test binding\n---\n# Binding\n",
+        ],
+        [
+          "artifact",
+          artifactType,
+          JSON.stringify({
+            value: noteCid,
+            timestamp: new Date().toISOString(),
+          }),
+        ],
+      ];
+      for (const [name, type, value, resources] of cases) {
+        const source = join(workDir, `${name}.car`);
+        const contentCid = await writeBindingCar(
+          source,
+          type,
+          value,
+          resources,
+        );
+        if (name === "artifact")
+          await client.swarms.fsSet({
+            swarm: LOCAL_SWARM_URL,
+            path: "note-dependency",
+            source: join(workDir, "note.car"),
+          });
+        const direct = await client.swarms.fsSet({
+          swarm: LOCAL_SWARM_URL,
+          path: `direct/${name}`,
+          source,
+        });
+        const diagnostics: string[] = [];
+        const initial = await client.swarms.fsSet(
+          {
+            kind: "publish",
+            swarm: LOCAL_SWARM_URL,
+            name: `versions/${name}`,
+            source,
+          },
+          {
+            ndjson: true,
+            onDiagnostic: (text) => {
+              diagnostics.push(text);
+            },
+          },
+        );
+        expect(initial.contentCid).toBe(contentCid);
+        expect(initial.cid).not.toBe(contentCid);
+        const inspect = async (cid: string) => {
+          const bundle = await openBundle(CID.parse(cid), {
+            resolveCid: (key) => store!.block.get(key.toString()),
+          });
+          expect(bundle.schemaKey).toBe(
+            (await encodeSchema(artifactType)).cid.toString(),
+          );
+          return JSON.parse(
+            new TextDecoder().decode(
+              await bundle
+                .readFile(bundle.manifest.entry)
+                .then(async (stream) => {
+                  const chunks: Uint8Array[] = [];
+                  for await (const chunk of stream) chunks.push(chunk);
+                  return Buffer.concat(chunks);
+                }),
+            ),
+          ) as { value: string; previous?: string; timestamp: string };
+        };
+        expect(await inspect(initial.cid)).toEqual({
+          value: contentCid,
+          timestamp: expect.any(String) as unknown,
+        });
+        expect(diagnostics.join("")).toContain(
+          name === "app" || name === "meta"
+            ? "Publish now creates an Artifact version"
+            : "",
+        );
+        const adopted = await client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: `direct/${name}`,
+          source,
+          expect: direct.cid,
+        });
+        expect(await inspect(adopted.cid)).toMatchObject({
+          value: contentCid,
+          previous: direct.cid,
+        });
+        const next = await client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: `direct/${name}`,
+          source,
+          expect: adopted.cid,
+        });
+        expect(next.cid).not.toBe(adopted.cid);
+        expect(await inspect(next.cid)).toMatchObject({
+          value: contentCid,
+          previous: adopted.cid,
+        });
+        await expect(
+          client.swarms.fsSet({
+            kind: "publish",
+            swarm: LOCAL_SWARM_URL,
+            name: `direct/${name}`,
+            source,
+            expect: direct.cid,
+          }),
+        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        expect(
+          (
+            await client.swarms.fsStat({
+              swarm: LOCAL_SWARM_URL,
+              path: `direct/${name}`,
+            })
+          ).cid,
+        ).toBe(next.cid);
+      }
+    },
+  );
+
+  it(
+    "I22/I23: hands stages to durable ownership and preserves previous App source after actual GC/reopen",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { client } = await mountDaemon();
+      const oldSource = join(workDir, "old-source.txt");
+      await writeFile(oldSource, "Old App source");
+      const sourcePin = await client.swarms.fsSet({
+        swarm: LOCAL_SWARM_URL,
+        path: "sources/old",
+        source: oldSource,
+      });
+      const oldCar = join(workDir, "old-app.car");
+      const oldCid = await writeBindingCar(
+        oldCar,
+        appSchema,
+        JSON.stringify({
+          name: "Old App",
+          version: "0.0.0",
+          entry: "resources/app.cjs",
+          source: { cid: sourcePin.cid },
+        }),
+        { "resources/app.cjs": "console.log('old')" },
+      );
+      const old = await client.swarms.fsSet({
+        swarm: LOCAL_SWARM_URL,
+        path: "versions/item",
+        source: oldCar,
+      });
+      expect(old.cid).toBe(oldCid);
+      const originalStage = Reflect.get(IpfsStore.prototype, "stageBlock");
+      const stagePort = vi.spyOn(IpfsStore.prototype, "stageBlock");
+      let stagedGc = 0;
+      stagePort.mockImplementation(async function (
+        this: IpfsStore,
+        session,
+        cid,
+        bytes,
+        options,
+      ) {
+        await originalStage.call(this, session, cid, bytes, options);
+        if (!session.startsWith("publication:")) return;
+        await store!.gc();
+        expect(await store!.block.get(cid.toString())).toEqual(bytes);
+        stagedGc++;
+      });
+      const originalImport = Reflect.get(Retention.prototype, "importBatch");
+      const importPort = vi.spyOn(Retention.prototype, "importBatch");
+      let preparedGc = 0,
+        importedGc = 0;
+      importPort.mockImplementation(async function (
+        this: Retention,
+        session,
+        entries,
+        root,
+        owner,
+        signal,
+        onRetained,
+        port,
+      ) {
+        if (!session.startsWith("publication:") || !owner || !port)
+          return originalImport.call(
+            this,
+            session,
+            entries,
+            root,
+            owner,
+            signal,
+            onRetained,
+            port,
+          );
+        let queuedGc: Promise<unknown> | undefined;
+        await originalImport.call(
+          this,
+          session,
+          entries,
+          root,
+          owner,
+          signal,
+          async () => {
+            await onRetained?.();
+            expect(service!.state.hold(owner)?.roots).toContain(root);
+            const metadata = new DatabaseSync(
+              join(storeDir, "retention/retention.sqlite"),
+              { readOnly: true },
+            );
+            try {
+              expect(
+                metadata
+                  .prepare("SELECT cid FROM intents WHERE id=? AND cid=?")
+                  .all(owner, root),
+              ).toHaveLength(1);
+            } finally {
+              metadata.close();
+            }
+            queuedGc = store!.gc();
+          },
+          {
+            ...port,
+            prepare: async (cid, prepareSignal) => {
+              const metadata = new DatabaseSync(
+                join(storeDir, "retention/retention.sqlite"),
+                { readOnly: true },
+              );
+              try {
+                expect(
+                  metadata
+                    .prepare("SELECT cid FROM intents WHERE id=? AND cid=?")
+                    .all(owner, root),
+                ).toHaveLength(1);
+                expect(
+                  metadata
+                    .prepare("SELECT cid FROM stages WHERE id=?")
+                    .all(session).length,
+                ).toBeGreaterThan(0);
+              } finally {
+                metadata.close();
+              }
+              await store!.gc();
+              expect((await store!.block.get(root)).byteLength).toBeGreaterThan(
+                0,
+              );
+              preparedGc++;
+              return port.prepare(cid, prepareSignal);
+            },
+          },
+        );
+        await queuedGc;
+        expect((await store!.block.get(root)).byteLength).toBeGreaterThan(0);
+        importedGc++;
+      });
+      const current = join(workDir, "current.txt");
+      await writeFile(current, "Intermediate unique payload");
+      const first = await client.swarms.fsSet({
+        kind: "publish",
+        swarm: LOCAL_SWARM_URL,
+        name: "versions/item",
+        source: current,
+        expect: oldCid,
+      });
+      await writeFile(current, "Final independently collectible payload");
+      const last = await client.swarms.fsSet({
+        kind: "publish",
+        swarm: LOCAL_SWARM_URL,
+        name: "versions/item",
+        source: current,
+        expect: first.cid,
+      });
+      expect(stagedGc).toBeGreaterThan(0);
+      expect(importedGc).toBe(4);
+      expect(preparedGc).toBe(4);
+      vi.restoreAllMocks();
+      await client.swarms.fsRm({
+        swarm: LOCAL_SWARM_URL,
+        path: "versions/item",
+        expect: last.cid,
+      });
+      await client.swarms.fsRm({
+        swarm: LOCAL_SWARM_URL,
+        path: "sources/old",
+        expect: sourcePin.cid,
+      });
+      for (const cid of [
+        oldCid,
+        sourcePin.cid,
+        first.contentCid,
+        last.contentCid,
+      ])
+        await client.store.removePin(cid);
+      await store!.gc();
+      const metadata = new DatabaseSync(
+        join(storeDir, "retention/retention.sqlite"),
+        { readOnly: true },
+      );
+      try {
+        const historyRoots = metadata
+          .prepare("SELECT roots FROM owners WHERE id LIKE 'publication:%'")
+          .all()
+          .map((row) => String(row.roots))
+          .join("");
+        expect(historyRoots).toContain(oldCid);
+        expect(historyRoots).toContain(sourcePin.cid);
+        expect(historyRoots).not.toContain(last.contentCid);
+        expect(metadata.prepare("SELECT * FROM stages").all()).toEqual([]);
+        expect(metadata.prepare("SELECT * FROM intents").all()).toEqual([]);
+      } finally {
+        metadata.close();
+      }
+      await closeServer!();
+      closeServer = undefined;
+      await service!.close();
+      service = undefined;
+      await store!.close();
+      store = new IpfsStore({ backend: "local", dataDir: storeDir });
+      await expect(store.block.get(last.contentCid)).rejects.toThrow();
+      for (const cid of [
+        oldCid,
+        sourcePin.cid,
+        first.cid,
+        first.contentCid,
+        last.cid,
+      ]) {
+        const bundle = await openBundle(CID.parse(cid), {
+          resolveCid: (key) => store!.block.get(key.toString()),
+        });
+        const file = await bundle.readFile(bundle.manifest.entry);
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of file) chunks.push(chunk);
+        expect(Buffer.concat(chunks).byteLength).toBeGreaterThan(0);
+      }
+      expect(await readFile(oldSource, "utf8")).toBe("Old App source");
+    },
+  );
+
+  it(
+    "I19: rejects unauthorized/raw previous targets and keeps failed onRetained intent protected through GC",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { client } = await mountDaemon();
+      const pointerPort = vi
+        .spyOn(swarmFsTransport, "pointer")
+        .mockRejectedValueOnce(new HostError("permission sentinel"));
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "forbidden",
+          source: "absent.car",
+        }),
+      ).rejects.toThrow("permission sentinel");
+      pointerPort.mockRestore();
+      const file = join(workDir, "note.txt");
+      await writeFile(file, "Retained despite Hold callback failure");
+      const before = await client.swarms.fsStat({
+        swarm: LOCAL_SWARM_URL,
+        path: "/",
+      });
+      const saveHold = service!.state.saveHold.bind(service!.state);
+      let failedRoot: string | undefined;
+      const fault = vi
+        .spyOn(service!.state, "saveHold")
+        .mockImplementation((hold) => {
+          if (
+            !failedRoot &&
+            hold.owner.includes(":publication:") &&
+            hold.roots.length
+          ) {
+            failedRoot = hold.roots[0];
+            throw new HostError("onRetained sentinel");
+          }
+          saveHold(hold);
+        });
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "versions/failure",
+          source: file,
+        }),
+      ).rejects.toThrow("durable intents remain for retry");
+      fault.mockRestore();
+      expect(failedRoot).toBeDefined();
+      expect(
+        (await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "/" }))
+          .headCid,
+      ).toBe(before.headCid);
+      await store!.gc();
+      expect((await store!.block.get(failedRoot!)).byteLength).toBeGreaterThan(
+        0,
+      );
+      const metadata = new DatabaseSync(
+        join(storeDir, "retention/retention.sqlite"),
+        { readOnly: true },
+      );
+      try {
+        expect(
+          metadata
+            .prepare("SELECT cid FROM intents WHERE cid=?")
+            .all(failedRoot!),
+        ).toHaveLength(1);
+      } finally {
+        metadata.close();
+      }
+      expect(
+        service!.state
+          .holds()
+          .some(
+            (hold) => hold.owner.includes(":publication:") && hold.pid === null,
+          ),
+      ).toBe(true);
+      const rawCid = await swarmModule.jsonBundle(
+        store!,
+        { contentType: "application/json" },
+        { unrelated: true },
+      );
+      const raw = CID.parse(rawCid);
+      const rawBytes = new TextEncoder().encode("raw previous is not a Bundle");
+      const rawHash = await import("multiformats/hashes/sha2").then(
+        ({ sha256 }) => sha256.digest(rawBytes),
+      );
+      const rawTarget = CID.createV1(0x55, rawHash);
+      await store!.put(rawTarget, rawBytes);
+      await client.swarms.fsSet({
+        swarm: LOCAL_SWARM_URL,
+        path: "raw-history",
+        cid: rawTarget.toString(),
+      });
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "raw-history",
+          source: raw.toString(),
+          expect: rawTarget.toString(),
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_PREVIOUS" });
+      expect(
+        (
+          await client.swarms.fsStat({
+            swarm: LOCAL_SWARM_URL,
+            path: "raw-history",
+          })
+        ).cid,
+      ).toBe(rawTarget.toString());
+      const missingAppCar = join(workDir, "missing-source-app.car");
+      const missingApp = await writeBindingCar(
+        missingAppCar,
+        appSchema,
+        JSON.stringify({
+          name: "Missing source App",
+          version: "0.0.0",
+          entry: "resources/app.cjs",
+          source: {
+            cid: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+          },
+        }),
+        { "resources/app.cjs": "console.log('never executed')" },
+      );
+      await client.store.import({ path: missingAppCar });
+      await client.swarms.fsSet({
+        swarm: LOCAL_SWARM_URL,
+        path: "missing-app-history",
+        cid: missingApp,
+      });
+      const originalHead = await client.swarms.fsStat({
+        swarm: LOCAL_SWARM_URL,
+        path: "/",
+      });
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "missing-app-history",
+          source: file,
+          expect: missingApp,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_PREVIOUS" });
+      expect(
+        (await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "/" }))
+          .headCid,
+      ).toBe(originalHead.headCid);
+    },
+  );
+
+  it(
+    "I20/I21: cancels only the new operation and reports unknown versus confirmed CAS accurately",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { client } = await mountDaemon();
+      const file = join(workDir, "cancel.txt");
+      await writeFile(file, "Cancelable source");
+      const context: swarmModule.SwarmContext = {
+        store: store!,
+        state: service!.state,
+        stateDir,
+        env: {},
+      };
+      const before = await client.swarms.fsStat({
+        swarm: LOCAL_SWARM_URL,
+        path: "/",
+      });
+      const controller = new AbortController();
+      const originalImport = Reflect.get(Ownership.prototype, "importBlocks");
+      const importPort = vi.spyOn(Ownership.prototype, "importBlocks");
+      let imported!: () => void;
+      let resume!: () => void;
+      const importedPromise = new Promise<void>((resolve) => {
+        imported = resolve;
+      });
+      const resumePromise = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let paused = false;
+      importPort.mockImplementation(async function (
+        this: Ownership,
+        session,
+        blocks,
+        root,
+        options,
+      ) {
+        const result = await originalImport.call(
+          this,
+          session,
+          blocks,
+          root,
+          options,
+        );
+
+        if (!paused) {
+          paused = true;
+          imported();
+          await resumePromise;
+        }
+        return result;
+      });
+      const writing = swarmModule.bindPublicationSource(context, file, {
+        kind: "publish",
+        swarm: LOCAL_SWARM_URL,
+        name: "cancel/preparation",
+        signal: controller.signal,
+      });
+      const outcome = writing.catch((cause: unknown) => cause);
+      await importedPromise;
+      const independent = await client.swarms.fsSet({
+        swarm: LOCAL_SWARM_URL,
+        path: "independent",
+        source: file,
+      });
+      expect(independent.changed).toBe(true);
+      controller.abort(
+        new HostError("cancel sentinel", 130, "CANCELLED", "publication"),
+      );
+      resume();
+      expect(await outcome).toMatchObject({ code: "CANCELLED", exitCode: 130 });
+      importPort.mockRestore();
+      expect(
+        (await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "/" }))
+          .headCid,
+      ).toBe(independent.headCid);
+      expect(independent.headCid).not.toBe(before.headCid);
+      const noopController = new AbortController();
+      const originalSnapshot =
+        swarmFsTransport.readSnapshot.bind(swarmFsTransport);
+      const noopSnapshot = vi
+        .spyOn(swarmFsTransport, "readSnapshot")
+        .mockImplementationOnce(async (...args) => {
+          const result = await originalSnapshot(...args);
+          noopController.abort(
+            new HostError("no-op canceled", 130, "CANCELLED", "publication"),
+          );
+          return result;
+        });
+      await expect(
+        swarmModule.bindPublicationSource(context, file, {
+          kind: "fs",
+          swarm: LOCAL_SWARM_URL,
+          name: "independent",
+          signal: noopController.signal,
+        }),
+      ).rejects.toMatchObject({ code: "CANCELLED", exitCode: 130 });
+      noopSnapshot.mockRestore();
+      expect(
+        (await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "/" }))
+          .headCid,
+      ).toBe(independent.headCid);
+
+      const retryController = new AbortController();
+      const retryWrite = vi
+        .spyOn(swarmFsTransport, "writeNamesHead")
+        .mockImplementationOnce(() => {
+          retryController.abort(
+            new HostError("retry canceled", 130, "CANCELLED", "publication"),
+          );
+          return Promise.reject(
+            new ScopeApiError(412, "cas_conflict", "retry", undefined),
+          );
+        });
+      await expect(
+        swarmModule.bindPublicationSource(context, file, {
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "cancel/retry",
+          signal: retryController.signal,
+        }),
+      ).rejects.toMatchObject({ code: "CANCELLED" });
+      expect(retryWrite).toHaveBeenCalledTimes(1);
+      retryWrite.mockRestore();
+      expect(
+        (await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "/" }))
+          .headCid,
+      ).toBe(independent.headCid);
+
+      const originalWrite =
+        swarmFsTransport.writeNamesHead.bind(swarmFsTransport);
+      const writePort = vi
+        .spyOn(swarmFsTransport, "writeNamesHead")
+        .mockImplementationOnce(async (...args) => {
+          await originalWrite(...args);
+          throw new Error("lost CAS response");
+        });
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "uncertain",
+          source: file,
+        }),
+      ).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED", exitCode: 1 });
+      writePort.mockRestore();
+      const observed = await client.swarms.fsStat({
+        swarm: LOCAL_SWARM_URL,
+        path: "uncertain",
+      });
+      expect(observed.cid).not.toBe(independent.cid);
+
+      const beforeWrite = vi
+        .spyOn(swarmFsTransport, "writeNamesHead")
+        .mockRejectedValueOnce(new Error("connection lost before CAS"));
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "not-written",
+          source: file,
+        }),
+      ).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED", exitCode: 1 });
+      beforeWrite.mockRestore();
+      await expect(
+        client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "not-written" }),
+      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
+
+      const confirmedController = new AbortController();
+      const confirmedWrite = vi
+        .spyOn(swarmFsTransport, "writeNamesHead")
+        .mockImplementationOnce(async (...args) => {
+          const result = await originalWrite(...args);
+          confirmedController.abort(
+            new HostError(
+              "confirmed canceled",
+              130,
+              "CANCELLED",
+              "publication",
+            ),
+          );
+          return result;
+        });
+      await expect(
+        swarmModule.bindPublicationSource(context, file, {
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "cancel/confirmed",
+          signal: confirmedController.signal,
+        }),
+      ).rejects.toMatchObject({
+        code: "PIN_STALE",
+        message: expect.stringContaining("committed as") as unknown,
+      });
+      confirmedWrite.mockRestore();
+      expect(
+        (
+          await client.swarms.fsStat({
+            swarm: LOCAL_SWARM_URL,
+            path: "cancel/confirmed",
+          })
+        ).cid,
+      ).not.toBe(independent.cid);
+
+      const refreshPort = vi
+        .spyOn(swarmFsTransport, "swarmHeader")
+        .mockRejectedValueOnce(new Error("refresh sentinel"));
+      await expect(
+        client.swarms.fsSet({
+          kind: "publish",
+          swarm: LOCAL_SWARM_URL,
+          name: "confirmed",
+          source: file,
+        }),
+      ).rejects.toMatchObject({
+        code: "PIN_STALE",
+        exitCode: 1,
+        message: expect.stringContaining("committed as") as unknown,
+      });
+      refreshPort.mockRestore();
+      expect(
+        (
+          await client.swarms.fsStat({
+            swarm: LOCAL_SWARM_URL,
+            path: "confirmed",
+          })
+        ).cid,
+      ).not.toBe(independent.cid);
+    },
+  );
 
   it("enforces Bearer auth, Host/Origin validation, token isolation, and status redaction (TC-API-01)", async () => {
     const { endpoint } = await mountDaemon();
@@ -1016,397 +2347,417 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     }
   });
 
-  it("validates DaemonService request payloads, error mapping, pins, store snapshot, and governance errors", async () => {
-    const { endpoint, client } = await mountDaemon();
-    const authHeaders = {
-      host: `127.0.0.1:${endpoint.port}`,
-      authorization: `Bearer ${endpoint.token}`,
-      "content-type": "application/json",
-    };
+  it(
+    "validates DaemonService request payloads, error mapping, pins, store snapshot, and governance errors",
+    { tags: ["release-e2e"] },
+    async () => {
+      const { endpoint, client } = await mountDaemon();
+      const authHeaders = {
+        host: `127.0.0.1:${endpoint.port}`,
+        authorization: `Bearer ${endpoint.token}`,
+        "content-type": "application/json",
+      };
 
-    // IPC encode/decode round-trip with nested arrays & Uint8Array
-    const encoded = encodeIpcValue([
-      new Uint8Array([1, 2, 3]),
-      { nested: new Uint8Array([4, 5]), plain: "ok" },
-    ]);
-    const decoded = decodeIpcValue(encoded) as [
-      Uint8Array,
-      { nested: Uint8Array; plain: string },
-    ];
-    expect([...decoded[0]]).toEqual([1, 2, 3]);
-    expect([...decoded[1].nested]).toEqual([4, 5]);
-    expect(decoded[1].plain).toBe("ok");
+      // IPC encode/decode round-trip with nested arrays & Uint8Array
+      const encoded = encodeIpcValue([
+        new Uint8Array([1, 2, 3]),
+        { nested: new Uint8Array([4, 5]), plain: "ok" },
+      ]);
+      const decoded = decodeIpcValue(encoded) as [
+        Uint8Array,
+        { nested: Uint8Array; plain: string },
+      ];
+      expect([...decoded[0]]).toEqual([1, 2, 3]);
+      expect([...decoded[1].nested]).toEqual([4, 5]);
+      expect(decoded[1].plain).toBe("ok");
 
-    // KeyedMutex concurrency serializes same-key work
-    const mutex = new KeyedMutex();
-    const order: number[] = [];
-    await Promise.all([
-      mutex.run("k", async () => {
-        await new Promise((r) => setTimeout(r, 20));
-        order.push(1);
-      }),
-      mutex.run("k", () => {
-        order.push(2);
-        return Promise.resolve();
-      }),
-    ]);
-    expect(order).toEqual([1, 2]);
+      // KeyedMutex concurrency serializes same-key work
+      const mutex = new KeyedMutex();
+      const order: number[] = [];
+      await Promise.all([
+        mutex.run("k", async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          order.push(1);
+        }),
+        mutex.run("k", () => {
+          order.push(2);
+          return Promise.resolve();
+        }),
+      ]);
+      expect(order).toEqual([1, 2]);
 
-    // Invalid JSON body & empty POST body & invalid percent encoding
-    const badJson = await rawRequest({
-      port: endpoint.port,
-      path: "/v1/store/gc",
-      method: "POST",
-      headers: authHeaders,
-      body: "{bad",
-    });
-    expect(badJson.status).toBe(400);
+      // Invalid JSON body & empty POST body & invalid percent encoding
+      const badJson = await rawRequest({
+        port: endpoint.port,
+        path: "/v1/store/gc",
+        method: "POST",
+        headers: authHeaders,
+        body: "{bad",
+      });
+      expect(badJson.status).toBe(400);
 
-    const emptyPost = await rawRequest({
-      port: endpoint.port,
-      path: "/v1/store/gc",
-      method: "POST",
-      headers: authHeaders,
-    });
-    expect(emptyPost.status).toBe(200);
+      const emptyPost = await rawRequest({
+        port: endpoint.port,
+        path: "/v1/store/gc",
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(emptyPost.status).toBe(200);
 
-    const badEncoding = await rawRequest({
-      port: endpoint.port,
-      path: "/v1/store/pins/%E0%A4%A",
-      headers: authHeaders,
-    });
-    expect(badEncoding.status).toBe(400);
+      const badEncoding = await rawRequest({
+        port: endpoint.port,
+        path: "/v1/store/pins/%E0%A4%A",
+        headers: authHeaders,
+      });
+      expect(badEncoding.status).toBe(400);
 
-    // Config: state-dir lookup, invalid value type, store.rpc reset
-    const stateDirItem = await client.request<{
-      key: string;
-      value: string;
-      source: string;
-    }>("GET", "/v1/host/config?key=state-dir");
-    expect(stateDirItem.key).toBe("state-dir");
+      // Config: state-dir lookup, invalid value type, store.rpc reset
+      const stateDirItem = await client.request<{
+        key: string;
+        value: string;
+        source: string;
+      }>("GET", "/v1/host/config?key=state-dir");
+      expect(stateDirItem.key).toBe("state-dir");
 
-    await expect(
-      client.request("PUT", "/v1/host/config/history.limit", { value: {} }),
-    ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("PUT", "/v1/host/config/history.limit", { value: {} }),
+      ).rejects.toMatchObject({ exitCode: 2 });
 
-    const legacyReset = await client.host.resetConfig("store.rpc");
-    expect(legacyReset).toMatchObject({ key: "store.rpc", legacyReset: true });
+      const legacyReset = await client.host.resetConfig("store.rpc");
+      expect(legacyReset).toMatchObject({
+        key: "store.rpc",
+        legacyReset: true,
+      });
 
-    // Swarm set without expectedTarget & with invalid expectedTarget type
-    const swarmUrl =
-      "https://pointer.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb";
-    await expect(
-      client.swarms.set({ alias: "alpha", url: swarmUrl }),
-    ).resolves.toMatchObject({ alias: "alpha", configUrl: swarmUrl });
-    await expect(
-      client.request("POST", "/v1/swarms/set", {
-        alias: "alpha",
-        url: swarmUrl,
-        expectedTarget: 123,
-      }),
-    ).rejects.toMatchObject({ exitCode: 2 });
+      // Swarm set without expectedTarget & with invalid expectedTarget type
+      const swarmUrl =
+        "https://pointer.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb";
+      await expect(
+        client.swarms.set({ alias: "alpha", url: swarmUrl }),
+      ).resolves.toMatchObject({ alias: "alpha", configUrl: swarmUrl });
+      await expect(
+        client.request("POST", "/v1/swarms/set", {
+          alias: "alpha",
+          url: swarmUrl,
+          expectedTarget: 123,
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
 
-    // Field validation helpers (non-string, non-boolean, non-number, non-array)
-    await expect(
-      client.request("POST", "/v1/store/inspect", { ref: "" }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.request("POST", "/v1/store/inspect", { ref: "abc", swarm: 42 }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.request("POST", "/v1/swarms/fs/ls", {
-        swarm: LOCAL_SWARM_URL,
-        recursive: "yes",
-      }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.request("POST", "/v1/runs/list", { limit: "ten" }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.request("POST", "/v1/swarms/search", {
-        swarms: [123],
-        q: "hi",
-      }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.request("POST", "/v1/swarms/search", { q: "hi" }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.request("POST", "/v1/swarms/search", {
-        swarm: LOCAL_SWARM_URL,
-        q: "hi",
-        limit: {},
-      }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.request("POST", "/v1/swarms/search", {
-        swarm: LOCAL_SWARM_URL,
-        q: "hi",
-        offset: {},
-      }),
-    ).rejects.toMatchObject({ exitCode: 2 });
+      // Field validation helpers (non-string, non-boolean, non-number, non-array)
+      await expect(
+        client.request("POST", "/v1/store/inspect", { ref: "" }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/store/inspect", { ref: "abc", swarm: 42 }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/swarms/fs/ls", {
+          swarm: LOCAL_SWARM_URL,
+          recursive: "yes",
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/runs/list", { limit: "ten" }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/swarms/search", {
+          swarms: [123],
+          q: "hi",
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/swarms/search", { q: "hi" }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/swarms/search", {
+          swarm: LOCAL_SWARM_URL,
+          q: "hi",
+          limit: {},
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/swarms/search", {
+          swarm: LOCAL_SWARM_URL,
+          q: "hi",
+          offset: {},
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
 
-    // Pins: missing pin 404 (details=false and details=true), add + get + remove pin
-    const sample = await makeContentBundle(store!);
-    await expect(client.store.getPin("nonexistent")).rejects.toMatchObject({
-      code: "NOT_FOUND",
-    });
-    await expect(
-      client.store.getPin(sample.root, { details: true }),
-    ).rejects.toMatchObject({ code: "NOT_FOUND" });
-    await client.store.addPin({ ref: sample.root });
-    await expect(client.store.getPin(sample.root)).resolves.toMatchObject({
-      reference: sample.root,
-      cid: sample.root,
-    });
-    await expect(
-      client.store.getPin(sample.root, { details: true }),
-    ).resolves.toMatchObject({
-      pin: { reference: sample.root },
-    });
-    await client.store.removePin(sample.root);
+      // Pins: missing pin 404 (details=false and details=true), add + get + remove pin
+      const sample = await makeContentBundle(store!);
+      await expect(client.store.getPin("nonexistent")).rejects.toMatchObject({
+        code: "NOT_FOUND",
+      });
+      await expect(
+        client.store.getPin(sample.root, { details: true }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await client.store.addPin({ ref: sample.root });
+      await expect(client.store.getPin(sample.root)).resolves.toMatchObject({
+        reference: sample.root,
+        cid: sample.root,
+      });
+      await expect(
+        client.store.getPin(sample.root, { details: true }),
+      ).resolves.toMatchObject({
+        pin: { reference: sample.root },
+      });
+      await client.store.removePin(sample.root);
 
-    // Store inspect / import / export / pin validation branches
-    await expect(
-      client.store.inspect({ ref: "ipab:///notes/a" }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.store.export({ ref: "ipab:///notes/a" }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.store.addPin({ ref: "ipab:///notes/a" }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.store.import({
+      // Store inspect / import / export / pin validation branches
+      await expect(
+        client.store.inspect({ ref: "ipab:///notes/a" }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.store.export({ ref: "ipab:///notes/a" }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.store.addPin({ ref: "ipab:///notes/a" }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.store.import({
+          mode: "snapshot",
+          path: sample.root,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+      // Valid snapshot import of a small local bundle dir
+      const snapDir = join(workDir, "snap-bundle");
+      await mkdir(snapDir, { recursive: true });
+      await writeFile(
+        join(snapDir, ".bundle.yaml"),
+        JSON.stringify({
+          title: "Snap",
+          entry: "data.json",
+          type: ".bundle-type.yaml",
+        }),
+      );
+      await writeFile(
+        join(snapDir, ".bundle-type.yaml"),
+        JSON.stringify({ contentType: "application/json" }),
+      );
+      await writeFile(join(snapDir, "data.json"), JSON.stringify({ ok: true }));
+      const snapped = (await client.store.import({
         mode: "snapshot",
-        path: sample.root,
-      }),
-    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+        path: snapDir,
+      })) as { cid: string };
+      expect(snapped.cid).toMatch(/^bafy/);
 
-    // Valid snapshot import of a small local bundle dir
-    const snapDir = join(workDir, "snap-bundle");
-    await mkdir(snapDir, { recursive: true });
-    await writeFile(
-      join(snapDir, ".bundle.yaml"),
-      JSON.stringify({
-        title: "Snap",
-        entry: "data.json",
-        type: ".bundle-type.yaml",
-      }),
-    );
-    await writeFile(
-      join(snapDir, ".bundle-type.yaml"),
-      JSON.stringify({ contentType: "application/json" }),
-    );
-    await writeFile(join(snapDir, "data.json"), JSON.stringify({ ok: true }));
-    const snapped = (await client.store.import({
-      mode: "snapshot",
-      path: snapDir,
-    })) as { cid: string };
-    expect(snapped.cid).toMatch(/^bafy/);
+      // Render-template selector without swarm -> error
+      await expect(
+        client.store.export({
+          mode: "render-template",
+          template: "node",
+          name: "my-app",
+          destination: join(workDir, "rendered"),
+        }),
+      ).rejects.toThrow("require a selected Swarm");
 
-    // Render-template selector without swarm -> error
-    await expect(
-      client.store.export({
-        mode: "render-template",
-        template: "node",
-        name: "my-app",
-        destination: join(workDir, "rendered"),
-      }),
-    ).rejects.toThrow("require a selected Swarm");
+      // Swarm fs/set validator & mutually exclusive expect/replace errors
+      await expect(
+        client.swarms.fsSet({
+          swarm: LOCAL_SWARM_URL,
+          path: "/a",
+          cid: sample.root,
+          expect: sample.root,
+          replace: true,
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/swarms/fs/set", {
+          swarm: LOCAL_SWARM_URL,
+          path: "/a",
+          cid: sample.root,
+          validator: "invalid",
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.swarms.fsSet({
+          swarm: LOCAL_SWARM_URL,
+          path: "/a",
+          cid: sample.root,
+          validator: "app",
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_APP_BUNDLE" });
+      await expect(
+        client.swarms.fsSet({
+          swarm: LOCAL_SWARM_URL,
+          path: "/valid-bundle",
+          cid: sample.root,
+          validator: "bundle",
+        }),
+      ).resolves.toMatchObject({ path: "valid-bundle" });
 
-    // Swarm fs/set validator & mutually exclusive expect/replace errors
-    await expect(
-      client.swarms.fsSet({
-        swarm: LOCAL_SWARM_URL,
-        path: "/a",
-        cid: sample.root,
-        expect: sample.root,
-        replace: true,
-      }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.request("POST", "/v1/swarms/fs/set", {
-        swarm: LOCAL_SWARM_URL,
-        path: "/a",
-        cid: sample.root,
-        validator: "invalid",
-      }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.swarms.fsSet({
-        swarm: LOCAL_SWARM_URL,
-        path: "/a",
-        cid: sample.root,
-        validator: "app",
-      }),
-    ).rejects.toMatchObject({ code: "INVALID_APP_BUNDLE" });
-    await expect(
-      client.swarms.fsSet({
-        swarm: LOCAL_SWARM_URL,
-        path: "/valid-bundle",
-        cid: sample.root,
-        validator: "bundle",
-        wrapArtifact: true,
-      }),
-    ).resolves.toMatchObject({ path: "valid-bundle" });
+      // Governance validation errors + ScopeApiError / AbortError mapping
+      await expect(
+        client.request("POST", "/v1/swarms/governance/unknown", {}),
+      ).rejects.toMatchObject({ code: "UNKNOWN_ACTION" });
+      await expect(
+        client.swarms.governance("request", {
+          swarm: swarmUrl,
+          role: "admin",
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.swarms.governance("approve", {}),
+      ).rejects.toMatchObject({ exitCode: 2 });
 
-    // Governance validation errors + ScopeApiError / AbortError mapping
-    await expect(
-      client.request("POST", "/v1/swarms/governance/unknown", {}),
-    ).rejects.toMatchObject({ code: "UNKNOWN_ACTION" });
-    await expect(
-      client.swarms.governance("request", {
-        swarm: swarmUrl,
-        role: "admin",
-      }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(client.swarms.governance("approve", {})).rejects.toMatchObject(
-      { exitCode: 2 },
-    );
+      const metaSpy = vi.spyOn(swarmModule, "swarmHeader");
+      metaSpy.mockRejectedValueOnce(
+        new ScopeApiError(412, "precondition_failed", "precondition", {}),
+      );
+      const casRes = await rawRequest({
+        port: endpoint.port,
+        path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta?refresh=true`,
+        headers: authHeaders,
+      });
+      expect(casRes.status).toBe(409);
+      expect(JSON.parse(casRes.body)).toMatchObject({ code: "CAS_CONFLICT" });
 
-    const metaSpy = vi.spyOn(swarmModule, "swarmHeader");
-    metaSpy.mockRejectedValueOnce(
-      new ScopeApiError(412, "precondition_failed", "precondition", {}),
-    );
-    const casRes = await rawRequest({
-      port: endpoint.port,
-      path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta?refresh=true`,
-      headers: authHeaders,
-    });
-    expect(casRes.status).toBe(409);
-    expect(JSON.parse(casRes.body)).toMatchObject({ code: "CAS_CONFLICT" });
+      metaSpy.mockRejectedValueOnce(
+        new ScopeApiError(400, "bad_request", "bad req", {}),
+      );
+      const scopeBad = await rawRequest({
+        port: endpoint.port,
+        path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta`,
+        headers: authHeaders,
+      });
+      expect(scopeBad.status).toBe(400);
 
-    metaSpy.mockRejectedValueOnce(
-      new ScopeApiError(400, "bad_request", "bad req", {}),
-    );
-    const scopeBad = await rawRequest({
-      port: endpoint.port,
-      path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta`,
-      headers: authHeaders,
-    });
-    expect(scopeBad.status).toBe(400);
+      metaSpy.mockRejectedValueOnce(
+        new ScopeApiError(200, "unexpected", "unexpected status", {}),
+      );
+      const scopeUnexpected = await rawRequest({
+        port: endpoint.port,
+        path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta`,
+        headers: authHeaders,
+      });
+      expect(scopeUnexpected.status).toBe(500);
 
-    metaSpy.mockRejectedValueOnce(
-      new ScopeApiError(200, "unexpected", "unexpected status", {}),
-    );
-    const scopeUnexpected = await rawRequest({
-      port: endpoint.port,
-      path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta`,
-      headers: authHeaders,
-    });
-    expect(scopeUnexpected.status).toBe(500);
+      const abortErr = new Error("aborted");
+      abortErr.name = "AbortError";
+      metaSpy.mockRejectedValueOnce(abortErr);
+      const aborted = await rawRequest({
+        port: endpoint.port,
+        path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta`,
+        headers: authHeaders,
+      });
+      expect(aborted.status).toBe(499);
+      metaSpy.mockRestore();
 
-    const abortErr = new Error("aborted");
-    abortErr.name = "AbortError";
-    metaSpy.mockRejectedValueOnce(abortErr);
-    const aborted = await rawRequest({
-      port: endpoint.port,
-      path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta`,
-      headers: authHeaders,
-    });
-    expect(aborted.status).toBe(499);
-    metaSpy.mockRestore();
+      // Runs domain validation & finish/cancel edge cases
+      await expect(
+        client.request("POST", "/v1/runs/prepare", { origin: "invalid" }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.runs.prepare({
+          origin: "exec",
+          appCid: sample.root,
+          history: false,
+          log: true,
+        }),
+      ).rejects.toThrow("history.enabled=true");
+      await expect(
+        client.runs.prepare({ origin: "exec" }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        client.runs.ipc("missing-run", "read", {}),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await expect(
+        client.runs.finish("missing-run", { code: 0 }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await expect(client.runs.cancel("missing-run")).rejects.toMatchObject({
+        code: "NOT_FOUND",
+      });
 
-    // Runs domain validation & finish/cancel edge cases
-    await expect(
-      client.request("POST", "/v1/runs/prepare", { origin: "invalid" }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    await expect(
-      client.runs.prepare({
+      // Prepare a real app run and exercise finish error branches & cancel defaults
+      const testApp = await makeAppBundle(store!, "process.exitCode = 0;");
+      const run1 = await client.runs.prepare({
         origin: "exec",
-        appCid: sample.root,
-        history: false,
+        appCid: testApp,
         log: true,
-      }),
-    ).rejects.toThrow("history.enabled=true");
-    await expect(client.runs.prepare({ origin: "exec" })).rejects.toMatchObject(
-      { exitCode: 2 },
-    );
-    await expect(
-      client.runs.ipc("missing-run", "read", {}),
-    ).rejects.toMatchObject({ code: "NOT_FOUND" });
-    await expect(
-      client.runs.finish("missing-run", { code: 0 }),
-    ).rejects.toMatchObject({ code: "NOT_FOUND" });
-    await expect(client.runs.cancel("missing-run")).rejects.toMatchObject({
-      code: "NOT_FOUND",
-    });
+      });
+      await expect(
+        client.request("POST", `/v1/runs/${run1.runId}/finish`, {
+          code: "bad",
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      const finLogFail = await client.runs.finish(run1.runId, {
+        code: 0,
+        logComplete: false,
+        logFailure: "disk full",
+      });
+      expect(finLogFail.exitCode).toBe(1);
+      expect(finLogFail.record.error?.code).toBe("LOG_FAILED");
 
-    // Prepare a real app run and exercise finish error branches & cancel defaults
-    const testApp = await makeAppBundle(store!, "process.exitCode = 0;");
-    const run1 = await client.runs.prepare({
-      origin: "exec",
-      appCid: testApp,
-      log: true,
-    });
-    await expect(
-      client.request("POST", `/v1/runs/${run1.runId}/finish`, { code: "bad" }),
-    ).rejects.toMatchObject({ exitCode: 2 });
-    const finLogFail = await client.runs.finish(run1.runId, {
-      code: 0,
-      logComplete: false,
-      logFailure: "disk full",
-    });
-    expect(finLogFail.exitCode).toBe(1);
-    expect(finLogFail.record.error?.code).toBe("LOG_FAILED");
+      const run2 = await client.runs.prepare({
+        origin: "exec",
+        appCid: testApp,
+      });
+      const finSig = await client.runs.finish(run2.runId, {
+        code: null,
+        signal: "SIGINT",
+      });
+      expect(finSig.exitCode).toBe(130);
+      expect(finSig.record.status).toBe("cancelled");
 
-    const run2 = await client.runs.prepare({ origin: "exec", appCid: testApp });
-    const finSig = await client.runs.finish(run2.runId, {
-      code: null,
-      signal: "SIGINT",
-    });
-    expect(finSig.exitCode).toBe(130);
-    expect(finSig.record.status).toBe("cancelled");
+      const run3 = await client.runs.prepare({
+        origin: "exec",
+        appCid: testApp,
+      });
+      const finFatal = await client.runs.finish(run3.runId, {
+        code: 0,
+        fatalError: "ipc broke",
+      });
+      expect(finFatal.exitCode).toBe(1);
 
-    const run3 = await client.runs.prepare({ origin: "exec", appCid: testApp });
-    const finFatal = await client.runs.finish(run3.runId, {
-      code: 0,
-      fatalError: "ipc broke",
-    });
-    expect(finFatal.exitCode).toBe(1);
+      const run4 = await client.runs.prepare({
+        origin: "exec",
+        appCid: testApp,
+      });
+      const cancelled = await client.runs.cancel(run4.runId);
+      expect(cancelled.exitCode).toBe(130);
 
-    const run4 = await client.runs.prepare({ origin: "exec", appCid: testApp });
-    const cancelled = await client.runs.cancel(run4.runId);
-    expect(cancelled.exitCode).toBe(130);
+      // List and dry-run remove with filters
+      const listed = await client.runs.list({
+        app: testApp,
+        status: "cancelled",
+        since: "2020-01-01T00:00:00.000Z",
+        until: "2099-01-01T00:00:00.000Z",
+      });
+      expect(listed.items.length).toBeGreaterThanOrEqual(2);
+      const dryRemoved = await client.runs.remove({
+        app: testApp,
+        status: "cancelled",
+        dryRun: true,
+      });
+      expect(dryRemoved.ids?.length).toBeGreaterThanOrEqual(2);
 
-    // List and dry-run remove with filters
-    const listed = await client.runs.list({
-      app: testApp,
-      status: "cancelled",
-      since: "2020-01-01T00:00:00.000Z",
-      until: "2099-01-01T00:00:00.000Z",
-    });
-    expect(listed.items.length).toBeGreaterThanOrEqual(2);
-    const dryRemoved = await client.runs.remove({
-      app: testApp,
-      status: "cancelled",
-      dryRun: true,
-    });
-    expect(dryRemoved.ids?.length).toBeGreaterThanOrEqual(2);
+      // Prepare an active run and let service.close() cancel it cleanly
+      await client.runs.prepare({ origin: "exec", appCid: testApp });
+      expect(service!.hasActiveRuns()).toBe(true);
 
-    // Prepare an active run and let service.close() cancel it cleanly
-    await client.runs.prepare({ origin: "exec", appCid: testApp });
-    expect(service!.hasActiveRuns()).toBe(true);
+      // cli-daemon helper validation
+      expect(() => resolveSwarmFromList([], "   ")).toThrow("cannot be empty");
+      expect(
+        resolveSwarmFromList([{ cid: swarmUrl, alias: "alpha" }], swarmUrl),
+      ).toBe(swarmUrl);
 
-    // cli-daemon helper validation
-    expect(() => resolveSwarmFromList([], "   ")).toThrow("cannot be empty");
-    expect(
-      resolveSwarmFromList([{ cid: swarmUrl, alias: "alpha" }], swarmUrl),
-    ).toBe(swarmUrl);
-
-    // runPreparedApp cancellation via SIGINT
-    const slowApp = await makeAppBundle(store!, "setInterval(() => {}, 1000);");
-    const preparedSlow = await client.runs.prepare({
-      origin: "exec",
-      appCid: slowApp,
-    });
-    const runPromise = runPreparedApp(client, preparedSlow, () => {});
-    setTimeout(() => {
-      process.emit("SIGINT");
-    }, 120);
-    expect(await runPromise).toBe(130);
-  });
+      // runPreparedApp cancellation via SIGINT
+      const slowApp = await makeAppBundle(
+        store!,
+        "setInterval(() => {}, 1000);",
+      );
+      const preparedSlow = await client.runs.prepare({
+        origin: "exec",
+        appCid: slowApp,
+      });
+      const runPromise = runPreparedApp(client, preparedSlow, () => {});
+      setTimeout(() => {
+        process.emit("SIGINT");
+      }, 120);
+      expect(await runPromise).toBe(130);
+    },
+  );
 
   it("covers replicate, skills sync modes, governance cwd resolution, search pagination, and runPreparedApp IPC edge cases", async () => {
     const { client } = await mountDaemon();

@@ -282,9 +282,11 @@ export async function resolveLocalBundleInput(
 }
 export async function snapshotLocalBundle(
   input: LocalBundleInput,
-  owner: Ownership,
+  owner: Pick<Ownership, "importBlocks">,
   session: string,
-  options: AuthoringOptions = {},
+  options: AuthoringOptions & {
+    onImportFailure?: (() => void) | undefined;
+  } = {},
 ): Promise<string> {
   try {
     if (input.kind === "car") {
@@ -299,12 +301,17 @@ export async function snapshotLocalBundle(
       for (const [key, blockBytes] of car.blocks)
         blocks.push({ cid: CID.parse(key), bytes: blockBytes });
       options.diagnostic?.("Importing local Bundle snapshot...");
-      return await owner.importBlocks(
-        session,
-        blocks,
-        car.root.toV1(),
-        options,
-      );
+      try {
+        return await owner.importBlocks(
+          session,
+          blocks,
+          car.root.toV1(),
+          options,
+        );
+      } catch (cause) {
+        options.onImportFailure?.();
+        throw cause;
+      }
     }
     options.diagnostic?.("Validating and packing local Bundle directory...");
     const encoded = await encodeBundleCar(
@@ -319,7 +326,12 @@ export async function snapshotLocalBundle(
       for await (const block of iterator)
         blocks.push({ cid: block.cid, bytes: block.bytes });
       options.diagnostic?.("Importing local Bundle snapshot...");
-      return await owner.importBlocks(session, blocks, encoded.cid, options);
+      try {
+        return await owner.importBlocks(session, blocks, encoded.cid, options);
+      } catch (cause) {
+        options.onImportFailure?.();
+        throw cause;
+      }
     } finally {
       await encoded.close();
     }

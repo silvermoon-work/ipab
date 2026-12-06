@@ -17,14 +17,14 @@ metadata (`fixtures/content/.bundle.yaml` and
 `fixtures/content/.bundle-type.yaml`) is staged onto client `a` via
 `copy: { from: "bundle:///fixtures/content", to: "client://a/home/lab/content" }`,
 and `a` writes the dynamic `entry.json` embedding the fresh Swarm Config URL
-before building and publishing `notes/overlap` with `--snapshot` (direct Content
-Bundle mounting, not an Artifact wrapper). Readiness checks (`pivot-ready`,
-`join-a`, `join-b`, `pivot-search`, `remote-search-b`) run single-line `ipab`
-commands with runner-managed `retry` (`timeout: 60_000, interval: 1_000`)
-instead of shell polling loops, and cross-step invariants are verified in
-`src/assertions.mjs` via `context.steps`. The committed HEAD writer must be the
-sole Pivot Owner, not `a`. Pivot must index that HEAD and serve the published
-Bundle from its local store.
+before building and binding `notes/overlap` with `fs set notes/overlap --source`
+(direct Content Bundle mounting, not an Artifact wrapper). Readiness checks
+(`pivot-ready`, `join-a`, `join-b`, `pivot-search`, `remote-search-b`) run
+single-line `ipab` commands with runner-managed `retry`
+(`timeout: 60_000, interval: 1_000`) instead of shell polling loops, and
+cross-step invariants are verified in `src/assertions.mjs` via `context.steps`.
+The committed HEAD writer must be the sole Pivot Owner, not `a`. Pivot must
+index that HEAD and serve the published Bundle from its local store.
 
 Non-Pivot `b` remotely searches the Pivot index for the exact path/title/current
 HEAD, gets the Bundle by Swarm Name, and rebuilds the export with

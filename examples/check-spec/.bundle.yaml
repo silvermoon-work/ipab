@@ -1,5 +1,0 @@
-title: IPAB Check Spec
-description:
-  Ordered Check definition with optional Bundle-local Markdown instructions.
-entry: check.yaml
-type: .bundle-type.yaml

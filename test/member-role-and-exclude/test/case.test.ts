@@ -120,7 +120,7 @@ describe("case source contract", { tags: ["unit"] }, () => {
     );
     const noPivot = byId.get("no-pivot");
     expect(noPivot && "run" in noPivot && noPivot.run).toContain(
-      "ipab --json publish notes/no-pivot /home/lab/note.car --snapshot",
+      "ipab --json fs set notes/no-pivot --source /home/lab/note.car",
     );
     const exclude = byId.get("exclude-rotate");
     expect(exclude && "run" in exclude && exclude.run).toContain(

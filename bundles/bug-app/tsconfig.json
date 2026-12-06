@@ -1,8 +1,0 @@
-{
-  "extends": "../../tsconfig.json",
-  "include": ["src/**/*.ts", "test/**/*.ts", "schemas/**/*.json"],
-  "compilerOptions": {
-    "resolveJsonModule": true,
-    "lib": ["ES2022", "DOM", "DOM.Iterable"]
-  }
-}

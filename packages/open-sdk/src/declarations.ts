@@ -3,7 +3,7 @@ import {
   type BundleManifest,
   type BundleType,
 } from "@ipab/bundle/data";
-import type { RunWebAppOptions } from "@ipab/web-app";
+import type { RunWebAppOptions } from "@ipab/web-app-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { OpenSession } from "./session.js";
 

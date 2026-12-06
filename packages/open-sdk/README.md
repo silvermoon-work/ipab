@@ -171,11 +171,11 @@ The Descriptor is temporary access information, not a result or persistence
 receipt. Printing a CID is never final-result submission. `onDescriptor` lets an
 embedding host consume discovery without stdout; diagnostics default to stderr.
 
-Both listeners bind loopback/random ports. Web reuses `@ipab/web-app`'s opaque
-iframe, explicit typed handlers and Host/Origin checks; MCP validates Host and
-Origin too. No environment, identity, Store settings or generic host tools are
-exported. Local clients share the user's trust boundary; trusted Node Apps are
-**not sandboxed**, and this is not remote authentication.
+Both listeners bind loopback/random ports. Web reuses `@ipab/web-app-sdk`'s
+opaque iframe, explicit typed handlers and Host/Origin checks; MCP validates
+Host and Origin too. No environment, identity, Store settings or generic host
+tools are exported. Local clients share the user's trust boundary; trusted Node
+Apps are **not sandboxed**, and this is not remote authentication.
 
 SIGINT/SIGTERM and optional runtime cancellation close the Session without a
 successful result. Closing a tab leaves MCP alive. A forced kill can lose memory

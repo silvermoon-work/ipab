@@ -69,7 +69,7 @@ describe(
       spawnedPids = [];
       workDir = resolve(".test-work", `daemon-autostart-${randomUUID()}`);
       stateDir = join(workDir, "state");
-      await mkdir(stateDir, { recursive: true, mode: 0o700 });
+      await mkdir(workDir, { recursive: true, mode: 0o700 });
     });
 
     afterEach(async () => {

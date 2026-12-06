@@ -122,7 +122,7 @@ export function published(actual, context) {
     { publication: object(content), cid: contentBuild.cid },
   ]) {
     assert.equal(publication.cid, cid);
-    assert.equal(publication.contentCid, cid);
+    assert.equal(Object.hasOwn(publication, "contentCid"), false);
     assert.notEqual(object(head).root, cid);
   }
   const swarms = object(registry).swarms;

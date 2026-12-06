@@ -441,7 +441,8 @@ ipab --swarm work publish notes/readme ./README.md
 ipab --swarm work publish source/project ./project
 ```
 
-唯一命名动作是 `publish NAME SOURCE`，NAME 和 SOURCE 都必填；没有匿名 publish。
+`publish NAME SOURCE` 表达 Artifact 版本意图，NAME 和 SOURCE 都必填；
+原始路径绑定是独立的 `fs set`，没有匿名 publish 或额外版本 opt-in。
 SOURCE 接受准确 Bundle CID、自足单根 CAR、普通文件或目录。
 有 `.bundle.yaml` 的目录按其入口／类型严格构建标准 Bundle，使用
 `.bundle-ignore`，
@@ -454,8 +455,8 @@ SOURCE 接受准确 Bundle CID、自足单根 CAR、普通文件或目录。
 
 发布先建立等价 `pin CONTENT_CID`
 的本机保护，再确认私网 Kubo 提供内容，最后提交 HEAD。
-普通 stdout 返回共享 target CID，App／Meta Bundle 为直接内容 CID，
-其他普通内容默认是 Artifact；JSON 另含 `contentCid`，
+普通 stdout 仅返回新 Artifact CID；所有有效 Content Bundle（包括 App／Meta）
+均创建 Artifact，JSON 固定为 `{cid:ARTIFACT_CID,contentCid:CONTENT_CID}`，
 stderr 明示实际受保护 payload CID 及相应 unpin 命令；两者不可混淆。
 `unpin CONTENT_CID` 只解除普通 CID pin owner，不能保证发布内容可被 GC。
 默认 Artifact 的 value／previous 是字符串 CID，不是递归 DAG 链接；
@@ -465,17 +466,23 @@ stderr 明示实际受保护 payload CID 及相应 unpin 命令；两者不可�
 Publication；普通发布／模板／Registry 写入无需读取旧发布快照。
 已有 previous 的旧 Publication 仍可读取，显式保留旧根仍遵循其原始 DAG。
 Artifact 自身的 previous 版本链不变。
-`--snapshot` 将 payload 直接写入 Names；发布 owner 会保护该 payload。
-其他 Name／注册表及独立 owners 同样可能保护相同内容。
-此变更不主动解除旧 Store owners／Kubo pins，也不执行 GC；
-这些 owner 不由普通 unpin 移除，目前没有统一释放旧发布保留的 CLI。
-因此 snapshot 发布后 unpin 的实际作用仅为释放普通 CID pin 及其本机登记，
-不是撤销发布、释放所有历史保护或解除 Kubo 的可用性 pin。
-App／Meta 类型直接写入 Names；其他普通内容默认创建 Artifact。
-occupied Name 必须显式
-`--expect EXACT_OLD_CID`（实际 target，Artifact 或直接 Bundle CID），
-同名冲突返回 exit 3，不自动选择替换基线。`--snapshot` 仅初始命名普通内容，
-不支持覆盖。发布成功后相关 Name 订阅同步；同步失败会报告非零和 stale，
+occupied Name 必须显式 `--expect EXACT_OLD_CID`（原始 Artifact 或有效 direct
+Bundle target，不是解包后的 payload）。仅产生一个新 Artifact，
+`previous=EXACT_OLD_CID`；旧 direct Bundle 是原样链尾，不伪造基线／旧时间。
+相同 payload 仍迭代。raw／非 Bundle 旧目标不可纳入版本历史，使用 FS 管理。
+一次请求的候选及 timestamp 在最多八次 HEAD CAS 重试中固定；
+响应未知时返回 HEAD_UNCONFIRMED，须 stat/get --raw 观察，不能凭相同 payload
+冒认成功。
+`--snapshot`（CLI 任意发布参数位置或 API 字段）一律早期 INVALID_ARGUMENT／
+退出 2，指引 `ipab fs set NAME --source SOURCE [--expect OLD_CID]`。
+FS 的 same-target no-op 不等同于旧 snapshot 的 initial-only。
+App／Meta 新 Publish 有意改变 target，stderr 给出上述 direct 迁移命令；
+已有数据、协议和根配置不改。旧 v2–v4 direct Meta 消费不能用 Artifact 维护，
+须显式新建 v7 Swarm 并审查后逐路径转移。Template set 仍版本化，Registry／
+Type Skill set 仍直接绑定。当前 payload 仅由普通 pin 保护，previous 的准确
+历史闭包通过独立 owner 保留，local 同样经 GC／重开保持。旧 owners 不自动释放。
+同名冲突返回 exit
+3，不自动选择替换基线。发布成功后相关 Name 订阅同步；同步失败会报告非零和 stale，
 即使 HEAD 已经提交，也不能把订阅失败误报成 HEAD 未提交。
 
 ### Swarm UnixFS 路径操作（`ipab fs`）
@@ -487,6 +494,7 @@ occupied Name 必须显式
 ipab fs ls [PATH] [--all] [--recursive] [--refresh | --no-refresh]
 ipab fs stat PATH [--refresh | --no-refresh]
 ipab fs set PATH CID [--expect OLD_CID | --replace]
+ipab fs set PATH --source SOURCE [--expect OLD_CID | --replace]
 ipab fs rm PATH [--expect OLD_CID]
 ```
 
@@ -503,6 +511,15 @@ ipab fs rm PATH [--expect OLD_CID]
   `CONTENT_NOT_FOUND`）；目标路径已有不同
   CID 且未传 `--expect` 或 `--replace` 时返回退出码 `3`（`EDIT_CONFLICT`）；目标
   CID 与当前一致时幂等返回 `changed: false`（`Unchanged`）。
+- **`fs set PATH --source SOURCE`**：显式准备上述有效 Bundle 来源并直接绑定
+  内容 CID；与位置 CID 恰好选择一种。来源／Artifact／新路径块在一次 Daemon
+  session 内 stage 和确认，durable ownership 接管后才释放临时持有，不是
+  CLI import→set。准备好的当前内容有普通 CID pin；裸 CID FS 不额外建立该 pin。
+  裸 CID 可为 raw、file、directory、cbor 或 Artifact，永不解包／包装。
+  FS JSON 保持
+  `swarm,path,cid,previousCid,headCid,previousHeadCid,rootCid, previousRootCid,changed`。`--expect`
+  比较原 target，与 `--replace` 互斥；
+  缺路径加 expect 冲突，`--yes` 不提供覆盖权限。
 - **`fs rm PATH`**：删除路径并自动裁剪空父目录（永不删除根目录 `/`）；传
   `--expect OLD_CID` 时要求当前 CID 匹配，不匹配或缺失均返回退出码 `3`。
 - **根元数据保护**：v7 根下的 `.bundle.yaml`、`typeFile`（默认

@@ -190,7 +190,7 @@ describe("trusted case assertions", { tags: ["release-e2e"] }, () => {
     }).toThrow();
 
     expect(() => {
-      assertions.published(okJson({ cid, contentCid: cid }), {
+      assertions.published(okJson({ cid }), {
         steps: priorSteps,
       });
     }).not.toThrow();

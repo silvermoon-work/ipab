@@ -37,9 +37,7 @@ import type {
   replicateSwarm,
   requestMembership,
   grantPivotAuthority,
-  setSwarmTemplate,
   removeSwarmTemplate,
-  setSwarmSkill,
   removeSwarmSkill,
   swarmTypeSkills,
   SwarmContext,
@@ -149,7 +147,7 @@ const commands: Record<string, string> = {
   "swarm use": "swarm use URL_OR_ALIAS",
   "swarm remove": "swarm remove URL_OR_ALIAS",
   "swarm update": "swarm update [--name TEXT] [--description TEXT]",
-  publish: "publish NAME SOURCE [--expect OLD_CID | --snapshot]",
+  publish: "publish NAME SOURCE [--expect OLD_CID]",
   get: "get REF [--raw] [--refresh | --no-refresh] [-o DIRECTORY]",
   search:
     "search QUERY [--all | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]",
@@ -180,7 +178,8 @@ const commands: Record<string, string> = {
   "store gc": "store gc",
   "fs ls": "fs ls [PATH] [--all] [--recursive] [--refresh | --no-refresh]",
   "fs stat": "fs stat PATH [--refresh | --no-refresh]",
-  "fs set": "fs set PATH CID [--expect OLD_CID | --replace]",
+  "fs set":
+    "fs set PATH CID [--expect OLD_CID | --replace]\n       ipab fs set PATH --source SOURCE [--expect OLD_CID | --replace]",
   "fs rm": "fs rm PATH [--expect OLD_CID]",
   "history list": "history list [OPTIONS]",
   "history show": "history show RUN_ID",
@@ -194,7 +193,7 @@ const groups: Record<string, string> = {
   pin: "Retain an exact CID or follow a shared Swarm Name",
   register: "Associate content types with Apps",
   templates: "Inspect, render and manage Template Bundles",
-  fs: "Inspect and modify paths in a Swarm UnixFS tree",
+  fs: "Bind raw CIDs in a Swarm UnixFS tree, without Artifact wrapping",
   config: "Manage local configuration",
   store: "Query local storage and collect unreferenced blocks",
   history: "View and remove execution history",
@@ -217,7 +216,7 @@ const commandHelp: Record<
       "Maintains membership and network topology: probes pivot candidates, refreshes approved profiles and retries with cooldown. Diagnostics go to stderr.",
       "Synchronizes the latest HEAD/State and automatically syncs Skills (to universal), Templates and Registry App Bundles for each activated Swarm on startup and every swarm.syncInterval seconds (default 60; IPAB_SWARM_SYNC_INTERVAL). Preserves local edits and other sources.",
       "Serves a read-only loopback status WebUI on 127.0.0.1 (automatic port by default; configurable via daemon.uiPort / IPAB_DAEMON_UI_PORT). Inspect or open it with `ipab daemon ui [--open]`.",
-      "Swarm network operations start one background daemon on demand per state-dir; local commands, doctor and status/members inspections do not. No OS startup service is installed.",
+      "Normal operations reuse one background daemon on demand per state-dir, including local source binding. Help/version, doctor and stateless local authoring remain direct. No OS startup service is installed.",
       "Ctrl-C / TERM drains foreground operations and releases the device/state-dir lock; Kubo stays running. An existing background daemon already owns this lock.",
       "Role and relay candidate changes restart only the verified managed Kubo node.",
     ],
@@ -650,10 +649,9 @@ const commandHelp: Record<
     ],
   },
   publish: {
-    summary: "Protect content locally and publish a shared Swarm Name",
+    summary: "Protect content locally and publish an Artifact version",
     options: [
       "--expect CID  Exact old Name target CID, required for iteration.",
-      "--snapshot  Name ordinary content without an Artifact; initial only.",
     ],
     examples: [
       "ipab --swarm work publish apps/hello app.car",
@@ -663,7 +661,8 @@ const commandHelp: Record<
     notes: [
       "SOURCE is an exact Bundle CID, CAR, regular file or directory. No compiler, hooks, install or App execution.",
       "Directories require .bundle.yaml/type, or a package.json source snapshot. Standalone .json/.yaml/.yml/.md/.txt entries get a standard Bundle; other file types require explicit metadata.",
-      "App and Meta Bundles publish direct CID links; other content uses Artifact records. Occupied Names require --expect EXACT_OLD_CID (the old Artifact CID when applicable). Published payloads are local CID pins; unpin CID releases that protection, not history holders.",
+      "Every valid Content Bundle, including App and Meta, creates an Artifact. Occupied Names require --expect EXACT_OLD_CID, never the unwrapped payload. The exact old Bundle is previous; no synthetic baseline is created.",
+      "For direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID]. --snapshot is rejected (exit 2). Unlike old initial-only snapshots, FS allows same-target no-op. Current payloads have ordinary CID pins; previous history has independent protection.",
       "Different-name CAS contention is rebased; same-name edits conflict (exit 3).",
       "Kubo pin confirmation precedes HEAD; it does not prove a remote device is online.",
     ],
@@ -875,7 +874,7 @@ const commandHelp: Record<
       "Releases only this pin's ownership on its original backend; no block deletion or GC.",
       "Never re-resolves a shared Name to release content. Uses only saved actual roots. Missing pins are success.",
       "Exact CID also releases archived legacy named-pin holders for that CID. Does not change shared Names, registrations or history. Built-ins are read-only.",
-      "Publication/history owners are independent; --snapshot payloads remain recursively retained by publication history after ordinary unpin.",
+      "Publication/history owners are independent; previous version payloads remain protected after ordinary unpin. Current unreferenced payloads can be collected after their ordinary pins are released.",
     ],
   },
   "pin list": {
@@ -990,6 +989,7 @@ const commandHelp: Record<
     options: [
       "--expect OLD_CID  Require the current path CID to match OLD_CID before replacing.",
       "--replace         Allow replacing an existing different CID at PATH.",
+      "--source SOURCE   Prepare a valid Bundle from CID/CAR/directory/project or .json/.yaml/.yml/.md/.txt; mutually exclusive with CID.",
     ],
     examples: [
       "ipab fs set docs/guide bafy...",
@@ -999,6 +999,7 @@ const commandHelp: Record<
     notes: [
       "Requires a State v7 UnixFS Swarm root; legacy (v2-v6) Swarms are not implicitly migrated.",
       "Protected v7 root metadata files (.bundle.yaml, typeFile, entryFile) cannot be overwritten.",
+      "Raw CID inputs are not Bundle-only and never unwrapped or Artifact-wrapped. Source preparation and binding are one protected Daemon operation; result.cid is the direct content CID.",
     ],
   },
   "fs rm": {
@@ -1087,7 +1088,7 @@ const commandHelp: Record<
 
 export function help(path = ""): string {
   const globalOptions = `Global options (before COMMAND):
-  --swarm URL|ALIAS Select Swarm (defaults to built-in local Swarm or saved swarm.default; URI swarm takes precedence)
+  --swarm URL|ALIAS Select one Swarm: URI authority > flag > saved swarm.default > unsaved built-in local; saved null never falls back
   --state-dir PATH  Set a dedicated, account-private local state directory
   --store-gateway URL  Use a read-only upstream HTTP gateway
   --json            Output management/development metadata, not App stdio`;
@@ -1098,30 +1099,37 @@ export function help(path = ""): string {
 
 Usage: ipab [GLOBAL_OPTIONS] COMMAND
 
-Run Apps:
+Swarm management:
+  swarm     ${groups.swarm}
+
+Shared file tree and Artifacts:
+  fs        ${groups.fs}
+  publish   Create an Artifact version for every valid Content Bundle
+  search    Search formal Names in the current swarm
+
+Shared associations and resources:
+  register  ${groups.register}
+  templates ${groups.templates}
+  skills    ${groups.skills}
+
+Content preparation and use:
+  build     ${commandHelp.build!.summary}
+  bundle    ${groups.bundle}
+  get       ${commandHelp.get!.summary}
   exec      ${commandHelp.exec!.summary}
   open      ${commandHelp.open!.summary}
 
-Create:
-  templates ${groups.templates}
-  build     ${commandHelp.build!.summary}
-  bundle    ${groups.bundle}
-
-Manage:
-  doctor    ${commandHelp.doctor!.summary}
-  profile   ${commandHelp.profile!.summary}
-  swarm     ${groups.swarm}
-  fs        ${groups.fs}
-  skills    ${groups.skills}
-  search    Search formal Names in the current swarm
-  publish   ${commandHelp.publish!.summary}
-  get       ${commandHelp.get!.summary}
+Local retention and execution records:
   pin       ${groups.pin}
   unpin     ${commandHelp.unpin!.summary}
-  register  ${groups.register}
+  history   ${groups.history}
+
+Account, configuration and runtime:
+  profile   ${commandHelp.profile!.summary}
   config    ${groups.config}
   store     ${groups.store}
-  history   ${groups.history}
+  doctor    ${commandHelp.doctor!.summary}
+  daemon    Manage this state-dir runtime; daemon ui [--open]
 
 ${globalOptions}
   -h, --help        Show help for the current command
@@ -1400,8 +1408,12 @@ export function parse(argv: readonly string[]): Parsed {
     syntax(
       "Root init was removed. Use ipab templates render TEMPLATE NAME [DIR]; TEMPLATE is the first positional argument, not --template.",
     );
-  if (group === "templates" && swarms.length > 1)
-    syntax("Templates accepts only one global --swarm, before the command.");
+  if (group !== "register" && swarms.length > 1)
+    syntax("Single-domain operations accept at most one --swarm.");
+  if (group === "publish" && tokens.includes("--snapshot"))
+    syntax(
+      "--snapshot was removed. For a direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID].",
+    );
   if (group === "daemon" && swarms.length)
     syntax("daemon manages all registered Swarms and does not accept --swarm.");
   const result: Parsed = {
@@ -1599,7 +1611,9 @@ export function parse(argv: readonly string[]): Parsed {
                         "fs set",
                         "fs rm",
                       ].includes(result.path)
-                    ? ["expect"]
+                    ? result.path === "fs set"
+                      ? ["expect", "source"]
+                      : ["expect"]
                     : result.path === "get"
                       ? ["output"]
                       : result.path === "search"
@@ -1798,7 +1812,7 @@ export function parse(argv: readonly string[]): Parsed {
     "templates remove": [1, 1],
     "fs ls": [0, 1],
     "fs stat": [1, 1],
-    "fs set": [2, 2],
+    "fs set": [1, 2],
     "fs rm": [1, 1],
     "config get": [0, 1],
     "config set": [2, 2],
@@ -1861,10 +1875,6 @@ export function parse(argv: readonly string[]): Parsed {
     formalName(result.positional[0]!);
     if (typeof result.options.expect === "string")
       exactCid(result.options.expect);
-    if (result.options.expect && result.options.snapshot)
-      syntax(
-        "--snapshot is initial-only and cannot be combined with --expect.",
-      );
   }
   if (
     result.path.startsWith("templates ") &&
@@ -1893,7 +1903,12 @@ export function parse(argv: readonly string[]): Parsed {
       allowRoot: false,
       allowTrailingSlash: false,
     });
-    exactCid(result.positional[1]!);
+    if (
+      (result.positional[1] !== undefined) ===
+      (result.options.source !== undefined)
+    )
+      syntax("fs set requires exactly one CID or --source SOURCE.");
+    if (result.positional[1] !== undefined) exactCid(result.positional[1]);
     if (typeof result.options.expect === "string")
       exactCid(result.options.expect);
     if (result.options.expect !== undefined && result.options.replace)
@@ -2510,7 +2525,7 @@ async function performCli(
         }
       } else if (parsed.path === "templates set") {
         const source = await resolveLocalPathIfPresent(second!);
-        const item = (await client.swarms.fsSet(
+        const item = await client.swarms.fsSet(
           {
             swarm: configUrl,
             kind: "template",
@@ -2519,7 +2534,7 @@ async function performCli(
             expect: expected,
           },
           { ndjson: true },
-        )) as unknown as Awaited<ReturnType<typeof setSwarmTemplate>>;
+        );
         emit(
           item,
           `${item.reference} → ${item.targetCid} (Template ${item.templateCid})`,
@@ -2568,10 +2583,10 @@ async function performCli(
           ? await resolveLocalPathIfPresent(second!)
           : undefined;
       if (parsed.path === "register set" && targets.length > 1) {
-        const batch = (await client.swarms.fsSet(
+        const batch = await client.swarms.fsSet(
           {
             swarm: targets[0]!,
-            swarms: targets,
+            swarms: [targets[0]!, ...targets.slice(1)],
             kind: "register",
             schema: first!,
             app: resolvedApp!,
@@ -2579,7 +2594,7 @@ async function performCli(
             replace: Boolean(parsed.options.replace),
           },
           { ndjson: true },
-        )) as unknown as { associations: Association[] };
+        );
         for (let i = 0; i < targets.length; i++) {
           const association = batch.associations[i]!;
           results.push({ association });
@@ -2614,7 +2629,7 @@ async function performCli(
               )}`,
             );
           } else if (parsed.path === "register set") {
-            const association = (await client.swarms.fsSet(
+            const association = await client.swarms.fsSet(
               {
                 swarm: configUrl,
                 kind: "register",
@@ -2624,7 +2639,7 @@ async function performCli(
                 replace: Boolean(parsed.options.replace),
               },
               { ndjson: true },
-            )) as unknown as Association;
+            );
             results.push({ association });
             human.push(
               `${configUrl}: ${association.schemaCid} → ${association.appCid} ${JSON.stringify(association.argv)}`,
@@ -2823,11 +2838,15 @@ async function performCli(
         break;
       }
       case "fs set": {
+        const target =
+          typeof parsed.options.source === "string"
+            ? { source: await resolveLocalPathIfPresent(parsed.options.source) }
+            : { cid: second! };
         const result = await client.swarms.fsSet(
           {
             swarm: requireSwarm(),
             path: first!,
-            cid: second!,
+            ...target,
             ...(typeof parsed.options.expect === "string"
               ? { expect: parsed.options.expect }
               : {}),
@@ -2924,7 +2943,7 @@ async function performCli(
       case "skills set": {
         const targetSwarm = requireSwarm();
         const skill = await resolveLocalPathIfPresent(first!);
-        const result = (await client.swarms.fsSet(
+        const result = await client.swarms.fsSet(
           {
             swarm: targetSwarm,
             kind: "skill",
@@ -2934,7 +2953,7 @@ async function performCli(
             replace: Boolean(parsed.options.replace),
           },
           { ndjson: true },
-        )) as unknown as Awaited<ReturnType<typeof setSwarmSkill>>;
+        );
         const text = result.changed
           ? [
               `Skill: ${result.identity} (${result.cid})`,
@@ -3608,7 +3627,7 @@ async function performCli(
           ? resolveSwarm(named.swarm)
           : requireSwarm();
         const source = await resolveLocalPathIfPresent(second!);
-        const result = (await client.swarms.fsSet(
+        const result = await client.swarms.fsSet(
           {
             swarm: targetSwarm,
             kind: "publish",
@@ -3617,12 +3636,11 @@ async function performCli(
             ...(typeof parsed.options.expect === "string"
               ? { expect: parsed.options.expect }
               : {}),
-            snapshot: Boolean(parsed.options.snapshot),
           },
           { ndjson: true },
-        )) as unknown as { cid: string; contentCid: string };
+        );
         io.err(
-          `Locally protected payload: ${result.contentCid}. Use ipab unpin ${result.contentCid} to release this CID pin only; Name subscriptions and publication/history owners remain. --snapshot links payloads directly into retained publication history, so unpin cannot release that protection.`,
+          `Locally protected payload: ${result.contentCid}. Use ipab unpin ${result.contentCid} to release this CID pin only; Name subscriptions and publication/history owners remain.`,
         );
         emit(result, result.cid);
         break;

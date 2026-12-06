@@ -186,13 +186,13 @@ export const testcase: TestCase = {
       [
         `schema_cid=$(printf '%s' "$schema_json" | node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).cid') &&`,
         `app_cid=$(printf '%s' "$app_json" | node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).cid') &&`,
-        "ipab --json publish ipab/templates/sync-proof /home/lab/template.car --snapshot &&",
-        "ipab --json publish apps/sync-proof /home/lab/app.car --snapshot &&",
-        `ipab --json publish ipab/skills/global/${skillName} /home/lab/skill.car --snapshot &&`,
+        "ipab --json fs set ipab/templates/sync-proof --source /home/lab/template.car &&",
+        "ipab --json fs set apps/sync-proof --source /home/lab/app.car &&",
+        `ipab --json fs set ipab/skills/global/${skillName} --source /home/lab/skill.car &&`,
         `ipab --json register set "$schema_cid" "$app_cid" &&`,
         "ipab --json swarm status --refresh",
       ].join("\n"),
-      "Publish three exact snapshot payloads and register App's exact supported Content type.",
+      "Bind three exact source payloads and register App's exact supported Content type.",
       "published",
     ),
     step(

@@ -7,7 +7,6 @@
         "!test/**",
         "$TURBO_ROOT$/templates/node/**",
         "$TURBO_ROOT$/templates/web-app/**",
-        "$TURBO_ROOT$/templates/check/**",
         "$TURBO_ROOT$/templates/bundle-viewer/**",
         "$TURBO_ROOT$/skills/ipab/**"
       ]

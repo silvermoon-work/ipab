@@ -115,7 +115,7 @@ ipab publish apps/hello dist/app.car
 ipab --json get ipab:///apps/hello -o downloaded-app
 ipab get ipab://work/apps/hello -o downloaded-app
 ipab publish apps/hello APP_V2 --expect RELEASE_V1
-ipab publish documents/snapshot CONTENT_CID --snapshot
+ipab fs set documents/snapshot --source CONTENT_CID
 ```
 
 `get` without `--output` exports to a unique system temporary directory, not a
@@ -127,10 +127,12 @@ must copy rather than symlink when installing from them. See
 [command composition](reference.md#获取-bundle-与命令组合) for a failure-gated
 Bash example.
 
-Named publication creates an Artifact unless `--snapshot` explicitly names
-ordinary content. Initial names must be unoccupied; ordinary snapshots cannot
-replace an occupied Name. Iteration requires its exact old target CID: an
-Artifact node for ordinary content, or a direct Bundle CID for Apps/Meta.
+Named publication creates an Artifact for all valid Content Bundles, including
+Apps/Meta. Direct binding uses `fs set NAME CID` or the mutually exclusive
+`fs set NAME --source SOURCE`; `--snapshot` now fails early with exit 2. FS
+permits same-target no-op. Initial versions require an unoccupied Name;
+iteration requires its exact old target CID, never the unwrapped payload. An old
+direct Bundle becomes the exact previous tail without a synthetic node.
 Different-name global CAS conflicts refresh the snapshot, preserve all other
 Names, rebuild a candidate and retry (at most eight attempts). Same-name changes
 return edit conflict/exit 3 with retained candidate/content CIDs. Non-CAS

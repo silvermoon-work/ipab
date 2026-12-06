@@ -139,7 +139,7 @@ export const testcase: TestCase = {
     step(
       "no-pivot",
       "writer",
-      "ipab --json publish notes/no-pivot /home/lab/note.car --snapshot",
+      "ipab --json fs set notes/no-pivot --source /home/lab/note.car",
       "The warmed ordinary writer must reach explicit No Pivot nodes rejection.",
       "noPivotDenied",
     ),
@@ -224,7 +224,7 @@ export const testcase: TestCase = {
     step(
       "writer-publish",
       "writer",
-      "ipab --json publish notes/writer /home/lab/note.car --snapshot",
+      "ipab --json fs set notes/writer --source /home/lab/note.car",
       "An ordinary writer publishes only through a Pivot-signed Receipt.",
       "publishedViaReceipt",
     ),
@@ -269,7 +269,7 @@ export const testcase: TestCase = {
     step(
       "excluded-denied",
       "excluded",
-      "ipab --json publish notes/forbidden /home/lab/note.car --snapshot",
+      "ipab --json fs set notes/forbidden --source /home/lab/note.car",
       "Excluded identity cannot publish to the rotated HEAD.",
       "excludedPublishDenied",
     ),

@@ -1,4 +1,4 @@
-import { connectWebApp } from "@ipab/web-app/browser";
+import { connectWebApp } from "@ipab/web-app-sdk/browser";
 import { parseGreetingReply } from "../shared/protocol.js";
 import "./style.css";
 

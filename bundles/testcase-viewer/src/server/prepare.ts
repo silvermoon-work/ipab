@@ -1,5 +1,5 @@
 import { parseTestCase } from "@ipab/testlab/case";
-import type { RunBundleViewerOptions } from "@ipab/bundle-viewer";
+import type { RunBundleViewerOptions } from "@ipab/bundle-viewer-sdk";
 import type { CaseViewData } from "../shared/model.js";
 
 export const prepareCase: NonNullable<

@@ -62,7 +62,7 @@ export const buildHistoryPayload =
 export const launchRace = [
   'gate=$(cat /home/lab/gate.txt) && test "$gate" -gt "$(date +%s%3N)" && {',
   '  ( while [ "$(date +%s%3N)" -lt "$gate" ]; do sleep 0.05; done',
-  "    s=$(date +%s%3N); ipab --json publish notes/race /home/lab/note.car --snapshot > /home/lab/race.stdout 2> /home/lab/race.stderr; rc=$?; e=$(date +%s%3N)",
+  "    s=$(date +%s%3N); ipab --json fs set notes/race --source /home/lab/note.car > /home/lab/race.stdout 2> /home/lab/race.stderr; rc=$?; e=$(date +%s%3N)",
   '    printf \'started=%s\\nended=%s\\nexitCode=%s\\n\' "$s" "$e" "$rc" > /home/lab/race.meta.tmp && mv /home/lab/race.meta.tmp /home/lab/race.meta',
   '  ) </dev/null >/home/lab/race.log 2>&1 & printf \'pid=%s\\ngate=%s\\n\' "$!" "$gate"; }',
 ].join("\n");

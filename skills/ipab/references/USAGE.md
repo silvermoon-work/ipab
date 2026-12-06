@@ -172,27 +172,38 @@ ipab pin list
 ipab unpin ipab://work/notes/hello
 ```
 
-`publish NAME SOURCE` 是唯一的共享命名动作，没有匿名发布或本机内容别名。
+`publish NAME SOURCE` 建立 Artifact 版本；`fs set` 直接绑定原始路径，
+没有匿名发布或本机内容别名。
 SOURCE 是准确 Bundle
 CID、CAR、普通文件或目录；严格包装／校验标准 Bundle，不会编译、
 执行 hooks、安装依赖或运行 App。普通项目采用既有 `package.json`
 源码快照默认；独立
 `.json/.yaml/.yml/.md/.txt` 文件按后缀包装，其他入口／类型须明确 manifest。
-发布具名内容默认创建 Artifact（App 与 Meta
-Bundle 直接链接 CID）；名称须未占用，迭代须
+所有有效 Content Bundle（包括 App 与 Meta）创建 Artifact；名称须未占用，迭代须
 提供准确旧目标 CID（同名冲突退出码
 `3`，冲突后须重新获取当前版本处理差异，不直接覆盖）。
 注意 JSON 字段区分：`ipab --json get` 返回 `{ cid, targetCid }`（`targetCid`
 是目标/Artifact CID），而 `ipab --json publish` 返回
 `{ cid, contentCid }`（这里的 `cid` 即新目标/Artifact CID，可直接作为下次
-`--expect` 的值）。`publish --snapshot` 仅用于初始发布（不可与
-`--expect`
-同用），把 payload 直接链接进永久保留的 publication 历史，不提供 Artifact
-迭代链。发布自动保护内容，本机 `unpin CONTENT_CID` 仅释放普通 CID
-pin，不释放发布历史
-保护；除 `templates remove` / `register remove`
-外，目前没有通用删除共享 Name 或释放
-发布历史的 CLI。
+`--expect` 的值）。旧 direct Bundle 原样成为 previous 链尾，只有一个新
+Artifact；相同内容也迭代。`--snapshot` 一律早期退出 2，不留成功兼容路径。
+需要 direct App／Meta／其他 Bundle 时：
+
+```sh
+ipab fs set apps/reader --source ./app.car
+ipab fs set apps/reader --source ./next.car --expect OLD_RAW_TARGET_CID
+ipab fs set notes/raw RAW_CID
+ipab fs rm notes/raw --expect RAW_CID
+```
+
+CID 与 source 互斥，FS 不解包／包装 Artifact，source 也返回原 FS JSON，
+`cid` 即内容 CID。FS same-target no-op 不等同于旧 snapshot initial-only。
+App／Meta 新 Publish 的 target 改变会在 stderr 明确诊断。
+来源、Artifact、路径块通过一次 Daemon session stage，持久归属接管后才释放。
+发布自动保护当前内容；`unpin CONTENT_CID` 仅释放普通 CID pin，
+previous 历史由独立 owner 保留。当前 payload 解除 Name／pin 后可被显式 GC；
+`fs rm` 不释放 pins／历史也不 GC。旧 v2–v6 FS 只读，不自动迁移；
+旧 direct Meta 无法用 Artifact 维护，须新建 v7 Swarm 并显式转移审查过的路径。
 
 `pin CID` 固定版本；`pin ipab://SWARM/NAME`
 按规范配置 URL 和准确名称保存订阅，在相关

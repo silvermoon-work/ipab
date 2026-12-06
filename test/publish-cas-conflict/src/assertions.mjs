@@ -286,10 +286,11 @@ export function verifyConflict(actual, context) {
   const winner = /** @type {Race} */ (winners[0]);
   const loser = /** @type {Race} */ (losers[0]);
   assert.equal(loser.exitCode, 3);
-  assert.match(loser.stderr, /Edit conflict for notes\/race/);
-  assert.match(loser.stderr, /exact|EXACT_OLD_CID/i);
+  assert.match(loser.stderr, /Path "notes\/race" already exists with CID/);
+  assert.match(loser.stderr, /use --expect /);
   const published = /** @type {Result} */ (parseJson(winner.stdout));
   assert.equal(cid(published.cid), cid(winner.build.cid));
+  assert.equal(Object.hasOwn(published, "contentCid"), false);
   assert.equal(result.cid, winner.build.cid);
   assert.equal(result.targetCid, winner.build.cid);
   assert.notEqual(cid(head.root), winner.build.cid);

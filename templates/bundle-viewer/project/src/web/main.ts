@@ -1,4 +1,4 @@
-import { hydrateBundleViewer } from "@ipab/bundle-viewer/browser";
+import { hydrateBundleViewer } from "@ipab/bundle-viewer-sdk/browser";
 import { viewer } from "../shared/viewer.js";
 import "./style.css";
 

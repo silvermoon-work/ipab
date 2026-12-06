@@ -623,301 +623,313 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
   });
 
   // TC-P1
-  it("TC-P1: separates recursiveRoots vs retainedRecursive, pre-checks pointer before pinning, idempotently no-ops, and preserves publish error messages", async () => {
-    const env = createTestEnv();
-    try {
-      const oldContent = await createJsonBundle(env.store, NOTE_TYPE, {
-        text: "v1",
-      });
-      const expectedArtifact = await createArtifactBundle(
-        env.store,
-        oldContent,
-      );
-      const newContent = await createJsonBundle(env.store, NOTE_TYPE, {
-        text: "v2",
-      });
-      const appCid = await createAppBundle(env.store, "DirectApp");
-
-      // 1. Missing swarm
-      await expect(
-        publish(env.context, newContent, { name: "docs/note" }),
-      ).rejects.toThrow(
-        "Publication requires a selected Swarm configuration URL or alias.",
-      );
-
-      // 2. Invalid/unready swarm fails in pointer pre-check without pinning content
-      const pointerFailSpy = vi
-        .spyOn(swarmFsTransport, "pointer")
-        .mockRejectedValueOnce(new HostError("Swarm not ready."));
-      await expect(
-        publish(env.context, newContent, {
-          swarm: REMOTE_SWARM_URL,
-          name: "docs/note",
-        }),
-      ).rejects.toThrow("Swarm not ready.");
-      expect(pointerFailSpy).toHaveBeenCalledTimes(1);
-      expect(env.state.contentPins()).toHaveLength(0);
-      pointerFailSpy.mockRestore();
-
-      // Prepare remote v7 swarm with docs/note -> expectedArtifact and apps/direct -> appCid
-      const { rootCid, snapshot } = await createV7RootSnapshot(
-        env.store,
-        undefined,
-        [
-          { path: "docs/note", cid: expectedArtifact },
-          { path: "apps/direct", cid: appCid },
-        ],
-      );
-      let currentSnapshot = snapshot;
-      const headState = makeHeadState(rootCid);
-
-      vi.spyOn(swarmFsTransport, "pointer").mockResolvedValue(headState.head);
-      vi.spyOn(swarmFsTransport, "readSnapshot").mockImplementation(() =>
-        Promise.resolve(currentSnapshot),
-      );
-      const writeSpy = vi
-        .spyOn(swarmFsTransport, "writeNamesHead")
-        .mockImplementation(async (_ctx, _url, head, nextRoot, prevCid) => {
-          currentSnapshot = {
-            ...currentSnapshot,
-            stateBundle: { ...currentSnapshot.stateBundle!, cid: nextRoot },
-          };
-          return head.write(nextRoot, prevCid, "k");
+  it(
+    "I14/I15/TC-P1: separates current payload and old history, versions identical Apps, and preserves publish errors",
+    { tags: ["release-e2e"] },
+    async () => {
+      const env = createTestEnv();
+      try {
+        const oldContent = await createJsonBundle(env.store, NOTE_TYPE, {
+          text: "v1",
         });
-      const refreshSpy = vi
-        .spyOn(swarmFsTransport, "swarmHeader")
-        .mockImplementation(() =>
-          Promise.resolve(
-            makeFakeHeader(
-              currentSnapshot,
-              headState.getRoot(),
-              "network",
-              headState.getCid(),
-            ),
-          ),
+        const expectedArtifact = await createArtifactBundle(
+          env.store,
+          oldContent,
         );
-      vi.spyOn(swarmFsTransport, "invalidateSwarmHeader").mockImplementation(
-        () => {},
-      );
+        const newContent = await createJsonBundle(env.store, NOTE_TYPE, {
+          text: "v2",
+        });
+        const appCid = await createAppBundle(env.store, "DirectApp");
 
-      const shallowCalls: Array<{
-        recursiveRoots: string[];
-        retainedRecursive: string[];
-      }> = [];
-      mockProvideShallow.fn = vi.fn(
-        (
-          _store: IpfsStore,
-          opts: Parameters<
-            typeof ContentProviderModule.provideShallowContent
-          >[1],
-        ) => {
-          shallowCalls.push({
-            recursiveRoots: [...opts.recursiveRoots],
-            retainedRecursive: [...(opts.retainedRecursive ?? [])],
+        // 1. Missing swarm
+        await expect(
+          publish(env.context, newContent, { name: "docs/note" }),
+        ).rejects.toThrow(
+          "Publication requires a selected Swarm configuration URL or alias.",
+        );
+
+        // 2. Invalid/unready swarm fails in pointer pre-check without pinning content
+        const pointerFailSpy = vi
+          .spyOn(swarmFsTransport, "pointer")
+          .mockRejectedValueOnce(new HostError("Swarm not ready."));
+        await expect(
+          publish(env.context, newContent, {
+            swarm: REMOTE_SWARM_URL,
+            name: "docs/note",
+          }),
+        ).rejects.toThrow("Swarm not ready.");
+        expect(pointerFailSpy).toHaveBeenCalledTimes(1);
+        expect(env.state.contentPins()).toHaveLength(0);
+        pointerFailSpy.mockRestore();
+
+        // Prepare remote v7 swarm with docs/note -> expectedArtifact and apps/direct -> appCid
+        const { rootCid, snapshot } = await createV7RootSnapshot(
+          env.store,
+          undefined,
+          [
+            { path: "docs/note", cid: expectedArtifact },
+            { path: "apps/direct", cid: appCid },
+          ],
+        );
+        let currentSnapshot = snapshot;
+        const headState = makeHeadState(rootCid);
+
+        vi.spyOn(swarmFsTransport, "pointer").mockResolvedValue(headState.head);
+        vi.spyOn(swarmFsTransport, "readSnapshot").mockImplementation(() =>
+          Promise.resolve(currentSnapshot),
+        );
+        const writeSpy = vi
+          .spyOn(swarmFsTransport, "writeNamesHead")
+          .mockImplementation(async (_ctx, _url, head, nextRoot, prevCid) => {
+            currentSnapshot = {
+              ...currentSnapshot,
+              stateBundle: { ...currentSnapshot.stateBundle!, cid: nextRoot },
+            };
+            return head.write(nextRoot, prevCid, "k");
           });
-          return Promise.resolve();
-        },
-      );
+        const refreshSpy = vi
+          .spyOn(swarmFsTransport, "swarmHeader")
+          .mockImplementation(() =>
+            Promise.resolve(
+              makeFakeHeader(
+                currentSnapshot,
+                headState.getRoot(),
+                "network",
+                headState.getCid(),
+              ),
+            ),
+          );
+        vi.spyOn(swarmFsTransport, "invalidateSwarmHeader").mockImplementation(
+          () => {},
+        );
 
-      // 3. snapshot && expect rejected
-      await expect(
-        publish(env.context, newContent, {
+        const shallowCalls: Array<{
+          recursiveRoots: string[];
+          retainedRecursive: string[];
+        }> = [];
+        mockProvideShallow.fn = vi.fn(
+          (
+            _store: IpfsStore,
+            opts: Parameters<
+              typeof ContentProviderModule.provideShallowContent
+            >[1],
+          ) => {
+            shallowCalls.push({
+              recursiveRoots: [...opts.recursiveRoots],
+              retainedRecursive: [...(opts.retainedRecursive ?? [])],
+            });
+            return Promise.resolve();
+          },
+        );
+
+        // 3. snapshot && expect rejected
+        await expect(
+          publish(env.context, newContent, {
+            swarm: REMOTE_SWARM_URL,
+            name: "docs/note",
+            snapshot: true,
+            expect: expectedArtifact,
+          }),
+        ).rejects.toThrow("--snapshot was removed");
+
+        // 4. Occupied Name without --expect or wrong --expect -> exitCode 3 EDIT_CONFLICT
+        await expect(
+          publish(env.context, newContent, {
+            swarm: REMOTE_SWARM_URL,
+            name: "docs/note",
+          }),
+        ).rejects.toMatchObject({
+          exitCode: 3,
+          code: "EDIT_CONFLICT",
+          phase: "publication",
+        });
+
+        // 5. Normal publish with exact --expect -> recursiveRoots includes newContent, retainedRecursive does not
+        const publishedArtifact = await publish(env.context, newContent, {
           swarm: REMOTE_SWARM_URL,
           name: "docs/note",
-          snapshot: true,
           expect: expectedArtifact,
-        }),
-      ).rejects.toThrow("Snapshots cannot replace an occupied Name.");
+        });
+        expect(shallowCalls).toHaveLength(1);
+        expect(shallowCalls[0]!.recursiveRoots).toContain(newContent);
+        expect(shallowCalls[0]!.recursiveRoots).toContain(publishedArtifact);
+        expect(shallowCalls[0]!.recursiveRoots).toContain(expectedArtifact);
+        expect(shallowCalls[0]!.retainedRecursive).toContain(publishedArtifact);
+        expect(shallowCalls[0]!.retainedRecursive).toContain(expectedArtifact);
+        expect(shallowCalls[0]!.retainedRecursive).not.toContain(newContent);
 
-      // 4. Occupied Name without --expect or wrong --expect -> exitCode 3 EDIT_CONFLICT
-      await expect(
-        publish(env.context, newContent, {
+        // Same payload still makes a new version with the exact direct Bundle tail.
+        writeSpy.mockClear();
+        const idempotentCid = await publish(env.context, appCid, {
           swarm: REMOTE_SWARM_URL,
-          name: "docs/note",
-        }),
-      ).rejects.toMatchObject({
-        exitCode: 3,
-        code: "EDIT_CONFLICT",
-        phase: "publication",
-      });
+          name: "apps/direct",
+          expect: appCid,
+        });
+        expect(idempotentCid).not.toBe(appCid);
+        expect(writeSpy).toHaveBeenCalledTimes(1);
 
-      // 5. Normal publish with exact --expect -> recursiveRoots includes newContent, retainedRecursive does not
-      const publishedArtifact = await publish(env.context, newContent, {
-        swarm: REMOTE_SWARM_URL,
-        name: "docs/note",
-        expect: expectedArtifact,
-      });
-      expect(shallowCalls).toHaveLength(1);
-      expect(shallowCalls[0]!.recursiveRoots).toContain(newContent);
-      expect(shallowCalls[0]!.recursiveRoots).toContain(publishedArtifact);
-      expect(shallowCalls[0]!.recursiveRoots).toContain(expectedArtifact);
-      expect(shallowCalls[0]!.retainedRecursive).toContain(publishedArtifact);
-      expect(shallowCalls[0]!.retainedRecursive).toContain(expectedArtifact);
-      expect(shallowCalls[0]!.retainedRecursive).not.toContain(newContent);
+        // 7a. Unconfirmed HEAD write error message
+        writeSpy.mockRejectedValueOnce(new Error("socket hang up"));
+        const unconfirmedErr = await publish(env.context, newContent, {
+          swarm: REMOTE_SWARM_URL,
+          name: "docs/err-unconfirmed",
+        }).catch((err: unknown) => err);
+        expect(unconfirmedErr).toBeInstanceOf(HostError);
+        expect((unconfirmedErr as HostError).exitCode).toBe(1);
+        expect((unconfirmedErr as HostError).code).toBe("HEAD_UNCONFIRMED");
+        expect((unconfirmedErr as HostError).message).toContain(
+          "HEAD publication unconfirmed:",
+        );
 
-      // 6. Direct App publish with identical existing CID -> idempotent early return, 0 writeNamesHead calls
-      writeSpy.mockClear();
-      const idempotentCid = await publish(env.context, appCid, {
-        swarm: REMOTE_SWARM_URL,
-        name: "apps/direct",
-        expect: appCid,
-      });
-      expect(idempotentCid).toBe(appCid);
-      expect(writeSpy).toHaveBeenCalledTimes(0);
+        // 7b. Post-commit refresh error message
+        refreshSpy.mockRejectedValueOnce(new Error("refresh timeout"));
+        const staleErr = await publish(env.context, newContent, {
+          swarm: REMOTE_SWARM_URL,
+          name: "docs/err-stale",
+        }).catch((err: unknown) => err);
+        expect(staleErr).toBeInstanceOf(HostError);
+        expect((staleErr as HostError).exitCode).toBe(1);
+        expect((staleErr as HostError).code).toBe("PIN_STALE");
+        expect((staleErr as HostError).message).toMatch(
+          /^Publication committed as .*, but its HEAD\/subscription refresh failed:/,
+        );
 
-      // 7a. Unconfirmed HEAD write error message
-      writeSpy.mockRejectedValueOnce(new Error("socket hang up"));
-      const unconfirmedErr = await publish(env.context, newContent, {
-        swarm: REMOTE_SWARM_URL,
-        name: "docs/err-unconfirmed",
-      }).catch((err: unknown) => err);
-      expect(unconfirmedErr).toBeInstanceOf(HostError);
-      expect((unconfirmedErr as HostError).exitCode).toBe(1);
-      expect((unconfirmedErr as HostError).code).toBe("HEAD_UNCONFIRMED");
-      expect((unconfirmedErr as HostError).message).toContain(
-        "HEAD publication unconfirmed:",
-      );
-
-      // 7b. Post-commit refresh error message
-      refreshSpy.mockRejectedValueOnce(new Error("refresh timeout"));
-      const staleErr = await publish(env.context, newContent, {
-        swarm: REMOTE_SWARM_URL,
-        name: "docs/err-stale",
-      }).catch((err: unknown) => err);
-      expect(staleErr).toBeInstanceOf(HostError);
-      expect((staleErr as HostError).exitCode).toBe(1);
-      expect((staleErr as HostError).code).toBe("PIN_STALE");
-      expect((staleErr as HostError).message).toMatch(
-        /^Publication committed as .*, but its HEAD\/subscription refresh failed:/,
-      );
-
-      // 7c. 8x 412 CAS conflicts -> HEAD is busy
-      writeSpy.mockRejectedValue(
-        new ScopeApiError(412, "cas_conflict", "conflict", undefined),
-      );
-      const busyErr = await publish(env.context, newContent, {
-        swarm: REMOTE_SWARM_URL,
-        name: "docs/err-busy",
-      }).catch((err: unknown) => err);
-      expect(busyErr).toBeInstanceOf(HostError);
-      expect((busyErr as HostError).exitCode).toBe(1);
-      expect((busyErr as HostError).message).toMatch(
-        /^HEAD is busy; candidate .* remains retained\.$/,
-      );
-    } finally {
-      await env.cleanup();
-    }
-  });
+        // 7c. 8x 412 CAS conflicts -> HEAD is busy
+        writeSpy.mockRejectedValue(
+          new ScopeApiError(412, "cas_conflict", "conflict", undefined),
+        );
+        const busyErr = await publish(env.context, newContent, {
+          swarm: REMOTE_SWARM_URL,
+          name: "docs/err-busy",
+        }).catch((err: unknown) => err);
+        expect(busyErr).toBeInstanceOf(HostError);
+        expect((busyErr as HostError).exitCode).toBe(1);
+        expect((busyErr as HostError).message).toMatch(
+          /^HEAD is busy; candidate .* remains retained\.$/,
+        );
+      } finally {
+        await env.cleanup();
+      }
+    },
+  );
 
   // TC-P2
-  it("TC-P2: preserves legacy v2-v6 `publish ipab` compatibility and enforces v7 protected root metadata", async () => {
-    const env = createTestEnv();
-    try {
-      const oldMetaCid = await createJsonBundle(env.store, swarmMetaType, {
-        templatePath: "ipab/templates",
-        registryPath: "ipab/registry",
-        skillPath: "ipab/skills",
-      });
-      const newMetaCid = await createJsonBundle(env.store, swarmMetaType, {
-        templatePath: "ipab/templates-v2",
-        registryPath: "ipab/registry",
-        skillPath: "ipab/skills",
-      });
-      const noteCid = await createJsonBundle(env.store, NOTE_TYPE, {
-        text: "hello",
-      });
+  it(
+    "I13/TC-P2: preserves legacy version publication format and enforces v7 protected root metadata",
+    { tags: ["release-e2e"] },
+    async () => {
+      const env = createTestEnv();
+      try {
+        const oldMetaCid = await createJsonBundle(env.store, swarmMetaType, {
+          templatePath: "ipab/templates",
+          registryPath: "ipab/registry",
+          skillPath: "ipab/skills",
+        });
+        const newMetaCid = await createJsonBundle(env.store, swarmMetaType, {
+          templatePath: "ipab/templates-v2",
+          registryPath: "ipab/registry",
+          skillPath: "ipab/skills",
+        });
+        const noteCid = await createJsonBundle(env.store, NOTE_TYPE, {
+          text: "hello",
+        });
 
-      // 1. Legacy v2-v6 snapshot: publish ipab META --expect OLD_META_CID succeeds
-      const legacySnapshot: Snapshot = {
-        v: 2,
-        names: { ipab: CID.parse(oldMetaCid) },
-      };
-      const legacyHead = makeHeadState("bafylegacyroot");
-      vi.spyOn(swarmFsTransport, "pointer").mockResolvedValue(legacyHead.head);
-      vi.spyOn(swarmFsTransport, "readSnapshot").mockResolvedValue(
-        legacySnapshot,
-      );
-      const prepareLegacySpy = vi
-        .spyOn(swarmFsTransport, "prepareNamesPublication")
-        .mockResolvedValue("bafylegacyroot2");
-      vi.spyOn(swarmFsTransport, "writeNamesHead").mockImplementation(
-        async (_ctx, _url, head, nextRoot, prevCid) =>
-          head.write(nextRoot, prevCid, "k"),
-      );
-      vi.spyOn(swarmFsTransport, "swarmHeader").mockResolvedValue(
-        makeFakeHeader(legacySnapshot, "bafylegacyroot2", "network"),
-      );
+        // 1. Legacy v2-v6 snapshot: publish ipab META --expect OLD_META_CID succeeds
+        const legacySnapshot: Snapshot = {
+          v: 2,
+          names: { ipab: CID.parse(oldMetaCid) },
+        };
+        const legacyHead = makeHeadState("bafylegacyroot");
+        vi.spyOn(swarmFsTransport, "pointer").mockResolvedValue(
+          legacyHead.head,
+        );
+        vi.spyOn(swarmFsTransport, "readSnapshot").mockResolvedValue(
+          legacySnapshot,
+        );
+        const prepareLegacySpy = vi
+          .spyOn(swarmFsTransport, "prepareNamesPublication")
+          .mockResolvedValue("bafylegacyroot2");
+        vi.spyOn(swarmFsTransport, "writeNamesHead").mockImplementation(
+          async (_ctx, _url, head, nextRoot, prevCid) =>
+            head.write(nextRoot, prevCid, "k"),
+        );
+        vi.spyOn(swarmFsTransport, "swarmHeader").mockResolvedValue(
+          makeFakeHeader(legacySnapshot, "bafylegacyroot2", "network"),
+        );
 
-      const updatedMeta = await publish(env.context, newMetaCid, {
-        swarm: REMOTE_SWARM_URL,
-        name: "ipab",
-        expect: oldMetaCid,
-      });
-      expect(updatedMeta).toBe(newMetaCid);
-      expect(prepareLegacySpy).toHaveBeenCalledTimes(1);
-      const passedNames = prepareLegacySpy.mock.calls[0]![3];
-      expect(passedNames.ipab?.toString()).toBe(newMetaCid);
-
-      // 2 & 3. v7 snapshot: normal path and `ipab` succeed; protected root metadata paths fail
-      vi.restoreAllMocks();
-      const { rootCid, snapshot } = await createV7RootSnapshot(env.store);
-      let currentV7 = snapshot;
-      const v7Head = makeHeadState(rootCid);
-
-      vi.spyOn(swarmFsTransport, "pointer").mockResolvedValue(v7Head.head);
-      vi.spyOn(swarmFsTransport, "readSnapshot").mockImplementation(() =>
-        Promise.resolve(currentV7),
-      );
-      vi.spyOn(swarmFsTransport, "writeNamesHead").mockImplementation(
-        async (_ctx, _url, head, nextRoot, prevCid) => {
-          currentV7 = {
-            ...currentV7,
-            stateBundle: { ...currentV7.stateBundle!, cid: nextRoot },
-          };
-          return head.write(nextRoot, prevCid, "k");
-        },
-      );
-      vi.spyOn(swarmFsTransport, "swarmHeader").mockImplementation(() =>
-        Promise.resolve(makeFakeHeader(currentV7, v7Head.getRoot(), "network")),
-      );
-      vi.spyOn(swarmFsTransport, "invalidateSwarmHeader").mockImplementation(
-        () => {},
-      );
-      mockProvideShallow.fn = vi.fn(async () => {});
-
-      await expect(
-        publish(env.context, noteCid, {
-          swarm: REMOTE_SWARM_URL,
-          name: "docs/readme",
-        }),
-      ).resolves.toBeTruthy();
-      await expect(
-        publish(env.context, noteCid, {
+        const updatedMeta = await publish(env.context, newMetaCid, {
           swarm: REMOTE_SWARM_URL,
           name: "ipab",
-        }),
-      ).resolves.toBeTruthy();
+          expect: oldMetaCid,
+        });
+        expect(updatedMeta).not.toBe(newMetaCid);
+        expect(prepareLegacySpy).toHaveBeenCalledTimes(1);
+        const passedNames = prepareLegacySpy.mock.calls[0]![3];
+        expect(passedNames.ipab?.toString()).toBe(updatedMeta);
 
-      for (const forbidden of [
-        ".bundle.yaml",
-        ".bundle-type.yaml",
-        "entry.json",
-        "entry.json/child",
-      ]) {
+        // 2 & 3. v7 snapshot: normal path and `ipab` succeed; protected root metadata paths fail
+        vi.restoreAllMocks();
+        const { rootCid, snapshot } = await createV7RootSnapshot(env.store);
+        let currentV7 = snapshot;
+        const v7Head = makeHeadState(rootCid);
+
+        vi.spyOn(swarmFsTransport, "pointer").mockResolvedValue(v7Head.head);
+        vi.spyOn(swarmFsTransport, "readSnapshot").mockImplementation(() =>
+          Promise.resolve(currentV7),
+        );
+        vi.spyOn(swarmFsTransport, "writeNamesHead").mockImplementation(
+          async (_ctx, _url, head, nextRoot, prevCid) => {
+            currentV7 = {
+              ...currentV7,
+              stateBundle: { ...currentV7.stateBundle!, cid: nextRoot },
+            };
+            return head.write(nextRoot, prevCid, "k");
+          },
+        );
+        vi.spyOn(swarmFsTransport, "swarmHeader").mockImplementation(() =>
+          Promise.resolve(
+            makeFakeHeader(currentV7, v7Head.getRoot(), "network"),
+          ),
+        );
+        vi.spyOn(swarmFsTransport, "invalidateSwarmHeader").mockImplementation(
+          () => {},
+        );
+        mockProvideShallow.fn = vi.fn(async () => {});
+
         await expect(
           publish(env.context, noteCid, {
             swarm: REMOTE_SWARM_URL,
-            name: forbidden,
+            name: "docs/readme",
           }),
-        ).rejects.toMatchObject({
-          exitCode: 1,
-          code: "PROTECTED_PATH",
-        });
+        ).resolves.toBeTruthy();
+        await expect(
+          publish(env.context, noteCid, {
+            swarm: REMOTE_SWARM_URL,
+            name: "ipab",
+          }),
+        ).resolves.toBeTruthy();
+
+        for (const forbidden of [
+          ".bundle.yaml",
+          ".bundle-type.yaml",
+          "entry.json",
+          "entry.json/child",
+        ]) {
+          await expect(
+            publish(env.context, noteCid, {
+              swarm: REMOTE_SWARM_URL,
+              name: forbidden,
+            }),
+          ).rejects.toMatchObject({
+            exitCode: 1,
+            code: "PROTECTED_PATH",
+          });
+        }
+      } finally {
+        await env.cleanup();
       }
-    } finally {
-      await env.cleanup();
-    }
-  });
+    },
+  );
 
   // TC-P3
   it("TC-P3: routes unpublish through writeNamesHead (with CAS 412 retry, local compatibility, and exact error contracts)", async () => {

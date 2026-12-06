@@ -264,7 +264,12 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
       });
       expect(initialized.templateCid).toMatch(/^bafy/);
       await projectTools(project);
-      for (const name of ["esbuild", "vite", "@ipab/web-app", "@ipab/cli"]) {
+      for (const name of [
+        "esbuild",
+        "vite",
+        "@ipab/web-app-sdk",
+        "@ipab/cli",
+      ]) {
         if (name.startsWith("@ipab/"))
           await mkdir(join(project, "node_modules", "@ipab"), {
             recursive: true,
@@ -369,14 +374,14 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
       await initApp("reader", project, {
         template: resolve("../../templates/bundle-viewer"),
         parameters: [
-          `bundleViewerDependency=link:${dirname(require.resolve("@ipab/bundle-viewer/package.json")).replaceAll("\\", "/")}`,
+          `bundleViewerDependency=link:${dirname(require.resolve("@ipab/bundle-viewer-sdk/package.json")).replaceAll("\\", "/")}`,
         ],
       });
       await projectTools(project);
       for (const name of [
         "esbuild",
         "vite",
-        "@ipab/bundle-viewer",
+        "@ipab/bundle-viewer-sdk",
         "react",
         "react-dom",
         "@types/react",

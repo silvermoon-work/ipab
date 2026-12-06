@@ -52,6 +52,8 @@ export function createMockStateClass(ports: WorkflowPorts) {
     >();
     searchState = new Map<string, StateModule.SearchIndexState>();
     searchEntries = new Map<string, Map<string, StateModule.SearchIndexRow>>();
+    identity = "workflow-mock";
+    held = new Map<string, StateModule.Hold>();
     constructor(directory: string) {
       const previous = MockState.stores.get(directory);
       if (previous) {
@@ -60,9 +62,19 @@ export function createMockStateClass(ports: WorkflowPorts) {
         this.projections = previous.projections;
         this.searchState = previous.searchState;
         this.searchEntries = previous.searchEntries;
+        this.held = previous.held;
       } else MockState.stores.set(directory, this);
     }
     close() {}
+    saveHold(hold: StateModule.Hold) {
+      this.held.set(hold.owner, hold);
+    }
+    hold(owner: string) {
+      return this.held.get(owner);
+    }
+    deleteHold(owner: string) {
+      this.held.delete(owner);
+    }
     contentPins() {
       return [];
     }

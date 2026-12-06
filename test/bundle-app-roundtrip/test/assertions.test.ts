@@ -143,8 +143,8 @@ describe("trusted roundtrip assertions", { tags: ["release-e2e"] }, () => {
 
   test("separates exact snapshot payloads from HEAD and rejects stale index or discovery", async () => {
     const a = await import("../src/assertions.mjs");
-    const appPub = { cid: appCid, contentCid: appCid };
-    const contentPub = { cid: contentCid, contentCid };
+    const appPub = { cid: appCid };
+    const contentPub = { cid: contentCid };
     const registry = {
       swarms: [
         {

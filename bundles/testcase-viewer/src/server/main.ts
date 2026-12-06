@@ -1,4 +1,4 @@
-import { runBundleViewer } from "@ipab/bundle-viewer";
+import { runBundleViewer } from "@ipab/bundle-viewer-sdk";
 import { testcaseType } from "@ipab/testlab/case";
 import { viewer } from "../shared/viewer.js";
 import { prepareCase } from "./prepare.js";

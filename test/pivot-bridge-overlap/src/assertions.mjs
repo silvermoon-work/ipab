@@ -197,7 +197,7 @@ export function published(actual, context) {
   const publishedResult = parseJson(actual.stdout);
   cid(built.cid);
   cid(publishedResult.cid);
-  assert.equal(publishedResult.contentCid, built.cid);
+  assert.equal(Object.hasOwn(publishedResult, "contentCid"), false);
   assert.equal(publishedResult.cid, built.cid);
 }
 

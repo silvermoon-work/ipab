@@ -5,6 +5,7 @@ import { bundleLimits, openBundle } from "@ipab/bundle";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { HostError } from "./errors.js";
 import { publicationSource } from "./publish-source.js";
+import type { PublicationOperation } from "./swarm.js";
 import { bytes } from "./space.js";
 import {
   templateDefinition,
@@ -38,6 +39,7 @@ export async function inspectTemplate(store: IpfsStore, cid: string) {
 export async function templatePublicationSource(
   input: string,
   store: IpfsStore,
+  operation?: PublicationOperation,
 ) {
   let cid: CID | undefined;
   try {
@@ -71,7 +73,20 @@ export async function templatePublicationSource(
         );
     }
   }
-  const content = await publicationSource(input, store);
+  const content = await publicationSource(
+    input,
+    store,
+    operation
+      ? {
+          owner: operation.owner,
+          session: operation.session,
+          options: operation.signal ? { signal: operation.signal } : {},
+          onImportFailure: () => {
+            operation.recoveryRequired = true;
+          },
+        }
+      : undefined,
+  );
   await inspectTemplate(store, content);
   return content;
 }

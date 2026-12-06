@@ -3,7 +3,7 @@ import { lstat, mkdir, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { stringify } from "yaml";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import * as dagCbor from "@ipld/dag-cbor";
@@ -21,7 +21,14 @@ import {
   memoryTree,
   streamChunks,
 } from "@ipab/bundle-builder";
-import { ContentError, GatewayReadError, IpfsStore } from "@ipab/ipfs-store";
+import {
+  ContentError,
+  GatewayReadError,
+  IpfsStore,
+  type StagedBlock,
+} from "@ipab/ipfs-store";
+import { Ownership } from "./history.js";
+import { publicationSource } from "./publish-source.js";
 import {
   ScopeClient,
   ScopeApiError,
@@ -4179,6 +4186,7 @@ export async function jsonBundle(
   store: IpfsStore,
   type: BundleType,
   value: unknown,
+  operation?: PublicationOperation,
 ): Promise<string> {
   const encoded = await encodeBundleCar(
     memoryTree(
@@ -4202,7 +4210,25 @@ export async function jsonBundle(
     const iterator = await CarBlockIterator.fromIterable(
       streamChunks(encoded.stream),
     );
-    for await (const block of iterator) await store.put(block.cid, block.bytes);
+    const blocks: StagedBlock[] = [];
+    for await (const block of iterator) {
+      operation?.signal?.throwIfAborted();
+      if (operation) blocks.push({ cid: block.cid, bytes: block.bytes });
+      else await store.put(block.cid, block.bytes);
+    }
+    if (operation) {
+      try {
+        return await operation.owner.importBlocks(
+          operation.session,
+          blocks,
+          encoded.cid,
+          operation.signal ? { signal: operation.signal } : {},
+        );
+      } catch (cause) {
+        operation.recoveryRequired = true;
+        throw cause;
+      }
+    }
     return encoded.cid.toString();
   } finally {
     await encoded.close();
@@ -7030,7 +7056,7 @@ export async function swarmMeta(
   const cid = header.snapshot.names.ipab;
   if (!cid)
     throw new HostError(
-      'Swarm Meta Name "ipab" is missing. Create a new seeded Swarm or explicitly publish a typed Swarm Meta Bundle; existing Swarms are never automatically upgraded.',
+      'Swarm Meta Name "ipab" is missing. Create a new seeded v7 Swarm and explicitly transfer reviewed paths; legacy Swarms are never automatically upgraded.',
     );
   try {
     const bundle = await openBundle(cid, {
@@ -7043,7 +7069,7 @@ export async function swarmMeta(
     return parseSwarmMeta(await typedJson(context.store, cid.toString(), type));
   } catch (cause) {
     throw new HostError(
-      `Invalid Swarm Meta at Name "ipab": ${message(cause)}. Publish a valid typed Meta Bundle explicitly; no builtin or legacy fallback is used.`,
+      `Invalid Swarm Meta at Name "ipab": ${message(cause)}. Legacy consumers require a direct typed Meta, not a versioned Artifact. Create a new seeded v7 Swarm and explicitly transfer reviewed paths; no builtin or legacy fallback is used.`,
     );
   }
 }
@@ -7146,7 +7172,7 @@ function missingSkillPathError(snapshot: Snapshot): HostError {
   return new HostError(
     snapshot.stateBundle
       ? "This Swarm uses the earlier exact State Bundle type without skillPath. There is no in-place root-configuration migration command. Create a new seeded Swarm and explicitly republish reviewed Names. Publishing a user Name ipab never overrides root configuration; upgrades never rewrite it."
-      : `This Swarm uses the legacy exact Meta type without skillPath. Explicitly build and publish a new typed Meta Bundle with templatePath and registryPath preserved and skillPath chosen, then run ipab publish ipab META_SOURCE --expect ${metaCid(snapshot)}. Upgrades never overwrite Meta.`,
+      : "This Swarm uses the legacy exact Meta type without skillPath. Publish now creates an Artifact and cannot migrate direct Meta; create a new seeded v7 Swarm and explicitly transfer reviewed paths. Existing Meta is never overwritten automatically.",
   );
 }
 
@@ -7951,37 +7977,44 @@ export async function setSwarmTemplate(
 ) {
   templateName(selector);
   await swarmFsTransport.pointer(context, configUrl);
-  const content = await templatePublicationSource(source, context.store);
-  const details = await inspectTemplate(context.store, content);
-  let location:
-    { name: string; templatePath: string; metaCid: string } | undefined;
-  const targetCid = await publishContent(
-    context,
-    content,
-    {
+  return withPublicationOperation(context, async (operation) => {
+    const content = await templatePublicationSource(
+      source,
+      context.store,
+      operation,
+    );
+    const details = await inspectTemplate(context.store, content);
+    let location:
+      { name: string; templatePath: string; metaCid: string } | undefined;
+    const targetCid = await publishContent(
+      context,
+      content,
+      {
+        swarm: configUrl,
+        name: selector,
+        operation,
+        ...(expect === undefined ? {} : { expect }),
+      },
+      async (current) => {
+        const meta = await swarmMeta(context, { snapshot: current });
+        const name = formalName(`${meta.templatePath}/${selector}`);
+        location = {
+          name,
+          templatePath: meta.templatePath,
+          metaCid: metaCid(current),
+        };
+        return name;
+      },
+    );
+    return {
       swarm: configUrl,
-      name: selector,
-      ...(expect === undefined ? {} : { expect }),
-    },
-    async (current) => {
-      const meta = await swarmMeta(context, { snapshot: current });
-      const name = formalName(`${meta.templatePath}/${selector}`);
-      location = {
-        name,
-        templatePath: meta.templatePath,
-        metaCid: metaCid(current),
-      };
-      return name;
-    },
-  );
-  return {
-    swarm: configUrl,
-    ...location!,
-    selector,
-    reference: formatNameReference(configUrl, location!.name),
-    targetCid,
-    ...details,
-  };
+      ...location!,
+      selector,
+      reference: formatNameReference(configUrl, location!.name),
+      targetCid,
+      ...details,
+    };
+  });
 }
 export async function removeSwarmTemplate(
   context: SwarmContext,
@@ -8405,10 +8438,173 @@ export async function publish(
     name: string;
     expect?: string;
     snapshot?: boolean;
+    operation?: PublicationOperation;
   },
 ): Promise<string> {
-  return publishContent(context, content, options);
+  if (options.snapshot !== undefined)
+    syntax(
+      "--snapshot was removed. For a direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID].",
+    );
+  if (options.operation)
+    return publishContent(context, content, {
+      ...options,
+      operation: options.operation,
+    });
+  if (!options.swarm)
+    throw new HostError(
+      "Publication requires a selected Swarm configuration URL or alias.",
+    );
+  await swarmFsTransport.pointer(context, options.swarm);
+  return withPublicationOperation(context, (operation) =>
+    publishContent(context, content, { ...options, operation }),
+  );
 }
+
+export interface PublicationOperation {
+  owner: Ownership;
+  session: string;
+  signal?: AbortSignal;
+  recoveryRequired?: boolean;
+  completedCid?: string;
+}
+
+async function withPublicationOperation<T>(
+  context: SwarmContext,
+  action: (operation: PublicationOperation) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const session = `publication:${randomUUID()}`;
+  const state = context.state ?? new State(context.stateDir);
+  let operation: PublicationOperation | undefined;
+  let result: T;
+  let cleanupError: HostError | undefined;
+  let failed = false;
+  try {
+    const owner = await Ownership.create(
+      state,
+      context.store,
+      session,
+      session,
+    );
+    operation = { owner, session, ...(signal ? { signal } : {}) };
+    result = await action(operation);
+  } catch (cause) {
+    failed = true;
+    throw cause;
+  } finally {
+    try {
+      if (operation?.recoveryRequired) {
+        const hold = state.hold(operation.owner.owner);
+        if (hold) state.saveHold({ ...hold, pid: null });
+        context.diagnostic?.(
+          `Publication preparation failed; unfinished retention intent remains for recovery (${session}). HEAD was not submitted.`,
+        );
+      } else {
+        try {
+          await operation?.owner.release();
+        } catch (cause) {
+          if (!failed)
+            cleanupError = new HostError(
+              `Binding completed as ${operation?.completedCid ?? "(unknown target)"}, but temporary ownership cleanup failed: ${message(cause)}. Durable ownership was not released; inspect the target before retry.`,
+              1,
+              "OPERATION_FAILED",
+              "publication",
+            );
+          else
+            context.diagnostic?.(
+              `Temporary ownership cleanup also failed: ${message(cause)}.`,
+            );
+        }
+      }
+    } finally {
+      if (!context.state) state.close();
+    }
+  }
+  if (cleanupError) throw cleanupError;
+  return result;
+}
+
+async function retainPublicationRoots(
+  operation: PublicationOperation,
+  roots: string[],
+) {
+  try {
+    await operation.owner.retain(roots, operation.signal);
+  } catch (cause) {
+    operation.recoveryRequired = true;
+    throw cause;
+  }
+}
+
+export async function bindPublicationSource(
+  context: SwarmContext,
+  input: string,
+  options: {
+    swarm: string;
+    name: string;
+    kind: "fs" | "publish";
+    expect?: string;
+    replace?: boolean;
+    signal?: AbortSignal;
+  },
+) {
+  options.signal?.throwIfAborted();
+  await swarmFsTransport.pointer(context, options.swarm);
+  return withPublicationOperation(
+    context,
+    async (operation) => {
+      const contentCid = await publicationSource(input, context.store, {
+        owner: operation.owner,
+        session: operation.session,
+        options: options.signal ? { signal: options.signal } : {},
+        onImportFailure: () => {
+          operation.recoveryRequired = true;
+        },
+      });
+      options.signal?.throwIfAborted();
+      if (options.kind === "publish") {
+        const cid = await publishContent(context, contentCid, {
+          ...options,
+          operation,
+        });
+        return { cid, contentCid };
+      }
+      const roots = await dependencies(context.store, contentCid);
+      await retainPublicationRoots(operation, [...roots]);
+      options.signal?.throwIfAborted();
+      const currentRoots = await currentDependencies(context.store, contentCid);
+      await withStateAsync(context, (state) =>
+        pinCid(state, contentCid, context.store, [...currentRoots]),
+      );
+      options.signal?.throwIfAborted();
+      const result = await swarmFs.setSwarmFsPath(
+        context,
+        options.swarm,
+        options.name,
+        contentCid,
+        {
+          ...(options.expect !== undefined ? { expect: options.expect } : {}),
+          ...(options.replace !== undefined
+            ? { replace: options.replace }
+            : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          recursiveRoots: [...currentRoots],
+          writeBlock: (cid, bytes) =>
+            context.store.stageBlock(
+              operation.session,
+              cid,
+              bytes,
+              options.signal ? { signal: options.signal } : {},
+            ),
+        },
+      );
+      operation.completedCid = result.cid;
+      return result;
+    },
+    options.signal,
+  );
+}
+
 async function publishContent(
   context: SwarmContext,
   content: string,
@@ -8416,7 +8612,7 @@ async function publishContent(
     swarm?: string;
     name: string;
     expect?: string;
-    snapshot?: boolean;
+    operation: PublicationOperation;
   },
   nameForSnapshot?: (current: Snapshot) => Promise<string>,
 ): Promise<string> {
@@ -8425,42 +8621,55 @@ async function publishContent(
       "Publication requires a selected Swarm configuration URL or alias.",
     );
   await swarmFsTransport.pointer(context, options.swarm);
+  const operation = options.operation;
+  operation.signal?.throwIfAborted();
   const roots = await dependencies(context.store, content);
+  await retainPublicationRoots(operation, [...roots]);
   const currentRoots = [...(await currentDependencies(context.store, content))];
+  operation.signal?.throwIfAborted();
   await withStateAsync(context, (state) =>
     pinCid(state, content, context.store, currentRoots),
   );
   let name = formalName(options.name);
   let resolvedName: string | undefined;
-  if (options.snapshot && options.expect)
-    throw new HostError("Snapshots cannot replace an occupied Name.");
   const expected = options.expect
     ? CID.parse(options.expect).toV1().toString()
     : undefined;
   const contentBundle = await openBundle(CID.parse(content), {
     resolveCid: (cid) => context.store.block.get(cid.toString()),
   });
-  const direct =
+  const migration =
     contentBundle.schemaKey === appSchemaCid.toString() ||
     contentBundle.schemaKey === swarmMetaSchema.cid.toString() ||
     contentBundle.schemaKey === legacySwarmMetaSchema.cid.toString();
-  const candidate =
-    options.snapshot || direct
-      ? content
-      : await jsonBundle(context.store, artifactType, {
-          value: content,
-          ...(expected ? { previous: expected } : {}),
-          timestamp: new Date().toISOString(),
-        });
+  if (migration)
+    context.diagnostic?.(
+      "Publish now creates an Artifact version; target CID will differ from content CID. For a direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID].",
+    );
+  const candidate = await jsonBundle(
+    context.store,
+    artifactType,
+    {
+      value: content,
+      ...(expected ? { previous: expected } : {}),
+      timestamp: new Date().toISOString(),
+    },
+    operation,
+  );
   roots.add(candidate);
-  const expectedDeps = expected
-    ? await dependencies(context.store, expected)
-    : undefined;
-  if (expectedDeps) for (const root of expectedDeps) roots.add(root);
-  const retained = [candidate, ...(expectedDeps ?? [])];
+  let previousPrepared = false;
+  const retained = [candidate];
   const committed = await swarmFs.commitSwarmPaths(context, options.swarm, {
     allowLegacyNames: true,
     refreshAfterCommit: true,
+    ...(operation.signal ? { signal: operation.signal } : {}),
+    writeBlock: (cid, bytes) =>
+      context.store.stageBlock(
+        operation.session,
+        cid,
+        bytes,
+        operation.signal ? { signal: operation.signal } : {},
+      ),
     plan: async (planCtx) => {
       if (nameForSnapshot) {
         name = await nameForSnapshot(planCtx.snapshot);
@@ -8482,6 +8691,23 @@ async function publishContent(
           "EDIT_CONFLICT",
           "publication",
         );
+      if (expected && !previousPrepared) {
+        let expectedDeps: Set<string>;
+        try {
+          expectedDeps = await dependencies(context.store, expected);
+        } catch (cause) {
+          throw new HostError(
+            `Cannot retain the exact previous Bundle ${expected}: ${message(cause)}. Manage non-Bundle targets with ipab fs set.`,
+            1,
+            "INVALID_PREVIOUS",
+            "publication",
+          );
+        }
+        await retainPublicationRoots(operation, [...expectedDeps]);
+        for (const root of expectedDeps) roots.add(root);
+        retained.push(...expectedDeps);
+        previousPrepared = true;
+      }
       return {
         kind: "commit",
         operations: [
@@ -8500,5 +8726,6 @@ async function publishContent(
       headBusy: () => `HEAD is busy; candidate ${candidate} remains retained.`,
     },
   });
+  operation.completedCid = committed.result;
   return committed.result;
 }

@@ -68,20 +68,22 @@ function rawRequest(options: {
 }
 
 describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
+  let workDir: string;
   let stateDir: string;
   let close: (() => Promise<void>) | undefined;
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    stateDir = resolve(".test-work", `daemon-ui-${randomUUID()}`);
-    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    workDir = resolve(".test-work", `daemon-ui-${randomUUID()}`);
+    stateDir = join(workDir, "state");
+    await mkdir(workDir, { recursive: true, mode: 0o700 });
   });
 
   afterEach(async () => {
     await close?.();
     close = undefined;
     vi.restoreAllMocks();
-    await rm(stateDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
   });
 
   it("redacts secrets and Bearer tokens and bounds the diagnostic log ring buffer", () => {

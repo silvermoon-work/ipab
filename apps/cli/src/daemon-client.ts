@@ -24,6 +24,65 @@ import type {
   SwarmFsListResult,
   SwarmFsStatResult,
 } from "./swarm-fs-core.js";
+import type { Association } from "./state.js";
+import type { setSwarmSkill, setSwarmTemplate } from "./swarm.js";
+
+type FsBinding = {
+  kind?: "fs";
+  swarm: string;
+  path: string;
+  expect?: string | undefined;
+  replace?: boolean | undefined;
+} & (
+  | { cid: string; source?: never; validator?: "template" | "app" | "bundle" }
+  | { source: string; cid?: never; validator?: never }
+);
+export type BindingRequest =
+  | FsBinding
+  | {
+      kind: "publish";
+      swarm: string;
+      name: string;
+      source: string;
+      expect?: string | undefined;
+    }
+  | {
+      kind: "template";
+      swarm: string;
+      name: string;
+      source: string;
+      expect?: string | undefined;
+    }
+  | ({
+      kind: "register";
+      swarm: string;
+      schema: string;
+      app: string;
+      argv?: string[];
+      replace?: boolean;
+    } & ({ swarms?: never } | { swarms: [string, ...string[]] }))
+  | {
+      kind: "skill";
+      swarm: string;
+      skill: string;
+      global?: boolean;
+      types?: string[];
+      replace?: boolean;
+    };
+
+export type BindingResult<T extends BindingRequest> = T extends {
+  kind: "publish";
+}
+  ? { cid: string; contentCid: string }
+  : T extends { kind: "template" }
+    ? Awaited<ReturnType<typeof setSwarmTemplate>>
+    : T extends { kind: "register"; swarms: string[] }
+      ? { associations: Association[] }
+      : T extends { kind: "register" }
+        ? Association
+        : T extends { kind: "skill" }
+          ? Awaited<ReturnType<typeof setSwarmSkill>>
+          : SetSwarmFsPathResult;
 
 export interface DaemonClientOptions {
   stateDir: string;
@@ -654,30 +713,11 @@ export class DaemonClient {
         options,
       ),
 
-    fsSet: (
-      params: {
-        swarm: string;
-        swarms?: string[] | undefined;
-        kind?: "fs" | "publish" | "template" | "register" | "skill";
-        path?: string | undefined;
-        cid?: string | undefined;
-        name?: string | undefined;
-        source?: string | undefined;
-        expect?: string | undefined;
-        replace?: boolean | undefined;
-        snapshot?: boolean | undefined;
-        wrapArtifact?: boolean | undefined;
-        validator?: "template" | "app" | "bundle" | undefined;
-        schema?: string | undefined;
-        app?: string | undefined;
-        argv?: string[] | undefined;
-        skill?: string | undefined;
-        global?: boolean | undefined;
-        types?: string[] | undefined;
-      },
+    fsSet: <T extends BindingRequest>(
+      params: T,
       options?: DaemonRequestOptions,
     ) =>
-      this.request<SetSwarmFsPathResult>(
+      this.request<BindingResult<T>>(
         "POST",
         "/v1/swarms/fs/set",
         params,

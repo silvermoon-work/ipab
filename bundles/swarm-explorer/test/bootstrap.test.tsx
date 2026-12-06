@@ -2,12 +2,12 @@
 import { isValidElement } from "react";
 import { hydrateRoot } from "react-dom/client";
 import type * as ReactDomClient from "react-dom/client";
-import { connectWebApp } from "@ipab/web-app/browser";
+import { connectWebApp } from "@ipab/web-app-sdk/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { snapshot, cid, other, publicationCid } from "./data.js";
 import type { Actions } from "../src/shared/model.js";
 
-vi.mock("@ipab/web-app/browser", () => ({ connectWebApp: vi.fn() }));
+vi.mock("@ipab/web-app-sdk/browser", () => ({ connectWebApp: vi.fn() }));
 vi.mock("react-dom/client", async (original) => ({
   ...(await original<typeof ReactDomClient>()),
   hydrateRoot: vi.fn(),

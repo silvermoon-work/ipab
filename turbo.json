@@ -5,7 +5,7 @@
     "//#lint-workspace": {
       "inputs": [
         "$TURBO_DEFAULT$",
-        "{apps,bundles,packages,silvermoon,test}/*/dist/**/*.d.{ts,cts,mts}"
+        "{apps,bundles,packages,test}/*/dist/**/*.d.{ts,cts,mts}"
       ],
       "env": ["NODE_OPTIONS", "NODE_PATH", "npm_node_execpath"],
       "outputs": []
@@ -52,11 +52,15 @@
       "dependsOn": ["build"],
       "outputs": []
     },
-    "@ipab/web-app#lint-package": {
+    "@ipab/bundle-viewer-sdk#lint-package": {
       "dependsOn": ["build"],
       "outputs": []
     },
-    "silvermoon#lint-package": {
+    "@ipab/open-sdk#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
+    "@ipab/web-app-sdk#lint-package": {
       "dependsOn": ["build"],
       "outputs": []
     },

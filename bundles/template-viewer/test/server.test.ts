@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runBundleViewer } from "@ipab/bundle-viewer";
+import { runBundleViewer } from "@ipab/bundle-viewer-sdk";
 
-vi.mock("@ipab/bundle-viewer", () => ({ runBundleViewer: vi.fn() }));
+vi.mock("@ipab/bundle-viewer-sdk", () => ({ runBundleViewer: vi.fn() }));
 vi.mock("../src/shared/viewer.js", () => ({ viewer: vi.fn() }));
 
 const argv = process.argv;

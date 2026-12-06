@@ -2,12 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
-import { bundleLimits, ContentBundleError } from "@ipab/bundle";
+import { bundleLimits, ContentBundleError, openBundle } from "@ipab/bundle";
 import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
 import { IpfsStore } from "@ipab/ipfs-store";
 import * as authoring from "../src/authoring.js";
 import * as skillDefinition from "../src/skill-definition.js";
-import { message } from "../src/errors.js";
+import { HostError, message } from "../src/errors.js";
 import { getBundle } from "../src/get.js";
 import { publicationSource } from "../src/publish-source.js";
 import { bundledSkillSource, seedSkillSource } from "../src/skill-source.js";
@@ -170,6 +170,144 @@ describe("publicationSource edge cases", { tags: ["mock"] }, () => {
     await rm(work, { recursive: true, force: true });
   });
 
+  it("I07/I08/I09: stages selected sources with their exact identity and rejects malformed explicit Bundles without fallback", async () => {
+    const roots: string[] = [];
+    const owner = {
+      retain: () => Promise.resolve(),
+      importBlocks: async (
+        session: string,
+        blocks: readonly { cid: CID; bytes: Uint8Array }[],
+        root: CID | string,
+      ) => {
+        expect(session).toBe("source-unit");
+        for (const block of blocks) await store.put(block.cid, block.bytes);
+        roots.push(root.toString());
+        return root.toString();
+      },
+    };
+    const operation = { owner, session: "source-unit" };
+    for (const extension of ["json", "yaml", "yml", "md", "txt"]) {
+      const source = join(work, `note.${extension}`);
+      const data = extension === "json" ? '{"note":true}' : "note";
+      await writeFile(source, data);
+      const cid = await publicationSource(source, store, operation);
+      const bundle = await openBundle(CID.parse(cid), {
+        resolveCid: (key) => store.block.get(key.toString()),
+      });
+      expect(bundle.manifest.entry).toBe(`note.${extension}`);
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of await bundle.readFile(bundle.manifest.entry))
+        chunks.push(chunk);
+      expect(Buffer.concat(chunks).toString("utf8")).toBe(data);
+      expect(await publicationSource(cid, store, operation)).toBe(cid);
+    }
+    expect(roots).toHaveLength(5);
+    const invalid = join(work, "invalid-explicit");
+    await mkdir(invalid);
+    await writeFile(
+      join(invalid, "package.json"),
+      '{"name":"fallback-must-not-run"}',
+    );
+    await writeFile(
+      join(invalid, ".bundle.yaml"),
+      "title: Broken\nentry: missing.json\ntype: missing.yaml\n",
+    );
+    await expect(
+      publicationSource(invalid, store, operation),
+    ).rejects.toThrow();
+    expect(roots).toHaveLength(5);
+    for (const input of ["ipab://local/note", "builtin:node-app.v1"])
+      await expect(publicationSource(input, store, operation)).rejects.toThrow(
+        "does not accept URIs",
+      );
+    const directory = join(work, "selected-bundle");
+    await mkdir(join(directory, "dist"), { recursive: true });
+    await writeFile(
+      join(directory, ".bundle.yaml"),
+      "title: Selected\nentry: entry.json\ntype: .bundle-type.yaml\n",
+    );
+    await writeFile(
+      join(directory, ".bundle-type.yaml"),
+      "contentType: application/json\n",
+    );
+    await writeFile(join(directory, "entry.json"), '{"selected":true}');
+    await writeFile(join(directory, "kept.txt"), "kept Bundle resource");
+    await writeFile(join(directory, "ignored.txt"), "excluded");
+    await writeFile(join(directory, "dist/old.txt"), "excluded output");
+    await writeFile(join(directory, ".bundle-ignore"), "/ignored.txt\n");
+    const directoryCid = await publicationSource(directory, store, operation);
+    const directoryBundle = await openBundle(CID.parse(directoryCid), {
+      resolveCid: (key) => store.block.get(key.toString()),
+    });
+    expect(directoryBundle.files).toContain("kept.txt");
+    expect(directoryBundle.files).not.toContain("ignored.txt");
+    expect(directoryBundle.files).not.toContain("dist/old.txt");
+
+    const sourceProject = join(work, "source-project");
+    await mkdir(join(sourceProject, "node_modules"), { recursive: true });
+    await writeFile(
+      join(sourceProject, "package.json"),
+      '{"name":"source-project","scripts":{"build":"never execute"}}',
+    );
+    await writeFile(join(sourceProject, ".gitignore"), "ignored.txt\n");
+    await writeFile(
+      join(sourceProject, "kept.txt"),
+      "untracked project resource",
+    );
+    await writeFile(
+      join(sourceProject, "ignored.txt"),
+      "excluded project file",
+    );
+    await writeFile(
+      join(sourceProject, "node_modules/ignored.txt"),
+      "excluded dependencies",
+    );
+    const projectCid = await publicationSource(sourceProject, store, operation);
+    const projectBundle = await openBundle(CID.parse(projectCid), {
+      resolveCid: (key) => store.block.get(key.toString()),
+    });
+    expect(projectBundle.manifest.entry).toBe("package.json");
+    expect(projectBundle.files).toContain("kept.txt");
+    expect(projectBundle.files).not.toContain("ignored.txt");
+    expect(projectBundle.files).not.toContain("node_modules/ignored.txt");
+    const source = join(work, "failed.txt");
+    await writeFile(source, "failure");
+    let failed = false;
+    await expect(
+      publicationSource(source, store, {
+        owner: {
+          ...owner,
+          importBlocks: () => Promise.reject(new Error("stage sentinel")),
+        },
+        session: "source-unit",
+        onImportFailure: () => {
+          failed = true;
+        },
+      }),
+    ).rejects.toThrow("stage sentinel");
+    expect(failed).toBe(true);
+    const project = join(work, "changing-project");
+    await mkdir(project);
+    await writeFile(
+      join(project, "package.json"),
+      '{"name":"changing-project"}',
+    );
+    await writeFile(join(project, "note.txt"), "before");
+    await expect(
+      publicationSource(project, store, {
+        owner: {
+          ...owner,
+          importBlocks: async (...args) => {
+            const result = await owner.importBlocks(args[0], args[1], args[2]);
+            await writeFile(join(project, "note.txt"), "changed during stage");
+            return result;
+          },
+        },
+        session: "source-unit",
+      }),
+    ).rejects.toThrow("source changed");
+  });
+
   it("rejects missing paths, symlinks, dotfiles, and unsupported file extensions", async () => {
     await expect(
       publicationSource(join(work, "does-not-exist"), store),
@@ -261,6 +399,26 @@ describe("publicationSource edge cases", { tags: ["mock"] }, () => {
     expect(await publicationSource(carPath, store)).toBe(
       encoded.cid.toString(),
     );
+    const controller = new AbortController();
+    const canceled = new HostError(
+      "Canceled CAR source",
+      130,
+      "CANCELLED",
+      "publication",
+    );
+    await expect(
+      publicationSource(carPath, store, {
+        owner: {
+          retain: () => Promise.resolve(),
+          importBlocks: () => {
+            controller.abort(canceled);
+            return Promise.reject(new Error("Wrapped import cancellation"));
+          },
+        },
+        session: "car-cancellation",
+        options: { signal: controller.signal },
+      }),
+    ).rejects.toBe(canceled);
 
     const dir = join(work, "mutating-dir");
     await mkdir(dir);

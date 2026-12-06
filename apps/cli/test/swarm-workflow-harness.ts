@@ -25,6 +25,7 @@ import { peerId as derivePeerId, type KuboNode } from "../src/kubo.js";
 import { State } from "../src/state.js";
 import {
   approveMembership,
+  bindPublicationSource,
   createSwarm,
   pointer,
   requestMembership,
@@ -60,6 +61,16 @@ export type FailHandler = (
 
 export const localName = (url: string) =>
   `${createHash("sha256").update(url).digest("hex")}.json`;
+
+export async function bindSource(
+  context: SwarmContext,
+  source: string,
+  options: { swarm: string; name: string; expect?: string },
+) {
+  return (
+    await bindPublicationSource(context, source, { ...options, kind: "fs" })
+  ).cid;
+}
 
 export async function seedFixture(
   title: string,
@@ -160,6 +171,25 @@ export function createWorkflowHarness(ports: WorkflowPorts) {
     store = IpfsStore.fromClient({
       block: { get: () => Promise.reject(new Error("missing block")) },
     });
+    vi.spyOn(store, "registerOwnerAsync").mockResolvedValue();
+    vi.spyOn(store, "retain").mockResolvedValue();
+    vi.spyOn(store, "confirmRetained").mockResolvedValue();
+    vi.spyOn(store, "recoverOwner").mockResolvedValue();
+    vi.spyOn(store, "reconcile").mockResolvedValue(0);
+    vi.spyOn(store, "discardImport").mockResolvedValue();
+    vi.spyOn(store, "stageBlock").mockImplementation(
+      async (_session, cid, bytes, options) => {
+        options?.signal?.throwIfAborted();
+        await store.put(cid, bytes);
+      },
+    );
+    vi.spyOn(store, "importBlocks").mockImplementation(
+      async (_session, blocks, _root, _owner, options) => {
+        options?.signal?.throwIfAborted();
+        for (const block of blocks) await store.put(block.cid, block.bytes);
+        await options?.onRetained?.();
+      },
+    );
     vi.spyOn(store, "close").mockResolvedValue();
     vi.spyOn(store, "withLocalSource").mockReturnValue(store);
     ports.provide.mockResolvedValue();

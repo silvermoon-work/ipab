@@ -1,5 +1,19 @@
 # Project Guidelines
 
+2026-12-05 CLI 对象语义：根 help 按六类操作对象组织全部 20 个既有入口（含
+daemon/ui），不新增 host/runs/swarm 包装。单域累计重复 `--swarm` 拒绝；
+仅 register set/remove 保留多目标，exec App 尾部仍 opaque。
+Publish 为所有有效 Content Bundle（包括 App／Meta）建立 Artifact，
+准确旧 Artifact／direct Bundle 原样作为 previous，只有一个新版本。
+需要 direct 时用 `fs set PATH CID` 或互斥的 `fs set PATH --source SOURCE`；
+`--snapshot` 在 CLI／API 早期 INVALID_ARGUMENT／退出 2，没有成功兼容路径。
+source、Artifact、路径块通过一次 Daemon session stage，durable 接管后释放；
+local 显式保留 previous 闭包，当前 payload 仍是普通 pin，裸 FS 不追踪字符串历史。
+Template set 仍版本化，Registry／Type Skill set 仍 direct。
+旧 v2–v6 FS 只读；旧 direct Meta 消费不能通过新版 Publish 迁移，需新建 v7
+Swarm 并显式转移审查过的路径。此条优先于下文旧 snapshot／App/Meta direct
+发布与旧 Meta 维护命令的历史记录；原自定义指导和已有协议／数据不改。
+
 2026-12-05 单 Pivot 写入：普通 Name／Template／Registry 更新只要求一份授权
 Pivot 的持久 Pin Receipt，不再要求独立设备。发布者本身为已声明且有 HEAD
 权限的 Pivot 时，优先将成员签名请求交给既有 `handlePivotReceiptRequest`

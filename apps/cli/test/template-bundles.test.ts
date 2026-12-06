@@ -122,7 +122,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     const source = fileURLToPath(
       new URL("../../../templates/web-app/", import.meta.url),
     );
-    const entry = fileURLToPath(import.meta.resolve("@ipab/web-app"));
+    const entry = fileURLToPath(import.meta.resolve("@ipab/web-app-sdk"));
     const parameters = [
       `webAppDependency=file:${dirname(dirname(entry)).replaceAll("\\", "/")}`,
       'description=Plain <text> with "quotes"',
@@ -158,7 +158,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     const framework = object(
       JSON.parse(
         await readFile(
-          fileURLToPath(import.meta.resolve("@ipab/web-app/package.json")),
+          fileURLToPath(import.meta.resolve("@ipab/web-app-sdk/package.json")),
           "utf8",
         ),
       ) as unknown,
@@ -170,19 +170,14 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     expect(
       JSON.parse(String(builtin.files.get("package.json"))) as unknown,
     ).toMatchObject({
-      dependencies: { "@ipab/web-app": framework.version },
+      dependencies: { "@ipab/web-app-sdk": framework.version },
     });
     expect(expected.files.has("ipab.yaml")).toBe(true);
     expect(expected.files.has("template.yaml")).toBe(false);
     expect(expected.files.has(".bundle.yaml")).toBe(true);
   });
   it("ships both templates as deterministic CARs identical to their source directories", async () => {
-    for (const selector of [
-      "node",
-      "web-app",
-      "check",
-      "bundle-viewer",
-    ] as const) {
+    for (const selector of ["node", "web-app", "bundle-viewer"] as const) {
       const source = fileURLToPath(
         new URL(`../../../templates/${selector}/`, import.meta.url),
       );
@@ -205,11 +200,9 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
         const parameters =
           selector === "web-app"
             ? ["webAppDependency=0.1.0-rc.0"]
-            : selector === "check"
-              ? ["checkSdkDependency=workspace:*"]
-              : selector === "bundle-viewer"
-                ? ["bundleViewerDependency=workspace:*"]
-                : [];
+            : selector === "bundle-viewer"
+              ? ["bundleViewerDependency=workspace:*"]
+              : [];
         expect(
           await renderTemplate(bundled.tree, "offline-demo", { parameters }),
         ).toEqual(

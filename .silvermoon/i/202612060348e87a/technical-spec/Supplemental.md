@@ -51,7 +51,7 @@
 
 ### 补充问题 4：HTTP 接入层的成员认证与私有内容鉴权
 
-- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`）以及管理接口（`PUT /v1/membership`）都必须经过 Ed25519 签名鉴权**，防止 CID 泄露或未授权读写。
+- **为什么不能裸暴露块读接口**：普通客户端不再走私有 P2P PSK，而自托管 Hub 可能经 Cloudflare Tunnel 暴露在公网，因此**读接口（`GET /v1/info`、`POST /v1/blocks/get`）、写接口（`POST /v1/blocks/has`、`POST /v1/blocks/put`、`POST /v1/mutations`）以及管理接口（`GET/DELETE /v1/membership/requests`、`PUT /v1/membership`）都必须经过已批准成员／Owner 的 Ed25519 签名鉴权**；唯一对非成员开放的 `POST /v1/membership/requests` 则通过申请人自签名 + IP 限流 + 待审队列上限／TTL + 可选 `joinCode` 防 DoS 滥用。
 - **轻量无状态 Ed25519 请求签名头**：
   - 复用每个客户端既有的 Ed25519 身份密钥（`identity.publicKey` / `identity.privateKey`），不额外引入 OAuth/Cookie 状态：
     ```text

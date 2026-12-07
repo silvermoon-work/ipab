@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MCP_APP_CONFIG_ELEMENT_ID } from "@ipab/open-sdk/mcp-apps/view";
-import { formatFocusContext, mountMcpNoteView } from "../src/mcp-view.js";
+import {
+  formatFocusContext,
+  isSessionEndedError,
+  mountMcpNoteView,
+} from "../src/mcp-view.js";
 
 interface RpcMessage {
   jsonrpc: "2.0";
@@ -744,6 +748,154 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     await vi.advanceTimersByTimeAsync(3000);
     await flushMicrotasks();
     expect(pollCount).toBe(pollsAfterCancel);
+    view2.dispose();
+  });
+
+  it("classifies session-ended errors and stops polling into read-only snapshot mode when host removes session tools", async () => {
+    expect(
+      isSessionEndedError(
+        new Error(
+          "Request session.mcp.apps.callTool failed with message: MCP tool not found on ipab-m2: s1__session_state",
+        ),
+      ),
+    ).toBe(true);
+    expect(isSessionEndedError("Unknown tool: s1__session_state")).toBe(true);
+    expect(isSessionEndedError(new Error("Session s1 is closed"))).toBe(true);
+    expect(isSessionEndedError(new Error("Session s1 does not exist"))).toBe(
+      true,
+    );
+    expect(isSessionEndedError(new Error("Open session is finished"))).toBe(
+      true,
+    );
+    expect(isSessionEndedError(new Error("Open session is cancelled"))).toBe(
+      true,
+    );
+    expect(isSessionEndedError(new Error("temporary network timeout"))).toBe(
+      false,
+    );
+    expect(isSessionEndedError(null)).toBe(false);
+    expect(isSessionEndedError("")).toBe(false);
+
+    const host = createHostHarness();
+    let sessionRemoved = false;
+    host.toolHandlers.set("s1__session_state", () => {
+      if (sessionRemoved) {
+        throw new Error(
+          "Request session.mcp.apps.callTool failed with message: MCP tool not found on ipab-m2: s1__session_state",
+        );
+      }
+      return {
+        structuredContent: {
+          model: { title: "Live Note", text: "Hello" },
+          revision: 1,
+          readOnly: false,
+          status: "open",
+          bundle: { cid: "bafy-live" },
+        },
+      };
+    });
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const view = await mountMcpNoteView({
+      root,
+      document,
+      window,
+      pollIntervalMs: 1500,
+    });
+
+    // First poll succeeds.
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(root.querySelector<HTMLInputElement>("#title")!.value).toBe(
+      "Live Note",
+    );
+
+    // Agent finishes/closes the session; next poll throws MCP tool not found.
+    sessionRemoved = true;
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+
+    const statusText = root.querySelector<HTMLElement>("#status")!.textContent;
+    expect(statusText).toBe(
+      "会话已结束（可能已由 Agent 完成或关闭），当前视图已切换为只读快照。",
+    );
+    expect(statusText).not.toContain("MCP tool not found");
+
+    expect(root.querySelector<HTMLButtonElement>("#apply")!.disabled).toBe(
+      true,
+    );
+    expect(root.querySelector<HTMLButtonElement>("#checkpoint")!.disabled).toBe(
+      true,
+    );
+    expect(root.querySelector<HTMLButtonElement>("#finish")!.disabled).toBe(
+      true,
+    );
+    expect(root.querySelector<HTMLButtonElement>("#cancel")!.disabled).toBe(
+      true,
+    );
+    expect(root.querySelector<HTMLButtonElement>("#refresh")!.disabled).toBe(
+      true,
+    );
+    expect(
+      root.querySelector<HTMLButtonElement>("#conflict-keep-local")!.disabled,
+    ).toBe(true);
+    expect(
+      root.querySelector<HTMLButtonElement>("#conflict-accept-remote")!
+        .disabled,
+    ).toBe(true);
+    expect(root.querySelector<HTMLInputElement>("#title")!.readOnly).toBe(true);
+    expect(root.querySelector<HTMLTextAreaElement>("#text")!.readOnly).toBe(
+      true,
+    );
+
+    // Advancing multiple polling intervals emits zero new tools/call requests.
+    const toolCallsAfterEnd = host.sent.filter(
+      (msg) => msg.method === "tools/call",
+    ).length;
+    await vi.advanceTimersByTimeAsync(1500 * 5);
+    await flushMicrotasks();
+    expect(host.sent.filter((msg) => msg.method === "tools/call").length).toBe(
+      toolCallsAfterEnd,
+    );
+
+    view.dispose();
+
+    // Manual refresh hitting isError session-ended payload also transitions to read-only snapshot.
+    host.toolHandlers.set("s1__session_state", () => ({
+      isError: true,
+      content: [{ type: "text", text: "Open session is closed" }],
+    }));
+    const root2 = document.createElement("div");
+    document.body.appendChild(root2);
+    const view2 = await mountMcpNoteView({
+      root: root2,
+      document,
+      window,
+      pollIntervalMs: 1500,
+    });
+    root2.querySelector<HTMLButtonElement>("#refresh")!.click();
+    await flushMicrotasks();
+
+    expect(root2.querySelector<HTMLElement>("#status")!.textContent).toBe(
+      "会话已结束（可能已由 Agent 完成或关闭），当前视图已切换为只读快照。",
+    );
+    expect(root2.querySelector<HTMLButtonElement>("#refresh")!.disabled).toBe(
+      true,
+    );
+    expect(root2.querySelector<HTMLButtonElement>("#apply")!.disabled).toBe(
+      true,
+    );
+
+    const toolCallsAfterManualEnd = host.sent.filter(
+      (msg) => msg.method === "tools/call",
+    ).length;
+    await vi.advanceTimersByTimeAsync(1500 * 3);
+    await flushMicrotasks();
+    expect(host.sent.filter((msg) => msg.method === "tools/call").length).toBe(
+      toolCallsAfterManualEnd,
+    );
+
     view2.dispose();
   });
 });

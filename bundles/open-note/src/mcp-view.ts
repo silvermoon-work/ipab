@@ -45,6 +45,27 @@ type UpdateResponsePayload =
       readonly expectedRevision: number;
     };
 
+const SESSION_ENDED_MESSAGE =
+  "会话已结束（可能已由 Agent 完成或关闭），当前视图已切换为只读快照。";
+
+const SESSION_ENDED_PATTERNS: readonly RegExp[] = [
+  /tool not found/i,
+  /unknown tool/i,
+  /session\b.*(?:closed|finished|cancelled|not found|does not exist)/i,
+  /open session is (?:finished|cancelled|closed)/i,
+];
+
+export function isSessionEndedError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  if (message.length === 0) return false;
+  return SESSION_ENDED_PATTERNS.some((pattern) => pattern.test(message));
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -376,6 +397,21 @@ export async function mountMcpNoteView(
     }
   }
 
+  function handleSessionEnded(): void {
+    terminated = true;
+    runtime.poller?.stop();
+    updateControlsDisabled();
+    statusEl.textContent = SESSION_ENDED_MESSAGE;
+  }
+
+  function handlePollError(error: unknown): void {
+    if (isSessionEndedError(error)) {
+      handleSessionEnded();
+      return;
+    }
+    statusEl.textContent = error instanceof Error ? error.message : "刷新失败";
+  }
+
   async function runAction(operation: () => Promise<void>): Promise<void> {
     if (busy || terminated) return;
     busy = true;
@@ -383,8 +419,12 @@ export async function mountMcpNoteView(
     try {
       await operation();
     } catch (error) {
-      statusEl.textContent =
-        error instanceof Error ? error.message : "操作失败";
+      if (isSessionEndedError(error)) {
+        handleSessionEnded();
+      } else {
+        statusEl.textContent =
+          error instanceof Error ? error.message : "操作失败";
+      }
     } finally {
       busy = false;
       updateControlsDisabled();
@@ -420,15 +460,18 @@ export async function mountMcpNoteView(
     intervalMs: options.pollIntervalMs ?? 1500,
     toolName: "session_state",
     onData(result) {
+      if (result.isError === true) {
+        handlePollError(
+          new Error(extractToolErrorMessage(result, "session_state")),
+        );
+        return;
+      }
       const snapshot = parseSessionSnapshot(result);
       if (snapshot) {
         applySnapshot(snapshot);
       }
     },
-    onError(error) {
-      statusEl.textContent =
-        error instanceof Error ? error.message : "刷新失败";
-    },
+    onError: handlePollError,
   });
   runtime.poller = poller;
 

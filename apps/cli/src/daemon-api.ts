@@ -2859,6 +2859,7 @@ export class DaemonService {
       signal.throwIfAborted();
 
       // Resolve target if origin === "open"
+      const explicitAppOverride = Boolean(appCid);
       let resolvedTargetCid: string | undefined;
       if (origin === "open" && rawTarget) {
         const named = parseNameReference(rawTarget);
@@ -2925,9 +2926,9 @@ export class DaemonService {
             );
           }
           appCid = association.appCid;
-          if (!argv.length) {
-            argv = [resolvedTargetCid];
-          }
+        }
+        if (!argv.length) {
+          argv = [resolvedTargetCid];
         }
       }
 
@@ -2937,8 +2938,8 @@ export class DaemonService {
         );
       }
 
-      // Support local directory, CAR, Swarm URI, builtin alias, or exact CID for exec appCid
-      if (origin === "exec") {
+      // Support local directory, CAR, Swarm URI, builtin alias, or exact CID for exec or explicit open app overrides
+      if (origin === "exec" || explicitAppOverride) {
         const localApp = await resolveLocalBundleInput(appCid);
         if (localApp) {
           localInputUsed = true;
@@ -3804,7 +3805,65 @@ export class DaemonService {
           : Array.isArray(res.items)
             ? res.items
             : [];
-        return { items: matches, swarm: url };
+        const items = matches.map((rawItem) => {
+          const item =
+            rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)
+              ? (rawItem as Record<string, unknown>)
+              : {};
+          const bundle =
+            item.bundle &&
+            typeof item.bundle === "object" &&
+            !Array.isArray(item.bundle)
+              ? (item.bundle as Record<string, unknown>)
+              : undefined;
+          const aliasOrSwarm =
+            typeof item.alias === "string" && item.alias
+              ? item.alias
+              : typeof item.swarm === "string" && item.swarm
+                ? item.swarm
+                : url;
+          const name = typeof item.name === "string" ? item.name : "";
+          const target =
+            typeof item.reference === "string" && item.reference
+              ? item.reference
+              : typeof item.target === "string" && item.target
+                ? item.target
+                : name
+                  ? `ipab://${aliasOrSwarm}/${name.replace(/^\/+/, "")}`
+                  : "";
+          const cid =
+            typeof item.targetCid === "string"
+              ? item.targetCid
+              : typeof item.cid === "string"
+                ? item.cid
+                : null;
+          const schemaCid =
+            typeof bundle?.schemaCid === "string"
+              ? bundle.schemaCid
+              : typeof item.schemaCid === "string"
+                ? item.schemaCid
+                : null;
+          const snippetParts = [
+            typeof bundle?.title === "string" ? bundle.title.trim() : "",
+            typeof bundle?.description === "string"
+              ? bundle.description.trim()
+              : "",
+          ].filter(Boolean);
+          const snippet =
+            typeof item.snippet === "string" && item.snippet.trim()
+              ? item.snippet.trim()
+              : snippetParts.length > 0
+                ? snippetParts.join(" — ")
+                : undefined;
+          return {
+            ...item,
+            target,
+            cid,
+            schemaCid,
+            ...(snippet !== undefined ? { snippet } : {}),
+          };
+        });
+        return { items, swarm: url };
       },
 
       fsPin: async ({ action, ref, swarm }) => {

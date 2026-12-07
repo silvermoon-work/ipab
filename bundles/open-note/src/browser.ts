@@ -11,10 +11,29 @@ export async function mountNote(
   const status = document.querySelector<HTMLElement>("#status")!;
   const revision = document.querySelector<HTMLElement>("#revision")!;
   const form = document.querySelector<HTMLFormElement>("#note")!;
+  const confirmBar = document.querySelector<HTMLElement>("#confirm-bar")!;
+  const confirmMessage =
+    document.querySelector<HTMLElement>("#confirm-message")!;
+  const confirmAccept =
+    document.querySelector<HTMLButtonElement>("#confirm-accept")!;
+  const confirmDismiss =
+    document.querySelector<HTMLButtonElement>("#confirm-dismiss")!;
   const draft = new NoteDraft();
   let stopped = false;
   let busy = false;
   let editEpoch = 0;
+  let pendingConfirmation: (() => Promise<void>) | undefined;
+  const clearConfirmation = () => {
+    pendingConfirmation = undefined;
+    confirmBar.hidden = true;
+    confirmMessage.textContent = "";
+  };
+  const askConfirmation = (prompt: string, action: () => Promise<void>) => {
+    pendingConfirmation = action;
+    confirmMessage.textContent = prompt;
+    confirmBar.hidden = false;
+    status.textContent = prompt;
+  };
   const show = () => {
     title.value = draft.value.title;
     text.value = draft.value.text;
@@ -43,6 +62,7 @@ export async function mountNote(
         "The shared note changed. Your unsaved draft is preserved. Reload shared note before editing again, or explicitly apply your draft.";
   };
   form.addEventListener("input", () => {
+    clearConfirmation();
     editEpoch++;
     draft.edit({ title: title.value, text: text.value });
     status.textContent = "Unsaved local draft (not yet shared).";
@@ -59,54 +79,79 @@ export async function mountNote(
       busy = false;
     }
   };
+  confirmAccept.addEventListener("click", () => {
+    const action = pendingConfirmation;
+    if (!action) return;
+    clearConfirmation();
+    void execute(action);
+  });
+  confirmDismiss.addEventListener("click", () => {
+    if (!pendingConfirmation) return;
+    clearConfirmation();
+    status.textContent = "Confirmation dismissed.";
+  });
+  const applyDraft = async () => {
+    const submittedEdit = editEpoch;
+    await connection.request("update_note", {
+      title: title.value,
+      text: text.value,
+    });
+    await read(true, submittedEdit);
+    status.textContent = draft.dirty
+      ? "Earlier draft applied; newer local edits are still unsaved."
+      : "Draft applied to the shared session. Checkpoint or finish to save a Bundle.";
+  };
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    void execute(async () => {
-      if (
-        draft.conflict &&
-        !window.confirm("Replace the newer shared note with your local draft?")
-      )
-        return;
-      const submittedEdit = editEpoch;
-      await connection.request("update_note", {
-        title: title.value,
-        text: text.value,
-      });
-      await read(true, submittedEdit);
-      status.textContent = draft.dirty
-        ? "Earlier draft applied; newer local edits are still unsaved."
-        : "Draft applied to the shared session. Checkpoint or finish to save a Bundle.";
-    });
+    if (busy || stopped) return;
+    if (draft.conflict) {
+      askConfirmation(
+        "Replace the newer shared note with your local draft?",
+        applyDraft,
+      );
+      return;
+    }
+    clearConfirmation();
+    void execute(applyDraft);
   });
+  const reloadNote = async () => {
+    await read(true);
+    status.textContent = "Loaded shared note.";
+  };
   document.querySelector("#reload")!.addEventListener("click", () => {
-    void execute(async () => {
-      if (draft.dirty && !window.confirm("Discard your unsaved local draft?"))
-        return;
-      await read(true);
-      status.textContent = "Loaded shared note.";
-    });
+    if (busy || stopped) return;
+    if (draft.dirty) {
+      askConfirmation("Discard your unsaved local draft?", reloadNote);
+      return;
+    }
+    clearConfirmation();
+    void execute(reloadNote);
   });
+  const runLifecycle = async (name: string) => {
+    if (draft.dirty && name !== "cancel")
+      throw new Error("Apply your local draft before saving.");
+    const result = await connection.request(name, null);
+    status.textContent = `${name}: ${JSON.stringify(result)}`;
+    if (name !== "checkpoint") {
+      stopped = true;
+      clearConfirmation();
+      connection.close();
+      for (const button of document.querySelectorAll("button"))
+        button.disabled = true;
+    }
+  };
   for (const name of ["checkpoint", "finish", "cancel"]) {
     document.querySelector(`#${name}`)!.addEventListener("click", () => {
-      void execute(async () => {
-        if (draft.dirty && name !== "cancel")
-          throw new Error("Apply your local draft before saving.");
-        if (
-          name === "cancel" &&
-          !window.confirm(
-            "Cancel without a final result? Unpinned checkpoints may be garbage-collected after exit.",
-          )
-        )
-          return;
-        const result = await connection.request(name, null);
-        status.textContent = `${name}: ${JSON.stringify(result)}`;
-        if (name !== "checkpoint") {
-          stopped = true;
-          connection.close();
-          for (const button of document.querySelectorAll("button"))
-            button.disabled = true;
-        }
-      });
+      if (busy || stopped) return;
+      if (name === "cancel") {
+        askConfirmation(
+          "Cancel without a final result? Unpinned checkpoints may be garbage-collected after exit.",
+          () => runLifecycle(name),
+        );
+        return;
+      }
+      clearConfirmation();
+      void execute(() => runLifecycle(name));
     });
   }
   try {

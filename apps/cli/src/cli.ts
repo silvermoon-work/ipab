@@ -999,11 +999,11 @@ const commandHelp: Record<
     ],
   },
   mcp: {
-    summary: "Run the fixed stdio MCP bridge for opening IPAB Bundles in chat",
+    summary: "Run the stdio MCP proxy to the persistent IPAB Daemon MCP server",
     examples: ["ipab mcp", "ipab --swarm work mcp"],
     notes: [
-      "Speaks MCP JSON-RPC 2.0 exclusively on stdout; all diagnostics and managed App output go to stderr.",
-      "Exposes ipab_open, ipab_list_sessions, and ipab_close_session meta-tools and dynamically bridges opened App tools and ui:// resources.",
+      "Speaks MCP JSON-RPC 2.0 exclusively on stdout; all diagnostics go to stderr.",
+      "Auto-starts or connects to the local IPAB Daemon's Streamable HTTP MCP endpoint (/mcp) and exposes the static 7-domain tool set (swarm_*, fs_*, session_*, profile_*/config_get/daemon_status, app_*, template_*, skill_*) plus the ui://ipab/session-host shell.",
       "Does not accept --json or positional arguments.",
     ],
   },

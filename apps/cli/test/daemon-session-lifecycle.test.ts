@@ -470,6 +470,86 @@ describe(
         harness!.registry.listSessions({ includeCrashed: true }),
       ).toHaveLength(0);
     });
+
+    it("waits for natural exit after downstream finish without terminating the child", async () => {
+      let managedHandle: ControllableManagedApp | undefined;
+      const app = editableApp().addTool({
+        name: "finish",
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+        handler: () => {
+          // Simulate a real Open App exiting cleanly with code 0 shortly after finish returns.
+          setTimeout(() => {
+            managedHandle?.crash();
+          }, 10);
+          return {
+            content: [{ type: "text", text: "finished" }],
+            structuredContent: { bundleCid: FAKE_BUNDLE_CID },
+          };
+        },
+      });
+      const { client, managed } = await boot({
+        app,
+        managedFactory: () => {
+          managedHandle = fakeManagedApp({ outputCid: FAKE_BUNDLE_CID });
+          return managedHandle;
+        },
+      });
+      const opened = await open(client);
+
+      const closed = await client.callTool({
+        name: "session_close",
+        arguments: { sessionId: opened.sessionId, save: true },
+      });
+      expect(closed.isError, textOf(closed)).toBeFalsy();
+      const body = closed.structuredContent as {
+        status?: string;
+        saved?: boolean;
+        outputCid?: string | null;
+      };
+      expect(body.status).toBe("finished");
+      expect(body.saved).toBe(true);
+      expect(body.outputCid).toBe(FAKE_BUNDLE_CID);
+      expect(managed[0]?.closeCount).toBe(0);
+    });
+
+    it("falls back to managedApp.close if the child hangs past graceMs after finish", async () => {
+      const app = editableApp().addTool({
+        name: "finish",
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+        handler: () => ({
+          content: [{ type: "text", text: "finished" }],
+          structuredContent: { bundleCid: FAKE_BUNDLE_CID },
+        }),
+      });
+      const { client, managed } = await boot({
+        app,
+        outputCid: FAKE_BUNDLE_CID,
+      });
+      const opened = await open(client);
+
+      const closed = await client.callTool({
+        name: "session_close",
+        arguments: { sessionId: opened.sessionId, save: true },
+      });
+      expect(closed.isError, textOf(closed)).toBeFalsy();
+      const body = closed.structuredContent as {
+        status?: string;
+        saved?: boolean;
+        outputCid?: string | null;
+      };
+      expect(body.status).toBe("finished");
+      expect(body.saved).toBe(true);
+      expect(body.outputCid).toBe(FAKE_BUNDLE_CID);
+      expect(managed[0]?.closeCount).toBe(1);
+    });
   },
 );
 

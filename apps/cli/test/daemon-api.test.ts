@@ -3571,8 +3571,23 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       target: sample.root,
       appCid: validOpenApp,
     });
-    expect(rOpen.argv).toEqual([]);
+    expect(rOpen.argv).toEqual([sample.root]);
     await customClient.runs.finish(rOpen.runId, { code: 0 });
+
+    // Open with explicit Swarm URI app override also resolves appCid and auto-fills [resolvedTargetCid]
+    await customClient.swarms.fsSet({
+      kind: "fs",
+      swarm: LOCAL_SWARM_URL,
+      path: "/apps/open-override",
+      cid: validOpenApp,
+    });
+    const rOpenUri = await customClient.runs.prepare({
+      origin: "open",
+      target: sample.root,
+      appCid: "ipab://local/apps/open-override",
+    });
+    expect(rOpenUri.argv).toEqual([sample.root]);
+    await customClient.runs.finish(rOpenUri.runId, { code: 0 });
   });
 
   it("covers runPreparedApp failures, IPC aborts, DaemonClient edge cases, and serveDaemon error handling", async () => {

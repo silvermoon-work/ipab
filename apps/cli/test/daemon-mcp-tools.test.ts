@@ -475,9 +475,24 @@ describe("TC-08: fs_search, fs_pin and fs_history", { tags: ["unit"] }, () => {
       arguments: { query: "searchable", swarm: LOCAL },
     });
     expect(search.isError, textOf(search)).toBeFalsy();
-    expect(
-      Array.isArray((search.structuredContent as { items?: unknown }).items),
-    ).toBe(true);
+    const searchItems = (
+      search.structuredContent as {
+        items?: Array<{
+          target?: string;
+          cid?: string | null;
+          schemaCid?: string | null;
+        }>;
+      }
+    ).items;
+    expect(Array.isArray(searchItems)).toBe(true);
+    expect(searchItems!.length).toBeGreaterThanOrEqual(1);
+    const matched = searchItems!.find((item) => item.cid === fixture.root);
+    expect(matched).toBeDefined();
+    expect(matched!.target).toBeTypeOf("string");
+    expect(matched!.target).toContain("searchable");
+    expect(matched!.cid).toBe(fixture.root);
+    expect(matched!.schemaCid).toBeTypeOf("string");
+    expect(matched!.schemaCid!.length).toBeGreaterThan(0);
 
     const pinned = await client.callTool({
       name: "fs_pin",

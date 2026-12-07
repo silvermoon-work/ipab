@@ -1709,11 +1709,15 @@ export class SessionRegistry {
     let handedOff = false;
     try {
       const resolvedTarget = await this.resolveTarget(params.target);
+      const resolvedApp =
+        params.app !== undefined
+          ? await this.resolveTarget(params.app)
+          : undefined;
       prepared = await this.runHost.prepareRun({
         origin: "open",
         target: resolvedTarget,
         ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
-        ...(params.app !== undefined ? { appCid: params.app } : {}),
+        ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
         ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
         history: true,
         retain: true,
@@ -2316,13 +2320,47 @@ export class SessionRegistry {
         await client?.close().catch(() => {});
 
         if (session.managedApp) {
-          await session.managedApp.close({
-            cancel: !effectiveSave && !session.readOnly,
-            reason: effectiveSave
-              ? "Session closed with save."
-              : "Session closed without saving.",
-          });
-          const exit = await session.managedApp.exited;
+          const shouldCancel = !effectiveSave && !session.readOnly;
+          let exit: ManagedDaemonAppExit | undefined;
+          if (effectiveSave) {
+            exit = await new Promise<ManagedDaemonAppExit | undefined>(
+              (resolveWait) => {
+                let settled = false;
+                const timer = setTimeout(() => {
+                  if (!settled) {
+                    settled = true;
+                    resolveWait(undefined);
+                  }
+                }, this.graceMs);
+                timer.unref();
+                session.managedApp!.exited.then(
+                  (result) => {
+                    if (!settled) {
+                      settled = true;
+                      clearTimeout(timer);
+                      resolveWait(result);
+                    }
+                  },
+                  () => {
+                    if (!settled) {
+                      settled = true;
+                      clearTimeout(timer);
+                      resolveWait(undefined);
+                    }
+                  },
+                );
+              },
+            );
+          }
+          if (!exit) {
+            await session.managedApp.close({
+              cancel: shouldCancel,
+              reason: effectiveSave
+                ? "Session closed with save."
+                : "Session closed without saving.",
+            });
+            exit = await session.managedApp.exited;
+          }
           if (effectiveSave || session.mode === "exec") {
             outputCid = exit.outputCid ?? outputCid;
           } else {

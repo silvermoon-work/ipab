@@ -9,6 +9,7 @@ class Element extends EventTarget {
   value = "";
   textContent = "";
   disabled = false;
+  hidden = false;
 }
 function fixture() {
   const nodes = Object.fromEntries(
@@ -22,16 +23,31 @@ function fixture() {
       "checkpoint",
       "finish",
       "cancel",
+      "confirm-bar",
+      "confirm-message",
+      "confirm-accept",
+      "confirm-dismiss",
     ].map((id) => [id, new Element()]),
   );
+  nodes["confirm-bar"]!.hidden = true;
   const window = Object.assign(new EventTarget(), {
-    confirm: vi.fn(() => true),
+    confirm: vi.fn(() => {
+      throw new Error(
+        "window.confirm must not be called inside sandboxed iframe",
+      );
+    }),
     setInterval: vi.fn<typeof globalThis.setInterval>(),
     clearInterval: vi.fn(),
   });
   const document = {
     querySelector: (selector: string) => nodes[selector.slice(1)]!,
-    querySelectorAll: () => [nodes.checkpoint!, nodes.finish!, nodes.cancel!],
+    querySelectorAll: () => [
+      nodes.checkpoint!,
+      nodes.finish!,
+      nodes.cancel!,
+      nodes["confirm-accept"]!,
+      nodes["confirm-dismiss"]!,
+    ],
   };
   let model = { title: "Initial", text: "One" };
   let revision = 0;
@@ -97,15 +113,20 @@ describe("opaque browser bridge editor", { tags: ["mock"] }, () => {
     await ui.poll();
     expect(ui.nodes.title!.value).toBe("Draft");
     expect(ui.nodes.status!.textContent).toContain("preserved");
-    ui.window.confirm.mockReturnValue(false);
     await ui.event("reload");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(false);
+    expect(ui.nodes["confirm-message"]!.textContent).toContain("Discard");
+    await ui.event("confirm-dismiss");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(true);
     await ui.event("note", "submit");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(false);
+    expect(ui.nodes["confirm-message"]!.textContent).toContain("Replace");
     expect(ui.request).not.toHaveBeenCalledWith(
       "update_note",
       expect.anything(),
     );
-    ui.window.confirm.mockReturnValue(true);
-    await ui.event("note", "submit");
+    await ui.event("confirm-accept");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(true);
     expect(ui.request).toHaveBeenCalledWith("update_note", {
       title: "Draft",
       text: "One",
@@ -125,19 +146,31 @@ describe("opaque browser bridge editor", { tags: ["mock"] }, () => {
     await ui.event("checkpoint");
     ui.window.dispatchEvent(new Event("pagehide"));
     expect(ui.window.clearInterval).toHaveBeenCalled();
+    expect(ui.window.confirm).not.toHaveBeenCalled();
   });
-  it("requires cancellation confirmation and preserves the dirty draft when reload is declined", async () => {
+  it("requires in-App cancellation confirmation and preserves the dirty draft when reload is declined", async () => {
     const ui = fixture();
     await import("../src/browser.js");
     await flush();
+    await ui.event("confirm-accept");
+    await ui.event("confirm-dismiss");
     await ui.event("note", "input");
-    ui.window.confirm.mockReturnValue(false);
     await ui.event("cancel");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(false);
+    expect(ui.nodes["confirm-message"]!.textContent).toContain("Cancel");
+    await ui.event("confirm-dismiss");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(true);
     expect(ui.close).not.toHaveBeenCalled();
-    ui.window.confirm.mockReturnValue(true);
     await ui.event("reload");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(false);
+    await ui.event("confirm-accept");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(true);
+    expect(ui.nodes.status!.textContent).toBe("Loaded shared note.");
     await ui.event("cancel");
+    expect(ui.nodes["confirm-bar"]!.hidden).toBe(false);
+    await ui.event("confirm-accept");
     expect(ui.close).toHaveBeenCalledOnce();
+    expect(ui.window.confirm).not.toHaveBeenCalled();
   });
   it.each([
     null,

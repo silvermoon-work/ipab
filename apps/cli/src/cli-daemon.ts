@@ -5,6 +5,7 @@ import {
 } from "node:child_process";
 import { lstat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { CID } from "multiformats/cid";
@@ -146,8 +147,13 @@ export async function openCliClient(
         throw cause;
       }
     }
-    const { createDaemonApiHandler, DaemonService } =
-      await import("./daemon-api.js");
+    const [
+      { createDaemonApiHandler, DaemonService },
+      { DaemonMcpServer, createDaemonMcpHandler },
+    ] = await Promise.all([
+      import("./daemon-api.js"),
+      import("./daemon-mcp.js"),
+    ]);
     let promoteToPersistentDaemon = false;
     const service = await DaemonService.create({
       stateDir,
@@ -156,6 +162,9 @@ export async function openCliClient(
         promoteToPersistentDaemon = true;
         return Promise.resolve();
       },
+    });
+    const mcpServer = new DaemonMcpServer({
+      backend: service.createMcpBackend(),
     });
     let closeServer: (() => Promise<void>) | undefined;
     let endpoint: DaemonClientEndpointInfo | undefined;
@@ -168,7 +177,9 @@ export async function openCliClient(
           endpoint = info;
         },
         apiHandler: createDaemonApiHandler(service),
-        hasActiveWork: () => service.hasActiveRuns(),
+        mcpHandler: createDaemonMcpHandler(mcpServer),
+        hasActiveWork: () =>
+          service.hasActiveWork() || mcpServer.hasActiveViewports(),
       });
       return {
         client: new DaemonClient({
@@ -185,6 +196,7 @@ export async function openCliClient(
           try {
             await closeServer?.();
           } finally {
+            await mcpServer.close().catch(() => {});
             await service.close();
           }
           if (promoteToPersistentDaemon) {
@@ -196,6 +208,7 @@ export async function openCliClient(
       };
     } catch (cause) {
       await closeServer?.().catch(() => {});
+      await mcpServer.close().catch(() => {});
       await service.close().catch(() => {});
       throw cause;
     }
@@ -264,10 +277,18 @@ export function resolveSwarmFromList(
   );
 }
 
+export const DEFAULT_CLI_SESSION_HEARTBEAT_MS = 500;
+
+export interface RunPreparedAppOptions {
+  readonly target?: string;
+  readonly heartbeatIntervalMs?: number;
+}
+
 export async function runPreparedApp(
   client: DaemonClient,
   prepared: PreparedRun,
   diagnostic: (text: string, progress?: boolean) => void,
+  options: RunPreparedAppOptions = {},
 ): Promise<number> {
   const [{ message }, { ExecutionLogs }] = await Promise.all([
     import("./errors.js"),
@@ -275,6 +296,7 @@ export async function runPreparedApp(
   ]);
   let child: ChildProcess | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let heartbeatTimer: NodeJS.Timeout | undefined;
   let logs: ExecutionLogsType | undefined;
   let forwarding: Promise<void>[] = [];
   let logFailure: unknown;
@@ -283,6 +305,29 @@ export async function runPreparedApp(
   let ipcClosed = false;
   const ipcRequests = new Map<number, AbortController>();
   const ipcTasks = new Set<Promise<void>>();
+
+  let registeredSessionId: string | undefined;
+  let registerPromise: Promise<void> | undefined;
+  let heartbeatInFlight = false;
+  let closeRequestHandled = false;
+  let sessionUnregistered = false;
+
+  const stopHeartbeat = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  };
+
+  const stopGracefulFinish = () => {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      timer ??= setTimeout(() => {
+        child?.kill("SIGKILL");
+      }, 2000);
+      timer.unref();
+    }
+  };
 
   const stop = (error: Error, code = 1) => {
     if (code !== 1) cancellation = code;
@@ -295,6 +340,87 @@ export async function runPreparedApp(
       }, 2000);
       timer.unref();
     }
+  };
+
+  const registerCliSession = (descriptor: OpenDescriptor) => {
+    if (registerPromise || sessionUnregistered) return;
+    const heartbeatMs =
+      options.heartbeatIntervalMs ?? DEFAULT_CLI_SESSION_HEARTBEAT_MS;
+    registerPromise = client.sessions
+      .register({
+        mode: prepared.origin === "open" ? "open" : "exec",
+        runId: prepared.runId,
+        mcpUrl: descriptor.interfaces.mcp?.url ?? null,
+        webUrl: descriptor.interfaces.web?.url ?? null,
+        target: options.target ?? prepared.targetCid ?? null,
+        bundleCid: descriptor.bundleCid,
+        appCid: descriptor.appCid,
+        pid: child?.pid ?? null,
+        readOnly: prepared.origin === "exec",
+      })
+      .then((summary) => {
+        registeredSessionId = summary.sessionId;
+        if (sessionUnregistered || ipcClosed) return;
+        heartbeatTimer = setInterval(() => {
+          if (
+            !registeredSessionId ||
+            heartbeatInFlight ||
+            sessionUnregistered ||
+            ipcClosed
+          ) {
+            return;
+          }
+          heartbeatInFlight = true;
+          void client.sessions
+            .heartbeat(registeredSessionId)
+            .then((hb) => {
+              if (hb.closeRequest && !closeRequestHandled) {
+                closeRequestHandled = true;
+                if (hb.closeRequest.save) {
+                  stopGracefulFinish();
+                } else {
+                  stop(
+                    new HostError(
+                      "Session closed without saving.",
+                      130,
+                      "CANCELLED",
+                      "execution",
+                    ),
+                    130,
+                  );
+                }
+              }
+            })
+            .catch(() => {
+              // Best-effort heartbeat; daemon may have restarted or closed.
+            })
+            .finally(() => {
+              heartbeatInFlight = false;
+            });
+        }, heartbeatMs);
+        heartbeatTimer.unref();
+      })
+      .catch(() => {
+        // Best-effort session registration; CLI execution continues normally.
+      });
+  };
+
+  const unregisterCliSession = async (params: {
+    readonly saved?: boolean;
+    readonly outputCid?: string | null;
+    readonly crashed?: boolean;
+    readonly error?: string | null;
+  }) => {
+    if (sessionUnregistered) return;
+    sessionUnregistered = true;
+    stopHeartbeat();
+    if (registerPromise) {
+      await registerPromise.catch(() => {});
+    }
+    if (!registeredSessionId) return;
+    await client.sessions
+      .unregister(registeredSessionId, params)
+      .catch(() => {});
   };
 
   const interrupt = () => {
@@ -384,12 +510,7 @@ export async function runPreparedApp(
         ...prepared.argv,
       ],
       {
-        stdio: [
-          "inherit",
-          logs ? "pipe" : "inherit",
-          logs ? "pipe" : "inherit",
-          "ipc",
-        ],
+        stdio: ["inherit", "pipe", logs ? "pipe" : "inherit", "ipc"],
         serialization: "advanced",
         shell: false,
       },
@@ -397,9 +518,10 @@ export async function runPreparedApp(
     spawned = true;
     child.on("message", onMessage);
 
-    if (logs) {
+    const stdoutForLogs = logs ? new PassThrough() : undefined;
+    if (logs && stdoutForLogs) {
       forwarding = [
-        logs.forward(child.stdout!, process.stdout, "stdout"),
+        logs.forward(stdoutForLogs, process.stdout, "stdout"),
         logs.forward(child.stderr!, process.stderr, "stderr"),
       ].map((task) =>
         task.catch((error: unknown) => {
@@ -408,6 +530,69 @@ export async function runPreparedApp(
         }),
       );
     }
+
+    // Sniff the first stdout line for an OpenDescriptor without delaying or
+    // altering normal stdout forwarding.
+    let firstLineDone = false;
+    let firstLineBytes = 0;
+    const firstLineChunks: Buffer[] = [];
+    const tryParseDescriptorLine = (rawLine: string) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith("{")) return;
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        const descriptor = parseOpenDescriptor(parsed);
+        registerCliSession(descriptor);
+      } catch {
+        // Not an OpenDescriptor; normal CLI stdout.
+      }
+    };
+
+    child.stdout?.on("data", (rawChunk: Buffer | string) => {
+      const chunk =
+        typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+      if (stdoutForLogs) {
+        stdoutForLogs.write(chunk);
+      } else {
+        process.stdout.write(chunk);
+      }
+
+      if (firstLineDone) return;
+      const newlineIndex = chunk.indexOf(0x0a);
+      if (newlineIndex === -1) {
+        firstLineBytes += chunk.length;
+        if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+          firstLineDone = true;
+          firstLineChunks.length = 0;
+          return;
+        }
+        firstLineChunks.push(chunk);
+        return;
+      }
+
+      const linePart = chunk.subarray(0, newlineIndex);
+      firstLineDone = true;
+      if (firstLineBytes + linePart.length <= MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+        firstLineChunks.push(linePart);
+        const rawLine = Buffer.concat(firstLineChunks)
+          .toString("utf8")
+          .replace(/\r$/, "");
+        tryParseDescriptorLine(rawLine);
+      }
+      firstLineChunks.length = 0;
+    });
+
+    child.stdout?.on("end", () => {
+      if (!firstLineDone && firstLineChunks.length > 0) {
+        firstLineDone = true;
+        const rawLine = Buffer.concat(firstLineChunks)
+          .toString("utf8")
+          .replace(/\r$/, "");
+        firstLineChunks.length = 0;
+        tryParseDescriptorLine(rawLine);
+      }
+      stdoutForLogs?.end();
+    });
 
     const result = await new Promise<{
       code: number | null;
@@ -428,6 +613,7 @@ export async function runPreparedApp(
     }
 
     ipcClosed = true;
+    stopHeartbeat();
     child.off("message", onMessage);
     for (const req of ipcRequests.values()) {
       req.abort(new HostError("App finished."));
@@ -446,9 +632,29 @@ export async function runPreparedApp(
       },
       { ndjson: true, onDiagnostic: diagnostic },
     );
+
+    if (finished.record.status === "failed") {
+      await unregisterCliSession({
+        crashed: true,
+        error:
+          finished.record.error?.message ?? "CLI session exited abnormally.",
+      });
+    } else if (finished.record.status === "cancelled") {
+      await unregisterCliSession({
+        saved: false,
+        outputCid: null,
+      });
+    } else {
+      await unregisterCliSession({
+        saved: Boolean(finished.record.outputCid),
+        outputCid: finished.record.outputCid,
+      });
+    }
+
     return finished.exitCode;
   } catch (cause) {
     ipcClosed = true;
+    stopHeartbeat();
     child?.off("message", onMessage);
     for (const req of ipcRequests.values()) {
       req.abort(new HostError("App failed."));
@@ -465,6 +671,11 @@ export async function runPreparedApp(
           { ndjson: true, onDiagnostic: diagnostic },
         )
         .catch(() => null);
+      await unregisterCliSession(
+        cancellation
+          ? { saved: false, outputCid: null }
+          : { crashed: true, error: message(cause) },
+      );
       if (cancelled) return cancelled.exitCode;
     } else {
       await client.runs
@@ -474,10 +685,16 @@ export async function runPreparedApp(
           { ndjson: true, onDiagnostic: diagnostic },
         )
         .catch(() => {});
+      await unregisterCliSession(
+        cancellation
+          ? { saved: false, outputCid: null }
+          : { crashed: true, error: message(cause) },
+      );
     }
     throw cause;
   } finally {
     if (timer) clearTimeout(timer);
+    stopHeartbeat();
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
   }

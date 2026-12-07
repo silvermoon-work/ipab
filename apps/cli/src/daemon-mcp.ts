@@ -1,0 +1,1910 @@
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+  type CallToolResult,
+  type ReadResourceResult,
+  type Resource,
+  type Tool,
+} from "@modelcontextprotocol/sdk/types.js";
+import {
+  MCP_APPS_MIME_TYPE,
+  SESSION_HOST_CSP,
+  SESSION_HOST_URI,
+  renderSessionHostShellHtml,
+} from "./daemon-mcp-shell.js";
+import {
+  SessionRegistryError,
+  type SessionRegistry,
+} from "./daemon-session-registry.js";
+import { HostError } from "./host-error.js";
+
+export const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024;
+
+export interface DaemonMcpBackend {
+  readonly stateDir: string;
+  readonly startedAt: string;
+  readonly sessionRegistry: SessionRegistry;
+
+  // Swarms
+  swarmList(): Promise<Record<string, unknown>>;
+  swarmStatus(params: {
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  swarmMembers(params: {
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  swarmMeta(params: {
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  swarmSync(params: {
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+
+  // File System
+  fsLs(params: {
+    readonly swarm?: string;
+    readonly path?: string;
+  }): Promise<Record<string, unknown>>;
+  fsStat(params: {
+    readonly target?: string;
+    readonly swarm?: string;
+    readonly path?: string;
+  }): Promise<Record<string, unknown>>;
+  fsGet(params: {
+    readonly target: string;
+    readonly filePath?: string;
+    readonly maxBytes?: number;
+  }): Promise<Record<string, unknown>>;
+  fsSet(params: {
+    readonly target: string;
+    readonly cid: string;
+    readonly expectCid?: string;
+  }): Promise<Record<string, unknown>>;
+  fsRm(params: {
+    readonly target: string;
+    readonly expectCid?: string;
+  }): Promise<Record<string, unknown>>;
+  fsSearch(params: {
+    readonly query: string;
+    readonly swarm?: string;
+    readonly limit?: number;
+  }): Promise<Record<string, unknown>>;
+  fsPin(params: {
+    readonly action: "list" | "pin" | "unpin";
+    readonly ref?: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  fsHistory(params: {
+    readonly limit?: number;
+    readonly target?: string;
+    readonly status?: string;
+  }): Promise<Record<string, unknown>>;
+
+  // Profile & Host
+  profileGet(): Promise<Record<string, unknown>>;
+  profileUpdate(params: {
+    readonly displayName?: string;
+    readonly bio?: string;
+  }): Promise<Record<string, unknown>>;
+  configGet(params: {
+    readonly key?: string;
+  }): Promise<Record<string, unknown>>;
+
+  // Apps
+  appList(params: {
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  appResolve(params: {
+    readonly target?: string;
+    readonly schemaCid?: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  appAssociate(params: {
+    readonly action: "set" | "remove";
+    readonly schemaCid: string;
+    readonly appRef?: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+
+  // Templates
+  templateList(params: {
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  templateInspect(params: {
+    readonly template: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  templateSet(params: {
+    readonly action: "set" | "remove";
+    readonly name: string;
+    readonly cid?: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+
+  // Skills
+  skillList(params: {
+    readonly swarm?: string;
+    readonly schemaCid?: string;
+  }): Promise<Record<string, unknown>>;
+  skillGet(params: {
+    readonly skill: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  skillSet(params: {
+    readonly action: "set" | "remove";
+    readonly name: string;
+    readonly cid?: string;
+    readonly schemaCid?: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  skillSync(params: {
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+}
+
+export interface DaemonMcpServerOptions {
+  readonly backend: DaemonMcpBackend;
+  readonly serverInfo?: { readonly name: string; readonly version: string };
+  readonly maxBodyBytes?: number;
+  readonly enableJsonResponse?: boolean;
+}
+
+const SESSION_UI_META: Record<string, unknown> = {
+  ui: { resourceUri: SESSION_HOST_URI },
+  "ui/resourceUri": SESSION_HOST_URI,
+};
+
+export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
+  // ---- 1. Swarms ----
+  {
+    name: "swarm_list",
+    description: "List all registered Swarms on this host (including local).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "swarm_status",
+    description: "Inspect sync and connectivity status for a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: {
+          type: "string",
+          description:
+            "Swarm alias or URL (defaults to current default Swarm).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "swarm_members",
+    description: "List members and roles of a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: {
+          type: "string",
+          description:
+            "Swarm alias or URL (defaults to current default Swarm).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "swarm_meta",
+    description:
+      "Read Swarm metadata (title, description, schemaCid, headCid).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: {
+          type: "string",
+          description:
+            "Swarm alias or URL (defaults to current default Swarm).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "swarm_sync",
+    description: "Trigger a remote state sync / pull latest HEAD for a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: {
+          type: "string",
+          description:
+            "Swarm alias or URL (defaults to current default Swarm).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+
+  // ---- 2. File System ----
+  {
+    name: "fs_ls",
+    description: "List entries under a Swarm namespace directory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string", description: "Swarm alias or URL." },
+        path: {
+          type: "string",
+          description: "Directory path inside the Swarm (default: /).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "fs_stat",
+    description:
+      "Read metadata and current bound CID for a Swarm path or target URI.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Target URI (ipab://<swarm>/<path>) or path.",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+        path: { type: "string", description: "Path inside the Swarm." },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "fs_get",
+    description:
+      "Inspect a Bundle structure or read file summary/content by target URI or CID.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Bundle CID, ipab://<swarm>/<path>, or builtin alias.",
+        },
+        filePath: {
+          type: "string",
+          description: "Optional relative file path inside the Bundle to read.",
+        },
+        maxBytes: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional max bytes to read.",
+        },
+      },
+      required: ["target"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "fs_set",
+    description:
+      "Bind a CID to a Swarm path (supports optimistic locking via expectCid).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Target URI (ipab://<swarm>/<path>).",
+        },
+        cid: { type: "string", description: "Content CID to bind." },
+        expectCid: {
+          type: "string",
+          description: "Optional expected current CID for CAS check.",
+        },
+      },
+      required: ["target", "cid"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fs_rm",
+    description: "Remove a path binding from a Swarm namespace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Target URI (ipab://<swarm>/<path>).",
+        },
+        expectCid: {
+          type: "string",
+          description: "Optional expected current CID for CAS check.",
+        },
+      },
+      required: ["target"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fs_search",
+    description: "Search names, metadata, and content within a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query string." },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Max results to return.",
+        },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "fs_pin",
+    description: "Manage persistent local pins (list, pin, or unpin).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "pin", "unpin"],
+          description: "Pin operation.",
+        },
+        ref: {
+          type: "string",
+          description: "CID or ipab:// reference (required for pin/unpin).",
+        },
+        swarm: { type: "string", description: "Optional Swarm alias or URL." },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fs_history",
+    description: "Query execution run history and output CIDs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Max runs to return.",
+        },
+        target: {
+          type: "string",
+          description: "Optional filter by target/CID.",
+        },
+        status: {
+          type: "string",
+          description: "Optional filter by run status.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+
+  // ---- 3. Sessions ----
+  {
+    name: "session_open",
+    description:
+      "Open a target Bundle or local directory in a managed active App Session (with MCP Native UI binding).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Bundle CID, ipab:// URI, or local directory path.",
+        },
+        swarm: { type: "string", description: "Optional Swarm alias or URL." },
+        app: {
+          type: "string",
+          description: "Optional explicit App CID or reference.",
+        },
+        refresh: {
+          type: "boolean",
+          description: "Refresh Swarm state before resolving.",
+        },
+        openBrowser: {
+          type: "boolean",
+          description: "Also open Web UI in browser (default: false).",
+        },
+      },
+      required: ["target"],
+      additionalProperties: false,
+    },
+    _meta: SESSION_UI_META,
+  },
+  {
+    name: "session_exec",
+    description:
+      "Run a standalone App Bundle directly as an active Session (with MCP Native UI binding).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: {
+          type: "string",
+          description: "App CID, ipab:// URI, builtin alias, or local path.",
+        },
+        swarm: { type: "string", description: "Optional Swarm alias or URL." },
+        argv: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional arguments passed to the App.",
+        },
+        refresh: {
+          type: "boolean",
+          description: "Refresh Swarm state before resolving.",
+        },
+        openBrowser: {
+          type: "boolean",
+          description: "Also open Web UI in browser (default: false).",
+        },
+      },
+      required: ["app"],
+      additionalProperties: false,
+    },
+    _meta: SESSION_UI_META,
+  },
+  {
+    name: "session_list",
+    description:
+      "List all active, detached, and optionally crashed Sessions managed by the Daemon.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        includeCrashed: {
+          type: "boolean",
+          description:
+            "Include crashed sessions awaiting explicit cleanup (default: true).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "session_inspect",
+    description:
+      "Inspect a Session's detailed state, checkpoints, views, and full App tool inputSchemas.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Session ID (e.g. s1)." },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "session_call",
+    description: "Invoke a domain tool on an active or detached App Session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Target Session ID." },
+        tool: { type: "string", description: "App domain tool name." },
+        arguments: {
+          type: "object",
+          description: "Arguments object matching the App tool's inputSchema.",
+        },
+      },
+      required: ["sessionId", "tool"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "session_view",
+    description:
+      "Open or re-attach the MCP Native UI view for an existing Session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Target Session ID." },
+        viewUri: {
+          type: "string",
+          description: "Optional specific ui:// view URI.",
+        },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+    _meta: SESSION_UI_META,
+  },
+  {
+    name: "session_close",
+    description:
+      "Explicitly close a Session (editable open sessions require explicit save: true | false).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Session ID to close." },
+        save: {
+          type: "boolean",
+          description:
+            "Whether to save final changes (required for editable open sessions).",
+        },
+        publishTarget: {
+          type: "string",
+          description: "Optional Swarm target URI to publish saved output CID.",
+        },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "session_ui_fetch",
+    description:
+      "Internal MCP App shell tool: fetch HTML for a Session's ui:// view.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Target Session ID." },
+        viewUri: { type: "string", description: "Optional ui:// view URI." },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  {
+    name: "session_ui_call",
+    description:
+      "Internal MCP App shell tool: invoke a downstream App tool on a Session on behalf of its UI view.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Target Session ID." },
+        tool: { type: "string", description: "Downstream App tool name." },
+        arguments: {
+          type: "object",
+          description: "Arguments object matching the App tool's inputSchema.",
+        },
+      },
+      required: ["sessionId", "tool"],
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+
+  // ---- 4. Profile ----
+  {
+    name: "profile_get",
+    description: "Read the current user identity and profile.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "profile_update",
+    description: "Update user profile fields (displayName and/or bio).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        displayName: { type: "string", description: "Display name." },
+        bio: { type: "string", description: "Short bio / description." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "config_get",
+    description:
+      "Read effective host configuration (redacted, no secrets exposed).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: "Optional specific config key." },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "daemon_status",
+    description:
+      "Inspect Daemon runtime status, PID, stateDir, and active/detached session counts.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+
+  // ---- 5. Apps ----
+  {
+    name: "app_list",
+    description: "List registered Apps and schema associations in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "app_resolve",
+    description:
+      "Resolve the default Open App for a target Bundle or Schema CID.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Target Bundle CID or ipab:// URI.",
+        },
+        schemaCid: { type: "string", description: "Explicit Schema CID." },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "app_associate",
+    description: "Set or remove a Schema-to-App association in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["set", "remove"],
+          description: "Association action.",
+        },
+        schemaCid: { type: "string", description: "Schema CID or alias." },
+        appRef: {
+          type: "string",
+          description: "App CID or reference (required for set).",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      required: ["action", "schemaCid"],
+      additionalProperties: false,
+    },
+  },
+
+  // ---- 6. Templates ----
+  {
+    name: "template_list",
+    description: "List available project templates in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "template_inspect",
+    description: "Inspect a template definition and its output directory tree.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        template: {
+          type: "string",
+          description: "Template name, CID, or ipab:// URI.",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      required: ["template"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "template_set",
+    description: "Register or remove a template binding in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["set", "remove"],
+          description: "Template action.",
+        },
+        name: { type: "string", description: "Template name." },
+        cid: {
+          type: "string",
+          description:
+            "Template Bundle CID or local source (required for set).",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      required: ["action", "name"],
+      additionalProperties: false,
+    },
+  },
+
+  // ---- 7. Skills ----
+  {
+    name: "skill_list",
+    description: "List skills and type-bound skills in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string", description: "Swarm alias or URL." },
+        schemaCid: {
+          type: "string",
+          description: "Optional Schema CID to filter type-bound skills.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "skill_get",
+    description: "Read the definition and content of a skill.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        skill: {
+          type: "string",
+          description: "Skill name, CID, or ipab:// URI.",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      required: ["skill"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "skill_set",
+    description: "Register or remove a skill binding in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["set", "remove"],
+          description: "Skill action.",
+        },
+        name: { type: "string", description: "Skill name." },
+        cid: {
+          type: "string",
+          description: "Skill Bundle CID or source (required for set).",
+        },
+        schemaCid: {
+          type: "string",
+          description: "Optional Schema CID for type-bound skill.",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      required: ["action", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "skill_sync",
+    description: "Sync Swarm skills into local Agent skill directories.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+const STATIC_RESOURCES: readonly Resource[] = [
+  {
+    uri: SESSION_HOST_URI,
+    name: "IPAB Session Host",
+    description:
+      "Unified MCP Apps session host shell for IPAB open and exec sessions.",
+    mimeType: MCP_APPS_MIME_TYPE,
+  },
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function strArg(
+  args: Record<string, unknown>,
+  key: string,
+  required: true,
+): string;
+function strArg(
+  args: Record<string, unknown>,
+  key: string,
+  required?: false,
+): string | undefined;
+function strArg(
+  args: Record<string, unknown>,
+  key: string,
+  required = false,
+): string | undefined {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    if (required) {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        `Missing required string parameter "${key}".`,
+        { field: key },
+        2,
+      );
+    }
+    return undefined;
+  }
+  if (typeof val !== "string" || (required && val.trim().length === 0)) {
+    throw new SessionRegistryError(
+      "VALIDATION_ERROR",
+      `Parameter "${key}" must be a${required ? " non-empty" : ""} string.`,
+      { field: key },
+      2,
+    );
+  }
+  return val;
+}
+
+function boolArg(
+  args: Record<string, unknown>,
+  key: string,
+): boolean | undefined {
+  const val = args[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "boolean") {
+    throw new SessionRegistryError(
+      "VALIDATION_ERROR",
+      `Parameter "${key}" must be a boolean.`,
+      { field: key },
+      2,
+    );
+  }
+  return val;
+}
+
+function numArg(
+  args: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const val = args[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "number" || !Number.isFinite(val)) {
+    throw new SessionRegistryError(
+      "VALIDATION_ERROR",
+      `Parameter "${key}" must be a finite number.`,
+      { field: key },
+      2,
+    );
+  }
+  return val;
+}
+
+function strArrayArg(
+  args: Record<string, unknown>,
+  key: string,
+): string[] | undefined {
+  const val = args[key];
+  if (val === undefined) return undefined;
+  if (!Array.isArray(val) || val.some((v) => typeof v !== "string")) {
+    throw new SessionRegistryError(
+      "VALIDATION_ERROR",
+      `Parameter "${key}" must be an array of strings.`,
+      { field: key },
+      2,
+    );
+  }
+  return val as string[];
+}
+
+function displayVal(value: unknown, fallback = ""): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return fallback;
+}
+
+function okResult(
+  summary: string,
+  structuredContent: Record<string, unknown>,
+): CallToolResult {
+  return {
+    content: [{ type: "text", text: summary }],
+    structuredContent,
+  };
+}
+
+function normalizeErrorCode(cause: unknown): {
+  readonly code: string;
+  readonly message: string;
+  readonly details?: Record<string, unknown>;
+} {
+  if (cause instanceof SessionRegistryError) {
+    return {
+      code: cause.code,
+      message: cause.message,
+      ...(cause.details ? { details: cause.details } : {}),
+    };
+  }
+  if (cause instanceof HostError) {
+    let code = cause.code;
+    if (code === "CAS_CONFLICT" || code === "CONFLICT") {
+      code = "PATH_CONFLICT";
+    } else if (code === "SYNTAX") {
+      code = "VALIDATION_ERROR";
+    }
+    return { code, message: cause.message };
+  }
+  return {
+    code: "INTERNAL_ERROR",
+    message: cause instanceof Error ? cause.message : String(cause),
+  };
+}
+
+function errResult(cause: unknown): CallToolResult {
+  const normalized = normalizeErrorCode(cause);
+  const errorPayload: Record<string, unknown> = {
+    code: normalized.code,
+    message: normalized.message,
+    ...(normalized.details ?? {}),
+  };
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: `[${normalized.code}] ${normalized.message}`,
+      },
+    ],
+    structuredContent: {
+      error: errorPayload,
+    },
+  };
+}
+
+function isInitializeMessage(body: unknown): boolean {
+  const items = Array.isArray(body) ? body : [body];
+  return items.some((item) => isRecord(item) && item.method === "initialize");
+}
+
+async function readMcpJsonBody(
+  request: IncomingMessage,
+  maxBytes: number,
+): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of request) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new HostError(
+        `MCP request body exceeded maximum size of ${maxBytes} bytes.`,
+        2,
+        "PAYLOAD_TOO_LARGE",
+        "daemon",
+      );
+    }
+    chunks.push(buf);
+  }
+  if (total === 0) return undefined;
+  const text = Buffer.concat(chunks).toString("utf8");
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new HostError(
+      "MCP request body must be valid JSON.",
+      2,
+      "PARSE_ERROR",
+      "daemon",
+    );
+  }
+}
+
+interface ActiveViewport {
+  readonly mcpSessionId: string;
+  readonly server: Server;
+  readonly transport: StreamableHTTPServerTransport;
+  readonly createdAt: string;
+}
+
+export class DaemonMcpServer {
+  private readonly backend: DaemonMcpBackend;
+  private readonly serverInfo: {
+    readonly name: string;
+    readonly version: string;
+  };
+  private readonly maxBodyBytes: number;
+  private readonly enableJsonResponse: boolean;
+  private readonly viewports = new Map<string, ActiveViewport>();
+
+  constructor(options: DaemonMcpServerOptions) {
+    this.backend = options.backend;
+    this.serverInfo = options.serverInfo ?? {
+      name: "ipab-daemon",
+      version: "0.1.0",
+    };
+    this.maxBodyBytes = options.maxBodyBytes ?? MAX_MCP_BODY_BYTES;
+    this.enableJsonResponse = options.enableJsonResponse ?? true;
+  }
+
+  hasActiveViewports(): boolean {
+    return this.viewports.size > 0;
+  }
+
+  activeViewportCount(): number {
+    return this.viewports.size;
+  }
+
+  private createProtocolServer(
+    getViewportId: () => string | undefined,
+  ): Server {
+    // Fixed static tool & resource set: intentionally omit listChanged so
+    // notifications/tools/list_changed is never advertised or sent.
+    const server = new Server(this.serverInfo, {
+      capabilities: {
+        tools: {},
+        resources: {},
+      },
+    });
+
+    server.setRequestHandler(ListToolsRequestSchema, () => ({
+      tools: [...DAEMON_STATIC_TOOLS],
+    }));
+
+    server.setRequestHandler(ListResourcesRequestSchema, () => ({
+      resources: [...STATIC_RESOURCES],
+    }));
+
+    server.setRequestHandler(
+      ReadResourceRequestSchema,
+      (request): ReadResourceResult => {
+        if (request.params.uri !== SESSION_HOST_URI) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `Unknown resource URI: ${request.params.uri}`,
+          );
+        }
+        return {
+          contents: [
+            {
+              uri: SESSION_HOST_URI,
+              mimeType: MCP_APPS_MIME_TYPE,
+              text: renderSessionHostShellHtml(),
+              _meta: {
+                ui: {
+                  csp: SESSION_HOST_CSP,
+                  prefersBorder: true,
+                },
+              },
+            },
+          ],
+        };
+      },
+    );
+
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const name = request.params.name;
+      const args = isRecord(request.params.arguments)
+        ? request.params.arguments
+        : {};
+      const viewportId = getViewportId();
+
+      try {
+        return await this.dispatchTool(name, args, viewportId);
+      } catch (cause) {
+        return errResult(cause);
+      }
+    });
+
+    return server;
+  }
+
+  async dispatchTool(
+    name: string,
+    args: Record<string, unknown>,
+    viewportId?: string,
+  ): Promise<CallToolResult> {
+    const backend = this.backend;
+    const registry = backend.sessionRegistry;
+
+    switch (name) {
+      // ---- 1. Swarms ----
+      case "swarm_list": {
+        const data = await backend.swarmList();
+        const swarms = Array.isArray(data.swarms) ? data.swarms : [];
+        return okResult(
+          `Found ${swarms.length} registered Swarm(s). Default: ${displayVal(data.defaultSwarm, "local")}.`,
+          data,
+        );
+      }
+      case "swarm_status": {
+        const swarm = strArg(args, "swarm");
+        const data = await backend.swarmStatus(
+          swarm !== undefined ? { swarm } : {},
+        );
+        return okResult(
+          `Swarm ${displayVal(data.swarm)}: reachable=${displayVal(data.reachable, "false")}, headCid=${displayVal(data.headCid, "none")}.`,
+          data,
+        );
+      }
+      case "swarm_members": {
+        const swarm = strArg(args, "swarm");
+        const data = await backend.swarmMembers(
+          swarm !== undefined ? { swarm } : {},
+        );
+        const members = Array.isArray(data.members) ? data.members : [];
+        return okResult(
+          `Swarm ${displayVal(data.swarm)} has ${members.length} member(s).`,
+          data,
+        );
+      }
+      case "swarm_meta": {
+        const swarm = strArg(args, "swarm");
+        const data = await backend.swarmMeta(
+          swarm !== undefined ? { swarm } : {},
+        );
+        return okResult(
+          `Swarm ${displayVal(data.swarm)}: "${displayVal(data.title)}" (headCid=${displayVal(data.headCid, "none")}).`,
+          data,
+        );
+      }
+      case "swarm_sync": {
+        const swarm = strArg(args, "swarm");
+        const data = await backend.swarmSync(
+          swarm !== undefined ? { swarm } : {},
+        );
+        return okResult(
+          `Swarm ${displayVal(data.swarm)} synced (updated=${displayVal(data.updated, "false")}, headCid=${displayVal(data.headCid, "none")}).`,
+          data,
+        );
+      }
+
+      // ---- 2. File System ----
+      case "fs_ls": {
+        const swarm = strArg(args, "swarm");
+        const path = strArg(args, "path");
+        const data = await backend.fsLs({
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(path !== undefined ? { path } : {}),
+        });
+        const entries = Array.isArray(data.entries) ? data.entries : [];
+        return okResult(
+          `Listed ${entries.length} entry(ies) at ${displayVal(data.path, "/")} in ${displayVal(data.swarm)}.`,
+          data,
+        );
+      }
+      case "fs_stat": {
+        const target = strArg(args, "target");
+        const swarm = strArg(args, "swarm");
+        const path = strArg(args, "path");
+        const data = await backend.fsStat({
+          ...(target !== undefined ? { target } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(path !== undefined ? { path } : {}),
+        });
+        return okResult(
+          `Stat ${displayVal(data.target)}: exists=${displayVal(data.exists, "false")}, cid=${displayVal(data.cid, "none")}.`,
+          data,
+        );
+      }
+      case "fs_get": {
+        const target = strArg(args, "target", true);
+        const filePath = strArg(args, "filePath");
+        const maxBytes = numArg(args, "maxBytes");
+        const data = await backend.fsGet({
+          target,
+          ...(filePath !== undefined ? { filePath } : {}),
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+        });
+        return okResult(
+          filePath
+            ? `Read ${filePath} from ${displayVal(data.cid, target)}.`
+            : `Inspected Bundle ${displayVal(data.cid, target)}.`,
+          data,
+        );
+      }
+      case "fs_set": {
+        const target = strArg(args, "target", true);
+        const cid = strArg(args, "cid", true);
+        const expectCid = strArg(args, "expectCid");
+        const data = await backend.fsSet({
+          target,
+          cid,
+          ...(expectCid !== undefined ? { expectCid } : {}),
+        });
+        return okResult(
+          `Bound ${displayVal(data.target, target)} to ${displayVal(data.cid, cid)}.`,
+          data,
+        );
+      }
+      case "fs_rm": {
+        const target = strArg(args, "target", true);
+        const expectCid = strArg(args, "expectCid");
+        const data = await backend.fsRm({
+          target,
+          ...(expectCid !== undefined ? { expectCid } : {}),
+        });
+        return okResult(
+          `Removed ${displayVal(data.target, target)} (removedCid=${displayVal(data.removedCid, "none")}).`,
+          data,
+        );
+      }
+      case "fs_search": {
+        const query = strArg(args, "query", true);
+        const swarm = strArg(args, "swarm");
+        const limit = numArg(args, "limit");
+        const data = await backend.fsSearch({
+          query,
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        const items = Array.isArray(data.items) ? data.items : [];
+        return okResult(
+          `Found ${items.length} search match(es) for "${query}".`,
+          data,
+        );
+      }
+      case "fs_pin": {
+        const action = strArg(args, "action", true);
+        if (action !== "list" && action !== "pin" && action !== "unpin") {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "action" must be "list", "pin", or "unpin".',
+            { field: "action" },
+            2,
+          );
+        }
+        const ref = strArg(args, "ref");
+        const swarm = strArg(args, "swarm");
+        const data = await backend.fsPin({
+          action,
+          ...(ref !== undefined ? { ref } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(`Pin action "${action}" completed.`, data);
+      }
+      case "fs_history": {
+        const limit = numArg(args, "limit");
+        const target = strArg(args, "target");
+        const status = strArg(args, "status");
+        const data = await backend.fsHistory({
+          ...(limit !== undefined ? { limit } : {}),
+          ...(target !== undefined ? { target } : {}),
+          ...(status !== undefined ? { status } : {}),
+        });
+        const runs = Array.isArray(data.runs) ? data.runs : [];
+        return okResult(`Returned ${runs.length} run history record(s).`, data);
+      }
+
+      // ---- 3. Sessions ----
+      case "session_open": {
+        const target = strArg(args, "target", true);
+        const swarm = strArg(args, "swarm");
+        const app = strArg(args, "app");
+        const refresh = boolArg(args, "refresh");
+        const openBrowser = boolArg(args, "openBrowser");
+        const opened = await registry.openSession(
+          {
+            target,
+            ...(swarm !== undefined ? { swarm } : {}),
+            ...(app !== undefined ? { app } : {}),
+            ...(refresh !== undefined ? { refresh } : {}),
+            ...(openBrowser !== undefined ? { openBrowser } : {}),
+          },
+          viewportId,
+        );
+        const s = opened.session;
+        const toolNames =
+          opened.tools.map((t) => t.name).join(", ") || "(none)";
+        const payload: Record<string, unknown> = {
+          sessionId: s.sessionId,
+          mode: "open",
+          status: s.status,
+          target: s.target,
+          bundleCid: s.bundleCid,
+          appCid: s.appCid,
+          readOnly: s.readOnly,
+          webUrl: s.webUrl,
+          viewUri: s.viewUri,
+          tools: opened.tools,
+        };
+        return okResult(
+          `Opened session ${s.sessionId} for ${target} (${s.readOnly ? "read-only" : "editable"}). Tools: ${toolNames}.${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
+          payload,
+        );
+      }
+      case "session_exec": {
+        const app = strArg(args, "app", true);
+        const swarm = strArg(args, "swarm");
+        const argv = strArrayArg(args, "argv");
+        const refresh = boolArg(args, "refresh");
+        const openBrowser = boolArg(args, "openBrowser");
+        const launched = await registry.execSession(
+          {
+            app,
+            ...(swarm !== undefined ? { swarm } : {}),
+            ...(argv !== undefined ? { argv } : {}),
+            ...(refresh !== undefined ? { refresh } : {}),
+            ...(openBrowser !== undefined ? { openBrowser } : {}),
+          },
+          viewportId,
+        );
+        const s = launched.session;
+        const toolNames =
+          launched.tools.map((t) => t.name).join(", ") || "(none)";
+        const payload: Record<string, unknown> = {
+          sessionId: s.sessionId,
+          mode: "exec",
+          status: s.status,
+          appCid: s.appCid,
+          readOnly: s.readOnly,
+          webUrl: s.webUrl,
+          viewUri: s.viewUri,
+          tools: launched.tools,
+        };
+        return okResult(
+          `Started exec session ${s.sessionId} (${s.appCid ?? app}). Tools: ${toolNames}.${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
+          payload,
+        );
+      }
+      case "session_list": {
+        const includeCrashed = boolArg(args, "includeCrashed");
+        const sessions = registry.listSessions(
+          includeCrashed !== undefined ? { includeCrashed } : {},
+        );
+        return okResult(
+          sessions.length === 0
+            ? "No active, detached, or crashed sessions."
+            : `Found ${sessions.length} session(s): ${sessions.map((s) => `${s.sessionId}(${s.mode},${s.status},${s.origin})`).join(", ")}.`,
+          { sessions },
+        );
+      }
+      case "session_inspect": {
+        const sessionId = strArg(args, "sessionId", true);
+        const detail = await registry.inspectSession(sessionId);
+        return okResult(
+          `Session ${detail.session.sessionId} (${detail.session.mode}, ${detail.session.status}, origin=${detail.session.origin}): ${detail.tools.length} tool(s), ${detail.views.length} view(s).`,
+          {
+            session: detail.session,
+            tools: detail.tools,
+            views: detail.views,
+          },
+        );
+      }
+      case "session_call": {
+        const sessionId = strArg(args, "sessionId", true);
+        const tool = strArg(args, "tool", true);
+        const toolArgs = isRecord(args.arguments) ? args.arguments : {};
+        const called = await registry.callTool(sessionId, tool, toolArgs, {
+          ...(viewportId !== undefined ? { viewportId } : {}),
+          caller: "model",
+        });
+        const downstream = called.result;
+        const textParts = downstream.content
+          .filter((c): c is { type: "text"; text: string } => c.type === "text")
+          .map((c) => c.text);
+        const summary =
+          textParts.join("\n") ||
+          `Called ${tool} on session ${sessionId}${downstream.isError ? " (error)" : ""}.`;
+        return {
+          content: [{ type: "text", text: summary }],
+          structuredContent: {
+            sessionId,
+            tool,
+            result: downstream.structuredContent ?? downstream.content,
+            ...(downstream.isError ? { isError: true } : {}),
+          },
+          ...(downstream.isError ? { isError: true } : {}),
+        };
+      }
+      case "session_view": {
+        const sessionId = strArg(args, "sessionId", true);
+        const viewUri = strArg(args, "viewUri");
+        const viewed = await registry.viewSession(
+          sessionId,
+          viewUri,
+          viewportId,
+        );
+        return okResult(viewed.summary, {
+          sessionId: viewed.sessionId,
+          mode: viewed.mode,
+          status: viewed.status,
+          webUrl: viewed.webUrl,
+          viewUri: viewed.viewUri,
+          summary: viewed.summary,
+        });
+      }
+      case "session_close": {
+        const sessionId = strArg(args, "sessionId", true);
+        const save = boolArg(args, "save");
+        const publishTarget = strArg(args, "publishTarget");
+        const closed = await registry.closeSession({
+          sessionId,
+          ...(save !== undefined ? { save } : {}),
+          ...(publishTarget !== undefined ? { publishTarget } : {}),
+        });
+        return okResult(
+          `Closed session ${closed.sessionId} (saved=${String(closed.saved)}, outputCid=${closed.outputCid ?? "none"}).`,
+          {
+            sessionId: closed.sessionId,
+            status: closed.status,
+            saved: closed.saved,
+            outputCid: closed.outputCid,
+            ...(closed.published !== undefined
+              ? { published: closed.published }
+              : {}),
+          },
+        );
+      }
+      case "session_ui_fetch": {
+        const sessionId = strArg(args, "sessionId", true);
+        const viewUri = strArg(args, "viewUri");
+        const fetched = await registry.fetchViewHtml(sessionId, viewUri);
+        return {
+          content: [{ type: "text", text: fetched.html }],
+          structuredContent: {
+            sessionId: fetched.sessionId,
+            viewUri: fetched.viewUri,
+            mimeType: fetched.mimeType,
+            html: fetched.html,
+          },
+        };
+      }
+      case "session_ui_call": {
+        const sessionId = strArg(args, "sessionId", true);
+        const tool = strArg(args, "tool", true);
+        const toolArgs = isRecord(args.arguments) ? args.arguments : {};
+        const called = await registry.callTool(sessionId, tool, toolArgs, {
+          ...(viewportId !== undefined ? { viewportId } : {}),
+          caller: "app",
+        });
+        const downstream = called.result;
+        return {
+          content: downstream.content,
+          ...(downstream.structuredContent !== undefined
+            ? { structuredContent: downstream.structuredContent }
+            : {}),
+          ...(downstream.isError ? { isError: true } : {}),
+        };
+      }
+
+      // ---- 4. Profile ----
+      case "profile_get": {
+        const data = await backend.profileGet();
+        return okResult(
+          `Identity ${displayVal(data.identityId)} (${displayVal(data.displayName, "unnamed")}).`,
+          data,
+        );
+      }
+      case "profile_update": {
+        const displayName = strArg(args, "displayName");
+        const bio = strArg(args, "bio");
+        const data = await backend.profileUpdate({
+          ...(displayName !== undefined ? { displayName } : {}),
+          ...(bio !== undefined ? { bio } : {}),
+        });
+        return okResult(
+          `Updated profile for ${displayVal(data.identityId)}.`,
+          data,
+        );
+      }
+      case "config_get": {
+        const key = strArg(args, "key");
+        const data = await backend.configGet(key !== undefined ? { key } : {});
+        const items = Array.isArray(data.items) ? data.items : [];
+        return okResult(
+          `Returned ${items.length} configuration item(s).`,
+          data,
+        );
+      }
+      case "daemon_status": {
+        const counts = registry.counts();
+        const payload: Record<string, unknown> = {
+          pid: process.pid,
+          stateDir: backend.stateDir,
+          startedAt: backend.startedAt,
+          activeSessions: counts.activeSessions,
+          detachedSessions: counts.detachedSessions,
+          crashedSessions: counts.crashedSessions,
+          activeViewports: this.viewports.size,
+        };
+        return okResult(
+          `Daemon pid=${process.pid}, activeSessions=${counts.activeSessions}, detachedSessions=${counts.detachedSessions}, activeViewports=${this.viewports.size}.`,
+          payload,
+        );
+      }
+
+      // ---- 5. Apps ----
+      case "app_list": {
+        const swarm = strArg(args, "swarm");
+        const data = await backend.appList(
+          swarm !== undefined ? { swarm } : {},
+        );
+        const apps = Array.isArray(data.apps) ? data.apps : [];
+        return okResult(`Found ${apps.length} registered App(s).`, data);
+      }
+      case "app_resolve": {
+        const target = strArg(args, "target");
+        const schemaCid = strArg(args, "schemaCid");
+        const swarm = strArg(args, "swarm");
+        const data = await backend.appResolve({
+          ...(target !== undefined ? { target } : {}),
+          ...(schemaCid !== undefined ? { schemaCid } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(
+          `Resolved App ${displayVal(data.appCid, "none")} for schema ${displayVal(data.schemaCid)}.`,
+          data,
+        );
+      }
+      case "app_associate": {
+        const action = strArg(args, "action", true);
+        if (action !== "set" && action !== "remove") {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "action" must be "set" or "remove".',
+            { field: "action" },
+            2,
+          );
+        }
+        const schemaCid = strArg(args, "schemaCid", true);
+        const appRef = strArg(args, "appRef");
+        const swarm = strArg(args, "swarm");
+        const data = await backend.appAssociate({
+          action,
+          schemaCid,
+          ...(appRef !== undefined ? { appRef } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(
+          `App association "${action}" completed for schema ${schemaCid}.`,
+          data,
+        );
+      }
+
+      // ---- 6. Templates ----
+      case "template_list": {
+        const swarm = strArg(args, "swarm");
+        const data = await backend.templateList(
+          swarm !== undefined ? { swarm } : {},
+        );
+        const templates = Array.isArray(data.templates) ? data.templates : [];
+        return okResult(`Found ${templates.length} template(s).`, data);
+      }
+      case "template_inspect": {
+        const template = strArg(args, "template", true);
+        const swarm = strArg(args, "swarm");
+        const data = await backend.templateInspect({
+          template,
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(
+          `Inspected template "${displayVal(data.name, template)}" (${displayVal(data.cid)}).`,
+          data,
+        );
+      }
+      case "template_set": {
+        const action = strArg(args, "action", true);
+        if (action !== "set" && action !== "remove") {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "action" must be "set" or "remove".',
+            { field: "action" },
+            2,
+          );
+        }
+        const tplName = strArg(args, "name", true);
+        const cid = strArg(args, "cid");
+        const swarm = strArg(args, "swarm");
+        const data = await backend.templateSet({
+          action,
+          name: tplName,
+          ...(cid !== undefined ? { cid } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(`Template "${tplName}" ${action} completed.`, data);
+      }
+
+      // ---- 7. Skills ----
+      case "skill_list": {
+        const swarm = strArg(args, "swarm");
+        const schemaCid = strArg(args, "schemaCid");
+        const data = await backend.skillList({
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(schemaCid !== undefined ? { schemaCid } : {}),
+        });
+        const skills = Array.isArray(data.skills) ? data.skills : [];
+        return okResult(`Found ${skills.length} skill(s).`, data);
+      }
+      case "skill_get": {
+        const skill = strArg(args, "skill", true);
+        const swarm = strArg(args, "swarm");
+        const data = await backend.skillGet({
+          skill,
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(
+          `Loaded skill "${displayVal(data.name, skill)}" (${displayVal(data.cid)}).`,
+          data,
+        );
+      }
+      case "skill_set": {
+        const action = strArg(args, "action", true);
+        if (action !== "set" && action !== "remove") {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "action" must be "set" or "remove".',
+            { field: "action" },
+            2,
+          );
+        }
+        const skillName = strArg(args, "name", true);
+        const cid = strArg(args, "cid");
+        const schemaCid = strArg(args, "schemaCid");
+        const swarm = strArg(args, "swarm");
+        const data = await backend.skillSet({
+          action,
+          name: skillName,
+          ...(cid !== undefined ? { cid } : {}),
+          ...(schemaCid !== undefined ? { schemaCid } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(`Skill "${skillName}" ${action} completed.`, data);
+      }
+      case "skill_sync": {
+        const swarm = strArg(args, "swarm");
+        const data = await backend.skillSync(
+          swarm !== undefined ? { swarm } : {},
+        );
+        const synced = Array.isArray(data.synced) ? data.synced : [];
+        return okResult(`Synced ${synced.length} skill(s).`, data);
+      }
+
+      default:
+        throw new SessionRegistryError(
+          "TOOL_NOT_FOUND",
+          `Unknown IPAB MCP tool: "${name}".`,
+          { tool: name },
+        );
+    }
+  }
+
+  async handleHttpRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<boolean> {
+    const method = (request.method ?? "GET").toUpperCase();
+    if (method !== "POST" && method !== "GET" && method !== "DELETE") {
+      response
+        .writeHead(405, {
+          allow: "GET, POST, DELETE",
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        })
+        .end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: "Method Not Allowed: /mcp supports GET, POST, DELETE.",
+            },
+            id: null,
+          }),
+        );
+      return true;
+    }
+
+    const rawSessionHeader = request.headers["mcp-session-id"];
+    const mcpSessionId =
+      typeof rawSessionHeader === "string" && rawSessionHeader.trim().length > 0
+        ? rawSessionHeader.trim()
+        : undefined;
+
+    if (mcpSessionId) {
+      const viewport = this.viewports.get(mcpSessionId);
+      if (!viewport) {
+        response
+          .writeHead(404, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+          })
+          .end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: {
+                code: -32001,
+                message: `Unknown or expired MCP session: ${mcpSessionId}`,
+              },
+              id: null,
+            }),
+          );
+        return true;
+      }
+
+      if (method === "POST") {
+        let parsedBody: unknown;
+        try {
+          parsedBody = await readMcpJsonBody(request, this.maxBodyBytes);
+        } catch (cause) {
+          const status =
+            cause instanceof HostError && cause.code === "PAYLOAD_TOO_LARGE"
+              ? 413
+              : 400;
+          response
+            .writeHead(status, {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+            })
+            .end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                error: {
+                  code: -32700,
+                  message:
+                    cause instanceof Error ? cause.message : String(cause),
+                },
+                id: null,
+              }),
+            );
+          return true;
+        }
+        await viewport.transport.handleRequest(request, response, parsedBody);
+        return true;
+      }
+
+      await viewport.transport.handleRequest(request, response);
+      return true;
+    }
+
+    // No Mcp-Session-Id header: only POST initialize is allowed
+    if (method !== "POST") {
+      response
+        .writeHead(400, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        })
+        .end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: "Bad Request: missing Mcp-Session-Id header.",
+            },
+            id: null,
+          }),
+        );
+      return true;
+    }
+
+    let parsedBody: unknown;
+    try {
+      parsedBody = await readMcpJsonBody(request, this.maxBodyBytes);
+    } catch (cause) {
+      const status =
+        cause instanceof HostError && cause.code === "PAYLOAD_TOO_LARGE"
+          ? 413
+          : 400;
+      response
+        .writeHead(status, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        })
+        .end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32700,
+              message: cause instanceof Error ? cause.message : String(cause),
+            },
+            id: null,
+          }),
+        );
+      return true;
+    }
+
+    if (!isInitializeMessage(parsedBody)) {
+      response
+        .writeHead(400, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        })
+        .end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message:
+                "Bad Request: expected an initialize request or valid Mcp-Session-Id header.",
+            },
+            id: null,
+          }),
+        );
+      return true;
+    }
+
+    let assignedSessionId: string | undefined;
+    let cleanedUp = false;
+    const cleanupViewport = (sid: string | undefined) => {
+      if (cleanedUp || !sid) return;
+      cleanedUp = true;
+      this.viewports.delete(sid);
+      void this.backend.sessionRegistry.onViewportDisconnected(sid);
+    };
+
+    const server = this.createProtocolServer(() => assignedSessionId);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      enableJsonResponse: this.enableJsonResponse,
+      onsessioninitialized: (sid) => {
+        assignedSessionId = sid;
+        this.viewports.set(sid, {
+          mcpSessionId: sid,
+          server,
+          transport,
+          createdAt: new Date().toISOString(),
+        });
+      },
+      onsessionclosed: (sid) => {
+        cleanupViewport(sid);
+      },
+    });
+
+    transport.onclose = () => {
+      cleanupViewport(assignedSessionId);
+    };
+
+    await server.connect(transport);
+    await transport.handleRequest(request, response, parsedBody);
+    return true;
+  }
+
+  async close(): Promise<void> {
+    const active = [...this.viewports.values()];
+    this.viewports.clear();
+    await Promise.allSettled(
+      active.map(async (vp) => {
+        await vp.transport.close().catch(() => {});
+        await vp.server.close().catch(() => {});
+      }),
+    );
+  }
+}
+
+export function createDaemonMcpHandler(
+  mcpServer: DaemonMcpServer,
+): (request: IncomingMessage, response: ServerResponse) => Promise<boolean> {
+  return (request, response) => mcpServer.handleHttpRequest(request, response);
+}

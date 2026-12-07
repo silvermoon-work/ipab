@@ -26,6 +26,18 @@ import type {
 } from "./swarm-fs-core.js";
 import type { Association } from "./state.js";
 import type { setSwarmSkill, setSwarmTemplate } from "./swarm.js";
+import type {
+  AppToolSpec,
+  AppViewSpec,
+  HeartbeatCliSessionParams,
+  RegisterCliSessionParams,
+  SessionCloseRequestSignal,
+  SessionCloseResult,
+  SessionDetail,
+  SessionStatus,
+  SessionSummary,
+  UnregisterCliSessionParams,
+} from "./daemon-session-registry.js";
 
 type FsBinding = {
   kind?: "fs";
@@ -998,7 +1010,91 @@ export class DaemonClient {
     ) => this.request("POST", "/v1/host/skills/sync", params, options),
   };
 
-  // ---- 5. /v1/daemon/* ----
+  // ---- 5. /v1/sessions/* ----
+
+  readonly sessions = {
+    list: (
+      params: { includeCrashed?: boolean } = {},
+      options?: DaemonRequestOptions,
+    ) => {
+      const qs = new URLSearchParams();
+      if (params.includeCrashed === false) {
+        qs.set("includeCrashed", "false");
+      }
+      const suffix = qs.size ? `?${qs.toString()}` : "";
+      return this.request<{ sessions: SessionSummary[] }>(
+        "GET",
+        `/v1/sessions${suffix}`,
+        undefined,
+        options,
+      );
+    },
+
+    inspect: (sessionId: string, options?: DaemonRequestOptions) =>
+      this.request<{
+        session: SessionDetail;
+        tools: AppToolSpec[];
+        views: AppViewSpec[];
+      }>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}`,
+        undefined,
+        options,
+      ),
+
+    register: (
+      params: RegisterCliSessionParams,
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<SessionSummary>(
+        "POST",
+        "/v1/sessions/register",
+        params,
+        options,
+      ),
+
+    heartbeat: (
+      sessionId: string,
+      params: HeartbeatCliSessionParams = {},
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        ok: true;
+        status: SessionStatus;
+        closeRequest: SessionCloseRequestSignal | null;
+      }>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/heartbeat`,
+        params,
+        options,
+      ),
+
+    unregister: (
+      sessionId: string,
+      params: UnregisterCliSessionParams = {},
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<SessionSummary>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/unregister`,
+        params,
+        options,
+      ),
+
+    close: (
+      sessionId: string,
+      params: { save?: boolean; publishTarget?: string } = {},
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<SessionCloseResult>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/close`,
+        params,
+        options,
+      ),
+  };
+
+  // ---- 6. /v1/daemon/* ----
 
   readonly daemon = {
     shutdown: async (options?: DaemonRequestOptions): Promise<{ ok: true }> => {

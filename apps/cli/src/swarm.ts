@@ -336,6 +336,7 @@ export interface SwarmContext {
     onListen?: (info: { port: number; url: string }) => void,
     options?: {
       apiHandler?: DaemonApiHandler;
+      mcpHandler?: DaemonApiHandler;
       onShutdown?: () => void;
       hasActiveWork?: () => boolean;
     },
@@ -2255,9 +2256,11 @@ export async function swarmDaemon(
       const [
         { builtinContent },
         { DaemonService, KeyedMutex, createDaemonApiHandler },
+        { DaemonMcpServer, createDaemonMcpHandler },
       ] = await Promise.all([
         import("./builtins.js"),
         import("./daemon-api.js"),
+        import("./daemon-mcp.js"),
       ]);
       const ownsDaemonState = !context.state;
       const builtins = ownsDaemonState ? await builtinContent() : undefined;
@@ -2434,6 +2437,9 @@ export async function swarmDaemon(
           observability: telemetry.snapshot(collectSecrets()),
         };
       };
+      const daemonMcpServer = new DaemonMcpServer({
+        backend: daemonService.createMcpBackend(),
+      });
       const closeReadiness = await context.daemonReady?.(
         buildStatusSnapshot,
         ({ url }) => {
@@ -2441,6 +2447,7 @@ export async function swarmDaemon(
         },
         {
           apiHandler: createDaemonApiHandler(daemonService),
+          mcpHandler: createDaemonMcpHandler(daemonMcpServer),
           onShutdown: () => {
             shutdownController.abort(
               new HostError(
@@ -2451,7 +2458,9 @@ export async function swarmDaemon(
               ),
             );
           },
-          hasActiveWork: () => daemonService.hasActiveRuns(),
+          hasActiveWork: () =>
+            daemonService.hasActiveWork() ||
+            daemonMcpServer.hasActiveViewports(),
         },
       );
       emitDiagnostic(
@@ -3165,6 +3174,7 @@ export async function swarmDaemon(
             }
           } finally {
             try {
+              await daemonMcpServer.close().catch(() => {});
               await daemonService.close();
             } finally {
               try {

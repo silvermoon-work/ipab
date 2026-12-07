@@ -70,6 +70,7 @@ export interface ServeDaemonOptions {
   onEndpoint?: (info: DaemonClientEndpointInfo) => void;
   publishEndpoint?: boolean;
   apiHandler?: DaemonApiHandler;
+  mcpHandler?: DaemonApiHandler;
   onShutdown?: () => void;
   hasActiveWork?: () => boolean;
   env?: NodeJS.ProcessEnv;
@@ -525,6 +526,81 @@ export async function serveDaemon(
                   message: text,
                   exitCode: 1,
                   phase: "daemon",
+                }),
+              );
+          } else if (!response.writableEnded) {
+            response.end();
+          }
+        });
+      return;
+    }
+
+    if (pathname === "/mcp") {
+      if (
+        !allowedLoopbackHost(request.headers.host, boundPort) ||
+        !allowedLoopbackOrigin(request.headers.origin, boundPort) ||
+        !bearerMatches(request.headers.authorization, token)
+      ) {
+        response
+          .writeHead(403, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          })
+          .end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: {
+                code: -32000,
+                message: "Forbidden: invalid authorization, Host, or Origin.",
+              },
+              id: null,
+            }),
+          );
+        return;
+      }
+
+      if (!options.mcpHandler) {
+        response
+          .writeHead(404, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          })
+          .end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: {
+                code: -32000,
+                message: "Daemon MCP handler is not mounted.",
+              },
+              id: null,
+            }),
+          );
+        return;
+      }
+
+      void Promise.resolve()
+        .then(() => options.mcpHandler!(request, response))
+        .catch((cause: unknown) => {
+          const text = (cause instanceof Error ? cause.message : String(cause))
+            .split(token)
+            .join("[redacted]");
+          if (!response.headersSent) {
+            response
+              .writeHead(500, {
+                "content-type": "application/json; charset=utf-8",
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+              })
+              .end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  error: {
+                    code: -32603,
+                    message: text,
+                  },
+                  id: null,
                 }),
               );
           } else if (!response.writableEnded) {

@@ -1,1179 +1,923 @@
+import { request as httpRequest } from "node:http";
 import type { Readable, Writable } from "node:stream";
-import type { OpenDescriptor } from "@ipab/bundle/open";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
-  CallToolRequestSchema,
-  ErrorCode,
-  ListResourcesRequestSchema,
-  ListToolsRequestSchema,
-  McpError,
-  ReadResourceRequestSchema,
-  type CallToolResult,
-  type ClientCapabilities,
-  type ReadResourceResult,
-  type Resource,
-  type Tool,
-} from "@modelcontextprotocol/sdk/types.js";
-import {
-  DEFAULT_MANAGED_APP_GRACE_MS,
-  resolveLocalPathIfPresent,
-  startManagedPreparedApp,
-  type ManagedAppCloseOptions,
-  type ManagedPreparedApp,
-  type StartManagedPreparedAppOptions,
-} from "./cli-daemon.js";
-import type { DaemonClient, PreparedRun } from "./daemon-client.js";
-import { parseNameReference } from "./name-reference.js";
+  daemonClientEndpoint,
+  ensureDaemon,
+  type DaemonClientEndpointInfo,
+} from "./daemon.js";
+import { HostError } from "./host-error.js";
 
-export const MAX_MANAGED_SESSIONS = 8;
-export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
-export const DEFAULT_DOWNSTREAM_TIMEOUT_MS = 30_000;
-export const DEFAULT_CLOSE_GRACE_MS = DEFAULT_MANAGED_APP_GRACE_MS;
-export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui" as const;
-export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app" as const;
-export const IPAB_MCP_APP_CONFIG_ID = "ipab-mcp-app-config" as const;
+export const DAEMON_RESTARTED_RETRYABLE_CODE =
+  "DAEMON_RESTARTED_RETRYABLE" as const;
 
-export type ManagedSessionStatus = "starting" | "active" | "closing" | "closed";
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
+export const DEFAULT_RECONNECT_TIMEOUT_MS = 15_000;
 
-export interface ManagedSessionSummary {
-  readonly sessionId: string;
-  readonly target: string;
-  readonly bundleCid: string | null;
-  readonly appCid: string | null;
-  readonly webUrl: string | null;
-  readonly status: ManagedSessionStatus;
-  readonly openedAt: string;
-  readonly viewTool: string | null;
-  readonly resourceUri: string | null;
-  readonly readOnly: boolean;
-}
+const IDEMPOTENT_RPC_METHODS = new Set<string>([
+  "initialize",
+  "ping",
+  "tools/list",
+  "resources/list",
+  "resources/read",
+  "resources/templates/list",
+  "prompts/list",
+  "prompts/get",
+]);
 
-export interface DownstreamMcpClient {
-  listTools(options?: { readonly signal?: AbortSignal }): Promise<{
-    readonly tools: Tool[];
-  }>;
-  listResources(options?: { readonly signal?: AbortSignal }): Promise<{
-    readonly resources: Resource[];
-  }>;
-  callTool(
-    params: {
-      readonly name: string;
-      readonly arguments?: Record<string, unknown>;
-    },
-    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
-  ): Promise<CallToolResult>;
-  readResource(
-    params: { readonly uri: string },
-    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
-  ): Promise<ReadResourceResult>;
-  close(): Promise<void>;
-}
+const IDEMPOTENT_READONLY_TOOLS = new Set<string>([
+  "swarm_list",
+  "swarm_status",
+  "swarm_members",
+  "swarm_meta",
+  "fs_ls",
+  "fs_stat",
+  "fs_get",
+  "fs_search",
+  "fs_history",
+  "session_list",
+  "session_inspect",
+  "session_view",
+  "session_ui_fetch",
+  "profile_get",
+  "config_get",
+  "daemon_status",
+  "app_list",
+  "app_resolve",
+  "template_list",
+  "template_inspect",
+  "skill_list",
+  "skill_get",
+]);
 
-export interface McpBridgeDaemonClient {
-  readonly runs: Pick<DaemonClient["runs"], "prepare" | "ipc" | "finish">;
-}
+const NON_IDEMPOTENT_WRITE_TOOLS = new Set<string>([
+  "fs_set",
+  "fs_rm",
+  "swarm_sync",
+  "profile_update",
+  "app_associate",
+  "template_set",
+  "skill_set",
+  "skill_sync",
+  "session_open",
+  "session_exec",
+  "session_call",
+  "session_ui_call",
+  "session_close",
+]);
 
-export interface McpBridgeOptions {
-  readonly client: McpBridgeDaemonClient;
-  readonly defaultSwarm?: string | undefined;
-  readonly resolveSwarm: (reference: string) => string;
-  readonly resolveTarget?: (input: string) => Promise<string>;
-  readonly historyEnabled?: boolean;
-  readonly retainOutput?: boolean;
-  readonly maxSessions?: number;
-  readonly startupTimeoutMs?: number;
-  readonly downstreamTimeoutMs?: number;
-  readonly graceMs?: number;
-  readonly stderr?: Writable;
-  readonly onDiagnostic?: (text: string, progress?: boolean) => void;
-  readonly startManagedApp?: (
-    client: McpBridgeDaemonClient,
-    prepared: PreparedRun,
-    options: StartManagedPreparedAppOptions,
-  ) => ManagedPreparedApp;
-  readonly createDownstreamClient?: (
-    url: string,
-    capabilities: ClientCapabilities,
-    options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
-  ) => Promise<DownstreamMcpClient>;
-  readonly onShutdown?: () => Promise<void> | void;
-  readonly serverInfo?: { readonly name: string; readonly version: string };
-}
-
-export interface McpBridgeHandle {
-  readonly server: Server;
-  connect(transport: Transport): Promise<void>;
-  shutdown(): Promise<void>;
-  listSessions(): ManagedSessionSummary[];
-  isClosing(): boolean;
-}
-
-export interface RunMcpStdioBridgeOptions extends McpBridgeOptions {
+export interface RunMcpStdioProxyOptions {
+  readonly stateDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly endpoint?: DaemonClientEndpointInfo;
+  readonly resolveEndpoint?: (
+    forceRefresh: boolean,
+  ) => Promise<DaemonClientEndpointInfo>;
   readonly stdin?: Readable;
   readonly stdout?: Writable;
+  readonly stderr?: Writable;
+  readonly onDiagnostic?: (text: string, progress?: boolean) => void;
   readonly registerSignals?: boolean;
+  readonly fetch?: typeof fetch;
+  readonly shutdownTimeoutMs?: number;
+  readonly onShutdown?: () => Promise<void> | void;
 }
 
-const PREFIXED_TOOL_PATTERN = /^(s[1-9]\d*)__(.+)$/;
-const UPSTREAM_UI_URI_PATTERN = /^(s[1-9]\d*)--(.+)$/;
+export type RunMcpStdioBridgeOptions = RunMcpStdioProxyOptions;
 
-const META_TOOLS: readonly Tool[] = [
-  {
-    name: "ipab_open",
-    description:
-      "Open an IPAB Bundle (CID, ipab:// Name URI, or local path) in a managed Open App and register its MCP tools and UI resources under a session prefix.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        target: {
-          type: "string",
-          description: "Bundle CID, ipab:// Name URI, or local path.",
-        },
-        swarm: {
-          type: "string",
-          description: "Optional Swarm alias or URL.",
-        },
-        refresh: {
-          type: "boolean",
-          description: "Refresh Swarm state before resolving target.",
-        },
-        openBrowser: {
-          type: "boolean",
-          description:
-            "Open the standalone Web UI in the default browser (default: false).",
-        },
-      },
-      required: ["target"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ipab_list_sessions",
-    description: "List all active or starting managed IPAB Open App sessions.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ipab_close_session",
-    description:
-      "Close or cancel a managed IPAB Open App session, release its concurrency slot, and remove its bridged tools and resources.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        sessionId: {
-          type: "string",
-          description: "Session ID returned by ipab_open (e.g. s1).",
-        },
-        mode: {
-          type: "string",
-          enum: ["close", "cancel"],
-          description: "Close semantics (default: close).",
-        },
-        action: {
-          type: "string",
-          enum: ["close", "cancel"],
-          description: "Alias for mode (default: close).",
-        },
-      },
-      required: ["sessionId"],
-      additionalProperties: false,
-    },
-  },
-];
+interface JsonRpcObject {
+  readonly jsonrpc?: unknown;
+  readonly id?: string | number | null;
+  readonly method?: unknown;
+  readonly params?: unknown;
+}
+
+interface UpstreamHttpResponse {
+  readonly status: number;
+  readonly contentType: string;
+  readonly sessionId: string | undefined;
+  readonly body: string;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function formatError(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
 }
 
-export function prefixToolName(sessionId: string, toolName: string): string {
-  return `${sessionId}__${toolName}`;
+function hasRpcId(message: JsonRpcObject): boolean {
+  return Object.prototype.hasOwnProperty.call(message, "id");
 }
 
-export function parsePrefixedToolName(
-  name: string,
-): { readonly sessionId: string; readonly toolName: string } | undefined {
-  const match = PREFIXED_TOOL_PATTERN.exec(name);
-  if (!match) return undefined;
-  return { sessionId: match[1]!, toolName: match[2]! };
-}
+export function isIdempotentMcpMessage(message: unknown): boolean {
+  if (!isRecord(message)) return false;
+  const method = message.method;
+  if (typeof method !== "string") return false;
 
-export function rewriteUiUriToUpstream(sessionId: string, uri: string): string {
-  if (!uri.startsWith("ui://")) return uri;
-  return `ui://${sessionId}--${uri.slice("ui://".length)}`;
-}
-
-export function parseUpstreamUiUri(
-  uri: string,
-): { readonly sessionId: string; readonly downstreamUri: string } | undefined {
-  if (!uri.startsWith("ui://")) return undefined;
-  const match = UPSTREAM_UI_URI_PATTERN.exec(uri.slice("ui://".length));
-  if (!match) return undefined;
-  return {
-    sessionId: match[1]!,
-    downstreamUri: `ui://${match[2]!}`,
-  };
-}
-
-export function extractToolViewUri(tool: Tool): string | undefined {
-  const meta = tool._meta;
-  if (!isRecord(meta)) return undefined;
-  if (isRecord(meta.ui) && typeof meta.ui.resourceUri === "string") {
-    return meta.ui.resourceUri;
-  }
-  if (typeof meta["ui/resourceUri"] === "string") {
-    return meta["ui/resourceUri"];
-  }
-  return undefined;
-}
-
-export function rewriteToolForUpstream(sessionId: string, tool: Tool): Tool {
-  const upstreamName = prefixToolName(sessionId, tool.name);
-  if (!isRecord(tool._meta)) {
-    return { ...tool, name: upstreamName };
+  if (IDEMPOTENT_RPC_METHODS.has(method)) {
+    return true;
   }
 
-  const nextMeta: Record<string, unknown> = { ...tool._meta };
-  let rewrittenResourceUri: string | undefined;
-
-  if (isRecord(tool._meta.ui)) {
-    const nextUi: Record<string, unknown> = { ...tool._meta.ui };
-    if (
-      typeof nextUi.resourceUri === "string" &&
-      nextUi.resourceUri.startsWith("ui://")
-    ) {
-      rewrittenResourceUri = rewriteUiUriToUpstream(
-        sessionId,
-        nextUi.resourceUri,
-      );
-      nextUi.resourceUri = rewrittenResourceUri;
+  if (method === "tools/call") {
+    const params = message.params;
+    if (!isRecord(params) || typeof params.name !== "string") {
+      return false;
     }
-    nextMeta.ui = nextUi;
-  }
-
-  if (
-    typeof nextMeta["ui/resourceUri"] === "string" &&
-    nextMeta["ui/resourceUri"].startsWith("ui://")
-  ) {
-    rewrittenResourceUri = rewriteUiUriToUpstream(
-      sessionId,
-      nextMeta["ui/resourceUri"],
-    );
-    nextMeta["ui/resourceUri"] = rewrittenResourceUri;
-  } else if (rewrittenResourceUri !== undefined) {
-    nextMeta["ui/resourceUri"] = rewrittenResourceUri;
-  }
-
-  return {
-    ...tool,
-    name: upstreamName,
-    _meta: nextMeta,
-  };
-}
-
-export function rewriteResourceForUpstream(
-  sessionId: string,
-  resource: Resource,
-): Resource {
-  if (!resource.uri.startsWith("ui://")) {
-    return { ...resource };
-  }
-  return {
-    ...resource,
-    uri: rewriteUiUriToUpstream(sessionId, resource.uri),
-  };
-}
-
-export function serializeSafeInlineJson(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
-}
-
-export function injectMcpAppConfigHtml(
-  html: string,
-  toolMap: Readonly<Record<string, string>>,
-): string {
-  const scriptTag = `<script id="${IPAB_MCP_APP_CONFIG_ID}" type="application/json">${serializeSafeInlineJson({ toolMap })}</script>`;
-  const headClose = /<\/head>/i.exec(html);
-  if (headClose) {
-    return `${html.slice(0, headClose.index)}${scriptTag}${html.slice(headClose.index)}`;
-  }
-  const bodyOpen = /<body\b[^>]*>/i.exec(html);
-  if (bodyOpen) {
-    const insertAt = bodyOpen.index + bodyOpen[0].length;
-    return `${html.slice(0, insertAt)}${scriptTag}${html.slice(insertAt)}`;
-  }
-  const htmlClose = /<\/html>/i.exec(html);
-  if (htmlClose) {
-    return `${html.slice(0, htmlClose.index)}${scriptTag}${html.slice(htmlClose.index)}`;
-  }
-  return `${scriptTag}${html}`;
-}
-
-export function rewriteReadResourceResult(
-  sessionId: string,
-  upstreamUri: string,
-  result: ReadResourceResult,
-  toolMap: Readonly<Record<string, string>>,
-): ReadResourceResult {
-  const contents = result.contents.map((item) => {
-    const nextUri = item.uri.startsWith("ui://")
-      ? rewriteUiUriToUpstream(sessionId, item.uri)
-      : upstreamUri;
-    if (
-      "text" in item &&
-      typeof item.text === "string" &&
-      typeof item.mimeType === "string" &&
-      item.mimeType.toLowerCase().startsWith("text/html")
-    ) {
-      return {
-        ...item,
-        uri: nextUri,
-        text: injectMcpAppConfigHtml(item.text, toolMap),
-      };
+    const toolName = params.name;
+    if (NON_IDEMPOTENT_WRITE_TOOLS.has(toolName)) {
+      return false;
     }
-    return {
-      ...item,
-      uri: nextUri,
+    if (toolName === "fs_pin") {
+      const args = params.arguments;
+      return isRecord(args) && args.action === "list";
+    }
+    return IDEMPOTENT_READONLY_TOOLS.has(toolName);
+  }
+
+  return false;
+}
+
+function extractToolName(message: JsonRpcObject): string | undefined {
+  if (message.method !== "tools/call" || !isRecord(message.params)) {
+    return undefined;
+  }
+  return typeof message.params.name === "string"
+    ? message.params.name
+    : undefined;
+}
+
+function isReconnectableStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 404;
+}
+
+function isReconnectableNetworkError(cause: unknown): boolean {
+  if (cause instanceof HostError && cause.code === "CANCELLED") {
+    return false;
+  }
+  if (typeof cause === "object" && cause !== null) {
+    const record = cause as {
+      name?: unknown;
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
     };
-  });
-  return {
-    ...result,
-    contents,
-  };
-}
-
-async function withTimeout<T>(
-  operation: (signal: AbortSignal) => Promise<T>,
-  timeoutMs: number,
-  label: string,
-): Promise<T> {
-  const controller = new AbortController();
-  let timer: NodeJS.Timeout | undefined;
-  let timeoutError: Error | undefined;
-  try {
-    return await Promise.race([
-      operation(controller.signal).catch((error: unknown) => {
-        throw timeoutError ?? error;
-      }),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          timeoutError = new Error(`${label} timed out after ${timeoutMs}ms.`);
-          reject(timeoutError);
-          controller.abort(timeoutError);
-        }, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
+    if (record.name === "AbortError") return false;
+    const code = typeof record.code === "string" ? record.code : undefined;
+    if (
+      code === "ECONNREFUSED" ||
+      code === "ECONNRESET" ||
+      code === "EPIPE" ||
+      code === "ECONNABORTED" ||
+      code === "ETIMEDOUT" ||
+      code === "EHOSTUNREACH" ||
+      code === "UND_ERR_SOCKET" ||
+      code === "UND_ERR_CONNECT_TIMEOUT"
+    ) {
+      return true;
+    }
+    if (record.cause && isReconnectableNetworkError(record.cause)) {
+      return true;
+    }
+    const msg =
+      typeof record.message === "string" ? record.message.toLowerCase() : "";
+    if (
+      msg.includes("econnrefused") ||
+      msg.includes("econnreset") ||
+      msg.includes("socket hang up") ||
+      msg.includes("fetch failed") ||
+      msg.includes("connection reset") ||
+      msg.includes("connection refused") ||
+      msg.includes("premature close")
+    ) {
+      return true;
+    }
   }
+  return false;
 }
 
-async function defaultCreateDownstreamClient(
-  url: string,
-  capabilities: ClientCapabilities,
-  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
-): Promise<DownstreamMcpClient> {
-  const client = new Client(
-    { name: "ipab-mcp-bridge", version: "0.1.0" },
-    { capabilities },
-  );
-  const transport = new StreamableHTTPClientTransport(new URL(url));
-  await client.connect(transport, {
-    ...(options.signal ? { signal: options.signal } : {}),
-    ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
-  });
-
-  return {
-    async listTools(callOptions) {
-      const response = await client.listTools(undefined, {
-        ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
-      });
-      return { tools: response.tools };
-    },
-    async listResources(callOptions) {
-      try {
-        const response = await client.listResources(undefined, {
-          ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
-        });
-        return { resources: response.resources };
-      } catch (error) {
-        if (
-          error instanceof McpError &&
-          error.code === Number(ErrorCode.MethodNotFound)
-        ) {
-          return { resources: [] };
-        }
-        throw error;
+export function parseSsePayloads(body: string): unknown[] {
+  const results: unknown[] = [];
+  const normalized = body.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const blocks = normalized.split("\n\n");
+  for (const block of blocks) {
+    const dataLines: string[] = [];
+    for (const line of block.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("data:")) {
+        const rest = line.slice(5);
+        dataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
       }
-    },
-    async callTool(params, callOptions) {
-      const response = await client.callTool(
-        {
-          name: params.name,
-          ...(params.arguments !== undefined
-            ? { arguments: params.arguments }
-            : {}),
-        },
-        undefined,
-        {
-          ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
-          ...(callOptions?.timeoutMs !== undefined
-            ? { timeout: callOptions.timeoutMs }
-            : {}),
-        },
-      );
-      return response as CallToolResult;
-    },
-    async readResource(params, callOptions) {
-      return await client.readResource(
-        { uri: params.uri },
-        {
-          ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
-          ...(callOptions?.timeoutMs !== undefined
-            ? { timeout: callOptions.timeoutMs }
-            : {}),
-        },
-      );
-    },
-    async close() {
-      await client.close();
-    },
-  };
+    }
+    if (dataLines.length === 0) continue;
+    const payload = dataLines.join("\n").trim();
+    if (!payload) continue;
+    try {
+      const parsed: unknown = JSON.parse(payload);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) results.push(item);
+      } else {
+        results.push(parsed);
+      }
+    } catch {
+      // Ignore non-JSON SSE control payloads
+    }
+  }
+  return results;
 }
 
-interface ManagedSession {
-  readonly sessionId: string;
-  readonly target: string;
-  readonly openedAt: string;
-  status: ManagedSessionStatus;
-  descriptor?: OpenDescriptor | undefined;
-  prepared?: PreparedRun | undefined;
-  managedApp?: ManagedPreparedApp | undefined;
-  downstreamClient?: DownstreamMcpClient | undefined;
-  toolMap: Record<string, string>;
-  upstreamTools: Tool[];
-  upstreamResources: Resource[];
-  nonUiResourceUris: Set<string>;
-  viewTool: string | null;
-  resourceUri: string | null;
-  readOnly: boolean;
-  closeOptions?: ManagedAppCloseOptions | undefined;
-  finalizePromise?: Promise<void>;
+function parseJsonPayloads(body: string): unknown[] {
+  const trimmed = body.trim();
+  if (!trimmed) return [];
+  const parsed: unknown = JSON.parse(trimmed);
+  return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-function errorToolResult(text: string): CallToolResult {
+function buildDaemonRestartedError(message: JsonRpcObject): unknown {
+  const id = message.id ?? null;
+  const toolName = extractToolName(message);
+  if (message.method === "tools/call" && toolName) {
+    const text = `[${DAEMON_RESTARTED_RETRYABLE_CODE}] IPAB daemon restarted while executing "${toolName}". The MCP session was re-established, but this non-idempotent write was NOT retried automatically. Inspect current state and retry explicitly if needed.`;
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        isError: true,
+        content: [{ type: "text", text }],
+        structuredContent: {
+          code: DAEMON_RESTARTED_RETRYABLE_CODE,
+          message: text,
+          tool: toolName,
+          reconnected: true,
+          retried: false,
+        },
+      },
+    };
+  }
+  const text = `[${DAEMON_RESTARTED_RETRYABLE_CODE}] IPAB daemon restarted during a non-idempotent request. The MCP session was re-established, but the request was NOT retried automatically.`;
   return {
-    isError: true,
-    content: [{ type: "text", text }],
-  };
-}
-
-function inferReadOnly(tools: readonly Tool[]): boolean {
-  const hasWriteLifecycle = tools.some(
-    (tool) => tool.name === "checkpoint" || tool.name === "finish",
-  );
-  if (hasWriteLifecycle) return false;
-  const hasWritableHint = tools.some(
-    (tool) => tool.annotations?.readOnlyHint === false,
-  );
-  if (hasWritableHint) return false;
-  return tools.length > 0;
-}
-
-export function createMcpBridge(options: McpBridgeOptions): McpBridgeHandle {
-  const maxSessions = options.maxSessions ?? MAX_MANAGED_SESSIONS;
-  const startupTimeoutMs =
-    options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
-  const downstreamTimeoutMs =
-    options.downstreamTimeoutMs ?? DEFAULT_DOWNSTREAM_TIMEOUT_MS;
-  const graceMs = options.graceMs ?? DEFAULT_CLOSE_GRACE_MS;
-  const stderrOut = options.stderr ?? process.stderr;
-  const resolveTarget = options.resolveTarget ?? resolveLocalPathIfPresent;
-  const startManagedApp =
-    options.startManagedApp ??
-    ((
-      client: McpBridgeDaemonClient,
-      prepared: PreparedRun,
-      startOptions: StartManagedPreparedAppOptions,
-    ) =>
-      startManagedPreparedApp(client as DaemonClient, prepared, startOptions));
-  const createDownstreamClient =
-    options.createDownstreamClient ?? defaultCreateDownstreamClient;
-  const diagnostic =
-    options.onDiagnostic ??
-    ((text: string) => {
-      stderrOut.write(`[ipab-mcp] ${text}\n`);
-    });
-
-  const server = new Server(
-    options.serverInfo ?? { name: "ipab-mcp", version: "0.1.0" },
-    {
-      capabilities: {
-        tools: { listChanged: true },
-        resources: { listChanged: true },
+    jsonrpc: "2.0",
+    id,
+    error: {
+      code: -32002,
+      message: text,
+      data: {
+        code: DAEMON_RESTARTED_RETRYABLE_CODE,
+        reconnected: true,
+        retried: false,
       },
     },
-  );
-
-  const sessions = new Map<string, ManagedSession>();
-  const closedSessions = new Set<string>();
-  const pendingFinalizations = new Set<Promise<void>>();
-  let nextSessionNumber = 1;
-  let closing = false;
-  let connected = false;
-  let shutdownPromise: Promise<void> | undefined;
-
-  const notifyListChanged = async () => {
-    if (!connected || closing) return;
-    await Promise.allSettled([
-      server.sendToolListChanged(),
-      server.sendResourceListChanged(),
-    ]);
   };
+}
 
-  const toSummary = (session: ManagedSession): ManagedSessionSummary => ({
-    sessionId: session.sessionId,
-    target: session.target,
-    bundleCid: session.descriptor?.bundleCid ?? null,
-    appCid: session.descriptor?.appCid ?? null,
-    webUrl: session.descriptor?.interfaces.web?.url ?? null,
-    status: session.status,
-    openedAt: session.openedAt,
-    viewTool: session.viewTool,
-    resourceUri: session.resourceUri,
-    readOnly: session.readOnly,
-  });
-
-  const finishPreparedRun = (
-    runId: string,
-    closeOptions?: ManagedAppCloseOptions,
-  ): Promise<void> => {
-    const promise = options.client.runs
-      .finish(
-        runId,
-        {
-          code: null,
-          signal: null,
-          cancellation: closeOptions?.cancel ? 130 : 1,
-          ...(closeOptions?.reason ? { fatalError: closeOptions.reason } : {}),
-        },
-        { ndjson: true, onDiagnostic: diagnostic },
-      )
-      .then(() => undefined)
-      .catch(() => undefined);
-    pendingFinalizations.add(promise);
-    void promise.finally(() => {
-      pendingFinalizations.delete(promise);
-    });
-    return promise;
-  };
-
-  const finalizeSession = (
-    session: ManagedSession,
-    closeOptions?: ManagedAppCloseOptions,
-  ): Promise<void> => {
-    if (session.finalizePromise) {
-      return session.finalizePromise;
-    }
-
-    const wasActive = session.status === "active";
-    session.status = "closing";
-    session.closeOptions = closeOptions;
-    closedSessions.add(session.sessionId);
-
-    const finalizePromise = (async () => {
-      try {
-        const clientToClose = session.downstreamClient;
-        session.downstreamClient = undefined;
-        if (clientToClose) {
-          await clientToClose.close().catch(() => {});
-        }
-
-        if (session.managedApp) {
-          await session.managedApp.close(closeOptions).catch(() => {});
-        } else if (session.prepared) {
-          await finishPreparedRun(session.prepared.runId, closeOptions);
-        }
-      } finally {
-        session.status = "closed";
-        sessions.delete(session.sessionId);
-      }
-
-      if (wasActive && !closing) {
-        await notifyListChanged();
-      }
-    })();
-
-    session.finalizePromise = finalizePromise;
-    pendingFinalizations.add(finalizePromise);
-    void finalizePromise.finally(() => {
-      pendingFinalizations.delete(finalizePromise);
-    });
-
-    return finalizePromise;
-  };
-
-  const buildDownstreamCapabilities = (): ClientCapabilities => {
-    const upstream = server.getClientCapabilities();
-    if (!upstream) return {};
-    const record = upstream as Record<string, unknown>;
-    if (isRecord(record.extensions)) {
-      const uiExtension = record.extensions[MCP_APPS_EXTENSION_ID];
-      if (isRecord(uiExtension)) {
-        return {
-          extensions: {
-            [MCP_APPS_EXTENSION_ID]: uiExtension,
-          },
-        };
-      }
-    }
-    return {};
-  };
-
-  const handleOpen = async (
-    args: Record<string, unknown>,
-  ): Promise<CallToolResult> => {
-    if (closing) {
-      return errorToolResult(
-        "IPAB MCP bridge is shutting down; cannot open new sessions.",
-      );
-    }
-
-    const target = typeof args.target === "string" ? args.target.trim() : "";
-    if (!target) {
-      return errorToolResult('Parameter "target" must be a non-empty string.');
-    }
-
-    const swarmParam =
-      typeof args.swarm === "string" && args.swarm.trim()
-        ? args.swarm.trim()
-        : undefined;
-    const refresh =
-      typeof args.refresh === "boolean" ? args.refresh : undefined;
-    const openBrowser = Boolean(args.openBrowser);
-
-    // Atomic slot reservation before any await (counts starting + active + closing).
-    if (sessions.size >= maxSessions) {
-      return errorToolResult(
-        `Maximum concurrent managed sessions (${maxSessions}) reached. Call ipab_list_sessions and ipab_close_session to close an existing session before opening another.`,
-      );
-    }
-
-    const sessionId = `s${nextSessionNumber++}`;
-    const session: ManagedSession = {
-      sessionId,
-      target,
-      openedAt: new Date().toISOString(),
-      status: "starting",
-      toolMap: {},
-      upstreamTools: [],
-      upstreamResources: [],
-      nonUiResourceUris: new Set(),
-      viewTool: null,
-      resourceUri: null,
-      readOnly: false,
-    };
-    sessions.set(sessionId, session);
-
-    const isSessionAborted = () => closing || Boolean(session.finalizePromise);
-
-    try {
-      const named = parseNameReference(target);
-      const effectiveSwarm = swarmParam
-        ? options.resolveSwarm(swarmParam)
-        : named?.swarm
-          ? options.resolveSwarm(named.swarm)
-          : options.defaultSwarm;
-
-      if (!effectiveSwarm) {
-        throw new Error(
-          "Open requires a selected Swarm. Pass swarm, use ipab://URL_OR_ALIAS/PATH, or configure a default Swarm.",
-        );
-      }
-
-      const resolvedTarget = await resolveTarget(target);
-      if (isSessionAborted()) {
-        throw new Error("Session cancelled during startup.");
-      }
-
-      const prepared = await options.client.runs.prepare(
-        {
-          origin: "open",
-          target: resolvedTarget,
-          swarm: effectiveSwarm,
-          history: Boolean(options.historyEnabled),
-          retain: Boolean(options.retainOutput),
-          ...(refresh !== undefined ? { refresh } : {}),
-        },
-        { ndjson: true, onDiagnostic: diagnostic },
-      );
-
-      if (isSessionAborted()) {
-        await finishPreparedRun(prepared.runId, {
-          cancel: session.closeOptions?.cancel ?? true,
-          reason:
-            session.closeOptions?.reason ?? "Session cancelled during startup.",
-        });
-        throw new Error("Session cancelled during startup.");
-      }
-      session.prepared = prepared;
-
-      const managedApp = startManagedApp(options.client, prepared, {
-        sessionId,
-        openBrowser,
-        stderr: stderrOut,
-        onDiagnostic: diagnostic,
-        graceMs,
-      });
-      session.managedApp = managedApp;
-      void managedApp.exited.then(() => {
-        void finalizeSession(session);
-      });
-
-      const startupResult = await withTimeout(
-        async (signal) => {
-          const descriptor = await managedApp.ready;
-          signal.throwIfAborted();
-          session.descriptor = descriptor;
-
-          const mcpUrl = descriptor.interfaces.mcp?.url;
-          if (!mcpUrl) {
-            throw new Error(
-              `Open App ${descriptor.appCid} did not expose an MCP Streamable HTTP interface.`,
-            );
-          }
-
-          const downstreamClient = await createDownstreamClient(
-            mcpUrl,
-            buildDownstreamCapabilities(),
-            { signal, timeoutMs: startupTimeoutMs },
-          );
-          if (signal.aborted || isSessionAborted()) {
-            await downstreamClient.close().catch(() => {});
-            throw new Error("Session startup aborted.");
-          }
-          session.downstreamClient = downstreamClient;
-
-          const [
-            { tools: downstreamTools },
-            { resources: downstreamResources },
-          ] = await Promise.all([
-            downstreamClient.listTools({ signal }),
-            downstreamClient.listResources({ signal }),
-          ]);
-          signal.throwIfAborted();
-
-          return { descriptor, downstreamTools, downstreamResources };
-        },
-        startupTimeoutMs,
-        `Open App startup handshake (${sessionId})`,
-      );
-
-      if (isSessionAborted()) {
-        throw new Error("Session closed before startup completed.");
-      }
-
-      const toolMap: Record<string, string> = {};
-      const upstreamTools: Tool[] = [];
-      let viewTool: string | null = null;
-      let resourceUri: string | null = null;
-
-      for (const tool of startupResult.downstreamTools) {
-        const upstreamName = prefixToolName(sessionId, tool.name);
-        toolMap[tool.name] = upstreamName;
-        const rewritten = rewriteToolForUpstream(sessionId, tool);
-        upstreamTools.push(rewritten);
-        if (viewTool === null) {
-          const extracted = extractToolViewUri(rewritten);
-          if (extracted?.startsWith("ui://")) {
-            viewTool = rewritten.name;
-            resourceUri = extracted;
-          }
-        }
-      }
-
-      const upstreamResources: Resource[] = [];
-      const nonUiResourceUris = new Set<string>();
-      for (const resource of startupResult.downstreamResources) {
-        const rewritten = rewriteResourceForUpstream(sessionId, resource);
-        upstreamResources.push(rewritten);
-        if (!resource.uri.startsWith("ui://")) {
-          nonUiResourceUris.add(resource.uri);
-        }
-      }
-
-      session.toolMap = toolMap;
-      session.upstreamTools = upstreamTools;
-      session.upstreamResources = upstreamResources;
-      session.nonUiResourceUris = nonUiResourceUris;
-      session.viewTool = viewTool;
-      session.resourceUri = resourceUri;
-      session.readOnly = inferReadOnly(startupResult.downstreamTools);
-      session.status = "active";
-
-      await notifyListChanged();
-
-      const webUrl = startupResult.descriptor.interfaces.web?.url ?? null;
-      const payload = {
-        sessionId,
-        target,
-        appCid: startupResult.descriptor.appCid,
-        bundleCid: startupResult.descriptor.bundleCid,
-        webUrl,
-        viewTool,
-        resourceUri,
-        readOnly: session.readOnly,
-        nextStep: viewTool
-          ? `Call tool ${viewTool} to render the interactive MCP App view in chat.`
-          : webUrl
-            ? `Open ${webUrl} in a browser or call a ${sessionId}__* tool.`
-            : `Call a ${sessionId}__* tool.`,
-      };
-
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-        structuredContent: payload,
-      };
-    } catch (error) {
-      await finalizeSession(session, {
-        cancel: true,
-        reason: formatError(error),
-      });
-      return errorToolResult(
-        `Failed to open "${target}" (${sessionId}): ${formatError(error)}`,
-      );
-    }
-  };
-
-  const listVisibleSessions = (): ManagedSessionSummary[] =>
-    [...sessions.values()]
-      .filter(
-        (session) =>
-          session.status === "starting" || session.status === "active",
-      )
-      .map(toSummary);
-
-  const handleListSessions = (): CallToolResult => {
-    const list = listVisibleSessions();
-    const payload = { sessions: list };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-      structuredContent: payload,
-    };
-  };
-
-  const handleCloseSession = async (
-    args: Record<string, unknown>,
-  ): Promise<CallToolResult> => {
-    const sessionId =
-      typeof args.sessionId === "string" ? args.sessionId.trim() : "";
-    if (!sessionId) {
-      return errorToolResult(
-        'Parameter "sessionId" must be a non-empty string.',
-      );
-    }
-
-    const session = sessions.get(sessionId);
-    if (!session) {
-      return errorToolResult(
-        closedSessions.has(sessionId)
-          ? `Session "${sessionId}" is already closed.`
-          : `Session "${sessionId}" does not exist.`,
-      );
-    }
-
-    const rawMode =
-      typeof args.mode === "string"
-        ? args.mode
-        : typeof args.action === "string"
-          ? args.action
-          : "close";
-    const cancel = rawMode === "cancel";
-
-    await finalizeSession(session, {
-      cancel,
-      reason: cancel
-        ? `Session ${sessionId} cancelled via ipab_close_session.`
-        : `Session ${sessionId} closed via ipab_close_session.`,
-    });
-
-    const payload = {
-      sessionId,
-      closed: true,
-      mode: cancel ? "cancel" : "close",
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-      structuredContent: payload,
-    };
-  };
-
-  server.setRequestHandler(ListToolsRequestSchema, () => {
-    const tools: Tool[] = [...META_TOOLS];
-    for (const session of sessions.values()) {
-      if (session.status === "active") {
-        tools.push(...session.upstreamTools);
-      }
-    }
-    return { tools };
-  });
-
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const name = request.params.name;
-    const args = isRecord(request.params.arguments)
-      ? request.params.arguments
-      : {};
-
-    if (name === "ipab_open") {
-      return await handleOpen(args);
-    }
-    if (name === "ipab_list_sessions") {
-      return handleListSessions();
-    }
-    if (name === "ipab_close_session") {
-      return await handleCloseSession(args);
-    }
-
-    const parsed = parsePrefixedToolName(name);
-    if (!parsed) {
-      return errorToolResult(`Unknown tool "${name}".`);
-    }
-
-    const session = sessions.get(parsed.sessionId);
-    if (!session || session.status !== "active" || !session.downstreamClient) {
-      return errorToolResult(
-        closedSessions.has(parsed.sessionId)
-          ? `Session "${parsed.sessionId}" is already closed; cannot call "${name}".`
-          : `Session "${parsed.sessionId}" does not exist; cannot call "${name}".`,
-      );
-    }
-
-    const downstreamClient = session.downstreamClient;
-    try {
-      return await withTimeout(
-        (signal) =>
-          downstreamClient.callTool(
-            { name: parsed.toolName, arguments: args },
-            { signal, timeoutMs: downstreamTimeoutMs },
-          ),
-        downstreamTimeoutMs,
-        `Downstream tool call "${name}"`,
-      );
-    } catch (error) {
-      return errorToolResult(
-        `Downstream tool "${parsed.toolName}" on session "${parsed.sessionId}" failed: ${formatError(error)}`,
-      );
-    }
-  });
-
-  server.setRequestHandler(ListResourcesRequestSchema, () => {
-    const resources: Resource[] = [];
-    for (const session of sessions.values()) {
-      if (session.status === "active") {
-        resources.push(...session.upstreamResources);
-      }
-    }
-    return { resources };
-  });
-
-  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-    const uri = request.params.uri;
-    const parsedUi = parseUpstreamUiUri(uri);
-
-    if (parsedUi) {
-      const session = sessions.get(parsedUi.sessionId);
-      if (
-        !session ||
-        session.status !== "active" ||
-        !session.downstreamClient
-      ) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          closedSessions.has(parsedUi.sessionId)
-            ? `Session "${parsedUi.sessionId}" is already closed; cannot read resource "${uri}".`
-            : `Session "${parsedUi.sessionId}" does not exist; cannot read resource "${uri}".`,
-        );
-      }
-      const downstreamClient = session.downstreamClient;
-      try {
-        const result = await withTimeout(
-          (signal) =>
-            downstreamClient.readResource(
-              { uri: parsedUi.downstreamUri },
-              { signal, timeoutMs: downstreamTimeoutMs },
-            ),
-          downstreamTimeoutMs,
-          `Downstream resource read "${uri}"`,
-        );
-        return rewriteReadResourceResult(
-          session.sessionId,
-          uri,
-          result,
-          session.toolMap,
-        );
-      } catch (error) {
-        if (error instanceof McpError) throw error;
-        throw new McpError(
-          ErrorCode.InternalError,
-          `Failed to read resource "${uri}": ${formatError(error)}`,
-        );
-      }
-    }
-
-    // Non-ui:// data resource: route to the most recently opened active session hosting it.
-    let targetSession: ManagedSession | undefined;
-    for (const session of sessions.values()) {
-      if (
-        session.status === "active" &&
-        session.downstreamClient &&
-        session.nonUiResourceUris.has(uri)
-      ) {
-        targetSession = session;
-      }
-    }
-
-    if (!targetSession?.downstreamClient) {
-      throw new McpError(
-        ErrorCode.InvalidParams,
-        `Resource "${uri}" is not available in any active session.`,
-      );
-    }
-
-    const downstreamClient = targetSession.downstreamClient;
-    try {
-      return await withTimeout(
-        (signal) =>
-          downstreamClient.readResource(
-            { uri },
-            { signal, timeoutMs: downstreamTimeoutMs },
-          ),
-        downstreamTimeoutMs,
-        `Downstream resource read "${uri}"`,
-      );
-    } catch (error) {
-      if (error instanceof McpError) throw error;
-      throw new McpError(
-        ErrorCode.InternalError,
-        `Failed to read resource "${uri}": ${formatError(error)}`,
-      );
-    }
-  });
-
-  const shutdown = (): Promise<void> => {
-    if (shutdownPromise) return shutdownPromise;
-    closing = true;
-    shutdownPromise = (async () => {
-      const activeList = [...sessions.values()];
-      await Promise.allSettled([
-        ...activeList.map((session) =>
-          finalizeSession(session, {
-            cancel: true,
-            reason: "IPAB MCP bridge shutting down.",
-          }),
-        ),
-        ...pendingFinalizations,
-      ]);
-      while (pendingFinalizations.size > 0) {
-        await Promise.allSettled([...pendingFinalizations]);
-      }
-      if (connected) {
-        connected = false;
-        await server.close().catch(() => {});
-      }
-      await options.onShutdown?.();
-    })();
-    return shutdownPromise;
-  };
-
-  server.onclose = () => {
-    connected = false;
-    void shutdown();
-  };
-
+function buildRpcFailureError(
+  id: string | number | null,
+  code: number,
+  errorCode: string,
+  detail: string,
+): unknown {
   return {
-    server,
-    async connect(transport: Transport) {
-      await server.connect(transport);
-      connected = true;
-    },
-    shutdown,
-    listSessions() {
-      return listVisibleSessions();
-    },
-    isClosing() {
-      return closing;
+    jsonrpc: "2.0",
+    id,
+    error: {
+      code,
+      message: `[${errorCode}] ${detail}`,
+      data: { code: errorCode },
     },
   };
+}
+
+export class McpStdioProxy {
+  private readonly stdin: Readable;
+  private readonly stdout: Writable;
+  private readonly stderr: Writable;
+  private readonly onDiagnostic: (text: string, progress?: boolean) => void;
+  private readonly customFetch: typeof fetch | undefined;
+  private readonly shutdownTimeoutMs: number;
+  private readonly registerSignals: boolean;
+  private readonly onShutdownCallback: (() => Promise<void> | void) | undefined;
+  private readonly resolveEndpointImpl: (
+    forceRefresh: boolean,
+  ) => Promise<DaemonClientEndpointInfo>;
+
+  private currentEndpoint: DaemonClientEndpointInfo | undefined;
+  private mcpSessionId: string | undefined;
+  private cachedInitializeParams: unknown;
+  private hasCachedInitialize = false;
+  private reinitCounter = 0;
+
+  private reconnectingPromise: Promise<void> | undefined;
+  private initGatePromise: Promise<void> = Promise.resolve();
+  private readonly inFlight = new Set<Promise<void>>();
+  private shuttingDown = false;
+  private shutdownPromise: Promise<void> | undefined;
+  private resolveDone: (() => void) | undefined;
+  private stdinBuffer = "";
+
+  constructor(options: RunMcpStdioProxyOptions) {
+    this.stdin = options.stdin ?? process.stdin;
+    this.stdout = options.stdout ?? process.stdout;
+    this.stderr = options.stderr ?? process.stderr;
+    this.onDiagnostic =
+      options.onDiagnostic ??
+      ((text: string) => {
+        this.stderr.write(`[ipab-mcp] ${text}\n`);
+      });
+    this.customFetch = options.fetch;
+    this.shutdownTimeoutMs =
+      options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    this.registerSignals = options.registerSignals ?? true;
+    this.onShutdownCallback = options.onShutdown;
+    this.currentEndpoint = options.endpoint;
+
+    if (options.resolveEndpoint) {
+      this.resolveEndpointImpl = options.resolveEndpoint;
+    } else if (options.stateDir) {
+      const stateDir = options.stateDir;
+      const env = options.env ?? process.env;
+      this.resolveEndpointImpl = async (
+        forceRefresh: boolean,
+      ): Promise<DaemonClientEndpointInfo> => {
+        if (!forceRefresh && this.currentEndpoint) {
+          return this.currentEndpoint;
+        }
+        let endpoint = forceRefresh
+          ? null
+          : await daemonClientEndpoint(stateDir);
+        if (!endpoint) {
+          await ensureDaemon(stateDir, env, (text) => {
+            this.onDiagnostic(text);
+          });
+          endpoint = await daemonClientEndpoint(stateDir);
+        }
+        if (!endpoint) {
+          throw new HostError(
+            "IPAB daemon is not running and could not be reached.",
+            1,
+            "DAEMON_UNAVAILABLE",
+            "daemon",
+          );
+        }
+        return endpoint;
+      };
+    } else if (options.endpoint) {
+      const fixed = options.endpoint;
+      this.resolveEndpointImpl = () => Promise.resolve(fixed);
+    } else {
+      throw new HostError(
+        "McpStdioProxy requires stateDir, endpoint, or resolveEndpoint.",
+        2,
+        "VALIDATION_ERROR",
+        "mcp",
+      );
+    }
+  }
+
+  getSessionId(): string | undefined {
+    return this.mcpSessionId;
+  }
+
+  private writeStdoutMessage(payload: unknown): void {
+    if (this.stdout.destroyed || this.stdout.writableEnded) return;
+    this.stdout.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  private async ensureEndpoint(
+    forceRefresh: boolean,
+  ): Promise<DaemonClientEndpointInfo> {
+    if (!forceRefresh && this.currentEndpoint) {
+      return this.currentEndpoint;
+    }
+    const endpoint = await this.resolveEndpointImpl(forceRefresh);
+    this.currentEndpoint = endpoint;
+    return endpoint;
+  }
+
+  private async sendHttpRequest(
+    endpoint: DaemonClientEndpointInfo,
+    method: "POST" | "DELETE",
+    body: string | undefined,
+    sessionId: string | undefined,
+    timeoutMs?: number,
+  ): Promise<UpstreamHttpResponse> {
+    const headers: Record<string, string> = {
+      host: `127.0.0.1:${endpoint.port}`,
+      authorization: `Bearer ${endpoint.token}`,
+    };
+    if (method === "POST") {
+      headers["content-type"] = "application/json";
+      headers.accept = "application/json, text/event-stream";
+    }
+    if (sessionId) {
+      headers["mcp-session-id"] = sessionId;
+    }
+
+    if (this.customFetch) {
+      const controller = timeoutMs ? new AbortController() : undefined;
+      const timer =
+        controller && timeoutMs
+          ? setTimeout(() => {
+              controller.abort();
+            }, timeoutMs)
+          : undefined;
+      timer?.unref();
+      try {
+        const response = await this.customFetch(
+          `http://127.0.0.1:${endpoint.port}/mcp`,
+          {
+            method,
+            headers,
+            redirect: "error",
+            cache: "no-store",
+            ...(body !== undefined ? { body } : {}),
+            ...(controller ? { signal: controller.signal } : {}),
+          },
+        );
+        const text = await response.text();
+        return {
+          status: response.status,
+          contentType: (
+            response.headers.get("content-type") ?? ""
+          ).toLowerCase(),
+          sessionId: response.headers.get("mcp-session-id") ?? undefined,
+          body: text,
+        };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    if (body !== undefined) {
+      headers["content-length"] = String(Buffer.byteLength(body));
+    }
+
+    return new Promise<UpstreamHttpResponse>(
+      (resolvePromise, rejectPromise) => {
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          if (timer) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          fn();
+        };
+
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: endpoint.port,
+            path: "/mcp",
+            method,
+            headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () => {
+              const rawSession = res.headers["mcp-session-id"];
+              const resolvedSession =
+                typeof rawSession === "string" && rawSession.trim().length > 0
+                  ? rawSession.trim()
+                  : undefined;
+              finish(() => {
+                resolvePromise({
+                  status: res.statusCode ?? 0,
+                  contentType: String(
+                    res.headers["content-type"] ?? "",
+                  ).toLowerCase(),
+                  sessionId: resolvedSession,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+            });
+            res.on("error", (cause) => {
+              finish(() => {
+                rejectPromise(cause);
+              });
+            });
+          },
+        );
+
+        req.on("error", (cause) => {
+          finish(() => {
+            rejectPromise(cause);
+          });
+        });
+
+        if (timeoutMs) {
+          timer = setTimeout(() => {
+            const err = new Error(
+              `MCP request timed out after ${timeoutMs}ms.`,
+            );
+            req.destroy(err);
+            finish(() => {
+              rejectPromise(err);
+            });
+          }, timeoutMs);
+          timer.unref();
+        }
+
+        if (body !== undefined) {
+          req.write(body);
+        }
+        req.end();
+      },
+    );
+  }
+
+  private emitUpstreamResponse(
+    response: UpstreamHttpResponse,
+    originalMessage: JsonRpcObject,
+  ): void {
+    if (response.sessionId) {
+      this.mcpSessionId = response.sessionId;
+    }
+    if (response.status === 202 || response.status === 204) {
+      return;
+    }
+
+    if (response.contentType.includes("text/event-stream")) {
+      const payloads = parseSsePayloads(response.body);
+      for (const payload of payloads) {
+        this.writeStdoutMessage(payload);
+      }
+      return;
+    }
+
+    if (response.body.trim().length > 0) {
+      try {
+        const payloads = parseJsonPayloads(response.body);
+        for (const payload of payloads) {
+          this.writeStdoutMessage(payload);
+        }
+        return;
+      } catch {
+        // Fall through to structured error if response was non-JSON
+      }
+    }
+
+    if (response.status >= 400 && hasRpcId(originalMessage)) {
+      this.writeStdoutMessage(
+        buildRpcFailureError(
+          originalMessage.id ?? null,
+          -32000,
+          "UPSTREAM_HTTP_ERROR",
+          `Daemon /mcp returned HTTP ${response.status}.`,
+        ),
+      );
+    }
+  }
+
+  private async reconnectAndReinitialize(
+    skipReplayInitialize: boolean,
+  ): Promise<void> {
+    if (this.reconnectingPromise) {
+      return this.reconnectingPromise;
+    }
+
+    const task = (async () => {
+      this.currentEndpoint = undefined;
+      this.mcpSessionId = undefined;
+      const endpoint = await this.ensureEndpoint(true);
+
+      if (!skipReplayInitialize && this.hasCachedInitialize) {
+        const initId = `ipab-proxy-reinit-${++this.reinitCounter}`;
+        const initBody = JSON.stringify({
+          jsonrpc: "2.0",
+          id: initId,
+          method: "initialize",
+          params: this.cachedInitializeParams,
+        });
+        const initResp = await this.sendHttpRequest(
+          endpoint,
+          "POST",
+          initBody,
+          undefined,
+          DEFAULT_RECONNECT_TIMEOUT_MS,
+        );
+        if (initResp.status < 200 || initResp.status >= 300) {
+          throw new HostError(
+            `Silent MCP re-initialize failed with HTTP ${initResp.status}.`,
+            1,
+            "DAEMON_RECONNECT_FAILED",
+            "mcp",
+          );
+        }
+        if (initResp.sessionId) {
+          this.mcpSessionId = initResp.sessionId;
+        }
+        const initializedBody = JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        });
+        await this.sendHttpRequest(
+          endpoint,
+          "POST",
+          initializedBody,
+          this.mcpSessionId,
+          DEFAULT_RECONNECT_TIMEOUT_MS,
+        );
+      }
+    })().finally(() => {
+      this.reconnectingPromise = undefined;
+    });
+
+    this.reconnectingPromise = task;
+    return task;
+  }
+
+  private async forwardMessage(message: JsonRpcObject): Promise<void> {
+    const isInitialize = message.method === "initialize";
+    if (isInitialize) {
+      this.cachedInitializeParams = message.params;
+      this.hasCachedInitialize = true;
+    }
+
+    const serialized = JSON.stringify(message);
+
+    let endpoint: DaemonClientEndpointInfo;
+    try {
+      endpoint = await this.ensureEndpoint(false);
+    } catch (cause) {
+      if (hasRpcId(message)) {
+        this.writeStdoutMessage(
+          buildRpcFailureError(
+            message.id ?? null,
+            -32000,
+            "DAEMON_UNAVAILABLE",
+            formatError(cause),
+          ),
+        );
+      }
+      return;
+    }
+
+    const sentEndpoint = endpoint;
+    const sentSessionId = this.mcpSessionId;
+
+    let needsReconnect = false;
+    let firstResponse: UpstreamHttpResponse | undefined;
+    let firstError: unknown;
+
+    try {
+      firstResponse = await this.sendHttpRequest(
+        sentEndpoint,
+        "POST",
+        serialized,
+        isInitialize ? undefined : sentSessionId,
+      );
+      if (isReconnectableStatus(firstResponse.status)) {
+        needsReconnect = true;
+      }
+    } catch (cause) {
+      if (isReconnectableNetworkError(cause)) {
+        needsReconnect = true;
+        firstError = cause;
+      } else {
+        if (hasRpcId(message)) {
+          this.writeStdoutMessage(
+            buildRpcFailureError(
+              message.id ?? null,
+              -32000,
+              "UPSTREAM_ERROR",
+              formatError(cause),
+            ),
+          );
+        }
+        return;
+      }
+    }
+
+    if (!needsReconnect && firstResponse) {
+      this.emitUpstreamResponse(firstResponse, message);
+      return;
+    }
+
+    // Reconnect and silently re-establish MCP session unless another concurrent
+    // request has already completed a reconnect to a new endpoint/session.
+    const shouldReconnect =
+      this.reconnectingPromise !== undefined ||
+      this.currentEndpoint === undefined ||
+      (this.currentEndpoint === sentEndpoint &&
+        this.mcpSessionId === sentSessionId);
+    if (shouldReconnect) {
+      try {
+        await this.reconnectAndReinitialize(isInitialize);
+      } catch (cause) {
+        if (hasRpcId(message)) {
+          this.writeStdoutMessage(
+            buildRpcFailureError(
+              message.id ?? null,
+              -32000,
+              "DAEMON_UNAVAILABLE",
+              `Daemon connection lost (${firstError ? formatError(firstError) : `HTTP ${firstResponse?.status ?? 0}`}) and reconnect failed: ${formatError(cause)}`,
+            ),
+          );
+        }
+        return;
+      }
+    }
+
+    // Notifications have no response expected; if it was notifications/initialized
+    // we already replayed it during reconnect.
+    if (!hasRpcId(message)) {
+      return;
+    }
+
+    if (!isIdempotentMcpMessage(message)) {
+      this.writeStdoutMessage(buildDaemonRestartedError(message));
+      return;
+    }
+
+    // Idempotent request: retry once against the newly established session.
+    try {
+      const freshEndpoint = await this.ensureEndpoint(false);
+      const retryResponse = await this.sendHttpRequest(
+        freshEndpoint,
+        "POST",
+        serialized,
+        isInitialize ? undefined : this.mcpSessionId,
+      );
+      this.emitUpstreamResponse(retryResponse, message);
+    } catch (cause) {
+      this.writeStdoutMessage(
+        buildRpcFailureError(
+          message.id ?? null,
+          -32000,
+          "UPSTREAM_ERROR",
+          `Retry after daemon reconnect failed: ${formatError(cause)}`,
+        ),
+      );
+    }
+  }
+
+  private handleLine(rawLine: string): void {
+    const trimmed = rawLine.trim();
+    if (!trimmed || this.shuttingDown) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      this.writeStdoutMessage({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error: invalid JSON." },
+      });
+      return;
+    }
+
+    const messages: JsonRpcObject[] = Array.isArray(parsed)
+      ? parsed.filter(isRecord)
+      : isRecord(parsed)
+        ? [parsed]
+        : [];
+
+    for (const msg of messages) {
+      const isHandshake =
+        msg.method === "initialize" ||
+        msg.method === "notifications/initialized";
+
+      const runTask = async (): Promise<void> => {
+        await this.initGatePromise;
+        await this.forwardMessage(msg);
+      };
+
+      let task: Promise<void>;
+      if (isHandshake) {
+        task = this.initGatePromise.then(() => this.forwardMessage(msg));
+        this.initGatePromise = task.catch(() => {});
+      } else {
+        task = runTask();
+      }
+
+      const tracked = task
+        .catch((cause: unknown) => {
+          this.onDiagnostic(`Proxy forwarding error: ${formatError(cause)}`);
+        })
+        .finally(() => {
+          this.inFlight.delete(tracked);
+        });
+      this.inFlight.add(tracked);
+    }
+  }
+
+  async shutdown(immediate = false): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shuttingDown = true;
+
+    this.shutdownPromise = (async () => {
+      if (!immediate && this.inFlight.size > 0) {
+        let graceTimer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          Promise.allSettled([...this.inFlight]),
+          new Promise<void>((resolveWait) => {
+            graceTimer = setTimeout(resolveWait, this.shutdownTimeoutMs);
+            graceTimer.unref();
+          }),
+        ]);
+        if (graceTimer) clearTimeout(graceTimer);
+      }
+
+      if (this.currentEndpoint && this.mcpSessionId) {
+        try {
+          await this.sendHttpRequest(
+            this.currentEndpoint,
+            "DELETE",
+            undefined,
+            this.mcpSessionId,
+            this.shutdownTimeoutMs,
+          );
+        } catch {
+          // Best-effort disconnect notification; daemon may already be gone.
+        }
+        this.mcpSessionId = undefined;
+      }
+
+      await this.onShutdownCallback?.();
+      this.resolveDone?.();
+    })();
+
+    return this.shutdownPromise;
+  }
+
+  async run(): Promise<void> {
+    return new Promise<void>((resolvePromise) => {
+      this.resolveDone = resolvePromise;
+
+      const onData = (chunk: Buffer | string) => {
+        this.stdinBuffer +=
+          typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        for (;;) {
+          const idx = this.stdinBuffer.indexOf("\n");
+          if (idx === -1) break;
+          const line = this.stdinBuffer.slice(0, idx).replace(/\r$/, "");
+          this.stdinBuffer = this.stdinBuffer.slice(idx + 1);
+          this.handleLine(line);
+        }
+      };
+
+      const onEnd = () => {
+        if (this.stdinBuffer.trim().length > 0) {
+          const finalLine = this.stdinBuffer.replace(/\r$/, "");
+          this.stdinBuffer = "";
+          this.handleLine(finalLine);
+        }
+        cleanup();
+        void this.shutdown(false);
+      };
+
+      const onSignal = () => {
+        cleanup();
+        void this.shutdown(true);
+      };
+
+      const cleanup = () => {
+        this.stdin.off("data", onData);
+        this.stdin.off("end", onEnd);
+        this.stdin.off("close", onEnd);
+        if (this.registerSignals) {
+          process.off("SIGINT", onSignal);
+          process.off("SIGTERM", onSignal);
+        }
+      };
+
+      // Attach stdin listeners BEFORE warming up the daemon so early client
+      // lines (e.g. initialize sent immediately after spawn) are never lost.
+      this.stdin.on("data", onData);
+      this.stdin.once("end", onEnd);
+      this.stdin.once("close", onEnd);
+      if (this.registerSignals) {
+        process.once("SIGINT", onSignal);
+        process.once("SIGTERM", onSignal);
+      }
+
+      // Cold-start / discover the daemon endpoint immediately.
+      const warmup = this.ensureEndpoint(false).then(
+        () => {},
+        () => {
+          // Defer reporting to the first incoming RPC message so JSON-RPC
+          // error framing is preserved.
+        },
+      );
+      this.initGatePromise = warmup;
+      this.stdin.resume();
+    });
+  }
+}
+
+export async function runMcpStdioProxy(
+  options: RunMcpStdioProxyOptions,
+): Promise<void> {
+  const proxy = new McpStdioProxy(options);
+  await proxy.run();
 }
 
 export async function runMcpStdioBridge(
   options: RunMcpStdioBridgeOptions,
 ): Promise<void> {
-  const stdin = options.stdin ?? process.stdin;
-  const stdout = options.stdout ?? process.stdout;
-  const bridge = createMcpBridge(options);
-  const transport = new StdioServerTransport(stdin, stdout);
-
-  let resolveDone!: () => void;
-  const done = new Promise<void>((resolve) => {
-    resolveDone = resolve;
-  });
-
-  let shuttingDown = false;
-  const triggerShutdown = () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    void bridge.shutdown().finally(() => {
-      resolveDone();
-    });
-  };
-
-  const prevOnClose = bridge.server.onclose;
-  bridge.server.onclose = () => {
-    prevOnClose?.();
-    triggerShutdown();
-  };
-
-  const onStdinEnd = () => {
-    triggerShutdown();
-  };
-  const onSignal = () => {
-    triggerShutdown();
-  };
-
-  stdin.once("end", onStdinEnd);
-  stdin.once("close", onStdinEnd);
-  if (options.registerSignals !== false) {
-    process.once("SIGINT", onSignal);
-    process.once("SIGTERM", onSignal);
-  }
-
-  try {
-    await bridge.connect(transport);
-    await done;
-  } finally {
-    stdin.off("end", onStdinEnd);
-    stdin.off("close", onStdinEnd);
-    if (options.registerSignals !== false) {
-      process.off("SIGINT", onSignal);
-      process.off("SIGTERM", onSignal);
-    }
-    await bridge.shutdown();
-  }
+  return runMcpStdioProxy(options);
 }

@@ -1,0 +1,2449 @@
+import {
+  spawn,
+  type ChildProcess,
+  type SpawnOptions,
+} from "node:child_process";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  ErrorCode,
+  McpError,
+  type CallToolResult,
+  type ClientCapabilities,
+  type ReadResourceResult,
+  type Resource,
+  type Tool,
+  type ToolAnnotations,
+} from "@modelcontextprotocol/sdk/types.js";
+import {
+  DEFAULT_MANAGED_APP_GRACE_MS,
+  MAX_OPEN_DESCRIPTOR_LINE_BYTES,
+  resolveLocalPathIfPresent,
+} from "./cli-daemon.js";
+import { requestFrame, type Reply } from "./context.js";
+import type { PreparedRun } from "./daemon-client.js";
+import {
+  MCP_APPS_EXTENSION_ID,
+  MCP_APPS_MIME_TYPE,
+} from "./daemon-mcp-shell.js";
+import { HostError } from "./host-error.js";
+import { readPrivate, writePrivate } from "./swarm-files.js";
+import type { RunRecord } from "./state.js";
+
+export const DEFAULT_MAX_MANAGED_SESSIONS = 8;
+export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
+export const DEFAULT_DOWNSTREAM_TIMEOUT_MS = 30_000;
+export const DEFAULT_CLOSE_GRACE_MS = DEFAULT_MANAGED_APP_GRACE_MS;
+export const SESSIONS_PERSIST_FILE = "sessions.json";
+
+export type SessionMode = "open" | "exec";
+export type SessionOrigin = "daemon" | "cli";
+export type SessionStatus =
+  "starting" | "active" | "detached" | "closing" | "finished" | "crashed";
+
+export interface SessionCheckpoint {
+  readonly bundleCid: string;
+  readonly revision: number;
+  readonly createdAt: string;
+}
+
+export interface AppToolSpec {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly annotations?: ToolAnnotations;
+  readonly visibility: readonly string[];
+}
+
+export interface AppToolInlineSummary {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters?: readonly string[];
+  readonly inputSchema?: Record<string, unknown>;
+}
+
+export interface AppViewSpec {
+  readonly uri: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly mimeType?: string;
+}
+
+export interface SessionSummary {
+  readonly sessionId: string;
+  readonly mode: SessionMode;
+  readonly origin: SessionOrigin;
+  readonly status: SessionStatus;
+  readonly target: string | null;
+  readonly bundleCid: string | null;
+  readonly appCid: string | null;
+  readonly runId: string | null;
+  readonly readOnly: boolean;
+  readonly webUrl: string | null;
+  readonly viewUri: string | null;
+  readonly pid: number | null;
+  readonly revision: number | null;
+  readonly checkpointsCount: number;
+  readonly openedAt: string;
+  readonly updatedAt: string;
+  readonly saved?: boolean;
+  readonly outputCid?: string | null;
+  readonly error?: string | null;
+}
+
+export interface SessionDetail extends SessionSummary {
+  readonly mcpUrl: string | null;
+  readonly checkpoints: readonly SessionCheckpoint[];
+  readonly attachedViewports: readonly string[];
+  readonly published?: { readonly target: string; readonly cid: string } | null;
+}
+
+export interface SessionCloseRequestSignal {
+  readonly save: boolean;
+  readonly publishTarget?: string;
+  readonly requestedAt: string;
+}
+
+export interface SessionCloseResult {
+  readonly sessionId: string;
+  readonly status: "finished";
+  readonly saved: boolean;
+  readonly outputCid: string | null;
+  readonly published?: { readonly target: string; readonly cid: string } | null;
+}
+
+export interface SessionViewResult {
+  readonly sessionId: string;
+  readonly mode: SessionMode;
+  readonly status: SessionStatus;
+  readonly webUrl: string | null;
+  readonly viewUri: string | null;
+  readonly summary: string;
+}
+
+export interface SessionFetchViewResult {
+  readonly sessionId: string;
+  readonly viewUri: string;
+  readonly mimeType: string;
+  readonly html: string;
+}
+
+export interface SessionOpenParams {
+  readonly target: string;
+  readonly swarm?: string;
+  readonly app?: string;
+  readonly refresh?: boolean;
+  readonly openBrowser?: boolean;
+}
+
+export interface SessionExecParams {
+  readonly app: string;
+  readonly swarm?: string;
+  readonly argv?: readonly string[];
+  readonly refresh?: boolean;
+  readonly openBrowser?: boolean;
+}
+
+export interface RegisterCliSessionParams {
+  readonly sessionId?: string;
+  readonly mode: SessionMode;
+  readonly runId?: string | null;
+  readonly mcpUrl?: string | null;
+  readonly webUrl?: string | null;
+  readonly target?: string | null;
+  readonly bundleCid?: string | null;
+  readonly appCid?: string | null;
+  readonly pid?: number | null;
+  readonly readOnly?: boolean;
+  readonly revision?: number | null;
+}
+
+export interface HeartbeatCliSessionParams {
+  readonly revision?: number | null;
+  readonly checkpoint?: {
+    readonly bundleCid: string;
+    readonly revision: number;
+  };
+  readonly webUrl?: string | null;
+  readonly mcpUrl?: string | null;
+}
+
+export interface UnregisterCliSessionParams {
+  readonly saved?: boolean;
+  readonly outputCid?: string | null;
+  readonly crashed?: boolean;
+  readonly error?: string | null;
+}
+
+export interface DownstreamMcpClient {
+  listTools(options?: { readonly signal?: AbortSignal }): Promise<{
+    readonly tools: Tool[];
+  }>;
+  listResources(options?: { readonly signal?: AbortSignal }): Promise<{
+    readonly resources: Resource[];
+  }>;
+  callTool(
+    params: {
+      readonly name: string;
+      readonly arguments?: Record<string, unknown>;
+    },
+    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<CallToolResult>;
+  readResource(
+    params: { readonly uri: string },
+    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<ReadResourceResult>;
+  close(): Promise<void>;
+}
+
+export interface ManagedDaemonAppExit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly exitCode: number;
+  readonly cancelled: boolean;
+  readonly outputCid: string | null;
+}
+
+export interface ManagedDaemonApp {
+  readonly pid: number | null;
+  readonly ready: Promise<OpenDescriptor>;
+  readonly exited: Promise<ManagedDaemonAppExit>;
+  close(options?: {
+    readonly cancel?: boolean;
+    readonly reason?: string;
+  }): Promise<void>;
+}
+
+export interface SessionRunHost {
+  prepareRun(params: {
+    readonly origin: "open" | "exec";
+    readonly target?: string;
+    readonly swarm?: string;
+    readonly appCid?: string;
+    readonly argv?: readonly string[];
+    readonly refresh?: boolean;
+    readonly history?: boolean;
+    readonly retain?: boolean;
+  }): Promise<PreparedRun>;
+  runIpc(
+    runId: string,
+    operation: string,
+    args: unknown,
+    signal: AbortSignal,
+  ): Promise<unknown>;
+  finishRun(
+    runId: string,
+    params: {
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+      readonly fatalError?: string;
+      readonly cancellation?: number;
+    },
+  ): Promise<{ readonly exitCode: number; readonly record: RunRecord }>;
+  cancelRun(
+    runId: string,
+    params: { readonly exitCode?: number; readonly reason?: string },
+  ): Promise<{ readonly exitCode: number; readonly record: RunRecord }>;
+  publishOutput?(
+    publishTarget: string,
+    outputCid: string,
+    swarm?: string,
+  ): Promise<{ readonly target: string; readonly cid: string }>;
+}
+
+export interface SessionRegistryOptions {
+  readonly stateDir: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly maxSessions?: number;
+  readonly startupTimeoutMs?: number;
+  readonly downstreamTimeoutMs?: number;
+  readonly graceMs?: number;
+  readonly runHost?: SessionRunHost;
+  readonly resolveTarget?: (input: string) => Promise<string>;
+  readonly startManagedApp?: (
+    prepared: PreparedRun,
+    options: {
+      readonly sessionId: string;
+      readonly openBrowser?: boolean;
+      readonly graceMs: number;
+      readonly onDiagnostic: (text: string) => void;
+    },
+  ) => ManagedDaemonApp;
+  readonly createDownstreamClient?: (
+    url: string,
+    capabilities: ClientCapabilities,
+    options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ) => Promise<DownstreamMcpClient>;
+  readonly isProcessAlive?: (pid: number) => boolean;
+  readonly onDiagnostic?: (text: string) => void;
+}
+
+export class SessionRegistryError extends HostError {
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: string,
+    messageText: string,
+    details?: Record<string, unknown>,
+    exitCode = 1,
+  ) {
+    super(messageText, exitCode, code, "session");
+    this.name = "SessionRegistryError";
+    if (details !== undefined) {
+      this.details = details;
+    }
+  }
+}
+
+interface PersistedSessionRecord {
+  readonly sessionId: string;
+  readonly mode: SessionMode;
+  readonly origin: SessionOrigin;
+  readonly status: SessionStatus;
+  readonly target: string | null;
+  readonly bundleCid: string | null;
+  readonly appCid: string | null;
+  readonly runId: string | null;
+  readonly readOnly: boolean;
+  readonly webUrl: string | null;
+  readonly mcpUrl: string | null;
+  readonly viewUri: string | null;
+  readonly pid: number | null;
+  readonly revision: number | null;
+  readonly checkpoints: readonly SessionCheckpoint[];
+  readonly openedAt: string;
+  readonly updatedAt: string;
+  readonly error?: string | null;
+}
+
+interface PersistedSessionsFile {
+  readonly v: 1;
+  readonly nextSessionNumber: number;
+  readonly sessions: readonly PersistedSessionRecord[];
+}
+
+interface InternalSession {
+  readonly sessionId: string;
+  readonly mode: SessionMode;
+  readonly origin: SessionOrigin;
+  status: SessionStatus;
+  target: string | null;
+  swarm: string | null;
+  bundleCid: string | null;
+  appCid: string | null;
+  runId: string | null;
+  readOnly: boolean;
+  webUrl: string | null;
+  mcpUrl: string | null;
+  viewUri: string | null;
+  pid: number | null;
+  revision: number | null;
+  checkpoints: SessionCheckpoint[];
+  openedAt: string;
+  updatedAt: string;
+  saved?: boolean;
+  outputCid?: string | null;
+  published?: { readonly target: string; readonly cid: string } | null;
+  error?: string | null;
+  allTools: AppToolSpec[];
+  views: AppViewSpec[];
+  toolsLoaded: boolean;
+  attachedViewports: Set<string>;
+  managedApp?: ManagedDaemonApp | undefined;
+  downstreamClient?: DownstreamMcpClient | undefined;
+  connectingPromise?: Promise<DownstreamMcpClient> | undefined;
+  pendingCloseRequest?: SessionCloseRequestSignal | undefined;
+  cliCloseWaiters: Array<() => void>;
+  closingPromise?: Promise<SessionCloseResult> | undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function formatError(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function parseMaxSessions(
+  explicit: number | undefined,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    explicit !== undefined &&
+    Number.isSafeInteger(explicit) &&
+    explicit > 0
+  ) {
+    return explicit;
+  }
+  const raw = env.IPAB_MAX_MANAGED_SESSIONS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_MAX_MANAGED_SESSIONS;
+}
+
+export function defaultIsProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    if (
+      typeof cause === "object" &&
+      cause !== null &&
+      "code" in cause &&
+      (cause as { code?: unknown }).code === "EPERM"
+    ) {
+      return true;
+    }
+    return false;
+  }
+}
+
+async function withTimeout<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  let timeoutError: Error | undefined;
+  try {
+    return await Promise.race([
+      operation(controller.signal).catch((error: unknown) => {
+        throw timeoutError ?? error;
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          timeoutError = new Error(`${label} timed out after ${timeoutMs}ms.`);
+          reject(timeoutError);
+          controller.abort(timeoutError);
+        }, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function defaultCreateDownstreamClient(
+  url: string,
+  capabilities: ClientCapabilities,
+  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+): Promise<DownstreamMcpClient> {
+  const client = new Client(
+    { name: "ipab-daemon-session", version: "0.1.0" },
+    { capabilities },
+  );
+  const transport = new StreamableHTTPClientTransport(new URL(url));
+  await client.connect(transport, {
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
+  });
+
+  return {
+    async listTools(callOptions) {
+      const response = await client.listTools(undefined, {
+        ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+      });
+      return { tools: response.tools };
+    },
+    async listResources(callOptions) {
+      try {
+        const response = await client.listResources(undefined, {
+          ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+        });
+        return { resources: response.resources };
+      } catch (error) {
+        if (
+          error instanceof McpError &&
+          error.code === Number(ErrorCode.MethodNotFound)
+        ) {
+          return { resources: [] };
+        }
+        throw error;
+      }
+    },
+    async callTool(params, callOptions) {
+      const response = await client.callTool(
+        {
+          name: params.name,
+          ...(params.arguments !== undefined
+            ? { arguments: params.arguments }
+            : {}),
+        },
+        undefined,
+        {
+          ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+          ...(callOptions?.timeoutMs !== undefined
+            ? { timeout: callOptions.timeoutMs }
+            : {}),
+        },
+      );
+      return response as CallToolResult;
+    },
+    async readResource(params, callOptions) {
+      return await client.readResource(
+        { uri: params.uri },
+        {
+          ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+          ...(callOptions?.timeoutMs !== undefined
+            ? { timeout: callOptions.timeoutMs }
+            : {}),
+        },
+      );
+    },
+    async close() {
+      await client.close();
+    },
+  };
+}
+
+function extractToolVisibility(tool: Tool): readonly string[] {
+  if (isRecord(tool._meta) && isRecord(tool._meta.ui)) {
+    const raw = tool._meta.ui.visibility;
+    if (Array.isArray(raw)) {
+      const strings = raw.filter((v): v is string => typeof v === "string");
+      if (strings.length > 0) return strings;
+    }
+  }
+  return ["model", "app"];
+}
+
+function toAppToolSpec(tool: Tool): AppToolSpec {
+  return {
+    name: tool.name,
+    description: tool.description ?? "",
+    inputSchema: isRecord(tool.inputSchema)
+      ? tool.inputSchema
+      : { type: "object", properties: {} },
+    ...(tool.annotations ? { annotations: tool.annotations } : {}),
+    visibility: extractToolVisibility(tool),
+  };
+}
+
+function inferReadOnly(
+  tools: readonly AppToolSpec[],
+  mode: SessionMode,
+): boolean {
+  if (mode === "exec") return true;
+  const hasWriteLifecycle = tools.some(
+    (tool) => tool.name === "checkpoint" || tool.name === "finish",
+  );
+  if (hasWriteLifecycle) return false;
+  const hasWritableHint = tools.some(
+    (tool) => tool.annotations?.readOnlyHint === false,
+  );
+  if (hasWritableHint) return false;
+  return tools.length > 0;
+}
+
+export function summarizeToolsForInline(
+  tools: readonly AppToolSpec[],
+): AppToolInlineSummary[] {
+  const inlineFull = tools.length <= 8;
+  return tools.map((tool) => {
+    const props = isRecord(tool.inputSchema.properties)
+      ? Object.keys(tool.inputSchema.properties)
+      : [];
+    return {
+      name: tool.name,
+      description: tool.description,
+      ...(inlineFull
+        ? { inputSchema: tool.inputSchema }
+        : { parameters: props }),
+    };
+  });
+}
+
+function matchesJsonType(value: unknown, expectedType: string): boolean {
+  switch (expectedType) {
+    case "null":
+      return value === null;
+    case "boolean":
+      return typeof value === "boolean";
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "array":
+      return Array.isArray(value);
+    case "object":
+      return isRecord(value);
+    default:
+      return true;
+  }
+}
+
+export function validateJsonSchema(
+  schema: Record<string, unknown>,
+  value: unknown,
+  path = "$",
+): { readonly valid: boolean; readonly errors: readonly string[] } {
+  const errors: string[] = [];
+
+  const check = (node: Record<string, unknown>, val: unknown, loc: string) => {
+    if ("const" in node && JSON.stringify(val) !== JSON.stringify(node.const)) {
+      errors.push(`${loc}: must equal ${JSON.stringify(node.const)}`);
+      return;
+    }
+
+    if (Array.isArray(node.enum)) {
+      const matched = node.enum.some(
+        (candidate) => JSON.stringify(candidate) === JSON.stringify(val),
+      );
+      if (!matched) {
+        errors.push(
+          `${loc}: must be one of ${node.enum.map((e) => JSON.stringify(e)).join(", ")}`,
+        );
+        return;
+      }
+    }
+
+    if (typeof node.type === "string") {
+      if (!matchesJsonType(val, node.type)) {
+        errors.push(`${loc}: expected type "${node.type}"`);
+        return;
+      }
+    } else if (Array.isArray(node.type)) {
+      const allowed = node.type.filter(
+        (t): t is string => typeof t === "string",
+      );
+      if (allowed.length > 0 && !allowed.some((t) => matchesJsonType(val, t))) {
+        errors.push(`${loc}: expected one of types ${allowed.join(", ")}`);
+        return;
+      }
+    }
+
+    if (typeof val === "string") {
+      if (typeof node.minLength === "number" && val.length < node.minLength) {
+        errors.push(`${loc}: string length must be >= ${node.minLength}`);
+      }
+      if (typeof node.maxLength === "number" && val.length > node.maxLength) {
+        errors.push(`${loc}: string length must be <= ${node.maxLength}`);
+      }
+      if (typeof node.pattern === "string") {
+        try {
+          if (!new RegExp(node.pattern).test(val)) {
+            errors.push(`${loc}: string must match pattern ${node.pattern}`);
+          }
+        } catch {
+          // Ignore invalid regex in downstream schema.
+        }
+      }
+    }
+
+    if (typeof val === "number") {
+      if (typeof node.minimum === "number" && val < node.minimum) {
+        errors.push(`${loc}: must be >= ${node.minimum}`);
+      }
+      if (typeof node.maximum === "number" && val > node.maximum) {
+        errors.push(`${loc}: must be <= ${node.maximum}`);
+      }
+      if (
+        typeof node.exclusiveMinimum === "number" &&
+        val <= node.exclusiveMinimum
+      ) {
+        errors.push(`${loc}: must be > ${node.exclusiveMinimum}`);
+      }
+      if (
+        typeof node.exclusiveMaximum === "number" &&
+        val >= node.exclusiveMaximum
+      ) {
+        errors.push(`${loc}: must be < ${node.exclusiveMaximum}`);
+      }
+    }
+
+    if (Array.isArray(val)) {
+      if (typeof node.minItems === "number" && val.length < node.minItems) {
+        errors.push(`${loc}: array length must be >= ${node.minItems}`);
+      }
+      if (typeof node.maxItems === "number" && val.length > node.maxItems) {
+        errors.push(`${loc}: array length must be <= ${node.maxItems}`);
+      }
+      if (isRecord(node.items)) {
+        for (let i = 0; i < val.length; i++) {
+          check(node.items, val[i], `${loc}[${i}]`);
+        }
+      }
+    }
+
+    if (isRecord(val)) {
+      if (Array.isArray(node.required)) {
+        for (const reqKey of node.required) {
+          if (typeof reqKey === "string" && !Object.hasOwn(val, reqKey)) {
+            errors.push(`${loc}: missing required property "${reqKey}"`);
+          }
+        }
+      }
+      const props = isRecord(node.properties) ? node.properties : undefined;
+      for (const [k, propVal] of Object.entries(val)) {
+        if (props && Object.hasOwn(props, k)) {
+          const propSchema = props[k];
+          if (isRecord(propSchema)) {
+            check(propSchema, propVal, `${loc}.${k}`);
+          }
+        } else if (node.additionalProperties === false) {
+          errors.push(`${loc}: unexpected property "${k}"`);
+        } else if (isRecord(node.additionalProperties)) {
+          check(node.additionalProperties, propVal, `${loc}.${k}`);
+        }
+      }
+    }
+
+    if (Array.isArray(node.allOf)) {
+      for (const sub of node.allOf) {
+        if (isRecord(sub)) check(sub, val, loc);
+      }
+    }
+    if (Array.isArray(node.anyOf)) {
+      const subSchemas = node.anyOf.filter(isRecord);
+      if (
+        subSchemas.length > 0 &&
+        !subSchemas.some((sub) => validateJsonSchema(sub, val, loc).valid)
+      ) {
+        errors.push(`${loc}: value does not match any allowed schema in anyOf`);
+      }
+    }
+    if (Array.isArray(node.oneOf)) {
+      const subSchemas = node.oneOf.filter(isRecord);
+      if (subSchemas.length > 0) {
+        const matchCount = subSchemas.filter(
+          (sub) => validateJsonSchema(sub, val, loc).valid,
+        ).length;
+        if (matchCount !== 1) {
+          errors.push(
+            `${loc}: value must match exactly one schema in oneOf (matched ${matchCount})`,
+          );
+        }
+      }
+    }
+  };
+
+  check(schema, value, path);
+  return { valid: errors.length === 0, errors };
+}
+
+function startInProcessManagedApp(
+  runHost: SessionRunHost,
+  prepared: PreparedRun,
+  options: {
+    readonly sessionId: string;
+    readonly openBrowser?: boolean;
+    readonly graceMs: number;
+    readonly onDiagnostic: (text: string) => void;
+    readonly spawnChild?: (
+      command: string,
+      args: readonly string[],
+      spawnOptions: SpawnOptions,
+    ) => ChildProcess;
+  },
+): ManagedDaemonApp {
+  const spawnFn =
+    options.spawnChild ??
+    ((command: string, args: readonly string[], spawnOptions: SpawnOptions) =>
+      spawn(command, [...args], spawnOptions));
+
+  const appArgv = options.openBrowser
+    ? [...prepared.argv]
+    : prepared.argv.includes("--no-open")
+      ? [...prepared.argv]
+      : [...prepared.argv, "--no-open"];
+
+  let resolveReady!: (descriptor: OpenDescriptor) => void;
+  let rejectReady!: (error: Error) => void;
+  let readySettled = false;
+  const ready = new Promise<OpenDescriptor>((res, rej) => {
+    resolveReady = (descriptor) => {
+      if (!readySettled) {
+        readySettled = true;
+        res(descriptor);
+      }
+    };
+    rejectReady = (err) => {
+      if (!readySettled) {
+        readySettled = true;
+        rej(err);
+      }
+    };
+  });
+  ready.catch(() => {});
+
+  let resolveExited!: (exit: ManagedDaemonAppExit) => void;
+  const exited = new Promise<ManagedDaemonAppExit>((res) => {
+    resolveExited = res;
+  });
+
+  const ipcRequests = new Map<number, AbortController>();
+  const ipcTasks = new Set<Promise<void>>();
+  let child: ChildProcess | undefined;
+  let graceTimer: NodeJS.Timeout | undefined;
+  let ipcClosed = false;
+  let fatalError: Error | undefined;
+  let cancellation = 0;
+  let finalizeStarted = false;
+  let childExited = false;
+
+  const terminateChild = (cancel: boolean, error?: Error) => {
+    if (cancel) {
+      if (!cancellation) cancellation = 130;
+    } else if (error) {
+      fatalError ??= error;
+    }
+    if (error) {
+      for (const req of ipcRequests.values()) req.abort(error);
+    }
+    if (
+      child &&
+      !childExited &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      child.kill("SIGTERM");
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          if (
+            child &&
+            !childExited &&
+            child.exitCode === null &&
+            child.signalCode === null
+          ) {
+            child.kill("SIGKILL");
+          }
+        }, options.graceMs);
+        graceTimer.unref();
+      }
+    }
+  };
+
+  const reply = (frame: Reply) => {
+    if (child?.connected) {
+      child.send(frame, (error) => {
+        if (error && !ipcClosed) {
+          terminateChild(false, error);
+        }
+      });
+    }
+  };
+
+  const onMessage = (frame: unknown) => {
+    if (!requestFrame(frame)) {
+      terminateChild(false, new HostError("Invalid IPAB context frame."));
+      return;
+    }
+    if (ipcClosed) {
+      reply({ version: 1, id: frame.id, error: "Context server is closed." });
+      return;
+    }
+    if (frame.operation === "cancel") {
+      ipcRequests
+        .get(Number(frame.args))
+        ?.abort(new HostError("Context operation cancelled."));
+      return;
+    }
+    if (ipcRequests.size >= 32 || ipcRequests.has(frame.id)) {
+      terminateChild(
+        false,
+        new HostError("Context request capacity or identity violation."),
+      );
+      return;
+    }
+    const controller = new AbortController();
+    ipcRequests.set(frame.id, controller);
+    const task = runHost
+      .runIpc(prepared.runId, frame.operation, frame.args, controller.signal)
+      .then(
+        (result) => {
+          reply({ version: 1, id: frame.id, result });
+        },
+        (error: unknown) => {
+          reply({ version: 1, id: frame.id, error: formatError(error) });
+        },
+      )
+      .finally(() => {
+        ipcRequests.delete(frame.id);
+        ipcTasks.delete(task);
+      });
+    ipcTasks.add(task);
+  };
+
+  const finalize = (
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    spawnError?: Error,
+  ) => {
+    if (finalizeStarted) return;
+    finalizeStarted = true;
+    childExited = true;
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = undefined;
+    }
+    if (spawnError) fatalError ??= spawnError;
+
+    ipcClosed = true;
+    child?.off("message", onMessage);
+    const drainError = new HostError(
+      cancellation ? "Session app cancelled." : "Session app finished.",
+      cancellation || 1,
+      cancellation ? "CANCELLED" : "CLOSED",
+      "execution",
+    );
+    for (const req of ipcRequests.values()) req.abort(drainError);
+
+    if (!readySettled) {
+      rejectReady(
+        spawnError ??
+          fatalError ??
+          new HostError(
+            `App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
+            code ?? 1,
+            "APP_EXITED_EARLY",
+            "execution",
+          ),
+      );
+    }
+
+    void (async () => {
+      await Promise.allSettled([...ipcTasks]);
+      let exitCode = code ?? (cancellation || (signal ? 143 : 1));
+      let outputCid: string | null = null;
+      try {
+        if (cancellation) {
+          const cancelled = await runHost.cancelRun(prepared.runId, {
+            exitCode: cancellation,
+            reason: fatalError ? formatError(fatalError) : "Session cancelled.",
+          });
+          exitCode = cancelled.exitCode;
+          outputCid = null;
+        } else {
+          const finished = await runHost.finishRun(prepared.runId, {
+            code,
+            signal,
+            ...(fatalError ? { fatalError: formatError(fatalError) } : {}),
+          });
+          exitCode = finished.exitCode;
+          outputCid = finished.record.outputCid ?? null;
+        }
+      } catch (finishError) {
+        options.onDiagnostic(
+          `[session][${options.sessionId}] Failed to finalize run ${prepared.runId}: ${formatError(finishError)}`,
+        );
+      }
+      resolveExited({
+        code,
+        signal,
+        exitCode,
+        cancelled: cancellation !== 0,
+        outputCid,
+      });
+    })();
+  };
+
+  try {
+    child = spawnFn(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../dist/child.js", import.meta.url)),
+        prepared.entryPath,
+        ...appArgv,
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
+        serialization: "advanced",
+        shell: false,
+      },
+    );
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    finalize(null, null, err);
+    return {
+      pid: null,
+      ready,
+      exited,
+      close: async () => {
+        await exited;
+      },
+    };
+  }
+
+  child.on("message", onMessage);
+
+  let firstLineDone = false;
+  let firstLineBytes = 0;
+  const firstLineChunks: Buffer[] = [];
+
+  const handleFirstLineFailure = (error: HostError) => {
+    firstLineDone = true;
+    rejectReady(error);
+    terminateChild(false, error);
+  };
+
+  child.stdout?.on("data", (rawChunk: Buffer | string) => {
+    const chunk =
+      typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+    if (firstLineDone) {
+      return;
+    }
+    const newlineIndex = chunk.indexOf(0x0a);
+    if (newlineIndex === -1) {
+      firstLineBytes += chunk.length;
+      if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+        handleFirstLineFailure(
+          new HostError(
+            `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
+            1,
+            "DESCRIPTOR_TOO_LARGE",
+            "execution",
+          ),
+        );
+        return;
+      }
+      firstLineChunks.push(chunk);
+      return;
+    }
+    const linePart = chunk.subarray(0, newlineIndex);
+    if (firstLineBytes + linePart.length > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+      handleFirstLineFailure(
+        new HostError(
+          `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
+          1,
+          "DESCRIPTOR_TOO_LARGE",
+          "execution",
+        ),
+      );
+      return;
+    }
+    firstLineChunks.push(linePart);
+    firstLineDone = true;
+    const rawLine = Buffer.concat(firstLineChunks)
+      .toString("utf8")
+      .replace(/\r$/, "");
+    firstLineChunks.length = 0;
+
+    try {
+      const parsed: unknown = JSON.parse(rawLine);
+      const descriptor = parseOpenDescriptor(parsed);
+      resolveReady(descriptor);
+    } catch (error) {
+      handleFirstLineFailure(
+        new HostError(
+          `Invalid OpenDescriptor from App: ${formatError(error)}`,
+          1,
+          "INVALID_OPEN_DESCRIPTOR",
+          "execution",
+        ),
+      );
+    }
+  });
+
+  child.stderr?.on("data", (rawChunk: Buffer | string) => {
+    const text =
+      typeof rawChunk === "string" ? rawChunk : rawChunk.toString("utf8");
+    const trimmed = text.trim();
+    if (trimmed) {
+      options.onDiagnostic(`[session][${options.sessionId}] ${trimmed}`);
+    }
+  });
+
+  child.once("error", (error) => {
+    finalize(null, null, error);
+  });
+  child.once("close", (code, signal) => {
+    finalize(code, signal);
+  });
+
+  return {
+    pid: child.pid ?? null,
+    ready,
+    exited,
+    async close(closeOptions) {
+      const cancel = closeOptions?.cancel ?? false;
+      const reason = closeOptions?.reason
+        ? new HostError(
+            closeOptions.reason,
+            cancel ? 130 : 0,
+            cancel ? "CANCELLED" : "CLOSED",
+            "execution",
+          )
+        : undefined;
+      terminateChild(cancel, cancel ? reason : undefined);
+      await exited;
+    },
+  };
+}
+
+export class SessionRegistry {
+  readonly maxSessions: number;
+  private readonly stateDir: string;
+  private readonly startupTimeoutMs: number;
+  private readonly downstreamTimeoutMs: number;
+  private readonly graceMs: number;
+  private readonly runHost: SessionRunHost | undefined;
+  private readonly resolveTarget: (input: string) => Promise<string>;
+  private readonly startManagedAppFn:
+    | ((
+        prepared: PreparedRun,
+        options: {
+          readonly sessionId: string;
+          readonly openBrowser?: boolean;
+          readonly graceMs: number;
+          readonly onDiagnostic: (text: string) => void;
+        },
+      ) => ManagedDaemonApp)
+    | undefined;
+  private readonly createDownstreamClientFn: (
+    url: string,
+    capabilities: ClientCapabilities,
+    options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ) => Promise<DownstreamMcpClient>;
+  private readonly isProcessAlive: (pid: number) => boolean;
+  private readonly onDiagnostic: (text: string) => void;
+
+  private readonly sessions = new Map<string, InternalSession>();
+  private pendingSessionStarts = 0;
+  private nextSessionNumber = 1;
+  private persistChain: Promise<void> = Promise.resolve();
+
+  constructor(options: SessionRegistryOptions) {
+    this.stateDir = options.stateDir;
+    this.maxSessions = parseMaxSessions(
+      options.maxSessions,
+      options.env ?? process.env,
+    );
+    this.startupTimeoutMs =
+      options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    this.downstreamTimeoutMs =
+      options.downstreamTimeoutMs ?? DEFAULT_DOWNSTREAM_TIMEOUT_MS;
+    this.graceMs = options.graceMs ?? DEFAULT_CLOSE_GRACE_MS;
+    this.runHost = options.runHost;
+    this.resolveTarget = options.resolveTarget ?? resolveLocalPathIfPresent;
+    this.startManagedAppFn = options.startManagedApp;
+    this.createDownstreamClientFn =
+      options.createDownstreamClient ?? defaultCreateDownstreamClient;
+    this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+    this.onDiagnostic = options.onDiagnostic ?? (() => {});
+  }
+
+  /**
+   * Load persisted session metadata on Daemon startup and probe PIDs.
+   * Any non-finished session whose process is no longer alive is marked `"crashed"`.
+   */
+  async init(): Promise<void> {
+    let raw: unknown;
+    try {
+      raw = await readPrivate<unknown>(
+        join(this.stateDir, "swarm-daemon"),
+        SESSIONS_PERSIST_FILE,
+      );
+    } catch {
+      return;
+    }
+    if (!isRecord(raw)) return;
+    if (
+      typeof raw.nextSessionNumber === "number" &&
+      Number.isSafeInteger(raw.nextSessionNumber) &&
+      raw.nextSessionNumber > this.nextSessionNumber
+    ) {
+      this.nextSessionNumber = raw.nextSessionNumber;
+    }
+    if (!Array.isArray(raw.sessions)) return;
+    const now = new Date().toISOString();
+    let changed = false;
+
+    for (const item of raw.sessions) {
+      if (!isRecord(item) || typeof item.sessionId !== "string") continue;
+      const mode: SessionMode = item.mode === "exec" ? "exec" : "open";
+      const origin: SessionOrigin = item.origin === "cli" ? "cli" : "daemon";
+      const persistedStatus =
+        typeof item.status === "string"
+          ? (item.status as SessionStatus)
+          : "crashed";
+      if (persistedStatus === "finished") continue;
+
+      const pid = typeof item.pid === "number" ? item.pid : null;
+      const alive = pid !== null && this.isProcessAlive(pid);
+
+      let nextStatus: SessionStatus = persistedStatus;
+      let errorMsg: string | null =
+        typeof item.error === "string" ? item.error : null;
+
+      if (!alive) {
+        if (nextStatus !== "crashed") {
+          nextStatus = "crashed";
+          errorMsg =
+            errorMsg ??
+            "Session process is no longer running after daemon restart.";
+          changed = true;
+        }
+      } else if (origin === "daemon") {
+        // After a daemon restart, previous daemon-owned sessions lost their IPC channel;
+        // mark detached if still alive or crashed if no mcpUrl.
+        nextStatus =
+          typeof item.mcpUrl === "string" && item.mcpUrl.length > 0
+            ? "detached"
+            : "crashed";
+        if (nextStatus === "crashed") {
+          errorMsg = errorMsg ?? "Session lost daemon IPC after restart.";
+        }
+        changed = true;
+      }
+
+      const checkpoints: SessionCheckpoint[] = Array.isArray(item.checkpoints)
+        ? item.checkpoints
+            .filter(isRecord)
+            .filter(
+              (cp) =>
+                typeof cp.bundleCid === "string" &&
+                typeof cp.revision === "number",
+            )
+            .map((cp) => ({
+              bundleCid: cp.bundleCid as string,
+              revision: cp.revision as number,
+              createdAt: typeof cp.createdAt === "string" ? cp.createdAt : now,
+            }))
+        : [];
+
+      const session: InternalSession = {
+        sessionId: item.sessionId,
+        mode,
+        origin,
+        status: nextStatus,
+        target: typeof item.target === "string" ? item.target : null,
+        swarm: null,
+        bundleCid: typeof item.bundleCid === "string" ? item.bundleCid : null,
+        appCid: typeof item.appCid === "string" ? item.appCid : null,
+        runId: typeof item.runId === "string" ? item.runId : null,
+        readOnly: typeof item.readOnly === "boolean" ? item.readOnly : false,
+        webUrl: typeof item.webUrl === "string" ? item.webUrl : null,
+        mcpUrl: typeof item.mcpUrl === "string" ? item.mcpUrl : null,
+        viewUri: typeof item.viewUri === "string" ? item.viewUri : null,
+        pid,
+        revision: typeof item.revision === "number" ? item.revision : null,
+        checkpoints,
+        openedAt: typeof item.openedAt === "string" ? item.openedAt : now,
+        updatedAt: changed
+          ? now
+          : typeof item.updatedAt === "string"
+            ? item.updatedAt
+            : now,
+        error: errorMsg,
+        allTools: [],
+        views: [],
+        toolsLoaded: false,
+        attachedViewports: new Set<string>(),
+        cliCloseWaiters: [],
+      };
+      this.sessions.set(session.sessionId, session);
+
+      const numMatch = /^s(\d+)$/.exec(session.sessionId);
+      if (numMatch) {
+        const parsedNum = Number(numMatch[1]);
+        if (parsedNum >= this.nextSessionNumber) {
+          this.nextSessionNumber = parsedNum + 1;
+        }
+      }
+    }
+
+    if (changed) {
+      await this.persist();
+    }
+  }
+
+  private persist(): Promise<void> {
+    const records: PersistedSessionRecord[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.status === "finished") continue;
+      records.push({
+        sessionId: s.sessionId,
+        mode: s.mode,
+        origin: s.origin,
+        status: s.status,
+        target: s.target,
+        bundleCid: s.bundleCid,
+        appCid: s.appCid,
+        runId: s.runId,
+        readOnly: s.readOnly,
+        webUrl: s.webUrl,
+        mcpUrl: s.mcpUrl,
+        viewUri: s.viewUri,
+        pid: s.pid,
+        revision: s.revision,
+        checkpoints: [...s.checkpoints],
+        openedAt: s.openedAt,
+        updatedAt: s.updatedAt,
+        ...(s.error ? { error: s.error } : {}),
+      });
+    }
+    const payload: PersistedSessionsFile = {
+      v: 1,
+      nextSessionNumber: this.nextSessionNumber,
+      sessions: records,
+    };
+    this.persistChain = this.persistChain
+      .then(() =>
+        writePrivate(
+          join(this.stateDir, "swarm-daemon"),
+          SESSIONS_PERSIST_FILE,
+          payload,
+        ),
+      )
+      .catch((cause: unknown) => {
+        this.onDiagnostic(
+          `[session] Failed to persist sessions.json: ${formatError(cause)}`,
+        );
+      });
+    return this.persistChain;
+  }
+
+  private allocateSessionId(): string {
+    for (;;) {
+      const candidate = `s${this.nextSessionNumber++}`;
+      if (!this.sessions.has(candidate)) return candidate;
+    }
+  }
+
+  private activeSlotCount(): number {
+    let count = this.pendingSessionStarts;
+    for (const s of this.sessions.values()) {
+      if (
+        s.status === "starting" ||
+        s.status === "active" ||
+        s.status === "detached" ||
+        s.status === "closing"
+      ) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private enforceCapacity(): void {
+    if (this.activeSlotCount() >= this.maxSessions) {
+      throw new SessionRegistryError(
+        "MAX_SESSIONS_REACHED",
+        `Maximum concurrent managed sessions (${this.maxSessions}) reached. Close an existing session with session_close first.`,
+        { maxSessions: this.maxSessions, activeCount: this.activeSlotCount() },
+      );
+    }
+  }
+
+  private reserveCapacitySlot(): () => void {
+    this.enforceCapacity();
+    this.pendingSessionStarts++;
+    let released = false;
+    return () => {
+      if (!released) {
+        released = true;
+        this.pendingSessionStarts--;
+      }
+    };
+  }
+
+  hasActiveWork(): boolean {
+    if (this.pendingSessionStarts > 0) return true;
+    for (const s of this.sessions.values()) {
+      if (
+        s.status === "starting" ||
+        s.status === "active" ||
+        s.status === "detached"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  counts(): {
+    readonly activeSessions: number;
+    readonly detachedSessions: number;
+    readonly crashedSessions: number;
+  } {
+    let activeSessions = 0;
+    let detachedSessions = 0;
+    let crashedSessions = 0;
+    for (const s of this.sessions.values()) {
+      if (s.status === "active" || s.status === "starting") activeSessions++;
+      else if (s.status === "detached") detachedSessions++;
+      else if (s.status === "crashed") crashedSessions++;
+    }
+    return { activeSessions, detachedSessions, crashedSessions };
+  }
+
+  private toSummary(s: InternalSession): SessionSummary {
+    return {
+      sessionId: s.sessionId,
+      mode: s.mode,
+      origin: s.origin,
+      status: s.status,
+      target: s.target,
+      bundleCid: s.bundleCid,
+      appCid: s.appCid,
+      runId: s.runId,
+      readOnly: s.readOnly,
+      webUrl: s.webUrl,
+      viewUri: s.viewUri,
+      pid: s.pid,
+      revision: s.revision,
+      checkpointsCount: s.checkpoints.length,
+      openedAt: s.openedAt,
+      updatedAt: s.updatedAt,
+      ...(s.saved !== undefined ? { saved: s.saved } : {}),
+      ...(s.outputCid !== undefined ? { outputCid: s.outputCid } : {}),
+      ...(s.error ? { error: s.error } : {}),
+    };
+  }
+
+  private toDetail(s: InternalSession): SessionDetail {
+    return {
+      ...this.toSummary(s),
+      mcpUrl: s.mcpUrl,
+      checkpoints: [...s.checkpoints],
+      attachedViewports: [...s.attachedViewports],
+      ...(s.published !== undefined ? { published: s.published } : {}),
+    };
+  }
+
+  private modelVisibleTools(s: InternalSession): AppToolSpec[] {
+    return s.allTools.filter((tool) => tool.visibility.includes("model"));
+  }
+
+  private requireSession(sessionId: string): InternalSession {
+    const s = this.sessions.get(sessionId);
+    if (!s) {
+      throw new SessionRegistryError(
+        "SESSION_NOT_FOUND",
+        `Session "${sessionId}" not found. Call session_list to inspect available sessions.`,
+        { sessionId },
+      );
+    }
+    return s;
+  }
+
+  private async ensureDownstreamConnected(
+    session: InternalSession,
+  ): Promise<DownstreamMcpClient> {
+    if (
+      session.status === "closing" ||
+      session.status === "finished" ||
+      session.status === "crashed"
+    ) {
+      throw new SessionRegistryError(
+        "SESSION_CLOSED",
+        `Session "${session.sessionId}" is in status "${session.status}" and cannot connect to downstream MCP.`,
+        { sessionId: session.sessionId, status: session.status },
+      );
+    }
+    if (session.downstreamClient && session.toolsLoaded) {
+      return session.downstreamClient;
+    }
+    if (session.connectingPromise) {
+      return session.connectingPromise;
+    }
+    if (!session.mcpUrl) {
+      throw new SessionRegistryError(
+        "SESSION_NO_MCP",
+        `Session "${session.sessionId}" does not expose a downstream MCP endpoint.`,
+        { sessionId: session.sessionId },
+      );
+    }
+
+    const connectTask = (async (): Promise<DownstreamMcpClient> => {
+      let client = session.downstreamClient;
+      let createdHere = false;
+      try {
+        if (!client) {
+          const capabilities: ClientCapabilities = {
+            experimental: {
+              [MCP_APPS_EXTENSION_ID]: {
+                mimeTypes: [MCP_APPS_MIME_TYPE],
+              },
+            },
+          };
+          client = await withTimeout(
+            (signal) =>
+              this.createDownstreamClientFn(session.mcpUrl!, capabilities, {
+                signal,
+                timeoutMs: this.startupTimeoutMs,
+              }),
+            this.startupTimeoutMs,
+            `Downstream MCP connect for session ${session.sessionId}`,
+          );
+          createdHere = true;
+          if (
+            session.status === "closing" ||
+            session.status === "finished" ||
+            session.status === "crashed"
+          ) {
+            throw new SessionRegistryError(
+              "SESSION_CLOSED",
+              `Session "${session.sessionId}" transitioned to "${session.status}" while connecting to downstream MCP.`,
+              { sessionId: session.sessionId, status: session.status },
+            );
+          }
+        }
+        if (!session.toolsLoaded) {
+          const [toolsRes, resourcesRes] = await withTimeout(
+            (signal) =>
+              Promise.all([
+                client!.listTools({ signal }),
+                client!.listResources({ signal }),
+              ]),
+            this.startupTimeoutMs,
+            `Downstream MCP discovery for session ${session.sessionId}`,
+          );
+          if (
+            session.status === "closing" ||
+            session.status === "finished" ||
+            session.status === "crashed"
+          ) {
+            throw new SessionRegistryError(
+              "SESSION_CLOSED",
+              `Session "${session.sessionId}" transitioned to "${session.status}" during downstream MCP discovery.`,
+              { sessionId: session.sessionId, status: session.status },
+            );
+          }
+          session.allTools = toolsRes.tools.map(toAppToolSpec);
+          session.views = resourcesRes.resources
+            .filter((r) => r.uri.startsWith("ui://"))
+            .map((r) => ({
+              uri: r.uri,
+              name: r.name,
+              ...(r.description !== undefined
+                ? { description: r.description }
+                : {}),
+              ...(r.mimeType !== undefined ? { mimeType: r.mimeType } : {}),
+            }));
+          session.viewUri = session.views[0]?.uri ?? null;
+          session.readOnly = inferReadOnly(session.allTools, session.mode);
+          session.toolsLoaded = true;
+        }
+        session.downstreamClient = client;
+        return client;
+      } catch (cause) {
+        if (createdHere && client) {
+          await client.close().catch(() => {});
+        }
+        throw cause;
+      }
+    })().finally(() => {
+      if (session.connectingPromise === connectTask) {
+        session.connectingPromise = undefined;
+      }
+    });
+
+    session.connectingPromise = connectTask;
+    return connectTask;
+  }
+
+  private startManagedAppFor(
+    prepared: PreparedRun,
+    sessionId: string,
+    openBrowser?: boolean,
+  ): ManagedDaemonApp {
+    if (this.startManagedAppFn) {
+      return this.startManagedAppFn(prepared, {
+        sessionId,
+        ...(openBrowser !== undefined ? { openBrowser } : {}),
+        graceMs: this.graceMs,
+        onDiagnostic: this.onDiagnostic,
+      });
+    }
+    if (!this.runHost) {
+      throw new SessionRegistryError(
+        "DAEMON_UNAVAILABLE",
+        "SessionRegistry is not configured with a runHost.",
+      );
+    }
+    return startInProcessManagedApp(this.runHost, prepared, {
+      sessionId,
+      ...(openBrowser !== undefined ? { openBrowser } : {}),
+      graceMs: this.graceMs,
+      onDiagnostic: this.onDiagnostic,
+    });
+  }
+
+  private async launchDaemonSession(
+    mode: SessionMode,
+    prepared: PreparedRun,
+    meta: {
+      readonly target: string | null;
+      readonly swarm: string | null;
+      readonly openBrowser?: boolean;
+      readonly viewportId?: string;
+    },
+    releaseReservedSlot?: () => void,
+  ): Promise<{
+    readonly session: SessionSummary;
+    readonly tools: AppToolInlineSummary[];
+    readonly views: readonly AppViewSpec[];
+  }> {
+    if (!releaseReservedSlot) {
+      this.enforceCapacity();
+    }
+    const sessionId = this.allocateSessionId();
+    const now = new Date().toISOString();
+
+    const session: InternalSession = {
+      sessionId,
+      mode,
+      origin: "daemon",
+      status: "starting",
+      target: meta.target,
+      swarm: meta.swarm,
+      bundleCid: prepared.targetCid ?? null,
+      appCid: prepared.appCid,
+      runId: prepared.runId,
+      readOnly: mode === "exec",
+      webUrl: null,
+      mcpUrl: null,
+      viewUri: null,
+      pid: null,
+      revision: null,
+      checkpoints: [],
+      openedAt: now,
+      updatedAt: now,
+      allTools: [],
+      views: [],
+      toolsLoaded: false,
+      attachedViewports: new Set(meta.viewportId ? [meta.viewportId] : []),
+      cliCloseWaiters: [],
+    };
+    releaseReservedSlot?.();
+    this.sessions.set(sessionId, session);
+    await this.persist();
+
+    let managedApp: ManagedDaemonApp | undefined;
+    try {
+      managedApp = this.startManagedAppFor(
+        prepared,
+        sessionId,
+        meta.openBrowser,
+      );
+      session.managedApp = managedApp;
+      session.pid = managedApp.pid;
+
+      // Monitor unexpected exit -> transition active/detached to crashed
+      void managedApp.exited.then((exit) => {
+        if (session.status === "active" || session.status === "detached") {
+          session.status = "crashed";
+          session.error = `App process exited unexpectedly (code=${String(exit.code)}, signal=${String(exit.signal)}).`;
+          session.updatedAt = new Date().toISOString();
+          const client = session.downstreamClient;
+          session.downstreamClient = undefined;
+          void client?.close().catch(() => {});
+          void this.persist();
+        }
+      });
+
+      const descriptor = await withTimeout(
+        () => managedApp!.ready,
+        this.startupTimeoutMs,
+        `Starting ${mode} app for session ${sessionId}`,
+      );
+      session.webUrl = descriptor.interfaces.web?.url ?? null;
+      session.mcpUrl = descriptor.interfaces.mcp?.url ?? null;
+      if (descriptor.bundleCid) session.bundleCid = descriptor.bundleCid;
+      if (descriptor.appCid) session.appCid = descriptor.appCid;
+
+      if (session.mcpUrl) {
+        await this.ensureDownstreamConnected(session);
+      }
+
+      session.status = "active";
+      session.updatedAt = new Date().toISOString();
+      await this.persist();
+
+      return {
+        session: this.toSummary(session),
+        tools: summarizeToolsForInline(this.modelVisibleTools(session)),
+        views: [...session.views],
+      };
+    } catch (cause) {
+      const client = session.downstreamClient;
+      session.downstreamClient = undefined;
+      await client?.close().catch(() => {});
+      if (managedApp) {
+        await managedApp
+          .close({ cancel: true, reason: formatError(cause) })
+          .catch(() => {});
+      } else if (this.runHost) {
+        await this.runHost
+          .cancelRun(prepared.runId, {
+            exitCode: 1,
+            reason: formatError(cause),
+          })
+          .catch(() => {});
+      }
+      this.sessions.delete(sessionId);
+      await this.persist();
+      throw cause;
+    }
+  }
+
+  async openSession(
+    params: SessionOpenParams,
+    viewportId?: string,
+  ): Promise<{
+    readonly session: SessionSummary;
+    readonly tools: AppToolInlineSummary[];
+    readonly views: readonly AppViewSpec[];
+  }> {
+    if (!this.runHost) {
+      throw new SessionRegistryError(
+        "DAEMON_UNAVAILABLE",
+        "SessionRegistry is not configured with a runHost.",
+      );
+    }
+    const releaseSlot = this.reserveCapacitySlot();
+    let prepared: PreparedRun | undefined;
+    let handedOff = false;
+    try {
+      const resolvedTarget = await this.resolveTarget(params.target);
+      prepared = await this.runHost.prepareRun({
+        origin: "open",
+        target: resolvedTarget,
+        ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+        ...(params.app !== undefined ? { appCid: params.app } : {}),
+        ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+        history: true,
+        retain: true,
+      });
+      handedOff = true;
+      return await this.launchDaemonSession(
+        "open",
+        prepared,
+        {
+          target: params.target,
+          swarm: params.swarm ?? null,
+          ...(params.openBrowser !== undefined
+            ? { openBrowser: params.openBrowser }
+            : {}),
+          ...(viewportId !== undefined ? { viewportId } : {}),
+        },
+        releaseSlot,
+      );
+    } catch (cause) {
+      if (prepared && !handedOff) {
+        await this.runHost
+          .cancelRun(prepared.runId, {
+            exitCode: 1,
+            reason: formatError(cause),
+          })
+          .catch(() => {});
+      }
+      throw cause;
+    } finally {
+      releaseSlot();
+    }
+  }
+
+  async execSession(
+    params: SessionExecParams,
+    viewportId?: string,
+  ): Promise<{
+    readonly session: SessionSummary;
+    readonly tools: AppToolInlineSummary[];
+    readonly views: readonly AppViewSpec[];
+  }> {
+    if (!this.runHost) {
+      throw new SessionRegistryError(
+        "DAEMON_UNAVAILABLE",
+        "SessionRegistry is not configured with a runHost.",
+      );
+    }
+    const releaseSlot = this.reserveCapacitySlot();
+    let prepared: PreparedRun | undefined;
+    let handedOff = false;
+    try {
+      const resolvedApp = await this.resolveTarget(params.app);
+      prepared = await this.runHost.prepareRun({
+        origin: "exec",
+        appCid: resolvedApp,
+        ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+        ...(params.argv !== undefined ? { argv: params.argv } : {}),
+        ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+        history: true,
+        retain: true,
+      });
+      handedOff = true;
+      return await this.launchDaemonSession(
+        "exec",
+        prepared,
+        {
+          target: null,
+          swarm: params.swarm ?? null,
+          ...(params.openBrowser !== undefined
+            ? { openBrowser: params.openBrowser }
+            : {}),
+          ...(viewportId !== undefined ? { viewportId } : {}),
+        },
+        releaseSlot,
+      );
+    } catch (cause) {
+      if (prepared && !handedOff) {
+        await this.runHost
+          .cancelRun(prepared.runId, {
+            exitCode: 1,
+            reason: formatError(cause),
+          })
+          .catch(() => {});
+      }
+      throw cause;
+    } finally {
+      releaseSlot();
+    }
+  }
+
+  async registerCliSession(
+    params: RegisterCliSessionParams,
+  ): Promise<SessionSummary> {
+    this.enforceCapacity();
+    const sessionId =
+      params.sessionId && params.sessionId.trim().length > 0
+        ? params.sessionId.trim()
+        : this.allocateSessionId();
+    const now = new Date().toISOString();
+
+    const session: InternalSession = {
+      sessionId,
+      mode: params.mode,
+      origin: "cli",
+      status: "active",
+      target: params.target ?? null,
+      swarm: null,
+      bundleCid: params.bundleCid ?? null,
+      appCid: params.appCid ?? null,
+      runId: params.runId ?? null,
+      readOnly: params.readOnly ?? params.mode === "exec",
+      webUrl: params.webUrl ?? null,
+      mcpUrl: params.mcpUrl ?? null,
+      viewUri: null,
+      pid: params.pid ?? null,
+      revision: params.revision ?? null,
+      checkpoints: [],
+      openedAt: now,
+      updatedAt: now,
+      allTools: [],
+      views: [],
+      toolsLoaded: false,
+      attachedViewports: new Set<string>(),
+      cliCloseWaiters: [],
+    };
+    this.sessions.set(sessionId, session);
+    if (session.mcpUrl) {
+      await this.ensureDownstreamConnected(session).catch((cause: unknown) => {
+        this.onDiagnostic(
+          `[session][${sessionId}] Deferred downstream MCP discovery: ${formatError(cause)}`,
+        );
+      });
+    }
+    await this.persist();
+    return this.toSummary(session);
+  }
+
+  async heartbeatCliSession(
+    sessionId: string,
+    params: HeartbeatCliSessionParams = {},
+  ): Promise<{
+    readonly ok: true;
+    readonly status: SessionStatus;
+    readonly closeRequest: SessionCloseRequestSignal | null;
+  }> {
+    const session = this.requireSession(sessionId);
+    session.updatedAt = new Date().toISOString();
+    if (params.revision !== undefined) session.revision = params.revision;
+    if (params.webUrl !== undefined) session.webUrl = params.webUrl;
+    if (params.mcpUrl !== undefined) session.mcpUrl = params.mcpUrl;
+    if (params.checkpoint) {
+      session.checkpoints.push({
+        bundleCid: params.checkpoint.bundleCid,
+        revision: params.checkpoint.revision,
+        createdAt: session.updatedAt,
+      });
+    }
+    await this.persist();
+    return {
+      ok: true,
+      status: session.status,
+      closeRequest: session.pendingCloseRequest ?? null,
+    };
+  }
+
+  async unregisterCliSession(
+    sessionId: string,
+    params: UnregisterCliSessionParams = {},
+  ): Promise<SessionSummary> {
+    const session = this.requireSession(sessionId);
+    const client = session.downstreamClient;
+    session.downstreamClient = undefined;
+    await client?.close().catch(() => {});
+
+    session.updatedAt = new Date().toISOString();
+    if (params.crashed) {
+      session.status = "crashed";
+      session.error = params.error ?? "CLI session exited abnormally.";
+    } else {
+      session.status = "finished";
+      session.saved = params.saved ?? false;
+      session.outputCid = params.outputCid ?? null;
+    }
+
+    const waiters = session.cliCloseWaiters.splice(0);
+    for (const wake of waiters) wake();
+
+    await this.persist();
+    return this.toSummary(session);
+  }
+
+  listSessions(
+    options: { readonly includeCrashed?: boolean } = {},
+  ): SessionSummary[] {
+    const includeCrashed = options.includeCrashed ?? true;
+    const result: SessionSummary[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.status === "finished") continue;
+      if (!includeCrashed && s.status === "crashed") continue;
+      result.push(this.toSummary(s));
+    }
+    return result;
+  }
+
+  async inspectSession(sessionId: string): Promise<{
+    readonly session: SessionDetail;
+    readonly tools: readonly AppToolSpec[];
+    readonly views: readonly AppViewSpec[];
+  }> {
+    const session = this.requireSession(sessionId);
+    if (
+      (session.status === "active" || session.status === "detached") &&
+      session.mcpUrl &&
+      !session.toolsLoaded
+    ) {
+      await this.ensureDownstreamConnected(session);
+    }
+    return {
+      session: this.toDetail(session),
+      tools: this.modelVisibleTools(session),
+      views: [...session.views],
+    };
+  }
+
+  attachViewport(sessionId: string, viewportId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.attachedViewports.add(viewportId);
+  }
+
+  async onViewportDisconnected(viewportId: string): Promise<void> {
+    let changed = false;
+    const now = new Date().toISOString();
+    for (const session of this.sessions.values()) {
+      if (!session.attachedViewports.has(viewportId)) continue;
+      session.attachedViewports.delete(viewportId);
+      if (
+        session.origin === "daemon" &&
+        session.status === "active" &&
+        session.attachedViewports.size === 0
+      ) {
+        session.status = "detached";
+        session.updatedAt = now;
+        changed = true;
+      }
+    }
+    if (changed) {
+      await this.persist();
+    }
+  }
+
+  async viewSession(
+    sessionId: string,
+    viewUri?: string,
+    viewportId?: string,
+  ): Promise<SessionViewResult> {
+    const session = this.requireSession(sessionId);
+    if (session.status !== "active" && session.status !== "detached") {
+      throw new SessionRegistryError(
+        "SESSION_NOT_CALLABLE",
+        `Session "${sessionId}" is in status "${session.status}" and cannot be viewed.`,
+        { sessionId, status: session.status },
+      );
+    }
+    if (session.mcpUrl && !session.toolsLoaded) {
+      await this.ensureDownstreamConnected(session);
+    }
+    let resolvedViewUri = viewUri ?? session.viewUri;
+    if (viewUri !== undefined) {
+      const matched = session.views.find((v) => v.uri === viewUri);
+      if (!matched) {
+        throw new SessionRegistryError(
+          "VIEW_NOT_FOUND",
+          `View "${viewUri}" not found in session "${sessionId}". Available views: ${session.views.map((v) => v.uri).join(", ") || "(none)"}.`,
+          {
+            sessionId,
+            viewUri,
+            availableViews: session.views.map((v) => v.uri),
+          },
+        );
+      }
+      resolvedViewUri = matched.uri;
+    }
+
+    let changed = false;
+    if (session.status === "detached") {
+      session.status = "active";
+      changed = true;
+    }
+    if (viewportId) {
+      session.attachedViewports.add(viewportId);
+    }
+    session.updatedAt = new Date().toISOString();
+    if (changed) await this.persist();
+
+    const summary = `Session ${session.sessionId} (${session.mode}, ${session.status})${session.webUrl ? ` — Web UI: ${session.webUrl}` : ""}`;
+    return {
+      sessionId: session.sessionId,
+      mode: session.mode,
+      status: session.status,
+      webUrl: session.webUrl,
+      viewUri: resolvedViewUri,
+      summary,
+    };
+  }
+
+  async fetchViewHtml(
+    sessionId: string,
+    viewUri?: string,
+  ): Promise<SessionFetchViewResult> {
+    const session = this.requireSession(sessionId);
+    if (session.status !== "active" && session.status !== "detached") {
+      throw new SessionRegistryError(
+        "SESSION_NOT_CALLABLE",
+        `Session "${sessionId}" is in status "${session.status}" and cannot serve UI views.`,
+        { sessionId, status: session.status },
+      );
+    }
+    const client = await this.ensureDownstreamConnected(session);
+    const resolvedUri = viewUri ?? session.viewUri ?? session.views[0]?.uri;
+    if (!resolvedUri) {
+      throw new SessionRegistryError(
+        "VIEW_NOT_FOUND",
+        `Session "${sessionId}" does not expose any MCP App UI view.`,
+        { sessionId },
+      );
+    }
+
+    const result = await withTimeout(
+      (signal) =>
+        client.readResource(
+          { uri: resolvedUri },
+          { signal, timeoutMs: this.downstreamTimeoutMs },
+        ),
+      this.downstreamTimeoutMs,
+      `Fetching view ${resolvedUri} for session ${sessionId}`,
+    );
+
+    const htmlEntry =
+      result.contents.find(
+        (item) =>
+          "text" in item &&
+          typeof item.text === "string" &&
+          typeof item.mimeType === "string" &&
+          item.mimeType.toLowerCase().startsWith("text/html"),
+      ) ??
+      result.contents.find(
+        (item) => "text" in item && typeof item.text === "string",
+      );
+
+    if (
+      !htmlEntry ||
+      !("text" in htmlEntry) ||
+      typeof htmlEntry.text !== "string"
+    ) {
+      throw new SessionRegistryError(
+        "VIEW_NOT_FOUND",
+        `View "${resolvedUri}" in session "${sessionId}" returned no HTML text content.`,
+        { sessionId, viewUri: resolvedUri },
+      );
+    }
+
+    return {
+      sessionId,
+      viewUri: resolvedUri,
+      mimeType: htmlEntry.mimeType ?? MCP_APPS_MIME_TYPE,
+      html: htmlEntry.text,
+    };
+  }
+
+  async callTool(
+    sessionId: string,
+    toolName: string,
+    args: Record<string, unknown> = {},
+    options: {
+      readonly viewportId?: string;
+      readonly caller?: "model" | "app";
+    } = {},
+  ): Promise<{
+    readonly sessionId: string;
+    readonly tool: string;
+    readonly result: CallToolResult;
+  }> {
+    const session = this.requireSession(sessionId);
+    if (session.status !== "active" && session.status !== "detached") {
+      throw new SessionRegistryError(
+        "SESSION_NOT_CALLABLE",
+        `Session "${sessionId}" is in status "${session.status}" and cannot accept tool calls.`,
+        { sessionId, status: session.status },
+      );
+    }
+
+    // 1. Detached -> active auto-activation
+    let statusChanged = false;
+    if (session.status === "detached") {
+      session.status = "active";
+      statusChanged = true;
+    }
+    if (options.viewportId) {
+      session.attachedViewports.add(options.viewportId);
+    }
+    session.updatedAt = new Date().toISOString();
+
+    const client = await this.ensureDownstreamConnected(session);
+    const caller = options.caller ?? "model";
+
+    // 2. Tool existence & visibility check
+    const toolSpec = session.allTools.find((t) => t.name === toolName);
+    const visibleTools = session.allTools.filter((t) =>
+      t.visibility.includes(caller),
+    );
+    if (!toolSpec || !toolSpec.visibility.includes(caller)) {
+      const availableTools = visibleTools.map((t) => t.name);
+      throw new SessionRegistryError(
+        "TOOL_NOT_FOUND",
+        `Tool "${toolName}" is not available in session "${sessionId}". Available tools: ${availableTools.join(", ") || "(none)"}.`,
+        { sessionId, tool: toolName, availableTools },
+      );
+    }
+
+    // 3. JSON Schema pre-validation
+    const validation = validateJsonSchema(toolSpec.inputSchema, args);
+    if (!validation.valid) {
+      throw new SessionRegistryError(
+        "INVALID_ARGUMENTS",
+        `Invalid arguments for tool "${toolName}" in session "${sessionId}": ${validation.errors.join("; ")}`,
+        {
+          sessionId,
+          tool: toolName,
+          errors: validation.errors,
+          inputSchema: toolSpec.inputSchema,
+        },
+        2,
+      );
+    }
+
+    // 4. Forward to downstream MCP server & sync observation state
+    const result = await withTimeout(
+      (signal) =>
+        client.callTool(
+          { name: toolName, arguments: args },
+          { signal, timeoutMs: this.downstreamTimeoutMs },
+        ),
+      this.downstreamTimeoutMs,
+      `Tool "${toolName}" in session ${sessionId}`,
+    );
+
+    this.syncObservationsFromResult(session, toolName, result);
+    session.updatedAt = new Date().toISOString();
+    if (
+      statusChanged ||
+      session.revision !== null ||
+      session.checkpoints.length > 0
+    ) {
+      await this.persist();
+    }
+
+    return {
+      sessionId,
+      tool: toolName,
+      result,
+    };
+  }
+
+  private syncObservationsFromResult(
+    session: InternalSession,
+    toolName: string,
+    result: CallToolResult,
+  ): void {
+    if (result.isError) return;
+    const sc = isRecord(result.structuredContent)
+      ? result.structuredContent
+      : undefined;
+    if (!sc) return;
+    if (typeof sc.revision === "number" && Number.isFinite(sc.revision)) {
+      session.revision = sc.revision;
+    }
+    if (
+      toolName === "checkpoint" &&
+      typeof sc.bundleCid === "string" &&
+      typeof sc.revision === "number"
+    ) {
+      const exists = session.checkpoints.some(
+        (cp) => cp.bundleCid === sc.bundleCid && cp.revision === sc.revision,
+      );
+      if (!exists) {
+        session.checkpoints.push({
+          bundleCid: sc.bundleCid,
+          revision: sc.revision,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+  }
+
+  async closeSession(params: {
+    readonly sessionId: string;
+    readonly save?: boolean;
+    readonly publishTarget?: string;
+  }): Promise<SessionCloseResult> {
+    const session = this.requireSession(params.sessionId);
+
+    if (session.status === "finished") {
+      return {
+        sessionId: session.sessionId,
+        status: "finished",
+        saved: session.saved ?? false,
+        outputCid: session.outputCid ?? null,
+        ...(session.published !== undefined
+          ? { published: session.published }
+          : {}),
+      };
+    }
+
+    if (session.closingPromise) {
+      return session.closingPromise;
+    }
+
+    // Crashed session cleanup -> finished
+    if (session.status === "crashed") {
+      const client = session.downstreamClient;
+      session.downstreamClient = undefined;
+      await client?.close().catch(() => {});
+      session.status = "finished";
+      session.saved = false;
+      session.outputCid = null;
+      session.updatedAt = new Date().toISOString();
+      await this.persist();
+      return {
+        sessionId: session.sessionId,
+        status: "finished",
+        saved: false,
+        outputCid: null,
+      };
+    }
+
+    // Editable open session requires explicit save: boolean
+    if (
+      session.mode === "open" &&
+      !session.readOnly &&
+      typeof params.save !== "boolean"
+    ) {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        `Editable open session "${session.sessionId}" requires an explicit "save" boolean (true to save changes, false to discard).`,
+        { sessionId: session.sessionId, mode: session.mode, readOnly: false },
+        2,
+      );
+    }
+
+    const effectiveSave =
+      typeof params.save === "boolean" ? params.save : false;
+
+    session.status = "closing";
+    session.updatedAt = new Date().toISOString();
+    await this.persist();
+
+    const closeTask = (async (): Promise<SessionCloseResult> => {
+      let outputCid: string | null = null;
+      let published: { readonly target: string; readonly cid: string } | null =
+        null;
+
+      if (session.origin === "daemon") {
+        // Trigger downstream finish/cancel tool if available so open-sdk submits/cancels cleanly
+        if (session.downstreamClient && !session.readOnly) {
+          const lifecycleTool = effectiveSave ? "finish" : "cancel";
+          const hasLifecycleTool = session.allTools.some(
+            (t) => t.name === lifecycleTool,
+          );
+          if (hasLifecycleTool) {
+            try {
+              const res = await withTimeout(
+                (signal) =>
+                  session.downstreamClient!.callTool(
+                    { name: lifecycleTool, arguments: {} },
+                    { signal, timeoutMs: this.downstreamTimeoutMs },
+                  ),
+                this.downstreamTimeoutMs,
+                `Downstream ${lifecycleTool} for session ${session.sessionId}`,
+              );
+              if (
+                effectiveSave &&
+                !res.isError &&
+                isRecord(res.structuredContent) &&
+                typeof res.structuredContent.bundleCid === "string"
+              ) {
+                outputCid = res.structuredContent.bundleCid;
+              }
+            } catch (cause) {
+              this.onDiagnostic(
+                `[session][${session.sessionId}] Downstream ${lifecycleTool} error: ${formatError(cause)}`,
+              );
+            }
+          }
+        }
+
+        const client = session.downstreamClient;
+        session.downstreamClient = undefined;
+        await client?.close().catch(() => {});
+
+        if (session.managedApp) {
+          await session.managedApp.close({
+            cancel: !effectiveSave && !session.readOnly,
+            reason: effectiveSave
+              ? "Session closed with save."
+              : "Session closed without saving.",
+          });
+          const exit = await session.managedApp.exited;
+          if (effectiveSave || session.mode === "exec") {
+            outputCid = exit.outputCid ?? outputCid;
+          } else {
+            outputCid = null;
+          }
+          session.managedApp = undefined;
+        }
+      } else {
+        // origin === "cli"
+        session.pendingCloseRequest = {
+          save: effectiveSave,
+          ...(params.publishTarget !== undefined
+            ? { publishTarget: params.publishTarget }
+            : {}),
+          requestedAt: new Date().toISOString(),
+        };
+
+        // Best-effort trigger downstream finish/cancel tool if connected
+        if (session.downstreamClient) {
+          const lifecycleTool = effectiveSave ? "finish" : "cancel";
+          const hasLifecycleTool = session.allTools.some(
+            (t) => t.name === lifecycleTool,
+          );
+          if (hasLifecycleTool) {
+            try {
+              const res = await withTimeout(
+                (signal) =>
+                  session.downstreamClient!.callTool(
+                    { name: lifecycleTool, arguments: {} },
+                    { signal, timeoutMs: this.graceMs },
+                  ),
+                this.graceMs,
+                `CLI downstream ${lifecycleTool} for session ${session.sessionId}`,
+              );
+              if (
+                effectiveSave &&
+                !res.isError &&
+                isRecord(res.structuredContent) &&
+                typeof res.structuredContent.bundleCid === "string"
+              ) {
+                outputCid = res.structuredContent.bundleCid;
+              }
+            } catch {
+              // CLI process may handle close via heartbeat signal.
+            }
+          }
+        }
+
+        // Wait briefly for CLI to unregister cleanly
+        const isAlreadyFinished = (): boolean => session.status === "finished";
+        if (!isAlreadyFinished()) {
+          await new Promise<void>((resolveWait) => {
+            const timer = setTimeout(resolveWait, Math.min(this.graceMs, 1000));
+            timer.unref();
+            session.cliCloseWaiters.push(() => {
+              clearTimeout(timer);
+              resolveWait();
+            });
+          });
+        }
+
+        const client = session.downstreamClient;
+        session.downstreamClient = undefined;
+        await client?.close().catch(() => {});
+        if (session.outputCid) {
+          outputCid = session.outputCid;
+        }
+      }
+
+      if (
+        effectiveSave &&
+        params.publishTarget &&
+        outputCid &&
+        this.runHost?.publishOutput
+      ) {
+        published = await this.runHost.publishOutput(
+          params.publishTarget,
+          outputCid,
+          session.swarm ?? undefined,
+        );
+      }
+
+      session.status = "finished";
+      session.saved = effectiveSave;
+      session.outputCid =
+        effectiveSave || session.mode === "exec" ? outputCid : null;
+      session.published = published;
+      session.updatedAt = new Date().toISOString();
+      session.closingPromise = undefined;
+      await this.persist();
+
+      return {
+        sessionId: session.sessionId,
+        status: "finished",
+        saved: session.saved,
+        outputCid: session.outputCid,
+        ...(published ? { published } : {}),
+      };
+    })();
+
+    session.closingPromise = closeTask;
+    return closeTask;
+  }
+
+  async shutdown(): Promise<void> {
+    const tasks: Promise<void>[] = [];
+    for (const session of this.sessions.values()) {
+      const client = session.downstreamClient;
+      session.downstreamClient = undefined;
+      if (client) {
+        tasks.push(client.close().catch(() => {}));
+      }
+      if (session.origin === "daemon" && session.managedApp) {
+        const app = session.managedApp;
+        session.managedApp = undefined;
+        tasks.push(
+          app
+            .close({ cancel: true, reason: "Daemon shutting down." })
+            .catch(() => {}),
+        );
+      }
+    }
+    await Promise.allSettled(tasks);
+    await this.persistChain;
+  }
+}

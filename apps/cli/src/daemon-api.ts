@@ -105,6 +105,7 @@ import {
   swarmMembers,
   swarmMeta,
   swarmRegistrations,
+  swarmSkills,
   swarmTemplates,
   swarmTypeSkill,
   swarmTypeSkills,
@@ -119,6 +120,14 @@ import { manageSkills, syncDaemonSkills } from "./skills.js";
 import { inspectTemplate } from "./templates.js";
 import { templateOutputTree } from "./template-presentation.js";
 import { appSchemaCid, schemaAlias } from "./app-definition.js";
+import type { PreparedRun } from "./daemon-client.js";
+import type { DaemonMcpBackend } from "./daemon-mcp.js";
+import {
+  SessionRegistry,
+  SessionRegistryError,
+  type SessionMode,
+  type SessionRunHost,
+} from "./daemon-session-registry.js";
 import type { MemberRole } from "./swarm-envelope.js";
 import type { InProcessKeyedMutex } from "./swarm.js";
 
@@ -320,6 +329,25 @@ function errorToPayload(cause: unknown): {
   status: number;
   payload: DaemonErrorPayload;
 } {
+  if (cause instanceof SessionRegistryError) {
+    const status =
+      cause.code === "SESSION_NOT_FOUND" ||
+      cause.code === "TOOL_NOT_FOUND" ||
+      cause.code === "VIEW_NOT_FOUND"
+        ? 404
+        : cause.code === "MAX_SESSIONS_REACHED"
+          ? 429
+          : 400;
+    return {
+      status,
+      payload: {
+        code: cause.code,
+        message: cause.message,
+        exitCode: cause.exitCode,
+        phase: cause.phase,
+      },
+    };
+  }
   if (cause instanceof HostError) {
     const status =
       cause.exitCode === 2 || cause.code === "SYNTAX"
@@ -376,11 +404,13 @@ function errorToPayload(cause: unknown): {
 
 export class DaemonService {
   readonly stateDir: string;
+  readonly startedAt: string;
   readonly env: NodeJS.ProcessEnv;
   readonly state: State;
   readonly telemetry: DaemonTelemetry;
   readonly mutex: InProcessKeyedMutex;
   readonly builtins: BuiltinContent;
+  readonly sessionRegistry: SessionRegistry;
 
   private sharedStore: IpfsStore | undefined;
   private storeInit: Promise<IpfsStore> | undefined;
@@ -409,6 +439,7 @@ export class DaemonService {
     onSwarmChange?: (url?: string) => void,
   ) {
     this.stateDir = stateDir;
+    this.startedAt = new Date().toISOString();
     this.env = env;
     this.state = state;
     this.ownsState = ownsState;
@@ -421,6 +452,14 @@ export class DaemonService {
     this.diagnostic = diagnostic;
     this.ensureDaemonFn = ensureDaemonFn;
     this.onSwarmChange = onSwarmChange;
+    this.sessionRegistry = new SessionRegistry({
+      stateDir,
+      env,
+      runHost: this.createSessionRunHost(),
+      onDiagnostic: (text) => {
+        this.diagnostic?.(text);
+      },
+    });
   }
 
   static async create(options: DaemonServiceOptions): Promise<DaemonService> {
@@ -440,7 +479,7 @@ export class DaemonService {
         telemetry.wrapDatabase(db, "state"),
       );
     const ownsStore = !options.store;
-    return new DaemonService(
+    const service = new DaemonService(
       stateDir,
       env,
       state,
@@ -455,6 +494,8 @@ export class DaemonService {
       options.ensureDaemon,
       options.onSwarmChange,
     );
+    await service.sessionRegistry.init();
+    return service;
   }
 
   async getStore(): Promise<IpfsStore> {
@@ -504,7 +545,12 @@ export class DaemonService {
     return this.activeRuns.size > 0;
   }
 
+  hasActiveWork(): boolean {
+    return this.hasActiveRuns() || this.sessionRegistry.hasActiveWork();
+  }
+
   async close(): Promise<void> {
+    await this.sessionRegistry.shutdown().catch(() => {});
     this.abortActiveRequests(
       new HostError("Daemon shutting down.", 143, "CANCELLED", "daemon"),
     );
@@ -1359,6 +1405,146 @@ export class DaemonService {
           }
         },
       };
+    }
+
+    // 5. /v1/sessions/*
+    if (method === "GET" && pathname === "/v1/sessions") {
+      return {
+        pattern: "/v1/sessions",
+        params: {},
+        handler: ({ searchParams }) => {
+          const includeCrashed = searchParams.get("includeCrashed") !== "false";
+          return {
+            sessions: this.sessionRegistry.listSessions({ includeCrashed }),
+          };
+        },
+      };
+    }
+    if (method === "POST" && pathname === "/v1/sessions/register") {
+      return {
+        pattern: "/v1/sessions/register",
+        params: {},
+        handler: ({ body }) => {
+          const modeRaw = requireString(body, "mode");
+          if (modeRaw !== "open" && modeRaw !== "exec") {
+            syntax('Field "mode" must be "open" or "exec".');
+          }
+          const mode: SessionMode = modeRaw;
+          const sessionId = optionalString(body, "sessionId");
+          const runId = optionalString(body, "runId");
+          const mcpUrl = optionalString(body, "mcpUrl");
+          const webUrl = optionalString(body, "webUrl");
+          const target = optionalString(body, "target");
+          const bundleCid = optionalString(body, "bundleCid");
+          const appCid = optionalString(body, "appCid");
+          const pid = optionalNumber(body, "pid");
+          const readOnly = optionalBoolean(body, "readOnly");
+          const revision = optionalNumber(body, "revision");
+          return this.sessionRegistry.registerCliSession({
+            mode,
+            ...(sessionId !== undefined ? { sessionId } : {}),
+            ...(runId !== undefined ? { runId } : {}),
+            ...(mcpUrl !== undefined ? { mcpUrl } : {}),
+            ...(webUrl !== undefined ? { webUrl } : {}),
+            ...(target !== undefined ? { target } : {}),
+            ...(bundleCid !== undefined ? { bundleCid } : {}),
+            ...(appCid !== undefined ? { appCid } : {}),
+            ...(pid !== undefined ? { pid } : {}),
+            ...(readOnly !== undefined ? { readOnly } : {}),
+            ...(revision !== undefined ? { revision } : {}),
+          });
+        },
+      };
+    }
+    if (pathname.startsWith("/v1/sessions/")) {
+      const rest = pathname.slice("/v1/sessions/".length);
+      const parts = rest.split("/");
+      if (parts.length === 1 && method === "GET") {
+        const id = decodePathSegment(parts[0]!);
+        if (!id) return null;
+        return {
+          pattern: "/v1/sessions/:id",
+          params: { id },
+          handler: () => this.sessionRegistry.inspectSession(id),
+        };
+      }
+      if (parts.length === 2 && method === "POST") {
+        const id = decodePathSegment(parts[0]!);
+        const sub = parts[1];
+        if (!id) return null;
+        if (sub === "heartbeat") {
+          return {
+            pattern: "/v1/sessions/:id/heartbeat",
+            params: { id },
+            handler: ({ body }) => {
+              const revision = optionalNumber(body, "revision");
+              const webUrl = optionalString(body, "webUrl");
+              const mcpUrl = optionalString(body, "mcpUrl");
+              let checkpoint:
+                | { readonly bundleCid: string; readonly revision: number }
+                | undefined;
+              if (
+                body.checkpoint &&
+                typeof body.checkpoint === "object" &&
+                !Array.isArray(body.checkpoint)
+              ) {
+                const cp = body.checkpoint as Record<string, unknown>;
+                if (
+                  typeof cp.bundleCid === "string" &&
+                  typeof cp.revision === "number"
+                ) {
+                  checkpoint = {
+                    bundleCid: cp.bundleCid,
+                    revision: cp.revision,
+                  };
+                }
+              }
+              return this.sessionRegistry.heartbeatCliSession(id, {
+                ...(revision !== undefined ? { revision } : {}),
+                ...(webUrl !== undefined ? { webUrl } : {}),
+                ...(mcpUrl !== undefined ? { mcpUrl } : {}),
+                ...(checkpoint ? { checkpoint } : {}),
+              });
+            },
+          };
+        }
+        if (sub === "unregister") {
+          return {
+            pattern: "/v1/sessions/:id/unregister",
+            params: { id },
+            handler: ({ body }) => {
+              const saved = optionalBoolean(body, "saved");
+              const outputCid =
+                body.outputCid === null
+                  ? null
+                  : optionalString(body, "outputCid");
+              const crashed = optionalBoolean(body, "crashed");
+              const errorText = optionalString(body, "error");
+              return this.sessionRegistry.unregisterCliSession(id, {
+                ...(saved !== undefined ? { saved } : {}),
+                ...(outputCid !== undefined ? { outputCid } : {}),
+                ...(crashed !== undefined ? { crashed } : {}),
+                ...(errorText !== undefined ? { error: errorText } : {}),
+              });
+            },
+          };
+        }
+        if (sub === "close") {
+          return {
+            pattern: "/v1/sessions/:id/close",
+            params: { id },
+            handler: ({ body }) => {
+              const save = optionalBoolean(body, "save");
+              const publishTarget = optionalString(body, "publishTarget");
+              return this.sessionRegistry.closeSession({
+                sessionId: id,
+                ...(save !== undefined ? { save } : {}),
+                ...(publishTarget !== undefined ? { publishTarget } : {}),
+              });
+            },
+          };
+        }
+      }
     }
 
     return null;
@@ -3190,6 +3376,947 @@ export class DaemonService {
     }
     const store = await this.getStore();
     return removeHistory(this.state, ids, storeFactoryFor(store));
+  }
+
+  private resolveDefaultSwarm(explicit?: string): string {
+    if (explicit && explicit.trim().length > 0) {
+      return this.state.resolveSwarm(explicit.trim());
+    }
+    const configured = this.configValue("swarm.default");
+    if (typeof configured === "string" && configured.trim().length > 0) {
+      return this.state.resolveSwarm(configured.trim());
+    }
+    return LOCAL_SWARM_URL;
+  }
+
+  private parseTargetUriOrPath(
+    target?: string,
+    swarm?: string,
+    path?: string,
+  ): {
+    readonly swarmUrl: string;
+    readonly path: string;
+    readonly targetLabel: string;
+  } {
+    if (target) {
+      const named = parseNameReference(target);
+      if (named) {
+        const resolvedSwarm = this.resolveDefaultSwarm(named.swarm ?? swarm);
+        const normalized = normalizeSwarmFsPath(named.name, {
+          allowRoot: true,
+        });
+        return {
+          swarmUrl: resolvedSwarm,
+          path: normalized.path || "/",
+          targetLabel: target,
+        };
+      }
+      const resolvedSwarm = this.resolveDefaultSwarm(swarm);
+      const normalized = normalizeSwarmFsPath(target, { allowRoot: true });
+      return {
+        swarmUrl: resolvedSwarm,
+        path: normalized.path || "/",
+        targetLabel: target,
+      };
+    }
+    const resolvedSwarm = this.resolveDefaultSwarm(swarm);
+    const normalized = normalizeSwarmFsPath(path ?? "/", { allowRoot: true });
+    return {
+      swarmUrl: resolvedSwarm,
+      path: normalized.path || "/",
+      targetLabel: `ipab://${resolvedSwarm}/${normalized.path}`,
+    };
+  }
+
+  private createSessionRunHost(): SessionRunHost {
+    const noopDiagnostic = (text: string) => {
+      this.diagnostic?.(text);
+    };
+    return {
+      prepareRun: async (params) => {
+        const controller = new AbortController();
+        const body: Record<string, unknown> = {
+          origin: params.origin,
+          ...(params.target !== undefined ? { target: params.target } : {}),
+          ...(params.swarm !== undefined
+            ? { swarm: this.resolveDefaultSwarm(params.swarm) }
+            : { swarm: this.resolveDefaultSwarm() }),
+          ...(params.appCid !== undefined ? { appCid: params.appCid } : {}),
+          ...(params.argv !== undefined ? { argv: [...params.argv] } : {}),
+          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+          ...(params.history !== undefined ? { history: params.history } : {}),
+          ...(params.retain !== undefined ? { retain: params.retain } : {}),
+        };
+        return (await this.handleRunPrepare(
+          body,
+          controller.signal,
+          noopDiagnostic,
+        )) as PreparedRun;
+      },
+      runIpc: async (runId, operation, args, signal) => {
+        const res = (await this.handleRunIpc(
+          runId,
+          { operation, args: encodeIpcValue(args) },
+          signal,
+        )) as { result: unknown };
+        return decodeIpcValue(res.result);
+      },
+      finishRun: async (runId, params) => {
+        return (await this.handleRunFinish(
+          runId,
+          {
+            code: params.code,
+            signal: params.signal,
+            ...(params.fatalError !== undefined
+              ? { fatalError: params.fatalError }
+              : {}),
+            ...(params.cancellation !== undefined
+              ? { cancellation: params.cancellation }
+              : {}),
+          },
+          noopDiagnostic,
+        )) as { exitCode: number; record: RunRecord };
+      },
+      cancelRun: async (runId, params) => {
+        return (await this.handleRunCancel(
+          runId,
+          {
+            ...(params.exitCode !== undefined
+              ? { exitCode: params.exitCode }
+              : {}),
+            ...(params.reason !== undefined ? { reason: params.reason } : {}),
+          },
+          noopDiagnostic,
+        )) as { exitCode: number; record: RunRecord };
+      },
+      publishOutput: async (publishTarget, outputCid, swarm) => {
+        const parsed = this.parseTargetUriOrPath(publishTarget, swarm);
+        const controller = new AbortController();
+        await this.handleSwarmFsSet(
+          {
+            kind: "fs",
+            swarm: parsed.swarmUrl,
+            path: parsed.path,
+            cid: outputCid,
+          },
+          noopDiagnostic,
+          controller.signal,
+        );
+        return { target: parsed.targetLabel, cid: outputCid };
+      },
+    };
+  }
+
+  createMcpBackend(): DaemonMcpBackend {
+    const noopDiagnostic = (text: string) => {
+      this.diagnostic?.(text);
+    };
+
+    return {
+      stateDir: this.stateDir,
+      startedAt: this.startedAt,
+      sessionRegistry: this.sessionRegistry,
+
+      // ---- 1. Swarms ----
+      swarmList: () => {
+        const defaultSwarm = this.resolveDefaultSwarm();
+        const swarms = [
+          {
+            alias: LOCAL_SWARM_ALIAS,
+            cid: LOCAL_SWARM_URL,
+            url: LOCAL_SWARM_URL,
+            local: true,
+          },
+          ...this.state.swarms().map((entry) => ({
+            alias: entry.alias,
+            cid: entry.cid,
+            url: entry.cid,
+            local: false,
+          })),
+        ];
+        return Promise.resolve({ defaultSwarm, swarms });
+      },
+
+      swarmStatus: async ({ swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const status = await this.withSwarmContext(
+          (ctx) => inspectSwarmStatus(ctx, url, false),
+          noopDiagnostic,
+          { includeSecrets: false },
+        );
+        const rec = status as unknown as Record<string, unknown>;
+        return {
+          swarm: url,
+          headCid: rec.headCid ?? rec.head ?? null,
+          syncedAt: rec.syncedAt ?? rec.updatedAt ?? null,
+          reachable: rec.reachable ?? true,
+          transport: rec.transport ?? (isLocalSwarm(url) ? "local" : "p2p"),
+          details: rec,
+        };
+      },
+
+      swarmMembers: async ({ swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const result = await this.withSwarmContext(
+          (ctx) => swarmMembers(ctx, url, false),
+          noopDiagnostic,
+          { includeSecrets: false },
+        );
+        const rec = result as unknown as Record<string, unknown>;
+        return {
+          swarm: url,
+          members: Array.isArray(rec.members) ? rec.members : [],
+        };
+      },
+
+      swarmMeta: async ({ swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        return this.withSwarmContext(async (ctx) => {
+          const header = await swarmHeader(ctx, url, false);
+          const meta = await swarmMeta(ctx, header);
+          const metaRec = meta as unknown as Record<string, unknown>;
+          return {
+            swarm: url,
+            title: metaRec.title ?? metaRec.name ?? "",
+            description: metaRec.description ?? "",
+            schemaCid: metaRec.schemaCid ?? null,
+            headCid: header.head.root,
+            meta,
+          };
+        }, noopDiagnostic);
+      },
+
+      swarmSync: async ({ swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        return this.withSwarmContext(
+          async (ctx) => {
+            let previousHeadCid: string | null = null;
+            try {
+              const before = await swarmHeader(ctx, url, false);
+              previousHeadCid = before.head.root;
+            } catch {
+              // Ignore if not cached yet.
+            }
+            const after = await swarmHeader(ctx, url, true);
+            const headCid = after.head.root;
+            return {
+              swarm: url,
+              previousHeadCid,
+              headCid,
+              updated: previousHeadCid !== headCid,
+            };
+          },
+          noopDiagnostic,
+          { forceRefresh: true },
+        );
+      },
+
+      // ---- 2. File System ----
+      fsLs: async ({ swarm, path }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const result = (await this.handleSwarmFsLs(
+          { swarm: url, ...(path !== undefined ? { path } : {}) },
+          noopDiagnostic,
+        )) as Record<string, unknown>;
+        return {
+          swarm: url,
+          path: result.path ?? path ?? "/",
+          entries: Array.isArray(result.entries) ? result.entries : [],
+        };
+      },
+
+      fsStat: async ({ target, swarm, path }) => {
+        const parsed = this.parseTargetUriOrPath(target, swarm, path);
+        const result = (await this.handleSwarmFsStat(
+          { swarm: parsed.swarmUrl, path: parsed.path },
+          noopDiagnostic,
+        )) as Record<string, unknown>;
+        return {
+          target: parsed.targetLabel,
+          exists: result.exists ?? Boolean(result.cid),
+          kind: result.kind ?? "unknown",
+          cid: result.cid ?? null,
+          schemaCid: result.schemaCid ?? null,
+          ...(result.updatedAt !== undefined
+            ? { updatedAt: result.updatedAt }
+            : {}),
+        };
+      },
+
+      fsGet: async ({ target, filePath, maxBytes }) => {
+        const controller = new AbortController();
+        const named = parseNameReference(target);
+        const swarm = named?.swarm
+          ? this.resolveDefaultSwarm(named.swarm)
+          : named
+            ? this.resolveDefaultSwarm()
+            : undefined;
+        const inspected = (await this.handleStoreInspect(
+          { ref: target, ...(swarm ? { swarm } : {}) },
+          controller.signal,
+          noopDiagnostic,
+        )) as Record<string, unknown>;
+        const cid = typeof inspected.cid === "string" ? inspected.cid : target;
+        if (!filePath) {
+          return {
+            cid,
+            schemaCid: inspected.typeCid ?? inspected.schemaCid ?? null,
+            files: inspected.files ?? [],
+            manifest: inspected.manifest ?? null,
+          };
+        }
+        const limit = maxBytes ?? 256 * 1024;
+        const bundle = await openBundle(CID.parse(cid), {
+          resolveCid: (key, options) =>
+            this.resolveCidWithBuiltins(key, options),
+        });
+        const stream = await bundle.readFile(filePath);
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let truncated = false;
+        for await (const chunk of stream) {
+          const buf = Buffer.from(chunk);
+          if (total + buf.byteLength > limit) {
+            chunks.push(buf.subarray(0, Math.max(0, limit - total)));
+            truncated = true;
+            break;
+          }
+          chunks.push(buf);
+          total += buf.byteLength;
+        }
+        const content = Buffer.concat(chunks).toString("utf8");
+        return {
+          cid,
+          schemaCid: bundle.schemaKey,
+          filePath,
+          files: inspected.files ?? [],
+          content,
+          truncated,
+        };
+      },
+
+      fsSet: async ({ target, cid, expectCid }) => {
+        const parsed = this.parseTargetUriOrPath(target);
+        const controller = new AbortController();
+        const res = (await this.handleSwarmFsSet(
+          {
+            kind: "fs",
+            swarm: parsed.swarmUrl,
+            path: parsed.path,
+            cid,
+            ...(expectCid !== undefined ? { expect: expectCid } : {}),
+          },
+          noopDiagnostic,
+          controller.signal,
+        )) as Record<string, unknown>;
+        return {
+          target: parsed.targetLabel,
+          previousCid: res.previousCid ?? null,
+          cid: res.cid ?? cid,
+          headCid: res.headCid ?? null,
+        };
+      },
+
+      fsRm: async ({ target, expectCid }) => {
+        const parsed = this.parseTargetUriOrPath(target);
+        const res = (await this.handleSwarmFsRm(
+          {
+            kind: "fs",
+            swarm: parsed.swarmUrl,
+            path: parsed.path,
+            ...(expectCid !== undefined ? { expect: expectCid } : {}),
+          },
+          noopDiagnostic,
+        )) as Record<string, unknown>;
+        return {
+          target: parsed.targetLabel,
+          removedCid: res.removedCid ?? res.previousCid ?? null,
+          headCid: res.headCid ?? null,
+        };
+      },
+
+      fsSearch: async ({ query, swarm, limit }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const res = (await this.handleSwarmSearch(
+          {
+            swarm: url,
+            q: query,
+            ...(limit !== undefined ? { limit } : {}),
+          },
+          noopDiagnostic,
+        )) as Record<string, unknown>;
+        const matches = Array.isArray(res.matches)
+          ? res.matches
+          : Array.isArray(res.items)
+            ? res.items
+            : [];
+        return { items: matches, swarm: url };
+      },
+
+      fsPin: async ({ action, ref, swarm }) => {
+        if (action === "list") {
+          return {
+            pins: this.state.contentPins(),
+            archived: this.state.archivedPins(),
+            builtins: this.state.pins().map(pinDetails),
+          };
+        }
+        if (!ref) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            `Parameter "ref" is required for fs_pin action "${action}".`,
+            { field: "ref" },
+            2,
+          );
+        }
+        if (action === "pin") {
+          const added = (await this.handleStorePinAdd(
+            {
+              ref,
+              ...(swarm !== undefined
+                ? { swarm: this.resolveDefaultSwarm(swarm) }
+                : {}),
+            },
+            noopDiagnostic,
+          )) as Record<string, unknown>;
+          return { ref, cid: added.cid ?? ref, pinned: true, details: added };
+        }
+        const canonical = pinReference(
+          this.state,
+          ref,
+          swarm !== undefined ? this.resolveDefaultSwarm(swarm) : undefined,
+        );
+        const store = await this.getStore();
+        await unpin(this.state, canonical.reference, storeFactoryFor(store));
+        return { ref, cid: canonical.reference, pinned: false };
+      },
+
+      fsHistory: ({ limit, target, status }) => {
+        const result = this.handleRunsList({
+          ...(limit !== undefined ? { limit } : {}),
+          ...(status !== undefined ? { status } : {}),
+        }) as { items?: RunRecord[] };
+        let runs = Array.isArray(result.items) ? result.items : [];
+        if (target) {
+          runs = runs.filter(
+            (r) =>
+              r.appCid === target ||
+              r.outputCid === target ||
+              r.argv.includes(target),
+          );
+        }
+        return Promise.resolve({
+          runs: runs.map((r) => ({
+            runId: r.id,
+            target: r.argv[0] ?? r.appCid,
+            inputCid: r.argv[0] ?? null,
+            outputCid: r.outputCid,
+            status: r.status,
+            startedAt: r.startedAt,
+            ...(r.endedAt ? { finishedAt: r.endedAt } : {}),
+          })),
+        });
+      },
+
+      // ---- 4. Profile ----
+      profileGet: async () => {
+        const profile = (await this.withSwarmContext(
+          (ctx) => accountProfile(ctx),
+          noopDiagnostic,
+          { includeSecrets: false },
+        )) as unknown as Record<string, unknown>;
+        return {
+          identityId: profile.publicKey ?? profile.account ?? profile.id ?? "",
+          displayName: profile.name ?? "",
+          ...(profile.publicKey ? { publicKey: profile.publicKey } : {}),
+          swarmsCount: this.state.swarms().length + 1,
+          profile,
+        };
+      },
+
+      profileUpdate: async ({ displayName, bio }) => {
+        const updated = (await this.handleSwarmGovernance(
+          "profile",
+          {
+            ...(displayName !== undefined ? { name: displayName } : {}),
+            ...(bio !== undefined ? { description: bio } : {}),
+          },
+          noopDiagnostic,
+        )) as Record<string, unknown>;
+        return {
+          identityId: updated.publicKey ?? updated.account ?? "",
+          displayName: updated.name ?? displayName ?? "",
+          updated: true,
+        };
+      },
+
+      configGet: ({ key }) => {
+        const saved = this.state.config({ includeSecrets: false });
+        const items = effectiveConfig(
+          saved,
+          { json: false, stateDir: this.stateDir },
+          this.env,
+          (reference) => this.state.resolveSwarm(reference),
+        ).map(visibleConfig);
+        if (key) {
+          const resolvedKey =
+            key === "state-dir" ? "state-dir" : configKey(key);
+          const found = items.find((entry) => entry.key === resolvedKey);
+          return Promise.resolve({ items: found ? [found] : [] });
+        }
+        return Promise.resolve({ items });
+      },
+
+      // ---- 5. Apps ----
+      appList: async ({ swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const associations = await this.withSwarmContext(
+          (ctx) => swarmRegistrations(ctx, url),
+          noopDiagnostic,
+          { includeSecrets: false },
+        );
+        const byApp = new Map<
+          string,
+          { cid: string; supportedSchemas: string[]; associations: unknown[] }
+        >();
+        for (const assoc of associations) {
+          const entry = byApp.get(assoc.appCid) ?? {
+            cid: assoc.appCid,
+            supportedSchemas: [],
+            associations: [],
+          };
+          entry.supportedSchemas.push(assoc.schemaCid);
+          entry.associations.push(assoc);
+          byApp.set(assoc.appCid, entry);
+        }
+        return {
+          swarm: url,
+          apps: [...byApp.values()].map((entry) => ({
+            name: entry.cid,
+            cid: entry.cid,
+            supportedSchemas: entry.supportedSchemas,
+            associations: entry.associations,
+          })),
+        };
+      },
+
+      appResolve: async ({ target, schemaCid, swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        return this.withSwarmContext(async (ctx) => {
+          let resolvedSchema = schemaCid
+            ? this.state.resolve(schemaAlias(schemaCid), true)
+            : undefined;
+          if (!resolvedSchema && target) {
+            const resolved = await resolveReference(
+              ctx,
+              target,
+              url,
+              (localRef) => this.state.resolve(localRef),
+              false,
+              "local-first",
+            );
+            const bundle = await openBundle(CID.parse(resolved.cid), {
+              resolveCid: (key, options) =>
+                this.resolveCidWithBuiltins(key, options, ctx.store),
+              shallow: true,
+            });
+            resolvedSchema = bundle.schemaKey;
+          }
+          if (!resolvedSchema) {
+            throw new SessionRegistryError(
+              "VALIDATION_ERROR",
+              'Either "target" or "schemaCid" is required for app_resolve.',
+              {},
+              2,
+            );
+          }
+          const association = await swarmAssociation(
+            ctx,
+            url,
+            resolvedSchema,
+            "local-first",
+          );
+          if (!association) {
+            throw new HostError(
+              `No App registered for Schema ${resolvedSchema} in Swarm ${url}.`,
+              1,
+              "NOT_FOUND",
+              "validation",
+            );
+          }
+          return {
+            target: target ?? null,
+            schemaCid: resolvedSchema,
+            appCid: association.appCid,
+            appName: association.appCid,
+            source: url,
+          };
+        }, noopDiagnostic);
+      },
+
+      appAssociate: async ({ action, schemaCid, appRef, swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const controller = new AbortController();
+        if (action === "set") {
+          if (!appRef) {
+            throw new SessionRegistryError(
+              "VALIDATION_ERROR",
+              'Parameter "appRef" is required when action is "set".',
+              { field: "appRef" },
+              2,
+            );
+          }
+          const res = (await this.handleSwarmFsSet(
+            {
+              kind: "register",
+              swarm: url,
+              schema: schemaCid,
+              app: appRef,
+              replace: true,
+            },
+            noopDiagnostic,
+            controller.signal,
+          )) as Record<string, unknown>;
+          return {
+            schemaCid,
+            appCid: res.appCid ?? appRef,
+            updated: true,
+          };
+        }
+        await this.handleSwarmFsRm(
+          {
+            kind: "register",
+            swarm: url,
+            schema: schemaCid,
+          },
+          noopDiagnostic,
+        );
+        return { schemaCid, updated: true };
+      },
+
+      // ---- 6. Templates ----
+      templateList: async ({ swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const list = await this.withSwarmContext(
+          (ctx) => swarmTemplates(ctx, url),
+          noopDiagnostic,
+          { includeSecrets: false },
+        );
+        return {
+          swarm: url,
+          templates: list.map((tpl) => {
+            const rec = tpl as unknown as Record<string, unknown>;
+            return {
+              name: rec.name ?? "",
+              cid: rec.cid ?? rec.templateCid ?? "",
+              schemaCid: rec.schemaCid ?? rec.typeCid ?? null,
+              ...(typeof rec.description === "string"
+                ? { description: rec.description }
+                : {}),
+            };
+          }),
+        };
+      },
+
+      templateInspect: async ({ template, swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        return this.withSwarmContext(async (ctx) => {
+          let resolvedCid: string;
+          try {
+            CID.parse(template);
+            resolvedCid = template;
+          } catch {
+            resolvedCid = await resolveTemplateSelector(ctx, template, url);
+          }
+          const inspected = await inspectTemplate(ctx.store, resolvedCid);
+          const outputTree = await templateOutputTree(
+            ctx.store,
+            inspected.templateCid,
+          );
+          return {
+            name: inspected.title || template,
+            cid: inspected.templateCid,
+            schemaCid: inspected.typeCid,
+            description: inspected.description,
+            parameters: inspected.parameters,
+            outputTree,
+          };
+        }, noopDiagnostic);
+      },
+
+      templateSet: async ({ action, name, cid, swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const controller = new AbortController();
+        if (action === "set") {
+          if (!cid) {
+            throw new SessionRegistryError(
+              "VALIDATION_ERROR",
+              'Parameter "cid" is required when action is "set".',
+              { field: "cid" },
+              2,
+            );
+          }
+          const res = (await this.handleSwarmFsSet(
+            {
+              kind: "template",
+              swarm: url,
+              name,
+              source: cid,
+            },
+            noopDiagnostic,
+            controller.signal,
+          )) as Record<string, unknown>;
+          return { name, cid: res.cid ?? cid, updated: true };
+        }
+        let expect: string | undefined;
+        try {
+          const items = await this.withSwarmContext(
+            (ctx) => swarmTemplates(ctx, url, name),
+            noopDiagnostic,
+            { includeSecrets: false },
+          );
+          expect = items[0]?.targetCid ?? items[0]?.templateCid;
+        } catch (cause) {
+          if (
+            cause instanceof HostError &&
+            cause.message.includes("was not found")
+          ) {
+            throw new SessionRegistryError(
+              "NOT_FOUND",
+              `Template "${name}" was not found in swarm "${url}".`,
+              { name, swarm: url },
+              1,
+            );
+          }
+          throw cause;
+        }
+        if (!expect) {
+          throw new SessionRegistryError(
+            "NOT_FOUND",
+            `Template "${name}" was not found in swarm "${url}".`,
+            { name, swarm: url },
+            1,
+          );
+        }
+        await this.handleSwarmFsRm(
+          {
+            kind: "template",
+            swarm: url,
+            name,
+            expect,
+          },
+          noopDiagnostic,
+        );
+        return { name, updated: true };
+      },
+
+      // ---- 7. Skills ----
+      skillList: async ({ swarm, schemaCid }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        return this.withSwarmContext(
+          async (ctx) => {
+            const skills: Array<Record<string, unknown>> = [];
+            if (schemaCid) {
+              const resolvedSchema = this.state.resolve(
+                schemaAlias(schemaCid),
+                true,
+              );
+              const bound = await swarmTypeSkill(ctx, url, resolvedSchema);
+              if (bound) {
+                skills.push({
+                  name: bound.name,
+                  cid: bound.cid,
+                  schemaCid: bound.schemaCid,
+                  ...(bound.description
+                    ? { description: bound.description }
+                    : {}),
+                });
+              }
+            } else {
+              const owner = `mcp-skill-list:${randomUUID()}`;
+              try {
+                const universal = await swarmSkills(ctx, url, [], owner);
+                for (const s of universal) {
+                  skills.push({
+                    name: s.name,
+                    cid: s.cid,
+                    ...(s.description ? { description: s.description } : {}),
+                  });
+                }
+              } finally {
+                await ctx.store.retain(owner, []).catch(() => {});
+              }
+              const typed = await swarmTypeSkills(ctx, url);
+              for (const t of typed) {
+                skills.push({
+                  name: t.name,
+                  cid: t.cid,
+                  schemaCid: t.schemaCid,
+                  ...(t.description ? { description: t.description } : {}),
+                });
+              }
+            }
+            return { swarm: url, skills };
+          },
+          noopDiagnostic,
+          { includeSecrets: false },
+        );
+      },
+
+      skillGet: async ({ skill, swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        return this.withSwarmContext(async (ctx) => {
+          let cid: string;
+          let skillName = skill;
+          try {
+            CID.parse(skill);
+            cid = skill;
+          } catch {
+            const owner = `mcp-skill-get:${randomUUID()}`;
+            try {
+              const list = await swarmSkills(ctx, url, [skill], owner);
+              const found = list.find((s) => s.name === skill);
+              if (found) {
+                cid = found.cid;
+                skillName = found.name;
+              } else {
+                const resolved = await resolveReference(
+                  ctx,
+                  skill,
+                  url,
+                  (localRef) => this.state.resolve(localRef),
+                );
+                cid = resolved.cid;
+              }
+            } finally {
+              await ctx.store.retain(owner, []).catch(() => {});
+            }
+          }
+          const bundle = await openBundle(CID.parse(cid), {
+            resolveCid: (key, options) =>
+              this.resolveCidWithBuiltins(key, options, ctx.store),
+          });
+          const entryStream = await bundle.readFile(bundle.manifest.entry);
+          const chunks: Buffer[] = [];
+          for await (const chunk of entryStream) {
+            chunks.push(Buffer.from(chunk));
+          }
+          return {
+            name: bundle.manifest.title || skillName,
+            cid,
+            content: Buffer.concat(chunks).toString("utf8"),
+            metadata: {
+              title: bundle.manifest.title,
+              description: bundle.manifest.description,
+              entry: bundle.manifest.entry,
+              schemaCid: bundle.schemaKey,
+            },
+          };
+        }, noopDiagnostic);
+      },
+
+      skillSet: async ({ action, name, cid, schemaCid, swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const controller = new AbortController();
+        if (action === "set") {
+          if (!cid) {
+            throw new SessionRegistryError(
+              "VALIDATION_ERROR",
+              'Parameter "cid" is required when action is "set".',
+              { field: "cid" },
+              2,
+            );
+          }
+          await this.handleSwarmFsSet(
+            {
+              kind: "skill",
+              swarm: url,
+              skill: cid,
+              global: !schemaCid,
+              ...(schemaCid ? { types: [schemaCid] } : {}),
+              replace: true,
+            },
+            noopDiagnostic,
+            controller.signal,
+          );
+          return {
+            name,
+            cid,
+            ...(schemaCid ? { schemaCid } : {}),
+            updated: true,
+          };
+        }
+        await this.handleSwarmFsRm(
+          {
+            kind: "skill",
+            swarm: url,
+            ...(!schemaCid ? { globalName: name } : {}),
+            ...(schemaCid ? { types: [schemaCid] } : {}),
+          },
+          noopDiagnostic,
+        );
+        return { name, ...(schemaCid ? { schemaCid } : {}), updated: true };
+      },
+
+      skillSync: async ({ swarm }) => {
+        const url = this.resolveDefaultSwarm(swarm);
+        const result = await this.withSwarmContext(async (ctx) => {
+          await swarmHeader(ctx, url, true, "local-first");
+          ctx.forceRefresh = false;
+          const managed = await manageSkills(ctx, url, {
+            sync: true,
+            names: [],
+            agents: [],
+            overrideExisting: false,
+            dryRun: false,
+            yes: true,
+            tty: false,
+            confirm: () => Promise.resolve(false),
+            preview: (text) => ctx.diagnostic?.(`[${url}] ${text}`),
+          });
+          if (!managed.ok) {
+            throw new HostError(
+              "Skills synchronization failed; inspect conflicts and installer diagnostics above. Existing protected installations were preserved.",
+            );
+          }
+          return managed;
+        }, noopDiagnostic);
+        const synced = result.results.filter(
+          (entry) =>
+            entry.status === "installed" || entry.status === "recovered",
+        );
+        const syncedNames = new Set(synced.map((entry) => entry.name));
+        const failedNames = new Set(
+          result.results
+            .filter((entry) => entry.status === "failed")
+            .map((entry) => entry.name),
+        );
+        const skipped = result.items
+          .filter(
+            (item) =>
+              !syncedNames.has(item.name) && !failedNames.has(item.name),
+          )
+          .map((item) => ({
+            name: item.name,
+            cid: item.cid,
+            status: item.status,
+            ...(item.problems.length > 0 ? { problems: item.problems } : {}),
+          }));
+        return {
+          swarm: url,
+          synced,
+          skipped,
+          details: {
+            ok: result.ok,
+            installer: result.installer,
+            agents: result.agents,
+            items: result.items,
+            results: result.results,
+            orphaned: result.orphaned,
+          },
+        };
+      },
+    };
   }
 }
 

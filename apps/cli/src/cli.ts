@@ -2647,6 +2647,45 @@ async function performCli(
       }
     }
 
+    if (parsed.path === "mcp") {
+      const [{ daemonClientEndpoint }, { runMcpStdioProxy }] =
+        await Promise.all([import("./daemon.js"), import("./mcp-bridge.js")]);
+      const existing = await daemonClientEndpoint(stateDir);
+      const useEphemeral =
+        !existing &&
+        process.env.VITEST === "true" &&
+        env.IPAB_DAEMON_AUTOSTART !== "1" &&
+        process.env.IPAB_DAEMON_AUTOSTART !== "1";
+      if (useEphemeral) {
+        cliHandle = await openCliClient(
+          stateDir,
+          env,
+          parsed.flags,
+          (text, prog) => {
+            io.err(text, prog);
+          },
+        );
+        const ephemeralEndpoint = await cliHandle.client.resolveEndpoint();
+        await runMcpStdioProxy({
+          endpoint: ephemeralEndpoint,
+          stderr: process.stderr,
+          onDiagnostic: (text, prog) => {
+            io.err(text, prog);
+          },
+        });
+      } else {
+        await runMcpStdioProxy({
+          stateDir,
+          env,
+          stderr: process.stderr,
+          onDiagnostic: (text, prog) => {
+            io.err(text, prog);
+          },
+        });
+      }
+      return 0;
+    }
+
     // All remaining commands go through the local Daemon HTTP loopback API.
     cliHandle = await openCliClient(
       stateDir,
@@ -4500,24 +4539,14 @@ async function performCli(
           },
           { ndjson: true },
         );
-        return await runPreparedApp(client, prepared, (text, prog) => {
-          io.err(text, prog);
-        });
-      }
-      case "mcp": {
-        const { runMcpStdioBridge } = await import("./mcp-bridge.js");
-        await runMcpStdioBridge({
+        return await runPreparedApp(
           client,
-          defaultSwarm: selectedSwarm,
-          resolveSwarm,
-          historyEnabled: Boolean(value("history.enabled")),
-          retainOutput: value("output.retention") === "history",
-          stderr: process.stderr,
-          onDiagnostic: (text, prog) => {
+          prepared,
+          (text, prog) => {
             io.err(text, prog);
           },
-        });
-        return 0;
+          parsed.path === "open" && first ? { target: first } : {},
+        );
       }
       default:
         syntax("Unknown command.");

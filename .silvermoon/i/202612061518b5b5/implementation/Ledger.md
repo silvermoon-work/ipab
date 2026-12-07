@@ -92,7 +92,14 @@
     `OpenSession`、CID 独立 Web 水合、`--folder`
     兼容分支与内联产物校验（`TC-23`、`TC-25`）。
 - **删除**：无。
-- **提交 commit**：`c80f61d`、`47afc8d`。
+- **提交 commit**：`c80f61d`、`47afc8d`、`30e6918`。
+- **VS Code 真实宿主实测回归修复（`30e6918`）**：
+  - `bundles/open-note/src/mcp-view.ts`：新增 `isSessionEndedError`
+    识别 Agent 侧关闭会话后宿主返回的 `MCP tool not found` / `Unknown tool`
+    / 会话已关闭错误，自动停止轮询、锁定控件并友好提示“会话已结束，当前视图已切换为只读快照”。
+  - `bundles/open-note/test/mcp-view.test.ts`：补充对应回归测试（`bundles/open-note`
+    `test-coverage` 升级至 9 文件 42 用例全绿，Statements 98.18% / Branches
+    90.22% / Functions 98.24% / Lines 98.96%）。
 
 ### 与 `test-spec`（`TC-01`–`TC-25`）对应关系
 

@@ -51,17 +51,23 @@ npm 包独立构建与验证，不再引用核心仓源码路径。
 - 视 Hub 地址发现最终收敛情况，评估 `bundles/variables-worker` 与
   `bundles/cf-tools` 的后续归属。
 
-### M2：MCP Apps 最小闭环（Idea `202612061518b5b5` / `open-sdk-mcp-apps`，草案）
+### M2：MCP Apps 最小闭环（Idea `202612061518b5b5` / `open-sdk-mcp-apps`，已完成并合入 `main`）
 
-- 在 `@ipab/open-sdk` 中引入 **MCP Apps** 支持（`ui://`
-  资源声明与读取、Host 能力协商、与 Web 共享同一套 Session Actions）；
-- 明确边界：
-  - 一并设计 IPAB 运行 App 后的临时 MCP URL 发现与 Agent Host 接入路径；
-  - Host 关闭 UI 不等于 IPAB Session Finish，也不自动发布成果；
-  - 保留 Web 独立访问与不支持 MCP Apps 时的纯文本工具回退；
-  - 明确 UI iframe 隔离不改变 Node App 信任边界（IPAB 仍非应用执行沙箱）。
-- 先用 1 个只读系统查看器与 `bundles/open-note`
-  验证端到端 Human／Agent 协作编辑闭环。
+- 在 `@ipab/open-sdk` 同包内新增面向 MCP
+  Apps 优先的独立子路径（`@ipab/open-sdk/mcp-apps`、`@ipab/open-sdk/mcp-apps/view`，保留既有根导出向后兼容），支持
+  `ui://` 资源声明与读取、`_meta.ui` 双键与
+  `visibility`、上下文共振（`ui/update-model-context`）、受控轮询与
+  `ui/resource-teardown` 生命周期解耦，以及纯文本/`structuredContent`
+  无损回退与独立 Web UI 保留；
+- 在 `@ipab/cli` 中落地 `ipab mcp` 固定 stdio 桥接命令（`ipab_open` /
+  `ipab_list_sessions` / `ipab_close_session`、多会话前缀与双向 `ui://`
+  改写、`#ipab-mcp-app-config` `toolMap` 注入与 `list_changed`
+  通知）；后续常驻 Daemon 级统一 MCP 演进在独立方向推进；
+- 完成 `bundles/open-note`（读写 + Markdown 分块共振 + 原子 `expectedRevision`
+  冲突检测 + 会话结束只读快照优雅收尾）与
+  `bundles/testcase-viewer`（只读 Format + MCP
+  Apps + 双模式 Web 兼容）改造，并在真实 VS Code Copilot
+  Chat 宿主中完成端到端验收。
 
 ### M3：补齐系统控制面 App Bundles（Hub Owner UI 已完成，其余已建 Idea 草案）
 

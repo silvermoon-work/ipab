@@ -14,6 +14,8 @@
   - `c80f61d`：`feat(open-sdk): add MCP Apps server and browser view subpaths`
   - `47afc8d`：`feat(m2): add ipab mcp bridge and MCP Apps support to open-note and testcase-viewer`
   - `2e43a3d`：`docs(m2): update open-sdk docs and record implementation ledger`
+  - `30e6918`：`fix(open-note): stop polling and switch to read-only snapshot when session ends`（VS
+    Code 真实宿主实测反馈修复）
 - 交付说明与发布边界：
   - 当前为**本地仓库工作区真实构建产物验证**；
   - **尚未执行任何 npm 远端发布**（遵循 npm 发布授权边界，不推送包、不移动远端 tag、不修改 dist-tag）。
@@ -26,24 +28,24 @@
 
 ### 1.2 真实构建产物与 CID 清单
 
-| 产物路径                                                                 | 用途说明                          | 真实 CID                                                      | 大小（bytes） |
-| ------------------------------------------------------------------------ | --------------------------------- | ------------------------------------------------------------- | ------------: |
-| `bundles/open-note/dist/app.car`                                         | `open-note` 可读写 App Bundle     | `bafybeia6mkogd3xwh7zoglihco5tylnfewo5qmt4zlq34ordpjklywvioe` |     2,182,820 |
-| `bundles/open-note/dist/note.car`                                        | 样例 Note Bundle（v1）            | `bafybeievheah5axp3xon4co7rflcbm2x2nlw7jeuxuo77lcksx67hlnydm` |         1,241 |
-| `bundles/open-note/dist/note-v2.car`                                     | 样例 Note Bundle（v2）            | `bafybeidfg5o3jn4isqmu2xnwbgkolqsi6nlpdjjuys5f4d7h4uvig5p3vu` |         1,448 |
-| `bundles/testcase-viewer/dist/app.car`                                   | `testcase-viewer` 只读 App Bundle | `bafybeig7uhc2hpl6m3su5og44mdmylk7zxc3637x7z3sjmdcridhu4lss4` |     4,285,657 |
-| 自测样例 `testcase.car`（源目录 `packages/testlab/examples/shell-case`） | 样例 Test Case Bundle             | `bafybeibhl75ecwcm4ze2eb323qorxl45pxausspyluxfmih755gscwqngm` |         7,888 |
+| 产物路径                                                                 | 用途说明                                                   | 真实 CID                                                      | 大小（bytes） |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------- | ------------------------------------------------------------- | ------------: |
+| `bundles/open-note/dist/app.car`                                         | `open-note` 可读写 App Bundle（含 `30e6918` 轮询收尾修复） | `bafybeifdexxwyrezlimlrunlocmoa22qnhj65tysj3wjt4yva74w2ulxly` |     2,184,361 |
+| `bundles/open-note/dist/note.car`                                        | 样例 Note Bundle（v1）                                     | `bafybeievheah5axp3xon4co7rflcbm2x2nlw7jeuxuo77lcksx67hlnydm` |         1,241 |
+| `bundles/open-note/dist/note-v2.car`                                     | 样例 Note Bundle（v2）                                     | `bafybeidfg5o3jn4isqmu2xnwbgkolqsi6nlpdjjuys5f4d7h4uvig5p3vu` |         1,448 |
+| `bundles/testcase-viewer/dist/app.car`                                   | `testcase-viewer` 只读 App Bundle                          | `bafybeig7uhc2hpl6m3su5og44mdmylk7zxc3637x7z3sjmdcridhu4lss4` |     4,285,657 |
+| 自测样例 `testcase.car`（源目录 `packages/testlab/examples/shell-case`） | 样例 Test Case Bundle                                      | `bafybeibhl75ecwcm4ze2eb323qorxl45pxausspyluxfmih755gscwqngm` |         7,888 |
 
 ## 2. Agent 实际部署自测结果
 
 ### 2.1 执行状态总览
 
-| 用例                                          | 状态                     | 说明                                                                                  |
-| --------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------- |
-| `TC-26`（`ipab mcp` stdio 端到端联调）        | **已通过（Agent 实测）** | 在隔离临时 `--state-dir` 下使用真实打包 CAR 与官方 MCP SDK stdio 客户端完成端到端联调 |
-| `TC-27`（`basic-host` 浏览器互操作）          | **待用户验收（可选）**   | 需由用户在本地浏览器运行官方 `@modelcontextprotocol/ext-apps` `basic-host` 交叉验证   |
-| `TC-28`（VS Code `open-note` 读写闭环）       | **待用户验收（必选）**   | 需由用户在真实 VS Code Copilot Chat 中操作嵌入 UI、选区共振、冲突条与 Finish          |
-| `TC-29`（VS Code `testcase-viewer` 只读闭环） | **待用户验收（必选）**   | 需由用户在真实 VS Code Copilot Chat 中操作只读嵌入视图、共振提问与写入拒绝            |
+| 用例                                          | 状态                                  | 说明                                                                                                                                                                                                                                                                                          |
+| --------------------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TC-26`（`ipab mcp` stdio 端到端联调）        | **已通过（Agent 实测）**              | 在隔离临时 `--state-dir` 下使用真实打包 CAR 与官方 MCP SDK stdio 客户端完成端到端联调                                                                                                                                                                                                         |
+| `TC-27`（`basic-host` 浏览器互操作）          | **可选（已由真实 VS Code 宿主覆盖）** | 可选参考宿主交叉验证；用户已完成真实 VS Code 宿主端到端验收                                                                                                                                                                                                                                   |
+| `TC-28`（VS Code `open-note` 读写闭环）       | **已通过（用户实测验收）**            | 用户在真实 VS Code Copilot Chat 中完成打开、分块共振（`block-0`/`title` 切换）、翻译迭代与动态刷新、发现并复测修复关闭后轮询收尾，以及两轮 Finish 存回新 CID（`bafybeibzigvnrme3aodrqjrn75falxkyweijq52fiu335wq4jub42ipwcq` → `bafybeibh5ahjuhjgfridby4gycxm2q3sdiit4m3dv6tgedf7jypwbhozma`） |
+| `TC-29`（VS Code `testcase-viewer` 只读闭环） | **已通过（用户实测验收）**            | 用户在真实 VS Code Copilot Chat 中与 `s2` 并发打开 `s3` 只读视图（`ui://s3--ipab-testcase-viewer/viewer`），确认只读渲染且无写工具暴露                                                                                                                                                        |
 
 ### 2.2 `TC-26` 真实自测记录
 

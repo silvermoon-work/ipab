@@ -11,6 +11,7 @@ import { LOCAL_SWARM_URL } from "../src/config.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import { SessionRegistryError } from "../src/daemon-session-registry.js";
 import { HostError } from "../src/errors.js";
+import { accountIdentity } from "../src/identity.js";
 import * as skillsModule from "../src/skills.js";
 import { skillType } from "../src/skill-definition.js";
 import { templateSchema } from "../src/template-definition.js";
@@ -30,7 +31,8 @@ interface TestEnv {
 
 async function createTestEnv(): Promise<TestEnv> {
   const root = resolve(".test-work", `daemon-branches-${randomUUID()}`);
-  await mkdir(root, { recursive: true });
+  const homeDir = join(root, "home");
+  await mkdir(homeDir, { recursive: true });
   const stateDir = join(root, "state");
   const store = new IpfsStore({
     backend: "local",
@@ -38,13 +40,17 @@ async function createTestEnv(): Promise<TestEnv> {
   });
   const diagnostics: string[] = [];
   const swarmChanges: Array<string | undefined> = [];
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    IPAB_STATE_DIR: stateDir,
+    IPAB_LOCAL_STORE_DIR: join(root, "blocks"),
+  };
+  await accountIdentity(env, true);
   const service = await DaemonService.create({
     stateDir,
-    env: {
-      ...process.env,
-      IPAB_STATE_DIR: stateDir,
-      IPAB_LOCAL_STORE_DIR: join(root, "blocks"),
-    },
+    env,
     store,
     diagnostic: (text) => {
       diagnostics.push(text);
@@ -960,14 +966,15 @@ describe(
       expect(synced.swarm).toBe(LOCAL_SWARM_URL);
       expect(typeof synced.headCid).toBe("string");
 
-      const profile = await backend.profileGet();
-      expect(profile.swarmsCount).toBeGreaterThanOrEqual(2);
-
       const updatedProfile = await backend.profileUpdate({
         displayName: "MCP User",
         bio: "Bio line",
       });
       expect(updatedProfile.updated).toBe(true);
+
+      const profile = await backend.profileGet();
+      expect(profile.swarmsCount).toBeGreaterThanOrEqual(2);
+      expect(profile.displayName).toBe("MCP User");
 
       const allConfig = await backend.configGet({});
       expect((allConfig.items as unknown[]).length).toBeGreaterThan(0);

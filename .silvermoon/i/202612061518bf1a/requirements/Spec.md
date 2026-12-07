@@ -1,8 +1,7 @@
-# 需求规格：Swarm Explorer 适配自托管 Hub 发现与 FS API
+# 需求规格：Swarm Explorer 适配自托管 Hub 发现与只读浏览
 
 > 所属总追踪 Idea：`202612061518501a`（`ga-release-roadmap` /
-> M3-d）；依赖前置：`202612060348e87a`（`hub-client-mvp`）与
-> `2026120607228415`（`hub-fs-api`）。
+> M3-d）；依赖前置：`202612060348e87a`（`hub-client-mvp`）。`2026120607228415`（`hub-fs-api`）已调整至 Post-GA，不作为本 Idea 阻断依赖。
 
 ## 问题背景
 
@@ -10,20 +9,18 @@
 UnixFS 根目录快照，并在用户显式触发后通过快照中记录的 `configUrl`（旧 Variables
 / Scope 服务）查询远端最新 State。
 
-随着 M1（`hub-client-mvp`）引入单中心自托管 Hub 与去 Kubo 客户端，以及
-`2026120607228415`（`hub-fs-api`）规划在 Hub 上提供路径级 `ls` / `stat` /
-`search` 能力，Swarm Explorer 需要同步演进以适配新网络拓扑和最新 FS binding /
-Artifact
+随着 M1（`hub-client-mvp`）引入单中心自托管 Hub 与去 Kubo 客户端，Swarm
+Explorer 需要同步演进以适配新网络拓扑和最新 FS binding / Artifact
 publication 分层语义，同时坚守其核心原则：**不可变快照浏览与远端最新状态查询严格区分，不静默切换版本，不自动联网。**
 
 ## 目标与预期结果
 
 1. **适配单中心自托管 Hub 发现与只读浏览**：
-   - 支持在零 Kubo 环境下浏览来自自托管 Hub 的 Swarm 快照与目录树；
+   - 支持在零 Kubo 环境下浏览来自自托管 Hub 的 Swarm 快照与目录树（基于已有块层与本地 CID 自验证）；
    - 在获得用户显式触发后，可通过自托管 Hub 发现与检查当前远端最新 HEAD，并清晰展示“当前查看的不可变 State
      CID”与“最近检查到的远端最新 HEAD CID”的差异；
-   - 在 Hub 宣告支持 FS
-     API（`2026120607228415`）时，利用其单 RTT 目录列举与服务端检索能力提升大树浏览与搜索体验，同时保留本地 CID 自验证能力。
+   - 预留对 Post-GA
+     `hub-fs-api`（`2026120607228415`）的可选能力协商扩展位，但不依赖其落地。
 2. **对齐最新对象与保留语义**：
    - 清晰区分普通 FS binding（direct path）与版本化 Artifact（含 `value` /
      `previous` 版本链）；
@@ -38,7 +35,8 @@ publication 分层语义，同时坚守其核心原则：**不可变快照浏览
 
 - `bundles/swarm-explorer`
   对单中心自托管 Hub 元信息发现与远端最新 HEAD 显式检查的适配。
-- 对接 `hub-fs-api` 的目录浏览与检索（带能力协商与块层回退）。
+- 基于零 Kubo 块层的目录浏览与本地 CID 自验证（为后续可选 `hub-fs-api`
+  保留能力协商边界）。
 - 在详情面板中明确区分 FS binding / Artifact 版本链及本机保留状态。
 - 保持对历史 v5/v6/v7 不可变快照的兼容浏览。
 

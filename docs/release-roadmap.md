@@ -40,7 +40,7 @@ npm 包独立构建与验证，不再引用核心仓源码路径。
   Publishing（`@ipab/web-app-sdk@0.1.0-rc.0`、`@ipab/bundle-viewer-sdk@0.1.0-rc.0`、`@ipab/open-sdk@0.1.0-rc.0`、`@ipab/cli@0.1.0-rc.16`），三个新仓均已生成独立
   `pnpm-lock.yaml` 并跑绿三矩阵 CI。
 
-### M1：网络拓扑内核改造（核心 MVP 已完成，FS API 待推进）
+### M1：网络拓扑内核改造（已完成）
 
 - **单中心自托管 Hub 与去 Kubo 客户端 MVP**（Idea `202612060348e87a` /
   `hub-client-mvp`，**已完成并合入 `main`**）：
@@ -48,10 +48,6 @@ npm 包独立构建与验证，不再引用核心仓源码路径。
     客户端、按需拉块与本地 CID 自验证、路径级乐观锁（`--expect` /
     `PATH_CONFLICT`）与互不重叠路径自动合并，并完成本地与跨机 `tuanzi`
     隔离实测；
-- **自托管 Hub 文件系统与检索 API 层**（Idea `2026120607228415` /
-  `hub-fs-api`，**草案**）：
-  - 在 Hub 上补充单 RTT 路径级 `ls` / `stat` 与服务端 `search`
-    能力，服务纯浏览器 UI 与轻客户端；
 - 视 Hub 地址发现最终收敛情况，评估 `bundles/variables-worker` 与
   `bundles/cf-tools` 的后续归属。
 
@@ -81,9 +77,9 @@ Apps，保留 Web 回退）：
 3. **客户端 System / Storage Console**（Idea `20261206151866c9` /
    `client-system-console`，**草案**）：面向零 Kubo 客户端观测 Hub
    发现与连接、本地缓存与保留归属、空间占用与路径级冲突／自动合并结果；先只读排障，高风险写操作单独确认与核验。
-4. **Swarm Explorer 适配 Hub 与 FS API**（Idea `202612061518bf1a` /
-   `swarm-explorer-hub`，**草案**）：适配自托管 Hub 发现与
-   `hub-fs-api`，区分“当前查看的不可变快照”与“最近观测的远端
+4. **Swarm Explorer 适配自托管 Hub**（Idea `202612061518bf1a` /
+   `swarm-explorer-hub`，**草案**）：适配自托管 Hub 发现与块层只读浏览（后续可按需接入 Post-GA 的
+   `hub-fs-api`），区分“当前查看的不可变快照”与“最近观测的远端
    HEAD”，明确区分 FS binding 与 Artifact 版本链、本机保留状态。
 
 > 兜底原则：Daemon 或系统应用本身异常时，仍须保留最小免 App 的诊断入口（`ipab doctor`
@@ -101,6 +97,9 @@ Apps，保留 Web 回退）：
 
 ### Post-GA（正式版之后）
 
+- **自托管 Hub 文件系统与检索 API 层**（Idea `2026120607228415` /
+  `hub-fs-api`，**草案**）：在 Hub 上补充单 RTT 路径级 `ls` / `stat` 与服务端
+  `search` 能力，服务纯浏览器 UI 与轻客户端；
 - 多骨干节点 P2P 同步、异地灾备与 Hub 切主（Idea `2026120604142a25` /
   `backbone-hub-failover`，**草案**，复用 M1 预留的 UnixFS / CID
   块语义与元信息发现机制）；

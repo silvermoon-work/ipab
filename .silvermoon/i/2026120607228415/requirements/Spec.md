@@ -1,5 +1,7 @@
 # 需求规格：自托管 Hub 文件系统与检索 API 层（FS API）
 
+> 所属总追踪 Idea：`202612061518501a`（`ga-release-roadmap` / Post-GA）。
+
 ## 问题背景
 
 在单中心自托管 Hub 与去 Kubo 客户端 MVP（Idea

@@ -252,9 +252,26 @@ export function createHubBlockClient(
       if (cacheDir && received.size > 0) {
         const cacheStore = new IpfsStore({ dataDir: cacheDir });
         try {
-          for (const [cidV1, bytes] of received) {
-            await cacheStore.put(CID.parse(cidV1), bytes, options);
-          }
+          const entries = [...received.entries()];
+          let index = 0;
+          const workerCount = Math.min(16, entries.length);
+          const failures: unknown[] = [];
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (failures.length === 0) {
+                const current = index++;
+                if (current >= entries.length) return;
+                const [cidV1, bytes] = entries[current]!;
+                try {
+                  await cacheStore.put(CID.parse(cidV1), bytes, options);
+                } catch (error) {
+                  failures.push(error);
+                  return;
+                }
+              }
+            }),
+          );
+          if (failures.length > 0) throw failures[0];
         } finally {
           await cacheStore.close();
         }

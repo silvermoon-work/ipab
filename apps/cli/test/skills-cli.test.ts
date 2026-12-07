@@ -236,12 +236,13 @@ describe(
         const home = join(dir, "home");
         const localAppData = join(dir, "localappdata");
         const xdgDataHome = join(dir, "xdg-data");
-        const contentConfig = join(dir, "store.json");
+        const contentConfig = join(dir, "content-config.json");
         await mkdir(home, { recursive: true });
         await writeFile(
           contentConfig,
           JSON.stringify({ backend: "local", dataDir: join(dir, "blocks") }),
         );
+        vi.stubEnv("TASK_CONTENT_CONFIG", contentConfig);
         const env: NodeJS.ProcessEnv = {
           ...process.env,
           HOME: home,
@@ -250,12 +251,6 @@ describe(
           XDG_DATA_HOME: xdgDataHome,
           TASK_CONTENT_CONFIG: contentConfig,
         };
-        const contentConfig = join(dir, "content-config.json");
-        await writeFile(
-          contentConfig,
-          JSON.stringify({ backend: "local", dataDir: join(dir, "blocks") }),
-        );
-        vi.stubEnv("TASK_CONTENT_CONFIG", contentConfig);
 
         const noteSchemaCid = (await encodeSchema(NOTE_TYPE)).cid.toString();
         const unmappedSchemaCid = (

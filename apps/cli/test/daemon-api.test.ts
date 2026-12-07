@@ -1,19 +1,36 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createServer, request as httpRequest } from "node:http";
 import { mkdir, rm, stat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { writeFile } from "node:fs/promises";
 import { encodeSchema, openBundle, type BundleType } from "@ipab/bundle";
-import { encodeBundleCar, memoryTree } from "@ipab/bundle-builder";
+import {
+  encodeBundleCar,
+  memoryTree,
+  streamChunks,
+} from "@ipab/bundle-builder";
+import { CarBlockIterator } from "@ipld/car/iterator";
 import { CID } from "multiformats/cid";
 import { appSchema } from "../src/space.js";
 import { artifactType, swarmFsTransport } from "../src/swarm.js";
 import { swarmMetaType } from "../src/swarm-meta.js";
 import { templateSchema } from "../src/template-definition.js";
+import * as templateSources from "../src/template-source.js";
+import { seedTemplateNames } from "../src/template-source.js";
 import { skillType } from "../src/skill-definition.js";
+import * as skillSources from "../src/skill-source.js";
 import { Ownership } from "../src/history.js";
 import { Retention } from "../../../packages/ipfs-store/dist/retention.js";
 import { ScopeApiError } from "@ipab/bundle/pointer/scope";
@@ -372,6 +389,13 @@ vi.mock("../src/identity.js", async (original) => {
   return { ...identity, secureNew: identity.protectedPath };
 });
 
+vi.mock("../src/state-storage-windows.js", () => ({
+  windowsStateAccess: (root: string, _entries: string[], action: string) => {
+    if (action === "prepare") mkdirSync(root, { recursive: true });
+    return false;
+  },
+}));
+
 function rawRequest(options: {
   port: number;
   path: string;
@@ -412,7 +436,44 @@ function rawRequest(options: {
   });
 }
 
+async function tinySeedFixture(
+  title: string,
+  entry: string,
+  definition: BundleType,
+  value: string,
+  resources: Record<string, string> = {},
+) {
+  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
+  const tree = memoryTree(
+    new Map(
+      Object.entries({
+        ".bundle.yaml": JSON.stringify(manifest),
+        ".bundle-type.yaml": JSON.stringify(definition),
+        [entry]: value,
+        ...resources,
+      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
+    ),
+  );
+  const encoded = await encodeBundleCar(tree);
+  try {
+    const iterator = await CarBlockIterator.fromIterable(
+      streamChunks(encoded.stream),
+    );
+    const blocks = new Map<string, Uint8Array>();
+    for await (const block of iterator)
+      blocks.set(block.cid.toString(), block.bytes);
+    return { cid: encoded.cid.toString(), tree, manifest, blocks };
+  } finally {
+    await encoded.close();
+  }
+}
+
 describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
+  const seedTemplates = new Map<
+    (typeof seedTemplateNames)[number],
+    Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
+  >();
+  let seedSkill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
   let workDir: string;
   let stateDir: string;
   let storeDir: string;
@@ -420,6 +481,36 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
   let store: IpfsStore | undefined;
   let telemetry: DaemonTelemetry | undefined;
   let closeServer: (() => Promise<void>) | undefined;
+  const extraCleanups: Array<() => Promise<void> | void> = [];
+
+  beforeAll(async () => {
+    for (const selector of seedTemplateNames) {
+      seedTemplates.set(
+        selector,
+        await tinySeedFixture(
+          `Daemon ${selector}`,
+          "template.json",
+          templateSchema,
+          JSON.stringify({
+            version: 1,
+            root: "project",
+            render: { suffix: ".liquid" },
+            parameters: {
+              name: { type: "string", required: true },
+              description: { type: "string", default: "" },
+            },
+          }),
+          { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
+        ),
+      );
+    }
+    seedSkill = await tinySeedFixture(
+      "ipab",
+      "SKILL.md",
+      skillType,
+      "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
+    );
+  });
 
   async function mountDaemon(
     options: {
@@ -481,6 +572,15 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
   }
 
   beforeEach(async () => {
+    vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
+      (selector) => {
+        const source = seedTemplates.get(selector);
+        if (!source)
+          return Promise.reject(new Error("Missing local template fixture"));
+        return Promise.resolve(source);
+      },
+    );
+    vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(seedSkill);
     workDir = resolve(".test-work", `daemon-api-${randomUUID()}`);
     stateDir = join(workDir, "state");
     storeDir = join(workDir, "blocks");
@@ -489,6 +589,10 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    while (extraCleanups.length > 0) {
+      const fn = extraCleanups.pop()!;
+      await Promise.resolve(fn()).catch(() => {});
+    }
     await closeServer?.();
     closeServer = undefined;
     await service?.close();
@@ -2759,7 +2863,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     },
   );
 
-  it("covers replicate, skills sync modes, governance cwd resolution, search pagination, and runPreparedApp IPC edge cases", async () => {
+  it("covers replicate, skills sync modes, governance cwd resolution, and search pagination", async () => {
     const { client } = await mountDaemon();
     const swarmUrl =
       "https://pointer.example/v1/1212121212121212/3434343434343434";
@@ -2875,7 +2979,10 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       { limit: Number.NaN, offset: Number.NaN },
     );
     searchSpy.mockRestore();
+  });
 
+  it("covers run open/exec variants and app validator", async () => {
+    const { client } = await mountDaemon();
     // 5. Open without swarm -> error; open with explicit appCid + argv; finish with SIGTERM, non-zero exit, logComplete
     const sample = await makeContentBundle(store!);
     const schema = await encodeSchema(sample.definition);
@@ -2927,7 +3034,10 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       cid: validApp,
       validator: "app",
     });
+  });
 
+  it("covers runPreparedApp IPC invalid frame, cancel frame, and SIGTERM handling", async () => {
+    const { client } = await mountDaemon();
     // 7. runPreparedApp handling invalid IPC frame, cancel IPC frame, and SIGTERM
     const badFrameApp = await makeAppBundle(
       store!,
@@ -3178,12 +3288,17 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     }
   });
 
-  it("covers remaining daemon routing, builtin pins, assemble/build defaults, IPC aborts, and runPreparedApp failures", async () => {
+  it("covers builtin pins, remaining daemon routing, meta/search defaults, and swarm defaults", async () => {
     // 1. Named pins in State (builtin & ready pin for runs/list and store/pins/:ref)
     const { State } = await import("../src/state.js");
-    const sample = await makeContentBundle(
-      store ?? new IpfsStore({ dataDir: storeDir }),
-    );
+    const customStore = new IpfsStore({
+      backend: "local",
+      dataDir: storeDir,
+      coordinationDir: join(storeDir, "retention"),
+      limits: { blocks: 16384 },
+    });
+    extraCleanups.push(() => customStore.close());
+    const sample = await makeContentBundle(customStore);
     const customStateDir = join(workDir, "pin-state");
     const seededPin = {
       name: "builtin:sample-bundle",
@@ -3200,260 +3315,273 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       },
     };
     const customState = new State(customStateDir, [seededPin], {});
-    const customStore = new IpfsStore({
-      backend: "local",
-      dataDir: storeDir,
-      coordinationDir: join(storeDir, "retention"),
-      limits: { blocks: 16384 },
+    extraCleanups.push(() => {
+      customState.close();
     });
     const customService = await DaemonService.create({
       stateDir: customStateDir,
       state: customState,
       store: customStore,
     });
+    extraCleanups.push(() => customService.close());
     const closeCustom = await serveDaemon(customStateDir, {
       port: 0,
       apiHandler: createDaemonApiHandler(customService),
     });
+    extraCleanups.push(() => closeCustom());
     const customEp = (await daemonClientEndpoint(customStateDir))!;
     const customClient = new DaemonClient({
       stateDir: customStateDir,
       endpoint: customEp,
       autoStart: false,
     });
-    try {
-      const authHeaders = {
-        host: `127.0.0.1:${customEp.port}`,
-        authorization: `Bearer ${customEp.token}`,
-        "content-type": "application/json",
-      };
+    const authHeaders = {
+      host: `127.0.0.1:${customEp.port}`,
+      authorization: `Bearer ${customEp.token}`,
+      "content-type": "application/json",
+    };
 
-      // Named builtin pin lookup (details=false and details=true) & runs/list pinNames
-      await expect(
-        customClient.store.getPin("builtin:sample-bundle"),
-      ).resolves.toMatchObject({ name: "builtin:sample-bundle" });
-      await expect(
-        customClient.store.getPin("builtin:sample-bundle", { details: true }),
-      ).resolves.toMatchObject({
-        name: "builtin:sample-bundle",
-        builtin: true,
+    // Named builtin pin lookup (details=false and details=true) & runs/list pinNames
+    await expect(
+      customClient.store.getPin("builtin:sample-bundle"),
+    ).resolves.toMatchObject({ name: "builtin:sample-bundle" });
+    await expect(
+      customClient.store.getPin("builtin:sample-bundle", { details: true }),
+    ).resolves.toMatchObject({
+      name: "builtin:sample-bundle",
+      builtin: true,
+    });
+    await expect(customClient.runs.list()).resolves.toMatchObject({
+      pinNames: { [sample.root]: "builtin:sample-bundle" },
+    });
+
+    // Route 404 edge cases (empty segments & wrong methods)
+    for (const [method, path] of [
+      ["GET", "/v1/store/pins/"],
+      ["PATCH", "/v1/store/pins/x"],
+      ["GET", "/v1/swarms//meta"],
+      ["GET", "/v1/swarms/a/b/meta"],
+      ["POST", "/v1/swarms/governance/"],
+      ["DELETE", "/v1/host/config/"],
+      ["POST", "/v1/host/config/history.limit"],
+      ["PUT", "/v1/runs/x/finish"],
+      ["POST", "/v1/runs/x/unknown"],
+    ] as const) {
+      const res = await rawRequest({
+        port: customEp.port,
+        path,
+        method,
+        headers: authHeaders,
       });
-      await expect(customClient.runs.list()).resolves.toMatchObject({
-        pinNames: { [sample.root]: "builtin:sample-bundle" },
-      });
+      expect(res.status, `${method} ${path}`).toBe(404);
+    }
 
-      // Route 404 edge cases (empty segments & wrong methods)
-      for (const [method, path] of [
-        ["GET", "/v1/store/pins/"],
-        ["PATCH", "/v1/store/pins/x"],
-        ["GET", "/v1/swarms//meta"],
-        ["GET", "/v1/swarms/a/b/meta"],
-        ["POST", "/v1/swarms/governance/"],
-        ["DELETE", "/v1/host/config/"],
-        ["POST", "/v1/host/config/history.limit"],
-        ["PUT", "/v1/runs/x/finish"],
-        ["POST", "/v1/runs/x/unknown"],
-      ] as const) {
-        const res = await rawRequest({
-          port: customEp.port,
-          path,
-          method,
-          headers: authHeaders,
-        });
-        expect(res.status, `${method} ${path}`).toBe(404);
-      }
+    // Meta with and without refresh, members/status without refresh, search with omitted q & unregistered swarm
+    await customClient.swarms.meta(LOCAL_SWARM_URL);
+    await customClient.swarms.meta(LOCAL_SWARM_URL, { refresh: true });
+    await customClient.swarms.members({ swarm: LOCAL_SWARM_URL });
+    await customClient.swarms.status({ swarm: LOCAL_SWARM_URL });
 
-      // Meta with and without refresh, members/status without refresh, search with omitted q & unregistered swarm
-      await customClient.swarms.meta(LOCAL_SWARM_URL);
-      await customClient.swarms.meta(LOCAL_SWARM_URL, { refresh: true });
-      await customClient.swarms.members({ swarm: LOCAL_SWARM_URL });
-      await customClient.swarms.status({ swarm: LOCAL_SWARM_URL });
+    const searchSpy = vi
+      .spyOn(swarmModule, "searchNames")
+      .mockResolvedValue({ matches: [], swarms: [] });
+    const unregistered =
+      "https://pointer.example/v1/9999999999999999/8888888888888888";
+    await customClient.request("POST", "/v1/swarms/search", {
+      swarms: [unregistered],
+    });
+    expect(searchSpy).toHaveBeenLastCalledWith(expect.anything(), "", [
+      { cid: unregistered, alias: null },
+    ]);
+    searchSpy.mockRestore();
 
-      const searchSpy = vi
-        .spyOn(swarmModule, "searchNames")
-        .mockResolvedValue({ matches: [], swarms: [] });
-      const unregistered =
-        "https://pointer.example/v1/9999999999999999/8888888888888888";
-      await customClient.request("POST", "/v1/swarms/search", {
-        swarms: [unregistered],
-      });
-      expect(searchSpy).toHaveBeenLastCalledWith(expect.anything(), "", [
-        { cid: unregistered, alias: null },
-      ]);
-      searchSpy.mockRestore();
+    // Builtin schema CID inspect + named ref inspect
+    const { builtinAppSchema } = await import("../src/app-definition.js");
+    const appSchemaEncoded = await builtinAppSchema();
+    await expect(
+      customClient.store.inspect({ ref: appSchemaEncoded.cid.toString() }),
+    ).resolves.toMatchObject({ kind: "bundle-schema" });
 
-      // Builtin schema CID inspect + named ref inspect
-      const { builtinAppSchema } = await import("../src/app-definition.js");
-      const appSchemaEncoded = await builtinAppSchema();
-      await expect(
-        customClient.store.inspect({ ref: appSchemaEncoded.cid.toString() }),
-      ).resolves.toMatchObject({ kind: "bundle-schema" });
-
-      await customClient.swarms.fsSet({
+    await customClient.swarms.fsSet({
+      swarm: LOCAL_SWARM_URL,
+      path: "/sample",
+      cid: sample.root,
+    });
+    await expect(
+      customClient.store.inspect({
+        ref: "ipab:///sample",
         swarm: LOCAL_SWARM_URL,
-        path: "/sample",
-        cid: sample.root,
-      });
-      await expect(
-        customClient.store.inspect({
-          ref: "ipab:///sample",
-          swarm: LOCAL_SWARM_URL,
-        }),
-      ).resolves.toMatchObject({ kind: "content-bundle" });
+      }),
+    ).resolves.toMatchObject({ kind: "content-bundle" });
 
-      // Swarm defaults: fs/ls skills without names/agents, fs/set register batch failure, fs/set skill defaults, fs/rm skill defaults, governance create defaults
-      const manageSpy = vi
-        .spyOn(skillsModule, "manageSkills")
-        .mockResolvedValue({
-          swarm: LOCAL_SWARM_URL,
-          installer: "npx",
-          agents: [],
-          dryRun: false,
-          items: [],
-          orphaned: [],
-          results: [],
-          ok: true,
-        });
-      await customClient.request("POST", "/v1/swarms/fs/ls", {
+    // Swarm defaults: fs/ls skills without names/agents, fs/set register batch failure, fs/set skill defaults, fs/rm skill defaults, governance create defaults
+    const manageSpy = vi.spyOn(skillsModule, "manageSkills").mockResolvedValue({
+      swarm: LOCAL_SWARM_URL,
+      installer: "npx",
+      agents: [],
+      dryRun: false,
+      items: [],
+      orphaned: [],
+      results: [],
+      ok: true,
+    });
+    await customClient.request("POST", "/v1/swarms/fs/ls", {
+      swarm: LOCAL_SWARM_URL,
+      kind: "skills",
+    });
+    manageSpy.mockRestore();
+
+    const regSpy = vi
+      .spyOn(swarmModule, "setSwarmAssociation")
+      .mockResolvedValueOnce({
+        schemaCid: sample.schema,
+        appCid: sample.root,
+        argv: ["%"],
+      })
+      .mockRejectedValueOnce(new Error("second swarm failed"));
+    await expect(
+      customClient.swarms.fsSet({
         swarm: LOCAL_SWARM_URL,
-        kind: "skills",
-      });
-      manageSpy.mockRestore();
+        swarms: [LOCAL_SWARM_URL, unregistered],
+        kind: "register",
+        schema: sample.schema,
+        app: sample.root,
+      }),
+    ).rejects.toThrow("Completed Swarms:");
+    regSpy.mockRestore();
 
-      const regSpy = vi
-        .spyOn(swarmModule, "setSwarmAssociation")
-        .mockResolvedValueOnce({
-          schemaCid: sample.schema,
-          appCid: sample.root,
-          argv: ["%"],
-        })
-        .mockRejectedValueOnce(new Error("second swarm failed"));
-      await expect(
-        customClient.swarms.fsSet({
-          swarm: LOCAL_SWARM_URL,
-          swarms: [LOCAL_SWARM_URL, unregistered],
-          kind: "register",
-          schema: sample.schema,
-          app: sample.root,
-        }),
-      ).rejects.toThrow("Completed Swarms:");
-      regSpy.mockRestore();
-
-      const setSkillSpy = vi
-        .spyOn(swarmModule, "setSwarmSkill")
-        .mockResolvedValue(
-          {} as Awaited<ReturnType<typeof swarmModule.setSwarmSkill>>,
-        );
-      await customClient.request("POST", "/v1/swarms/fs/set", {
-        swarm: LOCAL_SWARM_URL,
-        kind: "skill",
-        skill: sample.root,
-      });
-      setSkillSpy.mockRestore();
-
-      const rmSkillSpy = vi
-        .spyOn(swarmModule, "removeSwarmSkill")
-        .mockResolvedValue(
-          {} as Awaited<ReturnType<typeof swarmModule.removeSwarmSkill>>,
-        );
-      await customClient.request("POST", "/v1/swarms/fs/rm", {
-        swarm: LOCAL_SWARM_URL,
-        kind: "skill",
-        globalName: "demo",
-      });
-      rmSkillSpy.mockRestore();
-
-      const createSpy = vi
-        .spyOn(swarmModule, "createSwarm")
-        .mockImplementation(() => {
-          customState.registerSwarm(unregistered, "unreg");
-          return Promise.resolve(unregistered);
-        });
-      await customClient.swarms.governance("create", {});
-      createSpy.mockRestore();
-
-      // Store import: assemble with default outputDir & autoImport=false and autoImport failure
-      const asmDir = join(workDir, "asm-bundle");
-      await mkdir(asmDir, { recursive: true });
-      await writeFile(
-        join(asmDir, ".bundle.yaml"),
-        JSON.stringify({
-          title: "Asm",
-          entry: "data.json",
-          type: ".bundle-type.yaml",
-        }),
+    const setSkillSpy = vi
+      .spyOn(swarmModule, "setSwarmSkill")
+      .mockResolvedValue(
+        {} as Awaited<ReturnType<typeof swarmModule.setSwarmSkill>>,
       );
-      await writeFile(
-        join(asmDir, ".bundle-type.yaml"),
-        JSON.stringify({ contentType: "application/json" }),
+    await customClient.request("POST", "/v1/swarms/fs/set", {
+      swarm: LOCAL_SWARM_URL,
+      kind: "skill",
+      skill: sample.root,
+    });
+    setSkillSpy.mockRestore();
+
+    const rmSkillSpy = vi
+      .spyOn(swarmModule, "removeSwarmSkill")
+      .mockResolvedValue(
+        {} as Awaited<ReturnType<typeof swarmModule.removeSwarmSkill>>,
       );
-      await writeFile(join(asmDir, "data.json"), JSON.stringify({ ok: true }));
-      await writeFile(
-        join(asmDir, "ipab.build.yaml"),
-        JSON.stringify({
-          version: 1,
-          files: [
-            { source: "data.json", target: "data.json" },
-            { source: ".bundle-type.yaml", target: ".bundle-type.yaml" },
-          ],
-          imports: [],
-        }),
-      );
-      const assembled = (await customClient.store.import({
+    await customClient.request("POST", "/v1/swarms/fs/rm", {
+      swarm: LOCAL_SWARM_URL,
+      kind: "skill",
+      globalName: "demo",
+    });
+    rmSkillSpy.mockRestore();
+
+    const createSpy = vi
+      .spyOn(swarmModule, "createSwarm")
+      .mockImplementation(() => {
+        customState.registerSwarm(unregistered, "unreg");
+        return Promise.resolve(unregistered);
+      });
+    await customClient.swarms.governance("create", {});
+    createSpy.mockRestore();
+
+    await rm(join(customStateDir, "swarm-daemon", "endpoint.json"), {
+      force: true,
+    });
+  });
+
+  it("covers assemble/build defaults and run finish/open edge cases", async () => {
+    const { client: customClient } = await mountDaemon();
+    const customStore = store!;
+    const sample = await makeContentBundle(customStore);
+    // Store import: assemble with default outputDir & autoImport=false and autoImport failure
+    const asmDir = join(workDir, "asm-bundle");
+    await mkdir(asmDir, { recursive: true });
+    await writeFile(
+      join(asmDir, ".bundle.yaml"),
+      JSON.stringify({
+        title: "Asm",
+        entry: "data.json",
+        type: ".bundle-type.yaml",
+      }),
+    );
+    await writeFile(
+      join(asmDir, ".bundle-type.yaml"),
+      JSON.stringify({ contentType: "application/json" }),
+    );
+    await writeFile(join(asmDir, "data.json"), JSON.stringify({ ok: true }));
+    await writeFile(
+      join(asmDir, "ipab.build.yaml"),
+      JSON.stringify({
+        version: 1,
+        files: [
+          { source: "data.json", target: "data.json" },
+          { source: ".bundle-type.yaml", target: ".bundle-type.yaml" },
+        ],
+        imports: [],
+      }),
+    );
+    const assembled = (await customClient.store.import({
+      mode: "assemble",
+      path: asmDir,
+    })) as { imported: boolean; output: string };
+    expect(assembled.imported).toBe(false);
+
+    const putSpy = vi
+      .spyOn(IpfsStore.prototype, "put")
+      .mockRejectedValueOnce(new Error("store put fail"));
+    await expect(
+      customClient.store.import({
         mode: "assemble",
         path: asmDir,
-      })) as { imported: boolean; output: string };
-      expect(assembled.imported).toBe(false);
-
-      const putSpy = vi
-        .spyOn(IpfsStore.prototype, "put")
-        .mockRejectedValueOnce(new Error("store put fail"));
-      await expect(
-        customClient.store.import({
-          mode: "assemble",
-          path: asmDir,
-          replace: true,
-          autoImport: true,
-        }),
-      ).rejects.toMatchObject({ code: "IMPORT_FAILED" });
-      putSpy.mockRestore();
-
-      // Build with default outputDir/autoImport
-      await customClient.store.import({
-        mode: "build",
-        path: asmDir,
         replace: true,
-      });
+        autoImport: true,
+      }),
+    ).rejects.toMatchObject({ code: "IMPORT_FAILED" });
+    putSpy.mockRestore();
 
-      // Finish with code: null and no signal, and log: true with logComplete: false
-      const testApp = await makeAppBundle(customStore, "process.exitCode = 0;");
-      const r1 = await customClient.runs.prepare({
-        origin: "exec",
-        appCid: testApp,
-        log: true,
-      });
-      const r1Fin = await customClient.runs.finish(r1.runId, {
-        code: null,
-        logComplete: false,
-      });
-      expect(r1Fin.exitCode).toBe(1);
-      expect(r1Fin.record.log).toBe("incomplete");
+    // Build with default outputDir/autoImport
+    await customClient.store.import({
+      mode: "build",
+      path: asmDir,
+      replace: true,
+    });
 
-      // Open with explicit appCid and empty argv -> auto-fills [resolvedTargetCid]
-      const schema = await encodeSchema(sample.definition);
-      const validOpenApp = await makeAppBundle(
-        customStore,
-        "process.exitCode = 0;",
-        schemaCar([schema.cid], [schema]),
-      );
-      const rOpen = await customClient.runs.prepare({
-        origin: "open",
-        target: sample.root,
-        appCid: validOpenApp,
-      });
-      expect(rOpen.argv).toEqual([]);
-      await customClient.runs.finish(rOpen.runId, { code: 0 });
+    // Finish with code: null and no signal, and log: true with logComplete: false
+    const testApp = await makeAppBundle(customStore, "process.exitCode = 0;");
+    const r1 = await customClient.runs.prepare({
+      origin: "exec",
+      appCid: testApp,
+      log: true,
+    });
+    const r1Fin = await customClient.runs.finish(r1.runId, {
+      code: null,
+      logComplete: false,
+    });
+    expect(r1Fin.exitCode).toBe(1);
+    expect(r1Fin.record.log).toBe("incomplete");
 
+    // Open with explicit appCid and empty argv -> auto-fills [resolvedTargetCid]
+    const schema = await encodeSchema(sample.definition);
+    const validOpenApp = await makeAppBundle(
+      customStore,
+      "process.exitCode = 0;",
+      schemaCar([schema.cid], [schema]),
+    );
+    const rOpen = await customClient.runs.prepare({
+      origin: "open",
+      target: sample.root,
+      appCid: validOpenApp,
+    });
+    expect(rOpen.argv).toEqual([]);
+    await customClient.runs.finish(rOpen.runId, { code: 0 });
+  });
+
+  it("covers runPreparedApp failures, IPC aborts, DaemonClient edge cases, and serveDaemon error handling", async () => {
+    const { endpoint: customEp, client: customClient } = await mountDaemon();
+    const customStore = store!;
+    const customService = service!;
+    const customStateDir = stateDir;
+    const testApp = await makeAppBundle(customStore, "process.exitCode = 0;");
+    try {
       // runPreparedApp when client.runs.finish rejects after spawn
       const prepFailFinish = await customClient.runs.prepare({
         origin: "exec",
@@ -3511,10 +3639,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       await rm(join(customStateDir, "swarm-daemon", "endpoint.json"), {
         force: true,
       });
-      await closeCustom();
-      await customService.close();
-      await customStore.close();
-      customState.close();
     }
 
     // serveDaemon apiHandler throws after sending headers & throws non-Error value

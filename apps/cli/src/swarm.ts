@@ -73,7 +73,7 @@ import {
 } from "./config.js";
 import { bundleJson, contentCar, provideContent } from "./content-provider.js";
 import {
-  setUnixfsPath,
+  applyUnixfsMutations,
   walkUnixfsNames,
   type UnixfsMutation,
 } from "./unixfs-tree.js";
@@ -583,25 +583,67 @@ function rejectLocalSwarm(url: string, action: string): void {
   }
 }
 
+async function putBlocksConcurrent(
+  store: IpfsStore,
+  entries: Iterable<readonly [CID, Uint8Array]>,
+  concurrency = 16,
+): Promise<void> {
+  const unique = new Map<string, readonly [CID, Uint8Array]>();
+  for (const [cid, bytes] of entries) {
+    const canonical = cid.toV1();
+    const key = canonical.toString();
+    if (!unique.has(key)) unique.set(key, [canonical, bytes]);
+  }
+  const items = [...unique.values()];
+  if (items.length === 0) return;
+  const failures: unknown[] = [];
+  let index = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (failures.length === 0) {
+        const current = index++;
+        if (current >= items.length) return;
+        const [cid, bytes] = items[current]!;
+        try {
+          await store.put(cid, bytes);
+        } catch (error) {
+          failures.push(error);
+          return;
+        }
+      }
+    }),
+  );
+  if (failures.length > 0) throw failures[0];
+}
+
 async function ensureLocalSwarm(
   context: SwarmContext,
 ): Promise<LocalSwarmRecord> {
   const existing = withState(context, (state) => state.localSwarmHead());
   if (existing) return existing;
 
+  const templatePromises = seedTemplateNames.map(async (selector) => ({
+    selector,
+    template: await seedTemplateSource(selector),
+  }));
+  const [templates, skill] = await Promise.all([
+    Promise.all(templatePromises),
+    seedSkillSource(),
+  ]);
   const names: Record<string, CID> = {};
-  for (const selector of seedTemplateNames) {
-    const template = await seedTemplateSource(selector);
+  const seedBlocks: Array<readonly [CID, Uint8Array]> = [];
+  for (const { selector, template } of templates) {
     for (const [cid, data] of template.blocks)
-      await context.store.put(CID.parse(cid), data);
+      seedBlocks.push([CID.parse(cid), data]);
     names[`ipab/templates/${selector}`] = CID.parse(template.cid);
   }
-  const skill = await seedSkillSource();
   for (const [cid, data] of skill.blocks)
-    await context.store.put(CID.parse(cid), data);
+    seedBlocks.push([CID.parse(cid), data]);
   names["ipab/skills/global/ipab"] = CID.parse(skill.cid);
+  await putBlocksConcurrent(context.store, seedBlocks);
 
-  let currentRoot = CID.parse(
+  const emptyRoot = CID.parse(
     await writeV7RootBundle(
       context.store,
       {
@@ -612,11 +654,17 @@ async function ensureLocalSwarm(
       LOCAL_SWARM_URL,
     ),
   );
-  for (const [path, targetCid] of Object.entries(names)) {
-    currentRoot = (
-      await setUnixfsPath(context.store, currentRoot, path, targetCid)
-    ).newRootCid;
-  }
+  const currentRoot = (
+    await applyUnixfsMutations(
+      context.store,
+      emptyRoot,
+      Object.entries(names).map(([path, targetCid]) => ({
+        op: "set" as const,
+        path,
+        targetCid,
+      })),
+    )
+  ).newRootCid;
   const root = currentRoot.toString();
   const valCid = await valueCid({ root });
   const now = new Date().toISOString();
@@ -4213,8 +4261,7 @@ export async function jsonBundle(
     const blocks: StagedBlock[] = [];
     for await (const block of iterator) {
       operation?.signal?.throwIfAborted();
-      if (operation) blocks.push({ cid: block.cid, bytes: block.bytes });
-      else await store.put(block.cid, block.bytes);
+      blocks.push({ cid: block.cid, bytes: block.bytes });
     }
     if (operation) {
       try {
@@ -4229,6 +4276,10 @@ export async function jsonBundle(
         throw cause;
       }
     }
+    await putBlocksConcurrent(
+      store,
+      blocks.map((block) => [block.cid, block.bytes] as const),
+    );
     return encoded.cid.toString();
   } finally {
     await encoded.close();
@@ -5183,20 +5234,28 @@ export async function createSwarm(
           throw new HostError(
             "Legacy creation has an unseeded HEAD. Preserve this recovery record and explicitly migrate the Swarm; it cannot complete as a newly seeded Swarm.",
           );
+        const templatePromises = seedTemplateNames.map(async (selector) => ({
+          selector,
+          template: await seedTemplateSource(selector),
+        }));
+        const [templates, skill] = await Promise.all([
+          Promise.all(templatePromises),
+          seedSkillSource(),
+        ]);
         const names: Record<string, CID> = {};
-        for (const selector of seedTemplateNames) {
-          const template = await seedTemplateSource(selector);
+        const seedBlocks: Array<readonly [CID, Uint8Array]> = [];
+        for (const { selector, template } of templates) {
           for (const [cid, data] of template.blocks)
-            await context.store.put(CID.parse(cid), data);
+            seedBlocks.push([CID.parse(cid), data]);
           names[`ipab/templates/${selector}`] = CID.parse(template.cid);
         }
-        const skill = await seedSkillSource();
         for (const [cid, data] of skill.blocks)
-          await context.store.put(CID.parse(cid), data);
+          seedBlocks.push([CID.parse(cid), data]);
         names["ipab/skills/global/ipab"] = CID.parse(skill.cid);
+        await putBlocksConcurrent(context.store, seedBlocks);
         let root: string;
         if (record.stateVersion === 7) {
-          let currentRoot = CID.parse(
+          const emptyRoot = CID.parse(
             await writeV7RootBundle(
               context.store,
               {
@@ -5207,11 +5266,17 @@ export async function createSwarm(
               `${service}/v1/${record.scopeId!}/${record.configId!}`,
             ),
           );
-          for (const [path, targetCid] of Object.entries(names)) {
-            currentRoot = (
-              await setUnixfsPath(context.store, currentRoot, path, targetCid)
-            ).newRootCid;
-          }
+          const currentRoot = (
+            await applyUnixfsMutations(
+              context.store,
+              emptyRoot,
+              Object.entries(names).map(([path, targetCid]) => ({
+                op: "set" as const,
+                path,
+                targetCid,
+              })),
+            )
+          ).newRootCid;
           root = currentRoot.toString();
         } else {
           root = await publication(
@@ -5244,8 +5309,9 @@ export async function createSwarm(
       const seed = await CarBlockIterator.fromIterable(
         streamChunks(new Blob([seedBytes]).stream()),
       );
-      for await (const block of seed)
-        await context.store.put(block.cid, block.bytes);
+      const carBlocks: Array<readonly [CID, Uint8Array]> = [];
+      for await (const block of seed) carBlocks.push([block.cid, block.bytes]);
+      await putBlocksConcurrent(context.store, carBlocks);
       if (!record.scopeId) {
         record.scopeId = (await api.createScope(`${op}.scope`)).id;
         await save();

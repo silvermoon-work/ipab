@@ -217,15 +217,10 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
       options.ownerIdentity.privateKey,
     );
     const authorityBlock = await encodeDagCborBlock(authority);
-    await store.put(authorityBlock.cid, authorityBlock.bytes);
-
     const membership: HubMembership = { v: 1, members: {} };
     const membershipBlock = await encodeDagCborBlock(membership);
-    await store.put(membershipBlock.cid, membershipBlock.bytes);
-
     const profiles: HubProfilesMap = { v: 1, profiles: {} };
     const profilesBlock = await encodeDagCborBlock(profiles);
-    await store.put(profilesBlock.cid, profilesBlock.bytes);
 
     const snapshot: HubSnapshot = {
       v: 1,
@@ -237,7 +232,6 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
       updatedAt: nowIso,
     };
     const snapshotBlock = await encodeDagCborBlock(snapshot);
-    await store.put(snapshotBlock.cid, snapshotBlock.bytes);
 
     const head: HubHead = {
       v: 1,
@@ -245,7 +239,13 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
       history: [],
     };
     const headBlock = await encodeDagCborBlock(head);
-    await store.put(headBlock.cid, headBlock.bytes);
+    await Promise.all([
+      store.put(authorityBlock.cid, authorityBlock.bytes),
+      store.put(membershipBlock.cid, membershipBlock.bytes),
+      store.put(profilesBlock.cid, profilesBlock.bytes),
+      store.put(snapshotBlock.cid, snapshotBlock.bytes),
+      store.put(headBlock.cid, headBlock.bytes),
+    ]);
 
     const state: PersistedHubState = {
       v: 1,
@@ -488,8 +488,6 @@ export class HubEngine {
       updatedAt: nowIso,
     };
     const snapshotBlock = await encodeDagCborBlock(nextSnapshot);
-    await this.store.put(snapshotBlock.cid, snapshotBlock.bytes);
-
     const maxHistoryEntries = Math.max(0, this.state.maxHistory - 1);
     const nextHistory = [
       head.current.toV1(),
@@ -501,7 +499,10 @@ export class HubEngine {
       history: nextHistory,
     };
     const headBlock = await encodeDagCborBlock(nextHead);
-    await this.store.put(headBlock.cid, headBlock.bytes);
+    await Promise.all([
+      this.store.put(snapshotBlock.cid, snapshotBlock.bytes),
+      this.store.put(headBlock.cid, headBlock.bytes),
+    ]);
 
     this.state.seq = nextSeq;
     this.state.headCid = headBlock.cid.toString();
@@ -933,8 +934,6 @@ export class HubEngine {
         }
       }
       const profileBlock = await encodeDagCborBlock(profile);
-      await this.store.put(profileBlock.cid, profileBlock.bytes);
-
       const nextProfiles: HubProfilesMap = {
         v: 1,
         profiles: {
@@ -943,7 +942,10 @@ export class HubEngine {
         },
       };
       const mapBlock = await encodeDagCborBlock(nextProfiles);
-      await this.store.put(mapBlock.cid, mapBlock.bytes);
+      await Promise.all([
+        this.store.put(profileBlock.cid, profileBlock.bytes),
+        this.store.put(mapBlock.cid, mapBlock.bytes),
+      ]);
       return this.advanceSnapshot({ profilesCid: mapBlock.cid });
     });
   }
@@ -1021,18 +1023,42 @@ export class HubEngine {
     const nowMs = this.now();
     let stored = 0;
     let alreadyPresent = 0;
+    const toStore: Array<{ key: string; cid: CID; bytes: Uint8Array }> = [];
+    const seen = new Set<string>();
     for (const block of blocks) {
       const key = block.cid.toV1().toString();
-      if (await this.hasLocalBlock(block.cid)) {
+      if (seen.has(key) || (await this.hasLocalBlock(block.cid))) {
         alreadyPresent += 1;
         if (this.stagedBlocks.has(key)) {
           this.stagedBlocks.set(key, nowMs);
         }
       } else {
-        await this.store.put(block.cid, block.bytes);
-        this.stagedBlocks.set(key, nowMs);
-        stored += 1;
+        seen.add(key);
+        toStore.push({ key, cid: block.cid, bytes: block.bytes });
       }
+    }
+    if (toStore.length > 0) {
+      const failures: unknown[] = [];
+      let index = 0;
+      const workerCount = Math.min(16, toStore.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (failures.length === 0) {
+            const current = index++;
+            if (current >= toStore.length) return;
+            const item = toStore[current]!;
+            try {
+              await this.store.put(item.cid, item.bytes);
+              this.stagedBlocks.set(item.key, nowMs);
+              stored += 1;
+            } catch (error) {
+              failures.push(error);
+              return;
+            }
+          }
+        }),
+      );
+      if (failures.length > 0) throw failures[0];
     }
     return { stored, alreadyPresent };
   }

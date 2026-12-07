@@ -1,14 +1,35 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import type { BundleType } from "@ipab/bundle";
+import {
+  encodeBundleCar,
+  memoryTree,
+  streamChunks,
+} from "@ipab/bundle-builder";
+import { CarBlockIterator } from "@ipld/car/iterator";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { HostError } from "../src/errors.js";
 import { help, parse } from "../src/cli.js";
+import { skillType } from "../src/skill-definition.js";
+import * as skillSources from "../src/skill-source.js";
 import type * as SwarmFsModule from "../src/swarm-fs.js";
+import { templateSchema } from "../src/template-definition.js";
+import * as templateSources from "../src/template-source.js";
+import { seedTemplateNames } from "../src/template-source.js";
 import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
 import { cli } from "./helpers.js";
 
@@ -20,6 +41,13 @@ const fsHooks = vi.hoisted(() => ({
   setSwarmFsPath: undefined as typeof SwarmFsModule.setSwarmFsPath | undefined,
   removeSwarmFsPath: undefined as
     typeof SwarmFsModule.removeSwarmFsPath | undefined,
+}));
+
+vi.mock("../src/state-storage-windows.js", () => ({
+  windowsStateAccess: (root: string, _entries: string[], action: string) => {
+    if (action === "prepare") mkdirSync(root, { recursive: true });
+    return false;
+  },
 }));
 
 vi.mock("../src/swarm-fs.js", async (importOriginal) => {
@@ -117,7 +145,85 @@ async function createCliWorkspace(): Promise<{
   };
 }
 
+async function tinySeedFixture(
+  title: string,
+  entry: string,
+  definition: BundleType,
+  value: string,
+  resources: Record<string, string> = {},
+) {
+  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
+  const tree = memoryTree(
+    new Map(
+      Object.entries({
+        ".bundle.yaml": JSON.stringify(manifest),
+        ".bundle-type.yaml": JSON.stringify(definition),
+        [entry]: value,
+        ...resources,
+      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
+    ),
+  );
+  const encoded = await encodeBundleCar(tree);
+  try {
+    const iterator = await CarBlockIterator.fromIterable(
+      streamChunks(encoded.stream),
+    );
+    const blocks = new Map<string, Uint8Array>();
+    for await (const block of iterator)
+      blocks.set(block.cid.toString(), block.bytes);
+    return { cid: encoded.cid.toString(), tree, manifest, blocks };
+  } finally {
+    await encoded.close();
+  }
+}
+
 describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
+  const seedTemplates = new Map<
+    (typeof seedTemplateNames)[number],
+    Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
+  >();
+  let seedSkill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
+
+  beforeAll(async () => {
+    for (const selector of seedTemplateNames) {
+      seedTemplates.set(
+        selector,
+        await tinySeedFixture(
+          `FS ${selector}`,
+          "template.json",
+          templateSchema,
+          JSON.stringify({
+            version: 1,
+            root: "project",
+            render: { suffix: ".liquid" },
+            parameters: {
+              name: { type: "string", required: true },
+              description: { type: "string", default: "" },
+            },
+          }),
+          { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
+        ),
+      );
+    }
+    seedSkill = await tinySeedFixture(
+      "ipab",
+      "SKILL.md",
+      skillType,
+      "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
+    );
+  });
+
+  beforeEach(() => {
+    vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
+      (selector) => {
+        const source = seedTemplates.get(selector);
+        if (!source)
+          return Promise.reject(new Error("Missing local template fixture"));
+        return Promise.resolve(source);
+      },
+    );
+    vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(seedSkill);
+  });
   it("I02: accepts exactly one raw CID or explicit source and preserves overwrite options", () => {
     const cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
     for (const overwrite of [[], ["--expect", cid], ["--replace"]]) {
@@ -247,8 +353,8 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
     });
   });
 
-  // TC-C3
-  it("renders text and --json output for fs ls and fs stat including empty, truncated, and legacy virtual views", async () => {
+  // TC-C3a
+  it("renders text and --json output for fs ls and fs stat on local Swarm", async () => {
     const work = await createCliWorkspace();
     try {
       // 1. Empty directory renders "No entries."
@@ -361,7 +467,19 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
         snapshotVersion: "v7",
         virtual: false,
       });
+    } finally {
+      await work.cleanup();
+    }
+  });
 
+  // TC-C3b
+  it("renders truncated and legacy virtual views for fs ls and fs stat", async () => {
+    const work = await createCliWorkspace();
+    try {
+      const fileCid = CID.createV1(
+        0x55,
+        await sha256.digest(new TextEncoder().encode("hello-fs")),
+      ).toString();
       // 3. Truncated listing writes diagnostic to stderr without polluting stdout
       fsHooks.listSwarmFsPath = () =>
         Promise.resolve({

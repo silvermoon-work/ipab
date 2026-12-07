@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   accountIdentity,
+  isVerifiedPrivateDirectory,
   readIdentityFile,
+  recordVerifiedPrivateDirectorySync,
   secureNew,
   protectedPaths,
 } from "../src/identity.js";
@@ -55,6 +57,43 @@ it(
       await expect(
         secureNew(directory, false, { inherit: true }),
       ).rejects.toThrow("regular");
+
+      // Protecting a directory caches it for subsequent inherited child files and subdirectories.
+      const managedParent = join(root, "managed-parent");
+      await mkdir(managedParent);
+      expect(await isVerifiedPrivateDirectory(managedParent)).toBe(false);
+      await secureNew(managedParent, true);
+      expect(await isVerifiedPrivateDirectory(managedParent)).toBe(true);
+      const childDir = join(managedParent, "child");
+      await mkdir(childDir);
+      const checksBefore = check.mock.calls.length;
+      await secureNew(childDir, true, { inherit: true });
+      expect(check).toHaveBeenCalledTimes(checksBefore);
+      expect(await isVerifiedPrivateDirectory(childDir)).toBe(true);
+      const nestedFile = join(childDir, "nested");
+      await writeFile(nestedFile, "");
+      await secureNew(nestedFile, false, { inherit: true });
+      expect(check).toHaveBeenCalledTimes(checksBefore);
+
+      // Sync recording caches an externally verified directory and invalidates on replacement or removal.
+      const syncedDir = join(root, "synced-dir");
+      await mkdir(syncedDir);
+      recordVerifiedPrivateDirectorySync(syncedDir);
+      expect(await isVerifiedPrivateDirectory(syncedDir)).toBe(true);
+      await rename(syncedDir, join(root, "synced-dir-old"));
+      await mkdir(syncedDir);
+      expect(await isVerifiedPrivateDirectory(syncedDir)).toBe(false);
+      recordVerifiedPrivateDirectorySync(syncedDir);
+      await rm(syncedDir, { recursive: true, force: true });
+      expect(await isVerifiedPrivateDirectory(syncedDir)).toBe(false);
+      recordVerifiedPrivateDirectorySync(syncedDir);
+      expect(await isVerifiedPrivateDirectory(syncedDir)).toBe(false);
+
+      // Non-Windows platforms do not use the Windows parent cache.
+      vi.stubGlobal("process", { ...process, platform: "linux" });
+      expect(await isVerifiedPrivateDirectory(managedParent)).toBe(false);
+      recordVerifiedPrivateDirectorySync(managedParent);
+      await secureNew(managedParent, true);
     } finally {
       vi.unstubAllGlobals();
       check.mockRestore();

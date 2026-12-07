@@ -14,6 +14,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { HostError } from "./host-error.js";
+import { recordVerifiedPrivateDirectorySync } from "./private-parent-cache.js";
 import { windowsStateAccess } from "./state-storage-windows.js";
 
 // Written only after the existing layout/owner checks, before the first DB
@@ -286,7 +287,9 @@ function access(directory: string, initialize: boolean, sealed = false): void {
     ) {
       if (sealed) unsafe();
       access(directory, initialize, true);
+      return;
     }
+    recordVerifiedPrivateDirectorySync(directory);
   } else {
     if (!root || (!managed && (root.mode & 0o077) !== 0)) unsafe();
     for (const entry of [

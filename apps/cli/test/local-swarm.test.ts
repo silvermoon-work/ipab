@@ -705,6 +705,73 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
     expect(status.code, status.err).toBe(0);
     expect(JSON.parse(status.out)).toMatchObject({ mode: "local" });
   }, 20000);
+
+  it("opens already-migrated State without write locks via PRAGMA user_version and migrates user_version=0 databases", () => {
+    const first = new State(work.stateDir);
+    const originalIdentity = first.identity;
+    expect(first.db.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
+    first.db
+      .prepare("INSERT INTO legacy_named_pins VALUES (?,?,?)")
+      .run("old-pin", "old-owner", "{}");
+    first.db.exec(
+      "CREATE TABLE legacy_user_registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO legacy_user_registrations VALUES ('k', '{}')",
+    );
+
+    // Hold an exclusive write lock on first while opening a second State instance.
+    first.db.exec("BEGIN IMMEDIATE");
+    try {
+      const fast = new State(work.stateDir);
+      try {
+        expect(fast.identity).toBe(originalIdentity);
+        expect(fast.legacyPinCount).toBe(1);
+        expect(fast.legacyRegistrationCount).toBe(1);
+      } finally {
+        fast.close();
+      }
+    } finally {
+      first.db.exec("ROLLBACK");
+    }
+
+    // Legacy user_version=0 DB runs full migration and upgrades user_version to 1.
+    first.db.exec("PRAGMA user_version = 0");
+    first.close();
+    const migrated = new State(work.stateDir);
+    try {
+      expect(migrated.identity).toBe(originalIdentity);
+      expect(migrated.legacyPinCount).toBe(1);
+      expect(migrated.legacyRegistrationCount).toBe(1);
+      expect(
+        migrated.db.prepare("PRAGMA user_version").get()?.user_version,
+      ).toBe(1);
+    } finally {
+      migrated.close();
+    }
+  });
+
+  it("propagates store.put failures cleanly during concurrent local Swarm seeding without persisting partial HEAD", async () => {
+    const state = new State(work.stateDir);
+    try {
+      vi.spyOn(work.store, "put").mockRejectedValueOnce(
+        new Error("simulated seed put failure"),
+      );
+      await expect(
+        inspectSwarmStatus(
+          {
+            stateDir: work.stateDir,
+            state,
+            store: work.store,
+            env,
+            listen: "loopback",
+            syncInterval: 60,
+          },
+          LOCAL_SWARM_URL,
+        ),
+      ).rejects.toThrow("simulated seed put failure");
+      expect(state.localSwarmHead()).toBeUndefined();
+    } finally {
+      state.close();
+    }
+  });
 });
 
 describe(

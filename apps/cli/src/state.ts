@@ -252,6 +252,8 @@ function enableWal(db: DatabaseSync): void {
   }
 }
 
+const STATE_SCHEMA_VERSION = 1;
+
 export class State {
   readonly db: DatabaseSync;
   readonly identity: string;
@@ -268,8 +270,42 @@ export class State {
     const rawDb = new DatabaseSync(openStateStorage(this.directory, env));
     this.db = wrapDb ? wrapDb(rawDb) : rawDb;
     try {
-      enableWal(this.db);
-      this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
+      this.db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;");
+      const schemaVersion = Number(
+        this.db.prepare("PRAGMA user_version").get()?.user_version ?? 0,
+      );
+      let fastOpen = false;
+      let hasLegacyUserRegistrations = false;
+      let identityRow: Record<string, unknown> | undefined;
+      if (
+        schemaVersion === STATE_SCHEMA_VERSION &&
+        this.db.prepare("PRAGMA journal_mode").get()?.journal_mode === "wal"
+      ) {
+        const legacyTables = new Set(
+          this.db
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('aliases','named_pins','registrations','legacy_user_registrations')",
+            )
+            .all()
+            .map((row) => String(row.name)),
+        );
+        if (
+          !legacyTables.has("aliases") &&
+          !legacyTables.has("named_pins") &&
+          !legacyTables.has("registrations")
+        ) {
+          identityRow = this.db.prepare("SELECT id FROM identity").get();
+          if (identityRow?.id !== undefined) {
+            fastOpen = true;
+            hasLegacyUserRegistrations = legacyTables.has(
+              "legacy_user_registrations",
+            );
+          }
+        }
+      }
+      if (!fastOpen) {
+        enableWal(this.db);
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       DROP TABLE IF EXISTS aliases;
@@ -286,63 +322,71 @@ export class State {
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS local_swarm (id INTEGER PRIMARY KEY CHECK (id = 1), head_cid TEXT NOT NULL, value_cid TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
-      this.transaction(() => {
-        if (
-          this.db
-            .prepare(
-              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='named_pins'",
-            )
-            .get()
-        ) {
+        this.transaction(() => {
           if (
             this.db
               .prepare(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_named_pins'",
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='named_pins'",
               )
               .get()
-          )
-            throw new HostError(
-              "Both named_pins and legacy_named_pins exist; preserve both and resolve the archive conflict before retrying.",
-            );
-          this.db.exec("ALTER TABLE named_pins RENAME TO legacy_named_pins");
-        }
-        this.db.exec(
-          "CREATE TABLE IF NOT EXISTS legacy_named_pins (name TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, value TEXT NOT NULL)",
-        );
-        if (
-          this.db
-            .prepare(
-              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='registrations'",
+          ) {
+            if (
+              this.db
+                .prepare(
+                  "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_named_pins'",
+                )
+                .get()
             )
-            .get()
-        ) {
-          if (
-            this.db
-              .prepare(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
-              )
-              .get()
-          )
-            throw new HostError(
-              "Both registrations and legacy_user_registrations exist in the state database. Preserve both tables and resolve the archive conflict before retrying; no User registrations were uploaded or deleted.",
-            );
+              throw new HostError(
+                "Both named_pins and legacy_named_pins exist; preserve both and resolve the archive conflict before retrying.",
+              );
+            this.db.exec("ALTER TABLE named_pins RENAME TO legacy_named_pins");
+          }
           this.db.exec(
-            "ALTER TABLE registrations RENAME TO legacy_user_registrations",
+            "CREATE TABLE IF NOT EXISTS legacy_named_pins (name TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, value TEXT NOT NULL)",
           );
-        }
-        if (!this.db.prepare("SELECT id FROM identity").get())
-          this.db.prepare("INSERT INTO identity VALUES (?)").run(randomUUID());
-      });
+          if (
+            this.db
+              .prepare(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='registrations'",
+              )
+              .get()
+          ) {
+            if (
+              this.db
+                .prepare(
+                  "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
+                )
+                .get()
+            )
+              throw new HostError(
+                "Both registrations and legacy_user_registrations exist in the state database. Preserve both tables and resolve the archive conflict before retrying; no User registrations were uploaded or deleted.",
+              );
+            this.db.exec(
+              "ALTER TABLE registrations RENAME TO legacy_user_registrations",
+            );
+          }
+          if (!this.db.prepare("SELECT id FROM identity").get())
+            this.db
+              .prepare("INSERT INTO identity VALUES (?)")
+              .run(randomUUID());
+          this.db.exec(`PRAGMA user_version = ${STATE_SCHEMA_VERSION}`);
+        });
+        hasLegacyUserRegistrations = Boolean(
+          this.db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
+            )
+            .get(),
+        );
+        identityRow = this.db.prepare("SELECT id FROM identity").get();
+      }
       this.legacyPinCount = Number(
         this.db
           .prepare("SELECT COUNT(*) AS count FROM legacy_named_pins")
           .get()!.count,
       );
-      this.legacyRegistrationCount = this.db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
-        )
-        .get()
+      this.legacyRegistrationCount = hasLegacyUserRegistrations
         ? Number(
             this.db
               .prepare(
@@ -351,9 +395,7 @@ export class State {
               .get()!.count,
           )
         : 0;
-      this.identity = String(
-        this.db.prepare("SELECT id FROM identity").get()!.id,
-      );
+      this.identity = String(identityRow!.id);
     } catch (error) {
       this.db.close();
       throw error;

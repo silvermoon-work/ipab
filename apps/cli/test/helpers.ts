@@ -99,6 +99,7 @@ export async function importFiles(
   files: Record<string, string | Uint8Array>,
 ): Promise<string> {
   const session = `fixture:${randomUUID()}`;
+  const blocks: { cid: CID; bytes: Uint8Array }[] = [];
   let root: CID | undefined;
   for await (const item of importer(
     Object.entries(files).map(([path, content]) => ({
@@ -109,18 +110,18 @@ export async function importFiles(
           : content,
     })),
     {
-      async put(cid, block) {
+      put(cid, block) {
         if (!(block instanceof Uint8Array))
           throw new Error("Unexpected fixture block input.");
-        await store.stageBlock(session, cid, block);
-        return cid;
+        blocks.push({ cid, bytes: block });
+        return Promise.resolve(cid);
       },
     },
     { cidVersion: 1, rawLeaves: true, wrapWithDirectory: true },
   ))
     root = item.cid;
   if (!root) throw new Error("No fixture root.");
-  await store.finishImport(session, root, "fixtures");
+  await store.importBlocks(session, blocks, root, "fixtures");
   await store.confirmRetained("fixtures", [root.toString()]);
   return root.toString();
 }

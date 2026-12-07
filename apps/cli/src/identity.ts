@@ -14,6 +14,17 @@ import {
   verifyEd25519,
 } from "@ipab/bundle/pointer/crypto";
 import { HostError, object } from "./host-error.js";
+import {
+  deletePrivateParent,
+  directoryIdentity,
+  getPrivateParent,
+  isVerifiedPrivateDirectory,
+  recordVerifiedPrivateDirectory,
+  recordVerifiedPrivateDirectorySync,
+  setPrivateParent,
+} from "./private-parent-cache.js";
+
+export { isVerifiedPrivateDirectory, recordVerifiedPrivateDirectorySync };
 
 function nodeError(cause: unknown, code: string): boolean {
   return (
@@ -65,32 +76,30 @@ export async function secureNew(
   options: { inherit?: boolean } = {},
 ): Promise<void> {
   await regularPath(path, directory);
-  if (options.inherit && !directory && process.platform === "win32") {
+  if (options.inherit && process.platform === "win32") {
     await inheritingParent(dirname(resolve(path)));
+    if (directory) await recordVerifiedPrivateDirectory(path);
     return;
   }
   await protectAccountOnly(path);
+  if (directory) await recordVerifiedPrivateDirectory(path);
 }
 
-const privateParents = new Map<
-  string,
-  { identity: string; checked: Promise<void> }
->();
 async function inheritingParent(path: string): Promise<void> {
   const stat = await lstat(path);
   if (stat.isSymbolicLink() || !stat.isDirectory())
     throw new HostError("Secret parent must be a regular directory.");
-  const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
-  let saved = privateParents.get(path);
+  const identity = directoryIdentity(stat);
+  let saved = getPrivateParent(path);
   if (!saved || saved.identity !== identity) {
     saved = { identity, checked: requireAccountOnlyDirectory(path) };
-    privateParents.set(path, saved);
+    setPrivateParent(path, saved);
   }
   try {
     // Trust a verified directory for this process, not a path replaced later.
     await saved.checked;
   } catch (cause) {
-    if (privateParents.get(path) === saved) privateParents.delete(path);
+    deletePrivateParent(path, saved);
     throw cause;
   }
 }
@@ -156,7 +165,7 @@ export async function accountIdentity(
     if ((await lstat(parent)).isSymbolicLink())
       throw new HostError("Identity parent must not be a symbolic link.");
     await mkdir(directory, { mode: 0o700 });
-    await secureNew(directory, true);
+    await secureNew(directory, true, { inherit: Boolean(created) });
     const pair = await generateKeyPair();
     const file = join(directory, "key.json");
     const handle = await open(file, "wx", 0o600);
@@ -171,7 +180,7 @@ export async function accountIdentity(
     } finally {
       await handle.close();
     }
-    await secureNew(file);
+    await secureNew(file, false, { inherit: true });
   }
   const file = join(directory, "key.json");
   await regularPath(parent, true);

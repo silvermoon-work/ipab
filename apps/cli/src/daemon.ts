@@ -67,6 +67,8 @@ export interface ServeDaemonOptions {
   port?: number;
   status?: () => DaemonStatusSnapshot;
   onListen?: (info: { port: number; url: string }) => void;
+  onEndpoint?: (info: DaemonClientEndpointInfo) => void;
+  publishEndpoint?: boolean;
   apiHandler?: DaemonApiHandler;
   onShutdown?: () => void;
   hasActiveWork?: () => boolean;
@@ -256,8 +258,13 @@ export async function serveDaemon(
     requestedPort > 65535
   )
     throw new HostError("Daemon UI port must be an integer from 0 to 65535.");
-  const resolvedDir = await ensureStateDirectory(stateDir);
-  const directory = await privateDirectory(resolvedDir, "swarm-daemon");
+  const publishEndpoint = options.publishEndpoint !== false;
+  const resolvedDir = publishEndpoint
+    ? await ensureStateDirectory(stateDir)
+    : resolve(stateDir);
+  const directory = publishEndpoint
+    ? await privateDirectory(resolvedDir, "swarm-daemon")
+    : undefined;
   const token = randomBytes(32).toString("hex");
   const startedAt = new Date().toISOString();
   let boundPort = 0;
@@ -566,16 +573,26 @@ export async function serveDaemon(
         "Daemon did not bind its loopback readiness endpoint.",
       );
     boundPort = address.port;
+    const url = `http://127.0.0.1:${boundPort}/`;
     const endpoint: Endpoint = {
       pid: process.pid,
       port: boundPort,
       token,
     };
-    await writePrivate(directory, "endpoint.json", endpoint);
+    if (directory) {
+      await writePrivate(directory, "endpoint.json", endpoint);
+    }
     scheduleIdleShutdown();
+    options.onEndpoint?.({
+      pid: endpoint.pid,
+      port: boundPort,
+      url,
+      stateDir: resolvedDir,
+      token,
+    });
     options.onListen?.({
       port: boundPort,
-      url: `http://127.0.0.1:${boundPort}/`,
+      url,
     });
   } catch (cause) {
     if (server.listening) await close();
@@ -585,9 +602,13 @@ export async function serveDaemon(
     shuttingDown = true;
     clearIdleTimer();
     try {
-      await unlink(join(directory, "endpoint.json")).catch((cause: unknown) => {
-        if (!nodeError(cause, "ENOENT")) throw cause;
-      });
+      if (directory) {
+        await unlink(join(directory, "endpoint.json")).catch(
+          (cause: unknown) => {
+            if (!nodeError(cause, "ENOENT")) throw cause;
+          },
+        );
+      }
     } finally {
       await close();
     }

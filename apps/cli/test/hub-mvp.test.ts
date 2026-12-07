@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import * as dagPb from "@ipld/dag-pb";
@@ -55,6 +55,7 @@ import {
   startHubServer,
   type RunningHubServer,
 } from "../src/hub-server.js";
+import type * as IdentityModule from "../src/identity.js";
 import type { Identity } from "../src/identity.js";
 import { State } from "../src/state.js";
 import {
@@ -71,6 +72,16 @@ vi.mock("../src/kubo-install.js", () => ({
 vi.mock("../src/kubo.js", () => ({
   startKubo: () => {
     throw new Error("Hub-mode MVP must never start Kubo.");
+  },
+}));
+vi.mock("../src/identity.js", async (original) => {
+  const identity = await original<typeof IdentityModule>();
+  return { ...identity, secureNew: identity.protectedPath };
+});
+vi.mock("../src/state-storage-windows.js", () => ({
+  windowsStateAccess: (root: string, _entries: string[], action: string) => {
+    if (action === "prepare") mkdirSync(root, { recursive: true });
+    return false;
   },
 }));
 
@@ -1470,7 +1481,7 @@ describe(
       }
     });
 
-    it("TC-11: enforces Ed25519 HTTP auth anti-replay/tampering and runs full zero-Kubo CLI end-to-end flow", async () => {
+    it("TC-11a: enforces Ed25519 HTTP auth anti-replay and body tampering checks", async () => {
       // Part A: Auth boundary tests (missing header, >120s timestamp skew, nonce replay, body tamper).
       const member = await newIdentity();
       const { root, owner, server } = await startTestHub();
@@ -1539,7 +1550,9 @@ describe(
         }),
       });
       expect(tamperedBodyRes.status).toBe(401);
+    });
 
+    it("TC-11b: runs zero-Kubo CLI onboarding, membership, profile, and authority flow via runCli", async () => {
       // Part B: Full zero-Kubo CLI E2E flow via runCli!
       const cliRoot = await createTempRoot("hub-cli-e2e");
       cleanups.push(() => rm(cliRoot, { recursive: true, force: true }));
@@ -1731,6 +1744,129 @@ describe(
         ).swarms.some((s) => s.alias === "work" && s.hub === true),
       ).toBe(true);
 
+      // 8. Owner can add/remove members and rotate authority via CLI.
+      const extraMember = await newIdentity();
+      const addMemberRes = await invoke(
+        [
+          "--json",
+          "--swarm",
+          "owner-hub",
+          "hub",
+          "member",
+          "add",
+          extraMember.publicKey,
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(addMemberRes.code, addMemberRes.err).toBe(0);
+
+      const rmMemberRes = await invoke(
+        [
+          "--json",
+          "--swarm",
+          "owner-hub",
+          "hub",
+          "member",
+          "remove",
+          extraMember.publicKey,
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(rmMemberRes.code, rmMemberRes.err).toBe(0);
+
+      const extraHubKey = (await newIdentity()).publicKey;
+      const authUpdateRes = await invoke(
+        [
+          "--json",
+          "--swarm",
+          "owner-hub",
+          "hub",
+          "authority",
+          "update",
+          initialized.hubPublicKey,
+          extraHubKey,
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(authUpdateRes.code, authUpdateRes.err).toBe(0);
+    });
+
+    it("TC-11c: runs zero-Kubo CLI publish, fs ls/stat/rm, get, and swarm remove flow via runCli", async () => {
+      const cliRoot = await createTempRoot("hub-cli-e2e-fs");
+      cleanups.push(() => rm(cliRoot, { recursive: true, force: true }));
+
+      const ownerHome = join(cliRoot, "owner-home");
+      const ownerState = join(cliRoot, "owner-state");
+      const aliceHome = join(cliRoot, "alice-home");
+      const aliceState = join(cliRoot, "alice-state");
+      const hubDir = join(cliRoot, "hub-data");
+      const ownerEnv: NodeJS.ProcessEnv = {
+        HOME: ownerHome,
+        USERPROFILE: ownerHome,
+      };
+      const aliceEnv: NodeJS.ProcessEnv = {
+        HOME: aliceHome,
+        USERPROFILE: aliceHome,
+      };
+
+      async function invoke(
+        args: string[],
+        stateDir: string,
+        env: NodeJS.ProcessEnv,
+      ): Promise<{ code: number; out: string; err: string }> {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (text) => out.push(text),
+          err: (text) => err.push(text),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        const code = await runCli(["--state-dir", stateDir, ...args], io, env);
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      }
+
+      const initRes = await invoke(
+        ["--json", "hub", "init", "--name", "E2E FS Hub", "--dir", hubDir],
+        ownerState,
+        ownerEnv,
+      );
+      expect(initRes.code, initRes.err).toBe(0);
+      const initialized = JSON.parse(initRes.out) as { owner: string };
+
+      const cliHub = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      cleanups.push(() => cliHub.close());
+
+      const joinRes = await invoke(
+        [
+          "--json",
+          "swarm",
+          "join",
+          cliHub.url,
+          "--owner",
+          initialized.owner,
+          "--name",
+          "Alice",
+          "--alias",
+          "work",
+        ],
+        aliceState,
+        aliceEnv,
+      );
+      expect(joinRes.code, joinRes.err).toBe(0);
+      const joined = JSON.parse(joinRes.out) as { requestId: string };
+      await cliHub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+
       // 7. Alice publishes a file, runs fs ls, fs stat, get, and fs rm.
       const srcFile = join(cliRoot, "hello.txt");
       await writeFile(srcFile, "Hello zero-Kubo Hub!", "utf8");
@@ -1793,55 +1929,6 @@ describe(
       expect(
         (JSON.parse(lsAfterRm.out) as { entries: unknown[] }).entries,
       ).toEqual([]);
-
-      // 8. Owner can add/remove members and rotate authority via CLI.
-      const extraMember = await newIdentity();
-      const addMemberRes = await invoke(
-        [
-          "--json",
-          "--swarm",
-          "owner-hub",
-          "hub",
-          "member",
-          "add",
-          extraMember.publicKey,
-        ],
-        ownerState,
-        ownerEnv,
-      );
-      expect(addMemberRes.code, addMemberRes.err).toBe(0);
-
-      const rmMemberRes = await invoke(
-        [
-          "--json",
-          "--swarm",
-          "owner-hub",
-          "hub",
-          "member",
-          "remove",
-          extraMember.publicKey,
-        ],
-        ownerState,
-        ownerEnv,
-      );
-      expect(rmMemberRes.code, rmMemberRes.err).toBe(0);
-
-      const extraHubKey = (await newIdentity()).publicKey;
-      const authUpdateRes = await invoke(
-        [
-          "--json",
-          "--swarm",
-          "owner-hub",
-          "hub",
-          "authority",
-          "update",
-          initialized.hubPublicKey,
-          extraHubKey,
-        ],
-        ownerState,
-        ownerEnv,
-      );
-      expect(authUpdateRes.code, authUpdateRes.err).toBe(0);
 
       // 9. Remove Alice's local Hub Swarm registration.
       const removeSwarmRes = await invoke(
@@ -2486,7 +2573,7 @@ describe(
       await expect(listHubSwarms(storeRoot)).rejects.toThrow(/Corrupted/);
     });
 
-    it("covers hub-client & hub-server error branches, exportTarget, setPathCid, uploadDag, and mutateFs validations", async () => {
+    it("covers hub-server HTTP, mutateFs, exportTarget, setPathCid, uploadDag, and client error branches", async () => {
       const owner = await newIdentity();
       const member = await newIdentity();
       const otherOwner = await newIdentity();
@@ -2912,6 +2999,33 @@ describe(
         status: 409,
         code: "INVALID_AUTHORITY_EPOCH",
       });
+    });
+
+    it("covers HubEngine validation branches and HubClient fetchVerifiedInfo integrity checks", async () => {
+      const owner = await newIdentity();
+      const member = await newIdentity();
+      const otherOwner = await newIdentity();
+      const { root, server } = await startTestHub({
+        owner,
+        server: {
+          limits: {
+            maxBlockBytes: 4096,
+            maxBatchBytes: 8192,
+            maxBatchCids: 8,
+            maxMutationOps: 2,
+          },
+        },
+      });
+      await approveMember(server, owner, member, join(root, "owner-cache"));
+      const mClient = clientFor(server, owner, member, join(root, "m-cache"));
+      await mClient.fetchVerifiedInfo();
+      const localStore = new IpfsStore({ dataDir: join(root, "local-store") });
+      cleanups.push(() => localStore.close());
+      const plainFile = join(root, "note.txt");
+      await writeFile(plainFile, "hello plain file", "utf8");
+      const rawFileBlk = await makeRawBlock("hello raw file");
+      await mClient.putBlocksCar(encodeBlocksToCar([rawFileBlk]));
+      const set1 = { cid: rawFileBlk.cid.toString() };
 
       // Server engine validation branches: updateAuthority, createJoinRequest, reviewJoinRequest, mutateMember, updateProfile, expired request pruning
       await expect(
@@ -3168,6 +3282,26 @@ describe(
       await expect(
         tightClient.uploadDag(localStore, mediumBlk.cid),
       ).rejects.toMatchObject({ status: 413, code: "PAYLOAD_TOO_LARGE" });
+    });
+
+    it("covers multi-chunk UnixFS uploadDag, readFileBytes, exportTarget, and publishSource overwrite", async () => {
+      const owner = await newIdentity();
+      const member = await newIdentity();
+      const { root, server } = await startTestHub({
+        owner,
+        server: {
+          limits: {
+            maxBlockBytes: 4096,
+            maxBatchBytes: 8192,
+            maxBatchCids: 8,
+            maxMutationOps: 2,
+          },
+        },
+      });
+      await approveMember(server, owner, member, join(root, "owner-cache"));
+      const plainFile = join(root, "note.txt");
+      await writeFile(plainFile, "hello plain file", "utf8");
+      const ac = new AbortController();
 
       // Multi-chunk UnixFS file (>256 KiB) readFileBytes with signal + multi-batch uploadDag + exportTarget root with signal + publishSource overwrite without expect
       const bigStore = new IpfsStore({ dataDir: join(root, "big-file-store") });
@@ -3265,7 +3399,7 @@ describe(
       ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
     });
 
-    it("covers hub-cli.ts human outputs, hub serve, hub ui, error wrapping, and argument validation", async () => {
+    it("covers hub-cli.ts hub init, hub serve, hub ui, connect, and membership admin human outputs", async () => {
       const cliRoot = await createTempRoot("hub-cli-cov");
       cleanups.push(() => rm(cliRoot, { recursive: true, force: true }));
       const ownerHome = join(cliRoot, "owner-home");
@@ -3764,6 +3898,68 @@ describe(
       );
       expect(authHuman.code, authHuman.err).toBe(0);
       expect(authHuman.out).toContain("Updated HubAuthority to epoch");
+    });
+
+    it("covers hub-cli.ts swarm fs/publish/get human outputs, error wrapping, and remaining edge cases", async () => {
+      const cliRoot = await createTempRoot("hub-cli-fs-cov");
+      cleanups.push(() => rm(cliRoot, { recursive: true, force: true }));
+      const ownerHome = join(cliRoot, "owner-home");
+      const ownerState = join(cliRoot, "owner-state");
+      const hubDir = join(cliRoot, "hub-data");
+      const ownerEnv: NodeJS.ProcessEnv = {
+        HOME: ownerHome,
+        USERPROFILE: ownerHome,
+      };
+      const makeIo = (onOut?: (text: string) => void) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (t) => {
+            out.push(t);
+            onOut?.(t);
+          },
+          err: (t) => err.push(t),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        return { io, out, err };
+      };
+      const invoke = async (
+        args: string[],
+        stateDir: string,
+        env: NodeJS.ProcessEnv,
+      ) => {
+        const { io, out, err } = makeIo();
+        const code = await runCli(["--state-dir", stateDir, ...args], io, env);
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      const initHuman = await invoke(
+        ["hub", "init", "--name", "Human Hub", "--dir", hubDir],
+        ownerState,
+        ownerEnv,
+      );
+      expect(initHuman.code, initHuman.err).toBe(0);
+      const hub = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        joinCode: "join-2026",
+      });
+      cleanups.push(() => hub.close());
+      expect(
+        (
+          await invoke(
+            ["swarm", "connect", hub.url, "--owner", hub.engine.owner],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(0);
+      expect(
+        (await invoke(["swarm", "use", "127-0-0-1"], ownerState, ownerEnv))
+          .code,
+      ).toBe(0);
 
       // Human outputs for swarm operations: status, members, profile (missing --name & valid with --description), fs ls/stat/set/rm, publish (CID & path), get (CID & path), PATH_CONFLICT wrapHubError
       expect(
@@ -3868,6 +4064,79 @@ describe(
       );
       expect(rmHuman.code, rmHuman.err).toBe(0);
       expect(rmHuman.out).toContain("Removed docs/copy.txt");
+    });
+
+    it("covers hub-cli.ts pinned alias, authority update without entry, carol join, and hub ui/serve edge cases", async () => {
+      const cliRoot = await createTempRoot("hub-cli-edge-cov");
+      cleanups.push(() => rm(cliRoot, { recursive: true, force: true }));
+      const ownerHome = join(cliRoot, "owner-home");
+      const ownerState = join(cliRoot, "owner-state");
+      const hubDir = join(cliRoot, "hub-data");
+      const ownerEnv: NodeJS.ProcessEnv = {
+        HOME: ownerHome,
+        USERPROFILE: ownerHome,
+      };
+      const makeIo = (onOut?: (text: string) => void) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (t) => {
+            out.push(t);
+            onOut?.(t);
+          },
+          err: (t) => err.push(t),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        return { io, out, err };
+      };
+      const invoke = async (
+        args: string[],
+        stateDir: string,
+        env: NodeJS.ProcessEnv,
+      ) => {
+        const { io, out, err } = makeIo();
+        const code = await runCli(["--state-dir", stateDir, ...args], io, env);
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      const initHuman = await invoke(
+        ["hub", "init", "--name", "Human Hub", "--dir", hubDir],
+        ownerState,
+        ownerEnv,
+      );
+      expect(initHuman.code, initHuman.err).toBe(0);
+      const initHubPubKey = /Hub Public Key:\s+(\S+)/.exec(initHuman.out)![1]!;
+      const hub = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        joinCode: "join-2026",
+      });
+      cleanups.push(() => hub.close());
+      expect(
+        (
+          await invoke(
+            ["swarm", "connect", hub.url, "--owner", hub.engine.owner],
+            ownerState,
+            ownerEnv,
+          )
+        ).code,
+      ).toBe(0);
+      expect(
+        (await invoke(["swarm", "use", "127-0-0-1"], ownerState, ownerEnv))
+          .code,
+      ).toBe(0);
+
+      const cliFile = join(cliRoot, "doc.txt");
+      await writeFile(cliFile, "CLI Hub Doc", "utf8");
+      const setHuman = await invoke(
+        ["fs", "set", "docs/doc.txt", "--source", cliFile],
+        ownerState,
+        ownerEnv,
+      );
+      expect(setHuman.code, setHuman.err).toBe(0);
+      const docCid = /->\s+(\S+)/.exec(setHuman.out)![1]!;
 
       const connPinned = await invoke(
         [

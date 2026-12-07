@@ -10,7 +10,12 @@ import {
   type GlobalOptions,
 } from "./config.js";
 import { requestFrame, type Reply } from "./context.js";
-import { daemonClientEndpoint, ensureDaemon, serveDaemon } from "./daemon.js";
+import {
+  daemonClientEndpoint,
+  ensureDaemon,
+  serveDaemon,
+  type DaemonClientEndpointInfo,
+} from "./daemon.js";
 import { DaemonClient, type PreparedRun } from "./daemon-client.js";
 import { HostError } from "./host-error.js";
 import { parseNameReference } from "./name-reference.js";
@@ -58,10 +63,15 @@ export async function openCliClient(
         await Promise.all([import("./state.js"), import("./config.js")]);
       const state = new State(stateDir, [], effectiveEnv);
       let closeServer: (() => Promise<void>) | undefined;
+      let endpoint: DaemonClientEndpointInfo | undefined;
       try {
         closeServer = await serveDaemon(stateDir, {
           port: 0,
           env: effectiveEnv,
+          publishEndpoint: false,
+          onEndpoint: (info) => {
+            endpoint = info;
+          },
           apiHandler: (req, res) => {
             const url = new URL(req.url ?? "/", "http://127.0.0.1");
             if (req.method === "GET" && url.pathname === "/v1/swarms") {
@@ -109,20 +119,11 @@ export async function openCliClient(
             return false;
           },
         });
-        const endpoint = await daemonClientEndpoint(stateDir);
-        if (!endpoint) {
-          throw new HostError(
-            "In-process daemon did not publish a reachable loopback endpoint.",
-            1,
-            "DAEMON_UNAVAILABLE",
-            "daemon",
-          );
-        }
         return {
           client: new DaemonClient({
             stateDir,
             env: effectiveEnv,
-            endpoint,
+            endpoint: endpoint!,
             autoStart: false,
             onDiagnostic,
           }),
@@ -152,27 +153,23 @@ export async function openCliClient(
       },
     });
     let closeServer: (() => Promise<void>) | undefined;
+    let endpoint: DaemonClientEndpointInfo | undefined;
     try {
       closeServer = await serveDaemon(stateDir, {
         port: 0,
         env: effectiveEnv,
+        publishEndpoint: false,
+        onEndpoint: (info) => {
+          endpoint = info;
+        },
         apiHandler: createDaemonApiHandler(service),
         hasActiveWork: () => service.hasActiveRuns(),
       });
-      const endpoint = await daemonClientEndpoint(stateDir);
-      if (!endpoint) {
-        throw new HostError(
-          "In-process daemon did not publish a reachable loopback endpoint.",
-          1,
-          "DAEMON_UNAVAILABLE",
-          "daemon",
-        );
-      }
       return {
         client: new DaemonClient({
           stateDir,
           env: effectiveEnv,
-          endpoint,
+          endpoint: endpoint!,
           autoStart: false,
           onDiagnostic,
           onAbortRequest: (reason) => {

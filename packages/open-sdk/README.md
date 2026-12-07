@@ -184,6 +184,103 @@ successful result. Closing a tab leaves MCP alive. A forced kill can lose memory
 changes. Browser auto-launch is a runtime option (`openBrowser:false` or
 `--no-open`); listener readiness does not mean browser hydration.
 
+## MCP Apps (`@ipab/open-sdk/mcp-apps`)
+
+Optional MCP Apps (`2026-01-26`) support is provided via two dedicated subpaths
+so server code and browser views stay cleanly separated while keeping the root
+`@ipab/open-sdk` API (`runOpenApp`, `startOpenApp`, `defineOpenApp`) fully
+backward-compatible.
+
+### Server subpath (`@ipab/open-sdk/mcp-apps`)
+
+Exports:
+
+- Protocol constants: `MCP_APPS_PROTOCOL_VERSION` (`"2026-01-26"`),
+  `MCP_APPS_EXTENSION_ID` (`"io.modelcontextprotocol/ui"`), `MCP_APPS_MIME_TYPE`
+  (`"text/html;profile=mcp-app"`), `MAX_MCP_APP_ASSET_BYTES` (`2 MiB`), plus
+  `normalizeCsp`.
+- `defineMcpApp(definition)`: validates and freezes `serverInfo`, `ui://` view
+  definitions (unique names/URIs, normalized offline-by-default CSP), and tool
+  bindings (rejecting duplicate names or undeclared `viewUri` references).
+- `createMcpAppServer(definition, session, { readAppAsset? })`: creates a fresh
+  per-request `McpServer`, registers `ui://` resources with
+  `text/html;profile=mcp-app` and `_meta.ui` (`csp`, `prefersBorder`), binds
+  tools with `_meta.ui` (`resourceUri`, `visibility`) plus legacy
+  `_meta["ui/resourceUri"]`, registers `session_state` (`visibility: ["app"]`),
+  and exposes `checkpoint` / `finish` / `cancel` only for writable Sessions.
+- `createAppAssetReader(context)`: safely reads bounded App Bundle assets via
+  `safePath` + `readOpenFile` (up to `2 MiB`).
+- `runMcpApp({ mcpApp, ...openOptions })`: wraps `runOpenApp` with
+  `createMcpAppServer` and `createAppAssetReader`.
+- `hasMcpAppsUiCapability(capabilities)`: checks whether a client advertises
+  `extensions["io.modelcontextprotocol/ui"].mimeTypes` containing
+  `text/html;profile=mcp-app`.
+
+```ts
+import { defineMcpApp, runMcpApp } from "@ipab/open-sdk/mcp-apps";
+
+const mcpApp = defineMcpApp({
+  serverInfo: { name: "example-app", version: "0.1.0" },
+  views: [
+    {
+      name: "main-view",
+      resourceUri: "ui://example/view.html",
+      async renderHtml(_session, { readAppAsset, signal }) {
+        const bytes = await readAppAsset!("resources/mcp/view.html", {
+          signal,
+        });
+        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      },
+    },
+  ],
+  tools: [
+    {
+      name: "read_item",
+      description: "Read current state",
+      inputSchema: z.object({}).strict(),
+      viewUri: "ui://example/view.html",
+      visibility: ["model", "app"],
+      handler: async (_input, { session }) => {
+        const snap = session.snapshot();
+        return {
+          content: [{ type: "text", text: JSON.stringify(snap.model) }],
+          structuredContent: { revision: snap.revision },
+        };
+      },
+    },
+  ],
+});
+
+await runMcpApp({ app, context: ipab, mcpApp });
+```
+
+### Browser view subpath (`@ipab/open-sdk/mcp-apps/view`)
+
+Zero-dependency browser client for sandboxed MCP App iframes. Exports
+`MCP_APPS_PROTOCOL_VERSION`, `MCP_APP_CONFIG_ELEMENT_ID`
+(`"ipab-mcp-app-config"`), `McpAppRpcError`, `readToolMapFromDocument`, and
+`connectMcpAppView`:
+
+- `readToolMapFromDocument(doc?)`: reads the host-injected `toolMap` JSON from
+  `<script id="ipab-mcp-app-config" type="application/json">` so bridged
+  per-session tool prefixes stay transparent to views.
+- `connectMcpAppView(options)`: performs the `ui/initialize` →
+  `ui/notifications/initialized` `postMessage` JSON-RPC 2.0 handshake,
+  dispatches `tool-input` / `tool-result` / `host-context-changed`
+  notifications, proxies `callTool` through `resolveToolName`, supports
+  debounced/deduplicated `updateModelContext` / `scheduleModelContext` and
+  `sendMessage`, provides visibility-aware `startPolling`, and handles
+  `ui/resource-teardown` by cleaning up timers/listeners without invoking
+  `finish` or `cancel`.
+
+### Backward compatibility
+
+- Existing Apps using `@ipab/open-sdk` (`runOpenApp` / `startOpenApp`) require
+  no changes.
+- Text-only MCP hosts that ignore `ui://` resources and `_meta.ui` continue to
+  receive lossless plain-text `content` and optional `structuredContent` from
+  stateless `tools/call` responses.
+
 ## Validation and compatibility
 
 ```sh

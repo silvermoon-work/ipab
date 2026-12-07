@@ -154,6 +154,41 @@ bodies and concurrency, Host/Origin protection and disconnect cancellation. No
 remote identity/authentication system is implied; local clients share the user's
 trust boundary. IPAB Node Apps are **not a sandbox**: only run trusted Apps.
 
+## MCP Apps and `ipab mcp` stdio bridge
+
+Open Apps may optionally expose interactive chat UIs using the MCP Apps
+(`2026-01-26`) extension alongside their existing Web and plain MCP interfaces:
+
+- **`ui://` resources**: views are registered as `ui://...` resources with MIME
+  type `text/html;profile=mcp-app`, self-contained inline HTML/JS/CSS assets
+  read from the App Bundle, and offline-by-default `_meta.ui.csp` metadata.
+- **`_meta.ui` tool binding**: tools declare `_meta.ui` (`resourceUri`,
+  `visibility`: `model` / `app`) and emit legacy `_meta["ui/resourceUri"]` for
+  host compatibility. Read-only Sessions omit write lifecycle tools
+  (`checkpoint`, `finish`, `cancel`).
+- **Stateless plain-text fallback**: every tool still returns complete
+  plain-text `content` (and optional `structuredContent`) over stateless
+  Streamable HTTP, so hosts without MCP Apps UI support work without loss of
+  functionality.
+- **Lifecycle decoupling**: `ui/resource-teardown` only cleans up view timers
+  and listeners. Closing a chat panel or tearing down a view never triggers
+  `finish` or `cancel`; authoritative completion remains explicit via `finish`,
+  `cancel`, or closing the Session.
+
+For chat hosts that expect a fixed stdio MCP server (such as VS Code
+`.vscode/mcp.json`), `ipab mcp` runs a fixed stdio bridge:
+
+- Reserves `stdout` strictly for MCP JSON-RPC 2.0; all diagnostics and managed
+  App output go to `stderr` (`--json` and positional arguments are rejected).
+- Exposes `ipab_open`, `ipab_list_sessions`, and `ipab_close_session` meta-tools
+  to open registered Apps on demand (up to 8 concurrent managed sessions),
+  capturing each App's initial `OpenDescriptor` without leaking it to `stdout`.
+- Dynamically routes per-session prefixed tool names and bidirectional `ui://`
+  resource URIs, injects `<script id="ipab-mcp-app-config">` with the session's
+  `toolMap` into returned view HTML, emits `tools/list_changed` and
+  `resources/list_changed` notifications, and tears down managed App processes
+  cleanly on host disconnect.
+
 ## Example and verification
 
 [Open Note](../bundles/open-note/README.md) is a runnable two-format Editor with

@@ -384,6 +384,26 @@ export async function connectMcpAppView(
     lastSentContextKey = key;
   }
 
+  function settleContextWaiters(
+    waiters: DebouncedContextState["waiters"],
+    promise: Promise<void>,
+  ): void {
+    promise.then(
+      () => {
+        for (const waiter of waiters) waiter.resolve();
+      },
+      (error: unknown) => {
+        const normalizedError =
+          error instanceof Error
+            ? error
+            : new Error("Failed to update model context");
+        for (const waiter of waiters) {
+          waiter.reject(normalizedError);
+        }
+      },
+    );
+  }
+
   function scheduleModelContext(
     params: McpAppModelContextParams | null,
     scheduleOptions?: { readonly debounceMs?: number },
@@ -406,20 +426,7 @@ export async function connectMcpAppView(
       const timer = setTimeout(() => {
         const current = pendingContext!;
         pendingContext = undefined;
-        sendModelContextNow(params).then(
-          () => {
-            for (const waiter of current.waiters) waiter.resolve();
-          },
-          (error: unknown) => {
-            for (const waiter of current.waiters) {
-              waiter.reject(
-                error instanceof Error
-                  ? error
-                  : new Error("Failed to update model context"),
-              );
-            }
-          },
-        );
+        settleContextWaiters(current.waiters, sendModelContextNow(params));
       }, debounceMs);
       pendingContext = { timer, waiters };
     });
@@ -434,7 +441,16 @@ export async function connectMcpAppView(
         debounceMs: callOptions.debounceMs,
       });
     }
-    return sendModelContextNow(params, callOptions?.timeoutMs);
+    const pendingWaiters = pendingContext?.waiters;
+    if (pendingContext) {
+      clearTimeout(pendingContext.timer);
+      pendingContext = undefined;
+    }
+    const request = sendModelContextNow(params, callOptions?.timeoutMs);
+    if (pendingWaiters) {
+      settleContextWaiters(pendingWaiters, request);
+    }
+    return request;
   }
 
   async function sendMessage(

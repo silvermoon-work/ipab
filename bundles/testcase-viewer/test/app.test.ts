@@ -12,7 +12,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { parseOpenDescriptor } from "@ipab/bundle/open";
+import { MCP_APPS_MIME_TYPE } from "@ipab/open-sdk/mcp-apps";
 import { describe, expect, test, vi } from "vitest";
+import { VIEWER_RESOURCE_URI } from "../src/server/app.js";
+import { CASE_WEB_STATE_ID } from "../src/shared/model.js";
+import { mcpPost } from "./mcp-apps.test.js";
 
 describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
   test.each(["cid", "folder"])(
@@ -84,19 +89,53 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
             input,
             "--no-open",
           ],
-          { env, shell: false, stdio: ["ignore", "ignore", "pipe"] },
+          {
+            env,
+            shell: false,
+            stdio: ["ignore", mode === "cid" ? "pipe" : "ignore", "pipe"],
+          },
         );
         let log = "";
-        let readyResolve!: (url: string) => void;
+        let stdoutBuf = "";
+        let readyResolve!: (value: {
+          readonly url: string;
+          readonly mcpUrl?: string;
+        }) => void;
         let readyReject!: (error: Error) => void;
-        const ready = new Promise<string>((resolve, reject) => {
+        const ready = new Promise<{
+          readonly url: string;
+          readonly mcpUrl?: string;
+        }>((resolve, reject) => {
           readyResolve = resolve;
           readyReject = reject;
         });
+        if (mode === "cid") {
+          child.stdout!.on("data", (chunk: Buffer) => {
+            stdoutBuf += chunk.toString();
+            const newline = stdoutBuf.indexOf("\n");
+            if (newline >= 0) {
+              try {
+                const descriptor = parseOpenDescriptor(
+                  JSON.parse(stdoutBuf.slice(0, newline)) as unknown,
+                );
+                readyResolve({
+                  url: descriptor.interfaces.web!.url,
+                  mcpUrl: descriptor.interfaces.mcp!.url,
+                });
+              } catch (error) {
+                readyReject(
+                  error instanceof Error ? error : new Error(String(error)),
+                );
+              }
+            }
+          });
+        }
         child.stderr!.on("data", (chunk: Buffer) => {
           log += chunk.toString();
-          const url = /http:\/\/127\.0\.0\.1:\d+\//.exec(log)?.[0];
-          if (url) readyResolve(url);
+          if (mode === "folder") {
+            const url = /http:\/\/127\.0\.0\.1:\d+\//.exec(log)?.[0];
+            if (url) readyResolve({ url });
+          }
         });
         closed = new Promise((resolve, reject) => {
           child!.once("error", (error) => {
@@ -112,8 +151,9 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
           readyReject(new Error(`Viewer readiness timed out: ${log}`));
         }, 15000);
         let url: string;
+        let mcpUrl: string | undefined;
         try {
-          url = await ready;
+          ({ url, mcpUrl } = await ready);
         } finally {
           clearTimeout(deadline);
         }
@@ -145,6 +185,39 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
         await expect(access(sentinel)).rejects.toMatchObject({
           code: "ENOENT",
         });
+        if (mode === "cid") {
+          expect(html).toContain(`id="${CASE_WEB_STATE_ID}"`);
+          expect(mcpUrl).toBeDefined();
+          const toolsRpc = await mcpPost(mcpUrl!, "tools/list", {});
+          const tools = toolsRpc.result!["tools"] as Array<{ name: string }>;
+          expect(tools.map((tool) => tool.name)).toEqual([
+            "show_testcase",
+            "read_testcase",
+            "session_state",
+          ]);
+          const shown = await mcpPost(mcpUrl!, "tools/call", {
+            name: "show_testcase",
+            arguments: {},
+          });
+          expect(shown.result!["isError"]).not.toBe(true);
+          const resource = await mcpPost(mcpUrl!, "resources/read", {
+            uri: VIEWER_RESOURCE_URI,
+          });
+          const contents = resource.result!["contents"] as Array<
+            Record<string, unknown>
+          >;
+          expect(contents[0]).toMatchObject({
+            uri: VIEWER_RESOURCE_URI,
+            mimeType: MCP_APPS_MIME_TYPE,
+          });
+          await post("/disconnect", session);
+          // Closing the web tab keeps the read-only MCP endpoint alive.
+          const stillAlive = await mcpPost(mcpUrl!, "tools/call", {
+            name: "read_testcase",
+            arguments: {},
+          });
+          expect(stillAlive.result!["isError"]).not.toBe(true);
+        }
         if (mode === "folder") {
           await writeFile(
             join(folder, "assertions.mjs"),
@@ -176,9 +249,9 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
             { timeout: 5000, interval: 300 },
           );
           await writeFile(join(folder, "testcase.yaml"), entry);
+          await post("/disconnect", session);
+          expect(await closed, log).toBe(0);
         }
-        await post("/disconnect", session);
-        expect(await closed, log).toBe(0);
       } finally {
         if (
           child?.pid &&

@@ -1,6 +1,7 @@
 entry: app.cjs
 resources:
   - web
+  - mcp
 build:
   includeSource: true
   strategy: ipab-prebuild

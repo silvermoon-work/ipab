@@ -254,6 +254,9 @@ importers:
       '@ipld/dag-pb':
         specifier: 'catalog:'
         version: 4.2.0
+      '@modelcontextprotocol/sdk':
+        specifier: 'catalog:'
+        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7)
       '@noble/curves':
         specifier: 'catalog:'
         version: 2.4.0
@@ -284,6 +287,9 @@ importers:
       yaml:
         specifier: 'catalog:'
         version: 2.9.1
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
     devDependencies:
       '@ipab/bundle-viewer-sdk':
         specifier: workspace:*
@@ -559,9 +565,15 @@ importers:
 
   bundles/testcase-viewer:
     dependencies:
+      '@ipab/bundle':
+        specifier: workspace:*
+        version: link:../../packages/bundle
       '@ipab/bundle-viewer-sdk':
         specifier: workspace:*
         version: link:../../packages/bundle-viewer-sdk
+      '@ipab/open-sdk':
+        specifier: workspace:*
+        version: link:../../packages/open-sdk
       '@ipab/testlab':
         specifier: workspace:*
         version: link:../../packages/testlab
@@ -571,10 +583,10 @@ importers:
       react-dom:
         specifier: 'catalog:'
         version: 19.3.1(react@19.3.1)
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
     devDependencies:
-      '@ipab/bundle':
-        specifier: workspace:*
-        version: link:../../packages/bundle
       '@ipab/bundle-builder':
         specifier: workspace:*
         version: link:../../packages/bundle-builder

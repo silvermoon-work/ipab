@@ -9,6 +9,8 @@ export class NoteDraft {
   dirty = false;
   conflict = false;
   value: NoteState = { title: "", text: "" };
+  remoteValue: NoteState | null = null;
+  remoteRevision: number | null = null;
 
   edit(value: NoteState): void {
     this.value = { ...value };
@@ -19,11 +21,34 @@ export class NoteDraft {
     if (revision === this.revision) return false;
     if (this.dirty) {
       this.conflict = true;
+      this.remoteValue = { ...value };
+      this.remoteRevision = revision;
       return false;
     }
     this.value = { ...value };
     this.revision = revision;
     this.conflict = false;
+    this.remoteValue = null;
+    this.remoteRevision = null;
+    return true;
+  }
+
+  markConflict(remoteValue: NoteState, remoteRevision: number): void {
+    this.dirty = true;
+    this.conflict = true;
+    this.remoteValue = { ...remoteValue };
+    this.remoteRevision = remoteRevision;
+  }
+
+  resolveKeepLocal(): NoteState {
+    return { ...this.value };
+  }
+
+  resolveAcceptRemote(): boolean {
+    if (this.remoteValue === null || this.remoteRevision === null) {
+      return false;
+    }
+    this.accept(this.remoteValue, this.remoteRevision);
     return true;
   }
 
@@ -32,5 +57,7 @@ export class NoteDraft {
     this.conflict = false;
     this.revision = revision;
     this.value = { ...value };
+    this.remoteValue = null;
+    this.remoteRevision = null;
   }
 }

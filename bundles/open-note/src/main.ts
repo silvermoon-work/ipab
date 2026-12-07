@@ -1,11 +1,13 @@
-import { runOpenApp } from "@ipab/open-sdk";
+import { runMcpApp } from "@ipab/open-sdk/mcp-apps";
 import { noteApp } from "./app.js";
+import { noteMcpApp } from "./note.js";
 
-declare const ipab: Parameters<typeof runOpenApp>[0]["context"];
+declare const ipab: Parameters<typeof runMcpApp>[0]["context"];
 
-void runOpenApp({
+void runMcpApp({
   context: ipab,
   app: noteApp,
+  mcpApp: noteMcpApp,
 })
   .then((app) => app.closed)
   .catch((error: unknown) => {

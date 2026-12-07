@@ -26,11 +26,12 @@ describe("shared Note Web and MCP interfaces", { tags: ["mock"] }, () => {
         expect(before).toMatchObject({ revision: 0 });
         const resources = (await client.listResources()).resources;
         expect(resources.map((resource) => resource.name)).toEqual([
+          "editor",
           "metadata",
           "entry",
         ]);
         expect(
-          (await client.readResource({ uri: resources[0]!.uri })).contents[0],
+          (await client.readResource({ uri: resources[1]!.uri })).contents[0],
         ).toMatchObject({ text: JSON.stringify(metadata(session)) });
         expect(
           (
@@ -70,13 +71,13 @@ describe("shared Note Web and MCP interfaces", { tags: ["mock"] }, () => {
         expect(
           (await client.callTool({ name: "update_note", arguments: next }))
             .structuredContent,
-        ).toEqual(next);
+        ).toEqual({ status: "updated", model: next, revision: 2 });
         expect(await web.handlers.read_entry.invoke(null, call())).toEqual({
           model: next,
           revision: 2,
         });
         expect(
-          (await client.readResource({ uri: resources[1]!.uri })).contents[0],
+          (await client.readResource({ uri: resources[2]!.uri })).contents[0],
         ).toMatchObject({ text: JSON.stringify(next) });
         const checkpoint = await client.callTool({
           name: "checkpoint",

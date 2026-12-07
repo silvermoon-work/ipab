@@ -59,6 +59,7 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       "get",
       "exec",
       "open",
+      "mcp",
       "pin",
       "unpin",
       "history",

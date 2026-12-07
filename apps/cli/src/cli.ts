@@ -182,6 +182,7 @@ const commands: Record<string, string> = {
   "bundle import": "bundle import SOURCE",
   exec: "exec [--log] [--refresh | --no-refresh] APP [APP_ARGS...]",
   open: "open [--log] [--raw] [--refresh | --no-refresh] CONTENT",
+  mcp: "mcp",
   pin: "pin REF [--refresh | --no-refresh]",
   unpin: "unpin REF",
   "pin list": "pin list",
@@ -997,6 +998,15 @@ const commandHelp: Record<
       "--json is not supported; App stdio is passed through.",
     ],
   },
+  mcp: {
+    summary: "Run the fixed stdio MCP bridge for opening IPAB Bundles in chat",
+    examples: ["ipab mcp", "ipab --swarm work mcp"],
+    notes: [
+      "Speaks MCP JSON-RPC 2.0 exclusively on stdout; all diagnostics and managed App output go to stderr.",
+      "Exposes ipab_open, ipab_list_sessions, and ipab_close_session meta-tools and dynamically bridges opened App tools and ui:// resources.",
+      "Does not accept --json or positional arguments.",
+    ],
+  },
   pin: {
     summary: "Retain an immutable CID or follow a shared Swarm Name",
     arguments: [
@@ -1270,6 +1280,7 @@ Content preparation and use:
   get       ${commandHelp.get!.summary}
   exec      ${commandHelp.exec!.summary}
   open      ${commandHelp.open!.summary}
+  mcp       ${commandHelp.mcp!.summary}
 
 Local retention and execution records:
   pin       ${groups.pin}
@@ -1604,6 +1615,7 @@ export function parse(argv: readonly string[]): Parsed {
   if (
     ![
       "open",
+      "mcp",
       "build",
       "publish",
       "get",
@@ -1655,6 +1667,10 @@ export function parse(argv: readonly string[]): Parsed {
     }
   } else if (group === "open" && flags.json)
     syntax("--json is not supported for exec/open.");
+  else if (group === "mcp" && flags.json)
+    syntax(
+      "--json is not supported for mcp; stdout is reserved for MCP JSON-RPC.",
+    );
   else if (group === "daemon" && tokens[0] === "ui") {
     tokens.shift();
     result.path = "daemon ui";
@@ -2025,6 +2041,7 @@ export function parse(argv: readonly string[]): Parsed {
     "bundle inspect": [1, 1],
     "bundle import": [1, 1],
     open: [1, 1],
+    mcp: [0, 0],
     pin: [1, 1],
     unpin: [1, 1],
     "pin list": [0, 0],
@@ -4486,6 +4503,21 @@ async function performCli(
         return await runPreparedApp(client, prepared, (text, prog) => {
           io.err(text, prog);
         });
+      }
+      case "mcp": {
+        const { runMcpStdioBridge } = await import("./mcp-bridge.js");
+        await runMcpStdioBridge({
+          client,
+          defaultSwarm: selectedSwarm,
+          resolveSwarm,
+          historyEnabled: Boolean(value("history.enabled")),
+          retainOutput: value("output.retention") === "history",
+          stderr: process.stderr,
+          onDiagnostic: (text, prog) => {
+            io.err(text, prog);
+          },
+        });
+        return 0;
       }
       default:
         syntax("Unknown command.");

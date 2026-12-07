@@ -17,10 +17,13 @@
     "test-coverage": "node scripts/test-coverage.mjs"
   },
   "dependencies": {
+    "@ipab/bundle": "workspace:*",
     "@ipab/bundle-viewer-sdk": "workspace:*",
+    "@ipab/open-sdk": "workspace:*",
     "@ipab/testlab": "workspace:*",
     "react": "catalog:",
-    "react-dom": "catalog:"
+    "react-dom": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@ipab/cli": "workspace:*",

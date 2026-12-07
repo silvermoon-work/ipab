@@ -1,16 +1,32 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { testcaseType } from "@ipab/testlab/case";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { prepareApp } from "@ipab/cli/devtools";
+import { build } from "esbuild";
 
-await prepareApp(fileURLToPath(new URL("../", import.meta.url)), {
-  replace: true,
-  supportedTypes: [testcaseType],
-});
-const work = mkdtempSync(join(process.cwd(), ".ipab-testcase-viewer-build-"));
+const root = fileURLToPath(new URL("../", import.meta.url));
+const work = mkdtempSync(join(root, ".ipab-testcase-viewer-build-"));
 try {
+  const definition = join(work, "definition.mjs");
+  await build({
+    entryPoints: [join(root, "src", "server", "app.ts")],
+    outfile: definition,
+    bundle: true,
+    packages: "external",
+    platform: "node",
+    format: "esm",
+    target: "node22.20",
+  });
+  const { testcaseApp, supportedTypes } = await import(
+    pathToFileURL(definition).href
+  );
+  await prepareApp(root, {
+    replace: true,
+    supportedTypes: (await supportedTypes(testcaseApp)).map(
+      (item) => item.type,
+    ),
+  });
   const result = spawnSync(
     process.execPath,
     [

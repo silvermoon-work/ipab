@@ -50,6 +50,7 @@
   },
   "dependencies": {
     "@ipld/dag-cbor": "catalog:",
+    "@modelcontextprotocol/sdk": "catalog:",
     "liquidjs": "catalog:",
     "@ipab/web-app-sdk": "workspace:*",
     "esbuild": "catalog:",
@@ -65,7 +66,8 @@
     "string-width": "catalog:",
     "ignore": "catalog:",
     "skills": "1.9.1",
-    "yaml": "catalog:"
+    "yaml": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@ipab/bundle-viewer-sdk": "workspace:*",

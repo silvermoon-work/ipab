@@ -1,7 +1,12 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import {
+  spawn,
+  type ChildProcess,
+  type SpawnOptions,
+} from "node:child_process";
 import { lstat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { CID } from "multiformats/cid";
 import {
   isLocalSwarm,
@@ -476,4 +481,465 @@ export async function runPreparedApp(
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
   }
+}
+
+export const MAX_OPEN_DESCRIPTOR_LINE_BYTES = 64 * 1024;
+export const DEFAULT_MANAGED_APP_GRACE_MS = 2_000;
+
+export interface ManagedAppExit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly exitCode: number;
+  readonly cancelled: boolean;
+}
+
+export interface ManagedAppCloseOptions {
+  readonly cancel?: boolean;
+  readonly reason?: string;
+}
+
+export interface ManagedPreparedApp {
+  readonly ready: Promise<OpenDescriptor>;
+  readonly exited: Promise<ManagedAppExit>;
+  close(options?: ManagedAppCloseOptions): Promise<void>;
+}
+
+export interface StartManagedPreparedAppOptions {
+  readonly sessionId: string;
+  readonly openBrowser?: boolean;
+  readonly stderr?: NodeJS.WritableStream;
+  readonly onDiagnostic?: (text: string, progress?: boolean) => void;
+  readonly graceMs?: number;
+  readonly spawnChild?: (
+    command: string,
+    args: readonly string[],
+    options: SpawnOptions,
+  ) => ChildProcess;
+}
+
+function createPrefixedLineWriter(
+  output: NodeJS.WritableStream,
+  prefix: string,
+): { push(chunk: string): void; flush(): void } {
+  let buffer = "";
+  return {
+    push(chunk: string) {
+      buffer += chunk;
+      for (;;) {
+        const idx = buffer.indexOf("\n");
+        if (idx === -1) break;
+        const line = buffer.slice(0, idx).replace(/\r$/, "");
+        buffer = buffer.slice(idx + 1);
+        output.write(`${prefix}${line}\n`);
+      }
+    },
+    flush() {
+      if (buffer.length > 0) {
+        output.write(`${prefix}${buffer.replace(/\r$/, "")}\n`);
+        buffer = "";
+      }
+    },
+  };
+}
+
+export function startManagedPreparedApp(
+  client: DaemonClient,
+  prepared: PreparedRun,
+  options: StartManagedPreparedAppOptions,
+): ManagedPreparedApp {
+  const stderrOut = options.stderr ?? process.stderr;
+  const prefix = `[ipab-mcp][${options.sessionId}] `;
+  const graceMs = options.graceMs ?? DEFAULT_MANAGED_APP_GRACE_MS;
+  const spawnFn =
+    options.spawnChild ??
+    ((command: string, args: readonly string[], spawnOptions: SpawnOptions) =>
+      spawn(command, [...args], spawnOptions));
+  const diagnostic =
+    options.onDiagnostic ??
+    ((text: string) => {
+      stderrOut.write(`${prefix}${text}\n`);
+    });
+
+  const appArgv = options.openBrowser
+    ? [...prepared.argv]
+    : prepared.argv.includes("--no-open")
+      ? [...prepared.argv]
+      : [...prepared.argv, "--no-open"];
+
+  let resolveReady!: (descriptor: OpenDescriptor) => void;
+  let rejectReady!: (error: Error) => void;
+  let readySettled = false;
+  const ready = new Promise<OpenDescriptor>((resolvePromise, rejectPromise) => {
+    resolveReady = (descriptor) => {
+      if (!readySettled) {
+        readySettled = true;
+        resolvePromise(descriptor);
+      }
+    };
+    rejectReady = (error) => {
+      if (!readySettled) {
+        readySettled = true;
+        rejectPromise(error);
+      }
+    };
+  });
+  // Prevent unhandled rejection if caller only awaits exited or close().
+  ready.catch(() => {});
+
+  let resolveExited!: (exit: ManagedAppExit) => void;
+  const exited = new Promise<ManagedAppExit>((resolvePromise) => {
+    resolveExited = resolvePromise;
+  });
+
+  const stdoutWriter = createPrefixedLineWriter(stderrOut, prefix);
+  const stderrWriter = createPrefixedLineWriter(stderrOut, prefix);
+  const ipcRequests = new Map<number, AbortController>();
+  const ipcTasks = new Set<Promise<void>>();
+
+  let child: ChildProcess | undefined;
+  let graceTimer: NodeJS.Timeout | undefined;
+  let ipcClosed = false;
+  let fatalError: Error | undefined;
+  let cancellation = 0;
+  let finalizeStarted = false;
+  let childExited = false;
+
+  const formatError = (error: unknown): string =>
+    error instanceof Error ? error.message : String(error);
+
+  const terminateChild = (cancel: boolean, error?: Error) => {
+    if (cancel) {
+      if (!cancellation) cancellation = 130;
+    } else if (error) {
+      fatalError ??= error;
+    }
+    if (error) {
+      for (const req of ipcRequests.values()) req.abort(error);
+    }
+    if (
+      child &&
+      !childExited &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      child.kill("SIGTERM");
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          if (
+            child &&
+            !childExited &&
+            child.exitCode === null &&
+            child.signalCode === null
+          ) {
+            child.kill("SIGKILL");
+          }
+        }, graceMs);
+        graceTimer.unref();
+      }
+    }
+  };
+
+  const reply = (frame: Reply) => {
+    if (child?.connected) {
+      child.send(frame, (error) => {
+        if (error && !ipcClosed) {
+          terminateChild(false, error);
+        }
+      });
+    }
+  };
+
+  const onMessage = (frame: unknown) => {
+    if (!requestFrame(frame)) {
+      terminateChild(false, new HostError("Invalid IPAB context frame."));
+      return;
+    }
+    if (ipcClosed) {
+      reply({
+        version: 1,
+        id: frame.id,
+        error: "Context server is closed.",
+      });
+      return;
+    }
+    if (frame.operation === "cancel") {
+      ipcRequests
+        .get(Number(frame.args))
+        ?.abort(new HostError("Context operation cancelled."));
+      return;
+    }
+    if (ipcRequests.size >= 32 || ipcRequests.has(frame.id)) {
+      terminateChild(
+        false,
+        new HostError("Context request capacity or identity violation."),
+      );
+      return;
+    }
+    const controller = new AbortController();
+    ipcRequests.set(frame.id, controller);
+    const task = client.runs
+      .ipc(prepared.runId, frame.operation, frame.args, {
+        signal: controller.signal,
+      })
+      .then(
+        (result) => {
+          reply({ version: 1, id: frame.id, result });
+        },
+        (error: unknown) => {
+          reply({ version: 1, id: frame.id, error: formatError(error) });
+        },
+      )
+      .finally(() => {
+        ipcRequests.delete(frame.id);
+        ipcTasks.delete(task);
+      });
+    ipcTasks.add(task);
+  };
+
+  const finalize = (
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    spawnError?: Error,
+  ) => {
+    if (finalizeStarted) return;
+    finalizeStarted = true;
+    childExited = true;
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = undefined;
+    }
+    if (spawnError) {
+      fatalError ??= spawnError;
+    }
+
+    stdoutWriter.flush();
+    stderrWriter.flush();
+
+    ipcClosed = true;
+    child?.off("message", onMessage);
+    const drainError = new HostError(
+      cancellation ? "Open App cancelled." : "Open App finished.",
+      cancellation || 1,
+      cancellation ? "CANCELLED" : "CLOSED",
+      "execution",
+    );
+    for (const req of ipcRequests.values()) {
+      req.abort(drainError);
+    }
+
+    if (!readySettled) {
+      rejectReady(
+        spawnError ??
+          fatalError ??
+          new HostError(
+            `Open App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
+            code ?? 1,
+            "APP_EXITED_EARLY",
+            "execution",
+          ),
+      );
+    }
+
+    void (async () => {
+      await Promise.allSettled([...ipcTasks]);
+      let exitCode = code ?? (cancellation || (signal ? 143 : 1));
+      try {
+        const finished = await client.runs.finish(
+          prepared.runId,
+          {
+            code,
+            signal,
+            ...(fatalError ? { fatalError: formatError(fatalError) } : {}),
+            ...(cancellation ? { cancellation } : {}),
+          },
+          { ndjson: true, onDiagnostic: diagnostic },
+        );
+        exitCode = finished.exitCode;
+      } catch (finishError) {
+        stderrOut.write(
+          `${prefix}Failed to finish run ${prepared.runId}: ${formatError(finishError)}\n`,
+        );
+      }
+      resolveExited({
+        code,
+        signal,
+        exitCode,
+        cancelled: cancellation !== 0,
+      });
+    })();
+  };
+
+  try {
+    child = spawnFn(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../dist/child.js", import.meta.url)),
+        prepared.entryPath,
+        ...appArgv,
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
+        serialization: "advanced",
+        shell: false,
+      },
+    );
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    finalize(null, null, err);
+    return {
+      ready,
+      exited,
+      close: async () => {
+        await exited;
+      },
+    };
+  }
+
+  child.on("message", onMessage);
+
+  // Capture first stdout line (<= 64 KiB) as OpenDescriptor; forward all
+  // subsequent stdout and all stderr to bridge stderr with session prefix.
+  let firstLineDone = false;
+  let firstLineBytes = 0;
+  const firstLineChunks: Buffer[] = [];
+
+  const handleFirstLineFailure = (error: HostError) => {
+    firstLineDone = true;
+    rejectReady(error);
+    terminateChild(false, error);
+  };
+
+  child.stdout?.on("data", (rawChunk: Buffer | string) => {
+    const chunk =
+      typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+    if (firstLineDone) {
+      stdoutWriter.push(chunk.toString("utf8"));
+      return;
+    }
+
+    const newlineIndex = chunk.indexOf(0x0a);
+    if (newlineIndex === -1) {
+      firstLineBytes += chunk.length;
+      if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+        handleFirstLineFailure(
+          new HostError(
+            `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
+            1,
+            "DESCRIPTOR_TOO_LARGE",
+            "execution",
+          ),
+        );
+        return;
+      }
+      firstLineChunks.push(chunk);
+      return;
+    }
+
+    const linePart = chunk.subarray(0, newlineIndex);
+    const totalLineBytes = firstLineBytes + linePart.length;
+    if (totalLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+      handleFirstLineFailure(
+        new HostError(
+          `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
+          1,
+          "DESCRIPTOR_TOO_LARGE",
+          "execution",
+        ),
+      );
+      return;
+    }
+
+    firstLineChunks.push(linePart);
+    firstLineDone = true;
+    const rawLine = Buffer.concat(firstLineChunks)
+      .toString("utf8")
+      .replace(/\r$/, "");
+    firstLineChunks.length = 0;
+
+    try {
+      const parsed: unknown = JSON.parse(rawLine);
+      const descriptor = parseOpenDescriptor(parsed);
+      resolveReady(descriptor);
+    } catch (error) {
+      handleFirstLineFailure(
+        new HostError(
+          `Invalid OpenDescriptor from Open App: ${formatError(error)}`,
+          1,
+          "INVALID_OPEN_DESCRIPTOR",
+          "execution",
+        ),
+      );
+      return;
+    }
+
+    const remainder = chunk.subarray(newlineIndex + 1);
+    if (remainder.length > 0) {
+      stdoutWriter.push(remainder.toString("utf8"));
+    }
+  });
+
+  child.stdout?.on("end", () => {
+    if (!firstLineDone && !readySettled) {
+      firstLineDone = true;
+      if (firstLineChunks.length > 0) {
+        const rawLine = Buffer.concat(firstLineChunks)
+          .toString("utf8")
+          .replace(/\r$/, "");
+        firstLineChunks.length = 0;
+        try {
+          const parsed: unknown = JSON.parse(rawLine);
+          const descriptor = parseOpenDescriptor(parsed);
+          resolveReady(descriptor);
+          return;
+        } catch (error) {
+          handleFirstLineFailure(
+            new HostError(
+              `Invalid OpenDescriptor from Open App: ${formatError(error)}`,
+              1,
+              "INVALID_OPEN_DESCRIPTOR",
+              "execution",
+            ),
+          );
+          return;
+        }
+      }
+    }
+    stdoutWriter.flush();
+  });
+
+  child.stderr?.on("data", (rawChunk: Buffer | string) => {
+    const text =
+      typeof rawChunk === "string" ? rawChunk : rawChunk.toString("utf8");
+    stderrWriter.push(text);
+  });
+
+  child.stderr?.on("end", () => {
+    stderrWriter.flush();
+  });
+
+  child.once("error", (error) => {
+    finalize(null, null, error);
+  });
+
+  child.once("close", (code, signal) => {
+    finalize(code, signal);
+  });
+
+  return {
+    ready,
+    exited,
+    close: async (closeOptions?: ManagedAppCloseOptions) => {
+      const cancel = Boolean(closeOptions?.cancel);
+      const reason =
+        closeOptions?.reason ??
+        (cancel ? "Open App cancelled by host." : "Open App closed by host.");
+      terminateChild(
+        cancel,
+        cancel
+          ? new HostError(reason, 130, "CANCELLED", "execution")
+          : undefined,
+      );
+      await exited;
+    },
+  };
 }

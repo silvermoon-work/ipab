@@ -9,8 +9,9 @@ import v1 from "../schemas/note.json" with { type: "json" };
 import v2 from "../schemas/note-v2.json" with { type: "json" };
 
 export { supportedTypes } from "@ipab/open-sdk";
-import { noteSchema, noteModel } from "./model.js";
-import { noteWeb, noteMcp } from "./note.js";
+import { noteSchema, noteModel, updateNoteInputSchema } from "./model.js";
+import { applyNoteUpdate, noteWeb, noteMcp } from "./note.js";
+export { applyNoteUpdate };
 const v2Schema = z
   .object({
     version: z.literal(2),
@@ -113,7 +114,7 @@ export const readEntry = defineAction({
 export const updateNote = defineAction({
   kind: "write",
   model: noteModel,
-  input: noteSchema,
+  input: updateNoteInputSchema,
   output: noteSchema,
   run: ({ model, input }) => {
     model.title = input.title;

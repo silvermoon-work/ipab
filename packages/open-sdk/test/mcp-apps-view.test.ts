@@ -518,6 +518,69 @@ describe(
 
       client.close();
     });
+
+    it("cancels pending debounced context and settles its waiters when immediate updateModelContext is called", async () => {
+      vi.useFakeTimers();
+      const harness = setupHostHarness();
+      const client = await handshake(harness, { modelContextDebounceMs: 150 });
+      const sentBefore = harness.sent.length;
+
+      // Schedule debounced old context, then call immediate updateModelContext before debounce fires
+      const pendingOld = client.scheduleModelContext({
+        content: [{ type: "text", text: "old-context" }],
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(harness.sent.length).toBe(sentBefore);
+
+      const immediateNew = client.updateModelContext({
+        content: [{ type: "text", text: "new-context" }],
+      });
+      expect(harness.sent.length).toBe(sentBefore + 1);
+      const immediateReq = harness.lastSent();
+      expect(immediateReq).toMatchObject({
+        method: "ui/update-model-context",
+        params: { content: [{ type: "text", text: "new-context" }] },
+      });
+
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: immediateReq["id"],
+        result: {},
+      });
+      await Promise.all([pendingOld, immediateNew]);
+
+      // Advancing past debounce window must not send the stale old context
+      await vi.advanceTimersByTimeAsync(300);
+      expect(harness.sent.length).toBe(sentBefore + 1);
+
+      // lastSentContextKey reflects "new-context", so scheduling it again is deduplicated
+      await client.scheduleModelContext({
+        content: [{ type: "text", text: "new-context" }],
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(harness.sent.length).toBe(sentBefore + 1);
+
+      // If immediate update rejects, pending debounced waiters reject together without dangling
+      const pendingErr = client.scheduleModelContext({
+        content: [{ type: "text", text: "stale-before-error" }],
+      });
+      const immediateErr = client.updateModelContext({
+        content: [{ type: "text", text: "immediate-will-fail" }],
+      });
+      expect(harness.sent.length).toBe(sentBefore + 2);
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: harness.lastSent()["id"],
+        error: { code: -32603, message: "immediate failed" },
+      });
+      await expect(immediateErr).rejects.toThrow("immediate failed");
+      await expect(pendingErr).rejects.toThrow("immediate failed");
+
+      await vi.advanceTimersByTimeAsync(300);
+      expect(harness.sent.length).toBe(sentBefore + 2);
+
+      client.close();
+    });
   },
 );
 

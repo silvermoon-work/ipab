@@ -134,14 +134,17 @@ describe("real editable Open App CAR", { tags: ["release-e2e"] }, () => {
         expect(
           (await client.listTools()).tools.map((tool) => tool.name),
         ).toEqual([
+          "show_note",
           "read_entry",
           "update_note",
+          "session_state",
           "checkpoint",
           "finish",
           "cancel",
         ]);
         const resources = (await client.listResources()).resources;
         expect(resources.map((resource) => resource.name)).toEqual([
+          "editor",
           "metadata",
           "entry",
         ]);
@@ -208,7 +211,7 @@ describe("real editable Open App CAR", { tags: ["release-e2e"] }, () => {
         expect(
           (await client.callTool({ name: "update_note", arguments: changed }))
             .structuredContent,
-        ).toEqual(changed);
+        ).toEqual({ status: "updated", model: changed, revision: 2 });
         expect(
           (await client.callTool({ name: "read_entry", arguments: {} }))
             .structuredContent,

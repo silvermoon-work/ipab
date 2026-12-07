@@ -3,7 +3,12 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { CaseViewer, viewer } from "../src/shared/viewer.js";
+import {
+  buildTopologyRegion,
+  CaseViewer,
+  viewer,
+} from "../src/shared/viewer.js";
+import { formatFocusContext } from "../src/shared/model.js";
 import type { TestCase } from "@ipab/testlab/case";
 
 const value = (): TestCase => ({
@@ -143,5 +148,14 @@ describe("case review interface", { tags: ["unit"] }, () => {
     expect(host.querySelector("select")!.value).toBe("");
     expect(host.textContent).toContain("未声明数据网络");
     expect(host.textContent).toContain("Clients：b, unused");
+    expect(buildTopologyRegion(next).excerpt).toContain("未声明数据网络");
+    expect(
+      formatFocusContext({
+        appName: "ipab-testcase-viewer",
+        bundleCid: "cid",
+        revision: 0,
+        region: null,
+      }),
+    ).toContain("未选中特定区块");
   });
 });

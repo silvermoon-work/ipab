@@ -263,3 +263,76 @@ details pre {
     align-items: flex-start;
   }
 }
+.region-selectable {
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+.region-selectable:hover {
+  border-color: #148c9e;
+}
+.is-selected {
+  border-color: #09677a !important;
+  box-shadow: 0 0 0 2px rgba(20, 140, 158, 0.25);
+}
+th.is-selected {
+  background: #cdeef3;
+}
+.focus-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 20px;
+  background: #ffffff;
+  border-bottom: 1px solid #c9d7e2;
+  font-size: 14px;
+}
+.focus-badge {
+  color: #09677a;
+  font-weight: 650;
+}
+.focus-hint,
+.focus-selection {
+  color: #486176;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.focus-clear {
+  padding: 4px 10px;
+  border: 1px solid #9eb4c6;
+  border-radius: 4px;
+  background: #edf3f7;
+  color: #172f49;
+  font: inherit;
+  cursor: pointer;
+}
+.mcp-loading,
+.mcp-error {
+  padding: 24px 32px;
+}
+.mcp-error {
+  color: #9e2a2b;
+}
+.mcp-case-shell[data-theme="dark"] {
+  background: #141c24;
+  color: #e4edf5;
+  min-height: 100vh;
+}
+.mcp-case-shell[data-theme="dark"] .focus-bar,
+.mcp-case-shell[data-theme="dark"] .topology,
+.mcp-case-shell[data-theme="dark"] .steps > li,
+.mcp-case-shell[data-theme="dark"] details {
+  background: #1d2733;
+  border-color: #324354;
+}
+.mcp-case-shell[data-theme="dark"] .command pre,
+.mcp-case-shell[data-theme="dark"] .focus-clear,
+.mcp-case-shell[data-theme="dark"] select {
+  color: #e4edf5;
+  background: #141c24;
+  border-color: #465d73;
+}

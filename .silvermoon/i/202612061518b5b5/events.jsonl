@@ -1,2 +1,7 @@
 {"at":"2026-12-06T15:18:45.907Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612061518b5b5","language":"zh-CN","type":"created"}
 {"alias":"open-sdk-mcp-apps","at":"2026-12-06T15:19:14.436Z","type":"setAlias"}
+{"at":"2026-12-07T04:19:00.000Z","object":"requirements","revision":"3dc89b2f49f1f67144a48f67fe74dc73771baeb6","type":"submit","upstream":null}
+{"at":"2026-12-07T04:19:01.000Z","authority":"user","object":"requirements","revision":"3dc89b2f49f1f67144a48f67fe74dc73771baeb6","type":"accept","upstream":null}
+{"at":"2026-12-07T04:19:02.000Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-07T04:19:03.000Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-07T04:19:04.000Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

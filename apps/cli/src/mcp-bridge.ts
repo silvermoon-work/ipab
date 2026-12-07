@@ -539,10 +539,32 @@ export class McpStdioProxy {
       return;
     }
 
+    const forwarded: unknown[] = [];
+    const expectedId = originalMessage.id;
+    const answersRequest = (): boolean =>
+      expectedId !== null &&
+      expectedId !== undefined &&
+      forwarded.some(
+        (payload) => isRecord(payload) && payload.id === expectedId,
+      );
+
     if (response.contentType.includes("text/event-stream")) {
       const payloads = parseSsePayloads(response.body);
       for (const payload of payloads) {
         this.writeStdoutMessage(payload);
+        forwarded.push(payload);
+      }
+      // An SSE stream may only carry server-initiated notifications; the caller
+      // still needs a response for its own request id.
+      if (hasRpcId(originalMessage) && !answersRequest()) {
+        this.writeStdoutMessage(
+          buildRpcFailureError(
+            expectedId ?? null,
+            -32000,
+            "UPSTREAM_HTTP_ERROR",
+            `Daemon /mcp returned HTTP ${response.status} without a response for this request.`,
+          ),
+        );
       }
       return;
     }
@@ -552,6 +574,19 @@ export class McpStdioProxy {
         const payloads = parseJsonPayloads(response.body);
         for (const payload of payloads) {
           this.writeStdoutMessage(payload);
+          forwarded.push(payload);
+        }
+        // Error bodies from the Daemon carry `id: null`; bind them to the
+        // requesting id so the MCP client is never left waiting.
+        if (hasRpcId(originalMessage) && !answersRequest()) {
+          this.writeStdoutMessage(
+            buildRpcFailureError(
+              expectedId ?? null,
+              -32000,
+              "UPSTREAM_HTTP_ERROR",
+              `Daemon /mcp returned HTTP ${response.status} without a response for this request.`,
+            ),
+          );
         }
         return;
       } catch {
@@ -837,8 +872,17 @@ export class McpStdioProxy {
         this.mcpSessionId = undefined;
       }
 
-      await this.onShutdownCallback?.();
-      this.resolveDone?.();
+      try {
+        await this.onShutdownCallback?.();
+      } catch (cause) {
+        // A failing cleanup hook must never leave the host waiting forever:
+        // the stdio session is closing either way.
+        this.onDiagnostic(
+          `Proxy shutdown cleanup failed: ${formatError(cause)}`,
+        );
+      } finally {
+        this.resolveDone?.();
+      }
     })();
 
     return this.shutdownPromise;

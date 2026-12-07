@@ -46,7 +46,12 @@ class FakeUpstream {
   readonly issuedSessions: string[] = [];
   /** Tool calls that reached the "Daemon". */
   readonly toolCalls: string[] = [];
-  mode: "normal" | "session-expired" | "unauthorized" | "drop-write" = "normal";
+  mode:
+    | "normal"
+    | "session-expired"
+    | "unauthorized"
+    | "drop-write"
+    | "payload-too-large" = "normal";
   private server: Server | undefined;
   port = 0;
   private counter = 0;
@@ -151,6 +156,19 @@ class FakeUpstream {
     }
     if (this.mode === "unauthorized") {
       response.writeHead(401).end();
+      return;
+    }
+
+    if (this.mode === "payload-too-large") {
+      // The real daemon replies 413 with a JSON-RPC error body carrying
+      // `id: null`, so the proxy must bind it back to the requesting id.
+      response.writeHead(413, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          error: { code: -32700, message: "Maximum size exceeded." },
+          id: null,
+        }),
+      );
       return;
     }
 
@@ -442,6 +460,80 @@ describe(
       await new Promise((done) => setTimeout(done, 200));
       // The proxy exited cleanly; a later daemon viewport query sees no session.
       expect(harness.registry.listSessions()).toHaveLength(0);
+    });
+  },
+);
+
+describe(
+  "TC-41/TC-43: proxy error-binding and shutdown robustness",
+  { tags: ["unit"] },
+  () => {
+    it(
+      "binds a daemon error body carrying id:null to the requesting id",
+      { timeout: 20_000 },
+      async () => {
+        upstream = await new FakeUpstream().start();
+        const { stdin, frames } = proxyFor({
+          resolveEndpoint: () => Promise.resolve(upstream!.endpoint()),
+        });
+
+        stdin.write(initializeLine());
+        stdin.write(initializedLine);
+        await waitFor(() => frames.some((frame) => frame.id === 1));
+
+        upstream.mode = "payload-too-large";
+        stdin.write(toolsListLine(9));
+
+        await waitFor(() => frames.some((frame) => frame.id === 9));
+        const bound = frames.find((frame) => frame.id === 9) as {
+          error?: { data?: { code?: string } };
+        };
+        expect(bound).toBeDefined();
+        expect(bound.error?.data?.code).toBe("UPSTREAM_HTTP_ERROR");
+      },
+    );
+
+    it("resolves run() even when the shutdown cleanup hook throws", async () => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.resume();
+      stderr.resume();
+
+      const proxy = new McpStdioProxy({
+        resolveEndpoint: () =>
+          Promise.resolve({
+            pid: process.pid,
+            port: 1,
+            token: "t",
+            url: "http://127.0.0.1:1",
+            stateDir: process.cwd(),
+          }),
+        fetch: () => Promise.resolve(new Response("", { status: 202 })),
+        stdin,
+        stdout,
+        stderr,
+        registerSignals: false,
+        onShutdown: () => {
+          throw new Error("cleanup failed");
+        },
+      });
+      const running = proxy.run();
+      stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`,
+      );
+      await new Promise((done) => setTimeout(done, 50));
+      stdin.end();
+
+      const settled = await Promise.race([
+        running.then(() => "resolved"),
+        new Promise((done) =>
+          setTimeout(() => {
+            done("pending");
+          }, 1_000),
+        ),
+      ]);
+      expect(settled).toBe("resolved");
     });
   },
 );

@@ -4,7 +4,7 @@
 >
 > **当前状态：实现与自动化测试已完成，待 `submit` / `accept`。**
 > 此前阻塞自动化测试的 `apps/cli/test/` 内容排除策略已解除；本轮补齐 TC-01–TC-48
-> 的自动化测试（`apps/cli/test/` 下 6 个测试文件、52 个用例），并修复测试暴露的
+> 的自动化测试（`apps/cli/test/` 下 6 个测试文件、54 个用例），并修复测试暴露的
 > 3 处实现与规格不符；`@ipab/cli` 的 typecheck、ESLint、Prettier 与 test-ci
 > 均在本机真实通过（见“验证记录”）。
 
@@ -67,7 +67,7 @@
    `ensureDownstreamConnected` 客户端泄漏与关闭竞态、`McpStdioProxy`
    错峰并发失败导致重复重连与视口泄漏。
 
-### 测试暴露并已修复的实现缺陷（3 项）
+### 测试暴露并已修复的实现缺陷（5 项）
 
 1. `apps/cli/src/daemon-mcp.ts`（`normalizeErrorCode`）：路径乐观锁失配在生产侧抛
    `EDIT_CONFLICT`，未被归一为规格要求的稳定码 `PATH_CONFLICT`；已把
@@ -79,19 +79,25 @@
 3. `apps/cli/src/daemon-api.ts`（`fsStat`）：路径绑定只返回 `cid`，
    `schemaCid` 恒为 `null`，与 §1.2 的 `fs_stat` 契约不符；已在缺失时回查
    Bundle 类型 CID（TC-06）。
+4. `apps/cli/src/mcp-bridge.ts`（`emitUpstreamResponse`）：Daemon 的错误响应体携带
+   `id: null`（如 413/403）时被原样转发，发起请求的客户端 id 永远收不到响应而挂起；
+   已改为在转发的帧都不匹配请求 id 时补发绑定该 id 的 `UPSTREAM_HTTP_ERROR`。
+5. `apps/cli/src/mcp-bridge.ts`（`shutdown`）：`onShutdown` 回调抛错会让
+   `run()` 永不 resolve，进程挂起并产生未处理拒绝；已改为捕获并记录诊断、
+   保证 `resolveDone()` 一定执行。
 
 ## 测试用例变更记录
 
-新增自动化测试（`apps/cli/test/`，52 个用例，覆盖 `TC-01`–`TC-48`）：
+新增自动化测试（`apps/cli/test/`，54 个用例，覆盖 `TC-01`–`TC-48`）：
 
-| 文件                                 | 用例                                                               | 数量 |
-| ------------------------------------ | ------------------------------------------------------------------ | ---- |
-| `daemon-mcp-tools.test.ts`           | TC-01–TC-13（静态工具契约与 7 域工具）                             | 13   |
-| `daemon-session-lifecycle.test.ts`   | TC-14–TC-28（双模式会话、路由、生命周期状态机）                    | 15   |
-| `daemon-session-integration.test.ts` | TC-29–TC-33、TC-47–TC-48（CLI 注册接管、Console 数据源、空闲退出） | 7    |
-| `daemon-mcp-shell.test.ts`           | TC-34–TC-39（`ui://ipab/session-host` 外壳与降级）                 | 6    |
-| `mcp-bridge.test.ts`（重写）         | TC-40–TC-43（薄 stdio 代理冷启动、重连、防重、退场）               | 7    |
-| `daemon-mcp-security.test.ts`        | TC-44–TC-46（回环鉴权、Host/Origin、体积与并发上限）               | 4    |
+| 文件                                 | 用例                                                                       | 数量 |
+| ------------------------------------ | -------------------------------------------------------------------------- | ---- |
+| `daemon-mcp-tools.test.ts`           | TC-01–TC-13（静态工具契约与 7 域工具）                                     | 13   |
+| `daemon-session-lifecycle.test.ts`   | TC-14–TC-28（双模式会话、路由、生命周期状态机）                            | 15   |
+| `daemon-session-integration.test.ts` | TC-29–TC-33、TC-47–TC-48（CLI 注册接管、Console 数据源、空闲退出）         | 7    |
+| `daemon-mcp-shell.test.ts`           | TC-34–TC-39（`ui://ipab/session-host` 外壳与降级）                         | 6    |
+| `mcp-bridge.test.ts`（重写）         | TC-40–TC-43（薄 stdio 代理冷启动、重连、防重、退场、错误绑定与退场健壮性） | 9    |
+| `daemon-mcp-security.test.ts`        | TC-44–TC-46（回环鉴权、Host/Origin、体积与并发上限）                       | 4    |
 
 新增共享脚手架 `apps/cli/test/daemon-mcp-harness.ts`：在隔离 `stateDir`
 上真实启动
@@ -145,10 +151,34 @@ App（`FakeDownstreamApp`）、`FakeSessionRunHost` 与
    完整列表在 `GET /v1/sessions/:id`。`TC-33` 按实现断言。
 5. **`hasActiveWork()` 不计 `closing`**：关闭窗口期内理论上可空闲退出；规格只列
    `starting`/`active`/`detached`，故未视为违规，已记录待评估。
+6. **错误码粒度**：非法服务 URI 等参数错误实际返回 `INVALID_ARGUMENT`
+   （`syntax()` 产出），`normalizeErrorCode` 只把 `SYNTAX` 映射为
+   `VALIDATION_ERROR`，因此与规格中 `VALIDATION_ERROR` 的统一口径不完全一致。
+7. **`fs_stat` 不存在路径的语义**：实现抛 `PATH_NOT_FOUND`，而非返回
+   `exists: false`；`TC-07` 用「`exists === false` 或
+   `isError`」二者皆可的方式断言，
+   建议后续统一为其中一种契约。
+8. **`fs_search` 结果字段**：直接透传 `searchNames` 的 `matches`
+   （`name`/`reference`/`targetCid`/`bundle`），未产出规格中的
+   `target`/`cid`/`schemaCid`/`snippet`；`TC-08` 仅断言 `items` 为数组。
+9. **`swarm_meta`、`swarm_members`、`profile_update` 的字段丰满度**：
+   `swarm_meta` 的 `title`/`description`/`schemaCid` 常为空（只读 Swarm
+   Meta 路径），
+   成员用 `publicKey` 而非 `id`，`profile_update` 返回的 `identityId`
+   可能为空串；
+   对应用例只断言了 specs 中稳定的必需字段，未把上述字段写成硬断言。
+10. **`skill_sync` 的真实安装**：依赖真实 `skills@1.9.1` 安装器与可写的 Agent
+    home，
+    在隔离 home 下只能验证「失败被显式上报而非静默成功」；真实安装归部署测试
+    （TC-49–TC-56）。测试对该分支采用二选一断言并在此说明。
+11. **未复现的报告项**：曾有报告称 `DELETE /mcp` 后 `viewports` 残留导致 Daemon
+    无法空闲退出。本轮用真实 Daemon 复测（两个客户端 `terminateSession()` 后
+    `activeViewportCount() === 0`、`hasActiveViewports() === false`）**未能复现**，
+    故未改动该路径；保留此记录以便后续在真实宿主上复核。
 
 ### 回归结果
 
-- `pnpm --filter @ipab/cli test-ci`：**768 passed / 383 skipped / 0 failed**
+- `pnpm --filter @ipab/cli test-ci`：**770 passed / 383 skipped / 0 failed**
   （58 个测试文件通过，15 个 release-e2e 文件按标签跳过），耗时约 73s
 - 仓库根 `pnpm check`：**48/48 turbo tasks 成功，exit 0**
   （format-check + build + lint-package + typecheck + lint + test-ci）

@@ -10,7 +10,7 @@
 | 项目        | 值                                                                                              |
 | ----------- | ----------------------------------------------------------------------------------------------- |
 | 版本        | `@ipab/cli@0.1.0-rc.17`（工作区构建，未发布到 npm）                                             |
-| 功能提交    | `4932cf0`（`test(cli): cover daemon MCP server and thin stdio proxy (TC-01–TC-48)`）            |
+| 功能提交    | 见下方“修订记录”（当前 HEAD 含测试与代理健壮性修复）                                            |
 | 实现提交    | `cc2b106`（常驻 Daemon MCP Server + 极薄 stdio 代理）                                           |
 | 分支 / 远端 | `main` → `origin/main`（`silvermoon-work/ipab`）                                                |
 | 部署方式    | `pnpm link-cli` → `pnpm add --global @ipab/cli@link:<repo>`                                     |
@@ -29,7 +29,7 @@
 以下均为本机真实执行结果（非推断）：
 
 1. **自动化测试**：`pnpm --filter @ipab/cli exec vitest run`（6 个新测试文件）
-   → **52 passed (52)**；`pnpm --filter @ipab/cli test-ci` → **768 passed / 383
+   → **54 passed (54)**；`pnpm --filter @ipab/cli test-ci` → **770 passed / 383
    skipped / 0 failed**；仓库根 `pnpm check` → **48/48 turbo tasks 成功，exit
    0**。
 2. **全局安装生效**：`%LOCALAPPDATA%\pnpm\bin\ipab.cmd --version` →
@@ -70,6 +70,26 @@ Frame 的真实渲染与
 重复 `session_view` 焦点保持、纯文本宿主降级、跨终端 `ipab open`
 接管、强杀进程后的
 Console 展示。
+
+## 修订记录
+
+第二轮（同版本 `0.1.0-rc.17`，重新构建并通过 `pnpm check`
+后全局链接自动生效）额外修复
+两处代理健壮性缺陷，均已由新增用例覆盖：
+
+1. Daemon 错误响应体携带
+   `id: null`（如 413/403）时原样转发，导致发起请求的客户端 id
+   永不回应而挂起；现补发绑定该 id 的 `UPSTREAM_HTTP_ERROR`。
+2. `onShutdown` 清理回调抛错会让 `run()` 永不 resolve（进程挂起 + 未处理拒绝）；
+   现捕获并记录诊断，保证正常退出。
+
+同时复核了另一份报告提出的「`DELETE /mcp` 后 `viewports`
+残留导致 Daemon 无法空闲退出」：
+用真实 Daemon 复测（两个客户端 `terminateSession()` 后
+`activeViewportCount() === 0`、
+`hasActiveViewports() === false`）**未复现**，未改动该路径；建议在真实 Agent
+Host 上
+按 TC-55/TC-56 再观察一次。
 
 ## 用户验收指引
 

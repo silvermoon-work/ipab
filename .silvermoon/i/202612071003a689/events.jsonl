@@ -7,3 +7,5 @@
 {"at":"2026-12-07T10:28:00.000Z","object":"research-scope","revision":"5c282a132e319bb7ae6c2a146772b9f1958a98b6","type":"submit","upstream":"c7fd258debacaa8de1f4412b41226116a7a6825d"}
 {"at":"2026-12-07T10:28:01.000Z","authority":"user","object":"research-scope","revision":"5c282a132e319bb7ae6c2a146772b9f1958a98b6","type":"accept","upstream":"c7fd258debacaa8de1f4412b41226116a7a6825d"}
 {"at":"2026-12-07T10:28:02.000Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-07T10:46:00.000Z","object":"technical-spec","revision":"442da39b1af78bf98ef5e0620f5b16f07c730c8e","type":"submit","upstream":"5c282a132e319bb7ae6c2a146772b9f1958a98b6"}
+{"at":"2026-12-07T10:46:01.000Z","authority":"user","object":"technical-spec","revision":"442da39b1af78bf98ef5e0620f5b16f07c730c8e","type":"accept","upstream":"5c282a132e319bb7ae6c2a146772b9f1958a98b6"}

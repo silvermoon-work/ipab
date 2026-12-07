@@ -178,6 +178,22 @@ App（`FakeDownstreamApp`）、`FakeSessionRunHost` 与
 
 ### 回归结果
 
+2026-12-07 真实部署验收缺陷修复（提交 `7811f33`，Node **26.14.0** / pnpm
+**11.28.12**）：
+
+- 修复 `session_close({ save: true })` 立即 `SIGTERM` 导致 `fs_history` 误记为
+  `cancelled` / `outputCid: null` 的问题，改为先在 `graceMs`
+  内等待子进程自然退出（TC-23）。
+- 修复 `session_open` 显式传入 `app` 时 `argv` 未补齐 `[resolvedTargetCid]`
+  以及未解析本地/URI App 引用的问题（TC-14）。
+- 规范化 `fs_search` 返回项，补齐规格要求的 `target`、`cid`、`schemaCid`
+  字段（TC-08）。
+- 更新 `ipab mcp --help` 为常驻 Daemon MCP 代理与 7 域静态工具说明。
+- 将 `bundles/open-note` 中的 `window.confirm()` 替换为适配
+  `<iframe sandbox="allow-scripts allow-forms">` 的应用内联确认条。
+- 回归验证：`@ipab/cli` 定向 6 个测试文件 **81/81 通过**；`@ipab/open-note`
+  **42/42 通过**；仓库根 `pnpm check` 通过（exit 0）。
+
 2026-12-07 TC-35 / TC-39 修订验证：
 
 - 六个 Daemon MCP 定向测试文件：**62 passed / 0 failed**。

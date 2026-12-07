@@ -108,6 +108,28 @@ Host 上
 - 验证使用 Node **26.13.1** / pnpm **11.28.12**；指定的 Node **26.14.0**
   本机未安装，未在该准确版本复验。
 
+第四轮（macOS 真实宿主验收与缺陷修复，提交 `7811f33`）：
+
+- 在 macOS（Node **26.14.0** / pnpm **11.28.12**、`@ipab/cli@0.1.0-rc.17`）完成
+  真实隔离与默认宿主验收，并修复实测暴露的 5 项问题（`save: true` 历史闭环、
+  显式 `app` 的 `session_open` 参数、 `fs_search` 返回契约、`ipab mcp --help`
+  文案及 Open Note 沙箱内联确认条），根 `pnpm check` 通过（exit 0）。
+- 重启本机默认 Daemon 至最新构建（`pid 30823`，UI `http://127.0.0.1:52419/`），
+  并在 VS Code User `mcp.json` 与 Copilot CLI `mcp-config.json`
+  完成单次无凭据配置。
+- 在真实 VS Code / Agents 宿主中完成端到端人工验收：
+  1. 通过 `session_open` 打开
+     `bundles/open-note/dist/note-v2.car`（`app.car`），
+     内嵌 MCP Native Frame 正常渲染并通过 `ui/update-model-context` 传回
+     `[IPAB Focus Context]`；
+  2. 通过 `session_call(update_note)` 更新 6 国语言段落（`revision: 0 → 1`）；
+  3. 通过 `session_close(save: true)` 保存关闭（产出 CID
+     `bafybeibju5s2dvg6icux7tht7re5y43pvds3bnqicgmlvfv44f76yca7we`），`fs_history`
+     记录 `status: "succeeded"` 且 `outputCid` 一致，`fs_get`
+     验证 v2 格式与内容完整；
+  4. 通过内置浏览器打开 Daemon 状态 WebUI（`http://127.0.0.1:52419/`）确认运行态可见。
+- 用户已明确确认接受 `technical-spec`（`9984538` 修订）与 `deployment` 验收。
+
 ## 用户验收指引
 
 前置：使用 `%LOCALAPPDATA%\pnpm\bin\ipab.cmd`（或在 PATH 中前置该目录）。

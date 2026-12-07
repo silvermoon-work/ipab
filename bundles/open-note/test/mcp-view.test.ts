@@ -898,4 +898,58 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
 
     view2.dispose();
   });
+
+  it("uses default mount options, handles action session-ended errors, empty themes, and default status", async () => {
+    const host = createHostHarness();
+    host.toolHandlers.set("s1__session_state", () => ({
+      structuredContent: {
+        model: { title: "Default Mount", text: "Hello" },
+        revision: 1,
+        readOnly: false,
+      },
+    }));
+    host.toolHandlers.set("s1__update_note", () => ({
+      structuredContent: {
+        status: "updated",
+        model: null,
+        revision: 2,
+      },
+    }));
+    host.toolHandlers.set("s1__checkpoint", () => ({
+      isError: true,
+      content: [{ type: "text", text: "Open session is closed" }],
+    }));
+
+    const view = await mountMcpNoteView();
+    await view.refresh();
+    await flushMicrotasks();
+
+    // Empty theme notification is ignored without throwing.
+    host.dispatchFromHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/host-context-changed",
+      params: { theme: "" },
+    });
+
+    // Invalid model in update_note response reports error cleanly.
+    document.body
+      .querySelector<HTMLFormElement>("#note-form")!
+      .dispatchEvent(new Event("submit", { cancelable: true }));
+    await flushMicrotasks();
+    expect(document.body.querySelector("#status")!.textContent).toContain(
+      "Invalid update_note response",
+    );
+
+    // Action hitting session-ended error transitions to read-only snapshot.
+    document.body.querySelector<HTMLButtonElement>("#checkpoint")!.click();
+    await flushMicrotasks();
+    expect(document.body.querySelector("#status")!.textContent).toBe(
+      "会话已结束（可能已由 Agent 完成或关闭），当前视图已切换为只读快照。",
+    );
+    expect(
+      document.body.querySelector<HTMLButtonElement>("#checkpoint")!.disabled,
+    ).toBe(true);
+
+    view.dispose();
+  });
 });

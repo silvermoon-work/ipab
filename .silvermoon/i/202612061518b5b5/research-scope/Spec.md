@@ -1,14 +1,17 @@
-# 调研范围
+# 调研范围：`@ipab/open-sdk` 引入 MCP Apps 支持（最小闭环）
 
-> 本文件是 `research-scope`
-> 阶段的主入口模板（非机器强制），可按需调整或在本目录增设支撑文档。默认
-> `consensus`：只列出需要调研的关键问题列表（不写技术风险、不确定点或调研结论），提交后请用户逐项确认是否关注，并补充用户关注的其他问题。
+> 所属总追踪 Idea：`202612061518501a`（`ga-release-roadmap` / M2）。
 
 ## 待调研关键问题
 
-<!-- 在“用户关注”列标记 [x]（用户关注）或 [ ]（Agent 补充调研），用户可直接勾选或追加新行。 -->
-
-| 用户关注 | 调研问题        |
-| -------- | --------------- |
-| [ ]      | <!-- 问题 1 --> |
-| [ ]      | <!-- 问题 2 --> |
+| 编号 | 用户关注 | 调研问题                                                                                                                                                                                                                                                                                                                                                               |
+| ---- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1    | [x]      | **`@ipab/open-sdk` 全新 MCP Apps 优先 API / 子路径设计与依赖选型**：在 `@ipab/open-sdk` 同包内如何设计面向 MCP Apps 优先的全新 API / 子路径与包导出，如何与现有 `runOpenApp` / `startOpenApp` / `defineEditor` 等公开导出保持兼容隔离且共享同一套 `Session` 与领域 `Actions`，以及如何选型与集成 `@modelcontextprotocol/ext-apps` 与 `@modelcontextprotocol/sdk` 1.x？ |
+| 2    | [x]      | **MCP Apps 协议契约落地与回退机制**：在 `@ipab/open-sdk` 中如何实现 `ui://` 资源声明与读取、工具元数据 `_meta.ui.resourceUri` 关联与可见性控制、Host 能力协商（`io.modelcontextprotocol/ui`），以及在不支持 MCP Apps 的普通 MCP 客户端中如何自动回退为有意义的纯文本/结构化工具结果？                                                                                  |
+| 3    | [x]      | **人机双向协作闭环机制（上下文共振与动态刷新）**：UI 侧如何通过 `ui/update-model-context` 将用户当前关注/选中区域同步给 Agent 以实现上下文共振，以及 Agent 通过工具迭代 Session 内容后 UI 如何动态刷新最新 revision 并处理未保存本地草稿冲突？                                                                                                                         |
+| 4    | [x]      | **对话内直接打开 IPAB Bundle 的固定发现与 CLI 桥接架构**：在保留 `OpenDescriptor` 机制的前提下，固定 stdio MCP 入口如何复用 `apps/cli` / Daemon 的 `open` 解析与运行能力、消费 `OpenDescriptor`、代理临时回环 Streamable HTTP MCP 端点，并处理多会话路由与 `notifications/tools/list_changed` / `resources/list_changed` 通知？                                        |
+| 5    | [x]      | **生命周期解耦与安全信任边界声明**：如何设计 Agent Host 关闭嵌入 UI 面板与 IPAB Session `Finish` / `Checkpoint` / `Cancel` / `Close` 的解耦语义，以及如何配置 iframe CSP / sandbox 并明确声明其不改变 Node App 的宿主机信任边界？                                                                                                                                      |
+| 6    | [x]      | **双验证样例的接入与改造方案**：`bundles/open-note`（Markdown / 分块视图、选区上下文共振、动态 revision 刷新与冲突提示、保留独立 Web UI）与 `bundles/testcase-viewer`（从 `@ipab/bundle-viewer-sdk` 接入 `@ipab/open-sdk` 只读 Format + MCP Apps、明确拒绝写入、保留独立 Web UI 与 `--folder` 兼容性）分别如何改造？                                                   |
+| 7    | [ ]      | **MCP Apps 前端资源打包与内联交付策略**：`ui://` 视图的前端资源应采用何种打包与内联方案（如 Vite / esbuild 单文件 HTML 或受控资源加载），以兼容现有 `ipab-prebuild` 构建流程与 Bundle 校验？                                                                                                                                                                           |
+| 8    | [ ]      | **CLI stdio MCP 桥接的进程隔离与协议洁净性**：固定 stdio MCP 桥接如何保证 stdout/stderr 协议洁净、隔离日志输出，并在宿主异常断连或子进程退出时可靠完成清理？                                                                                                                                                                                                           |
+| 9    | [ ]      | **自动化测试、参考宿主与真实宿主验证路径**：如何构建自动化协议/iframe 集成测试、接入 `@modelcontextprotocol/ext-apps` `basic-host` 参考宿主与 VS Code 真实宿主实测路径，并满足 90% 覆盖率门禁及纯文本/Web UI 回退验证？                                                                                                                                                |

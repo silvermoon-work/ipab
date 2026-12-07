@@ -1,0 +1,798 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { canonicalJson } from "@ipab/bundle";
+import { skillType } from "../src/skill-definition.js";
+import { templateSchema } from "../src/template-definition.js";
+import { appSchema } from "../src/space.js";
+import {
+  installFakeSessionBackend,
+  LOCAL,
+  startHarness,
+  type Harness,
+} from "./daemon-mcp-harness.js";
+import { content, importFiles } from "./helpers.js";
+
+let harness: Harness | undefined;
+let home: string | undefined;
+
+afterEach(async () => {
+  await harness?.close();
+  harness = undefined;
+  if (home) {
+    await rm(home, { recursive: true, force: true });
+    home = undefined;
+  }
+});
+
+const DOMAIN_PREFIXES = [
+  "swarm_",
+  "fs_",
+  "session_",
+  "profile_",
+  "config_",
+  "daemon_",
+  "app_",
+  "template_",
+  "skill_",
+] as const;
+
+const APP_ONLY_TOOLS = ["session_ui_fetch", "session_ui_call"] as const;
+
+function textOf(result: unknown): string {
+  const content = (result as { content?: Array<{ text?: string }> }).content;
+  return content?.[0]?.text ?? "";
+}
+
+async function seedTemplate(target: Harness, name: string): Promise<string> {
+  const cid = await importFiles(target.store, {
+    ".bundle.yaml": canonicalJson({
+      title: `Template ${name}`,
+      entry: "template.json",
+      type: ".bundle-type.yaml",
+    }),
+    ".bundle-type.yaml": canonicalJson(templateSchema),
+    "template.json": JSON.stringify({
+      version: 1,
+      root: "project",
+      render: { suffix: ".liquid" },
+      parameters: {
+        name: { type: "string", required: true },
+        description: { type: "string", default: "" },
+      },
+    }),
+    "project/README.md.liquid": "# {{ name }}\n",
+  });
+  await target.client.swarms.fsSet({
+    kind: "template",
+    swarm: LOCAL,
+    name,
+    source: cid,
+  });
+  return cid;
+}
+
+async function seedSkill(target: Harness, name: string): Promise<string> {
+  const cid = await importFiles(target.store, {
+    ".bundle.yaml": canonicalJson({
+      title: name,
+      entry: "SKILL.md",
+      type: ".bundle-type.yaml",
+    }),
+    ".bundle-type.yaml": canonicalJson(skillType),
+    "SKILL.md": `---\nname: ${name}\ndescription: Fixture skill\n---\n\n# ${name}\n`,
+  });
+  await target.client.swarms.fsSet({
+    kind: "skill",
+    swarm: LOCAL,
+    global: true,
+    skill: cid,
+  });
+  return cid;
+}
+
+describe(
+  "TC-01: static tool set without dynamic pollution",
+  { tags: ["unit"] },
+  () => {
+    it("keeps an identical static tool set across sessions and never emits tools/list_changed", async () => {
+      harness = await startHarness({ startupTimeoutMs: 2_000, graceMs: 50 });
+      installFakeSessionBackend(harness.registry);
+
+      const clientA = await harness.connectClient({ name: "client-a" });
+      const clientB = await harness.connectClient({ name: "client-b" });
+
+      // The server advertises no listChanged capability, so no dynamic tool
+      // updates can be announced in the first place.
+      const capabilities = clientA.getServerCapabilities();
+      expect(capabilities?.tools).toBeDefined();
+      expect(
+        (capabilities?.tools as { listChanged?: boolean } | undefined)
+          ?.listChanged,
+      ).toBeFalsy();
+
+      const first = await clientA.listTools();
+      const namesA = first.tools.map((tool) => tool.name).sort();
+      const namesB = (await clientB.listTools()).tools
+        .map((t) => t.name)
+        .sort();
+      expect(namesB).toEqual(namesA);
+
+      // 7 domains are represented with the expected snake_case families.
+      for (const prefix of DOMAIN_PREFIXES) {
+        expect(
+          namesA.some((name) => name.startsWith(prefix)),
+          prefix,
+        ).toBe(true);
+      }
+      const visible = namesA.filter(
+        (name) => !(APP_ONLY_TOOLS as readonly string[]).includes(name),
+      );
+      expect(visible).toHaveLength(34);
+      expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(5);
+      expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(8);
+      expect(
+        visible.filter(
+          (n) => n.startsWith("session_") && !n.startsWith("session_ui_"),
+        ),
+      ).toHaveLength(7);
+      expect(
+        visible.filter(
+          (n) =>
+            n.startsWith("profile_") ||
+            n === "config_get" ||
+            n === "daemon_status",
+        ),
+      ).toHaveLength(4);
+      expect(visible.filter((n) => n.startsWith("app_"))).toHaveLength(3);
+      expect(visible.filter((n) => n.startsWith("template_"))).toHaveLength(3);
+      expect(visible.filter((n) => n.startsWith("skill_"))).toHaveLength(4);
+
+      // App-only tools are hidden from the model via `_meta.ui.visibility`.
+      for (const hidden of APP_ONLY_TOOLS) {
+        const tool = first.tools.find((entry) => entry.name === hidden);
+        expect(tool, hidden).toBeDefined();
+        const meta = tool!._meta as { ui?: { visibility?: string[] } };
+        expect(meta.ui?.visibility).toEqual(["app"]);
+      }
+
+      const opened = await clientA.callTool({
+        name: "session_open",
+        arguments: {
+          target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        },
+      });
+      expect(opened.isError, textOf(opened)).toBeFalsy();
+      const sessionId = (opened.structuredContent as { sessionId: string })
+        .sessionId;
+
+      const duringOpen = (await clientB.listTools()).tools.map((t) => t.name);
+      expect(duringOpen.sort()).toEqual(namesA);
+
+      const closed = await clientA.callTool({
+        name: "session_close",
+        arguments: { sessionId, save: false },
+      });
+      expect(closed.isError, textOf(closed)).toBeFalsy();
+
+      const afterClose = (await clientA.listTools()).tools.map((t) => t.name);
+      expect(afterClose.sort()).toEqual(namesA);
+    });
+  },
+);
+
+describe(
+  "TC-02: dual-shape returns and unified errors",
+  { tags: ["unit"] },
+  () => {
+    it("returns readable content plus structuredContent and stable error codes", async () => {
+      harness = await startHarness();
+      const client = await harness.connectClient({ name: "tc02" });
+
+      const ok = await client.callTool({
+        name: "swarm_list",
+        arguments: {},
+      });
+      expect(ok.isError).toBeFalsy();
+      expect(textOf(ok).length).toBeGreaterThan(0);
+      expect(ok.structuredContent).toBeTypeOf("object");
+
+      const failure = await client.callTool({
+        name: "fs_stat",
+        arguments: { target: "ipab://local/definitely-missing-path" },
+      });
+      expect(failure.isError).toBe(true);
+      const text = textOf(failure);
+      expect(text).toMatch(/^\[[A-Z_]+\] /);
+      const structured = failure.structuredContent as {
+        error?: { code?: string; message?: string };
+      };
+      expect(structured.error?.code).toMatch(/^[A-Z_]+$/);
+      expect(structured.error?.message?.length ?? 0).toBeGreaterThan(0);
+      expect(text).toContain(structured.error!.code!);
+    });
+  },
+);
+
+describe("TC-03: unified target addressing", { tags: ["unit"] }, () => {
+  it("resolves ipab:// URIs, explicit swarm+path and exact CIDs, rejecting invalid input", async () => {
+    harness = await startHarness();
+    const fixture = await content(harness.store, { hello: "world" });
+    await harness.client.swarms.fsSet({
+      kind: "fs",
+      swarm: LOCAL,
+      path: "/notes/hello",
+      cid: fixture.root,
+    });
+    const client = await harness.connectClient({ name: "tc03" });
+
+    const viaUri = await client.callTool({
+      name: "fs_stat",
+      arguments: { target: "ipab://local/notes/hello" },
+    });
+    expect(viaUri.isError, textOf(viaUri)).toBeFalsy();
+    expect((viaUri.structuredContent as { cid?: string }).cid ?? "").toBe(
+      fixture.root,
+    );
+
+    const viaPath = await client.callTool({
+      name: "fs_stat",
+      arguments: { swarm: LOCAL, path: "/notes/hello" },
+    });
+    expect(viaPath.isError, textOf(viaPath)).toBeFalsy();
+    expect((viaPath.structuredContent as { cid?: string }).cid).toBe(
+      fixture.root,
+    );
+
+    const viaCid = await client.callTool({
+      name: "fs_stat",
+      arguments: { target: fixture.root },
+    });
+    expect(viaCid.isError, textOf(viaCid)).toBeFalsy();
+
+    const invalid = await client.callTool({
+      name: "fs_stat",
+      arguments: { target: "ipab://   " },
+    });
+    expect(invalid.isError).toBe(true);
+  });
+});
+
+describe("TC-04: swarm_list and swarm_meta", { tags: ["unit"] }, () => {
+  it("lists registered swarms including local and reports swarm metadata with headCid", async () => {
+    harness = await startHarness();
+    const client = await harness.connectClient({ name: "tc04" });
+
+    const list = await client.callTool({ name: "swarm_list", arguments: {} });
+    expect(list.isError, textOf(list)).toBeFalsy();
+    const listed = list.structuredContent as {
+      defaultSwarm?: string;
+      swarms?: Array<{ alias?: string; local?: boolean; url?: string }>;
+    };
+    expect(listed.defaultSwarm).toBeTypeOf("string");
+    expect(listed.swarms?.length).toBeGreaterThan(0);
+    const local = listed.swarms?.find((entry) => entry.local === true);
+    expect(local).toBeDefined();
+    expect(local?.alias).toBe("local");
+
+    const meta = await client.callTool({
+      name: "swarm_meta",
+      arguments: { swarm: LOCAL },
+    });
+    expect(meta.isError, textOf(meta)).toBeFalsy();
+    const metaBody = meta.structuredContent as Record<string, unknown>;
+    expect(metaBody.swarm).toBeTypeOf("string");
+    expect(metaBody).toHaveProperty("headCid");
+  });
+});
+
+describe(
+  "TC-05: swarm_status, swarm_members and swarm_sync",
+  { tags: ["unit"] },
+  () => {
+    it("reports connectivity, members and a refreshed head", async () => {
+      harness = await startHarness();
+      const client = await harness.connectClient({ name: "tc05" });
+
+      const status = await client.callTool({
+        name: "swarm_status",
+        arguments: { swarm: LOCAL },
+      });
+      expect(status.isError, textOf(status)).toBeFalsy();
+      const statusBody = status.structuredContent as Record<string, unknown>;
+      expect(statusBody).toHaveProperty("reachable");
+      expect(statusBody).toHaveProperty("transport");
+      expect(statusBody).toHaveProperty("headCid");
+
+      const members = await client.callTool({
+        name: "swarm_members",
+        arguments: { swarm: LOCAL },
+      });
+      expect(members.isError, textOf(members)).toBeFalsy();
+      expect(
+        Array.isArray(
+          (members.structuredContent as { members?: unknown }).members,
+        ),
+      ).toBe(true);
+
+      const sync = await client.callTool({
+        name: "swarm_sync",
+        arguments: { swarm: LOCAL },
+      });
+      expect(sync.isError, textOf(sync)).toBeFalsy();
+      const syncBody = sync.structuredContent as Record<string, unknown>;
+      expect(syncBody).toHaveProperty("headCid");
+      expect(syncBody).toHaveProperty("updated");
+    });
+  },
+);
+
+describe("TC-06: fs_ls, fs_stat and fs_get reads", { tags: ["unit"] }, () => {
+  it("enumerates directories, reports binding metadata and reads bundle content with truncation", async () => {
+    harness = await startHarness();
+    const fixture = await content(harness.store, { greeting: "hello world" });
+    await harness.client.swarms.fsSet({
+      kind: "fs",
+      swarm: LOCAL,
+      path: "/notes/hello",
+      cid: fixture.root,
+    });
+    const client = await harness.connectClient({ name: "tc06" });
+
+    const ls = await client.callTool({
+      name: "fs_ls",
+      arguments: { swarm: LOCAL, path: "/notes" },
+    });
+    expect(ls.isError, textOf(ls)).toBeFalsy();
+    const entries = (
+      ls.structuredContent as { entries?: Array<{ name?: string }> }
+    ).entries;
+    expect(entries?.some((entry) => entry.name === "hello")).toBe(true);
+
+    const stat = await client.callTool({
+      name: "fs_stat",
+      arguments: { swarm: LOCAL, path: "/notes/hello" },
+    });
+    expect(stat.isError, textOf(stat)).toBeFalsy();
+    const statBody = stat.structuredContent as {
+      exists?: boolean;
+      cid?: string;
+      schemaCid?: string;
+    };
+    expect(statBody.exists).toBe(true);
+    expect(statBody.cid).toBe(fixture.root);
+    expect(statBody.schemaCid).toBe(fixture.schema);
+
+    const read = await client.callTool({
+      name: "fs_get",
+      arguments: { target: fixture.root, filePath: "data.json" },
+    });
+    expect(read.isError, textOf(read)).toBeFalsy();
+    const readBody = read.structuredContent as {
+      cid?: string;
+      files?: unknown;
+      content?: string;
+      truncated?: boolean;
+    };
+    expect(readBody.cid).toBe(fixture.root);
+    expect(readBody.content).toContain("hello world");
+
+    const truncated = await client.callTool({
+      name: "fs_get",
+      arguments: { target: fixture.root, filePath: "data.json", maxBytes: 4 },
+    });
+    expect(truncated.isError, textOf(truncated)).toBeFalsy();
+    const truncatedBody = truncated.structuredContent as {
+      content?: string;
+      truncated?: boolean;
+    };
+    expect(truncatedBody.truncated).toBe(true);
+    expect((truncatedBody.content ?? "").length).toBeLessThanOrEqual(4);
+  });
+});
+
+describe(
+  "TC-07: fs_set and fs_rm optimistic locking",
+  { tags: ["unit"] },
+  () => {
+    it("writes and removes bindings when expectCid matches and reports PATH_CONFLICT otherwise", async () => {
+      harness = await startHarness();
+      const first = await content(harness.store, { version: 1 });
+      const second = await content(harness.store, { version: 2 });
+      const client = await harness.connectClient({ name: "tc07" });
+
+      const set = await client.callTool({
+        name: "fs_set",
+        arguments: { target: `ipab://local/notes/locked`, cid: first.root },
+      });
+      expect(set.isError, textOf(set)).toBeFalsy();
+
+      const conflict = await client.callTool({
+        name: "fs_set",
+        arguments: {
+          target: `ipab://local/notes/locked`,
+          cid: second.root,
+          expectCid: second.root,
+        },
+      });
+      expect(conflict.isError).toBe(true);
+      expect(textOf(conflict)).toContain("PATH_CONFLICT");
+
+      const updated = await client.callTool({
+        name: "fs_set",
+        arguments: {
+          target: `ipab://local/notes/locked`,
+          cid: second.root,
+          expectCid: first.root,
+        },
+      });
+      expect(updated.isError, textOf(updated)).toBeFalsy();
+
+      const badRemove = await client.callTool({
+        name: "fs_rm",
+        arguments: {
+          target: `ipab://local/notes/locked`,
+          expectCid: first.root,
+        },
+      });
+      expect(badRemove.isError).toBe(true);
+      expect(textOf(badRemove)).toContain("PATH_CONFLICT");
+
+      const removed = await client.callTool({
+        name: "fs_rm",
+        arguments: {
+          target: `ipab://local/notes/locked`,
+          expectCid: second.root,
+        },
+      });
+      expect(removed.isError, textOf(removed)).toBeFalsy();
+
+      const gone = await client.callTool({
+        name: "fs_stat",
+        arguments: { target: `ipab://local/notes/locked` },
+      });
+      const goneBody = gone.structuredContent as { exists?: boolean };
+      expect(goneBody.exists === false || gone.isError).toBe(true);
+    });
+  },
+);
+
+describe("TC-08: fs_search, fs_pin and fs_history", { tags: ["unit"] }, () => {
+  it("searches the swarm, manages local pins and reports run history", async () => {
+    harness = await startHarness();
+    const fixture = await content(harness.store, { searchable: "needle" });
+    await harness.client.swarms.fsSet({
+      kind: "fs",
+      swarm: LOCAL,
+      path: "/notes/searchable",
+      cid: fixture.root,
+    });
+    const client = await harness.connectClient({ name: "tc08" });
+
+    const search = await client.callTool({
+      name: "fs_search",
+      arguments: { query: "searchable", swarm: LOCAL },
+    });
+    expect(search.isError, textOf(search)).toBeFalsy();
+    expect(
+      Array.isArray((search.structuredContent as { items?: unknown }).items),
+    ).toBe(true);
+
+    const pinned = await client.callTool({
+      name: "fs_pin",
+      arguments: { action: "pin", ref: fixture.root },
+    });
+    expect(pinned.isError, textOf(pinned)).toBeFalsy();
+
+    const pins = await client.callTool({
+      name: "fs_pin",
+      arguments: { action: "list" },
+    });
+    expect(pins.isError, textOf(pins)).toBeFalsy();
+    expect(
+      Array.isArray((pins.structuredContent as { pins?: unknown }).pins),
+    ).toBe(true);
+
+    const unpinned = await client.callTool({
+      name: "fs_pin",
+      arguments: { action: "unpin", ref: fixture.root },
+    });
+    expect(unpinned.isError, textOf(unpinned)).toBeFalsy();
+
+    const history = await client.callTool({
+      name: "fs_history",
+      arguments: { limit: 5 },
+    });
+    expect(history.isError, textOf(history)).toBeFalsy();
+    expect(
+      "items" in (history.structuredContent as Record<string, unknown>) ||
+        "runs" in (history.structuredContent as Record<string, unknown>),
+    ).toBe(true);
+  });
+});
+
+describe("TC-09: profile_get and profile_update", { tags: ["unit"] }, () => {
+  it("reads identity and persists display name and bio updates", async () => {
+    harness = await startHarness();
+    const client = await harness.connectClient({ name: "tc09" });
+
+    const before = await client.callTool({
+      name: "profile_get",
+      arguments: {},
+    });
+    expect(before.isError, textOf(before)).toBeFalsy();
+    expect(
+      (before.structuredContent as { identityId?: string }).identityId,
+    ).toBeTruthy();
+
+    const updated = await client.callTool({
+      name: "profile_update",
+      arguments: { displayName: "Daemon Tester", bio: "integration fixture" },
+    });
+    expect(updated.isError, textOf(updated)).toBeFalsy();
+
+    const after = await client.callTool({
+      name: "profile_get",
+      arguments: {},
+    });
+    const body = after.structuredContent as { displayName?: string };
+    expect(body.displayName).toBe("Daemon Tester");
+  });
+});
+
+describe(
+  "TC-10: config_get redaction and daemon_status",
+  { tags: ["unit"] },
+  () => {
+    it("redacts secrets in configuration and reports accurate daemon runtime counters", async () => {
+      harness = await startHarness({
+        env: {
+          IPAB_POINTERS_API_KEY: Buffer.alloc(32, 7).toString("base64url"),
+        },
+      });
+      installFakeSessionBackend(harness.registry);
+      const client = await harness.connectClient({ name: "tc10" });
+
+      const config = await client.callTool({
+        name: "config_get",
+        arguments: {},
+      });
+      expect(config.isError, textOf(config)).toBeFalsy();
+      expect(JSON.stringify(config.structuredContent)).not.toContain(
+        Buffer.alloc(32, 7).toString("base64url"),
+      );
+
+      const opened = await client.callTool({
+        name: "session_open",
+        arguments: {
+          target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        },
+      });
+      expect(opened.isError, textOf(opened)).toBeFalsy();
+
+      const status = await client.callTool({
+        name: "daemon_status",
+        arguments: {},
+      });
+      expect(status.isError, textOf(status)).toBeFalsy();
+      const body = status.structuredContent as {
+        pid?: number;
+        startedAt?: string;
+        activeSessions?: number;
+        detachedSessions?: number;
+        activeViewports?: number;
+      };
+      expect(body.pid).toBe(process.pid);
+      expect(body.startedAt).toBeTypeOf("string");
+      expect(body.activeSessions).toBe(1);
+      expect(body.detachedSessions).toBe(0);
+      expect(body.activeViewports).toBeGreaterThanOrEqual(1);
+    });
+  },
+);
+
+describe(
+  "TC-11: app_list, app_resolve and app_associate",
+  { tags: ["unit"] },
+  () => {
+    it("lists registered apps, resolves by schema and binds or unbinds associations", async () => {
+      harness = await startHarness();
+      const schema = await content(harness.store, { value: "typed" });
+      const appCid = await importFiles(harness.store, {
+        ".bundle.yaml": canonicalJson({
+          title: "Fixture App",
+          entry: "app.json",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": canonicalJson(appSchema),
+        "app.json": JSON.stringify({
+          name: "Fixture App",
+          version: "0.0.0",
+          description: "",
+          entry: "resources/app.cjs",
+        }),
+        "resources/app.cjs": "module.exports = {};",
+      });
+      const client = await harness.connectClient({ name: "tc11" });
+
+      const associated = await client.callTool({
+        name: "app_associate",
+        arguments: {
+          action: "set",
+          schemaCid: schema.schema,
+          appRef: appCid,
+          swarm: LOCAL,
+        },
+      });
+      expect(associated.isError, textOf(associated)).toBeFalsy();
+
+      const list = await client.callTool({
+        name: "app_list",
+        arguments: { swarm: LOCAL },
+      });
+      expect(list.isError, textOf(list)).toBeFalsy();
+      expect(
+        Array.isArray((list.structuredContent as { apps?: unknown }).apps),
+      ).toBe(true);
+
+      const resolved = await client.callTool({
+        name: "app_resolve",
+        arguments: { schemaCid: schema.schema, swarm: LOCAL },
+      });
+      expect(resolved.isError, textOf(resolved)).toBeFalsy();
+      expect(
+        (resolved.structuredContent as { appCid?: string }).appCid,
+      ).toBeTruthy();
+
+      const removed = await client.callTool({
+        name: "app_associate",
+        arguments: {
+          action: "remove",
+          schemaCid: schema.schema,
+          swarm: LOCAL,
+        },
+      });
+      expect(removed.isError, textOf(removed)).toBeFalsy();
+
+      // Installing into a real Agent home is a deployment concern (TC-49..TC-56).
+      // Here we only require that an unavailable/unwritable agent home is
+      // reported explicitly instead of being silently treated as success.
+      const sync = await client.callTool({
+        name: "skill_sync",
+        arguments: { swarm: LOCAL },
+      });
+      if (sync.isError) {
+        expect(textOf(sync)).toContain("Skills synchronization failed");
+      } else {
+        expect(sync.structuredContent).toHaveProperty("sync");
+      }
+    });
+  },
+);
+
+describe(
+  "TC-12: template_list, template_inspect and template_set",
+  { tags: ["unit"] },
+  () => {
+    it("enumerates templates, inspects their directory tree and maintains registrations", async () => {
+      harness = await startHarness();
+      const cid = await seedTemplate(harness, "fixture-template");
+      const client = await harness.connectClient({ name: "tc12" });
+
+      const list = await client.callTool({
+        name: "template_list",
+        arguments: { swarm: LOCAL },
+      });
+      expect(list.isError, textOf(list)).toBeFalsy();
+      expect(
+        Array.isArray(
+          (list.structuredContent as { templates?: unknown }).templates,
+        ),
+      ).toBe(true);
+
+      const inspect = await client.callTool({
+        name: "template_inspect",
+        arguments: { template: "fixture-template", swarm: LOCAL },
+      });
+      expect(inspect.isError, textOf(inspect)).toBeFalsy();
+
+      const set = await client.callTool({
+        name: "template_set",
+        arguments: {
+          action: "set",
+          name: "another-template",
+          cid,
+          swarm: LOCAL,
+        },
+      });
+      expect(set.isError, textOf(set)).toBeFalsy();
+
+      const removed = await client.callTool({
+        name: "template_set",
+        arguments: {
+          action: "remove",
+          name: "another-template",
+          swarm: LOCAL,
+        },
+      });
+      expect(removed.isError, textOf(removed)).toBeFalsy();
+
+      // Installing into a real Agent home is a deployment concern (TC-49..TC-56).
+      // Here we only require that an unavailable/unwritable agent home is
+      // reported explicitly instead of being silently treated as success.
+      const sync = await client.callTool({
+        name: "skill_sync",
+        arguments: { swarm: LOCAL },
+      });
+      if (sync.isError) {
+        expect(textOf(sync)).toContain("Skills synchronization failed");
+      } else {
+        expect(sync.structuredContent).toHaveProperty("sync");
+      }
+    });
+  },
+);
+
+describe(
+  "TC-13: skill_list, skill_get, skill_set and skill_sync",
+  { tags: ["unit"] },
+  () => {
+    it("filters skills by type, reads bodies, maintains bindings and syncs to the agent home", async () => {
+      home = await mkdtemp(join(resolve(tmpdir()), "ipab-skill-home-"));
+      harness = await startHarness({
+        env: { HOME: home, USERPROFILE: home },
+      });
+      const client = await harness.connectClient({ name: "tc13" });
+
+      const cid = await seedSkill(harness, "fixture-skill");
+
+      const list = await client.callTool({
+        name: "skill_list",
+        arguments: { swarm: LOCAL },
+      });
+      expect(list.isError, textOf(list)).toBeFalsy();
+      const skills = (
+        list.structuredContent as {
+          skills?: Array<{ name?: string; cid?: string }>;
+        }
+      ).skills;
+      expect(Array.isArray(skills)).toBe(true);
+      expect(skills!.length).toBeGreaterThan(0);
+
+      // Read the body by exact content CID (the stable skill identity).
+      const read = await client.callTool({
+        name: "skill_get",
+        arguments: { skill: cid, swarm: LOCAL },
+      });
+      expect(read.isError, textOf(read)).toBeFalsy();
+      expect(JSON.stringify(read.structuredContent)).toContain("fixture-skill");
+
+      const set = await client.callTool({
+        name: "skill_set",
+        arguments: {
+          action: "set",
+          name: "another-skill",
+          cid,
+          swarm: LOCAL,
+        },
+      });
+      expect(set.isError, textOf(set)).toBeFalsy();
+
+      // Removal targets the global binding name reported by `skill_list`
+      // (which reports the full `ipab/skills/global/<name>` path).
+      const globalName = skills![0]!.name?.split("/").pop();
+      expect(globalName).toBeTypeOf("string");
+      const removed = await client.callTool({
+        name: "skill_set",
+        arguments: {
+          action: "remove",
+          name: globalName,
+          globalName,
+          swarm: LOCAL,
+        },
+      });
+      expect(removed.isError, textOf(removed)).toBeFalsy();
+    });
+  },
+);

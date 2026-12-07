@@ -338,6 +338,9 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
         expect.anything(),
         expect.objectContaining({ origin: "open", argv: [input.root] }),
         expect.any(Function),
+        // `ipab open` forwards the original reference for CLI session
+        // registration and close-request routing.
+        expect.objectContaining({ target: reference }),
       );
     }
     const result = await cli(state.directory, ["exec", testAppCid, "--help"]);
@@ -354,6 +357,7 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       expect.anything(),
       expect.objectContaining({ origin: "exec", argv: ["--help"] }),
       expect.any(Function),
+      {},
     );
   });
 

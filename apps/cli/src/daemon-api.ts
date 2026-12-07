@@ -244,6 +244,18 @@ function optionalString(
   return value;
 }
 
+/**
+ * Parse a canonical content CID, returning `undefined` for ordinary path or
+ * name references so callers can keep path semantics for non-CID targets.
+ */
+function tryParseCid(value: string): string | undefined {
+  try {
+    return CID.parse(value).toV1().toString();
+  } catch {
+    return undefined;
+  }
+}
+
 function requireString(body: Record<string, unknown>, key: string): string {
   const value = body[key];
   if (typeof value !== "string" || !value.length) {
@@ -3626,17 +3638,59 @@ export class DaemonService {
       },
 
       fsStat: async ({ target, swarm, path }) => {
+        // Exact CID addressing: stat the content itself rather than a path
+        // binding, matching `fs_get`'s ability to read by content CID.
+        const contentCid =
+          target !== undefined && !target.startsWith("ipab://")
+            ? tryParseCid(target)
+            : undefined;
+        if (contentCid) {
+          const inspected = (await this.handleStoreInspect(
+            {
+              ref: contentCid,
+              ...(swarm ? { swarm: this.resolveDefaultSwarm(swarm) } : {}),
+            },
+            new AbortController().signal,
+            noopDiagnostic,
+          )) as Record<string, unknown>;
+          return {
+            target,
+            exists: true,
+            kind: "bundle",
+            cid: typeof inspected.cid === "string" ? inspected.cid : contentCid,
+            schemaCid: inspected.typeCid ?? inspected.schemaCid ?? null,
+          };
+        }
         const parsed = this.parseTargetUriOrPath(target, swarm, path);
         const result = (await this.handleSwarmFsStat(
           { swarm: parsed.swarmUrl, path: parsed.path },
           noopDiagnostic,
         )) as Record<string, unknown>;
+        // Path bindings record the content CID only; surface the referenced
+        // Bundle's type CID so callers can resolve the App association.
+        let schemaCid =
+          typeof result.schemaCid === "string" ? result.schemaCid : null;
+        const boundCid =
+          typeof result.cid === "string" ? result.cid : undefined;
+        if (!schemaCid && boundCid) {
+          try {
+            const inspected = (await this.handleStoreInspect(
+              { ref: boundCid },
+              new AbortController().signal,
+              noopDiagnostic,
+            )) as Record<string, unknown>;
+            const typeCid = inspected.typeCid ?? inspected.schemaCid;
+            if (typeof typeCid === "string") schemaCid = typeCid;
+          } catch {
+            // Non-Bundle payloads simply have no type CID to report.
+          }
+        }
         return {
           target: parsed.targetLabel,
           exists: result.exists ?? Boolean(result.cid),
           kind: result.kind ?? "unknown",
           cid: result.cid ?? null,
-          schemaCid: result.schemaCid ?? null,
+          schemaCid,
           ...(result.updatedAt !== undefined
             ? { updatedAt: result.updatedAt }
             : {}),

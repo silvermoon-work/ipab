@@ -961,7 +961,12 @@ function normalizeErrorCode(cause: unknown): {
   }
   if (cause instanceof HostError) {
     let code = cause.code;
-    if (code === "CAS_CONFLICT" || code === "CONFLICT") {
+    if (
+      code === "CAS_CONFLICT" ||
+      code === "CONFLICT" ||
+      code === "EDIT_CONFLICT"
+    ) {
+      // Path-binding optimistic-lock failures share one stable MCP code.
       code = "PATH_CONFLICT";
     } else if (code === "SYNTAX") {
       code = "VALIDATION_ERROR";

@@ -1,6 +1,6 @@
 {
   "name": "@ipab/open-sdk",
-  "version": "0.1.0-rc.0",
+  "version": "0.1.0-rc.1",
   "private": false,
   "type": "module",
   "description": "Optional local Web UI and official MCP interfaces for IPAB Open apps.",

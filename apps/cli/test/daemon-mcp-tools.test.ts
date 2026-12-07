@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { canonicalJson } from "@ipab/bundle";
 import { skillType } from "../src/skill-definition.js";
 import { templateSchema } from "../src/template-definition.js";
+import { accountIdentity } from "../src/identity.js";
 import { appSchema } from "../src/space.js";
 import {
   installFakeSessionBackend,
@@ -529,7 +530,10 @@ describe("TC-08: fs_search, fs_pin and fs_history", { tags: ["unit"] }, () => {
 
 describe("TC-09: profile_get and profile_update", { tags: ["unit"] }, () => {
   it("reads identity and persists display name and bio updates", async () => {
-    harness = await startHarness();
+    home = await mkdtemp(join(resolve(tmpdir()), "ipab-profile-home-"));
+    const env = { HOME: home, USERPROFILE: home };
+    await accountIdentity(env, true);
+    harness = await startHarness({ env });
     const client = await harness.connectClient({ name: "tc09" });
 
     const before = await client.callTool({
@@ -732,19 +736,6 @@ describe(
         },
       });
       expect(removed.isError, textOf(removed)).toBeFalsy();
-
-      // Installing into a real Agent home is a deployment concern (TC-49..TC-56).
-      // Here we only require that an unavailable/unwritable agent home is
-      // reported explicitly instead of being silently treated as success.
-      const sync = await client.callTool({
-        name: "skill_sync",
-        arguments: { swarm: LOCAL },
-      });
-      if (sync.isError) {
-        expect(textOf(sync)).toContain("Skills synchronization failed");
-      } else {
-        expect(sync.structuredContent).toHaveProperty("sync");
-      }
     });
   },
 );
@@ -753,7 +744,7 @@ describe(
   "TC-13: skill_list, skill_get, skill_set and skill_sync",
   { tags: ["unit"] },
   () => {
-    it("filters skills by type, reads bodies, maintains bindings and syncs to the agent home", async () => {
+    it("filters skills by type, reads bodies and maintains bindings", async () => {
       home = await mkdtemp(join(resolve(tmpdir()), "ipab-skill-home-"));
       harness = await startHarness({
         env: { HOME: home, USERPROFILE: home },
@@ -808,6 +799,27 @@ describe(
         },
       });
       expect(removed.isError, textOf(removed)).toBeFalsy();
+    });
+
+    it("syncs skills to the isolated agent home or reports failure explicitly", async () => {
+      home = await mkdtemp(join(resolve(tmpdir()), "ipab-skill-home-"));
+      harness = await startHarness({
+        env: { HOME: home, USERPROFILE: home },
+      });
+      const client = await harness.connectClient({ name: "tc13-sync" });
+
+      // Installing into a real Agent home is a deployment concern (TC-49..TC-56).
+      // Here we only require that an unavailable/unwritable agent home is
+      // reported explicitly instead of being silently treated as success.
+      const sync = await client.callTool({
+        name: "skill_sync",
+        arguments: { swarm: LOCAL },
+      });
+      if (sync.isError) {
+        expect(textOf(sync)).toContain("Skills synchronization failed");
+      } else {
+        expect(sync.structuredContent).toHaveProperty("sync");
+      }
     });
   },
 );

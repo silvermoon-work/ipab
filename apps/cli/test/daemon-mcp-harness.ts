@@ -469,9 +469,15 @@ export async function startHarness(
   const workDir = resolve(".test-work", `daemon-mcp-${randomUUID()}`);
   const stateDir = join(workDir, "state");
   const storeDir = join(workDir, "blocks");
+  const defaultHome = join(workDir, "home");
   await mkdir(storeDir, { recursive: true });
+  await mkdir(defaultHome, { recursive: true });
 
-  const env: NodeJS.ProcessEnv = { ...(options.env ?? {}) };
+  const env: NodeJS.ProcessEnv = {
+    HOME: defaultHome,
+    USERPROFILE: defaultHome,
+    ...(options.env ?? {}),
+  };
   const telemetry = new DaemonTelemetry({
     env,
     logPath: join(stateDir, "swarm-daemon", "telemetry.log"),

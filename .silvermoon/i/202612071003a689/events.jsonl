@@ -1,2 +1,4 @@
 {"at":"2026-12-07T10:03:36.000Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612071003a689","language":"zh-CN","type":"created"}
 {"alias":"daemon-mcp-server","at":"2026-12-07T10:04:00.000Z","type":"setAlias"}
+{"at":"2026-12-07T10:22:30.000Z","object":"requirements","revision":"6862816f92bd20a62d6a424e38820a09fe8b6233","type":"submit","upstream":null}
+{"at":"2026-12-07T10:22:31.000Z","authority":"user","object":"requirements","revision":"6862816f92bd20a62d6a424e38820a09fe8b6233","type":"accept","upstream":null}

@@ -694,10 +694,10 @@ describe(
   "TC-12: template_list, template_inspect and template_set",
   { tags: ["unit"] },
   () => {
-    it("enumerates templates, inspects their directory tree and maintains registrations", async () => {
+    it("enumerates templates and inspects their directory tree", async () => {
       harness = await startHarness();
-      const cid = await seedTemplate(harness, "fixture-template");
-      const client = await harness.connectClient({ name: "tc12" });
+      await seedTemplate(harness, "fixture-template");
+      const client = await harness.connectClient({ name: "tc12-read" });
 
       const list = await client.callTool({
         name: "template_list",
@@ -715,6 +715,12 @@ describe(
         arguments: { template: "fixture-template", swarm: LOCAL },
       });
       expect(inspect.isError, textOf(inspect)).toBeFalsy();
+    });
+
+    it("maintains template registrations via template_set", async () => {
+      harness = await startHarness();
+      const cid = await seedTemplate(harness, "fixture-template");
+      const client = await harness.connectClient({ name: "tc12-write" });
 
       const set = await client.callTool({
         name: "template_set",

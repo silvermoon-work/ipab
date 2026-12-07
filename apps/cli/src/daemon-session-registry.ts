@@ -126,6 +126,7 @@ export interface SessionViewResult {
 
 export interface SessionFetchViewResult {
   readonly sessionId: string;
+  readonly webUrl: string | null;
   readonly viewUri: string;
   readonly mimeType: string;
   readonly html: string;
@@ -2078,6 +2079,7 @@ export class SessionRegistry {
     return {
       sessionId,
       viewUri: resolvedUri,
+      webUrl: session.webUrl,
       mimeType: htmlEntry.mimeType ?? MCP_APPS_MIME_TYPE,
       html: htmlEntry.text,
     };

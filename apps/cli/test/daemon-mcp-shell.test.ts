@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { runInNewContext } from "node:vm";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
@@ -8,6 +9,7 @@ import {
   renderSessionHostShellHtml,
   type PostMessageTargetLike,
   type SessionHostController,
+  type SessionHostFallbackState,
   type SessionHostInnerFrameLike,
   type SessionHostState,
 } from "../src/daemon-mcp-shell.js";
@@ -26,6 +28,7 @@ afterEach(async () => {
   controller = undefined;
   await harness?.close();
   harness = undefined;
+  vi.useRealTimers();
 });
 
 interface Recorded {
@@ -213,7 +216,7 @@ describe(
   "TC-35: postMessage bridging and tool-call translation",
   { tags: ["unit"] },
   () => {
-    it("replies to inner ui/initialize, translates tools/call to session_call and forwards UI notifications", async () => {
+    it("replies to inner ui/initialize, translates tools/call to session_ui_call and forwards UI notifications", async () => {
       const calls: Array<{ id: string | number; method: string }> = [];
       const host = create((request) => {
         calls.push({ id: request.id, method: request.method });
@@ -333,6 +336,37 @@ describe(
   "TC-36: MCP Apps protocol-level compatibility",
   { tags: ["unit"] },
   () => {
+    it("allows app-only session_state through session_ui_call but not session_call", async () => {
+      harness = await startHarness({ startupTimeoutMs: 2_000 });
+      const app = defaultFakeApp();
+      installFakeSessionBackend(harness.registry, { app });
+      const client = await harness.connectClient({ name: "tc36-app-only" });
+      const opened = await client.callTool({
+        name: "session_open",
+        arguments: {
+          target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        },
+      });
+      const sessionId = (opened.structuredContent as Record<string, unknown>)
+        .sessionId;
+      expect(sessionId).toBeTypeOf("string");
+      const args = { sessionId, tool: "session_state" };
+      const rejected = await client.callTool({
+        name: "session_call",
+        arguments: args,
+      });
+      expect(rejected.isError).toBe(true);
+      expect(JSON.stringify(rejected)).toContain("TOOL_NOT_FOUND");
+      const allowed = await client.callTool({
+        name: "session_ui_call",
+        arguments: args,
+      });
+      expect(allowed.isError).toBeFalsy();
+      expect(
+        app.calls.filter((call) => call.name === "session_state"),
+      ).toHaveLength(1);
+    });
+
     it("preserves content, structuredContent and isError across the inner frame boundary", async () => {
       const host = create((request) => {
         if (request.method === "ui/initialize") {
@@ -487,7 +521,7 @@ describe(
   "TC-39: fallback when the inner frame cannot mount",
   { tags: ["unit"] },
   () => {
-    it("degrades losslessly when srcdoc is blocked, while MCP session_call and webUrl still work", async () => {
+    it("keeps the plain MCP path usable and includes webUrl in the UI fetch result", async () => {
       harness = await startHarness({ startupTimeoutMs: 2_000 });
       installFakeSessionBackend(harness.registry, { app: defaultFakeApp() });
       const client = await harness.connectClient({ name: "tc39" });
@@ -506,6 +540,13 @@ describe(
       };
       expect(structured.webUrl).toBeTruthy();
       expect(structured.viewUri).toBeTypeOf("string");
+      const fetched = await client.callTool({
+        name: "session_ui_fetch",
+        arguments: { sessionId: structured.sessionId },
+      });
+      expect(
+        (fetched.structuredContent as Record<string, unknown>).webUrl,
+      ).toBe(structured.webUrl);
 
       // Without a mountable inner window the shell must not throw and the
       // session remains callable through plain MCP tools.
@@ -540,5 +581,360 @@ describe(
       });
       expect(closed.isError).toBeFalsy();
     });
+
+    it("aligns controller fallback state, resets mounted on setSrcdoc throw or timeout, and clears fallback on initialized", async () => {
+      vi.useFakeTimers();
+      const errors: string[] = [];
+      const fallbacks: SessionHostFallbackState[] = [];
+      let shouldThrow = true;
+
+      const host = new FakeHost((request) => {
+        if (request.method === "ui/initialize") {
+          return {
+            protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+            hostContext: {},
+          };
+        }
+        if (request.method === "tools/call") {
+          return {
+            content: [{ type: "text", text: "<html>app</html>" }],
+            structuredContent: {
+              html: "<html>app</html>",
+              sessionId: "sess-1",
+              viewUri: "ui://fake/view",
+              webUrl: "http://127.0.0.1:12345/",
+            },
+          };
+        }
+        return {};
+      });
+
+      const innerFrame: SessionHostInnerFrameLike = {
+        get contentWindow() {
+          return host.innerFrame.contentWindow;
+        },
+        setSrcdoc(html: string) {
+          if (shouldThrow) throw new Error("raw srcdoc failure");
+          host.innerFrame.setSrcdoc(html);
+        },
+      };
+
+      controller = createSessionHostController({
+        outerParent: host.outer,
+        innerFrame,
+        requestTimeoutMs: 1_000,
+        teardownTimeoutMs: 50,
+        mountTimeoutMs: 1_000,
+        onError: (message) => errors.push(message),
+        onFallback: (fallback) => fallbacks.push(fallback),
+      });
+
+      const startPromise = controller.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await startPromise;
+
+      const announce = () => {
+        controller!.handleMessage(
+          {
+            jsonrpc: "2.0",
+            method: "ui/notifications/tool-result",
+            params: {
+              structuredContent: {
+                sessionId: "sess-1",
+                viewUri: "ui://fake/view",
+                webUrl: "http://127.0.0.1:12345/",
+              },
+            },
+          },
+          host.outer,
+        );
+      };
+
+      // 1. setSrcdoc throws -> unified error, mounted reset, degraded fallback.
+      announce();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state().mounted).toBe(false);
+      expect(host.srcdocs).toHaveLength(0);
+      expect(errors).toEqual([
+        "Embedded App UI is unavailable. Open the Web UI or use session_call to continue.",
+      ]);
+      expect(fallbacks.at(-1)).toEqual({
+        visible: true,
+        webUrl: "http://127.0.0.1:12345/",
+        degraded: true,
+      });
+
+      // 2. Retry same session/view -> mounts, then mount timeout resets mounted.
+      shouldThrow = false;
+      announce();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(host.srcdocs).toHaveLength(1);
+      expect(state().mounted).toBe(true);
+      expect(fallbacks.at(-1)).toEqual({
+        visible: true,
+        webUrl: "http://127.0.0.1:12345/",
+        degraded: false,
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(state().mounted).toBe(false);
+      expect(errors).toHaveLength(2);
+      expect(fallbacks.at(-1)).toEqual({
+        visible: true,
+        webUrl: "http://127.0.0.1:12345/",
+        degraded: true,
+      });
+
+      // 3. Retry again after timeout -> reloads frame and clears fallback on initialized.
+      announce();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(host.srcdocs).toHaveLength(2);
+      expect(state().mounted).toBe(true);
+
+      controller.handleMessage(
+        { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+        host.innerFrame.contentWindow,
+      );
+      expect(fallbacks.at(-1)).toEqual({
+        visible: false,
+        webUrl: "http://127.0.0.1:12345/",
+        degraded: false,
+      });
+    });
   },
 );
+
+describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
+  function render(
+    options: {
+      readonly webUrl?: string;
+      readonly throws?: boolean;
+    } = {},
+  ) {
+    vi.useFakeTimers();
+    let shouldThrow = options.throws ?? false;
+    let srcdocCount = 0;
+    const listeners = new Map<
+      string,
+      (event: { data?: unknown; source?: unknown }) => void
+    >();
+    const frameError = new Map<string, () => void>();
+    const inner = { postMessage: vi.fn() };
+    const frame = {
+      contentWindow: inner,
+      addEventListener: (name: string, handler: () => void) =>
+        frameError.set(name, handler),
+      set srcdoc(_html: string) {
+        if (shouldThrow) throw new Error("srcdoc blocked");
+        srcdocCount += 1;
+      },
+    };
+    const status = { className: "", textContent: "" };
+    const fallback = { hidden: true };
+    const fallbackHint = { hidden: true };
+    const link = {
+      hidden: true,
+      href: "",
+      removeAttribute: () => {
+        link.href = "";
+      },
+    };
+    const webUrlEl = { hidden: true, textContent: "" };
+    const elements: Record<string, unknown> = {
+      "ipab-app-frame": frame,
+      "ipab-shell-status": status,
+      "ipab-shell-fallback": fallback,
+      "ipab-shell-fallback-hint": fallbackHint,
+      "ipab-shell-web": link,
+      "ipab-shell-web-url": webUrlEl,
+    };
+    const send = (data: unknown, source: unknown) =>
+      listeners.get("message")?.({ data, source });
+    const parent = {
+      postMessage: (request: {
+        id?: number;
+        method: string;
+        params?: { arguments?: { sessionId?: string } };
+      }) => {
+        if (request.id === undefined) return;
+        const result =
+          request.method === "ui/initialize"
+            ? { hostContext: {} }
+            : {
+                structuredContent: {
+                  html: "<html>app</html>",
+                  webUrl:
+                    request.params?.arguments?.sessionId === "sess-2"
+                      ? undefined
+                      : options.webUrl,
+                },
+              };
+        void Promise.resolve().then(() =>
+          send({ jsonrpc: "2.0", id: request.id, result }, parent),
+        );
+      },
+    };
+    const html = renderSessionHostShellHtml();
+    const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
+    if (!script) throw new Error("Shell script is missing");
+    runInNewContext(script, {
+      window: {
+        parent,
+        addEventListener: (
+          name: string,
+          handler: Parameters<typeof listeners.set>[1],
+        ) => listeners.set(name, handler),
+      },
+      document: { getElementById: (id: string) => elements[id] },
+      URL,
+      setTimeout,
+      clearTimeout,
+    });
+    const announce = (sessionId: string, webUrl = options.webUrl) =>
+      send(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: { structuredContent: { sessionId, webUrl } },
+        },
+        parent,
+      );
+    const ready = () =>
+      send(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/initialized",
+        },
+        inner,
+      );
+    const dispose = () =>
+      send(
+        {
+          jsonrpc: "2.0",
+          id: 99,
+          method: "ui/resource-teardown",
+        },
+        parent,
+      );
+    return {
+      html,
+      status,
+      fallback,
+      fallbackHint,
+      link,
+      webUrlEl,
+      announce,
+      ready,
+      dispose,
+      frameError,
+      setThrows: (value: boolean) => {
+        shouldThrow = value;
+      },
+      getSrcdocCount: () => srcdocCount,
+    };
+  }
+
+  it.each(["throw", "timeout", "error"] as const)(
+    "shows a usable Web UI link, copyable URL, and degraded hint when srcdoc fails via %s, and allows retry",
+    async (failure) => {
+      const shell = render({
+        webUrl: "http://127.0.0.1:12345/",
+        throws: failure === "throw",
+      });
+      expect(shell.html).toContain("background:Canvas");
+      expect(shell.html).toContain('id="ipab-shell-web-url"');
+      await vi.advanceTimersByTimeAsync(0);
+      shell.announce("sess-1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(shell.fallback.hidden).toBe(false);
+      expect(shell.link.href).toBe("http://127.0.0.1:12345/");
+      expect(shell.webUrlEl.hidden).toBe(false);
+      expect(shell.webUrlEl.textContent).toBe("http://127.0.0.1:12345/");
+      if (failure !== "throw") {
+        // Loading state shows Web UI link + URL without the degraded hint.
+        expect(shell.fallbackHint.hidden).toBe(true);
+      }
+      if (failure === "error") shell.frameError.get("error")?.();
+      if (failure === "timeout") await vi.advanceTimersByTimeAsync(10_000);
+      expect(shell.status.textContent).toContain(
+        "Embedded App UI is unavailable",
+      );
+      expect(shell.status.textContent).toContain("session_call");
+      expect(shell.fallbackHint.hidden).toBe(false);
+      expect(shell.link.hidden).toBe(false);
+      expect(shell.webUrlEl.hidden).toBe(false);
+      expect(shell.webUrlEl.textContent).toBe("http://127.0.0.1:12345/");
+
+      // Retry same session after failure: mounted was reset so srcdoc reloads.
+      const beforeRetry = shell.getSrcdocCount();
+      shell.setThrows(false);
+      shell.announce("sess-1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(shell.getSrcdocCount()).toBe(beforeRetry + 1);
+      expect(shell.fallbackHint.hidden).toBe(true);
+      shell.ready();
+      expect(shell.status.textContent).toBe("");
+      expect(shell.fallback.hidden).toBe(true);
+      expect(shell.fallbackHint.hidden).toBe(true);
+
+      shell.dispose();
+      await vi.advanceTimersByTimeAsync(1_500);
+    },
+  );
+
+  it("waits for the App handshake, preserves repeated views, and clears stale fallback links", async () => {
+    const shell = render({ webUrl: "http://127.0.0.1:12345/" });
+    await vi.advanceTimersByTimeAsync(0);
+    shell.announce("sess-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.fallback.hidden).toBe(false);
+    expect(shell.fallbackHint.hidden).toBe(true);
+    expect(shell.webUrlEl.textContent).toBe("http://127.0.0.1:12345/");
+    shell.ready();
+    expect(shell.fallback.hidden).toBe(true);
+    shell.announce("sess-1");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(shell.status.textContent).toBe("");
+    expect(shell.getSrcdocCount()).toBe(1);
+    shell.announce("sess-2", "javascript:alert(1)");
+    await vi.advanceTimersByTimeAsync(0);
+    // Loading with invalid/missing webUrl keeps the fallback bar hidden.
+    expect(shell.fallback.hidden).toBe(true);
+    expect(shell.fallbackHint.hidden).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(shell.fallback.hidden).toBe(false);
+    expect(shell.fallbackHint.hidden).toBe(false);
+    expect(shell.link.hidden).toBe(true);
+    expect(shell.link.href).toBe("");
+    expect(shell.webUrlEl.hidden).toBe(true);
+    expect(shell.webUrlEl.textContent).toBe("");
+    shell.dispose();
+    await vi.advanceTimersByTimeAsync(1_500);
+  });
+
+  it.each([
+    undefined,
+    "javascript:alert(1)",
+    "http://user:pass@127.0.0.1:12345/",
+  ])(
+    "offers session_call without an unsafe or missing Web URL (%s)",
+    async (webUrl) => {
+      const shell = render(webUrl === undefined ? {} : { webUrl });
+      await vi.advanceTimersByTimeAsync(0);
+      shell.announce("sess-1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(shell.fallback.hidden).toBe(true);
+      expect(shell.fallbackHint.hidden).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(shell.fallback.hidden).toBe(false);
+      expect(shell.fallbackHint.hidden).toBe(false);
+      expect(shell.link.hidden).toBe(true);
+      expect(shell.link.href).toBe("");
+      expect(shell.webUrlEl.hidden).toBe(true);
+      expect(shell.webUrlEl.textContent).toBe("");
+      expect(shell.status.textContent).toContain("session_call");
+      shell.dispose();
+      await vi.advanceTimersByTimeAsync(1_500);
+    },
+  );
+});

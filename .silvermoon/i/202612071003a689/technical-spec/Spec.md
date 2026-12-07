@@ -61,9 +61,10 @@
 | `session_view`    | 在当前 MCP 宿主中（重新）唤起指定 Session 的 MCP Native UI                                                    | `{ sessionId, viewUri? }`                          | `{ sessionId, mode, status, webUrl, viewUri, summary }`                                            |
 | `session_close`   | 显式关闭 Session，并在适用时选择是否保存结果                                                                  | `{ sessionId, save?, publishTarget? }`             | `{ sessionId, status: "finished", saved, outputCid?, published? }`                                 |
 
-> 注：同时保留一个仅对 MCP App iframe 可见、对 LLM 隐藏的内部静态工具
-> `session_ui_fetch`（`_meta.ui.visibility = ["app"]`），专供 MCP UI
-> 外壳拉取指定 Session 的视图 HTML，详见问题 3。
+> 注：另保留两个仅对 MCP App iframe 可见、对 LLM 隐藏的内部静态工具
+> （`_meta.ui.visibility = ["app"]`）：`session_ui_fetch` 返回视图 HTML
+> 与该 Session 的 `webUrl`；`session_ui_call` 以 App 调用者语义转发领域工具，
+> 详见问题 3。
 
 #### 4) Profile（身份与本机宿主）
 
@@ -116,21 +117,24 @@
 
 ### 2.2 路由与参数校验协议
 
-`session_call({ sessionId, tool, arguments })` 在 Daemon 侧执行四步确定性路由：
+`session_call({ sessionId, tool, arguments })`（模型）与
+`session_ui_call({ sessionId, tool, arguments })`（App）在 Daemon 侧共享四步确定性路由：
 
 1. **Session 状态校验**：检查 `sessionId` 是否存在且处于可调用态（`active` 或
    `detached`）；若处于 `detached`，本次调用自动将其切回 `active`
    并刷新活跃时间戳。
 2. **工具存在性与可见性校验**：在 Daemon 缓存的该 Session 工具表中查找
-   `tool`。若不存在，返回 `TOOL_NOT_FOUND` 并附带该 Session 可用工具名列表，方便
-   LLM 一次自纠。
+   `tool`，并按入口分别校验 `model` / `app` 可见性。若不存在或对调用者不可见，
+   返回 `TOOL_NOT_FOUND` 并仅附带该调用者可见的工具名列表。
 3. **前置 Schema 校验与自纠提示**：Daemon 使用缓存的 `inputSchema` 对
    `arguments` 做 JSON Schema 校验；校验失败时不向下游发送脏请求，直接返回
    `INVALID_ARGUMENTS` 并把该工具的精确 `inputSchema` 附在错误信息中。
 4. **转发与结果归一化**：将请求转发至下游 App 的内部 MCP
-   Server（`tools/call`），原样透传其 `content` / `structuredContent` /
-   `isError`，并同步更新 Daemon 记录的 Session 观测状态（如最新 revision /
-   checkpoint）。
+   Server（`tools/call`）。UI 入口原样透传其 `content` / `structuredContent` /
+   `isError`；模型入口按工具表返回文本摘要及
+   `{ sessionId, tool, result, isError? }`
+   结构，保留错误标志。两者同步更新 Daemon 记录的 Session 观测状态（如最新
+   revision / checkpoint）。
 
 ---
 
@@ -167,7 +171,7 @@ Agent Host (VS Code / Claude / ...)
 │  5. 作为透明 postMessage 桥接器：                              │
 │     - 内层 ui/initialize → 立即回复外层 hostContext           │
 │     - 内层 tools/call(tool, args)                            │
-│       → 翻译为外层 tools/call("session_call", {sessionId,...})│
+│       → 外层 tools/call("session_ui_call", {sessionId,...})  │
 │     - 透传 update-model-context / ui/message / teardown       │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -177,6 +181,10 @@ Agent Host (VS Code / Claude / ...)
 1. **App 侧完全零改动**：下游 App 依然通过 `@ipab/open-sdk/mcp-apps` 声明
    `ui://` 视图与工具，前端依然调用
    `connectMcpAppView()`，无需感知自己被托管在常驻 Daemon 中。
+   Shell 使用 `session_ui_call`，Daemon 按 `caller: "app"` 校验工具可见性，
+   原样返回下游 `content` / `structuredContent` / `isError`，包括默认 app-only
+   `session_state` 的调用结果。模型仍经 `session_call` 按 `caller: "model"`
+   调用，不放宽 app-only 工具的模型可见性。
 2. **零额外网络权限（严格 CSP 兼容）**：Shell 通过 MCP 原生
    `tools/call`（`session_ui_fetch`）经 `postMessage` 获取 App
    HTML，不需要沙箱 iframe 访问 `127.0.0.1` 或任何外部域名，`connectDomains`
@@ -205,6 +213,13 @@ Agent Host (VS Code / Claude / ...)
      仍返回完整的结构化文本摘要、可用工具列表与本地回环
      `webUrl`，Agent 可无损回退为纯文本 `session_call` 协作，人类可点击 `webUrl`
      使用同一 Session 的 Web UI。
+   - **Shell 内受限回退**：加载期间保留 Web UI 入口；`session_ui_fetch`
+     同时返回该 Session 的 `webUrl`。赋值 `srcdoc` 抛错、iframe 触发
+     `error` 或 10 秒内未收到内层 `ui/notifications/initialized` 时，显示明确
+     降级提示与入口，不把赋值成功当成 App 已就绪。仅接受无凭据的
+     `http://127.0.0.1:<port>` 链接；无有效链接时提示使用 `session_call`，
+     不伪造 Web UI。teardown 与 Session 切换清理旧计时器和链接，
+     同 Session／视图的重复通知不触发重载。
 
 ---
 

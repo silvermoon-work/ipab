@@ -91,6 +91,23 @@ Console 展示。
 Host 上
 按 TC-55/TC-56 再观察一次。
 
+第三轮（TC-35 / TC-39 修订）：
+
+- TC-35 与技术规格明确区分 `session_ui_call`（App）与 `session_call`
+  （模型），保留既有 SDK app-only 工具兼容性与原始 MCP 结果。
+- `session_ui_fetch` 增加 `webUrl`，Shell 在加载期间提供回退入口；
+  iframe 错误或 10 秒未完成 App 握手时明确提示降级，缺失／非法 URL 时提示
+  `session_call`。重复视图不重载，切换 Session 不沿用旧链接。
+- 补充实际 Shell 脚本执行回归和 app-only 路由测试。此轮不代表真实
+  VS Code / Claude Desktop 验收通过，也不追加用户 `accept`。
+- 本轮定向回归 **62/62**，根 `pnpm check` **48/48 tasks 成功**，
+  CLI unit/mock **778 passed / 383 skipped / 0 failed**。
+- 浏览器模拟宿主验证实际 Shell 与未修改 SDK 的初始化和 `session_state`
+  UI 路由；内层 CSP 禁止脚本后出现超时降级提示，回环链接目标可访问。
+  真实宿主的新窗口打开策略尚未验证。临时模拟服务已停止。
+- 验证使用 Node **26.13.1** / pnpm **11.28.12**；指定的 Node **26.14.0**
+  本机未安装，未在该准确版本复验。
+
 ## 用户验收指引
 
 前置：使用 `%LOCALAPPDATA%\pnpm\bin\ipab.cmd`（或在 PATH 中前置该目录）。
@@ -114,6 +131,9 @@ Host 上
    的宿主中确认内嵌 UI
    可交互，重复 `session_view` 保留焦点与未提交内容；在纯文本客户端中用
    `session_call` 完成协作，并用返回的 `webUrl` 在独立浏览器打开同一 Session。
+   额外在阻止内层 `srcdoc` 执行的宿主中确认：加载期间有 Web UI 入口，
+   10 秒内未完成 App 握手则显示明确降级提示，入口指向同一 Session；
+   无 Web UI 的 App 则提示通过 `session_call` 继续，不显示无效链接。
 6. **TC-55/56 脱管与异常清理**：直接关闭 Host 窗口后确认 Session 变 `detached`
    且未
    保存内容不丢失，重开后可接管；强杀 App 进程或重启机器后，确认 `session_list`

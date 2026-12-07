@@ -1483,6 +1483,7 @@ export class DaemonMcpServer {
           structuredContent: {
             sessionId: fetched.sessionId,
             viewUri: fetched.viewUri,
+            webUrl: fetched.webUrl,
             mimeType: fetched.mimeType,
             html: fetched.html,
           },

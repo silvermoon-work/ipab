@@ -130,18 +130,18 @@ App（`FakeDownstreamApp`）、`FakeSessionRunHost` 与
   `endpoint.json`、完成 `initialize` 握手并返回 36 个工具（34 个模型可见 + 2 个
   `visibility: ["app"]`）
 
-### 已知规格偏差（未在本轮改动，需在后续阶段决策）
+### 规格偏差与处理状态（第 1、2 项已修订，其余保留后续决策）
 
-1. **TC-35 与 TC-36 的规格冲突**：`TC-35` 要求内层 `tools/call` 翻译为外层
-   `session_call`，实现使用 `session_ui_call`（`caller: "app"`）。若改为
-   `session_call`（`caller: "model"`），M2 App 默认调用的 `session_state`
-   （`visibility: ["app"]`）会被判 `TOOL_NOT_FOUND`，直接破坏 `TC-36`
-   的零改动兼容。
-   测试按实现的实际协议断言 `session_ui_call`，建议后续修订 `TC-35` 规格文字。
-2. **TC-39 降级路径缺失**：`renderSessionHostShellHtml()` 与控制器在嵌套
-   `srcdoc` 被阻止时没有 `webUrl` 回退入口（`session_ui_fetch` 也不返回
-   `webUrl`），当前只能验证“不抛未捕获异常 + 结构化文本/`session_call`/`webUrl`
-   仍可用”。真实浏览器降级属部署测试范围。
+1. **TC-35 与 TC-36 的规格冲突（已修订）**：TC-35 与技术规格统一为
+   `session_ui_call`（`caller: "app"`），原样透传下游 MCP 结果；模型入口
+   `session_call` 仍按 `caller: "model"` 校验。新增真实 Daemon 路由回归，
+   验证 app-only `session_state` 经 UI 入口可调用、经模型入口被拒绝。
+2. **TC-39 降级路径缺失（已补齐实现）**：`session_ui_fetch` 返回 Session 的
+   `webUrl`；Shell 加载期间提供浏览器入口，赋值抛错、iframe `error`
+   或 10 秒未完成内层初始化时显示明确降级提示。无有效回环 URL 时提示
+   `session_call`，不伪造链接。控制器和实际渲染脚本均等待 App 初始化，
+   切换／teardown 清理计时器。新增直接执行渲染脚本的回归覆盖；
+   真实宿主 iframe 策略与链接打开体验仍须部署验收，不将其记为已接受。
 3. **终态 run 记录**：`SessionRegistry.closeSession` 不直接调用
    `runHost.finishRun/cancelRun`，该边界位于 `startInProcessManagedApp.finalize`
    内；替换托管 App 启动器（测试常见做法）时 run 不会终结。属测试可观测性限制，
@@ -177,6 +177,23 @@ App（`FakeDownstreamApp`）、`FakeSessionRunHost` 与
     故未改动该路径；保留此记录以便后续在真实宿主上复核。
 
 ### 回归结果
+
+2026-12-07 TC-35 / TC-39 修订验证：
+
+- 六个 Daemon MCP 定向测试文件：**62 passed / 0 failed**。
+- 仓库根 `pnpm check`：**48/48 tasks 成功，exit 0**；包含格式、
+  构建、交付包检查、typecheck、lint 与 unit/mock 回归。CLI 为
+  **778 passed / 383 skipped / 0 failed**。
+- 浏览器模拟宿主 smoke：加载实际构建的 Shell 与未修改的
+  `connectMcpAppView`，初始化后能经 `session_ui_call` 调用
+  `session_state` 并收到原始结构化结果；内层 CSP 禁止脚本后，10 秒展示降级提示
+  与有效回环链接，链接目标可在浏览器访问。
+- 浏览器 smoke 使用隔离的模拟宿主／下游响应，不等于真实 Agent Host 与真实
+  App 部署验收；本轮未验证宿主对新窗口打开策略的支持。
+- 环境为 Node **26.13.1** / pnpm **11.28.12**；本机未安装仓库指定的
+  Node **26.14.0**，未擅自切换／升级全局环境，尚未在该准确 Node 版本复验。
+
+此前实现阶段验证：
 
 - `pnpm --filter @ipab/cli test-ci`：**770 passed / 383 skipped / 0 failed**
   （58 个测试文件通过，15 个 release-e2e 文件按标签跳过），耗时约 73s

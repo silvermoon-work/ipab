@@ -180,14 +180,19 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
 
 - Reserves `stdout` strictly for MCP JSON-RPC 2.0; all diagnostics and managed
   App output go to `stderr` (`--json` and positional arguments are rejected).
-- Exposes `ipab_open`, `ipab_list_sessions`, and `ipab_close_session` meta-tools
-  to open registered Apps on demand (up to 8 concurrent managed sessions),
-  capturing each App's initial `OpenDescriptor` without leaking it to `stdout`.
-- Dynamically routes per-session prefixed tool names and bidirectional `ui://`
-  resource URIs, injects `<script id="ipab-mcp-app-config">` with the session's
-  `toolMap` into returned view HTML, emits `tools/list_changed` and
-  `resources/list_changed` notifications, and tears down managed App processes
-  cleanly on host disconnect.
+- Proxies to the authenticated loopback Daemon `/mcp` endpoint, discovering its
+  port and token locally without embedding credentials in host configuration.
+- Uses static `session_open`, `session_exec`, `session_list`, `session_inspect`,
+  `session_call`, `session_view` and `session_close` tools rather than
+  dynamically prefixed App tools. Disconnecting a host detaches its Sessions
+  without saving or stopping their Apps; completion remains explicit.
+- Presents App views through `ui://ipab/session-host`. The Shell forwards UI
+  calls through app-only `session_ui_call`, preserving downstream results and
+  app-only tools such as `session_state`; model calls use `session_call`.
+- Offers a local Web UI link while loading. An iframe error, blocked `srcdoc`,
+  or missing App initialization within 10 seconds displays a fallback prompt.
+  Without a valid loopback `webUrl`, the prompt directs users to `session_call`.
+  This fallback does not require network access from the embedded frame.
 
 ## Example and verification
 

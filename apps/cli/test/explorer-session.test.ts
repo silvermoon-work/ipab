@@ -8,6 +8,7 @@ import { fixture, importFiles } from "./helpers.js";
 import { object } from "../src/errors.js";
 import { builtinContent } from "../src/builtins.js";
 import { ExplorerHost } from "../src/explorer-host.js";
+import { accountIdentity } from "../src/identity.js";
 import { State } from "../src/state.js";
 
 vi.mock("../src/kubo-install.js", () => ({
@@ -312,6 +313,104 @@ describe(
             signal,
           )) as { custom: boolean };
           expect(v6Assoc.custom).toBe(false);
+
+          // Inspect operation on plain bundle
+          const inspected = (await host.handle(
+            { operation: "inspect", cid: plainCid },
+            signal,
+          )) as { cid: string; title: string };
+          expect(inspected.cid).toBe(plainCid);
+          expect(inspected.title).toBe("Plain Note");
+
+          // Unobserved valid Hub source rejected before check
+          const validOwner = (await accountIdentity(process.env)).publicKey;
+          await expect(
+            host.handle(
+              {
+                operation: "block",
+                cid: plainCid,
+                allowNetwork: true,
+                source: {
+                  url: "https://hub.example.invalid",
+                  owner: validOwner,
+                  swarmId: "0123456789abcdef",
+                },
+              },
+              signal,
+            ),
+          ).rejects.toThrow("Verify the selected Hub source before fetching");
+
+          // Concurrent check rejection while first check is in flight
+          let releaseFetch!: () => void;
+          const slowHost = new ExplorerHost(
+            state,
+            f.store,
+            builtins,
+            process.env,
+            () =>
+              new Promise<Response>((_resolve, reject) => {
+                releaseFetch = () => {
+                  reject(new Error("aborted"));
+                };
+              }),
+          );
+          const firstCheck = slowHost.handle(
+            {
+              operation: "check",
+              allowNetwork: true,
+              source: { url: "https://hub.example.invalid", owner: validOwner },
+            },
+            signal,
+          );
+          await new Promise((r) => setTimeout(r, 15));
+          await expect(
+            slowHost.handle(
+              {
+                operation: "check",
+                allowNetwork: true,
+                source: {
+                  url: "https://hub.example.invalid",
+                  owner: validOwner,
+                },
+              },
+              signal,
+            ),
+          ).rejects.toThrow("already in progress");
+          releaseFetch();
+          await expect(firstCheck).rejects.toThrow();
+
+          // v6 state with custom registry entry
+          const v6CustomState = await importFiles(f.store, {
+            ".bundle.yaml": JSON.stringify({
+              title: "V6 Custom Swarm",
+              entry: "entry.json",
+              type: ".bundle-type.yaml",
+            }),
+            ".bundle-type.yaml": JSON.stringify(swarmStateType),
+            "entry.json": JSON.stringify({
+              v: 6,
+              configUrl:
+                "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
+              templatePath: "ipab/template",
+              registryPath: "ipab/registry",
+              skillPath: "ipab/skills",
+              names: {
+                [`ipab/registry/${((await host.handle({ operation: "association", cid: v6State }, signal)) as { inputSchema: string }).inputSchema}`]:
+                  plainCid,
+              },
+            }),
+          });
+          const v6CustomAssoc = (await host.handle(
+            { operation: "association", cid: v6CustomState },
+            signal,
+          )) as { custom: boolean; appCid: string };
+          expect(v6CustomAssoc.custom).toBe(true);
+          expect(v6CustomAssoc.appCid).toBe(plainCid);
+
+          // sources operation returns empty list cleanly
+          expect(await host.handle({ operation: "sources" }, signal)).toEqual(
+            [],
+          );
         } finally {
           state.close();
         }

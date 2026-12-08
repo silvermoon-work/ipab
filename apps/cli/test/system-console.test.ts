@@ -1740,6 +1740,40 @@ describe(
         });
         expect(mid.state).toBe("ok");
         expect(mid.text.length).toBeGreaterThan(0);
+
+        // diagnostics-journal edge cases: empty/whitespace strings, negative seq, explicit mergeEvidence, >8KB truncation, unwritable DB
+        const huge = projectDiagnosticEntry({
+          eventId: "   ",
+          observedAt: "   ",
+          source: "cli-hub",
+          swarm: { alias: "  ", url: null, owner: null, swarmId: null },
+          operation: "  ",
+          status: "conflict",
+          path: "p".repeat(1024),
+          message: "m".repeat(2048),
+          seq: -1,
+          mergeEvidence: "explicit",
+        });
+        expect(huge.operation).toBe("unknown");
+        expect(huge.seq).toBeNull();
+        expect(huge.mergeEvidence).toBe("explicit");
+        const emptyQuery = queryDiagnosticEvents(join(dir, "nonexistent"));
+        expect(emptyQuery.items).toEqual([]);
+        const blockedPath = join(dir, "not-a-dir");
+        await writeFile(blockedPath, "x", "utf8");
+        const diagErrors: string[] = [];
+        const failedRec = recordDiagnosticEvent(
+          blockedPath,
+          {
+            source: "daemon-hub",
+            swarm: { alias: "a", url: null, owner: null, swarmId: null },
+            operation: "fs.mutate",
+            status: "failed",
+          },
+          { onDiagnostic: (m) => diagErrors.push(m) },
+        );
+        expect(failedRec).toBeNull();
+        expect(diagErrors).toHaveLength(1);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

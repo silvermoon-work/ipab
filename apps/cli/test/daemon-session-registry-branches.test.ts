@@ -1418,6 +1418,257 @@ describe(
       await regShut.execSession({ app: FAKE_APP_CID });
       await expect(regShut.shutdown()).resolves.toBeUndefined();
     });
+
+    it("covers closeSessionVerified across daemon and CLI save/discard/close branches", async () => {
+      const stateDir = await makeTempDir("close-verified");
+      const runHost = new FakeSessionRunHost();
+
+      // 1. Daemon editable session without finish tool -> failed
+      const regNoFinish = new SessionRegistry({
+        stateDir,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => fakeManagedApp(),
+        createDownstreamClient: () => Promise.resolve(makeSimpleClient()),
+      });
+      const sNoFin = (
+        await regNoFinish.openSession({ target: FAKE_BUNDLE_CID })
+      ).session.sessionId;
+      const rNoFin = await regNoFinish.closeSessionVerified({
+        sessionId: sNoFin,
+        action: "save",
+        waitTimeoutMs: 50,
+      });
+      expect(rNoFin.status).toBe("failed");
+
+      // 2. Daemon editable session where finish returns isError -> failed
+      const appErrFinish = new FakeDownstreamApp().addTool({
+        name: "finish",
+        inputSchema: { type: "object", properties: {} },
+        handler: () => ({
+          isError: true,
+          content: [{ type: "text", text: "nope" }],
+        }),
+      });
+      const regErrFinish = new SessionRegistry({
+        stateDir,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => fakeManagedApp(),
+        createDownstreamClient: () => Promise.resolve(appErrFinish.asClient()),
+      });
+      const sErrFin = (
+        await regErrFinish.openSession({ target: FAKE_BUNDLE_CID })
+      ).session.sessionId;
+      const rErrFin = await regErrFinish.closeSessionVerified({
+        sessionId: sErrFin,
+        action: "save",
+        waitTimeoutMs: 50,
+      });
+      expect(rErrFin.status).toBe("failed");
+
+      // 3. Daemon editable session where finish throws -> failed
+      const appThrowFinish = new FakeDownstreamApp().addTool({
+        name: "finish",
+        inputSchema: { type: "object", properties: {} },
+        handler: () => Promise.reject(new Error("finish boom")),
+      });
+      const regThrowFinish = new SessionRegistry({
+        stateDir,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => fakeManagedApp(),
+        createDownstreamClient: () =>
+          Promise.resolve(appThrowFinish.asClient()),
+      });
+      const sThrowFin = (
+        await regThrowFinish.openSession({ target: FAKE_BUNDLE_CID })
+      ).session.sessionId;
+      const rThrowFin = await regThrowFinish.closeSessionVerified({
+        sessionId: sThrowFin,
+        action: "save",
+        waitTimeoutMs: 50,
+      });
+      expect(rThrowFin.status).toBe("failed");
+
+      // 4. Daemon editable session where finish succeeds with bundleCid, exited times out -> uncertain
+      const appOkFinish = new FakeDownstreamApp()
+        .addTool({
+          name: "finish",
+          inputSchema: { type: "object", properties: {} },
+          handler: () => ({
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: { bundleCid: FAKE_BUNDLE_CID },
+          }),
+        })
+        .addTool({
+          name: "cancel",
+          inputSchema: { type: "object", properties: {} },
+          handler: () => ({ content: [{ type: "text", text: "cancelled" }] }),
+        });
+      const regTimeout = new SessionRegistry({
+        stateDir,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => fakeManagedApp({ outputCid: null }),
+        createDownstreamClient: () => Promise.resolve(appOkFinish.asClient()),
+      });
+      const sTimeout = (
+        await regTimeout.openSession({ target: FAKE_BUNDLE_CID })
+      ).session.sessionId;
+      const rTimeout = await regTimeout.closeSessionVerified({
+        sessionId: sTimeout,
+        action: "save",
+        waitTimeoutMs: 40,
+      });
+      expect(rTimeout.status).toBe("uncertain");
+      expect(rTimeout.candidateOutputCid).toBe(FAKE_BUNDLE_CID);
+
+      // 5. Daemon editable session save -> exits cleanly with outputCid -> completed
+      const regSaveOk = new SessionRegistry({
+        stateDir,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () =>
+          fakeManagedApp({ outputCid: FAKE_BUNDLE_CID, exitAfterMs: 10 }),
+        createDownstreamClient: () => Promise.resolve(appOkFinish.asClient()),
+      });
+      const sSaveOk = (await regSaveOk.openSession({ target: FAKE_BUNDLE_CID }))
+        .session.sessionId;
+      const rSaveOk = await regSaveOk.closeSessionVerified({
+        sessionId: sSaveOk,
+        action: "save",
+        waitTimeoutMs: 500,
+      });
+      expect(rSaveOk.status).toBe("completed");
+      expect(rSaveOk.savedConfirmed).toBe(true);
+      expect(rSaveOk.outputCid).toBe(FAKE_BUNDLE_CID);
+
+      // 6. Daemon editable session save -> exits without outputCid -> failed
+      const regSaveNoCid = new SessionRegistry({
+        stateDir,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () =>
+          fakeManagedApp({ outputCid: null, exitAfterMs: 10 }),
+        createDownstreamClient: () => Promise.resolve(appOkFinish.asClient()),
+      });
+      const sSaveNoCid = (
+        await regSaveNoCid.openSession({ target: FAKE_BUNDLE_CID })
+      ).session.sessionId;
+      const rSaveNoCid = await regSaveNoCid.closeSessionVerified({
+        sessionId: sSaveNoCid,
+        action: "save",
+        waitTimeoutMs: 500,
+      });
+      expect(rSaveNoCid.status).toBe("failed");
+      expect(rSaveNoCid.savedConfirmed).toBe(false);
+
+      // 7. Daemon editable discard (calls cancel) & exec close (preserves outputCid)
+      const regDiscard = new SessionRegistry({
+        stateDir,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => fakeManagedApp({ outputCid: FAKE_BUNDLE_CID }),
+        createDownstreamClient: () => Promise.resolve(appOkFinish.asClient()),
+      });
+      const sDiscard = (
+        await regDiscard.openSession({ target: FAKE_BUNDLE_CID })
+      ).session.sessionId;
+      const rDiscard = await regDiscard.closeSessionVerified({
+        sessionId: sDiscard,
+        action: "discard",
+        waitTimeoutMs: 200,
+      });
+      expect(rDiscard.status).toBe("completed");
+      expect(rDiscard.outputCid).toBeNull();
+
+      const sExec = (await regDiscard.execSession({ app: FAKE_APP_CID }))
+        .session.sessionId;
+      const rExec = await regDiscard.closeSessionVerified({
+        sessionId: sExec,
+        action: "close",
+        waitTimeoutMs: 200,
+      });
+      expect(rExec.status).toBe("completed");
+      expect(rExec.outputCid).toBe(FAKE_BUNDLE_CID);
+
+      // 8. CLI session closeSessionVerified with downstream finish error, throw, and saved/unsaved unregister
+      const regCliErr = new SessionRegistry({
+        stateDir,
+        createDownstreamClient: () => Promise.resolve(appErrFinish.asClient()),
+      });
+      const sCliErr = await regCliErr.registerCliSession({
+        mode: "open",
+        readOnly: false,
+        mcpUrl: "http://127.0.0.1:301/mcp",
+      });
+      const rCliErr = await regCliErr.closeSessionVerified({
+        sessionId: sCliErr.sessionId,
+        action: "save",
+        waitTimeoutMs: 50,
+      });
+      expect(rCliErr.status).toBe("failed");
+
+      const regCliThrow = new SessionRegistry({
+        stateDir,
+        createDownstreamClient: () =>
+          Promise.resolve(appThrowFinish.asClient()),
+      });
+      const sCliThrow = await regCliThrow.registerCliSession({
+        mode: "open",
+        readOnly: false,
+        mcpUrl: "http://127.0.0.1:302/mcp",
+      });
+      const rCliThrow = await regCliThrow.closeSessionVerified({
+        sessionId: sCliThrow.sessionId,
+        action: "save",
+        waitTimeoutMs: 50,
+      });
+      expect(rCliThrow.status).toBe("failed");
+
+      const regCliOk = new SessionRegistry({
+        stateDir,
+        createDownstreamClient: () => Promise.resolve(appOkFinish.asClient()),
+      });
+      const sCliOk = await regCliOk.registerCliSession({
+        mode: "open",
+        readOnly: false,
+        mcpUrl: "http://127.0.0.1:303/mcp",
+      });
+      const closeCliP = regCliOk.closeSessionVerified({
+        sessionId: sCliOk.sessionId,
+        action: "save",
+        waitTimeoutMs: 300,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await regCliOk.unregisterCliSession(sCliOk.sessionId, {
+        saved: true,
+        outputCid: FAKE_BUNDLE_CID,
+      });
+      const rCliOk = await closeCliP;
+      expect(rCliOk.status).toBe("completed");
+      expect(rCliOk.savedConfirmed).toBe(true);
+
+      const sCliUnsaved = await regCliOk.registerCliSession({
+        mode: "open",
+        readOnly: false,
+        mcpUrl: "http://127.0.0.1:304/mcp",
+      });
+      const closeUnsavedP = regCliOk.closeSessionVerified({
+        sessionId: sCliUnsaved.sessionId,
+        action: "save",
+        waitTimeoutMs: 300,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await regCliOk.unregisterCliSession(sCliUnsaved.sessionId, {
+        saved: false,
+        outputCid: null,
+      });
+      const rCliUnsaved = await closeUnsavedP;
+      expect(rCliUnsaved.status).toBe("failed");
+      expect(rCliUnsaved.savedConfirmed).toBe(false);
+    });
   },
 );
 

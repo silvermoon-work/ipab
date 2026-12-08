@@ -1876,6 +1876,108 @@ describe(
         expect(classifyOwner("builtin:app.x").category).toBeTruthy();
         expect(classifyOwner("custom-owner").category).toBeTruthy();
         expect(classifyOwner("").category).toBeTruthy();
+
+        // closeCommit empty ticket / empty controlVersion / disappeared session / self-close rejection
+        await expect(
+          valHost.closeCommit(
+            grant,
+            { ticket: "", expectedControlVersion: "cv", confirmed: true },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          valHost.closeCommit(
+            grant,
+            { ticket: "t1", expectedControlVersion: "", confirmed: true },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+
+        let targetGone = false;
+        const goneSession = sampleSession({
+          sessionId: "sess-vanish",
+          readOnly: true,
+        });
+        const { host: vanishHost } = makeMockHost(
+          {
+            getSession: (id) =>
+              id === "sess-vanish" && !targetGone ? goneSession : null,
+          },
+          { sessions: [goneSession] },
+        );
+        const vanishPrev = await vanishHost.closePreview(
+          grant,
+          { sessionId: "sess-vanish", action: "close" },
+          signal,
+        );
+        targetGone = true;
+        await expect(
+          vanishHost.closeCommit(
+            grant,
+            {
+              ticket: vanishPrev.ticket,
+              expectedControlVersion: vanishPrev.controlVersion,
+              confirmed: true,
+            },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+
+        const selfFailSess = sampleSession({
+          sessionId: "sess-self-fail",
+          runId: "run-console-1",
+          readOnly: true,
+        });
+        const { host: selfFailHost } = makeMockHost(
+          {
+            closeSessionVerified: () => Promise.reject(new Error("self-boom")),
+          },
+          { sessions: [selfFailSess] },
+        );
+        const sfPrev = await selfFailHost.closePreview(
+          grant,
+          { sessionId: "sess-self-fail", action: "close" },
+          signal,
+        );
+        const sfOp = await selfFailHost.closeCommit(
+          grant,
+          {
+            ticket: sfPrev.ticket,
+            expectedControlVersion: sfPrev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        const sfStatus = (await selfFailHost.query(
+          grant,
+          { kind: "closeStatus", operationId: sfOp.operationId },
+          signal,
+        )) as { operation: { status: string; error: string } };
+        expect(sfStatus.operation.status).toBe("failed");
+        expect(sfStatus.operation.error).toContain("self-boom");
+
+        // Overlapping + disjoint secret redaction across log page boundaries
+        const redOverlap = redactSensitiveText(
+          "Authorization: Bearer abcdef1234567890 and token=xyz987654321",
+          ["Bearer abcdef1234567890", "abcdef1234567890", "xyz987654321"],
+        );
+        expect(redOverlap).toContain("[REDACTED]");
+        expect(redOverlap).not.toContain("abcdef1234567890");
+        await writeFile(
+          join(runDir, "stderr.log"),
+          "prefix Bearer secret1111111111 middle-plain-content-here Bearer secret2222222222 suffix",
+          "utf8",
+        );
+        const win = await readRedactedLogPage(dir, "r1", "stderr", {
+          logEnabled: true,
+          offsetBytes: 32,
+          limitBytes: 24,
+          knownSecrets: ["secret1111111111", "secret2222222222"],
+        });
+        expect(win.state).toBe("ok");
+        expect(win.text).not.toContain("secret1111111111");
+        expect(win.text).not.toContain("secret2222222222");
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

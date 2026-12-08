@@ -153,8 +153,13 @@ describe(
       try {
         const state = new State(f.stateDir);
         try {
+          const isolatedEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            HOME: f.root,
+            USERPROFILE: f.root,
+          };
           const builtins = await builtinContent();
-          const host = new ExplorerHost(state, f.store, builtins, process.env);
+          const host = new ExplorerHost(state, f.store, builtins, isolatedEnv);
           const signal = new AbortController().signal;
 
           // Unsupported operation & unknown fields
@@ -323,7 +328,8 @@ describe(
           expect(inspected.title).toBe("Plain Note");
 
           // Unobserved valid Hub source rejected before check
-          const validOwner = (await accountIdentity(process.env)).publicKey;
+          const validOwner = (await accountIdentity(isolatedEnv, true))
+            .publicKey;
           await expect(
             host.handle(
               {
@@ -346,7 +352,7 @@ describe(
             state,
             f.store,
             builtins,
-            process.env,
+            isolatedEnv,
             () =>
               new Promise<Response>((_resolve, reject) => {
                 releaseFetch = () => {

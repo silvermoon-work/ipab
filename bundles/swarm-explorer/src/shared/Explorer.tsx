@@ -15,6 +15,10 @@ import {
   type Actions,
   type Category,
   type Current,
+  type Directory,
+  type ExplorerFocus,
+  type ExplorerSelectionFocus,
+  type ExplorerSelectionKind,
   type Inspection,
   type Snapshot,
   type FileEntry,
@@ -94,16 +98,29 @@ function CopyValue({ label, value }: { label: string; value: string }) {
 export function Explorer({
   initialSnapshot,
   actions,
+  onFocusChange,
 }: {
   initialSnapshot: Snapshot;
   actions?: Actions;
+  onFocusChange?: (focus: ExplorerFocus) => void;
 }) {
   const [snapshot, setSnapshot] = useState(initialSnapshot);
   const [category, setCategory] = useState<Category>("All");
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<string>();
-  const [selectedEntry, setSelectedEntry] = useState<FileEntry>();
-  const [inspection, setInspection] = useState<Inspection>();
+  const [selectionState, setSelectionState] = useState<{
+    snapshotCid: string;
+    path: string;
+    entry?: FileEntry;
+  }>();
+  const [directoryState, setDirectoryState] = useState<{
+    snapshotCid: string;
+    directory?: Directory;
+  }>();
+  const [inspectionState, setInspectionState] = useState<{
+    snapshotCid: string;
+    path: string;
+    inspection: Inspection;
+  }>();
   const [storage, setStorage] = useState<string>();
   const [fetchCid, setFetchCid] = useState("");
   const [fetchConsent, setFetchConsent] = useState(false);
@@ -114,6 +131,22 @@ export function Explorer({
   const [consent, setConsent] = useState(false);
   const request = useRef<AbortController | null>(null);
   const stateDialog = useRef<HTMLDialogElement | null>(null);
+  const onFocusChangeRef = useRef(onFocusChange);
+  onFocusChangeRef.current = onFocusChange;
+  const selected =
+    selectionState?.snapshotCid === snapshot.cid
+      ? selectionState.path
+      : undefined;
+  const selectedEntry =
+    selectionState?.snapshotCid === snapshot.cid
+      ? selectionState.entry
+      : undefined;
+  const inspection =
+    inspectionState &&
+    inspectionState.snapshotCid === snapshot.cid &&
+    inspectionState.path === selected
+      ? inspectionState.inspection
+      : undefined;
   useEffect(() => () => request.current?.abort(), []);
   useEffect(() => {
     const readState = actions?.state;
@@ -147,9 +180,9 @@ export function Explorer({
   }, [initialSnapshot]);
   useEffect(() => {
     request.current?.abort();
-    setSelected(undefined);
-    setSelectedEntry(undefined);
-    setInspection(undefined);
+    setSelectionState(undefined);
+    setDirectoryState(undefined);
+    setInspectionState(undefined);
     setStorage(undefined);
     setConsent(false);
   }, [snapshot.cid]);
@@ -170,9 +203,74 @@ export function Explorer({
       name.toLowerCase().includes(query.toLowerCase()),
   );
   const isFileBrowser = snapshot.state.v === 7;
+  const currentDirectory = isFileBrowser
+    ? directoryState?.snapshotCid === snapshot.cid
+      ? directoryState.directory
+      : snapshot.directory
+    : undefined;
   const target =
     selectedEntry?.cid ??
     (selected ? snapshot.state.names[selected] : undefined);
+  const focusDirectoryPath = currentDirectory?.path
+    ? `/${currentDirectory.path}`
+    : "/";
+  const focusDirectoryCid = isFileBrowser ? currentDirectory?.cid : undefined;
+  const focusSelectionName = selected
+    ? (selectedEntry?.name ?? selected.split("/").at(-1) ?? selected)
+    : undefined;
+  const focusSelectionKind: ExplorerSelectionKind | undefined =
+    selected && target
+      ? inspection?.artifact
+        ? "artifact"
+        : selectedEntry
+          ? selectedEntry.kind === "directory"
+            ? "folder"
+            : selectedEntry.kind
+          : inspection
+            ? "bundle"
+            : "name"
+      : undefined;
+  const focusArtifactPayloadCid =
+    inspection?.artifact && target && inspection.cid !== target
+      ? inspection.cid
+      : undefined;
+  const focusBundleTitle = inspection?.title.trim() || undefined;
+  const hasFocusListener = onFocusChange !== undefined;
+  useEffect(() => {
+    if (!hasFocusListener) return;
+    const selection: ExplorerSelectionFocus | null =
+      selected && target && focusSelectionName && focusSelectionKind
+        ? {
+            path: selected,
+            name: focusSelectionName,
+            kind: focusSelectionKind,
+            cid: target,
+            ...(focusArtifactPayloadCid
+              ? { artifactPayloadCid: focusArtifactPayloadCid }
+              : {}),
+            ...(focusBundleTitle ? { bundleTitle: focusBundleTitle } : {}),
+          }
+        : null;
+    onFocusChangeRef.current?.({
+      stateVersion: snapshot.state.v,
+      rootCid: snapshot.cid,
+      directoryPath: focusDirectoryPath,
+      ...(focusDirectoryCid ? { directoryCid: focusDirectoryCid } : {}),
+      selection,
+    });
+  }, [
+    hasFocusListener,
+    snapshot.state.v,
+    snapshot.cid,
+    focusDirectoryPath,
+    focusDirectoryCid,
+    selected,
+    target,
+    focusSelectionName,
+    focusSelectionKind,
+    focusArtifactPayloadCid,
+    focusBundleTitle,
+  ]);
   async function perform(
     label: string,
     operation: (signal: AbortSignal) => Promise<void>,
@@ -304,13 +402,26 @@ export function Explorer({
               key={snapshot.cid}
               snapshot={snapshot}
               {...(actions ? { actions } : {})}
+              onDirectoryChange={(directory) => {
+                setDirectoryState({
+                  snapshotCid: snapshot.cid,
+                  ...(directory ? { directory } : {}),
+                });
+              }}
               onSelect={(path, entry) => {
                 request.current?.abort();
                 setPending("");
                 setError("");
-                setSelected(path);
-                setSelectedEntry(entry);
-                setInspection(undefined);
+                setSelectionState(
+                  path
+                    ? {
+                        snapshotCid: snapshot.cid,
+                        path,
+                        ...(entry ? { entry } : {}),
+                      }
+                    : undefined,
+                );
+                setInspectionState(undefined);
               }}
             />
           ) : (
@@ -345,8 +456,12 @@ export function Explorer({
                           request.current?.abort();
                           setPending("");
                           setError("");
-                          setSelected(name);
-                          setInspection(undefined);
+                          setSelectionState(
+                            selected === name
+                              ? undefined
+                              : { snapshotCid: snapshot.cid, path: name },
+                          );
+                          setInspectionState(undefined);
                         }}
                       >
                         <code className="name-path">{name}</code>
@@ -511,15 +626,22 @@ export function Explorer({
                       disabled={!actions || !snapshot.canInspect || !!pending}
                       onClick={() => {
                         if (!actions) return;
-                        setInspection(undefined);
+                        setInspectionState(undefined);
+                        const snapshotCid = snapshot.cid;
+                        const selectedPath = selected;
                         void perform(
                           "Inspecting selected target",
                           async (signal) => {
                             const result = await actions.inspect(
-                              selected,
+                              selectedPath,
                               signal,
                             );
-                            if (!signal.aborted) setInspection(result);
+                            if (!signal.aborted)
+                              setInspectionState({
+                                snapshotCid,
+                                path: selectedPath,
+                                inspection: result,
+                              });
                           },
                         );
                       }}
@@ -582,6 +704,8 @@ export function Explorer({
                             disabled={!actions?.hub || !!pending}
                             onClick={() => {
                               if (!actions?.hub) return;
+                              const snapshotCid = snapshot.cid;
+                              const selectedPath = selected;
                               void perform(
                                 "Reading one previous binding",
                                 async (signal) => {
@@ -596,7 +720,12 @@ export function Explorer({
                                       ),
                                     ),
                                   );
-                                  if (!signal.aborted) setInspection(previous);
+                                  if (!signal.aborted)
+                                    setInspectionState({
+                                      snapshotCid,
+                                      path: selectedPath,
+                                      inspection: previous,
+                                    });
                                 },
                               );
                             }}
@@ -709,9 +838,9 @@ export function Explorer({
                                 );
                                 if (signal.aborted) return;
                                 setSnapshot(next);
-                                setSelected(undefined);
-                                setSelectedEntry(undefined);
-                                setInspection(undefined);
+                                setSelectionState(undefined);
+                                setDirectoryState(undefined);
+                                setInspectionState(undefined);
                                 setQuery("");
                                 setCategory("All");
                               },

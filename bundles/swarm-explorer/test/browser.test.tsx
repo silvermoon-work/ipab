@@ -7,6 +7,7 @@ import { Explorer } from "../src/shared/Explorer.js";
 import {
   LOCAL_SWARM_URL,
   type Actions,
+  type ExplorerFocus,
   type Snapshot,
   record,
 } from "../src/shared/model.js";
@@ -49,6 +50,7 @@ async function mount(
   options: {
     state?: Snapshot;
     actions?: Actions;
+    onFocusChange?: (focus: ExplorerFocus) => void;
     hydrate?: boolean;
     ssrWithoutActions?: boolean;
   } = {},
@@ -58,6 +60,7 @@ async function mount(
   const element = createElement(Explorer, {
     initialSnapshot: options.state ?? snapshot,
     ...(options.actions ? { actions: options.actions } : {}),
+    ...(options.onFocusChange ? { onFocusChange: options.onFocusChange } : {}),
   });
   if (options.hydrate)
     container.innerHTML = renderToString(
@@ -921,6 +924,198 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
         entry: "",
       });
       await Promise.resolve();
+    });
+  });
+
+  it("emits v7 focus updates across selection, toggle-deselect, directory navigation, and snapshot switches with zero network calls", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const onFocusChange = vi.fn<(focus: ExplorerFocus) => void>();
+    const list = vi.fn<NonNullable<Actions["list"]>>().mockResolvedValue({
+      path: "notes",
+      cid: other,
+      entries: [{ name: "memo.md", cid, kind: "file" }],
+    });
+    const hub = vi.fn<NonNullable<Actions["hub"]>>();
+    const api = { ...actions(), list, hub };
+    const v7RootA: Snapshot = {
+      cid,
+      state: {
+        v: 7,
+        configUrl: LOCAL_SWARM_URL,
+        templatePath: "templates",
+        registryPath: "apps",
+        skillPath: "skills",
+        names: {},
+      },
+      directory: {
+        path: "",
+        cid,
+        entries: [
+          { name: "notes", cid: other, kind: "directory" },
+          { name: "plan", cid, kind: "bundle" },
+        ],
+      },
+      canInspect: true,
+      canCheck: false,
+    };
+    const v7RootB: Snapshot = {
+      ...v7RootA,
+      cid: other,
+      directory: {
+        path: "",
+        cid: other,
+        entries: [{ name: "fresh.txt", cid: other, kind: "file" }],
+      },
+    };
+    await mount({ state: v7RootA, actions: api, onFocusChange });
+    hub.mockClear();
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 7,
+      rootCid: cid,
+      directoryPath: "/",
+      directoryCid: cid,
+      selection: null,
+    });
+
+    const row = (name: string) => {
+      const target = [...document.querySelectorAll(".file-row")].find((item) =>
+        item.textContent?.includes(name),
+      );
+      if (!target) throw new Error(`Missing row: ${name}`);
+      return target as HTMLButtonElement;
+    };
+
+    await update(() => {
+      row("plan").click();
+    });
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 7,
+      rootCid: cid,
+      directoryPath: "/",
+      directoryCid: cid,
+      selection: { path: "plan", name: "plan", kind: "bundle", cid },
+    });
+
+    // Clicking the selected row again clears selection.
+    await update(() => {
+      row("plan").click();
+    });
+    expect(row("plan").getAttribute("aria-pressed")).toBe("false");
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 7,
+      rootCid: cid,
+      directoryPath: "/",
+      directoryCid: cid,
+      selection: null,
+    });
+
+    // Navigate into subdirectory and select a file.
+    await click("Open notes");
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 7,
+      rootCid: cid,
+      directoryPath: "/notes",
+      directoryCid: other,
+      selection: null,
+    });
+    await update(() => {
+      row("memo.md").click();
+    });
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 7,
+      rootCid: cid,
+      directoryPath: "/notes",
+      directoryCid: other,
+      selection: {
+        path: "notes/memo.md",
+        name: "memo.md",
+        kind: "file",
+        cid,
+      },
+    });
+
+    // Switching root snapshot clears directory and selection immediately with no stale intermediate state.
+    onFocusChange.mockClear();
+    await act(async () => {
+      root!.render(
+        createElement(Explorer, {
+          initialSnapshot: v7RootB,
+          actions: api,
+          onFocusChange,
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(onFocusChange).toHaveBeenCalled();
+    for (const [focus] of onFocusChange.mock.calls) {
+      if (focus.rootCid === other) {
+        expect(focus.directoryPath).toBe("/");
+        expect(focus.directoryCid).toBe(other);
+        expect(focus.selection).toBeNull();
+      }
+    }
+    expect(hub).not.toHaveBeenCalled();
+    expect(api.check).not.toHaveBeenCalled();
+    expect(api.inspect).not.toHaveBeenCalled();
+    expect(api.view).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("updates v6 focus on Name select, local Inspect metadata enrichment, and toggle-deselect", async () => {
+    const onFocusChange = vi.fn<(focus: ExplorerFocus) => void>();
+    const api = actions();
+    api.inspect.mockResolvedValue({
+      targetCid: cid,
+      cid: other,
+      title: "Field report",
+      contentType: "application/json",
+      schemaCid: cid,
+      entry: "report.json",
+      artifact: {
+        value: other,
+        timestamp: "2026-12-08T00:00:00.000Z",
+      },
+    });
+    await mount({ actions: api, onFocusChange });
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 6,
+      rootCid: cid,
+      directoryPath: "/",
+      selection: null,
+    });
+    await select("notes/field");
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 6,
+      rootCid: cid,
+      directoryPath: "/",
+      selection: {
+        path: "notes/field",
+        name: "field",
+        kind: "name",
+        cid,
+      },
+    });
+    await click("Inspect selected target");
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 6,
+      rootCid: cid,
+      directoryPath: "/",
+      selection: {
+        path: "notes/field",
+        name: "field",
+        kind: "artifact",
+        cid,
+        artifactPayloadCid: other,
+        bundleTitle: "Field report",
+      },
+    });
+    // Clicking the selected Name again clears selection and inspected metadata.
+    await select("notes/field");
+    expect(onFocusChange).toHaveBeenLastCalledWith({
+      stateVersion: 6,
+      rootCid: cid,
+      directoryPath: "/",
+      selection: null,
     });
   });
 });

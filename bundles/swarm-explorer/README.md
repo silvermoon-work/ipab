@@ -63,7 +63,11 @@ The same App serves a native MCP Apps view through the Daemon's
 `session_open`/`session_exec` and generic `ui://ipab/session-host`, an
 independent Web UI, and text tools. These interfaces share one Session and
 fixed-root state. Closing or tearing down a viewport does not close the Session;
-use the explicit Session close action.
+use the explicit Session close action. In the MCP Apps view, the current
+directory and selected Folder/File/Bundle/Artifact metadata are synchronized to
+the host via `ui/update-model-context` (`[IPAB Focus Context]`) with
+deduplication, debouncing, and unmount cleanup—strictly read-only and offline,
+without affecting the independent Web UI.
 
 ## Run a separately built App
 

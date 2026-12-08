@@ -285,3 +285,23 @@ export interface Actions {
   check: (signal: AbortSignal) => Promise<Current>;
   view: (cid: string, signal: AbortSignal) => Promise<Snapshot>;
 }
+
+export type ExplorerSelectionKind =
+  "folder" | "file" | "bundle" | "artifact" | "name";
+
+export interface ExplorerSelectionFocus {
+  readonly path: string;
+  readonly name: string;
+  readonly kind: ExplorerSelectionKind;
+  readonly cid: string;
+  readonly artifactPayloadCid?: string;
+  readonly bundleTitle?: string;
+}
+
+export interface ExplorerFocus {
+  readonly stateVersion: State["v"];
+  readonly rootCid: string;
+  readonly directoryPath: string;
+  readonly directoryCid?: string;
+  readonly selection: ExplorerSelectionFocus | null;
+}

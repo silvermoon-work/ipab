@@ -8,7 +8,7 @@ import {
 } from "@ipab/open-sdk/mcp-apps/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Explorer } from "../src/shared/Explorer.js";
-import type { Actions } from "../src/shared/model.js";
+import type { Actions, ExplorerFocus } from "../src/shared/model.js";
 import { cid, other, snapshot } from "./data.js";
 
 vi.mock("@ipab/open-sdk/mcp-apps/view", () => ({ connectMcpAppView: vi.fn() }));
@@ -20,23 +20,34 @@ vi.mock("../src/shared/Explorer.js", () => ({
   Explorer: vi.fn(() => createElement("p", null, "Explorer ready")),
 }));
 const callTool = vi.fn<McpAppViewClient["callTool"]>();
+const updateModelContext = vi.fn<McpAppViewClient["updateModelContext"]>();
+const scheduleModelContext = vi.fn<McpAppViewClient["scheduleModelContext"]>();
 const close = vi.fn();
 let client: McpAppViewClient;
+let clientClosed = false;
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   document.body.innerHTML = '<div id="explorer"></div>';
   callTool.mockResolvedValue({ structuredContent: { snapshot } });
+  updateModelContext.mockResolvedValue(undefined);
+  scheduleModelContext.mockResolvedValue(undefined);
+  clientClosed = false;
   client = {
     hostContext: { theme: "dark" },
     toolMap: {},
-    closed: false,
+    get closed() {
+      return clientClosed;
+    },
     resolveToolName: (name) => name,
     callTool,
-    close,
-    updateModelContext: vi.fn(),
-    scheduleModelContext: vi.fn(),
+    close: () => {
+      clientClosed = true;
+      close();
+    },
+    updateModelContext,
+    scheduleModelContext,
     sendMessage: vi.fn(),
     startPolling: vi.fn(),
   };
@@ -253,5 +264,99 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
       "Missing MCP Explorer root",
     );
     expect(connectMcpAppView).not.toHaveBeenCalled();
+  });
+
+  it("synchronizes focus context with deduplication, rejection tolerance, and unmount cleanup", async () => {
+    await start();
+    const onFocusChange = vi.mocked(Explorer).mock.lastCall?.[0].onFocusChange;
+    expect(onFocusChange).toBeTypeOf("function");
+
+    const focusA: ExplorerFocus = {
+      stateVersion: 7,
+      rootCid: cid,
+      directoryPath: "/",
+      directoryCid: cid,
+      selection: null,
+    };
+    await update(() => {
+      onFocusChange!(focusA);
+      onFocusChange!({ ...focusA });
+    });
+    expect(scheduleModelContext).toHaveBeenCalledTimes(1);
+    expect(scheduleModelContext).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        content: [
+          expect.objectContaining({
+            type: "text",
+            text: expect.stringContaining("[IPAB Focus Context]"),
+          }),
+        ],
+        structuredContent: expect.objectContaining({
+          app: "ipab-swarm-explorer",
+          directoryPath: "/",
+          selection: null,
+        }),
+      }),
+    );
+
+    scheduleModelContext.mockRejectedValueOnce(new Error("Host rejected"));
+    await update(() => {
+      onFocusChange!({
+        ...focusA,
+        selection: {
+          path: "notes/plan",
+          name: "plan",
+          kind: "bundle",
+          cid: other,
+        },
+      });
+    });
+    expect(scheduleModelContext).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+
+    await update(() => {
+      onFocusChange!({ ...focusA });
+    });
+    expect(scheduleModelContext).toHaveBeenCalledTimes(3);
+
+    const rootResult = vi.mocked(createRoot).mock.results[0]!;
+    if (rootResult.type !== "return") throw new Error("Viewport did not mount");
+    await update(() => {
+      rootResult.value.unmount();
+    });
+    expect(updateModelContext).toHaveBeenCalledWith(null);
+    expect(close).toHaveBeenCalled();
+  });
+
+  it("does not send focus context updates after host teardown", async () => {
+    await start();
+    const onFocusChange = vi.mocked(Explorer).mock.lastCall?.[0].onFocusChange;
+    await update(() => {
+      onFocusChange!({
+        stateVersion: 7,
+        rootCid: cid,
+        directoryPath: "/",
+        directoryCid: cid,
+        selection: null,
+      });
+    });
+    expect(scheduleModelContext).toHaveBeenCalledTimes(1);
+
+    const callbacks = vi.mocked(connectMcpAppView).mock.lastCall![0];
+    await update(() => {
+      clientClosed = true;
+      callbacks.onTeardown!({});
+    });
+    await update(() => {
+      onFocusChange!({
+        stateVersion: 7,
+        rootCid: cid,
+        directoryPath: "/notes",
+        directoryCid: other,
+        selection: null,
+      });
+    });
+    expect(scheduleModelContext).toHaveBeenCalledTimes(1);
+    expect(updateModelContext).not.toHaveBeenCalled();
   });
 });

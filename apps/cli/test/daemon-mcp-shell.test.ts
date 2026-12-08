@@ -322,6 +322,79 @@ describe(
         ).toBe(true);
       }
 
+      // Swarm Explorer focus context payload and clear payload ({ content: [] }) are forwarded intact.
+      const explorerFocusParams = {
+        content: [
+          {
+            type: "text",
+            text: "[IPAB Focus Context]\napp: ipab-swarm-explorer\nreadOnly: true\nstateVersion: 7\nrootCid: bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi\ndirectoryPath: /notes\nselectionState: selected\nselectionPath: notes/plan\nselectionName: plan\nselectionKind: bundle\nselectionCid: bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          },
+        ],
+        structuredContent: {
+          kind: "ipab-focus-context",
+          app: "ipab-swarm-explorer",
+          readOnly: true,
+          stateVersion: 7,
+          rootCid:
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          directoryPath: "/notes",
+          selection: {
+            path: "notes/plan",
+            name: "plan",
+            kind: "bundle",
+            cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          },
+        },
+      };
+      controller!.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: 210,
+          method: "ui/update-model-context",
+          params: explorerFocusParams,
+        },
+        host.innerFrame.contentWindow,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(
+        host
+          .messagesFrom("outer")
+          .find(
+            (message) =>
+              message.method === "ui/update-model-context" &&
+              typeof message.params === "object" &&
+              message.params !== null &&
+              "structuredContent" in message.params,
+          )?.params,
+      ).toEqual(explorerFocusParams);
+      expect(host.resultFor(210)).toBeDefined();
+
+      controller!.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: 211,
+          method: "ui/update-model-context",
+          params: { content: [] },
+        },
+        host.innerFrame.contentWindow,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(
+        host
+          .messagesFrom("outer")
+          .find(
+            (message) =>
+              message.method === "ui/update-model-context" &&
+              typeof message.params === "object" &&
+              message.params !== null &&
+              Array.isArray(
+                (message.params as { content?: unknown[] }).content,
+              ) &&
+              (message.params as { content: unknown[] }).content.length === 0,
+          )?.params,
+      ).toEqual({ content: [] });
+      expect(host.resultFor(211)).toBeDefined();
+
       // Unknown methods get a JSON-RPC method-not-found error.
       controller!.handleMessage(
         { jsonrpc: "2.0", id: 300, method: "unknown/method", params: {} },

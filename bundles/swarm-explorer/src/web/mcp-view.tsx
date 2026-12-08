@@ -1,4 +1,4 @@
-import { createElement, useEffect, useRef, useState } from "react";
+import { createElement, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   connectMcpAppView,
@@ -10,9 +10,11 @@ import {
   record,
   text,
   type Actions,
+  type ExplorerFocus,
   type Snapshot,
 } from "../shared/model.js";
 import { explorerActions } from "./actions.js";
+import { formatExplorerFocusContext } from "./focus-context.js";
 
 function snapshotFrom(result: unknown): Snapshot {
   const data = record(record(result).structuredContent);
@@ -23,6 +25,25 @@ export function McpExplorer() {
   const [actions, setActions] = useState<Actions>();
   const [error, setError] = useState("");
   const active = useRef(new Set<AbortController>());
+  const clientRef = useRef<McpAppViewClient | undefined>(undefined);
+  const latestFocusRef = useRef<ExplorerFocus | undefined>(undefined);
+  const lastSentFocusKeyRef = useRef<string | null>(null);
+  const hasSyncedFocusRef = useRef(false);
+
+  const syncFocus = useCallback((focus: ExplorerFocus) => {
+    latestFocusRef.current = focus;
+    const activeClient = clientRef.current;
+    if (!activeClient || activeClient.closed) return;
+    const params = formatExplorerFocusContext(focus);
+    const key = JSON.stringify(params);
+    if (key === lastSentFocusKeyRef.current) return;
+    lastSentFocusKeyRef.current = key;
+    hasSyncedFocusRef.current = true;
+    void activeClient.scheduleModelContext(params).catch(() => {
+      // Ignore teardown or host rejection for optional focus updates.
+    });
+  }, []);
+
   useEffect(() => {
     const lifetime = new AbortController();
     let client: McpAppViewClient | undefined;
@@ -52,6 +73,9 @@ export function McpExplorer() {
       },
       onTeardown() {
         lifetime.abort();
+        clientRef.current = undefined;
+        hasSyncedFocusRef.current = false;
+        lastSentFocusKeyRef.current = null;
         for (const controller of active.current) controller.abort();
         client?.close();
       },
@@ -62,7 +86,11 @@ export function McpExplorer() {
           return;
         }
         client = connected;
+        clientRef.current = connected;
         applyTheme(connected.hostContext.theme);
+        if (latestFocusRef.current) {
+          syncFocus(latestFocusRef.current);
+        }
         const initial = snapshotFrom(
           await connected.callTool("show_explorer", {}),
         );
@@ -129,9 +157,18 @@ export function McpExplorer() {
     return () => {
       lifetime.abort();
       for (const controller of controllers) controller.abort();
-      client?.close();
+      const activeClient = clientRef.current ?? client;
+      clientRef.current = undefined;
+      if (activeClient && !activeClient.closed && hasSyncedFocusRef.current) {
+        hasSyncedFocusRef.current = false;
+        lastSentFocusKeyRef.current = null;
+        void activeClient.updateModelContext(null).catch(() => {
+          // Ignore teardown or host rejection while clearing focus context.
+        });
+      }
+      activeClient?.close();
     };
-  }, []);
+  }, [syncFocus]);
   return (
     <>
       {error && (
@@ -143,6 +180,7 @@ export function McpExplorer() {
         <Explorer
           initialSnapshot={snapshot}
           {...(actions ? { actions } : {})}
+          onFocusChange={syncFocus}
         />
       ) : (
         <p role="status">Connecting to the shared Explorer session...</p>

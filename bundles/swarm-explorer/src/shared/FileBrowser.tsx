@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Actions, FileEntry, Snapshot } from "./model.js";
+import type { Actions, Directory, FileEntry, Snapshot } from "./model.js";
 
 export function FileIcon({ kind }: { kind: FileEntry["kind"] }) {
   return (
@@ -27,10 +27,12 @@ export function FileBrowser({
   snapshot,
   actions,
   onSelect,
+  onDirectoryChange,
 }: {
   snapshot: Snapshot;
   actions?: Actions;
   onSelect: (path: string, entry?: FileEntry) => void;
+  onDirectoryChange?: (directory: Directory | undefined) => void;
 }) {
   const [directory, setDirectory] = useState(snapshot.directory);
   const [history, setHistory] = useState([""]);
@@ -76,6 +78,7 @@ export function FileBrowser({
       setDirectory(next);
       setSelected("");
       setQuery("");
+      onDirectoryChange?.(next);
       onSelect("");
       if (nextPosition === undefined) {
         setHistory([...history.slice(0, position + 1), nextPath]);
@@ -255,6 +258,11 @@ export function FileBrowser({
                   className="file-row"
                   aria-pressed={selected === entry.name}
                   onClick={() => {
+                    if (selected === entry.name) {
+                      setSelected("");
+                      onSelect("");
+                      return;
+                    }
                     setSelected(entry.name);
                     onSelect(fullPath, entry);
                   }}

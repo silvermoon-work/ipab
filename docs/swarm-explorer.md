@@ -17,7 +17,10 @@ ipab open STATE_CID
 `session_open`／`session_exec` 和通用 `ui://ipab/session-host` 容器提供
 原生 MCP App UI，同时保留独立 Web UI 和文本工具。三种界面共享 Session
 导航状态。视口卸载、页面断连和取消单次请求不等于结束 Session；结束须显式
-调用宿主 Session close。Daemon 不包含 Explorer 专属 UI。
+调用宿主 Session close。Daemon 不包含 Explorer 专属 UI。在 MCP App 视图中，
+当前浏览目录与选中条目的只读焦点元数据会通过 `ui/update-model-context`
+（`[IPAB Focus Context]`）经防抖与去重同步给宿主，切换目录、取消选中、
+切换根快照或卸载视口时即时更新/清空，全过程零网络访问且不影响独立 Web UI。
 
 ### 自托管 Hub 与旧 Scope 协议不能混用
 

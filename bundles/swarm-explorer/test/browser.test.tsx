@@ -979,7 +979,7 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
 
     const row = (name: string) => {
       const target = [...document.querySelectorAll(".file-row")].find((item) =>
-        item.textContent?.includes(name),
+        item.textContent.includes(name),
       );
       if (!target) throw new Error(`Missing row: ${name}`);
       return target as HTMLButtonElement;

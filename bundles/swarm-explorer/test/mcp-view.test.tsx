@@ -283,21 +283,14 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
       onFocusChange!({ ...focusA });
     });
     expect(scheduleModelContext).toHaveBeenCalledTimes(1);
-    expect(scheduleModelContext).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        content: [
-          expect.objectContaining({
-            type: "text",
-            text: expect.stringContaining("[IPAB Focus Context]"),
-          }),
-        ],
-        structuredContent: expect.objectContaining({
-          app: "ipab-swarm-explorer",
-          directoryPath: "/",
-          selection: null,
-        }),
-      }),
-    );
+    const firstContext = scheduleModelContext.mock.lastCall?.[0];
+    expect(firstContext?.content?.[0]?.type).toBe("text");
+    expect(firstContext?.content?.[0]?.text).toContain("[IPAB Focus Context]");
+    expect(firstContext?.structuredContent).toMatchObject({
+      app: "ipab-swarm-explorer",
+      directoryPath: "/",
+      selection: null,
+    });
 
     scheduleModelContext.mockRejectedValueOnce(new Error("Host rejected"));
     await update(() => {

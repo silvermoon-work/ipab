@@ -1,2 +1,8 @@
 {"at":"2026-12-08T08:42:59.882Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612080842b80a","language":"zh-CN","type":"created"}
 {"alias":"explorer-focus-context","at":"2026-12-08T08:43:30.000Z","type":"setAlias"}
+{"at":"2026-12-08T08:58:03.821Z","mode":"delegated","object":"requirements","type":"setCheckpointAcceptance"}
+{"at":"2026-12-08T08:58:04.821Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-08T08:58:05.821Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-08T08:58:06.821Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-08T08:58:07.821Z","object":"requirements","revision":"4bbf7fdbe3fefb7121d0c640c1556833b1e646cf","type":"submit","upstream":null}
+{"at":"2026-12-08T08:58:08.821Z","authority":"delegate","object":"requirements","revision":"4bbf7fdbe3fefb7121d0c640c1556833b1e646cf","type":"accept","upstream":null}

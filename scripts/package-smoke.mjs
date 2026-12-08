@@ -55,7 +55,27 @@ for (const name of names) {
         );
         if (pins.error) throw pins.error;
         assert.equal(pins.status, 0, pins.stderr);
-        assert.deepEqual(JSON.parse(pins.stdout).builtins, []);
+        const builtins = JSON.parse(pins.stdout).builtins;
+        assert.deepEqual(
+          builtins.map((item) => ({
+            name: item.name,
+            kind: item.kind,
+            builtin: item.builtin,
+          })),
+          [
+            {
+              name: "builtin:app.swarm-explorer",
+              kind: "bundle",
+              builtin: true,
+            },
+            {
+              name: "builtin:app.system-console",
+              kind: "bundle",
+              builtin: true,
+            },
+          ],
+        );
+        for (const item of builtins) assert.match(item.cid, /^bafy/);
         const { readCar } = await import(
           new URL(
             "./dist/authoring.js",

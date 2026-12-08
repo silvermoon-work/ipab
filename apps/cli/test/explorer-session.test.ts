@@ -417,6 +417,55 @@ describe(
           expect(await host.handle({ operation: "sources" }, signal)).toEqual(
             [],
           );
+
+          // status includes recorded content pins and holds, and reads builtin block
+          state.saveContentPin({
+            reference: plainCid,
+            owner: "pin:plain",
+            cid: plainCid,
+            targetCid: plainCid,
+            swarm: null,
+            name: null,
+            status: "ready",
+            freshness: "current",
+            error: null,
+          });
+          state.saveHold({
+            owner: "hold:exec",
+            backend: f.store.configuration,
+            roots: [plainCid],
+            pid: process.pid,
+            session: null,
+            recordId: null,
+          });
+          state.saveHold({
+            owner: "hold:hist",
+            backend: f.store.configuration,
+            roots: [plainCid],
+            pid: null,
+            session: null,
+            recordId: "run-1",
+          });
+          const pinnedStatus = (await host.handle(
+            { operation: "status", cid: plainCid },
+            signal,
+          )) as {
+            pins: { owner: string }[];
+            holds: { lifecycle: string }[];
+          };
+          expect(pinnedStatus.pins.some((p) => p.owner === "pin:plain")).toBe(
+            true,
+          );
+          expect(pinnedStatus.holds.map((h) => h.lifecycle).sort()).toEqual([
+            "execution",
+            "history-record",
+          ]);
+          const builtinCid = builtins.pins[0]!.cid;
+          const builtinBlock = (await host.handle(
+            { operation: "block", cid: builtinCid },
+            signal,
+          )) as Uint8Array;
+          expect(builtinBlock.byteLength).toBeGreaterThan(0);
         } finally {
           state.close();
         }

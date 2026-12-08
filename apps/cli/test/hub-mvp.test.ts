@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { createServer } from "node:http";
 import * as dagPb from "@ipld/dag-pb";
 import { importer } from "ipfs-unixfs-importer";
 import { CID } from "multiformats/cid";
@@ -57,6 +58,9 @@ import {
 } from "../src/hub-server.js";
 import type * as IdentityModule from "../src/identity.js";
 import type { Identity } from "../src/identity.js";
+import * as identities from "../src/identity.js";
+import { ExplorerHost } from "../src/explorer-host.js";
+import { builtinContent } from "../src/builtins.js";
 import { State } from "../src/state.js";
 import {
   encodeUnixfsDirectory,
@@ -226,6 +230,130 @@ describe(
         permissions,
       });
     }
+
+    it("Explorer keeps local-only reads offline and separates verified HEAD, metadata fetch and retention records", async () => {
+      const { root, owner, server } = await startTestHub();
+      const builtins = await builtinContent();
+      const state = new State(join(root, "explorer-state"), builtins.pins);
+      let gatewayRequests = 0;
+      const gateway = createServer((_request, response) => {
+        gatewayRequests++;
+        response.writeHead(500).end("Unexpected Explorer gateway request");
+      });
+      await new Promise<void>((resolve, reject) => {
+        gateway.once("error", reject);
+        gateway.listen(0, "127.0.0.1", resolve);
+      });
+      const address = gateway.address();
+      if (!address || typeof address === "string")
+        throw new Error("Missing gateway address");
+      const store = new IpfsStore({
+        dataDir: join(root, "explorer-blocks"),
+        gateway: `http://127.0.0.1:${String(address.port)}`,
+      });
+      const fetcher = vi.fn<typeof fetch>((...args) => fetch(...args));
+      const identity = vi
+        .spyOn(identities, "accountIdentity")
+        .mockResolvedValue(owner);
+      const explorer = new ExplorerHost(state, store, builtins, {}, fetcher);
+      const signal = new AbortController().signal;
+      const source = { url: server.url, owner: owner.publicKey };
+      try {
+        await saveHubSwarm(state.directory, {
+          ...source,
+          alias: "explorer",
+          knownAuthorityEpoch: 1,
+        });
+        const registrations = await readFile(
+          hubSwarmsPath(state.directory),
+          "utf8",
+        );
+        expect(
+          await explorer.handle({ operation: "sources" }, signal),
+        ).toMatchObject([{ ...source, alias: "explorer" }]);
+        expect(fetcher).not.toHaveBeenCalled();
+        await expect(
+          explorer.handle({ operation: "check", source }, signal),
+        ).rejects.toThrow("authorization");
+        const observed = (await explorer.handle(
+          { operation: "check", source, allowNetwork: true },
+          signal,
+        )) as Record<string, unknown>;
+        expect(observed.seq).toBe(1);
+        expect(observed.headCid).not.toBe(observed.snapshotCid);
+        expect(observed.snapshotCid).not.toBe(observed.fsRootCid);
+        const count = fetcher.mock.calls.length;
+        const rootCid = observed.fsRootCid;
+        const missing = await explorer.handle(
+          { operation: "status", cid: rootCid },
+          signal,
+        );
+        expect(missing).toMatchObject({
+          availability: "missing",
+          builtin: false,
+          retentionConfirmation: "recorded-only",
+        });
+        await expect(
+          explorer.handle({ operation: "inspect", cid: rootCid }, signal),
+        ).rejects.toThrow();
+        expect(fetcher).toHaveBeenCalledTimes(count);
+        const inspected = await explorer.handle(
+          { operation: "inspect", cid: rootCid, source, allowNetwork: true },
+          signal,
+        );
+        expect(inspected).toHaveProperty("cid", rootCid);
+        const fetched = fetcher.mock.calls.length;
+        expect(
+          await explorer.handle({ operation: "inspect", cid: rootCid }, signal),
+        ).toEqual(inspected);
+        expect(fetcher).toHaveBeenCalledTimes(fetched);
+        expect(
+          await explorer.handle({ operation: "status", cid: rootCid }, signal),
+        ).toMatchObject({ availability: "complete", pins: [], holds: [] });
+        expect(fetcher).toHaveBeenCalledTimes(fetched);
+        await expect(
+          explorer.handle(
+            { operation: "status", cid: rootCid, source, allowNetwork: true },
+            signal,
+          ),
+        ).rejects.toThrow("local-only");
+        await expect(
+          explorer.handle({ operation: "block", cid: rootCid, source }, signal),
+        ).rejects.toThrow("Local-only");
+        await expect(
+          explorer.handle(
+            {
+              operation: "block",
+              cid: rootCid,
+              source: { ...source, url: "http://127.0.0.1:8" },
+              allowNetwork: true,
+            },
+            signal,
+          ),
+        ).rejects.toThrow("Verify");
+        const builtin = builtins.pins[0]!;
+        expect(
+          await explorer.handle(
+            { operation: "status", cid: builtin.cid },
+            signal,
+          ),
+        ).toMatchObject({ builtin: true, availability: "unknown" });
+        expect(gatewayRequests).toBe(0);
+        expect(await readFile(hubSwarmsPath(state.directory), "utf8")).toBe(
+          registrations,
+        );
+      } finally {
+        identity.mockRestore();
+        state.close();
+        await store.close();
+        await new Promise<void>((resolve, reject) => {
+          gateway.close((error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+      }
+    });
 
     it("TC-01: verifies /v1/info exact schema and 2-hop trust chain across Hub switch and rejects untrusted/tampered Hubs", async () => {
       const hubA = await newIdentity();

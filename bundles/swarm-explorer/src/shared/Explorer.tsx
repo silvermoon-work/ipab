@@ -6,16 +6,20 @@ import {
   type RefObject,
 } from "react";
 import { FileBrowser } from "./FileBrowser.js";
+import { HubPanel } from "./HubPanel.js";
 import {
   categories,
   categoryFor,
   isLocalSwarmUrl,
+  isHubPlaceholder,
   type Actions,
   type Category,
   type Current,
   type Inspection,
   type Snapshot,
   type FileEntry,
+  record,
+  parseInspection,
 } from "./model.js";
 
 function failure(cause: unknown): string {
@@ -100,6 +104,9 @@ export function Explorer({
   const [selected, setSelected] = useState<string>();
   const [selectedEntry, setSelectedEntry] = useState<FileEntry>();
   const [inspection, setInspection] = useState<Inspection>();
+  const [storage, setStorage] = useState<string>();
+  const [fetchCid, setFetchCid] = useState("");
+  const [fetchConsent, setFetchConsent] = useState(false);
   const [current, setCurrent] = useState<Current>();
   const [error, setError] = useState("");
   const [pending, setPending] = useState("");
@@ -108,6 +115,52 @@ export function Explorer({
   const request = useRef<AbortController | null>(null);
   const stateDialog = useRef<HTMLDialogElement | null>(null);
   useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    const readState = actions?.state;
+    if (!readState) return;
+    const controller = new AbortController();
+    let running = false;
+    const timer = setInterval(() => {
+      if (running) return;
+      running = true;
+      void readState(controller.signal)
+        .then((next) => {
+          if (!controller.signal.aborted)
+            setSnapshot((current) =>
+              current.cid === next.cid ? current : next,
+            );
+        })
+        .catch((cause: unknown) => {
+          if (!controller.signal.aborted) setError(failure(cause));
+        })
+        .finally(() => {
+          running = false;
+        });
+    }, 2000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [actions]);
+  useEffect(() => {
+    setSnapshot(initialSnapshot);
+  }, [initialSnapshot]);
+  useEffect(() => {
+    request.current?.abort();
+    setSelected(undefined);
+    setSelectedEntry(undefined);
+    setInspection(undefined);
+    setStorage(undefined);
+    setConsent(false);
+  }, [snapshot.cid]);
+  useEffect(() => {
+    setCurrent(undefined);
+  }, [snapshot.state.configUrl]);
+  useEffect(() => {
+    setStorage(undefined);
+    setFetchConsent(false);
+    setFetchCid("");
+  }, [selected, inspection, snapshot.cid]);
   const names = Object.keys(snapshot.state.names).sort((a, b) =>
     a < b ? -1 : a > b ? 1 : 0,
   );
@@ -320,6 +373,110 @@ export function Explorer({
             <h2 id="inspector-heading">
               {isFileBrowser ? "Details" : "Selection inspector"}
             </h2>
+            <button
+              type="button"
+              className="quiet"
+              disabled={!actions?.hub || !!pending}
+              onClick={() => {
+                if (!actions?.hub) return;
+                void perform(
+                  "Checking local availability and retention records",
+                  async (signal) => {
+                    const result = record(
+                      JSON.parse(
+                        await actions.hub!(
+                          {
+                            operation: "status",
+                            cid: inspection?.cid ?? target ?? snapshot.cid,
+                          },
+                          signal,
+                        ),
+                      ),
+                    );
+                    if (!signal.aborted)
+                      setStorage(JSON.stringify(result, null, 2));
+                  },
+                );
+              }}
+            >
+              Check local availability and retention records
+            </button>
+            {storage && (
+              <div className="storage-result">
+                <p>
+                  Local availability and retention are independent. Records are
+                  not confirmed durable copies; Hub cache is not a persistent
+                  pin.
+                </p>
+                <pre>{storage}</pre>
+              </div>
+            )}
+            {target && (
+              <fieldset disabled={!actions?.hub || !!pending}>
+                <legend>
+                  Fetch missing target metadata from the verified Hub
+                </legend>
+                <label>
+                  Exact CID to fetch
+                  <select
+                    value={fetchCid || target}
+                    onChange={(event) => {
+                      setFetchCid(event.target.value);
+                      setFetchConsent(false);
+                    }}
+                  >
+                    {[
+                      ...new Set([
+                        target,
+                        inspection?.cid,
+                        inspection?.artifact?.value,
+                        inspection?.artifact?.previous,
+                      ]),
+                    ]
+                      .filter((cid): cid is string => !!cid)
+                      .map((cid) => (
+                        <option key={cid} value={cid}>
+                          {cid}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label className="consent">
+                  <input
+                    type="checkbox"
+                    checked={fetchConsent}
+                    onChange={(event) => {
+                      setFetchConsent(event.target.checked);
+                    }}
+                  />
+                  Authorize one metadata fetch at the selected, verified Hub. No
+                  HEAD check, version switch or persistent pin.
+                </label>
+                <button
+                  type="button"
+                  disabled={!fetchConsent}
+                  onClick={() => {
+                    if (!actions?.hub) return;
+                    setFetchConsent(false);
+                    void perform(
+                      "Fetching selected metadata",
+                      async (signal) => {
+                        await actions.hub!(
+                          {
+                            operation: "fetch",
+                            cid: fetchCid || target,
+                            allowNetwork: true,
+                          },
+                          signal,
+                        );
+                      },
+                    );
+                  }}
+                >
+                  Fetch selected metadata
+                </button>
+              </fieldset>
+            )}
             {selected && target ? (
               <>
                 <dl>
@@ -378,8 +535,8 @@ export function Explorer({
                   <div className="inspection-result">
                     <h3>{inspection.title || "Untitled Bundle"}</h3>
                     <p>
-                      {inspection.cid !== inspection.targetCid
-                        ? "Artifact resolved by the host. Payload shown below."
+                      {inspection.artifact
+                        ? "Versioned Artifact binding. Payload and previous version are separate exact CIDs."
                         : "Direct Bundle target; no Artifact wrapper reported."}
                     </p>
                     <dl>
@@ -402,6 +559,53 @@ export function Explorer({
                         value={inspection.schemaCid}
                       />
                     </dl>
+                    {inspection.artifact && (
+                      <>
+                        <dl>
+                          <CopyValue
+                            label="Artifact value CID"
+                            value={inspection.artifact.value}
+                          />
+                          <dt>Timestamp</dt>
+                          <dd>{inspection.artifact.timestamp}</dd>
+                          {inspection.artifact.previous && (
+                            <CopyValue
+                              label="Previous binding CID"
+                              value={inspection.artifact.previous}
+                            />
+                          )}
+                        </dl>
+                        {inspection.artifact.previous && (
+                          <button
+                            type="button"
+                            className="quiet"
+                            disabled={!actions?.hub || !!pending}
+                            onClick={() => {
+                              if (!actions?.hub) return;
+                              void perform(
+                                "Reading one previous binding",
+                                async (signal) => {
+                                  const previous = parseInspection(
+                                    JSON.parse(
+                                      await actions.hub!(
+                                        {
+                                          operation: "previous",
+                                          binding: target,
+                                        },
+                                        signal,
+                                      ),
+                                    ),
+                                  );
+                                  if (!signal.aborted) setInspection(previous);
+                                },
+                              );
+                            }}
+                          >
+                            Read one previous version locally
+                          </button>
+                        )}
+                      </>
+                    )}
                     <p>No target application was executed.</p>
                   </div>
                 )}
@@ -420,12 +624,22 @@ export function Explorer({
               <dl>
                 <CopyValue label="State CID" value={snapshot.cid} />
               </dl>
+              <HubPanel
+                {...(actions ? { actions } : {})}
+                snapshot={snapshot}
+                onView={setSnapshot}
+              />
               {snapshot.state.configUrl ? (
                 isLocalSwarmUrl(snapshot.state.configUrl) ? (
                   <p>
                     Built-in local Swarm. This single-machine snapshot has no
                     remote Variable service, so remote current-State checks do
                     not apply.
+                  </p>
+                ) : isHubPlaceholder(snapshot.state.configUrl) ? (
+                  <p>
+                    This embedded Config URL is a placeholder, not a Hub
+                    discovery endpoint. Select a trusted Hub source above.
                   </p>
                 ) : (
                   <>
@@ -442,6 +656,7 @@ export function Explorer({
                     </p>
                     <label className="consent">
                       <input
+                        id="scope-consent"
                         type="checkbox"
                         checked={consent}
                         onChange={(event) => {
@@ -462,6 +677,7 @@ export function Explorer({
                         }
                         onClick={() => {
                           if (!actions) return;
+                          setConsent(false);
                           setCurrent(undefined);
                           void perform(
                             "Checking current State",

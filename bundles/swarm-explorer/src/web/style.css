@@ -11,6 +11,29 @@
 body {
   margin: 0;
 }
+.hub-panel {
+  display: grid;
+  gap: 0.75rem;
+  margin: 1.25rem 0;
+  padding: 1rem 0;
+  border-block: 1px solid #879bb2;
+}
+.hub-panel label:not(.consent) {
+  display: grid;
+  gap: 0.3rem;
+}
+.hub-panel input:not([type="checkbox"]) {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #879bb2;
+  border-radius: 4px;
+  padding: 0.45rem;
+}
+.storage-result pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 76ch;
+}
 button,
 input {
   font: inherit;
@@ -823,4 +846,101 @@ footer {
     padding: 0.5rem 0;
     font-size: 0.6875rem;
   }
+}
+.inspector fieldset {
+  margin: 1rem 0 0;
+  padding: 0.85rem;
+  border: 1px solid #cedae8;
+  border-radius: 4px;
+  display: grid;
+  gap: 0.55rem;
+}
+.inspector fieldset legend {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  padding: 0 0.25rem;
+}
+.inspector fieldset label:not(.consent) {
+  display: grid;
+  gap: 0.3rem;
+  font-size: 0.8125rem;
+}
+.inspector fieldset select {
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  border: 1px solid #879bb2;
+  border-radius: 4px;
+  padding: 0.4rem;
+  background: white;
+  color: inherit;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  color: #e2ecf7;
+  background: #141b24;
+}
+:root[data-theme="dark"] .file-workspace {
+  --file-border: #2c3847;
+  color: #e2ecf7;
+  background: #141b24;
+}
+:root[data-theme="dark"] .reading-surface,
+:root[data-theme="dark"] .state-dialog,
+:root[data-theme="dark"] .file-row,
+:root[data-theme="dark"] .names-list button {
+  background: #1b2430;
+  color: #e2ecf7;
+  border-color: #2c3847;
+}
+:root[data-theme="dark"] .file-workspace .inspector,
+:root[data-theme="dark"] .folder-sidebar {
+  background: #17202b;
+  border-color: #2c3847;
+}
+:root[data-theme="dark"] input,
+:root[data-theme="dark"] select {
+  background: #111821;
+  color: #e2ecf7;
+  border-color: #3a4a5e;
+}
+:root[data-theme="dark"] .quiet,
+:root[data-theme="dark"] .file-workspace .quiet {
+  background: transparent;
+  color: #8cb7ff;
+  border-color: #3a4a5e;
+}
+:root[data-theme="dark"] .quiet:hover:enabled,
+:root[data-theme="dark"] .file-workspace .quiet:hover:enabled,
+:root[data-theme="dark"] .file-row:hover:enabled,
+:root[data-theme="dark"] .folder-sidebar button:hover:enabled,
+:root[data-theme="dark"] .names-list button:hover:enabled {
+  background: #233042;
+}
+:root[data-theme="dark"] .file-row[aria-pressed="true"],
+:root[data-theme="dark"] .folder-sidebar button[aria-current="location"],
+:root[data-theme="dark"] .names-list button[aria-pressed="true"] {
+  background: #1e3556;
+  color: #d6e7ff;
+  border-color: #4b82e5;
+}
+:root[data-theme="dark"] dt,
+:root[data-theme="dark"] .hint,
+:root[data-theme="dark"] .empty,
+:root[data-theme="dark"] .file-kind,
+:root[data-theme="dark"] .file-cid,
+:root[data-theme="dark"] .file-columns,
+:root[data-theme="dark"] .folder-status,
+:root[data-theme="dark"] .app-header p,
+:root[data-theme="dark"] footer {
+  color: #9eb1c6;
+}
+:root[data-theme="dark"] .error {
+  background: #3a1d20;
+  color: #ffb8b3;
+  border-color: #6b2d32;
+}
+:root[data-theme="dark"] .inspector fieldset,
+:root[data-theme="dark"] .hub-panel {
+  border-color: #2c3847;
 }

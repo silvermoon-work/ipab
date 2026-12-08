@@ -6,6 +6,11 @@ export type { BundleInspection } from "./context-types.js";
 
 export interface AppContext {
   readonly appCid: string;
+  explorerRead?(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
   /** Opt into explicit Bundle results; exiting without submission cancels the session. */
   beginOpenSession(
     inputCid: string,
@@ -154,6 +159,8 @@ export function createContext(port: Port): {
     }
   };
   const context: AppContext = {
+    explorerRead: (request, options = {}) =>
+      rpc("explorerRead", request, options.signal),
     async beginOpenSession(inputCid, options = {}) {
       await rpc(
         "beginOpenSession",

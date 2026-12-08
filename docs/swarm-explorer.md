@@ -1,5 +1,56 @@
 # Swarm Explorer：需求与设计
 
+## M3：自托管 Hub、宿主内置 App 与双形态 Session
+
+Explorer 保持独立标准 App Bundle。CLI 构建时使用通用内置 App 声明，
+预编译至 `apps/cli/dist/builtins/app.swarm-explorer.car`；宿主提供只读
+`builtin:app.swarm-explorer` Pin 和块源，不把 App 强制写入远端 Swarm。
+安装 CLI 即可离线使用，随 CLI 升级。四种准确 State 类型默认回退到本机
+Explorer；State 自身 Registry 的显式定制关联优先，关联损坏必须报错。
+
+```sh
+ipab exec builtin:app.swarm-explorer STATE_CID
+ipab open STATE_CID
+```
+
+应用基于已落地的 `@ipab/open-sdk/mcp-apps`，通过 Daemon 的
+`session_open`／`session_exec` 和通用 `ui://ipab/session-host` 容器提供
+原生 MCP App UI，同时保留独立 Web UI 和文本工具。三种界面共享 Session
+导航状态。视口卸载、页面断连和取消单次请求不等于结束 Session；结束须显式
+调用宿主 Session close。Daemon 不包含 Explorer 专属 UI。
+
+### 自托管 Hub 与旧 Scope 协议不能混用
+
+本机注册发现只读取本机记录，或由用户输入可信 Hub URL／Owner。确认来源不
+联网；准确占位 `configUrl` 不作为 Hub 地址。每次联网均须显式授权：
+
+1. **检查 HEAD**：验证 Owner／Authority／Hub 签名链及已知 epoch、序号水位，
+   只取得验证链块，不取整树、不切换根。
+2. **取元数据**：对准确已观测根或已检查绑定／payload／previous CID 单次
+   授权，限额取块到独立 Hub cache，不持久 pin、不重新检查 HEAD。
+3. **切换视图**：只切换到该次已观测的准确 `fsRootCid`，失败保留原视图。
+
+M1 链为 `/v1/info.headCid → HubHead.current → HubSnapshot.fsRootCid`；
+只有最后一层是 v7 UnixFS 文件树。成员／资料变化可改变前两层但不改变文件树。
+界面同时显示三层 CID、Swarm ID、seq、Authority epoch 和检查时间；不同 CID
+不等于版本新旧关系。Swarm ID 不是公钥，Hub Snapshot history 不是 Artifact 链。
+下文 Variable／Publication 内容只描述历史 Scope 协议，不适用于 M1 Hub。
+
+### 本地只读边界与可用性
+
+应用依赖宿主专用 `explorerRead` 能力：默认仅读本机普通块目录、内置块和
+Hub cache。缺块明确报错，不降级到可能联网的通用 host reader；旧宿主提示升级。
+只读能力不暴露私钥，也不提供未来 `hub-fs-api` 的写接口。
+
+FS direct binding 原样检查；只有准确 Artifact 类型才展示 `value`、timestamp
+及逐次读取的 `previous`。历史检测循环并限制 64 层，不自动追踪 payload。
+本地 availability 的 complete／partial／missing／unknown 与 Pin／hold
+保留记录独立展示；记录不表示本次已确认持久性，缓存不表示 persistent pin。
+IPLD closure 检查不沿 JSON 字符串形式的 Artifact 链。
+
+读请求保持 20 秒、64 层、1,000 项、64 KiB 单块、4 MiB 累计和 48 KiB
+响应边界。不支持或超限返回明确错误／unknown 原因，不伪造空结果。
+
 ## 最新 v7 文件浏览器
 
 v7 UnixFS 根使用普通文件管理器布局：文件夹侧栏、返回／前进／上一级、
@@ -19,7 +70,7 @@ State and origin 属于整个快照的全局信息，不随文件选择变化；
 只为最新 v7 提供文件树模式；v5／v6 保留下文旧 Names 界面，不迁移数据。
 目录逐层按需读取，验证 SHA-256 CID，不再递归发现／静默遗漏整树路径。
 列表中的 Bundle 标记仅表示存在 manifest，准确类型由显式 Inspect 校验。
-只读，不下载文件到本机、不执行目标、不注册、不发布。
+只读，不导出文件、不执行目标、不注册、不发布；仅经显式授权缓存有界元数据。
 
 目录请求限定 20 秒、64 层路径、1,000 个直接子项、单块 64 KiB、
 总读取 4 MiB、响应 48 KiB；暂不支持 HAMT 分片目录。

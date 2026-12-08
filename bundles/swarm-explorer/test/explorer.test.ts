@@ -6,6 +6,9 @@ import {
   swarmStateSchema,
 } from "@ipab/bundle/swarm-state";
 import { valueCid } from "@ipab/bundle/pointer/scope";
+import { artifactType } from "@ipab/bundle/swarm-state/contract";
+import { encodeSchema } from "@ipab/bundle/data";
+import { localExplorerContext } from "../src/server/host.js";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
@@ -19,7 +22,7 @@ import {
   readText,
   type ExplorerContext,
 } from "../src/server/explorer.js";
-import { LOCAL_SWARM_URL } from "../src/shared/model.js";
+import { LOCAL_SWARM_URL, record, text } from "../src/shared/model.js";
 import { cid, other, publication, publicationCid, snapshot } from "./data.js";
 
 const signal = new AbortController().signal;
@@ -79,6 +82,235 @@ function service(
   });
 }
 describe("bounded State reads and exact types", { tags: ["unit"] }, () => {
+  it("keeps Artifact bindings and one-step history distinct, bounded and generation-safe", async () => {
+    const ctx = context();
+    const artifactSchema = (await encodeSchema(artifactType)).cid.toString();
+    ctx.inspectBundle.mockImplementation((reference) =>
+      Promise.resolve({
+        cid: reference,
+        targetCid: reference,
+        title: "Binding",
+        description: "",
+        entry: "entry.json",
+        contentType: "application/json",
+        schemaCid:
+          reference === other
+            ? swarmStateSchema.cid.toString()
+            : artifactSchema,
+        files: ["entry.json"],
+      }),
+    );
+    ctx.readFile.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            value: publicationCid,
+            previous: other,
+            timestamp: "2026-12-08T00:00:00.000Z",
+          }),
+        ).body!,
+      ),
+    );
+    const explorerRead = vi
+      .fn()
+      .mockResolvedValue({ availability: "missing", pins: [], holds: [] });
+    const methods = explorerMethods(ctx, snapshot, { ...ctx, explorerRead });
+    const hub = async (input: unknown) =>
+      text(await methods.hub.invoke(JSON.stringify(input), call));
+    await expect(hub({ operation: "previous", binding: cid })).rejects.toThrow(
+      "Inspect",
+    );
+    await expect(
+      hub({ operation: "status", cid: publicationCid }),
+    ).rejects.toThrow("known binding");
+    expect(await methods.inspect.invoke("notes/field", call)).toMatchObject({
+      cid,
+      artifact: { previous: other, value: publicationCid },
+    });
+    expect(
+      JSON.parse(await hub({ operation: "status", cid: publicationCid })),
+    ).toHaveProperty("availability", "missing");
+    expect(
+      JSON.parse(await hub({ operation: "previous", binding: cid })),
+    ).toMatchObject({ cid: other });
+    await expect(hub({ operation: "previous", binding: cid })).rejects.toThrow(
+      "History ends",
+    );
+    // Two concurrent reads must not append the same previous binding twice.
+    await methods.inspect.invoke("notes/field", call);
+    const results = await Promise.allSettled([
+      hub({ operation: "previous", binding: cid }),
+      hub({ operation: "previous", binding: cid }),
+    ]);
+    expect(
+      results.filter((result) => result.status === "fulfilled"),
+    ).toHaveLength(1);
+    ctx.readFile.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            value: publicationCid,
+            previous: cid,
+            timestamp: "2026-12-08T00:00:00.000Z",
+          }),
+        ).body!,
+      ),
+    );
+    await methods.inspect.invoke("notes/field", call);
+    await expect(hub({ operation: "previous", binding: cid })).rejects.toThrow(
+      "cycle",
+    );
+    let release!: () => void;
+    ctx.inspectBundle.mockImplementationOnce(async (reference) => {
+      await new Promise<void>((done) => {
+        release = done;
+      });
+      return {
+        cid: reference,
+        targetCid: reference,
+        title: "",
+        description: "",
+        entry: "entry.json",
+        contentType: "application/json",
+        schemaCid: swarmStateSchema.cid.toString(),
+        files: [],
+      };
+    });
+    const pending = methods.inspect.invoke("ipab", call);
+    await vi.waitFor(() => {
+      expect(release).toBeTypeOf("function");
+    });
+    await hub({
+      operation: "select",
+      source: { url: "https://hub.example.org", owner },
+    });
+    release();
+    await expect(pending).rejects.toThrow("State changed");
+  });
+  it("separates local discovery, source selection, verification, fetch and exact navigation", async () => {
+    const ctx = context();
+    const source = { url: "https://hub.example.org", owner };
+    const observation = {
+      ...source,
+      swarmId: "0123456789abcdef",
+      headCid: publicationCid,
+      snapshotCid: other,
+      fsRootCid: cid,
+      seq: 1,
+      authorityEpoch: 1,
+      checkedAt: "2026-12-08T00:00:00.000Z",
+    };
+    const explorerRead = vi.fn(async (request: unknown) => {
+      const data = record(request);
+      if (data.operation === "sources") return [source];
+      if (data.operation === "check") return observation;
+      if (data.operation === "inspect")
+        return ctx.inspectBundle(String(data.cid));
+      if (data.operation === "file")
+        return new TextEncoder().encode(JSON.stringify(snapshot.state));
+      throw new Error("Unsupported host request");
+    });
+    const methods = explorerMethods(ctx, snapshot, { ...ctx, explorerRead });
+    const hub = async (input: unknown) =>
+      text(await methods.hub.invoke(JSON.stringify(input), call));
+    expect(JSON.parse(await hub({ operation: "state" }))).toEqual({
+      source: null,
+      observation: null,
+    });
+    expect(JSON.parse(await hub({ operation: "sources" }))).toEqual([source]);
+    await expect(
+      hub({ operation: "check", allowNetwork: true }),
+    ).rejects.toThrow("Select");
+    await hub({ operation: "select", source });
+    expect(explorerRead).toHaveBeenCalledTimes(1);
+    await expect(hub({ operation: "check" })).rejects.toThrow("Authorize");
+    await expect(
+      hub({ operation: "fetch", allowNetwork: true }),
+    ).rejects.toThrow("Verify");
+    expect(
+      JSON.parse(await hub({ operation: "check", allowNetwork: true })),
+    ).toEqual(observation);
+    expect(
+      record(JSON.parse(text(await methods.state.invoke(null, call)))).cid,
+    ).toBe(cid);
+    await expect(hub({ operation: "view", cid: other })).rejects.toThrow(
+      "exact filesystem",
+    );
+    await expect(
+      hub({ operation: "fetch", cid: publicationCid, allowNetwork: true }),
+    ).rejects.toThrow("explicitly inspected");
+    expect(
+      JSON.parse(
+        await hub({ operation: "fetch", cid: other, allowNetwork: true }),
+      ),
+    ).toMatchObject({
+      cid: other,
+      cached: true,
+      switched: false,
+      retention: "not-pinned",
+    });
+    expect(explorerRead).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "file",
+        allowNetwork: true,
+        source,
+      }),
+      expect.anything(),
+    );
+    await expect(hub({ operation: "unknown" })).rejects.toThrow("Unsupported");
+    let release!: () => void;
+    explorerRead.mockImplementationOnce(async () => {
+      await new Promise<void>((done) => {
+        release = done;
+      });
+      return observation;
+    });
+    const pending = hub({ operation: "check", allowNetwork: true });
+    await vi.waitFor(() => {
+      expect(release).toBeTypeOf("function");
+    });
+    await expect(
+      hub({ operation: "check", allowNetwork: true }),
+    ).rejects.toThrow("already in progress");
+    await hub({
+      operation: "select",
+      source: { ...source, url: "https://different.example.org" },
+    });
+    release();
+    await expect(pending).rejects.toThrow("source changed");
+    expect(
+      record(JSON.parse(await hub({ operation: "state" }))).observation,
+    ).toBeNull();
+  });
+  it("never falls back to general host reads when the local bridge is missing or malformed", async () => {
+    const ctx = context();
+    await expect(
+      localExplorerContext(ctx).readFile(cid, "entry.json"),
+    ).rejects.toThrow("upgrade the CLI");
+    expect(ctx.readFile).not.toHaveBeenCalled();
+    const explorerRead = vi.fn().mockResolvedValue("not binary");
+    const local = localExplorerContext({ ...ctx, explorerRead });
+    await expect(local.readBlock!(cid)).rejects.toThrow("byte response");
+    explorerRead.mockResolvedValue(new Uint8Array(100));
+    await expect(local.readBlock!(cid, { maxBytes: 2 })).rejects.toThrow(
+      "read limit",
+    );
+    expect((await local.readBlock!(cid)).byteLength).toBe(100);
+    expect(
+      (
+        await new Response(
+          await local.readFile(cid, "entry.json"),
+        ).arrayBuffer()
+      ).byteLength,
+    ).toBe(100);
+    explorerRead.mockResolvedValue(await ctx.inspectBundle(cid));
+    expect((await local.inspectBundle(cid)).cid).toBe(cid);
+    explorerRead.mockResolvedValue({
+      ...(await ctx.inspectBundle(cid)),
+      files: [42],
+    });
+    await expect(local.inspectBundle(cid)).rejects.toThrow("file list");
+  });
   it("enforces directory budgets and reports unsupported or corrupt UnixFS content", async () => {
     const blocks = new Map<string, Uint8Array>();
     async function block(
@@ -375,13 +607,12 @@ describe(
         cid: other,
         targetCid: cid,
       });
-      expect(await methods.inspect.invoke("notes/field", call)).toMatchObject({
-        targetCid: cid,
-        cid: other,
-      });
+      await expect(methods.inspect.invoke("notes/field", call)).rejects.toThrow(
+        "preserve",
+      );
       await expect(methods.view.invoke(cid, call)).rejects.toThrow("Check");
       await expect(methods.check.invoke("bad", call)).rejects.toThrow(
-        "Expected null",
+        "Authorize",
       );
     });
     it("retains a fixed snapshot on failed checks and only views the most recent checked State", async () => {
@@ -390,7 +621,7 @@ describe(
       vi.stubGlobal("fetch", fetcher);
       try {
         const methods = explorerMethods(ctx, snapshot);
-        expect(await methods.check.invoke(null, call)).toMatchObject({
+        expect(await methods.check.invoke(true, call)).toMatchObject({
           stateCid: cid,
         });
         await expect(methods.view.invoke(other, call)).rejects.toThrow("Check");
@@ -411,7 +642,7 @@ describe(
           "origin changed",
         );
         fetcher.mockRejectedValue(new Error("Offline"));
-        await expect(methods.check.invoke(null, call)).rejects.toThrow();
+        await expect(methods.check.invoke(true, call)).rejects.toThrow();
         await expect(methods.view.invoke(cid, call)).rejects.toThrow("Check");
       } finally {
         vi.unstubAllGlobals();
@@ -422,7 +653,7 @@ describe(
       vi.stubGlobal("fetch", service());
       try {
         const methods = explorerMethods(ctx, snapshot);
-        await methods.check.invoke(null, call);
+        await methods.check.invoke(true, call);
         const names = Object.fromEntries(
           Array.from({ length: 700 }, (_, index) => [`notes/${index}`, other]),
         );
@@ -561,7 +792,38 @@ describe(
         leafBundle.cid.toString(),
         expect.anything(),
       );
-      const methods = explorerMethods(ctx, loaded);
+      const source = { url: "https://hub.example.org", owner };
+      const observation = {
+        ...source,
+        swarmId: "0123456789abcdef",
+        headCid: publicationCid,
+        snapshotCid: other,
+        fsRootCid: v7Cid,
+        seq: 1,
+        authorityEpoch: 1,
+        checkedAt: "2026-12-08T00:00:00.000Z",
+      };
+      const explorerRead = vi.fn(async (request: unknown) => {
+        const data = record(request);
+        if (data.operation === "check") return observation;
+        if (data.operation === "inspect")
+          return ctx.inspectBundle(text(data.cid));
+        if (data.operation === "block") return ctx.readBlock!(text(data.cid));
+        if (data.operation === "file")
+          return new TextEncoder().encode(JSON.stringify(v7Entry));
+        throw new Error("Unexpected Hub bridge operation");
+      });
+      const methods = explorerMethods(ctx, loaded, { ...ctx, explorerRead });
+      const hub = async (input: unknown) =>
+        text(await methods.hub.invoke(JSON.stringify(input), call));
+      await hub({ operation: "select", source });
+      await hub({ operation: "check", allowNetwork: true });
+      expect(
+        JSON.parse(await hub({ operation: "fetch", allowNetwork: true })),
+      ).toMatchObject({ cached: true, switched: false });
+      expect(
+        JSON.parse(await hub({ operation: "view", cid: v7Cid })),
+      ).toMatchObject({ cid: v7Cid });
       await expect(methods.inspect.invoke("docs/note", call)).rejects.toThrow(
         "does not exist",
       );

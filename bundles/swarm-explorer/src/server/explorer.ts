@@ -6,6 +6,7 @@ import {
   previousSwarmStateType,
   swarmRootType,
   swarmStateType,
+  artifactType,
 } from "@ipab/bundle/swarm-state/contract";
 import { encodeSchema } from "@ipab/bundle/data";
 import { ScopeClient } from "@ipab/bundle/pointer/scope";
@@ -18,16 +19,26 @@ import { sha256 } from "multiformats/hashes/sha2";
 import type { BundleInspection } from "../../../../apps/cli/src/context-types.js";
 import {
   isLocalSwarmUrl,
+  isHubPlaceholder,
   parseCurrent,
   parseInspection,
   parseDirectory,
   directoryPath,
   record,
   text,
+  parseArtifact,
+  parseHubSource,
+  parseHubObservation,
   type Current,
   type Directory,
+  type Inspection,
   type Snapshot,
 } from "../shared/model.js";
+import {
+  bridge,
+  localExplorerContext,
+  type ExplorerHostContext,
+} from "./host.js";
 
 export interface ExplorerContext {
   inspectBundle(
@@ -181,7 +192,8 @@ export async function loadSnapshot(
       canCheck:
         typeof context.readBlock === "function" &&
         !!rootState.configUrl &&
-        !isLocalSwarmUrl(rootState.configUrl),
+        !isLocalSwarmUrl(rootState.configUrl) &&
+        !isHubPlaceholder(rootState.configUrl),
     };
   }
   const state = parseSwarmState(entryJson);
@@ -289,19 +301,28 @@ export async function checkCurrent(
 export function explorerMethods(
   context: ExplorerContext,
   initialSnapshot: Snapshot,
+  host: ExplorerHostContext = context,
 ) {
   let snapshot = initialSnapshot;
   let verifiedCurrent: string | undefined;
   let checking = false;
+  let generation = 0;
+  let selectedSource: ReturnType<typeof parseHubSource> | undefined;
+  let observation: ReturnType<typeof parseHubObservation> | undefined;
+  const history = new Map<string, string[]>();
+  const knownCids = new Set([snapshot.cid]);
+  for (const cid of Object.values(snapshot.state.names)) knownCids.add(cid);
   const knownTargets = new Map<string, string>();
   function remember(directory: Directory | undefined) {
     if (!directory) return;
-    for (const entry of directory.entries)
+    for (const entry of directory.entries) {
+      knownCids.add(entry.cid);
       if (entry.kind === "bundle")
         knownTargets.set(
           directory.path ? `${directory.path}/${entry.name}` : entry.name,
           entry.cid,
         );
+    }
   }
   remember(snapshot.directory);
   const empty = {
@@ -310,7 +331,213 @@ export function explorerMethods(
       return null;
     },
   };
+  function boundedState(next: Snapshot) {
+    const serialized = JSON.stringify(next);
+    if (Buffer.byteLength(serialized) > 48 * 1024)
+      throw new Error(
+        "Current State is too large for navigation; open its CID with the CLI",
+      );
+    return serialized;
+  }
+  async function inspectTarget(cid: string, signal: AbortSignal) {
+    const bundle = await context.inspectBundle(cid, { signal });
+    if (bundle.targetCid !== cid || bundle.cid !== cid)
+      throw new Error(
+        "Inspection must preserve the exact binding, not follow Artifact value",
+      );
+    const inspection = parseInspection(bundle);
+    if (
+      inspection.schemaCid === (await encodeSchema(artifactType)).cid.toString()
+    ) {
+      const artifact = parseArtifact(
+        JSON.parse(
+          await readText(
+            await context.readFile(cid, inspection.entry, { signal }),
+            signal,
+            65536,
+          ),
+        ),
+      );
+      return { ...inspection, artifact };
+    }
+    return inspection;
+  }
+  function rememberInspection(inspection: Inspection) {
+    knownCids.add(inspection.cid);
+    if (inspection.artifact) {
+      knownCids.add(inspection.artifact.value);
+      if (inspection.artifact.previous)
+        knownCids.add(inspection.artifact.previous);
+    }
+  }
   return {
+    state: defineWebAppMethod({
+      request: empty,
+      response: { parse: (value) => text(value, 4 * 1024 * 1024) },
+      handle: () => boundedState(snapshot),
+    }),
+    hub: defineWebAppMethod({
+      request: { parse: (value) => text(value, 16384) },
+      response: { parse: (value) => text(value, 48 * 1024) },
+      async handle(input, { signal: requestSignal }) {
+        const signal = AbortSignal.any([
+          requestSignal,
+          AbortSignal.timeout(20_000),
+        ]);
+        const data = record(JSON.parse(input));
+        if (data.operation === "state")
+          return JSON.stringify({
+            source: selectedSource ?? null,
+            observation: observation ?? null,
+          });
+        if (data.operation === "sources")
+          return JSON.stringify(
+            await bridge(host, { operation: "sources" }, signal),
+          );
+        if (data.operation === "select") {
+          const next = parseHubSource(data.source);
+          signal.throwIfAborted();
+          generation++;
+          selectedSource = next;
+          observation = undefined;
+          verifiedCurrent = undefined;
+          return JSON.stringify(next);
+        }
+        if (data.operation === "status") {
+          const cid = text(data.cid, 256);
+          if (!knownCids.has(cid))
+            throw new Error(
+              "Inspect a known binding before querying its storage",
+            );
+          return JSON.stringify(
+            await bridge(host, { operation: "status", cid }, signal),
+          );
+        }
+        if (data.operation === "previous") {
+          const binding = text(data.binding, 256);
+          const chain = history.get(binding);
+          const version = generation;
+          if (!chain)
+            throw new Error(
+              "Inspect the original binding before reading its history",
+            );
+          if (chain.length >= 64)
+            throw new Error("Artifact history exceeds 64 levels");
+          const length = chain.length;
+          const current = await inspectTarget(chain[chain.length - 1]!, signal);
+          if (!current.artifact?.previous)
+            throw new Error("History ends at this direct Bundle or Artifact");
+          if (chain.includes(current.artifact.previous))
+            throw new Error("Artifact history contains a cycle");
+          const previous = await inspectTarget(
+            current.artifact.previous,
+            signal,
+          );
+          signal.throwIfAborted();
+          if (
+            version !== generation ||
+            history.get(binding) !== chain ||
+            chain.length !== length
+          )
+            throw new Error(
+              "Artifact history changed during this read; try again",
+            );
+          rememberInspection(previous);
+          chain.push(previous.cid);
+          return JSON.stringify(previous);
+        }
+        if (!selectedSource)
+          throw new Error("Select and confirm a Hub source first");
+        const selected = selectedSource;
+        const version = generation;
+        if (data.operation === "check") {
+          if (data.allowNetwork !== true)
+            throw new Error("Authorize this HEAD check explicitly");
+          if (checking)
+            throw new Error("Current-state check already in progress");
+          checking = true;
+          try {
+            const result = parseHubObservation(
+              await bridge(
+                host,
+                {
+                  operation: "check",
+                  source: selected,
+                  allowNetwork: true,
+                },
+                signal,
+              ),
+            );
+            signal.throwIfAborted();
+            if (version !== generation)
+              throw new Error("Hub source changed during this check");
+            observation = result;
+            return JSON.stringify(result);
+          } finally {
+            checking = false;
+          }
+        }
+        if (data.operation === "fetch") {
+          if (data.allowNetwork !== true || !observation)
+            throw new Error(
+              "Verify HEAD and authorize this content fetch explicitly",
+            );
+          const observed = observation;
+          const cid =
+            data.cid === undefined ? observed.fsRootCid : text(data.cid, 256);
+          if (cid !== observed.fsRootCid && !knownCids.has(cid))
+            throw new Error(
+              "Fetch only the observed root or an explicitly inspected target",
+            );
+          const remote = localExplorerContext(host, {
+            source: selected,
+            allowNetwork: true,
+          });
+          if (cid === observed.fsRootCid) {
+            await loadSnapshot(remote, cid, signal);
+          } else {
+            const bundle = await remote.inspectBundle(cid, { signal });
+            await readText(
+              await remote.readFile(cid, bundle.entry, { signal }),
+              signal,
+              65536,
+            );
+          }
+          signal.throwIfAborted();
+          if (version !== generation || observed !== observation)
+            throw new Error("Hub observation changed during this fetch");
+          return JSON.stringify({
+            cid,
+            cached: true,
+            switched: false,
+            retention: "not-pinned",
+          });
+        }
+        if (data.operation === "view") {
+          if (!observation || data.cid !== observation.fsRootCid || checking)
+            throw new Error(
+              "Switch only to the currently verified exact filesystem root",
+            );
+          const observed = observation;
+          const next = await loadSnapshot(context, observed.fsRootCid, signal);
+          signal.throwIfAborted();
+          if (version !== generation || observed !== observation)
+            throw new Error(
+              "Hub source or observation changed during navigation",
+            );
+          const serialized = boundedState(next);
+          snapshot = next;
+          generation++;
+          knownTargets.clear();
+          knownCids.clear();
+          history.clear();
+          knownCids.add(snapshot.cid);
+          remember(next.directory);
+          return serialized;
+        }
+        throw new Error("Unsupported Hub Explorer operation");
+      },
+    }),
     list: defineWebAppMethod({
       request: { parse: directoryPath },
       response: { parse: parseDirectory },
@@ -318,6 +545,7 @@ export function explorerMethods(
         if (snapshot.state.v !== 7)
           throw new Error("File browsing requires a v7 UnixFS State");
         const root = snapshot.cid;
+        const version = generation;
         const directory = await listDirectory(
           context,
           root,
@@ -325,7 +553,7 @@ export function explorerMethods(
           AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
         );
         signal.throwIfAborted();
-        if (snapshot.cid !== root)
+        if (generation !== version)
           throw new Error("State changed while opening the folder; try again");
         remember(directory);
         return directory;
@@ -335,6 +563,7 @@ export function explorerMethods(
       request: { parse: (value) => text(value) },
       response: { parse: parseInspection },
       async handle(name, { signal }) {
+        const version = generation;
         const target =
           snapshot.state.v === 7
             ? knownTargets.get(name)
@@ -342,19 +571,29 @@ export function explorerMethods(
               ? snapshot.state.names[name]
               : undefined;
         if (!target) throw new Error("Name does not exist in this State");
-        const bundle = await context.inspectBundle(target, { signal });
-        if (bundle.targetCid !== target)
-          throw new Error("Host inspection did not preserve the Name target");
-        return parseInspection(bundle);
+        const result = await inspectTarget(target, signal);
+        signal.throwIfAborted();
+        if (version !== generation)
+          throw new Error("State changed during inspection; try again");
+        rememberInspection(result);
+        history.set(target, [target]);
+        return result;
       },
     }),
     check: defineWebAppMethod({
-      request: empty,
+      request: {
+        parse(value: unknown) {
+          if (value !== true)
+            throw new Error("Authorize this Scope network check explicitly");
+          return true;
+        },
+      },
       response: { parse: parseCurrent },
       async handle(_value, { signal }) {
         if (checking)
           throw new Error("Current-state check already in progress");
         checking = true;
+        const version = generation;
         verifiedCurrent = undefined;
         const timeout = AbortSignal.timeout(20_000);
         try {
@@ -364,6 +603,8 @@ export function explorerMethods(
             AbortSignal.any([signal, timeout]),
           );
           signal.throwIfAborted();
+          if (version !== generation)
+            throw new Error("State changed during this check; try again");
           verifiedCurrent = current.stateCid;
           return current;
         } finally {
@@ -377,7 +618,11 @@ export function explorerMethods(
       async handle(cid, { signal }) {
         if (!verifiedCurrent || cid !== verifiedCurrent)
           throw new Error("Check the current State before viewing it");
+        const version = generation;
         const next = await loadSnapshot(context, cid, signal);
+        signal.throwIfAborted();
+        if (version !== generation || verifiedCurrent !== cid)
+          throw new Error("State changed during navigation; try again");
         if (next.state.configUrl !== snapshot.state.configUrl)
           throw new Error("State origin changed");
         const serialized = JSON.stringify(next);
@@ -387,6 +632,10 @@ export function explorerMethods(
           );
         signal.throwIfAborted();
         snapshot = next;
+        generation++;
+        history.clear();
+        knownCids.clear();
+        knownCids.add(next.cid);
         knownTargets.clear();
         remember(next.directory);
         return serialized;

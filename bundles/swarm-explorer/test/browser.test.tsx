@@ -8,6 +8,7 @@ import {
   LOCAL_SWARM_URL,
   type Actions,
   type Snapshot,
+  record,
 } from "../src/shared/model.js";
 import { cid, other, publicationCid, snapshot } from "./data.js";
 
@@ -24,6 +25,7 @@ afterEach(async () => {
   document.body.replaceChildren();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 function actions() {
   return {
@@ -91,6 +93,12 @@ async function click(name: string) {
     await Promise.resolve();
   });
 }
+async function update(callback: () => void) {
+  await act(async () => {
+    callback();
+    await Promise.resolve();
+  });
+}
 async function select(name = "notes/field") {
   const element = [...document.querySelectorAll(".names-list button")].find(
     (item) => item.querySelector(".name-path")?.textContent === name,
@@ -103,7 +111,7 @@ async function select(name = "notes/field") {
 }
 async function consent() {
   await act(async () => {
-    document.querySelector<HTMLInputElement>('[type="checkbox"]')!.click();
+    document.querySelector<HTMLInputElement>("#scope-consent")!.click();
     await Promise.resolve();
   });
 }
@@ -118,6 +126,260 @@ async function search(value: string) {
     await Promise.resolve();
   });
 }
+describe("explicit Hub and Artifact interactions", { tags: ["mock"] }, () => {
+  it("accepts manual sources, reports verification failures and polls only shared local state", async () => {
+    vi.useFakeTimers();
+    const source = {
+      url: "https://manual.example.org",
+      owner: "trusted-owner",
+    };
+    const observed = {
+      ...source,
+      swarmId: "0123456789abcdef",
+      headCid: publicationCid,
+      snapshotCid: other,
+      fsRootCid: cid,
+      seq: 1,
+      authorityEpoch: 1,
+      checkedAt: "2026-12-08T00:00:00.000Z",
+    };
+    const hub = vi
+      .fn<NonNullable<Actions["hub"]>>()
+      .mockResolvedValue(JSON.stringify({ source, observation: observed }));
+    const state = vi
+      .fn<NonNullable<Actions["state"]>>()
+      .mockResolvedValue({ ...snapshot, cid: other });
+    await mount({ actions: { ...actions(), hub, state } });
+    expect(document.body.textContent).toContain("Same filesystem tree");
+    await update(() => {
+      for (const [selector, value] of [
+        ['input[type="url"]', source.url],
+        ["input:not([type])", source.owner],
+      ]) {
+        const element = document.querySelector(`.hub-panel ${selector}`)!;
+        Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          "value",
+        )!.set!.call(element, value);
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    hub.mockResolvedValueOnce(JSON.stringify(source));
+    await click("Confirm source without connecting");
+    await update(() => {
+      document
+        .querySelector<HTMLInputElement>('.hub-panel input[type="checkbox"]')!
+        .click();
+    });
+    hub.mockRejectedValueOnce(new Error("Owner mismatch"));
+    await click("Check Hub HEAD");
+    expect(
+      document.querySelector(".hub-panel [role=alert]")!.textContent,
+    ).toContain("Owner mismatch");
+    await update(() => {
+      document
+        .querySelector<HTMLInputElement>('.hub-panel input[type="checkbox"]')!
+        .click();
+    });
+    hub.mockRejectedValueOnce("offline");
+    await click("Check Hub HEAD");
+    expect(
+      document.querySelector(".hub-panel [role=alert]")!.textContent,
+    ).toContain("Hub operation failed");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(state).toHaveBeenCalledOnce();
+    expect(document.querySelector(".state-section")!.textContent).toContain(
+      other,
+    );
+    expect(
+      hub.mock.calls.filter(([input]) => record(input).operation === "check"),
+    ).toHaveLength(2);
+    hub.mockRejectedValueOnce("local bridge unavailable");
+    state.mockRejectedValueOnce(new Error("Session ended"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(document.body.textContent).toContain("Hub state request failed");
+    expect(document.body.textContent).toContain("Session ended");
+  });
+  it("discovers locally and consumes separate one-shot check and fetch consent before switching", async () => {
+    const source = { url: "https://hub.example.org", owner: "trusted-owner" };
+    const observation = {
+      ...source,
+      swarmId: "0123456789abcdef",
+      headCid: publicationCid,
+      snapshotCid: cid,
+      fsRootCid: other,
+      seq: 4,
+      authorityEpoch: 2,
+      checkedAt: "2026-12-08T00:00:00.000Z",
+    };
+    let selected = false;
+    let checked = false;
+    const hub = vi.fn<NonNullable<Actions["hub"]>>(async (input) => {
+      await Promise.resolve();
+      const { operation } = record(input);
+      if (operation === "state")
+        return JSON.stringify({
+          source: selected ? source : null,
+          observation: checked ? observation : null,
+        });
+      if (operation === "sources") return JSON.stringify([source]);
+      if (operation === "select") {
+        selected = true;
+        return JSON.stringify(source);
+      }
+      if (operation === "check") {
+        checked = true;
+        return JSON.stringify(observation);
+      }
+      if (operation === "fetch")
+        return JSON.stringify({ cached: true, switched: false });
+      if (operation === "view")
+        return JSON.stringify({ ...snapshot, cid: other });
+      throw new Error("Unexpected operation");
+    });
+    await mount({ actions: { ...actions(), hub } });
+    await click("Discover local Hub registrations");
+    await click(source.url);
+    await click("Confirm source without connecting");
+    expect(
+      hub.mock.calls.some(([input]) => record(input).allowNetwork === true),
+    ).toBe(false);
+    await update(() => {
+      document
+        .querySelector<HTMLInputElement>('.hub-panel input[type="checkbox"]')!
+        .click();
+    });
+    await click("Check Hub HEAD");
+    expect(document.body.textContent).toContain(observation.headCid);
+    expect(document.body.textContent).toContain("Different filesystem tree");
+    expect(button("Check Hub HEAD").disabled).toBe(true);
+    expect(document.querySelector(".state-section")!.textContent).toContain(
+      snapshot.cid,
+    );
+    await update(() => {
+      document
+        .querySelectorAll<HTMLInputElement>(
+          '.hub-panel input[type="checkbox"]',
+        )[1]!
+        .click();
+    });
+    await click("Fetch observed root metadata");
+    expect(button("Fetch observed root metadata").disabled).toBe(true);
+    expect(document.querySelector(".state-section")!.textContent).toContain(
+      snapshot.cid,
+    );
+    await click("View verified filesystem root");
+    expect(document.body.textContent).toContain(
+      "Viewing the exact verified root",
+    );
+    expect(
+      hub.mock.calls.filter(([input]) => record(input).operation === "check"),
+    ).toHaveLength(1);
+    expect(
+      hub.mock.calls.filter(([input]) => record(input).operation === "fetch"),
+    ).toHaveLength(1);
+    expect(hub).toHaveBeenCalledWith(
+      { operation: "view", cid: other },
+      expect.any(AbortSignal),
+    );
+  });
+  it("exposes local retention independently and fetches payload/previous metadata only with consent", async () => {
+    const api = actions();
+    api.inspect.mockResolvedValue({
+      cid,
+      targetCid: cid,
+      title: "Versioned note",
+      contentType: "application/json",
+      schemaCid: cid,
+      entry: "entry.json",
+      artifact: {
+        value: other,
+        previous: publicationCid,
+        timestamp: "2026-12-08T00:00:00.000Z",
+      },
+    });
+    const hub = vi.fn<NonNullable<Actions["hub"]>>(async (input) => {
+      await Promise.resolve();
+      const data = record(input);
+      if (data.operation === "state")
+        return JSON.stringify({ source: null, observation: null });
+      if (data.operation === "status")
+        return JSON.stringify({
+          availability: "partial",
+          pins: [],
+          holds: [],
+          retentionConfirmation: "recorded-only",
+        });
+      if (data.operation === "previous")
+        return JSON.stringify({
+          cid: publicationCid,
+          targetCid: publicationCid,
+          title: "Direct origin",
+          contentType: "text/plain",
+          schemaCid: cid,
+          entry: "note.txt",
+        });
+      return "{}";
+    });
+    await mount({ actions: { ...api, hub } });
+    await select();
+    await click("Inspect selected target");
+    expect(document.body.textContent).toContain("Versioned Artifact binding");
+    await click("Check local availability and retention records");
+    expect(document.body.textContent).toContain("recorded-only");
+    expect(document.body.textContent).toContain("not confirmed durable copies");
+    await update(() => {
+      const select =
+        document.querySelector<HTMLSelectElement>("fieldset select")!;
+      select.value = publicationCid;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      document
+        .querySelector<HTMLInputElement>('fieldset input[type="checkbox"]')!
+        .click();
+    });
+    await click("Fetch selected metadata");
+    expect(hub).toHaveBeenCalledWith(
+      { operation: "fetch", cid: publicationCid, allowNetwork: true },
+      expect.any(AbortSignal),
+    );
+    await click("Read one previous version locally");
+    expect(document.body.textContent).toContain("Direct Bundle target");
+    expect(document.body.textContent).toContain("Direct origin");
+  });
+  it("reports failed local discovery and cancels pending Hub work without changing the displayed root", async () => {
+    const hub = vi
+      .fn<NonNullable<Actions["hub"]>>()
+      .mockResolvedValue(JSON.stringify({ source: null, observation: null }));
+    await mount({ actions: { ...actions(), hub } });
+    hub.mockResolvedValueOnce("{}");
+    await click("Discover local Hub registrations");
+    expect(
+      document.querySelector(".hub-panel [role=alert]")!.textContent,
+    ).toContain("source list");
+    hub.mockResolvedValueOnce("[]");
+    await click("Discover local Hub registrations");
+    expect(document.body.textContent).toContain("No local Hub sources");
+    let done!: (value: string) => void;
+    hub.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          done = resolve;
+        }),
+    );
+    await click("Discover local Hub registrations");
+    const pending = hub.mock.lastCall![1];
+    await click("Cancel request");
+    expect(pending.aborted).toBe(true);
+    await update(() => {
+      done("[]");
+    });
+    expect(document.body.textContent).toContain("displayed root unchanged");
+  });
+});
 describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
   it("browses v7 folders with history, breadcrumbs, hidden files and file details", async () => {
     const state: Snapshot = {
@@ -180,7 +442,7 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
     api.check.mockRejectedValueOnce(new Error("Config service unavailable"));
     await click("State and origin");
     await act(async () => {
-      dialog.querySelector<HTMLInputElement>(".consent input")!.click();
+      dialog.querySelector<HTMLInputElement>("#scope-consent")!.click();
       await Promise.resolve();
     });
     await click("Check current State");
@@ -530,6 +792,7 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
       cid,
     );
     api.check.mockRejectedValue("unavailable");
+    await consent();
     await click("Check current State");
     expect(document.querySelector(".current-result")).toBeNull();
     expect(document.querySelector('[role="alert"]')!.textContent).toContain(
@@ -557,7 +820,7 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
     expect(document.body.textContent).toContain(
       "Not configured in this v5 State",
     );
-    expect(document.querySelector('[type="checkbox"]')).toBeNull();
+    expect(document.querySelector("#scope-consent")).toBeNull();
     await act(async () => {
       root!.unmount();
       await Promise.resolve();
@@ -593,7 +856,7 @@ describe("read-only Explorer interactions", { tags: ["unit"] }, () => {
     expect(document.querySelector("dialog")!.textContent).toContain(
       "Built-in local Swarm",
     );
-    expect(document.querySelector("dialog .consent")).toBeNull();
+    expect(document.querySelector("dialog #scope-consent")).toBeNull();
     expect(document.querySelector("dialog .state-actions")).toBeNull();
   });
   it("cancels pending inspection when the user changes selection or closes the browser", async () => {

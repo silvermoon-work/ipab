@@ -21,6 +21,7 @@ import {
   snapshotLocalBundle,
 } from "./authoring.js";
 import { builtinContent } from "./builtins.js";
+import { ExplorerHost } from "./explorer-host.js";
 type BuiltinContent = Awaited<ReturnType<typeof builtinContent>>;
 import {
   configKey,
@@ -426,6 +427,7 @@ export class DaemonService {
 
   private sharedStore: IpfsStore | undefined;
   private storeInit: Promise<IpfsStore> | undefined;
+  private builtinBaseStore: IpfsStore | undefined;
   private readonly ownsState: boolean;
   private readonly ownsStore: boolean;
   private readonly customFetch: typeof fetch | undefined;
@@ -511,7 +513,11 @@ export class DaemonService {
   }
 
   async getStore(): Promise<IpfsStore> {
-    if (this.sharedStore) return this.sharedStore;
+    if (this.sharedStore) {
+      if (!this.builtinBaseStore && this.sharedStore.supportsRetention)
+        this.sharedStore = this.withBuiltinSource(this.sharedStore);
+      return this.sharedStore;
+    }
     if (!this.storeInit) {
       this.storeInit = (async () => {
         const items = effectiveConfig(
@@ -533,14 +539,32 @@ export class DaemonService {
             this.telemetry.recordSql(event);
           },
         });
-        this.sharedStore = created;
-        return created;
+        this.sharedStore = created.supportsRetention
+          ? this.withBuiltinSource(created)
+          : created;
+        return this.sharedStore;
       })().catch((cause: unknown) => {
         this.storeInit = undefined;
         throw cause;
       });
     }
     return this.storeInit;
+  }
+
+  private withBuiltinSource(base: IpfsStore): IpfsStore {
+    const store = base.withLocalSource({
+      block: {
+        get: (key, options) => {
+          options?.signal?.throwIfAborted();
+          const bytes = this.builtins.blocks.get(
+            CID.parse(key).toV1().toString(),
+          );
+          return bytes ? Promise.resolve(bytes) : base.block.get(key, options);
+        },
+      },
+    });
+    this.builtinBaseStore = base;
+    return store;
   }
 
   abortActiveRequests(reason?: Error): void {
@@ -575,6 +599,8 @@ export class DaemonService {
       );
     }
     try {
+      if (!this.ownsStore && this.builtinBaseStore)
+        await this.sharedStore?.close();
       if (this.ownsStore) {
         const store =
           this.sharedStore ??
@@ -584,6 +610,7 @@ export class DaemonService {
         if (store) {
           try {
             await store.close();
+            await this.builtinBaseStore?.close();
           } catch (error) {
             throw new HostError(
               `Store cleanup failed: ${message(error)}`,
@@ -2861,18 +2888,21 @@ export class DaemonService {
       // Resolve target if origin === "open"
       const explicitAppOverride = Boolean(appCid);
       let resolvedTargetCid: string | undefined;
+      const explorer = new ExplorerHost(
+        this.state,
+        store,
+        this.builtins,
+        this.env,
+        this.customFetch,
+      );
       if (origin === "open" && rawTarget) {
+        let localDefaultProbe = false;
         const named = parseNameReference(rawTarget);
         const registrySwarm = named?.swarm
           ? this.state.resolveSwarm(named.swarm)
           : swarm
             ? this.state.resolveSwarm(swarm)
             : undefined;
-        if (!appCid && !registrySwarm) {
-          throw new HostError(
-            "Open requires a selected Swarm. Use ipab://URL_OR_ALIAS/PATH, pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS. To select an App directly, use ipab exec.",
-          );
-        }
         const localInput = await resolveLocalBundleInput(rawTarget);
         if (localInput) {
           localInputUsed = true;
@@ -2887,6 +2917,9 @@ export class DaemonService {
               },
             },
           );
+        } else if (!appCid && !named && !rawTarget.startsWith("builtin:")) {
+          resolvedTargetCid = this.state.resolve(rawTarget);
+          localDefaultProbe = true;
         } else {
           const resolved = await resolveReference(
             swarmCtx,
@@ -2898,23 +2931,51 @@ export class DaemonService {
           );
           resolvedTargetCid = resolved.cid;
         }
-        const content = await validatedBundle(
-          resolvedTargetCid,
-          swarmCtx.store,
-          owner,
-        );
-        inputSchema ??= content.schemaKey;
+        const stateDefault: unknown = !appCid
+          ? await explorer.handle(
+              { operation: "association", cid: resolvedTargetCid },
+              signal,
+            )
+          : null;
+        if (stateDefault !== null) {
+          const selected = object(stateDefault, "State App association");
+          inputSchema ??= requireString(selected, "inputSchema");
+          appCid = requireString(selected, "appCid");
+        } else {
+          if (localDefaultProbe) {
+            resolvedTargetCid = (
+              await resolveReference(
+                swarmCtx,
+                rawTarget,
+                swarm ? this.state.resolveSwarm(swarm) : undefined,
+                (localRef) => this.state.resolve(localRef),
+                raw,
+                "local-first",
+              )
+            ).cid;
+          }
+          const content = await validatedBundle(
+            resolvedTargetCid,
+            swarmCtx.store,
+            owner,
+          );
+          inputSchema ??= content.schemaKey;
+        }
 
         if (!appCid) {
+          if (!registrySwarm)
+            throw new HostError(
+              "Open requires a selected Swarm unless the exact local content type has a built-in App. Select a Swarm or an explicit App.",
+            );
           const association = await swarmAssociation(
             swarmCtx,
-            registrySwarm!,
+            registrySwarm,
             inputSchema,
             "local-first",
           );
           if (!association) {
             throw new HostError(
-              `No App registered for Schema ${inputSchema} in Swarm ${registrySwarm!}. Use ipab register set ${inputSchema} APP_CID --swarm ${registrySwarm!} or ipab exec.`,
+              `No App registered for Schema ${inputSchema} in Swarm ${registrySwarm}. Use ipab register set ${inputSchema} APP_CID --swarm ${registrySwarm} or ipab exec.`,
               1,
               "NO_ASSOCIATION",
               "validation",
@@ -3051,6 +3112,7 @@ export class DaemonService {
         appCid,
         resolveBundleRef,
         app.supportedSchemas,
+        (request, reqSignal) => explorer.handle(request, reqSignal),
       );
 
       const record: RunRecord = {

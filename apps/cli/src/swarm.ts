@@ -462,25 +462,8 @@ export async function inspectLocalMembership(
   const c = coordinates(configUrl);
   return { configUrl, scope: nodeScope(c.service, c.scopeId), peer };
 }
-const cidField = { type: "string", minLength: 1, maxLength: 128 } as const;
-export const artifactType: BundleType = {
-  contentType: "application/json",
-  schema: {
-    type: "object",
-    additionalProperties: false,
-    required: ["value", "timestamp"],
-    properties: {
-      value: cidField,
-      previous: cidField,
-      timestamp: { type: "string", format: "date-time" },
-    },
-  },
-};
-export interface Artifact {
-  value: string;
-  previous?: string;
-  timestamp: string;
-}
+import { artifactType, type Artifact } from "@ipab/bundle/swarm-state/contract";
+export { artifactType, type Artifact };
 function withSwarmLock<T>(
   context: SwarmContext,
   lockDir: string,

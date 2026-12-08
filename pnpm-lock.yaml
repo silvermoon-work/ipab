@@ -416,6 +416,9 @@ importers:
       '@ipab/bundle':
         specifier: workspace:*
         version: link:../../packages/bundle
+      '@ipab/open-sdk':
+        specifier: workspace:*
+        version: link:../../packages/open-sdk
       '@ipab/web-app-sdk':
         specifier: workspace:*
         version: link:../../packages/web-app-sdk
@@ -437,6 +440,9 @@ importers:
       react-dom:
         specifier: 'catalog:'
         version: 19.3.1(react@19.3.1)
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
     devDependencies:
       '@ipab/bundle-builder':
         specifier: workspace:*

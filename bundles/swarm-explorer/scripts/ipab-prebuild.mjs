@@ -2,6 +2,7 @@ import { build as buildNode } from "esbuild";
 import { build as buildWeb } from "vite";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const output = process.env.IPAB_BUILD_DIR;
 if (!output) throw new Error("Run prepareApp to provide IPAB_BUILD_DIR.");
@@ -22,3 +23,30 @@ await buildWeb({
   configFile: "vite.config.mjs",
   build: { outDir: join(output, "web"), emptyOutDir: false },
 });
+const mcp = await buildNode({
+  entryPoints: ["src/web/mcp-view.tsx"],
+  platform: "browser",
+  format: "iife",
+  target: "es2022",
+  bundle: true,
+  minify: true,
+  write: false,
+  alias: {
+    react: dirname(require.resolve("react/package.json")),
+    "react-dom": dirname(require.resolve("react-dom/package.json")),
+  },
+});
+const script = mcp.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
+const css = readFileSync("src/web/style.css", "utf8").replace(
+  /<\/style/gi,
+  "<\\/style",
+);
+mkdirSync(join(output, "mcp"), { recursive: true });
+writeFileSync(
+  join(output, "mcp", "viewer.html"),
+  `<!doctype html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Swarm Explorer</title><style>${css}</style></head>
+<body><div id="explorer"></div><script>${script}</script></body></html>
+`,
+);

@@ -3,7 +3,10 @@ import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { swarmRootType } from "@ipab/bundle/swarm-state";
+import { DaemonClient } from "../../../apps/cli/dist/daemon-client.js";
+import { daemonClientEndpoint } from "../../../apps/cli/dist/daemon.js";
 
 export async function explorerFixture() {
   const root = resolve(import.meta.dirname, "..");
@@ -26,6 +29,25 @@ export async function explorerFixture() {
     }),
   );
   const args = ["--state-dir", join(work, "state"), "--json"];
+  async function cleanup() {
+    const stateDir = join(work, "state");
+    const endpoint = await daemonClientEndpoint(stateDir);
+    if (endpoint) {
+      await new DaemonClient({
+        stateDir,
+        env,
+        endpoint,
+        autoStart: false,
+      }).daemon.shutdown();
+      const deadline = Date.now() + 10_000;
+      while (await daemonClientEndpoint(stateDir)) {
+        if (Date.now() >= deadline)
+          throw new Error("Fixture daemon did not shut down");
+        await delay(50);
+      }
+    }
+    await rm(work, { recursive: true, force: true });
+  }
   async function command(values: string[]) {
     const result = await promisify(execFile)(
       process.execPath,
@@ -157,14 +179,14 @@ export async function explorerFixture() {
         if (running.exitCode === null && running.signalCode === null)
           running.kill("SIGTERM");
         await ended;
-        await rm(work, { recursive: true, force: true });
+        await cleanup();
       },
     };
   } catch (cause) {
     if (child && child.exitCode === null && child.signalCode === null)
       child.kill("SIGTERM");
     await closed;
-    await rm(work, { recursive: true, force: true });
+    await cleanup();
     throw cause;
   }
 }

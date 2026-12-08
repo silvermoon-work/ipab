@@ -11,6 +11,13 @@ export const LOCAL_SWARM_URL =
 export function isLocalSwarmUrl(configUrl: string | undefined): boolean {
   return configUrl === LOCAL_SWARM_URL;
 }
+export function isHubPlaceholder(configUrl: string | undefined): boolean {
+  return (
+    !!configUrl &&
+    /^https:\/\/example\.invalid\/v1\/([0-9a-f]{16})\/\1$/.test(configUrl) &&
+    !isLocalSwarmUrl(configUrl)
+  );
+}
 
 export type State =
   | ReturnType<typeof parseSwarmState>
@@ -23,6 +30,66 @@ export interface Snapshot {
   directory?: Directory;
   canInspect: boolean;
   canCheck: boolean;
+}
+export interface HubSource {
+  url: string;
+  owner: string;
+  swarmId?: string;
+}
+export interface HubObservation extends HubSource {
+  swarmId: string;
+  headCid: string;
+  snapshotCid: string;
+  fsRootCid: string;
+  seq: number;
+  authorityEpoch: number;
+  checkedAt: string;
+}
+export function parseHubSource(value: unknown): HubSource {
+  const data = record(value);
+  const url = new URL(text(data.url, 2048));
+  if (
+    (url.protocol !== "https:" &&
+      !(
+        url.protocol === "http:" &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+      )) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  )
+    throw new Error(
+      "Hub URL must use HTTPS (HTTP only on loopback), without credentials, query or fragment",
+    );
+  return {
+    url: `${url.origin}${url.pathname.replace(/\/+$/, "")}`,
+    owner: text(data.owner, 256),
+    ...(data.swarmId !== undefined ? { swarmId: text(data.swarmId, 256) } : {}),
+  };
+}
+export function parseHubObservation(value: unknown): HubObservation {
+  const data = record(value);
+  if (
+    !Number.isSafeInteger(data.seq) ||
+    Number(data.seq) < 0 ||
+    !Number.isSafeInteger(data.authorityEpoch) ||
+    Number(data.authorityEpoch) < 1
+  )
+    throw new Error("Invalid Hub sequence or Authority epoch");
+  const checkedAt = text(data.checkedAt, 64);
+  if (!Number.isFinite(Date.parse(checkedAt)))
+    throw new Error("Invalid Hub observation time");
+  return {
+    ...parseHubSource(data),
+    swarmId: text(data.swarmId, 256),
+    headCid: canonicalCid(data.headCid),
+    snapshotCid: canonicalCid(data.snapshotCid),
+    fsRootCid: canonicalCid(data.fsRootCid),
+    seq: Number(data.seq),
+    authorityEpoch: Number(data.authorityEpoch),
+    checkedAt,
+  };
 }
 export type FileEntry = {
   name: string;
@@ -75,7 +142,7 @@ export function parseDirectory(value: unknown): Directory {
     entries,
   };
 }
-function canonicalCid(value: unknown): string {
+export function canonicalCid(value: unknown): string {
   const cid = text(value, 256);
   if (CID.parse(cid).toV1().toString() !== cid)
     throw new Error("Expected an exact canonical CID");
@@ -161,6 +228,7 @@ export type Inspection = {
   contentType: string;
   schemaCid: string;
   entry: string;
+  artifact?: { value: string; timestamp: string; previous?: string };
 };
 export function parseInspection(value: unknown): Inspection {
   const data = record(value);
@@ -171,6 +239,27 @@ export function parseInspection(value: unknown): Inspection {
     contentType: text(data.contentType),
     schemaCid: text(data.schemaCid, 256),
     entry: text(data.entry),
+    ...(data.artifact !== undefined
+      ? { artifact: parseArtifact(data.artifact) }
+      : {}),
+  };
+}
+export function parseArtifact(value: unknown) {
+  const data = record(value);
+  const timestamp = text(data.timestamp, 64);
+  if (
+    !Number.isFinite(Date.parse(timestamp)) ||
+    Object.keys(data).some(
+      (key) => !["value", "timestamp", "previous"].includes(key),
+    )
+  )
+    throw new Error("Invalid Artifact metadata");
+  return {
+    value: canonicalCid(data.value),
+    timestamp,
+    ...(data.previous !== undefined
+      ? { previous: canonicalCid(data.previous) }
+      : {}),
   };
 }
 export type Current = {
@@ -189,6 +278,8 @@ export function parseCurrent(value: unknown): Current {
   };
 }
 export interface Actions {
+  state?: (signal: AbortSignal) => Promise<Snapshot>;
+  hub?: (input: unknown, signal: AbortSignal) => Promise<string>;
   list?: (path: string, signal: AbortSignal) => Promise<Directory>;
   inspect: (name: string, signal: AbortSignal) => Promise<Inspection>;
   check: (signal: AbortSignal) => Promise<Current>;

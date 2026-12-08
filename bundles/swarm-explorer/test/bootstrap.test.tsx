@@ -67,7 +67,7 @@ describe("browser host bridge", { tags: ["mock"] }, () => {
       owner: "owner",
     });
     expect((await actions.check(signal)).stateCid).toBe(other);
-    expect(request).toHaveBeenLastCalledWith("check", null, { signal });
+    expect(request).toHaveBeenLastCalledWith("check", true, { signal });
     request.mockResolvedValueOnce(JSON.stringify({ ...snapshot, cid: other }));
     expect((await actions.view(other, signal)).cid).toBe(other);
     request.mockResolvedValueOnce({ path: "notes", cid, entries: [] });

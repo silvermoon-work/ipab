@@ -2,6 +2,30 @@ import { CID } from "multiformats/cid";
 import { canonicalService } from "./pointer/protocol.js";
 import type { BundleType } from "./types.js";
 
+const artifactCidField = {
+  type: "string",
+  minLength: 1,
+  maxLength: 128,
+} as const;
+export const artifactType: BundleType = {
+  contentType: "application/json",
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["value", "timestamp"],
+    properties: {
+      value: artifactCidField,
+      previous: artifactCidField,
+      timestamp: { type: "string", format: "date-time" },
+    },
+  },
+};
+export interface Artifact {
+  value: string;
+  previous?: string;
+  timestamp: string;
+}
+
 export const legacySwarmStateType: BundleType = {
   contentType: "application/json",
   schema: {

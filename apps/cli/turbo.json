@@ -2,13 +2,19 @@
   "extends": ["//"],
   "tasks": {
     "build": {
+      "dependsOn": ["^build", "@ipab/open-sdk#build"],
       "inputs": [
         "$TURBO_DEFAULT$",
         "!test/**",
         "$TURBO_ROOT$/templates/node/**",
         "$TURBO_ROOT$/templates/web-app/**",
         "$TURBO_ROOT$/templates/bundle-viewer/**",
-        "$TURBO_ROOT$/skills/ipab/**"
+        "$TURBO_ROOT$/skills/ipab/**",
+        "$TURBO_ROOT$/bundles/swarm-explorer/**",
+        "!$TURBO_ROOT$/bundles/swarm-explorer/dist/**",
+        "!$TURBO_ROOT$/bundles/swarm-explorer/node_modules/**",
+        "!$TURBO_ROOT$/bundles/swarm-explorer/coverage/**",
+        "!$TURBO_ROOT$/bundles/swarm-explorer/.turbo/**"
       ]
     },
     "test": {

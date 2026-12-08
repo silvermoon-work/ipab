@@ -1,6 +1,7 @@
 import { chmodSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import { build as viteBuild } from "vite";
 
@@ -103,6 +104,23 @@ if (process.exitCode === 0) {
   const { seedSkillSource } = await import("../dist/skill-source.js");
   if ((await seedSkillSource()).cid !== skill.cid)
     throw new Error("IPAB Skill seed CID does not match.");
+  const { builtinApps } = await import("../dist/builtin-apps.js");
+  const { prepareApp } = await import("../dist/app-authoring.js");
+  const { loadBuiltinApps } = await import("../dist/builtins.js");
+  const appEntries = [];
+  for (const { name, directory } of builtinApps) {
+    const source = fileURLToPath(
+      new URL(`../../../${directory}/`, import.meta.url),
+    );
+    await prepareApp(source, { replace: true });
+    const url = new URL(`../dist/builtins/app.${name}.car`, import.meta.url);
+    await buildBundle(join(source, "dist", "prepared-app"), {
+      output: fileURLToPath(url),
+      replace: true,
+    });
+    appEntries.push({ name, url });
+  }
+  await loadBuiltinApps(appEntries);
   if (process.platform !== "win32") {
     const entry = fileURLToPath(new URL("../dist/main.js", import.meta.url));
     chmodSync(entry, statSync(entry).mode | 0o111);

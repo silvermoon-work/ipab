@@ -85,6 +85,10 @@ export class ContextHandler {
       swarm?: string,
     ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>,
     readonly supportedTypes?: ReadonlySet<string>,
+    readonly explorerRead?: (
+      request: unknown,
+      signal: AbortSignal,
+    ) => Promise<unknown>,
   ) {}
   async cancelRead(id: number, reason: unknown): Promise<void> {
     const stream = this.reads.get(id);
@@ -104,6 +108,13 @@ export class ContextHandler {
     if (this.closed) throw new HostError("Context handler is closed.");
     signal.throwIfAborted();
     if (operation === "identity") return this.appCid;
+    if (operation === "explorerRead") {
+      if (!this.explorerRead)
+        throw new HostError(
+          "This host does not support local-only Explorer reads.",
+        );
+      return this.explorerRead(args, signal);
+    }
     if (operation === "readBlock") {
       const data = object(args, "block read request");
       if (

@@ -83,6 +83,22 @@ const ROOT_METADATA_FILES = new Set([
   "data.json",
 ]);
 
+export interface HubClientObservation {
+  readonly operation: string;
+  readonly status: "succeeded" | "conflict" | "failed";
+  readonly url: string;
+  readonly owner: string;
+  readonly swarmId: string | null;
+  readonly path: string | null;
+  readonly expectedCid: string | null;
+  readonly actualCid: string | null;
+  readonly seq: number | null;
+  readonly headCid: string | null;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly httpStatus: number | null;
+}
+
 export interface HubClientOptions {
   url: string;
   owner: string;
@@ -97,6 +113,7 @@ export interface HubClientOptions {
     seq: number;
     headCid: string;
   }) => Promise<void> | void;
+  onObservation?: (observation: HubClientObservation) => void;
 }
 
 export interface VerifiedHubInfo {
@@ -429,6 +446,8 @@ export class HubClient {
         headCid: string;
       }) => Promise<void> | void)
     | undefined;
+  private readonly onObservation:
+    ((observation: HubClientObservation) => void) | undefined;
 
   constructor(options: HubClientOptions) {
     this.url = normalizeHubUrl(options.url);
@@ -439,6 +458,70 @@ export class HubClient {
     this.knownAuthorityEpoch = options.knownAuthorityEpoch ?? 1;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.onVerifiedHead = options.onVerifiedHead;
+    this.onObservation = options.onObservation;
+  }
+
+  private emitObservation(observation: HubClientObservation): void {
+    try {
+      this.onObservation?.(observation);
+    } catch {
+      // Observation callbacks must never alter business outcomes or trigger retries.
+    }
+  }
+
+  private async observeMutation<T>(
+    operation: string,
+    defaultPath: string | null,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      const result = await action();
+      const receipt =
+        result && typeof result === "object"
+          ? (result as Partial<HubHeadReceipt>)
+          : undefined;
+      this.emitObservation({
+        operation,
+        status: "succeeded",
+        url: this.url,
+        owner: this.owner,
+        swarmId: this.swarmId ?? null,
+        path: defaultPath,
+        expectedCid: null,
+        actualCid: null,
+        seq: typeof receipt?.seq === "number" ? receipt.seq : null,
+        headCid: typeof receipt?.headCid === "string" ? receipt.headCid : null,
+        code: null,
+        message: null,
+        httpStatus: 200,
+      });
+      return result;
+    } catch (error) {
+      const hubError = error instanceof HubError ? error : undefined;
+      const details = hubError?.details;
+      const detailString = (key: string): string | null =>
+        typeof details?.[key] === "string" ? details[key] : null;
+      const detailNumber = (key: string): number | null =>
+        typeof details?.[key] === "number" && Number.isSafeInteger(details[key])
+          ? details[key]
+          : null;
+      this.emitObservation({
+        operation,
+        status: hubError?.code === "PATH_CONFLICT" ? "conflict" : "failed",
+        url: this.url,
+        owner: this.owner,
+        swarmId: this.swarmId ?? null,
+        path: detailString("path") ?? defaultPath,
+        expectedCid: detailString("expectedCid"),
+        actualCid: detailString("actualCid"),
+        seq: detailNumber("seq") ?? detailNumber("currentSeq"),
+        headCid: detailString("headCid") ?? detailString("currentHeadCid"),
+        code: hubError?.code ?? "UNKNOWN_ERROR",
+        message: error instanceof Error ? error.message : String(error),
+        httpStatus: hubError?.status ?? null,
+      });
+      throw error;
+    }
   }
 
   get swarmId(): string | undefined {
@@ -964,10 +1047,14 @@ export class HubClient {
     ops: readonly HubFsMutationOp[],
     idempotencyKey: string = randomUUID(),
   ): Promise<HubHeadReceipt> {
-    return this.requestJson<HubHeadReceipt>("POST", "/v1/fs/mutate", {
-      idempotencyKey,
-      ops,
-    });
+    const firstPath =
+      ops.length > 0 && typeof ops[0]?.path === "string" ? ops[0].path : null;
+    return this.observeMutation("fs.mutate", firstPath, () =>
+      this.requestJson<HubHeadReceipt>("POST", "/v1/fs/mutate", {
+        idempotencyKey,
+        ops,
+      }),
+    );
   }
 
   async ls(

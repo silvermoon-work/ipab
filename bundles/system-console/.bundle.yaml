@@ -1,0 +1,6 @@
+title: IPAB System Console Source
+description:
+  Unified Runtime, Session, Connection, Storage, and Diagnostics System Console
+  App Bundle source.
+entry: package.json
+type: .bundle-type.yaml

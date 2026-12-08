@@ -67,6 +67,19 @@ interface WriteStream {
   writing: boolean;
 }
 
+export interface ContextConsoleHandlers {
+  readonly query: (request: unknown, signal: AbortSignal) => Promise<unknown>;
+  readonly refresh: (request: unknown, signal: AbortSignal) => Promise<unknown>;
+  readonly closePreview: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+  readonly closeCommit: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+}
+
 export class ContextHandler {
   private readonly reads = new Map<number, ReadStream>();
   private readonly writes = new Map<number, WriteStream>();
@@ -89,6 +102,11 @@ export class ContextHandler {
       request: unknown,
       signal: AbortSignal,
     ) => Promise<unknown>,
+    readonly consoleHandlers?: ContextConsoleHandlers,
+    readonly reportOpenSession?: (
+      report: unknown,
+      signal: AbortSignal,
+    ) => Promise<void>,
   ) {}
   async cancelRead(id: number, reason: unknown): Promise<void> {
     const stream = this.reads.get(id);
@@ -114,6 +132,32 @@ export class ContextHandler {
           "This host does not support local-only Explorer reads.",
         );
       return this.explorerRead(args, signal);
+    }
+    if (
+      operation === "consoleQuery" ||
+      operation === "consoleRefresh" ||
+      operation === "consoleClosePreview" ||
+      operation === "consoleCloseCommit"
+    ) {
+      if (!this.consoleHandlers)
+        throw new HostError(
+          "Caller does not hold a System Console host capability grant.",
+          1,
+          "CONSOLE_FORBIDDEN",
+          "execution",
+        );
+      if (operation === "consoleQuery")
+        return this.consoleHandlers.query(args, signal);
+      if (operation === "consoleRefresh")
+        return this.consoleHandlers.refresh(args, signal);
+      if (operation === "consoleClosePreview")
+        return this.consoleHandlers.closePreview(args, signal);
+      return this.consoleHandlers.closeCommit(args, signal);
+    }
+    if (operation === "reportOpenSession") {
+      if (!this.reportOpenSession) return null;
+      await this.reportOpenSession(args, signal);
+      return null;
     }
     if (operation === "readBlock") {
       const data = object(args, "block read request");

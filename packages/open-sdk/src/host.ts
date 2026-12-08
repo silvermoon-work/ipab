@@ -4,7 +4,7 @@ import {
   parseBundleType,
 } from "@ipab/bundle/data";
 import type { WebAppContext } from "@ipab/web-app-sdk";
-import type { OpenStorage } from "./session.js";
+import type { OpenSessionReport, OpenStorage } from "./session.js";
 
 /** Narrow host port. No environment, generic output space or Store configuration. */
 export interface OpenHostContext extends WebAppContext {
@@ -39,6 +39,11 @@ export interface OpenHostContext extends WebAppContext {
     cid: string,
     options?: { signal?: AbortSignal },
   ): Promise<{ cid: string; schemaCid: string; files: string[] }>;
+  reportOpenSession?(
+    this: void,
+    report: OpenSessionReport,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
 }
 
 /** Bounded, cancellation-aware reads; Format loaders need not load every file. */
@@ -114,5 +119,11 @@ export function createHostStorage(context: OpenHostContext): OpenStorage {
       return Promise.resolve();
     },
     submit: (cid, options) => context.submitBundleResult(cid, options),
+    ...(context.reportOpenSession
+      ? {
+          reportOpenSession: (report, options) =>
+            context.reportOpenSession!(report, options),
+        }
+      : {}),
   };
 }

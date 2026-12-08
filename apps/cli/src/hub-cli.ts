@@ -10,6 +10,10 @@ import {
 } from "./hub-protocol.js";
 import { initHub, startHubServer } from "./hub-server.js";
 import {
+  recordDiagnosticEvent,
+  recordHubHealthObservation,
+} from "./diagnostics-journal.js";
+import {
   getDefaultHubSwarmAlias,
   getHubSwarm,
   removeHubSwarm,
@@ -179,6 +183,7 @@ function makeHubClient(
   target: { url: string; owner: string; entry?: HubSwarmEntry },
   identity: { publicKey: string; privateKey: string },
 ): HubClient {
+  const healthKey = `${target.url}\n${target.owner}`;
   return new HubClient({
     url: target.url,
     owner: target.owner,
@@ -186,9 +191,80 @@ function makeHubClient(
     cacheDir: hubCacheDir(stateDir),
     ...(target.entry?.swarmId ? { swarmId: target.entry.swarmId } : {}),
     knownAuthorityEpoch: target.entry?.knownAuthorityEpoch ?? 1,
+    onObservation: (obs) => {
+      const now = new Date().toISOString();
+      recordDiagnosticEvent(stateDir, {
+        observedAt: now,
+        source: "cli-hub",
+        swarm: {
+          alias: target.entry?.alias ?? null,
+          url: obs.url,
+          owner: obs.owner,
+          swarmId: obs.swarmId ?? target.entry?.swarmId ?? null,
+        },
+        operation: obs.operation,
+        status: obs.status,
+        path: obs.path,
+        expectedCid: obs.expectedCid,
+        actualCid: obs.actualCid,
+        seq: obs.seq,
+        headCid: obs.headCid,
+        code: obs.code,
+        message: obs.message,
+        mergeEvidence: "unknown",
+      });
+      const isAuthDenied =
+        obs.httpStatus === 401 ||
+        obs.httpStatus === 403 ||
+        obs.code === "FORBIDDEN" ||
+        obs.code === "UNAUTHORIZED";
+      const isUnavailable = obs.code === "HUB_UNAVAILABLE";
+      recordHubHealthObservation(stateDir, {
+        key: healthKey,
+        url: obs.url,
+        owner: obs.owner,
+        swarmId: obs.swarmId ?? target.entry?.swarmId ?? null,
+        observedAt: now,
+        reachability: isUnavailable ? "error" : "ok",
+        trust: isUnavailable ? "unknown" : "ok",
+        read: isUnavailable ? "unknown" : "ok",
+        write:
+          obs.status === "succeeded"
+            ? "ok"
+            : isAuthDenied
+              ? "denied"
+              : obs.status === "conflict"
+                ? "ok"
+                : "error",
+        lastSeq: obs.seq ?? target.entry?.lastSeq ?? null,
+        lastHeadCid: obs.headCid ?? target.entry?.lastHeadCid ?? null,
+        lastSuccessAt: obs.status === "succeeded" ? now : null,
+        lastFailureAt: obs.status === "succeeded" ? null : now,
+        errorCode: obs.code,
+        errorMessage: obs.message,
+      });
+    },
     ...(target.entry
       ? {
           onVerifiedHead: async (verified) => {
+            const now = new Date().toISOString();
+            recordHubHealthObservation(stateDir, {
+              key: healthKey,
+              url: target.url,
+              owner: target.owner,
+              swarmId: verified.swarmId,
+              observedAt: now,
+              reachability: "ok",
+              trust: "ok",
+              read: "ok",
+              write: "unknown",
+              lastSeq: verified.seq,
+              lastHeadCid: verified.headCid,
+              lastSuccessAt: now,
+              lastFailureAt: null,
+              errorCode: null,
+              errorMessage: null,
+            });
             await saveHubSwarm(stateDir, {
               ...target.entry!,
               swarmId: verified.swarmId,

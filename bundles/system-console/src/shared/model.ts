@@ -1,0 +1,456 @@
+import { z } from "zod";
+import type { BundleType } from "@ipab/bundle/data";
+
+export const CONSOLE_VIEW_URI = "ui://ipab/system-console";
+
+export type ConsoleTab =
+  "overview" | "runs" | "connections" | "storage" | "diagnostics";
+
+export const consoleConfigSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    title: z.string().min(1).max(120),
+    defaultTab: z
+      .enum(["overview", "runs", "connections", "storage", "diagnostics"])
+      .default("overview"),
+  })
+  .strict();
+
+export type ConsoleConfig = z.infer<typeof consoleConfigSchema>;
+
+export const consoleConfigType: BundleType = {
+  contentType: "application/json",
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["schemaVersion", "title", "defaultTab"],
+    properties: {
+      schemaVersion: { const: 1 },
+      title: { type: "string", minLength: 1, maxLength: 120 },
+      defaultTab: {
+        type: "string",
+        enum: ["overview", "runs", "connections", "storage", "diagnostics"],
+      },
+    },
+  },
+};
+
+export interface ObservationEnvelope<T> {
+  readonly value: T | null;
+  readonly source: string;
+  readonly observedAt: string | null;
+  readonly sampledAt: string;
+  readonly completeness: "complete" | "partial" | "unknown";
+  readonly stale: boolean;
+  readonly error: { readonly code: string; readonly message: string } | null;
+}
+
+export interface OverviewResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly generation: string;
+  readonly callerRunId: string;
+  readonly coverage: {
+    readonly activeRuns: string;
+    readonly sessions: string;
+    readonly history: string;
+    readonly externalProcesses: string;
+  };
+  readonly runs: ObservationEnvelope<{
+    readonly activeCount: number;
+    readonly historySampleCount: number;
+    readonly sessionsCount: number;
+    readonly closeOperationsCount: number;
+  }>;
+  readonly connections: ObservationEnvelope<{
+    readonly total: number;
+    readonly stale: number;
+    readonly unhealthy: number;
+  }>;
+  readonly storage: ObservationEnvelope<{
+    readonly cachedBytes: number;
+    readonly pinnedBytes: number;
+    readonly protectedBytes: number;
+    readonly reclaimableBytes: null;
+    readonly ownersCount: number;
+    readonly complete: boolean;
+  }>;
+  readonly diagnostics: ObservationEnvelope<{
+    readonly totalRetained: number;
+    readonly recentConflicts: number;
+    readonly coverageStart: string | null;
+  }>;
+}
+
+export interface RunEntry {
+  readonly key: string;
+  readonly runId: string | null;
+  readonly sessionId: string | null;
+  readonly origin: string;
+  readonly appCid: string | null;
+  readonly inputCid: string | null;
+  readonly outputCid: string | null;
+  readonly candidateOutputCid: string | null;
+  readonly phase: string;
+  readonly sessionStatus: string | null;
+  readonly readOnly: boolean | null;
+  readonly startedAt: string | null;
+  readonly endedAt: string | null;
+  readonly revision: number | null;
+  readonly dirty: boolean | null;
+  readonly submitted: boolean | null;
+  readonly changedFromInput: boolean | null;
+  readonly checkpointsCount: number;
+  readonly metadataSource: string;
+  readonly metadataObservedAt: string | null;
+  readonly webUrl: string | null;
+  readonly viewUri: string | null;
+  readonly pid: number | null;
+  readonly processAlive: boolean | null;
+  readonly historyEnabled: boolean | null;
+  readonly logState: string;
+  readonly retentionState: string;
+  readonly error: string | null;
+}
+
+export interface RunsResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly scope: "active" | "history";
+  readonly items: readonly RunEntry[];
+  readonly nextCursor: string | null;
+}
+
+export interface CloseActionOption {
+  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly label: string;
+  readonly consequence: string;
+}
+
+export interface SessionDetailResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly session: {
+    readonly sessionId: string;
+    readonly mode: string;
+    readonly origin: string;
+    readonly status: string;
+    readonly runId: string | null;
+    readonly appCid: string | null;
+    readonly bundleCid: string | null;
+    readonly readOnly: boolean;
+    readonly webUrl: string | null;
+    readonly viewUri: string | null;
+    readonly pid: number | null;
+    readonly processAlive: boolean | null;
+    readonly revision: number | null;
+    readonly checkpoints: readonly {
+      readonly bundleCid: string;
+      readonly revision: number;
+      readonly createdAt: string;
+    }[];
+    readonly attachedViewports: readonly string[];
+    readonly metadataSource: string;
+    readonly sdkMetadata: {
+      readonly sequence: number;
+      readonly revision: number;
+      readonly status: string;
+      readonly inputCid: string;
+      readonly lastSavedRevision: number | null;
+      readonly dirty: boolean;
+      readonly changedFromInput: boolean;
+      readonly outcomeStatus: string | null;
+      readonly receivedAt: string;
+    } | null;
+    readonly candidateOutputCid: string | null;
+    readonly controlVersion: string;
+    readonly isSelf: boolean;
+    readonly allowedCloseActions: readonly CloseActionOption[];
+    readonly error?: string | null;
+  };
+  readonly recentOperations: readonly CloseOperationResponse[];
+}
+
+export interface ConnectionEntry {
+  readonly identityKey: string;
+  readonly transport: "local" | "hub" | "legacy";
+  readonly alias: string | null;
+  readonly url: string | null;
+  readonly owner: string | null;
+  readonly swarmId: string | null;
+  readonly reachability: string;
+  readonly trust: string;
+  readonly read: string;
+  readonly write: string;
+  readonly lastSeq: number | null;
+  readonly lastHeadCid: string | null;
+  readonly observedAt: string | null;
+  readonly lastSuccessAt: string | null;
+  readonly lastFailureAt: string | null;
+  readonly stale: boolean;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+}
+
+export interface ConnectionsResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly observedAt: string | null;
+  readonly items: readonly ConnectionEntry[];
+  readonly nextCursor: string | null;
+}
+
+export interface StorageOwnerRow {
+  readonly ownerId: string;
+  readonly category: string;
+  readonly lifecycle: string;
+  readonly recursiveRoots: readonly string[];
+  readonly directRoots: readonly string[];
+  readonly uniqueLocalBytes: number;
+  readonly complete: boolean;
+  readonly missingBlocks: readonly string[];
+}
+
+export interface StorageResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly observedAt: string;
+  readonly completeness: "complete" | "partial";
+  readonly storage: {
+    readonly cachedBytes: number;
+    readonly pinnedBytes: number;
+    readonly protectedBytes: number;
+    readonly reclaimableBytes: null;
+    readonly complete: boolean;
+    readonly incompleteReason: string | null;
+    readonly truncated: boolean;
+    readonly overlapNote: string;
+    readonly reclaimableNote: string;
+    readonly tempProtection: {
+      readonly intentRoots: number;
+      readonly directIntentRoots: number;
+      readonly stagedBlocks: number;
+      readonly uniqueLocalBytes: number;
+    };
+    readonly hostBuiltin: {
+      readonly count: number;
+      readonly names: readonly string[];
+      readonly totalBlockBytes: number;
+      readonly note: string;
+    };
+    readonly owners: readonly StorageOwnerRow[];
+    readonly nextCursor: string | null;
+  };
+}
+
+export interface DiagnosticEntry {
+  readonly schemaVersion: 1;
+  readonly eventId: string;
+  readonly observedAt: string;
+  readonly source: string;
+  readonly swarm: {
+    readonly alias: string | null;
+    readonly url: string | null;
+    readonly owner: string | null;
+    readonly swarmId: string | null;
+  };
+  readonly operation: string;
+  readonly status: "succeeded" | "conflict" | "failed";
+  readonly path: string | null;
+  readonly expectedCid: string | null;
+  readonly actualCid: string | null;
+  readonly seq: number | null;
+  readonly headCid: string | null;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly mergeEvidence: "unknown" | "explicit";
+}
+
+export interface DiagnosticsResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly coverageStart: string | null;
+  readonly totalRetained: number;
+  readonly items: readonly DiagnosticEntry[];
+  readonly nextCursor: string | null;
+}
+
+export interface LogPageResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly runId: string;
+  readonly stream: "stdout" | "stderr";
+  readonly page: {
+    readonly state: "ok" | "disabled" | "missing" | "error";
+    readonly text: string;
+    readonly offsetBytes: number;
+    readonly nextOffsetBytes: number | null;
+    readonly totalBytes: number | null;
+    readonly truncated: boolean;
+    readonly error: string | null;
+  };
+}
+
+export interface ClosePreviewResponse {
+  readonly ticket: string;
+  readonly expiresAt: string;
+  readonly controlVersion: string;
+  readonly target: {
+    readonly sessionId: string;
+    readonly runId: string | null;
+    readonly appCid: string | null;
+    readonly origin: string;
+    readonly mode: string;
+    readonly status: string;
+    readonly readOnly: boolean;
+    readonly pid: number | null;
+    readonly processAlive: boolean | null;
+    readonly revision: number | null;
+    readonly dirty: boolean | null;
+    readonly submitted: boolean | null;
+    readonly isSelf: boolean;
+  };
+  readonly allowedActions: readonly CloseActionOption[];
+  readonly warnings: readonly string[];
+}
+
+export interface CloseOperationResponse {
+  readonly operationId: string;
+  readonly sessionId: string;
+  readonly runId: string | null;
+  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly status: "closing" | "completed" | "failed" | "uncertain";
+  readonly saveRequested: boolean;
+  readonly savedConfirmed: boolean;
+  readonly outputCid: string | null;
+  readonly candidateOutputCid: string | null;
+  readonly processExited: boolean;
+  readonly historyState: string;
+  readonly requestedAt: string;
+  readonly updatedAt: string;
+  readonly error: string | null;
+}
+
+export interface RefreshResponse {
+  readonly sampledAt: string;
+  readonly refreshed: number;
+  readonly failed: number;
+  readonly connections: readonly ConnectionEntry[];
+}
+
+/** Shared transport-neutral port used by both Web UI and MCP App View. */
+export interface ConsoleClientPort {
+  overview(this: void, signal?: AbortSignal): Promise<OverviewResponse>;
+  runs(
+    this: void,
+    input: { scope?: "active" | "history"; limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<RunsResponse>;
+  session(
+    this: void,
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<SessionDetailResponse>;
+  connections(
+    this: void,
+    input?: { limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<ConnectionsResponse>;
+  storage(
+    this: void,
+    input?: { limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<StorageResponse>;
+  diagnostics(
+    this: void,
+    input?: { limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<DiagnosticsResponse>;
+  log(
+    this: void,
+    input: {
+      runId: string;
+      stream: "stdout" | "stderr";
+      offsetBytes?: number;
+      limitBytes?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<LogPageResponse>;
+  refresh(
+    this: void,
+    input?: { targets?: string[] },
+    signal?: AbortSignal,
+  ): Promise<RefreshResponse>;
+  closePreview(
+    this: void,
+    input: {
+      sessionId: string;
+      action: "save" | "discard" | "close" | "cleanup";
+    },
+    signal?: AbortSignal,
+  ): Promise<ClosePreviewResponse>;
+  closeCommit(
+    this: void,
+    input: {
+      ticket: string;
+      expectedControlVersion: string;
+      confirmed: true;
+    },
+    signal?: AbortSignal,
+  ): Promise<CloseOperationResponse>;
+  closeStatus(
+    this: void,
+    operationId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly operation: CloseOperationResponse }>;
+}
+
+export interface InitialConsoleBootstrap {
+  readonly config: ConsoleConfig;
+  readonly overview: OverviewResponse | null;
+  readonly error: string | null;
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
+    return "unknown";
+  }
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx++;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[idx]}`;
+}
+
+export function shortCid(cid: string | null | undefined): string {
+  if (!cid) return "—";
+  if (cid.length <= 20) return cid;
+  return `${cid.slice(0, 10)}…${cid.slice(-8)}`;
+}
+
+export function safeLoopbackHref(
+  url: string | null | undefined,
+): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback =
+      host === "127.0.0.1" || host === "localhost" || host === "[::1]";
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !isLoopback ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}

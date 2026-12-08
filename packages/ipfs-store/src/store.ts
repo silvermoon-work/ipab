@@ -17,6 +17,7 @@ import {
 } from "./index.js";
 import {
   ContentBlocks,
+  contentLinks,
   defaultContentLimits,
   type ContentLimits,
 } from "./dag.js";
@@ -58,6 +59,36 @@ export interface ImportBlocksOptions extends IpfsReadOptions {
 export interface StoreUsage {
   cachedBytes: number;
   pinnedBytes: number;
+}
+export interface ObserveRetentionOptions {
+  signal?: AbortSignal;
+  maxBlocks?: number;
+  timeoutMs?: number;
+}
+export interface StoreRetentionOwnerRow {
+  readonly ownerId: string;
+  readonly recursiveRoots: readonly string[];
+  readonly directRoots: readonly string[];
+  readonly uniqueLocalBytes: number;
+  readonly complete: boolean;
+  readonly missingBlocks: readonly string[];
+}
+export interface StoreRetentionObservation {
+  readonly sampledAt: string;
+  readonly cachedBytes: number;
+  readonly pinnedBytes: number;
+  readonly protectedBytes: number;
+  readonly reclaimableBytes: null;
+  readonly complete: boolean;
+  readonly incompleteReason: string | null;
+  readonly truncated: boolean;
+  readonly owners: readonly StoreRetentionOwnerRow[];
+  readonly tempProtection: {
+    readonly intentRoots: number;
+    readonly directIntentRoots: number;
+    readonly stagedBlocks: number;
+    readonly uniqueLocalBytes: number;
+  };
 }
 export interface StoreGcResult {
   removedBlocks: number;
@@ -467,6 +498,250 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
           0,
         ),
         pinnedBytes: [...blocks.values()].reduce((sum, size) => sum + size, 0),
+      };
+    }, signal);
+  }
+  async observeRetention(
+    options: ObserveRetentionOptions = {},
+  ): Promise<StoreRetentionObservation> {
+    const backend = this.localMaintenance();
+    const signal = this.signal(options);
+    const maxBlocks = options.maxBlocks ?? 100_000;
+    const timeoutMs = options.timeoutMs ?? 5_000;
+    if (
+      !Number.isSafeInteger(maxBlocks) ||
+      maxBlocks < 1 ||
+      !Number.isSafeInteger(timeoutMs) ||
+      timeoutMs < 1
+    ) {
+      throw new ContentError(
+        "capacity_exceeded",
+        "Invalid retention observation limits.",
+      );
+    }
+    const deadline = performance.now() + timeoutMs;
+    return this.coordinator().observe(async (snapshot) => {
+      const sampledAt = new Date().toISOString();
+      const inventory = await backend.inventory(signal);
+      const cachedBytes = [...inventory.values()].reduce(
+        (sum, size) => sum + size,
+        0,
+      );
+      const budget: { truncated: boolean; reason: string | null } = {
+        truncated: false,
+        reason: null,
+      };
+      const decodedLinks = new Map<string, readonly string[]>();
+      const globalVisited = new Set<string>();
+
+      const checkBudget = (): boolean => {
+        signal.throwIfAborted();
+        if (budget.truncated) return false;
+        if (performance.now() >= deadline) {
+          budget.truncated = true;
+          budget.reason ??= "timeout";
+          return false;
+        }
+        if (globalVisited.size >= maxBlocks) {
+          budget.truncated = true;
+          budget.reason ??= "block_limit_exceeded";
+          return false;
+        }
+        return true;
+      };
+
+      const readLocalLinks = async (
+        key: string,
+      ): Promise<{ size: number; links: readonly string[] } | null> => {
+        const size = inventory.get(key);
+        if (size === undefined) return null;
+        const cached = decodedLinks.get(key);
+        if (cached) return { size, links: cached };
+        try {
+          const cid = CID.parse(key);
+          const bytes = await backend.readLocalBlock(cid, signal);
+          const links = contentLinks(cid, bytes).map((link) =>
+            link.toV1().toString(),
+          );
+          decodedLinks.set(key, links);
+          return { size: bytes.byteLength, links };
+        } catch (error) {
+          if (error instanceof ContentError && error.code === "missing_block") {
+            return null;
+          }
+          throw error;
+        }
+      };
+
+      const collectClosure = async (
+        recursiveRoots: readonly string[],
+        directRoots: readonly string[],
+      ): Promise<{
+        blocks: Map<string, number>;
+        missingBlocks: string[];
+        complete: boolean;
+      }> => {
+        const blocks = new Map<string, number>();
+        const missing = new Set<string>();
+        const queue: string[] = [];
+        const seen = new Set<string>();
+        for (const root of recursiveRoots) {
+          const key = CID.parse(root).toV1().toString();
+          if (!seen.has(key)) {
+            seen.add(key);
+            queue.push(key);
+          }
+        }
+        for (let idx = 0; idx < queue.length; idx++) {
+          if (!checkBudget()) {
+            return {
+              blocks,
+              missingBlocks: [...missing].sort(),
+              complete: false,
+            };
+          }
+          const key = queue[idx]!;
+          globalVisited.add(key);
+          const entry = await readLocalLinks(key);
+          if (!entry) {
+            missing.add(key);
+            continue;
+          }
+          blocks.set(key, entry.size);
+          for (const link of entry.links) {
+            if (!seen.has(link)) {
+              seen.add(link);
+              queue.push(link);
+            }
+          }
+        }
+        for (const root of directRoots) {
+          if (!checkBudget()) {
+            return {
+              blocks,
+              missingBlocks: [...missing].sort(),
+              complete: false,
+            };
+          }
+          const key = CID.parse(root).toV1().toString();
+          globalVisited.add(key);
+          const size = inventory.get(key);
+          if (size === undefined) {
+            missing.add(key);
+          } else {
+            blocks.set(key, size);
+          }
+        }
+        return {
+          blocks,
+          missingBlocks: [...missing].sort(),
+          complete: missing.size === 0 && !budget.truncated,
+        };
+      };
+
+      const protectedBlocks = new Map<string, number>();
+      const mergeInto = (
+        target: Map<string, number>,
+        source: Map<string, number>,
+      ) => {
+        for (const [k, v] of source) target.set(k, v);
+      };
+
+      const pinClosure = await collectClosure(
+        snapshot.pinned,
+        snapshot.directPinned,
+      );
+      mergeInto(protectedBlocks, pinClosure.blocks);
+      const pinnedBytes = [...pinClosure.blocks.values()].reduce(
+        (sum, size) => sum + size,
+        0,
+      );
+      if (!pinClosure.complete) {
+        budget.reason ??= "missing_blocks";
+      }
+
+      const ownerMap = new Map<
+        string,
+        { recursiveRoots: string[]; directRoots: string[] }
+      >();
+      for (const entry of snapshot.owners) {
+        ownerMap.set(entry.id, {
+          recursiveRoots: [...entry.roots],
+          directRoots: [],
+        });
+      }
+      for (const entry of snapshot.directOwners) {
+        const existing = ownerMap.get(entry.id);
+        if (existing) existing.directRoots.push(...entry.roots);
+        else
+          ownerMap.set(entry.id, {
+            recursiveRoots: [],
+            directRoots: [...entry.roots],
+          });
+      }
+
+      const owners: StoreRetentionOwnerRow[] = [];
+      for (const ownerId of [...ownerMap.keys()].sort()) {
+        const entry = ownerMap.get(ownerId)!;
+        const result = await collectClosure(
+          entry.recursiveRoots,
+          entry.directRoots,
+        );
+        mergeInto(protectedBlocks, result.blocks);
+        if (!result.complete) {
+          budget.reason ??= "missing_blocks";
+        }
+        owners.push({
+          ownerId,
+          recursiveRoots: entry.recursiveRoots,
+          directRoots: entry.directRoots,
+          uniqueLocalBytes: [...result.blocks.values()].reduce(
+            (sum, size) => sum + size,
+            0,
+          ),
+          complete: result.complete,
+          missingBlocks: result.missingBlocks,
+        });
+      }
+
+      const tempClosure = await collectClosure(snapshot.intents, [
+        ...snapshot.directIntents,
+        ...snapshot.staged,
+      ]);
+      mergeInto(protectedBlocks, tempClosure.blocks);
+      if (!tempClosure.complete) {
+        budget.reason ??= "missing_blocks";
+      }
+
+      const protectedBytes = [...protectedBlocks.values()].reduce(
+        (sum, size) => sum + size,
+        0,
+      );
+      const complete =
+        !budget.truncated &&
+        pinClosure.complete &&
+        tempClosure.complete &&
+        owners.every((row) => row.complete);
+
+      return {
+        sampledAt,
+        cachedBytes,
+        pinnedBytes,
+        protectedBytes,
+        reclaimableBytes: null,
+        complete,
+        incompleteReason: complete ? null : (budget.reason ?? "incomplete"),
+        truncated: budget.truncated,
+        owners,
+        tempProtection: {
+          intentRoots: snapshot.intents.length,
+          directIntentRoots: snapshot.directIntents.length,
+          stagedBlocks: snapshot.staged.length,
+          uniqueLocalBytes: [...tempClosure.blocks.values()].reduce(
+            (sum, size) => sum + size,
+            0,
+          ),
+        },
       };
     }, signal);
   }

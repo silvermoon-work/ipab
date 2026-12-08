@@ -4,6 +4,29 @@ import { CHUNK_BYTES, relativePath } from "./space-path.js";
 import type { BundleInspection } from "./context-types.js";
 export type { BundleInspection } from "./context-types.js";
 
+export interface SystemConsoleContext {
+  query(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  refresh(
+    this: void,
+    request?: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  closePreview(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  closeCommit(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+}
+
 export interface AppContext {
   readonly appCid: string;
   explorerRead?(
@@ -11,6 +34,12 @@ export interface AppContext {
     request: unknown,
     options?: { signal?: AbortSignal },
   ): Promise<unknown>;
+  systemConsole?: SystemConsoleContext;
+  reportOpenSession?(
+    this: void,
+    report: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
   /** Opt into explicit Bundle results; exiting without submission cancels the session. */
   beginOpenSession(
     inputCid: string,
@@ -161,6 +190,19 @@ export function createContext(port: Port): {
   const context: AppContext = {
     explorerRead: (request, options = {}) =>
       rpc("explorerRead", request, options.signal),
+    systemConsole: {
+      query: (request, options = {}) =>
+        rpc("consoleQuery", request, options.signal),
+      refresh: (request = {}, options = {}) =>
+        rpc("consoleRefresh", request, options.signal),
+      closePreview: (request, options = {}) =>
+        rpc("consoleClosePreview", request, options.signal),
+      closeCommit: (request, options = {}) =>
+        rpc("consoleCloseCommit", request, options.signal),
+    },
+    async reportOpenSession(report, options = {}) {
+      await rpc("reportOpenSession", report, options.signal);
+    },
     async beginOpenSession(inputCid, options = {}) {
       await rpc(
         "beginOpenSession",

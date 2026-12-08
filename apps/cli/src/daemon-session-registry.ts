@@ -29,6 +29,7 @@ import {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
 } from "./daemon-mcp-shell.js";
+import { builtinApps } from "./builtin-apps.js";
 import { HostError } from "./host-error.js";
 import { readPrivate, writePrivate } from "./swarm-files.js";
 import type { RunRecord } from "./state.js";
@@ -92,6 +93,60 @@ export interface SessionSummary {
   readonly saved?: boolean;
   readonly outputCid?: string | null;
   readonly error?: string | null;
+}
+
+export interface SessionSdkMetadata {
+  readonly sequence: number;
+  readonly revision: number;
+  readonly status: "open" | "finishing" | "finished" | "cancelled" | "closed";
+  readonly inputCid: string;
+  readonly lastSavedRevision: number | null;
+  readonly dirty: boolean;
+  readonly changedFromInput: boolean;
+  readonly outcomeStatus: "finished" | "cancelled" | "closed" | null;
+  readonly receivedAt: string;
+}
+
+export interface SessionReadOnlySnapshot extends SessionDetail {
+  readonly metadataSource: "sdk-report" | "mcp-tool" | "none";
+  readonly sdkMetadata: SessionSdkMetadata | null;
+  readonly candidateOutputCid: string | null;
+  readonly hasFinishTool: boolean;
+  readonly hasCancelTool: boolean;
+  readonly processAlive: boolean | null;
+}
+
+export interface OpenSessionMetadataReportInput {
+  readonly sequence: number;
+  readonly revision: number;
+  readonly status: "open" | "finishing" | "finished" | "cancelled" | "closed";
+  readonly inputCid: string;
+  readonly lastSavedRevision: number | null;
+  readonly dirty: boolean;
+  readonly changedFromInput: boolean;
+  readonly checkpoint?: {
+    readonly bundleCid: string;
+    readonly revision: number;
+  };
+  readonly outcome?:
+    | {
+        readonly status: "finished";
+        readonly bundleCid: string;
+        readonly revision: number;
+      }
+    | { readonly status: "cancelled" | "closed" };
+}
+
+export interface VerifiedSessionCloseResult {
+  readonly sessionId: string;
+  readonly status: "completed" | "failed" | "uncertain";
+  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly saveRequested: boolean;
+  readonly savedConfirmed: boolean;
+  readonly processExited: boolean;
+  readonly outputCid: string | null;
+  readonly candidateOutputCid: string | null;
+  readonly error: string | null;
 }
 
 export interface SessionDetail extends SessionSummary {
@@ -359,7 +414,14 @@ interface InternalSession {
   pendingCloseRequest?: SessionCloseRequestSignal | undefined;
   cliCloseWaiters: Array<() => void>;
   closingPromise?: Promise<SessionCloseResult> | undefined;
+  sdkMetadata?: SessionSdkMetadata | undefined;
+  candidateOutputCid?: string | null | undefined;
+  metadataSource?: "sdk-report" | "mcp-tool" | "none" | undefined;
 }
+
+const RESERVED_BUILTIN_APP_NAMES = new Set(
+  builtinApps.filter((entry) => entry.reserved).map((entry) => entry.name),
+);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1413,6 +1475,104 @@ export class SessionRegistry {
     };
   }
 
+  private toReadOnlySnapshot(s: InternalSession): SessionReadOnlySnapshot {
+    const processAlive =
+      s.pid === null
+        ? null
+        : s.status === "finished"
+          ? false
+          : this.isProcessAlive(s.pid);
+    return {
+      ...this.toDetail(s),
+      metadataSource:
+        s.metadataSource ?? (s.revision !== null ? "mcp-tool" : "none"),
+      sdkMetadata: s.sdkMetadata ?? null,
+      candidateOutputCid: s.candidateOutputCid ?? null,
+      hasFinishTool: s.allTools.some((tool) => tool.name === "finish"),
+      hasCancelTool: s.allTools.some((tool) => tool.name === "cancel"),
+      processAlive,
+    };
+  }
+
+  /** Pure read-only snapshot; never connects downstream or mutates detached state. */
+  snapshotSessions(options?: {
+    readonly includeFinished?: boolean;
+  }): readonly SessionReadOnlySnapshot[] {
+    const includeFinished = options?.includeFinished ?? true;
+    const result: SessionReadOnlySnapshot[] = [];
+    for (const s of this.sessions.values()) {
+      if (!includeFinished && s.status === "finished") continue;
+      result.push(this.toReadOnlySnapshot(s));
+    }
+    return result;
+  }
+
+  snapshotSession(sessionId: string): SessionReadOnlySnapshot | null {
+    const s = this.sessions.get(sessionId);
+    return s ? this.toReadOnlySnapshot(s) : null;
+  }
+
+  /** Accept typed SDK metadata bound strictly to the caller's own runId. */
+  reportOpenSessionMetadata(
+    runId: string,
+    report: OpenSessionMetadataReportInput,
+  ): boolean {
+    let target: InternalSession | undefined;
+    for (const candidate of this.sessions.values()) {
+      if (candidate.runId === runId) {
+        target = candidate;
+        break;
+      }
+    }
+    if (!target) return false;
+    if (
+      !Number.isSafeInteger(report.sequence) ||
+      report.sequence < 1 ||
+      !Number.isSafeInteger(report.revision) ||
+      report.revision < 0
+    ) {
+      return false;
+    }
+    const previous = target.sdkMetadata;
+    if (previous) {
+      if (report.sequence <= previous.sequence) return false;
+      if (report.revision < previous.revision) return false;
+    }
+    const receivedAt = new Date().toISOString();
+    target.sdkMetadata = {
+      sequence: report.sequence,
+      revision: report.revision,
+      status: report.status,
+      inputCid: report.inputCid,
+      lastSavedRevision: report.lastSavedRevision,
+      dirty: report.dirty,
+      changedFromInput: report.changedFromInput,
+      outcomeStatus: report.outcome?.status ?? null,
+      receivedAt,
+    };
+    target.metadataSource = "sdk-report";
+    target.revision = report.revision;
+    if (report.checkpoint) {
+      const exists = target.checkpoints.some(
+        (cp) =>
+          cp.bundleCid === report.checkpoint!.bundleCid &&
+          cp.revision === report.checkpoint!.revision,
+      );
+      if (!exists) {
+        target.checkpoints.push({
+          bundleCid: report.checkpoint.bundleCid,
+          revision: report.checkpoint.revision,
+          createdAt: receivedAt,
+        });
+      }
+    }
+    if (report.outcome?.status === "finished") {
+      target.candidateOutputCid = report.outcome.bundleCid;
+    }
+    target.updatedAt = receivedAt;
+    return true;
+  }
+
   private modelVisibleTools(s: InternalSession): AppToolSpec[] {
     return s.allTools.filter((tool) => tool.visibility.includes("model"));
   }
@@ -1769,7 +1929,13 @@ export class SessionRegistry {
     let prepared: PreparedRun | undefined;
     let handedOff = false;
     try {
-      const resolvedApp = await this.resolveTarget(params.app);
+      const normalizedApp = params.app.trim();
+      const bareReserved = normalizedApp.startsWith("builtin:app.")
+        ? normalizedApp.slice("builtin:app.".length)
+        : normalizedApp;
+      const resolvedApp = RESERVED_BUILTIN_APP_NAMES.has(bareReserved)
+        ? normalizedApp
+        : await this.resolveTarget(params.app);
       prepared = await this.runHost.prepareRun({
         origin: "exec",
         appCid: resolvedApp,
@@ -2463,6 +2629,441 @@ export class SessionRegistry {
 
     session.closingPromise = closeTask;
     return closeTask;
+  }
+
+  /**
+   * Verified close path for System Console controlled actions.
+   * Never fabricates save success or process exit; leaves failed saves retryable.
+   */
+  async closeSessionVerified(params: {
+    readonly sessionId: string;
+    readonly action: "save" | "discard" | "close" | "cleanup";
+    readonly waitTimeoutMs?: number;
+  }): Promise<VerifiedSessionCloseResult> {
+    const session = this.requireSession(params.sessionId);
+    const waitMs = Math.max(
+      100,
+      Math.min(30_000, params.waitTimeoutMs ?? this.graceMs),
+    );
+    const saveRequested = params.action === "save";
+
+    if (session.status === "finished") {
+      return {
+        sessionId: session.sessionId,
+        status: "completed",
+        action: params.action,
+        saveRequested,
+        savedConfirmed: Boolean(session.saved && session.outputCid),
+        processExited: true,
+        outputCid: session.outputCid ?? null,
+        candidateOutputCid: session.candidateOutputCid ?? null,
+        error: null,
+      };
+    }
+
+    if (params.action === "cleanup") {
+      if (session.status !== "crashed") {
+        return {
+          sessionId: session.sessionId,
+          status: "failed",
+          action: "cleanup",
+          saveRequested: false,
+          savedConfirmed: false,
+          processExited: false,
+          outputCid: null,
+          candidateOutputCid: session.candidateOutputCid ?? null,
+          error: `Cleanup only applies to crashed sessions (current status: ${session.status}).`,
+        };
+      }
+      if (session.pid !== null && this.isProcessAlive(session.pid)) {
+        return {
+          sessionId: session.sessionId,
+          status: "failed",
+          action: "cleanup",
+          saveRequested: false,
+          savedConfirmed: false,
+          processExited: false,
+          outputCid: null,
+          candidateOutputCid: session.candidateOutputCid ?? null,
+          error:
+            "Target process PID still appears alive without verified control; refusing automatic kill/cleanup. Use ipab doctor to inspect.",
+        };
+      }
+      const client = session.downstreamClient;
+      session.downstreamClient = undefined;
+      await client?.close().catch(() => {});
+      session.status = "finished";
+      session.saved = false;
+      session.outputCid = null;
+      session.updatedAt = new Date().toISOString();
+      await this.persist();
+      return {
+        sessionId: session.sessionId,
+        status: "completed",
+        action: "cleanup",
+        saveRequested: false,
+        savedConfirmed: false,
+        processExited: true,
+        outputCid: null,
+        candidateOutputCid: session.candidateOutputCid ?? null,
+        error: null,
+      };
+    }
+
+    if (
+      params.action === "save" &&
+      (session.readOnly || session.mode !== "open")
+    ) {
+      return {
+        sessionId: session.sessionId,
+        status: "failed",
+        action: "save",
+        saveRequested: true,
+        savedConfirmed: false,
+        processExited: false,
+        outputCid: null,
+        candidateOutputCid: session.candidateOutputCid ?? null,
+        error: "Save action is only supported on editable open sessions.",
+      };
+    }
+
+    const previousStatus = session.status;
+    session.status = "closing";
+    session.updatedAt = new Date().toISOString();
+    await this.persist();
+
+    let candidateOutputCid: string | null = session.candidateOutputCid ?? null;
+
+    if (session.origin === "daemon") {
+      if (params.action === "save") {
+        if (session.downstreamClient) {
+          const hasFinish = session.allTools.some((t) => t.name === "finish");
+          if (!hasFinish) {
+            session.status = previousStatus;
+            session.updatedAt = new Date().toISOString();
+            await this.persist();
+            return {
+              sessionId: session.sessionId,
+              status: "failed",
+              action: "save",
+              saveRequested: true,
+              savedConfirmed: false,
+              processExited: false,
+              outputCid: null,
+              candidateOutputCid,
+              error: "Session does not expose a downstream finish tool.",
+            };
+          }
+          try {
+            const res = await withTimeout(
+              (signal) =>
+                session.downstreamClient!.callTool(
+                  { name: "finish", arguments: {} },
+                  { signal, timeoutMs: waitMs },
+                ),
+              waitMs,
+              `Downstream finish for session ${session.sessionId}`,
+            );
+            if (res.isError) {
+              session.status = previousStatus;
+              session.updatedAt = new Date().toISOString();
+              await this.persist();
+              return {
+                sessionId: session.sessionId,
+                status: "failed",
+                action: "save",
+                saveRequested: true,
+                savedConfirmed: false,
+                processExited: false,
+                outputCid: null,
+                candidateOutputCid,
+                error:
+                  "Downstream finish tool returned an error; session kept open for retry.",
+              };
+            }
+            if (
+              isRecord(res.structuredContent) &&
+              typeof res.structuredContent.bundleCid === "string"
+            ) {
+              candidateOutputCid = res.structuredContent.bundleCid;
+              session.candidateOutputCid = candidateOutputCid;
+            }
+          } catch (cause) {
+            session.status = previousStatus;
+            session.updatedAt = new Date().toISOString();
+            await this.persist();
+            return {
+              sessionId: session.sessionId,
+              status: "failed",
+              action: "save",
+              saveRequested: true,
+              savedConfirmed: false,
+              processExited: false,
+              outputCid: null,
+              candidateOutputCid,
+              error: `Downstream finish failed: ${formatError(cause)}`,
+            };
+          }
+        }
+        if (!session.managedApp) {
+          return {
+            sessionId: session.sessionId,
+            status: "uncertain",
+            action: "save",
+            saveRequested: true,
+            savedConfirmed: false,
+            processExited: false,
+            outputCid: null,
+            candidateOutputCid,
+            error:
+              "Managed process handle unavailable; cannot confirm process exit.",
+          };
+        }
+        const exit = await new Promise<ManagedDaemonAppExit | undefined>(
+          (resolveWait) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                resolveWait(undefined);
+              }
+            }, waitMs);
+            timer.unref();
+            session.managedApp!.exited.then(
+              (result) => {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(timer);
+                  resolveWait(result);
+                }
+              },
+              () => {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(timer);
+                  resolveWait(undefined);
+                }
+              },
+            );
+          },
+        );
+        if (!exit) {
+          // Do NOT force-kill a saving session on timeout; report uncertain so user data stays safe.
+          return {
+            sessionId: session.sessionId,
+            status: "uncertain",
+            action: "save",
+            saveRequested: true,
+            savedConfirmed: false,
+            processExited: false,
+            outputCid: null,
+            candidateOutputCid,
+            error:
+              "Timed out waiting for process exit and host finalization after finish request.",
+          };
+        }
+        const client = session.downstreamClient;
+        session.downstreamClient = undefined;
+        await client?.close().catch(() => {});
+        session.managedApp = undefined;
+        const committedCid = exit.outputCid ?? null;
+        const savedConfirmed =
+          exit.exitCode === 0 && !exit.cancelled && Boolean(committedCid);
+        session.status = "finished";
+        session.saved = savedConfirmed;
+        session.outputCid = committedCid;
+        session.updatedAt = new Date().toISOString();
+        await this.persist();
+        return {
+          sessionId: session.sessionId,
+          status: savedConfirmed ? "completed" : "failed",
+          action: "save",
+          saveRequested: true,
+          savedConfirmed,
+          processExited: true,
+          outputCid: committedCid,
+          candidateOutputCid,
+          error: savedConfirmed
+            ? null
+            : `Process exited with code ${exit.exitCode} without a committed output CID.`,
+        };
+      }
+
+      // discard or close on daemon-managed session
+      if (session.downstreamClient && !session.readOnly) {
+        const hasCancel = session.allTools.some((t) => t.name === "cancel");
+        if (hasCancel) {
+          await withTimeout(
+            (signal) =>
+              session.downstreamClient!.callTool(
+                { name: "cancel", arguments: {} },
+                { signal, timeoutMs: waitMs },
+              ),
+            waitMs,
+            `Downstream cancel for session ${session.sessionId}`,
+          ).catch(() => {});
+        }
+      }
+      const client = session.downstreamClient;
+      session.downstreamClient = undefined;
+      await client?.close().catch(() => {});
+      if (!session.managedApp) {
+        return {
+          sessionId: session.sessionId,
+          status: "uncertain",
+          action: params.action,
+          saveRequested: false,
+          savedConfirmed: false,
+          processExited: false,
+          outputCid: null,
+          candidateOutputCid,
+          error:
+            "Managed process handle unavailable; cannot confirm process exit.",
+        };
+      }
+      await session.managedApp.close({
+        cancel: params.action === "discard",
+        reason:
+          params.action === "discard"
+            ? "Session discarded via System Console."
+            : "Session closed via System Console.",
+      });
+      const exit = await session.managedApp.exited;
+      session.managedApp = undefined;
+      const committedCid =
+        params.action === "close" && session.mode === "exec"
+          ? exit.outputCid
+          : null;
+      session.status = "finished";
+      session.saved = false;
+      session.outputCid = committedCid;
+      session.updatedAt = new Date().toISOString();
+      await this.persist();
+      return {
+        sessionId: session.sessionId,
+        status: "completed",
+        action: params.action,
+        saveRequested: false,
+        savedConfirmed: false,
+        processExited: true,
+        outputCid: committedCid,
+        candidateOutputCid,
+        error: null,
+      };
+    }
+
+    // origin === "cli"
+    session.pendingCloseRequest = {
+      save: saveRequested,
+      requestedAt: new Date().toISOString(),
+    };
+    if (session.downstreamClient && !session.readOnly) {
+      const lifecycleTool = saveRequested ? "finish" : "cancel";
+      if (session.allTools.some((t) => t.name === lifecycleTool)) {
+        try {
+          const res = await withTimeout(
+            (signal) =>
+              session.downstreamClient!.callTool(
+                { name: lifecycleTool, arguments: {} },
+                { signal, timeoutMs: waitMs },
+              ),
+            waitMs,
+            `CLI downstream ${lifecycleTool} for session ${session.sessionId}`,
+          );
+          if (saveRequested && res.isError) {
+            session.pendingCloseRequest = undefined;
+            session.status = previousStatus;
+            session.updatedAt = new Date().toISOString();
+            await this.persist();
+            return {
+              sessionId: session.sessionId,
+              status: "failed",
+              action: "save",
+              saveRequested: true,
+              savedConfirmed: false,
+              processExited: false,
+              outputCid: null,
+              candidateOutputCid,
+              error:
+                "CLI downstream finish tool returned an error; session kept open.",
+            };
+          }
+          if (
+            saveRequested &&
+            isRecord(res.structuredContent) &&
+            typeof res.structuredContent.bundleCid === "string"
+          ) {
+            candidateOutputCid = res.structuredContent.bundleCid;
+            session.candidateOutputCid = candidateOutputCid;
+          }
+        } catch (cause) {
+          if (saveRequested) {
+            session.pendingCloseRequest = undefined;
+            session.status = previousStatus;
+            session.updatedAt = new Date().toISOString();
+            await this.persist();
+            return {
+              sessionId: session.sessionId,
+              status: "failed",
+              action: "save",
+              saveRequested: true,
+              savedConfirmed: false,
+              processExited: false,
+              outputCid: null,
+              candidateOutputCid,
+              error: `CLI downstream finish failed: ${formatError(cause)}`,
+            };
+          }
+        }
+      }
+    }
+
+    // Wait up to waitMs for CLI to unregister with authoritative exit/output evidence.
+    const isFinishedNow = (): boolean => session.status === "finished";
+    if (!isFinishedNow()) {
+      await new Promise<void>((resolveWait) => {
+        const timer = setTimeout(resolveWait, waitMs);
+        timer.unref();
+        session.cliCloseWaiters.push(() => {
+          clearTimeout(timer);
+          resolveWait();
+        });
+      });
+    }
+
+    if (isFinishedNow()) {
+      const committedCid = session.outputCid ?? null;
+      const savedConfirmed =
+        saveRequested && Boolean(session.saved && committedCid);
+      return {
+        sessionId: session.sessionId,
+        status: saveRequested && !savedConfirmed ? "failed" : "completed",
+        action: params.action,
+        saveRequested,
+        savedConfirmed,
+        processExited: true,
+        outputCid: committedCid,
+        candidateOutputCid,
+        error:
+          saveRequested && !savedConfirmed
+            ? (session.error ??
+              "CLI exited without confirmed saved output CID.")
+            : null,
+      };
+    }
+
+    // CLI has not unregistered yet: never fabricate finished!
+    return {
+      sessionId: session.sessionId,
+      status: "uncertain",
+      action: params.action,
+      saveRequested,
+      savedConfirmed: false,
+      processExited: false,
+      outputCid: null,
+      candidateOutputCid,
+      error: "Waiting for CLI process to acknowledge close and unregister.",
+    };
   }
 
   async shutdown(): Promise<void> {

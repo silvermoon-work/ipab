@@ -14,7 +14,12 @@
         "!$TURBO_ROOT$/bundles/swarm-explorer/dist/**",
         "!$TURBO_ROOT$/bundles/swarm-explorer/node_modules/**",
         "!$TURBO_ROOT$/bundles/swarm-explorer/coverage/**",
-        "!$TURBO_ROOT$/bundles/swarm-explorer/.turbo/**"
+        "!$TURBO_ROOT$/bundles/swarm-explorer/.turbo/**",
+        "$TURBO_ROOT$/bundles/system-console/**",
+        "!$TURBO_ROOT$/bundles/system-console/dist/**",
+        "!$TURBO_ROOT$/bundles/system-console/node_modules/**",
+        "!$TURBO_ROOT$/bundles/system-console/coverage/**",
+        "!$TURBO_ROOT$/bundles/system-console/.turbo/**"
       ]
     },
     "test": {

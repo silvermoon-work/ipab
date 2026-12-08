@@ -1,0 +1,1950 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import type * as sqlite from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import type { StoreRetentionObservation } from "@ipab/ipfs-store";
+import { CID } from "multiformats/cid";
+import { HostError } from "./host-error.js";
+import {
+  listHubHealthObservations,
+  queryDiagnosticEvents,
+  recordHubHealthObservation,
+  type DiagnosticCursor,
+  type HubHealthObservation,
+} from "./diagnostics-journal.js";
+import { listHubSwarms, type HubSwarmEntry } from "./hub-store.js";
+import {
+  LOG_PAGE_MAX_BYTES,
+  readRedactedLogPage,
+  type RedactedLogPage,
+} from "./logs.js";
+import type {
+  SessionReadOnlySnapshot,
+  VerifiedSessionCloseResult,
+} from "./daemon-session-registry.js";
+import type { RegisteredSwarm, RunRecord } from "./state.js";
+
+export type ConsolePermission = "observe" | "close-session";
+
+export interface ConsoleGrant {
+  readonly runId: string;
+  readonly appCid: string;
+  readonly permissions: readonly ConsolePermission[];
+  readonly generation: string;
+}
+
+export type ConsoleErrorCode =
+  | "CONSOLE_FORBIDDEN"
+  | "CONSOLE_UNAVAILABLE"
+  | "CONSOLE_INVALID_ARGUMENT"
+  | "CONSOLE_STALE_TARGET"
+  | "CONSOLE_CONFIRMATION_EXPIRED"
+  | "CONSOLE_LIMIT_EXCEEDED";
+
+export function consoleError(
+  code: ConsoleErrorCode,
+  message: string,
+): HostError {
+  return new HostError(message, 1, code, "execution");
+}
+
+export interface Observation<T> {
+  readonly value: T | null;
+  readonly source: string;
+  readonly observedAt: string | null;
+  readonly sampledAt: string;
+  readonly completeness: "complete" | "partial" | "unknown";
+  readonly stale: boolean;
+  readonly error: { readonly code: string; readonly message: string } | null;
+}
+
+export interface ActiveRunSnapshot {
+  readonly id: string;
+  readonly origin: "exec" | "open";
+  readonly appCid: string;
+  readonly inputCid: string | null;
+  readonly startedAt: string;
+  readonly phase: "prepared" | "running" | "finalizing";
+  readonly pid: number | null;
+  readonly historyEnabled: boolean;
+  readonly retainEnabled: boolean;
+  readonly logEnabled: boolean;
+  readonly historyWriteError: string | null;
+}
+
+export interface ConsoleRunEntry {
+  readonly key: string;
+  readonly runId: string | null;
+  readonly sessionId: string | null;
+  readonly origin: "exec" | "open" | "daemon" | "cli" | "unknown";
+  readonly appCid: string | null;
+  readonly inputCid: string | null;
+  readonly outputCid: string | null;
+  readonly candidateOutputCid: string | null;
+  readonly phase:
+    | "prepared"
+    | "running"
+    | "finalizing"
+    | "succeeded"
+    | "failed"
+    | "cancelled"
+    | "session-only";
+  readonly sessionStatus: SessionReadOnlySnapshot["status"] | null;
+  readonly readOnly: boolean | null;
+  readonly startedAt: string | null;
+  readonly endedAt: string | null;
+  readonly revision: number | null;
+  readonly dirty: boolean | null;
+  readonly submitted: boolean | null;
+  readonly changedFromInput: boolean | null;
+  readonly checkpointsCount: number;
+  readonly metadataSource: "sdk-report" | "mcp-tool" | "none";
+  readonly metadataObservedAt: string | null;
+  readonly webUrl: string | null;
+  readonly viewUri: string | null;
+  readonly pid: number | null;
+  readonly processAlive: boolean | null;
+  readonly historyEnabled: boolean | null;
+  readonly logState:
+    "enabled" | "disabled" | "complete" | "incomplete" | "unknown";
+  readonly retentionState: string;
+  readonly error: string | null;
+}
+
+export type HealthLevel =
+  "ok" | "denied" | "error" | "unknown" | "not-applicable";
+
+export interface ConsoleConnectionEntry {
+  readonly identityKey: string;
+  readonly transport: "local" | "hub" | "legacy";
+  readonly alias: string | null;
+  readonly url: string | null;
+  readonly owner: string | null;
+  readonly swarmId: string | null;
+  readonly reachability: HealthLevel;
+  readonly trust: HealthLevel;
+  readonly read: HealthLevel;
+  readonly write: HealthLevel;
+  readonly lastSeq: number | null;
+  readonly lastHeadCid: string | null;
+  readonly observedAt: string | null;
+  readonly lastSuccessAt: string | null;
+  readonly lastFailureAt: string | null;
+  readonly stale: boolean;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+}
+
+export type OwnerCategory =
+  "pin" | "run-history" | "active-run" | "daemon-sync" | "builtin" | "unknown";
+
+export interface ConsoleStorageOwnerRow {
+  readonly ownerId: string;
+  readonly category: OwnerCategory;
+  readonly lifecycle: string;
+  readonly recursiveRoots: readonly string[];
+  readonly directRoots: readonly string[];
+  readonly uniqueLocalBytes: number;
+  readonly complete: boolean;
+  readonly missingBlocks: readonly string[];
+}
+
+export interface ConsoleStorageView {
+  readonly cachedBytes: number;
+  readonly pinnedBytes: number;
+  readonly protectedBytes: number;
+  readonly reclaimableBytes: null;
+  readonly complete: boolean;
+  readonly incompleteReason: string | null;
+  readonly truncated: boolean;
+  readonly overlapNote: string;
+  readonly reclaimableNote: string;
+  readonly tempProtection: StoreRetentionObservation["tempProtection"];
+  readonly hostBuiltin: {
+    readonly count: number;
+    readonly names: readonly string[];
+    readonly totalBlockBytes: number;
+    readonly note: string;
+  };
+  readonly owners: readonly ConsoleStorageOwnerRow[];
+  readonly nextCursor: string | null;
+}
+
+export interface CloseActionOption {
+  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly label: string;
+  readonly consequence: string;
+}
+
+export interface ConsoleClosePreviewResult {
+  readonly ticket: string;
+  readonly expiresAt: string;
+  readonly controlVersion: string;
+  readonly target: {
+    readonly sessionId: string;
+    readonly runId: string | null;
+    readonly appCid: string | null;
+    readonly origin: "daemon" | "cli";
+    readonly mode: "open" | "exec";
+    readonly status: SessionReadOnlySnapshot["status"];
+    readonly readOnly: boolean;
+    readonly pid: number | null;
+    readonly processAlive: boolean | null;
+    readonly revision: number | null;
+    readonly dirty: boolean | null;
+    readonly submitted: boolean | null;
+    readonly isSelf: boolean;
+  };
+  readonly allowedActions: readonly CloseActionOption[];
+  readonly warnings: readonly string[];
+}
+
+export interface CloseOperationRecord {
+  readonly operationId: string;
+  readonly sessionId: string;
+  readonly runId: string | null;
+  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly status: "closing" | "completed" | "failed" | "uncertain";
+  readonly saveRequested: boolean;
+  readonly savedConfirmed: boolean;
+  readonly outputCid: string | null;
+  readonly candidateOutputCid: string | null;
+  readonly processExited: boolean;
+  readonly historyState:
+    "committed" | "disabled" | "pending" | "failed" | "unknown";
+  readonly requestedAt: string;
+  readonly updatedAt: string;
+  readonly generation: string;
+  readonly error: string | null;
+}
+
+interface CloseTicket {
+  readonly ticket: string;
+  readonly callerRunId: string;
+  readonly callerAppCid: string;
+  readonly generation: string;
+  readonly sessionId: string;
+  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly controlVersion: string;
+  readonly expiresAtMs: number;
+}
+
+export interface SystemConsolePorts {
+  readonly stateDir: string;
+  readonly generation: string;
+  readonly now?: () => number;
+  readonly isRunActive: (runId: string) => boolean;
+  readonly currentBuiltinConsoleCid: () => string | null;
+  readonly listActiveRuns: () => readonly ActiveRunSnapshot[];
+  readonly listHistoryRuns: (
+    limit: number,
+    beforeId?: string,
+  ) => {
+    readonly items: readonly RunRecord[];
+    readonly nextBefore: string | null;
+  };
+  readonly getHistoryRun: (runId: string) => RunRecord | null;
+  readonly listSessions: () => readonly SessionReadOnlySnapshot[];
+  readonly getSession: (sessionId: string) => SessionReadOnlySnapshot | null;
+  readonly closeSessionVerified: (params: {
+    readonly sessionId: string;
+    readonly action: "save" | "discard" | "close" | "cleanup";
+    readonly waitTimeoutMs?: number;
+  }) => Promise<VerifiedSessionCloseResult>;
+  readonly listSwarms: () => readonly RegisteredSwarm[];
+  readonly listHubSwarms?: () => Promise<readonly HubSwarmEntry[]>;
+  readonly probeHub?: (
+    entry: HubSwarmEntry,
+    signal: AbortSignal,
+  ) => Promise<{
+    readonly swarmId: string;
+    readonly seq: number;
+    readonly headCid: string;
+    readonly authorityEpoch: number;
+  }>;
+  readonly observeStorage: (
+    signal: AbortSignal,
+  ) => Promise<StoreRetentionObservation>;
+  readonly builtinSummary: () => {
+    readonly names: readonly string[];
+    readonly totalBlockBytes: number;
+  };
+  readonly knownSecrets?: () => readonly string[];
+  readonly readLogPage?: typeof readRedactedLogPage;
+  readonly queryDiagnostics?: typeof queryDiagnosticEvents;
+  readonly listHubHealth?: typeof listHubHealthObservations;
+  readonly recordHubHealth?: typeof recordHubHealthObservation;
+  readonly persistOperations?: boolean;
+}
+
+export const CONSOLE_MAX_RESPONSE_BYTES = 1024 * 1024;
+export const CONSOLE_MAX_CONCURRENT_QUERIES = 4;
+export const CONSOLE_TICKET_TTL_MS = 60_000;
+export const CONSOLE_MAX_TICKETS_PER_CALLER = 16;
+export const CONSOLE_FRESHNESS_MS = 60_000;
+export const CONSOLE_REFRESH_CONCURRENCY = 4;
+export const CONSOLE_REFRESH_TIMEOUT_MS = 5_000;
+export const CONSOLE_MAX_OPERATIONS = 200;
+
+const ALLOWED_QUERY_KINDS = new Set([
+  "overview",
+  "runs",
+  "session",
+  "connections",
+  "storage",
+  "diagnostics",
+  "log",
+  "closeStatus",
+]);
+
+const require = createRequire(import.meta.url);
+
+class CloseOperationStore {
+  private readonly memory = new Map<string, CloseOperationRecord>();
+  private readonly dbPath: string | null;
+
+  constructor(stateDir: string, persist: boolean, currentGeneration: string) {
+    this.dbPath = persist ? join(stateDir, "console-operations.sqlite") : null;
+    if (this.dbPath) {
+      this.initDb(currentGeneration);
+    }
+  }
+
+  private openDb(): DatabaseSync {
+    mkdirSync(dirname(this.dbPath!), { recursive: true, mode: 0o700 });
+    const { DatabaseSync: DbCtor } = require("node:sqlite") as typeof sqlite;
+    const db = new DbCtor(this.dbPath!);
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS close_operations (
+        operation_id TEXT PRIMARY KEY,
+        requested_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+    `);
+    return db;
+  }
+
+  private initDb(currentGeneration: string): void {
+    let db: DatabaseSync | undefined;
+    try {
+      db = this.openDb();
+      const rows = db
+        .prepare(
+          "SELECT payload FROM close_operations ORDER BY requested_at DESC LIMIT ?",
+        )
+        .all(CONSOLE_MAX_OPERATIONS) as { payload: string }[];
+      for (const row of rows) {
+        const parsed = JSON.parse(row.payload) as CloseOperationRecord;
+        // Unfinished operations from an earlier Daemon generation become uncertain; never auto-replay.
+        if (
+          parsed.status === "closing" &&
+          parsed.generation !== currentGeneration
+        ) {
+          const updated: CloseOperationRecord = {
+            ...parsed,
+            status: "uncertain",
+            updatedAt: new Date().toISOString(),
+            error:
+              "Daemon restarted before close completion could be verified; re-inspect target before retrying.",
+          };
+          this.memory.set(updated.operationId, updated);
+          db.prepare(
+            "UPDATE close_operations SET payload = ? WHERE operation_id = ?",
+          ).run(JSON.stringify(updated), updated.operationId);
+        } else {
+          this.memory.set(parsed.operationId, parsed);
+        }
+      }
+    } catch {
+      // Fall back to in-memory operation tracking if SQLite is unreadable.
+    } finally {
+      db?.close();
+    }
+  }
+
+  save(record: CloseOperationRecord): void {
+    this.memory.set(record.operationId, record);
+    if (this.memory.size > CONSOLE_MAX_OPERATIONS) {
+      const sorted = [...this.memory.values()].sort((a, b) =>
+        a.requestedAt < b.requestedAt ? -1 : 1,
+      );
+      for (const old of sorted.slice(
+        0,
+        this.memory.size - CONSOLE_MAX_OPERATIONS,
+      )) {
+        this.memory.delete(old.operationId);
+      }
+    }
+    if (!this.dbPath) return;
+    let db: DatabaseSync | undefined;
+    try {
+      db = this.openDb();
+      db.prepare(
+        "INSERT OR REPLACE INTO close_operations(operation_id, requested_at, payload) VALUES(?, ?, ?)",
+      ).run(record.operationId, record.requestedAt, JSON.stringify(record));
+      db.prepare(
+        `DELETE FROM close_operations WHERE operation_id NOT IN (
+          SELECT operation_id FROM close_operations ORDER BY requested_at DESC LIMIT ?
+        )`,
+      ).run(CONSOLE_MAX_OPERATIONS);
+    } catch {
+      // Never lose in-memory progress on best-effort journal failure.
+    } finally {
+      db?.close();
+    }
+  }
+
+  get(operationId: string): CloseOperationRecord | null {
+    return this.memory.get(operationId) ?? null;
+  }
+
+  list(): readonly CloseOperationRecord[] {
+    return [...this.memory.values()].sort((a, b) =>
+      a.requestedAt > b.requestedAt ? -1 : 1,
+    );
+  }
+}
+
+function asPlainObject(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      `${label} must be a JSON object.`,
+    );
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string,
+): void {
+  const allowSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!allowSet.has(key)) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        `Unknown field "${key}" in ${label}.`,
+      );
+    }
+  }
+}
+
+function parseLimit(value: unknown, defaultValue = 25): number {
+  if (value === undefined) return defaultValue;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > 100
+  ) {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      'Field "limit" must be an integer between 1 and 100.',
+    );
+  }
+  return value;
+}
+
+function encodeCursor(payload: Record<string, unknown>): string {
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+}
+
+function decodeCursor(
+  raw: unknown,
+  expectedScope: string,
+  expectedGeneration: string,
+): Record<string, unknown> | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 512) {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      "Invalid pagination cursor.",
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+  } catch {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      "Malformed pagination cursor.",
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      "Malformed pagination cursor.",
+    );
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.scope !== expectedScope) {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      "Pagination cursor scope mismatch.",
+    );
+  }
+  if (obj.generation !== expectedGeneration) {
+    throw consoleError(
+      "CONSOLE_STALE_TARGET",
+      "Pagination cursor expired after Daemon restart; re-fetch from the start.",
+    );
+  }
+  return obj;
+}
+
+export function classifyOwner(ownerId: string): {
+  readonly category: OwnerCategory;
+  readonly lifecycle: string;
+} {
+  if (ownerId.startsWith("builtin:")) {
+    return { category: "builtin", lifecycle: "host-builtin-readonly" };
+  }
+  if (ownerId.startsWith("pin:")) {
+    return { category: "pin", lifecycle: "explicit-pin" };
+  }
+  if (ownerId.startsWith("history:") || ownerId.startsWith("run-history:")) {
+    return { category: "run-history", lifecycle: "history-retained" };
+  }
+  if (
+    ownerId.startsWith("run:") ||
+    ownerId.startsWith("exec:") ||
+    ownerId.startsWith("open:")
+  ) {
+    return { category: "active-run", lifecycle: "execution-scoped" };
+  }
+  if (
+    ownerId.startsWith("daemon-") ||
+    ownerId.startsWith("swarm-") ||
+    ownerId.startsWith("sync:")
+  ) {
+    return { category: "daemon-sync", lifecycle: "daemon-managed" };
+  }
+  return { category: "unknown", lifecycle: "unknown" };
+}
+
+export function computeControlVersion(
+  session: SessionReadOnlySnapshot,
+): string {
+  // Intentionally excludes attachedViewports and updatedAt/polling timestamps.
+  const payload = JSON.stringify({
+    sessionId: session.sessionId,
+    runId: session.runId,
+    origin: session.origin,
+    mode: session.mode,
+    status: session.status,
+    readOnly: session.readOnly,
+    pid: session.pid,
+    processAlive: session.processAlive,
+    revision: session.revision,
+    dirty: session.sdkMetadata?.dirty ?? null,
+    outcomeStatus: session.sdkMetadata?.outcomeStatus ?? null,
+    outputCid: session.outputCid ?? null,
+  });
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
+function isSafeLoopbackUrl(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const loopback =
+      host === "127.0.0.1" || host === "localhost" || host === "[::1]";
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !loopback ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function createConsoleGrant(params: {
+  readonly runId: string;
+  readonly appCid: string;
+  readonly currentBuiltinConsoleCid: string | null;
+  readonly generation: string;
+  readonly permissions?: readonly ConsolePermission[];
+}): ConsoleGrant | null {
+  if (!params.currentBuiltinConsoleCid) return null;
+  let normalizedApp: string;
+  let normalizedBuiltin: string;
+  try {
+    normalizedApp = CID.parse(params.appCid).toV1().toString();
+    normalizedBuiltin = CID.parse(params.currentBuiltinConsoleCid)
+      .toV1()
+      .toString();
+  } catch {
+    return null;
+  }
+  if (normalizedApp !== normalizedBuiltin) return null;
+  return Object.freeze({
+    runId: params.runId,
+    appCid: normalizedApp,
+    permissions: Object.freeze(
+      params.permissions ?? (["observe", "close-session"] as const),
+    ),
+    generation: params.generation,
+  });
+}
+
+export class SystemConsoleHost {
+  private readonly now: () => number;
+  private readonly inFlightByCaller = new Map<string, number>();
+  private readonly tickets = new Map<string, CloseTicket>();
+  private readonly operations: CloseOperationStore;
+  private snapshotVersion = 0;
+
+  constructor(private readonly ports: SystemConsolePorts) {
+    this.now = ports.now ?? (() => Date.now());
+    this.operations = new CloseOperationStore(
+      ports.stateDir,
+      ports.persistOperations ?? true,
+      ports.generation,
+    );
+  }
+
+  private assertAuthorized(
+    grant: ConsoleGrant | null | undefined,
+    permission: ConsolePermission,
+  ): ConsoleGrant {
+    if (!grant) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "Caller does not hold a System Console host capability grant.",
+      );
+    }
+    if (grant.generation !== this.ports.generation) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "System Console grant expired after Daemon restart.",
+      );
+    }
+    if (!this.ports.isRunActive(grant.runId)) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "System Console grant is no longer active because the run has ended.",
+      );
+    }
+    if (!grant.permissions.includes(permission)) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        `Caller lacks required "${permission}" System Console permission.`,
+      );
+    }
+    return grant;
+  }
+
+  private async withConcurrencySlot<T>(
+    runId: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const current = this.inFlightByCaller.get(runId) ?? 0;
+    if (current >= CONSOLE_MAX_CONCURRENT_QUERIES) {
+      throw consoleError(
+        "CONSOLE_LIMIT_EXCEEDED",
+        `Caller exceeded maximum concurrent System Console queries (${CONSOLE_MAX_CONCURRENT_QUERIES}).`,
+      );
+    }
+    this.inFlightByCaller.set(runId, current + 1);
+    try {
+      const result = await action();
+      const size = Buffer.byteLength(JSON.stringify(result), "utf8");
+      if (size > CONSOLE_MAX_RESPONSE_BYTES) {
+        throw consoleError(
+          "CONSOLE_LIMIT_EXCEEDED",
+          "System Console response exceeded 1 MiB safety limit.",
+        );
+      }
+      return result;
+    } finally {
+      const remaining = (this.inFlightByCaller.get(runId) ?? 1) - 1;
+      if (remaining <= 0) this.inFlightByCaller.delete(runId);
+      else this.inFlightByCaller.set(runId, remaining);
+    }
+  }
+
+  private pruneExpiredTickets(): void {
+    const currentMs = this.now();
+    for (const [id, ticket] of this.tickets) {
+      if (ticket.expiresAtMs <= currentMs) {
+        this.tickets.delete(id);
+      }
+    }
+  }
+
+  private sampledIso(): string {
+    return new Date(this.now()).toISOString();
+  }
+
+  private buildCombinedRuns(scope: "active" | "history" | "all"): {
+    readonly active: readonly ConsoleRunEntry[];
+    readonly history: readonly ConsoleRunEntry[];
+  } {
+    const activeRuns = this.ports.listActiveRuns();
+    const sessions = this.ports.listSessions();
+    const sessionByRunId = new Map<string, SessionReadOnlySnapshot>();
+    const unlinkedSessions: SessionReadOnlySnapshot[] = [];
+
+    for (const session of sessions) {
+      if (session.runId) {
+        sessionByRunId.set(session.runId, session);
+      } else {
+        unlinkedSessions.push(session);
+      }
+    }
+
+    const activeEntries: ConsoleRunEntry[] = [];
+    const seenRunIds = new Set<string>();
+
+    for (const run of activeRuns) {
+      seenRunIds.add(run.id);
+      const linked = sessionByRunId.get(run.id);
+      const sdk = linked?.sdkMetadata ?? null;
+      activeEntries.push({
+        key: `run:${run.id}`,
+        runId: run.id,
+        sessionId: linked?.sessionId ?? null,
+        origin: run.origin,
+        appCid: run.appCid,
+        inputCid: run.inputCid ?? sdk?.inputCid ?? null,
+        outputCid: null,
+        candidateOutputCid: linked?.candidateOutputCid ?? null,
+        phase: run.phase,
+        sessionStatus: linked?.status ?? null,
+        readOnly: linked?.readOnly ?? run.origin === "exec",
+        startedAt: run.startedAt,
+        endedAt: null,
+        revision: linked?.revision ?? null,
+        dirty: sdk ? sdk.dirty : null,
+        submitted: sdk ? sdk.outcomeStatus === "finished" : null,
+        changedFromInput: sdk ? sdk.changedFromInput : null,
+        checkpointsCount: linked?.checkpoints.length ?? 0,
+        metadataSource: linked?.metadataSource ?? "none",
+        metadataObservedAt: sdk?.receivedAt ?? linked?.updatedAt ?? null,
+        webUrl: isSafeLoopbackUrl(linked?.webUrl ?? null),
+        viewUri: linked?.viewUri ?? null,
+        pid: linked?.pid ?? run.pid,
+        processAlive: linked?.processAlive ?? null,
+        historyEnabled: run.historyEnabled,
+        logState: run.logEnabled ? "enabled" : "disabled",
+        retentionState: run.retainEnabled ? "active-execution" : "none",
+        error: run.historyWriteError ?? linked?.error ?? null,
+      });
+    }
+
+    // Sessions whose runId is not in activeRuns (e.g., recovered after restart or finished history not yet fetched)
+    for (const session of sessions) {
+      if (session.runId && seenRunIds.has(session.runId)) continue;
+      if (session.status === "finished" && scope === "active") continue;
+      const historyRec = session.runId
+        ? this.ports.getHistoryRun(session.runId)
+        : null;
+      if (historyRec && session.status === "finished") continue;
+      const sdk = session.sdkMetadata;
+      activeEntries.push({
+        key: `session:${session.sessionId}`,
+        runId: session.runId,
+        sessionId: session.sessionId,
+        origin: session.origin,
+        appCid: session.appCid,
+        inputCid:
+          sdk?.inputCid ?? (session.mode === "open" ? session.bundleCid : null),
+        outputCid: historyRec?.outputCid ?? null,
+        candidateOutputCid: session.candidateOutputCid,
+        phase: historyRec ? historyRec.status : "session-only",
+        sessionStatus: session.status,
+        readOnly: session.readOnly,
+        startedAt: historyRec?.startedAt ?? session.openedAt,
+        endedAt: historyRec?.endedAt ?? null,
+        revision: session.revision,
+        dirty: sdk ? sdk.dirty : null,
+        submitted: historyRec
+          ? Boolean(historyRec.outputCid && historyRec.status === "succeeded")
+          : sdk
+            ? sdk.outcomeStatus === "finished"
+            : null,
+        changedFromInput: sdk ? sdk.changedFromInput : null,
+        checkpointsCount: session.checkpoints.length,
+        metadataSource: session.metadataSource,
+        metadataObservedAt: sdk?.receivedAt ?? session.updatedAt,
+        webUrl: isSafeLoopbackUrl(session.webUrl),
+        viewUri: session.viewUri,
+        pid: session.pid,
+        processAlive: session.processAlive,
+        historyEnabled: historyRec ? true : null,
+        logState: historyRec?.log ?? "unknown",
+        retentionState: historyRec ? historyRec.retention.state : "unknown",
+        error: historyRec?.error?.message ?? session.error ?? null,
+      });
+    }
+
+    // Unlinked sessions without runId are already included above; ensure dedup if any
+    void unlinkedSessions;
+
+    const historyEntries: ConsoleRunEntry[] = [];
+    if (scope === "history" || scope === "all") {
+      const page = this.ports.listHistoryRuns(100);
+      for (const rec of page.items) {
+        // Confirmed terminal history takes precedence if a finalizing runId is already persisted.
+        if (seenRunIds.has(rec.id)) {
+          const idx = activeEntries.findIndex((item) => item.runId === rec.id);
+          if (idx >= 0 && activeEntries[idx]!.phase === "finalizing") {
+            activeEntries.splice(idx, 1);
+          }
+        }
+        const linked = sessionByRunId.get(rec.id);
+        const sdk = linked?.sdkMetadata ?? null;
+        historyEntries.push({
+          key: `history:${rec.id}`,
+          runId: rec.id,
+          sessionId: linked?.sessionId ?? null,
+          origin: rec.origin,
+          appCid: rec.appCid,
+          inputCid: sdk?.inputCid ?? null,
+          outputCid: rec.outputCid,
+          candidateOutputCid: linked?.candidateOutputCid ?? null,
+          phase: rec.status,
+          sessionStatus: linked?.status ?? null,
+          readOnly: linked?.readOnly ?? null,
+          startedAt: rec.startedAt,
+          endedAt: rec.endedAt,
+          revision: linked?.revision ?? null,
+          dirty: sdk ? sdk.dirty : null,
+          submitted: Boolean(rec.outputCid && rec.status === "succeeded"),
+          changedFromInput: sdk ? sdk.changedFromInput : null,
+          checkpointsCount: linked?.checkpoints.length ?? 0,
+          metadataSource: linked?.metadataSource ?? "none",
+          metadataObservedAt: sdk?.receivedAt ?? rec.endedAt,
+          webUrl: null,
+          viewUri: linked?.viewUri ?? null,
+          pid: linked?.pid ?? null,
+          processAlive: false,
+          historyEnabled: true,
+          logState: rec.log ?? "disabled",
+          retentionState: rec.retention.state,
+          error: rec.error?.message ?? null,
+        });
+      }
+    }
+
+    return { active: activeEntries, history: historyEntries };
+  }
+
+  private async buildConnections(sampledMs: number): Promise<{
+    readonly items: readonly ConsoleConnectionEntry[];
+    readonly observedAt: string | null;
+  }> {
+    const items: ConsoleConnectionEntry[] = [];
+    const seen = new Set<string>();
+    const healthMap =
+      this.ports.listHubHealth?.(this.ports.stateDir) ??
+      listHubHealthObservations(this.ports.stateDir);
+    let latestObserved: string | null = null;
+    const noteObserved = (ts: string | null) => {
+      if (ts && (!latestObserved || ts > latestObserved)) latestObserved = ts;
+    };
+
+    // 1. Local & legacy registered swarms from State
+    for (const swarm of this.ports.listSwarms()) {
+      const isLocal = Boolean(swarm.local) || swarm.alias === "local";
+      const identityKey = isLocal ? "local:builtin" : `legacy:${swarm.cid}`;
+      if (seen.has(identityKey)) continue;
+      seen.add(identityKey);
+      items.push({
+        identityKey,
+        transport: isLocal ? "local" : "legacy",
+        alias: swarm.alias,
+        url: isLocal ? null : swarm.cid,
+        owner: null,
+        swarmId: isLocal ? "local" : null,
+        reachability: isLocal ? "not-applicable" : "unknown",
+        trust: isLocal ? "not-applicable" : "unknown",
+        read: isLocal ? "ok" : "unknown",
+        write: isLocal ? "ok" : "unknown",
+        lastSeq: null,
+        lastHeadCid: null,
+        observedAt: isLocal ? new Date(sampledMs).toISOString() : null,
+        lastSuccessAt: null,
+        lastFailureAt: null,
+        stale: !isLocal,
+        errorCode: null,
+        errorMessage: null,
+      });
+    }
+
+    // 2. Independent Hub client registry (hub-swarms.json)
+    const hubSwarms = this.ports.listHubSwarms
+      ? await this.ports.listHubSwarms()
+      : await listHubSwarms(this.ports.stateDir);
+    for (const hub of hubSwarms) {
+      const healthKey = `${hub.url}\n${hub.owner}`;
+      const identityKey = `hub:${hub.url}:${hub.owner}:${hub.swarmId ?? "pending"}`;
+      if (seen.has(identityKey)) continue;
+      seen.add(identityKey);
+      const obs = healthMap.get(healthKey);
+      const obsMs = obs?.observedAt ? Date.parse(obs.observedAt) : NaN;
+      const stale =
+        !obs ||
+        !Number.isFinite(obsMs) ||
+        obsMs > sampledMs + 5_000 ||
+        sampledMs - obsMs > CONSOLE_FRESHNESS_MS;
+      noteObserved(obs?.observedAt ?? null);
+      items.push({
+        identityKey,
+        transport: "hub",
+        alias: hub.alias,
+        url: hub.url,
+        owner: hub.owner,
+        swarmId: obs?.swarmId ?? hub.swarmId ?? null,
+        reachability: obs?.reachability ?? "unknown",
+        trust: obs?.trust ?? "unknown",
+        read: obs?.read ?? "unknown",
+        write: obs?.write ?? "unknown",
+        lastSeq: obs?.lastSeq ?? hub.lastSeq ?? null,
+        lastHeadCid: obs?.lastHeadCid ?? hub.lastHeadCid ?? null,
+        observedAt: obs?.observedAt ?? null,
+        lastSuccessAt: obs?.lastSuccessAt ?? null,
+        lastFailureAt: obs?.lastFailureAt ?? null,
+        stale,
+        errorCode: obs?.errorCode ?? null,
+        errorMessage: obs?.errorMessage ?? null,
+      });
+    }
+
+    return { items, observedAt: latestObserved };
+  }
+
+  async query(
+    grant: ConsoleGrant | null | undefined,
+    rawRequest: unknown,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const caller = this.assertAuthorized(grant, "observe");
+    const req = asPlainObject(rawRequest, "console query");
+    const kind = typeof req.kind === "string" ? req.kind : "";
+    if (!ALLOWED_QUERY_KINDS.has(kind)) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        `Unsupported console query kind "${kind}".`,
+      );
+    }
+
+    return this.withConcurrencySlot(caller.runId, async () => {
+      signal.throwIfAborted();
+      const sampledMs = this.now();
+      const sampledAt = new Date(sampledMs).toISOString();
+      const snapshotVersion = ++this.snapshotVersion;
+
+      if (kind === "overview") {
+        assertAllowedKeys(req, ["kind"], "overview query");
+        const runs = this.buildCombinedRuns("all");
+        let connectionsObs: Observation<{
+          total: number;
+          stale: number;
+          unhealthy: number;
+        }>;
+        try {
+          const conn = await this.buildConnections(sampledMs);
+          connectionsObs = {
+            value: {
+              total: conn.items.length,
+              stale: conn.items.filter((c) => c.stale).length,
+              unhealthy: conn.items.filter(
+                (c) =>
+                  c.reachability === "error" ||
+                  c.trust === "error" ||
+                  c.trust === "denied" ||
+                  c.read === "error" ||
+                  c.read === "denied",
+              ).length,
+            },
+            source: "state+hub-registry",
+            observedAt: conn.observedAt,
+            sampledAt,
+            completeness: "complete",
+            stale: conn.items.some((c) => c.stale),
+            error: null,
+          };
+        } catch (error) {
+          connectionsObs = {
+            value: null,
+            source: "state+hub-registry",
+            observedAt: null,
+            sampledAt,
+            completeness: "unknown",
+            stale: true,
+            error: {
+              code: "CONNECTIONS_UNAVAILABLE",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+
+        let storageObs: Observation<{
+          cachedBytes: number;
+          pinnedBytes: number;
+          protectedBytes: number;
+          reclaimableBytes: null;
+          ownersCount: number;
+          complete: boolean;
+        }>;
+        try {
+          const st = await this.ports.observeStorage(signal);
+          storageObs = {
+            value: {
+              cachedBytes: st.cachedBytes,
+              pinnedBytes: st.pinnedBytes,
+              protectedBytes: st.protectedBytes,
+              reclaimableBytes: null,
+              ownersCount: st.owners.length,
+              complete: st.complete,
+            },
+            source: "ipfs-store-retention",
+            observedAt: st.sampledAt,
+            sampledAt,
+            completeness: st.complete ? "complete" : "partial",
+            stale: false,
+            error: null,
+          };
+        } catch (error) {
+          storageObs = {
+            value: null,
+            source: "ipfs-store-retention",
+            observedAt: null,
+            sampledAt,
+            completeness: "unknown",
+            stale: true,
+            error: {
+              code: "STORAGE_UNAVAILABLE",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+
+        let diagnosticsObs: Observation<{
+          totalRetained: number;
+          recentConflicts: number;
+          coverageStart: string | null;
+        }>;
+        try {
+          const diag = (this.ports.queryDiagnostics ?? queryDiagnosticEvents)(
+            this.ports.stateDir,
+            { limit: 50 },
+          );
+          diagnosticsObs = {
+            value: {
+              totalRetained: diag.totalRetained,
+              recentConflicts: diag.items.filter(
+                (item) => item.status === "conflict",
+              ).length,
+              coverageStart: diag.coverageStart,
+            },
+            source: "console-diagnostics-journal",
+            observedAt: diag.items[0]?.observedAt ?? diag.coverageStart,
+            sampledAt,
+            completeness: "complete",
+            stale: false,
+            error: null,
+          };
+        } catch (error) {
+          diagnosticsObs = {
+            value: null,
+            source: "console-diagnostics-journal",
+            observedAt: null,
+            sampledAt,
+            completeness: "unknown",
+            stale: true,
+            error: {
+              code: "DIAGNOSTICS_UNAVAILABLE",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+
+        return {
+          snapshotVersion,
+          sampledAt,
+          generation: this.ports.generation,
+          callerRunId: caller.runId,
+          coverage: {
+            activeRuns: "current-daemon-only",
+            sessions: "session-registry-snapshot",
+            history: "local-state-sqlite",
+            externalProcesses: "not-enumerated",
+          },
+          runs: {
+            value: {
+              activeCount: runs.active.length,
+              historySampleCount: runs.history.length,
+              sessionsCount: this.ports.listSessions().length,
+              closeOperationsCount: this.operations.list().length,
+            },
+            source: "daemon+registry+history",
+            observedAt: sampledAt,
+            sampledAt,
+            completeness: "complete",
+            stale: false,
+            error: null,
+          },
+          connections: connectionsObs,
+          storage: storageObs,
+          diagnostics: diagnosticsObs,
+        };
+      }
+
+      if (kind === "runs") {
+        assertAllowedKeys(
+          req,
+          ["kind", "scope", "limit", "cursor"],
+          "runs query",
+        );
+        const scope =
+          req.scope === undefined
+            ? "active"
+            : req.scope === "active" || req.scope === "history"
+              ? req.scope
+              : (() => {
+                  throw consoleError(
+                    "CONSOLE_INVALID_ARGUMENT",
+                    'Field "scope" must be "active" or "history".',
+                  );
+                })();
+        const limit = parseLimit(req.limit, 25);
+        const cursor = decodeCursor(
+          req.cursor,
+          `runs:${scope}`,
+          this.ports.generation,
+        );
+        if (scope === "active") {
+          const combined = this.buildCombinedRuns("active").active;
+          const offset =
+            typeof cursor?.offset === "number" && cursor.offset >= 0
+              ? cursor.offset
+              : 0;
+          const items = combined.slice(offset, offset + limit);
+          const nextCursor =
+            offset + limit < combined.length
+              ? encodeCursor({
+                  scope: "runs:active",
+                  generation: this.ports.generation,
+                  offset: offset + limit,
+                })
+              : null;
+          return {
+            snapshotVersion,
+            sampledAt,
+            scope,
+            items,
+            nextCursor,
+            coverage: {
+              daemonManaged: true,
+              cliRegistered: true,
+              unregisteredOsProcesses: false,
+            },
+          };
+        }
+        const beforeId =
+          typeof cursor?.beforeId === "string" ? cursor.beforeId : undefined;
+        const page = this.ports.listHistoryRuns(limit, beforeId);
+        const sessionsByRun = new Map(
+          this.ports
+            .listSessions()
+            .filter((s) => s.runId)
+            .map((s) => [s.runId!, s]),
+        );
+        const items: ConsoleRunEntry[] = page.items.map((rec) => {
+          const linked = sessionsByRun.get(rec.id);
+          const sdk = linked?.sdkMetadata ?? null;
+          return {
+            key: `history:${rec.id}`,
+            runId: rec.id,
+            sessionId: linked?.sessionId ?? null,
+            origin: rec.origin,
+            appCid: rec.appCid,
+            inputCid: sdk?.inputCid ?? null,
+            outputCid: rec.outputCid,
+            candidateOutputCid: linked?.candidateOutputCid ?? null,
+            phase: rec.status,
+            sessionStatus: linked?.status ?? null,
+            readOnly: linked?.readOnly ?? null,
+            startedAt: rec.startedAt,
+            endedAt: rec.endedAt,
+            revision: linked?.revision ?? null,
+            dirty: sdk ? sdk.dirty : null,
+            submitted: Boolean(rec.outputCid && rec.status === "succeeded"),
+            changedFromInput: sdk ? sdk.changedFromInput : null,
+            checkpointsCount: linked?.checkpoints.length ?? 0,
+            metadataSource: linked?.metadataSource ?? "none",
+            metadataObservedAt: sdk?.receivedAt ?? rec.endedAt,
+            webUrl: null,
+            viewUri: linked?.viewUri ?? null,
+            pid: linked?.pid ?? null,
+            processAlive: false,
+            historyEnabled: true,
+            logState: rec.log ?? "disabled",
+            retentionState: rec.retention.state,
+            error: rec.error?.message ?? null,
+          };
+        });
+        return {
+          snapshotVersion,
+          sampledAt,
+          scope,
+          items,
+          nextCursor: page.nextBefore
+            ? encodeCursor({
+                scope: "runs:history",
+                generation: this.ports.generation,
+                beforeId: page.nextBefore,
+              })
+            : null,
+        };
+      }
+
+      if (kind === "session") {
+        assertAllowedKeys(req, ["kind", "sessionId"], "session query");
+        if (typeof req.sessionId !== "string" || !req.sessionId.trim()) {
+          throw consoleError(
+            "CONSOLE_INVALID_ARGUMENT",
+            'Field "sessionId" is required.',
+          );
+        }
+        const session = this.ports.getSession(req.sessionId.trim());
+        if (!session) {
+          throw consoleError(
+            "CONSOLE_INVALID_ARGUMENT",
+            `Session "${req.sessionId}" not found.`,
+          );
+        }
+        const allowedActions = this.allowedCloseActions(session);
+        return {
+          snapshotVersion,
+          sampledAt,
+          session: {
+            ...session,
+            // Never expose raw mcpUrl or internal transport secrets to browser/console views.
+            mcpUrl: null,
+            webUrl: isSafeLoopbackUrl(session.webUrl),
+            controlVersion: computeControlVersion(session),
+            isSelf: session.runId === caller.runId,
+            allowedCloseActions: allowedActions,
+          },
+          recentOperations: this.operations
+            .list()
+            .filter((op) => op.sessionId === session.sessionId)
+            .slice(0, 10),
+        };
+      }
+
+      if (kind === "connections") {
+        assertAllowedKeys(
+          req,
+          ["kind", "limit", "cursor"],
+          "connections query",
+        );
+        const limit = parseLimit(req.limit, 25);
+        const cursor = decodeCursor(
+          req.cursor,
+          "connections",
+          this.ports.generation,
+        );
+        const offset =
+          typeof cursor?.offset === "number" && cursor.offset >= 0
+            ? cursor.offset
+            : 0;
+        const conn = await this.buildConnections(sampledMs);
+        const items = conn.items.slice(offset, offset + limit);
+        return {
+          snapshotVersion,
+          sampledAt,
+          observedAt: conn.observedAt,
+          items,
+          nextCursor:
+            offset + limit < conn.items.length
+              ? encodeCursor({
+                  scope: "connections",
+                  generation: this.ports.generation,
+                  offset: offset + limit,
+                })
+              : null,
+        };
+      }
+
+      if (kind === "storage") {
+        assertAllowedKeys(req, ["kind", "limit", "cursor"], "storage query");
+        const limit = parseLimit(req.limit, 25);
+        const cursor = decodeCursor(
+          req.cursor,
+          "storage",
+          this.ports.generation,
+        );
+        const offset =
+          typeof cursor?.offset === "number" && cursor.offset >= 0
+            ? cursor.offset
+            : 0;
+        const raw = await this.ports.observeStorage(signal);
+        const builtins = this.ports.builtinSummary();
+        const mappedOwners: ConsoleStorageOwnerRow[] = raw.owners.map((row) => {
+          const info = classifyOwner(row.ownerId);
+          return {
+            ownerId: row.ownerId,
+            category: info.category,
+            lifecycle: info.lifecycle,
+            recursiveRoots: row.recursiveRoots,
+            directRoots: row.directRoots,
+            uniqueLocalBytes: row.uniqueLocalBytes,
+            complete: row.complete,
+            missingBlocks: row.missingBlocks,
+          };
+        });
+        const pageOwners = mappedOwners.slice(offset, offset + limit);
+        const view: ConsoleStorageView = {
+          cachedBytes: raw.cachedBytes,
+          pinnedBytes: raw.pinnedBytes,
+          protectedBytes: raw.protectedBytes,
+          reclaimableBytes: null,
+          complete: raw.complete,
+          incompleteReason: raw.incompleteReason,
+          truncated: raw.truncated,
+          overlapNote:
+            "Each owner deduplicates blocks internally, while different owners may share blocks; do not sum owner bytes as total disk usage.",
+          reclaimableNote:
+            "Reclaimable bytes are intentionally unreported (null): cachedBytes includes pinned blocks, and GC also protects active intents and staged imports.",
+          tempProtection: raw.tempProtection,
+          hostBuiltin: {
+            count: builtins.names.length,
+            names: builtins.names,
+            totalBlockBytes: builtins.totalBlockBytes,
+            note: "Built-in CAR files are packaged with @ipab/cli and reported separately from local Store block inventory.",
+          },
+          owners: pageOwners,
+          nextCursor:
+            offset + limit < mappedOwners.length
+              ? encodeCursor({
+                  scope: "storage",
+                  generation: this.ports.generation,
+                  offset: offset + limit,
+                })
+              : null,
+        };
+        return {
+          snapshotVersion,
+          sampledAt,
+          observedAt: raw.sampledAt,
+          completeness: raw.complete ? "complete" : "partial",
+          storage: view,
+        };
+      }
+
+      if (kind === "diagnostics") {
+        assertAllowedKeys(
+          req,
+          ["kind", "limit", "cursor"],
+          "diagnostics query",
+        );
+        const limit = parseLimit(req.limit, 25);
+        const cursorObj = decodeCursor(
+          req.cursor,
+          "diagnostics",
+          this.ports.generation,
+        );
+        const diagCursor: DiagnosticCursor | null =
+          cursorObj &&
+          typeof cursorObj.observedAt === "string" &&
+          typeof cursorObj.eventId === "string"
+            ? {
+                observedAt: cursorObj.observedAt,
+                eventId: cursorObj.eventId,
+              }
+            : null;
+        const page = (this.ports.queryDiagnostics ?? queryDiagnosticEvents)(
+          this.ports.stateDir,
+          { limit, cursor: diagCursor },
+        );
+        return {
+          snapshotVersion,
+          sampledAt,
+          coverageStart: page.coverageStart,
+          totalRetained: page.totalRetained,
+          items: page.items,
+          nextCursor: page.nextCursor
+            ? encodeCursor({
+                scope: "diagnostics",
+                generation: this.ports.generation,
+                observedAt: page.nextCursor.observedAt,
+                eventId: page.nextCursor.eventId,
+              })
+            : null,
+        };
+      }
+
+      if (kind === "log") {
+        assertAllowedKeys(
+          req,
+          ["kind", "runId", "stream", "offsetBytes", "limitBytes"],
+          "log query",
+        );
+        if (
+          typeof req.runId !== "string" ||
+          !/^[A-Za-z0-9_-]{1,128}$/.test(req.runId)
+        ) {
+          throw consoleError(
+            "CONSOLE_INVALID_ARGUMENT",
+            'Field "runId" must be a valid run identifier.',
+          );
+        }
+        if (req.stream !== "stdout" && req.stream !== "stderr") {
+          throw consoleError(
+            "CONSOLE_INVALID_ARGUMENT",
+            'Field "stream" must be "stdout" or "stderr".',
+          );
+        }
+        const offsetBytes =
+          req.offsetBytes === undefined
+            ? 0
+            : typeof req.offsetBytes === "number" &&
+                Number.isSafeInteger(req.offsetBytes) &&
+                req.offsetBytes >= 0
+              ? req.offsetBytes
+              : (() => {
+                  throw consoleError(
+                    "CONSOLE_INVALID_ARGUMENT",
+                    'Field "offsetBytes" must be a non-negative integer.',
+                  );
+                })();
+        const limitBytes =
+          req.limitBytes === undefined
+            ? LOG_PAGE_MAX_BYTES
+            : typeof req.limitBytes === "number" &&
+                Number.isSafeInteger(req.limitBytes) &&
+                req.limitBytes >= 1 &&
+                req.limitBytes <= LOG_PAGE_MAX_BYTES
+              ? req.limitBytes
+              : (() => {
+                  throw consoleError(
+                    "CONSOLE_INVALID_ARGUMENT",
+                    `Field "limitBytes" must be between 1 and ${LOG_PAGE_MAX_BYTES}.`,
+                  );
+                })();
+        const active = this.ports
+          .listActiveRuns()
+          .find((item) => item.id === req.runId);
+        const history = active ? null : this.ports.getHistoryRun(req.runId);
+        const logEnabled = active ? active.logEnabled : Boolean(history?.log);
+        const page: RedactedLogPage = await (
+          this.ports.readLogPage ?? readRedactedLogPage
+        )(this.ports.stateDir, req.runId, req.stream, {
+          logEnabled,
+          offsetBytes,
+          limitBytes,
+          knownSecrets: this.ports.knownSecrets?.() ?? [],
+        });
+        return {
+          snapshotVersion,
+          sampledAt,
+          runId: req.runId,
+          stream: req.stream,
+          page,
+        };
+      }
+
+      // kind === "closeStatus"
+      assertAllowedKeys(req, ["kind", "operationId"], "closeStatus query");
+      if (typeof req.operationId !== "string" || !req.operationId.trim()) {
+        throw consoleError(
+          "CONSOLE_INVALID_ARGUMENT",
+          'Field "operationId" is required.',
+        );
+      }
+      const op = this.operations.get(req.operationId.trim());
+      if (!op) {
+        throw consoleError(
+          "CONSOLE_INVALID_ARGUMENT",
+          `Close operation "${req.operationId}" not found.`,
+        );
+      }
+      return {
+        snapshotVersion,
+        sampledAt,
+        operation: op,
+      };
+    });
+  }
+
+  async refresh(
+    grant: ConsoleGrant | null | undefined,
+    rawRequest: unknown,
+    signal: AbortSignal,
+  ): Promise<{
+    readonly sampledAt: string;
+    readonly refreshed: number;
+    readonly failed: number;
+    readonly connections: readonly ConsoleConnectionEntry[];
+  }> {
+    const caller = this.assertAuthorized(grant, "observe");
+    const req =
+      rawRequest === undefined || rawRequest === null
+        ? {}
+        : asPlainObject(rawRequest, "console refresh");
+    assertAllowedKeys(req, ["targets"], "console refresh");
+    const targetAliases =
+      req.targets === undefined
+        ? null
+        : Array.isArray(req.targets) &&
+            req.targets.every((item) => typeof item === "string")
+          ? new Set(req.targets)
+          : (() => {
+              throw consoleError(
+                "CONSOLE_INVALID_ARGUMENT",
+                'Field "targets" must be an array of strings.',
+              );
+            })();
+
+    return this.withConcurrencySlot(caller.runId, async () => {
+      signal.throwIfAborted();
+      const hubs = this.ports.listHubSwarms
+        ? await this.ports.listHubSwarms()
+        : await listHubSwarms(this.ports.stateDir);
+      const selected = targetAliases
+        ? hubs.filter((entry) => targetAliases.has(entry.alias))
+        : hubs;
+      const existingHealth =
+        this.ports.listHubHealth?.(this.ports.stateDir) ??
+        listHubHealthObservations(this.ports.stateDir);
+      const recordHealth =
+        this.ports.recordHubHealth ?? recordHubHealthObservation;
+
+      let refreshed = 0;
+      let failed = 0;
+      const queue = [...selected];
+      const workers = Array.from(
+        { length: Math.min(CONSOLE_REFRESH_CONCURRENCY, queue.length) },
+        async () => {
+          while (queue.length > 0) {
+            signal.throwIfAborted();
+            const entry = queue.shift()!;
+            const key = `${entry.url}\n${entry.owner}`;
+            const prev = existingHealth.get(key);
+            const timeoutSignal = AbortSignal.any([
+              signal,
+              AbortSignal.timeout(CONSOLE_REFRESH_TIMEOUT_MS),
+            ]);
+            const obsTime = this.sampledIso();
+            if (!this.ports.probeHub) {
+              failed++;
+              continue;
+            }
+            try {
+              const verified = await this.ports.probeHub(entry, timeoutSignal);
+              refreshed++;
+              recordHealth(this.ports.stateDir, {
+                key,
+                url: entry.url,
+                owner: entry.owner,
+                swarmId: verified.swarmId,
+                observedAt: obsTime,
+                reachability: "ok",
+                trust: "ok",
+                read: "ok",
+                // Read-only probe never proves write permissions!
+                write: prev?.write ?? "unknown",
+                lastSeq: verified.seq,
+                lastHeadCid: verified.headCid,
+                lastSuccessAt: obsTime,
+                lastFailureAt: prev?.lastFailureAt ?? null,
+                errorCode: null,
+                errorMessage: null,
+              });
+            } catch (error) {
+              if (signal.aborted) throw error;
+              failed++;
+              const code =
+                error &&
+                typeof error === "object" &&
+                "code" in error &&
+                typeof (error as { code?: unknown }).code === "string"
+                  ? (error as { code: string }).code
+                  : "PROBE_FAILED";
+              const msg =
+                error instanceof Error ? error.message : String(error);
+              const isTrust =
+                code === "INVALID_AUTHORITY_EPOCH" ||
+                code === "UNAUTHORIZED" ||
+                msg.includes("owner mismatch") ||
+                msg.includes("headSignature") ||
+                msg.includes("swarmId mismatch");
+              const isDenied = code === "FORBIDDEN" || code === "UNAUTHORIZED";
+              const isUnreachable =
+                code === "HUB_UNAVAILABLE" ||
+                (error instanceof DOMException &&
+                  error.name === "TimeoutError");
+              const next: HubHealthObservation = {
+                key,
+                url: entry.url,
+                owner: entry.owner,
+                swarmId: prev?.swarmId ?? entry.swarmId ?? null,
+                observedAt: obsTime,
+                reachability: isUnreachable ? "error" : "ok",
+                trust: isUnreachable
+                  ? "unknown"
+                  : isTrust
+                    ? "error"
+                    : code === "FORBIDDEN"
+                      ? "ok"
+                      : "unknown",
+                read: isUnreachable ? "unknown" : isDenied ? "denied" : "error",
+                write: prev?.write ?? "unknown",
+                lastSeq: prev?.lastSeq ?? entry.lastSeq ?? null,
+                lastHeadCid: prev?.lastHeadCid ?? entry.lastHeadCid ?? null,
+                lastSuccessAt: prev?.lastSuccessAt ?? null,
+                lastFailureAt: obsTime,
+                errorCode: code,
+                errorMessage: msg,
+              };
+              recordHealth(this.ports.stateDir, next);
+            }
+          }
+        },
+      );
+      await Promise.all(workers);
+
+      const sampledMs = this.now();
+      const connections = await this.buildConnections(sampledMs);
+      return {
+        sampledAt: new Date(sampledMs).toISOString(),
+        refreshed,
+        failed,
+        connections: connections.items,
+      };
+    });
+  }
+
+  private allowedCloseActions(
+    session: SessionReadOnlySnapshot,
+  ): readonly CloseActionOption[] {
+    if (session.status === "finished") return [];
+    if (session.status === "crashed") {
+      if (session.pid !== null && session.processAlive === true) return [];
+      return [
+        {
+          action: "cleanup",
+          label: "Clean up crashed record",
+          consequence:
+            "Marks the crashed session record finished without killing any live process or publishing outputs.",
+        },
+      ];
+    }
+    if (session.mode === "open" && !session.readOnly) {
+      return [
+        {
+          action: "save",
+          label: "Finish & Save",
+          consequence:
+            "Requests downstream Finish, waits for verified process exit and committed output CID. Never publishes automatically.",
+        },
+        {
+          action: "discard",
+          label: "Discard & Close",
+          consequence:
+            "Cancels the session and discards unsaved edits without committing a final output Bundle.",
+        },
+      ];
+    }
+    return [
+      {
+        action: "close",
+        label: "Close session",
+        consequence:
+          "Explicitly shuts down the read-only / exec session and verifies process exit.",
+      },
+    ];
+  }
+
+  closePreview(
+    grant: ConsoleGrant | null | undefined,
+    rawRequest: unknown,
+    signal: AbortSignal,
+  ): Promise<ConsoleClosePreviewResult> {
+    try {
+      return Promise.resolve(this.closePreviewSync(grant, rawRequest, signal));
+    } catch (error) {
+      return Promise.reject(
+        error instanceof Error ? error : new Error(String(error)),
+      );
+    }
+  }
+
+  private closePreviewSync(
+    grant: ConsoleGrant | null | undefined,
+    rawRequest: unknown,
+    signal: AbortSignal,
+  ): ConsoleClosePreviewResult {
+    const caller = this.assertAuthorized(grant, "close-session");
+    signal.throwIfAborted();
+    const req = asPlainObject(rawRequest, "close preview");
+    assertAllowedKeys(req, ["sessionId", "action"], "close preview");
+    if (typeof req.sessionId !== "string" || !req.sessionId.trim()) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        'Field "sessionId" is required.',
+      );
+    }
+    if (
+      req.action !== "save" &&
+      req.action !== "discard" &&
+      req.action !== "close" &&
+      req.action !== "cleanup"
+    ) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        'Field "action" must be "save", "discard", "close", or "cleanup".',
+      );
+    }
+    const session = this.ports.getSession(req.sessionId.trim());
+    if (!session) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        `Session "${req.sessionId}" not found.`,
+      );
+    }
+    const allowed = this.allowedCloseActions(session);
+    if (!allowed.some((option) => option.action === req.action)) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        `Action "${req.action}" is not allowed for session "${session.sessionId}" in status "${session.status}".`,
+      );
+    }
+
+    this.pruneExpiredTickets();
+    let callerTicketCount = 0;
+    for (const existing of this.tickets.values()) {
+      if (existing.callerRunId === caller.runId) callerTicketCount++;
+    }
+    if (callerTicketCount >= CONSOLE_MAX_TICKETS_PER_CALLER) {
+      throw consoleError(
+        "CONSOLE_LIMIT_EXCEEDED",
+        `Maximum pending close confirmation tickets (${CONSOLE_MAX_TICKETS_PER_CALLER}) exceeded.`,
+      );
+    }
+
+    const controlVersion = computeControlVersion(session);
+    const ticketId = randomBytes(18).toString("base64url");
+    const expiresAtMs = this.now() + CONSOLE_TICKET_TTL_MS;
+    this.tickets.set(ticketId, {
+      ticket: ticketId,
+      callerRunId: caller.runId,
+      callerAppCid: caller.appCid,
+      generation: this.ports.generation,
+      sessionId: session.sessionId,
+      action: req.action,
+      controlVersion,
+      expiresAtMs,
+    });
+
+    const warnings: string[] = [];
+    if (session.revision === null) {
+      warnings.push(
+        "Session revision is unknown; cross-operation edits cannot be atomically guaranteed.",
+      );
+    }
+    if (session.sdkMetadata?.dirty) {
+      warnings.push("Session currently reports unsaved in-memory edits.");
+    }
+    if (session.runId === caller.runId) {
+      warnings.push(
+        "This target is the System Console itself; shutdown will drain after returning the operationId.",
+      );
+    }
+    warnings.push(
+      "Closing never publishes to a Swarm or modifies independent pins.",
+    );
+
+    return {
+      ticket: ticketId,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      controlVersion,
+      target: {
+        sessionId: session.sessionId,
+        runId: session.runId,
+        appCid: session.appCid,
+        origin: session.origin,
+        mode: session.mode,
+        status: session.status,
+        readOnly: session.readOnly,
+        pid: session.pid,
+        processAlive: session.processAlive,
+        revision: session.revision,
+        dirty: session.sdkMetadata?.dirty ?? null,
+        submitted: session.sdkMetadata
+          ? session.sdkMetadata.outcomeStatus === "finished"
+          : null,
+        isSelf: session.runId === caller.runId,
+      },
+      allowedActions: allowed,
+      warnings,
+    };
+  }
+
+  async closeCommit(
+    grant: ConsoleGrant | null | undefined,
+    rawRequest: unknown,
+    signal: AbortSignal,
+  ): Promise<CloseOperationRecord> {
+    const caller = this.assertAuthorized(grant, "close-session");
+    signal.throwIfAborted();
+    const req = asPlainObject(rawRequest, "close commit");
+    assertAllowedKeys(
+      req,
+      ["ticket", "expectedControlVersion", "confirmed"],
+      "close commit",
+    );
+    if (req.confirmed !== true) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        'Explicit confirmation "confirmed: true" is required.',
+      );
+    }
+    if (typeof req.ticket !== "string" || !req.ticket) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        'Field "ticket" is required.',
+      );
+    }
+    if (
+      typeof req.expectedControlVersion !== "string" ||
+      !req.expectedControlVersion
+    ) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        'Field "expectedControlVersion" is required.',
+      );
+    }
+
+    const ticket = this.tickets.get(req.ticket);
+    if (!ticket) {
+      throw consoleError(
+        "CONSOLE_CONFIRMATION_EXPIRED",
+        "Close confirmation ticket is unknown, expired, or already consumed.",
+      );
+    }
+    const currentMs = this.now();
+    // Strict boundary: valid only while now < expiresAtMs.
+    if (currentMs >= ticket.expiresAtMs) {
+      this.tickets.delete(req.ticket);
+      throw consoleError(
+        "CONSOLE_CONFIRMATION_EXPIRED",
+        "Close confirmation ticket has expired; request a fresh preview.",
+      );
+    }
+    if (
+      ticket.callerRunId !== caller.runId ||
+      ticket.callerAppCid !== caller.appCid ||
+      ticket.generation !== this.ports.generation
+    ) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "Close confirmation ticket does not belong to this caller or Daemon generation.",
+      );
+    }
+
+    // Consume ticket atomically before executing any close side effect.
+    this.tickets.delete(req.ticket);
+
+    const session = this.ports.getSession(ticket.sessionId);
+    if (!session) {
+      throw consoleError(
+        "CONSOLE_STALE_TARGET",
+        `Target session "${ticket.sessionId}" no longer exists.`,
+      );
+    }
+    const latestControlVersion = computeControlVersion(session);
+    if (
+      req.expectedControlVersion !== ticket.controlVersion ||
+      latestControlVersion !== ticket.controlVersion
+    ) {
+      throw consoleError(
+        "CONSOLE_STALE_TARGET",
+        "Target session state or revision changed after preview; request a fresh close preview.",
+      );
+    }
+
+    const operationId = randomUUID();
+    const requestedAt = this.sampledIso();
+    const initialOp: CloseOperationRecord = {
+      operationId,
+      sessionId: session.sessionId,
+      runId: session.runId,
+      action: ticket.action,
+      status: "closing",
+      saveRequested: ticket.action === "save",
+      savedConfirmed: false,
+      outputCid: null,
+      candidateOutputCid: session.candidateOutputCid,
+      processExited: false,
+      historyState: "pending",
+      requestedAt,
+      updatedAt: requestedAt,
+      generation: this.ports.generation,
+      error: null,
+    };
+    this.operations.save(initialOp);
+
+    const runClose = async (): Promise<CloseOperationRecord> => {
+      const outcome = await this.ports.closeSessionVerified({
+        sessionId: session.sessionId,
+        action: ticket.action,
+      });
+      const historyRec = session.runId
+        ? this.ports.getHistoryRun(session.runId)
+        : null;
+      const historyState: CloseOperationRecord["historyState"] = historyRec
+        ? "committed"
+        : outcome.processExited
+          ? "unknown"
+          : "pending";
+      const finalOp: CloseOperationRecord = {
+        ...initialOp,
+        status: outcome.status,
+        savedConfirmed: outcome.savedConfirmed,
+        outputCid: outcome.outputCid ?? historyRec?.outputCid ?? null,
+        candidateOutputCid: outcome.candidateOutputCid,
+        processExited: outcome.processExited,
+        historyState,
+        updatedAt: this.sampledIso(),
+        error: outcome.error,
+      };
+      this.operations.save(finalOp);
+      return finalOp;
+    };
+
+    // Self-close: return accepted operationId first, then close asynchronously so IPC does not deadlock.
+    if (session.runId === caller.runId) {
+      setImmediate(() => {
+        void runClose().catch((error: unknown) => {
+          this.operations.save({
+            ...initialOp,
+            status: "failed",
+            updatedAt: this.sampledIso(),
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      });
+      return initialOp;
+    }
+
+    return runClose();
+  }
+}

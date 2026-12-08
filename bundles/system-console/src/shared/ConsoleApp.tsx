@@ -1,0 +1,1141 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  formatBytes,
+  safeLoopbackHref,
+  shortCid,
+  type CloseOperationResponse,
+  type ClosePreviewResponse,
+  type ConnectionsResponse,
+  type ConsoleClientPort,
+  type ConsoleTab,
+  type DiagnosticsResponse,
+  type InitialConsoleBootstrap,
+  type LogPageResponse,
+  type OverviewResponse,
+  type RunsResponse,
+  type SessionDetailResponse,
+  type StorageResponse,
+} from "./model.js";
+
+function errorText(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+export const POLL_INTERVAL_MS = 3_000;
+
+interface ConsoleAppProps {
+  readonly initial: InitialConsoleBootstrap;
+  readonly client?: ConsoleClientPort;
+  readonly pollIntervalMs?: number;
+}
+
+const TABS: readonly { readonly id: ConsoleTab; readonly label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "runs", label: "Runs & Sessions" },
+  { id: "connections", label: "Connections" },
+  { id: "storage", label: "Storage & Retention" },
+  { id: "diagnostics", label: "Diagnostics" },
+];
+
+function badgeTone(status: string | null | undefined): string {
+  const s = (status ?? "unknown").toLowerCase();
+  if (s === "ok" || s === "active" || s === "succeeded" || s === "completed") {
+    return "badge badge-ok";
+  }
+  if (
+    s === "error" ||
+    s === "denied" ||
+    s === "failed" ||
+    s === "crashed" ||
+    s === "conflict"
+  ) {
+    return "badge badge-danger";
+  }
+  if (
+    s === "detached" ||
+    s === "closing" ||
+    s === "finalizing" ||
+    s === "uncertain" ||
+    s === "partial" ||
+    s === "prepared" ||
+    s === "stale"
+  ) {
+    return "badge badge-warn";
+  }
+  return "badge badge-muted";
+}
+
+export function ConsoleApp({
+  initial,
+  client,
+  pollIntervalMs = POLL_INTERVAL_MS,
+}: ConsoleAppProps) {
+  const [tab, setTab] = useState<ConsoleTab>(initial.config.defaultTab);
+  const [runsScope, setRunsScope] = useState<"active" | "history">("active");
+  const [overview, setOverview] = useState<OverviewResponse | null>(
+    initial.overview,
+  );
+  const [runs, setRuns] = useState<RunsResponse | null>(null);
+  const [connections, setConnections] = useState<ConnectionsResponse | null>(
+    null,
+  );
+  const [storage, setStorage] = useState<StorageResponse | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsResponse | null>(
+    null,
+  );
+  const [selectedSession, setSelectedSession] =
+    useState<SessionDetailResponse | null>(null);
+  const [selectedLog, setSelectedLog] = useState<LogPageResponse | null>(null);
+  const [logStream, setLogStream] = useState<"stdout" | "stderr">("stdout");
+  const [closePreview, setClosePreview] = useState<{
+    readonly action: "save" | "discard" | "close" | "cleanup";
+    readonly data: ClosePreviewResponse;
+  } | null>(null);
+  const [lastCloseOp, setLastCloseOp] = useState<CloseOperationResponse | null>(
+    null,
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(initial.error);
+  const [staleNotice, setStaleNotice] = useState(false);
+  const mounted = useRef(true);
+  const activeAbort = useRef<AbortController | null>(null);
+
+  const loadTab = useCallback(
+    async (
+      targetTab: ConsoleTab,
+      targetScope: "active" | "history",
+      signal?: AbortSignal,
+    ) => {
+      if (!client) return;
+      try {
+        if (targetTab === "overview") {
+          const data = await client.overview(signal);
+          if (!mounted.current || signal?.aborted) return;
+          setOverview(data);
+        } else if (targetTab === "runs") {
+          const data = await client.runs({ scope: targetScope }, signal);
+          if (!mounted.current || signal?.aborted) return;
+          setRuns(data);
+        } else if (targetTab === "connections") {
+          const data = await client.connections({}, signal);
+          if (!mounted.current || signal?.aborted) return;
+          setConnections(data);
+        } else if (targetTab === "storage") {
+          const data = await client.storage({}, signal);
+          if (!mounted.current || signal?.aborted) return;
+          setStorage(data);
+        } else {
+          const data = await client.diagnostics({}, signal);
+          if (!mounted.current || signal?.aborted) return;
+          setDiagnostics(data);
+        }
+        setError(null);
+        setStaleNotice(false);
+      } catch (cause) {
+        if (!mounted.current || signal?.aborted) return;
+        setError(errorText(cause));
+        setStaleNotice(true);
+      }
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    if (initial.overview) setOverview(initial.overview);
+  }, [initial.overview]);
+
+  useEffect(() => {
+    if (initial.error) setError(initial.error);
+  }, [initial.error]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      activeAbort.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!client) return;
+    const controller = new AbortController();
+    activeAbort.current?.abort();
+    activeAbort.current = controller;
+    void loadTab(tab, runsScope, controller.signal);
+
+    const intervalMs = Math.max(POLL_INTERVAL_MS, pollIntervalMs);
+    const timer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void loadTab(tab, runsScope, controller.signal);
+    }, intervalMs);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void loadTab(tab, runsScope, controller.signal);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      controller.abort();
+    };
+  }, [client, tab, runsScope, pollIntervalMs, loadTab]);
+
+  useEffect(() => {
+    if (!closePreview) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setClosePreview(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [closePreview]);
+
+  const handleManualRefresh = async () => {
+    if (!client || busy) return;
+    setBusy(true);
+    try {
+      if (tab === "connections") {
+        const refreshed = await client.refresh({});
+        setConnections({
+          snapshotVersion: (connections?.snapshotVersion ?? 0) + 1,
+          sampledAt: refreshed.sampledAt,
+          observedAt: refreshed.sampledAt,
+          items: refreshed.connections,
+          nextCursor: null,
+        });
+        setError(null);
+        setStaleNotice(false);
+      } else {
+        await loadTab(tab, runsScope);
+      }
+    } catch (cause) {
+      setError(errorText(cause));
+      setStaleNotice(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const inspectSession = async (sessionId: string) => {
+    if (!client) return;
+    setBusy(true);
+    try {
+      const detail = await client.session(sessionId);
+      setSelectedSession(detail);
+      setSelectedLog(null);
+      setError(null);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadLog = async (
+    runId: string,
+    stream: "stdout" | "stderr",
+    offsetBytes = 0,
+  ) => {
+    if (!client) return;
+    setBusy(true);
+    try {
+      const page = await client.log({ runId, stream, offsetBytes });
+      setLogStream(stream);
+      setSelectedLog(page);
+      setError(null);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const requestClosePreview = async (
+    sessionId: string,
+    action: "save" | "discard" | "close" | "cleanup",
+  ) => {
+    if (!client) return;
+    setBusy(true);
+    try {
+      const preview = await client.closePreview({ sessionId, action });
+      setClosePreview({ action, data: preview });
+      setError(null);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmCloseCommit = async () => {
+    if (!client || !closePreview) return;
+    setBusy(true);
+    try {
+      const op = await client.closeCommit({
+        ticket: closePreview.data.ticket,
+        expectedControlVersion: closePreview.data.controlVersion,
+        confirmed: true,
+      });
+      setLastCloseOp(op);
+      setClosePreview(null);
+      setError(null);
+      await loadTab("runs", runsScope);
+    } catch (cause) {
+      setError(errorText(cause));
+      setClosePreview(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sampledLabel =
+    [overview, runs, connections, storage, diagnostics].find(Boolean)
+      ?.sampledAt ?? "—";
+
+  return (
+    <div className="console-shell">
+      <aside className="console-rail" aria-label="Console Views">
+        <div className="rail-brand">
+          <div className="brand-mark" aria-hidden="true">
+            IC
+          </div>
+          <div>
+            <h1 className="brand-title">{initial.config.title}</h1>
+            <p className="brand-sub">Read-only observer &amp; verified close</p>
+          </div>
+        </div>
+        <nav className="rail-nav" role="tablist" aria-orientation="vertical">
+          {TABS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.id}
+              className={
+                tab === item.id ? "nav-item nav-item-active" : "nav-item"
+              }
+              onClick={() => {
+                setTab(item.id);
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+        <div className="rail-foot">
+          <p className="rail-note">
+            Built-in App Bundle · Exact CID grant · No Daemon token in browser
+          </p>
+        </div>
+      </aside>
+
+      <main className="console-main">
+        <header className="console-bar">
+          <div className="bar-meta">
+            <span className="badge badge-ok">Read-only default</span>
+            <span className="mono meta-time">Sampled: {sampledLabel}</span>
+            {staleNotice && (
+              <span className="badge badge-warn">
+                Showing last known (stale)
+              </span>
+            )}
+          </div>
+          <div className="bar-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!client || busy}
+              onClick={() => void handleManualRefresh()}
+            >
+              {busy
+                ? "Refreshing…"
+                : tab === "connections"
+                  ? "Probe Hubs"
+                  : "Refresh"}
+            </button>
+          </div>
+        </header>
+
+        {error && (
+          <div className="alert-banner" role="alert">
+            <strong>Observation notice:</strong> {error}
+          </div>
+        )}
+
+        {lastCloseOp && (
+          <section
+            className="operation-banner"
+            aria-label="Latest close operation"
+          >
+            <div className="op-head">
+              <span className={badgeTone(lastCloseOp.status)}>
+                Close {lastCloseOp.action}: {lastCloseOp.status}
+              </span>
+              <span className="mono">
+                op={shortCid(lastCloseOp.operationId)} · session=
+                {lastCloseOp.sessionId}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setLastCloseOp(null);
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+            <p className="op-detail">
+              saveRequested={String(lastCloseOp.saveRequested)} ·
+              savedConfirmed=
+              {String(lastCloseOp.savedConfirmed)} · processExited=
+              {String(lastCloseOp.processExited)} · history=
+              {lastCloseOp.historyState}
+              {lastCloseOp.outputCid
+                ? ` · output=${shortCid(lastCloseOp.outputCid)}`
+                : ""}
+              {lastCloseOp.error ? ` · error=${lastCloseOp.error}` : ""}
+            </p>
+          </section>
+        )}
+
+        {tab === "overview" && (
+          <section className="panel-grid" aria-label="System Overview">
+            <article className="panel">
+              <header className="panel-head">
+                <h2>Runs &amp; Sessions</h2>
+                <span className={badgeTone(overview?.runs.completeness)}>
+                  {overview?.runs.completeness ?? "unknown"}
+                </span>
+              </header>
+              {overview?.runs.value ? (
+                <dl className="metric-list">
+                  <div>
+                    <dt>Active runs / sessions</dt>
+                    <dd className="mono">{overview.runs.value.activeCount}</dd>
+                  </div>
+                  <div>
+                    <dt>Registry sessions</dt>
+                    <dd className="mono">
+                      {overview.runs.value.sessionsCount}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Recent history</dt>
+                    <dd className="mono">
+                      {overview.runs.value.historySampleCount}
+                    </dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="muted">
+                  {overview?.runs.error?.message ?? "No overview sampled yet."}
+                </p>
+              )}
+              <p className="footnote">
+                Coverage: current Daemon + Session Registry + local history
+                SQLite; external unmanaged OS processes are not enumerated.
+              </p>
+            </article>
+
+            <article className="panel">
+              <header className="panel-head">
+                <h2>Connections</h2>
+                <span className={badgeTone(overview?.connections.completeness)}>
+                  {overview?.connections.stale ? "stale" : "observed"}
+                </span>
+              </header>
+              {overview?.connections.value ? (
+                <dl className="metric-list">
+                  <div>
+                    <dt>Registered sources</dt>
+                    <dd className="mono">{overview.connections.value.total}</dd>
+                  </div>
+                  <div>
+                    <dt>Unhealthy</dt>
+                    <dd className="mono">
+                      {overview.connections.value.unhealthy}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Stale</dt>
+                    <dd className="mono">{overview.connections.value.stale}</dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="muted">
+                  {overview?.connections.error?.message ??
+                    "Connections unavailable."}
+                </p>
+              )}
+              <p className="footnote">
+                Passive views never connect to remote Hubs; use Connections →
+                Probe Hubs for explicit read-only verification.
+              </p>
+            </article>
+
+            <article className="panel">
+              <header className="panel-head">
+                <h2>Storage &amp; Retention</h2>
+                <span className={badgeTone(overview?.storage.completeness)}>
+                  {overview?.storage.completeness ?? "unknown"}
+                </span>
+              </header>
+              {overview?.storage.value ? (
+                <dl className="metric-list">
+                  <div>
+                    <dt>Cached local blocks</dt>
+                    <dd className="mono">
+                      {formatBytes(overview.storage.value.cachedBytes)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Pinned closure</dt>
+                    <dd className="mono">
+                      {formatBytes(overview.storage.value.pinnedBytes)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Total protected</dt>
+                    <dd className="mono">
+                      {formatBytes(overview.storage.value.protectedBytes)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Reclaimable</dt>
+                    <dd className="mono">unknown (not estimated)</dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="muted">
+                  {overview?.storage.error?.message ?? "Storage unavailable."}
+                </p>
+              )}
+            </article>
+
+            <article className="panel">
+              <header className="panel-head">
+                <h2>Write Conflicts &amp; Sync</h2>
+                <span className={badgeTone(overview?.diagnostics.completeness)}>
+                  {overview?.diagnostics.completeness ?? "unknown"}
+                </span>
+              </header>
+              {overview?.diagnostics.value ? (
+                <dl className="metric-list">
+                  <div>
+                    <dt>Retained events</dt>
+                    <dd className="mono">
+                      {overview.diagnostics.value.totalRetained}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Recent PATH_CONFLICT</dt>
+                    <dd className="mono">
+                      {overview.diagnostics.value.recentConflicts}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Coverage start</dt>
+                    <dd className="mono">
+                      {overview.diagnostics.value.coverageStart ?? "none yet"}
+                    </dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="muted">
+                  {overview?.diagnostics.error?.message ??
+                    "Diagnostics unavailable."}
+                </p>
+              )}
+            </article>
+          </section>
+        )}
+
+        {tab === "runs" && (
+          <section className="panel" aria-label="Runs and Sessions">
+            <header className="panel-head">
+              <h2>Runs &amp; Sessions</h2>
+              <div className="segmented" role="group" aria-label="Run scope">
+                <button
+                  type="button"
+                  className={
+                    runsScope === "active" ? "btn btn-primary" : "btn btn-ghost"
+                  }
+                  onClick={() => {
+                    setRunsScope("active");
+                  }}
+                >
+                  Active &amp; Sessions
+                </button>
+                <button
+                  type="button"
+                  className={
+                    runsScope === "history"
+                      ? "btn btn-primary"
+                      : "btn btn-ghost"
+                  }
+                  onClick={() => {
+                    setRunsScope("history");
+                  }}
+                >
+                  History
+                </button>
+              </div>
+            </header>
+            {!runs ? (
+              <p className="muted">Loading runs…</p>
+            ) : runs.items.length === 0 ? (
+              <p className="muted">No {runs.scope} entries recorded.</p>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Run / Session</th>
+                      <th>Phase / Status</th>
+                      <th>App / Output CID</th>
+                      <th>Revision / Dirty</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {runs.items.map((item) => {
+                      const safeUrl = safeLoopbackHref(item.webUrl);
+                      return (
+                        <tr key={item.key}>
+                          <td className="mono">
+                            <div>{item.runId ?? "no-runId"}</div>
+                            <div className="muted">
+                              {item.sessionId ?? "no-session"} ({item.origin})
+                            </div>
+                          </td>
+                          <td>
+                            <span className={badgeTone(item.phase)}>
+                              {item.phase}
+                            </span>
+                            {item.sessionStatus && (
+                              <span className={badgeTone(item.sessionStatus)}>
+                                {item.sessionStatus}
+                              </span>
+                            )}
+                          </td>
+                          <td className="mono">
+                            <div>app: {shortCid(item.appCid)}</div>
+                            <div>
+                              out:{" "}
+                              {item.outputCid
+                                ? shortCid(item.outputCid)
+                                : item.candidateOutputCid
+                                  ? `candidate ${shortCid(item.candidateOutputCid)}`
+                                  : "—"}
+                            </div>
+                          </td>
+                          <td className="mono">
+                            <div>
+                              rev={String(item.revision ?? "unknown")} · cp=
+                              {item.checkpointsCount}
+                            </div>
+                            <div className="muted">
+                              dirty={String(item.dirty ?? "unknown")} ·
+                              submitted={String(item.submitted ?? "unknown")}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="row-actions">
+                              {item.sessionId && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  onClick={() =>
+                                    void inspectSession(item.sessionId!)
+                                  }
+                                >
+                                  Inspect
+                                </button>
+                              )}
+                              {item.runId && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  onClick={() =>
+                                    void loadLog(item.runId!, "stdout", 0)
+                                  }
+                                >
+                                  Logs
+                                </button>
+                              )}
+                              {safeUrl && (
+                                <a
+                                  className="btn btn-ghost"
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  Web UI
+                                </a>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {selectedSession && (
+              <div className="drawer" aria-label="Session Detail">
+                <header className="panel-head">
+                  <h3>Session {selectedSession.session.sessionId}</h3>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => {
+                      setSelectedSession(null);
+                    }}
+                  >
+                    Close panel
+                  </button>
+                </header>
+                <p className="mono">
+                  status={selectedSession.session.status} · mode=
+                  {selectedSession.session.mode} · origin=
+                  {selectedSession.session.origin} · pid=
+                  {String(selectedSession.session.pid ?? "unknown")} · alive=
+                  {String(selectedSession.session.processAlive ?? "unknown")} ·
+                  source={selectedSession.session.metadataSource}
+                </p>
+                <div className="row-actions">
+                  {selectedSession.session.allowedCloseActions.map((opt) => (
+                    <button
+                      key={opt.action}
+                      type="button"
+                      className={
+                        opt.action === "discard"
+                          ? "btn btn-danger"
+                          : "btn btn-primary"
+                      }
+                      disabled={busy}
+                      onClick={() =>
+                        void requestClosePreview(
+                          selectedSession.session.sessionId,
+                          opt.action,
+                        )
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                  {selectedSession.session.allowedCloseActions.length === 0 && (
+                    <span className="muted">
+                      No controlled close actions available for this state.
+                    </span>
+                  )}
+                </div>
+                {selectedSession.session.checkpoints.length > 0 && (
+                  <div className="sub-block">
+                    <h4>
+                      Observed Checkpoints (not final submission or durable pin)
+                    </h4>
+                    <ul className="plain-list mono">
+                      {selectedSession.session.checkpoints.map((cp) => (
+                        <li key={`${cp.bundleCid}:${cp.revision}`}>
+                          rev {cp.revision} · {shortCid(cp.bundleCid)} ·{" "}
+                          {cp.createdAt}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {selectedLog && (
+              <div className="drawer" aria-label="Redacted Run Logs">
+                <header className="panel-head">
+                  <h3>
+                    Log ({selectedLog.runId} · {logStream}) —{" "}
+                    {selectedLog.page.state}
+                  </h3>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() =>
+                        void loadLog(selectedLog.runId, "stdout", 0)
+                      }
+                    >
+                      stdout
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() =>
+                        void loadLog(selectedLog.runId, "stderr", 0)
+                      }
+                    >
+                      stderr
+                    </button>
+                    {selectedLog.page.nextOffsetBytes !== null && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() =>
+                          void loadLog(
+                            selectedLog.runId,
+                            logStream,
+                            selectedLog.page.nextOffsetBytes!,
+                          )
+                        }
+                      >
+                        Next page
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setSelectedLog(null);
+                      }}
+                    >
+                      Close logs
+                    </button>
+                  </div>
+                </header>
+                <p className="footnote">
+                  Known secrets and Bearer patterns are redacted, but raw App
+                  output may still contain sensitive domain data.
+                </p>
+                <pre className="log-box">
+                  {selectedLog.page.state === "ok"
+                    ? selectedLog.page.text || "(empty)"
+                    : `State: ${selectedLog.page.state}${selectedLog.page.error ? ` (${selectedLog.page.error})` : ""}`}
+                </pre>
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === "connections" && (
+          <section className="panel" aria-label="Connections">
+            <header className="panel-head">
+              <h2>Swarm &amp; Hub Connections</h2>
+              <span className="muted mono">
+                Observed: {connections?.observedAt ?? "not yet probed"}
+              </span>
+            </header>
+            {!connections ? (
+              <p className="muted">Loading connections…</p>
+            ) : connections.items.length === 0 ? (
+              <p className="muted">No Swarm or Hub registrations found.</p>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Source / Alias</th>
+                      <th>Layers (Reach / Trust / Read / Write)</th>
+                      <th>Last Known HEAD / Seq</th>
+                      <th>Freshness / Error</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {connections.items.map((item) => (
+                      <tr key={item.identityKey}>
+                        <td>
+                          <strong>{item.alias ?? "(unnamed)"}</strong>
+                          <div className="muted mono">
+                            {item.transport}
+                            {item.url ? ` · ${item.url}` : ""}
+                          </div>
+                        </td>
+                        <td>
+                          <div className="badge-row">
+                            <span className={badgeTone(item.reachability)}>
+                              reach:{item.reachability}
+                            </span>
+                            <span className={badgeTone(item.trust)}>
+                              trust:{item.trust}
+                            </span>
+                            <span className={badgeTone(item.read)}>
+                              read:{item.read}
+                            </span>
+                            <span className={badgeTone(item.write)}>
+                              write:{item.write}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="mono">
+                          <div>seq={String(item.lastSeq ?? "—")}</div>
+                          <div>{shortCid(item.lastHeadCid)}</div>
+                        </td>
+                        <td>
+                          <span
+                            className={
+                              item.stale ? "badge badge-warn" : "badge badge-ok"
+                            }
+                          >
+                            {item.stale ? "stale" : "fresh"}
+                          </span>
+                          {item.errorCode && (
+                            <div className="muted mono">
+                              {item.errorCode}: {item.errorMessage}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === "storage" && (
+          <section className="panel" aria-label="Storage and Retention">
+            <header className="panel-head">
+              <h2>Storage &amp; Retention Attribution</h2>
+              <span className={badgeTone(storage?.completeness)}>
+                {storage?.completeness ?? "loading"}
+              </span>
+            </header>
+            {!storage ? (
+              <p className="muted">Loading local retention observation…</p>
+            ) : (
+              <>
+                <dl className="metric-grid">
+                  <div>
+                    <dt>Cached local blocks</dt>
+                    <dd className="mono">
+                      {formatBytes(storage.storage.cachedBytes)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Pinned closure</dt>
+                    <dd className="mono">
+                      {formatBytes(storage.storage.pinnedBytes)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Total protected union</dt>
+                    <dd className="mono">
+                      {formatBytes(storage.storage.protectedBytes)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Reclaimable</dt>
+                    <dd className="mono">unknown (null)</dd>
+                  </div>
+                  <div>
+                    <dt>Temp protection (intents / stages)</dt>
+                    <dd className="mono">
+                      {formatBytes(
+                        storage.storage.tempProtection.uniqueLocalBytes,
+                      )}{" "}
+                      ({storage.storage.tempProtection.intentRoots} intents,{" "}
+                      {storage.storage.tempProtection.stagedBlocks} stages)
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Host built-in CARs (separate)</dt>
+                    <dd className="mono">
+                      {storage.storage.hostBuiltin.count} apps (
+                      {formatBytes(storage.storage.hostBuiltin.totalBlockBytes)}
+                      )
+                    </dd>
+                  </div>
+                </dl>
+                <p className="footnote">{storage.storage.overlapNote}</p>
+                <p className="footnote">{storage.storage.reclaimableNote}</p>
+                {!storage.storage.complete && (
+                  <div className="alert-banner" role="alert">
+                    Partial observation ({storage.storage.incompleteReason}):
+                    reported bytes are lower bounds, not complete totals.
+                  </div>
+                )}
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Owner</th>
+                        <th>Category / Lifecycle</th>
+                        <th>Roots (Rec / Dir)</th>
+                        <th>Unique Local Bytes</th>
+                        <th>Completeness</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {storage.storage.owners.map((owner) => (
+                        <tr key={owner.ownerId}>
+                          <td className="mono">{owner.ownerId}</td>
+                          <td>
+                            <span className="badge badge-muted">
+                              {owner.category}
+                            </span>{" "}
+                            <span className="muted">{owner.lifecycle}</span>
+                          </td>
+                          <td className="mono">
+                            {owner.recursiveRoots.length} /{" "}
+                            {owner.directRoots.length}
+                          </td>
+                          <td className="mono">
+                            {formatBytes(owner.uniqueLocalBytes)}
+                          </td>
+                          <td>
+                            <span
+                              className={
+                                owner.complete
+                                  ? "badge badge-ok"
+                                  : "badge badge-warn"
+                              }
+                            >
+                              {owner.complete
+                                ? "complete"
+                                : `missing (${owner.missingBlocks.length})`}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </section>
+        )}
+
+        {tab === "diagnostics" && (
+          <section className="panel" aria-label="Conflict Diagnostics">
+            <header className="panel-head">
+              <h2>Write Conflicts &amp; Sync Diagnostics</h2>
+              <span className="muted mono">
+                Coverage start: {diagnostics?.coverageStart ?? "none"} ·
+                Retained: {diagnostics?.totalRetained ?? 0}
+              </span>
+            </header>
+            {!diagnostics ? (
+              <p className="muted">Loading diagnostics journal…</p>
+            ) : diagnostics.items.length === 0 ? (
+              <p className="muted">
+                No write or conflict events recorded since coverage start.
+              </p>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Time / Source</th>
+                      <th>Status / Operation</th>
+                      <th>Path &amp; Expected / Actual CID</th>
+                      <th>Seq / HEAD / Merge Evidence</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {diagnostics.items.map((ev) => (
+                      <tr key={ev.eventId}>
+                        <td className="mono">
+                          <div>{ev.observedAt}</div>
+                          <div className="muted">
+                            {ev.source} ·{" "}
+                            {ev.swarm.alias ?? ev.swarm.url ?? "—"}
+                          </div>
+                        </td>
+                        <td>
+                          <span className={badgeTone(ev.status)}>
+                            {ev.status}
+                          </span>{" "}
+                          <span className="mono">{ev.operation}</span>
+                          {ev.code && (
+                            <div className="muted mono">{ev.code}</div>
+                          )}
+                        </td>
+                        <td className="mono">
+                          <div>path: {ev.path ?? "—"}</div>
+                          <div>
+                            exp: {shortCid(ev.expectedCid)} · act:{" "}
+                            {shortCid(ev.actualCid)}
+                          </div>
+                        </td>
+                        <td className="mono">
+                          <div>
+                            seq={String(ev.seq ?? "—")} · {shortCid(ev.headCid)}
+                          </div>
+                          <div className="muted">
+                            auto-merge: {ev.mergeEvidence}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+      </main>
+
+      {closePreview && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="close-confirm-title"
+        >
+          <div className="modal-card">
+            <h2 id="close-confirm-title">
+              Confirm Session Action: {closePreview.action}
+            </h2>
+            <p className="mono">
+              session={closePreview.data.target.sessionId} · run=
+              {closePreview.data.target.runId ?? "—"} · app=
+              {shortCid(closePreview.data.target.appCid)}
+            </p>
+            <p className="mono">
+              revision={String(closePreview.data.target.revision ?? "unknown")}{" "}
+              · dirty={String(closePreview.data.target.dirty ?? "unknown")} ·
+              controlVersion={closePreview.data.controlVersion}
+            </p>
+            <ul className="plain-list">
+              {closePreview.data.warnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+            <p className="muted mono">
+              Ticket expires at: {closePreview.data.expiresAt}
+            </p>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setClosePreview(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className={
+                  closePreview.action === "discard"
+                    ? "btn btn-danger"
+                    : "btn btn-primary"
+                }
+                disabled={busy}
+                onClick={() => void confirmCloseCommit()}
+              >
+                Confirm {closePreview.action}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

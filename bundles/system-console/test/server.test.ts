@@ -1,0 +1,728 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  createConsoleService,
+  createWebHandlers,
+  formatOverviewSummary,
+  loadConsoleConfig,
+  startSystemConsole,
+} from "../src/server/app.js";
+import {
+  requireSystemConsolePort,
+  type SystemConsoleHostContext,
+  type SystemConsoleHostPort,
+} from "../src/server/host.js";
+import {
+  formatBytes,
+  safeLoopbackHref,
+  shortCid,
+  type OverviewResponse,
+} from "../src/shared/model.js";
+
+function sampleOverview(): OverviewResponse {
+  return {
+    snapshotVersion: 1,
+    sampledAt: "2026-12-08T01:00:00.000Z",
+    generation: "gen-1",
+    callerRunId: "run-console",
+    coverage: {
+      activeRuns: "current-daemon-only",
+      sessions: "session-registry-snapshot",
+      history: "local-state-sqlite",
+      externalProcesses: "not-enumerated",
+    },
+    runs: {
+      value: {
+        activeCount: 2,
+        historySampleCount: 5,
+        sessionsCount: 1,
+        closeOperationsCount: 0,
+      },
+      source: "daemon+registry+history",
+      observedAt: "2026-12-08T01:00:00.000Z",
+      sampledAt: "2026-12-08T01:00:00.000Z",
+      completeness: "complete",
+      stale: false,
+      error: null,
+    },
+    connections: {
+      value: { total: 2, stale: 1, unhealthy: 0 },
+      source: "state+hub-registry",
+      observedAt: "2026-12-08T00:59:00.000Z",
+      sampledAt: "2026-12-08T01:00:00.000Z",
+      completeness: "complete",
+      stale: true,
+      error: null,
+    },
+    storage: {
+      value: {
+        cachedBytes: 2048,
+        pinnedBytes: 512,
+        protectedBytes: 1536,
+        reclaimableBytes: null,
+        ownersCount: 2,
+        complete: true,
+      },
+      source: "ipfs-store-retention",
+      observedAt: "2026-12-08T01:00:00.000Z",
+      sampledAt: "2026-12-08T01:00:00.000Z",
+      completeness: "complete",
+      stale: false,
+      error: null,
+    },
+    diagnostics: {
+      value: {
+        totalRetained: 3,
+        recentConflicts: 1,
+        coverageStart: "2026-12-08T00:00:00.000Z",
+      },
+      source: "console-diagnostics-journal",
+      observedAt: "2026-12-08T00:55:00.000Z",
+      sampledAt: "2026-12-08T01:00:00.000Z",
+      completeness: "complete",
+      stale: false,
+      error: null,
+    },
+  };
+}
+
+function makeMockPort(): SystemConsoleHostPort {
+  return {
+    query: vi.fn((req: unknown) => {
+      const obj = req as {
+        kind: string;
+        sessionId?: string;
+        operationId?: string;
+      };
+      if (obj.kind === "overview") return Promise.resolve(sampleOverview());
+      if (obj.kind === "runs") {
+        return Promise.resolve({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          scope: "active",
+          items: [],
+          nextCursor: null,
+        });
+      }
+      if (obj.kind === "session") {
+        return Promise.resolve({
+          snapshotVersion: 3,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          session: {
+            sessionId: obj.sessionId ?? "s1",
+            mode: "open",
+            origin: "daemon",
+            status: "active",
+            runId: "r1",
+            appCid: "cid-a",
+            bundleCid: "cid-b",
+            readOnly: false,
+            webUrl: "http://127.0.0.1:4000/",
+            viewUri: null,
+            pid: 100,
+            processAlive: true,
+            revision: 1,
+            checkpoints: [],
+            attachedViewports: [],
+            metadataSource: "sdk-report",
+            sdkMetadata: null,
+            candidateOutputCid: null,
+            controlVersion: "cv-1",
+            isSelf: false,
+            allowedCloseActions: [],
+          },
+          recentOperations: [],
+        });
+      }
+      if (obj.kind === "connections") {
+        return Promise.resolve({
+          snapshotVersion: 4,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          observedAt: null,
+          items: [],
+          nextCursor: null,
+        });
+      }
+      if (obj.kind === "storage") {
+        return Promise.resolve({
+          snapshotVersion: 5,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          observedAt: "2026-12-08T01:00:00.000Z",
+          completeness: "complete",
+          storage: {
+            cachedBytes: 1024,
+            pinnedBytes: 256,
+            protectedBytes: 768,
+            reclaimableBytes: null,
+            complete: true,
+            incompleteReason: null,
+            truncated: false,
+            overlapNote: "overlap",
+            reclaimableNote: "null",
+            tempProtection: {
+              intentRoots: 0,
+              directIntentRoots: 0,
+              stagedBlocks: 0,
+              uniqueLocalBytes: 0,
+            },
+            hostBuiltin: {
+              count: 2,
+              names: ["swarm-explorer", "system-console"],
+              totalBlockBytes: 512,
+              note: "separate",
+            },
+            owners: [],
+            nextCursor: null,
+          },
+        });
+      }
+      if (obj.kind === "diagnostics") {
+        return Promise.resolve({
+          snapshotVersion: 6,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          coverageStart: null,
+          totalRetained: 0,
+          items: [],
+          nextCursor: null,
+        });
+      }
+      if (obj.kind === "log") {
+        return Promise.resolve({
+          snapshotVersion: 7,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          runId: "r1",
+          stream: "stdout",
+          page: {
+            state: "ok",
+            text: "hello",
+            offsetBytes: 0,
+            nextOffsetBytes: null,
+            totalBytes: 5,
+            truncated: false,
+            error: null,
+          },
+        });
+      }
+      return Promise.resolve({
+        snapshotVersion: 8,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        operation: {
+          operationId: obj.operationId ?? "op-1",
+          sessionId: "s1",
+          runId: "r1",
+          action: "close",
+          status: "completed",
+          saveRequested: false,
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: true,
+          historyState: "committed",
+          requestedAt: "2026-12-08T01:00:00.000Z",
+          updatedAt: "2026-12-08T01:00:01.000Z",
+          error: null,
+        },
+      });
+    }),
+    refresh: vi.fn(() =>
+      Promise.resolve({
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        refreshed: 1,
+        failed: 0,
+        connections: [],
+      }),
+    ),
+    closePreview: vi.fn(() =>
+      Promise.resolve({
+        ticket: "t-1",
+        expiresAt: "2026-12-08T01:01:00.000Z",
+        controlVersion: "cv-1",
+        target: {
+          sessionId: "s1",
+          runId: "r1",
+          appCid: "cid-a",
+          origin: "daemon",
+          mode: "open",
+          status: "active",
+          readOnly: false,
+          pid: 100,
+          processAlive: true,
+          revision: 1,
+          dirty: true,
+          submitted: false,
+          isSelf: false,
+        },
+        allowedActions: [],
+        warnings: [],
+      }),
+    ),
+    closeCommit: vi.fn(() =>
+      Promise.resolve({
+        operationId: "op-1",
+        sessionId: "s1",
+        runId: "r1",
+        action: "save",
+        status: "completed",
+        saveRequested: true,
+        savedConfirmed: true,
+        outputCid: "cid-out",
+        candidateOutputCid: "cid-out",
+        processExited: true,
+        historyState: "committed",
+        requestedAt: "2026-12-08T01:00:00.000Z",
+        updatedAt: "2026-12-08T01:00:01.000Z",
+        error: null,
+      }),
+    ),
+  };
+}
+
+describe("System Console model and server handlers", { tags: ["unit"] }, () => {
+  it("formats bytes, shortens CIDs, validates loopback URLs, and builds overview text", () => {
+    expect(formatBytes(null)).toBe("unknown");
+    expect(formatBytes(500)).toBe("500 B");
+    expect(formatBytes(2048)).toBe("2.00 KiB");
+    expect(formatBytes(15 * 1024 * 1024)).toBe("15.0 MiB");
+    expect(formatBytes(150 * 1024 * 1024)).toBe("150 MiB");
+    expect(shortCid(null)).toBe("—");
+    expect(shortCid("short-cid")).toBe("short-cid");
+    expect(
+      shortCid("bafybeigppzkbrmf56wujffnqkzq3xyxknyvx6hxbxcwd4eylyuovh4k2cm"),
+    ).toContain("…");
+
+    expect(safeLoopbackHref("http://127.0.0.1:41234/")).toBe(
+      "http://127.0.0.1:41234/",
+    );
+    expect(safeLoopbackHref("https://evil.example.com/")).toBeNull();
+    expect(safeLoopbackHref("http://user:pass@127.0.0.1:4000/")).toBeNull();
+    expect(safeLoopbackHref("javascript:alert(1)")).toBeNull();
+
+    const summary = formatOverviewSummary(
+      sampleOverview(),
+      "http://127.0.0.1:41234/",
+    );
+    expect(summary).toContain("IPAB System Console");
+    expect(summary).toContain("reclaimable unknown");
+    expect(summary).toContain("http://127.0.0.1:41234/");
+
+    const degraded = sampleOverview();
+    const unavailableSummary = formatOverviewSummary({
+      ...degraded,
+      runs: {
+        ...degraded.runs,
+        value: null,
+        error: { code: "E", message: "r-err" },
+      },
+      connections: { ...degraded.connections, value: null, error: null },
+      storage: {
+        ...degraded.storage,
+        value: null,
+        error: { code: "E", message: "s-err" },
+      },
+      diagnostics: { ...degraded.diagnostics, value: null, error: null },
+    });
+    expect(unavailableSummary).toContain("r-err");
+    expect(unavailableSummary).toContain("s-err");
+    expect(unavailableSummary).toContain("unavailable (unknown)");
+  });
+
+  it("rejects missing host systemConsole port", () => {
+    expect(() =>
+      requireSystemConsolePort({
+        appCid: "bafkreiapp",
+        readFile: () => Promise.reject(new Error("unused")),
+      }),
+    ).toThrow(/context\.systemConsole/);
+  });
+});
+
+describe(
+  "System Console shared web handlers & config bootstrap (mock)",
+  { tags: ["mock"] },
+  () => {
+    it("validates and dispatches every typed Web handler through the shared service", async () => {
+      const port = makeMockPort();
+      const service = createConsoleService(port);
+      const handlers = createWebHandlers(service);
+      const call = {
+        signal: new AbortController().signal,
+        emit() {},
+      };
+
+      expect(await handlers.overview!.invoke({}, call)).toMatchObject({
+        generation: "gen-1",
+      });
+      expect(await handlers.runs!.invoke(null, call)).toMatchObject({
+        scope: "active",
+      });
+      expect(
+        await handlers.runs!.invoke({ scope: "active", limit: 10 }, call),
+      ).toMatchObject({ scope: "active" });
+      expect(
+        await handlers.session!.invoke({ sessionId: "s1" }, call),
+      ).toMatchObject({ session: { sessionId: "s1" } });
+      expect(await handlers.connections!.invoke({}, call)).toMatchObject({
+        items: [],
+      });
+      expect(await handlers.storage!.invoke({}, call)).toMatchObject({
+        completeness: "complete",
+      });
+      expect(await handlers.diagnostics!.invoke({}, call)).toMatchObject({
+        totalRetained: 0,
+      });
+      expect(
+        await handlers.log!.invoke({ runId: "r1", stream: "stdout" }, call),
+      ).toMatchObject({ runId: "r1" });
+      expect(await handlers.refresh!.invoke({}, call)).toMatchObject({
+        refreshed: 1,
+      });
+      expect(
+        await handlers.closePreview!.invoke(
+          { sessionId: "s1", action: "save" },
+          call,
+        ),
+      ).toMatchObject({ ticket: "t-1" });
+      expect(
+        await handlers.closeCommit!.invoke(
+          { ticket: "t-1", expectedControlVersion: "cv-1", confirmed: true },
+          call,
+        ),
+      ).toMatchObject({ status: "completed", savedConfirmed: true });
+      expect(
+        await handlers.closeStatus!.invoke({ operationId: "op-1" }, call),
+      ).toMatchObject({ operation: { operationId: "op-1" } });
+
+      // Reject unconfirmed close commit
+      await expect(
+        handlers.closeCommit!.invoke(
+          { ticket: "t-1", expectedControlVersion: "cv-1", confirmed: false },
+          call,
+        ),
+      ).rejects.toThrow();
+    });
+
+    it("loads and hashes static Console config resource without user business input (TC-12)", async () => {
+      const configBytes = new TextEncoder().encode(
+        JSON.stringify({
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "overview",
+        }),
+      );
+      const context: SystemConsoleHostContext = {
+        appCid: "bafkreiappcid",
+        readFile: (_root, path) => {
+          if (path !== "resources/console-config.json") {
+            return Promise.reject(new Error(`Missing ${path}`));
+          }
+          return Promise.resolve(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(configBytes);
+                controller.close();
+              },
+            }),
+          );
+        },
+        systemConsole: makeMockPort(),
+      };
+      const loaded = await loadConsoleConfig(context);
+      expect(loaded.config.title).toBe("IPAB System Console");
+      expect(loaded.configCid.startsWith("bafkrei")).toBe(true);
+
+      // Abort immediately before startup completes rejects cleanly without creating outputs
+      const aborted = new AbortController();
+      aborted.abort(new Error("cancelled"));
+      await expect(
+        startSystemConsole(context, {
+          openBrowser: false,
+          signal: aborted.signal,
+        }),
+      ).rejects.toThrow();
+    });
+  },
+);
+
+describe("System Console entrypoint (mock)", { tags: ["mock"] }, () => {
+  it("starts console with --no-open flag from global ipab context", async () => {
+    vi.resetModules();
+    const prevArgv = [...process.argv];
+    const prevExitCode = process.exitCode;
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      process.argv = ["node", "app.cjs", "--no-open"];
+      (globalThis as Record<string, unknown>).ipab = {
+        appCid: "bafkreiapp",
+        readFile: () => Promise.reject(new Error("expected-stop")),
+      };
+      await import("../src/server/main.js");
+      await vi.waitFor(() => {
+        expect(errSpy).toHaveBeenCalled();
+      });
+      expect(process.exitCode).toBe(1);
+    } finally {
+      delete (globalThis as Record<string, unknown>).ipab;
+      process.argv = prevArgv;
+      process.exitCode = prevExitCode;
+      errSpy.mockRestore();
+    }
+  });
+});
+
+describe(
+  "System Console live Web + MCP server (release-e2e)",
+  { tags: ["release-e2e"] },
+  () => {
+    it("serves SSR Web UI and all 11 MCP tools plus ui://ipab/system-console over loopback (TC-12 & TC-14)", async () => {
+      const configBytes = new TextEncoder().encode(
+        JSON.stringify({
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "overview",
+        }),
+      );
+      const htmlTemplate = new TextEncoder().encode(
+        '<!doctype html><html><body><div id="console"><!--ipab:console--></div><!--ipab:state--></body></html>',
+      );
+      const mcpHtml = new TextEncoder().encode(
+        "<!doctype html><html><body><div id='console'>MCP</div></body></html>",
+      );
+      const port = makeMockPort();
+      const context: SystemConsoleHostContext = {
+        appCid: "bafybeigppzkbrmf56wujffnqkzq3xyxknyvx6hxbxcwd4eylyuovh4k2cm",
+        readFile: (_root, path) => {
+          const map: Record<string, Uint8Array> = {
+            "resources/console-config.json": configBytes,
+            "resources/web/index.html": htmlTemplate,
+            "resources/mcp/console.html": mcpHtml,
+          };
+          const bytes = map[path];
+          if (!bytes)
+            return Promise.reject(new Error(`Missing resource: ${path}`));
+          return Promise.resolve(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(bytes);
+                controller.close();
+              },
+            }),
+          );
+        },
+        systemConsole: port,
+      };
+
+      const controller = new AbortController();
+      let descriptorLine = "";
+      const origWrite = process.stdout.write.bind(process.stdout);
+      const spyWrite = vi
+        .spyOn(process.stdout, "write")
+        .mockImplementation((chunk: string | Uint8Array) => {
+          const text =
+            typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+          if (text.includes('"interfaces"')) descriptorLine += text;
+          return true;
+        });
+
+      const serverTask = startSystemConsole(context, {
+        openBrowser: false,
+        signal: controller.signal,
+      }).catch(() => {});
+
+      try {
+        await vi.waitFor(
+          () => {
+            expect(descriptorLine).toContain('"mcp"');
+          },
+          { timeout: 10_000 },
+        );
+        const descriptor = JSON.parse(
+          descriptorLine.trim().split("\n")[0]!,
+        ) as {
+          interfaces: { web: { url: string }; mcp: { url: string } };
+        };
+        const webUrl = descriptor.interfaces.web.url;
+        const mcpUrl = descriptor.interfaces.mcp.url;
+
+        // 1. Verify opaque sandbox shell at webUrl and SSR frame at /frame/index.html
+        const shellRes = await fetch(webUrl);
+        expect(shellRes.status).toBe(200);
+        const shellHtml = await shellRes.text();
+        expect(shellHtml).toContain('sandbox="allow-scripts allow-forms"');
+        expect(shellHtml).toContain('src="/frame/index.html"');
+
+        const frameRes = await fetch(new URL("/frame/index.html", webUrl));
+        expect(frameRes.status).toBe(200);
+        const webHtml = await frameRes.text();
+        expect(webHtml).toContain("IPAB System Console");
+        expect(webHtml).toContain('id="console-state"');
+
+        // 2. Helper to call MCP Streamable HTTP JSON-RPC
+        const mcpPost = async (method: string, params: unknown, id: number) => {
+          const res = await fetch(mcpUrl, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+          });
+          expect(res.status).toBe(200);
+          const raw = await res.text();
+          const jsonLine = raw
+            .split("\n")
+            .find((l) => l.startsWith("data: "))
+            ?.slice("data: ".length);
+          return JSON.parse(jsonLine ?? raw) as {
+            result?: Record<string, unknown>;
+          };
+        };
+
+        const init = await mcpPost(
+          "initialize",
+          {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "1.0.0" },
+          },
+          1,
+        );
+        expect(init.result).toBeTruthy();
+
+        const resRead = await mcpPost(
+          "resources/read",
+          { uri: "ui://ipab/system-console" },
+          2,
+        );
+        expect(JSON.stringify(resRead.result)).toContain("MCP");
+
+        // Call all 11 domain tools
+        const toolCalls: Array<[string, Record<string, unknown>]> = [
+          ["console_overview", {}],
+          ["console_runs", { scope: "active" }],
+          ["console_session", { sessionId: "s1" }],
+          ["console_connections", {}],
+          ["console_storage", {}],
+          ["console_diagnostics", {}],
+          ["console_log", { runId: "r1", stream: "stdout" }],
+          ["console_refresh", {}],
+          ["console_close_preview", { sessionId: "s1", action: "save" }],
+          [
+            "console_close_commit",
+            {
+              ticket: "t-1",
+              expectedControlVersion: "cv-1",
+              confirmed: true,
+            },
+          ],
+          ["console_close_status", { operationId: "op-1" }],
+        ];
+        let rpcId = 10;
+        for (const [name, args] of toolCalls) {
+          const res = await mcpPost(
+            "tools/call",
+            { name, arguments: args },
+            rpcId++,
+          );
+          expect(res.result?.isError).not.toBe(true);
+          expect(res.result?.structuredContent).toBeTruthy();
+        }
+
+        // Verify degraded SSR when overview throws + non-ok log tool text
+        vi.mocked(port.query).mockRejectedValueOnce("non-error-busy");
+        const degradedFrame = await fetch(new URL("/frame/index.html", webUrl));
+        expect(degradedFrame.status).toBe(200);
+        expect(await degradedFrame.text()).toContain("non-error-busy");
+        vi.mocked(port.query).mockRejectedValueOnce(new Error("daemon busy"));
+        const degradedFrame2 = await fetch(
+          new URL("/frame/index.html", webUrl),
+        );
+        expect(await degradedFrame2.text()).toContain("daemon busy");
+
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 99,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          runId: "r1",
+          stream: "stderr",
+          page: {
+            state: "missing",
+            text: "",
+            offsetBytes: 0,
+            nextOffsetBytes: null,
+            totalBytes: null,
+            truncated: false,
+            error: null,
+          },
+        });
+        const missingLog = await mcpPost(
+          "tools/call",
+          { name: "console_log", arguments: { runId: "r1", stream: "stderr" } },
+          rpcId++,
+        );
+        expect(JSON.stringify(missingLog.result)).toContain("is missing");
+
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 100,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          runId: "r1",
+          stream: "stdout",
+          page: {
+            state: "ok",
+            text: "",
+            offsetBytes: 0,
+            nextOffsetBytes: null,
+            totalBytes: 0,
+            truncated: false,
+            error: null,
+          },
+        });
+        const emptyLog = await mcpPost(
+          "tools/call",
+          { name: "console_log", arguments: { runId: "r1", stream: "stdout" } },
+          rpcId++,
+        );
+        expect(JSON.stringify(emptyLog.result)).toContain("(empty log page)");
+
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 101,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          session: {
+            sessionId: "s-unknown",
+            mode: "exec",
+            origin: "cli",
+            status: "detached",
+            runId: null,
+            appCid: null,
+            bundleCid: null,
+            readOnly: true,
+            webUrl: null,
+            viewUri: null,
+            pid: null,
+            processAlive: null,
+            revision: null,
+            checkpoints: [],
+            attachedViewports: [],
+            metadataSource: "none",
+            sdkMetadata: null,
+            candidateOutputCid: null,
+            controlVersion: "cv-u",
+            isSelf: false,
+            allowedCloseActions: [],
+          },
+          recentOperations: [],
+        });
+        const unknownRevSession = await mcpPost(
+          "tools/call",
+          { name: "console_session", arguments: { sessionId: "s-unknown" } },
+          rpcId++,
+        );
+        expect(JSON.stringify(unknownRevSession.result)).toContain(
+          "revision=unknown",
+        );
+      } finally {
+        spyWrite.mockImplementation(origWrite);
+        spyWrite.mockRestore();
+        controller.abort();
+        await serverTask;
+      }
+    });
+  },
+);

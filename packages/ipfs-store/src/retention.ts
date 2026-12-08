@@ -54,6 +54,21 @@ export interface RetentionOptions extends RetentionTelemetry {
   singleProcessCoordination?: boolean;
 }
 
+export interface RetentionOwnerSnapshot {
+  readonly id: string;
+  readonly roots: readonly string[];
+}
+
+export interface RetentionSnapshot {
+  readonly pinned: readonly string[];
+  readonly directPinned: readonly string[];
+  readonly owners: readonly RetentionOwnerSnapshot[];
+  readonly directOwners: readonly RetentionOwnerSnapshot[];
+  readonly intents: readonly string[];
+  readonly directIntents: readonly string[];
+  readonly staged: readonly string[];
+}
+
 export interface RetentionPort {
   prepare(root: string, signal?: AbortSignal): Promise<void>;
   prepareDirect?: (root: string, signal?: AbortSignal) => Promise<void>;
@@ -1168,6 +1183,44 @@ export class Retention {
         ),
       }),
     );
+  }
+  observe<T>(
+    action: (snapshot: RetentionSnapshot) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.locked("maintain", signal, () => {
+      const owners = this.queryAll("SELECT id FROM owners ORDER BY id").map(
+        (row) => {
+          const id = String(row.id);
+          return { id, roots: this.readOwner(id) };
+        },
+      );
+      const directOwners = this.queryAll(
+        "SELECT id FROM direct_owners ORDER BY id",
+      ).map((row) => {
+        const id = String(row.id);
+        return { id, roots: this.readOwner(id, "direct_owners") };
+      });
+      return action({
+        pinned: this.pins(),
+        directPinned: this.directPins(),
+        owners,
+        directOwners,
+        intents: this.roots(
+          this.queryAll("SELECT cid FROM intents").map((row) =>
+            String(row.cid),
+          ),
+        ),
+        directIntents: this.roots(
+          this.queryAll("SELECT cid FROM direct_intents").map((row) =>
+            String(row.cid),
+          ),
+        ),
+        staged: this.queryAll(
+          "SELECT DISTINCT cid FROM stages ORDER BY cid",
+        ).map((row) => String(row.cid)),
+      });
+    });
   }
   async close(): Promise<void> {
     this.closed = true;

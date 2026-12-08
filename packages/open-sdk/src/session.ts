@@ -16,6 +16,23 @@ import {
   type OpenOperationOptions,
 } from "./declarations.js";
 
+export interface OpenSessionReportCheckpoint {
+  readonly bundleCid: string;
+  readonly revision: number;
+}
+
+export interface OpenSessionReport {
+  readonly sequence: number;
+  readonly revision: number;
+  readonly status: "open" | "finishing" | "finished" | "cancelled" | "closed";
+  readonly inputCid: string;
+  readonly lastSavedRevision: number | null;
+  readonly dirty: boolean;
+  readonly changedFromInput: boolean;
+  readonly checkpoint?: OpenSessionReportCheckpoint;
+  readonly outcome?: OpenSessionOutcome;
+}
+
 /** Ports implemented by a host adapter; the session never accesses a CLI or Store. */
 export interface OpenStorage {
   open(
@@ -36,6 +53,11 @@ export interface OpenStorage {
   ): Promise<void>;
   /** Authoritative host result submission, not an ordinary output file write. */
   submit(bundleCid: string, options: OpenOperationOptions): Promise<void>;
+  /** Optional typed session metadata reporting to the trusted host. */
+  reportOpenSession?(
+    report: OpenSessionReport,
+    options?: OpenOperationOptions,
+  ): Promise<void>;
 }
 export interface OpenSnapshot<Model> {
   readonly model: Model;
@@ -85,6 +107,7 @@ export interface CreateOpenSessionOptions<App extends OpenAppDefinition> {
   readonly storage: OpenStorage;
   readonly readOnly?: boolean;
   readonly signal?: AbortSignal;
+  readonly onDiagnostic?: (message: string) => void;
 }
 export type SessionFor<App extends OpenAppDefinition> = OpenSession<
   AppModel<App>,
@@ -133,7 +156,12 @@ export async function createOpenSession<App extends OpenAppDefinition>(
   const originalModel = structuredClone(model);
   let savedModel = structuredClone(model);
   let savedCid = bundle.cid;
+  let lastSavedRevision: number | null = null;
   let revision = 0;
+  let reportSequence = 0;
+  let reportQueue: Promise<void> = Promise.resolve();
+  let pendingReports = 0;
+  const maxQueuedReports = 32;
   let status: OpenSession["status"] = "open";
   let queue: Promise<void> = Promise.resolve();
   let finishing: Promise<OpenSessionOutcome> | undefined;
@@ -145,6 +173,54 @@ export async function createOpenSession<App extends OpenAppDefinition>(
   const closed = new Promise<OpenSessionOutcome>((resolve) => {
     resolveClosed = resolve;
   });
+  function scheduleReport(extra?: {
+    readonly checkpoint?: OpenSessionReportCheckpoint;
+    readonly outcome?: OpenSessionOutcome;
+  }): Promise<void> {
+    if (!options.storage.reportOpenSession) return Promise.resolve();
+    if (pendingReports >= maxQueuedReports && !extra?.outcome) {
+      options.onDiagnostic?.(
+        "Open session metadata report queue is full; dropping intermediate report.",
+      );
+      return reportQueue;
+    }
+    const payload: OpenSessionReport = {
+      sequence: ++reportSequence,
+      revision,
+      status,
+      inputCid: bundle.cid,
+      lastSavedRevision,
+      dirty: !isDeepStrictEqual(model, savedModel),
+      changedFromInput: !isDeepStrictEqual(model, originalModel),
+      ...(extra?.checkpoint ? { checkpoint: extra.checkpoint } : {}),
+      ...(extra?.outcome ? { outcome: extra.outcome } : {}),
+    };
+    pendingReports++;
+    reportQueue = reportQueue.then(async () => {
+      try {
+        await options.storage.reportOpenSession!(payload, {
+          signal: AbortSignal.timeout(2_000),
+        });
+      } catch (error) {
+        options.onDiagnostic?.(
+          `Open session metadata report failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } finally {
+        pendingReports = Math.max(0, pendingReports - 1);
+      }
+    });
+    return reportQueue;
+  }
+  function drainReports(): Promise<void> {
+    if (!options.storage.reportOpenSession) return Promise.resolve();
+    return Promise.race([
+      reportQueue,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1_000);
+        timer.unref();
+      }),
+    ]);
+  }
   function enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const task = queue.then(operation);
     queue = task.then(
@@ -179,6 +255,7 @@ export async function createOpenSession<App extends OpenAppDefinition>(
     status = value.status;
     options.signal?.removeEventListener("abort", abort);
     listeners.clear();
+    void scheduleReport({ outcome });
     resolveClosed(outcome);
     return outcome;
   }
@@ -237,6 +314,7 @@ export async function createOpenSession<App extends OpenAppDefinition>(
       );
     savedModel = value;
     savedCid = bundleCid;
+    lastSavedRevision = savedRevision;
     return { bundleCid, revision: savedRevision };
   }
   function end(status: "cancelled" | "closed"): Promise<OpenSessionOutcome> {
@@ -245,7 +323,11 @@ export async function createOpenSession<App extends OpenAppDefinition>(
     lifetime.abort(new Error(`Open session ${status}`));
     // Stop acceptance synchronously, then drain callbacks already using isolated drafts.
     sessionStatus(status);
-    ending = enqueue(() => Promise.resolve(complete({ status })));
+    ending = enqueue(async () => {
+      const done = complete({ status });
+      await drainReports();
+      return done;
+    });
     return ending;
   }
   function sessionStatus(value: OpenSession["status"]): void {
@@ -257,6 +339,7 @@ export async function createOpenSession<App extends OpenAppDefinition>(
   }
   options.signal?.addEventListener("abort", abort, { once: true });
   if (options.signal?.aborted) abort();
+  else void scheduleReport();
   const session: OpenSession = {
     editor,
     format,
@@ -302,6 +385,7 @@ export async function createOpenSession<App extends OpenAppDefinition>(
             model = next;
             revision++;
             publish();
+            void scheduleReport();
           }
         }
         return output;
@@ -316,7 +400,11 @@ export async function createOpenSession<App extends OpenAppDefinition>(
     },
     async save(request = {}) {
       assertOpen();
-      return enqueue(() => saveSnapshot(request));
+      return enqueue(async () => {
+        const saved = await saveSnapshot(request);
+        void scheduleReport();
+        return saved;
+      });
     },
     async checkpoint(request = {}) {
       assertOpen();
@@ -328,6 +416,7 @@ export async function createOpenSession<App extends OpenAppDefinition>(
           signal,
         });
         signal.throwIfAborted();
+        void scheduleReport({ checkpoint: saved });
         return saved;
       });
     },
@@ -340,17 +429,23 @@ export async function createOpenSession<App extends OpenAppDefinition>(
       if (status !== "open" && status !== "finishing")
         return Promise.reject(new Error(`Open session is ${status}`));
       status = "finishing";
+      void scheduleReport();
       finishing = enqueue(async () => {
         const saved = await saveSnapshot(request);
         const signal = operationSignal(request.signal);
         signal.throwIfAborted();
         await options.storage.submit(saved.bundleCid, { signal });
         signal.throwIfAborted();
-        return complete({ status: "finished", ...saved });
+        const done = complete({ status: "finished", ...saved });
+        await drainReports();
+        return done;
       }).catch((error: unknown) => {
         finishing = undefined;
         if (lifetime.signal.aborted) void end("cancelled");
-        else status = "open";
+        else {
+          status = "open";
+          void scheduleReport();
+        }
         throw error;
       });
       return finishing;

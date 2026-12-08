@@ -297,7 +297,16 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
   });
   it("keeps packaged seeds out of runtime builtin pins and rejects removed builtin references", async () => {
     const builtins = await builtinContent();
-    expect(builtins.pins).toEqual([]);
+    expect(
+      builtins.pins.every((pin) => pin.name.startsWith("builtin:app.")),
+    ).toBe(true);
+    expect(
+      builtins.pins.some(
+        (pin) =>
+          pin.name.startsWith("builtin:template.") ||
+          pin.name.startsWith("builtin:skill."),
+      ),
+    ).toBe(false);
     const offline = ["--store-gateway", "http://127.0.0.1:1", "--json"];
     const listed = await cli(work.stateDir, [...offline, "pin", "list"]);
     expect(listed.code, listed.err).toBe(0);

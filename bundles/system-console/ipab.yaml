@@ -1,0 +1,16 @@
+entry: app.cjs
+resources:
+  - web
+  - mcp
+  - console-config.json
+build:
+  includeSource: true
+  strategy: ipab-prebuild
+  typecheck:
+    - config: tsconfig.server.json
+      entry: src/server/main.ts
+    - config: tsconfig.web.json
+      entry: src/web/main.ts
+    - config: tsconfig.web.json
+      entry: src/web/mcp-view.tsx
+app: {}

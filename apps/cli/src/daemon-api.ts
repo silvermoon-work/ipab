@@ -20,8 +20,16 @@ import {
   resolveLocalBundleInput,
   snapshotLocalBundle,
 } from "./authoring.js";
-import { builtinContent } from "./builtins.js";
+import { builtinContent, resolveReservedBuiltinApp } from "./builtins.js";
 import { ExplorerHost } from "./explorer-host.js";
+import { HubClient } from "./hub-client.js";
+import { accountIdentity } from "./identity.js";
+import {
+  createConsoleGrant,
+  SystemConsoleHost,
+  type ActiveRunSnapshot,
+} from "./system-console.js";
+import type { OpenSessionMetadataReportInput } from "./daemon-session-registry.js";
 type BuiltinContent = Awaited<ReturnType<typeof builtinContent>>;
 import {
   configKey,
@@ -183,6 +191,10 @@ interface ActiveRunSession {
   retain: boolean;
   log: boolean;
   finished: boolean;
+  phase: "prepared" | "running" | "finalizing";
+  inputCid: string | null;
+  pid: number | null;
+  historyWriteError: string | null;
 }
 
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
@@ -418,12 +430,14 @@ function errorToPayload(cause: unknown): {
 export class DaemonService {
   readonly stateDir: string;
   readonly startedAt: string;
+  readonly generation: string;
   readonly env: NodeJS.ProcessEnv;
   readonly state: State;
   readonly telemetry: DaemonTelemetry;
   readonly mutex: InProcessKeyedMutex;
   readonly builtins: BuiltinContent;
   readonly sessionRegistry: SessionRegistry;
+  readonly systemConsole: SystemConsoleHost;
 
   private sharedStore: IpfsStore | undefined;
   private storeInit: Promise<IpfsStore> | undefined;
@@ -454,6 +468,7 @@ export class DaemonService {
   ) {
     this.stateDir = stateDir;
     this.startedAt = new Date().toISOString();
+    this.generation = randomUUID();
     this.env = env;
     this.state = state;
     this.ownsState = ownsState;
@@ -472,6 +487,83 @@ export class DaemonService {
       runHost: this.createSessionRunHost(),
       onDiagnostic: (text) => {
         this.diagnostic?.(text);
+      },
+    });
+    this.systemConsole = new SystemConsoleHost({
+      stateDir,
+      generation: this.generation,
+      isRunActive: (runId) => {
+        const active = this.activeRuns.get(runId);
+        return Boolean(active && !active.finished);
+      },
+      currentBuiltinConsoleCid: () =>
+        this.builtins.appCids.get("system-console") ?? null,
+      listActiveRuns: (): readonly ActiveRunSnapshot[] =>
+        [...this.activeRuns.values()].map((item) => ({
+          id: item.id,
+          origin: item.record.origin,
+          appCid: item.record.appCid,
+          inputCid: item.inputCid,
+          startedAt: item.record.startedAt,
+          phase: item.phase,
+          pid: item.pid,
+          historyEnabled: item.history,
+          retainEnabled: item.retain,
+          logEnabled: item.log,
+          historyWriteError: item.historyWriteError,
+        })),
+      listHistoryRuns: (limit, beforeId) => {
+        const page = listHistory(this.state, {}, limit, beforeId);
+        return {
+          items: page.items.map((item) => this.state.run(item.id)),
+          nextBefore: page.nextBefore,
+        };
+      },
+      getHistoryRun: (runId) => {
+        try {
+          return this.state.run(runId);
+        } catch {
+          return null;
+        }
+      },
+      listSessions: () =>
+        this.sessionRegistry.snapshotSessions({ includeFinished: true }),
+      getSession: (sessionId) =>
+        this.sessionRegistry.snapshotSession(sessionId),
+      closeSessionVerified: (params) =>
+        this.sessionRegistry.closeSessionVerified(params),
+      listSwarms: () => this.state.allSwarms(),
+      probeHub: async (entry, signal) => {
+        const client = new HubClient({
+          url: entry.url,
+          owner: entry.owner,
+          identity: await accountIdentity(this.env),
+          cacheDir: join(this.state.directory, "hub-cache"),
+          ...(entry.swarmId ? { swarmId: entry.swarmId } : {}),
+          knownAuthorityEpoch: entry.knownAuthorityEpoch,
+          ...(this.customFetch ? { fetchImpl: this.customFetch } : {}),
+        });
+        const verified = await client.fetchVerifiedInfo({ signal });
+        return {
+          swarmId: verified.info.swarmId,
+          seq: verified.snapshot.seq,
+          headCid: verified.info.headCid,
+          authorityEpoch: verified.authority.authorityEpoch,
+        };
+      },
+      observeStorage: async (signal) => {
+        const s = await this.getStore();
+        return s.observeRetention({ signal });
+      },
+      builtinSummary: () => {
+        let totalBlockBytes = 0;
+        for (const bytes of this.builtins.blocks.values()) {
+          totalBlockBytes += bytes.byteLength;
+        }
+        return {
+          names: [...this.builtins.appCids.keys()].sort(),
+          totalBlockBytes,
+        };
       },
     });
   }
@@ -2999,28 +3091,34 @@ export class DaemonService {
         );
       }
 
-      // Support local directory, CAR, Swarm URI, builtin alias, or exact CID for exec or explicit open app overrides
+      // Support reserved built-in names first (never shadowed by local dir or remote Registry),
+      // then local directory, CAR, Swarm URI, builtin alias, or exact CID.
       if (origin === "exec" || explicitAppOverride) {
-        const localApp = await resolveLocalBundleInput(appCid);
-        if (localApp) {
-          localInputUsed = true;
-          appCid = await snapshotLocalBundle(localApp, owner, session, {
-            signal,
-            diagnostic: (text) => {
-              diagnostic(text);
-            },
-          });
+        const reservedCid = resolveReservedBuiltinApp(appCid, this.builtins);
+        if (reservedCid) {
+          appCid = reservedCid;
         } else {
-          appCid = (
-            await resolveReference(
-              swarmCtx,
-              appCid,
-              swarm ? this.state.resolveSwarm(swarm) : undefined,
-              (localRef) => this.state.resolve(localRef),
-              raw,
-              "local-first",
-            )
-          ).cid;
+          const localApp = await resolveLocalBundleInput(appCid);
+          if (localApp) {
+            localInputUsed = true;
+            appCid = await snapshotLocalBundle(localApp, owner, session, {
+              signal,
+              diagnostic: (text) => {
+                diagnostic(text);
+              },
+            });
+          } else {
+            appCid = (
+              await resolveReference(
+                swarmCtx,
+                appCid,
+                swarm ? this.state.resolveSwarm(swarm) : undefined,
+                (localRef) => this.state.resolve(localRef),
+                raw,
+                "local-first",
+              )
+            ).cid;
+          }
         }
       } else {
         appCid = exactCid(appCid);
@@ -3105,6 +3203,39 @@ export class DaemonService {
         }
       };
 
+      const consoleGrant = createConsoleGrant({
+        runId: id,
+        appCid,
+        currentBuiltinConsoleCid:
+          this.builtins.appCids.get("system-console") ?? null,
+        generation: this.generation,
+      });
+      const consoleHandlers = consoleGrant
+        ? {
+            query: (request: unknown, reqSignal: AbortSignal) =>
+              this.systemConsole.query(consoleGrant, request, reqSignal),
+            refresh: (request: unknown, reqSignal: AbortSignal) =>
+              this.systemConsole.refresh(consoleGrant, request, reqSignal),
+            closePreview: (request: unknown, reqSignal: AbortSignal) =>
+              this.systemConsole.closePreview(consoleGrant, request, reqSignal),
+            closeCommit: (request: unknown, reqSignal: AbortSignal) =>
+              this.systemConsole.closeCommit(consoleGrant, request, reqSignal),
+          }
+        : undefined;
+      const reportOpenSession = (
+        report: unknown,
+        reqSignal: AbortSignal,
+      ): Promise<void> => {
+        reqSignal.throwIfAborted();
+        if (report && typeof report === "object" && !Array.isArray(report)) {
+          this.sessionRegistry.reportOpenSessionMetadata(
+            id,
+            report as OpenSessionMetadataReportInput,
+          );
+        }
+        return Promise.resolve();
+      };
+
       const handler = new ContextHandler(
         store,
         owner,
@@ -3113,6 +3244,8 @@ export class DaemonService {
         resolveBundleRef,
         app.supportedSchemas,
         (request, reqSignal) => explorer.handle(request, reqSignal),
+        consoleHandlers,
+        reportOpenSession,
       );
 
       const record: RunRecord = {
@@ -3145,6 +3278,10 @@ export class DaemonService {
         retain,
         log,
         finished: false,
+        phase: "prepared",
+        inputCid: resolvedTargetCid ?? null,
+        pid: null,
+        historyWriteError: null,
       });
 
       return {
@@ -3182,6 +3319,9 @@ export class DaemonService {
         "NOT_FOUND",
         "execution",
       );
+    }
+    if (session.phase === "prepared") {
+      session.phase = "running";
     }
     const operation = requireString(body, "operation");
     const args = decodeIpcValue(body.args);
@@ -3348,46 +3488,55 @@ export class DaemonService {
     diagnostic?: (text: string, progress?: boolean) => void,
   ): Promise<void> {
     const { record, owner, handler } = session;
-    this.activeRuns.delete(session.id);
+    session.phase = "finalizing";
     try {
-      await handler.close();
-    } catch {
-      // Best-effort close.
-    }
-    try {
-      if (session.entryCreated) await unlink(session.entryPath);
-      if (session.directoryCreated) await rmdir(session.directory);
-    } catch (cause) {
-      diagnostic?.(`Error: cleanup failed: ${message(cause)}`);
-    }
-    record.endedAt = new Date().toISOString();
-    if (session.history) {
-      const store = await this.getStore();
-      await saveHistory(this.state, store, record, session.retain);
-    } else if (record.outputCid && session.retain) {
-      diagnostic?.(
-        "History is disabled: output has no history-owned retention and may be reclaimed by its backend.",
-      );
-    }
-    await owner.release();
-    if (session.history) {
-      this.state.transaction(() => {
-        if (
-          this.state.db
-            .prepare("SELECT id FROM runs WHERE id=?")
-            .get(session.id)
-        ) {
-          const current = this.state.run(session.id);
-          if (current.retention.state === "releasing") {
-            record.retention = current.retention;
-          }
-          this.state.saveRun(record);
+      try {
+        await handler.close();
+      } catch {
+        // Best-effort close.
+      }
+      try {
+        if (session.entryCreated) await unlink(session.entryPath);
+        if (session.directoryCreated) await rmdir(session.directory);
+      } catch (cause) {
+        diagnostic?.(`Error: cleanup failed: ${message(cause)}`);
+      }
+      record.endedAt = new Date().toISOString();
+      if (session.history) {
+        try {
+          const store = await this.getStore();
+          await saveHistory(this.state, store, record, session.retain);
+        } catch (cause) {
+          session.historyWriteError = message(cause);
+          throw cause;
         }
-      });
-      diagnostic?.(`Execution: ${session.id}`);
-    }
-    if (record.outputCid) {
-      diagnostic?.(`Output: ${record.outputCid}`);
+      } else if (record.outputCid && session.retain) {
+        diagnostic?.(
+          "History is disabled: output has no history-owned retention and may be reclaimed by its backend.",
+        );
+      }
+      await owner.release();
+      if (session.history) {
+        this.state.transaction(() => {
+          if (
+            this.state.db
+              .prepare("SELECT id FROM runs WHERE id=?")
+              .get(session.id)
+          ) {
+            const current = this.state.run(session.id);
+            if (current.retention.state === "releasing") {
+              record.retention = current.retention;
+            }
+            this.state.saveRun(record);
+          }
+        });
+        diagnostic?.(`Execution: ${session.id}`);
+      }
+      if (record.outputCid) {
+        diagnostic?.(`Output: ${record.outputCid}`);
+      }
+    } finally {
+      this.activeRuns.delete(session.id);
     }
   }
 

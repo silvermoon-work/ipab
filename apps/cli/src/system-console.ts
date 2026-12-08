@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import type * as sqlite from "node:sqlite";
@@ -304,12 +304,21 @@ const require = createRequire(import.meta.url);
 class CloseOperationStore {
   private readonly memory = new Map<string, CloseOperationRecord>();
   private readonly dbPath: string | null;
+  private loaded = false;
 
-  constructor(stateDir: string, persist: boolean, currentGeneration: string) {
+  constructor(
+    stateDir: string,
+    persist: boolean,
+    private readonly currentGeneration: string,
+  ) {
     this.dbPath = persist ? join(stateDir, "console-operations.sqlite") : null;
-    if (this.dbPath) {
-      this.initDb(currentGeneration);
-    }
+  }
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.dbPath || !existsSync(this.dbPath)) return;
+    this.initDb(this.currentGeneration);
   }
 
   private openDb(): DatabaseSync {
@@ -368,6 +377,7 @@ class CloseOperationStore {
   }
 
   save(record: CloseOperationRecord): void {
+    this.ensureLoaded();
     this.memory.set(record.operationId, record);
     if (this.memory.size > CONSOLE_MAX_OPERATIONS) {
       const sorted = [...this.memory.values()].sort((a, b) =>
@@ -400,10 +410,12 @@ class CloseOperationStore {
   }
 
   get(operationId: string): CloseOperationRecord | null {
+    this.ensureLoaded();
     return this.memory.get(operationId) ?? null;
   }
 
   list(): readonly CloseOperationRecord[] {
+    this.ensureLoaded();
     return [...this.memory.values()].sort((a, b) =>
       a.requestedAt > b.requestedAt ? -1 : 1,
     );

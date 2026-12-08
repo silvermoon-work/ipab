@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import type * as sqlite from "node:sqlite";
@@ -222,6 +222,14 @@ export function queryDiagnosticEvents(
   readonly totalRetained: number;
 } {
   const limit = Math.max(1, Math.min(100, options.limit ?? 25));
+  if (!existsSync(diagnosticsJournalPath(stateDir))) {
+    return {
+      items: [],
+      nextCursor: null,
+      coverageStart: null,
+      totalRetained: 0,
+    };
+  }
   let db: DatabaseSync | undefined;
   try {
     db = openJournalDb(stateDir);
@@ -301,6 +309,9 @@ export function listHubHealthObservations(
   stateDir: string,
 ): ReadonlyMap<string, HubHealthObservation> {
   const result = new Map<string, HubHealthObservation>();
+  if (!existsSync(diagnosticsJournalPath(stateDir))) {
+    return result;
+  }
   let db: DatabaseSync | undefined;
   try {
     db = openJournalDb(stateDir);

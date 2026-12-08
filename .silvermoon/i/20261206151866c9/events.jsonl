@@ -5,3 +5,4 @@
 {"at":"2026-12-08T01:53:44.142Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
 {"at":"2026-12-08T01:53:44.143Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
 {"at":"2026-12-08T01:53:44.144Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-08T02:06:01.248Z","object":"requirements","revision":"970d29c80dfc2c3776e4efc276c265ca3563c145","type":"submit","upstream":null}

@@ -1668,6 +1668,62 @@ describe(
       const rCliUnsaved = await closeUnsavedP;
       expect(rCliUnsaved.status).toBe("failed");
       expect(rCliUnsaved.savedConfirmed).toBe(false);
+
+      // 9. closeSessionVerified error & throwing cancel paths + reportOpenSessionMetadata edge cases
+      await expect(
+        regCliOk.closeSessionVerified({
+          sessionId: "does-not-exist",
+          action: "close",
+        }),
+      ).rejects.toMatchObject({ code: "SESSION_NOT_FOUND" });
+
+      const appThrowCancel = new FakeDownstreamApp().addTool({
+        name: "cancel",
+        inputSchema: { type: "object", properties: {} },
+        handler: () => Promise.reject(new Error("cancel boom")),
+      });
+      const regCancelThrow = new SessionRegistry({
+        stateDir,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => fakeManagedApp({ outputCid: null }),
+        createDownstreamClient: () =>
+          Promise.resolve(appThrowCancel.asClient()),
+      });
+      const sCancelDaemon = (
+        await regCancelThrow.openSession({ target: FAKE_BUNDLE_CID })
+      ).session.sessionId;
+      const rCancelDaemon = await regCancelThrow.closeSessionVerified({
+        sessionId: sCancelDaemon,
+        action: "discard",
+        waitTimeoutMs: 100,
+      });
+      expect(rCancelDaemon.status).toBe("completed");
+
+      const sCancelCli = await regCancelThrow.registerCliSession({
+        mode: "open",
+        readOnly: false,
+        mcpUrl: "http://127.0.0.1:305/mcp",
+      });
+      const rCancelCli = await regCancelThrow.closeSessionVerified({
+        sessionId: sCancelCli.sessionId,
+        action: "discard",
+        waitTimeoutMs: 40,
+      });
+      expect(rCancelCli.status).toBe("uncertain");
+
+      // reportOpenSessionMetadata unknown runId & stale sequence rejected
+      expect(
+        regCancelThrow.reportOpenSessionMetadata("unknown-run", {
+          sequence: 1,
+          revision: 1,
+          status: "open",
+          inputCid: FAKE_BUNDLE_CID,
+          lastSavedRevision: null,
+          dirty: false,
+          changedFromInput: false,
+        }),
+      ).toBe(false);
     });
   },
 );

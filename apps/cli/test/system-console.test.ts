@@ -1774,6 +1774,108 @@ describe(
         );
         expect(failedRec).toBeNull();
         expect(diagErrors).toHaveLength(1);
+
+        // closePreview / closeCommit / query argument validation & classifyOwner branches
+        const { host: valHost } = makeMockHost(
+          {},
+          {
+            sessions: [
+              sampleSession({
+                sessionId: "sess-no-rev",
+                revision: null,
+                sdkMetadata: null,
+                readOnly: true,
+              }),
+            ],
+          },
+        );
+        await expect(
+          valHost.query(grant, "not-an-object", signal),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          valHost.query(grant, { kind: "unknown-kind" }, signal),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          valHost.closePreview(grant, "not-an-object", signal),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          valHost.closePreview(
+            grant,
+            { sessionId: "sess-no-rev", action: "close", extra: 1 },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          valHost.closePreview(
+            grant,
+            { sessionId: " ", action: "close" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          valHost.closePreview(
+            grant,
+            { sessionId: "sess-no-rev", action: "bogus" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          valHost.closePreview(
+            grant,
+            { sessionId: "missing-sess", action: "close" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+
+        const noRevPreview = await valHost.closePreview(
+          grant,
+          { sessionId: "sess-no-rev", action: "close" },
+          signal,
+        );
+        expect(
+          noRevPreview.warnings.some((w) => w.includes("revision is unknown")),
+        ).toBe(true);
+        await expect(
+          valHost.closeCommit(
+            grant,
+            {
+              ticket: noRevPreview.ticket,
+              expectedControlVersion: noRevPreview.controlVersion,
+              confirmed: false,
+            },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          valHost.closeCommit(
+            grant,
+            {
+              ticket: "missing-ticket",
+              expectedControlVersion: noRevPreview.controlVersion,
+              confirmed: true,
+            },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_CONFIRMATION_EXPIRED" });
+        await expect(
+          valHost.closeCommit(
+            grant,
+            {
+              ticket: noRevPreview.ticket,
+              expectedControlVersion: "wrong-cv",
+              confirmed: true,
+            },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+
+        // classifyOwner categories
+        expect(classifyOwner("pin:demo").category).toBeTruthy();
+        expect(classifyOwner("hold:run-1").category).toBeTruthy();
+        expect(classifyOwner("swarm:s1").category).toBeTruthy();
+        expect(classifyOwner("builtin:app.x").category).toBeTruthy();
+        expect(classifyOwner("custom-owner").category).toBeTruthy();
+        expect(classifyOwner("").category).toBeTruthy();
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

@@ -1,12 +1,55 @@
 import { spawn, execFile } from "node:child_process";
-import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { swarmRootType } from "@ipab/bundle/swarm-state";
-import { DaemonClient } from "../../../apps/cli/dist/daemon-client.js";
-import { daemonClientEndpoint } from "../../../apps/cli/dist/daemon.js";
+
+interface FixtureDaemonEndpoint {
+  port: number;
+  token: string;
+}
+
+async function readDaemonEndpoint(
+  stateDir: string,
+): Promise<FixtureDaemonEndpoint | null> {
+  let raw: string;
+  try {
+    raw = await readFile(
+      join(stateDir, "swarm-daemon", "endpoint.json"),
+      "utf8",
+    );
+  } catch (cause) {
+    if (
+      cause &&
+      typeof cause === "object" &&
+      "code" in cause &&
+      cause.code === "ENOENT"
+    )
+      return null;
+    throw cause;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    !("port" in parsed) ||
+    !("token" in parsed) ||
+    typeof parsed.port !== "number" ||
+    typeof parsed.token !== "string"
+  )
+    return null;
+  return { port: parsed.port, token: parsed.token };
+}
 
 export async function explorerFixture() {
   const root = resolve(import.meta.dirname, "..");
@@ -31,16 +74,21 @@ export async function explorerFixture() {
   const args = ["--state-dir", join(work, "state"), "--json"];
   async function cleanup() {
     const stateDir = join(work, "state");
-    const endpoint = await daemonClientEndpoint(stateDir);
+    const endpoint = await readDaemonEndpoint(stateDir);
     if (endpoint) {
-      await new DaemonClient({
-        stateDir,
-        env,
-        endpoint,
-        autoStart: false,
-      }).daemon.shutdown();
+      await fetch(
+        `http://127.0.0.1:${String(endpoint.port)}/v1/daemon/shutdown`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        },
+      ).catch(() => undefined);
       const deadline = Date.now() + 10_000;
-      while (await daemonClientEndpoint(stateDir)) {
+      while (await readDaemonEndpoint(stateDir)) {
         if (Date.now() >= deadline)
           throw new Error("Fixture daemon did not shut down");
         await delay(50);

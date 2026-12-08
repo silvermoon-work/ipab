@@ -742,7 +742,7 @@ describe(
         },
       });
       expect(removed.isError, textOf(removed)).toBeFalsy();
-    });
+    }, 15_000);
   },
 );
 

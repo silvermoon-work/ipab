@@ -1348,6 +1348,402 @@ describe(
         await rm(dir, { recursive: true, force: true });
       }
     });
+
+    it("covers runs scopes (active/history/all), finalizing precedence, session-only entries, and hub connection freshness", async () => {
+      const cCid = await fakeCid("console-runs-conn");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+      const nowMs = Date.parse("2026-12-08T01:00:00.000Z");
+
+      const histSucceeded: RunRecord = {
+        id: "run-fin-1",
+        origin: "open",
+        appCid: "cid-app-1",
+        argv: [],
+        startedAt: "2026-12-08T00:10:00.000Z",
+        endedAt: "2026-12-08T00:12:00.000Z",
+        status: "succeeded",
+        appExitCode: 0,
+        outputCid: "cid-out-1",
+        log: "complete",
+        retention: { owned: true, state: "retained" },
+        error: null,
+      };
+      const histFailed: RunRecord = {
+        id: "run-fail-1",
+        origin: "exec",
+        appCid: "cid-app-2",
+        argv: [],
+        startedAt: "2026-12-08T00:20:00.000Z",
+        endedAt: "2026-12-08T00:21:00.000Z",
+        status: "failed",
+        appExitCode: 1,
+        outputCid: null,
+        log: "incomplete",
+        retention: { owned: false, state: "none" },
+        error: { phase: "runtime", code: "APP_FAILED", message: "boom" },
+      };
+
+      const { host } = makeMockHost(
+        {
+          now: () => nowMs,
+          listActiveRuns: (): ActiveRunSnapshot[] => [
+            {
+              id: "run-fin-1",
+              origin: "open",
+              appCid: "cid-app-1",
+              inputCid: "cid-in-1",
+              phase: "finalizing",
+              startedAt: "2026-12-08T00:10:00.000Z",
+              pid: 1001,
+              historyEnabled: true,
+              logEnabled: true,
+              retainEnabled: true,
+              historyWriteError: null,
+            },
+            {
+              id: "run-exec-2",
+              origin: "exec",
+              appCid: "cid-app-3",
+              inputCid: null,
+              phase: "running",
+              startedAt: "2026-12-08T00:50:00.000Z",
+              pid: 1002,
+              historyEnabled: false,
+              logEnabled: false,
+              retainEnabled: false,
+              historyWriteError: null,
+            },
+          ],
+          listHistoryRuns: () => ({
+            items: [histSucceeded, histFailed],
+            nextBefore: null,
+          }),
+          getHistoryRun: (id) =>
+            id === "run-fin-1"
+              ? histSucceeded
+              : id === "run-fail-1"
+                ? histFailed
+                : null,
+          listSwarms: () => [
+            { cid: "local", alias: "local", local: true },
+            { cid: "https://legacy.example.invalid/s", alias: "legacy-1" },
+          ],
+          listHubSwarms: () =>
+            Promise.resolve([
+              {
+                alias: "fresh-hub",
+                url: "https://hub-fresh.example.invalid",
+                owner: "ed25519:owner1",
+                swarmId: "0123456789abcdef",
+                knownAuthorityEpoch: 1,
+              },
+              {
+                alias: "stale-hub",
+                url: "https://hub-stale.example.invalid",
+                owner: "ed25519:owner2",
+                knownAuthorityEpoch: 1,
+              },
+            ]),
+          listHubHealth: () =>
+            new Map([
+              [
+                "https://hub-fresh.example.invalid\ned25519:owner1",
+                {
+                  key: "https://hub-fresh.example.invalid\ned25519:owner1",
+                  url: "https://hub-fresh.example.invalid",
+                  owner: "ed25519:owner1",
+                  swarmId: "0123456789abcdef",
+                  reachability: "ok" as const,
+                  trust: "ok" as const,
+                  read: "ok" as const,
+                  write: "ok" as const,
+                  lastSeq: 5,
+                  lastHeadCid: "cid-head-5",
+                  observedAt: "2026-12-08T00:59:50.000Z",
+                  lastSuccessAt: "2026-12-08T00:59:50.000Z",
+                  lastFailureAt: null,
+                  errorCode: null,
+                  errorMessage: null,
+                },
+              ],
+              [
+                "https://hub-stale.example.invalid\ned25519:owner2",
+                {
+                  key: "https://hub-stale.example.invalid\ned25519:owner2",
+                  url: "https://hub-stale.example.invalid",
+                  owner: "ed25519:owner2",
+                  swarmId: null,
+                  reachability: "error" as const,
+                  trust: "unknown" as const,
+                  read: "error" as const,
+                  write: "unknown" as const,
+                  lastSeq: null,
+                  lastHeadCid: null,
+                  observedAt: "2026-12-08T00:00:00.000Z",
+                  lastSuccessAt: null,
+                  lastFailureAt: "2026-12-08T00:00:00.000Z",
+                  errorCode: "HUB_UNREACHABLE",
+                  errorMessage: "timeout",
+                },
+              ],
+            ]),
+        },
+        {
+          sessions: [
+            sampleSession({
+              sessionId: "sess-fin-linked",
+              runId: "run-fin-1",
+              status: "active",
+            }),
+            sampleSession({
+              sessionId: "sess-unlinked",
+              runId: null,
+              status: "active",
+              sdkMetadata: null,
+            }),
+            sampleSession({
+              sessionId: "sess-finished-skip",
+              runId: "run-fin-1",
+              status: "finished",
+            }),
+            sampleSession({
+              sessionId: "sess-history-only",
+              runId: "run-orphan-hist",
+              status: "active",
+              sdkMetadata: {
+                sequence: 1,
+                revision: 1,
+                status: "finished",
+                inputCid: "cid-in-h",
+                lastSavedRevision: 1,
+                dirty: false,
+                changedFromInput: true,
+                outcomeStatus: "finished",
+                receivedAt: "2026-12-08T00:40:00.000Z",
+              },
+            }),
+          ],
+        },
+      );
+
+      const activeOnly = (await host.query(
+        grant,
+        { kind: "runs", scope: "active" },
+        signal,
+      )) as { items: { key: string }[] };
+      expect(
+        activeOnly.items.some((r) => r.key === "session:sess-unlinked"),
+      ).toBe(true);
+
+      const historyOnly = (await host.query(
+        grant,
+        { kind: "runs", scope: "history" },
+        signal,
+      )) as { items: { runId: string }[] };
+      expect(historyOnly.items.map((r) => r.runId)).toEqual([
+        "run-fin-1",
+        "run-fail-1",
+      ]);
+
+      const overview = (await host.query(
+        grant,
+        { kind: "overview" },
+        signal,
+      )) as {
+        runs: { value: { activeCount: number; historySampleCount: number } };
+      };
+      // Finalizing run-fin-1 is superseded by confirmed history record
+      expect(overview.runs.value.historySampleCount).toBe(2);
+      expect(overview.runs.value.activeCount).toBeGreaterThanOrEqual(2);
+
+      const conns = (await host.query(
+        grant,
+        { kind: "connections" },
+        signal,
+      )) as {
+        items: { alias: string; stale: boolean; transport: string }[];
+      };
+      const fresh = conns.items.find((c) => c.alias === "fresh-hub");
+      const stale = conns.items.find((c) => c.alias === "stale-hub");
+      expect(fresh?.stale).toBe(false);
+      expect(stale?.stale).toBe(true);
+      expect(conns.items.some((c) => c.transport === "legacy")).toBe(true);
+
+      // Invalid runs scope and malformed cursors
+      await expect(
+        host.query(grant, { kind: "runs", scope: "bogus" }, signal),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      await expect(
+        host.query(grant, { kind: "storage", cursor: "!!!not-json" }, signal),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      await expect(
+        host.query(
+          grant,
+          { kind: "diagnostics", cursor: "!!!not-json" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+    });
+
+    it("classifies Hub refresh probe errors (unavailable, trust, forbidden, unauthorized, generic) and handles log page edge cases", async () => {
+      const cCid = await fakeCid("console-refresh-logs");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+      const recorded = new Map<string, Record<string, unknown>>();
+      const hubs = [
+        {
+          alias: "h-unavail",
+          url: "https://h1.example.invalid",
+          owner: "ed25519:o1",
+          knownAuthorityEpoch: 1,
+        },
+        {
+          alias: "h-trust",
+          url: "https://h2.example.invalid",
+          owner: "ed25519:o2",
+          knownAuthorityEpoch: 1,
+        },
+        {
+          alias: "h-forbid",
+          url: "https://h3.example.invalid",
+          owner: "ed25519:o3",
+          knownAuthorityEpoch: 1,
+        },
+        {
+          alias: "h-unauth",
+          url: "https://h4.example.invalid",
+          owner: "ed25519:o4",
+          knownAuthorityEpoch: 1,
+        },
+        {
+          alias: "h-other",
+          url: "https://h5.example.invalid",
+          owner: "ed25519:o5",
+          knownAuthorityEpoch: 1,
+        },
+      ];
+      const { host } = makeMockHost({
+        listHubSwarms: () => Promise.resolve(hubs),
+        recordHubHealth: (_dir, obs) => {
+          recorded.set(obs.url, obs as unknown as Record<string, unknown>);
+        },
+        probeHub: (entry) => {
+          if (entry.alias === "h-unavail")
+            return Promise.reject(
+              Object.assign(new Error("down"), { code: "HUB_UNAVAILABLE" }),
+            );
+          if (entry.alias === "h-trust")
+            return Promise.reject(
+              Object.assign(new Error("epoch"), {
+                code: "INVALID_AUTHORITY_EPOCH",
+              }),
+            );
+          if (entry.alias === "h-forbid")
+            return Promise.reject(
+              Object.assign(new Error("no"), { code: "FORBIDDEN" }),
+            );
+          if (entry.alias === "h-unauth")
+            return Promise.reject(
+              Object.assign(new Error("auth"), { code: "UNAUTHORIZED" }),
+            );
+          return Promise.reject(new Error("raw-failure"));
+        },
+      });
+      const res = await host.refresh(
+        grant,
+        { targets: hubs.map((h) => h.alias) },
+        signal,
+      );
+      expect(res.refreshed).toBe(0);
+      expect(res.failed).toBe(5);
+      expect(recorded.get("https://h1.example.invalid")).toMatchObject({
+        reachability: "error",
+        trust: "unknown",
+        read: "unknown",
+      });
+      expect(recorded.get("https://h2.example.invalid")).toMatchObject({
+        reachability: "ok",
+        trust: "error",
+        read: "error",
+      });
+      expect(recorded.get("https://h3.example.invalid")).toMatchObject({
+        reachability: "ok",
+        trust: "ok",
+        read: "denied",
+      });
+      expect(recorded.get("https://h4.example.invalid")).toMatchObject({
+        reachability: "ok",
+        trust: "error",
+        read: "denied",
+      });
+      expect(recorded.get("https://h5.example.invalid")).toMatchObject({
+        reachability: "ok",
+        trust: "unknown",
+        read: "error",
+        errorCode: "PROBE_FAILED",
+      });
+
+      const { host: noProbeHost } = makeMockHost({
+        listHubSwarms: () => Promise.resolve([hubs[0]!]),
+      });
+      const noProbeRes = await noProbeHost.refresh(grant, null, signal);
+      expect(noProbeRes.failed).toBe(1);
+
+      const dir = await mkdtemp(join(tmpdir(), "ipab-log-edge-"));
+      try {
+        expect(
+          (
+            await readRedactedLogPage(dir, "r1", "stdout", {
+              logEnabled: false,
+            })
+          ).state,
+        ).toBe("disabled");
+        expect(
+          (
+            await readRedactedLogPage(dir, "r1", "stdout", {
+              logEnabled: true,
+            })
+          ).state,
+        ).toBe("missing");
+        await mkdir(join(dir, "logs"), { recursive: true });
+        expect(
+          (
+            await readRedactedLogPage(dir, "r1", "stdout", {
+              logEnabled: true,
+            })
+          ).state,
+        ).toBe("missing");
+        const runDir = join(dir, "logs", "r1");
+        await mkdir(runDir, { recursive: true });
+        await writeFile(join(runDir, "stdout.log"), "aé中🚀z", "utf8");
+        const eof = await readRedactedLogPage(dir, "r1", "stdout", {
+          logEnabled: true,
+          offsetBytes: 999,
+        });
+        expect(eof.state).toBe("ok");
+        expect(eof.text).toBe("");
+        const mid = await readRedactedLogPage(dir, "r1", "stdout", {
+          logEnabled: true,
+          offsetBytes: 2,
+          limitBytes: 5,
+        });
+        expect(mid.state).toBe("ok");
+        expect(mid.text.length).toBeGreaterThan(0);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
   },
 );
 

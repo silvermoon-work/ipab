@@ -1,6 +1,6 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { canonicalJson } from "@ipab/bundle";
 import { skillType } from "../src/skill-definition.js";
@@ -530,7 +530,7 @@ describe("TC-08: fs_search, fs_pin and fs_history", { tags: ["unit"] }, () => {
 
 describe("TC-09: profile_get and profile_update", { tags: ["unit"] }, () => {
   it("reads identity and persists display name and bio updates", async () => {
-    home = await mkdtemp(join(resolve(tmpdir()), "ipab-profile-home-"));
+    home = await mkdtemp(join(await realpath(tmpdir()), "ipab-profile-home-"));
     const env = { HOME: home, USERPROFILE: home };
     await accountIdentity(env, true);
     harness = await startHarness({ env });
@@ -751,7 +751,7 @@ describe(
   { tags: ["unit"] },
   () => {
     it("filters skills by type, reads bodies and maintains bindings", async () => {
-      home = await mkdtemp(join(resolve(tmpdir()), "ipab-skill-home-"));
+      home = await mkdtemp(join(await realpath(tmpdir()), "ipab-skill-home-"));
       harness = await startHarness({
         env: { HOME: home, USERPROFILE: home },
       });
@@ -808,7 +808,7 @@ describe(
     });
 
     it("syncs skills to the isolated agent home or reports failure explicitly", async () => {
-      home = await mkdtemp(join(resolve(tmpdir()), "ipab-skill-home-"));
+      home = await mkdtemp(join(await realpath(tmpdir()), "ipab-skill-home-"));
       harness = await startHarness({
         env: { HOME: home, USERPROFILE: home },
       });

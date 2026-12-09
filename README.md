@@ -38,6 +38,32 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
+### rc.19 与 GA 准备现状（2026-12-09）
+
+当前发布基线为 `bba7bd962244e786a5fec7dd29ad44d815592882`，按依赖顺序完成：
+[Store `0.1.0-rc.9`](https://github.com/silvermoon-work/ipab/actions/runs/48155493952)
+→
+[Bundle `0.1.0-rc.13`](https://github.com/silvermoon-work/ipab/actions/runs/48155796155)
+→
+[Builder `0.1.0-rc.13`](https://github.com/silvermoon-work/ipab/actions/runs/48157265850)
+→
+[Open SDK `0.1.0-rc.2`](https://github.com/silvermoon-work/ipab/actions/runs/48157952400)
+→
+[CLI `0.1.0-rc.19`](https://github.com/silvermoon-work/ipab/actions/runs/48158520806)。
+Web App SDK 与 Bundle Viewer SDK 继续复用 `0.1.0-rc.0`；仅更新 `rc`，未修改
+`latest`，消费者最低 Node 仍为 22.20.0。
+
+该准确 SHA 的
+[main-push CI](https://github.com/silvermoon-work/ipab/actions/runs/48152852612)
+与
+[完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/48152853935)
+均通过默认 Node 26.14.0、22.20.0、24.11.1 三环境及聚合检查；完整验证包含四项
+90% 覆盖率门槛、E2E 与七包安装 smoke。
+M2、常驻 Daemon MCP、统一 System Console、Swarm Explorer
+Hub 适配及焦点上下文均已有各自的用户部署接受记录。
+这些证据不等于最新 RC 的完整跨设备闭环已验收；M4 与三外仓新组合验证仍待完成，详见
+[正式版路线图的 M4](docs/release-roadmap.md)。
+
 ### rc.16 与 `-sdk` 系列已发布
 
 CLI `0.1.0-rc.16` 及三个统一命名的 App SDK 包已发布至

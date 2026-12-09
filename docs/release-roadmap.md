@@ -12,12 +12,12 @@
 正式版前已完成代码库减法拆分，外围仓库全部通过已发布的 `@ipab/*`
 npm 包独立构建与验证，不再引用核心仓源码路径。
 
-| 仓库                                                                                  | 定位                                                                                    | 主要成员                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`silvermoon-work/ipab`](https://github.com/silvermoon-work/ipab)（核心仓）           | 内核协议、存储、CLI/Daemon、App 标准 SDK、系统控制面工具 App 与核心自测闭环（Test Lab） | **核心与 CLI**：`packages/ipfs-store`、`packages/bundle`、`packages/bundle-builder`、`apps/cli`（含后续自托管 Hub）<br>**App SDK**：`packages/web-app-sdk`、`packages/bundle-viewer-sdk`、`packages/open-sdk`<br>**引导与脚手架**：`skills/ipab`、`templates/{node,web-app,bundle-viewer}`、`examples/{agent-skill,note-type}`<br>**系统控制面与样例**：`bundles/swarm-explorer`、`bundles/template-viewer`、`bundles/open-note`，以及待补的 Runtime/System Console<br>**自测与暂留服务**：`packages/testlab`、`test/*`、`bundles/testcase-{template,viewer}`、`bundles/variables-worker`、`bundles/cf-tools` |
-| [`silvermoon-work/silvermoon`](https://github.com/silvermoon-work/silvermoon)         | 通用 Check 协议/SDK/Viewer 与 Silvermoon 工作流                                         | `packages/check-spec`、`packages/check-sdk`、`bundles/check-viewer`、`templates/check`、`examples/check-spec`、`silvermoon/*`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| [`silvermoon-work/ipab-slides`](https://github.com/silvermoon-work/ipab-slides)       | 开放 HTML Slides 协议、模板与协作应用                                                   | `packages/slides-spec`、`bundles/slides-templates`、`bundles/slides-app`、`bundles/slide-template-viewer`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| [`silvermoon-work/ipab-incubator`](https://github.com/silvermoon-work/ipab-incubator) | 领域 App Bundles 孵化器（成熟后毕业单开仓库）                                           | `bundles/bug-app`、`bundles/weekly-draft-editor`、`bundles/markdown-reader`、`bundles/office-opener`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| 仓库                                                                                  | 定位                                                                                    | 主要成员                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`silvermoon-work/ipab`](https://github.com/silvermoon-work/ipab)（核心仓）           | 内核协议、存储、CLI/Daemon、App 标准 SDK、系统控制面工具 App 与核心自测闭环（Test Lab） | **核心与 CLI**：`packages/ipfs-store`、`packages/bundle`、`packages/bundle-builder`、`apps/cli`（含自托管 Hub）<br>**App SDK**：`packages/web-app-sdk`、`packages/bundle-viewer-sdk`、`packages/open-sdk`<br>**引导与脚手架**：`skills/ipab`、`templates/{node,web-app,bundle-viewer}`、`examples/{agent-skill,note-type}`<br>**系统控制面与样例**：`bundles/system-console`、`bundles/swarm-explorer`、`bundles/template-viewer`、`bundles/open-note`<br>**自测与暂留服务**：`packages/testlab`、`test/*`、`bundles/testcase-{template,viewer}`、`bundles/variables-worker`、`bundles/cf-tools` |
+| [`silvermoon-work/silvermoon`](https://github.com/silvermoon-work/silvermoon)         | 通用 Check 协议/SDK/Viewer 与 Silvermoon 工作流                                         | `packages/check-spec`、`packages/check-sdk`、`bundles/check-viewer`、`templates/check`、`examples/check-spec`、`silvermoon/*`                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| [`silvermoon-work/ipab-slides`](https://github.com/silvermoon-work/ipab-slides)       | 开放 HTML Slides 协议、模板与协作应用                                                   | `packages/slides-spec`、`bundles/slides-templates`、`bundles/slides-app`、`bundles/slide-template-viewer`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| [`silvermoon-work/ipab-incubator`](https://github.com/silvermoon-work/ipab-incubator) | 领域 App Bundles 孵化器（成熟后毕业单开仓库）                                           | `bundles/bug-app`、`bundles/weekly-draft-editor`、`bundles/markdown-reader`、`bundles/office-opener`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
 ### 核心仓 npm 交付包（共 7 个）
 
@@ -27,6 +27,12 @@ npm 包独立构建与验证，不再引用核心仓源码路径。
 ## 里程碑规划
 
 总追踪 Idea：`202612061518501a`（`ga-release-roadmap`）。
+
+2026-12-09 状态校准：本总 Idea 的事件仍只有 `created` 与 `setAlias`，
+`requirements` 尚未提交／接受；以下更新仅对齐已发生事实，不推进阶段。
+核心仓当前 RC 发布与准确 SHA 的 CI 证据见
+[README](../README.md#rc19-与-ga-准备现状2026-12-09)；
+M4 尚未整体验收，不能由子 Idea 的接受或自动化检查通过推导为 GA 已完成。
 
 ### M0：SDK 交付化与前置拆仓（已完成）
 
@@ -59,17 +65,21 @@ npm 包独立构建与验证，不再引用核心仓源码路径。
   `visibility`、上下文共振（`ui/update-model-context`）、受控轮询与
   `ui/resource-teardown` 生命周期解耦，以及纯文本/`structuredContent`
   无损回退与独立 Web UI 保留；
-- 在 `@ipab/cli` 中落地 `ipab mcp` 固定 stdio 桥接命令（`ipab_open` /
-  `ipab_list_sessions` / `ipab_close_session`、多会话前缀与双向 `ui://`
-  改写、`#ipab-mcp-app-config` `toolMap` 注入与 `list_changed`
-  通知）；后续常驻 Daemon 级统一 MCP 演进在独立方向推进；
+- 最初的动态前缀桥接已由 **常驻 Daemon MCP Server**（Idea `202612071003a689` /
+  `daemon-mcp-server`）取代，且已获用户 `deployment` 接受：
+  `ipab mcp` 现为认证回环 Daemon `/mcp` 的极薄 stdio 代理，使用静态七域工具、
+  `session_open` / `session_exec` / `session_call` / `session_close` 等 Session
+  入口与统一 `ui://ipab/session-host`
+  容器；断开宿主仅脱管，不隐式保存或关闭 App。
+  当前行为见 [Open App 文档](open-app.md#mcp-apps-and-ipab-mcp-stdio-bridge)与
+  [Daemon 部署台账](../.silvermoon/i/202612071003a689/deployment/Ledger.md)；
 - 完成 `bundles/open-note`（读写 + Markdown 分块共振 + 原子 `expectedRevision`
   冲突检测 + 会话结束只读快照优雅收尾）与
   `bundles/testcase-viewer`（只读 Format + MCP
   Apps + 双模式 Web 兼容）改造，并在真实 VS Code Copilot
   Chat 宿主中完成端到端验收。
 
-### M3：补齐系统控制面 App Bundles（Hub Owner UI 已完成，其余已建 Idea 草案）
+### M3：补齐系统控制面 App Bundles（已完成用户部署验收）
 
 按“先让系统可解释，再让系统可操作”的原则，在核心仓补齐系统控制面（优先支持 MCP
 Apps，保留 Web 回退）：
@@ -78,20 +88,36 @@ Apps，保留 Web 回退）：
    `hub-owner-ui`，**已完成并合入 `main`**）：面向 Swarm Owner 的回环 Web
    UI（`ipab hub ui`，覆盖 Overview / Members / Requests / Authority）。
 2. **Runtime / Session Console**（Idea `2026120615186771` /
-   `runtime-session-console`，**草案**）：观察运行中的 App、输入/输出
-   CID、Session revision、Checkpoint、日志，以及 Finish / Cancel 状态。
-3. **客户端 System / Storage Console**（Idea `20261206151866c9` /
-   `client-system-console`，**草案**）：面向零 Kubo 客户端观测 Hub
-   发现与连接、本地缓存与保留归属、空间占用与路径级冲突／自动合并结果；先只读排障，高风险写操作单独确认与核验。
+   `runtime-session-console`）已 `abandon`，原因是并入统一 System Console，
+   **不是尚未完成的独立 GA 前置项**。
+3. **统一 IPAB System Console**（Idea `20261206151866c9` / `system-console`，原
+   `client-system-console`，**已获用户部署接受**）：
+   合并运行／Session 与客户端系统／存储控制面，覆盖运行历史与日志、
+   Hub 连接、本地缓存及保留归属、路径冲突诊断和显式受控关闭。
+   入口为 `ipab exec system-console` 或 MCP `session_exec`；
+   [部署台账](../.silvermoon/i/20261206151866c9/deployment/Ledger.md)记录各项真实自测与验收基线。
 4. **Swarm Explorer 适配自托管 Hub**（Idea `202612061518bf1a` /
-   `swarm-explorer-hub`，**草案**）：适配自托管 Hub 发现与块层只读浏览（后续可按需接入 Post-GA 的
+   `swarm-explorer-hub`，**已获用户部署接受**）：适配自托管 Hub 发现与块层只读浏览（后续可按需接入 Post-GA 的
    `hub-fs-api`），区分“当前查看的不可变快照”与“最近观测的远端
    HEAD”，明确区分 FS binding 与 Artifact 版本链、本机保留状态。
+   [部署台账](../.silvermoon/i/202612061518bf1a/deployment/Ledger.md)记录真实回环 Hub、
+   Daemon 与内置 CAR 验证；后续焦点上下文
+   `202612080842b80a`（`explorer-focus-context`）也已获用户部署接受，
+   见其[部署台账](../.silvermoon/i/202612080842b80a/deployment/Ledger.md)。
+
+上述状态以各 Idea 的 `events.jsonl` 中匹配当前部署目录的
+`accept`（`authority: "user"`）为准；台账中的原验收指引不是当前仍待接受的结论。
 
 > 兜底原则：Daemon 或系统应用本身异常时，仍须保留最小免 App 的诊断入口（`ipab doctor`
 > / Daemon 本地只读状态页）。
 
 ### M4：正式版冻结与零 Kubo 跨设备验收（由 `202612061518501a` / `ga-release-roadmap` 统筹）
+
+**当前状态：尚未整体验收。** 核心仓 `bba7bd962244e786a5fec7dd29ad44d815592882`
+已通过 [CI](https://github.com/silvermoon-work/ipab/actions/runs/48152852612) 与
+[完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/48152853935)
+三环境及聚合检查（含四项 90% 覆盖率、E2E、七包安装 smoke），并已发布
+CLI rc.19 配套 RC；这不是最新组合的完整跨设备验收证据。
 
 - 核心验收闭环：
   **零 Kubo 设备接入自托管 Hub
@@ -100,6 +126,41 @@ Apps，保留 Web 回退）：
 - 同步覆盖异常路径：Hub 离线/不可达、CID 校验失败、同路径并发冲突、保存/Finish
   失败、Session 取消、Host 不支持 MCP Apps 降级。
 - 三个外部仓库同步升级至正式版核心包并完成跨仓集成验证。
+
+已有证据与剩余边界：
+
+- [`hub-mvp.test.ts`](../apps/cli/test/hub-mvp.test.ts)
+  的 TC08 覆盖按需块拉取／校验及损坏 fetch 注入，
+  TC09／TC10 覆盖不同路径合并／同路径原子冲突，TC11b／TC11c 覆盖真实 CLI
+  join／publish／get；这些均为**单机真实回环 Hub**，不是两台设备实测。
+- [`open-note/test/app.test.ts`](../bundles/open-note/test/app.test.ts)
+  覆盖真实 CAR、
+  IPC、HTTP、MCP 的编辑／Checkpoint／Finish，但没有 Hub 发布；
+  [`daemon-session-lifecycle.test.ts`](../apps/cli/test/daemon-session-lifecycle.test.ts)
+  的 Finish → `publishTarget` 使用 `FakeDownstreamApp`／`FakeSessionRunHost` 与
+  `local`，不能计为真实 Hub 跨设备闭环。
+- [M1 部署台账](../.silvermoon/i/202612060348e87a/deployment/Ledger.md)中的
+  `tuanzi` 跨机证据仅为旧 rc.16 的 join／approve／status／publish／get。
+  [M2 真实 VS Code 验收](../.silvermoon/i/202612061518b5b5/deployment/Ledger.md)与
+  M3 控制面验收各自有效，但不能拼接成 rc.19 完整跨机结果。
+- 尚需在**同一 rc.19 准确 SHA／App CID**
+  下，两台零 Kubo、独立身份、冷缓存设备完成：
+  真实编辑产物 Finish → 并发 publish → 设备 B 取回并核对 CID／字节／格式；
+  同时保留真实离线／损坏／保存失败／取消／非 MCP Apps Host 降级的整链结果。
+- 三外仓当前 `main` 仍主要依赖 CLI rc.16、Bundle rc.11、Store rc.7、Open SDK
+  rc.0；旧依赖 CI 绿不等于本轮新组合验证。正式版版本与发布授权、跨设备整体验收、
+  三外仓升级验收仍需分别完成，不能以 Silvermoon Check 代替真实测试。
+  - 下一轮 RC 组合预演需同步 catalog／lockfile：Store rc.7 → rc.9、
+    Bundle／Builder rc.11 → rc.13、CLI rc.16 → rc.19，Slides／Incubator 的
+    Open SDK rc.0 → rc.2；另两个 SDK 保持 rc.0。
+    `minimumReleaseAgeExclude` 的旧精确条目不能盲目扩为新版本豁免。
+  - 暂未发现既有 SDK 调用签名级破坏，但新宿主的标准 Session／Console 保存关闭集成仍需核验：
+    Slides 的 `slides-app/src/mcp.ts` 仅有 `checkpoint_deck`／`finish_deck`，
+    而核心 `daemon-session-registry.ts` 的 Save 查找准确的 `finish` 名称；
+    Bug Desk 仅有 Web 接口，没有 MCP Finish，不能称为完整 Console 集成；
+    Weekly 已有 `checkpoint`／`finish`／`cancel`，仍须真实复验。
+    这些是新宿主集成缺口，不等于旧功能失效；保留原 Web Finish 边界，
+    不要求所有 App 迁移 MCP Apps，也不将可选 Console 集成新增为 GA 硬门槛。
 
 ### Post-GA（正式版之后）
 

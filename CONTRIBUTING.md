@@ -43,19 +43,17 @@ PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构
 真实构建／执行链路和服务／持久存储集成测试只在发布前完整验证中执行；
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
-五个 code package 显式登记为 npm 交付项；Bundle、Builder、CLI 已发布
-`0.1.0-rc.8`，CLI 随后发布 `0.1.0-rc.9`，Store 已发布 `0.1.0-rc.4`，
-Web App 已发布 `0.1.0-rc.4`。
-rc.8 已交付 CLI／Bundle／Builder `0.1.0-rc.8`、Store `0.1.0-rc.4`；Web
-App 保留上述已发布版本。Store 交付近期运行时
-保留事务、block 写入及懒加载优化，不能复用旧 rc.3。Builder 随 Bundle 的 workspace
-runtime
-依赖重新交付，CAR 语义不变。Swarm Explorer 仍为 private Bundle App。
+当前为七个 npm 交付包：Store `0.1.0-rc.9`、Bundle／Builder `0.1.0-rc.13`、
+Open SDK `0.1.0-rc.2`、CLI `0.1.0-rc.19`，Web App SDK／Bundle Viewer SDK
+复用 `0.1.0-rc.0`；准确 SHA 与发布记录见下文“rc.19 发布与验证基线”。
+Swarm Explorer 与 System Console 仍为 private Bundle Apps。
 开发 Node 固定为官方当前稳定 LTS 26.14.0，消费者最低版本仍为 22.20.0。
-发布顺序为 Store → Bundle → Builder → CLI；冻结提交后须取得该准确 main SHA 的
-日常 CI、三环境完整 Release validation 及各聚合检查成功，不能复用 rc.7 证据。
-Store 候选已通过本机全部 46 项测试及四项 90% 覆盖率门槛；
-不能将定向重跑、局部覆盖率或真实设备试验视为最终准确 SHA 的远端证据。
+本轮发布顺序为 Store → Bundle → Builder → Open SDK →
+CLI，另两个 SDK 复用已发布版本。
+冻结提交后须取得该准确 main SHA 的日常 CI、三环境完整 Release validation
+及各聚合检查成功；不能将旧 SHA、定向重跑、局部覆盖率或真实设备试验视为替代证据。
+
+以下保留早期候选的验证与回归记录，不代表当前七包组合或 M4 跨设备整体验收：
 本轮候选使用 Node 26.14.0／准确 pnpm 11.28.12 完成冻结安装、根 `check`
 及五包独立安装 smoke；workspace 链接的 lockfile importers 重算后无差异。
 收束时修正 `open --help` 超过三条例子的回归，并为 Windows Swarm 测试清理增加
@@ -299,6 +297,31 @@ pnpm exec turbo run test --filter=<package-name>
 或其他仓库。不要对不可信目录布局执行清理。
 
 ## CI 与交付
+
+### rc.19 发布与验证基线
+
+2026-12-09 核对的准确 `main` SHA 为
+`bba7bd962244e786a5fec7dd29ad44d815592882`：
+[CI](https://github.com/silvermoon-work/ipab/actions/runs/48152852612)、
+[Release validation](https://github.com/silvermoon-work/ipab/actions/runs/48152853935)
+在默认 Node 26.14.0、22.20.0、24.11.1 三环境及聚合检查全部成功；
+完整验证包含四项 90% 覆盖率门槛、全部 E2E 和七包安装 smoke。
+
+逐包发布结果按依赖顺序为
+[Store rc.9](https://github.com/silvermoon-work/ipab/actions/runs/48155493952)、
+[Bundle rc.13](https://github.com/silvermoon-work/ipab/actions/runs/48155796155)、
+[Builder rc.13](https://github.com/silvermoon-work/ipab/actions/runs/48157265850)、
+[Open SDK rc.2](https://github.com/silvermoon-work/ipab/actions/runs/48157952400)、
+[CLI rc.19](https://github.com/silvermoon-work/ipab/actions/runs/48158520806)
+（版本均为 `0.1.0-rc.n`）；Web App SDK／Bundle Viewer SDK 复用 `0.1.0-rc.0`。
+仅发布 `rc`，`latest` 未动。
+
+上述为核心仓准确 SHA 的自动化与发布证据，不代表最新 RC 的真实跨设备完整闭环。
+三外仓当前 `main` 仍主要使用 CLI rc.16、Bundle rc.11、Store rc.7、Open SDK
+rc.0；其旧依赖 CI 成功不能替代新组合验证。
+M4 仍未整体验收，剩余验收边界及源台账见
+[路线图 M4](docs/release-roadmap.md)。
+Silvermoon Check 只校验协议与状态，不是真实测试或用户接受的替代证据。
 
 ### rc.12 已发布
 

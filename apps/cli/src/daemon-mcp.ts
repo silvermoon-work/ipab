@@ -441,13 +441,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_exec",
     description:
-      "Run a standalone App Bundle directly as an active Session (with MCP Native UI binding).",
+      'Run a standalone App Bundle as an active Session with embedded MCP Apps UI (openBrowser defaults to false). Built-in Apps include "builtin:app.system-console" for the interactive System Console (runs, sessions, connections, storage, diagnostics).',
     inputSchema: {
       type: "object",
       properties: {
         app: {
           type: "string",
-          description: "App CID, ipab:// URI, builtin alias, or local path.",
+          description:
+            'App CID, ipab:// URI, local path, or builtin alias (e.g. "builtin:app.system-console" for the System Console: runs, sessions, connections, storage, diagnostics).',
         },
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         argv: {
@@ -461,7 +462,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         },
         openBrowser: {
           type: "boolean",
-          description: "Also open Web UI in browser (default: false).",
+          description:
+            "Also open Web UI in an external browser (default: false; embedded MCP Apps UI is used by default).",
         },
       },
       required: ["app"],
@@ -636,7 +638,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "daemon_status",
     description:
-      "Inspect Daemon runtime status, PID, stateDir, and active/detached session counts.",
+      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). For the interactive Daemon status panel / System Console (runs, sessions, connections, storage, diagnostics), call session_exec with app "builtin:app.system-console" (openBrowser: false).',
     inputSchema: {
       type: "object",
       properties: {},

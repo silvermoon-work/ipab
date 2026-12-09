@@ -186,6 +186,11 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   `session_call`, `session_view` and `session_close` tools rather than
   dynamically prefixed App tools. Disconnecting a host detaches its Sessions
   without saving or stopping their Apps; completion remains explicit.
+- Launches the built-in interactive System Console (runs, sessions, connections,
+  storage, diagnostics) via
+  `session_exec({ app: "builtin:app.system-console", openBrowser: false })`
+  inside the embedded MCP Apps UI (`daemon_status` returns read-only status data
+  only).
 - Presents App views through `ui://ipab/session-host`. The Shell forwards UI
   calls through app-only `session_ui_call`, preserving downstream results and
   app-only tools such as `session_state`; model calls use `session_call`.

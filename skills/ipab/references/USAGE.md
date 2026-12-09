@@ -351,6 +351,11 @@ HEAD CAS 中原子提交所有目标（`--global` 与可重复 `--type`）；目
 - 常用辅助命令：`ipab config get|set|reset`、`ipab store usage|gc`、
   `ipab history list|show|remove`（App 执行记录与日志）、`ipab daemon ui [--open]`
   （本地只读状态页）。
+- 系统控制台（System Console，查看 runs、sessions、connections、storage、
+  diagnostics）：CLI 可运行 `ipab exec builtin:app.system-console`；在 MCP
+  宿主中通过
+  `session_exec({ app: "builtin:app.system-console", openBrowser: false })`
+  以 MCP Apps 嵌入打开（`daemon_status` 仅返回只读状态数据）。
 - 退出码与输出：管理和开发命令用 `--json` 获取结构化结果（`exec` 和 `open`
   不支持 `--json`，
   原样透传 App stdio）；退出码 `0` 表示成功，`2` 表示参数/用法错误，`3` 表示

@@ -180,6 +180,33 @@ describe(
       const afterClose = (await clientA.listTools()).tools.map((t) => t.name);
       expect(afterClose.sort()).toEqual(namesA);
     });
+
+    it("documents builtin:app.system-console navigation on daemon_status and session_exec", async () => {
+      harness = await startHarness();
+      const client = await harness.connectClient({
+        name: "system-console-nav",
+      });
+      const { tools } = await client.listTools();
+
+      const daemonStatus = tools.find((tool) => tool.name === "daemon_status");
+      expect(daemonStatus?.description).toContain("builtin:app.system-console");
+      expect(daemonStatus?.description).toContain("session_exec");
+      expect(daemonStatus?.description).toContain("openBrowser: false");
+
+      const sessionExec = tools.find((tool) => tool.name === "session_exec");
+      expect(sessionExec?.description).toContain("builtin:app.system-console");
+      expect(sessionExec?.description).toContain("openBrowser");
+
+      const properties = (
+        sessionExec?.inputSchema as {
+          properties?: Record<string, { description?: string }>;
+        }
+      ).properties;
+      expect(properties?.app?.description).toContain(
+        "builtin:app.system-console",
+      );
+      expect(properties?.openBrowser?.description).toContain("false");
+    });
   },
 );
 

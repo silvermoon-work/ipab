@@ -26,6 +26,7 @@ const ports = vi.hoisted(() => ({
   close: vi.fn<() => void>(),
   inspectError: undefined as Error | undefined,
   unlinkError: undefined as Error | undefined,
+  renameErrors: [] as Error[],
 }));
 vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
@@ -55,6 +56,11 @@ vi.mock("node:fs/promises", async () => {
       if (ports.unlinkError) return Promise.reject(ports.unlinkError);
       return actual.unlink(path);
     },
+    rename: (oldPath: string, newPath: string) => {
+      const next = ports.renameErrors.shift();
+      if (next) return Promise.reject(next);
+      return actual.rename(oldPath, newPath);
+    },
   };
 });
 const failure = (code: string) => Object.assign(new Error(code), { code });
@@ -67,6 +73,7 @@ describe(
       vi.resetAllMocks();
       ports.inspectError = undefined;
       ports.unlinkError = undefined;
+      ports.renameErrors = [];
       ports.protect.mockResolvedValue();
       ports.batch.mockResolvedValue();
       ports.secure.mockResolvedValue();
@@ -77,6 +84,7 @@ describe(
     afterEach(async () => {
       ports.inspectError = undefined;
       ports.unlinkError = undefined;
+      ports.renameErrors = [];
       vi.useRealTimers();
       await rm(directory, { recursive: true, force: true });
     });
@@ -140,6 +148,56 @@ describe(
       expect(
         (await readdir(directory)).some((name) => name.startsWith(".write-")),
       ).toBe(false);
+    });
+    it("retries transient Windows EPERM/EBUSY rename contention within bounds and cleans up on persistent failure", async () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(
+        process,
+        "platform",
+      );
+      const setPlatform = (platform: NodeJS.Platform) => {
+        Object.defineProperty(process, "platform", {
+          value: platform,
+          configurable: true,
+        });
+      };
+      try {
+        await writePrivate(directory, "record", { epoch: 1 });
+        setPlatform("win32");
+        ports.renameErrors = [failure("EPERM"), failure("EBUSY")];
+        await writePrivate(directory, "record", { epoch: 2 });
+        expect(ports.renameErrors).toHaveLength(0);
+        expect(
+          JSON.parse(
+            await readFile(join(directory, "record"), "utf8"),
+          ) as unknown,
+        ).toEqual({ epoch: 2 });
+        expect(
+          (await readdir(directory)).some((name) => name.startsWith(".write-")),
+        ).toBe(false);
+
+        ports.renameErrors = Array.from({ length: 6 }, () => failure("EPERM"));
+        await expect(
+          writePrivate(directory, "record", { epoch: 3 }),
+        ).rejects.toMatchObject({ code: "EPERM" });
+        expect(
+          JSON.parse(
+            await readFile(join(directory, "record"), "utf8"),
+          ) as unknown,
+        ).toEqual({ epoch: 2 });
+        expect(
+          (await readdir(directory)).some((name) => name.startsWith(".write-")),
+        ).toBe(false);
+
+        setPlatform("linux");
+        ports.renameErrors = [failure("EPERM")];
+        await expect(
+          writePrivate(directory, "record", { epoch: 4 }),
+        ).rejects.toMatchObject({ code: "EPERM" });
+      } finally {
+        if (originalPlatform) {
+          Object.defineProperty(process, "platform", originalPlatform);
+        }
+      }
     });
     it("batches related file checks without treating a missing required dependency as absent credentials", async () => {
       const dependency = join(directory, "binary");

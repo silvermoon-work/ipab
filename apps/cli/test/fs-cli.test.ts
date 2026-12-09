@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   afterEach,
   beforeAll,
@@ -24,6 +24,7 @@ import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { HostError } from "../src/errors.js";
 import { help, parse } from "../src/cli.js";
+import type * as IdentityModule from "../src/identity.js";
 import { skillType } from "../src/skill-definition.js";
 import * as skillSources from "../src/skill-source.js";
 import type * as SwarmFsModule from "../src/swarm-fs.js";
@@ -42,6 +43,11 @@ const fsHooks = vi.hoisted(() => ({
   removeSwarmFsPath: undefined as
     typeof SwarmFsModule.removeSwarmFsPath | undefined,
 }));
+
+vi.mock("../src/identity.js", async (original) => {
+  const identity = await original<typeof IdentityModule>();
+  return { ...identity, secureNew: identity.protectedPath };
+});
 
 vi.mock("../src/state-storage-windows.js", () => ({
   windowsStateAccess: (root: string, _entries: string[], action: string) => {
@@ -116,7 +122,7 @@ async function createCliWorkspace(): Promise<{
   env: NodeJS.ProcessEnv;
   cleanup: () => Promise<void>;
 }> {
-  const root = resolve(".cache", `fs-cli-${randomUUID()}`);
+  const root = await mkdtemp(join(await realpath(tmpdir()), "ipab-fs-cli-"));
   const stateDir = join(root, "state");
   const blocksDir = join(root, "blocks");
   const homeDir = join(root, "home");

@@ -1,10 +1,29 @@
+import { mkdirSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { canonicalJson } from "@ipab/bundle";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { canonicalJson, type BundleType } from "@ipab/bundle";
+import {
+  encodeBundleCar,
+  memoryTree,
+  streamChunks,
+} from "@ipab/bundle-builder";
+import { CarBlockIterator } from "@ipld/car/iterator";
 import { skillType } from "../src/skill-definition.js";
+import * as skillSources from "../src/skill-source.js";
 import { templateSchema } from "../src/template-definition.js";
+import * as templateSources from "../src/template-source.js";
+import { seedTemplateNames } from "../src/template-source.js";
+import type * as IdentityModule from "../src/identity.js";
 import { accountIdentity } from "../src/identity.js";
 import { appSchema } from "../src/space.js";
 import {
@@ -15,10 +34,102 @@ import {
 } from "./daemon-mcp-harness.js";
 import { content, importFiles } from "./helpers.js";
 
+vi.mock("../src/identity.js", async (original) => {
+  const identity = await original<typeof IdentityModule>();
+  return { ...identity, secureNew: identity.protectedPath };
+});
+
+vi.mock("../src/state-storage-windows.js", () => ({
+  windowsStateAccess: (root: string, _entries: string[], action: string) => {
+    if (action === "prepare") mkdirSync(root, { recursive: true });
+    return false;
+  },
+}));
+
+async function tinySeedFixture(
+  title: string,
+  entry: string,
+  definition: BundleType,
+  value: string,
+  resources: Record<string, string> = {},
+) {
+  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
+  const tree = memoryTree(
+    new Map(
+      Object.entries({
+        ".bundle.yaml": JSON.stringify(manifest),
+        ".bundle-type.yaml": JSON.stringify(definition),
+        [entry]: value,
+        ...resources,
+      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
+    ),
+  );
+  const encoded = await encodeBundleCar(tree);
+  try {
+    const iterator = await CarBlockIterator.fromIterable(
+      streamChunks(encoded.stream),
+    );
+    const blocks = new Map<string, Uint8Array>();
+    for await (const block of iterator)
+      blocks.set(block.cid.toString(), block.bytes);
+    return { cid: encoded.cid.toString(), tree, manifest, blocks };
+  } finally {
+    await encoded.close();
+  }
+}
+
+const seedTemplates = new Map<
+  (typeof seedTemplateNames)[number],
+  Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
+>();
+let defaultSeedSkill: Awaited<ReturnType<typeof skillSources.seedSkillSource>>;
+
+beforeAll(async () => {
+  for (const selector of seedTemplateNames) {
+    seedTemplates.set(
+      selector,
+      await tinySeedFixture(
+        `MCP ${selector}`,
+        "template.json",
+        templateSchema,
+        JSON.stringify({
+          version: 1,
+          root: "project",
+          render: { suffix: ".liquid" },
+          parameters: {
+            name: { type: "string", required: true },
+            description: { type: "string", default: "" },
+          },
+        }),
+        { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
+      ),
+    );
+  }
+  defaultSeedSkill = await tinySeedFixture(
+    "ipab",
+    "SKILL.md",
+    skillType,
+    "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
+  );
+});
+
+beforeEach(() => {
+  vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
+    (selector) => {
+      const source = seedTemplates.get(selector);
+      if (!source)
+        return Promise.reject(new Error("Missing local template fixture"));
+      return Promise.resolve(source);
+    },
+  );
+  vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(defaultSeedSkill);
+});
+
 let harness: Harness | undefined;
 let home: string | undefined;
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await harness?.close();
   harness = undefined;
   if (home) {

@@ -13,9 +13,9 @@
  * filtering, revision/checkpoint tracking, lifecycle state machine, viewport
  * isolation). The App runtime itself is covered by its own suites.
  */
-import { randomUUID } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type {
@@ -466,7 +466,9 @@ export function installFakeSessionBackend(
 export async function startHarness(
   options: HarnessOptions = {},
 ): Promise<Harness> {
-  const workDir = resolve(".test-work", `daemon-mcp-${randomUUID()}`);
+  const workDir = await mkdtemp(
+    join(await realpath(tmpdir()), "ipab-daemon-mcp-"),
+  );
   const stateDir = join(workDir, "state");
   const storeDir = join(workDir, "blocks");
   const defaultHome = join(workDir, "home");

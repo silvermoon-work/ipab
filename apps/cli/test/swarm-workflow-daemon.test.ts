@@ -2614,6 +2614,7 @@ describe(
       let sawPivotActive = false;
       let sawSwarmRemoved = false;
 
+      const pendingPosts: Promise<void>[] = [];
       const postApi = async (path: string, body: Record<string, unknown>) => {
         const res = await fetch(`http://127.0.0.1:${apiPort}${path}`, {
           method: "POST",
@@ -2643,11 +2644,13 @@ describe(
               },
               { once: true },
             );
-            void postApi("/v1/swarms/governance/profile", {
-              swarm: url,
-              pivot: true,
-              addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${owner.node!.peerId}`],
-            });
+            pendingPosts.push(
+              postApi("/v1/swarms/governance/profile", {
+                swarm: url,
+                pivot: true,
+                addresses: [`/ip4/8.8.8.8/tcp/4001/p2p/${owner.node!.peerId}`],
+              }),
+            );
           });
         }
         if (phase === "waiting-pivot") {
@@ -2665,7 +2668,7 @@ describe(
                 },
                 { once: true },
               );
-              void postApi("/v1/swarms/remove", { swarm: url });
+              pendingPosts.push(postApi("/v1/swarms/remove", { swarm: url }));
             });
           }
           // Wait for the wake triggered after updateProfile finishes writing.
@@ -2717,6 +2720,7 @@ describe(
       await expect(
         swarmDaemon(ownerContext, controller.signal),
       ).rejects.toMatchObject({ name: "AbortError" });
+      await Promise.all(pendingPosts);
 
       expect(sleepCount).toBeGreaterThanOrEqual(3);
       expect(sawPivotActive).toBe(true);

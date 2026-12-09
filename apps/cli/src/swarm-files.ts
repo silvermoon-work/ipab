@@ -67,6 +67,36 @@ export async function readPrivate<T>(
     throw new HostError("Protected state is oversized.");
   return JSON.parse(await readFile(path, "utf8")) as T;
 }
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80, 160] as const;
+
+async function renameReplacing(
+  temporary: string,
+  target: string,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temporary, target);
+      return;
+    } catch (cause) {
+      if (
+        process.platform !== "win32" ||
+        (!nodeError(cause, "EPERM") && !nodeError(cause, "EBUSY")) ||
+        attempt >= WINDOWS_RENAME_RETRY_DELAYS_MS.length
+      ) {
+        throw cause;
+      }
+      const targetIsDirectory = await lstat(target).then(
+        (stat) => stat.isDirectory(),
+        () => false,
+      );
+      if (targetIsDirectory) throw cause;
+      await new Promise((resolve) =>
+        setTimeout(resolve, WINDOWS_RENAME_RETRY_DELAYS_MS[attempt]),
+      );
+    }
+  }
+}
+
 export async function writePrivate(
   directory: string,
   name: string,
@@ -80,7 +110,7 @@ export async function writePrivate(
     await file.writeFile(JSON.stringify(value));
     await file.sync();
     await file.close();
-    await rename(temporary, target);
+    await renameReplacing(temporary, target);
   } finally {
     await file.close();
     await unlink(temporary).catch((cause: unknown) => {

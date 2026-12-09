@@ -1,21 +1,123 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { canonicalJson, encodeSchema } from "@ipab/bundle";
+import { canonicalJson, encodeSchema, type BundleType } from "@ipab/bundle";
+import {
+  encodeBundleCar,
+  memoryTree,
+  streamChunks,
+} from "@ipab/bundle-builder";
+import { CarBlockIterator } from "@ipld/car/iterator";
 import { ScopeApiError } from "@ipab/bundle/pointer/scope";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import { SessionRegistryError } from "../src/daemon-session-registry.js";
 import { HostError } from "../src/errors.js";
+import type * as IdentityModule from "../src/identity.js";
 import { accountIdentity } from "../src/identity.js";
 import * as skillsModule from "../src/skills.js";
 import { skillType } from "../src/skill-definition.js";
+import * as skillSources from "../src/skill-source.js";
 import { templateSchema } from "../src/template-definition.js";
+import * as templateSources from "../src/template-source.js";
+import { seedTemplateNames } from "../src/template-source.js";
 import { app, content, importFiles, schemaCar } from "./helpers.js";
+
+vi.mock("../src/identity.js", async (original) => {
+  const identity = await original<typeof IdentityModule>();
+  return { ...identity, secureNew: identity.protectedPath };
+});
+
+vi.mock("../src/state-storage-windows.js", () => ({
+  windowsStateAccess: (root: string, _entries: string[], action: string) => {
+    if (action === "prepare") mkdirSync(root, { recursive: true });
+    return false;
+  },
+}));
+
+async function tinySeedFixture(
+  title: string,
+  entry: string,
+  definition: BundleType,
+  value: string,
+  resources: Record<string, string> = {},
+) {
+  const manifest = { title, description: "", entry, type: ".bundle-type.yaml" };
+  const tree = memoryTree(
+    new Map(
+      Object.entries({
+        ".bundle.yaml": JSON.stringify(manifest),
+        ".bundle-type.yaml": JSON.stringify(definition),
+        [entry]: value,
+        ...resources,
+      }).map(([path, text]) => [path, new TextEncoder().encode(text)]),
+    ),
+  );
+  const encoded = await encodeBundleCar(tree);
+  try {
+    const iterator = await CarBlockIterator.fromIterable(
+      streamChunks(encoded.stream),
+    );
+    const blocks = new Map<string, Uint8Array>();
+    for await (const block of iterator)
+      blocks.set(block.cid.toString(), block.bytes);
+    return { cid: encoded.cid.toString(), tree, manifest, blocks };
+  } finally {
+    await encoded.close();
+  }
+}
+
+beforeAll(async () => {
+  const seedTemplates = new Map<
+    (typeof seedTemplateNames)[number],
+    Awaited<ReturnType<typeof templateSources.seedTemplateSource>>
+  >();
+  for (const selector of seedTemplateNames) {
+    seedTemplates.set(
+      selector,
+      await tinySeedFixture(
+        `Branches ${selector}`,
+        "template.json",
+        templateSchema,
+        JSON.stringify({
+          version: 1,
+          root: "project",
+          render: { suffix: ".liquid" },
+          parameters: {
+            name: { type: "string", required: true },
+            description: { type: "string", default: "" },
+          },
+        }),
+        { "project/README.md.liquid": `# ${selector}: {{ name }}\n` },
+      ),
+    );
+  }
+  const seedSkill = await tinySeedFixture(
+    "ipab",
+    "SKILL.md",
+    skillType,
+    "---\nname: ipab\ndescription: Local fixture skill\n---\n\n# ipab\n",
+  );
+  vi.spyOn(templateSources, "seedTemplateSource").mockImplementation(
+    (selector) => {
+      const source = seedTemplates.get(selector);
+      if (!source)
+        return Promise.reject(new Error("Missing local template fixture"));
+      return Promise.resolve(source);
+    },
+  );
+  vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(seedSkill);
+});
+
+afterAll(() => {
+  vi.restoreAllMocks();
+});
 
 interface TestEnv {
   root: string;
@@ -30,7 +132,9 @@ interface TestEnv {
 }
 
 async function createTestEnv(): Promise<TestEnv> {
-  const root = resolve(".test-work", `daemon-branches-${randomUUID()}`);
+  const root = await mkdtemp(
+    join(await realpath(tmpdir()), "ipab-daemon-branches-"),
+  );
   const homeDir = join(root, "home");
   await mkdir(homeDir, { recursive: true });
   const stateDir = join(root, "state");
@@ -1618,8 +1722,9 @@ describe(
     });
 
     it("covers DaemonService lazy getStore() initialization and owned store close()", async () => {
-      const root = resolve(".test-work", `daemon-lazy-${randomUUID()}`);
-      await mkdir(root, { recursive: true });
+      const root = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-daemon-lazy-"),
+      );
       const stateDir = join(root, "state");
       const lazyService = await DaemonService.create({
         stateDir,

@@ -1,9 +1,17 @@
-import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createServer, request as httpRequest } from "node:http";
-import { mkdir, rm, stat, readFile, readdir } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  stat,
+  readFile,
+  readdir,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   afterEach,
@@ -128,7 +136,9 @@ describe(
   { tags: ["release-e2e"] },
   () => {
     it("D01: runs the built CLI through an isolated owned daemon, raw/payload reads and opaque App argv", async () => {
-      const root = resolve(".test-work", `binding-binary-${randomUUID()}`);
+      const root = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-binding-binary-"),
+      );
       const stateDir = join(root, "state"),
         home = join(root, "home"),
         config = join(root, "content.json");
@@ -581,7 +591,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       },
     );
     vi.spyOn(skillSources, "seedSkillSource").mockResolvedValue(seedSkill);
-    workDir = resolve(".test-work", `daemon-api-${randomUUID()}`);
+    workDir = await mkdtemp(join(await realpath(tmpdir()), "ipab-daemon-api-"));
     stateDir = join(workDir, "state");
     storeDir = join(workDir, "blocks");
     await mkdir(storeDir, { recursive: true });

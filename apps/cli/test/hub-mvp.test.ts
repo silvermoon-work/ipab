@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer } from "node:http";
 import * as dagPb from "@ipld/dag-pb";
 import { importer } from "ipfs-unixfs-importer";
@@ -133,11 +134,7 @@ async function importUnixfsFile(
 }
 
 async function createTempRoot(prefix: string): Promise<string> {
-  const base = resolve(".test-work");
-  await mkdir(base, { recursive: true });
-  const dir = join(base, `${prefix}-${randomUUID()}`);
-  await mkdir(dir, { recursive: true });
-  return dir;
+  return mkdtemp(join(await realpath(tmpdir()), `ipab-${prefix}-`));
 }
 
 describe(

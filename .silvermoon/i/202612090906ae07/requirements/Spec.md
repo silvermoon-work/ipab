@@ -38,14 +38,18 @@ App 共享注入的
 - 明确 Open 结果协议（`beginOpenSession` / `deriveBundle` / `submitBundleResult`
   /
   `cancelOpenSession`）在内核 ABI 中的归属与扩展机制（内核内置可选扩展 vs 通用能力声明）。
-- 定义通用 IPC 逻辑子通道原语（命名、开启/关闭、消息帧界限、并发/背压、冲突与清理语义），并在 `apps/cli` 内核侧（`ContextServer` / `ContextHandler`）提供协议中立的通道注册与路由钩子（供回环测试通道及 Phase 2 注册 `"mcp"` 通道复用，不内置 MCP 业务处理器）。
+- 定义通用 IPC 逻辑子通道原语（命名、开启/关闭、消息帧界限、并发/背压、冲突与清理语义），并在
+  `apps/cli` 内核侧（`ContextServer` /
+  `ContextHandler`）提供协议中立的通道注册与路由钩子（供回环测试通道及 Phase
+  2 注册 `"mcp"` 通道复用，不内置 MCP 业务处理器）。
 - 明确 `@ipab/app-sdk` 的导出结构、运行时获取方式（如
   `getAppContext()`）以及与旧版运行时（无 `abiVersion`
   / 无子通道）的双向向后兼容策略。
 
 ### 非目标
 
-- 本阶段**不实现** `@ipab/mcp-apps-sdk`、MCP `Transport`、MCP 业务通道处理器、视图侧协议或
+- 本阶段**不实现** `@ipab/mcp-apps-sdk`、MCP
+  `Transport`、MCP 业务通道处理器、视图侧协议或
   `Session Shell` 改造（归属 Phase 2：`202612090906962a`）。
 - 本阶段**不迁移**
   `@ipab/open-sdk`、`@ipab/web-app-sdk`、`@ipab/bundle-viewer-sdk`
@@ -56,9 +60,12 @@ App 共享注入的
 
 1. **权威底座包可用**：`@ipab/app-sdk` 零 MCP / Open / Web 依赖，成为 `apps/cli`
    运行时与 App 侧共享的唯一 `IpabAppContext` 契约来源。
-2. **向后兼容零破坏**：新运行时上既有普通 App 与既有 Open App（不调用新子通道）行为完全不变；`@ipab/app-sdk` 在仅提供既有基础能力的旧运行时上仍可正常访问基础上下文，不破坏老能力。
+2. **向后兼容零破坏**：新运行时上既有普通 App 与既有 Open
+   App（不调用新子通道）行为完全不变；`@ipab/app-sdk`
+   在仅提供既有基础能力的旧运行时上仍可正常访问基础上下文，不破坏老能力。
 3. **通用 IPC 子通道验证通过**：至少通过一个不依赖 MCP 的最小回环测试 App，验证
    `openChannel`
    的开启、双向消息收发、帧界限保护、取消、重复开启拒绝以及进程退出时的原子清理。
-4. **版本协商明确可测**：旧运行时缺失新能力（如调用 `openChannel` 时）或 ABI 主版本不兼容时，`@ipab/app-sdk` 返回明确可诊断的
+4. **版本协商明确可测**：旧运行时缺失新能力（如调用 `openChannel`
+   时）或 ABI 主版本不兼容时，`@ipab/app-sdk` 返回明确可诊断的
    `ABI_UNSUPPORTED` 错误，不静默降级或污染 `stdout`。

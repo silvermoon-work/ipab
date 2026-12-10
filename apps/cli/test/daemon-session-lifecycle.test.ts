@@ -87,6 +87,7 @@ function editableApp(): FakeDownstreamApp {
 function readOnlyApp(): FakeDownstreamApp {
   return new FakeDownstreamApp().addTool({
     name: "read_note",
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
       properties: {},

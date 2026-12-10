@@ -5,14 +5,17 @@ import {
 } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { IpabAbiError } from "@ipab/app-sdk";
 import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   ErrorCode,
   McpError,
   type CallToolResult,
   type ClientCapabilities,
+  type JSONRPCMessage,
   type ReadResourceResult,
   type Resource,
   type Tool,
@@ -31,8 +34,15 @@ import {
 } from "./daemon-mcp-shell.js";
 import { builtinApps } from "./builtin-apps.js";
 import { HostError } from "./host-error.js";
+import type {
+  ContextServer,
+  KernelChannelEndpoint,
+  KernelChannelHandler,
+} from "./ipc.js";
 import { readPrivate, writePrivate } from "./swarm-files.js";
 import type { RunRecord } from "./state.js";
+
+export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
 
 export const DEFAULT_MAX_MANAGED_SESSIONS = 8;
 export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -185,6 +195,7 @@ export interface SessionFetchViewResult {
   readonly viewUri: string;
   readonly mimeType: string;
   readonly html: string;
+  readonly meta?: Record<string, unknown>;
 }
 
 export interface SessionOpenParams {
@@ -263,9 +274,21 @@ export interface ManagedDaemonAppExit {
   readonly outputCid: string | null;
 }
 
+export type ManagedAppReadyResult =
+  | OpenDescriptor
+  | {
+      readonly kind: "descriptor";
+      readonly descriptor: OpenDescriptor;
+    }
+  | {
+      readonly kind: "channel";
+      readonly endpoint: KernelChannelEndpoint;
+      readonly metadata?: Readonly<Record<string, unknown>>;
+    };
+
 export interface ManagedDaemonApp {
   readonly pid: number | null;
-  readonly ready: Promise<OpenDescriptor>;
+  readonly ready: Promise<ManagedAppReadyResult>;
   readonly exited: Promise<ManagedDaemonAppExit>;
   close(options?: {
     readonly cancel?: boolean;
@@ -290,6 +313,14 @@ export interface SessionRunHost {
     args: unknown,
     signal: AbortSignal,
   ): Promise<unknown>;
+  attachContextServer?(
+    runId: string,
+    child: ChildProcess,
+    options: {
+      readonly fatal: (error: Error) => void;
+      readonly channels?: ReadonlyMap<string, KernelChannelHandler>;
+    },
+  ): ContextServer;
   finishRun(
     runId: string,
     params: {
@@ -330,6 +361,11 @@ export interface SessionRegistryOptions {
   ) => ManagedDaemonApp;
   readonly createDownstreamClient?: (
     url: string,
+    capabilities: ClientCapabilities,
+    options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ) => Promise<DownstreamMcpClient>;
+  readonly createDownstreamClientFromChannel?: (
+    endpoint: KernelChannelEndpoint,
     capabilities: ClientCapabilities,
     options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ) => Promise<DownstreamMcpClient>;
@@ -406,9 +442,13 @@ interface InternalSession {
   error?: string | null;
   allTools: AppToolSpec[];
   views: AppViewSpec[];
+  declaredResources: Set<string>;
+  supportsOpenSave: boolean;
   toolsLoaded: boolean;
   attachedViewports: Set<string>;
   managedApp?: ManagedDaemonApp | undefined;
+  channelEndpoint?: KernelChannelEndpoint | undefined;
+  unsubChannelClose?: (() => void) | undefined;
   downstreamClient?: DownstreamMcpClient | undefined;
   connectingPromise?: Promise<DownstreamMcpClient> | undefined;
   pendingCloseRequest?: SessionCloseRequestSignal | undefined;
@@ -495,21 +535,122 @@ async function withTimeout<T>(
   }
 }
 
-export async function defaultCreateDownstreamClient(
-  url: string,
-  capabilities: ClientCapabilities,
-  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
-): Promise<DownstreamMcpClient> {
-  const client = new Client(
-    { name: "ipab-daemon-session", version: "0.1.0" },
-    { capabilities },
-  );
-  const transport = new StreamableHTTPClientTransport(new URL(url));
-  await client.connect(transport, {
-    ...(options.signal ? { signal: options.signal } : {}),
-    ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
-  });
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
+function isValidJsonRpcMessage(value: unknown): value is JSONRPCMessage {
+  if (!isPlainObject(value) || value.jsonrpc !== "2.0") {
+    return false;
+  }
+  if (typeof value.method === "string") {
+    return value.method.length > 0;
+  }
+  const id = value.id;
+  if (typeof id !== "string" && typeof id !== "number") {
+    return false;
+  }
+  return "result" in value || isPlainObject(value.error);
+}
+
+export function createKernelChannelTransport(
+  endpoint: KernelChannelEndpoint,
+): Transport {
+  let started = false;
+  let closed = false;
+  let closeNotified = false;
+  let closePromise: Promise<void> | undefined;
+  let unsubMessage: (() => void) | undefined;
+  let unsubClose: (() => void) | undefined;
+
+  const unsubscribeAll = (): void => {
+    const msgUnsub = unsubMessage;
+    const clsUnsub = unsubClose;
+    unsubMessage = undefined;
+    unsubClose = undefined;
+    msgUnsub?.();
+    clsUnsub?.();
+  };
+
+  const notifyClose = (): void => {
+    if (closeNotified) return;
+    closeNotified = true;
+    transport.onclose?.();
+  };
+
+  const transport: Transport = {
+    start(): Promise<void> {
+      if (closed || endpoint.closed) {
+        closed = true;
+        unsubscribeAll();
+        notifyClose();
+        return Promise.resolve();
+      }
+      if (started) return Promise.resolve();
+      started = true;
+      unsubMessage = endpoint.onMessage((payload) => {
+        if (closed) return;
+        if (!isValidJsonRpcMessage(payload)) {
+          transport.onerror?.(
+            new Error(
+              "Received invalid JSON-RPC 2.0 message on IPAB MCP channel.",
+            ),
+          );
+          return;
+        }
+        try {
+          transport.onmessage?.(payload);
+        } catch (error) {
+          transport.onerror?.(
+            error instanceof Error
+              ? error
+              : new Error("Unhandled error in MCP transport onmessage handler"),
+          );
+        }
+      });
+      unsubClose = endpoint.onClose(() => {
+        closed = true;
+        unsubscribeAll();
+        notifyClose();
+      });
+      return Promise.resolve();
+    },
+    async send(message: JSONRPCMessage): Promise<void> {
+      if (closed || endpoint.closed) {
+        throw new IpabAbiError(
+          "CHANNEL_CLOSED",
+          "Cannot send message on a closed IPAB MCP transport.",
+        );
+      }
+      await endpoint.send(
+        JSON.parse(JSON.stringify(message)) as JSONRPCMessage,
+      );
+    },
+    close(): Promise<void> {
+      if (closePromise) return closePromise;
+      closed = true;
+      unsubscribeAll();
+      closePromise = (async () => {
+        try {
+          if (!endpoint.closed) {
+            await endpoint.close();
+          }
+        } finally {
+          notifyClose();
+        }
+      })();
+      return closePromise;
+    },
+  };
+
+  return transport;
+}
+
+function wrapMcpClient(client: Client): DownstreamMcpClient {
   return {
     async listTools(callOptions) {
       const response = await client.listTools(undefined, {
@@ -568,6 +709,40 @@ export async function defaultCreateDownstreamClient(
   };
 }
 
+export async function defaultCreateDownstreamClient(
+  url: string,
+  capabilities: ClientCapabilities,
+  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+): Promise<DownstreamMcpClient> {
+  const client = new Client(
+    { name: "ipab-daemon-session", version: "0.1.0" },
+    { capabilities },
+  );
+  const transport = new StreamableHTTPClientTransport(new URL(url));
+  await client.connect(transport, {
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
+  });
+  return wrapMcpClient(client);
+}
+
+export async function defaultCreateDownstreamClientFromChannel(
+  endpoint: KernelChannelEndpoint,
+  capabilities: ClientCapabilities,
+  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+): Promise<DownstreamMcpClient> {
+  const client = new Client(
+    { name: "ipab-daemon-session", version: "0.1.0" },
+    { capabilities },
+  );
+  const transport = createKernelChannelTransport(endpoint);
+  await client.connect(transport, {
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
+  });
+  return wrapMcpClient(client);
+}
+
 function extractToolVisibility(tool: Tool): readonly string[] {
   if (isRecord(tool._meta) && isRecord(tool._meta.ui)) {
     const raw = tool._meta.ui.visibility;
@@ -591,11 +766,84 @@ function toAppToolSpec(tool: Tool): AppToolSpec {
   };
 }
 
+function extractToolResourceUri(tool: Tool): string | null {
+  if (!isRecord(tool._meta)) return null;
+  if (
+    isRecord(tool._meta.ui) &&
+    typeof tool._meta.ui.resourceUri === "string" &&
+    tool._meta.ui.resourceUri.startsWith("ui://")
+  ) {
+    return tool._meta.ui.resourceUri;
+  }
+  const legacy = tool._meta["ui/resourceUri"];
+  if (typeof legacy === "string" && legacy.startsWith("ui://")) {
+    return legacy;
+  }
+  return null;
+}
+
+const OFFLINE_CSP_KEYS = [
+  "connectDomains",
+  "resourceDomains",
+  "frameDomains",
+  "baseUriDomains",
+] as const;
+
+function validateOfflineViewMeta(
+  sessionId: string,
+  viewUri: string,
+  meta: Record<string, unknown> | undefined,
+): void {
+  if (!meta || !isRecord(meta.ui)) return;
+  const uiMeta = meta.ui;
+  if (isRecord(uiMeta.csp)) {
+    for (const key of OFFLINE_CSP_KEYS) {
+      const domains = uiMeta.csp[key];
+      if (Array.isArray(domains) && domains.length > 0) {
+        throw new SessionRegistryError(
+          "VIEW_CSP_UNSUPPORTED",
+          `View "${viewUri}" declares non-empty CSP ${key} (${domains.map(String).join(", ")}), which is unsupported by the offline self-contained Session Shell. Use pure-text session_call instead.`,
+          { sessionId, viewUri, field: `csp.${key}`, domains },
+        );
+      }
+    }
+  }
+  if (isRecord(uiMeta.permissions)) {
+    const enabledPermissions = Object.entries(uiMeta.permissions)
+      .filter(([, val]) => val !== false && val !== null && val !== undefined)
+      .map(([key]) => key);
+    if (enabledPermissions.length > 0) {
+      throw new SessionRegistryError(
+        "VIEW_CSP_UNSUPPORTED",
+        `View "${viewUri}" requests browser permissions (${enabledPermissions.join(", ")}), which are unsupported by the offline self-contained Session Shell. Use pure-text session_call instead.`,
+        {
+          sessionId,
+          viewUri,
+          field: "permissions",
+          permissions: enabledPermissions,
+        },
+      );
+    }
+  }
+  if (typeof uiMeta.domain === "string" && uiMeta.domain.trim().length > 0) {
+    throw new SessionRegistryError(
+      "VIEW_CSP_UNSUPPORTED",
+      `View "${viewUri}" requires dedicated domain "${uiMeta.domain}", which is unsupported by the offline self-contained Session Shell. Use pure-text session_call instead.`,
+      { sessionId, viewUri, field: "domain", domain: uiMeta.domain },
+    );
+  }
+}
+
 function inferReadOnly(
   tools: readonly AppToolSpec[],
   mode: SessionMode,
 ): boolean {
-  if (mode === "exec") return true;
+  if (mode === "exec") {
+    return (
+      tools.length > 0 &&
+      tools.every((tool) => tool.annotations?.readOnlyHint === true)
+    );
+  }
   const hasWriteLifecycle = tools.some(
     (tool) => tool.name === "checkpoint" || tool.name === "finish",
   );
@@ -821,14 +1069,14 @@ function startInProcessManagedApp(
       ? [...prepared.argv]
       : [...prepared.argv, "--no-open"];
 
-  let resolveReady!: (descriptor: OpenDescriptor) => void;
+  let resolveReady!: (readyResult: ManagedAppReadyResult) => void;
   let rejectReady!: (error: Error) => void;
   let readySettled = false;
-  const ready = new Promise<OpenDescriptor>((res, rej) => {
-    resolveReady = (descriptor) => {
+  const ready = new Promise<ManagedAppReadyResult>((res, rej) => {
+    resolveReady = (readyResult) => {
       if (!readySettled) {
         readySettled = true;
-        res(descriptor);
+        res(readyResult);
       }
     };
     rejectReady = (err) => {
@@ -844,6 +1092,11 @@ function startInProcessManagedApp(
   const exited = new Promise<ManagedDaemonAppExit>((res) => {
     resolveExited = res;
   });
+
+  const useContextServer = typeof runHost.attachContextServer === "function";
+  let contextServer: ContextServer | undefined;
+  let channelOpened = false;
+  let descriptorReceived = false;
 
   const ipcRequests = new Map<number, AbortController>();
   const ipcTasks = new Set<Promise<void>>();
@@ -982,6 +1235,9 @@ function startInProcessManagedApp(
     }
 
     void (async () => {
+      if (contextServer) {
+        await contextServer.close().catch(() => {});
+      }
       await Promise.allSettled([...ipcTasks]);
       let exitCode = code ?? (cancellation || (signal ? 143 : 1));
       let outputCid: string | null = null;
@@ -1044,28 +1300,154 @@ function startInProcessManagedApp(
     };
   }
 
-  child.on("message", onMessage);
-
-  let firstLineDone = false;
-  let firstLineBytes = 0;
-  const firstLineChunks: Buffer[] = [];
-
-  const handleFirstLineFailure = (error: HostError) => {
-    firstLineDone = true;
-    rejectReady(error);
-    terminateChild(false, error);
-  };
-
-  child.stdout?.on("data", (rawChunk: Buffer | string) => {
-    const chunk =
-      typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
-    if (firstLineDone) {
-      return;
+  if (useContextServer) {
+    const channels = new Map<string, KernelChannelHandler>([
+      [
+        IPAB_MCP_CHANNEL_NAME,
+        {
+          onOpen(endpoint, ctx) {
+            if (descriptorReceived) {
+              throw new IpabAbiError(
+                "CHANNEL_ALREADY_OPEN",
+                `Conflicting MCP registration: OpenDescriptor was already emitted for session "${options.sessionId}".`,
+              );
+            }
+            channelOpened = true;
+            resolveReady({
+              kind: "channel",
+              endpoint,
+              ...(ctx.metadata !== undefined ? { metadata: ctx.metadata } : {}),
+            });
+          },
+        },
+      ],
+    ]);
+    try {
+      contextServer = runHost.attachContextServer!(prepared.runId, child, {
+        fatal: (error) => {
+          terminateChild(false, error);
+        },
+        channels,
+      });
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      terminateChild(false, err);
+      finalize(null, null, err);
+      return {
+        pid: child.pid ?? null,
+        ready,
+        exited,
+        close: async () => {
+          await exited;
+        },
+      };
     }
-    const newlineIndex = chunk.indexOf(0x0a);
-    if (newlineIndex === -1) {
-      firstLineBytes += chunk.length;
-      if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+
+    // With ContextServer enabled, ordinary non-OpenDescriptor stdout text MUST NOT kill the child.
+    let lineChunks: Buffer[] = [];
+    let lineBytes = 0;
+    let lineOversized = false;
+
+    const processStdoutLine = (rawLine: string) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          const descriptor = parseOpenDescriptor(parsed);
+          if (channelOpened) {
+            options.onDiagnostic(
+              `[session][${options.sessionId}] Ignoring conflicting OpenDescriptor after ipab.mcp channel already opened.`,
+            );
+            return;
+          }
+          if (!descriptorReceived) {
+            descriptorReceived = true;
+            resolveReady({ kind: "descriptor", descriptor });
+          }
+          return;
+        } catch {
+          // Ordinary JSON-looking stdout line; ignore cleanly.
+        }
+      }
+      options.onDiagnostic(
+        `[session][${options.sessionId}][stdout] ${trimmed}`,
+      );
+    };
+
+    child.stdout?.on("data", (rawChunk: Buffer | string) => {
+      const chunk =
+        typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+      let offset = 0;
+      while (offset < chunk.length) {
+        const nlIndex = chunk.indexOf(0x0a, offset);
+        if (nlIndex === -1) {
+          const slice = chunk.subarray(offset);
+          if (!lineOversized) {
+            lineBytes += slice.length;
+            if (lineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+              lineOversized = true;
+              lineChunks = [];
+            } else {
+              lineChunks.push(slice);
+            }
+          }
+          break;
+        }
+        const slice = chunk.subarray(offset, nlIndex);
+        if (!lineOversized) {
+          if (lineBytes + slice.length <= MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+            lineChunks.push(slice);
+            const rawLine = Buffer.concat(lineChunks)
+              .toString("utf8")
+              .replace(/\r$/, "");
+            processStdoutLine(rawLine);
+          }
+        }
+        lineChunks = [];
+        lineBytes = 0;
+        lineOversized = false;
+        offset = nlIndex + 1;
+      }
+    });
+  } else {
+    child.on("message", onMessage);
+
+    let firstLineDone = false;
+    let firstLineBytes = 0;
+    const firstLineChunks: Buffer[] = [];
+
+    const handleFirstLineFailure = (error: HostError) => {
+      firstLineDone = true;
+      rejectReady(error);
+      terminateChild(false, error);
+    };
+
+    child.stdout?.on("data", (rawChunk: Buffer | string) => {
+      const chunk =
+        typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+      if (firstLineDone) {
+        return;
+      }
+      const newlineIndex = chunk.indexOf(0x0a);
+      if (newlineIndex === -1) {
+        firstLineBytes += chunk.length;
+        if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
+          handleFirstLineFailure(
+            new HostError(
+              `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
+              1,
+              "DESCRIPTOR_TOO_LARGE",
+              "execution",
+            ),
+          );
+          return;
+        }
+        firstLineChunks.push(chunk);
+        return;
+      }
+      const linePart = chunk.subarray(0, newlineIndex);
+      if (firstLineBytes + linePart.length > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
         handleFirstLineFailure(
           new HostError(
             `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
@@ -1076,43 +1458,29 @@ function startInProcessManagedApp(
         );
         return;
       }
-      firstLineChunks.push(chunk);
-      return;
-    }
-    const linePart = chunk.subarray(0, newlineIndex);
-    if (firstLineBytes + linePart.length > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-      handleFirstLineFailure(
-        new HostError(
-          `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
-          1,
-          "DESCRIPTOR_TOO_LARGE",
-          "execution",
-        ),
-      );
-      return;
-    }
-    firstLineChunks.push(linePart);
-    firstLineDone = true;
-    const rawLine = Buffer.concat(firstLineChunks)
-      .toString("utf8")
-      .replace(/\r$/, "");
-    firstLineChunks.length = 0;
+      firstLineChunks.push(linePart);
+      firstLineDone = true;
+      const rawLine = Buffer.concat(firstLineChunks)
+        .toString("utf8")
+        .replace(/\r$/, "");
+      firstLineChunks.length = 0;
 
-    try {
-      const parsed: unknown = JSON.parse(rawLine);
-      const descriptor = parseOpenDescriptor(parsed);
-      resolveReady(descriptor);
-    } catch (error) {
-      handleFirstLineFailure(
-        new HostError(
-          `Invalid OpenDescriptor from App: ${formatError(error)}`,
-          1,
-          "INVALID_OPEN_DESCRIPTOR",
-          "execution",
-        ),
-      );
-    }
-  });
+      try {
+        const parsed: unknown = JSON.parse(rawLine);
+        const descriptor = parseOpenDescriptor(parsed);
+        resolveReady(descriptor);
+      } catch (error) {
+        handleFirstLineFailure(
+          new HostError(
+            `Invalid OpenDescriptor from App: ${formatError(error)}`,
+            1,
+            "INVALID_OPEN_DESCRIPTOR",
+            "execution",
+          ),
+        );
+      }
+    });
+  }
 
   child.stderr?.on("data", (rawChunk: Buffer | string) => {
     const text =
@@ -1174,6 +1542,11 @@ export class SessionRegistry {
     capabilities: ClientCapabilities,
     options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ) => Promise<DownstreamMcpClient>;
+  private readonly createDownstreamClientFromChannelFn: (
+    endpoint: KernelChannelEndpoint,
+    capabilities: ClientCapabilities,
+    options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ) => Promise<DownstreamMcpClient>;
   private readonly isProcessAlive: (pid: number) => boolean;
   private readonly onDiagnostic: (text: string) => void;
 
@@ -1198,6 +1571,9 @@ export class SessionRegistry {
     this.startManagedAppFn = options.startManagedApp;
     this.createDownstreamClientFn =
       options.createDownstreamClient ?? defaultCreateDownstreamClient;
+    this.createDownstreamClientFromChannelFn =
+      options.createDownstreamClientFromChannel ??
+      defaultCreateDownstreamClientFromChannel;
     this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
     this.onDiagnostic = options.onDiagnostic ?? (() => {});
   }
@@ -1307,6 +1683,8 @@ export class SessionRegistry {
         error: errorMsg,
         allTools: [],
         views: [],
+        declaredResources: new Set<string>(),
+        supportsOpenSave: mode === "open",
         toolsLoaded: false,
         attachedViewports: new Set<string>(),
         cliCloseWaiters: [],
@@ -1615,7 +1993,7 @@ export class SessionRegistry {
     if (session.connectingPromise) {
       return session.connectingPromise;
     }
-    if (!session.mcpUrl) {
+    if (!session.mcpUrl && !session.channelEndpoint) {
       throw new SessionRegistryError(
         "SESSION_NO_MCP",
         `Session "${session.sessionId}" does not expose a downstream MCP endpoint.`,
@@ -1629,18 +2007,28 @@ export class SessionRegistry {
       try {
         if (!client) {
           const capabilities: ClientCapabilities = {
-            experimental: {
+            extensions: {
               [MCP_APPS_EXTENSION_ID]: {
                 mimeTypes: [MCP_APPS_MIME_TYPE],
               },
             },
           };
+          const channelEndpoint = session.channelEndpoint;
           client = await withTimeout(
             (signal) =>
-              this.createDownstreamClientFn(session.mcpUrl!, capabilities, {
-                signal,
-                timeoutMs: this.startupTimeoutMs,
-              }),
+              channelEndpoint
+                ? this.createDownstreamClientFromChannelFn(
+                    channelEndpoint,
+                    capabilities,
+                    {
+                      signal,
+                      timeoutMs: this.startupTimeoutMs,
+                    },
+                  )
+                : this.createDownstreamClientFn(session.mcpUrl!, capabilities, {
+                    signal,
+                    timeoutMs: this.startupTimeoutMs,
+                  }),
             this.startupTimeoutMs,
             `Downstream MCP connect for session ${session.sessionId}`,
           );
@@ -1679,16 +2067,36 @@ export class SessionRegistry {
             );
           }
           session.allTools = toolsRes.tools.map(toAppToolSpec);
-          session.views = resourcesRes.resources
-            .filter((r) => r.uri.startsWith("ui://"))
-            .map((r) => ({
-              uri: r.uri,
-              name: r.name,
-              ...(r.description !== undefined
-                ? { description: r.description }
-                : {}),
-              ...(r.mimeType !== undefined ? { mimeType: r.mimeType } : {}),
-            }));
+          const viewsMap = new Map<string, AppViewSpec>();
+          const declaredResources = new Set<string>();
+          for (const r of resourcesRes.resources) {
+            declaredResources.add(r.uri);
+            if (r.uri.startsWith("ui://")) {
+              viewsMap.set(r.uri, {
+                uri: r.uri,
+                name: r.name,
+                ...(r.description !== undefined
+                  ? { description: r.description }
+                  : {}),
+                ...(r.mimeType !== undefined ? { mimeType: r.mimeType } : {}),
+              });
+            }
+          }
+          for (const tool of toolsRes.tools) {
+            const toolViewUri = extractToolResourceUri(tool);
+            if (toolViewUri) {
+              declaredResources.add(toolViewUri);
+              if (!viewsMap.has(toolViewUri)) {
+                viewsMap.set(toolViewUri, {
+                  uri: toolViewUri,
+                  name: tool.name,
+                  mimeType: MCP_APPS_MIME_TYPE,
+                });
+              }
+            }
+          }
+          session.views = [...viewsMap.values()];
+          session.declaredResources = declaredResources;
           session.viewUri = session.views[0]?.uri ?? null;
           session.readOnly = inferReadOnly(session.allTools, session.mode);
           session.toolsLoaded = true;
@@ -1769,7 +2177,7 @@ export class SessionRegistry {
       bundleCid: prepared.targetCid ?? null,
       appCid: prepared.appCid,
       runId: prepared.runId,
-      readOnly: mode === "exec",
+      readOnly: false,
       webUrl: null,
       mcpUrl: null,
       viewUri: null,
@@ -1780,6 +2188,8 @@ export class SessionRegistry {
       updatedAt: now,
       allTools: [],
       views: [],
+      declaredResources: new Set<string>(),
+      supportsOpenSave: mode === "open",
       toolsLoaded: false,
       attachedViewports: new Set(meta.viewportId ? [meta.viewportId] : []),
       cliCloseWaiters: [],
@@ -1798,31 +2208,65 @@ export class SessionRegistry {
       session.managedApp = managedApp;
       session.pid = managedApp.pid;
 
-      // Monitor unexpected exit -> transition active/detached to crashed
+      // Monitor process exit -> normal code 0 exit transitions to finished; non-zero or signal transitions to crashed
       void managedApp.exited.then((exit) => {
         if (session.status === "active" || session.status === "detached") {
-          session.status = "crashed";
-          session.error = `App process exited unexpectedly (code=${String(exit.code)}, signal=${String(exit.signal)}).`;
-          session.updatedAt = new Date().toISOString();
+          session.unsubChannelClose?.();
+          session.unsubChannelClose = undefined;
+          session.channelEndpoint = undefined;
           const client = session.downstreamClient;
           session.downstreamClient = undefined;
           void client?.close().catch(() => {});
+          if (exit.code === 0 && !exit.signal && !exit.cancelled) {
+            session.status = "finished";
+            session.saved = false;
+            session.outputCid = exit.outputCid ?? null;
+            session.error = null;
+          } else {
+            session.status = "crashed";
+            session.error = `App process exited unexpectedly (code=${String(exit.code)}, signal=${String(exit.signal)}).`;
+          }
+          session.updatedAt = new Date().toISOString();
           void this.persist();
         }
       });
 
-      const descriptor = await withTimeout(
+      const readyResult = await withTimeout(
         () => managedApp!.ready,
         this.startupTimeoutMs,
         `Starting ${mode} app for session ${sessionId}`,
       );
-      session.webUrl = descriptor.interfaces.web?.url ?? null;
-      session.mcpUrl = descriptor.interfaces.mcp?.url ?? null;
-      if (descriptor.bundleCid) session.bundleCid = descriptor.bundleCid;
-      if (descriptor.appCid) session.appCid = descriptor.appCid;
-
-      if (session.mcpUrl) {
+      if ("kind" in readyResult && readyResult.kind === "channel") {
+        session.webUrl = null;
+        session.mcpUrl = null;
+        session.channelEndpoint = readyResult.endpoint;
+        if (
+          isRecord(readyResult.metadata) &&
+          isRecord(readyResult.metadata.lifecycle) &&
+          readyResult.metadata.lifecycle.kind === "open-v1"
+        ) {
+          session.supportsOpenSave = true;
+        }
+        session.unsubChannelClose = readyResult.endpoint.onClose(() => {
+          if (session.status === "active" || session.status === "detached") {
+            session.channelEndpoint = undefined;
+            const client = session.downstreamClient;
+            session.downstreamClient = undefined;
+            void client?.close().catch(() => {});
+          }
+        });
         await this.ensureDownstreamConnected(session);
+      } else {
+        const descriptor =
+          "kind" in readyResult ? readyResult.descriptor : readyResult;
+        session.webUrl = descriptor.interfaces.web?.url ?? null;
+        session.mcpUrl = descriptor.interfaces.mcp?.url ?? null;
+        if (descriptor.bundleCid) session.bundleCid = descriptor.bundleCid;
+        if (descriptor.appCid) session.appCid = descriptor.appCid;
+
+        if (session.mcpUrl) {
+          await this.ensureDownstreamConnected(session);
+        }
       }
 
       session.status = "active";
@@ -1835,6 +2279,9 @@ export class SessionRegistry {
         views: [...session.views],
       };
     } catch (cause) {
+      session.unsubChannelClose?.();
+      session.unsubChannelClose = undefined;
+      session.channelEndpoint = undefined;
       const client = session.downstreamClient;
       session.downstreamClient = undefined;
       await client?.close().catch(() => {});
@@ -2011,6 +2458,8 @@ export class SessionRegistry {
       updatedAt: now,
       allTools: [],
       views: [],
+      declaredResources: new Set<string>(),
+      supportsOpenSave: params.mode === "open",
       toolsLoaded: false,
       attachedViewports: new Set<string>(),
       cliCloseWaiters: [],
@@ -2102,7 +2551,7 @@ export class SessionRegistry {
     const session = this.requireSession(sessionId);
     if (
       (session.status === "active" || session.status === "detached") &&
-      session.mcpUrl &&
+      (session.mcpUrl || session.channelEndpoint) &&
       !session.toolsLoaded
     ) {
       await this.ensureDownstreamConnected(session);
@@ -2154,7 +2603,7 @@ export class SessionRegistry {
         { sessionId, status: session.status },
       );
     }
-    if (session.mcpUrl && !session.toolsLoaded) {
+    if ((session.mcpUrl || session.channelEndpoint) && !session.toolsLoaded) {
       await this.ensureDownstreamConnected(session);
     }
     let resolvedViewUri = viewUri ?? session.viewUri;
@@ -2217,6 +2666,20 @@ export class SessionRegistry {
         { sessionId },
       );
     }
+    if (
+      viewUri !== undefined &&
+      !session.views.some((v) => v.uri === viewUri)
+    ) {
+      throw new SessionRegistryError(
+        "VIEW_NOT_FOUND",
+        `View "${viewUri}" is not declared by session "${sessionId}". Available views: ${session.views.map((v) => v.uri).join(", ") || "(none)"}.`,
+        {
+          sessionId,
+          viewUri,
+          availableViews: session.views.map((v) => v.uri),
+        },
+      );
+    }
 
     const result = await withTimeout(
       (signal) =>
@@ -2252,13 +2715,62 @@ export class SessionRegistry {
       );
     }
 
+    const entryMeta =
+      "_meta" in htmlEntry && isRecord(htmlEntry._meta)
+        ? htmlEntry._meta
+        : undefined;
+    const resultMeta =
+      "_meta" in result && isRecord(result._meta) ? result._meta : undefined;
+    const meta =
+      resultMeta || entryMeta
+        ? { ...(resultMeta ?? {}), ...(entryMeta ?? {}) }
+        : undefined;
+
+    validateOfflineViewMeta(sessionId, resolvedUri, meta);
+
     return {
       sessionId,
       viewUri: resolvedUri,
       webUrl: session.webUrl,
       mimeType: htmlEntry.mimeType ?? MCP_APPS_MIME_TYPE,
       html: htmlEntry.text,
+      ...(meta !== undefined ? { meta } : {}),
     };
+  }
+
+  async readSessionResource(
+    sessionId: string,
+    uri: string,
+  ): Promise<ReadResourceResult> {
+    const session = this.requireSession(sessionId);
+    if (session.status !== "active" && session.status !== "detached") {
+      throw new SessionRegistryError(
+        "SESSION_NOT_CALLABLE",
+        `Session "${sessionId}" is in status "${session.status}" and cannot read resources.`,
+        { sessionId, status: session.status },
+      );
+    }
+    const client = await this.ensureDownstreamConnected(session);
+    if (!session.declaredResources.has(uri)) {
+      throw new SessionRegistryError(
+        "RESOURCE_NOT_FOUND",
+        `Resource "${uri}" is not declared by session "${sessionId}".`,
+        {
+          sessionId,
+          uri,
+          availableResources: [...session.declaredResources],
+        },
+      );
+    }
+    return await withTimeout(
+      (signal) =>
+        client.readResource(
+          { uri },
+          { signal, timeoutMs: this.downstreamTimeoutMs },
+        ),
+      this.downstreamTimeoutMs,
+      `Reading resource ${uri} for session ${sessionId}`,
+    );
   }
 
   async callTool(
@@ -2427,6 +2939,23 @@ export class SessionRegistry {
       };
     }
 
+    // Non-Open sessions cannot save or publish Open outputs
+    if (
+      !session.supportsOpenSave &&
+      (params.save === true || params.publishTarget !== undefined)
+    ) {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        `Session "${session.sessionId}" does not support Open save/publish semantics (requires open mode or open-v1 lifecycle).`,
+        {
+          sessionId: session.sessionId,
+          mode: session.mode,
+          supportsOpenSave: false,
+        },
+        2,
+      );
+    }
+
     // Editable open session requires explicit save: boolean
     if (
       session.mode === "open" &&
@@ -2487,12 +3016,16 @@ export class SessionRegistry {
           }
         }
 
+        session.unsubChannelClose?.();
+        session.unsubChannelClose = undefined;
+        session.channelEndpoint = undefined;
         const client = session.downstreamClient;
         session.downstreamClient = undefined;
         await client?.close().catch(() => {});
 
         if (session.managedApp) {
-          const shouldCancel = !effectiveSave && !session.readOnly;
+          const shouldCancel =
+            session.supportsOpenSave && !effectiveSave && !session.readOnly;
           let exit: ManagedDaemonAppExit | undefined;
           if (effectiveSave) {
             exit = await new Promise<ManagedDaemonAppExit | undefined>(
@@ -3075,6 +3608,9 @@ export class SessionRegistry {
   async shutdown(): Promise<void> {
     const tasks: Promise<void>[] = [];
     for (const session of this.sessions.values()) {
+      session.unsubChannelClose?.();
+      session.unsubChannelClose = undefined;
+      session.channelEndpoint = undefined;
       const client = session.downstreamClient;
       session.downstreamClient = undefined;
       if (client) {

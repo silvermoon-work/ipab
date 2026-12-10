@@ -70,7 +70,7 @@ import {
   selectedIds,
   type StoreFactory,
 } from "./history.js";
-import { ContextHandler } from "./ipc.js";
+import { ContextHandler, ContextServer } from "./ipc.js";
 import { logFiles } from "./logs.js";
 import {
   formalName,
@@ -182,6 +182,7 @@ interface ActiveRunSession {
   owner: Ownership;
   output: OutputSpace;
   handler: ContextHandler;
+  contextServer?: ContextServer;
   controller: AbortController;
   directory: string;
   entryPath: string;
@@ -3394,6 +3395,9 @@ export class DaemonService {
         }
         record.log = logComplete ? "complete" : "incomplete";
       }
+      if (session.contextServer) {
+        await session.contextServer.close();
+      }
       await handler.close();
       if (fatalError && !cancellation) {
         throw new HostError(fatalError, 1, "EXECUTION_FAILED", "execution");
@@ -3492,6 +3496,13 @@ export class DaemonService {
     const { record, owner, handler } = session;
     session.phase = "finalizing";
     try {
+      if (session.contextServer) {
+        try {
+          await session.contextServer.close();
+        } catch {
+          // Best-effort close.
+        }
+      }
       try {
         await handler.close();
       } catch {
@@ -3686,6 +3697,59 @@ export class DaemonService {
           signal,
         )) as { result: unknown };
         return decodeIpcValue(res.result);
+      },
+      attachContextServer: (runId, child, options) => {
+        const session = this.activeRuns.get(runId);
+        if (!session || session.finished) {
+          throw new HostError(
+            `Active run "${runId}" not found.`,
+            1,
+            "NOT_FOUND",
+            "execution",
+          );
+        }
+        if (session.contextServer) {
+          throw new HostError(
+            `ContextServer is already attached to run "${runId}".`,
+            1,
+            "ALREADY_ATTACHED",
+            "execution",
+          );
+        }
+        if (session.phase === "prepared") {
+          session.phase = "running";
+        }
+        session.pid = child.pid ?? null;
+        const h = session.handler;
+        const server = new ContextServer({
+          child,
+          store: h.store,
+          owner: h.owner,
+          output: h.output,
+          appCid: h.appCid,
+          fatal: options.fatal,
+          ...(h.resolveBundleReference !== undefined
+            ? { resolveBundleReference: h.resolveBundleReference }
+            : {}),
+          ...(h.supportedTypes !== undefined
+            ? { supportedTypes: h.supportedTypes }
+            : {}),
+          ...(h.explorerRead !== undefined
+            ? { explorerRead: h.explorerRead }
+            : {}),
+          ...(h.consoleHandlers !== undefined
+            ? { consoleHandlers: h.consoleHandlers }
+            : {}),
+          ...(h.reportOpenSession !== undefined
+            ? { reportOpenSession: h.reportOpenSession }
+            : {}),
+          ...(options.channels !== undefined
+            ? { channels: options.channels }
+            : {}),
+          grantedCapabilities: h.grantedCapabilities,
+        });
+        session.contextServer = server;
+        return server;
       },
       finishRun: async (runId, params) => {
         return (await this.handleRunFinish(

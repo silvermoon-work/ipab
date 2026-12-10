@@ -150,7 +150,11 @@ const DOMAIN_PREFIXES = [
   "skill_",
 ] as const;
 
-const APP_ONLY_TOOLS = ["session_ui_fetch", "session_ui_call"] as const;
+const APP_ONLY_TOOLS = [
+  "session_ui_fetch",
+  "session_ui_call",
+  "session_ui_read_resource",
+] as const;
 
 function textOf(result: unknown): string {
   const content = (result as { content?: Array<{ text?: string }> }).content;

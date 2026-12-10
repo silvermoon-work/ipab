@@ -598,6 +598,24 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       ui: { visibility: ["app"] },
     },
   },
+  {
+    name: "session_ui_read_resource",
+    description:
+      "Internal MCP App shell tool: read a declared resource from a Session on behalf of its UI view.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Target Session ID." },
+        uri: { type: "string", description: "Declared resource URI." },
+      },
+      required: ["sessionId", "uri"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
 
   // ---- 4. Profile ----
   {
@@ -1488,7 +1506,9 @@ export class DaemonMcpServer {
             webUrl: fetched.webUrl,
             mimeType: fetched.mimeType,
             html: fetched.html,
+            ...(fetched.meta !== undefined ? { meta: fetched.meta } : {}),
           },
+          ...(fetched.meta !== undefined ? { _meta: fetched.meta } : {}),
         };
       }
       case "session_ui_call": {
@@ -1506,6 +1526,29 @@ export class DaemonMcpServer {
             ? { structuredContent: downstream.structuredContent }
             : {}),
           ...(downstream.isError ? { isError: true } : {}),
+          ...(downstream._meta !== undefined
+            ? { _meta: downstream._meta }
+            : {}),
+        };
+      }
+      case "session_ui_read_resource": {
+        const sessionId = strArg(args, "sessionId", true);
+        const uri = strArg(args, "uri", true);
+        const resource = await registry.readSessionResource(sessionId, uri);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Read resource ${uri} from session ${sessionId}.`,
+            },
+          ],
+          structuredContent: {
+            sessionId,
+            uri,
+            contents: resource.contents,
+            ...(resource._meta !== undefined ? { _meta: resource._meta } : {}),
+          },
+          ...(resource._meta !== undefined ? { _meta: resource._meta } : {}),
         };
       }
 

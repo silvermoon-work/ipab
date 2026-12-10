@@ -51,6 +51,7 @@ export interface FakeAppTool {
   readonly name: string;
   readonly description?: string;
   readonly inputSchema?: Record<string, unknown>;
+  readonly annotations?: Tool["annotations"];
   /** Emulates `_meta.ui.visibility` on the downstream tool. */
   readonly visibility?: readonly string[];
   /** Emulates `_meta.ui.resourceUri` on the downstream tool. */
@@ -113,6 +114,9 @@ export class FakeDownstreamApp {
         properties: {},
         additionalProperties: false,
       }) as Tool["inputSchema"],
+      ...(tool.annotations !== undefined
+        ? { annotations: tool.annotations }
+        : {}),
       ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
     };
   }
@@ -330,13 +334,14 @@ export function fakeManagedApp(
   const exited = new Promise<Exit>((done) => {
     resolveExit = done;
   });
-  const settle = (cancelled: boolean) => {
+  const settle = (cancelled: boolean, crashed = false) => {
     if (settled) return;
     settled = true;
+    const code = options.exitCode ?? (crashed ? 1 : 0);
     resolveExit({
-      code: options.exitCode ?? 0,
+      code,
       signal: options.signal ?? null,
-      exitCode: options.exitCode ?? 0,
+      exitCode: code,
       cancelled,
       outputCid: options.outputCid ?? null,
     });
@@ -364,7 +369,7 @@ export function fakeManagedApp(
     exited,
     closeCount: 0,
     crash() {
-      settle(false);
+      settle(false, true);
     },
     close(closeOptions) {
       handle.closeCount += 1;

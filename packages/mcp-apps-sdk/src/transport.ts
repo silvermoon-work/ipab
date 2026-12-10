@@ -29,6 +29,10 @@ function isValidJsonRpcMessage(value: unknown): value is JSONRPCMessage {
   return "result" in value || isPlainObject(value["error"]);
 }
 
+function sanitizeJsonRpcMessage(message: JSONRPCMessage): JSONRPCMessage {
+  return JSON.parse(JSON.stringify(message)) as JSONRPCMessage;
+}
+
 export function createIpabChannelTransport(channel: IpabChannel): Transport {
   let started = false;
   let closed = false;
@@ -104,7 +108,7 @@ export function createIpabChannelTransport(channel: IpabChannel): Transport {
           "Cannot send message on a closed IPAB MCP transport.",
         );
       }
-      await channel.send(message);
+      await channel.send(sanitizeJsonRpcMessage(message));
     },
 
     close(): Promise<void> {

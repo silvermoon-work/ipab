@@ -1,6 +1,26 @@
 import type { ChildProcess } from "node:child_process";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { openBundle } from "@ipab/bundle";
+import {
+  IPAB_ABI_VERSION,
+  IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IpabAbiError,
+  type DirEntry,
+  type JsonRpcMessage,
+} from "@ipab/app-sdk";
+import {
+  IPAB_CHANNEL_MAX_IN_FLIGHT,
+  IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+  isChannelCloseFrame,
+  isChannelMessageFrame,
+  isValidChannelName,
+  validateChannelPayload,
+  type ChannelCloseFrame,
+  type ChannelMessageFrame,
+  type KernelChannelEndpoint,
+  type KernelChannelHandler,
+  type KernelHandshakeResult,
+} from "@ipab/app-sdk/protocol";
 import { isSwarmRootSchema } from "./swarm-meta.js";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
@@ -12,6 +32,10 @@ import {
   relativePath,
 } from "./space.js";
 import type { Ownership } from "./history.js";
+
+export type { KernelChannelEndpoint, KernelChannelHandler };
+
+const MAX_DIR_RESPONSE_BYTES = 1_048_576;
 
 class ByteQueue implements AsyncIterable<Uint8Array> {
   private item: { bytes: Uint8Array; consumed: () => void } | undefined;
@@ -80,34 +104,112 @@ export interface ContextConsoleHandlers {
   ) => Promise<unknown>;
 }
 
+export interface ContextHandlerOptions {
+  readonly store: IpfsStore;
+  readonly owner: Ownership;
+  readonly output: OutputSpace;
+  readonly appCid: string;
+  readonly resolveBundleReference?: (
+    reference: string,
+    signal: AbortSignal,
+    swarm?: string,
+  ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
+  readonly supportedTypes?: ReadonlySet<string>;
+  readonly explorerRead?: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+  readonly consoleHandlers?: ContextConsoleHandlers;
+  readonly reportOpenSession?: (
+    report: unknown,
+    signal: AbortSignal,
+  ) => Promise<void>;
+  readonly enableChannels?: boolean;
+  readonly grantedCapabilities?: ReadonlySet<string>;
+}
+
 export class ContextHandler {
+  readonly store: IpfsStore;
+  readonly owner: Ownership;
+  readonly output: OutputSpace;
+  readonly appCid: string;
+  readonly resolveBundleReference?:
+    | ((
+        reference: string,
+        signal: AbortSignal,
+        swarm?: string,
+      ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>)
+    | undefined;
+  readonly supportedTypes?: ReadonlySet<string> | undefined;
+  readonly explorerRead?:
+    ((request: unknown, signal: AbortSignal) => Promise<unknown>) | undefined;
+  readonly consoleHandlers?: ContextConsoleHandlers | undefined;
+  readonly reportOpenSession?:
+    ((report: unknown, signal: AbortSignal) => Promise<void>) | undefined;
+  readonly enableChannels: boolean;
+  readonly grantedCapabilities: ReadonlySet<string>;
   private readonly reads = new Map<number, ReadStream>();
   private readonly writes = new Map<number, WriteStream>();
   private readonly shallowRoots = new Set<string>();
   private openingReads = 0;
   private sequence = 0;
   private closed = false;
-  constructor(
-    readonly store: IpfsStore,
-    readonly owner: Ownership,
-    readonly output: OutputSpace,
-    readonly appCid: string,
-    readonly resolveBundleReference?: (
-      reference: string,
-      signal: AbortSignal,
-      swarm?: string,
-    ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>,
-    readonly supportedTypes?: ReadonlySet<string>,
-    readonly explorerRead?: (
-      request: unknown,
-      signal: AbortSignal,
-    ) => Promise<unknown>,
-    readonly consoleHandlers?: ContextConsoleHandlers,
-    readonly reportOpenSession?: (
-      report: unknown,
-      signal: AbortSignal,
-    ) => Promise<void>,
-  ) {}
+
+  constructor(options: ContextHandlerOptions) {
+    this.store = options.store;
+    this.owner = options.owner;
+    this.output = options.output;
+    this.appCid = options.appCid;
+    this.resolveBundleReference = options.resolveBundleReference;
+    this.supportedTypes = options.supportedTypes;
+    this.explorerRead = options.explorerRead;
+    this.consoleHandlers = options.consoleHandlers;
+    this.reportOpenSession = options.reportOpenSession;
+    this.enableChannels = options.enableChannels ?? false;
+    this.grantedCapabilities = options.grantedCapabilities ?? new Set<string>();
+  }
+
+  get activeStreamCount(): number {
+    return this.reads.size + this.writes.size + this.openingReads;
+  }
+
+  capabilities(): string[] {
+    const caps = new Set<string>([
+      "vfs",
+      "output",
+      "open-session",
+      "raw-block",
+    ]);
+    if (this.enableChannels) caps.add("channels");
+    for (const cap of this.grantedCapabilities) caps.add(cap);
+    return [...caps];
+  }
+
+  private async retainIfNotShallowRoot(
+    root: string,
+    signal: AbortSignal,
+    retainCids: readonly string[],
+  ): Promise<void> {
+    if (this.shallowRoots.has(root)) return;
+    let isV7Root: boolean;
+    try {
+      const probe = await openBundle(CID.parse(root), {
+        signal,
+        shallow: true,
+        resolveCid: (cid, options) =>
+          this.store.block.get(cid.toString(), options),
+      });
+      isV7Root = isSwarmRootSchema(probe.schemaKey);
+    } catch {
+      isV7Root = false;
+    }
+    if (isV7Root) {
+      this.shallowRoots.add(root);
+    } else {
+      await this.owner.retain([...retainCids], signal);
+    }
+  }
+
   async cancelRead(id: number, reason: unknown): Promise<void> {
     const stream = this.reads.get(id);
     if (!stream) return;
@@ -118,6 +220,7 @@ export class ContextHandler {
       this.reads.delete(id);
     }
   }
+
   async handle(
     operation: string,
     args: unknown,
@@ -125,7 +228,128 @@ export class ContextHandler {
   ): Promise<unknown> {
     if (this.closed) throw new HostError("Context handler is closed.");
     signal.throwIfAborted();
+    if (operation === "handshake") {
+      const result: KernelHandshakeResult = {
+        abiVersion: IPAB_ABI_VERSION,
+        appCid: this.appCid,
+        capabilities: this.capabilities(),
+      };
+      return result;
+    }
     if (operation === "identity") return this.appCid;
+    if (operation === "channelOpen") {
+      throw new HostError(
+        "Channels are not supported in this execution mode.",
+        1,
+        "CHANNEL_UNSUPPORTED",
+        "execution",
+      );
+    }
+    if (operation === "channelClose") {
+      if (!this.enableChannels) {
+        throw new HostError(
+          "Channels are not supported in this execution mode.",
+          1,
+          "CHANNEL_UNSUPPORTED",
+          "execution",
+        );
+      }
+      return null;
+    }
+    if (operation === "get") {
+      const data = object(args, "VFS get request");
+      if (
+        typeof data.target !== "string" ||
+        !data.target ||
+        data.target.length > 2048
+      )
+        throw new HostError("VFS target must contain 1..2048 characters.");
+      let subPath: string | undefined;
+      if (data.path !== undefined) {
+        if (typeof data.path !== "string")
+          throw new HostError("Invalid VFS path.");
+        if (data.path.length > 0) {
+          subPath = relativePath(data.path);
+        }
+      }
+      let rootCidStr: string;
+      if (data.target.startsWith("ipab://")) {
+        if (!this.resolveBundleReference)
+          throw new HostError("URI resolution is unavailable in this context.");
+        const resolved = await this.resolveBundleReference(data.target, signal);
+        signal.throwIfAborted();
+        rootCidStr = CID.parse(resolved.cid).toV1().toString();
+        const retainTargets =
+          resolved.targetCid && resolved.targetCid !== rootCidStr
+            ? [resolved.targetCid, rootCidStr]
+            : [rootCidStr];
+        await this.retainIfNotShallowRoot(rootCidStr, signal, retainTargets);
+      } else {
+        let parsedCid: CID;
+        try {
+          parsedCid = CID.parse(data.target);
+        } catch {
+          throw new HostError("Invalid VFS target CID.");
+        }
+        rootCidStr = parsedCid.toV1().toString();
+        await this.retainIfNotShallowRoot(rootCidStr, signal, [rootCidStr]);
+      }
+      signal.throwIfAborted();
+      const lookupPath = subPath ? `${rootCidStr}/${subPath}` : rootCidStr;
+      const node = await this.store.read(lookupPath, { signal });
+      signal.throwIfAborted();
+      const nodeCid = node.cid.toV1().toString();
+      if (node.type === "directory") {
+        const entries: DirEntry[] = [];
+        let estimatedBytes = 64 + nodeCid.length;
+        for await (const entry of node.entries({ signal })) {
+          signal.throwIfAborted();
+          const entryCid = entry.cid.toV1().toString();
+          const childNode = await this.store.read(entry.cid, { signal });
+          signal.throwIfAborted();
+          if (childNode.type === "directory") {
+            entries.push({
+              name: entry.name,
+              type: "directory",
+              cid: entryCid,
+            });
+          } else {
+            const numericSize = Number(childNode.size);
+            entries.push({
+              name: entry.name,
+              type: "file",
+              cid: entryCid,
+              ...(Number.isSafeInteger(numericSize)
+                ? { size: numericSize }
+                : {}),
+            });
+          }
+          estimatedBytes +=
+            48 + Buffer.byteLength(entry.name, "utf8") + entryCid.length;
+          if (estimatedBytes > MAX_DIR_RESPONSE_BYTES * 2) {
+            throw new HostError("Directory listing exceeds 1 MiB.");
+          }
+        }
+        const result = {
+          type: "directory" as const,
+          cid: nodeCid,
+          entries,
+        };
+        if (
+          Buffer.byteLength(JSON.stringify(result), "utf8") >
+          MAX_DIR_RESPONSE_BYTES
+        ) {
+          throw new HostError("Directory listing exceeds 1 MiB.");
+        }
+        return result;
+      }
+      const numericSize = Number(node.size);
+      return {
+        type: "file" as const,
+        cid: nodeCid,
+        ...(Number.isSafeInteger(numericSize) ? { size: numericSize } : {}),
+      };
+    }
     if (operation === "explorerRead") {
       if (!this.explorerRead)
         throw new HostError(
@@ -285,38 +509,31 @@ export class ContextHandler {
       if (this.reads.size + this.writes.size + this.openingReads >= 32)
         throw new HostError("Context stream capacity exceeded.");
       const data = object(args, "read request");
-      if (typeof data.rootCid !== "string" || typeof data.path !== "string")
+      if (typeof data.rootCid !== "string")
+        throw new HostError("Invalid read request.");
+      if (data.path !== undefined && typeof data.path !== "string")
         throw new HostError("Invalid read request.");
       const root = CID.parse(data.rootCid).toV1().toString();
-      relativePath(data.path);
+      if (data.path !== undefined) relativePath(data.path);
       this.openingReads++;
       try {
-        if (!this.shallowRoots.has(root)) {
-          let isV7Root = false;
-          try {
-            const probe = await openBundle(CID.parse(root), {
-              signal,
-              shallow: true,
-              resolveCid: (cid, options) =>
-                this.store.block.get(cid.toString(), options),
-            });
-            isV7Root = isSwarmRootSchema(probe.schemaKey);
-          } catch {
-            isV7Root = false;
-          }
-          if (isV7Root) this.shallowRoots.add(root);
-          else await this.owner.retain([root], signal);
-        }
+        await this.retainIfNotShallowRoot(root, signal, [root]);
         signal.throwIfAborted();
-        const directory = await this.store.read(root, { signal });
-        signal.throwIfAborted();
-        if (directory.type !== "directory")
-          throw new HostError("Space root must be a UnixFS directory.");
         const controller = new AbortController();
         const readSignal = AbortSignal.any([signal, controller.signal]);
         let iterator: AsyncIterator<Uint8Array> | undefined;
         try {
-          const node = await this.store.read(`${root}/${data.path}`, {
+          let readTarget: string;
+          if (data.path !== undefined) {
+            const directory = await this.store.read(root, { signal });
+            signal.throwIfAborted();
+            if (directory.type !== "directory")
+              throw new HostError("Space root must be a UnixFS directory.");
+            readTarget = `${root}/${data.path}`;
+          } else {
+            readTarget = root;
+          }
+          const node = await this.store.read(readTarget, {
             signal: readSignal,
           });
           readSignal.throwIfAborted();
@@ -463,12 +680,17 @@ export class ContextHandler {
       if (typeof data.path !== "string" || typeof data.rootCid !== "string")
         throw new HostError("Invalid link request.");
       signal.throwIfAborted();
+      const canonicalCid = CID.parse(data.rootCid).toV1().toString();
       await this.output.link(data.path, data.rootCid, signal);
-      signal.throwIfAborted();
-      return null;
+      if (signal.aborted) {
+        this.output.fail(signal.reason);
+        signal.throwIfAborted();
+      }
+      return canonicalCid;
     }
     throw new HostError("Unknown context operation.");
   }
+
   async close(extraTasks: Iterable<Promise<void>> = []): Promise<void> {
     this.closed = true;
     for (const stream of this.writes.values()) {
@@ -497,42 +719,449 @@ export class ContextHandler {
   }
 }
 
+export interface ContextServerOptions {
+  readonly child: ChildProcess;
+  readonly store: IpfsStore;
+  readonly owner: Ownership;
+  readonly output: OutputSpace;
+  readonly fatal: (error: Error) => void;
+  readonly appCid: string;
+  readonly resolveBundleReference?: (
+    reference: string,
+    signal: AbortSignal,
+    swarm?: string,
+  ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
+  readonly supportedTypes?: ReadonlySet<string>;
+  readonly explorerRead?: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+  readonly consoleHandlers?: ContextConsoleHandlers;
+  readonly reportOpenSession?: (
+    report: unknown,
+    signal: AbortSignal,
+  ) => Promise<void>;
+  readonly channels?: ReadonlyMap<string, KernelChannelHandler>;
+  readonly grantedCapabilities?: ReadonlySet<string>;
+}
+
+interface ServerChannelInternal {
+  readonly channelId: string;
+  readonly name: string;
+  readonly maxFrameBytes: number;
+  readonly endpoint: KernelChannelEndpoint;
+  readonly closed: boolean;
+  markOpenReplySent(): void;
+  deliverMessage(payload: JsonRpcMessage): void;
+  closeFromRemote(reason?: string): void;
+  closeLocal(reason?: string, notifyRemote?: boolean): void;
+}
+
 export class ContextServer {
+  readonly child: ChildProcess;
+  readonly store: IpfsStore;
+  readonly owner: Ownership;
+  readonly output: OutputSpace;
+  readonly fatal: (error: Error) => void;
+  readonly appCid: string;
+  readonly resolveBundleReference?:
+    | ((
+        reference: string,
+        signal: AbortSignal,
+        swarm?: string,
+      ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>)
+    | undefined;
+  readonly supportedTypes?: ReadonlySet<string> | undefined;
+  private readonly channels?:
+    ReadonlyMap<string, KernelChannelHandler> | undefined;
+  private readonly grantedCapabilities: ReadonlySet<string>;
   private readonly requests = new Map<number, AbortController>();
   private readonly tasks = new Set<Promise<void>>();
-  private readonly handler: ContextHandler;
+  private readonly activeChannels = new Map<string, ServerChannelInternal>();
+  private readonly channelsByName = new Map<string, string>();
+  private readonly openingChannelNames = new Set<string>();
+  private channelSequence = 0;
+  readonly handler: ContextHandler;
   private closed = false;
-  constructor(
-    readonly child: ChildProcess,
-    readonly store: IpfsStore,
-    readonly owner: Ownership,
-    readonly output: OutputSpace,
-    readonly fatal: (error: Error) => void,
-    readonly appCid: string,
-    readonly resolveBundleReference?: (
-      reference: string,
-      signal: AbortSignal,
-      swarm?: string,
-    ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>,
-    readonly supportedTypes?: ReadonlySet<string>,
-  ) {
-    this.handler = new ContextHandler(
-      store,
-      owner,
-      output,
-      appCid,
-      resolveBundleReference,
-      supportedTypes,
-    );
-    child.on("message", this.receive);
+
+  constructor(options: ContextServerOptions) {
+    this.child = options.child;
+    this.store = options.store;
+    this.owner = options.owner;
+    this.output = options.output;
+    this.fatal = options.fatal;
+    this.appCid = options.appCid;
+    this.resolveBundleReference = options.resolveBundleReference;
+    this.supportedTypes = options.supportedTypes;
+    this.channels = options.channels;
+    this.grantedCapabilities = options.grantedCapabilities ?? new Set<string>();
+    this.handler = new ContextHandler({
+      store: options.store,
+      owner: options.owner,
+      output: options.output,
+      appCid: options.appCid,
+      ...(options.resolveBundleReference !== undefined
+        ? { resolveBundleReference: options.resolveBundleReference }
+        : {}),
+      ...(options.supportedTypes !== undefined
+        ? { supportedTypes: options.supportedTypes }
+        : {}),
+      ...(options.explorerRead !== undefined
+        ? { explorerRead: options.explorerRead }
+        : {}),
+      ...(options.consoleHandlers !== undefined
+        ? { consoleHandlers: options.consoleHandlers }
+        : {}),
+      ...(options.reportOpenSession !== undefined
+        ? { reportOpenSession: options.reportOpenSession }
+        : {}),
+      enableChannels: true,
+      grantedCapabilities: this.grantedCapabilities,
+    });
+    this.child.on("message", this.receive);
+    this.child.once("disconnect", this.onChildGone);
+    this.child.once("exit", this.onChildGone);
   }
-  private reply(frame: Reply): void {
-    if (this.child.connected)
+
+  get activeChannelCount(): number {
+    return this.activeChannels.size;
+  }
+
+  private onChildGone = (): void => {
+    this.closeAllChannels("IPC channel disconnected.", false);
+  };
+
+  private closeAllChannels(reason: string, notifyRemote: boolean): void {
+    for (const channel of [...this.activeChannels.values()]) {
+      channel.closeLocal(reason, notifyRemote);
+    }
+    this.activeChannels.clear();
+    this.channelsByName.clear();
+  }
+
+  private sendFrame(
+    frame: Reply | ChannelMessageFrame | ChannelCloseFrame,
+    callback?: (error: Error | null) => void,
+  ): void {
+    if (this.child.connected) {
       this.child.send(frame, (error) => {
-        if (error && !this.closed) this.fatal(error);
+        if (callback) {
+          callback(error);
+        } else if (error && !this.closed) {
+          this.fatal(error);
+        }
       });
+    } else {
+      callback?.(new HostError("IPAB child IPC channel is disconnected."));
+    }
   }
+
+  private reply(frame: Reply): void {
+    this.sendFrame(frame);
+  }
+
+  private createServerChannel(
+    channelId: string,
+    name: string,
+    maxFrameBytes: number,
+  ): ServerChannelInternal {
+    let channelClosed = false;
+    let openReplySent = false;
+    let inFlight = 0;
+    let hasHadListener = false;
+    const preListenerBuffer: JsonRpcMessage[] = [];
+    const preOpenQueue: Array<{
+      frame: ChannelMessageFrame;
+      resolve: () => void;
+      reject: (error: Error) => void;
+    }> = [];
+    let pendingCloseFrame: ChannelCloseFrame | undefined;
+    const messageListeners = new Set<(message: JsonRpcMessage) => void>();
+    const closeListeners = new Set<(reason?: string) => void>();
+
+    const sendNow = (
+      frame: ChannelMessageFrame,
+      resolve: () => void,
+      reject: (error: Error) => void,
+    ) => {
+      this.sendFrame(frame, (error) => {
+        inFlight = Math.max(0, inFlight - 1);
+        if (error) {
+          reject(
+            new IpabAbiError("OPERATION_FAILED", error.message, {
+              cause: error,
+            }),
+          );
+        } else {
+          resolve();
+        }
+      });
+    };
+
+    const closeLocal = (reason?: string, notifyRemote = true) => {
+      if (channelClosed) return;
+      channelClosed = true;
+      this.activeChannels.delete(channelId);
+      if (this.channelsByName.get(name) === channelId) {
+        this.channelsByName.delete(name);
+      }
+      preListenerBuffer.length = 0;
+      messageListeners.clear();
+      const queued = preOpenQueue.splice(0, preOpenQueue.length);
+      for (const item of queued) {
+        inFlight = Math.max(0, inFlight - 1);
+        item.reject(
+          new IpabAbiError("CHANNEL_CLOSED", `Channel "${name}" is closed.`),
+        );
+      }
+      const listeners = [...closeListeners];
+      closeListeners.clear();
+      if (notifyRemote && !this.closed) {
+        const frame: ChannelCloseFrame = {
+          version: 1,
+          kind: "channel.close",
+          channelId,
+          ...(reason !== undefined ? { reason } : {}),
+        };
+        if (openReplySent) {
+          this.sendFrame(frame, () => {});
+        } else {
+          pendingCloseFrame = frame;
+        }
+      }
+      for (const listener of listeners) {
+        listener(reason);
+      }
+    };
+
+    const isClosed = () => channelClosed;
+
+    const endpoint: KernelChannelEndpoint = {
+      get channelId() {
+        return channelId;
+      },
+      get name() {
+        return name;
+      },
+      get closed() {
+        return channelClosed;
+      },
+      send(payload: JsonRpcMessage): Promise<void> {
+        if (channelClosed) {
+          return Promise.reject(
+            new IpabAbiError("CHANNEL_CLOSED", `Channel "${name}" is closed.`),
+          );
+        }
+        try {
+          validateChannelPayload(payload, maxFrameBytes);
+        } catch (error) {
+          return Promise.reject(
+            error instanceof IpabAbiError
+              ? error
+              : new IpabAbiError("CHANNEL_PAYLOAD_INVALID", message(error)),
+          );
+        }
+        if (inFlight >= IPAB_CHANNEL_MAX_IN_FLIGHT) {
+          return Promise.reject(
+            new IpabAbiError(
+              "CHANNEL_BACKPRESSURE",
+              `Channel "${name}" exceeded max in-flight limit of ${String(IPAB_CHANNEL_MAX_IN_FLIGHT)}.`,
+            ),
+          );
+        }
+        inFlight += 1;
+        const frame: ChannelMessageFrame = {
+          version: 1,
+          kind: "channel.message",
+          channelId,
+          payload,
+        };
+        return new Promise<void>((resolve, reject) => {
+          if (!openReplySent) {
+            preOpenQueue.push({ frame, resolve, reject });
+          } else {
+            sendNow(frame, resolve, reject);
+          }
+        });
+      },
+      onMessage(listener: (message: JsonRpcMessage) => void): () => void {
+        if (channelClosed) return () => {};
+        messageListeners.add(listener);
+        if (!hasHadListener) {
+          hasHadListener = true;
+          const buffered = preListenerBuffer.splice(
+            0,
+            preListenerBuffer.length,
+          );
+          for (const msg of buffered) {
+            if (isClosed()) break;
+            for (const fn of [...messageListeners]) {
+              if (isClosed()) break;
+              fn(msg);
+            }
+          }
+        }
+        return () => {
+          messageListeners.delete(listener);
+        };
+      },
+      onClose(listener: (reason?: string) => void): () => void {
+        if (channelClosed) return () => {};
+        closeListeners.add(listener);
+        return () => {
+          closeListeners.delete(listener);
+        };
+      },
+      close(reason?: string): Promise<void> {
+        closeLocal(reason, true);
+        return Promise.resolve();
+      },
+    };
+
+    return {
+      channelId,
+      name,
+      maxFrameBytes,
+      endpoint,
+      get closed() {
+        return channelClosed;
+      },
+      markOpenReplySent: () => {
+        if (openReplySent) return;
+        openReplySent = true;
+        const queued = preOpenQueue.splice(0, preOpenQueue.length);
+        for (const item of queued) {
+          sendNow(item.frame, item.resolve, item.reject);
+        }
+        if (pendingCloseFrame) {
+          const closeFrame = pendingCloseFrame;
+          pendingCloseFrame = undefined;
+          this.sendFrame(closeFrame, () => {});
+        }
+      },
+      deliverMessage: (payload: JsonRpcMessage) => {
+        if (channelClosed) return;
+        if (!hasHadListener) {
+          if (preListenerBuffer.length >= IPAB_CHANNEL_PRE_LISTENER_BUFFER) {
+            closeLocal("Channel pre-listener buffer overflow.", true);
+            return;
+          }
+          preListenerBuffer.push(payload);
+          return;
+        }
+        for (const listener of [...messageListeners]) {
+          if (isClosed()) break;
+          listener(payload);
+        }
+      },
+      closeFromRemote: (reason?: string) => {
+        closeLocal(reason, false);
+      },
+      closeLocal,
+    };
+  }
+
+  private async handleChannelOpen(
+    args: unknown,
+    signal: AbortSignal,
+  ): Promise<{
+    channel: ServerChannelInternal;
+    result: { channelId: string; maxFrameBytes: number };
+  }> {
+    const data = object(args, "channel open request");
+    if (typeof data.name !== "string" || !isValidChannelName(data.name)) {
+      throw new IpabAbiError(
+        "OPERATION_FAILED",
+        `Invalid channel name: ${String(data.name)}.`,
+      );
+    }
+    let metadata: Readonly<Record<string, unknown>> | undefined;
+    if (data.metadata !== undefined) {
+      const validated = validateChannelPayload(
+        data.metadata,
+        IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+      );
+      metadata = validated.message;
+    }
+    const channelHandler = this.channels?.get(data.name);
+    if (!channelHandler) {
+      throw new IpabAbiError(
+        "CHANNEL_UNSUPPORTED",
+        `Channel "${data.name}" is not supported.`,
+      );
+    }
+    if (
+      channelHandler.requiredCapability &&
+      !this.grantedCapabilities.has(channelHandler.requiredCapability)
+    ) {
+      throw new IpabAbiError(
+        "CHANNEL_FORBIDDEN",
+        `Channel "${data.name}" requires capability "${channelHandler.requiredCapability}".`,
+      );
+    }
+    if (
+      this.channelsByName.has(data.name) ||
+      this.openingChannelNames.has(data.name)
+    ) {
+      throw new IpabAbiError(
+        "CHANNEL_ALREADY_OPEN",
+        `Channel "${data.name}" is already open.`,
+      );
+    }
+    const rawMax =
+      channelHandler.maxFrameBytes ?? IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES;
+    const maxFrameBytes = Math.min(
+      Math.max(1, rawMax),
+      IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+    );
+    const channelId = `ch-${String(++this.channelSequence)}`;
+    const channel = this.createServerChannel(
+      channelId,
+      data.name,
+      maxFrameBytes,
+    );
+    this.openingChannelNames.add(data.name);
+    this.activeChannels.set(channelId, channel);
+    this.channelsByName.set(data.name, channelId);
+    try {
+      await channelHandler.onOpen(channel.endpoint, {
+        appCid: this.appCid,
+        ...(metadata !== undefined ? { metadata } : {}),
+        signal,
+      });
+      if (signal.aborted || this.closed) {
+        channel.closeLocal("Channel open cancelled.", false);
+        signal.throwIfAborted();
+        throw new HostError("Context server is closed.");
+      }
+      return { channel, result: { channelId, maxFrameBytes } };
+    } catch (error) {
+      channel.closeLocal("Channel open failed.", false);
+      throw error;
+    } finally {
+      this.openingChannelNames.delete(data.name);
+    }
+  }
+
   private receive = (frame: unknown): void => {
+    if (isChannelMessageFrame(frame)) {
+      if (this.closed) return;
+      const channel = this.activeChannels.get(frame.channelId);
+      if (!channel || channel.closed) return;
+      try {
+        validateChannelPayload(frame.payload, channel.maxFrameBytes);
+      } catch {
+        channel.closeLocal("Invalid channel payload.", true);
+        return;
+      }
+      channel.deliverMessage(frame.payload);
+      return;
+    }
+    if (isChannelCloseFrame(frame)) {
+      const channel = this.activeChannels.get(frame.channelId);
+      if (channel) channel.closeFromRemote(frame.reason);
+      return;
+    }
     if (!requestFrame(frame)) {
       this.fatal(new HostError("Invalid IPAB context frame."));
       return;
@@ -548,7 +1177,14 @@ export class ContextServer {
     if (frame.operation === "cancel") {
       this.requests
         .get(Number(frame.args))
-        ?.abort(new HostError("Context operation cancelled."));
+        ?.abort(
+          new HostError(
+            "Context operation cancelled.",
+            1,
+            "OPERATION_ABORTED",
+            "execution",
+          ),
+        );
       return;
     }
     if (this.requests.size >= 32 || this.requests.has(frame.id)) {
@@ -559,8 +1195,34 @@ export class ContextServer {
     }
     const controller = new AbortController();
     this.requests.set(frame.id, controller);
-    const task = this.handler
-      .handle(frame.operation, frame.args, controller.signal)
+    let openedChannel: ServerChannelInternal | undefined;
+    const executeOperation = async (): Promise<unknown> => {
+      if (frame.operation === "channelOpen") {
+        const opened = await this.handleChannelOpen(
+          frame.args,
+          controller.signal,
+        );
+        openedChannel = opened.channel;
+        return opened.result;
+      }
+      if (frame.operation === "channelClose") {
+        const data = object(frame.args, "channel close request");
+        if (typeof data.channelId === "string") {
+          this.activeChannels
+            .get(data.channelId)
+            ?.closeFromRemote(
+              typeof data.reason === "string" ? data.reason : undefined,
+            );
+        }
+        return null;
+      }
+      return this.handler.handle(
+        frame.operation,
+        frame.args,
+        controller.signal,
+      );
+    };
+    const task = executeOperation()
       .then(async (result) => {
         if (controller.signal.aborted) {
           if (frame.operation === "read")
@@ -568,6 +1230,8 @@ export class ContextServer {
               Number(result),
               controller.signal.reason,
             );
+          if (frame.operation === "channelOpen" && openedChannel)
+            openedChannel.closeLocal("Channel open cancelled.", false);
           if (
             ["link", "beginOpenSession", "cancelOpenSession"].includes(
               frame.operation,
@@ -583,9 +1247,21 @@ export class ContextServer {
       .then(
         (result) => {
           this.reply({ version: 1, id: frame.id, result });
+          openedChannel?.markOpenReplySent();
         },
         (error: unknown) => {
-          this.reply({ version: 1, id: frame.id, error: message(error) });
+          const errorCode =
+            error instanceof IpabAbiError
+              ? error.code
+              : error instanceof HostError
+                ? error.code
+                : undefined;
+          this.reply({
+            version: 1,
+            id: frame.id,
+            error: message(error),
+            ...(errorCode ? { errorCode } : {}),
+          });
         },
       )
       .finally(() => {
@@ -594,11 +1270,15 @@ export class ContextServer {
       });
     this.tasks.add(task);
   };
+
   async close(): Promise<void> {
     this.closed = true;
     this.child.off("message", this.receive);
+    this.child.off("disconnect", this.onChildGone);
+    this.child.off("exit", this.onChildGone);
     for (const request of this.requests.values())
       request.abort(new HostError("App finished."));
+    this.closeAllChannels("App finished.", false);
     await this.handler.close(this.tasks);
   }
 }

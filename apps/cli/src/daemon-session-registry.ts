@@ -928,7 +928,13 @@ function startInProcessManagedApp(
           reply({ version: 1, id: frame.id, result });
         },
         (error: unknown) => {
-          reply({ version: 1, id: frame.id, error: formatError(error) });
+          const errorCode = error instanceof HostError ? error.code : undefined;
+          reply({
+            version: 1,
+            id: frame.id,
+            error: formatError(error),
+            ...(errorCode ? { errorCode } : {}),
+          });
         },
       )
       .finally(() => {

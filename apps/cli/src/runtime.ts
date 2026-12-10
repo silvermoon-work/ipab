@@ -160,18 +160,20 @@ export async function execute(
         }),
       );
     }
-    server = new ContextServer(
+    server = new ContextServer({
       child,
       store,
       owner,
       output,
-      (error) => {
+      fatal: (error) => {
         stop(error);
       },
-      invocation.appCid,
-      options.resolveBundleReference,
-      app.supportedSchemas,
-    );
+      appCid: invocation.appCid,
+      ...(options.resolveBundleReference !== undefined
+        ? { resolveBundleReference: options.resolveBundleReference }
+        : {}),
+      supportedTypes: app.supportedSchemas,
+    });
     const result = await new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;

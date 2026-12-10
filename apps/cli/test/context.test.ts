@@ -92,14 +92,14 @@ describe(
       output = new OutputSpace(work.store, owner, "ipc-stage");
       transport = new Transport();
       fatal = vi.fn();
-      server = new ContextServer(
-        transport as unknown as ChildProcess,
-        work.store,
+      server = new ContextServer({
+        child: transport as unknown as ChildProcess,
+        store: work.store,
         owner,
         output,
         fatal,
-        appSchemaCid.toString(),
-      );
+        appCid: appSchemaCid.toString(),
+      });
       client = createContext(transport.port());
     });
     afterEach(async () => {
@@ -185,15 +185,15 @@ describe(
           swarm: "https://example.test/v1/scope/config",
         });
       });
-      server = new ContextServer(
-        transport as unknown as ChildProcess,
-        work.store,
+      server = new ContextServer({
+        child: transport as unknown as ChildProcess,
+        store: work.store,
         owner,
         output,
         fatal,
-        appSchemaCid.toString(),
-        resolve,
-      );
+        appCid: appSchemaCid.toString(),
+        resolveBundleReference: resolve,
+      });
       const result = await client.context.inspectBundle("ipab:///issues/test");
       expect(result).toMatchObject({
         cid: source,
@@ -795,12 +795,11 @@ describe(
         ...port,
         send(frame, callback) {
           callback(null);
-          replies.emit("message", { version: 1, id: frame.id, result: null });
+          if ("id" in frame)
+            replies.emit("message", { version: 1, id: frame.id, result: null });
         },
       });
-      await expect(invalid.initialize()).rejects.toThrow(
-        "Invalid IPAB context identity",
-      );
+      await expect(invalid.initialize()).rejects.toThrow("Invalid IPAB");
       invalid.close();
       const aborting = createContext(port);
       const abort = new AbortController();
@@ -819,14 +818,14 @@ describe(
       await server.close();
       await expect(output.finalize()).rejects.toThrow("unfinished");
       transport.failSend = new Error("failed reply");
-      server = new ContextServer(
-        transport as unknown as ChildProcess,
-        work.store,
+      server = new ContextServer({
+        child: transport as unknown as ChildProcess,
+        store: work.store,
         owner,
         output,
         fatal,
-        appSchemaCid.toString(),
-      );
+        appCid: appSchemaCid.toString(),
+      });
       await raw(transport, 2001, "unknown", {});
       expect(fatal).toHaveBeenCalledWith(
         expect.objectContaining({ message: "failed reply" }),

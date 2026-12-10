@@ -3236,17 +3236,19 @@ export class DaemonService {
         return Promise.resolve();
       };
 
-      const handler = new ContextHandler(
+      const handler = new ContextHandler({
         store,
         owner,
         output,
         appCid,
-        resolveBundleRef,
-        app.supportedSchemas,
-        (request, reqSignal) => explorer.handle(request, reqSignal),
-        consoleHandlers,
+        resolveBundleReference: resolveBundleRef,
+        supportedTypes: app.supportedSchemas,
+        explorerRead: (request, reqSignal) =>
+          explorer.handle(request, reqSignal),
+        ...(consoleHandlers !== undefined ? { consoleHandlers } : {}),
         reportOpenSession,
-      );
+        enableChannels: false,
+      });
 
       const record: RunRecord = {
         id,

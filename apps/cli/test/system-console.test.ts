@@ -381,12 +381,12 @@ describe(
       ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
 
       // ContextHandler without consoleHandlers rejects manual console IPC
-      const fakeHandler = new ContextHandler(
-        {} as never,
-        {} as never,
-        {} as never,
-        xCid,
-      );
+      const fakeHandler = new ContextHandler({
+        store: {} as never,
+        owner: {} as never,
+        output: {} as never,
+        appCid: xCid,
+      });
       await expect(
         fakeHandler.handle("consoleQuery", { kind: "overview" }, signal),
       ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });

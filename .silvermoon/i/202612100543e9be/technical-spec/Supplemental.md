@@ -84,19 +84,17 @@
     "refresh": false
   }
   ```
-- **响应协商**：
-  - **流式字节响应（CLI 普通模式，`Accept: application/octet-stream`）**：
-    - 在发送 HTTP 响应头前完成目标解析、节点类型校验（拒绝 `directory` 及未加 `--raw` 的 `cbor`/`other`）；
-    - 返回 `200 OK`、`Content-Type: application/octet-stream`，并在响应头携带元数据：`X-Ipab-Cid`、`X-Ipab-Kind`、`X-Ipab-Size`、`X-Ipab-Path`、`X-Ipab-Swarm`；
-    - 响应体直接逐块写入 `store.read(cid)` 产出的 `Uint8Array`（跳过前 `offset` 字节，写入不超过 `limit` 字节），支持背压与 `AbortSignal` 取消，内存占用 O(单块大小)。
-  - **JSON 响应（CLI `--json` 模式，`Accept: application/json`）**：
-    - 默认应用 `limit = 262144`（256 KiB），返回核心设计 1.3 定义的 JSON 结构。
+- **响应（纯流式字节输出）**：
+  - 在发送 HTTP 响应头前完成目标解析、节点类型校验（拒绝 `directory` 及未加 `--raw` 的 `cbor`/`other`）；
+  - 返回 `200 OK`、`Content-Type: application/octet-stream`，并在响应头携带元数据：`X-Ipab-Cid`、`X-Ipab-Kind`、`X-Ipab-Size`、`X-Ipab-Path`、`X-Ipab-Swarm`；
+  - 响应体直接逐块写入 `store.read(cid)` 产出的 `Uint8Array`（跳过前 `offset` 字节，写入不超过 `limit` 字节），支持背压与 `AbortSignal` 取消，内存占用 O(单块大小)。
+  - CLI `ipab fs cat` 禁用 `--json`，因此该 HTTP 端点无需 JSON 包装协商分支；MCP `fs_cat` 在 Daemon 进程内直接读取字节流并按 `maxBytes`（默认 `262144`）截断与 `utf8`/`base64` 编码返回。
 
 ### 3.2 既有 `/v1/swarms/fs/ls`、`/v1/swarms/fs/stat` 与 `/v1/runs/remove` 扩展
 
 - `/v1/swarms/fs/ls` 与 `/v1/swarms/fs/stat`：
-  - 新增可选 `target` 字段（允许传入 `ipab://`、裸 `<CID>`、`<CID>/<subpath>` 或路径），保留原有 `swarm` + `path` 向后兼容；
-  - 裸 CID 模式不强制要求 `swarm` 参数。
+  - 新增可选 `target` 字段（允许传入 `ipab://`、`ipfs://<CID>[/<subpath>]` 或普通路径），保留原有 `swarm` + `path` 向后兼容；
+  - `ipfs://` 模式不强制要求 `swarm` 参数。
 - `/v1/runs/remove`：
   - 请求体新增可选 `deleteOutput?: boolean`；
   - `dryRun: true` 时除返回 `ids` 外，附加 `mountablePaths: string[]` 供 CLI 交互确认提示使用；
@@ -108,9 +106,9 @@
 
 | 工具 | 变更类型 | 输入 Schema（新增/调整字段） | 返回结构与行为 |
 | --- | --- | --- | --- |
-| **`fs_cat`** | **新增**（`readOnlyHint: true`） | `{ target?: string, swarm?: string, path?: string, offset?: integer (>=0), maxBytes?: integer (>=1, 默认 262144), raw?: boolean }` | 复用统一目标解析（支持 `ipab://`、裸 `<CID>`、`<CID>/<subpath>` 或 `swarm + path`），返回 `{ cid, path, swarm, kind, size, offset, bytesRead, truncated, encoding: "utf8"\|"base64", content }`。 |
-| **`fs_ls`** | **增强**（向后兼容） | 保留 `{ swarm?, path? }`，新增 `{ target?: string, recursive?: boolean, all?: boolean }` | 支持传入 `target` 为 `ipab://`、裸 `<CID>` 或 `<CID>/<subpath>`；未传 `target` 时沿用原有 `swarm + path` 行为。 |
-| **`fs_stat`** | **修复并增强**（向后兼容） | 保留 `{ target?, swarm?, path? }` | 修复裸 CID / `<CID>/<subpath>` 强走 Bundle 检查的缺陷：改为走统一只读 stat（`inspectBlockMetadata`），支持普通文件、目录、raw/cbor 与 Bundle；仅当 `kind === "directory" && isBundle === true` 时尝试附加 `schemaCid`。 |
+| **`fs_cat`** | **新增**（`readOnlyHint: true`） | `{ target?: string, swarm?: string, path?: string, offset?: integer (>=0), maxBytes?: integer (>=1, 默认 262144), raw?: boolean }` | 复用统一目标解析（支持 `ipab://`、`ipfs://<CID>[/<subpath>]` 或 `swarm + path`），返回 `{ cid, path, swarm, kind, size, offset, bytesRead, truncated, encoding: "utf8"\|"base64", content }`。 |
+| **`fs_ls`** | **增强**（向后兼容） | 保留 `{ swarm?, path? }`，新增 `{ target?: string, recursive?: boolean, all?: boolean }` | 支持传入 `target` 为 `ipab://` 或 `ipfs://<CID>[/<subpath>]`；未传 `target` 时沿用原有 `swarm + path` 行为。 |
+| **`fs_stat`** | **修复并增强**（向后兼容） | 保留 `{ target?, swarm?, path? }` | 支持 `ipfs://<CID>[/<subpath>]` 并保持既有裸 CID 调用向后兼容；修复 CID 直查强走 Bundle 检查的缺陷，改为走统一只读 stat（`inspectBlockMetadata`），支持普通文件、目录、raw/cbor 与 Bundle；仅当 `kind === "directory" && isBundle === true` 时尝试附加 `schemaCid`。 |
 | **`fs_get`** | **明确边界**（行为不变） | 保持不变 | 在工具描述中明确其专用于 **Bundle 结构与元数据读取**；普通文件读取引导使用 `fs_cat`。 |
 | **`fs_history`** | **增强**（向后兼容） | 保持不变 | 每条 run 对象新增 `outputPath: string \| null`（例如 `"ipab://local/runs/<runId>/output"` 或 `null`），便于 Agent 直接串联 `fs_ls` / `fs_cat`。 |
 

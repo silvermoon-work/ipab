@@ -13,62 +13,45 @@
 
 ```text
 ipab fs cat TARGET [--offset N] [--limit N] [--raw] [--refresh | --no-refresh]
-ipab --json fs cat TARGET [--offset N] [--limit N] [--raw] [--refresh | --no-refresh]
 ```
 
-归属 `ipab fs` 命令组（与 `fs ls` / `fs stat` / `fs set` / `fs rm` 并列），受全局 `--swarm`、`--state-dir`、`--store-gateway`、`--json` 约束；与 `fs` 其他子命令一样，不允许重复传多个 `--swarm`（重复时返回 `exit 2`）。
+归属 `ipab fs` 命令组（与 `fs ls` / `fs stat` / `fs set` / `fs rm` 并列），受全局 `--swarm`、`--state-dir`、`--store-gateway` 约束；与 `fs` 其他子命令一样，不允许重复传多个 `--swarm`（重复时返回 `exit 2`）。
+
+**全局 `--json` 明确不支持**：与 `exec` / `open` / `mcp` / `daemon` 保持一致，凡是 stdout 承载原始数据流的命令均拒绝 `--json`。传入 `ipab --json fs cat ...` 返回 `exit 2`（`SYNTAX`）：
+`--json is not supported for fs cat; stdout is reserved for raw file content.`
+（结构化元数据通过 `ipab --json fs stat TARGET` 获取；MCP 侧结构化内容与截断由 `fs_cat` 工具提供。）
 
 ### 1.2 参数选项定义
 
 | 选项 | 类型与约束 | 默认值 | 行为说明 |
 | --- | --- | --- | --- |
-| `TARGET` | 必填位置参数（1 个） | 无 | 支持 Swarm 路径、`ipab://<swarm>/<path>` URI、裸 `<CID>` 或 `<CID>/<subpath>`（详见第二节）。 |
+| `TARGET` | 必填位置参数（1 个） | 无 | 支持 Swarm 路径、`ipab://<swarm>/<path>` URI、`ipfs://<CID>[/<subpath>]` URI（详见第二节）。 |
 | `--offset N` | 非负安全整数（`0` 或正整数） | `0` | 从目标字节流的第 `N` 字节开始输出；若 `N >= size`，输出空内容（0 字节，正常返回 `exit 0`）。 |
-| `--limit N` | 正安全整数（`>= 1`） | 非 `--json`：无上限（流式读完）；`--json`：`262144`（256 KiB） | 最多输出 `N` 字节；到达上限后停止拉取后续块。 |
+| `--limit N` | 正安全整数（`>= 1`） | 无上限（流式读完） | 最多输出 `N` 字节；到达上限后停止拉取后续块。 |
 | `--raw` | 布尔标志 | `false` | ① 允许在 TTY 下直接输出二进制字节；② 允许输出 `dag-cbor` / `other` 原始 IPLD 块字节。 |
-| `--refresh` / `--no-refresh` | 互斥布尔标志 | 继承 `swarm.forceRefresh` | 与 `fs ls` / `fs stat` 一致，控制非 `local` Swarm HEAD 缓存刷新；对裸 `<CID>` 目标不触发 Swarm HEAD 查询。 |
+| `--refresh` / `--no-refresh` | 互斥布尔标志 | 继承 `swarm.forceRefresh` | 与 `fs ls` / `fs stat` 一致，控制非 `local` Swarm HEAD 缓存刷新；对 `ipfs://` 目标不触发 Swarm HEAD 查询。 |
 
-参数非法（如 `--offset -1`、`--offset abc`、`--limit 0`、同时传 `--refresh` 与 `--no-refresh`、缺少或多余位置参数）均由 CLI 参数校验阶段拒绝，返回 `exit 2`（`SYNTAX`）。
+参数非法（如 `--offset -1`、`--offset abc`、`--limit 0`、同时传 `--refresh` 与 `--no-refresh`、传入 `--json`、缺少或多余位置参数）均由 CLI 参数校验阶段拒绝，返回 `exit 2`（`SYNTAX`）。
 
-### 1.3 stdout / stderr / `--json` 与退出码契约
+### 1.3 stdout / stderr 与退出码契约
 
-- **普通模式（未传 `--json`）**：
-  - **stdout 严格纯净**：仅写入目标文件的原始字节流，不追加多余换行、头部或元信息，确保 `ipab fs cat ... > out.bin`、`ipab fs cat ... | jq .` 字节级无损。
-  - **stderr**：仅输出进度/诊断信息与错误消息。
-- **`--json` 模式**：
-  - stdout 输出单个结构化 JSON 对象：
-    ```json
-    {
-      "cid": "bafkrei...",
-      "path": "runs/<runId>/output/report.txt",
-      "swarm": "https://example.invalid/v1/0000000000000000/0000000000000000",
-      "kind": "file",
-      "size": 1024,
-      "offset": 0,
-      "bytesRead": 1024,
-      "truncated": false,
-      "encoding": "utf8",
-      "content": "hello\n"
-    }
-    ```
-  - 裸 CID 直读时 `swarm` 为 `null`，无子路径时 `path` 为 `""`（有 `<subpath>` 时为规范化后的相对路径）。
-  - 编码规则：若读取的字节切片不含 `0x00` 且通过 `TextDecoder("utf-8", { fatal: true })` 校验，则 `encoding: "utf8"`，否则 `encoding: "base64"`（`content` 为标准 base64 字符串）。
-  - 若请求未显式指定 `--limit` 且文件剩余字节超过默认 `262144`，则截断并置 `truncated: true`；若显式指定 `--limit N` 且文件剩余字节 `> N`，同样置 `truncated: true`。
+- **stdout 严格纯净**：仅写入目标文件的原始字节流，不追加多余换行、头部或元信息，确保 `ipab fs cat ... > out.bin`、`ipab fs cat ... | jq .` 字节级无损。
+- **stderr**：仅输出进度/诊断信息与错误消息。
 - **退出码**：
   - `0`：读取成功（含空文件或 `--offset >= size` 的空切片）。
   - `1`：运行时错误（路径或 CID 不存在 `NOT_FOUND`、目标是目录 `IS_DIRECTORY`、非文件块未加 `--raw` `NOT_A_FILE`、TTY 二进制拦截 `BINARY_OUTPUT`、块读取/网络失败）。
-  - `2`：参数语法或冲突错误（`SYNTAX`）。
+  - `2`：参数语法或冲突错误（`SYNTAX`，含传入 `--json`）。
 
 ---
 
 ## 二、`fs cat` / `fs ls` / `fs stat` 统一目标解析规则
 
-三者共用同一套只读目标解析器 `parseFsReadTarget(input, options)`，按以下确定性优先级解析：
+三者共用同一套只读目标解析器 `parseFsReadTarget(input, options)`，采用**显式 URI 协议分离**设计（不隐式将裸 `<CID>` 当作直读目标，彻底避免与 Swarm 内以 CID 命名的路径段产生歧义，如 `types/<schemaCid>`）：
 
 | 优先级 | 输入形态 | 解析结果 | 说明 |
 | :---: | --- | --- | --- |
 | **1** | `ipab://<swarm>/<path>` 或 `ipab:///<path>` | `{ mode: "swarm", swarm, path }` | 复用并扩展 `parseNameReference`：允许 `ipab://<swarm>/` 与 `ipab:///` 表示根目录（`path: ""`）；若未写 authority（`ipab:///`），回落到 `--swarm` 或默认 Swarm（`local`）。 |
-| **2** | `<CID>` 或 `<CID>/<subpath>` | `{ mode: "cid", rootCid, subpath, swarmHint? }` | 取首个 `/` 前的首段，尝试严格 `CID.parse(head)`；解析成功即判定为**直接内容寻址**：<br>• `rootCid` 规范化为 CIDv1；<br>• 若有 `<subpath>`，经 `normalizeSwarmFsPath(subpath, { allowRoot: true, allowTrailingSlash })` 校验（`fs cat` 禁止尾随 `/` 和空段，`fs ls`/`fs stat` 允许尾随 `/`）；<br>• 仅当显式传入 `--swarm` 时记录 `swarmHint`，用于缺失私有块的按需拉取源，绝不把 CID 当路径查 HEAD。 |
+| **2** | `ipfs://<CID>` 或 `ipfs://<CID>/<subpath>` | `{ mode: "cid", rootCid, subpath, swarmHint? }` | 显式不可变内容寻址 URI（`ipfs:` 大小写不敏感，须以 `ipfs://` 开头；禁止 query `?` 与 fragment `#`）：<br>• authority 段必须通过严格 `CID.parse` 校验并规范化为 CIDv1（非法 CID 返回 `exit 2`）；<br>• 若存在 `<subpath>`，对每段做合法性校验（经 `normalizeSwarmFsPath(subpath, { allowRoot: true, allowTrailingSlash })`，`fs cat` 禁止尾随 `/` 和空段，`fs ls`/`fs stat` 允许尾随 `/`）；<br>• 仅当显式传入 `--swarm` 时记录 `swarmHint`，用于缺失私有块的按需拉取源，绝不查询 Swarm HEAD。 |
 | **3** | 普通路径（如 `/`、`runs/<id>/output`、`/demo/a.txt`） | `{ mode: "swarm", swarm, path }` | 沿用现有 `normalizeSwarmFsPath` 校验与选定 Swarm（`--swarm` 或默认 Swarm `local`）。`fs ls` 省略 `TARGET` 时等同 `path: ""`（根目录）。 |
 
 ### 冲突规则与错误文案
@@ -77,14 +60,18 @@ ipab --json fs cat TARGET [--offset N] [--limit N] [--raw] [--refresh | --no-ref
    - 当 `TARGET` 为 `ipab://<uriSwarm>/...` 且用户同时传入 `--swarm <flagSwarm>`，将两者分别解析为规范 Swarm URL 后若不一致，直接返回 `exit 2`：
      `Target URI selects Swarm "<uriSwarm>" which conflicts with --swarm "<flagSwarm>".`
    - 若两者解析为同一 Swarm（例如 `ipab://local/...` 与 `--swarm local`），视为一致并正常放行。
-2. **裸 CID 路径解析失败**：
+2. **`ipfs://` 格式与解析错误**：
+   - 语法错误（缺失 CID、非法 CID、含 `?`/`#`）：返回 `exit 2`（`SYNTAX`），提示 `Invalid IPFS URI; expected ipfs://<CID>[/<subpath>].`。
    - 根 CID 不在本地 Store（且未通过可用源拉取到）：`Content <rootCid> not found in local Store.`（`exit 1`, `NOT_FOUND`）。
-   - `<CID>/<subpath>` 中间段不是目录或末段不存在：`Path "<subpath>" not found under CID <rootCid>.`（`exit 1`, `NOT_FOUND`）。
-3. **裸 CID 模式下 `fs ls` / `fs stat` 输出约定**：
+   - `ipfs://<CID>/<subpath>` 中间段不是目录或末段不存在：`Path "<subpath>" not found under ipfs://<rootCid>.`（`exit 1`, `NOT_FOUND`）。
+3. **误传裸 CID 的友好提示**：
+   - 当用户在普通路径模式下传入未加 `ipfs://` 前缀的 `<CID>`（或 `<CID>/<subpath>`）且在当前 Swarm 中未找到对应路径（`NOT_FOUND`）时，在报错后附加引导提示：
+     `Path "<path>" not found in Swarm. To read a CID directly, use ipfs://<cid>[/<subpath>].`
+4. **`ipfs://` 模式下 `fs ls` / `fs stat` 输出约定**：
    - `--json` 结果保留既有字段结构，其中 `swarm: null`、`headCid: null`、`rootCid: "<rootCid>"`、`path: "<subpath>"`、`virtual: false`、`readOnly: true`、`snapshotVersion: "cid"`。
-   - 人类可读 `fs stat` 中将 `Swarm:` 行替换为 `Source: direct CID`，省略 `Snapshot:` 或显示 `Snapshot: direct CID (read-only)`；`fs ls` 沿用 `<name|path>\t<cid>\t<size|kind>` 三列格式。
+   - 人类可读 `fs stat` 中将 `Swarm:` 行替换为 `Source: ipfs://<rootCid>`，将 `Snapshot:` 行显示为 `Snapshot: direct CID (read-only)`；`fs ls` 沿用 `<name|path>\t<cid>\t<size|kind>` 三列格式。
 
-> *注：`ipab fs set` 与 `ipab fs rm` 属于命名空间写操作，不在本次引入裸 CID 目标（仍要求 Swarm 路径；如需支持 `ipab://` 可沿用后续统一规范，不破坏现有用法）。*
+> *注：`ipab fs set` 与 `ipab fs rm` 属于命名空间写操作，不在本次支持 `ipfs://` 目标（仍要求 Swarm 路径）。*
 
 ---
 
@@ -193,7 +180,7 @@ ipab history remove FILTERS [--delete-output] [--yes]
 
 ### 5.2 TTY 二进制安全检测策略
 
-- **触发条件**：仅当同时满足 **非 `--json`**、**未传 `--raw`** 且 **stdout 为 TTY**（`io.stdoutIsTty === true`）时触发。
+- **触发条件**：仅当同时满足 **未传 `--raw`** 且 **stdout 为 TTY**（`io.stdoutIsTty === true`）时触发。
 - **检测窗口**：对首段到达的字节缓冲区（最多前 `8192` 字节）进行预检；**在预检通过前不向 stdout 写入任何字节**，确保拦截时终端画面干净、无乱码残留。
 - **判定逻辑**：
   1. 若前 8192 字节中出现 `0x00`（NUL 字节），直接判定为二进制；

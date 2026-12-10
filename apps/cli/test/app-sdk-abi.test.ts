@@ -1644,5 +1644,104 @@ describe(
         args: 777,
       });
     });
+
+    it("covers ContextHandler.handle direct error and fallback guards", async () => {
+      const handlerNoCaps = new ContextHandler({
+        store: work.store,
+        owner,
+        output,
+        appCid,
+        enableChannels: false,
+      });
+      const handlerWithCh = new ContextHandler({
+        store: work.store,
+        owner,
+        output,
+        appCid,
+        enableChannels: true,
+      });
+      const sig = new AbortController().signal;
+
+      await expect(
+        handlerNoCaps.handle("channelOpen", {}, sig),
+      ).rejects.toMatchObject({ code: "CHANNEL_UNSUPPORTED" });
+      await expect(
+        handlerNoCaps.handle("channelClose", {}, sig),
+      ).rejects.toMatchObject({ code: "CHANNEL_UNSUPPORTED" });
+      expect(await handlerWithCh.handle("channelClose", {}, sig)).toBeNull();
+
+      await expect(
+        handlerNoCaps.handle("get", { target: "" }, sig),
+      ).rejects.toThrow(/1\.\.2048/);
+      await expect(
+        handlerNoCaps.handle("get", { target: "a".repeat(2049) }, sig),
+      ).rejects.toThrow(/1\.\.2048/);
+      await expect(
+        handlerNoCaps.handle("get", { target: appCid, path: 123 }, sig),
+      ).rejects.toThrow(/Invalid VFS path/);
+      await expect(
+        handlerNoCaps.handle("get", { target: "ipab://local/a" }, sig),
+      ).rejects.toThrow(/URI resolution is unavailable/);
+      await expect(
+        handlerNoCaps.handle("get", { target: "not-a-cid" }, sig),
+      ).rejects.toThrow(/Invalid VFS target CID/);
+
+      await expect(
+        handlerNoCaps.handle("explorerRead", {}, sig),
+      ).rejects.toThrow(/Explorer reads/);
+      await expect(
+        handlerNoCaps.handle("consoleQuery", {}, sig),
+      ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
+      expect(
+        await handlerNoCaps.handle("reportOpenSession", {}, sig),
+      ).toBeNull();
+      await expect(
+        handlerNoCaps.handle("readBlock", { cid: 123, maxBytes: 0 }, sig),
+      ).rejects.toThrow();
+      await expect(
+        handlerNoCaps.handle("inspectBundle", { reference: "" }, sig),
+      ).rejects.toThrow(/1\.\.2048/);
+      await expect(
+        handlerNoCaps.handle(
+          "inspectBundle",
+          { reference: appCid, swarm: 123 },
+          sig,
+        ),
+      ).rejects.toThrow(/Invalid Bundle inspection Swarm/);
+      await expect(
+        handlerNoCaps.handle("inspectBundle", { reference: appCid }, sig),
+      ).rejects.toThrow(/unavailable/);
+      await expect(
+        handlerNoCaps.handle("read", { rootCid: 123 }, sig),
+      ).rejects.toThrow(/Invalid read request/);
+      await expect(
+        handlerNoCaps.handle("read", { rootCid: appCid, path: 123 }, sig),
+      ).rejects.toThrow(/Invalid read request/);
+      await expect(
+        handlerNoCaps.handle("readNext", 99999, sig),
+      ).rejects.toThrow();
+      await expect(
+        handlerNoCaps.handle("write", { path: 123 }, sig),
+      ).rejects.toThrow();
+      await expect(
+        handlerNoCaps.handle(
+          "writeChunk",
+          { id: 99999, chunk: new Uint8Array([1]) },
+          sig,
+        ),
+      ).rejects.toThrow();
+      await expect(
+        handlerNoCaps.handle("writeFinish", 99999, sig),
+      ).rejects.toThrow();
+      await expect(
+        handlerNoCaps.handle("link", { path: 123, rootCid: 456 }, sig),
+      ).rejects.toThrow();
+      await expect(
+        handlerNoCaps.handle("unknownOp", {}, sig),
+      ).rejects.toThrow();
+
+      await handlerNoCaps.close();
+      await handlerWithCh.close();
+    });
   },
 );

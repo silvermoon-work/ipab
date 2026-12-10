@@ -1766,6 +1766,13 @@ describe(
         finished: host.finished,
         prepareRun: (params) => host.prepareRun(params),
         runIpc: async (_runId, op, args, signal) => {
+          if (op === "handshake") {
+            return {
+              abiVersion: 1,
+              appCid: FAKE_APP_CID,
+              capabilities: ["vfs", "output", "open-session", "raw-block"],
+            };
+          }
           if (op === "identity") return FAKE_APP_CID;
           if (options.onIpc) return options.onIpc(op, args, signal);
           return { ok: true, op, args };

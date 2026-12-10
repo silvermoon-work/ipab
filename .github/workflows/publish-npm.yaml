@@ -2,11 +2,13 @@ name: Publish npm package
 on:
   push:
     tags:
+      - "@ipab/app-sdk@*"
       - "@ipab/cli@*"
       - "@ipab/bundle@*"
       - "@ipab/bundle-builder@*"
       - "@ipab/bundle-viewer-sdk@*"
       - "@ipab/ipfs-store@*"
+      - "@ipab/mcp-apps-sdk@*"
       - "@ipab/open-sdk@*"
       - "@ipab/web-app-sdk@*"
   workflow_dispatch:
@@ -16,10 +18,12 @@ on:
         required: true
         type: choice
         options:
+          - "@ipab/app-sdk"
           - "@ipab/ipfs-store"
           - "@ipab/bundle"
           - "@ipab/bundle-builder"
           - "@ipab/bundle-viewer-sdk"
+          - "@ipab/mcp-apps-sdk"
           - "@ipab/web-app-sdk"
           - "@ipab/open-sdk"
           - "@ipab/cli"

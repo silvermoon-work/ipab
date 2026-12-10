@@ -50,13 +50,24 @@ export interface DaemonMcpBackend {
 
   // File System
   fsLs(params: {
+    readonly target?: string;
     readonly swarm?: string;
     readonly path?: string;
+    readonly recursive?: boolean;
+    readonly all?: boolean;
   }): Promise<Record<string, unknown>>;
   fsStat(params: {
     readonly target?: string;
     readonly swarm?: string;
     readonly path?: string;
+  }): Promise<Record<string, unknown>>;
+  fsCat(params: {
+    readonly target?: string;
+    readonly swarm?: string;
+    readonly path?: string;
+    readonly offset?: number;
+    readonly maxBytes?: number;
+    readonly raw?: boolean;
   }): Promise<Record<string, unknown>>;
   fsGet(params: {
     readonly target: string;
@@ -242,14 +253,28 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   // ---- 2. File System ----
   {
     name: "fs_ls",
-    description: "List entries under a Swarm namespace directory.",
+    description:
+      "List entries under a Swarm namespace directory or direct ipfs://<CID>[/<subpath>] directory.",
     inputSchema: {
       type: "object",
       properties: {
+        target: {
+          type: "string",
+          description:
+            "Optional target URI (ipab://<swarm>/<path> or ipfs://<CID>[/<subpath>]) or path.",
+        },
         swarm: { type: "string", description: "Swarm alias or URL." },
         path: {
           type: "string",
           description: "Directory path inside the Swarm (default: /).",
+        },
+        recursive: {
+          type: "boolean",
+          description: "Recursively list subdirectories.",
+        },
+        all: {
+          type: "boolean",
+          description: "Include protected Swarm root metadata entries.",
         },
       },
       additionalProperties: false,
@@ -259,13 +284,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "fs_stat",
     description:
-      "Read metadata and current bound CID for a Swarm path or target URI.",
+      "Read metadata and current bound CID for a Swarm path, ipab:// URI, or ipfs://<CID>[/<subpath>] URI (supports ordinary files, directories, raw/cbor blocks, and Bundles).",
     inputSchema: {
       type: "object",
       properties: {
         target: {
           type: "string",
-          description: "Target URI (ipab://<swarm>/<path>) or path.",
+          description:
+            "Target URI (ipab://<swarm>/<path>, ipfs://<CID>[/<subpath>]), CID, or path.",
         },
         swarm: { type: "string", description: "Swarm alias or URL." },
         path: { type: "string", description: "Path inside the Swarm." },
@@ -275,9 +301,43 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     annotations: { readOnlyHint: true },
   },
   {
+    name: "fs_cat",
+    description:
+      "Read file or raw IPLD block content from a Swarm path, ipab:// URI, or ipfs://<CID>[/<subpath>] URI.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description:
+            "Target URI (ipab://<swarm>/<path> or ipfs://<CID>[/<subpath>]) or path.",
+        },
+        swarm: { type: "string", description: "Optional Swarm alias or URL." },
+        path: { type: "string", description: "Path inside the Swarm." },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Byte offset to start reading from (default: 0).",
+        },
+        maxBytes: {
+          type: "integer",
+          minimum: 1,
+          description: "Maximum bytes to read (default: 262144).",
+        },
+        raw: {
+          type: "boolean",
+          description:
+            "Allow reading raw bytes of dag-cbor or other IPLD blocks.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: "fs_get",
     description:
-      "Inspect a Bundle structure or read file summary/content by target URI or CID.",
+      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI or CID. For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -594,6 +654,24 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       required: ["sessionId", "tool"],
       additionalProperties: false,
     },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  {
+    name: "session_ui_read_resource",
+    description:
+      "Internal MCP App shell tool: read a declared resource from a Session on behalf of its UI view.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Target Session ID." },
+        uri: { type: "string", description: "Declared resource URI." },
+      },
+      required: ["sessionId", "uri"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
     _meta: {
       ui: { visibility: ["app"] },
     },
@@ -1201,15 +1279,25 @@ export class DaemonMcpServer {
 
       // ---- 2. File System ----
       case "fs_ls": {
+        const target = strArg(args, "target");
         const swarm = strArg(args, "swarm");
         const path = strArg(args, "path");
+        const recursive = boolArg(args, "recursive");
+        const all = boolArg(args, "all");
         const data = await backend.fsLs({
+          ...(target !== undefined ? { target } : {}),
           ...(swarm !== undefined ? { swarm } : {}),
           ...(path !== undefined ? { path } : {}),
+          ...(recursive !== undefined ? { recursive } : {}),
+          ...(all !== undefined ? { all } : {}),
         });
         const entries = Array.isArray(data.entries) ? data.entries : [];
+        const scopeLabel =
+          data.swarm !== null && data.swarm !== undefined
+            ? `in ${displayVal(data.swarm)}`
+            : `under ipfs://${displayVal(data.rootCid)}`;
         return okResult(
-          `Listed ${entries.length} entry(ies) at ${displayVal(data.path, "/")} in ${displayVal(data.swarm)}.`,
+          `Listed ${entries.length} entry(ies) at ${displayVal(data.path, "/")} ${scopeLabel}.`,
           data,
         );
       }
@@ -1224,6 +1312,26 @@ export class DaemonMcpServer {
         });
         return okResult(
           `Stat ${displayVal(data.target)}: exists=${displayVal(data.exists, "false")}, cid=${displayVal(data.cid, "none")}.`,
+          data,
+        );
+      }
+      case "fs_cat": {
+        const target = strArg(args, "target");
+        const swarm = strArg(args, "swarm");
+        const path = strArg(args, "path");
+        const offset = numArg(args, "offset");
+        const maxBytes = numArg(args, "maxBytes");
+        const raw = boolArg(args, "raw");
+        const data = await backend.fsCat({
+          ...(target !== undefined ? { target } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(path !== undefined ? { path } : {}),
+          ...(offset !== undefined ? { offset } : {}),
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(raw !== undefined ? { raw } : {}),
+        });
+        return okResult(
+          `Read ${displayVal(data.bytesRead, "0")} byte(s) from ${displayVal(data.cid)} (${displayVal(data.encoding, "utf8")}${data.truncated ? ", truncated" : ""}).`,
           data,
         );
       }
@@ -1488,7 +1596,9 @@ export class DaemonMcpServer {
             webUrl: fetched.webUrl,
             mimeType: fetched.mimeType,
             html: fetched.html,
+            ...(fetched.meta !== undefined ? { meta: fetched.meta } : {}),
           },
+          ...(fetched.meta !== undefined ? { _meta: fetched.meta } : {}),
         };
       }
       case "session_ui_call": {
@@ -1506,6 +1616,29 @@ export class DaemonMcpServer {
             ? { structuredContent: downstream.structuredContent }
             : {}),
           ...(downstream.isError ? { isError: true } : {}),
+          ...(downstream._meta !== undefined
+            ? { _meta: downstream._meta }
+            : {}),
+        };
+      }
+      case "session_ui_read_resource": {
+        const sessionId = strArg(args, "sessionId", true);
+        const uri = strArg(args, "uri", true);
+        const resource = await registry.readSessionResource(sessionId, uri);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Read resource ${uri} from session ${sessionId}.`,
+            },
+          ],
+          structuredContent: {
+            sessionId,
+            uri,
+            contents: resource.contents,
+            ...(resource._meta !== undefined ? { _meta: resource._meta } : {}),
+          },
+          ...(resource._meta !== undefined ? { _meta: resource._meta } : {}),
         };
       }
 

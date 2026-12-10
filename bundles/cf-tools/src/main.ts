@@ -11,10 +11,6 @@ import type { AppContext } from "../../../apps/cli/dist/context.js";
 import { bytes, runNode, withInstallation } from "./setup.js";
 import { object, readWorker } from "./worker.js";
 
-declare global {
-  var ipab: AppContext;
-}
-
 export function options(mode: "local" | "deploy", args: string[]) {
   const result = {
     source: "",
@@ -143,7 +139,7 @@ export async function main(mode: "local" | "deploy"): Promise<void> {
     );
     return;
   }
-  const context = globalThis.ipab;
+  const context = globalThis.ipab as AppContext;
   const cid = CID.parse(args.source).toV1().toString();
   const worker = await readWorker(context, cid);
   const target =

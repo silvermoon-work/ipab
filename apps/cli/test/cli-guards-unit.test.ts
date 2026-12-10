@@ -767,14 +767,14 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
       },
     }) as unknown as ChildProcess;
     const fatal = vi.fn();
-    const server = new ContextServer(
-      fakeChild,
+    const server = new ContextServer({
+      child: fakeChild,
       store,
       owner,
       output,
       fatal,
-      "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-    );
+      appCid: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+    });
     try {
       // Invalid frame calls fatal
       emitter.emit("message", { bogus: true });

@@ -3,25 +3,45 @@
 Node subprocess App host for IPAB (InterPlanetary Artifact Bundle). **Not a
 sandbox**: only execute Apps you trust.
 
-`0.1.0-rc.11` is a release candidate, not yet published. It adds the built-in
-single-machine `local` Swarm (default when `swarm.default` is unset; requires no
-Variable service, Kubo, daemon or HOME identity; lazily seeded with bundled
-templates and `ipab/skills/global/ipab`; see
-[local Swarm design](../../docs/local-swarm.md)), local Bundle directory
-snapshot opening, and Template Viewer / solo self-Pivot improvements.
-Node >=22.20.0 is unchanged.
+`0.1.0-rc.20` is prepared for the `rc` channel. Node >=22.20.0 is required.
 
-`0.1.0-rc.10` is published on the `rc` channel. It includes v7 UnixFS Swarm
-roots, Config v3/Approval v2 role permissions, unified Pivot receipts and
-search, periodic daemon synchronization and a loopback-only status WebUI.
-Existing Swarms are not implicitly migrated. Node >=22.20.0 is unchanged.
+Highlights in current `0.1.0-rc.20`:
 
-`0.1.0-rc.8` is published on the `rc` channel. It adds private Pivot networking
-and a foreground coordinator, State v6/root-State references, local Swarm alias
-management and aligned human-readable lists. Upgrade every Swarm client before
-activating the new networking: rc.7 rejects the new Profile `pivot` field,
-including `pivot:false`. See the [release scope](../../README.md#安装) and
-[networking limits](../../docs/swarm-networking.md).
+- **Swarm & IPFS direct file reading (`ipab fs cat` / `ipfs://`)**:
+  `ipab fs cat TARGET [--offset N] [--limit N] [--raw] [--refresh | --no-refresh]`
+  streams file or raw IPLD block bytes to stdout (rejects `--json`, protects
+  terminals from binary output unless `--raw` is passed). `fs ls`, `fs stat`,
+  and `fs cat` all support immutable `ipfs://<CID>[/<subpath>]` addressing in
+  addition to Swarm paths and `ipab://<swarm>/<path>` URIs.
+- **Automatic run output mount & cleanup**: `ipab exec` and `ipab open` outputs
+  are automatically mounted under `ipab://local/runs/<runId>/output` (shown as
+  `Mounted:` after execution, `Mount:` in `history list|show`, and `outputPath`
+  in MCP `fs_history`). `ipab history remove --delete-output` unmounts matching
+  outputs with overwrite protection (mounts are preserved by default unless
+  `--delete-output` is specified).
+- **Resident Daemon MCP Server & zero-port `ipab.mcp` channel**: `ipab mcp`
+  proxies stdio to the authenticated loopback Daemon `/mcp` endpoint with
+  symmetric `fs_*` tools (including `fs_cat` for files/raw blocks alongside
+  `fs_get` for Bundle inspection), `session_*` lifecycle tools, unified
+  `ui://ipab/session-host` MCP Apps hosting, and Layer 0/1 zero-port `ipab.mcp`
+  channel support (`@ipab/app-sdk` / `@ipab/mcp-apps-sdk`).
+- **Built-in single-machine `local` Swarm & self-hosted Hub**: default `local`
+  Swarm requires no external services or Kubo; self-hosted Hub (`ipab hub`)
+  supports zero-Kubo cross-device collaboration with path-level optimistic
+  locking.
+
+Earlier RC history (`rc.11`, `rc.10`, `rc.8`):
+
+- `0.1.0-rc.11` added the built-in single-machine `local` Swarm (see
+  [local Swarm design](../../docs/local-swarm.md)), local Bundle directory
+  snapshot opening, and Template Viewer / solo self-Pivot improvements.
+- `0.1.0-rc.10` added v7 UnixFS Swarm roots, Config v3/Approval v2 role
+  permissions, unified Pivot receipts and search, periodic daemon
+  synchronization, and a loopback-only status WebUI.
+- `0.1.0-rc.8` added private Pivot networking and a foreground coordinator,
+  State v6/root-State references, local Swarm alias management, and aligned
+  human-readable lists. See the [release scope](../../README.md#安装) and
+  [networking limits](../../docs/swarm-networking.md).
 
 ## Explicit Bundle results (current source)
 

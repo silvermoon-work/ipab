@@ -1,0 +1,1323 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import type { ChildProcess } from "node:child_process";
+import { CID } from "multiformats/cid";
+import {
+  IPAB_ABI_VERSION,
+  IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IpabAbiError,
+  readBoundedStream,
+  type JsonRpcMessage,
+  type OutputContent,
+} from "@ipab/app-sdk";
+import {
+  IPAB_CHANNEL_MAX_IN_FLIGHT,
+  IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+  type ChannelCloseFrame,
+  type ChannelMessageFrame,
+  type KernelChannelHandler,
+} from "@ipab/app-sdk/protocol";
+import {
+  createContext,
+  type Port,
+  type Reply,
+  type Request,
+} from "../src/context.js";
+import { ContextHandler, ContextServer } from "../src/ipc.js";
+import { Ownership } from "../src/history.js";
+import { appSchemaCid, CHUNK_BYTES, OutputSpace } from "../src/space.js";
+import { State } from "../src/state.js";
+import { builtinContent } from "../src/builtins.js";
+import { fixture, importFiles } from "./helpers.js";
+
+class MockIpcTransport extends EventEmitter {
+  connected = true;
+  readonly client = new EventEmitter();
+  readonly ref = vi.fn();
+  readonly unref = vi.fn();
+  readonly sentToServer: Array<
+    Request | Reply | ChannelMessageFrame | ChannelCloseFrame
+  > = [];
+  readonly sentToClient: Array<
+    Reply | ChannelMessageFrame | ChannelCloseFrame
+  > = [];
+  holdClientSends = false;
+  private heldClientCallbacks: Array<() => void> = [];
+
+  send(
+    frame: Reply | ChannelMessageFrame | ChannelCloseFrame,
+    callback?: (error: Error | null) => void,
+  ): boolean {
+    this.sentToClient.push(frame);
+    queueMicrotask(() => {
+      this.client.emit("message", frame);
+      callback?.(null);
+    });
+    return true;
+  }
+
+  flushHeldClientSends(): void {
+    this.holdClientSends = false;
+    const pending = this.heldClientCallbacks.splice(
+      0,
+      this.heldClientCallbacks.length,
+    );
+    for (const fn of pending) fn();
+  }
+
+  disconnect(): void {
+    this.connected = false;
+    this.client.emit("disconnect");
+    this.emit("disconnect");
+  }
+
+  port(): Port {
+    return {
+      send: (frame, callback) => {
+        this.sentToServer.push(frame);
+        const deliver = () => {
+          this.emit("message", frame);
+          callback(null);
+        };
+        if (this.holdClientSends && "kind" in frame) {
+          this.heldClientCallbacks.push(deliver);
+        } else {
+          queueMicrotask(deliver);
+        }
+      },
+      on: (event, listener) => {
+        this.client.on(event, listener);
+      },
+      off: (event, listener) => {
+        this.client.off(event, listener);
+      },
+      ref: this.ref,
+      unref: this.unref,
+    };
+  }
+}
+
+function bytesStream(chunks: readonly unknown[]): ReadableStream<Uint8Array> {
+  let index = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (index >= chunks.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(chunks[index++] as Uint8Array);
+    },
+  });
+}
+
+describe(
+  "Phase 1 Layer 0 ABI, VFS get, Output put, and IPC Channels (TC-05..TC-16)",
+  { tags: ["mock"] },
+  () => {
+    let work: Awaited<ReturnType<typeof fixture>>;
+    let state: State;
+    let owner: Ownership;
+    let output: OutputSpace;
+    let transport: MockIpcTransport;
+    let server: ContextServer;
+    let client: ReturnType<typeof createContext>;
+    let fatal: ReturnType<typeof vi.fn<(error: Error) => void>>;
+    const appCid = appSchemaCid.toString();
+
+    async function setupServer(options?: {
+      channels?: ReadonlyMap<string, KernelChannelHandler>;
+      grantedCapabilities?: ReadonlySet<string>;
+      resolveBundleReference?: (
+        reference: string,
+        signal: AbortSignal,
+        swarm?: string,
+      ) => Promise<{ cid: string; targetCid: string; swarm?: string }>;
+      explorerRead?: (
+        request: unknown,
+        signal: AbortSignal,
+      ) => Promise<unknown>;
+      consoleHandlers?: {
+        query: (req: unknown, signal: AbortSignal) => Promise<unknown>;
+        refresh: (req: unknown, signal: AbortSignal) => Promise<unknown>;
+        closePreview: (req: unknown, signal: AbortSignal) => Promise<unknown>;
+        closeCommit: (req: unknown, signal: AbortSignal) => Promise<unknown>;
+      };
+      reportOpenSession?: (
+        report: unknown,
+        signal: AbortSignal,
+      ) => Promise<void>;
+    }): Promise<void> {
+      client.close();
+      await server.close();
+      transport = new MockIpcTransport();
+      fatal = vi.fn();
+      server = new ContextServer({
+        child: transport as unknown as ChildProcess,
+        store: work.store,
+        owner,
+        output,
+        fatal,
+        appCid,
+        ...options,
+      });
+      client = createContext(transport.port());
+    }
+
+    beforeEach(async () => {
+      work = await fixture();
+      state = new State(work.stateDir, (await builtinContent()).pins);
+      owner = await Ownership.create(state, work.store, "abi-ipc", "abi-stage");
+      output = new OutputSpace(work.store, owner, "abi-stage");
+      transport = new MockIpcTransport();
+      fatal = vi.fn();
+      server = new ContextServer({
+        child: transport as unknown as ChildProcess,
+        store: work.store,
+        owner,
+        output,
+        fatal,
+        appCid,
+      });
+      client = createContext(transport.port());
+    });
+
+    afterEach(async () => {
+      client.close();
+      await server.close();
+      await owner.release();
+      state.close();
+      await work.cleanup();
+      vi.restoreAllMocks();
+    });
+
+    it("TC-05: performs v1 handshake without legacy fallback and exposes immutable 6 primitives", async () => {
+      // Uninitialized appCid throws IpabAbiError("OPERATION_FAILED")
+      expect(() => client.context.appCid).toThrow(IpabAbiError);
+      try {
+        void client.context.appCid;
+      } catch (error) {
+        expect(error).toBeInstanceOf(IpabAbiError);
+        expect((error as IpabAbiError).code).toBe("OPERATION_FAILED");
+      }
+
+      await client.initialize();
+      expect(client.context.abiVersion).toBe(IPAB_ABI_VERSION);
+      expect(client.context.appCid).toBe(appCid);
+      expect(client.context.capabilities.has("vfs")).toBe(true);
+      expect(client.context.capabilities.has("output")).toBe(true);
+      expect(client.context.capabilities.has("channels")).toBe(true);
+      expect(client.context.capabilities.has("open-session")).toBe(true);
+      expect(client.context.capabilities.has("raw-block")).toBe(true);
+      expect(typeof client.context.get).toBe("function");
+      expect(typeof client.context.put).toBe("function");
+      expect(typeof client.context.openChannel).toBe("function");
+
+      // Read-only properties cannot be reassigned in strict mode
+      expect(() => {
+        (client.context as { abiVersion: number }).abiVersion = 99;
+      }).toThrow(TypeError);
+      expect(() => {
+        (client.context as { appCid: string }).appCid = "spoofed";
+      }).toThrow(TypeError);
+      expect(() => {
+        (client.context as { capabilities: ReadonlySet<string> }).capabilities =
+          new Set();
+      }).toThrow(TypeError);
+
+      // Legacy identity RPC still works on ContextHandler
+      const legacyId = await server.handler.handle(
+        "identity",
+        null,
+        new AbortController().signal,
+      );
+      expect(legacyId).toBe(appCid);
+
+      // Clean new runtime does NOT fall back to identity when kernel rejects handshake
+      const legacyOperations: string[] = [];
+      const legacyEmitter = new EventEmitter();
+      const legacyPort: Port = {
+        send(frame, cb) {
+          if ("operation" in frame) {
+            legacyOperations.push(frame.operation);
+            queueMicrotask(() => {
+              legacyEmitter.emit("message", {
+                version: 1,
+                id: frame.id,
+                error: "Unknown context operation.",
+              } satisfies Reply);
+              cb(null);
+            });
+          } else {
+            cb(null);
+          }
+        },
+        on: (ev, fn) => legacyEmitter.on(ev, fn),
+        off: (ev, fn) => legacyEmitter.off(ev, fn),
+      };
+      const legacyClient = createContext(legacyPort);
+      await expect(legacyClient.initialize()).rejects.toThrow(
+        "Unknown context operation.",
+      );
+      expect(legacyOperations).toEqual(["handshake"]);
+      legacyClient.close();
+
+      // Non-v1 abiVersion rejected with ABI_UNSUPPORTED
+      const futureEmitter = new EventEmitter();
+      const futurePort: Port = {
+        send(frame, cb) {
+          if ("operation" in frame) {
+            queueMicrotask(() => {
+              futureEmitter.emit("message", {
+                version: 1,
+                id: frame.id,
+                result: { abiVersion: 2, appCid, capabilities: [] },
+              } satisfies Reply);
+              cb(null);
+            });
+          } else {
+            cb(null);
+          }
+        },
+        on: (ev, fn) => futureEmitter.on(ev, fn),
+        off: (ev, fn) => futureEmitter.off(ev, fn),
+      };
+      const futureClient = createContext(futurePort);
+      await expect(futureClient.initialize()).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "ABI_UNSUPPORTED",
+      });
+      futureClient.close();
+    });
+
+    it("TC-06: multi-host IPC boundary forbids channels in HTTP proxy ContextHandler", async () => {
+      // ContextServer (direct IPC) declares "channels"
+      await client.initialize();
+      expect(client.context.capabilities.has("channels")).toBe(true);
+
+      // ContextHandler with enableChannels: false (daemon-api.ts / cli-daemon.ts proxy mode)
+      const proxyHandler = new ContextHandler({
+        store: work.store,
+        owner,
+        output,
+        appCid,
+        enableChannels: false,
+      });
+      const proxyEmitter = new EventEmitter();
+      const sentFrames: unknown[] = [];
+      const proxyPort: Port = {
+        send(frame, cb) {
+          sentFrames.push(frame);
+          cb(null);
+          if ("operation" in frame) {
+            void proxyHandler
+              .handle(frame.operation, frame.args, new AbortController().signal)
+              .then(
+                (result) => {
+                  proxyEmitter.emit("message", {
+                    version: 1,
+                    id: frame.id,
+                    result,
+                  } satisfies Reply);
+                },
+                (err: unknown) => {
+                  const code =
+                    err instanceof Error && "code" in err
+                      ? String((err as { code: unknown }).code)
+                      : undefined;
+                  proxyEmitter.emit("message", {
+                    version: 1,
+                    id: frame.id,
+                    error: err instanceof Error ? err.message : String(err),
+                    ...(code ? { errorCode: code } : {}),
+                  } satisfies Reply);
+                },
+              );
+          }
+        },
+        on: (ev, fn) => proxyEmitter.on(ev, fn),
+        off: (ev, fn) => proxyEmitter.off(ev, fn),
+      };
+      const proxyClient = createContext(proxyPort);
+      try {
+        await proxyClient.initialize();
+        expect(proxyClient.context.capabilities.has("channels")).toBe(false);
+        await expect(
+          proxyClient.context.openChannel("ipab.test.echo"),
+        ).rejects.toMatchObject({
+          name: "IpabAbiError",
+          code: "CHANNEL_UNSUPPORTED",
+        });
+        await expect(
+          proxyClient.context.openChannel("acme.demo"),
+        ).rejects.toMatchObject({
+          name: "IpabAbiError",
+          code: "CHANNEL_UNSUPPORTED",
+        });
+        // No channel event frames sent over proxy
+        expect(
+          sentFrames.some(
+            (f) => typeof f === "object" && f !== null && "kind" in f,
+          ),
+        ).toBe(false);
+        // Direct channelOpen RPC to proxyHandler also rejects with CHANNEL_UNSUPPORTED
+        await expect(
+          proxyHandler.handle(
+            "channelOpen",
+            { name: "ipab.test.echo" },
+            new AbortController().signal,
+          ),
+        ).rejects.toMatchObject({ code: "CHANNEL_UNSUPPORTED" });
+      } finally {
+        proxyClient.close();
+        await proxyHandler.close();
+      }
+    });
+
+    it("TC-07: get reads directories by CID and ipab:// URI, retains non-v7 roots, and enforces 1 MiB limit", async () => {
+      const dirCid = await importFiles(work.store, {
+        "readme.txt": "hello",
+        "sub/nested.txt": "world",
+        "sub/deep/leaf.txt": "leaf",
+      });
+      const v7RootCid = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Swarm Root",
+          entry: "index.json",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({
+          contentType: "application/json",
+        }),
+        "index.json": "{}",
+      });
+      // Resolve mock for ipab:// URIs
+      const resolveRef = vi.fn((reference: string, signal: AbortSignal) => {
+        signal.throwIfAborted();
+        if (reference === "ipab://local/docs") {
+          return Promise.resolve({ cid: dirCid, targetCid: dirCid });
+        }
+        if (reference === "ipab://local/v7root") {
+          return Promise.resolve({ cid: v7RootCid, targetCid: v7RootCid });
+        }
+        return Promise.reject(new Error("Unknown URI"));
+      });
+      await setupServer({ resolveBundleReference: resolveRef });
+      await client.initialize();
+
+      const retainSpy = vi.spyOn(owner, "retain");
+
+      // Directory lookup by CID
+      const rootNode = await client.context.get(dirCid);
+      expect(rootNode.type).toBe("directory");
+      if (rootNode.type === "directory") {
+        expect(rootNode.cid).toBe(CID.parse(dirCid).toV1().toString());
+        expect(
+          rootNode.entries.map((e) => `${e.name}:${e.type}`).sort(),
+        ).toEqual(["readme.txt:file", "sub:directory"]);
+        const readmeEntry = rootNode.entries.find(
+          (e) => e.name === "readme.txt",
+        );
+        expect(readmeEntry?.size).toBe(5);
+      }
+      expect(retainSpy).toHaveBeenCalled();
+
+      // Subdirectory lookup
+      const subNode = await client.context.get(dirCid, "sub");
+      expect(subNode.type).toBe("directory");
+      if (subNode.type === "directory") {
+        expect(
+          subNode.entries.map((e) => `${e.name}:${e.type}`).sort(),
+        ).toEqual(["deep:directory", "nested.txt:file"]);
+      }
+
+      // ipab:// URI lookup
+      const uriDir = await client.context.get("ipab://local/docs");
+      expect(uriDir.type).toBe("directory");
+      const uriNested = await client.context.get("ipab://local/docs", "sub");
+      expect(uriNested.type).toBe("directory");
+      expect(resolveRef).toHaveBeenCalledTimes(2);
+
+      // v7 Swarm Root directory browse works cleanly
+      const v7Dir = await client.context.get("ipab://local/v7root");
+      expect(v7Dir.type).toBe("directory");
+
+      // Invalid target & unsafe paths reject with IpabAbiError("OPERATION_FAILED")
+      await expect(client.context.get("")).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+      await expect(client.context.get("a".repeat(2049))).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+      for (const badPath of [
+        "/leading",
+        "trailing/",
+        "a//b",
+        ".",
+        "..",
+        "a\\b",
+        "a%20b",
+        "a\u0001b",
+        "a:b",
+        "a.",
+        "a ",
+      ]) {
+        await expect(client.context.get(dirCid, badPath)).rejects.toMatchObject(
+          {
+            name: "IpabAbiError",
+            code: "OPERATION_FAILED",
+          },
+        );
+      }
+
+      // Non-existent CID / subpath
+      await expect(client.context.get("not-a-valid-cid")).rejects.toMatchObject(
+        {
+          name: "IpabAbiError",
+          code: "OPERATION_FAILED",
+        },
+      );
+      await expect(
+        client.context.get(dirCid, "does-not-exist"),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+
+      // Oversized directory (> 1 MiB JSON response)
+      const originalRead = work.store.read.bind(work.store);
+      vi.spyOn(work.store, "read").mockImplementation(async (target, opts) => {
+        const node = await originalRead(target, opts);
+        if (target.toString() === dirCid && node.type === "directory") {
+          const fakeFileCid = CID.parse(dirCid);
+          return {
+            ...node,
+            entries: async function* () {
+              await Promise.resolve();
+              // 12,000 entries × ~120 bytes JSON each > 1 MiB
+              for (let i = 0; i < 12000; i += 1) {
+                yield {
+                  name: `entry-${String(i).padStart(5, "0")}-${"x".repeat(40)}.txt`,
+                  cid: fakeFileCid,
+                  size: 1n,
+                  path: "",
+                  depth: 1,
+                } as never;
+              }
+            },
+          };
+        }
+        return node;
+      });
+      await expect(client.context.get(dirCid)).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+    }, 20000);
+
+    it("TC-08: get opens file streams lazily, supports single-file CID direct read, and leaks zero handles", async () => {
+      await client.initialize();
+      const payload = new Uint8Array(CHUNK_BYTES * 2 + 1234);
+      for (let i = 0; i < payload.length; i += 1) payload[i] = i & 0xff;
+      const dirCid = await importFiles(work.store, { "large.bin": payload });
+      const fileCid = (await work.store.read(`${dirCid}/large.bin`)).cid
+        .toV1()
+        .toString();
+
+      const handleSpy = vi.spyOn(server.handler, "handle");
+
+      // 40 metadata-only get() calls without reading content
+      for (let i = 0; i < 40; i += 1) {
+        const node =
+          i % 2 === 0
+            ? await client.context.get(fileCid)
+            : await client.context.get(dirCid, "large.bin");
+        expect(node.type).toBe("file");
+        if (node.type === "file") {
+          expect(node.cid).toBe(fileCid);
+          expect(node.size).toBe(payload.byteLength);
+        }
+      }
+      const readCallsBefore = handleSpy.mock.calls.filter(
+        ([op]) => op === "read",
+      );
+      expect(readCallsBefore).toHaveLength(0);
+      expect(server.handler.activeStreamCount).toBe(0);
+
+      // Consume file stream from single-file CID get()
+      const fileNode = await client.context.get(fileCid);
+      expect(fileNode.type).toBe("file");
+      if (fileNode.type === "file") {
+        const chunks: Uint8Array[] = [];
+        const reader = fileNode.content.getReader();
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          expect(next.value.byteLength).toBeLessThanOrEqual(CHUNK_BYTES);
+          chunks.push(next.value);
+        }
+        const total = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+        const reassembled = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {
+          reassembled.set(c, offset);
+          offset += c.byteLength;
+        }
+        expect(reassembled).toEqual(payload);
+      }
+
+      const readCallsAfter = handleSpy.mock.calls.filter(
+        ([op]) => op === "read",
+      );
+      expect(readCallsAfter).toHaveLength(1);
+      expect(readCallsAfter[0]?.[1]).toEqual({ rootCid: fileCid });
+      expect(server.handler.activeStreamCount).toBe(0);
+    }, 20000);
+
+    it("TC-09: get aborts cleanly during lookup, before first pull (0 RPCs), and mid-stream", async () => {
+      await client.initialize();
+      const payload = new Uint8Array(CHUNK_BYTES * 3).fill(7);
+      const dirCid = await importFiles(work.store, { "big.bin": payload });
+      const fileCid = (await work.store.read(`${dirCid}/big.bin`)).cid
+        .toV1()
+        .toString();
+
+      // 1. Pre-aborted lookup
+      const preAborted = new AbortController();
+      preAborted.abort(new Error("stop-lookup"));
+      await expect(
+        client.context.get(fileCid, undefined, { signal: preAborted.signal }),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_ABORTED",
+      });
+
+      // 2. Abort after get() returns file node, BEFORE first pull() -> 0 kernel read RPCs
+      const handleSpy = vi.spyOn(server.handler, "handle");
+      const ac2 = new AbortController();
+      const node2 = await client.context.get(fileCid, undefined, {
+        signal: ac2.signal,
+      });
+      expect(node2.type).toBe("file");
+      handleSpy.mockClear();
+      ac2.abort(new Error("pre-pull-abort"));
+      if (node2.type === "file") {
+        await expect(node2.content.getReader().read()).rejects.toMatchObject({
+          name: "IpabAbiError",
+          code: "OPERATION_ABORTED",
+        });
+      }
+      expect(handleSpy).not.toHaveBeenCalled();
+      expect(server.handler.activeStreamCount).toBe(0);
+
+      // 3. Abort mid-stream via signal after first chunk
+      const ac3 = new AbortController();
+      const node3 = await client.context.get(fileCid, undefined, {
+        signal: ac3.signal,
+      });
+      if (node3.type === "file") {
+        const reader = node3.content.getReader();
+        const first = await reader.read();
+        expect(first.done).toBe(false);
+        expect(server.handler.activeStreamCount).toBe(1);
+        ac3.abort(new Error("mid-stream-abort"));
+        await expect(reader.read()).rejects.toMatchObject({
+          name: "IpabAbiError",
+          code: "OPERATION_ABORTED",
+        });
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      expect(server.handler.activeStreamCount).toBe(0);
+
+      // 4. Cancel mid-stream via reader.cancel("done")
+      const node4 = await client.context.get(fileCid);
+      if (node4.type === "file") {
+        const reader = node4.content.getReader();
+        const first = await reader.read();
+        expect(first.done).toBe(false);
+        expect(server.handler.activeStreamCount).toBe(1);
+        await reader.cancel("done");
+      }
+      expect(server.handler.activeStreamCount).toBe(0);
+    }, 20000);
+
+    it("TC-10: put streams with 64 KiB chunking, 1-in-flight backpressure, and shared 32-stream cap", async () => {
+      await client.initialize();
+      const big = new Uint8Array(CHUNK_BYTES * 2 + 500);
+      for (let i = 0; i < big.length; i += 1) big[i] = (i * 7) & 0xff;
+
+      let activeChunks = 0;
+      let maxConcurrentChunks = 0;
+      const chunkSizes: number[] = [];
+      const origHandle = server.handler.handle.bind(server.handler);
+      vi.spyOn(server.handler, "handle").mockImplementation(
+        async (op, args, sig) => {
+          if (op === "chunk") {
+            activeChunks += 1;
+            maxConcurrentChunks = Math.max(maxConcurrentChunks, activeChunks);
+            const bytes = (args as { bytes: Uint8Array }).bytes;
+            chunkSizes.push(bytes.byteLength);
+            await new Promise((r) => setTimeout(r, 5));
+            try {
+              return await origHandle(op, args, sig);
+            } finally {
+              activeChunks -= 1;
+            }
+          }
+          return origHandle(op, args, sig);
+        },
+      );
+
+      const writtenCid = await client.context.put(
+        "reports/out.bin",
+        bytesStream([big]),
+      );
+      expect(CID.parse(writtenCid).toV1().toString()).toBe(writtenCid);
+      expect(maxConcurrentChunks).toBe(1);
+      expect(chunkSizes).toEqual([CHUNK_BYTES, CHUNK_BYTES, 500]);
+
+      const readBack = await client.context.get(writtenCid);
+      expect(readBack.type).toBe("file");
+      if (readBack.type === "file") {
+        const bytes = await readBoundedStream(readBack.content, big.byteLength);
+        expect(bytes).toEqual(big);
+      }
+
+      // Shared 32-stream cap across get read streams
+      const readers: Array<ReadableStreamDefaultReader<Uint8Array>> = [];
+      for (let i = 0; i < 32; i += 1) {
+        const node = await client.context.get(writtenCid);
+        if (node.type === "file") {
+          const reader = node.content.getReader();
+          await reader.read(); // opens stream
+          readers.push(reader);
+        }
+      }
+      expect(server.handler.activeStreamCount).toBe(32);
+      // 33rd stream (put) rejected with OPERATION_FAILED
+      await expect(
+        client.context.put(
+          "overflow.bin",
+          bytesStream([new Uint8Array([1, 2, 3])]),
+        ),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+      for (const r of readers) await r.cancel();
+      expect(server.handler.activeStreamCount).toBe(0);
+
+      // Invalid path and non-Uint8Array chunk
+      await expect(
+        client.context.put("../escape", bytesStream([new Uint8Array([1])])),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+      await expect(
+        client.context.put("bad-chunk.bin", bytesStream(["not-bytes"])),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+    }, 20000);
+
+    it("TC-10b: unfinished write stream at server close fails output with OUTPUT_PENDING", async () => {
+      await client.initialize();
+      const stalledStream = new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise(() => {});
+        },
+      });
+      void client.context.put("unfinished.bin", stalledStream).catch(() => {});
+      await new Promise((r) => setTimeout(r, 30));
+      expect(server.handler.activeStreamCount).toBe(1);
+      await server.close();
+      client.close();
+      await expect(output.finalize()).rejects.toMatchObject({
+        code: "OUTPUT_PENDING",
+      });
+    });
+
+    it("TC-11: put zero-copy { cid } returns canonical CIDv1, rejects bare strings, and abort prevents ghost commit", async () => {
+      await client.initialize();
+      const dirCid = await importFiles(work.store, {
+        "hello.txt": "hello zero-copy",
+      });
+      const fileCid = (await work.store.read(`${dirCid}/hello.txt`)).cid
+        .toV1()
+        .toString();
+
+      const handleSpy = vi.spyOn(server.handler, "handle");
+      const linkedFileCid = await client.context.put("linked/file.txt", {
+        cid: fileCid,
+      });
+      const linkedDirCid = await client.context.put("linked/dir", {
+        cid: dirCid,
+      });
+      expect(linkedFileCid).toBe(fileCid);
+      expect(linkedDirCid).toBe(CID.parse(dirCid).toV1().toString());
+      expect(
+        handleSpy.mock.calls.filter(([op]) => op === "write"),
+      ).toHaveLength(0);
+      expect(handleSpy.mock.calls.filter(([op]) => op === "link")).toHaveLength(
+        2,
+      );
+
+      // Bare string and invalid { cid } rejected
+      await expect(
+        client.context.put("bad.txt", fileCid as unknown as OutputContent),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+      await expect(
+        client.context.put("bad-cid.txt", { cid: "not-a-cid" }),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_FAILED",
+      });
+
+      const finalized = await output.finalize();
+      expect(
+        (await work.store.read(`${finalized}/linked/file.txt`)).cid
+          .toV1()
+          .toString(),
+      ).toBe(fileCid);
+
+      // Abort during link completion race prevents ghost commit
+      const output2 = new OutputSpace(work.store, owner, "abi-stage-2");
+      output = output2;
+      await setupServer();
+      await client.initialize();
+      let releaseLink!: () => void;
+      const linkGate = new Promise<void>((resolve) => {
+        releaseLink = resolve;
+      });
+      let enteredLink!: () => void;
+      const linkEntered = new Promise<void>((resolve) => {
+        enteredLink = resolve;
+      });
+      const origLink = output2.link.bind(output2);
+      vi.spyOn(output2, "link").mockImplementation(async (...args) => {
+        await origLink(...args);
+        enteredLink();
+        await linkGate;
+      });
+      const ac = new AbortController();
+      const racePromise = client.context.put(
+        "ghost.txt",
+        { cid: fileCid },
+        { signal: ac.signal },
+      );
+      await linkEntered;
+      ac.abort(new Error("abort-link-race"));
+      await new Promise((r) => setTimeout(r, 10));
+      releaseLink();
+      await expect(racePromise).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_ABORTED",
+      });
+      await expect(output2.finalize()).rejects.toThrow();
+    }, 20000);
+
+    it("TC-12: openChannel enforces naming whitelist, capability authorization, authoritative appCid, and single-active conflict", async () => {
+      const openedContexts: Array<{
+        name: string;
+        appCid: string;
+        metadata?: Readonly<Record<string, unknown>>;
+      }> = [];
+      const channels = new Map<string, KernelChannelHandler>([
+        [
+          "ipab.test.echo",
+          {
+            onOpen(endpoint, ctx) {
+              openedContexts.push({
+                name: endpoint.name,
+                appCid: ctx.appCid,
+                ...(ctx.metadata !== undefined
+                  ? { metadata: ctx.metadata }
+                  : {}),
+              });
+            },
+          },
+        ],
+        [
+          "ipab.sys.sessions",
+          {
+            requiredCapability: "ipab.sys.sessions",
+            onOpen(endpoint, ctx) {
+              openedContexts.push({ name: endpoint.name, appCid: ctx.appCid });
+            },
+          },
+        ],
+        [
+          "acme.custom-v1",
+          {
+            onOpen(endpoint, ctx) {
+              openedContexts.push({ name: endpoint.name, appCid: ctx.appCid });
+            },
+          },
+        ],
+      ]);
+
+      // Unprivileged process
+      await setupServer({ channels });
+      await client.initialize();
+
+      // Invalid names
+      for (const bad of ["", "Ipab.Test", "bad/name", "a".repeat(65)]) {
+        await expect(client.context.openChannel(bad)).rejects.toMatchObject({
+          name: "IpabAbiError",
+          code: "OPERATION_FAILED",
+        });
+      }
+
+      // Unregistered channels -> CHANNEL_UNSUPPORTED
+      for (const unreg of [
+        "ipab.mcp",
+        "ipab.ext.unknown",
+        "vendor.unregistered",
+      ]) {
+        await expect(client.context.openChannel(unreg)).rejects.toMatchObject({
+          name: "IpabAbiError",
+          code: "CHANNEL_UNSUPPORTED",
+        });
+      }
+
+      // Missing capability -> CHANNEL_FORBIDDEN
+      await expect(
+        client.context.openChannel("ipab.sys.sessions"),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "CHANNEL_FORBIDDEN",
+      });
+
+      // Authoritative appCid ignores spoofed metadata
+      const echoCh = await client.context.openChannel("ipab.test.echo", {
+        metadata: { appCid: "bafy-spoofed", sessionId: "fake" },
+      });
+      expect(openedContexts.at(-1)?.appCid).toBe(appCid);
+      expect(openedContexts.at(-1)?.metadata).toEqual({
+        appCid: "bafy-spoofed",
+        sessionId: "fake",
+      });
+
+      // Custom non-ipab.* channel
+      const customCh = await client.context.openChannel("acme.custom-v1");
+      expect(customCh.name).toBe("acme.custom-v1");
+      await customCh.close();
+
+      // Duplicate open -> CHANNEL_ALREADY_OPEN; reopen succeeds after close
+      await expect(
+        client.context.openChannel("ipab.test.echo"),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "CHANNEL_ALREADY_OPEN",
+      });
+      await echoCh.close();
+      await new Promise((r) => setTimeout(r, 10));
+      const reopened = await client.context.openChannel("ipab.test.echo");
+      expect(reopened.closed).toBe(false);
+      await reopened.close();
+
+      // Privileged process with granted capability
+      await setupServer({
+        channels,
+        grantedCapabilities: new Set(["ipab.sys.sessions"]),
+      });
+      await client.initialize();
+      expect(client.context.capabilities.has("ipab.sys.sessions")).toBe(true);
+      const sysCh = await client.context.openChannel("ipab.sys.sessions");
+      expect(sysCh.name).toBe("ipab.sys.sessions");
+      await sysCh.close();
+    });
+
+    it("TC-13: bidirectional JSON-RPC 2.0 frames coexist with v1 RPCs, enforce payload limit and 64 in-flight backpressure", async () => {
+      const channels = new Map<string, KernelChannelHandler>([
+        [
+          "ipab.test.echo",
+          {
+            onOpen(endpoint) {
+              endpoint.onMessage((msg) => {
+                void endpoint.send({
+                  jsonrpc: "2.0",
+                  id: msg.id ?? null,
+                  result: { echo: msg },
+                });
+              });
+            },
+          },
+        ],
+        [
+          "ipab.test.small",
+          {
+            maxFrameBytes: 4096,
+            onOpen(endpoint) {
+              endpoint.onMessage((msg) => {
+                void endpoint.send({
+                  jsonrpc: "2.0",
+                  result: { ok: true, id: msg.id ?? null },
+                });
+              });
+            },
+          },
+        ],
+      ]);
+      await setupServer({ channels });
+      await client.initialize();
+
+      const fileCid = await importFiles(work.store, { "a.txt": "ok" });
+      const ch = await client.context.openChannel("ipab.test.echo");
+      const received: JsonRpcMessage[] = [];
+      ch.onMessage((msg) => received.push(msg));
+
+      // Concurrent JSON-RPC 2.0 + v1 get RPC
+      await Promise.all([
+        ch.send({ jsonrpc: "2.0", id: 1, method: "ping", params: { n: 1 } }),
+        client.context.get(fileCid),
+      ]);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { echo: { method: "ping" } },
+      });
+
+      // Exact maxFrameBytes vs +1 byte on ipab.test.small (4096)
+      const small = await client.context.openChannel("ipab.test.small");
+      const prefix = '{"jsonrpc":"2.0","data":"';
+      const suffix = '"}';
+      const exactPad = 4096 - prefix.length - suffix.length;
+      await expect(
+        small.send({ jsonrpc: "2.0", data: "x".repeat(exactPad) }),
+      ).resolves.toBeUndefined();
+      await expect(
+        small.send({ jsonrpc: "2.0", data: "x".repeat(exactPad + 1) }),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "CHANNEL_PAYLOAD_INVALID",
+      });
+
+      // Exact 1 MiB + 1 byte on ipab.test.echo
+      const over1MiB = IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES;
+      await expect(
+        ch.send({ jsonrpc: "2.0", data: "a".repeat(over1MiB) }),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "CHANNEL_PAYLOAD_INVALID",
+      });
+
+      // Non-JSON payloads (function, Symbol, BigInt, circular)
+      const circular: Record<string, unknown> = { jsonrpc: "2.0" };
+      circular.self = circular;
+      for (const bad of [
+        { jsonrpc: "2.0", fn: () => {} },
+        { jsonrpc: "2.0", sym: Symbol("s") },
+        { jsonrpc: "2.0", big: 1n },
+        circular,
+      ]) {
+        await expect(ch.send(bad)).rejects.toMatchObject({
+          name: "IpabAbiError",
+          code: "CHANNEL_PAYLOAD_INVALID",
+        });
+      }
+
+      // 64 in-flight backpressure
+      transport.holdClientSends = true;
+      const inflightPromises: Array<Promise<void>> = [];
+      for (let i = 0; i < IPAB_CHANNEL_MAX_IN_FLIGHT; i += 1) {
+        inflightPromises.push(
+          ch.send({ jsonrpc: "2.0", method: "notify", params: { i } }),
+        );
+      }
+      await expect(
+        ch.send({ jsonrpc: "2.0", method: "notify", params: { i: 65 } }),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "CHANNEL_BACKPRESSURE",
+      });
+      transport.flushHeldClientSends();
+      await Promise.all(inflightPromises);
+      await expect(
+        ch.send({ jsonrpc: "2.0", method: "after-flush" }),
+      ).resolves.toBeUndefined();
+
+      await small.close();
+      await ch.close();
+
+      // Malformed frame triggers fatal fast-fail
+      transport.emit("message", { version: 1, bogus: "malformed" });
+      expect(fatal).toHaveBeenCalledWith(
+        expect.objectContaining({ message: "Invalid IPAB context frame." }),
+      );
+    });
+
+    it("TC-14: pre-listener 64-frame micro-buffer, ref/unref keepalive, and idempotent close", async () => {
+      let pushCount = 5;
+      const channels = new Map<string, KernelChannelHandler>([
+        [
+          "ipab.test.burst",
+          {
+            onOpen(endpoint) {
+              const targetCount = pushCount;
+              const pushSequential = async () => {
+                for (let i = 0; i < targetCount; i += 1) {
+                  if (endpoint.closed) break;
+                  await endpoint.send({
+                    jsonrpc: "2.0",
+                    method: "tick",
+                    params: { seq: i },
+                  });
+                }
+              };
+              void pushSequential().catch(() => {});
+            },
+          },
+        ],
+      ]);
+      await setupServer({ channels });
+      await client.initialize();
+
+      // 5 frames buffered FIFO
+      pushCount = 5;
+      const ch5 = await client.context.openChannel("ipab.test.burst");
+      await new Promise((r) => setTimeout(r, 20));
+      const got5: number[] = [];
+      ch5.onMessage((msg) => got5.push((msg.params as { seq: number }).seq));
+      expect(got5).toEqual([0, 1, 2, 3, 4]);
+      await ch5.close();
+      await new Promise((r) => setTimeout(r, 10));
+
+      // 64 frames buffered FIFO (exact boundary)
+      pushCount = IPAB_CHANNEL_PRE_LISTENER_BUFFER;
+      const ch64 = await client.context.openChannel("ipab.test.burst");
+      await new Promise((r) => setTimeout(r, 30));
+      const got64: number[] = [];
+      ch64.onMessage((msg) => got64.push((msg.params as { seq: number }).seq));
+      expect(got64).toHaveLength(64);
+      expect(got64[0]).toBe(0);
+      expect(got64[63]).toBe(63);
+      await ch64.close();
+      await new Promise((r) => setTimeout(r, 10));
+
+      // 65 frames overflows micro-buffer and closes channel
+      pushCount = IPAB_CHANNEL_PRE_LISTENER_BUFFER + 1;
+      const ch65 = await client.context.openChannel("ipab.test.burst");
+      const closeReasons: Array<string | undefined> = [];
+      ch65.onClose((reason) => closeReasons.push(reason));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(ch65.closed).toBe(true);
+      expect(closeReasons).toHaveLength(1);
+
+      // Keepalive ref/unref + idempotent close("bye")
+      pushCount = 0;
+      const fileCid = await importFiles(work.store, { "k.txt": "ok" });
+      transport.ref.mockClear();
+      transport.unref.mockClear();
+      const chKeep = await client.context.openChannel("ipab.test.burst");
+      expect(transport.ref).toHaveBeenCalled();
+      expect(transport.unref).not.toHaveBeenCalled();
+      // Completing a get RPC while channel is open must NOT unref
+      await client.context.get(fileCid);
+      expect(transport.unref).not.toHaveBeenCalled();
+
+      const onCloseSpy = vi.fn();
+      chKeep.onClose(onCloseSpy);
+      await chKeep.close("bye");
+      expect(chKeep.closed).toBe(true);
+      expect(transport.unref).toHaveBeenCalledTimes(1);
+      await chKeep.close("bye");
+      expect(onCloseSpy).toHaveBeenCalledTimes(1);
+      expect(onCloseSpy).toHaveBeenCalledWith("bye");
+      expect(
+        transport.sentToServer.some(
+          (f) =>
+            "kind" in f &&
+            f.kind === "channel.close" &&
+            f.channelId === chKeep.channelId &&
+            f.reason === "bye",
+        ),
+      ).toBe(true);
+      await expect(
+        chKeep.send({ jsonrpc: "2.0", method: "ping" }),
+      ).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "CHANNEL_CLOSED",
+      });
+    });
+
+    it("TC-15: openChannel handshake abort cleanup and disconnect/close atomic cleanup", async () => {
+      let releaseOpen!: () => void;
+      let openSignal: AbortSignal | undefined;
+      let closeHookCount = 0;
+      let shouldWaitForGate = true;
+      const channels = new Map<string, KernelChannelHandler>([
+        [
+          "ipab.test.slow",
+          {
+            async onOpen(endpoint, ctx) {
+              openSignal = ctx.signal;
+              endpoint.onClose(() => {
+                closeHookCount += 1;
+              });
+              if (shouldWaitForGate) {
+                await new Promise<void>((resolve) => {
+                  releaseOpen = resolve;
+                });
+              }
+            },
+          },
+        ],
+        [
+          "ipab.test.two",
+          {
+            onOpen(endpoint) {
+              endpoint.onClose(() => {
+                closeHookCount += 1;
+              });
+            },
+          },
+        ],
+      ]);
+      await setupServer({ channels });
+      await client.initialize();
+
+      // 1. Abort while onOpen is pending
+      const ac = new AbortController();
+      const openPromise = client.context.openChannel("ipab.test.slow", {
+        signal: ac.signal,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      ac.abort(new Error("abort-open"));
+      await new Promise((r) => setTimeout(r, 15));
+      expect(openSignal?.aborted).toBe(true);
+      releaseOpen();
+      await expect(openPromise).rejects.toMatchObject({
+        name: "IpabAbiError",
+        code: "OPERATION_ABORTED",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(server.activeChannelCount).toBe(0);
+      expect(closeHookCount).toBe(1);
+
+      // 2. Open 2 channels then disconnect -> atomic cleanup on both sides
+      shouldWaitForGate = false;
+      closeHookCount = 0;
+      const c1 = await client.context.openChannel("ipab.test.slow");
+      const c2 = await client.context.openChannel("ipab.test.two");
+      const clientCloses = [vi.fn(), vi.fn()];
+      c1.onClose(clientCloses[0]!);
+      c2.onClose(clientCloses[1]!);
+      expect(server.activeChannelCount).toBe(2);
+
+      transport.disconnect();
+      expect(c1.closed).toBe(true);
+      expect(c2.closed).toBe(true);
+      expect(clientCloses[0]).toHaveBeenCalledTimes(1);
+      expect(clientCloses[1]).toHaveBeenCalledTimes(1);
+      expect(server.activeChannelCount).toBe(0);
+      expect(closeHookCount).toBe(2);
+
+      // 3. Open 2 channels then server.close() -> atomic cleanup
+      closeHookCount = 0;
+      await setupServer({ channels });
+      await client.initialize();
+      await client.context.openChannel("ipab.test.slow");
+      await client.context.openChannel("ipab.test.two");
+      expect(server.activeChannelCount).toBe(2);
+      await server.close();
+      expect(server.activeChannelCount).toBe(0);
+      expect(closeHookCount).toBe(2);
+    });
+
+    it("TC-16: preserves 100% legacy App compatibility alongside Layer 0 primitives (Plan A)", async () => {
+      const bundleCid = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Legacy",
+          entry: "doc.md",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({ contentType: "text/markdown" }),
+        "doc.md": "# Legacy Doc",
+      });
+      const explorerRead = vi.fn(() => Promise.resolve({ ok: "explorer" }));
+      const consoleHandlers = {
+        query: vi.fn(() => Promise.resolve({ kind: "overview" })),
+        refresh: vi.fn(() => Promise.resolve({ refreshed: true })),
+        closePreview: vi.fn(() => Promise.resolve({ ticket: "t1" })),
+        closeCommit: vi.fn(() => Promise.resolve({ status: "closing" })),
+      };
+      const reportOpenSession = vi.fn(() => Promise.resolve());
+
+      await setupServer({
+        resolveBundleReference: () =>
+          Promise.resolve({ cid: bundleCid, targetCid: bundleCid }),
+        explorerRead,
+        consoleHandlers,
+        reportOpenSession,
+      });
+      await client.initialize();
+
+      // Capabilities include open-session and raw-block
+      expect(client.context.capabilities.has("open-session")).toBe(true);
+      expect(client.context.capabilities.has("raw-block")).toBe(true);
+
+      // Legacy inspectBundle + readFile + readBlock
+      const inspected = await client.context.inspectBundle("ipab://local/doc");
+      expect(inspected.title).toBe("Legacy");
+      const legacyText = await new Response(
+        await client.context.readFile(bundleCid, "doc.md"),
+      ).text();
+      expect(legacyText).toBe("# Legacy Doc");
+      const rawBlock = await client.context.readBlock(bundleCid);
+      expect(rawBlock.byteLength).toBeGreaterThan(0);
+
+      // Legacy output.writeFile + output.link coexist with Layer 0 put + get
+      const fileCid = await client.context.output.writeFile(
+        "legacy/a.txt",
+        bytesStream([new TextEncoder().encode("legacy-write")]),
+      );
+      await client.context.output.link("legacy/b.txt", fileCid);
+      const putCid = await client.context.put(
+        "modern/c.txt",
+        bytesStream([new TextEncoder().encode("modern-put")]),
+      );
+      const gotModern = await client.context.get(putCid);
+      expect(gotModern.type).toBe("file");
+
+      // Legacy explorerRead + systemConsole
+      expect(await client.context.explorerRead?.({ q: 1 })).toEqual({
+        ok: "explorer",
+      });
+      expect(await client.context.systemConsole?.query({ k: "o" })).toEqual({
+        kind: "overview",
+      });
+      expect(await client.context.systemConsole?.refresh()).toEqual({
+        refreshed: true,
+      });
+      expect(await client.context.systemConsole?.closePreview({})).toEqual({
+        ticket: "t1",
+      });
+      expect(await client.context.systemConsole?.closeCommit({})).toEqual({
+        status: "closing",
+      });
+
+      // Legacy Open 5 methods
+      const outputOpen = new OutputSpace(work.store, owner, "abi-open-stage");
+      output = outputOpen;
+      await setupServer({ reportOpenSession });
+      await client.initialize();
+      await client.context.beginOpenSession(bundleCid);
+      await client.context.reportOpenSession?.({ status: "editing" });
+      expect(reportOpenSession).toHaveBeenCalledTimes(1);
+      const derived = await client.context.deriveBundle(bundleCid, {
+        "doc.md": new TextEncoder().encode("# Updated"),
+      });
+      await client.context.submitBundleResult(derived);
+      await client.context.cancelOpenSession();
+    }, 20000);
+  },
+);

@@ -247,6 +247,211 @@ export class DaemonClient {
     );
   }
 
+  async requestStream(
+    path: string,
+    body?: unknown,
+    options: DaemonRequestOptions = {},
+  ): Promise<{
+    cid: string;
+    kind: string;
+    size: number;
+    path: string;
+    swarm: string | null;
+    stream: AsyncIterable<Uint8Array>;
+    abort: () => void;
+  }> {
+    const endpoint = await this.resolveEndpoint();
+    const headers: Record<string, string> = {
+      host: `127.0.0.1:${endpoint.port}`,
+      authorization: `Bearer ${endpoint.token}`,
+      accept: "application/octet-stream, application/json",
+    };
+    let serializedBody: string | undefined;
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      serializedBody = JSON.stringify(body);
+    }
+
+    const extractMeta = (getHeader: (name: string) => string | undefined) => {
+      const rawPath = getHeader("x-ipab-path") ?? "";
+      const rawSwarm = getHeader("x-ipab-swarm") ?? "";
+      let decodedPath = rawPath;
+      let decodedSwarm: string | null = rawSwarm || null;
+      try {
+        decodedPath = decodeURIComponent(rawPath);
+      } catch {
+        // fallback to raw header
+      }
+      if (rawSwarm) {
+        try {
+          decodedSwarm = decodeURIComponent(rawSwarm);
+        } catch {
+          decodedSwarm = rawSwarm;
+        }
+      }
+      return {
+        cid: getHeader("x-ipab-cid") ?? "",
+        kind: getHeader("x-ipab-kind") ?? "other",
+        size: Number(getHeader("x-ipab-size") ?? "0"),
+        path: decodedPath,
+        swarm: decodedSwarm,
+      };
+    };
+
+    if (this.customFetcher) {
+      const controller = new AbortController();
+      const signal = options.signal
+        ? AbortSignal.any([options.signal, controller.signal])
+        : controller.signal;
+      const url = `http://127.0.0.1:${endpoint.port}${path}`;
+      const response = await this.customFetcher(url, {
+        method: "POST",
+        headers,
+        redirect: "error",
+        cache: "no-store",
+        signal,
+        ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        this.parseJsonResponse(text, false, response.status);
+      }
+      const meta = extractMeta(
+        (name) => response.headers.get(name) ?? undefined,
+      );
+      const stream: AsyncIterable<Uint8Array> = {
+        async *[Symbol.asyncIterator]() {
+          if (!response.body) return;
+          const reader =
+            response.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+          try {
+            for (;;) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              yield chunk.value;
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        },
+      };
+      return {
+        ...meta,
+        stream,
+        abort: () => {
+          controller.abort();
+        },
+      };
+    }
+
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new HostError("Request cancelled.", 130, "CANCELLED", "daemon");
+    }
+    if (serializedBody !== undefined) {
+      headers["content-length"] = String(Buffer.byteLength(serializedBody));
+    }
+
+    return new Promise((accept, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+
+      const req = httpRequest(
+        {
+          host: "127.0.0.1",
+          port: endpoint.port,
+          path,
+          method: "POST",
+          headers,
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          const ok = status >= 200 && status < 300;
+          if (!ok) {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () => {
+              options.signal?.removeEventListener("abort", onAbort);
+              try {
+                const text = Buffer.concat(chunks).toString("utf8");
+                this.parseJsonResponse(text, false, status);
+              } catch (cause) {
+                done(() => {
+                  reject(
+                    cause instanceof Error ? cause : new Error(String(cause)),
+                  );
+                });
+              }
+            });
+            res.on("error", (cause) => {
+              options.signal?.removeEventListener("abort", onAbort);
+              done(() => {
+                reject(cause);
+              });
+            });
+            return;
+          }
+
+          const meta = extractMeta((name) => {
+            const val = res.headers[name];
+            return Array.isArray(val) ? val[0] : val;
+          });
+          res.once("close", () => {
+            options.signal?.removeEventListener("abort", onAbort);
+          });
+          const stream: AsyncIterable<Uint8Array> = {
+            async *[Symbol.asyncIterator]() {
+              for await (const chunk of res) {
+                yield chunk instanceof Uint8Array
+                  ? chunk
+                  : Buffer.from(chunk as string);
+              }
+            },
+          };
+          done(() => {
+            accept({
+              ...meta,
+              stream,
+              abort: () => {
+                res.destroy();
+                req.destroy();
+              },
+            });
+          });
+        },
+      );
+
+      const onAbort = () => {
+        const reason =
+          options.signal?.reason instanceof Error
+            ? options.signal.reason
+            : new HostError("Request cancelled.", 130, "CANCELLED", "daemon");
+        this.onAbortRequest?.(reason);
+        req.destroy(reason);
+        done(() => {
+          reject(reason);
+        });
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      req.on("error", (cause) => {
+        options.signal?.removeEventListener("abort", onAbort);
+        done(() => {
+          reject(cause);
+        });
+      });
+      if (serializedBody !== undefined) {
+        req.write(serializedBody);
+      }
+      req.end();
+    });
+  }
+
   private parseJsonResponse<T>(text: string, ok: boolean, status: number): T {
     let parsed: unknown;
     if (text.length > 0) {
@@ -688,7 +893,8 @@ export class DaemonClient {
 
     fsLs: (
       params: {
-        swarm: string;
+        swarm?: string | undefined;
+        target?: string | undefined;
         kind?: "fs" | "templates" | "register" | "skills";
         path?: string | undefined;
         recursive?: boolean | undefined;
@@ -708,7 +914,8 @@ export class DaemonClient {
 
     fsStat: (
       params: {
-        swarm: string;
+        swarm?: string | undefined;
+        target?: string | undefined;
         kind?: "fs" | "template" | "skill";
         path?: string | undefined;
         name?: string | undefined;
@@ -724,6 +931,19 @@ export class DaemonClient {
         params,
         options,
       ),
+
+    fsCat: (
+      params: {
+        target?: string | undefined;
+        swarm?: string | undefined;
+        path?: string | undefined;
+        offset?: number | undefined;
+        limit?: number | undefined;
+        raw?: boolean | undefined;
+        refresh?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) => this.requestStream("/v1/swarms/fs/cat", params, options),
 
     fsSet: <T extends BindingRequest>(
       params: T,
@@ -916,14 +1136,21 @@ export class DaemonClient {
         since?: string;
         until?: string;
         dryRun?: boolean;
+        deleteOutput?: boolean;
       },
       options?: DaemonRequestOptions,
     ) =>
       this.request<{
         ids?: string[];
+        mountablePaths?: string[];
         removed?: string[];
         retentionClaimsReleased?: true;
         garbageCollectionGuaranteed?: false;
+        unmountedPaths?: string[];
+        skippedMountPaths?: Array<{
+          path: string;
+          reason: "missing" | "modified";
+        }>;
       }>("POST", "/v1/runs/remove", params, options),
   };
 

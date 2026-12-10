@@ -1,6 +1,6 @@
 {
   "name": "@ipab/cli",
-  "version": "0.1.0-rc.19",
+  "version": "0.1.0-rc.20",
   "private": false,
   "description": "Node subprocess IPAB host.",
   "type": "module",
@@ -49,6 +49,7 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
+    "@ipab/app-sdk": "workspace:*",
     "@ipld/dag-cbor": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
     "liquidjs": "catalog:",

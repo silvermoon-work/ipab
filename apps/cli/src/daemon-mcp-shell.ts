@@ -153,6 +153,65 @@ function extractHtmlFromFetchResult(result: unknown): string | null {
   return null;
 }
 
+function unwrapToolResultParams(
+  params: Record<string, unknown>,
+): Record<string, unknown> {
+  if (
+    isRecord(params.structuredContent) &&
+    typeof params.structuredContent.sessionId === "string" &&
+    typeof params.structuredContent.tool === "string" &&
+    "result" in params.structuredContent
+  ) {
+    const inner = params.structuredContent.result;
+    const isErr =
+      params.structuredContent.isError === true || params.isError === true;
+    if (isRecord(inner)) {
+      if (
+        "content" in inner ||
+        "structuredContent" in inner ||
+        "isError" in inner ||
+        "_meta" in inner
+      ) {
+        return { ...inner };
+      }
+      return {
+        ...(Array.isArray(params.content) ? { content: params.content } : {}),
+        structuredContent: inner,
+        ...(isErr ? { isError: true } : {}),
+        ...(isRecord(params._meta) ? { _meta: params._meta } : {}),
+      };
+    }
+    if (Array.isArray(inner)) {
+      return {
+        content: inner,
+        ...(isErr ? { isError: true } : {}),
+      };
+    }
+  }
+  if (
+    typeof params.sessionId === "string" &&
+    typeof params.tool === "string" &&
+    "result" in params
+  ) {
+    const inner = params.result;
+    if (isRecord(inner)) return { ...inner };
+    if (Array.isArray(inner)) return { content: inner };
+  }
+  return params;
+}
+
+function extractRpcErrorMessage(result: unknown, fallback: string): string {
+  if (!isRecord(result)) return fallback;
+  if (
+    isRecord(result.structuredContent) &&
+    isRecord(result.structuredContent.error) &&
+    typeof result.structuredContent.error.message === "string"
+  ) {
+    return result.structuredContent.error.message;
+  }
+  return extractHtmlFromFetchResult(result) ?? fallback;
+}
+
 /**
  * Pure, testable controller for the Unified Session Host Shell (`ui://ipab/session-host`).
  *
@@ -175,9 +234,42 @@ export function createSessionHostController(
   let currentViewUri: string | null = null;
   let currentWebUrl: string | null = null;
   let mounted = false;
+  let innerInitialized = false;
   let mountGeneration = 0;
   let cachedHostContext: Record<string, unknown> = {};
+  let outerHostCapabilities: Record<string, unknown> | null = null;
+  let pendingToolInput: Record<string, unknown> | null = null;
+  let pendingToolResult: Record<string, unknown> | null = null;
   let mountTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const isOuterCapabilityAllowed = (capName: string): boolean => {
+    if (outerHostCapabilities === null) return true;
+    return (
+      Object.prototype.hasOwnProperty.call(outerHostCapabilities, capName) &&
+      outerHostCapabilities[capName] !== false &&
+      outerHostCapabilities[capName] !== undefined
+    );
+  };
+
+  const computeInnerHostCapabilities = (): Record<string, unknown> => {
+    const caps: Record<string, unknown> = {
+      serverTools: {},
+      serverResources: {},
+    };
+    if (outerHostCapabilities !== null) {
+      for (const key of [
+        "message",
+        "updateModelContext",
+        "openLinks",
+        "sizeChanged",
+      ] as const) {
+        if (isOuterCapabilityAllowed(key)) {
+          caps[key] = outerHostCapabilities[key];
+        }
+      }
+    }
+    return caps;
+  };
 
   const clearMountTimer = (): void => {
     clearTimeout(mountTimer);
@@ -269,6 +361,7 @@ export function createSessionHostController(
     currentSessionId = sessionId;
     currentViewUri = viewUri;
     mounted = false;
+    innerInitialized = false;
     options.onStatus?.(`Loading session ${sessionId}...`);
     updateFallback(webUrl, false);
 
@@ -301,18 +394,21 @@ export function createSessionHostController(
         return;
       }
       updateFallback(resolvedWebUrl, false);
-      if (
+      const resolvedViewUri =
         isRecord(result) &&
         isRecord(result.structuredContent) &&
         typeof result.structuredContent.viewUri === "string"
-      ) {
-        currentViewUri = result.structuredContent.viewUri;
-      }
+          ? result.structuredContent.viewUri
+          : viewUri;
       try {
         mountTimer = setTimeout(reportFrameError, mountTimeoutMs);
         options.innerFrame.setSrcdoc(html);
+        currentSessionId = sessionId;
+        currentViewUri = resolvedViewUri;
         mounted = true;
       } catch {
+        currentSessionId = null;
+        currentViewUri = null;
         reportFrameError();
       }
     } catch (cause) {
@@ -399,25 +495,30 @@ export function createSessionHostController(
     }
 
     if (method === "ui/notifications/tool-input") {
-      if (mounted) {
+      if (mounted && innerInitialized) {
         postToInner({
           jsonrpc: "2.0",
           method: "ui/notifications/tool-input",
           params,
         });
+      } else {
+        pendingToolInput = params;
       }
       return;
     }
 
     if (method === "ui/notifications/tool-result") {
       const target = extractSessionTarget(params);
+      const unwrapped = unwrapToolResultParams(params);
       if (!target.sessionId) {
-        if (mounted) {
+        if (mounted && innerInitialized) {
           postToInner({
             jsonrpc: "2.0",
             method: "ui/notifications/tool-result",
-            params,
+            params: unwrapped,
           });
+        } else {
+          pendingToolResult = unwrapped;
         }
         return;
       }
@@ -427,13 +528,18 @@ export function createSessionHostController(
         (target.viewUri === null || currentViewUri === target.viewUri);
       if (sameSession) {
         // Do NOT rebuild inner iframe srcdoc; forward notification only to preserve focus/state.
-        postToInner({
-          jsonrpc: "2.0",
-          method: "ui/notifications/tool-result",
-          params,
-        });
+        if (innerInitialized) {
+          postToInner({
+            jsonrpc: "2.0",
+            method: "ui/notifications/tool-result",
+            params: unwrapped,
+          });
+        } else {
+          pendingToolResult = unwrapped;
+        }
         return;
       }
+      pendingToolResult = unwrapped;
       void mountSessionView(
         target.sessionId,
         target.viewUri,
@@ -469,9 +575,39 @@ export function createSessionHostController(
 
     if (!hasId) {
       if (method === "ui/notifications/initialized" && mounted) {
+        innerInitialized = true;
         clearMountTimer();
         options.onStatus?.(`Connected to session ${currentSessionId ?? ""}`);
         hideFallback();
+        if (pendingToolInput !== null) {
+          const inputToReplay = pendingToolInput;
+          pendingToolInput = null;
+          postToInner({
+            jsonrpc: "2.0",
+            method: "ui/notifications/tool-input",
+            params: inputToReplay,
+          });
+        }
+        if (pendingToolResult !== null) {
+          const resultToReplay = pendingToolResult;
+          pendingToolResult = null;
+          postToInner({
+            jsonrpc: "2.0",
+            method: "ui/notifications/tool-result",
+            params: resultToReplay,
+          });
+        }
+        return;
+      }
+      if (
+        method === "ui/notifications/size-changed" &&
+        isOuterCapabilityAllowed("sizeChanged")
+      ) {
+        postToOuter({
+          jsonrpc: "2.0",
+          method: "ui/notifications/size-changed",
+          params,
+        });
       }
       return;
     }
@@ -480,6 +616,18 @@ export function createSessionHostController(
     if (typeof innerId !== "number" && typeof innerId !== "string") return;
 
     if (method === "ui/initialize") {
+      if (
+        typeof params.protocolVersion !== "string" ||
+        params.protocolVersion !== MCP_APPS_PROTOCOL_VERSION
+      ) {
+        replyToInner(innerId, {
+          error: {
+            code: -32602,
+            message: `Unsupported or missing MCP Apps protocolVersion (expected "${MCP_APPS_PROTOCOL_VERSION}").`,
+          },
+        });
+        return;
+      }
       replyToInner(innerId, {
         result: {
           protocolVersion: MCP_APPS_PROTOCOL_VERSION,
@@ -487,7 +635,7 @@ export function createSessionHostController(
             name: "ipab-session-host",
             version: "0.1.0",
           },
-          hostCapabilities: {},
+          hostCapabilities: computeInnerHostCapabilities(),
           hostContext: { ...cachedHostContext },
         },
       });
@@ -495,7 +643,7 @@ export function createSessionHostController(
     }
 
     if (method === "tools/call") {
-      if (!currentSessionId) {
+      if (!mounted || !currentSessionId) {
         replyToInner(innerId, {
           error: {
             code: -32000,
@@ -504,16 +652,118 @@ export function createSessionHostController(
         });
         return;
       }
+      const boundSessionId = currentSessionId;
+      const boundGeneration = mountGeneration;
       const toolName = typeof params.name === "string" ? params.name : "";
       const toolArgs = isRecord(params.arguments) ? params.arguments : {};
       void sendOuterRequest("tools/call", {
         name: "session_ui_call",
         arguments: {
-          sessionId: currentSessionId,
+          sessionId: boundSessionId,
           tool: toolName,
           arguments: toolArgs,
         },
       }).then(
+        (result) => {
+          if (disposed || mountGeneration !== boundGeneration) return;
+          replyToInner(innerId, { result });
+        },
+        (error: unknown) => {
+          if (disposed || mountGeneration !== boundGeneration) return;
+          replyToInner(innerId, {
+            error:
+              error instanceof ShellRpcError
+                ? error.toRpcError()
+                : {
+                    code: -32603,
+                    message:
+                      error instanceof Error ? error.message : String(error),
+                  },
+          });
+        },
+      );
+      return;
+    }
+
+    if (method === "resources/read") {
+      if (!mounted || !currentSessionId) {
+        replyToInner(innerId, {
+          error: {
+            code: -32000,
+            message: "No active IPAB session bound to this viewport.",
+          },
+        });
+        return;
+      }
+      const boundSessionId = currentSessionId;
+      const boundGeneration = mountGeneration;
+      const uri = typeof params.uri === "string" ? params.uri : "";
+      void sendOuterRequest("tools/call", {
+        name: "session_ui_read_resource",
+        arguments: {
+          sessionId: boundSessionId,
+          uri,
+        },
+      }).then(
+        (result) => {
+          if (disposed || mountGeneration !== boundGeneration) return;
+          if (isRecord(result) && result.isError === true) {
+            replyToInner(innerId, {
+              error: {
+                code: -32002,
+                message: extractRpcErrorMessage(
+                  result,
+                  `Failed to read resource "${uri}".`,
+                ),
+              },
+            });
+            return;
+          }
+          if (
+            isRecord(result) &&
+            isRecord(result.structuredContent) &&
+            Array.isArray(result.structuredContent.contents)
+          ) {
+            const unwrapped: Record<string, unknown> = {
+              contents: result.structuredContent.contents,
+              ...(result.structuredContent._meta !== undefined
+                ? { _meta: result.structuredContent._meta }
+                : {}),
+            };
+            replyToInner(innerId, { result: unwrapped });
+            return;
+          }
+          replyToInner(innerId, { result });
+        },
+        (error: unknown) => {
+          if (disposed || mountGeneration !== boundGeneration) return;
+          replyToInner(innerId, {
+            error:
+              error instanceof ShellRpcError
+                ? error.toRpcError()
+                : {
+                    code: -32603,
+                    message:
+                      error instanceof Error ? error.message : String(error),
+                  },
+          });
+        },
+      );
+      return;
+    }
+
+    if (method === "ui/update-model-context") {
+      if (!isOuterCapabilityAllowed("updateModelContext")) {
+        replyToInner(innerId, {
+          error: {
+            code: -32601,
+            message:
+              "Outer host does not support ui/update-model-context capability.",
+          },
+        });
+        return;
+      }
+      void sendOuterRequest(method, params).then(
         (result) => {
           replyToInner(innerId, { result });
         },
@@ -533,7 +783,46 @@ export function createSessionHostController(
       return;
     }
 
-    if (method === "ui/update-model-context" || method === "ui/message") {
+    if (method === "ui/message") {
+      if (!isOuterCapabilityAllowed("message")) {
+        replyToInner(innerId, {
+          error: {
+            code: -32601,
+            message: "Outer host does not support ui/message capability.",
+          },
+        });
+        return;
+      }
+      void sendOuterRequest(method, params).then(
+        (result) => {
+          replyToInner(innerId, { result });
+        },
+        (error: unknown) => {
+          replyToInner(innerId, {
+            error:
+              error instanceof ShellRpcError
+                ? error.toRpcError()
+                : {
+                    code: -32603,
+                    message:
+                      error instanceof Error ? error.message : String(error),
+                  },
+          });
+        },
+      );
+      return;
+    }
+
+    if (method === "ui/open-link") {
+      if (!isOuterCapabilityAllowed("openLinks")) {
+        replyToInner(innerId, {
+          error: {
+            code: -32601,
+            message: "Outer host does not support ui/open-link capability.",
+          },
+        });
+        return;
+      }
       void sendOuterRequest(method, params).then(
         (result) => {
           replyToInner(innerId, { result });
@@ -589,6 +878,9 @@ export function createSessionHostController(
       });
       if (isRecord(initResult) && isRecord(initResult.hostContext)) {
         cachedHostContext = { ...initResult.hostContext };
+      }
+      if (isRecord(initResult) && isRecord(initResult.hostCapabilities)) {
+        outerHostCapabilities = { ...initResult.hostCapabilities };
       }
       initialized = true;
       postToOuter({
@@ -665,14 +957,68 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
   var currentSessionId = null;
   var currentViewUri = null;
   var mounted = false;
+  var innerInitialized = false;
   var mountGeneration = 0;
   var disposed = false;
   var nextOuterId = 1;
   var cachedHostContext = {};
+  var outerHostCapabilities = null;
+  var pendingToolInput = null;
+  var pendingToolResult = null;
   var pendingOuter = new Map();
   var pendingTeardowns = new Map();
 
   function isRecord(v){ return v !== null && typeof v === "object" && !Array.isArray(v); }
+  function isOuterCapAllowed(name){
+    if (outerHostCapabilities === null) return true;
+    return Object.prototype.hasOwnProperty.call(outerHostCapabilities, name) &&
+      outerHostCapabilities[name] !== false &&
+      outerHostCapabilities[name] !== undefined;
+  }
+  function computeInnerCaps(){
+    var caps = { serverTools: {}, serverResources: {} };
+    if (outerHostCapabilities !== null) {
+      var keys = ["message", "updateModelContext", "openLinks", "sizeChanged"];
+      for (var i = 0; i < keys.length; i++) {
+        if (isOuterCapAllowed(keys[i])) caps[keys[i]] = outerHostCapabilities[keys[i]];
+      }
+    }
+    return caps;
+  }
+  function unwrapToolResult(params){
+    if (isRecord(params.structuredContent) && typeof params.structuredContent.sessionId === "string" && typeof params.structuredContent.tool === "string" && ("result" in params.structuredContent)) {
+      var inner = params.structuredContent.result;
+      var isErr = params.structuredContent.isError === true || params.isError === true;
+      if (isRecord(inner)) {
+        if (("content" in inner) || ("structuredContent" in inner) || ("isError" in inner) || ("_meta" in inner)) {
+          return Object.assign({}, inner);
+        }
+        var wrapped = { structuredContent: inner };
+        if (Array.isArray(params.content)) wrapped.content = params.content;
+        if (isErr) wrapped.isError = true;
+        if (isRecord(params._meta)) wrapped._meta = params._meta;
+        return wrapped;
+      }
+      if (Array.isArray(inner)) {
+        var arrRes = { content: inner };
+        if (isErr) arrRes.isError = true;
+        return arrRes;
+      }
+    }
+    if (typeof params.sessionId === "string" && typeof params.tool === "string" && ("result" in params)) {
+      var direct = params.result;
+      if (isRecord(direct)) return Object.assign({}, direct);
+      if (Array.isArray(direct)) return { content: direct };
+    }
+    return params;
+  }
+  function extractErrMsg(res, fallback){
+    if (!isRecord(res)) return fallback;
+    if (isRecord(res.structuredContent) && isRecord(res.structuredContent.error) && typeof res.structuredContent.error.message === "string") {
+      return res.structuredContent.error.message;
+    }
+    return extractHtml(res) || fallback;
+  }
   function webUrlFrom(src){
     if (!isRecord(src) || typeof src.webUrl !== "string") return null;
     try {
@@ -751,6 +1097,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
     currentSessionId = sessionId;
     currentViewUri = viewUri;
     mounted = false;
+    innerInitialized = false;
     setStatus("Loading session " + sessionId + "...", false);
     showFallback(webUrl, false);
     var args = { sessionId: sessionId };
@@ -770,14 +1117,16 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
         return;
       }
       showFallback(resolvedWebUrl, false);
-      if (isRecord(res) && isRecord(res.structuredContent) && typeof res.structuredContent.viewUri === "string") {
-        currentViewUri = res.structuredContent.viewUri;
-      }
+      var resolvedViewUri = (isRecord(res) && isRecord(res.structuredContent) && typeof res.structuredContent.viewUri === "string") ? res.structuredContent.viewUri : viewUri;
       try {
         mountTimer = setTimeout(frameFailed, 10000);
         frame.srcdoc = html;
+        currentSessionId = sessionId;
+        currentViewUri = resolvedViewUri;
         mounted = true;
       } catch (err) {
+        currentSessionId = null;
+        currentViewUri = null;
         frameFailed();
       }
     }, function(err){
@@ -836,20 +1185,25 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
         return;
       }
       if (method === "ui/notifications/tool-input") {
-        if (mounted) postInner({ jsonrpc: "2.0", method: method, params: params });
+        if (mounted && innerInitialized) postInner({ jsonrpc: "2.0", method: method, params: params });
+        else pendingToolInput = params;
         return;
       }
       if (method === "ui/notifications/tool-result") {
         var target = extractTarget(params);
+        var unwrapped = unwrapToolResult(params);
         if (!target.sessionId) {
-          if (mounted) postInner({ jsonrpc: "2.0", method: method, params: params });
+          if (mounted && innerInitialized) postInner({ jsonrpc: "2.0", method: method, params: unwrapped });
+          else pendingToolResult = unwrapped;
           return;
         }
         var unchanged = mounted && currentSessionId === target.sessionId && (target.viewUri === null || currentViewUri === target.viewUri);
         if (unchanged) {
-          postInner({ jsonrpc: "2.0", method: method, params: params });
+          if (innerInitialized) postInner({ jsonrpc: "2.0", method: method, params: unwrapped });
+          else pendingToolResult = unwrapped;
           return;
         }
+        pendingToolResult = unwrapped;
         mountSession(target.sessionId, target.viewUri, target.webUrl);
       }
       return;
@@ -868,46 +1222,131 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       if (typeof method !== "string") return;
       if (!hasId) {
         if (method === "ui/notifications/initialized" && mounted) {
+          innerInitialized = true;
           clearTimeout(mountTimer);
           setStatus("", false);
           fallbackEl.hidden = true;
           if (fallbackHint) fallbackHint.hidden = true;
+          if (pendingToolInput !== null) {
+            var inputReplay = pendingToolInput;
+            pendingToolInput = null;
+            postInner({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: inputReplay });
+          }
+          if (pendingToolResult !== null) {
+            var resultReplay = pendingToolResult;
+            pendingToolResult = null;
+            postInner({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: resultReplay });
+          }
+          return;
+        }
+        if (method === "ui/notifications/size-changed" && isOuterCapAllowed("sizeChanged")) {
+          var sizeParams = isRecord(data.params) ? data.params : {};
+          postOuter({ jsonrpc: "2.0", method: method, params: sizeParams });
         }
         return;
       }
       var innerId = data.id;
       var innerParams = isRecord(data.params) ? data.params : {};
       if (method === "ui/initialize") {
+        if (typeof innerParams.protocolVersion !== "string" || innerParams.protocolVersion !== PROTOCOL_VERSION) {
+          postInner({
+            jsonrpc: "2.0",
+            id: innerId,
+            error: { code: -32602, message: "Unsupported or missing MCP Apps protocolVersion (expected " + PROTOCOL_VERSION + ")." }
+          });
+          return;
+        }
         postInner({
           jsonrpc: "2.0",
           id: innerId,
           result: {
             protocolVersion: PROTOCOL_VERSION,
             hostInfo: { name: "ipab-session-host", version: "0.1.0" },
-            hostCapabilities: {},
+            hostCapabilities: computeInnerCaps(),
             hostContext: Object.assign({}, cachedHostContext)
           }
         });
         return;
       }
       if (method === "tools/call") {
-        if (!currentSessionId) {
+        if (!mounted || !currentSessionId) {
           postInner({ jsonrpc: "2.0", id: innerId, error: { code: -32000, message: "No active IPAB session" } });
           return;
         }
+        var boundSessionId = currentSessionId;
+        var boundGen = mountGeneration;
         var toolName = typeof innerParams.name === "string" ? innerParams.name : "";
         var toolArgs = isRecord(innerParams.arguments) ? innerParams.arguments : {};
         sendOuterRequest("tools/call", {
           name: "session_ui_call",
-          arguments: { sessionId: currentSessionId, tool: toolName, arguments: toolArgs }
+          arguments: { sessionId: boundSessionId, tool: toolName, arguments: toolArgs }
         }).then(function(result){
+          if (disposed || mountGeneration !== boundGen) return;
+          postInner({ jsonrpc: "2.0", id: innerId, result: result });
+        }, function(err){
+          if (disposed || mountGeneration !== boundGen) return;
+          postInner({ jsonrpc: "2.0", id: innerId, error: err });
+        });
+        return;
+      }
+      if (method === "resources/read") {
+        if (!mounted || !currentSessionId) {
+          postInner({ jsonrpc: "2.0", id: innerId, error: { code: -32000, message: "No active IPAB session" } });
+          return;
+        }
+        var resSessionId = currentSessionId;
+        var resGen = mountGeneration;
+        var resUri = typeof innerParams.uri === "string" ? innerParams.uri : "";
+        sendOuterRequest("tools/call", {
+          name: "session_ui_read_resource",
+          arguments: { sessionId: resSessionId, uri: resUri }
+        }).then(function(result){
+          if (disposed || mountGeneration !== resGen) return;
+          if (isRecord(result) && result.isError === true) {
+            postInner({ jsonrpc: "2.0", id: innerId, error: { code: -32002, message: extractErrMsg(result, "Failed to read resource: " + resUri) } });
+            return;
+          }
+          if (isRecord(result) && isRecord(result.structuredContent) && Array.isArray(result.structuredContent.contents)) {
+            var resOut = { contents: result.structuredContent.contents };
+            if (result.structuredContent._meta !== undefined) resOut._meta = result.structuredContent._meta;
+            postInner({ jsonrpc: "2.0", id: innerId, result: resOut });
+            return;
+          }
           postInner({ jsonrpc: "2.0", id: innerId, result: result });
         }, function(err){
           postInner({ jsonrpc: "2.0", id: innerId, error: err });
         });
         return;
       }
-      if (method === "ui/update-model-context" || method === "ui/message") {
+      if (method === "ui/update-model-context") {
+        if (!isOuterCapAllowed("updateModelContext")) {
+          postInner({ jsonrpc: "2.0", id: innerId, error: { code: -32601, message: "Outer host does not support ui/update-model-context" } });
+          return;
+        }
+        sendOuterRequest(method, innerParams).then(function(result){
+          postInner({ jsonrpc: "2.0", id: innerId, result: result });
+        }, function(err){
+          postInner({ jsonrpc: "2.0", id: innerId, error: err });
+        });
+        return;
+      }
+      if (method === "ui/message") {
+        if (!isOuterCapAllowed("message")) {
+          postInner({ jsonrpc: "2.0", id: innerId, error: { code: -32601, message: "Outer host does not support ui/message" } });
+          return;
+        }
+        sendOuterRequest(method, innerParams).then(function(result){
+          postInner({ jsonrpc: "2.0", id: innerId, result: result });
+        }, function(err){
+          postInner({ jsonrpc: "2.0", id: innerId, error: err });
+        });
+        return;
+      }
+      if (method === "ui/open-link") {
+        if (!isOuterCapAllowed("openLinks")) {
+          postInner({ jsonrpc: "2.0", id: innerId, error: { code: -32601, message: "Outer host does not support ui/open-link" } });
+          return;
+        }
         sendOuterRequest(method, innerParams).then(function(result){
           postInner({ jsonrpc: "2.0", id: innerId, result: result });
         }, function(err){
@@ -925,6 +1364,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
   }).then(function(initResult){
     if (isRecord(initResult) && isRecord(initResult.hostContext)) {
       cachedHostContext = Object.assign({}, initResult.hostContext);
+    }
+    if (isRecord(initResult) && isRecord(initResult.hostCapabilities)) {
+      outerHostCapabilities = Object.assign({}, initResult.hostCapabilities);
     }
     postOuter({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
   }, function(err){

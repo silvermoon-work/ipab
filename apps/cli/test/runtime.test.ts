@@ -312,7 +312,8 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         expect(run.status).toBe("succeeded");
         expect(run.appCid).toBe(root);
         expect(run.argv).toEqual(argv);
-        expect(run.retention.owned).toBe(true);
+        expect(run.retention.owned).toBe(false);
+        expect(run.outputPath).toBe(`runs/${run.id}/output`);
         expect(run.outputCid).not.toBe(root);
         expect((await work.store.read(run.outputCid!)).type).toBe("directory");
         const resultNode = await work.store.read(
@@ -972,6 +973,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         {
           history: true,
           retain: true,
+          mountOutput: () => Promise.resolve(null),
           diagnostic: (text) => {
             diagnostics.push(text);
           },

@@ -144,7 +144,7 @@ export function listHistory(
   const page = records.slice(0, limit);
   return {
     items: page.map(
-      ({ id, appCid, argv, startedAt, endedAt, status, outputCid }) => ({
+      ({
         id,
         appCid,
         argv,
@@ -152,6 +152,16 @@ export function listHistory(
         endedAt,
         status,
         outputCid,
+        outputPath,
+      }) => ({
+        id,
+        appCid,
+        argv,
+        startedAt,
+        endedAt,
+        status,
+        outputCid,
+        outputPath: outputPath ?? null,
       }),
     ),
     nextBefore: records.length > page.length ? page.at(-1)!.id : null,

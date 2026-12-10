@@ -1,0 +1,223 @@
+import {
+  IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IpabAbiError,
+  type IpabAbiErrorCode,
+  type JsonRpcMessage,
+} from "./types.js";
+
+export const IPAB_CHANNEL_MAX_IN_FLIGHT = 64;
+export const IPAB_CHANNEL_PRE_LISTENER_BUFFER = 64;
+export const IPAB_CHANNEL_NAME_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
+
+const textEncoder = new TextEncoder();
+
+const IPAB_ABI_ERROR_CODES: ReadonlySet<string> = new Set<IpabAbiErrorCode>([
+  "ABI_UNSUPPORTED",
+  "CHANNEL_UNSUPPORTED",
+  "CHANNEL_FORBIDDEN",
+  "CHANNEL_ALREADY_OPEN",
+  "CHANNEL_CLOSED",
+  "CHANNEL_PAYLOAD_INVALID",
+  "CHANNEL_BACKPRESSURE",
+  "OPERATION_ABORTED",
+  "OPERATION_FAILED",
+]);
+
+export interface ChannelMessageFrame {
+  readonly version: 1;
+  readonly kind: "channel.message";
+  readonly channelId: string;
+  readonly payload: JsonRpcMessage;
+}
+
+export interface ChannelCloseFrame {
+  readonly version: 1;
+  readonly kind: "channel.close";
+  readonly channelId: string;
+  readonly reason?: string;
+}
+
+export interface KernelHandshakeResult {
+  readonly abiVersion: 1;
+  readonly appCid: string;
+  readonly capabilities: readonly string[];
+}
+
+export interface KernelChannelEndpoint {
+  readonly channelId: string;
+  readonly name: string;
+  readonly closed: boolean;
+  send(message: JsonRpcMessage): Promise<void>;
+  onMessage(listener: (message: JsonRpcMessage) => void): () => void;
+  onClose(listener: (reason?: string) => void): () => void;
+  close(reason?: string): Promise<void>;
+}
+
+export interface KernelChannelHandler {
+  readonly maxFrameBytes?: number;
+  readonly requiredCapability?: string;
+  onOpen(
+    endpoint: KernelChannelEndpoint,
+    context: {
+      readonly appCid: string;
+      readonly metadata?: Readonly<Record<string, unknown>>;
+      readonly signal: AbortSignal;
+    },
+  ): Promise<void> | void;
+}
+
+export function isValidChannelName(name: string): boolean {
+  return IPAB_CHANNEL_NAME_PATTERN.test(name);
+}
+
+export function isReservedIpabChannel(name: string): boolean {
+  return name.startsWith("ipab.");
+}
+
+export function isIpabAbiErrorCode(value: unknown): value is IpabAbiErrorCode {
+  return typeof value === "string" && IPAB_ABI_ERROR_CODES.has(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function validateJsonValue(value: unknown, seen: Set<object>): void {
+  if (value === null) return;
+
+  switch (typeof value) {
+    case "boolean":
+    case "string":
+      return;
+    case "number":
+      if (!Number.isFinite(value)) {
+        throw new IpabAbiError(
+          "CHANNEL_PAYLOAD_INVALID",
+          "Channel payload must not contain non-finite numbers.",
+        );
+      }
+      return;
+    case "undefined":
+    case "function":
+    case "symbol":
+    case "bigint":
+      throw new IpabAbiError(
+        "CHANNEL_PAYLOAD_INVALID",
+        `Channel payload contains non-JSON value of type ${typeof value}.`,
+      );
+    case "object": {
+      if (seen.has(value)) {
+        throw new IpabAbiError(
+          "CHANNEL_PAYLOAD_INVALID",
+          "Channel payload must not contain circular references.",
+        );
+      }
+
+      if (Array.isArray(value)) {
+        seen.add(value);
+        for (let i = 0; i < value.length; i += 1) {
+          if (!(i in value)) {
+            throw new IpabAbiError(
+              "CHANNEL_PAYLOAD_INVALID",
+              "Channel payload must not contain sparse arrays.",
+            );
+          }
+          validateJsonValue(value[i], seen);
+        }
+        seen.delete(value);
+        return;
+      }
+
+      if (!isPlainObject(value)) {
+        throw new IpabAbiError(
+          "CHANNEL_PAYLOAD_INVALID",
+          "Channel payload must contain only plain JSON objects.",
+        );
+      }
+
+      if (Object.getOwnPropertySymbols(value).length > 0) {
+        throw new IpabAbiError(
+          "CHANNEL_PAYLOAD_INVALID",
+          "Channel payload must not contain symbol keys.",
+        );
+      }
+
+      seen.add(value);
+      for (const key of Object.keys(value)) {
+        validateJsonValue(value[key], seen);
+      }
+      seen.delete(value);
+      return;
+    }
+  }
+}
+
+export function validateChannelPayload(
+  message: unknown,
+  maxFrameBytes: number = IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+): { readonly message: JsonRpcMessage; readonly byteLength: number } {
+  if (
+    !Number.isSafeInteger(maxFrameBytes) ||
+    maxFrameBytes <= 0 ||
+    maxFrameBytes > IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES
+  ) {
+    throw new IpabAbiError(
+      "CHANNEL_PAYLOAD_INVALID",
+      `maxFrameBytes must be a positive integer <= ${String(IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES)}.`,
+    );
+  }
+
+  if (!isPlainObject(message)) {
+    throw new IpabAbiError(
+      "CHANNEL_PAYLOAD_INVALID",
+      "Channel payload must be a plain JSON object.",
+    );
+  }
+
+  validateJsonValue(message, new Set<object>());
+
+  const serialized = JSON.stringify(message);
+  const byteLength = textEncoder.encode(serialized).byteLength;
+
+  if (byteLength > maxFrameBytes) {
+    throw new IpabAbiError(
+      "CHANNEL_PAYLOAD_INVALID",
+      `Channel payload size (${String(byteLength)} bytes) exceeds maximum frame size (${String(maxFrameBytes)} bytes).`,
+    );
+  }
+
+  return {
+    message,
+    byteLength,
+  };
+}
+
+export function isChannelMessageFrame(
+  value: unknown,
+): value is ChannelMessageFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "channel.message" &&
+    typeof value.channelId === "string" &&
+    value.channelId.length > 0 &&
+    isPlainObject(value.payload)
+  );
+}
+
+export function isChannelCloseFrame(
+  value: unknown,
+): value is ChannelCloseFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "channel.close" &&
+    typeof value.channelId === "string" &&
+    value.channelId.length > 0 &&
+    (value.reason === undefined || typeof value.reason === "string")
+  );
+}

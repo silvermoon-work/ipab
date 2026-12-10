@@ -143,9 +143,10 @@ describe("Bundle result protocol", { tags: ["mock"] }, () => {
     let result: unknown = CID;
     const port: Port = {
       send(frame, callback) {
-        sent.push(frame as Request);
+        const req = frame as Request;
+        sent.push(req);
         callback(null);
-        emitter.emit("message", { version: 1, id: frame.id, result });
+        emitter.emit("message", { version: 1, id: req.id, result });
       },
       on(event, listener) {
         emitter.on(event, listener);

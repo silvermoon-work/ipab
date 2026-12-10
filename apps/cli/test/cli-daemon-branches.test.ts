@@ -172,6 +172,13 @@ function createMockDaemonClient() {
     ): Promise<unknown> => {
       void _args;
       void _opts;
+      if (operation === "handshake") {
+        return Promise.resolve({
+          abiVersion: 1,
+          appCid: SAMPLE_APP_CID,
+          capabilities: ["vfs", "output", "open-session", "raw-block"],
+        });
+      }
       if (operation === "identity") return Promise.resolve(SAMPLE_APP_CID);
       return Promise.resolve({ ok: true, operation });
     },
@@ -997,6 +1004,13 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
         args?: unknown,
         opts?: { signal?: AbortSignal },
       ): Promise<unknown> => {
+        if (operation === "handshake") {
+          return Promise.resolve({
+            abiVersion: 1,
+            appCid: SAMPLE_APP_CID,
+            capabilities: ["vfs", "output", "open-session", "raw-block"],
+          });
+        }
         if (operation === "identity") return Promise.resolve(SAMPLE_APP_CID);
         const ref = (args as { reference?: string } | undefined)?.reference;
         if (ref === "ipab://local/fail")
@@ -1295,6 +1309,13 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
         opts?: { signal?: AbortSignal },
       ): Promise<unknown> => {
         void _a;
+        if (op === "handshake") {
+          return Promise.resolve({
+            abiVersion: 1,
+            appCid: SAMPLE_APP_CID,
+            capabilities: ["vfs", "output", "open-session", "raw-block"],
+          });
+        }
         if (op === "identity") return Promise.resolve(SAMPLE_APP_CID);
         return new Promise((_res, rej) => {
           opts?.signal?.addEventListener("abort", () => {

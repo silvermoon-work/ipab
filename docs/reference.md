@@ -491,21 +491,33 @@ Type Skill set 仍直接绑定。当前 payload 仅由普通 pin 保护，previo
 提供面向路径的基础树操作，均支持全局 `--swarm`（默认当前 Swarm）与 `--json`：
 
 ```sh
-ipab fs ls [PATH] [--all] [--recursive] [--refresh | --no-refresh]
-ipab fs stat PATH [--refresh | --no-refresh]
+ipab fs ls [TARGET] [--all] [--recursive] [--refresh | --no-refresh]
+ipab fs stat TARGET [--refresh | --no-refresh]
+ipab fs cat TARGET [--offset N] [--limit N] [--raw] [--refresh | --no-refresh]
 ipab fs set PATH CID [--expect OLD_CID | --replace]
 ipab fs set PATH --source SOURCE [--expect OLD_CID | --replace]
 ipab fs rm PATH [--expect OLD_CID]
 ```
 
-- **`fs ls [PATH]`**：列举目录直接子项（默认不拉取子块，`kind` 为
+- **`fs ls` / `fs stat` / `fs cat` 统一寻址**：`TARGET` 支持 Swarm 路径、
+  `ipab://<swarm>/<path>` URI 以及不可变内容直读 `ipfs://<CID>[/<subpath>]`
+  （直接按 CID 读取须带 `ipfs://` 前缀，不接受裸 CID）。当 `ipab://` URI 与全局
+  `--swarm` 指向不同 Swarm 时直接报参数冲突（退出码 `2`）。
+- **`fs ls [TARGET]`**：列举目录直接子项（默认不拉取子块，`kind` 为
   `"unknown"`）；
   根目录默认隐藏受保护的 v7 根元数据文件，传 `--all` 时显示并标注
   `protected: true`；传 `--recursive` 按有界深度／节点数递归遍历（不因
   `.bundle.yaml` 折叠目录），截断或跳过不可达子树时在 `stderr` 提示而不污染
   `stdout`。
-- **`fs stat PATH`**：查看单路径元数据（`CID`、`Kind`、`Size`，目录额外提供
+- **`fs stat TARGET`**：查看单路径元数据（`CID`、`Kind`、`Size`，目录额外提供
   `Bundle` 与 `Entries`）。
+- **`fs cat TARGET`**：将文件或原始 IPLD 块字节流式输出到 `stdout`。支持
+  `--offset N`（非负字节偏移，默认 `0`）、`--limit N`（最多读取字节数）与
+  `--raw`（允许向终端输出二进制内容，并允许读取 `dag-cbor` 等非 UnixFS 原始
+  块）。`fs cat` 不支持 `--json`（退出码 `2`）；当 `stdout` 为 TTY 且内容判定为
+  二进制时默认拒绝写入（`BINARY_OUTPUT`，退出码 `1`），需重定向、管道或传
+  `--raw`。MCP 侧对应 `fs_cat` 工具（普通文件/原始块）与 `fs_get`（Bundle 结构
+  检查）。
 - **`fs set PATH CID`**：将本地 `IpfsStore` 中已存在的规范 CID 挂载到路径
   `PATH`（不自动打包本地文件，本地缺块返回
   `CONTENT_NOT_FOUND`）；目标路径已有不同
@@ -1433,6 +1445,15 @@ show 展示现存日志的路径而不直接输出日志内容；记录日志的
 删除必须显式 ID 或筛选，两种方式互斥，无隐含全选，不支持分页选项；
 删除全部匹配已结束记录，不限 20。确认之前固定目标集合；TTY 展示数量和保留
 后果并确认，非 TTY 要求 `--yes`。部分失败明确报告已完成／剩余 ID。
+
+`exec` 与 `open` 产生的输出会自动挂载到 `ipab://local/runs/<runId>/output`
+（执行结束提示 `Mounted:`，`history list` / `history show` 展示 `Mount:`，MCP
+`fs_history` 返回 `outputPath`），便于直接通过 `ipab fs ls|stat|cat`
+浏览和读取。
+`history remove` 默认仅删除历史记录并保留 `local` Swarm 上的输出挂载；显式传入
+`--delete-output` 时才连带卸载对应 `runs/<runId>/output` 路径，且带防覆盖误删
+守卫（仅当挂载路径当前指向的 CID 仍等于该 Run 的 `outputCid` 时才卸载，避免误删
+用户手工改写后的内容）。
 
 `output.retention=history` 且历史开启时，每条记录以独立 durable Store owner
 保留输出；先 retain，再提交记录，再 confirmRetained。删除只释放该记录的

@@ -169,7 +169,11 @@ describe(
       expect(shell?.mimeType).toBe(MCP_APPS_MIME_TYPE);
 
       const tools = await client.listTools();
-      for (const name of ["session_ui_fetch", "session_ui_call"] as const) {
+      for (const name of [
+        "session_ui_fetch",
+        "session_ui_call",
+        "session_ui_read_resource",
+      ] as const) {
         const tool = tools.tools.find((entry) => entry.name === name);
         expect(tool, name).toBeDefined();
         const meta = tool!._meta as { ui?: { visibility?: string[] } };
@@ -269,7 +273,12 @@ describe(
 
       // Inner initialize is answered with the shell protocol version + host context.
       controller!.handleMessage(
-        { jsonrpc: "2.0", id: 100, method: "ui/initialize", params: {} },
+        {
+          jsonrpc: "2.0",
+          id: 100,
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
         host.innerFrame.contentWindow,
       );
       const initResult = host.resultFor(100);
@@ -566,6 +575,15 @@ describe(
       announce("sess-1", "ui://fake/view");
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(host.srcdocs).toHaveLength(1);
+
+      // Inner iframe finishes handshake so subsequent same-view updates forward immediately.
+      controller!.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/initialized",
+        },
+        host.innerFrame.contentWindow,
+      );
 
       // Same session + same view: forward the notification, keep the iframe.
       announce("sess-1", "ui://fake/view");

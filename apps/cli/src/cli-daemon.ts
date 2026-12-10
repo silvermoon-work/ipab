@@ -481,7 +481,13 @@ export async function runPreparedApp(
           reply({ version: 1, id: frame.id, result });
         },
         (error: unknown) => {
-          reply({ version: 1, id: frame.id, error: message(error) });
+          const errorCode = error instanceof HostError ? error.code : undefined;
+          reply({
+            version: 1,
+            id: frame.id,
+            error: message(error),
+            ...(errorCode ? { errorCode } : {}),
+          });
         },
       )
       .finally(() => {
@@ -903,7 +909,13 @@ export function startManagedPreparedApp(
           reply({ version: 1, id: frame.id, result });
         },
         (error: unknown) => {
-          reply({ version: 1, id: frame.id, error: formatError(error) });
+          const errorCode = error instanceof HostError ? error.code : undefined;
+          reply({
+            version: 1,
+            id: frame.id,
+            error: formatError(error),
+            ...(errorCode ? { errorCode } : {}),
+          });
         },
       )
       .finally(() => {

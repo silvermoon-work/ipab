@@ -1,3 +1,28 @@
+import {
+  IPAB_ABI_VERSION,
+  IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IpabAbiError,
+  type DirEntry,
+  type IpabAppContext,
+  type IpabChannel,
+  type IpabOpenSessionExtension,
+  type IpabRawBlockExtension,
+  type JsonRpcMessage,
+  type OpenChannelOptions,
+  type OutputContent,
+  type VfsNode,
+} from "@ipab/app-sdk";
+import {
+  IPAB_CHANNEL_MAX_IN_FLIGHT,
+  IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+  isChannelCloseFrame,
+  isChannelMessageFrame,
+  isIpabAbiErrorCode,
+  isValidChannelName,
+  validateChannelPayload,
+  type ChannelCloseFrame,
+  type ChannelMessageFrame,
+} from "@ipab/app-sdk/protocol";
 import { HostError } from "./host-error.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
 
@@ -27,8 +52,8 @@ export interface SystemConsoleContext {
   ): Promise<unknown>;
 }
 
-export interface AppContext {
-  readonly appCid: string;
+export interface AppContext
+  extends IpabAppContext, IpabOpenSessionExtension, IpabRawBlockExtension {
   explorerRead?(
     this: void,
     request: unknown,
@@ -49,7 +74,7 @@ export interface AppContext {
   /** Retained until execution ends; unchanged files retain their exact UnixFS CIDs. */
   deriveBundle(
     inputCid: string,
-    replacements: Record<string, Uint8Array>,
+    replacements: Readonly<Record<string, Uint8Array>>,
     options?: { signal?: AbortSignal },
   ): Promise<string>;
   /** Select an existing valid Bundle; only a successful process exit commits it. */
@@ -94,9 +119,13 @@ export interface Reply {
   id: number;
   result?: unknown;
   error?: string;
+  errorCode?: string;
 }
 export interface Port {
-  send(frame: Request | Reply, callback: (error: Error | null) => void): void;
+  send(
+    frame: Request | Reply | ChannelMessageFrame | ChannelCloseFrame,
+    callback: (error: Error | null) => void,
+  ): void;
   on(event: "message", listener: (frame: unknown) => void): void;
   on(event: "disconnect", listener: () => void): void;
   off(event: "message", listener: (frame: unknown) => void): void;
@@ -116,6 +145,48 @@ export function requestFrame(value: unknown): value is Request {
   );
 }
 
+function toAbiError(error: unknown, signal?: AbortSignal): IpabAbiError {
+  if (signal?.aborted) {
+    if (error instanceof IpabAbiError && error.code === "OPERATION_ABORTED") {
+      return error;
+    }
+    return new IpabAbiError(
+      "OPERATION_ABORTED",
+      error instanceof Error ? error.message : "Operation aborted.",
+      { cause: error },
+    );
+  }
+  if (error instanceof IpabAbiError) return error;
+  if (error instanceof HostError && isIpabAbiErrorCode(error.code)) {
+    return new IpabAbiError(error.code, error.message, { cause: error });
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return new IpabAbiError("OPERATION_ABORTED", error.message, {
+      cause: error,
+    });
+  }
+  return new IpabAbiError(
+    "OPERATION_FAILED",
+    error instanceof Error ? error.message : String(error),
+    { cause: error },
+  );
+}
+
+function isPlainCidLink(value: unknown): value is { readonly cid: string } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const cid = (value as Record<string, unknown>).cid;
+  return typeof cid === "string" && cid.length > 0;
+}
+
+interface InternalClientChannel extends IpabChannel {
+  deliverMessage(payload: JsonRpcMessage): void;
+  closeLocally(reason: string | undefined, notifyRemote: boolean): void;
+}
+
 export function createContext(port: Port): {
   context: AppContext;
   initialize: () => Promise<void>;
@@ -123,62 +194,132 @@ export function createContext(port: Port): {
 } {
   let sequence = 0;
   let appCid: string | undefined;
+  let initialized = false;
+  let contextClosed = false;
+  let reffed = false;
+  let capabilitiesSet: ReadonlySet<string> = new Set<string>();
   const pending = new Map<
     number,
-    { resolve: (value: unknown) => void; reject: (error: Error) => void }
+    {
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+      onResolveSync?: (value: unknown) => void;
+    }
   >();
+  const activeChannels = new Map<string, InternalClientChannel>();
+  const channelsByName = new Map<string, string>();
+  const openingChannelNames = new Set<string>();
+
+  const refPort = () => {
+    if (!reffed && !contextClosed) {
+      reffed = true;
+      port.ref?.();
+    }
+  };
+  const maybeUnrefPort = () => {
+    if (pending.size === 0 && activeChannels.size === 0) {
+      reffed = false;
+      port.unref?.();
+    }
+  };
+
   const close = () => {
+    if (contextClosed) return;
+    contextClosed = true;
+    for (const channel of [...activeChannels.values()]) {
+      channel.closeLocally("IPAB context channel disconnected.", false);
+    }
+    activeChannels.clear();
+    channelsByName.clear();
+    openingChannelNames.clear();
     for (const entry of pending.values())
       entry.reject(new HostError("IPAB context channel disconnected."));
     pending.clear();
     port.off("message", receive);
     port.off("disconnect", close);
+    reffed = false;
     port.unref?.();
   };
+
   const receive = (value: unknown) => {
+    if (isChannelMessageFrame(value)) {
+      activeChannels.get(value.channelId)?.deliverMessage(value.payload);
+      return;
+    }
+    if (isChannelCloseFrame(value)) {
+      activeChannels.get(value.channelId)?.closeLocally(value.reason, false);
+      return;
+    }
     if (!value || typeof value !== "object") return;
     const frame = value as {
       version?: unknown;
       id?: number;
       result?: unknown;
       error?: unknown;
+      errorCode?: unknown;
     };
     if (frame.version !== 1 || !Number.isSafeInteger(frame.id)) return;
     const entry = pending.get(frame.id!);
     if (!entry) return;
     pending.delete(frame.id!);
-    if (!pending.size) port.unref?.();
-    if (typeof frame.error === "string")
-      entry.reject(new HostError(frame.error));
-    else entry.resolve(frame.result);
+    if (typeof frame.error === "string") {
+      maybeUnrefPort();
+      if (isIpabAbiErrorCode(frame.errorCode)) {
+        entry.reject(new IpabAbiError(frame.errorCode, frame.error));
+      } else {
+        entry.reject(
+          new HostError(
+            frame.error,
+            1,
+            typeof frame.errorCode === "string"
+              ? frame.errorCode
+              : "OPERATION_FAILED",
+          ),
+        );
+      }
+    } else {
+      entry.onResolveSync?.(frame.result);
+      maybeUnrefPort();
+      entry.resolve(frame.result);
+    }
   };
   port.on("message", receive);
   port.on("disconnect", close);
   port.unref?.();
+
   const rpc = async (
     operation: string,
     args: unknown,
     signal?: AbortSignal,
+    onResolveSync?: (value: unknown) => void,
   ): Promise<unknown> => {
     signal?.throwIfAborted();
+    if (contextClosed)
+      throw new HostError("IPAB context channel disconnected.");
     if (pending.size >= 32)
       throw new HostError("IPAB context request capacity exceeded.");
     const id = ++sequence;
-    port.ref?.();
+    refPort();
     const cancellation = () => {
-      port.send(
-        { version: 1, id: ++sequence, operation: "cancel", args: id },
-        () => {},
-      );
+      if (!contextClosed) {
+        port.send(
+          { version: 1, id: ++sequence, operation: "cancel", args: id },
+          () => {},
+        );
+      }
     };
     signal?.addEventListener("abort", cancellation, { once: true });
     try {
       return await new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+        pending.set(id, {
+          resolve,
+          reject,
+          ...(onResolveSync ? { onResolveSync } : {}),
+        });
         port.send({ version: 1, id, operation, args }, (error) => {
           if (error) {
             pending.delete(id);
-            if (!pending.size) port.unref?.();
+            maybeUnrefPort();
             reject(error);
           }
         });
@@ -187,7 +328,510 @@ export function createContext(port: Port): {
       signal?.removeEventListener("abort", cancellation);
     }
   };
+
+  const writeStream = async (
+    path: string,
+    stream: ReadableStream<Uint8Array>,
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    relativePath(path);
+    const id = (await rpc("write", { path }, signal)) as number;
+    const reader = stream.getReader();
+    const abort = () => {
+      void reader.cancel(signal?.reason).catch(() => {});
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        const item = await reader.read();
+        if (item.done) break;
+        if (!(item.value instanceof Uint8Array))
+          throw new HostError("Output stream must contain bytes.");
+        for (let offset = 0; offset < item.value.length; offset += CHUNK_BYTES)
+          await rpc(
+            "chunk",
+            { id, bytes: item.value.slice(offset, offset + CHUNK_BYTES) },
+            signal,
+          );
+      }
+      return (await rpc("end", id, signal)) as string;
+    } catch (error) {
+      await reader.cancel(error);
+      await rpc("writeCancel", id).catch(() => {});
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      reader.releaseLock();
+    }
+  };
+
+  const createClientChannel = (
+    channelId: string,
+    name: string,
+    maxFrameBytes: number,
+  ): InternalClientChannel => {
+    let channelClosed = false;
+    let inFlight = 0;
+    let hasHadListener = false;
+    const preListenerBuffer: JsonRpcMessage[] = [];
+    const messageListeners = new Set<(message: JsonRpcMessage) => void>();
+    const closeListeners = new Set<(reason?: string) => void>();
+
+    const closeLocally = (
+      reason: string | undefined,
+      notifyRemote: boolean,
+    ) => {
+      if (channelClosed) return;
+      channelClosed = true;
+      activeChannels.delete(channelId);
+      if (channelsByName.get(name) === channelId) {
+        channelsByName.delete(name);
+      }
+      preListenerBuffer.length = 0;
+      messageListeners.clear();
+      const listeners = [...closeListeners];
+      closeListeners.clear();
+      maybeUnrefPort();
+      if (notifyRemote && !contextClosed) {
+        const frame: ChannelCloseFrame = {
+          version: 1,
+          kind: "channel.close",
+          channelId,
+          ...(reason !== undefined ? { reason } : {}),
+        };
+        port.send(frame, () => {});
+      }
+      for (const listener of listeners) {
+        listener(reason);
+      }
+    };
+
+    const isClosed = () => channelClosed;
+
+    const deliverMessage = (payload: JsonRpcMessage) => {
+      if (isClosed()) return;
+      if (!hasHadListener) {
+        if (preListenerBuffer.length >= IPAB_CHANNEL_PRE_LISTENER_BUFFER) {
+          closeLocally("Channel pre-listener buffer overflow.", true);
+          return;
+        }
+        preListenerBuffer.push(payload);
+        return;
+      }
+      for (const listener of [...messageListeners]) {
+        if (isClosed()) break;
+        listener(payload);
+      }
+    };
+
+    const channel: InternalClientChannel = {
+      get channelId() {
+        return channelId;
+      },
+      get name() {
+        return name;
+      },
+      get closed() {
+        return channelClosed;
+      },
+      send(message: JsonRpcMessage): Promise<void> {
+        if (channelClosed) {
+          return Promise.reject(
+            new IpabAbiError("CHANNEL_CLOSED", `Channel "${name}" is closed.`),
+          );
+        }
+        try {
+          validateChannelPayload(message, maxFrameBytes);
+        } catch (error) {
+          return Promise.reject(toAbiError(error));
+        }
+        if (inFlight >= IPAB_CHANNEL_MAX_IN_FLIGHT) {
+          return Promise.reject(
+            new IpabAbiError(
+              "CHANNEL_BACKPRESSURE",
+              `Channel "${name}" exceeded max in-flight limit of ${String(IPAB_CHANNEL_MAX_IN_FLIGHT)}.`,
+            ),
+          );
+        }
+        inFlight += 1;
+        return new Promise<void>((resolve, reject) => {
+          const frame: ChannelMessageFrame = {
+            version: 1,
+            kind: "channel.message",
+            channelId,
+            payload: message,
+          };
+          port.send(frame, (error) => {
+            inFlight = Math.max(0, inFlight - 1);
+            if (error) {
+              reject(
+                new IpabAbiError("OPERATION_FAILED", error.message, {
+                  cause: error,
+                }),
+              );
+            } else {
+              resolve();
+            }
+          });
+        });
+      },
+      onMessage(listener: (message: JsonRpcMessage) => void): () => void {
+        if (channelClosed) return () => {};
+        messageListeners.add(listener);
+        if (!hasHadListener) {
+          hasHadListener = true;
+          const buffered = preListenerBuffer.splice(
+            0,
+            preListenerBuffer.length,
+          );
+          for (const msg of buffered) {
+            if (isClosed()) break;
+            for (const fn of [...messageListeners]) {
+              if (isClosed()) break;
+              fn(msg);
+            }
+          }
+        }
+        return () => {
+          messageListeners.delete(listener);
+        };
+      },
+      onClose(listener: (reason?: string) => void): () => void {
+        if (channelClosed) return () => {};
+        closeListeners.add(listener);
+        return () => {
+          closeListeners.delete(listener);
+        };
+      },
+      close(reason?: string): Promise<void> {
+        closeLocally(reason, true);
+        return Promise.resolve();
+      },
+      deliverMessage,
+      closeLocally,
+    };
+
+    return channel;
+  };
+
   const context: AppContext = {
+    abiVersion: IPAB_ABI_VERSION,
+    appCid: "",
+    capabilities: capabilitiesSet,
+    async get(
+      target: string,
+      path?: string,
+      options?: { readonly signal?: AbortSignal },
+    ): Promise<VfsNode> {
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw new IpabAbiError("OPERATION_ABORTED", "VFS get aborted.", {
+          cause: signal.reason,
+        });
+      }
+      if (typeof target !== "string" || !target || target.length > 2048) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "VFS target must contain 1..2048 characters.",
+        );
+      }
+      if (path !== undefined && path !== "") {
+        try {
+          relativePath(path);
+        } catch (error) {
+          throw toAbiError(error);
+        }
+      }
+      let rawResult: unknown;
+      try {
+        rawResult = await rpc(
+          "get",
+          { target, ...(path ? { path } : {}) },
+          signal,
+        );
+      } catch (error) {
+        throw toAbiError(error, signal);
+      }
+      if (!rawResult || typeof rawResult !== "object") {
+        throw new IpabAbiError("OPERATION_FAILED", "Invalid VFS get response.");
+      }
+      const data = rawResult as Record<string, unknown>;
+      if (data.type === "directory") {
+        if (typeof data.cid !== "string" || !Array.isArray(data.entries)) {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "Invalid VFS directory response.",
+          );
+        }
+        return {
+          type: "directory",
+          cid: data.cid,
+          entries: data.entries as readonly DirEntry[],
+        };
+      }
+      if (data.type === "file") {
+        if (typeof data.cid !== "string") {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "Invalid VFS file response.",
+          );
+        }
+        const fileCid = data.cid;
+        const size = typeof data.size === "number" ? data.size : undefined;
+        let readId: number | undefined;
+        let streamClosed = false;
+        const isStreamClosed = () => streamClosed;
+        let abortListener: (() => void) | undefined;
+        const cleanupAbort = () => {
+          if (abortListener) {
+            signal?.removeEventListener("abort", abortListener);
+            abortListener = undefined;
+          }
+        };
+        const content = new ReadableStream<Uint8Array>(
+          {
+            async pull(controller) {
+              if (isStreamClosed()) {
+                controller.close();
+                return;
+              }
+              if (signal?.aborted) {
+                streamClosed = true;
+                cleanupAbort();
+                if (readId !== undefined) {
+                  const idToCancel = readId;
+                  readId = undefined;
+                  await rpc("readCancel", idToCancel).catch(() => {});
+                }
+                controller.error(
+                  new IpabAbiError(
+                    "OPERATION_ABORTED",
+                    "File read was aborted.",
+                    { cause: signal.reason },
+                  ),
+                );
+                return;
+              }
+              try {
+                if (readId === undefined) {
+                  const openedId = (await rpc(
+                    "read",
+                    { rootCid: fileCid },
+                    signal,
+                  )) as number;
+                  if (signal?.aborted || isStreamClosed()) {
+                    await rpc("readCancel", openedId).catch(() => {});
+                    throw new IpabAbiError(
+                      "OPERATION_ABORTED",
+                      "File read was aborted.",
+                      { cause: signal?.reason },
+                    );
+                  }
+                  readId = openedId;
+                  if (signal) {
+                    abortListener = () => {
+                      if (readId !== undefined) {
+                        const idToCancel = readId;
+                        readId = undefined;
+                        void rpc("readCancel", idToCancel).catch(() => {});
+                      }
+                    };
+                    signal.addEventListener("abort", abortListener, {
+                      once: true,
+                    });
+                  }
+                }
+                const chunk = (await rpc(
+                  "pull",
+                  readId,
+                  signal,
+                )) as Uint8Array | null;
+                if (chunk === null) {
+                  streamClosed = true;
+                  readId = undefined;
+                  cleanupAbort();
+                  controller.close();
+                } else {
+                  controller.enqueue(chunk);
+                }
+              } catch (error) {
+                streamClosed = true;
+                cleanupAbort();
+                const idToCancel = readId;
+                readId = undefined;
+                if (idToCancel !== undefined) {
+                  await rpc("readCancel", idToCancel).catch(() => {});
+                }
+                controller.error(toAbiError(error, signal));
+              }
+            },
+            async cancel() {
+              streamClosed = true;
+              cleanupAbort();
+              if (readId !== undefined) {
+                const idToCancel = readId;
+                readId = undefined;
+                await rpc("readCancel", idToCancel).catch(() => {});
+              }
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return {
+          type: "file",
+          cid: fileCid,
+          ...(size !== undefined ? { size } : {}),
+          content,
+        };
+      }
+      throw new IpabAbiError("OPERATION_FAILED", "Invalid VFS node type.");
+    },
+    async put(
+      path: string,
+      content: OutputContent,
+      options?: { readonly signal?: AbortSignal },
+    ): Promise<string> {
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw new IpabAbiError("OPERATION_ABORTED", "Output put aborted.", {
+          cause: signal.reason,
+        });
+      }
+      try {
+        relativePath(path);
+      } catch (error) {
+        throw toAbiError(error);
+      }
+      if (content instanceof ReadableStream) {
+        try {
+          const cid = await writeStream(path, content, signal);
+          if (typeof cid !== "string" || !cid) {
+            throw new IpabAbiError(
+              "OPERATION_FAILED",
+              "Invalid output write CID response.",
+            );
+          }
+          return cid;
+        } catch (error) {
+          throw toAbiError(error, signal);
+        }
+      }
+      if (isPlainCidLink(content)) {
+        try {
+          const cid = await rpc("link", { path, rootCid: content.cid }, signal);
+          if (typeof cid !== "string" || !cid) {
+            throw new IpabAbiError(
+              "OPERATION_FAILED",
+              "Invalid output link CID response.",
+            );
+          }
+          return cid;
+        } catch (error) {
+          throw toAbiError(error, signal);
+        }
+      }
+      throw new IpabAbiError(
+        "OPERATION_FAILED",
+        "put() content must be a ReadableStream<Uint8Array> or { cid: string }.",
+      );
+    },
+    async openChannel(
+      name: string,
+      options?: OpenChannelOptions,
+    ): Promise<IpabChannel> {
+      if (typeof name !== "string" || !isValidChannelName(name)) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          `Invalid channel name: ${String(name)}.`,
+        );
+      }
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw new IpabAbiError("OPERATION_ABORTED", "Channel open aborted.", {
+          cause: signal.reason,
+        });
+      }
+      if (options?.metadata !== undefined) {
+        validateChannelPayload(
+          options.metadata,
+          IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+        );
+      }
+      if (initialized && !capabilitiesSet.has("channels")) {
+        throw new IpabAbiError(
+          "CHANNEL_UNSUPPORTED",
+          `Channel "${name}" is not supported by this host.`,
+        );
+      }
+      if (channelsByName.has(name) || openingChannelNames.has(name)) {
+        throw new IpabAbiError(
+          "CHANNEL_ALREADY_OPEN",
+          `Channel "${name}" is already open.`,
+        );
+      }
+      openingChannelNames.add(name);
+      try {
+        let registeredChannel: InternalClientChannel | undefined;
+        const registerSync = (raw: unknown) => {
+          if (contextClosed || !raw || typeof raw !== "object") return;
+          const data = raw as Record<string, unknown>;
+          if (
+            typeof data.channelId !== "string" ||
+            !data.channelId ||
+            typeof data.maxFrameBytes !== "number" ||
+            !Number.isSafeInteger(data.maxFrameBytes) ||
+            data.maxFrameBytes <= 0 ||
+            data.maxFrameBytes > IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES
+          ) {
+            return;
+          }
+          const ch = createClientChannel(
+            data.channelId,
+            name,
+            data.maxFrameBytes,
+          );
+          activeChannels.set(data.channelId, ch);
+          channelsByName.set(name, data.channelId);
+          refPort();
+          registeredChannel = ch;
+        };
+        const raw = await rpc(
+          "channelOpen",
+          {
+            name,
+            ...(options?.metadata !== undefined
+              ? { metadata: options.metadata }
+              : {}),
+          },
+          signal,
+          registerSync,
+        );
+        if (contextClosed) {
+          throw new IpabAbiError(
+            "CHANNEL_CLOSED",
+            "IPAB context channel disconnected.",
+          );
+        }
+        if (!registeredChannel) {
+          if (!raw || typeof raw !== "object") {
+            throw new IpabAbiError(
+              "OPERATION_FAILED",
+              "Invalid channelOpen response.",
+            );
+          }
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "Invalid channelOpen response.",
+          );
+        }
+        return registeredChannel;
+      } catch (error) {
+        throw toAbiError(error, signal);
+      } finally {
+        openingChannelNames.delete(name);
+      }
+    },
     explorerRead: (request, options = {}) =>
       rpc("explorerRead", request, options.signal),
     systemConsole: {
@@ -273,11 +917,6 @@ export function createContext(port: Port): {
         throw new HostError("Invalid bounded block response.");
       return result;
     },
-    get appCid() {
-      if (!appCid)
-        throw new HostError("IPAB context identity is not initialized.");
-      return appCid;
-    },
     async readFile(rootCid, path, options = {}) {
       relativePath(path);
       const id = (await rpc(
@@ -324,41 +963,8 @@ export function createContext(port: Port): {
       );
     },
     output: {
-      async writeFile(path, stream, options = {}) {
-        relativePath(path);
-        const id = (await rpc("write", { path }, options.signal)) as number;
-        const reader = stream.getReader();
-        const abort = () => {
-          void reader.cancel(options.signal?.reason).catch(() => {});
-        };
-        options.signal?.addEventListener("abort", abort, { once: true });
-        try {
-          for (;;) {
-            options.signal?.throwIfAborted();
-            const item = await reader.read();
-            if (item.done) break;
-            if (!(item.value instanceof Uint8Array))
-              throw new HostError("Output stream must contain bytes.");
-            for (
-              let offset = 0;
-              offset < item.value.length;
-              offset += CHUNK_BYTES
-            )
-              await rpc(
-                "chunk",
-                { id, bytes: item.value.slice(offset, offset + CHUNK_BYTES) },
-                options.signal,
-              );
-          }
-          return (await rpc("end", id, options.signal)) as string;
-        } catch (error) {
-          await reader.cancel(error);
-          await rpc("writeCancel", id).catch(() => {});
-          throw error;
-        } finally {
-          options.signal?.removeEventListener("abort", abort);
-          reader.releaseLock();
-        }
+      writeFile(path, stream, options = {}) {
+        return writeStream(path, stream, options.signal);
       },
       async link(path, unixfsCid, options = {}) {
         relativePath(path);
@@ -366,14 +972,74 @@ export function createContext(port: Port): {
       },
     },
   };
+
+  Object.defineProperties(context, {
+    abiVersion: {
+      get() {
+        return IPAB_ABI_VERSION;
+      },
+      enumerable: true,
+      configurable: false,
+    },
+    appCid: {
+      get() {
+        if (!appCid)
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "IPAB context identity is not initialized.",
+          );
+        return appCid;
+      },
+      enumerable: true,
+      configurable: false,
+    },
+    capabilities: {
+      get() {
+        return capabilitiesSet;
+      },
+      enumerable: true,
+      configurable: false,
+    },
+  });
+
   return {
     context,
     close,
     async initialize() {
-      const value = await rpc("identity", null);
-      if (typeof value !== "string" || !value)
-        throw new HostError("Invalid IPAB context identity.");
-      appCid = value;
+      const value = await rpc("handshake", {
+        clientAbiVersion: IPAB_ABI_VERSION,
+      });
+      if (!value || typeof value !== "object") {
+        throw new IpabAbiError(
+          "ABI_UNSUPPORTED",
+          "Invalid IPAB kernel handshake response.",
+        );
+      }
+      const data = value as Record<string, unknown>;
+      if (data.abiVersion !== IPAB_ABI_VERSION) {
+        throw new IpabAbiError(
+          "ABI_UNSUPPORTED",
+          `Unsupported IPAB kernel ABI version: ${String(data.abiVersion)}.`,
+        );
+      }
+      if (typeof data.appCid !== "string" || !data.appCid) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid IPAB context identity.",
+        );
+      }
+      if (
+        !Array.isArray(data.capabilities) ||
+        !data.capabilities.every((cap) => typeof cap === "string")
+      ) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid IPAB kernel capabilities.",
+        );
+      }
+      appCid = data.appCid;
+      capabilitiesSet = new Set(data.capabilities);
+      initialized = true;
     },
   };
 }

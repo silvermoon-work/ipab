@@ -71,7 +71,16 @@ describe("executable entry contracts", () => {
               {
                 version: 1,
                 id: frame.id,
-                result: frame.operation === "identity" ? "app-identity" : null,
+                result:
+                  frame.operation === "handshake"
+                    ? {
+                        abiVersion: 1,
+                        appCid: "app-identity",
+                        capabilities: ["vfs", "output", "channels"],
+                      }
+                    : frame.operation === "identity"
+                      ? "app-identity"
+                      : null,
               },
               undefined,
             );
@@ -94,7 +103,11 @@ describe("executable entry contracts", () => {
           context: "function",
           entry,
         });
-        await globalThis.ipab.output.link("file", "identity");
+        await (
+          globalThis.ipab as unknown as {
+            output: { link(path: string, cid: string): Promise<void> };
+          }
+        ).output.link("file", "identity");
         expect(sendFrame).toHaveBeenCalledWith(
           expect.objectContaining({ operation: "link" }),
           expect.any(Function),

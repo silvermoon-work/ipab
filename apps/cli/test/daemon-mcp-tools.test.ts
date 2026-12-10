@@ -150,7 +150,11 @@ const DOMAIN_PREFIXES = [
   "skill_",
 ] as const;
 
-const APP_ONLY_TOOLS = ["session_ui_fetch", "session_ui_call"] as const;
+const APP_ONLY_TOOLS = [
+  "session_ui_fetch",
+  "session_ui_call",
+  "session_ui_read_resource",
+] as const;
 
 function textOf(result: unknown): string {
   const content = (result as { content?: Array<{ text?: string }> }).content;
@@ -241,9 +245,9 @@ describe(
       const visible = namesA.filter(
         (name) => !(APP_ONLY_TOOLS as readonly string[]).includes(name),
       );
-      expect(visible).toHaveLength(34);
+      expect(visible).toHaveLength(35);
       expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(5);
-      expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(8);
+      expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(9);
       expect(
         visible.filter(
           (n) => n.startsWith("session_") && !n.startsWith("session_ui_"),

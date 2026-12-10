@@ -174,7 +174,7 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
         ])
       ).out,
     ).toBe(
-      '{"removed":[],"retentionClaimsReleased":true,"garbageCollectionGuaranteed":false}',
+      '{"removed":[],"retentionClaimsReleased":true,"garbageCollectionGuaranteed":false,"unmountedPaths":[],"skippedMountPaths":[]}',
     );
     expect(
       (await cli(work.stateDir, ["history", "remove", "missing", "--yes"]))
@@ -198,7 +198,7 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
         tty: true,
         confirm: (text) => {
           expect(text).toContain("1 ended records");
-          expect(text).toContain("no GC");
+          expect(text).toContain("Mounted outputs in local Swarm are kept");
           state.saveRun(record("new", cid));
           return Promise.resolve(true);
         },

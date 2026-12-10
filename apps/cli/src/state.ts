@@ -117,6 +117,7 @@ export interface RunRecord {
   endedAt: string;
   status: "succeeded" | "failed" | "cancelled";
   outputCid: string | null;
+  outputPath?: string | null;
   appExitCode: number | null;
   log?: "complete" | "incomplete";
   error: { phase: string; code: string; message: string } | null;

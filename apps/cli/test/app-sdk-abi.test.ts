@@ -1319,5 +1319,330 @@ describe(
       await client.context.submitBundleResult(derived);
       await client.context.cancelOpenSession();
     }, 20000);
+
+    it("covers channel edge cases, pre-open queuing, buffer overflow, invalid payloads, and argument guards", async () => {
+      // 1. Server channel pre-open queuing + server close on invalid payload + pre-listener buffer overflow
+      let serverEnd: Parameters<KernelChannelHandler["onOpen"]>[0] | undefined;
+      const queuedMessages: JsonRpcMessage[] = [];
+      const channels = new Map<string, KernelChannelHandler>([
+        [
+          "ipab.queued",
+          {
+            maxFrameBytes: 4096,
+            async onOpen(endpoint) {
+              serverEnd = endpoint;
+              // Send while open reply has not yet been emitted (queued in preOpenQueue)
+              void endpoint.send({ jsonrpc: "2.0", method: "early" });
+              await Promise.resolve();
+            },
+          },
+        ],
+        [
+          "ipab.restricted",
+          {
+            requiredCapability: "secret-cap",
+            onOpen() {},
+          },
+        ],
+        [
+          "ipab.overflow",
+          {
+            onOpen(endpoint) {
+              serverEnd = endpoint;
+            },
+          },
+        ],
+      ]);
+
+      await setupServer({
+        channels,
+        grantedCapabilities: new Set(["channels"]),
+      });
+      await client.initialize();
+
+      // Argument guards on openChannel / put / readBlock
+      await expect(client.context.openChannel("Bad Name!")).rejects.toThrow(
+        IpabAbiError,
+      );
+      const aborted = new AbortController();
+      aborted.abort(new Error("stop"));
+      await expect(
+        client.context.openChannel("ipab.queued", { signal: aborted.signal }),
+      ).rejects.toMatchObject({ code: "OPERATION_ABORTED" });
+      await expect(
+        client.context.openChannel("ipab.unknown"),
+      ).rejects.toMatchObject({ code: "CHANNEL_UNSUPPORTED" });
+      await expect(
+        client.context.openChannel("ipab.restricted"),
+      ).rejects.toMatchObject({ code: "CHANNEL_FORBIDDEN" });
+      await expect(
+        client.context.put("../escape", { cid: appCid }),
+      ).rejects.toThrow(IpabAbiError);
+      await expect(
+        client.context.put(
+          "bad.txt",
+          "not-a-stream" as unknown as OutputContent,
+        ),
+      ).rejects.toThrow(IpabAbiError);
+      await expect(
+        client.context.readBlock(appCid, { maxBytes: 0 }),
+      ).rejects.toThrow(/1\.\.65536/);
+
+      // Pre-open queued message delivery + duplicate open rejection
+      const ch = await client.context.openChannel("ipab.queued", {
+        metadata: { role: "test" },
+      });
+      ch.onMessage((msg) => queuedMessages.push(msg));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(queuedMessages).toEqual([{ jsonrpc: "2.0", method: "early" }]);
+      await expect(
+        client.context.openChannel("ipab.queued"),
+      ).rejects.toMatchObject({ code: "CHANNEL_ALREADY_OPEN" });
+
+      // Invalid payload sent from client closes server channel
+      const closedPromise = new Promise<string | undefined>((resolve) => {
+        serverEnd?.onClose((reason) => {
+          resolve(reason);
+        });
+      });
+      transport.emit("message", {
+        version: 1,
+        kind: "channel.message",
+        channelId: ch.channelId,
+        payload: { bad: () => {} },
+      });
+      expect(await closedPromise).toBe("Invalid channel payload.");
+      expect(serverEnd?.closed).toBe(true);
+      await expect(
+        serverEnd!.send({ jsonrpc: "2.0", method: "after-close" }),
+      ).rejects.toMatchObject({ code: "CHANNEL_CLOSED" });
+      // Closed endpoint listener registrations are no-ops
+      serverEnd!.onMessage(() => {})();
+      serverEnd!.onClose(() => {})();
+
+      // Pre-listener buffer overflow closes server channel
+      const ch2 = await client.context.openChannel("ipab.overflow");
+      const overflowClosed = new Promise<string | undefined>((resolve) => {
+        ch2.onClose((reason) => {
+          resolve(reason);
+        });
+      });
+      for (let i = 0; i <= IPAB_CHANNEL_PRE_LISTENER_BUFFER; i++) {
+        transport.emit("message", {
+          version: 1,
+          kind: "channel.message",
+          channelId: ch2.channelId,
+          payload: { jsonrpc: "2.0", method: "flood", id: i },
+        });
+      }
+      expect(await overflowClosed).toMatch(/overflow/i);
+    }, 20000);
+
+    it("rejects malformed IPC responses for get, put, and openChannel", async () => {
+      const makeStubPort = (responder: (req: Request) => Reply): Port => {
+        const emitter = new EventEmitter();
+        return {
+          send: (frame, cb) => {
+            cb(null);
+            if ("operation" in frame) {
+              queueMicrotask(() => emitter.emit("message", responder(frame)));
+            }
+          },
+          on: (event, listener) => {
+            emitter.on(event, listener);
+          },
+          off: (event, listener) => {
+            emitter.off(event, listener);
+          },
+        };
+      };
+
+      const stubResponses: unknown[] = [
+        null, // invalid get response
+        { type: "directory", cid: 123, entries: null }, // invalid directory response
+        { type: "file", cid: 123 }, // invalid file response
+        { type: "unknown" }, // unknown vfs type
+        "", // invalid link CID response
+        null, // invalid channelOpen response (non-object)
+        { channelId: "", maxFrameBytes: 0 }, // invalid channelOpen fields
+      ];
+      let idx = 0;
+      const stubClient = createContext(
+        makeStubPort((req) => {
+          if (req.operation === "handshake") {
+            return {
+              version: 1,
+              id: req.id,
+              result: {
+                abiVersion: IPAB_ABI_VERSION,
+                appCid,
+                capabilities: ["channels"],
+              },
+            };
+          }
+          return { version: 1, id: req.id, result: stubResponses[idx++] };
+        }),
+      );
+      try {
+        await stubClient.initialize();
+        await expect(stubClient.context.get(appCid)).rejects.toMatchObject({
+          code: "OPERATION_FAILED",
+        });
+        await expect(stubClient.context.get(appCid)).rejects.toMatchObject({
+          code: "OPERATION_FAILED",
+        });
+        await expect(stubClient.context.get(appCid)).rejects.toMatchObject({
+          code: "OPERATION_FAILED",
+        });
+        await expect(stubClient.context.get(appCid)).rejects.toMatchObject({
+          code: "OPERATION_FAILED",
+        });
+        await expect(
+          stubClient.context.put("a.txt", { cid: appCid }),
+        ).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+        await expect(
+          stubClient.context.openChannel("ipab.bad1"),
+        ).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+        await expect(
+          stubClient.context.openChannel("ipab.bad2"),
+        ).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+      } finally {
+        stubClient.close();
+      }
+    });
+
+    it("covers ContextServer channel backpressure, invalid payload, pre-listener replay, channelClose, and fatal frame guards", async () => {
+      let serverEnd: Parameters<KernelChannelHandler["onOpen"]>[0] | undefined;
+      const channels = new Map<string, KernelChannelHandler>([
+        [
+          "ipab.bp",
+          {
+            onOpen(endpoint) {
+              serverEnd = endpoint;
+            },
+          },
+        ],
+        [
+          "ipab.fail-open",
+          {
+            onOpen() {
+              throw new Error("open failed");
+            },
+          },
+        ],
+      ]);
+      await setupServer({
+        channels,
+        grantedCapabilities: new Set(["channels"]),
+      });
+      await client.initialize();
+
+      // onOpen failure propagates and cleans up channel
+      await expect(
+        client.context.openChannel("ipab.fail-open"),
+      ).rejects.toThrow(/open failed/);
+
+      // Open channel, buffer a message before attaching server listener, then attach to replay
+      const ch = await client.context.openChannel("ipab.bp");
+      expect(serverEnd).toBeDefined();
+      transport.emit("message", {
+        version: 1,
+        kind: "channel.message",
+        channelId: ch.channelId,
+        payload: { jsonrpc: "2.0", method: "buffered-1" },
+      });
+      const replayed: JsonRpcMessage[] = [];
+      const unsub = serverEnd!.onMessage((m) => replayed.push(m));
+      expect(replayed).toEqual([{ jsonrpc: "2.0", method: "buffered-1" }]);
+      unsub();
+
+      // Server endpoint.send with invalid payload -> CHANNEL_PAYLOAD_INVALID
+      await expect(serverEnd!.send({ bad: () => {} })).rejects.toMatchObject({
+        code: "CHANNEL_PAYLOAD_INVALID",
+      });
+
+      // Server endpoint.send backpressure when inFlight >= IPAB_CHANNEL_MAX_IN_FLIGHT
+      const origSend = transport.send.bind(transport);
+      const heldCallbacks: Array<(err: Error | null) => void> = [];
+      transport.send = (
+        frame: Reply | ChannelMessageFrame | ChannelCloseFrame,
+        cb?: (err: Error | null) => void,
+      ) => {
+        if ("kind" in frame && frame.kind === "channel.message") {
+          if (cb) heldCallbacks.push(cb);
+          return true;
+        }
+        return origSend(frame, cb);
+      };
+
+      const sends: Promise<void>[] = [];
+      for (let i = 0; i < IPAB_CHANNEL_MAX_IN_FLIGHT; i++) {
+        sends.push(serverEnd!.send({ jsonrpc: "2.0", method: "m", id: i }));
+      }
+      await expect(
+        serverEnd!.send({ jsonrpc: "2.0", method: "overflow" }),
+      ).rejects.toMatchObject({ code: "CHANNEL_BACKPRESSURE" });
+      for (const cb of heldCallbacks) cb(null);
+      await Promise.all(sends);
+      transport.send = origSend;
+
+      // channelClose RPC operation closes server channel cleanly
+      const serverClosed = new Promise<string | undefined>((resolve) => {
+        serverEnd!.onClose((reason) => {
+          resolve(reason);
+        });
+      });
+      transport.emit("message", {
+        version: 1,
+        id: 9001,
+        operation: "channelClose",
+        args: { channelId: ch.channelId, reason: "rpc-close" },
+      });
+      expect(await serverClosed).toBe("rpc-close");
+
+      // Invalid frame triggers fatal callback
+      transport.emit("message", "not-a-valid-frame");
+      expect(fatal).toHaveBeenCalledTimes(1);
+
+      // Duplicate in-flight request id triggers fatal callback
+      const slowChannels = new Map<string, KernelChannelHandler>([
+        [
+          "ipab.slow",
+          {
+            async onOpen(_ep, { signal }) {
+              await new Promise<void>((_, reject) => {
+                signal.addEventListener("abort", () => {
+                  reject(new Error("aborted"));
+                });
+              });
+            },
+          },
+        ],
+      ]);
+      await setupServer({
+        channels: slowChannels,
+        grantedCapabilities: new Set(["channels"]),
+      });
+      transport.emit("message", {
+        version: 1,
+        id: 777,
+        operation: "channelOpen",
+        args: { name: "ipab.slow" },
+      });
+      transport.emit("message", {
+        version: 1,
+        id: 777,
+        operation: "channelOpen",
+        args: { name: "ipab.slow" },
+      });
+      expect(fatal).toHaveBeenCalledTimes(1);
+      // Cancel request 777
+      transport.emit("message", {
+        version: 1,
+        id: 778,
+        operation: "cancel",
+        args: 777,
+      });
+    });
   },
 );

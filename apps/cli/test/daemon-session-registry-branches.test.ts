@@ -2018,6 +2018,34 @@ describe(
       expect(
         diagnostics.some((d) => d.includes("Failed to finalize run")),
       ).toBe(true);
+
+      // 4. Read-only snapshots & reportOpenSessionMetadata validation guards
+      expect(regStubborn.snapshotSession("nonexistent-session")).toBeNull();
+      const allSnaps = regStubborn.snapshotSessions({ includeFinished: true });
+      expect(allSnaps.length).toBeGreaterThanOrEqual(1);
+      const activeOnlySnaps = regStubborn.snapshotSessions({
+        includeFinished: false,
+      });
+      expect(activeOnlySnaps.every((s) => s.status !== "finished")).toBe(true);
+      expect(
+        regStubborn.reportOpenSessionMetadata("nonexistent-run", {
+          sequence: 1,
+          revision: 0,
+          dirty: false,
+          status: "open",
+          inputCid: FAKE_BUNDLE_CID,
+          lastSavedRevision: 0,
+          changedFromInput: false,
+        }),
+      ).toBe(false);
+
+      // readSessionResource on finished session throws SESSION_NOT_CALLABLE
+      await expect(
+        regStubborn.readSessionResource(
+          opened.session.sessionId,
+          "ui://test/view",
+        ),
+      ).rejects.toMatchObject({ code: "SESSION_NOT_CALLABLE" });
     });
   },
 );

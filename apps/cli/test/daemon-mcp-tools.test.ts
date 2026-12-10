@@ -969,5 +969,73 @@ describe(
         expect(sync.structuredContent).toHaveProperty("sync");
       }
     });
+
+    it("dispatches fs_cat, fs_ls, and fs_stat via MCP with minimal and full options", async () => {
+      harness = await startHarness();
+      const client = await harness.connectClient({ name: "tc-fs-cat-mcp" });
+      const cid = await importFiles(harness.store, {
+        "hello.txt": "0123456789abcdef",
+      });
+      const setRes = await client.callTool({
+        name: "fs_set",
+        arguments: { target: "ipab://local/cat-mcp/dir", cid },
+      });
+      expect(setRes.isError, textOf(setRes)).toBeFalsy();
+
+      // fs_cat with all optional arguments + truncation
+      const catFull = await client.callTool({
+        name: "fs_cat",
+        arguments: {
+          target: "ipab://local/cat-mcp/dir/hello.txt",
+          swarm: LOCAL,
+          path: "cat-mcp/dir/hello.txt",
+          offset: 2,
+          maxBytes: 4,
+          raw: true,
+        },
+      });
+      expect(catFull.isError, textOf(catFull)).toBeFalsy();
+      expect(textOf(catFull)).toContain("truncated");
+
+      // fs_cat with minimal arguments (non-truncated)
+      const catMin = await client.callTool({
+        name: "fs_cat",
+        arguments: { target: `ipfs://${cid}/hello.txt` },
+      });
+      expect(catMin.isError, textOf(catMin)).toBeFalsy();
+      expect(textOf(catMin)).toContain("16 byte(s)");
+
+      // fs_ls with ipfs:// target + recursive + all
+      const lsIpfs = await client.callTool({
+        name: "fs_ls",
+        arguments: { target: `ipfs://${cid}`, recursive: true, all: true },
+      });
+      expect(lsIpfs.isError, textOf(lsIpfs)).toBeFalsy();
+      expect(textOf(lsIpfs)).toContain(`ipfs://${cid}`);
+
+      // fs_ls with swarm + path
+      const lsSwarm = await client.callTool({
+        name: "fs_ls",
+        arguments: { swarm: LOCAL, path: "cat-mcp/dir", all: true },
+      });
+      expect(lsSwarm.isError, textOf(lsSwarm)).toBeFalsy();
+
+      // fs_stat with target + swarm + path
+      const statRes = await client.callTool({
+        name: "fs_stat",
+        arguments: {
+          swarm: LOCAL,
+          path: "cat-mcp/dir/hello.txt",
+        },
+      });
+      expect(statRes.isError, textOf(statRes)).toBeFalsy();
+
+      // fs_stat with ipfs:// target
+      const statIpfs = await client.callTool({
+        name: "fs_stat",
+        arguments: { target: `ipfs://${cid}/hello.txt` },
+      });
+      expect(statIpfs.isError, textOf(statIpfs)).toBeFalsy();
+    });
   },
 );

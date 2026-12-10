@@ -1145,6 +1145,8 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       ["history", "remove"],
       ["history", "remove", "run-1", "--status", "failed"],
       ["history", "list", "--limit", "0"],
+      ["--json", "daemon"],
+      ["history", "remove", "run-1"],
     ]) {
       const r = await cli(ws.stateDir, badArgs, { env: ws.env });
       expect(r.code).toBe(2);
@@ -1340,5 +1342,50 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       effectiveCurrent: LOCAL_SWARM_URL,
       source: "flag",
     });
+
+    // Stateless bundle build --no-import (text + --json) and stateless bundle inspect on local .car
+    const bundleDir = join(ws.root, "stateless-note");
+    await mkdir(bundleDir, { recursive: true });
+    await writeFile(
+      join(bundleDir, ".bundle.yaml"),
+      "title: Stateless\nentry: note.md\ntype: .bundle-type.yaml\n",
+    );
+    await writeFile(
+      join(bundleDir, ".bundle-type.yaml"),
+      "contentType: text/markdown\n",
+    );
+    await writeFile(join(bundleDir, "note.md"), "# Hello\n");
+    const carOut = join(ws.root, "stateless.car");
+    const builtText = await cli(
+      hubOnlyStateDir,
+      ["bundle", "build", bundleDir, "--no-import", "--output", carOut],
+      { env: ws.env },
+    );
+    expect(builtText.code, builtText.err).toBe(0);
+    expect(builtText.out).toContain("Store: not imported (--no-import)");
+
+    const builtJson = await cli(
+      ws.stateDir,
+      [
+        "--json",
+        "bundle",
+        "build",
+        bundleDir,
+        "--no-import",
+        "--replace",
+        "--output",
+        carOut,
+      ],
+      { env: ws.env },
+    );
+    expect(builtJson.code, builtJson.err).toBe(0);
+    expect(JSON.parse(builtJson.out)).toMatchObject({ imported: false });
+
+    const inspectCar = await cli(
+      hubOnlyStateDir,
+      ["--json", "bundle", "inspect", carOut],
+      { env: ws.env },
+    );
+    expect(inspectCar.code, inspectCar.err).toBe(0);
   });
 });

@@ -1,0 +1,92 @@
+# @ipab/mcp-apps-sdk
+
+`0.1.0-rc.0` is prepared for the `rc` channel. Node >=22.20.0 is required.
+
+Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB
+applications. Built on top of `@ipab/app-sdk`, it connects an official
+`McpServer` over the zero-port `ipab.mcp` IPC channel instead of opening local
+HTTP ports, and provides a zero-dependency browser client for sandboxed `ui://`
+views.
+
+## Installation
+
+```sh
+pnpm add @ipab/mcp-apps-sdk @ipab/app-sdk
+```
+
+Runtime dependencies include `@ipab/app-sdk`, `@modelcontextprotocol/sdk`, and
+`zod`.
+
+## Exports
+
+- `@ipab/mcp-apps-sdk`: server-side MCP Apps SDK (`defineMcpApp`,
+  `createMcpAppServer`, `startMcpApp`, `createAppAssetReader`,
+  `normalizeAssetPath`, `createIpabChannelTransport`, `hasMcpAppsUiCapability`,
+  `normalizeCsp`) and protocol constants (`MCP_APPS_PROTOCOL_VERSION`,
+  `MCP_APPS_EXTENSION_ID`, `MCP_APPS_MIME_TYPE`, `IPAB_MCP_CHANNEL_NAME`,
+  `MAX_MCP_APP_ASSET_BYTES`).
+- `@ipab/mcp-apps-sdk/view`: zero-dependency browser view client
+  (`connectMcpAppView`, `McpAppRpcError`, `MCP_APPS_PROTOCOL_VERSION`) for
+  sandboxed MCP App iframes.
+
+## Minimal Usage
+
+### Server (`@ipab/mcp-apps-sdk`)
+
+```ts
+import { z } from "zod";
+import { defineMcpApp, startMcpApp } from "@ipab/mcp-apps-sdk";
+
+const mcpApp = defineMcpApp({
+  serverInfo: { name: "hello-mcp-app", version: "0.1.0" },
+  views: [
+    {
+      name: "main-view",
+      resourceUri: "ui://hello/index.html",
+      async renderHtml({ readAppAsset, signal }) {
+        const bytes = await readAppAsset!("resources/ui/index.html", {
+          signal,
+        });
+        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      },
+    },
+  ],
+  tools: [
+    {
+      name: "greet",
+      description: "Return a greeting message",
+      inputSchema: z.object({ name: z.string() }).strict(),
+      viewUri: "ui://hello/index.html",
+      visibility: ["model", "app"],
+      handler(input) {
+        const { name } = input as { name: string };
+        return {
+          content: [{ type: "text", text: `Hello, ${name}!` }],
+          structuredContent: { greeting: `Hello, ${name}!` },
+        };
+      },
+    },
+  ],
+});
+
+const running = await startMcpApp({ mcpApp });
+await running.closed;
+```
+
+### Browser View (`@ipab/mcp-apps-sdk/view`)
+
+```ts
+import { connectMcpAppView } from "@ipab/mcp-apps-sdk/view";
+
+const view = await connectMcpAppView({
+  appInfo: { name: "hello-mcp-app-view", version: "0.1.0" },
+  onToolResult(params) {
+    console.log("Tool result:", params);
+  },
+});
+
+const result = await view.callTool("greet", { name: "IPAB" });
+await view.updateModelContext({
+  content: [{ type: "text", text: JSON.stringify(result.structuredContent) }],
+});
+```

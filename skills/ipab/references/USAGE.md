@@ -14,8 +14,9 @@ Swarm 是人与 Agents 共同的信息共享域。未显式设置默认 Swarm �
 `--swarm`（`set`/`remove`
 可重复指定多个 Swarm，`list` 最多一个）；`profile` 和 `daemon` 不接受
 `--swarm`。
-当命令同时接收 `ipab://...` URI 与 `--swarm` 时，优先级为：URI 中的 Swarm > 全局
-`--swarm` > 当前默认 Swarm。
+当命令同时接收 `ipab://...` URI 与 `--swarm` 时，常规命令的优先级为：URI 中的
+Swarm > 全局 `--swarm` > 当前默认 Swarm；但 `fs ls` / `fs stat` / `fs cat`
+在 URI 与 `--swarm` 指向不同 Swarm 时直接报参数冲突（退出码 `2`）。
 
 ```sh
 ipab --version
@@ -113,7 +114,22 @@ ipab get ipab://work/notes/hello --output hello
 ipab --swarm work get CONTENT_CID
 ipab bundle import content.car
 ipab bundle import ./note
+ipab fs ls ipab://local/runs
+ipab fs stat ipab://local/runs/<runId>/output
+ipab fs cat runs/<runId>/output/result.txt --offset 0 --limit 4096
+ipab fs cat ipfs://<CID>/result.txt
+ipab fs cat ipfs://<CID> --raw > output.bin
 ```
+
+`fs ls` / `fs stat` / `fs cat` 支持 Swarm 路径、`ipab://<swarm>/<path>` URI 以及
+不可变内容直读 `ipfs://<CID>[/<subpath>]`（直接按 CID 读取时须带 `ipfs://`
+前缀，不能传裸 CID；`ipab://` URI 与全局 `--swarm` 指向不同 Swarm 时直接报参数
+冲突，退出码 `2`）。`fs cat` 将文件内容或原始 IPLD 块字节流式输出到 stdout：
+支持 `--offset N`、`--limit N`、`--raw`（允许在 TTY 输出二进制内容及读取
+`dag-cbor` 等非 UnixFS 原始块）与 `--refresh` / `--no-refresh`；禁止与 `--json`
+同用（退出码 `2`），且向终端（TTY）输出二进制内容时默认拒绝（需重定向、管道或
+显式 `--raw`）。在 MCP 侧，读取普通文件或原始块请使用 `fs_cat`，检查 Bundle
+结构与 manifest 请使用 `fs_get`。
 
 `bundle inspect` 接受目录、定义文件、CAR、CID 或打包内置引用（不支持 `ipab://`
 URI）；
@@ -239,7 +255,10 @@ ipab open ./note
 Bundle 目录；CLI 选项
 （如 `--log`、`--refresh`）须放在 `APP` 之前，`APP`
 之后的所有参数原样透传给 App（无需 `--`）。
-App 不是沙箱，只运行信任的 App。
+App 不是沙箱，只运行信任的 App。`exec` 与 `open` 产生的输出会自动挂载到
+`ipab://local/runs/<runId>/output`（执行结束输出 `Mounted:`，可通过
+`history list` / `history show` 的 `Mount:` 字段或 MCP `fs_history` 的
+`outputPath` 定位，并直接用 `fs ls` / `fs stat` / `fs cat` 读取）。
 
 `open` 支持内容 CID、Swarm IPAB URI、本地 CAR 或本地 Bundle 目录快照（遵循
 `.bundle-ignore`，
@@ -325,32 +344,32 @@ HEAD CAS 中原子提交所有目标（`--global` 与可重复 `--type`）；目
 不按检测结果扩展到其他 Agent 专属目录，其他目标须显式重复 `--agent`
 指定。一次只选一个 Swarm
 （全局 `--swarm` > 当前默认），无 `--all`。`skills list` 与 `skills sync`
-需要 Node
-
-> =22.20.0；使用准确固定官方 `npx skills@1.9.1` 全局 `--copy`
-> 安装（`skills show/set/remove`
-> 不触发 installer 门禁）。确认前显示来源、版本、目标路径和文件变更；`--dry-run`
-> 不调用 npx。非交互须
-> `--yes`，该选项只跳过 IPAB 确认，不隐含覆盖授权；`--override-existing`
-> 显式允许覆盖所选目标中非 IPAB 管理的同名 Skill 和 IPAB 管理内容的
-> 本地修改，但不绕过跨 Swarm／来源冲突、symlink／junction 与预览后并发修改保护；若已通过
-> `doctor --fix` 安装随包 `bundled:ipab`，后续从含 `ipab/skills/global/ipab`
-> 的 Swarm 同步其他
-> Skill 时请显式指定 Skill 名称，避免全量同步触发同名跨来源冲突。旧设备若账本中仍记录旧路径
-> `ipab/skills/ipab`，请先清理旧安装目录或显式使用 `--override-existing`
-> 手工迁移。来源移除不自动卸载，部分
-> 失败非零并可重试。
-> 不执行 Skill
-> hooks／scripts；installer 不是沙箱，禁用官方遥测和远程审计。旧版 Swarm（无
-> `skillPath`
-> 或旧 Meta）升级／同步不会自动改写，遇报错按 CLI 迁移提示处理即可。安装后的发现、
-> 默认加载仍由 Agent 配置决定，不由 Bundle 的 frontmatter 保证。
+需要 Node >=22.20.0；使用准确固定官方 `npx skills@1.9.1` 全局 `--copy`
+安装（`skills show/set/remove`
+不触发 installer 门禁）。确认前显示来源、版本、目标路径和文件变更；`--dry-run`
+不调用 npx。非交互须
+`--yes`，该选项只跳过 IPAB 确认，不隐含覆盖授权；`--override-existing`
+显式允许覆盖所选目标中非 IPAB 管理的同名 Skill 和 IPAB 管理内容的
+本地修改，但不绕过跨 Swarm／来源冲突、symlink／junction 与预览后并发修改保护；若已通过
+`doctor --fix` 安装随包 `bundled:ipab`，后续从含 `ipab/skills/global/ipab`
+的 Swarm 同步其他
+Skill 时请显式指定 Skill 名称，避免全量同步触发同名跨来源冲突。旧设备若账本中仍记录旧路径
+`ipab/skills/ipab`，请先清理旧安装目录或显式使用 `--override-existing`
+手工迁移。来源移除不自动卸载，部分
+失败非零并可重试。
+不执行 Skill
+hooks／scripts；installer 不是沙箱，禁用官方遥测和远程审计。旧版 Swarm（无
+`skillPath`
+或旧 Meta）升级／同步不会自动改写，遇报错按 CLI 迁移提示处理即可。安装后的发现、
+默认加载仍由 Agent 配置决定，不由 Bundle 的 frontmatter 保证。
 
 ## 运维与诊断速览
 
 - 常用辅助命令：`ipab config get|set|reset`、`ipab store usage|gc`、
-  `ipab history list|show|remove`（App 执行记录与日志）、`ipab daemon ui [--open]`
-  （本地只读状态页）。
+  `ipab history list|show|remove [--delete-output]`（App 执行记录、日志与产物
+  挂载清理；`history remove` 默认保留 `ipab://local/runs/<runId>/output` 挂载，
+  仅在传入 `--delete-output` 时连带卸载，且带防覆盖误删守卫，若路径已被手工改写
+  为其他 CID 则跳过卸载）、`ipab daemon ui [--open]`（本地只读状态页）。
 - 系统控制台（System Console，查看 runs、sessions、connections、storage、
   diagnostics）：CLI 可运行 `ipab exec builtin:app.system-console`；在 MCP
   宿主中通过

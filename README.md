@@ -38,6 +38,26 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
+### rc.20 与新 SDK 交付包准备（2026-12-10）
+
+核心仓 npm 交付包扩展为 9 个，新增 Layer 0 内核 ABI 包 `@ipab/app-sdk` 与 Layer
+1
+零端口 MCP Apps SDK 包 `@ipab/mcp-apps-sdk`。本轮发布目标按依赖顺序为：
+`@ipab/app-sdk@0.1.0-rc.0` → `@ipab/mcp-apps-sdk@0.1.0-rc.0` 与
+`@ipab/cli@0.1.0-rc.20`（其余 6 包保持复用既有 RC；仅更新 `rc` 通道，不修改
+`latest`，消费者最低 Node 仍为 22.20.0）。
+
+本轮新增与补齐能力：
+
+- `ipab fs cat` 文件/原始块流式读取（`--offset`/`--limit`/`--raw`、禁 `--json`、
+  TTY 二进制保护）与 `ipfs://<CID>[/<subpath>]` 不可变内容直读（覆盖 `fs ls` /
+  `fs stat` / `fs cat` 及 MCP `fs_ls` / `fs_stat` / `fs_cat`）；
+- `ipab exec` / `ipab open` 产物自动挂载至 `ipab://local/runs/<runId>/output`
+  及 `ipab history remove --delete-output`（默认保留挂载，传参才连带卸载且带防覆
+  盖误删守卫）；
+- 常驻 Daemon MCP Server 对称 `fs_*` 工具与 Layer 0/1 零端口 `ipab.mcp`
+  通道支持。
+
 ### rc.19 与 GA 准备现状（2026-12-09）
 
 当前发布基线为 `bba7bd962244e786a5fec7dd29ad44d815592882`，按依赖顺序完成：

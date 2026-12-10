@@ -1,5 +1,14 @@
 # Project Guidelines
 
+2026-12-10 核心仓 npm 交付包扩展为 9 个：新增 Layer 0 内核 ABI 包
+`@ipab/app-sdk`（`packages/app-sdk`）与 Layer 1 零端口 MCP Apps SDK 包
+`@ipab/mcp-apps-sdk`（`packages/mcp-apps-sdk`），与既有 7 包（`@ipab/ipfs-store`、
+`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/web-app-sdk`、
+`@ipab/bundle-viewer-sdk`、`@ipab/open-sdk`、`@ipab/cli`）共同构成核心仓 9 个
+npm 交付项（见 `docs/release-roadmap.md`、`scripts/package-smoke.mjs` 与
+`.github/workflows/publish-npm.yaml`）。此条优先于下文旧 7 包与 5 包交付清单的
+历史记录。
+
 2026-12-06 核心仓瘦身、独立生态拆仓与 `-sdk` 交付包统一：将领域扩展与上层生态
 拆至 3 个独立 Public 仓库（`silvermoon-work/silvermoon` 承接 Check 生态与
 Silvermoon；`silvermoon-work/ipab-slides` 承接 Slides 生态；

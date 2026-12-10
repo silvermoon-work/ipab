@@ -1,6 +1,6 @@
 # @ipab/open-sdk
 
-`0.1.0-rc.0` is published on the `rc` channel. Node >=22.20.0 is required.
+`0.1.0-rc.2` is published on the `rc` channel. Node >=22.20.0 is required.
 
 Recommended implementation of [Standard Open App v1](../../docs/open-app.md).
 The protocol is independent of this SDK. Existing Apps and lower-level

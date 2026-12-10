@@ -1,6 +1,6 @@
 {
   "name": "@ipab/cli",
-  "version": "0.1.0-rc.19",
+  "version": "0.1.0-rc.20",
   "private": false,
   "description": "Node subprocess IPAB host.",
   "type": "module",

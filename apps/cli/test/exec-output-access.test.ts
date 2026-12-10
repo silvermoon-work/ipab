@@ -403,7 +403,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     expect(Uint8Array.from(cborRaw.outBytes)).toEqual(cbor.bytes);
   });
 
-  it("TC-05: exec mounts output to local runs/<runId>/output, uses SQLite weak reference, and is concurrency-safe", async () => {
+  it("TC-05: exec mounts output by local start date, uses SQLite weak reference, and is concurrency-safe", async () => {
     ws = await createWorkspace();
     const appCid = await app(
       ws.store,
@@ -423,7 +423,10 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     const run = ws.state.runs()[0]!;
     expect(run).toBeDefined();
     expect(run.outputCid).toBeTruthy();
-    expect(run.outputPath).toBe(`runs/${run.id}/output`);
+    const localDate = new Date(run.startedAt);
+    const date = `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, "0")}-${String(localDate.getDate()).padStart(2, "0")}`;
+    const outputPath = `runs/${date}/${run.id}/output`;
+    expect(run.outputPath).toBe(outputPath);
     expect(run.retention).toEqual({ owned: false, state: "none" });
     expect(
       ws.state.holds().filter((h) => h.owner.includes(`:history:${run.id}`)),
@@ -431,7 +434,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     expect(single.err).toContain(`Execution: ${run.id}`);
     expect(single.err).toContain(`Output: ${run.outputCid}`);
-    expect(single.err).toContain(`Mounted: ipab://local/runs/${run.id}/output`);
+    expect(single.err).toContain(`Mounted: ipab://local/${outputPath}`);
 
     // history list & show surface Mount / outputPath
     const listJson = await cli(ws.stateDir, ["--json", "history", "list"], {
@@ -442,7 +445,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       items: [
         expect.objectContaining({
           id: run.id,
-          outputPath: `runs/${run.id}/output`,
+          outputPath,
         }),
       ],
     });
@@ -451,14 +454,12 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       env: ws.env,
     });
     expect(showHuman.code, showHuman.err).toBe(0);
-    expect(showHuman.out).toContain(
-      `Mount: ipab://local/runs/${run.id}/output`,
-    );
+    expect(showHuman.out).toContain(`Mount: ipab://local/${outputPath}`);
 
     // Direct fs ls / stat / cat on mounted path
     const catOut = await cli(
       ws.stateDir,
-      ["fs", "cat", `runs/${run.id}/output/result.txt`],
+      ["fs", "cat", `${outputPath}/result.txt`],
       { env: ws.env },
     );
     expect(catOut.code, catOut.err).toBe(0);
@@ -477,144 +478,153 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     const allRuns = ws.state.runs();
     expect(allRuns).toHaveLength(6);
     for (const r of allRuns) {
-      expect(r.outputPath).toBe(`runs/${r.id}/output`);
-      const check = await cli(
-        ws.stateDir,
-        ["fs", "stat", `runs/${r.id}/output`],
-        { env: ws.env },
+      expect(r.outputPath).toMatch(
+        new RegExp(`^runs/\\d{4}-\\d{2}-\\d{2}/${r.id}/output$`),
       );
+      const check = await cli(ws.stateDir, ["fs", "stat", r.outputPath!], {
+        env: ws.env,
+      });
       expect(check.code, check.err).toBe(0);
     }
   }, 60000);
 
-  it("TC-06: history remove keeps mounts by default, unmounts matching on --delete-output, and releases legacy holds", async () => {
-    ws = await createWorkspace();
-    const out1 = await putRawBlock(ws.store, "out-1");
-    const out2 = await putRawBlock(ws.store, "out-2");
-    const out3 = await putRawBlock(ws.store, "out-3");
-    const out4 = await putRawBlock(ws.store, "out-4");
-    const customCid = await putRawBlock(ws.store, "user-overwritten");
-    const legacyOut = await putRawBlock(ws.store, "legacy-out");
-    const appCid = await putRawBlock(ws.store, "fake-app");
+  it.each(["runs/run-4/output", "runs/2026-12-10/run-4/output"])(
+    "TC-06: history remove preserves mounts by default and safely deletes recorded path %s with --delete-output",
+    async (datedPath) => {
+      ws = await createWorkspace();
+      const out1 = await putRawBlock(ws.store, "out-1");
+      const out2 = await putRawBlock(ws.store, "out-2");
+      const out3 = await putRawBlock(ws.store, "out-3");
+      const out4 = await putRawBlock(ws.store, "out-4");
+      const customCid = await putRawBlock(ws.store, "user-overwritten");
+      const legacyOut = await putRawBlock(ws.store, "legacy-out");
+      const appCid = await putRawBlock(ws.store, "fake-app");
 
-    const ctx = {
-      store: ws.store,
-      env: ws.env,
-      stateDir: ws.stateDir,
-      state: ws.state,
-    };
-    const makeRun = (
-      id: string,
-      outputCid: string,
-      outputPath: string | null,
-    ): RunRecord => ({
-      id,
-      origin: "exec",
-      appCid,
-      argv: [],
-      startedAt: "2026-12-10T00:00:00.000Z",
-      endedAt: "2026-12-10T00:00:01.000Z",
-      status: "succeeded",
-      outputCid,
-      outputPath,
-      appExitCode: 0,
-      error: null,
-      retention: { owned: false, state: "none" },
-    });
+      const ctx = {
+        store: ws.store,
+        env: ws.env,
+        stateDir: ws.stateDir,
+        state: ws.state,
+      };
+      const makeRun = (
+        id: string,
+        outputCid: string,
+        outputPath: string | null,
+      ): RunRecord => ({
+        id,
+        origin: "exec",
+        appCid,
+        argv: [],
+        startedAt: "2026-12-10T00:00:00.000Z",
+        endedAt: "2026-12-10T00:00:01.000Z",
+        status: "succeeded",
+        outputCid,
+        outputPath,
+        appExitCode: 0,
+        error: null,
+        retention: { owned: false, state: "none" },
+      });
 
-    // Mount R1, R3 (modified), R4; leave R2 unmounted (missing)
-    await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-1/output", out1, {
-      replace: true,
-    });
-    await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-3/output", customCid, {
-      replace: true,
-    });
-    await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-4/output", out4, {
-      replace: true,
-    });
+      // Mount R1, R3 (modified), R4; leave R2 unmounted (missing)
+      await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-1/output", out1, {
+        replace: true,
+      });
+      await setSwarmFsPath(
+        ctx,
+        LOCAL_SWARM_URL,
+        "runs/run-3/output",
+        customCid,
+        {
+          replace: true,
+        },
+      );
+      await setSwarmFsPath(ctx, LOCAL_SWARM_URL, datedPath, out4, {
+        replace: true,
+      });
 
-    ws.state.saveRun(makeRun("run-1", out1, "runs/run-1/output"));
-    ws.state.saveRun(makeRun("run-2", out2, "runs/run-2/output"));
-    ws.state.saveRun(makeRun("run-3", out3, "runs/run-3/output"));
-    ws.state.saveRun(makeRun("run-4", out4, "runs/run-4/output"));
+      ws.state.saveRun(makeRun("run-1", out1, "runs/run-1/output"));
+      ws.state.saveRun(makeRun("run-2", out2, "runs/run-2/output"));
+      ws.state.saveRun(makeRun("run-3", out3, "runs/run-3/output"));
+      ws.state.saveRun(makeRun("run-4", out4, datedPath));
 
-    // Legacy record with history:<id> hold
-    const legacyRecord = makeRun("run-legacy", legacyOut, null);
-    await saveHistory(ws.state, ws.store, legacyRecord, true);
-    expect(ws.state.run("run-legacy").retention.owned).toBe(true);
+      // Legacy record with history:<id> hold
+      const legacyRecord = makeRun("run-legacy", legacyOut, null);
+      await saveHistory(ws.state, ws.store, legacyRecord, true);
+      expect(ws.state.run("run-legacy").retention.owned).toBe(true);
 
-    // Step 1: default history remove keeps local mount intact
-    const rmDefault = await cli(
-      ws.stateDir,
-      ["--json", "history", "remove", "run-1", "--yes"],
-      { env: ws.env },
-    );
-    expect(rmDefault.code, rmDefault.err).toBe(0);
-    expect(JSON.parse(rmDefault.out)).toMatchObject({
-      removed: ["run-1"],
-      unmountedPaths: [],
-      skippedMountPaths: [],
-    });
-    const stillMounted = await cli(
-      ws.stateDir,
-      ["fs", "cat", "runs/run-1/output"],
-      { env: ws.env },
-    );
-    expect(stillMounted.code, stillMounted.err).toBe(0);
-    expect(stillMounted.outBytes.toString("utf8")).toBe("out-1");
+      // Step 1: default history remove keeps local mount intact
+      const rmDefault = await cli(
+        ws.stateDir,
+        ["--json", "history", "remove", "run-1", "--yes"],
+        { env: ws.env },
+      );
+      expect(rmDefault.code, rmDefault.err).toBe(0);
+      expect(JSON.parse(rmDefault.out)).toMatchObject({
+        removed: ["run-1"],
+        unmountedPaths: [],
+        skippedMountPaths: [],
+      });
+      const stillMounted = await cli(
+        ws.stateDir,
+        ["fs", "cat", "runs/run-1/output"],
+        { env: ws.env },
+      );
+      expect(stillMounted.code, stillMounted.err).toBe(0);
+      expect(stillMounted.outBytes.toString("utf8")).toBe("out-1");
 
-    // Step 2: --delete-output unmounts R4, skips R2 (missing) and R3 (modified)
-    const rmDelete = await cli(
-      ws.stateDir,
-      [
-        "--json",
-        "history",
-        "remove",
-        "run-4",
-        "run-2",
-        "run-3",
-        "--delete-output",
-        "--yes",
-      ],
-      { env: ws.env },
-    );
-    expect(rmDelete.code, rmDelete.err).toBe(0);
-    expect(JSON.parse(rmDelete.out)).toMatchObject({
-      removed: ["run-4", "run-2", "run-3"],
-      unmountedPaths: ["runs/run-4/output"],
-      skippedMountPaths: [
-        { path: "runs/run-2/output", reason: "missing" },
-        { path: "runs/run-3/output", reason: "modified" },
-      ],
-    });
-    expect(rmDelete.err).toContain("modified");
+      // Step 2: --delete-output unmounts R4, skips R2 (missing) and R3 (modified)
+      const rmDelete = await cli(
+        ws.stateDir,
+        [
+          "--json",
+          "history",
+          "remove",
+          "run-4",
+          "run-2",
+          "run-3",
+          "--delete-output",
+          "--yes",
+        ],
+        { env: ws.env },
+      );
+      expect(rmDelete.code, rmDelete.err).toBe(0);
+      expect(JSON.parse(rmDelete.out)).toMatchObject({
+        removed: ["run-4", "run-2", "run-3"],
+        unmountedPaths: [datedPath],
+        skippedMountPaths: [
+          { path: "runs/run-2/output", reason: "missing" },
+          { path: "runs/run-3/output", reason: "modified" },
+        ],
+      });
+      expect(rmDelete.err).toContain("modified");
 
-    // R4 is gone from local Swarm
-    const r4Gone = await cli(ws.stateDir, ["fs", "stat", "runs/run-4/output"], {
-      env: ws.env,
-    });
-    expect(r4Gone.code).toBe(1);
+      // R4 is gone from local Swarm
+      const r4Gone = await cli(ws.stateDir, ["fs", "stat", datedPath], {
+        env: ws.env,
+      });
+      expect(r4Gone.code).toBe(1);
 
-    // R3 still points to user's customCid
-    const r3Intact = await cli(
-      ws.stateDir,
-      ["fs", "cat", "runs/run-3/output"],
-      { env: ws.env },
-    );
-    expect(r3Intact.code, r3Intact.err).toBe(0);
-    expect(r3Intact.outBytes.toString("utf8")).toBe("user-overwritten");
+      // R3 still points to user's customCid
+      const r3Intact = await cli(
+        ws.stateDir,
+        ["fs", "cat", "runs/run-3/output"],
+        { env: ws.env },
+      );
+      expect(r3Intact.code, r3Intact.err).toBe(0);
+      expect(r3Intact.outBytes.toString("utf8")).toBe("user-overwritten");
 
-    // Step 3: legacy record releases its old history hold
-    const rmLegacy = await cli(
-      ws.stateDir,
-      ["--json", "history", "remove", "run-legacy", "--yes"],
-      { env: ws.env },
-    );
-    expect(rmLegacy.code, rmLegacy.err).toBe(0);
-    expect(
-      ws.state.holds().filter((h) => h.owner.includes("history:run-legacy")),
-    ).toHaveLength(0);
-  });
+      // Step 3: legacy record releases its old history hold
+      const rmLegacy = await cli(
+        ws.stateDir,
+        ["--json", "history", "remove", "run-legacy", "--yes"],
+        { env: ws.env },
+      );
+      expect(rmLegacy.code, rmLegacy.err).toBe(0);
+      expect(
+        ws.state.holds().filter((h) => h.owner.includes("history:run-legacy")),
+      ).toHaveLength(0);
+    },
+  );
 
   it("TC-07: Daemon MCP fs_cat, fs_ls, fs_stat, and fs_history symmetry", async () => {
     ws = await createWorkspace();

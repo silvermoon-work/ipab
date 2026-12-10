@@ -67,6 +67,7 @@ import {
   Ownership,
   recoverInactive,
   removeHistory,
+  runOutputPath,
   saveHistory,
   selectedIds,
   type StoreFactory,
@@ -3831,7 +3832,7 @@ export class DaemonService {
       let mountedPath: string | null = null;
       let mountWarning: string | null = null;
       if (record.outputCid && session.history && session.retain) {
-        const mountPath = `runs/${session.id}/output`;
+        const mountPath = runOutputPath(session.id, record.startedAt);
         try {
           await this.mutex.run(LOCAL_SWARM_URL, async () => {
             const ctx = await this.createSwarmContext(() => {}, {

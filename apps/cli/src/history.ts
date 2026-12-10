@@ -17,6 +17,16 @@ export interface Filters {
   until?: number;
 }
 
+export function runOutputPath(runId: string, startedAt: string): string {
+  const started = new Date(startedAt);
+  const date = [
+    started.getFullYear().toString().padStart(4, "0"),
+    (started.getMonth() + 1).toString().padStart(2, "0"),
+    started.getDate().toString().padStart(2, "0"),
+  ].join("-");
+  return `runs/${date}/${runId}/output`;
+}
+
 export function timestamp(value: string): number {
   if (
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(

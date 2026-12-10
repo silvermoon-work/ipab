@@ -313,7 +313,9 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         expect(run.appCid).toBe(root);
         expect(run.argv).toEqual(argv);
         expect(run.retention.owned).toBe(false);
-        expect(run.outputPath).toBe(`runs/${run.id}/output`);
+        expect(run.outputPath).toMatch(
+          new RegExp(`^runs/\\d{4}-\\d{2}-\\d{2}/${run.id}/output$`),
+        );
         expect(run.outputCid).not.toBe(root);
         expect((await work.store.read(run.outputCid!)).type).toBe("directory");
         const resultNode = await work.store.read(

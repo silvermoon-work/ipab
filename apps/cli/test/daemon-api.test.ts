@@ -1859,6 +1859,31 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("mounts a run crossing local midnight under its start date", async () => {
+    const { client } = await mountDaemon();
+    const appCid = await makeAppBundle(store!, "");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 11, 31, 23, 59));
+      const prepared = await client.runs.prepare({
+        origin: "exec",
+        appCid,
+        argv: [],
+        history: true,
+        retain: true,
+      });
+      vi.setSystemTime(new Date(2027, 0, 1, 0, 1));
+      const finished = await client.runs.finish(prepared.runId, { code: 0 });
+      expect(finished.exitCode).toBe(0);
+      const path = `runs/2026-12-31/${prepared.runId}/output`;
+      expect(finished.record.outputPath).toBe(path);
+      const mounted = await client.swarms.fsStat({ swarm: "local", path });
+      expect(mounted.cid).toBe(finished.record.outputCid);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("manages /v1/runs/* prepare, IPC, finish, cancel, and history CRUD (TC-API-04)", async () => {
     const { client } = await mountDaemon();
 

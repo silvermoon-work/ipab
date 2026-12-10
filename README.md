@@ -52,7 +52,8 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 - `ipab fs cat` 文件/原始块流式读取（`--offset`/`--limit`/`--raw`、禁 `--json`、
   TTY 二进制保护）与 `ipfs://<CID>[/<subpath>]` 不可变内容直读（覆盖 `fs ls` /
   `fs stat` / `fs cat` 及 MCP `fs_ls` / `fs_stat` / `fs_cat`）；
-- `ipab exec` / `ipab open` 产物自动挂载至 `ipab://local/runs/<runId>/output`
+- `ipab exec` / `ipab open` 产物自动挂载至
+  `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`
   及 `ipab history remove --delete-output`（默认保留挂载，传参才连带卸载且带防覆
   盖误删守卫）；
 - 常驻 Daemon MCP Server 对称 `fs_*` 工具与 Layer 0/1 零端口 `ipab.mcp`

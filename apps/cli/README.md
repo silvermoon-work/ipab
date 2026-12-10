@@ -14,9 +14,12 @@ Highlights in current `0.1.0-rc.20`:
   and `fs cat` all support immutable `ipfs://<CID>[/<subpath>]` addressing in
   addition to Swarm paths and `ipab://<swarm>/<path>` URIs.
 - **Automatic run output mount & cleanup**: `ipab exec` and `ipab open` outputs
-  are automatically mounted under `ipab://local/runs/<runId>/output` (shown as
+  are automatically mounted under
+  `ipab://local/runs/<YYYY-MM-DD>/<runId>/output` by their start date in the
+  execution device's local timezone. Runs crossing midnight stay under their
+  start date; existing undated mounts are not moved. The path is shown as
   `Mounted:` after execution, `Mount:` in `history list|show`, and `outputPath`
-  in MCP `fs_history`). `ipab history remove --delete-output` unmounts matching
+  in MCP `fs_history`. `ipab history remove --delete-output` unmounts matching
   outputs with overwrite protection (mounts are preserved by default unless
   `--delete-output` is specified).
 - **Resident Daemon MCP Server & zero-port `ipab.mcp` channel**: `ipab mcp`

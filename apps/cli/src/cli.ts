@@ -1153,7 +1153,7 @@ const commandHelp: Record<
     examples: [
       "ipab fs stat /",
       "ipab fs stat ipab/skills",
-      "ipab fs stat ipab://local/runs/<runId>/output",
+      "ipab fs stat ipab://local/runs/<YYYY-MM-DD>/<runId>/output",
       "ipab --json fs stat ipfs://<CID>",
     ],
     notes: [
@@ -1175,7 +1175,7 @@ const commandHelp: Record<
       "--no-refresh  Use only the cached Swarm HEAD without contacting network.",
     ],
     examples: [
-      "ipab fs cat runs/<runId>/output/result.txt",
+      "ipab fs cat runs/<YYYY-MM-DD>/<runId>/output/result.txt",
       "ipab fs cat ipab://local/demo/hello.txt --offset 4 --limit 6",
       "ipab fs cat ipfs://<CID> > output.bin",
     ],
@@ -4783,7 +4783,7 @@ async function performCli(
             parsed.positional.length ? { ids } : parsed.options,
           );
           const promptText = deleteOutput
-            ? `Remove ${ids.length} ended records selected by ${selector} and unmount ${mountableCount} local Swarm outputs (runs/<runId>/output)? Unreferenced outputs may be reclaimed on next Store GC.`
+            ? `Remove ${ids.length} ended records selected by ${selector} and unmount ${mountableCount} local Swarm outputs at their recorded paths? Unreferenced outputs may be reclaimed on next Store GC.`
             : `Remove ${ids.length} ended records selected by ${selector}? Mounted outputs in local Swarm are kept; legacy history retention (if any) will be released.`;
           if (ids.length && !(await io.confirm(promptText)))
             throw new HostError("History removal cancelled.");

@@ -96,7 +96,9 @@ describe("explicit Bundle result lifecycle", { tags: ["release-e2e"] }, () => {
       expect(result.record.status).toBe("succeeded");
       const cid = result.record.outputCid!;
       expect(cid).not.toBe(input.root);
-      expect(result.record.outputPath).toBe(`runs/${result.record.id}/output`);
+      expect(result.record.outputPath).toMatch(
+        new RegExp(`^runs/\\d{4}-\\d{2}-\\d{2}/${result.record.id}/output$`),
+      );
       expect(result.record.retention.state).toBe("none");
       expect(state.holds()).toEqual([]);
       expect((await work.store.read(`${cid}/data.json`)).type).toBe("raw");

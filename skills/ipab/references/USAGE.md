@@ -115,8 +115,8 @@ ipab --swarm work get CONTENT_CID
 ipab bundle import content.car
 ipab bundle import ./note
 ipab fs ls ipab://local/runs
-ipab fs stat ipab://local/runs/<runId>/output
-ipab fs cat runs/<runId>/output/result.txt --offset 0 --limit 4096
+ipab fs stat ipab://local/runs/<YYYY-MM-DD>/<runId>/output
+ipab fs cat runs/<YYYY-MM-DD>/<runId>/output/result.txt --offset 0 --limit 4096
 ipab fs cat ipfs://<CID>/result.txt
 ipab fs cat ipfs://<CID> --raw > output.bin
 ```
@@ -256,7 +256,8 @@ Bundle 目录；CLI 选项
 （如 `--log`、`--refresh`）须放在 `APP` 之前，`APP`
 之后的所有参数原样透传给 App（无需 `--`）。
 App 不是沙箱，只运行信任的 App。`exec` 与 `open` 产生的输出会自动挂载到
-`ipab://local/runs/<runId>/output`（执行结束输出 `Mounted:`，可通过
+`ipab://local/runs/<YYYY-MM-DD>/<runId>/output`（日期取执行设备本地时区的开始日期，
+跨午夜不变，旧挂载不迁移；执行结束输出 `Mounted:`，可通过
 `history list` / `history show` 的 `Mount:` 字段或 MCP `fs_history` 的
 `outputPath` 定位，并直接用 `fs ls` / `fs stat` / `fs cat` 读取）。
 
@@ -367,7 +368,7 @@ hooks／scripts；installer 不是沙箱，禁用官方遥测和远程审计。�
 
 - 常用辅助命令：`ipab config get|set|reset`、`ipab store usage|gc`、
   `ipab history list|show|remove [--delete-output]`（App 执行记录、日志与产物
-  挂载清理；`history remove` 默认保留 `ipab://local/runs/<runId>/output` 挂载，
+  挂载清理；`history remove` 默认保留历史记录 `outputPath` 指向的挂载，
   仅在传入 `--delete-output` 时连带卸载，且带防覆盖误删守卫，若路径已被手工改写
   为其他 CID 则跳过卸载）、`ipab daemon ui [--open]`（本地只读状态页）。
 - 系统控制台（System Console，查看 runs、sessions、connections、storage、

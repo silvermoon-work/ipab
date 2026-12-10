@@ -85,11 +85,7 @@ if (process.exitCode === 0) {
       throw new Error(`Built-in ${selector} template CID does not match.`);
     await renderTemplate(template.tree, "template-check", {
       parameters:
-        selector === "web-app"
-          ? [`webAppDependency=${framework.version}`]
-          : selector === "bundle-viewer"
-            ? ["bundleViewerDependency=workspace:*"]
-            : [],
+        selector === "web-app" ? [`webAppDependency=${framework.version}`] : [],
     });
   }
   const skill = await buildBundle(

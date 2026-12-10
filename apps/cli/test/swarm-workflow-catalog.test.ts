@@ -262,7 +262,7 @@ describe(
         registryPath: "ipab/registry",
         skillPath: "ipab/skills",
       });
-      const seeded = ["node", "web-app", "bundle-viewer"].map((name) =>
+      const seeded = ["node", "web-app"].map((name) =>
         initialNames[`ipab/templates/${name}`]!.toString(),
       );
       const closure = await frozenPublicationClosure(store, initial.head.root);
@@ -1538,7 +1538,7 @@ describe(
           );
           const restored = await swarmHeader(owner, resumed, true);
           const restoredNames = await snapshotNames(restored);
-          expect(Object.keys(restoredNames)).toHaveLength(olderRoot ? 3 : 4);
+          expect(Object.keys(restoredNames)).toHaveLength(olderRoot ? 2 : 3);
           expect(restored.snapshot.stateBundle!.cid).toBe(restored.stateCid);
           expect(await swarmMeta(owner, restored)).toEqual({
             templatePath: olderRoot ? "ipab/template" : "ipab/templates",

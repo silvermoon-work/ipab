@@ -1,36 +1,26 @@
 // @vitest-environment jsdom
 import { act, createElement } from "react";
-import { hydrateRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { Explorer } from "../src/shared/Explorer.js";
-import { parseSnapshot } from "../src/shared/model.js";
+import { parseSnapshot, record } from "../src/shared/model.js";
 import { explorerFixture } from "./fixture.js";
 
-describe("real content SSR hydration", { tags: ["release-e2e"] }, () => {
-  it("hydrates the actual CAR's rendered State and navigates its real Names", async () => {
+describe("real content MCP runtime", { tags: ["release-e2e"] }, () => {
+  it("renders the actual CAR's State from show_explorer and navigates its real Names", async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const fixture = await explorerFixture();
-    let root: ReturnType<typeof hydrateRoot> | undefined;
+    let root: Root | undefined;
     try {
-      const html = await (
-        await fetch(`${fixture.url}/frame/index.html`)
-      ).text();
-      const page = new DOMParser().parseFromString(html, "text/html");
-      const snapshot = parseSnapshot(
-        JSON.parse(page.getElementById("explorer-state")!.textContent),
-      );
+      const shown = await fixture.callTool("show_explorer", {});
+      const snapshot = parseSnapshot(record(shown.structuredContent).snapshot);
       expect(snapshot.cid).toBe(fixture.state);
-      document.body.innerHTML = `<div id="explorer">${page.getElementById("explorer")!.innerHTML}</div>`;
-      const recover = vi.fn();
+      document.body.innerHTML = '<div id="explorer"></div>';
       await act(async () => {
-        root = hydrateRoot(
-          document.getElementById("explorer")!,
-          createElement(Explorer, { initialSnapshot: snapshot }),
-          { onRecoverableError: recover },
-        );
+        root = createRoot(document.getElementById("explorer")!);
+        root.render(createElement(Explorer, { initialSnapshot: snapshot }));
         await Promise.resolve();
       });
-      expect(recover).not.toHaveBeenCalled();
       const select = [
         ...document.querySelectorAll<HTMLButtonElement>(".file-row"),
       ].find(

@@ -1,0 +1,1218 @@
+import { randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import type { JsonRpcMessage } from "@ipab/app-sdk";
+import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import { IpfsStore } from "@ipab/ipfs-store";
+import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
+import {
+  createDaemonBrowserHostHandler,
+  UI_RPC_HEADER_NAME,
+  UI_SESSION_COOKIE_NAME,
+} from "../src/daemon-browser-host.js";
+import { DaemonClient } from "../src/daemon-client.js";
+import { DaemonMcpServer, createDaemonMcpHandler } from "../src/daemon-mcp.js";
+import { MCP_APPS_PROTOCOL_VERSION } from "../src/daemon-mcp-shell.js";
+import {
+  createKernelChannelTransport,
+  type ManagedDaemonApp,
+} from "../src/daemon-session-registry.js";
+import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
+import { runDaemonOpenSession } from "../src/cli-daemon.js";
+import { LOCAL_SWARM_URL } from "../src/config.js";
+import { FAKE_APP_CID, FAKE_BUNDLE_CID } from "./daemon-mcp-harness.js";
+
+function createInMemoryChannelPair(name = "ipab.mcp"): {
+  readonly serverSide: KernelChannelEndpoint;
+  readonly clientSide: KernelChannelEndpoint;
+} {
+  let closed = false;
+  const serverMsg = new Set<(m: JsonRpcMessage) => void>();
+  const clientMsg = new Set<(m: JsonRpcMessage) => void>();
+  const serverClose = new Set<(r?: string) => void>();
+  const clientClose = new Set<(r?: string) => void>();
+
+  const closeBoth = (reason?: string) => {
+    if (closed) return;
+    closed = true;
+    for (const fn of [...serverClose]) fn(reason);
+    for (const fn of [...clientClose]) fn(reason);
+    serverMsg.clear();
+    clientMsg.clear();
+    serverClose.clear();
+    clientClose.clear();
+  };
+
+  const makeSide = (
+    myMsg: Set<(m: JsonRpcMessage) => void>,
+    peerMsg: Set<(m: JsonRpcMessage) => void>,
+    myClose: Set<(r?: string) => void>,
+  ): KernelChannelEndpoint => ({
+    channelId: `ch-${randomUUID()}`,
+    name,
+    get closed() {
+      return closed;
+    },
+    send(payload) {
+      if (closed) return Promise.reject(new Error("Channel closed"));
+      const cloned = structuredClone(payload);
+      queueMicrotask(() => {
+        if (closed) return;
+        for (const fn of [...peerMsg]) fn(cloned);
+      });
+      return Promise.resolve();
+    },
+    onMessage(listener) {
+      if (closed) return () => {};
+      myMsg.add(listener);
+      return () => {
+        myMsg.delete(listener);
+      };
+    },
+    onClose(listener) {
+      if (closed) return () => {};
+      myClose.add(listener);
+      return () => {
+        myClose.delete(listener);
+      };
+    },
+    close(reason) {
+      closeBoth(reason);
+      return Promise.resolve();
+    },
+  });
+
+  return {
+    serverSide: makeSide(serverMsg, clientMsg, serverClose),
+    clientSide: makeSide(clientMsg, serverMsg, clientClose),
+  };
+}
+
+interface RawHttpResult {
+  readonly status: number;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly body: string;
+}
+
+function sendRawHttp(options: {
+  readonly port: number;
+  readonly method: string;
+  readonly path: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+}): Promise<RawHttpResult> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+function extractCookieValue(
+  setCookie: string | string[] | undefined,
+  name: string,
+): string | null {
+  const list = Array.isArray(setCookie)
+    ? setCookie
+    : setCookie
+      ? [setCookie]
+      : [];
+  for (const header of list) {
+    const first = header.split(";")[0]?.trim() ?? "";
+    const eq = first.indexOf("=");
+    if (eq > 0 && first.slice(0, eq) === name) {
+      return first.slice(eq + 1);
+    }
+  }
+  return null;
+}
+
+interface ChannelAppInstance {
+  readonly managed: ManagedDaemonApp;
+  readonly state: { doc: string; revision: number };
+  triggerExit(exit?: {
+    code?: number | null;
+    signal?: NodeJS.Signals | null;
+    cancelled?: boolean;
+    outputCid?: string | null;
+  }): void;
+}
+
+async function createChannelMcpApp(options?: {
+  readonly initialDoc?: string;
+  readonly prefersBorder?: boolean;
+  readonly includeSecondaryFirst?: boolean;
+}): Promise<ChannelAppInstance> {
+  const pair = createInMemoryChannelPair("ipab.mcp");
+  const state = { doc: options?.initialDoc ?? "initial content", revision: 1 };
+
+  let resolveExit!: (exit: {
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+    readonly exitCode: number;
+    readonly cancelled: boolean;
+    readonly outputCid: string | null;
+  }) => void;
+  let exitedSettled = false;
+  const exited = new Promise<{
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+    readonly exitCode: number;
+    readonly cancelled: boolean;
+    readonly outputCid: string | null;
+  }>((resolve) => {
+    resolveExit = (exit) => {
+      if (exitedSettled) return;
+      exitedSettled = true;
+      resolve(exit);
+    };
+  });
+
+  const server = new Server(
+    { name: "test-browser-host-app", version: "1.0.0" },
+    { capabilities: { tools: {}, resources: {} } },
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: [
+      {
+        name: "get_doc",
+        description: "Get current document text",
+        inputSchema: { type: "object", properties: {} },
+        _meta: {
+          ui: {
+            resourceUri: "ui://demo/primary",
+            visibility: ["model", "app"],
+          },
+        },
+      },
+      {
+        name: "set_doc",
+        description: "Update document text",
+        inputSchema: {
+          type: "object",
+          properties: { text: { type: "string" } },
+          required: ["text"],
+        },
+        _meta: { ui: { visibility: ["model", "app"] } },
+      },
+      {
+        name: "app_only_ping",
+        description: "App-only internal tool",
+        inputSchema: { type: "object", properties: {} },
+        _meta: { ui: { visibility: ["app"] } },
+      },
+      {
+        name: "fail_business",
+        description: "Returns a business error with isError: true",
+        inputSchema: { type: "object", properties: {} },
+        _meta: { ui: { visibility: ["model", "app"] } },
+      },
+      {
+        name: "finish",
+        description: "Finish session and save",
+        inputSchema: { type: "object", properties: {} },
+        _meta: { ui: { visibility: ["model", "app"] } },
+      },
+      {
+        name: "cancel",
+        description: "Cancel session without saving",
+        inputSchema: { type: "object", properties: {} },
+        _meta: { ui: { visibility: ["model", "app"] } },
+      },
+    ],
+  }));
+
+  server.setRequestHandler(ListResourcesRequestSchema, () => {
+    const primary = {
+      uri: "ui://demo/primary",
+      name: "Primary Editor",
+      mimeType: "text/html;profile=mcp-app",
+    };
+    const secondary = {
+      uri: "ui://demo/secondary",
+      name: "Secondary Preview",
+      mimeType: "text/html;profile=mcp-app",
+    };
+    return {
+      resources: options?.includeSecondaryFirst
+        ? [secondary, primary]
+        : [primary, secondary],
+    };
+  });
+
+  server.setRequestHandler(ReadResourceRequestSchema, (req) => {
+    if (req.params.uri === "ui://demo/primary") {
+      return {
+        contents: [
+          {
+            uri: "ui://demo/primary",
+            mimeType: "text/html;profile=mcp-app",
+            text: "<!DOCTYPE html><html><body><div id='view'>PRIMARY VIEW</div></body></html>",
+            _meta: {
+              ui: {
+                ...(options?.prefersBorder ? { prefersBorder: true } : {}),
+                csp: {},
+              },
+            },
+          },
+        ],
+      };
+    }
+    if (req.params.uri === "ui://demo/secondary") {
+      return {
+        contents: [
+          {
+            uri: "ui://demo/secondary",
+            mimeType: "text/html;profile=mcp-app",
+            text: "<!DOCTYPE html><html><body><div id='view'>SECONDARY VIEW</div></body></html>",
+          },
+        ],
+      };
+    }
+    throw new Error(`Unknown resource ${req.params.uri}`);
+  });
+
+  server.setRequestHandler(CallToolRequestSchema, (req) => {
+    const name = req.params.name;
+    const args = req.params.arguments ?? {};
+    if (name === "get_doc") {
+      return {
+        content: [{ type: "text", text: state.doc }],
+        structuredContent: { doc: state.doc, revision: state.revision },
+        _meta: { source: "channel-app" },
+      };
+    }
+    if (name === "set_doc") {
+      state.doc = typeof args.text === "string" ? args.text : "";
+      state.revision += 1;
+      return {
+        content: [{ type: "text", text: `Updated to rev ${state.revision}` }],
+        structuredContent: { doc: state.doc, revision: state.revision },
+      };
+    }
+    if (name === "app_only_ping") {
+      return {
+        content: [{ type: "text", text: "pong" }],
+        structuredContent: { ok: true, scope: "app-only" },
+      };
+    }
+    if (name === "fail_business") {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Optimistic lock conflict" }],
+        structuredContent: {
+          code: "CONFLICT",
+          expectedRevision: state.revision,
+        },
+      };
+    }
+    if (name === "finish") {
+      const outputCid = FAKE_BUNDLE_CID;
+      setTimeout(() => {
+        void pair.serverSide.close("finished");
+        resolveExit({
+          code: 0,
+          signal: null,
+          exitCode: 0,
+          cancelled: false,
+          outputCid,
+        });
+      }, 15);
+      return {
+        content: [{ type: "text", text: `Saved ${outputCid}` }],
+        structuredContent: { saved: true, outputCid },
+      };
+    }
+    if (name === "cancel") {
+      setTimeout(() => {
+        void pair.serverSide.close("cancelled");
+        resolveExit({
+          code: 0,
+          signal: null,
+          exitCode: 0,
+          cancelled: true,
+          outputCid: null,
+        });
+      }, 15);
+      return {
+        content: [{ type: "text", text: "Cancelled" }],
+        structuredContent: { saved: false },
+      };
+    }
+    throw new Error(`Unknown tool ${name}`);
+  });
+
+  await server.connect(createKernelChannelTransport(pair.serverSide));
+
+  const managed: ManagedDaemonApp = {
+    pid: process.pid,
+    ready: Promise.resolve({
+      kind: "channel",
+      endpoint: pair.clientSide,
+      metadata: { lifecycle: { kind: "open-v1" } },
+    }),
+    exited,
+    close: async (closeOptions) => {
+      await pair.serverSide.close(closeOptions?.reason);
+      await server.close().catch(() => {});
+      resolveExit({
+        code: 0,
+        signal: null,
+        exitCode: closeOptions?.cancel ? 130 : 0,
+        cancelled: Boolean(closeOptions?.cancel),
+        outputCid: null,
+      });
+    },
+  };
+
+  return {
+    managed,
+    state,
+    triggerExit(exit) {
+      void pair.serverSide.close("exited");
+      resolveExit({
+        code: exit?.code ?? 0,
+        signal: exit?.signal ?? null,
+        exitCode: exit?.code ?? 0,
+        cancelled: exit?.cancelled ?? false,
+        outputCid: exit?.outputCid ?? null,
+      });
+    },
+  };
+}
+
+interface TestHarness {
+  readonly stateDir: string;
+  readonly endpoint: DaemonClientEndpointInfo;
+  readonly service: DaemonService;
+  readonly mcpServer: DaemonMcpServer;
+  readonly client: DaemonClient;
+  readonly apps: ChannelAppInstance[];
+  queueApp(app: ChannelAppInstance): void;
+  close(): Promise<void>;
+}
+
+async function startBrowserHostHarness(): Promise<TestHarness> {
+  const workDir = await mkdtemp(
+    join(await realpath(tmpdir()), "ipab-browser-host-"),
+  );
+  const stateDir = join(workDir, "state");
+  const store = new IpfsStore({ dataDir: join(workDir, "store") });
+  const service = await DaemonService.create({
+    stateDir,
+    env: { ...process.env, IPAB_NO_OPEN_BROWSER: "1" },
+    store,
+  });
+
+  const queuedApps: ChannelAppInstance[] = [];
+  const apps: ChannelAppInstance[] = [];
+  let runSeq = 0;
+
+  // Replace SessionRegistry's runHost + startManagedApp with deterministic in-memory channel apps.
+  const registry = service.sessionRegistry as unknown as {
+    runHost: {
+      prepareRun: (params: {
+        origin: "open" | "exec";
+        target?: string;
+        appCid?: string;
+      }) => Promise<{
+        runId: string;
+        origin: "open" | "exec";
+        entryPath: string;
+        argv: string[];
+        appCid: string;
+        targetCid?: string;
+        localInput: boolean;
+        logConfig: { enabled: boolean; stateDir: string; runId: string };
+      }>;
+      runIpc: () => Promise<unknown>;
+      finishRun: () => Promise<{ exitCode: number; record: unknown }>;
+      cancelRun: () => Promise<{ exitCode: number; record: unknown }>;
+    };
+    startManagedAppFn: () => ManagedDaemonApp;
+  };
+
+  registry.runHost = {
+    prepareRun: (params) => {
+      runSeq += 1;
+      return Promise.resolve({
+        runId: `run-${runSeq}`,
+        origin: params.origin,
+        entryPath: "/fake/app.js",
+        argv: [],
+        appCid: params.appCid ?? FAKE_APP_CID,
+        targetCid: params.target ?? FAKE_BUNDLE_CID,
+        localInput: false,
+        logConfig: { enabled: false, stateDir, runId: `run-${runSeq}` },
+      });
+    },
+    runIpc: () => Promise.resolve(undefined),
+    finishRun: () => Promise.resolve({ exitCode: 0, record: {} }),
+    cancelRun: () => Promise.resolve({ exitCode: 130, record: {} }),
+  };
+
+  registry.startManagedAppFn = () => {
+    const next = queuedApps.shift();
+    if (!next) throw new Error("No queued ChannelAppInstance for test.");
+    apps.push(next);
+    return next.managed;
+  };
+
+  const mcpServer = new DaemonMcpServer({
+    backend: service.createMcpBackend(),
+  });
+
+  let endpoint!: DaemonClientEndpointInfo;
+  const closeDaemon = await serveDaemon(stateDir, {
+    port: 0,
+    publishEndpoint: false,
+    onEndpoint: (info) => {
+      endpoint = info;
+      service.setDaemonPort(info.port);
+    },
+    apiHandler: createDaemonApiHandler(service),
+    mcpHandler: createDaemonMcpHandler(mcpServer),
+    browserHostHandler: createDaemonBrowserHostHandler(service.sessionRegistry),
+    hasActiveWork: () =>
+      service.hasActiveWork() || mcpServer.hasActiveViewports(),
+  });
+
+  const client = new DaemonClient({
+    stateDir,
+    endpoint,
+    autoStart: false,
+  });
+
+  return {
+    stateDir,
+    endpoint,
+    service,
+    mcpServer,
+    client,
+    apps,
+    queueApp(app) {
+      queuedApps.push(app);
+    },
+    async close() {
+      await closeDaemon().catch(() => {});
+      await mcpServer.close().catch(() => {});
+      await service.close().catch(() => {});
+      await store.close().catch(() => {});
+      await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    },
+  };
+}
+
+let activeHarness: TestHarness | undefined;
+
+afterEach(async () => {
+  await activeHarness?.close();
+  activeHarness = undefined;
+});
+
+describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
+  it("TC-05: enforces per-session uiToken, loopback Host/Origin, HttpOnly SameSite=Strict cookie, nonce CSP, and sandboxed iframe", async () => {
+    activeHarness = await startBrowserHostHarness();
+    const { service, endpoint } = activeHarness;
+    const registry = service.sessionRegistry;
+
+    activeHarness.queueApp(await createChannelMcpApp({ initialDoc: "Doc A" }));
+    activeHarness.queueApp(await createChannelMcpApp({ initialDoc: "Doc B" }));
+
+    const openedA = await registry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+    const openedB = await registry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+
+    const sessionA = openedA.session.sessionId;
+    const sessionB = openedB.session.sessionId;
+    const tokenA = registry.getSessionUiToken(sessionA);
+    const tokenB = registry.getSessionUiToken(sessionB);
+
+    expect(tokenA).toMatch(/^[a-f0-9]{64}$/);
+    expect(tokenB).toMatch(/^[a-f0-9]{64}$/);
+    expect(tokenA).not.toBe(tokenB);
+    expect(tokenA).not.toBe(endpoint.token);
+    expect(tokenB).not.toBe(endpoint.token);
+
+    const loopbackHost = `127.0.0.1:${endpoint.port}`;
+    const loopbackOrigin = `http://127.0.0.1:${endpoint.port}`;
+
+    // Unknown session -> 404
+    const notFound = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/nonexistent-session?token=${tokenA}`,
+      headers: { host: loopbackHost },
+    });
+    expect(notFound.status).toBe(404);
+
+    // Missing token, wrong token, cross-session token, and Daemon bearer token -> 401
+    for (const badPath of [
+      `/ui/sessions/${sessionA}`,
+      `/ui/sessions/${sessionA}?token=deadbeef`,
+      `/ui/sessions/${sessionA}?token=${tokenB}`,
+      `/ui/sessions/${sessionA}?token=${endpoint.token}`,
+    ]) {
+      const res = await sendRawHttp({
+        port: endpoint.port,
+        method: "GET",
+        path: badPath,
+        headers: {
+          host: loopbackHost,
+          authorization: `Bearer ${endpoint.token}`,
+        },
+      });
+      expect(res.status).toBe(401);
+    }
+
+    // Non-loopback Host and cross-origin Origin -> 403
+    const badHost = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionA}?token=${tokenA}`,
+      headers: { host: "evil.example:80" },
+    });
+    expect(badHost.status).toBe(403);
+
+    const badOriginGet = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionA}?token=${tokenA}`,
+      headers: { host: loopbackHost, origin: "http://evil.example" },
+    });
+    expect(badOriginGet.status).toBe(403);
+
+    const badOriginRpc = await sendRawHttp({
+      port: endpoint.port,
+      method: "POST",
+      path: `/ui/sessions/${sessionA}/rpc`,
+      headers: {
+        host: loopbackHost,
+        origin: "http://evil.example",
+        cookie: `${UI_SESSION_COOKIE_NAME}=${tokenA}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(badOriginRpc.status).toBe(403);
+
+    // Valid first hop GET /ui/sessions/:sessionA?token=<tokenA>
+    const okGet = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionA}?token=${tokenA}`,
+      headers: { host: loopbackHost },
+    });
+    expect(okGet.status).toBe(200);
+    expect(okGet.headers["cache-control"]).toBe("no-store");
+    expect(okGet.headers["referrer-policy"]).toBe("no-referrer");
+    expect(okGet.headers["x-content-type-options"]).toBe("nosniff");
+    expect(okGet.headers["x-frame-options"]).toBe("DENY");
+
+    const setCookieHeader = Array.isArray(okGet.headers["set-cookie"])
+      ? okGet.headers["set-cookie"][0]
+      : okGet.headers["set-cookie"];
+    expect(setCookieHeader).toContain(`${UI_SESSION_COOKIE_NAME}=${tokenA}`);
+    expect(setCookieHeader).toContain("HttpOnly");
+    expect(setCookieHeader).toContain("SameSite=Strict");
+    expect(setCookieHeader).toContain(`Path=/ui/sessions/${sessionA}`);
+
+    const csp = String(okGet.headers["content-security-policy"] ?? "");
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("connect-src 'self'");
+    expect(csp).toContain("frame-src 'self' data: blob:");
+    const nonceMatch = /script-src 'nonce-([^']+)'/.exec(csp);
+    expect(nonceMatch).not.toBeNull();
+    const nonce = nonceMatch![1]!;
+    expect(okGet.body).toContain(`<script nonce="${nonce}">`);
+    expect(okGet.body).toContain("history.replaceState");
+    expect(okGet.body).toContain('sandbox="allow-scripts"');
+    expect(okGet.body).not.toContain("allow-same-origin");
+    expect(okGet.body).toContain("srcdoc=");
+    // Daemon main bearer token must never appear in HTML or headers
+    expect(okGet.body).not.toContain(endpoint.token);
+    expect(JSON.stringify(okGet.headers)).not.toContain(endpoint.token);
+
+    // Reload using Cookie only (without ?token=)
+    const cookieVal = extractCookieValue(
+      okGet.headers["set-cookie"],
+      UI_SESSION_COOKIE_NAME,
+    );
+    expect(cookieVal).toBe(tokenA);
+    const reload = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionA}`,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${cookieVal}`,
+      },
+    });
+    expect(reload.status).toBe(200);
+    expect(reload.body).toContain("PRIMARY VIEW");
+
+    // Cross-session cookie rejected on sessionB RPC
+    const crossSessionRpc = await sendRawHttp({
+      port: endpoint.port,
+      method: "POST",
+      path: `/ui/sessions/${sessionB}/rpc`,
+      headers: {
+        host: loopbackHost,
+        origin: loopbackOrigin,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${tokenA}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(crossSessionRpc.status).toBe(401);
+
+    // RPC without Origin or X-IPAB-UI-RPC header rejected with 403
+    const missingCsrfHeader = await sendRawHttp({
+      port: endpoint.port,
+      method: "POST",
+      path: `/ui/sessions/${sessionA}/rpc`,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${tokenA}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(missingCsrfHeader.status).toBe(403);
+  });
+
+  it("TC-06: prefers tool _meta.ui.resourceUri view, bridges postMessage protocol, forwards tools/call & resources/read with full fidelity, and reports terminal status", async () => {
+    activeHarness = await startBrowserHostHarness();
+    const { service, endpoint } = activeHarness;
+    const registry = service.sessionRegistry;
+
+    const app = await createChannelMcpApp({
+      initialDoc: "hello phase 3",
+      prefersBorder: true,
+      includeSecondaryFirst: true,
+    });
+    activeHarness.queueApp(app);
+
+    const opened = await registry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+    const sessionId = opened.session.sessionId;
+    const uiToken = registry.getSessionUiToken(sessionId)!;
+    const loopbackHost = `127.0.0.1:${endpoint.port}`;
+    const loopbackOrigin = `http://127.0.0.1:${endpoint.port}`;
+
+    // Even though secondary is listed first in resources/list, primary is preferred via tool _meta.ui.resourceUri
+    expect(registry.getPreferredViewUri(sessionId)).toBe("ui://demo/primary");
+
+    const page = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionId}?token=${uiToken}`,
+      headers: { host: loopbackHost },
+    });
+    expect(page.status).toBe(200);
+    expect(page.body).toContain("PRIMARY VIEW");
+    expect(page.body).toContain("app-frame bordered");
+    expect(page.body).toContain('data-view-uri="ui://demo/primary"');
+    expect(page.body).toContain('data-view-uri="ui://demo/secondary"');
+
+    // Verify inline Host script handles ui/initialize, ui/notifications/initialized, ui/size-changed, ui/update-model-context
+    const scriptMatch = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(
+      page.body,
+    );
+    expect(scriptMatch).not.toBeNull();
+    const scriptCode = scriptMatch![1]!;
+
+    const postedToFrame: unknown[] = [];
+    const messageListeners: Array<(event: unknown) => void> = [];
+    let replacedUrl: string | null = null;
+    const frameMock = {
+      contentWindow: {
+        postMessage(msg: unknown) {
+          postedToFrame.push(msg);
+        },
+      },
+      style: { minHeight: "" },
+      srcdoc: "",
+    };
+    const statusElMock = { textContent: "active" };
+    const bannerElMock = {
+      textContent: "",
+      classList: { add: vi.fn(), toggle: vi.fn() },
+    };
+
+    const sandbox: Record<string, unknown> = {
+      URL,
+      Date,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      HTMLButtonElement: class {},
+      document: {
+        visibilityState: "visible",
+        getElementById(id: string) {
+          if (id === "app-frame") return frameMock;
+          if (id === "host-status") return statusElMock;
+          if (id === "status-banner") return bannerElMock;
+          return null;
+        },
+      },
+      fetch: async (url: string, init?: { method?: string; body?: string }) => {
+        const res = await sendRawHttp({
+          port: endpoint.port,
+          method: init?.method ?? "GET",
+          path: url,
+          headers: {
+            host: loopbackHost,
+            origin: loopbackOrigin,
+            cookie: `${UI_SESSION_COOKIE_NAME}=${uiToken}`,
+            [UI_RPC_HEADER_NAME]: "1",
+            "content-type": "application/json",
+          },
+          ...(init?.body !== undefined ? { body: init.body } : {}),
+        });
+        return {
+          ok: res.status >= 200 && res.status < 300,
+          status: res.status,
+          json: (): Promise<unknown> => Promise.resolve(JSON.parse(res.body)),
+        };
+      },
+    };
+    sandbox.window = {
+      location: {
+        href: `http://127.0.0.1:${endpoint.port}/ui/sessions/${sessionId}?token=${uiToken}`,
+      },
+      history: {
+        replaceState(_s: unknown, _t: string, nextUrl: string) {
+          replacedUrl = nextUrl;
+        },
+      },
+      matchMedia: () => ({ matches: false }),
+      addEventListener(type: string, fn: (e: unknown) => void) {
+        if (type === "message") messageListeners.push(fn);
+      },
+    };
+
+    runInNewContext(scriptCode, sandbox);
+    // Token stripped from URL immediately on load
+    expect(replacedUrl).toBe(`/ui/sessions/${sessionId}`);
+    expect(messageListeners.length).toBe(1);
+    const dispatchFromFrame = messageListeners[0]!;
+
+    // 1. ui/initialize
+    dispatchFromFrame({
+      source: frameMock.contentWindow,
+      data: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "ui/initialize",
+        params: {
+          protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+          appInfo: { name: "test-view", version: "1.0.0" },
+        },
+      },
+    });
+    expect(postedToFrame[0]).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+        hostInfo: { name: "ipab-browser-host", version: "0.1.0" },
+        hostCapabilities: {
+          serverTools: {},
+          serverResources: {},
+          updateModelContext: {},
+          sizeChanged: {},
+        },
+        hostContext: { theme: "light", displayMode: "fullscreen" },
+      },
+    });
+
+    // 2. ui/notifications/initialized
+    dispatchFromFrame({
+      source: frameMock.contentWindow,
+      data: {
+        jsonrpc: "2.0",
+        method: "ui/notifications/initialized",
+        params: {},
+      },
+    });
+    expect(statusElMock.textContent).toBe("connected");
+
+    // 3. ui/size-changed
+    dispatchFromFrame({
+      source: frameMock.contentWindow,
+      data: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "ui/size-changed",
+        params: { height: 640 },
+      },
+    });
+    expect(frameMock.style.minHeight).toBe("640px");
+    expect(postedToFrame[1]).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+
+    // 4. ui/update-model-context (succeeds with no Agent attached)
+    dispatchFromFrame({
+      source: frameMock.contentWindow,
+      data: {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "ui/update-model-context",
+        params: { structuredContent: { cursor: 5 } },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(postedToFrame[2]).toEqual({ jsonrpc: "2.0", id: 3, result: {} });
+
+    // Direct RPC fidelity tests
+    const rpcCall = async (body: Record<string, unknown>) => {
+      const res = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: {
+          host: loopbackHost,
+          origin: loopbackOrigin,
+          cookie: `${UI_SESSION_COOKIE_NAME}=${uiToken}`,
+          [UI_RPC_HEADER_NAME]: "1",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      return JSON.parse(res.body) as Record<string, unknown>;
+    };
+
+    // Normal tool call preserving structuredContent & _meta
+    const getRes = await rpcCall({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "get_doc", arguments: {} },
+    });
+    expect(getRes.result).toEqual({
+      content: [{ type: "text", text: "hello phase 3" }],
+      structuredContent: { doc: "hello phase 3", revision: 1 },
+      _meta: { source: "channel-app" },
+    });
+
+    // App-only tool succeeds via Browser Host (caller: "app")
+    const appOnlyRes = await rpcCall({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "app_only_ping", arguments: {} },
+    });
+    expect(appOnlyRes.result).toMatchObject({
+      structuredContent: { ok: true, scope: "app-only" },
+    });
+
+    // Business error preserves isError: true & structuredContent
+    const errToolRes = await rpcCall({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "fail_business", arguments: {} },
+    });
+    expect(errToolRes.result).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "Optimistic lock conflict" }],
+      structuredContent: { code: "CONFLICT", expectedRevision: 1 },
+    });
+
+    // Unknown tool -> JSON-RPC error -32601
+    const unknownToolRes = await rpcCall({
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: { name: "does_not_exist", arguments: {} },
+    });
+    expect(unknownToolRes.error).toMatchObject({ code: -32601 });
+
+    // resources/read forwards to secondary view
+    const readRes = await rpcCall({
+      jsonrpc: "2.0",
+      id: 14,
+      method: "resources/read",
+      params: { uri: "ui://demo/secondary" },
+    });
+    expect(readRes.result).toMatchObject({
+      contents: [
+        expect.objectContaining({
+          uri: "ui://demo/secondary",
+          text: expect.stringContaining("SECONDARY VIEW") as string,
+        }),
+      ],
+    });
+
+    // Trigger terminal state -> status endpoint & host page show finished banner
+    app.triggerExit({ code: 0, outputCid: FAKE_BUNDLE_CID });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const statusRes = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionId}/status`,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${uiToken}`,
+      },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(JSON.parse(statusRes.body)).toMatchObject({
+      sessionId,
+      status: "finished",
+    });
+
+    const terminalPage = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionId}`,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${uiToken}`,
+      },
+    });
+    expect(terminalPage.status).toBe(200);
+    expect(terminalPage.body).toContain("status-banner visible");
+    expect(terminalPage.body).toContain("Session finished.");
+  });
+
+  it("TC-07: opens browser host URL by default, skips browser on --no-open, keeps session alive across tab close, and shares state with MCP Host", async () => {
+    activeHarness = await startBrowserHostHarness();
+    const { service, endpoint, client } = activeHarness;
+    const registry = service.sessionRegistry;
+
+    // 1. Default open (openBrowser: true) opens Daemon Browser Host URL
+    const app1 = await createChannelMcpApp({ initialDoc: "v1" });
+    activeHarness.queueApp(app1);
+    const openedUrls: string[] = [];
+
+    const runPromise = runDaemonOpenSession(
+      client,
+      {
+        target: FAKE_BUNDLE_CID,
+        swarm: LOCAL_SWARM_URL,
+        openBrowser: true,
+      },
+      {
+        openUrl: (url) => {
+          openedUrls.push(url);
+        },
+        pollIntervalMs: 30,
+      },
+    );
+
+    // Wait for browser opener to be called
+    await vi.waitFor(() => {
+      expect(openedUrls.length).toBe(1);
+    });
+    const browserUrl = new URL(openedUrls[0]!);
+    expect(browserUrl.origin).toBe(`http://127.0.0.1:${endpoint.port}`);
+    expect(browserUrl.pathname).toMatch(/^\/ui\/sessions\/[^/]+$/);
+    const token1 = browserUrl.searchParams.get("token");
+    expect(token1).toMatch(/^[a-f0-9]{64}$/);
+    expect(token1).not.toBe(endpoint.token);
+
+    const sessionId1 = decodeURIComponent(
+      browserUrl.pathname.slice("/ui/sessions/".length),
+    );
+    const loopbackHost = `127.0.0.1:${endpoint.port}`;
+    const loopbackOrigin = `http://127.0.0.1:${endpoint.port}`;
+
+    // Open page (simulating browser tab 1), then close/reopen -> session stays active!
+    const firstVisit = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `${browserUrl.pathname}${browserUrl.search}`,
+      headers: { host: loopbackHost },
+    });
+    expect(firstVisit.status).toBe(200);
+    const cookie1 = extractCookieValue(
+      firstVisit.headers["set-cookie"],
+      UI_SESSION_COOKIE_NAME,
+    )!;
+
+    // Reopen page after "tab close" -> still active
+    const secondVisit = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: browserUrl.pathname,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${cookie1}`,
+      },
+    });
+    expect(secondVisit.status).toBe(200);
+    expect(registry.getSessionBrowserSnapshot(sessionId1)?.status).toBe(
+      "active",
+    );
+
+    // Browser Host mutates state -> MCP Host sees it immediately
+    const browserUpdate = await sendRawHttp({
+      port: endpoint.port,
+      method: "POST",
+      path: `/ui/sessions/${sessionId1}/rpc`,
+      headers: {
+        host: loopbackHost,
+        origin: loopbackOrigin,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${cookie1}`,
+        [UI_RPC_HEADER_NAME]: "1",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "set_doc", arguments: { text: "edited-in-browser" } },
+      }),
+    });
+    expect(browserUpdate.status).toBe(200);
+
+    const mcpRead = await registry.callTool(sessionId1, "get_doc", {});
+    expect(mcpRead.result.structuredContent).toEqual({
+      doc: "edited-in-browser",
+      revision: 2,
+    });
+
+    // MCP Host mutates state -> Browser Host sees it immediately
+    await registry.callTool(sessionId1, "set_doc", {
+      text: "edited-by-agent",
+    });
+    const browserRead = await sendRawHttp({
+      port: endpoint.port,
+      method: "POST",
+      path: `/ui/sessions/${sessionId1}/rpc`,
+      headers: {
+        host: loopbackHost,
+        origin: loopbackOrigin,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${cookie1}`,
+        [UI_RPC_HEADER_NAME]: "1",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "get_doc", arguments: {} },
+      }),
+    });
+    expect(JSON.parse(browserRead.body)).toMatchObject({
+      result: {
+        structuredContent: { doc: "edited-by-agent", revision: 3 },
+      },
+    });
+
+    // Finish from Browser Host -> CLI open session finishes cleanly
+    await sendRawHttp({
+      port: endpoint.port,
+      method: "POST",
+      path: `/ui/sessions/${sessionId1}/rpc`,
+      headers: {
+        host: loopbackHost,
+        origin: loopbackOrigin,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${cookie1}`,
+        [UI_RPC_HEADER_NAME]: "1",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "finish", arguments: {} },
+      }),
+    });
+
+    const runResult = await runPromise;
+    expect(runResult.status).toBe("finished");
+    expect(runResult.exitCode).toBe(0);
+
+    // 2. --no-open (openBrowser: false) does not launch browser, still exposes uiUrl on demand, and AbortSignal cancels cleanly
+    const app2 = await createChannelMcpApp({ initialDoc: "no-open-doc" });
+    activeHarness.queueApp(app2);
+    const noOpenSpy = vi.fn();
+    const abortController = new AbortController();
+    let capturedUrl: string | null = null;
+
+    const noOpenPromise = runDaemonOpenSession(
+      client,
+      {
+        target: FAKE_BUNDLE_CID,
+        swarm: LOCAL_SWARM_URL,
+        openBrowser: false,
+      },
+      {
+        openUrl: noOpenSpy,
+        onBrowserUrl: (url) => {
+          capturedUrl = url;
+        },
+        signal: abortController.signal,
+        pollIntervalMs: 30,
+      },
+    );
+
+    await vi.waitFor(() => {
+      expect(capturedUrl).not.toBeNull();
+    });
+    expect(noOpenSpy).not.toHaveBeenCalled();
+
+    const parsedNoOpen = new URL(capturedUrl!);
+    const sessionId2 = decodeURIComponent(
+      parsedNoOpen.pathname.slice("/ui/sessions/".length),
+    );
+    const uiUrlRes = await client.sessions.uiUrl(sessionId2);
+    expect(uiUrlRes.path).toBe(
+      `${parsedNoOpen.pathname}${parsedNoOpen.search}`,
+    );
+
+    // Abort (simulates CLI SIGINT) -> closes session without saving, exitCode 130
+    abortController.abort();
+    const cancelResult = await noOpenPromise;
+    expect(cancelResult.exitCode).toBe(130);
+    expect(cancelResult.saved).toBe(false);
+  });
+});

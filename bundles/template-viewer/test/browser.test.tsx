@@ -8,6 +8,10 @@ import {
   type TemplateBundleViewData,
 } from "../src/shared/model.js";
 import { viewer } from "../src/shared/viewer.js";
+import {
+  extractTemplateData,
+  mountMcpTemplateView,
+} from "../src/web/mcp-view.js";
 
 let root: Root | undefined;
 
@@ -421,23 +425,6 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
     expect(document.querySelector(".tv-empty")?.textContent).toContain(
       "No project files found.",
     );
-
-    // Non-Error rejection in web/main.ts
-    vi.resetModules();
-    vi.doMock("@ipab/bundle-viewer-sdk/browser", () => ({
-      hydrateBundleViewer: vi.fn().mockRejectedValue("plain-failure"),
-    }));
-    const consoleError = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => {});
-    await import("../src/web/main.js");
-    await vi.waitFor(() => {
-      expect(document.body.textContent).toContain(
-        "Template viewer startup failed",
-      );
-    });
-    expect(consoleError).toHaveBeenCalled();
-    vi.doUnmock("@ipab/bundle-viewer-sdk/browser");
   });
 
   it("renders nested folders as a collapsible tree and places preview before parameters sidebar", async () => {
@@ -544,21 +531,47 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
     ).toContain("src/app/index.ts");
   });
 
-  it("reports browser startup errors in web/main.ts", async () => {
-    vi.resetModules();
-    vi.doMock("@ipab/bundle-viewer-sdk/browser", () => ({
-      hydrateBundleViewer: vi.fn().mockRejectedValue(new Error("boom")),
-    }));
-    const consoleError = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => {});
-    await import("../src/web/main.js");
-    await vi.waitFor(() => {
-      expect(document.querySelector('[role="alert"]')?.textContent).toBe(
-        "boom",
-      );
+  it("mounts McpTemplateApp over connectMcpAppView and handles tool results and errors", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+
+    const close = vi.fn();
+    const callTool = vi.fn().mockResolvedValue({
+      structuredContent: { model: fixture },
     });
-    expect(consoleError).toHaveBeenCalled();
-    vi.doUnmock("@ipab/bundle-viewer-sdk/browser");
+    await act(async () => {
+      root = mountMcpTemplateView(container, {
+        connect: (options) => {
+          options.onHostContextChanged?.({ theme: "dark" });
+          return Promise.resolve({
+            hostContext: { theme: "light" },
+            callTool,
+            close,
+          } as never);
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(callTool).toHaveBeenCalledWith("session_state", {});
+    expect(container.querySelector(".tv-title")?.textContent).toBe(
+      "Demo Project Template",
+    );
+
+    // Error handling
+    await act(async () => {
+      root?.unmount();
+      root = mountMcpTemplateView(container, {
+        connect: () => Promise.reject(new Error("boom")),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("boom");
+
+    expect(extractTemplateData(null)).toBeNull();
+    expect(extractTemplateData({ structuredContent: fixture })).toEqual(
+      fixture,
+    );
   });
 });

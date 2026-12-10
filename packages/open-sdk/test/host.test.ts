@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { encodeSchema } from "@ipab/bundle/data";
+import type { DirEntry, VfsNode } from "@ipab/app-sdk";
 import {
   createHostStorage,
   readOpenFile,
@@ -8,65 +8,193 @@ import {
 
 const cid = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
 const type = { contentType: "application/json" };
-async function fixture() {
-  const schemaCid = (await encodeSchema(type)).cid.toString();
-  const files: Record<string, string> = {
+
+function createVfsTree(
+  files: Readonly<Record<string, string>>,
+): (target: string, path?: string) => Promise<VfsNode> {
+  const dirs = new Map<string, DirEntry[]>();
+  const seenDirs = new Set<string>([""]);
+
+  function ensureDir(dir: string): void {
+    if (seenDirs.has(dir)) return;
+    seenDirs.add(dir);
+    const slash = dir.lastIndexOf("/");
+    const parent = slash === -1 ? "" : dir.slice(0, slash);
+    const name = slash === -1 ? dir : dir.slice(slash + 1);
+    ensureDir(parent);
+    const entries = dirs.get(parent) ?? [];
+    entries.push({ name, type: "directory", cid });
+    dirs.set(parent, entries);
+  }
+
+  for (const filePath of Object.keys(files)) {
+    const slash = filePath.lastIndexOf("/");
+    const parent = slash === -1 ? "" : filePath.slice(0, slash);
+    const name = slash === -1 ? filePath : filePath.slice(slash + 1);
+    ensureDir(parent);
+    const entries = dirs.get(parent) ?? [];
+    entries.push({
+      name,
+      type: "file",
+      cid,
+      size: Buffer.byteLength(files[filePath]!),
+    });
+    dirs.set(parent, entries);
+  }
+
+  return (_target: string, path?: string) => {
+    const normalized = path ?? "";
+    const text = files[normalized];
+    if (text !== undefined) {
+      const content = new TextEncoder().encode(text);
+      return Promise.resolve({
+        type: "file",
+        cid,
+        size: content.byteLength,
+        content: ReadableStream.from([content]),
+      });
+    }
+    if (seenDirs.has(normalized)) {
+      return Promise.resolve({
+        type: "directory",
+        cid,
+        entries: dirs.get(normalized) ?? [],
+      });
+    }
+    return Promise.reject(new Error(`Missing path: ${normalized}`));
+  };
+}
+
+function fixture(
+  files: Readonly<Record<string, string>> = {
     ".bundle.yaml": "title: Test\nentry: entry.json\ntype: type.json\n",
     "type.json": JSON.stringify(type),
     "entry.json": "{}",
-  };
+    "nested/deep/data.txt": "hello",
+    "assets/icon.txt": "icon",
+  },
+) {
+  const get = vi.fn(createVfsTree(files));
+  const deriveBundle = vi.fn(() => Promise.resolve(cid));
+  const submitBundleResult = vi.fn(async () => {});
   const context: OpenHostContext = {
+    abiVersion: 1,
     appCid: cid,
+    capabilities: new Set(["channels", "open-session"]),
+    get,
+    put: vi.fn(() => Promise.resolve(cid)),
+    openChannel: vi.fn(() => Promise.reject(new Error("unused"))),
     beginOpenSession: vi.fn(async () => {}),
     cancelOpenSession: vi.fn(async () => {}),
-    deriveBundle: vi.fn(() => Promise.resolve(cid)),
-    submitBundleResult: vi.fn(async () => {}),
-    inspectBundle: vi.fn(() =>
-      Promise.resolve({
-        cid,
-        schemaCid,
-        files: Object.keys(files),
-      }),
-    ),
-    readFile: vi.fn((_cid: string, path: string) =>
-      Promise.resolve(ReadableStream.from([Buffer.from(files[path]!)])),
-    ),
+    deriveBundle,
+    submitBundleResult,
   };
-  return { context, storage: createHostStorage(context) };
+  return {
+    context,
+    get,
+    deriveBundle,
+    submitBundleResult,
+    storage: createHostStorage(context),
+  };
 }
 
-describe("narrow host storage", { tags: ["mock"] }, () => {
-  it("loads control files lazily and uses retained host derivation and explicit result submission", async () => {
-    const { context, storage } = await fixture();
+describe("narrow Layer 0 host storage", { tags: ["mock"] }, () => {
+  it("traverses nested directories via context.get, reads files lazily, and uses retained derivation/submission", async () => {
+    const { get, deriveBundle, submitBundleResult, storage } = fixture();
     const bundle = await storage.open(cid, {});
     expect(bundle.type).toEqual(type);
-    expect(context.readFile).toHaveBeenCalledTimes(2);
+    expect(bundle.files).toEqual([
+      ".bundle.yaml",
+      "assets/icon.txt",
+      "entry.json",
+      "nested/deep/data.txt",
+      "type.json",
+    ]);
+    // entry.json was NOT read during open()
+    expect(get).not.toHaveBeenCalledWith(cid, "entry.json", undefined);
     expect(await readOpenFile(await bundle.readFile("entry.json"), 2)).toEqual(
-      Buffer.from("{}"),
+      new TextEncoder().encode("{}"),
     );
+    await expect(bundle.readFile("nested")).rejects.toThrow("expected a file");
     const files = { "entry.json": Buffer.from('{"ok":true}') };
     await storage.save({ baseCid: cid, files });
-    expect(context.deriveBundle).toHaveBeenCalledWith(cid, files, {});
+    expect(deriveBundle).toHaveBeenCalledWith(cid, files, {});
     await storage.checkpoint(cid, { revision: 1 });
     await storage.submit(cid, {});
-    expect(context.submitBundleResult).toHaveBeenCalledWith(cid, {});
+    expect(submitBundleResult).toHaveBeenCalledWith(cid, {});
   });
-  it("rejects reference resolution and mismatched type identity", async () => {
-    const { context, storage } = await fixture();
+
+  it("rejects non-CID targets and non-directory bundle roots", async () => {
+    const { get, storage } = fixture();
     await expect(storage.open("name", {})).rejects.toThrow("exact");
-    vi.mocked(context.inspectBundle).mockResolvedValue({
+    await expect(storage.open("", {})).rejects.toThrow("exact");
+
+    get.mockResolvedValueOnce({
+      type: "file",
       cid,
-      schemaCid: "wrong",
-      files: [],
+      content: ReadableStream.from([]),
     });
-    await expect(storage.open(cid, {})).rejects.toThrow("identity");
+    await expect(storage.open(cid, {})).rejects.toThrow("must be a directory");
+  });
+
+  it("enforces directory traversal depth limit", async () => {
+    const context: OpenHostContext = {
+      abiVersion: 1,
+      appCid: cid,
+      capabilities: new Set(["channels", "open-session"]),
+      get: vi.fn(() =>
+        Promise.resolve({
+          type: "directory" as const,
+          cid,
+          entries: [{ name: "sub", type: "directory" as const, cid }],
+        }),
+      ),
+      put: vi.fn(() => Promise.resolve(cid)),
+      openChannel: vi.fn(() => Promise.reject(new Error("unused"))),
+      beginOpenSession: vi.fn(async () => {}),
+      cancelOpenSession: vi.fn(async () => {}),
+      deriveBundle: vi.fn(() => Promise.resolve(cid)),
+      submitBundleResult: vi.fn(async () => {}),
+    };
+    const storage = createHostStorage(context);
+    await expect(storage.open(cid, {})).rejects.toThrow("depth exceeds limit");
+  });
+
+  it("enforces directory traversal entry count limit", async () => {
+    const manyEntries: DirEntry[] = Array.from({ length: 10_001 }, (_, i) => ({
+      name: `file-${String(i)}.txt`,
+      type: "file" as const,
+      cid,
+    }));
+    const context: OpenHostContext = {
+      abiVersion: 1,
+      appCid: cid,
+      capabilities: new Set(["channels", "open-session"]),
+      get: vi.fn(() =>
+        Promise.resolve({
+          type: "directory" as const,
+          cid,
+          entries: manyEntries,
+        }),
+      ),
+      put: vi.fn(() => Promise.resolve(cid)),
+      openChannel: vi.fn(() => Promise.reject(new Error("unused"))),
+      beginOpenSession: vi.fn(async () => {}),
+      cancelOpenSession: vi.fn(async () => {}),
+      deriveBundle: vi.fn(() => Promise.resolve(cid)),
+      submitBundleResult: vi.fn(async () => {}),
+    };
+    const storage = createHostStorage(context);
+    await expect(storage.open(cid, {})).rejects.toThrow(
+      "exceeds limit of 10000 entries",
+    );
   });
 });
 
 describe("bounded stream reads", { tags: ["unit"] }, () => {
   it("validates limits, cancels oversized streams and observes already-aborted signals", async () => {
     await expect(readOpenFile(ReadableStream.from([]), -1)).rejects.toThrow(
-      "limit",
+      "maxBytes",
     );
     const cancel = vi.fn();
     const stream = new ReadableStream<Uint8Array>({
@@ -75,12 +203,13 @@ describe("bounded stream reads", { tags: ["unit"] }, () => {
       },
       cancel,
     });
-    await expect(readOpenFile(stream, 2)).rejects.toThrow("exceeds");
+    await expect(readOpenFile(stream, 2)).rejects.toThrow("exceeded");
     expect(cancel).toHaveBeenCalled();
     await expect(
       readOpenFile(ReadableStream.from([]), 2, AbortSignal.abort()),
     ).rejects.toThrow();
   });
+
   it("cancels a pending read when its signal aborts", async () => {
     const controller = new AbortController();
     const cancelled = vi.fn();

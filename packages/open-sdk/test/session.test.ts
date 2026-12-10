@@ -179,18 +179,12 @@ async function fixture(
 }
 
 describe("Open declarations", { tags: ["unit"] }, () => {
-  it("preserves typed editor interface factories while erasing heterogeneous runtime models", async () => {
+  it("preserves typed editor MCP factory while erasing heterogeneous runtime models", async () => {
     const f = await fixture();
     const server = new McpServer({ name: "counter", version: "1" });
-    const web = vi.fn(
-      (session: OpenSession<Model, { increment: typeof increment }>) => {
-        expectTypeOf(session.model.count).toEqualTypeOf<number>();
-        expect(session.model).toEqual(initial);
-        return { frontendRoot: "web", handlers: {}, openBrowser: false };
-      },
-    );
     const mcp = vi.fn(
       (session: OpenSession<Model, { increment: typeof increment }>) => {
+        expectTypeOf(session.model.count).toEqualTypeOf<number>();
         expect(session.model).toEqual(initial);
         return server;
       },
@@ -200,16 +194,9 @@ describe("Open declarations", { tags: ["unit"] }, () => {
       model: modelParser,
       formats: [jsonFormat],
       actions: { increment },
-      web,
       mcp,
     });
-    expect(editor.web!(f.session)).toEqual({
-      frontendRoot: "web",
-      handlers: {},
-      openBrowser: false,
-    });
     expect(editor.mcp!(f.session)).toBe(server);
-    expect(web).toHaveBeenCalledExactlyOnceWith(f.session);
     expect(mcp).toHaveBeenCalledExactlyOnceWith(f.session);
     await server.close();
     await f.session.close();

@@ -3,7 +3,6 @@ import {
   defineMcpApp,
   type CreateMcpAppServerOptions,
 } from "@ipab/open-sdk/mcp-apps";
-import { defineWebAppMethod } from "@ipab/web-app-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { parseMarkdownBlocks } from "./markdown-blocks.js";
@@ -100,11 +99,6 @@ function escapeHtml(value: string): string {
   );
 }
 
-export function renderNote(session: OpenSession<unknown>): string {
-  const model = noteSchema.parse(session.model);
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escapeHtml(model.title)}</title></head><body><main><h1>Open Note</h1><p>Shared revision <span id="revision">${session.revision}</span></p><form id="note"><p><label>Title <input id="title" name="title" value="${escapeHtml(model.title)}"></label></p><p><label>Text <textarea id="text" name="text" rows="16" cols="70">${escapeHtml(model.text)}</textarea></label></p><button type="submit">Apply draft</button><button type="button" id="reload">Reload shared note</button></form><p><button id="checkpoint">Checkpoint</button> <button id="finish">Finish</button> <button id="cancel">Cancel</button></p><div id="confirm-bar" role="alertdialog" hidden><p id="confirm-message"></p><button type="button" id="confirm-accept">Confirm</button> <button type="button" id="confirm-dismiss">Keep editing</button></div><p id="status" role="status">Connecting to shared session…</p><h2>Input Bundle</h2><pre>${escapeHtml(JSON.stringify(metadata(session), null, 2))}</pre><p>Apply shares your draft with MCP. Checkpoint saves and continues; finish saves and closes. Closing this tab leaves MCP alive.</p></main><script src="note.js" defer></script></body></html>`;
-}
-
 function renderMcpEditorFallbackHtml(session: OpenSession<unknown>): string {
   const model = noteSchema.parse(session.model);
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(model.title || "Open Note")}</title></head><body><div id="open-note-root"><h1>${escapeHtml(model.title || "Open Note")}</h1><p>Revision ${String(session.revision)}</p><pre>${escapeHtml(model.text)}</pre></div></body></html>`;
@@ -136,56 +130,7 @@ function formatShowNoteText(
 }
 
 const empty = z.object({}).strict();
-const snapshotSchema = z
-  .object({ model: noteSchema, revision: z.number().int().nonnegative() })
-  .strict();
 const jsonResult = (value: unknown) => JSON.stringify(value);
-
-export function noteWeb(session: OpenSession<unknown>) {
-  return {
-    frontendRoot: "resources/web",
-    openBrowser: false,
-    handlers: {
-      read_entry: defineWebAppMethod({
-        request: z.null(),
-        response: snapshotSchema,
-        async handle(_input, { signal }) {
-          await session.invoke("read_entry", {}, signal);
-          return {
-            model: noteSchema.parse(session.model),
-            revision: session.revision,
-          };
-        },
-      }),
-      update_note: defineWebAppMethod({
-        request: noteSchema,
-        response: noteSchema,
-        async handle(input, { signal }) {
-          const result = await applyNoteUpdate(session, input, signal);
-          return noteSchema.parse(result.model);
-        },
-      }),
-      checkpoint: defineWebAppMethod({
-        request: z.null(),
-        response: z.string(),
-        handle: async (_input, { signal }) =>
-          jsonResult(await session.checkpoint({ signal })),
-      }),
-      finish: defineWebAppMethod({
-        request: z.null(),
-        response: z.string(),
-        handle: async (_input, { signal }) =>
-          jsonResult(await session.finish({ signal })),
-      }),
-      cancel: defineWebAppMethod({
-        request: z.null(),
-        response: z.string(),
-        handle: async () => jsonResult(await session.cancel()),
-      }),
-    },
-    renderFrontend: () => Promise.resolve(renderNote(session)),
-  };
-}
 
 export const noteMcpApp = defineMcpApp<unknown>({
   serverInfo: { name: "ipab-open-note", version: "0.0.0" },

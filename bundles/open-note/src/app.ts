@@ -10,7 +10,7 @@ import v2 from "../schemas/note-v2.json" with { type: "json" };
 
 export { supportedTypes } from "@ipab/open-sdk";
 import { noteSchema, noteModel, updateNoteInputSchema } from "./model.js";
-import { applyNoteUpdate, noteWeb, noteMcp } from "./note.js";
+import { applyNoteUpdate, noteMcp } from "./note.js";
 export { applyNoteUpdate };
 const v2Schema = z
   .object({
@@ -127,7 +127,6 @@ export const noteEditor = defineEditor({
   model: noteModel,
   formats: [noteV1, noteV2],
   actions: { read_entry: readEntry, update_note: updateNote },
-  web: noteWeb,
   mcp: noteMcp,
 });
 export const noteApp = defineOpenApp({ editors: [noteEditor] });

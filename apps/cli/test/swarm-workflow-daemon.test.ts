@@ -1361,7 +1361,7 @@ describe(
       const templateOwner = `daemon-templates:${createHash("sha256").update(url).digest("hex")}`;
       const templateRoots = retained.get(templateOwner) ?? [];
       expect(directRetained.get(templateOwner)).toContain(header.stateCid);
-      for (const selector of ["node", "web-app", "bundle-viewer"]) {
+      for (const selector of ["node", "web-app"]) {
         expect(templateRoots).toContain(
           headerNames[`ipab/templates/${selector}`]!.toString(),
         );

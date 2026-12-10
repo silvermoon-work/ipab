@@ -5,6 +5,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import { getAppContext, type IpabAppContext } from "@ipab/app-sdk";
 import { hostPage } from "./host.js";
 import {
   errorReply,
@@ -151,7 +152,7 @@ export interface WebAppContext {
   ): Promise<ReadableStream<Uint8Array>>;
 }
 export interface RunWebAppOptions {
-  context: WebAppContext;
+  context?: WebAppContext | IpabAppContext;
   frontendRoot: string;
   handlers: Readonly<Record<string, WebAppMethod>>;
   readResource?: (
@@ -261,7 +262,33 @@ interface Session {
   timer: ReturnType<typeof setTimeout>;
 }
 
+function isIpabAppContext(
+  context: WebAppContext | IpabAppContext,
+): context is IpabAppContext {
+  return typeof (context as Partial<IpabAppContext>).get === "function";
+}
+
+function normalizeWebAppContext(
+  context?: WebAppContext | IpabAppContext,
+): WebAppContext {
+  const resolved: WebAppContext | IpabAppContext = context ?? getAppContext();
+  if (isIpabAppContext(resolved)) {
+    return {
+      appCid: resolved.appCid,
+      async readFile(rootCid, path, options) {
+        const node = await resolved.get(rootCid, path, options);
+        if (node.type !== "file") {
+          throw new Error(`Expected file at "${path}", got ${node.type}`);
+        }
+        return node.content;
+      },
+    };
+  }
+  return resolved;
+}
+
 export async function runWebApp(options: RunWebAppOptions): Promise<void> {
+  const context = normalizeWebAppContext(options.context);
   const root = safePath(options.frontendRoot);
   for (const method of Object.keys(options.handlers)) {
     name(method);
@@ -484,8 +511,8 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
           }
           return;
         }
-        const stream = await options.context.readFile(
-          options.context.appCid,
+        const stream = await context.readFile(
+          context.appCid,
           `${root}/${relative}`,
           { signal: controller.signal },
         );

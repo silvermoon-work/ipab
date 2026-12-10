@@ -19,6 +19,7 @@ import { requestFrame, type Reply } from "./context.js";
 import {
   daemonClientEndpoint,
   ensureDaemon,
+  openBrowserSessionUrl,
   serveDaemon,
   type DaemonClientEndpointInfo,
 } from "./daemon.js";
@@ -150,9 +151,11 @@ export async function openCliClient(
     const [
       { createDaemonApiHandler, DaemonService },
       { DaemonMcpServer, createDaemonMcpHandler },
+      { createDaemonBrowserHostHandler },
     ] = await Promise.all([
       import("./daemon-api.js"),
       import("./daemon-mcp.js"),
+      import("./daemon-browser-host.js"),
     ]);
     let promoteToPersistentDaemon = false;
     const service = await DaemonService.create({
@@ -175,9 +178,13 @@ export async function openCliClient(
         publishEndpoint: false,
         onEndpoint: (info) => {
           endpoint = info;
+          service.setDaemonPort(info.port);
         },
         apiHandler: createDaemonApiHandler(service),
         mcpHandler: createDaemonMcpHandler(mcpServer),
+        browserHostHandler: createDaemonBrowserHostHandler(
+          service.sessionRegistry,
+        ),
         hasActiveWork: () =>
           service.hasActiveWork() || mcpServer.hasActiveViewports(),
       });
@@ -282,6 +289,8 @@ export const DEFAULT_CLI_SESSION_HEARTBEAT_MS = 500;
 export interface RunPreparedAppOptions {
   readonly target?: string;
   readonly heartbeatIntervalMs?: number;
+  readonly openBrowser?: boolean;
+  readonly openUrl?: (url: string) => void;
 }
 
 export async function runPreparedApp(
@@ -361,6 +370,25 @@ export async function runPreparedApp(
       .then((summary) => {
         registeredSessionId = summary.sessionId;
         if (sessionUnregistered || ipcClosed) return;
+        if (
+          options.openBrowser !== false &&
+          !descriptor.interfaces.web?.url &&
+          descriptor.interfaces.mcp?.url
+        ) {
+          void Promise.all([
+            client.resolveEndpoint(),
+            client.sessions.uiUrl(summary.sessionId),
+          ])
+            .then(([endpoint, uiUrl]) => {
+              if (!uiUrl.path) return;
+              const fullUrl = `http://127.0.0.1:${endpoint.port}${uiUrl.path}`;
+              const opener = options.openUrl ?? openBrowserSessionUrl;
+              opener(fullUrl);
+            })
+            .catch(() => {
+              // Best-effort browser launch.
+            });
+        }
         heartbeatTimer = setInterval(() => {
           if (
             !registeredSessionId ||
@@ -1171,4 +1199,119 @@ export function startManagedPreparedApp(
       await exited;
     },
   };
+}
+
+export interface RunDaemonOpenSessionParams {
+  readonly target: string;
+  readonly swarm?: string;
+  readonly app?: string;
+  readonly refresh?: boolean;
+  readonly openBrowser?: boolean;
+}
+
+export interface RunDaemonOpenSessionOptions {
+  readonly onDiagnostic?: (text: string, progress?: boolean) => void;
+  readonly onOutputCid?: (cid: string) => void;
+  readonly onBrowserUrl?: (url: string) => void;
+  readonly openUrl?: (url: string) => void;
+  readonly pollIntervalMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface RunDaemonOpenSessionResult {
+  readonly sessionId: string;
+  readonly browserHostUrl: string | null;
+  readonly status: "finished" | "crashed";
+  readonly saved: boolean;
+  readonly outputCid: string | null;
+  readonly exitCode: number;
+}
+
+export async function runDaemonOpenSession(
+  client: DaemonClient,
+  params: RunDaemonOpenSessionParams,
+  options: RunDaemonOpenSessionOptions = {},
+): Promise<RunDaemonOpenSessionResult> {
+  const pollIntervalMs = options.pollIntervalMs ?? 200;
+  const openBrowser = params.openBrowser !== false;
+  const opened = await client.sessions.open({
+    target: params.target,
+    ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+    ...(params.app !== undefined ? { app: params.app } : {}),
+    ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+    openBrowser: false,
+  });
+
+  const sessionId = opened.session.sessionId;
+  let browserHostUrl: string | null = null;
+  if (opened.browserHostPath && !opened.session.webUrl) {
+    const endpoint = await client.resolveEndpoint();
+    browserHostUrl = `http://127.0.0.1:${endpoint.port}${opened.browserHostPath}`;
+    options.onBrowserUrl?.(browserHostUrl);
+    if (openBrowser) {
+      const opener = options.openUrl ?? openBrowserSessionUrl;
+      opener(browserHostUrl);
+    }
+  }
+
+  const cancelState: { exitCode: number | null; requested: boolean } = {
+    exitCode: null,
+    requested: false,
+  };
+
+  const requestCancel = (code: number) => {
+    if (cancelState.requested) return;
+    cancelState.requested = true;
+    cancelState.exitCode = code;
+    void client.sessions.close(sessionId, { save: false }).catch(() => {});
+  };
+
+  const onSigInt = () => {
+    requestCancel(130);
+  };
+  const onSigTerm = () => {
+    requestCancel(143);
+  };
+  const onAbort = () => {
+    requestCancel(130);
+  };
+
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    for (;;) {
+      const inspected = await client.sessions.inspect(sessionId);
+      const session = inspected.session;
+      if (session.status === "finished" || session.status === "crashed") {
+        const saved = Boolean(session.saved);
+        const outputCid = session.outputCid ?? null;
+        if (saved && outputCid) {
+          options.onOutputCid?.(outputCid);
+        }
+        const exitCode =
+          cancelState.exitCode !== null
+            ? cancelState.exitCode
+            : session.status === "crashed"
+              ? 1
+              : 0;
+        return {
+          sessionId,
+          browserHostUrl,
+          status: session.status,
+          saved,
+          outputCid,
+          exitCode,
+        };
+      }
+      await new Promise((resolveDelay) =>
+        setTimeout(resolveDelay, pollIntervalMs),
+      );
+    }
+  } finally {
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    options.signal?.removeEventListener("abort", onAbort);
+  }
 }

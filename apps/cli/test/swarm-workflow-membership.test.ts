@@ -229,7 +229,6 @@ describe(
       expect(header.config.name).toBe("Organization");
       expect(Object.keys(await snapshotNames(header)).sort()).toEqual([
         "ipab/skills/global/ipab",
-        "ipab/templates/bundle-viewer",
         "ipab/templates/node",
         "ipab/templates/web-app",
       ]);

@@ -337,6 +337,7 @@ export interface SwarmContext {
     options?: {
       apiHandler?: DaemonApiHandler;
       mcpHandler?: DaemonApiHandler;
+      browserHostHandler?: DaemonApiHandler;
       onShutdown?: () => void;
       hasActiveWork?: () => boolean;
     },
@@ -2240,10 +2241,12 @@ export async function swarmDaemon(
         { builtinContent },
         { DaemonService, KeyedMutex, createDaemonApiHandler },
         { DaemonMcpServer, createDaemonMcpHandler },
+        { createDaemonBrowserHostHandler },
       ] = await Promise.all([
         import("./builtins.js"),
         import("./daemon-api.js"),
         import("./daemon-mcp.js"),
+        import("./daemon-browser-host.js"),
       ]);
       const ownsDaemonState = !context.state;
       const builtins = ownsDaemonState ? await builtinContent() : undefined;
@@ -2425,12 +2428,16 @@ export async function swarmDaemon(
       });
       const closeReadiness = await context.daemonReady?.(
         buildStatusSnapshot,
-        ({ url }) => {
+        ({ port, url }) => {
           uiUrl = url;
+          daemonService.setDaemonPort(port);
         },
         {
           apiHandler: createDaemonApiHandler(daemonService),
           mcpHandler: createDaemonMcpHandler(daemonMcpServer),
+          browserHostHandler: createDaemonBrowserHostHandler(
+            daemonService.sessionRegistry,
+          ),
           onShutdown: () => {
             shutdownController.abort(
               new HostError(

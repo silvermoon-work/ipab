@@ -1,5 +1,4 @@
 import { build as buildNode } from "esbuild";
-import { build as buildWeb } from "vite";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -18,10 +17,6 @@ await buildNode({
     react: dirname(require.resolve("react/package.json")),
     "react-dom": dirname(require.resolve("react-dom/package.json")),
   },
-});
-await buildWeb({
-  configFile: "vite.config.mjs",
-  build: { outDir: join(output, "web"), emptyOutDir: false },
 });
 const mcp = await buildNode({
   entryPoints: ["src/web/mcp-view.tsx"],

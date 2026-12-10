@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
-assert.equal(names.length, 9);
+assert.equal(names.length, 8);
 for (const name of names) {
   const pkg = JSON.parse(
     await readFile(join("node_modules", name, "package.json"), "utf8"),

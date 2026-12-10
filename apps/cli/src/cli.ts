@@ -1819,6 +1819,7 @@ export function parse(argv: readonly string[]): Parsed {
                                                 "raw",
                                                 "force",
                                                 "no-force",
+                                                "no-open",
                                               ]
                                             : result.path === "pin"
                                               ? ["force", "no-force"]
@@ -4842,7 +4843,12 @@ async function performCli(
           (text, prog) => {
             io.err(text, prog);
           },
-          parsed.path === "open" && first ? { target: first } : {},
+          parsed.path === "open" && first
+            ? {
+                target: first,
+                openBrowser: !parsed.options["no-open"],
+              }
+            : {},
         );
       }
       default:

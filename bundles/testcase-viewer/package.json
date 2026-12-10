@@ -18,7 +18,6 @@
   },
   "dependencies": {
     "@ipab/bundle": "workspace:*",
-    "@ipab/bundle-viewer-sdk": "workspace:*",
     "@ipab/open-sdk": "workspace:*",
     "@ipab/testlab": "workspace:*",
     "react": "catalog:",
@@ -29,6 +28,9 @@
     "@ipab/cli": "workspace:*",
     "@ipab/bundle": "workspace:*",
     "@ipab/bundle-builder": "workspace:*",
+    "@ipab/mcp-apps-sdk": "workspace:*",
+    "@ipld/car": "catalog:",
+    "@modelcontextprotocol/sdk": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
@@ -36,7 +38,6 @@
     "vitest": "catalog:",
     "jsdom": "catalog:",
     "esbuild": "catalog:",
-    "typescript": "catalog:",
-    "vite": "catalog:"
+    "typescript": "catalog:"
   }
 }

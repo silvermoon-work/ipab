@@ -22,6 +22,7 @@ import {
   snapshotLocalBundle,
 } from "./authoring.js";
 import { builtinContent, resolveReservedBuiltinApp } from "./builtins.js";
+import { openBrowserSessionUrl } from "./daemon.js";
 import { ExplorerHost } from "./explorer-host.js";
 import { HubClient } from "./hub-client.js";
 import { accountIdentity } from "./identity.js";
@@ -451,6 +452,7 @@ export class DaemonService {
   readonly mutex: InProcessKeyedMutex;
   readonly builtins: BuiltinContent;
   readonly sessionRegistry: SessionRegistry;
+  private daemonPort: number | null = null;
   readonly systemConsole: SystemConsoleHost;
 
   private sharedStore: IpfsStore | undefined;
@@ -499,6 +501,10 @@ export class DaemonService {
       stateDir,
       env,
       runHost: this.createSessionRunHost(),
+      getDaemonPort: () => this.daemonPort,
+      openBrowserUrl: (url) => {
+        openBrowserSessionUrl(url, this.env);
+      },
       onDiagnostic: (text) => {
         this.diagnostic?.(text);
       },
@@ -685,6 +691,10 @@ export class DaemonService {
 
   hasActiveRuns(): boolean {
     return this.activeRuns.size > 0;
+  }
+
+  setDaemonPort(port: number): void {
+    this.daemonPort = port;
   }
 
   hasActiveWork(): boolean {
@@ -1587,6 +1597,60 @@ export class DaemonService {
         },
       };
     }
+    if (method === "POST" && pathname === "/v1/sessions/open") {
+      return {
+        pattern: "/v1/sessions/open",
+        params: {},
+        handler: async ({ body }) => {
+          const target = requireString(body, "target");
+          const swarm = optionalString(body, "swarm");
+          const app = optionalString(body, "app");
+          const openBrowser = optionalBoolean(body, "openBrowser");
+          const refresh = optionalBoolean(body, "refresh");
+          const opened = await this.sessionRegistry.openSession({
+            target,
+            ...(swarm !== undefined ? { swarm } : {}),
+            ...(app !== undefined ? { app } : {}),
+            ...(openBrowser !== undefined ? { openBrowser } : {}),
+            ...(refresh !== undefined ? { refresh } : {}),
+          });
+          return {
+            ...opened,
+            browserHostPath: this.sessionRegistry.getSessionBrowserHostPath(
+              opened.session.sessionId,
+            ),
+          };
+        },
+      };
+    }
+    if (method === "POST" && pathname === "/v1/sessions/exec") {
+      return {
+        pattern: "/v1/sessions/exec",
+        params: {},
+        handler: async ({ body }) => {
+          const app = requireString(body, "app");
+          const swarm = optionalString(body, "swarm");
+          const openBrowser = optionalBoolean(body, "openBrowser");
+          const refresh = optionalBoolean(body, "refresh");
+          const argv = Array.isArray(body.argv)
+            ? body.argv.map((item) => String(item))
+            : undefined;
+          const opened = await this.sessionRegistry.execSession({
+            app,
+            ...(argv !== undefined ? { argv } : {}),
+            ...(swarm !== undefined ? { swarm } : {}),
+            ...(openBrowser !== undefined ? { openBrowser } : {}),
+            ...(refresh !== undefined ? { refresh } : {}),
+          });
+          return {
+            ...opened,
+            browserHostPath: this.sessionRegistry.getSessionBrowserHostPath(
+              opened.session.sessionId,
+            ),
+          };
+        },
+      };
+    }
     if (method === "POST" && pathname === "/v1/sessions/register") {
       return {
         pattern: "/v1/sessions/register",
@@ -1634,6 +1698,33 @@ export class DaemonService {
           params: { id },
           handler: () => this.sessionRegistry.inspectSession(id),
         };
+      }
+      if (parts.length === 2 && method === "GET") {
+        const id = decodePathSegment(parts[0]!);
+        const sub = parts[1];
+        if (!id) return null;
+        if (sub === "ui-url") {
+          return {
+            pattern: "/v1/sessions/:id/ui-url",
+            params: { id },
+            handler: () => {
+              const snapshot =
+                this.sessionRegistry.getSessionBrowserSnapshot(id);
+              if (!snapshot) {
+                throw new HostError(
+                  `Session "${id}" not found.`,
+                  1,
+                  "SESSION_NOT_FOUND",
+                  "daemon",
+                );
+              }
+              return {
+                sessionId: id,
+                path: this.sessionRegistry.getSessionBrowserHostPath(id),
+              };
+            },
+          };
+        }
       }
       if (parts.length === 2 && method === "POST") {
         const id = decodePathSegment(parts[0]!);

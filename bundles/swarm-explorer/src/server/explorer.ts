@@ -1,4 +1,3 @@
-import { defineWebAppMethod } from "@ipab/web-app-sdk";
 import {
   legacySwarmStateType,
   parseSwarmRootState,
@@ -298,6 +297,29 @@ export async function checkCurrent(
     owner: config.owner,
   };
 }
+interface ExplorerMethodContext {
+  readonly signal: AbortSignal;
+  emit?(event: string, data: unknown): void;
+}
+
+interface ExplorerMethod<Res = unknown> {
+  invoke(input: unknown, context: ExplorerMethodContext): Promise<Res>;
+}
+
+function defineExplorerMethod<Req, Res>(definition: {
+  request: { parse(value: unknown): Req };
+  response: { parse(value: unknown): Res };
+  handle(input: Req, context: ExplorerMethodContext): Res | Promise<Res>;
+}): ExplorerMethod<Res> {
+  return {
+    async invoke(input, context) {
+      const parsed = definition.request.parse(input);
+      const result = await definition.handle(parsed, context);
+      return definition.response.parse(result);
+    },
+  };
+}
+
 export function explorerMethods(
   context: ExplorerContext,
   initialSnapshot: Snapshot,
@@ -371,12 +393,12 @@ export function explorerMethods(
     }
   }
   return {
-    state: defineWebAppMethod({
+    state: defineExplorerMethod({
       request: empty,
       response: { parse: (value) => text(value, 4 * 1024 * 1024) },
       handle: () => boundedState(snapshot),
     }),
-    hub: defineWebAppMethod({
+    hub: defineExplorerMethod({
       request: { parse: (value) => text(value, 16384) },
       response: { parse: (value) => text(value, 48 * 1024) },
       async handle(input, { signal: requestSignal }) {
@@ -538,7 +560,7 @@ export function explorerMethods(
         throw new Error("Unsupported Hub Explorer operation");
       },
     }),
-    list: defineWebAppMethod({
+    list: defineExplorerMethod({
       request: { parse: directoryPath },
       response: { parse: parseDirectory },
       async handle(path, { signal }) {
@@ -559,7 +581,7 @@ export function explorerMethods(
         return directory;
       },
     }),
-    inspect: defineWebAppMethod({
+    inspect: defineExplorerMethod({
       request: { parse: (value) => text(value) },
       response: { parse: parseInspection },
       async handle(name, { signal }) {
@@ -580,7 +602,7 @@ export function explorerMethods(
         return result;
       },
     }),
-    check: defineWebAppMethod({
+    check: defineExplorerMethod({
       request: {
         parse(value: unknown) {
           if (value !== true)
@@ -612,7 +634,7 @@ export function explorerMethods(
         }
       },
     }),
-    view: defineWebAppMethod({
+    view: defineExplorerMethod({
       request: { parse: (value) => text(value, 256) },
       response: { parse: (value) => text(value, 4 * 1024 * 1024) },
       async handle(cid, { signal }) {

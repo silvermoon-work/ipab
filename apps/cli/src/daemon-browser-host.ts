@@ -1,0 +1,1050 @@
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { DaemonApiHandler } from "./daemon.js";
+import { MCP_APPS_PROTOCOL_VERSION } from "./daemon-mcp-shell.js";
+import {
+  SessionRegistryError,
+  type AppViewSpec,
+  type SessionRegistry,
+  type SessionStatus,
+} from "./daemon-session-registry.js";
+
+export const UI_SESSION_COOKIE_NAME = "ipab_ui_session" as const;
+export const UI_RPC_HEADER_NAME = "x-ipab-ui-rpc" as const;
+export const DEFAULT_BROWSER_HOST_MAX_RPC_BODY_BYTES = 16 * 1024 * 1024;
+
+export interface DaemonBrowserHostOptions {
+  readonly getPort?: () => number | null;
+  readonly maxRpcBodyBytes?: number;
+}
+
+export interface BrowserHostPageParams {
+  readonly sessionId: string;
+  readonly nonce: string;
+  readonly mode: string;
+  readonly status: SessionStatus;
+  readonly target: string | null;
+  readonly views: readonly AppViewSpec[];
+  readonly activeViewUri: string | null;
+  readonly initialHtml: string;
+  readonly prefersBorder?: boolean;
+  readonly saved?: boolean;
+  readonly outputCid?: string | null;
+  readonly error?: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function allowedLoopbackHost(
+  host: string | undefined,
+  port: number | undefined,
+): boolean {
+  if (!host || !port || port <= 0) return false;
+  const normalized = host.toLowerCase();
+  return (
+    normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`
+  );
+}
+
+function allowedLoopbackOrigin(
+  origin: string | undefined,
+  port: number | undefined,
+): boolean {
+  if (origin === undefined) return true;
+  if (!port || port <= 0) return false;
+  const normalized = origin.toLowerCase();
+  return (
+    normalized === `http://127.0.0.1:${port}` ||
+    normalized === `http://localhost:${port}`
+  );
+}
+
+function parseCookieHeader(
+  header: string | undefined,
+): ReadonlyMap<string, string> {
+  const cookies = new Map<string, string>();
+  if (!header) return cookies;
+  for (const part of header.split(";")) {
+    const eqIndex = part.indexOf("=");
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const value = part.slice(eqIndex + 1).trim();
+    if (key) cookies.set(key, value);
+  }
+  return cookies;
+}
+
+function decodeSegment(segment: string): string | null {
+  if (!segment) return null;
+  try {
+    const decoded = decodeURIComponent(segment);
+    return decoded.length > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function serializeForInlineScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
+
+function writeText(
+  response: ServerResponse,
+  statusCode: number,
+  body: string,
+  extraHeaders: Record<string, string> = {},
+): void {
+  response
+    .writeHead(statusCode, {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      ...extraHeaders,
+    })
+    .end(body);
+}
+
+function writeJson(
+  response: ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
+  response
+    .writeHead(statusCode, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      ...extraHeaders,
+    })
+    .end(JSON.stringify(payload));
+}
+
+function readRequestBody(
+  request: IncomingMessage,
+  maxBytes: number,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    request.on("data", (rawChunk: Buffer | string) => {
+      if (settled) return;
+      const chunk =
+        typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(new BodyTooLargeError(maxBytes));
+        request.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    request.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+  });
+}
+
+class BodyTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`RPC request body exceeded ${String(maxBytes)} byte limit.`);
+    this.name = "BodyTooLargeError";
+  }
+}
+
+function mapRegistryErrorToJsonRpc(error: unknown): {
+  readonly code: number;
+  readonly message: string;
+  readonly data?: Record<string, unknown>;
+} {
+  if (error instanceof SessionRegistryError) {
+    let code = -32603;
+    if (error.code === "TOOL_NOT_FOUND") {
+      code = -32601;
+    } else if (error.code === "INVALID_ARGUMENTS") {
+      code = -32602;
+    } else if (
+      error.code === "RESOURCE_NOT_FOUND" ||
+      error.code === "VIEW_NOT_FOUND"
+    ) {
+      code = -32002;
+    } else if (
+      error.code === "SESSION_NOT_CALLABLE" ||
+      error.code === "SESSION_CLOSED" ||
+      error.code === "SESSION_NOT_FOUND"
+    ) {
+      code = -32000;
+    }
+    return {
+      code,
+      message: error.message,
+      data: {
+        errorCode: error.code,
+        ...(error.details ?? {}),
+      },
+    };
+  }
+  return {
+    code: -32603,
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
+  const encodedId = encodeURIComponent(params.sessionId);
+  const rpcUrl = `/ui/sessions/${encodedId}/rpc`;
+  const statusUrl = `/ui/sessions/${encodedId}/status`;
+  const frameClass = params.prefersBorder ? "app-frame bordered" : "app-frame";
+  const isTerminal =
+    params.status === "finished" || params.status === "crashed";
+  const initialBannerText = isTerminal
+    ? params.status === "crashed"
+      ? `Session ended with error: ${params.error ?? "App process exited unexpectedly."}`
+      : params.saved && params.outputCid
+        ? `Session finished (saved: ${params.outputCid}).`
+        : "Session finished."
+    : "";
+
+  const bootstrap = {
+    sessionId: params.sessionId,
+    mode: params.mode,
+    status: params.status,
+    rpcUrl,
+    statusUrl,
+    protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+    views: params.views.map((v) => ({
+      uri: v.uri,
+      name: v.name,
+      ...(v.description ? { description: v.description } : {}),
+    })),
+    activeViewUri: params.activeViewUri,
+  };
+
+  const viewTabsHtml =
+    params.views.length > 1
+      ? `<nav class="view-tabs" id="view-tabs" aria-label="Views">${params.views
+          .map((view) => {
+            const active = view.uri === params.activeViewUri;
+            return `<button type="button" class="view-tab${active ? " active" : ""}" data-view-uri="${escapeHtmlAttr(view.uri)}">${escapeHtmlText(view.name || view.uri)}</button>`;
+          })
+          .join("")}</nav>`
+      : "";
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>IPAB Session — ${escapeHtmlText(params.sessionId)}</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --fg: #181a1f;
+      --muted: #5b6472;
+      --border: #d8dde6;
+      --surface: #ffffff;
+      --accent: #2563eb;
+      --banner-bg: #eef2ff;
+      --banner-fg: #1e3a8a;
+      --error-bg: #fef2f2;
+      --error-fg: #991b1b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111318;
+        --fg: #eef1f6;
+        --muted: #98a2b3;
+        --border: #2b313d;
+        --surface: #181c23;
+        --accent: #60a5fa;
+        --banner-bg: #1e293b;
+        --banner-fg: #bfdbfe;
+        --error-bg: #3b1719;
+        --error-fg: #fecaca;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .host-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      width: 100%;
+    }
+    .host-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .host-meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .host-badge {
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+    .host-session-id {
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .view-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .view-tab {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--fg);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .view-tab.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .status-banner {
+      display: none;
+      padding: 10px 14px;
+      font-size: 13px;
+      background: var(--banner-bg);
+      color: var(--banner-fg);
+      border-bottom: 1px solid var(--border);
+    }
+    .status-banner.visible { display: block; }
+    .status-banner.error {
+      background: var(--error-bg);
+      color: var(--error-fg);
+    }
+    .frame-wrap {
+      flex: 1 1 auto;
+      display: flex;
+      min-height: 0;
+      padding: 0;
+    }
+    .app-frame {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: var(--surface);
+    }
+    .app-frame.bordered {
+      margin: 12px;
+      height: calc(100% - 24px);
+      width: calc(100% - 24px);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="host-shell">
+    <header class="host-bar">
+      <div class="host-meta">
+        <span class="host-badge">IPAB</span>
+        <span class="host-session-id" title="${escapeHtmlAttr(params.sessionId)}">${escapeHtmlText(params.target || params.sessionId)}</span>
+      </div>
+      ${viewTabsHtml}
+      <span id="host-status" class="host-session-id">${escapeHtmlText(params.status)}</span>
+    </header>
+    <div id="status-banner" class="status-banner${isTerminal ? " visible" : ""}${params.status === "crashed" ? " error" : ""}" role="status">${escapeHtmlText(initialBannerText)}</div>
+    <main class="frame-wrap">
+      <iframe id="app-frame" class="${frameClass}" sandbox="allow-scripts" srcdoc="${escapeHtmlAttr(params.initialHtml)}"></iframe>
+    </main>
+  </div>
+  <script nonce="${escapeHtmlAttr(params.nonce)}">
+    (function () {
+      const config = ${serializeForInlineScript(bootstrap)};
+
+      // Strip ?token= from the browser address bar immediately on load.
+      try {
+        const current = new URL(window.location.href);
+        if (current.searchParams.has("token")) {
+          current.searchParams.delete("token");
+          const clean = current.pathname + (current.searchParams.toString() ? "?" + current.searchParams.toString() : "") + current.hash;
+          window.history.replaceState(null, "", clean);
+        }
+      } catch (_err) {
+        // Ignore history restrictions.
+      }
+
+      const frame = document.getElementById("app-frame");
+      const statusEl = document.getElementById("host-status");
+      const bannerEl = document.getElementById("status-banner");
+      const tabsEl = document.getElementById("view-tabs");
+      let currentStatus = config.status;
+      let pollTimer = null;
+
+      function detectTheme() {
+        return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light";
+      }
+
+      function showBanner(text, isError) {
+        if (!bannerEl) return;
+        bannerEl.textContent = text;
+        bannerEl.classList.add("visible");
+        bannerEl.classList.toggle("error", Boolean(isError));
+      }
+
+      function handleTerminalStatus(payload) {
+        currentStatus = payload.status;
+        if (statusEl) statusEl.textContent = payload.status;
+        if (pollTimer !== null) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        if (payload.status === "crashed") {
+          showBanner("Session ended with error: " + (payload.error || "App process exited unexpectedly."), true);
+        } else if (payload.saved && payload.outputCid) {
+          showBanner("Session finished (saved: " + payload.outputCid + ").", false);
+        } else {
+          showBanner("Session finished.", false);
+        }
+      }
+
+      function postToFrame(message) {
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage(message, "*");
+        }
+      }
+
+      async function callDaemonRpc(id, method, params) {
+        const res = await fetch(config.rpcUrl, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "content-type": "application/json",
+            "${UI_RPC_HEADER_NAME}": "1"
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: id,
+            method: method,
+            params: params || {}
+          })
+        });
+        let payload;
+        try {
+          payload = await res.json();
+        } catch (_err) {
+          payload = {
+            jsonrpc: "2.0",
+            id: id,
+            error: {
+              code: -32603,
+              message: "Invalid response from Daemon Browser Host (" + res.status + ")."
+            }
+          };
+        }
+        if (payload && payload.error && payload.error.data && (payload.error.data.errorCode === "SESSION_NOT_CALLABLE" || payload.error.data.errorCode === "SESSION_CLOSED")) {
+          void pollStatus();
+        }
+        return payload;
+      }
+
+      window.addEventListener("message", function (event) {
+        if (!frame || event.source !== frame.contentWindow) return;
+        const data = event.data;
+        if (!data || typeof data !== "object" || data.jsonrpc !== "2.0") return;
+        const method = data.method;
+        if (typeof method !== "string") return;
+        const hasId = Object.prototype.hasOwnProperty.call(data, "id") && data.id !== undefined;
+        const params = data.params && typeof data.params === "object" ? data.params : {};
+
+        if (!hasId) {
+          if (method === "ui/notifications/initialized") {
+            if (statusEl && currentStatus === "active") statusEl.textContent = "connected";
+            return;
+          }
+          if (method === "ui/notifications/size-changed" || method === "ui/size-changed") {
+            if (typeof params.height === "number" && Number.isFinite(params.height) && params.height > 0) {
+              frame.style.minHeight = Math.ceil(params.height) + "px";
+            }
+            return;
+          }
+          return;
+        }
+
+        const id = data.id;
+        if (method === "ui/initialize") {
+          if (params.protocolVersion !== config.protocolVersion) {
+            postToFrame({
+              jsonrpc: "2.0",
+              id: id,
+              error: {
+                code: -32602,
+                message: "Unsupported MCP Apps protocolVersion."
+              }
+            });
+            return;
+          }
+          postToFrame({
+            jsonrpc: "2.0",
+            id: id,
+            result: {
+              protocolVersion: config.protocolVersion,
+              hostInfo: {
+                name: "ipab-browser-host",
+                version: "0.1.0"
+              },
+              hostCapabilities: {
+                serverTools: {},
+                serverResources: {},
+                updateModelContext: {},
+                sizeChanged: {}
+              },
+              hostContext: {
+                theme: detectTheme(),
+                displayMode: "fullscreen"
+              }
+            }
+          });
+          return;
+        }
+
+        if (method === "ui/size-changed") {
+          if (typeof params.height === "number" && Number.isFinite(params.height) && params.height > 0) {
+            frame.style.minHeight = Math.ceil(params.height) + "px";
+          }
+          postToFrame({ jsonrpc: "2.0", id: id, result: {} });
+          return;
+        }
+
+        if (method === "ui/update-model-context") {
+          void callDaemonRpc(id, "ui/update-model-context", params).then(
+            function (rpcRes) { postToFrame(rpcRes); },
+            function () { postToFrame({ jsonrpc: "2.0", id: id, result: {} }); }
+          );
+          return;
+        }
+
+        if (method === "tools/call" || method === "resources/read") {
+          void callDaemonRpc(id, method, params).then(
+            function (rpcRes) { postToFrame(rpcRes); },
+            function (err) {
+              postToFrame({
+                jsonrpc: "2.0",
+                id: id,
+                error: {
+                  code: -32603,
+                  message: err && err.message ? err.message : String(err)
+                }
+              });
+            }
+          );
+          return;
+        }
+
+        postToFrame({
+          jsonrpc: "2.0",
+          id: id,
+          error: {
+            code: -32601,
+            message: "Unsupported host method: " + method
+          }
+        });
+      });
+
+      if (tabsEl) {
+        tabsEl.addEventListener("click", function (event) {
+          const target = event.target;
+          if (!(target instanceof HTMLButtonElement)) return;
+          const uri = target.getAttribute("data-view-uri");
+          if (!uri) return;
+          void callDaemonRpc("switch-view-" + Date.now(), "resources/read", { uri: uri }).then(function (rpcRes) {
+            if (!rpcRes || !rpcRes.result || !Array.isArray(rpcRes.result.contents)) return;
+            const entry = rpcRes.result.contents.find(function (c) {
+              return c && typeof c.text === "string";
+            });
+            if (!entry || typeof entry.text !== "string") return;
+            if (frame) frame.srcdoc = entry.text;
+            for (const btn of tabsEl.querySelectorAll(".view-tab")) {
+              btn.classList.toggle("active", btn.getAttribute("data-view-uri") === uri);
+            }
+          });
+        });
+      }
+
+      async function pollStatus() {
+        if (currentStatus === "finished" || currentStatus === "crashed") return;
+        try {
+          const res = await fetch(config.statusUrl, {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "no-store"
+          });
+          if (!res.ok) return;
+          const payload = await res.json();
+          if (payload && (payload.status === "finished" || payload.status === "crashed")) {
+            handleTerminalStatus(payload);
+          }
+        } catch (_err) {
+          // Transient poll failure; retry on next interval.
+        }
+      }
+
+      if (currentStatus !== "finished" && currentStatus !== "crashed") {
+        pollTimer = setInterval(function () {
+          if (document.visibilityState === "visible") {
+            void pollStatus();
+          }
+        }, 2000);
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+export function createDaemonBrowserHostHandler(
+  registry: SessionRegistry,
+  options: DaemonBrowserHostOptions = {},
+): DaemonApiHandler {
+  const maxRpcBodyBytes =
+    options.maxRpcBodyBytes ?? DEFAULT_BROWSER_HOST_MAX_RPC_BODY_BYTES;
+  const cachedModelContext = new Map<string, Record<string, unknown>>();
+
+  return async (
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<boolean> => {
+    const rawUrl = request.url ?? "/";
+    const parsedUrl = new URL(rawUrl, "http://127.0.0.1");
+    const pathname = parsedUrl.pathname;
+    if (!pathname.startsWith("/ui/sessions/")) {
+      return false;
+    }
+
+    const port = options.getPort?.() ?? request.socket.localPort;
+    if (
+      !allowedLoopbackHost(request.headers.host, port) ||
+      !allowedLoopbackOrigin(request.headers.origin, port)
+    ) {
+      writeText(response, 403, "Forbidden: invalid Host or Origin header.");
+      return true;
+    }
+
+    const rest = pathname.slice("/ui/sessions/".length);
+    const parts = rest.split("/");
+    if (parts.length === 0 || parts.length > 2) {
+      writeText(response, 404, "Not Found");
+      return true;
+    }
+
+    const sessionId = decodeSegment(parts[0]!);
+    if (!sessionId) {
+      writeText(response, 400, "Invalid session ID.");
+      return true;
+    }
+
+    const subRoute = parts.length === 2 ? parts[1] : null;
+    if (subRoute !== null && subRoute !== "rpc" && subRoute !== "status") {
+      writeText(response, 404, "Not Found");
+      return true;
+    }
+
+    const snapshot = registry.getSessionBrowserSnapshot(sessionId);
+    if (!snapshot) {
+      if (subRoute === "rpc") {
+        writeJson(response, 404, {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32000,
+            message: `Session "${sessionId}" not found.`,
+            data: { errorCode: "SESSION_NOT_FOUND", sessionId },
+          },
+        });
+      } else {
+        writeText(response, 404, `Session "${sessionId}" not found.`);
+      }
+      return true;
+    }
+
+    const cookies = parseCookieHeader(request.headers.cookie);
+    const cookieToken = cookies.get(UI_SESSION_COOKIE_NAME);
+    const queryToken = parsedUrl.searchParams.get("token");
+
+    // 1. GET /ui/sessions/:sessionId
+    if (subRoute === null) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        writeText(response, 405, "Method Not Allowed", { allow: "GET, HEAD" });
+        return true;
+      }
+      const verifiedQuery =
+        queryToken !== null &&
+        registry.verifySessionUiToken(sessionId, queryToken);
+      const verifiedCookie =
+        !verifiedQuery &&
+        cookieToken !== undefined &&
+        registry.verifySessionUiToken(sessionId, cookieToken);
+      if (!verifiedQuery && !verifiedCookie) {
+        writeText(response, 401, "Unauthorized: invalid or missing UI token.");
+        return true;
+      }
+
+      const nonce = randomBytes(16).toString("base64url");
+      const csp =
+        `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; ` +
+        `connect-src 'self'; frame-src 'self' data: blob:; frame-ancestors 'none'; ` +
+        `base-uri 'none'; form-action 'none'`;
+
+      const requestedView = parsedUrl.searchParams.get("view") ?? undefined;
+      let activeViewUri = requestedView ?? snapshot.preferredViewUri;
+      let initialHtml = "";
+      let prefersBorder = false;
+
+      if (
+        (snapshot.status === "active" || snapshot.status === "detached") &&
+        activeViewUri
+      ) {
+        try {
+          const fetched = await registry.fetchViewHtml(
+            sessionId,
+            activeViewUri,
+          );
+          activeViewUri = fetched.viewUri;
+          initialHtml = fetched.html;
+          if (
+            isRecord(fetched.meta) &&
+            isRecord(fetched.meta.ui) &&
+            typeof fetched.meta.ui.prefersBorder === "boolean"
+          ) {
+            prefersBorder = fetched.meta.ui.prefersBorder;
+          }
+        } catch (cause) {
+          const errMsg = cause instanceof Error ? cause.message : String(cause);
+          initialHtml = `<!DOCTYPE html><html><body><p>${escapeHtmlText(errMsg)}</p></body></html>`;
+        }
+      }
+
+      const freshSnapshot =
+        registry.getSessionBrowserSnapshot(sessionId) ?? snapshot;
+      const html = renderBrowserHostHtml({
+        sessionId,
+        nonce,
+        mode: freshSnapshot.mode,
+        status: freshSnapshot.status,
+        target: freshSnapshot.target,
+        views: freshSnapshot.views,
+        activeViewUri,
+        initialHtml,
+        prefersBorder,
+        ...(freshSnapshot.saved !== undefined
+          ? { saved: freshSnapshot.saved }
+          : {}),
+        ...(freshSnapshot.outputCid !== undefined
+          ? { outputCid: freshSnapshot.outputCid }
+          : {}),
+        ...(freshSnapshot.error !== undefined
+          ? { error: freshSnapshot.error }
+          : {}),
+      });
+
+      const headers: Record<string, string> = {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-security-policy": csp,
+      };
+      if (verifiedQuery) {
+        headers["set-cookie"] =
+          `${UI_SESSION_COOKIE_NAME}=${queryToken}; HttpOnly; SameSite=Strict; Path=/ui/sessions/${encodeURIComponent(sessionId)}`;
+      }
+      response.writeHead(200, headers);
+      response.end(request.method === "HEAD" ? undefined : html);
+      return true;
+    }
+
+    // 2. GET /ui/sessions/:sessionId/status
+    if (subRoute === "status") {
+      if (request.method !== "GET") {
+        writeText(response, 405, "Method Not Allowed", { allow: "GET" });
+        return true;
+      }
+      const verified =
+        (cookieToken !== undefined &&
+          registry.verifySessionUiToken(sessionId, cookieToken)) ||
+        (queryToken !== null &&
+          registry.verifySessionUiToken(sessionId, queryToken));
+      if (!verified) {
+        writeJson(response, 401, {
+          error: "Unauthorized: invalid or missing UI session cookie.",
+        });
+        return true;
+      }
+      writeJson(response, 200, {
+        sessionId: snapshot.sessionId,
+        mode: snapshot.mode,
+        status: snapshot.status,
+        viewUri: snapshot.viewUri,
+        preferredViewUri: snapshot.preferredViewUri,
+        views: snapshot.views,
+        saved: snapshot.saved ?? false,
+        outputCid: snapshot.outputCid ?? null,
+        error: snapshot.error ?? null,
+        updatedAt: snapshot.updatedAt,
+      });
+      return true;
+    }
+
+    // 3. POST /ui/sessions/:sessionId/rpc
+    if (request.method !== "POST") {
+      writeJson(
+        response,
+        405,
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: "Method Not Allowed: expected POST.",
+          },
+        },
+        { allow: "POST" },
+      );
+      return true;
+    }
+
+    // Require either a valid loopback Origin header or the explicit X-IPAB-UI-RPC header.
+    const hasOrigin = request.headers.origin !== undefined;
+    const hasRpcHeader = request.headers[UI_RPC_HEADER_NAME] === "1";
+    if (!hasOrigin && !hasRpcHeader) {
+      writeJson(response, 403, {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32000,
+          message: `Forbidden: missing Origin or ${UI_RPC_HEADER_NAME} header.`,
+        },
+      });
+      return true;
+    }
+
+    if (
+      cookieToken === undefined ||
+      !registry.verifySessionUiToken(sessionId, cookieToken)
+    ) {
+      writeJson(response, 401, {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32000,
+          message: "Unauthorized: invalid or missing UI session cookie.",
+        },
+      });
+      return true;
+    }
+
+    let rawBody: string;
+    try {
+      rawBody = await readRequestBody(request, maxRpcBodyBytes);
+    } catch (cause) {
+      if (cause instanceof BodyTooLargeError) {
+        writeJson(response, 413, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32000, message: cause.message },
+        });
+        return true;
+      }
+      throw cause;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      writeJson(response, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error: invalid JSON body." },
+      });
+      return true;
+    }
+
+    if (
+      !isRecord(parsed) ||
+      parsed.jsonrpc !== "2.0" ||
+      typeof parsed.method !== "string"
+    ) {
+      writeJson(response, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: "Invalid Request: expected JSON-RPC 2.0 request.",
+        },
+      });
+      return true;
+    }
+
+    const id =
+      typeof parsed.id === "string" || typeof parsed.id === "number"
+        ? parsed.id
+        : null;
+    const method = parsed.method;
+    const rpcParams = isRecord(parsed.params) ? parsed.params : {};
+
+    try {
+      if (method === "tools/call") {
+        const toolName =
+          typeof rpcParams.name === "string" ? rpcParams.name : "";
+        if (!toolName) {
+          writeJson(response, 200, {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: 'Invalid params: "name" must be a non-empty string.',
+            },
+          });
+          return true;
+        }
+        const toolArgs = isRecord(rpcParams.arguments)
+          ? rpcParams.arguments
+          : {};
+        const called = await registry.callTool(sessionId, toolName, toolArgs, {
+          caller: "app",
+        });
+        writeJson(response, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: called.result,
+        });
+        return true;
+      }
+
+      if (method === "resources/read") {
+        const uri = typeof rpcParams.uri === "string" ? rpcParams.uri : "";
+        if (!uri) {
+          writeJson(response, 200, {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: 'Invalid params: "uri" must be a non-empty string.',
+            },
+          });
+          return true;
+        }
+        const result = await registry.readSessionResource(sessionId, uri);
+        writeJson(response, 200, {
+          jsonrpc: "2.0",
+          id,
+          result,
+        });
+        return true;
+      }
+
+      if (method === "ui/update-model-context") {
+        cachedModelContext.set(sessionId, rpcParams);
+        writeJson(response, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: {},
+        });
+        return true;
+      }
+
+      if (method === "tools/list") {
+        const inspected = await registry.inspectSession(sessionId);
+        writeJson(response, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: { tools: inspected.tools },
+        });
+        return true;
+      }
+
+      if (method === "resources/list") {
+        const inspected = await registry.inspectSession(sessionId);
+        writeJson(response, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: { resources: inspected.views },
+        });
+        return true;
+      }
+
+      writeJson(response, 200, {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32601,
+          message: `Method not found: ${method}`,
+        },
+      });
+      return true;
+    } catch (cause) {
+      writeJson(response, 200, {
+        jsonrpc: "2.0",
+        id,
+        error: mapRegistryErrorToJsonRpc(cause),
+      });
+      return true;
+    }
+  };
+}

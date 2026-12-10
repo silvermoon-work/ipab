@@ -1269,6 +1269,48 @@ export class DaemonClient {
         options,
       ),
 
+    open: (
+      params: {
+        target: string;
+        swarm?: string;
+        app?: string;
+        openBrowser?: boolean;
+        refresh?: boolean;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        session: SessionSummary;
+        tools: Array<{ name: string; description: string }>;
+        views: AppViewSpec[];
+        browserHostPath: string | null;
+      }>("POST", "/v1/sessions/open", params, options),
+
+    exec: (
+      params: {
+        app: string;
+        argv?: readonly string[];
+        swarm?: string;
+        openBrowser?: boolean;
+        refresh?: boolean;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        session: SessionSummary;
+        tools: Array<{ name: string; description: string }>;
+        views: AppViewSpec[];
+        browserHostPath: string | null;
+      }>("POST", "/v1/sessions/exec", params, options),
+
+    uiUrl: (sessionId: string, options?: DaemonRequestOptions) =>
+      this.request<{ sessionId: string; path: string | null }>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/ui-url`,
+        undefined,
+        options,
+      ),
+
     register: (
       params: RegisterCliSessionParams,
       options?: DaemonRequestOptions,

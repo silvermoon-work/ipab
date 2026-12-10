@@ -1,49 +1,34 @@
 import {
+  readBoundedStream,
+  type IpabAppContext,
+  type IpabOpenSessionExtension,
+} from "@ipab/app-sdk";
+import {
   encodeSchema,
   parseBundleManifest,
   parseBundleType,
+  safePath,
 } from "@ipab/bundle/data";
-import type { WebAppContext } from "@ipab/web-app-sdk";
-import type { OpenSessionReport, OpenStorage } from "./session.js";
+import { CID } from "multiformats/cid";
+import type { OpenStorage } from "./session.js";
 
-/** Narrow host port. No environment, generic output space or Store configuration. */
-export interface OpenHostContext extends WebAppContext {
-  readFile(
-    this: void,
-    rootCid: string,
-    path: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<ReadableStream<Uint8Array>>;
-  beginOpenSession(
-    this: void,
-    inputCid: string,
-    options?: { signal?: AbortSignal; supportedTypes?: readonly string[] },
-  ): Promise<void>;
-  cancelOpenSession(
-    this: void,
-    options?: { signal?: AbortSignal },
-  ): Promise<void>;
-  deriveBundle(
-    this: void,
-    inputCid: string,
-    replacements: Record<string, Uint8Array>,
-    options?: { signal?: AbortSignal },
-  ): Promise<string>;
-  submitBundleResult(
-    this: void,
-    cid: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<void>;
-  inspectBundle(
-    this: void,
-    cid: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<{ cid: string; schemaCid: string; files: string[] }>;
-  reportOpenSession?(
-    this: void,
-    report: OpenSessionReport,
-    options?: { signal?: AbortSignal },
-  ): Promise<void>;
+const MAX_TRAVERSAL_DEPTH = 32;
+const MAX_TRAVERSAL_ENTRIES = 10_000;
+
+/** Narrow host port built on Layer 0 IpabAppContext and the open-session extension. */
+export type OpenHostContext = IpabAppContext & IpabOpenSessionExtension;
+
+function assertExactBundleCid(cid: string): void {
+  if (typeof cid !== "string" || cid.length === 0 || cid.length > 256) {
+    throw new Error("Open requires an exact content Bundle CID");
+  }
+  try {
+    CID.parse(cid);
+  } catch (error) {
+    throw new Error("Open requires an exact content Bundle CID", {
+      cause: error,
+    });
+  }
 }
 
 /** Bounded, cancellation-aware reads; Format loaders need not load every file. */
@@ -52,31 +37,61 @@ export async function readOpenFile(
   limit: number,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  if (!Number.isSafeInteger(limit) || limit < 0)
-    throw new Error("Invalid read limit");
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  const abort = () => {
-    void reader.cancel().catch(() => {});
-  };
-  signal?.addEventListener("abort", abort, { once: true });
-  try {
-    for (;;) {
-      signal?.throwIfAborted();
-      const next = await reader.read();
-      signal?.throwIfAborted();
-      if (next.done) break;
-      length += next.value.byteLength;
-      if (length > limit) throw new Error(`Bundle file exceeds ${limit} bytes`);
-      chunks.push(next.value);
+  return readBoundedStream(stream, limit, signal ? { signal } : undefined);
+}
+
+async function listBundleFiles(
+  context: OpenHostContext,
+  cid: string,
+  options: { readonly signal?: AbortSignal },
+): Promise<string[]> {
+  const files: string[] = [];
+  let visitedEntries = 0;
+
+  async function walk(
+    dirPath: string | undefined,
+    depth: number,
+  ): Promise<void> {
+    options.signal?.throwIfAborted();
+    if (depth > MAX_TRAVERSAL_DEPTH) {
+      throw new Error(
+        `Bundle directory depth exceeds limit of ${String(MAX_TRAVERSAL_DEPTH)}`,
+      );
     }
-    return Buffer.concat(chunks);
-  } finally {
-    signal?.removeEventListener("abort", abort);
-    await reader.cancel();
-    reader.releaseLock();
+    const node = await context.get(
+      cid,
+      dirPath,
+      options.signal ? { signal: options.signal } : undefined,
+    );
+    if (node.type !== "directory") {
+      throw new Error(
+        dirPath === undefined
+          ? "Open bundle root must be a directory"
+          : `Expected directory at "${dirPath}", got ${node.type}`,
+      );
+    }
+    for (const entry of node.entries) {
+      options.signal?.throwIfAborted();
+      visitedEntries++;
+      if (visitedEntries > MAX_TRAVERSAL_ENTRIES) {
+        throw new Error(
+          `Bundle directory traversal exceeds limit of ${String(MAX_TRAVERSAL_ENTRIES)} entries`,
+        );
+      }
+      const relativePath =
+        dirPath === undefined ? entry.name : `${dirPath}/${entry.name}`;
+      const validatedPath = safePath(relativePath);
+      if (entry.type === "file") {
+        files.push(validatedPath);
+      } else {
+        await walk(validatedPath, depth + 1);
+      }
+    }
   }
+
+  await walk(undefined, 0);
+  files.sort();
+  return files;
 }
 
 /** Derived checkpoints are retained by the execution owner until the process ends.
@@ -85,13 +100,25 @@ export async function readOpenFile(
 export function createHostStorage(context: OpenHostContext): OpenStorage {
   return {
     async open(cid, options = {}) {
-      const inspected = await context.inspectBundle(cid, options);
-      if (inspected.cid !== cid)
-        throw new Error("Open requires an exact content Bundle CID");
-      const readFile = (
+      assertExactBundleCid(cid);
+      const files = await listBundleFiles(context, cid, options);
+      const readFile = async (
         path: string,
         readOptions: { signal?: AbortSignal } = {},
-      ) => context.readFile(cid, path, readOptions);
+      ): Promise<ReadableStream<Uint8Array>> => {
+        const validated = safePath(path);
+        const node = await context.get(
+          cid,
+          validated,
+          readOptions.signal ? { signal: readOptions.signal } : undefined,
+        );
+        if (node.type !== "file") {
+          throw new Error(
+            `Bundle path "${validated}" is a ${node.type}, expected a file`,
+          );
+        }
+        return node.content;
+      };
       const manifest = parseBundleManifest(
         await readOpenFile(
           await readFile(".bundle.yaml", options),
@@ -107,9 +134,7 @@ export function createHostStorage(context: OpenHostContext): OpenStorage {
         ),
       );
       const typeCid = (await encodeSchema(type)).cid.toString();
-      if (typeCid !== inspected.schemaCid)
-        throw new Error("Host Bundle type identity mismatch");
-      return { cid, manifest, type, typeCid, files: inspected.files, readFile };
+      return { cid, manifest, type, typeCid, files, readFile };
     },
     save: ({ baseCid, files, signal }) =>
       context.deriveBundle(baseCid, files, signal ? { signal } : {}),

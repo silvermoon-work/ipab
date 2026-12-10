@@ -393,12 +393,12 @@ describe(
   "open-note prebuild inline HTML & ipab.yaml validation (TC-22)",
   { tags: ["release-e2e"] },
   () => {
-    it("includes web and mcp resources in ipab.yaml and produces safe offline inline editor.html", async () => {
+    it("includes only mcp resources in ipab.yaml and produces safe offline inline editor.html", async () => {
       const yamlText = await readFile(
         fileURLToPath(new URL("../ipab.yaml", import.meta.url)),
         "utf8",
       );
-      expect(yamlText).toMatch(/-\s+web/);
+      expect(yamlText).not.toMatch(/-\s+web/);
       expect(yamlText).toMatch(/-\s+mcp/);
 
       const preparedDir = fileURLToPath(
@@ -407,7 +407,6 @@ describe(
       for (const rel of [
         "resources/app.cjs",
         "resources/supported-schemas.car",
-        "resources/web/note.js",
         "resources/mcp/editor.html",
       ]) {
         expect(() => safePath(rel)).not.toThrow();

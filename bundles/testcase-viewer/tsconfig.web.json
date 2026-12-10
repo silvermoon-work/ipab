@@ -3,7 +3,7 @@
   "compilerOptions": {
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "types": ["vite/client"]
+    "types": []
   },
   "include": ["src/web/**/*.ts", "src/web/**/*.tsx", "src/shared/**/*"]
 }

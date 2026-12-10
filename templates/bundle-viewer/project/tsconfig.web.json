@@ -1,9 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "types": ["vite/client"]
-  },
-  "include": ["src/web/**/*.ts", "src/shared/**/*.ts"]
-}

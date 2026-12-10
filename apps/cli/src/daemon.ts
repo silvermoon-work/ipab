@@ -71,6 +71,7 @@ export interface ServeDaemonOptions {
   publishEndpoint?: boolean;
   apiHandler?: DaemonApiHandler;
   mcpHandler?: DaemonApiHandler;
+  browserHostHandler?: DaemonApiHandler;
   onShutdown?: () => void;
   hasActiveWork?: () => boolean;
   env?: NodeJS.ProcessEnv;
@@ -232,6 +233,37 @@ export async function daemonResponsive(stateDir: string): Promise<boolean> {
 export function openLoopbackUrl(url: string): void {
   if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url))
     throw new HostError("Refusing to open a non-loopback daemon status URL.");
+  const [command, args]: [string, string[]] =
+    process.platform === "win32"
+      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+      : process.platform === "darwin"
+        ? ["open", [url]]
+        : ["xdg-open", [url]];
+  const child = spawn(command, args, {
+    detached: true,
+    windowsHide: true,
+    shell: false,
+    stdio: "ignore",
+  });
+  child.unref();
+}
+
+export function openBrowserSessionUrl(
+  url: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (
+    !/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/ui\/sessions\/[^/?#]+(?:\?token=[a-f0-9]+)?$/.test(
+      url,
+    )
+  ) {
+    throw new HostError(
+      "Refusing to open a non-loopback daemon browser session URL.",
+    );
+  }
+  if (env.IPAB_NO_OPEN_BROWSER === "1" || env.VITEST === "true") {
+    return;
+  }
   const [command, args]: [string, string[]] =
     process.platform === "win32"
       ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
@@ -413,6 +445,50 @@ export async function serveDaemon(
       const payload = JSON.stringify(snapshot).split(token).join("[redacted]");
       response.writeHead(200);
       response.end(request.method === "HEAD" ? undefined : payload);
+      return;
+    }
+
+    if (pathname.startsWith("/ui/sessions/")) {
+      if (!options.browserHostHandler) {
+        response
+          .writeHead(404, {
+            "content-type": "text/plain; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          })
+          .end("Daemon browser host is not mounted.");
+        return;
+      }
+
+      void Promise.resolve()
+        .then(() => options.browserHostHandler!(request, response))
+        .then((handled) => {
+          if (!handled && !response.headersSent) {
+            response
+              .writeHead(404, {
+                "content-type": "text/plain; charset=utf-8",
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+              })
+              .end("Not Found");
+          }
+        })
+        .catch((cause: unknown) => {
+          const text = (cause instanceof Error ? cause.message : String(cause))
+            .split(token)
+            .join("[redacted]");
+          if (!response.headersSent) {
+            response
+              .writeHead(500, {
+                "content-type": "text/plain; charset=utf-8",
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+              })
+              .end(text);
+          } else if (!response.writableEnded) {
+            response.end();
+          }
+        });
       return;
     }
 

@@ -1,15 +1,22 @@
-import { createElement } from "react";
-import { renderToString } from "react-dom/server";
+import { IpabAbiError, type IpabAppContext } from "@ipab/app-sdk";
 import {
-  createHostStorage,
+  encodeSchema,
+  parseBundleManifest,
+  parseBundleType,
+} from "@ipab/bundle/data";
+import {
+  createIpabChannelTransport,
+  IPAB_MCP_CHANNEL_NAME,
+} from "@ipab/mcp-apps-sdk";
+import {
   createOpenSession,
   defineAction,
   defineEditor,
   defineFormat,
   defineModel,
   defineOpenApp,
-  startOpenApp,
-  type OpenHostContext,
+  readOpenFile,
+  type OpenStorage,
 } from "@ipab/open-sdk";
 import {
   createAppAssetReader,
@@ -24,8 +31,7 @@ import {
 } from "@ipab/bundle/swarm-state/contract";
 import { z } from "zod";
 import { parseSnapshot, type Snapshot } from "../shared/model.js";
-import { Explorer } from "../shared/Explorer.js";
-import { explorerMethods, loadSnapshot, readText } from "./explorer.js";
+import { explorerMethods, loadSnapshot } from "./explorer.js";
 import { localExplorerContext, type ExplorerHostContext } from "./host.js";
 
 export const EXPLORER_VIEW = "ui://ipab-swarm-explorer/viewer";
@@ -38,24 +44,48 @@ const request = z
   })
   .strict();
 
+export type ExplorerRuntimeContext = IpabAppContext & ExplorerHostContext;
+
 export async function startExplorer(
-  context: OpenHostContext & ExplorerHostContext,
+  context: ExplorerRuntimeContext,
   cid: string,
-  openBrowser: boolean,
+  options?: { readonly signal?: AbortSignal },
 ) {
   const lifetime = new AbortController();
+  const onAbort = () => {
+    lifetime.abort(options?.signal?.reason);
+  };
+  if (options?.signal?.aborted) {
+    lifetime.abort(options.signal.reason);
+  } else {
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
+  }
   try {
-    await serveExplorer(context, cid, openBrowser, lifetime.signal);
+    await serveExplorer(context, cid, lifetime.signal);
   } finally {
+    options?.signal?.removeEventListener("abort", onAbort);
     lifetime.abort();
   }
 }
+
 async function serveExplorer(
-  context: OpenHostContext & ExplorerHostContext,
+  context: ExplorerRuntimeContext,
   cid: string,
-  openBrowser: boolean,
   lifetimeSignal: AbortSignal,
 ) {
+  if (context.abiVersion < 1) {
+    throw new IpabAbiError(
+      "ABI_UNSUPPORTED",
+      `IPAB ABI version ${String(context.abiVersion)} is below required minimum version 1 for Swarm Explorer.`,
+    );
+  }
+  if (!context.capabilities.has("channels")) {
+    throw new IpabAbiError(
+      "CHANNEL_UNSUPPORTED",
+      'IPAB runtime does not support the "channels" capability required for Swarm Explorer.',
+    );
+  }
+
   const local = localExplorerContext(context);
   const initial = await loadSnapshot(local, cid, lifetimeSignal);
   const methods = explorerMethods(local, initial, context);
@@ -83,15 +113,52 @@ async function serveExplorer(
     actions: { explore },
   });
   const app = defineOpenApp({ editors: [editor] });
-  const storage = createHostStorage({
-    ...context,
-    inspectBundle: local.inspectBundle.bind(local),
-    readFile: local.readFile.bind(local),
+  const rejectReadOnly = () =>
+    Promise.reject(new Error("Swarm Explorer session is strictly read-only."));
+  const storage: OpenStorage = {
+    async open(targetCid, openOptions = {}) {
+      const bundle = await local.inspectBundle(targetCid, openOptions);
+      const readFile = (
+        path: string,
+        readOptions: { signal?: AbortSignal } = {},
+      ) => local.readFile(targetCid, path, readOptions);
+      const manifest = parseBundleManifest(
+        await readOpenFile(
+          await readFile(".bundle.yaml", openOptions),
+          64 * 1024,
+          openOptions.signal,
+        ),
+      );
+      const type = parseBundleType(
+        await readOpenFile(
+          await readFile(manifest.type, openOptions),
+          1024 * 1024,
+          openOptions.signal,
+        ),
+      );
+      const typeCid = (await encodeSchema(type)).cid.toString();
+      return {
+        cid: targetCid,
+        manifest,
+        type,
+        typeCid,
+        files: bundle.files,
+        readFile,
+      };
+    },
+    save: rejectReadOnly,
+    checkpoint: rejectReadOnly,
+    submit: rejectReadOnly,
+  };
+  const session = await createOpenSession({
+    app,
+    bundleCid: cid,
+    storage,
+    readOnly: true,
+    signal: lifetimeSignal,
   });
-  const session = await createOpenSession({ app, bundleCid: cid, storage });
   const readAsset = createAppAssetReader(context);
   const requests = new Map<string | symbol, AbortController>();
-  let webUrl: string | undefined;
   const cancelled = new Map<string, number>();
   function pruneCancelled() {
     for (const [id, expires] of cancelled)
@@ -139,7 +206,7 @@ async function serveExplorer(
             content: [
               {
                 type: "text",
-                text: `Swarm Explorer\nFixed filesystem root: ${snapshot.cid}\nState v${String(snapshot.state.v)}\n${webUrl ? `Web UI: ${webUrl}\n` : ""}Read-only; use explorer_action list/inspect to browse in text. HEAD checks, fetching and switching are separate explicit actions.`,
+                text: `Swarm Explorer\nFixed filesystem root: ${snapshot.cid}\nState v${String(snapshot.state.v)}\nRead-only; use explorer_action list/inspect to browse in text. HEAD checks, fetching and switching are separate explicit actions.`,
               },
             ],
             structuredContent: { snapshot },
@@ -245,55 +312,46 @@ async function serveExplorer(
     ],
     lifecycleTools: { exposeWriteLifecycle: false },
   });
+
+  const server = createMcpAppServer(mcp, session, { readAppAsset: readAsset });
+  let channel: Awaited<ReturnType<IpabAppContext["openChannel"]>> | undefined;
+  let unsubClose: (() => void) | undefined;
+  let onStop: (() => void) | undefined;
+
   try {
-    const service = await startOpenApp({
-      context,
-      bundleCid: cid,
-      mcp: () => createMcpAppServer(mcp, session),
-      web: {
-        frontendRoot: "resources/web",
-        openBrowser,
-        handlers: methods,
-        async renderFrontend({ signal }) {
-          const [template, state] = await Promise.all([
-            readText(
-              await context.readFile(
-                context.appCid,
-                "resources/web/index.html",
-                { signal },
-              ),
-              signal,
-              512 * 1024,
-            ),
-            methods.state.invoke(null, { signal, emit() {} }),
-          ]);
-          if (
-            !template.includes("<!--ipab:explorer-->") ||
-            !template.includes("<!--ipab:state-->")
-          )
-            throw new Error("Explorer frontend markers are missing");
-          const snapshot = parseSnapshot(JSON.parse(z.string().parse(state)));
-          const serialized = JSON.stringify(snapshot)
-            .replace(/</gu, "\\u003c")
-            .replace(/\u2028/gu, "\\u2028")
-            .replace(/\u2029/gu, "\\u2029");
-          return template
-            .replace("<!--ipab:explorer-->", () =>
-              renderToString(
-                createElement(Explorer, { initialSnapshot: snapshot }),
-              ),
-            )
-            .replace(
-              "<!--ipab:state-->",
-              () =>
-                `<script id="explorer-state" type="application/json">${serialized}</script>`,
-            );
-        },
-      },
+    channel = await context.openChannel(IPAB_MCP_CHANNEL_NAME, {
+      signal: lifetimeSignal,
     });
-    webUrl = service.descriptor.interfaces.web?.url;
-    await service.closed;
+    const transport = createIpabChannelTransport(channel);
+    await server.connect(transport);
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      onStop = finish;
+      unsubClose = channel!.onClose(finish);
+      process.on("SIGINT", finish);
+      process.on("SIGTERM", finish);
+      lifetimeSignal.addEventListener("abort", finish, { once: true });
+      if (channel!.closed || lifetimeSignal.aborted) {
+        finish();
+      }
+    });
   } finally {
-    await session.close();
+    if (onStop) {
+      process.removeListener("SIGINT", onStop);
+      process.removeListener("SIGTERM", onStop);
+      lifetimeSignal.removeEventListener("abort", onStop);
+    }
+    unsubClose?.();
+    await Promise.allSettled([
+      server.close(),
+      channel && !channel.closed ? channel.close("closed") : Promise.resolve(),
+      session.close(),
+    ]);
   }
 }

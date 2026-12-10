@@ -4,11 +4,13 @@ import { mkdir, writeFile, unlink, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { IpfsStore } from "@ipab/ipfs-store";
+import { LOCAL_SWARM_URL } from "./config.js";
 import { HostError, message } from "./errors.js";
 import { Ownership, saveHistory } from "./history.js";
 import { ContextServer } from "./ipc.js";
 import { loadApp, OutputSpace } from "./space.js";
 import type { RunRecord, State } from "./state.js";
+import { setSwarmFsPath } from "./swarm-fs.js";
 import { ExecutionLogs } from "./logs.js";
 import type { BundleInspection } from "./context.js";
 
@@ -24,6 +26,7 @@ export interface ExecutionOptions {
   log?: boolean;
   signal?: AbortSignal;
   inputSchema?: string;
+  mountOutput?: (runId: string, outputCid: string) => Promise<string | null>;
   resolveBundleReference?: (
     reference: string,
     signal: AbortSignal,
@@ -278,10 +281,40 @@ export async function execute(
       cleanupError(error, "cleanup");
     }
     record.endedAt = new Date().toISOString();
+    let mountedPath: string | null = null;
+    let mountWarning: string | null = null;
+    if (record.outputCid && options.history && options.retain) {
+      const mountPath = `runs/${id}/output`;
+      try {
+        if (options.mountOutput) {
+          mountedPath = await options.mountOutput(id, record.outputCid);
+        } else {
+          await setSwarmFsPath(
+            {
+              store,
+              env: process.env,
+              stateDir: state.directory,
+              state,
+              diagnostic: options.diagnostic,
+            },
+            LOCAL_SWARM_URL,
+            mountPath,
+            record.outputCid,
+            { replace: true },
+          );
+          mountedPath = mountPath;
+        }
+        record.outputPath = mountedPath;
+      } catch (error) {
+        record.outputPath = null;
+        mountWarning = `Warning: failed to mount output at ipab://local/${mountPath}: ${message(error)}`;
+      }
+    } else {
+      record.outputPath = null;
+    }
     try {
-      if (options.history)
-        await saveHistory(state, store, record, options.retain);
-      else if (record.outputCid && options.retain)
+      if (options.history) await saveHistory(state, store, record, false);
+      else if (record.outputCid && options.retain && !mountedPath)
         options.diagnostic(
           "History is disabled: output has no history-owned retention and may be reclaimed by its backend.",
         );
@@ -309,7 +342,14 @@ export async function execute(
       }
       options.diagnostic(`Execution: ${id}`);
     }
-    if (record.outputCid) options.diagnostic(`Output: ${record.outputCid}`);
+    if (record.outputCid) {
+      options.diagnostic(`Output: ${record.outputCid}`);
+      if (mountedPath) {
+        options.diagnostic(`Mounted: ipab://local/${mountedPath}`);
+      } else if (mountWarning) {
+        options.diagnostic(mountWarning);
+      }
+    }
   }
   return { exitCode, record };
 }

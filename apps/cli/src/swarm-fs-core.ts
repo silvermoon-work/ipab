@@ -13,7 +13,12 @@ import { provideShallowContent } from "./content-provider.js";
 import { HostError, message, syntax } from "./errors.js";
 import { exactCid } from "./state.js";
 import {
+  BINARY_SNIFF_BYTES,
+  isBinaryBuffer,
   normalizeSwarmFsPath,
+  parseFsReadTarget,
+  tryExtractBareCidPath,
+  type FsReadTarget,
   type NormalizedFsPath,
 } from "./swarm-fs-path.js";
 import {
@@ -33,7 +38,15 @@ import type {
   SwarmHeader,
 } from "./swarm.js";
 
-export { normalizeSwarmFsPath, type NormalizedFsPath };
+export {
+  BINARY_SNIFF_BYTES,
+  isBinaryBuffer,
+  normalizeSwarmFsPath,
+  parseFsReadTarget,
+  tryExtractBareCidPath,
+  type FsReadTarget,
+  type NormalizedFsPath,
+};
 
 export type SwarmReadMode = "active" | "local-first";
 
@@ -215,8 +228,8 @@ export interface ReadSwarmSnapshotOptions {
 export type SwarmFsNodeKind = "directory" | "file" | "raw" | "cbor" | "other";
 
 export interface SwarmFsStatResult {
-  swarm: string;
-  headCid: string;
+  swarm: string | null;
+  headCid: string | null;
   rootCid: string;
   path: string;
   cid: string | null;
@@ -226,7 +239,7 @@ export interface SwarmFsStatResult {
   isBundle?: boolean;
   virtual: boolean;
   readOnly: boolean;
-  snapshotVersion: "v7" | "legacy";
+  snapshotVersion: "v7" | "legacy" | "cid";
   source: "cache" | "network";
   verifiedAt: string;
 }
@@ -241,8 +254,8 @@ export interface SwarmFsListEntry {
 }
 
 export interface SwarmFsListResult {
-  swarm: string;
-  headCid: string;
+  swarm: string | null;
+  headCid: string | null;
   rootCid: string;
   path: string;
   cid: string | null;
@@ -253,7 +266,7 @@ export interface SwarmFsListResult {
   skippedSubtrees: number;
   virtual: boolean;
   readOnly: boolean;
-  snapshotVersion: "v7" | "legacy";
+  snapshotVersion: "v7" | "legacy" | "cid";
   source: "cache" | "network";
   verifiedAt: string;
 }
@@ -374,6 +387,24 @@ export interface SwarmFs {
       forceRefresh?: boolean;
     },
   ): Promise<SwarmFsListResult>;
+  statDirectCidPath(
+    context: SwarmContext,
+    rootCid: string,
+    subpath?: string,
+    options?: { swarmHint?: string },
+  ): Promise<SwarmFsStatResult>;
+  listDirectCidPath(
+    context: SwarmContext,
+    rootCid: string,
+    subpath?: string,
+    options?: {
+      all?: boolean;
+      recursive?: boolean;
+      maxDepth?: number;
+      maxNodes?: number;
+      swarmHint?: string;
+    },
+  ): Promise<SwarmFsListResult>;
   commitSwarmPaths<TResult = void>(
     context: SwarmContext,
     configUrl: string,
@@ -394,27 +425,32 @@ export interface SwarmFs {
   ): Promise<RemoveSwarmFsPathResult>;
 }
 
-function inspectBlockMetadata(
+export function inspectBlockMetadata(
   cid: CID,
   bytes: Uint8Array,
 ): {
   kind: SwarmFsNodeKind;
   size: number;
+  fileSize?: number;
   entryCount?: number;
   isBundle?: boolean;
 } {
   if (cid.code === 0x55) {
-    return { kind: "raw", size: bytes.byteLength };
+    return { kind: "raw", size: bytes.byteLength, fileSize: bytes.byteLength };
   }
   if (cid.code === dagCbor.code) {
-    return { kind: "cbor", size: bytes.byteLength };
+    return { kind: "cbor", size: bytes.byteLength, fileSize: bytes.byteLength };
   }
   if (cid.code === dagPb.code) {
     let pbNode: dagPb.PBNode;
     try {
       pbNode = dagPb.decode(bytes);
     } catch {
-      return { kind: "other", size: bytes.byteLength };
+      return {
+        kind: "other",
+        size: bytes.byteLength,
+        fileSize: bytes.byteLength,
+      };
     }
     const totalSize =
       bytes.byteLength +
@@ -432,15 +468,80 @@ function inspectBlockMetadata(
         try {
           const unixfs = UnixFS.unmarshal(pbNode.Data);
           if (unixfs.type === "file" || unixfs.type === "raw")
-            return { kind: "file", size: totalSize };
+            return {
+              kind: "file",
+              size: totalSize,
+              fileSize: Number(unixfs.fileSize()),
+            };
         } catch {
           // fall through to other
         }
       }
-      return { kind: "other", size: totalSize };
+      return { kind: "other", size: totalSize, fileSize: bytes.byteLength };
     }
   }
-  return { kind: "other", size: bytes.byteLength };
+  return { kind: "other", size: bytes.byteLength, fileSize: bytes.byteLength };
+}
+
+export async function* readCatStream(
+  store: IpfsStore,
+  cid: string,
+  kind: SwarmFsNodeKind,
+  options?: { offset?: number; limit?: number; signal?: AbortSignal },
+): AsyncGenerator<Uint8Array> {
+  const offset = options?.offset ?? 0;
+  const limit = options?.limit;
+  const readOpts = options?.signal ? { signal: options.signal } : {};
+
+  if (kind === "file") {
+    const node = await store.read(cid, readOpts);
+    if (node.type === "directory") {
+      throw new HostError(
+        `Target is a directory. Use "ipab fs ls" to list entries.`,
+        1,
+        "IS_DIRECTORY",
+        "state",
+      );
+    }
+    let skipped = 0;
+    let emitted = 0;
+    for await (const chunk of node.content()) {
+      options?.signal?.throwIfAborted();
+      if (limit !== undefined && emitted >= limit) break;
+      let slice: Uint8Array = chunk;
+      if (skipped < offset) {
+        const remainingSkip = offset - skipped;
+        if (slice.byteLength <= remainingSkip) {
+          skipped += slice.byteLength;
+          continue;
+        }
+        slice = slice.subarray(remainingSkip);
+        skipped = offset;
+      }
+      if (limit !== undefined) {
+        const remainingLimit = limit - emitted;
+        if (slice.byteLength > remainingLimit) {
+          slice = slice.subarray(0, remainingLimit);
+        }
+      }
+      if (slice.byteLength > 0) {
+        emitted += slice.byteLength;
+        yield slice;
+      }
+      if (limit !== undefined && emitted >= limit) break;
+    }
+    return;
+  }
+
+  const bytes = await store.block.get(cid, readOpts);
+  options?.signal?.throwIfAborted();
+  if (offset >= bytes.byteLength) return;
+  const end =
+    limit !== undefined
+      ? Math.min(bytes.byteLength, offset + limit)
+      : bytes.byteLength;
+  const slice = bytes.subarray(offset, end);
+  if (slice.byteLength > 0) yield slice;
 }
 
 function legacyDirectEntries(
@@ -804,6 +905,16 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       result = await statFromContext(ctx);
     }
     if (!result) {
+      const bare = tryExtractBareCidPath(normalized.path);
+      if (bare) {
+        const uri = `ipfs://${bare.cid}${bare.subpath ? `/${bare.subpath}` : ""}`;
+        throw new HostError(
+          `Path "${normalized.path}" not found in Swarm. To read a CID directly, use ${uri}.`,
+          1,
+          "PATH_NOT_FOUND",
+          "state",
+        );
+      }
       throw new HostError(
         `Path "${normalized.path}" does not exist.`,
         1,
@@ -812,6 +923,307 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       );
     }
     return result;
+  }
+
+  async function resolveDirectCidBlock(
+    context: SwarmContext,
+    rootCid: string,
+    subpath: string | undefined,
+    swarmHint?: string,
+  ): Promise<{
+    rootCid: string;
+    normalized: NormalizedFsPath;
+    targetCid: CID;
+    bytes: Uint8Array;
+  }> {
+    const canonicalRoot = CID.parse(rootCid).toV1().toString();
+    const normalized = normalizeSwarmFsPath(subpath, {
+      allowRoot: true,
+      allowTrailingSlash: true,
+    });
+
+    let hintAttached = false;
+    const attachHintSource = async (): Promise<boolean> => {
+      if (hintAttached || !swarmHint || isLocalSwarm(swarmHint)) return false;
+      hintAttached = true;
+      try {
+        const warm = await transport.localHeader(context, swarmHint);
+        if (warm && !warm.header.localSourceReady) {
+          await transport.lazyPrivateSource(
+            context,
+            swarmHint,
+            warm.account,
+            warm.header.config,
+          );
+          warm.header.localSourceReady = true;
+          return true;
+        }
+      } catch {
+        // Best-effort private source attachment; never query Swarm HEAD.
+      }
+      return false;
+    };
+
+    const getBlock = async (cidStr: string): Promise<Uint8Array> => {
+      try {
+        return await context.store.block.get(cidStr);
+      } catch (cause) {
+        if (transport.missingContent(cause) && (await attachHintSource())) {
+          return context.store.block.get(cidStr);
+        }
+        throw cause;
+      }
+    };
+
+    let rootBytes: Uint8Array;
+    try {
+      rootBytes = await getBlock(canonicalRoot);
+    } catch (cause) {
+      if (transport.missingContent(cause)) {
+        throw new HostError(
+          `Content ${canonicalRoot} not found in local Store.`,
+          1,
+          "NOT_FOUND",
+          "state",
+        );
+      }
+      throw cause;
+    }
+
+    if (normalized.isRoot) {
+      return {
+        rootCid: canonicalRoot,
+        normalized,
+        targetCid: CID.parse(canonicalRoot),
+        bytes: rootBytes,
+      };
+    }
+
+    let resolved: CID | undefined;
+    try {
+      resolved = await resolveUnixfsPath(
+        context.store,
+        CID.parse(canonicalRoot),
+        normalized.path,
+      );
+    } catch (cause) {
+      if (transport.missingContent(cause)) {
+        if (await attachHintSource()) {
+          try {
+            resolved = await resolveUnixfsPath(
+              context.store,
+              CID.parse(canonicalRoot),
+              normalized.path,
+            );
+          } catch (retryCause) {
+            if (transport.missingContent(retryCause)) {
+              throw new HostError(
+                `Path "${normalized.path}" not found under ipfs://${canonicalRoot}.`,
+                1,
+                "NOT_FOUND",
+                "state",
+              );
+            }
+            throw retryCause;
+          }
+        } else {
+          throw new HostError(
+            `Path "${normalized.path}" not found under ipfs://${canonicalRoot}.`,
+            1,
+            "NOT_FOUND",
+            "state",
+          );
+        }
+      } else {
+        throw cause;
+      }
+    }
+
+    if (!resolved) {
+      throw new HostError(
+        `Path "${normalized.path}" not found under ipfs://${canonicalRoot}.`,
+        1,
+        "NOT_FOUND",
+        "state",
+      );
+    }
+
+    const canonicalTarget = resolved.toV1();
+    let targetBytes: Uint8Array;
+    try {
+      targetBytes = await getBlock(canonicalTarget.toString());
+    } catch (cause) {
+      if (transport.missingContent(cause)) {
+        throw new HostError(
+          `Path "${normalized.path}" not found under ipfs://${canonicalRoot}.`,
+          1,
+          "NOT_FOUND",
+          "state",
+        );
+      }
+      throw cause;
+    }
+
+    return {
+      rootCid: canonicalRoot,
+      normalized,
+      targetCid: canonicalTarget,
+      bytes: targetBytes,
+    };
+  }
+
+  async function statDirectCidPath(
+    context: SwarmContext,
+    rootCid: string,
+    subpath?: string,
+    options?: { swarmHint?: string },
+  ): Promise<SwarmFsStatResult> {
+    const {
+      rootCid: canonicalRoot,
+      normalized,
+      targetCid,
+      bytes,
+    } = await resolveDirectCidBlock(
+      context,
+      rootCid,
+      subpath,
+      options?.swarmHint,
+    );
+    const info = inspectBlockMetadata(targetCid, bytes);
+    return {
+      swarm: null,
+      headCid: null,
+      rootCid: canonicalRoot,
+      path: normalized.path,
+      cid: targetCid.toString(),
+      kind: info.kind,
+      size: info.size,
+      ...(info.entryCount !== undefined ? { entryCount: info.entryCount } : {}),
+      ...(info.isBundle !== undefined ? { isBundle: info.isBundle } : {}),
+      virtual: false,
+      readOnly: true,
+      snapshotVersion: "cid",
+      source: "cache",
+      verifiedAt: new Date().toISOString(),
+    };
+  }
+
+  async function listDirectCidPath(
+    context: SwarmContext,
+    rootCid: string,
+    subpath?: string,
+    options?: {
+      all?: boolean;
+      recursive?: boolean;
+      maxDepth?: number;
+      maxNodes?: number;
+      swarmHint?: string;
+    },
+  ): Promise<SwarmFsListResult> {
+    const all = Boolean(options?.all);
+    const recursive = Boolean(options?.recursive);
+    const {
+      rootCid: canonicalRoot,
+      normalized,
+      targetCid,
+      bytes,
+    } = await resolveDirectCidBlock(
+      context,
+      rootCid,
+      subpath,
+      options?.swarmHint,
+    );
+
+    const displayTarget = normalized.isRoot
+      ? `ipfs://${canonicalRoot}`
+      : `ipfs://${canonicalRoot}/${normalized.path}`;
+
+    if (targetCid.code !== dagPb.code) {
+      throw new HostError(
+        `Target "${displayTarget}" is not a directory. Use ipab fs stat to inspect it.`,
+        1,
+        "NOT_A_DIRECTORY",
+        "state",
+      );
+    }
+    try {
+      decodeUnixfsDirectory(bytes);
+    } catch {
+      throw new HostError(
+        `Target "${displayTarget}" is not a directory. Use ipab fs stat to inspect it.`,
+        1,
+        "NOT_A_DIRECTORY",
+        "state",
+      );
+    }
+
+    if (!recursive) {
+      const links = await listUnixfsDirectoryLinks(context.store, targetCid);
+      const sortedNames = [...links.keys()].sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
+      const entries: SwarmFsListEntry[] = sortedNames.map((name) => {
+        const link = links.get(name)!;
+        return {
+          name,
+          path: normalized.isRoot ? name : `${normalized.path}/${name}`,
+          cid: link.cid.toString(),
+          size: link.tsize ?? null,
+          kind: "unknown",
+        };
+      });
+      return {
+        swarm: null,
+        headCid: null,
+        rootCid: canonicalRoot,
+        path: normalized.path,
+        cid: targetCid.toString(),
+        recursive: false,
+        all,
+        entries,
+        truncated: false,
+        skippedSubtrees: 0,
+        virtual: false,
+        readOnly: true,
+        snapshotVersion: "cid",
+        source: "cache",
+        verifiedAt: new Date().toISOString(),
+      };
+    }
+
+    const walked = await walkUnixfsTree(context.store, targetCid, {
+      ...(normalized.isRoot ? {} : { prefix: normalized.path }),
+      ...(options?.maxDepth !== undefined
+        ? { maxDepth: options.maxDepth }
+        : {}),
+      ...(options?.maxNodes !== undefined
+        ? { maxNodes: options.maxNodes }
+        : {}),
+    });
+    const entries: SwarmFsListEntry[] = walked.entries.map((entry) => ({
+      name: entry.name,
+      path: entry.path,
+      cid: entry.cid,
+      size: entry.size ?? null,
+      kind: entry.kind,
+    }));
+    return {
+      swarm: null,
+      headCid: null,
+      rootCid: canonicalRoot,
+      path: normalized.path,
+      cid: targetCid.toString(),
+      recursive: true,
+      all,
+      entries,
+      truncated: walked.truncated,
+      skippedSubtrees: walked.skippedSubtrees,
+      virtual: false,
+      readOnly: true,
+      snapshotVersion: "cid",
+      source: "cache",
+      verifiedAt: new Date().toISOString(),
+    };
   }
 
   async function listSwarmFsPath(
@@ -1059,6 +1471,16 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       result = await listFromContext(ctx);
     }
     if (!result) {
+      const bare = tryExtractBareCidPath(normalized.path);
+      if (bare) {
+        const uri = `ipfs://${bare.cid}${bare.subpath ? `/${bare.subpath}` : ""}`;
+        throw new HostError(
+          `Path "${normalized.path}" not found in Swarm. To read a CID directly, use ${uri}.`,
+          1,
+          "PATH_NOT_FOUND",
+          "state",
+        );
+      }
       throw new HostError(
         `Path "${normalized.path}" does not exist.`,
         1,
@@ -1498,6 +1920,8 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
     readSwarmFsSnapshot,
     statSwarmFsPath,
     listSwarmFsPath,
+    statDirectCidPath,
+    listDirectCidPath,
     commitSwarmPaths,
     setSwarmFsPath,
     removeSwarmFsPath,

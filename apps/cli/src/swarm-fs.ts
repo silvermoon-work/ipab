@@ -1,15 +1,22 @@
 import {
+  BINARY_SNIFF_BYTES,
   assertWritableSwarmFsPath,
   createSwarmFs,
+  inspectBlockMetadata,
+  isBinaryBuffer,
   isV7Snapshot,
   listSubtreeNames,
   normalizeSwarmFsPath,
+  parseFsReadTarget,
   protectedRootNames,
+  readCatStream,
   resolveSnapshotName,
+  tryExtractBareCidPath,
   v7RootSkipFiles,
   type BoundHead,
   type CommitSwarmPathsOptions,
   type CommitSwarmPathsResult,
+  type FsReadTarget,
   type NormalizedFsPath,
   type ReadSwarmSnapshotOptions,
   type RemoveSwarmFsPathOptions,
@@ -42,17 +49,24 @@ import {
 } from "./swarm.js";
 
 export {
+  BINARY_SNIFF_BYTES,
   assertWritableSwarmFsPath,
   createSwarmFs,
+  inspectBlockMetadata,
+  isBinaryBuffer,
   isV7Snapshot,
   listSubtreeNames,
   normalizeSwarmFsPath,
+  parseFsReadTarget,
   protectedRootNames,
+  readCatStream,
   resolveSnapshotName,
+  tryExtractBareCidPath,
   v7RootSkipFiles,
   type BoundHead,
   type CommitSwarmPathsOptions,
   type CommitSwarmPathsResult,
+  type FsReadTarget,
   type NormalizedFsPath,
   type ReadSwarmSnapshotOptions,
   type RemoveSwarmFsPathOptions,
@@ -93,6 +107,12 @@ export const statSwarmFsPath: SwarmFs["statSwarmFsPath"] = (...args) =>
 
 export const listSwarmFsPath: SwarmFs["listSwarmFsPath"] = (...args) =>
   defaultSwarmFs.listSwarmFsPath(...args);
+
+export const statDirectCidPath: SwarmFs["statDirectCidPath"] = (...args) =>
+  defaultSwarmFs.statDirectCidPath(...args);
+
+export const listDirectCidPath: SwarmFs["listDirectCidPath"] = (...args) =>
+  defaultSwarmFs.listDirectCidPath(...args);
 
 export const commitSwarmPaths: SwarmFs["commitSwarmPaths"] = (...args) =>
   defaultSwarmFs.commitSwarmPaths(...args);

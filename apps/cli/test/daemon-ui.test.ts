@@ -2,7 +2,15 @@ import { request as httpRequest } from "node:http";
 import { mkdir, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { effectiveConfig, parseValue } from "../src/config.js";
 import { daemonEndpoint, openLoopbackUrl, serveDaemon } from "../src/daemon.js";
 import { DaemonTelemetry } from "../src/daemon-telemetry.js";
@@ -71,6 +79,14 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
   let workDir: string;
   let stateDir: string;
   let close: (() => Promise<void>) | undefined;
+
+  beforeAll(async () => {
+    // Keep cold Vitest module transforms outside the CLI behavior timeout.
+    await Promise.all([
+      import("../src/daemon-api.js"),
+      import("../src/daemon-mcp.js"),
+    ]);
+  });
 
   beforeEach(async () => {
     vi.clearAllMocks();

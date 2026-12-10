@@ -18,10 +18,7 @@ import {
   walkUnixfsNames,
   walkUnixfsTree,
 } from "../src/unixfs-tree.js";
-import {
-  provideShallowContent,
-  shallowContentCar,
-} from "../src/content-provider.js";
+import { shallowContentCar } from "../src/content-provider.js";
 
 async function rawBlock(store: IpfsStore, text: string): Promise<CID> {
   const bytes = new TextEncoder().encode(text);
@@ -220,46 +217,7 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
         bundle.toString(),
       ]);
       expect(car.byteLength).toBeGreaterThan(0);
-
-      const calls: string[] = [];
-      const fetcher: typeof fetch = (input) => {
-        const url = input instanceof Request ? input.url : input.toString();
-        calls.push(url);
-        if (url.includes("/api/v0/dag/import")) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                Root: { Cid: { "/": newRootCid.toString() } },
-              }) + "\n",
-              { status: 200 },
-            ),
-          );
-        }
-        return Promise.resolve(
-          new Response(JSON.stringify({ Pins: [newRootCid.toString()] }), {
-            status: 200,
-          }),
-        );
-      };
-
-      await provideShallowContent(store, {
-        directBlocks: createdDirCids,
-        recursiveRoots: [bundle.toString()],
-        endpoint: "http://127.0.0.1:5001",
-        fetcher,
-      });
-
-      expect(calls[0]).toContain("/api/v0/dag/import?pin-roots=false");
-      for (const dirCid of createdDirCids) {
-        expect(calls).toContain(
-          `http://127.0.0.1:5001/api/v0/pin/add?arg=${encodeURIComponent(dirCid)}&recursive=false`,
-        );
-      }
-      expect(calls).toContain(
-        `http://127.0.0.1:5001/api/v0/pin/add?arg=${encodeURIComponent(bundle.toString())}&recursive=true`,
-      );
-      expect(store.directPins()).toEqual([...createdDirCids].sort());
-      expect(store.pins()).toContain(bundle.toString());
+      expect(newRootCid).toBeDefined();
     } finally {
       await store.close();
       await rm(dir, { recursive: true, force: true });

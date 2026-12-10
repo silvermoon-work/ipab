@@ -2,10 +2,9 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { lstat, mkdir, rmdir, unlink, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import { ContentBundleError, openBundle } from "@ipab/bundle";
-import { ScopeApiError } from "@ipab/bundle/pointer/scope";
 import {
   ContentError,
   IpfsStore,
@@ -101,24 +100,17 @@ import {
 import type { UnixfsMutation } from "./unixfs-tree.js";
 import {
   accountProfile,
-  approveMembership,
   artifactValue,
   bindPublicationSource,
-  createSwarm,
-  exportRequest,
-  grantPivotAuthority,
   inspectSwarmStatus,
   pinNameSubscription,
   pinReference,
-  removeMember,
   removeSwarmAssociation,
   removeSwarmSkill,
   removeSwarmTemplate,
-  replicateSwarm,
-  requestMembership,
   resolveReference,
   resolveTemplateSelector,
-  resumeRemoval,
+  retiredLegacySwarmError,
   searchNames,
   setSwarmAssociation,
   setSwarmSkill,
@@ -133,8 +125,6 @@ import {
   swarmTypeSkill,
   swarmTypeSkills,
   updateAccountProfile,
-  updateProfile,
-  updateSwarm,
   type SwarmContext,
 } from "./swarm.js";
 import { loadApp, OutputSpace, validatedBundle } from "./space.js";
@@ -151,7 +141,6 @@ import {
   type SessionMode,
   type SessionRunHost,
 } from "./daemon-session-registry.js";
-import type { MemberRole } from "./swarm-envelope.js";
 import type { InProcessKeyedMutex } from "./swarm.js";
 
 export class KeyedMutex {
@@ -404,19 +393,6 @@ function errorToPayload(cause: unknown): {
         message: cause.message,
         exitCode: cause.exitCode,
         phase: cause.phase,
-      },
-    };
-  }
-  if (cause instanceof ScopeApiError) {
-    const status =
-      cause.status === 412 ? 409 : cause.status >= 400 ? cause.status : 500;
-    return {
-      status,
-      payload: {
-        code: cause.status === 412 ? "CAS_CONFLICT" : "SCOPE_API_ERROR",
-        message: message(cause),
-        exitCode: 1,
-        phase: "swarm",
       },
     };
   }
@@ -762,8 +738,6 @@ export class DaemonService {
     const items = this.effectiveItems({ includeSecrets });
     const value = (key: ConfigKey) =>
       items.find((item) => item.key === key)!.value;
-    const pointerServiceValue = value("pointers.service");
-    const pointerApiKeyValue = includeSecrets ? value("pointers.apiKey") : null;
     const pivotItem = items.find((item) => item.key === "swarm.pivot")!;
     const store = await this.getStore();
     return {
@@ -785,12 +759,6 @@ export class DaemonService {
       },
       ...(this.customFetch ? { fetch: this.customFetch } : {}),
       ...(this.ensureDaemonFn ? { ensureDaemon: this.ensureDaemonFn } : {}),
-      ...(typeof pointerServiceValue === "string"
-        ? { pointerService: pointerServiceValue }
-        : {}),
-      ...(typeof pointerApiKeyValue === "string"
-        ? { pointerApiKey: pointerApiKeyValue }
-        : {}),
     };
   }
 
@@ -1311,19 +1279,8 @@ export class DaemonService {
       return {
         pattern: "/v1/swarms/update",
         params: {},
-        handler: async ({ body, diagnostic }) => {
-          const swarm = requireSwarmParam(body);
-          const url = this.state.resolveSwarm(swarm);
-          const name = optionalString(body, "name");
-          const description = optionalString(body, "description");
-          return this.withSwarmContext(async (ctx) => {
-            const updated = await updateSwarm(ctx, url, {
-              ...(name !== undefined ? { name } : {}),
-              ...(description !== undefined ? { description } : {}),
-            });
-            this.onSwarmChange?.(url);
-            return updated;
-          }, diagnostic);
+        handler: () => {
+          throw retiredLegacySwarmError("swarm update");
         },
       };
     }
@@ -1331,17 +1288,8 @@ export class DaemonService {
       return {
         pattern: "/v1/swarms/replicate",
         params: {},
-        handler: async ({ body, signal, diagnostic }) => {
-          const swarm = requireSwarmParam(body);
-          const url = this.state.resolveSwarm(swarm);
-          const pivot = optionalString(body, "pivot");
-          return this.withSwarmContext(
-            (ctx) =>
-              replicateSwarm(ctx, url, signal, {
-                ...(pivot !== undefined ? { pivot } : {}),
-              }),
-            diagnostic,
-          );
+        handler: () => {
+          throw retiredLegacySwarmError("swarm replicate");
         },
       };
     }
@@ -3072,118 +3020,22 @@ export class DaemonService {
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
   ): Promise<unknown> {
-    const includeSecrets = !(
-      action === "profile" && !optionalString(body, "swarm")
-    );
-    const ctx = await this.createSwarmContext(diagnostic, { includeSecrets });
-    try {
-      switch (action) {
-        case "create": {
-          const service = optionalString(body, "service");
-          const resume = optionalString(body, "resume");
-          const alias = optionalString(body, "alias");
-          const addresses = optionalStringArray(body, "addresses");
-          const name = optionalString(body, "name");
-          const description = optionalString(body, "description");
-          const configUrl = await createSwarm(ctx, {
-            ...defined({ service, resume, alias, addresses }),
-            properties: {
-              name: name ?? "",
-              description: description ?? "",
-            },
-          });
-          this.onSwarmChange?.(configUrl);
-          return {
-            configUrl,
-            alias: this.state.registeredSwarm(configUrl).alias,
-            savedCurrent:
-              this.state.config({ includeSecrets: false })["swarm.default"] ??
-              null,
-          };
-        }
-        case "request": {
-          const swarm = requireSwarmParam(body);
-          const url = this.state.resolveSwarm(swarm);
-          const rawOutput = optionalString(body, "output");
-          const cwd = optionalString(body, "cwd");
-          const output =
-            rawOutput !== undefined &&
-            cwd !== undefined &&
-            !isAbsolute(rawOutput) &&
-            resolve(cwd) !== process.cwd()
-              ? resolve(cwd, rawOutput)
-              : rawOutput;
-          const roleRaw = optionalString(body, "role");
-          const role: MemberRole | undefined =
-            roleRaw === undefined
-              ? undefined
-              : roleRaw === "pivot" || roleRaw === "ordinary"
-                ? roleRaw
-                : syntax('Field "role" must be "ordinary" or "pivot".');
-          return requestMembership(ctx, url, defined({ output, role }));
-        }
-        case "approve": {
-          const input = body.request ?? body.input;
-          if (
-            typeof input !== "string" &&
-            (!input || typeof input !== "object")
-          ) {
-            syntax('Field "input" or "request" is required for approve.');
-          }
-          const again = optionalBoolean(body, "again");
-          const pivot = optionalBoolean(body, "pivot");
-          const approved = await approveMembership(
-            ctx,
-            input as Parameters<typeof approveMembership>[1],
-            defined({ again, pivot }),
-          );
-          this.onSwarmChange?.();
-          return { approved };
-        }
-        case "pivot-grant": {
-          const swarm = requireSwarmParam(body);
-          const url = this.state.resolveSwarm(swarm);
-          const member = requireString(body, "member");
-          const granted = await grantPivotAuthority(ctx, url, member);
-          this.onSwarmChange?.(url);
-          return granted;
-        }
-        case "export": {
-          const swarm = requireSwarmParam(body);
-          const url = this.state.resolveSwarm(swarm);
-          const output = optionalString(body, "output") ?? "";
-          const member = await exportRequest(ctx, url, output);
-          return { member, file: member };
-        }
-        case "exclude": {
-          const swarm = requireSwarmParam(body);
-          const url = this.state.resolveSwarm(swarm);
-          const member = requireString(body, "member");
-          await removeMember(ctx, url, member);
-          this.onSwarmChange?.(url);
-          return { swarm: url, excluded: member };
-        }
-        case "resume": {
-          const swarm = requireSwarmParam(body);
-          const url = this.state.resolveSwarm(swarm);
-          await resumeRemoval(ctx, url);
-          this.onSwarmChange?.(url);
-          return { swarm: url, resumed: true };
-        }
-        case "profile": {
-          const swarm = optionalString(body, "swarm");
-          if (swarm) {
-            const url = this.state.resolveSwarm(swarm);
-            const addresses = optionalStringArray(body, "addresses");
-            const pivot = optionalBoolean(body, "pivot");
-            const updated = await updateProfile(
-              ctx,
-              url,
-              defined({ addresses, pivot }),
-            );
-            this.onSwarmChange?.(url);
-            return updated;
-          }
+    switch (action) {
+      case "create":
+      case "request":
+      case "approve":
+      case "pivot-grant":
+      case "export":
+      case "exclude":
+      case "resume":
+        throw retiredLegacySwarmError(`swarm ${action}`);
+      case "profile": {
+        const swarm = optionalString(body, "swarm");
+        if (swarm) throw retiredLegacySwarmError("swarm profile");
+        const ctx = await this.createSwarmContext(diagnostic, {
+          includeSecrets: false,
+        });
+        try {
           const name = optionalString(body, "name");
           const description = optionalString(body, "description");
           const updated = await updateAccountProfile(
@@ -3192,17 +3044,17 @@ export class DaemonService {
           );
           this.onSwarmChange?.();
           return updated;
+        } finally {
+          await this.finishSwarmContext(ctx);
         }
-        default:
-          throw new HostError(
-            `Unknown swarm governance action "${action}".`,
-            2,
-            "UNKNOWN_ACTION",
-            "swarm",
-          );
       }
-    } finally {
-      await this.finishSwarmContext(ctx);
+      default:
+        throw new HostError(
+          `Unknown swarm governance action "${action}".`,
+          2,
+          "UNKNOWN_ACTION",
+          "swarm",
+        );
     }
   }
 

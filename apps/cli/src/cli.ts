@@ -9,7 +9,6 @@ import {
   LOCAL_SWARM_URL,
   configKey,
   effectiveConfig,
-  isLocalSwarm,
   parseValue,
   publicUrl,
   stateLocation,
@@ -41,10 +40,6 @@ import type {
   swarmMembers,
   swarmTemplates,
   updateAccountProfile,
-  updateSwarm,
-  replicateSwarm,
-  requestMembership,
-  grantPivotAuthority,
   removeSwarmTemplate,
   removeSwarmSkill,
   swarmTypeSkills,
@@ -156,22 +151,13 @@ const commands: Record<string, string> = {
     "skills sync [NAMES...] [--agent AGENT]... [--override-existing] [--dry-run] [--yes] [--refresh | --no-refresh]",
   doctor: "doctor [--fix [--yes]]",
   profile: "profile [--name NAME] [--description TEXT]",
-  "swarm create": "swarm create [--service URL] [--resume OPERATION]",
-  "swarm request": "swarm request URL_OR_ALIAS [--pivot] [--output FILE]",
-  "swarm export": "swarm export --output FILE",
-  "swarm approve": "swarm approve REQUEST_FILE [--pivot] [--again] --yes",
-  "swarm pivot grant": "swarm pivot grant MEMBER_PUBLIC_KEY --yes",
-  "swarm exclude": "swarm exclude MEMBER_PUBLIC_KEY --yes",
-  "swarm resume": "swarm resume",
-  "swarm profile": "swarm profile [--address MULTIADDR] [--pivot true|false]",
+  "swarm profile": "swarm profile --name NAME [--description TEXT]",
   "swarm status": "swarm status [--refresh | --no-refresh]",
-  "swarm replicate": "swarm replicate [--pivot MEMBER]",
   "swarm members": "swarm members [--refresh | --no-refresh]",
   "swarm list": "swarm list",
   "swarm set": "swarm set ALIAS CONFIG_URL [--yes]",
   "swarm use": "swarm use URL_OR_ALIAS",
   "swarm remove": "swarm remove URL_OR_ALIAS",
-  "swarm update": "swarm update [--name TEXT] [--description TEXT]",
   "swarm join":
     "swarm join HUB_URL --owner OWNER_PUBLIC_KEY [--swarm-id ID] [--name NAME] [--note TEXT] [--code JOIN_CODE] [--alias ALIAS]",
   "swarm connect":
@@ -213,8 +199,7 @@ const commands: Record<string, string> = {
   "templates set": "templates set NAME SOURCE [--expect OLD_TARGET_CID]",
   "templates remove": "templates remove NAME --expect OLD_TARGET_CID",
   "config get": "config get [KEY]",
-  "config set":
-    "config set KEY VALUE\n       ipab config set pointers.apiKey - < protected-key-file",
+  "config set": "config set KEY VALUE",
   "config reset": "config reset KEY",
   "store usage": "store usage",
   "store gc": "store gc",
@@ -265,8 +250,7 @@ const commandHelp: Record<
       "Synchronizes the latest HEAD/State and automatically syncs Skills (to universal), Templates and Registry App Bundles for each activated Swarm on startup and every swarm.syncInterval seconds (default 60; IPAB_SWARM_SYNC_INTERVAL). Preserves local edits and other sources.",
       "Serves a read-only loopback status WebUI on 127.0.0.1 (automatic port by default; configurable via daemon.uiPort / IPAB_DAEMON_UI_PORT). Inspect or open it with `ipab daemon ui [--open]`.",
       "Normal operations reuse one background daemon on demand per state-dir, including local source binding. Help/version, doctor and stateless local authoring remain direct. No OS startup service is installed.",
-      "Ctrl-C / TERM drains foreground operations and releases the device/state-dir lock; Kubo stays running. An existing background daemon already owns this lock.",
-      "Role and relay candidate changes restart only the verified managed Kubo node.",
+      "Ctrl-C / TERM drains foreground operations and releases the device/state-dir lock. An existing background daemon already owns this lock.",
     ],
   },
   "daemon ui": {
@@ -282,7 +266,7 @@ const commandHelp: Record<
     ],
     notes: [
       "Ensures the local daemon is running for the selected state-dir, then shows or opens its protected loopback status WebUI.",
-      "The WebUI binds strictly to 127.0.0.1, validates Host/Origin headers against DNS rebinding, and never exposes private keys, swarm.key or Kubo Bearer tokens.",
+      "The WebUI binds strictly to 127.0.0.1, validates Host/Origin headers against DNS rebinding, and never exposes private keys or Hub credentials.",
     ],
   },
   "templates list": {
@@ -449,7 +433,7 @@ const commandHelp: Record<
     ],
     notes: [
       "Independent of Swarm selection. Reading never creates an identity, persists a profile or activates a node.",
-      "An explicit update prepares a missing account identity without starting Kubo.",
+      "An explicit update prepares a missing account identity locally.",
       "Updates persist locally first, then synchronize all registered memberships without changing network addresses. Partial failure exits nonzero and reports every result.",
       "Retry the same profile update, or normally activate a failed membership to synchronize the saved profile.",
       "First use preserves unanimous legacy values; conflicting fields require an explicit choice. New memberships adopt this same profile.",
@@ -464,159 +448,39 @@ const commandHelp: Record<
       "ipab --json doctor --fix --yes",
     ],
     options: [
-      "--fix  Repair missing components, cache official archives to verify existing Kubo without reinstall, and authorize healthy compatible upgrades within ^0.43.2.",
+      "--fix  Repair missing local state or identity components.",
       "--yes  Authorize planned repairs without prompting; requires --fix.",
     ],
     notes: [
-      "Always checks local state/configuration, managed Kubo, HOME identity, local Swarm registry, compatible updates and the CLI-bundled IPAB Skill for detected Agents.",
+      "Always checks local state/configuration, HOME identity, local Swarm registry and the CLI-bundled IPAB Skill for detected Agents.",
       "--fix also installs/updates the bundled IPAB Skill globally using the pinned official installer, without joining a Swarm. Custom content and Swarm-managed Skills are never overwritten.",
-      "Inspection never creates state, locks, credentials or caches. Official release metadata may be queried; unavailable updates are not claimed current.",
-      "Healthy current components are reused without download or confirmation. Fixed protected archive cache is automatic.",
-      "Unverified existing Kubo: --fix may download/cache its exact-version official archive for byte comparison only; never execute it to authenticate itself or overwrite a mismatch.",
-      "Does not create Swarm repos, start or contact any daemon, deploy services or install login startup.",
+      "Inspection never creates state, locks, credentials or caches.",
+      "Does not start or contact any daemon, deploy services or install login startup.",
     ],
-  },
-  "swarm create": {
-    summary: "Create a swarm using the account HOME identity",
-    options: [
-      "--service URL  Must match the protected pointers.service origin.",
-      "--resume OPERATION  Recover the same saved create/idempotency result.",
-      "--name TEXT  Initial mutable swarm name.",
-      "--description TEXT  Initial mutable description.",
-      "--alias ALIAS  Optional local registry alias (not the shared name).",
-    ],
-    examples: [
-      "ipab config set pointers.service https://service.example",
-      "ipab config set pointers.apiKey -",
-      "ipab swarm create",
-    ],
-    notes: [
-      "Creation uses the protected, origin-bound API key and owner possession proof.",
-      "Installs checksum-verified Kubo on demand; each Swarm has its own protected repo and ports.",
-      "Returns the public organization configuration URL; owner needs no certificate.",
-    ],
-  },
-  "swarm request": {
-    summary: "Save and export a signed self-contained membership Request",
-    examples: [
-      "ipab swarm request work",
-      "ipab swarm request CONFIG_URL --output request.json",
-    ],
-    options: [
-      "--pivot        Request Pivot Member role (HEAD write + ScopeWriteReceipt issuer); defaults to ordinary.",
-      "--output FILE  Export to a new file instead of stdout; never overwrites.",
-    ],
-    notes: [
-      "Verify the printed Owner fingerprint through an independent trusted channel before manually sending the Request file to the Owner.",
-      "Without --output, stdout is the signed Request JSON, including in --json mode.",
-      "With --output, reports the file on stderr; --json returns file, member and ownerFingerprint.",
-      "Retries export the exact saved Request without expiry.",
-      "No Invite, Response file, password or Join. Next normal use fetches and decrypts the approved package.",
-      "Accepts a local alias or a configuration URL. Never changes local registrations, aliases or the saved default; use ipab swarm set ALIAS CONFIG_URL separately.",
-    ],
-  },
-  "swarm approve": {
-    summary: "Owner signs a certificate for an exact request",
-    options: [
-      "--yes  Explicit approval; required outside a TTY.",
-      "--pivot  Also authorize this member to sign HEAD write receipts as a Pivot.",
-      "--again  Explicit fresh approval of an old Request; history is advisory.",
-    ],
-    examples: [
-      "ipab --swarm work swarm approve request.json --yes",
-      "ipab --swarm work swarm approve request.json --pivot --yes",
-      "ipab --swarm work swarm approve - --yes < request.json",
-    ],
-    notes: [
-      "Use '-' to read Request JSON from stdin (maximum 16 KiB); --yes is required and no confirmation prompt reads stdin.",
-      "Ordinary approval grants only the member's profile write access; --pivot also grants current HEAD write authority. Exact-ID certificates have no expiry; revoking Pivot HEAD authority requires swarm exclude.",
-    ],
-  },
-  "swarm pivot grant": {
-    summary: "Owner grants an approved member Pivot HEAD receipt authority",
-    options: ["--yes  Explicit confirmation; required."],
-    examples: ["ipab --swarm work swarm pivot grant MEMBER_PUBLIC_KEY --yes"],
-    notes: [
-      "Re-issues the approved member's ScopeCertificate with current HEAD and profile write access and updates their approval envelope without rotating the epoch.",
-      "Exact-ID certificates are stateless with no expiry; revoking Pivot HEAD authority requires swarm exclude (epoch/HEAD rotation).",
-    ],
-  },
-  "swarm export": {
-    summary: "Re-export the same persisted Request",
-    examples: ["ipab --swarm work swarm export --output request.json"],
-  },
-  "swarm exclude": {
-    summary: "Owner removes a member with irreversible HEAD/key rotation",
-    examples: ["ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes"],
-    notes: [
-      "Freezes the old HEAD atomically, preserves its final committed publication, rotates the key and remaining packages, deletes the leaving profile and retires the old HEAD.",
-    ],
-  },
-  "swarm resume": {
-    summary: "Owner resumes an interrupted organization switch",
-    examples: ["ipab --swarm work swarm resume"],
   },
   "swarm profile": {
-    summary: "Configure your selected Swarm's address and Pivot role",
+    summary: "Update your member profile on a self-hosted Hub Swarm",
     options: [
-      "--pivot true|false  Declare or withdraw this member's Pivot backbone role.",
+      "--name TEXT         Display name for this Hub Swarm.",
+      "--description TEXT  Optional profile description.",
     ],
     examples: [
-      "ipab --swarm work swarm profile --address /ip4/192.168.1.12/tcp/4001/p2p/PEER_ID",
-      "ipab --swarm work swarm profile --pivot true",
+      'ipab --swarm work swarm profile --name "Alice" --description "Maintainer"',
     ],
     notes: [
-      "Personal name/description are managed only by ipab profile, not this network configuration command.",
-      "Pivot provides backbone connectivity and durable published-content Pin service through daemon. Keep it online with sufficient storage.",
-    ],
-  },
-  "swarm replicate": {
-    summary: "Replicate the complete local current HEAD to a remote Pivot",
-    options: [
-      "--pivot MEMBER  Target one declared Pivot by exact member name, public key or PeerID.",
-    ],
-    examples: [
-      "ipab --swarm work swarm replicate --pivot scott-office-ubuntu",
-      "ipab --json --swarm work swarm replicate",
-    ],
-    notes: [
-      "Requires approved membership and the complete current HEAD locally. Works behind NAT; no source address publication is required.",
-      "Checks Pivot readiness and idempotently copies to an unready Pivot. Stops after the first ready replica; --pivot restricts all work to that member. Never changes HEAD or bypasses a write receipt.",
-      "Progress goes to stderr; --json returns the HEAD and per-Pivot results. At least one Pivot must confirm readiness for success.",
+      "Applies to self-hosted Hub Swarms (joined via ipab swarm join / ipab swarm connect).",
+      "Personal account profile is managed by ipab profile.",
     ],
   },
   "swarm members": {
-    summary: "List every public member, including the Owner",
-    options: [
-      "--refresh / --no-refresh  Fetch public Variables now / reuse the saved inspection, fetching if missing.",
-      "--local  Deprecated no-op; local daemon observations are always included.",
-    ],
-    examples: [
-      "ipab --swarm work swarm members",
-      "ipab --json swarm members --refresh",
-    ],
-    notes: [
-      "Default: reuse the inspection cache, fetching public Variables if missing. Includes Pivot declarations and existing daemon observations; no HOME identity access, node activation or probes.",
-      "PIVOT: - for ordinary members; selected, cooldown, unknown, self or candidate for declared Pivots. Selected means applied configuration, not connectivity.",
-    ],
+    summary: "List Swarm members",
+    options: ["--refresh / --no-refresh  Refresh member state."],
+    examples: ["ipab --swarm work swarm members", "ipab --json swarm members"],
   },
   "swarm status": {
-    summary: "Inspect cached Swarm directory, HEAD and local networking",
-    options: [
-      "--refresh / --no-refresh  Fetch public Variables now / reuse the saved inspection, fetching if missing.",
-      "--local  Deprecated no-op; never activates a node.",
-    ],
-    examples: [
-      "ipab swarm status",
-      "ipab --swarm work swarm status",
-      "ipab --swarm work swarm status --refresh",
-    ],
-    notes: [
-      "Default: reuse the inspection cache, fetching public Variables if missing. Refresh verifies Config, Scope, members, Profiles and HEAD, not connectivity or State content.",
-      "Always shows daemon freshness, Pivot selection, probes/cooldown and separately timestamped daemon connection snapshots. Never contacts Kubo, initializes HOME identity, changes remote profiles or activates a node.",
-      "State content is explicitly unavailable in inspection; use get ipab:/// to obtain the State Bundle.",
-      "Local connectivity is not global availability; a relay connection does not guarantee content transfer.",
-    ],
+    summary: "Inspect Swarm status and HEAD metadata",
+    options: ["--refresh / --no-refresh  Refresh Swarm status."],
+    examples: ["ipab swarm status", "ipab --swarm work swarm status"],
   },
   "swarm list": {
     summary: "List local swarm registrations and the effective selection",
@@ -649,22 +513,6 @@ const commandHelp: Record<
     examples: ["ipab swarm remove work"],
     notes: [
       "Preserves credentials, content and remote membership. Clears a matching saved default without selecting a replacement.",
-    ],
-  },
-  "swarm update": {
-    summary: "Owner updates public organization information",
-    options: [
-      "--name TEXT  Replace the shared display name; empty text clears it.",
-      "--description TEXT  Replace the shared description; empty text clears it.",
-    ],
-    examples: [
-      'ipab --swarm work swarm update --name "Team" --description "Shared workspace"',
-      'ipab swarm update --description ""',
-    ],
-    notes: [
-      "Requires at least one field. Members can change only their own profile.",
-      "Content-CID CAS prevents overwriting concurrent organization changes.",
-      "Shared name changes do not rename local registry aliases.",
     ],
   },
   "swarm join": {
@@ -835,7 +683,6 @@ const commandHelp: Record<
       "Every valid Content Bundle, including App and Meta, creates an Artifact. Occupied Names require --expect EXACT_OLD_CID, never the unwrapped payload. The exact old Bundle is previous; no synthetic baseline is created.",
       "For direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID]. --snapshot is rejected (exit 2). Unlike old initial-only snapshots, FS allows same-target no-op. Current payloads have ordinary CID pins; previous history has independent protection.",
       "Different-name CAS contention is rebased; same-name edits conflict (exit 3).",
-      "Kubo pin confirmation precedes HEAD; it does not prove a remote device is online.",
     ],
   },
   get: {
@@ -873,7 +720,7 @@ const commandHelp: Record<
     examples: ["ipab store gc", "ipab --json store gc"],
     notes: [
       "Preserves pins, all participating owners, pending operations and staged imports.",
-      "Does not unpin, clear history, delete unknown files or request Kubo daemon GC.",
+      "Does not unpin, clear history, or delete unknown files.",
     ],
   },
   "templates render": {
@@ -1232,15 +1079,12 @@ const commandHelp: Record<
   "config set": {
     summary: "Save a local configuration value",
     examples: [
-      "ipab config set pointers.apiKey -",
       "ipab config set store.gateway http://127.0.0.1:8080",
       "ipab config set history.enabled false",
     ],
     notes: [
       "store.gateway is a read-only HTTP gateway; blocks, pins and GC remain local.",
-      "pointers.service is a canonical HTTPS origin (HTTP loopback allowed).",
-      "pointers.apiKey is accepted only through stdin using VALUE '-'; queries and confirmations redact it.",
-      "SQLite state is account-only even without a key. Reading or saving a nonempty key rechecks Unix modes or Windows ACLs.",
+      "SQLite state is account-only.",
     ],
   },
   "config reset": {
@@ -1699,7 +1543,6 @@ export function parse(argv: readonly string[]): Parsed {
       return result;
     } else result.path = `${group} ${tokens.shift()!}`;
     if (
-      result.path === "swarm pivot" ||
       result.path === "hub request" ||
       result.path === "hub member" ||
       result.path === "hub authority"
@@ -1720,10 +1563,41 @@ export function parse(argv: readonly string[]): Parsed {
     tokens.shift();
     result.path = "daemon ui";
   }
-  if (result.path === "swarm add")
-    syntax(
-      "swarm add was removed. Use ipab swarm set ALIAS CONFIG_URL for local naming, then ipab swarm request ALIAS to request membership.",
+  const retiredSwarmCommands = new Set([
+    "swarm create",
+    "swarm request",
+    "swarm approve",
+    "swarm exclude",
+    "swarm pivot",
+    "swarm replicate",
+    "swarm export",
+    "swarm resume",
+    "swarm update",
+    "swarm add",
+  ]);
+  if (retiredSwarmCommands.has(result.path)) {
+    throw new HostError(
+      `"ipab ${result.path}" has been retired along with the legacy Scope/Pivot Swarm protocol. Use a self-hosted Hub instead: ipab hub, ipab swarm join, or ipab swarm connect.`,
+      1,
+      "LEGACY_COMMAND_RETIRED",
+      "cli",
     );
+  }
+  if (
+    result.path === "swarm profile" &&
+    tokens.some((token) =>
+      ["--pivot", "--address"].some(
+        (flag) => token === flag || token.startsWith(`${flag}=`),
+      ),
+    )
+  ) {
+    throw new HostError(
+      '"ipab swarm profile" with --pivot/--address has been retired along with the legacy Scope/Pivot Swarm protocol. Use a self-hosted Hub instead: ipab hub, ipab swarm join, or ipab swarm connect.',
+      1,
+      "LEGACY_COMMAND_RETIRED",
+      "cli",
+    );
+  }
   if (!commands[result.path]) syntax(`Unknown command "${result.path}".`);
   if (group === "skills" && swarms.length > 1)
     syntax(
@@ -1744,14 +1618,6 @@ export function parse(argv: readonly string[]): Parsed {
     result.help = true;
     return result;
   }
-  if (
-    result.path === "config set" &&
-    tokens.includes("pointers.apiKey") &&
-    !(tokens.length === 2 && tokens[1] === "-")
-  )
-    syntax(
-      "API key must be provided through '-' and piped stdin; never pass it in command arguments.",
-    );
   const booleans = result.path.startsWith("skills ")
     ? result.path === "skills sync"
       ? ["dry-run", "yes", "override-existing", "force", "no-force"]
@@ -1795,120 +1661,81 @@ export function parse(argv: readonly string[]): Parsed {
                                 : ["force", "no-force"]
                             : result.path === "search"
                               ? ["all", "current", "force", "no-force"]
-                              : result.path === "swarm request"
-                                ? ["pivot"]
-                                : result.path === "swarm approve"
-                                  ? ["yes", "again", "pivot"]
-                                  : ["swarm status", "swarm members"].includes(
-                                        result.path,
-                                      )
-                                    ? ["local", "force", "no-force"]
-                                    : [
-                                          "swarm exclude",
-                                          "swarm set",
-                                          "swarm pivot grant",
-                                        ].includes(result.path)
-                                      ? ["yes"]
-                                      : result.path === "register set"
-                                        ? ["replace"]
-                                        : result.path === "history remove"
-                                          ? ["yes", "delete-output"]
-                                          : result.path === "open"
-                                            ? [
-                                                "log",
-                                                "raw",
-                                                "force",
-                                                "no-force",
-                                              ]
-                                            : result.path === "pin"
-                                              ? ["force", "no-force"]
-                                              : result.path === "daemon ui"
-                                                ? ["open"]
-                                                : [];
+                              : ["swarm status", "swarm members"].includes(
+                                    result.path,
+                                  )
+                                ? ["local", "force", "no-force"]
+                                : result.path === "swarm set"
+                                  ? ["yes"]
+                                  : result.path === "register set"
+                                    ? ["replace"]
+                                    : result.path === "history remove"
+                                      ? ["yes", "delete-output"]
+                                      : result.path === "open"
+                                        ? ["log", "raw", "force", "no-force"]
+                                        : result.path === "pin"
+                                          ? ["force", "no-force"]
+                                          : result.path === "daemon ui"
+                                            ? ["open"]
+                                            : [];
   if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
-    result.path === "swarm create"
-      ? ["service", "resume", "name", "description", "alias"]
-      : result.path === "swarm join"
-        ? ["owner", "swarm-id", "name", "note", "code", "alias"]
-        : result.path === "swarm connect"
-          ? ["owner", "swarm-id", "alias"]
-          : result.path === "hub init"
-            ? ["name", "dir", "max-history"]
-            : result.path === "hub serve"
-              ? ["dir", "listen", "join-code"]
-              : result.path === "hub ui"
-                ? ["hub-url", "owner", "swarm", "hub-dir", "port"]
-                : result.path === "hub request list" ||
-                    result.path === "hub member list" ||
-                    result.path === "hub member remove" ||
-                    result.path === "hub authority update"
-                  ? ["url", "owner"]
-                  : result.path === "hub request review" ||
-                      result.path === "hub member add"
-                    ? ["permissions", "url", "owner"]
-                    : result.path === "swarm request"
-                      ? ["output"]
-                      : result.path === "swarm export"
+    result.path === "swarm join"
+      ? ["owner", "swarm-id", "name", "note", "code", "alias"]
+      : result.path === "swarm connect"
+        ? ["owner", "swarm-id", "alias"]
+        : result.path === "hub init"
+          ? ["name", "dir", "max-history"]
+          : result.path === "hub serve"
+            ? ["dir", "listen", "join-code"]
+            : result.path === "hub ui"
+              ? ["hub-url", "owner", "swarm", "hub-dir", "port"]
+              : result.path === "hub request list" ||
+                  result.path === "hub member list" ||
+                  result.path === "hub member remove" ||
+                  result.path === "hub authority update"
+                ? ["url", "owner"]
+                : result.path === "hub request review" ||
+                    result.path === "hub member add"
+                  ? ["permissions", "url", "owner"]
+                  : result.path === "swarm profile" || result.path === "profile"
+                    ? ["name", "description"]
+                    : [
+                          "publish",
+                          "templates set",
+                          "templates remove",
+                          "fs set",
+                          "fs rm",
+                          "fs cat",
+                        ].includes(result.path)
+                      ? result.path === "fs set"
+                        ? ["expect", "source"]
+                        : result.path === "fs cat"
+                          ? ["offset", "limit"]
+                          : ["expect"]
+                      : result.path === "get"
                         ? ["output"]
-                        : result.path === "swarm profile"
-                          ? flags.swarm !== undefined
-                            ? ["address", "pivot", "name", "description"]
-                            : ["address", "pivot"]
-                          : result.path === "swarm replicate"
-                            ? ["pivot"]
-                            : result.path === "swarm update" ||
-                                result.path === "profile"
-                              ? ["name", "description"]
-                              : result.path === "swarm approve"
-                                ? []
-                                : [
-                                      "publish",
-                                      "templates set",
-                                      "templates remove",
-                                      "fs set",
-                                      "fs rm",
-                                      "fs cat",
-                                    ].includes(result.path)
-                                  ? result.path === "fs set"
-                                    ? ["expect", "source"]
-                                    : result.path === "fs cat"
-                                      ? ["offset", "limit"]
-                                      : ["expect"]
-                                  : result.path === "get"
-                                    ? ["output"]
-                                    : result.path === "search"
-                                      ? [
-                                          "prefix",
-                                          "kind",
-                                          "schema",
-                                          "limit",
-                                          "offset",
-                                        ]
-                                      : result.path === "templates render"
-                                        ? ["description"]
-                                        : result.path === "bundle build" ||
-                                            result.path === "build"
-                                          ? ["output"]
-                                          : result.path === "history list"
-                                            ? [
-                                                "app",
-                                                "status",
-                                                "since",
-                                                "until",
-                                                "limit",
-                                                "before",
-                                              ]
-                                            : result.path === "history remove"
-                                              ? [
-                                                  "app",
-                                                  "status",
-                                                  "since",
-                                                  "until",
-                                                ]
-                                              : result.path === "skills remove"
-                                                ? ["global"]
-                                                : [];
+                        : result.path === "search"
+                          ? ["prefix", "kind", "schema", "limit", "offset"]
+                          : result.path === "templates render"
+                            ? ["description"]
+                            : result.path === "bundle build" ||
+                                result.path === "build"
+                              ? ["output"]
+                              : result.path === "history list"
+                                ? [
+                                    "app",
+                                    "status",
+                                    "since",
+                                    "until",
+                                    "limit",
+                                    "before",
+                                  ]
+                                : result.path === "history remove"
+                                  ? ["app", "status", "since", "until"]
+                                  : result.path === "skills remove"
+                                    ? ["global"]
+                                    : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -2064,22 +1891,13 @@ export function parse(argv: readonly string[]): Parsed {
     "skills remove": [0, 0],
     "skills sync": [0, Number.MAX_SAFE_INTEGER],
     profile: [0, 0],
-    "swarm create": [0, 0],
-    "swarm request": [1, 1],
-    "swarm approve": [1, 1],
-    "swarm pivot grant": [1, 1],
-    "swarm export": [0, 0],
-    "swarm exclude": [1, 1],
-    "swarm resume": [0, 0],
     "swarm profile": [0, 0],
     "swarm status": [0, 0],
-    "swarm replicate": [0, 0],
     "swarm members": [0, 0],
     "swarm list": [0, 0],
     "swarm set": [2, 2],
     "swarm use": [1, 1],
     "swarm remove": [1, 1],
-    "swarm update": [0, 0],
     "swarm join": [1, 1],
     "swarm connect": [1, 1],
     "hub init": [0, 0],
@@ -2133,14 +1951,7 @@ export function parse(argv: readonly string[]): Parsed {
     syntax("Personal profile is account-wide; do not pass --swarm.");
   if (
     result.positional.length &&
-    [
-      "swarm status",
-      "swarm update",
-      "swarm resume",
-      "swarm profile",
-      "swarm export",
-      "swarm members",
-    ].includes(result.path)
+    ["swarm status", "swarm profile", "swarm members"].includes(result.path)
   )
     syntax(
       `Swarm target positionals are no longer supported. Use ipab --swarm URL_OR_ALIAS ${result.path} instead.`,
@@ -2256,13 +2067,7 @@ export function parse(argv: readonly string[]): Parsed {
     )
       configKey(result.positional[0]);
     if (result.path === "config set") {
-      if (result.positional[0] === "pointers.apiKey") {
-        if (result.positional[1] !== "-")
-          syntax(
-            "Set pointers.apiKey using '-' and piped stdin; never put the key in command-line arguments.",
-          );
-      } else
-        parseValue(configKey(result.positional[0]), result.positional[1], true);
+      parseValue(configKey(result.positional[0]), result.positional[1], true);
     }
   }
   if (typeof result.options.limit === "string")
@@ -2419,12 +2224,6 @@ async function performCli(
         diagnostic: (text) => {
           io.err(text);
         },
-        ...(typeof val("pointers.service") === "string"
-          ? { pointerService: String(val("pointers.service")) }
-          : {}),
-        ...(typeof val("pointers.apiKey") === "string"
-          ? { pointerApiKey: String(val("pointers.apiKey")) }
-          : {}),
       };
       const controller = new AbortController();
       const interrupt = () => {
@@ -2669,13 +2468,12 @@ async function performCli(
         const { runHubSwarmOperation } = await import("./hub-cli.js");
         return await runHubSwarmOperation(parsed, hubEntry, stateDir, io, env);
       }
-      if (
-        parsed.path === "swarm profile" &&
-        (parsed.options.name !== undefined ||
-          parsed.options.description !== undefined)
-      ) {
-        syntax(
-          "Personal names are account-wide. Use ipab profile --name NAME instead. For network configuration, use ipab --swarm URL_OR_ALIAS swarm profile --address MULTIADDR.",
+      if (parsed.path === "swarm profile") {
+        throw new HostError(
+          '"ipab swarm profile" for legacy Scope/Pivot Swarms has been retired. Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or "ipab profile" for your personal account profile.',
+          1,
+          "LEGACY_COMMAND_RETIRED",
+          "cli",
         );
       }
     }
@@ -2842,15 +2640,7 @@ async function performCli(
       env,
       resolveSwarm,
     );
-    const items = computedItems.map((item) => {
-      if (item.key === "pointers.apiKey") {
-        const fromDaemon = configSnapshot.items.find(
-          (entry) => entry.key === "pointers.apiKey",
-        );
-        if (fromDaemon && item.source === "default") return fromDaemon;
-      }
-      return visibleConfig(item);
-    });
+    const items = computedItems.map(visibleConfig);
     const value = (key: ConfigKey) =>
       items.find((item) => item.key === key)!.value;
 
@@ -3637,28 +3427,6 @@ async function performCli(
         );
         break;
       }
-      case "swarm replicate": {
-        const result = (await client.swarms.replicate(
-          {
-            swarm: requireSwarm(),
-            ...(typeof parsed.options.pivot === "string"
-              ? { pivot: parsed.options.pivot }
-              : {}),
-          },
-          { ndjson: true },
-        )) as Awaited<ReturnType<typeof replicateSwarm>>;
-        emit(
-          result,
-          [
-            `HEAD: ${result.headCid}`,
-            ...result.results.map(
-              (entry) =>
-                `${entry.peerId}: ${entry.status}${entry.error ? ` (${entry.error})` : ""}`,
-            ),
-          ].join("\n"),
-        );
-        break;
-      }
       case "skills show": {
         const named = parseNameReference(first!);
         const targetSwarm = named?.swarm
@@ -3920,132 +3688,13 @@ async function performCli(
           },
           { ndjson: true },
         )) as Awaited<ReturnType<typeof swarmMembers>>;
-        if (result.mode === "local") {
-          emit(
-            result,
-            [
-              "Swarm: local (Built-in single-machine Swarm)",
-              "Mode: local",
-              "Members: local user only (single-machine; no remote collaborators or HOME identity required)",
-            ].join("\n"),
-          );
-          break;
-        }
         emit(
           result,
           [
-            `Directory: ${result.cache.source} (${result.cache.freshness}), observed ${result.cache.updatedAt}`,
-            `Daemon: ${result.local.status}, observed ${result.local.updatedAt ?? "unknown"}; control-plane verified ${result.local.verifiedAt ?? "unknown"}`,
-            table(
-              ["NAME", "DESCRIPTION", "ROLE", "PIVOT", "PUBLIC KEY"],
-              result.members.map((member) => [
-                member.name,
-                member.description,
-                member.role,
-                member.pivot ? (member.localStatus ?? "candidate") : "-",
-                member.publicKey,
-              ]),
-              "No members.",
-            ),
+            "Swarm: local (Built-in single-machine Swarm)",
+            "Mode: local",
+            "Members: local user only (single-machine; no remote collaborators or HOME identity required)",
           ].join("\n"),
-        );
-        if (result.local.error)
-          io.err(
-            `Local Pivot observations (${result.local.status}): ${printable(result.local.error)}`,
-          );
-        break;
-      }
-      case "swarm export": {
-        const output =
-          typeof parsed.options.output === "string"
-            ? resolve(parsed.options.output)
-            : "";
-        const result = (await client.swarms.governance(
-          "export",
-          { swarm: requireSwarm(), output },
-          { ndjson: true },
-        )) as { member: string };
-        emit({ member: result.member }, result.member);
-        break;
-      }
-      case "swarm pivot grant": {
-        const url = requireSwarm();
-        if (!parsed.options.yes)
-          syntax(
-            "Granting Pivot HEAD receipt authority requires --yes; revoking it requires swarm exclude.",
-          );
-        const result = (await client.swarms.governance(
-          "pivot-grant",
-          { swarm: url, member: first! },
-          { ndjson: true },
-        )) as Awaited<ReturnType<typeof grantPivotAuthority>>;
-        emit(
-          result,
-          `Granted Pivot HEAD authority to ${result.member} on ${result.configUrl} (HEAD ${result.headId}). Revoking Pivot HEAD authority requires swarm exclude.`,
-        );
-        break;
-      }
-      case "swarm exclude": {
-        const url = requireSwarm();
-        if (!parsed.options.yes)
-          syntax("Member removal is irreversible; --yes required.");
-        await client.swarms.governance(
-          "exclude",
-          { swarm: url, member: first! },
-          { ndjson: true },
-        );
-        emit({ url, completed: true }, `Organization switch complete: ${url}`);
-        break;
-      }
-      case "swarm resume": {
-        const url = requireSwarm();
-        await client.swarms.governance(
-          "resume",
-          { swarm: url },
-          { ndjson: true },
-        );
-        emit({ url, completed: true }, `Organization switch complete: ${url}`);
-        break;
-      }
-      case "swarm profile": {
-        const url = requireSwarm();
-        const profile = await client.swarms.governance(
-          "profile",
-          {
-            swarm: url,
-            ...(typeof parsed.options.address === "string"
-              ? { addresses: [parsed.options.address] }
-              : {}),
-            ...(typeof parsed.options.pivot === "string"
-              ? {
-                  pivot: Boolean(
-                    parseValue("swarm.pivot", parsed.options.pivot, true),
-                  ),
-                }
-              : {}),
-          },
-          { ndjson: true },
-        );
-        emit(profile, JSON.stringify(profile));
-        break;
-      }
-      case "swarm update": {
-        const cid = requireSwarm();
-        const result = (await client.swarms.update(
-          {
-            swarm: cid,
-            ...(typeof parsed.options.name === "string"
-              ? { name: parsed.options.name }
-              : {}),
-            ...(typeof parsed.options.description === "string"
-              ? { description: parsed.options.description }
-              : {}),
-          },
-          { ndjson: true },
-        )) as Awaited<ReturnType<typeof updateSwarm>>;
-        emit(
-          result,
-          `Swarm: ${result.configUrl}\nName: ${printable(result.properties.name)}\nDescription: ${printable(result.properties.description)}\nHEAD ID: ${result.headId}\nConfig content CID: ${result.valueCid}`,
         );
         break;
       }
@@ -4082,7 +3731,6 @@ async function performCli(
         break;
       }
       case "swarm status": {
-        const { keyId } = await import("@ipab/bundle/pointer/crypto");
         const cid = requireSwarm();
         const status = (await client.swarms.status(
           {
@@ -4091,152 +3739,32 @@ async function performCli(
           },
           { ndjson: true },
         )) as Awaited<ReturnType<typeof inspectSwarmStatus>>;
-        if (status.mode === "local") {
-          emit(
-            {
-              mode: "local",
-              configUrl: cid,
-              root: status.head.root,
-              valueCid: status.head.cid,
-              properties: {
-                name: status.config.name,
-                description: status.config.description,
-              },
-              local: status.local,
-            },
-            [
-              "Swarm",
-              "  Mode: local (built-in single-machine Swarm)",
-              `  Name: ${printable(status.config.name)}`,
-              `  Description: ${printable(status.config.description)}`,
-              "  Config URL:",
-              `    ${cid}`,
-              "",
-              "Content",
-              "  HEAD (publication root):",
-              `    ${status.head.root}`,
-              "  Content CID (HEAD value):",
-              `    ${status.head.cid}`,
-              `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Registrations: ${status.local.registrations})`,
-            ].join("\n"),
-          );
-          break;
-        }
-        const {
-          head,
-          config,
-          networking,
-          cache,
-          lastWriter,
-          state: contentState,
-        } = status;
-        const fingerprint = await keyId(config.owner);
         emit(
           {
+            mode: "local",
             configUrl: cid,
-            owner: config.owner,
-            ownerFingerprint: fingerprint,
-            epoch: config.epoch,
-            scopeId: config.scopeId,
-            headId: config.headId,
-            cache,
-            state: contentState,
-            networking,
-            root: head.root,
-            valueCid: head.cid,
-            lastWriter,
+            root: status.head.root,
+            valueCid: status.head.cid,
             properties: {
-              name: config.name,
-              description: config.description,
+              name: status.config.name,
+              description: status.config.description,
             },
+            local: status.local,
           },
           [
             "Swarm",
-            `  Directory: ${cache.source} (${cache.freshness}), observed ${cache.updatedAt}`,
-            `  Name: ${printable(config.name)}`,
-            `  Description: ${config.description ? printable(config.description) : "(none)"}`,
+            "  Mode: local (built-in single-machine Swarm)",
+            `  Name: ${printable(status.config.name)}`,
+            `  Description: ${printable(status.config.description)}`,
             "  Config URL:",
             `    ${cid}`,
             "",
-            "Identity",
-            "  Owner fingerprint:",
-            `    ${fingerprint}`,
-            "",
             "Content",
             "  HEAD (publication root):",
-            `    ${head.root}`,
+            `    ${status.head.root}`,
             "  Content CID (HEAD value):",
-            `    ${head.cid}`,
-            ...(lastWriter
-              ? [
-                  `  Last HEAD writer: ${lastWriter.name ? printable(lastWriter.name) : "(profile name unavailable)"}`,
-                  `    Public key: ${lastWriter.subject}`,
-                  `    PeerID: ${lastWriter.peerId ?? "unknown"}`,
-                  `    Updated: ${lastWriter.updatedAt} (service time)`,
-                  "    Last writer is not a confirmed content holder or the only copy.",
-                ]
-              : [
-                  "  Last HEAD writer/time: unknown (legacy record or service without update metadata).",
-                ]),
-            `  State: ${contentState.status}. ${contentState.error}`,
-            "",
-            "Local networking",
-            `  Daemon observations: ${networking.daemon.status}`,
-            `  Updated: ${networking.daemon.updatedAt ?? "unknown"}`,
-            `  Control-plane verified: ${networking.daemon.verifiedAt ?? "unknown"}`,
-            ...(networking.daemon.error
-              ? [`  Observation error: ${printable(networking.daemon.error)}`]
-              : []),
-            `  Connections observed: ${networking.connections.observedAt ?? "unknown"} (${networking.connections.freshness})`,
-            ...(networking.connections.error
-              ? [
-                  `  Connection error: ${printable(networking.connections.error)}`,
-                ]
-              : []),
-            table(
-              [
-                "PIVOT PEER ID",
-                "LOCAL",
-                "PROBE",
-                "PROBED AT",
-                "FAILURES",
-                "RETRY AT",
-                "CONNECTION",
-                "READINESS",
-              ],
-              networking.pivots.map((pivot) => [
-                pivot.peerId,
-                pivot.localStatus ?? "unknown",
-                `${pivot.probe.result} (${pivot.probe.freshness})`,
-                pivot.probe.at ?? "-",
-                pivot.failures === null ? "-" : String(pivot.failures),
-                pivot.retryAt ?? "-",
-                pivot.connection.status,
-                pivot.readiness.status,
-              ]),
-              "No declared Pivots.",
-            ),
-            ...networking.pivots.flatMap((pivot) =>
-              pivot.probe.error
-                ? [
-                    `  ${pivot.peerId} probe error: ${printable(pivot.probe.error)}`,
-                  ]
-                : [],
-            ),
-            ...(networking.connections.error
-              ? []
-              : [
-                  table(
-                    ["CONNECTED PEER ID", "TRANSPORT", "ADDRESS"],
-                    networking.connections.peers.map((peer) => [
-                      peer.peerId,
-                      peer.transport,
-                      peer.address,
-                    ]),
-                    "No observed peer connections.",
-                  ),
-                ]),
-            "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
+            `    ${status.head.cid}`,
+            `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Registrations: ${status.local.registrations})`,
           ].join("\n"),
         );
         break;
@@ -4265,118 +3793,6 @@ async function performCli(
         cliHandle = undefined;
         await closing.close();
         emit(payload, result.directory);
-        break;
-      }
-      case "swarm create": {
-        const created = (await client.swarms.governance(
-          "create",
-          {
-            ...(typeof parsed.options.service === "string"
-              ? { service: parsed.options.service }
-              : {}),
-            ...(typeof parsed.options.resume === "string"
-              ? { resume: parsed.options.resume }
-              : {}),
-            name: String(parsed.options.name ?? ""),
-            description: String(parsed.options.description ?? ""),
-            ...(typeof parsed.options.alias === "string"
-              ? { alias: parsed.options.alias }
-              : {}),
-          },
-          { ndjson: true },
-        )) as {
-          configUrl: string;
-          alias: string | null;
-          savedCurrent: string | null;
-        };
-        io.err(
-          `Registered swarm ${created.alias ?? created.configUrl}. Saved current: ${created.savedCurrent ?? "(none)"}.`,
-        );
-        io.err(
-          "Pivot replication is not yet confirmed. Keep this member online until a Pivot is ready; daemon will replicate automatically. Manual retry: ipab swarm replicate. Inspect readiness with ipab swarm status.",
-        );
-        emit({ configUrl: created.configUrl }, created.configUrl);
-        break;
-      }
-      case "swarm request": {
-        const output =
-          typeof parsed.options.output === "string"
-            ? parsed.options.output
-            : undefined;
-        const result = (await client.swarms.governance(
-          "request",
-          {
-            swarm: first!,
-            ...(output !== undefined ? { output, cwd: process.cwd() } : {}),
-            ...(parsed.options.pivot ? { role: "pivot" } : {}),
-          },
-          { ndjson: true },
-        )) as Awaited<ReturnType<typeof requestMembership>>;
-        io.err(
-          `Owner fingerprint: ${result.ownerFingerprint}\nVerify this fingerprint through an independent trusted channel before manually sending the Request file to the Owner.`,
-        );
-        if (result.file === undefined)
-          io.out(JSON.stringify(result.request, null, 2));
-        else {
-          io.err(`Request saved to: ${result.file}`);
-          if (parsed.flags.json)
-            emit(
-              {
-                file: result.file,
-                member: result.request.member,
-                ownerFingerprint: result.ownerFingerprint,
-              },
-              "",
-            );
-        }
-        break;
-      }
-      case "swarm approve": {
-        const {
-          verifiedRequest,
-          verifiedRequestStream,
-          membershipRequestSummary,
-        } = await import("./swarm.js");
-        const selected = requireSwarm();
-        if (isLocalSwarm(selected))
-          throw new HostError(
-            `The built-in "${LOCAL_SWARM_ALIAS}" Swarm is a single-machine Swarm and does not support swarm approve.`,
-          );
-        if (first === "-" && !parsed.options.yes)
-          syntax(
-            "Reading a Request from stdin requires explicit --yes; no interactive confirmation is available.",
-          );
-        const request =
-          first === "-"
-            ? await verifiedRequestStream(
-                (io.requestInput ?? processIO.requestInput!)(),
-              )
-            : await verifiedRequest(resolve(first!));
-        if (request.configUrl !== selected)
-          syntax(
-            `Request belongs to ${request.configUrl}, not the selected Swarm. Use ipab --swarm ${request.configUrl} swarm approve REQUEST_FILE --yes.`,
-          );
-        io.err(await membershipRequestSummary(request));
-        if (
-          !parsed.options.yes &&
-          (!io.tty ||
-            !(await io.confirm(
-              `Approve the verified ${parsed.options.pivot || request.role === "pivot" ? "pivot" : "ordinary"} Request from ${request.member} above? This grants ${parsed.options.pivot || request.role === "pivot" ? "current HEAD and " : ""}the member's profile write access; all reads are public.`,
-            )))
-        )
-          throw new HostError(
-            "Approval requires explicit --yes or interactive confirmation.",
-          );
-        const result = (await client.swarms.governance(
-          "approve",
-          {
-            request,
-            again: Boolean(parsed.options.again),
-            pivot: Boolean(parsed.options.pivot),
-          },
-          { ndjson: true },
-        )) as { approved: string };
-        emit({ configUrl: result.approved }, result.approved);
         break;
       }
       case "publish": {
@@ -4647,10 +4063,7 @@ async function performCli(
       }
       case "config set": {
         const key = configKey(first!);
-        const rawInput =
-          key === "pointers.apiKey"
-            ? await (io.readSecret ?? processIO.readSecret!)()
-            : second!;
+        const rawInput = second!;
         parseValue(key, rawInput, true);
         const updated = await client.host.setConfig(key, rawInput, {
           fromString: true,

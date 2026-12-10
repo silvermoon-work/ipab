@@ -1,5 +1,4 @@
 export const daemonLogLimit = 200;
-export const pivotReceiptProtocol = "/x/ipab-pivot/1.0.0";
 
 export interface DaemonLogEntry {
   seq: number;

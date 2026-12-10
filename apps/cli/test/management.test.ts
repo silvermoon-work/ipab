@@ -27,8 +27,6 @@ import { pinDetails } from "../src/pins.js";
 import * as swarmModule from "../src/swarm.js";
 import * as identityModule from "../src/identity.js";
 import * as templatePresentation from "../src/template-presentation.js";
-import { keyId } from "@ipab/bundle/pointer/crypto";
-import * as configSecret from "../src/config-secret.js";
 import * as skillsModule from "../src/skills.js";
 import {
   fixture,
@@ -311,290 +309,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.close();
   });
 
-  it("creates Requests without fingerprint input and prints verification guidance without prompting", async () => {
-    const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const result = {
-      ownerFingerprint: "observed",
-      request: {
-        v: 2 as const,
-        requestedAt: "2026-11-30T00:00:00.000Z",
-        configUrl: url,
-        owner: "owner",
-        member: "member",
-        role: "ordinary" as const,
-        signature: "signature",
-      },
-    };
-    const file = join(work.root, "request.json");
-    const request = vi
-      .spyOn(swarmModule, "requestMembership")
-      .mockImplementation((_context, _url, options) =>
-        Promise.resolve({
-          ...result,
-          ...(options.output === undefined ? {} : { file }),
-        }),
-      );
-    const confirm = vi.fn(() => Promise.resolve(false));
-    const state = new State(work.stateDir);
-    state.registerSwarm(url, "work");
-    state.close();
-    for (const [json, output] of [
-      [false, undefined],
-      [true, undefined],
-      [false, "request.json"],
-      [true, "request.json"],
-    ] as const) {
-      const response = await cli(
-        work.stateDir,
-        [
-          ...(json ? ["--json"] : []),
-          "swarm",
-          "request",
-          json ? url : "work",
-          ...(output === undefined ? [] : ["--output", output]),
-        ],
-        { tty: true, confirm },
-      );
-      expect(response.code, response.err).toBe(0);
-      expect(response.err).toContain(
-        `Owner fingerprint: ${result.ownerFingerprint}`,
-      );
-      expect(response.err).toContain("independent trusted channel");
-      expect(response.err).toContain(
-        "before manually sending the Request file",
-      );
-      if (output === undefined)
-        expect(JSON.parse(response.out)).toEqual(result.request);
-      else {
-        expect(response.err).toContain(`Request saved to: ${file}`);
-        if (json)
-          expect(JSON.parse(response.out)).toEqual({
-            file,
-            member: result.request.member,
-            ownerFingerprint: result.ownerFingerprint,
-          });
-        else expect(response.out).toBe("");
-      }
-    }
-    expect(confirm).not.toHaveBeenCalled();
-    expect(request).toHaveBeenCalledTimes(4);
-    expect(request.mock.calls[0]!.slice(1)).toEqual([url, {}]);
-    expect(request.mock.calls[2]!.slice(1)).toEqual([
-      url,
-      { output: "request.json" },
-    ]);
-    expect(help("swarm request")).not.toContain("--owner-fingerprint");
-    const input = async function* () {
-      yield await Promise.resolve(JSON.stringify(result.request));
-    };
-    vi.spyOn(swarmModule, "verifiedRequestStream").mockResolvedValue(
-      result.request,
-    );
-    vi.spyOn(swarmModule, "membershipRequestSummary").mockResolvedValue(
-      "Verified applicant",
-    );
-    const approve = vi
-      .spyOn(swarmModule, "approveMembership")
-      .mockResolvedValue(url);
-    const approved = await cli(
-      work.stateDir,
-      ["--swarm", url, "swarm", "approve", "-", "--yes"],
-      { tty: true, confirm, requestInput: input },
-    );
-    expect(approved.code, approved.err).toBe(0);
-    expect(approved.out).toBe(url);
-    expect(approved.err).toContain("Verified applicant");
-    expect(approve.mock.calls[0]!.slice(1)).toEqual([
-      result.request,
-      { again: false, pivot: false },
-    ]);
-    expect(confirm).not.toHaveBeenCalled();
-  });
-  it("requires explicit approval before reading stdin and rejects invalid JSON without prompting", async () => {
-    const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const input = vi.fn(async function* () {
-      yield await Promise.resolve("not JSON");
-    });
-    const confirm = vi.fn(() => Promise.resolve(true));
-    const args = ["--swarm", url, "swarm", "approve", "-"];
-    const missing = await cli(work.stateDir, args, {
-      tty: true,
-      requestInput: input,
-      confirm,
-    });
-    expect(missing.code).not.toBe(0);
-    expect(missing.err).toContain("requires explicit --yes");
-    expect(input).not.toHaveBeenCalled();
-    const invalid = await cli(work.stateDir, [...args, "--yes"], {
-      requestInput: input,
-      confirm,
-    });
-    expect(invalid.code).not.toBe(0);
-    expect(invalid.err).toContain("Invalid Request JSON");
-    expect(input).toHaveBeenCalledOnce();
-    expect(confirm).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["update", ["--name", "Organization"]],
-    ["resume", []],
-    ["profile", ["--address", "/ip4/192.168.1.2/tcp/4001/p2p/PEER"]],
-    ["export", ["--output", "request.json"]],
-    ["exclude", ["A".repeat(43), "--yes"]],
-    ["approve", ["request.json", "--yes"]],
-  ] as const)(
-    "rejects remote-only swarm %s on the default built-in local Swarm",
-    async (command, args) => {
-      const rejected = await cli(work.stateDir, ["swarm", command, ...args]);
-      expect(rejected.code).not.toBe(0);
-      expect(rejected.err).toContain('built-in "local" Swarm');
-    },
-  );
-  it.each([
-    ["status", "Mode: local"],
-    ["members", "Mode: local"],
-  ] as const)(
-    "runs swarm %s locally on the default built-in local Swarm",
-    async (command, expected) => {
-      const ok = await cli(work.stateDir, ["swarm", command]);
-      expect(ok.code, ok.err).toBe(0);
-      expect(ok.out).toContain(expected);
-    },
-  );
-  it("honors global Swarm override and lists full member keys", async () => {
-    const first =
-      "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const second =
-      "https://pointer.example/v1/3333333333333333/4444444444444444";
-    const state = new State(work.stateDir);
-    state.registerSwarm(first, "work");
-    state.registerSwarm(second, "team");
-    state.setConfig("swarm.forceRefresh", true);
-    state.close();
-    const members = [
-      {
-        publicKey: "A".repeat(43),
-        name: "Owner",
-        description: "Organization founder",
-        role: "owner",
-        pivot: true,
-        localStatus: null,
-        peerId: "peer-owner",
-        updatedAt: "2026-12-01T00:00:00Z",
-      },
-      {
-        publicKey: "B".repeat(43),
-        name: "Member",
-        description: "Developer",
-        role: "member",
-        pivot: false,
-        localStatus: null,
-        peerId: "peer-member",
-        updatedAt: "2026-12-01T00:00:00Z",
-      },
-    ];
-    const cache = {
-      source: "cache" as const,
-      freshness: "current" as const,
-      updatedAt: "2026-12-01T00:00:00Z",
-    };
-    const local = {
-      status: "unavailable" as const,
-      updatedAt: null,
-      verifiedAt: null,
-      error: null,
-    };
-    const listing = vi
-      .spyOn(swarmModule, "swarmMembers")
-      .mockImplementation((_context, url) =>
-        Promise.resolve({ configUrl: url, members, cache, local }),
-      );
-    const normal = await cli(work.stateDir, ["swarm", "members"]);
-    expect(normal.code, normal.err).toBe(0);
-    expect(listing.mock.calls[0]![1]).toBe(first);
-    expect(normal.out).toContain(members[0]!.publicKey);
-    expect(normal.out).toContain("Developer");
-    expect(normal.out).toContain("PIVOT");
-    expect(normal.out).toContain("candidate");
-    expect(normal.out).not.toContain("SELECTED");
-    expect(listing.mock.lastCall?.[2]).toBe(false);
-    for (const flag of ["refresh", "force", "no-refresh", "no-force"]) {
-      const result = await cli(work.stateDir, [
-        "--json",
-        "swarm",
-        "members",
-        `--${flag}`,
-      ]);
-      expect(result.code, result.err).toBe(0);
-      expect(listing.mock.lastCall?.[2]).toBe(!flag.startsWith("no-"));
-    }
-    const override = await cli(work.stateDir, [
-      "--json",
-      "--swarm",
-      "team",
-      "swarm",
-      "members",
-    ]);
-    expect(override.code, override.err).toBe(0);
-    expect(JSON.parse(override.out)).toEqual({
-      configUrl: second,
-      members,
-      cache,
-      local,
-    });
-    listing.mockImplementation((_context, url) =>
-      Promise.resolve({
-        configUrl: url,
-        cache,
-        local,
-        members: members.map((member) => ({
-          ...member,
-          localStatus: member.pivot ? ("selected" as const) : null,
-        })),
-      }),
-    );
-    const localMembers = await cli(work.stateDir, [
-      "swarm",
-      "members",
-      "--local",
-    ]);
-    expect(localMembers.code, localMembers.err).toBe(0);
-    expect(listing.mock.lastCall?.[2]).toBe(false);
-    expect(localMembers.out).toContain("selected");
-    expect(localMembers.out.match(/PIVOT/g)).toHaveLength(1);
-    const update = vi
-      .spyOn(swarmModule, "updateSwarm")
-      .mockImplementation((_context, url, changes) =>
-        Promise.resolve({
-          configUrl: url,
-          headId: "5555555555555555",
-          valueCid: another,
-          properties: {
-            name: changes.name ?? "Unchanged",
-            description: changes.description ?? "Unchanged",
-          },
-        }),
-      );
-    expect(
-      (
-        await cli(work.stateDir, [
-          "--swarm",
-          "team",
-          "swarm",
-          "update",
-          "--description",
-          "Selected",
-        ])
-      ).code,
-    ).toBe(0);
-    expect(update.mock.calls[0]!.slice(1)).toEqual([
-      second,
-      { description: "Selected" },
-    ]);
-    const rejected = await cli(work.stateDir, ["swarm", "status", "team"]);
-    expect(rejected.code).not.toBe(0);
-    expect(rejected.err).toContain("--swarm URL_OR_ALIAS");
-  });
   it("keeps personal profile reads Swarm-independent and exposes nonzero partial synchronization results in JSON", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
@@ -1111,212 +825,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(result.err).toContain(`Completed Swarms: ${first}`);
     expect(result.err).toContain("not atomic");
   });
-  it.each([false, true])(
-    "always includes cache and daemon diagnostics without activation (--local=%s)",
-    async (local) => {
-      const url =
-        "https://pointer.example/v1/1111111111111111/2222222222222222";
-      const owner = "A".repeat(43);
-      const peerId = "12D3KooWEmERJagwdPjoWDh8qrLpawVtKeZAbuWF4GBdJi7cMcLN";
-      const addresses = [
-        `/ip4/100.64.0.1/tcp/52159/p2p/${peerId}`,
-        `/ip4/192.168.3.117/tcp/52159/p2p/${peerId}`,
-        `/ip4/127.0.0.1/tcp/52159/p2p/${peerId}`,
-      ];
-      const header: swarmModule.SwarmHeader = {
-        head: {
-          value: { root: another },
-          root: another,
-          cid: schema,
-          etag: schema,
-        },
-        snapshot: { v: 2, names: {} },
-        config: {
-          v: 1,
-          scopeId: "1111111111111111",
-          owner,
-          name: "Family\nContent",
-          description: "",
-          headId: "3333333333333333",
-          epoch: 1,
-          bootstrap: [],
-          members: [],
-        },
-        source: "network",
-        verifiedAt: new Date().toISOString(),
-        stateCid: schema,
-      };
-      vi.spyOn(swarmModule, "swarmHeader").mockImplementation((context) => {
-        context.node = {
-          repo: join(work.stateDir, "unused-node"),
-          peerId,
-          api: "http://127.0.0.1:1",
-          gateway: "http://127.0.0.1:2",
-          auth: "test",
-          addresses,
-        };
-        return Promise.resolve(header);
-      });
-      const shared = vi.spyOn(swarmModule, "sharedSwarmStatus");
-      const networking: Awaited<
-        ReturnType<typeof swarmModule.swarmNetworking>
-      > = {
-        daemon: {
-          status: "unavailable",
-          updatedAt: null,
-          verifiedAt: null,
-          error: "No daemon observations.",
-        },
-        connections: {
-          observedAt: null,
-          error: "Owned Kubo API is unavailable.",
-          peers: [],
-          freshness: "unavailable",
-        },
-        pivots: [],
-      };
-      const cache = {
-        source: "cache" as const,
-        freshness: "stale" as const,
-        updatedAt: "2026-12-01T00:00:00Z",
-      };
-      const contentState = {
-        status: "unavailable" as const,
-        error: "State not fetched.",
-      };
-      const inspect = vi
-        .spyOn(swarmModule, "inspectSwarmStatus")
-        .mockResolvedValue({
-          ...header,
-          lastWriter: null,
-          cache,
-          state: contentState,
-          networking,
-        });
-      const protect = vi
-        .spyOn(configSecret, "secureConfigurationStorage")
-        .mockImplementation(() => {});
-      const state = new State(work.stateDir);
-      state.setConfig(
-        "pointers.apiKey",
-        Buffer.alloc(32).toString("base64url"),
-      );
-      state.setConfig("swarm.forceRefresh", true);
-      state.close();
-      protect.mockClear();
-      const localOptions = local ? ["--local"] : [];
-      const fingerprint = await keyId(owner);
-      const result = await cli(work.stateDir, [
-        "--swarm",
-        url,
-        "swarm",
-        "status",
-        ...localOptions,
-      ]);
-      expect(result.code, result.err).toBe(0);
-      expect(result.out).toBe(
-        [
-          "Swarm",
-          `  Directory: cache (stale), observed ${cache.updatedAt}`,
-          "  Name: Family\\nContent",
-          "  Description: (none)",
-          "  Config URL:",
-          `    ${url}`,
-          "",
-          "Identity",
-          "  Owner fingerprint:",
-          `    ${fingerprint}`,
-          "",
-          "Content",
-          "  HEAD (publication root):",
-          `    ${another}`,
-          "  Content CID (HEAD value):",
-          `    ${schema}`,
-          "  Last HEAD writer/time: unknown (legacy record or service without update metadata).",
-          "  State: unavailable. State not fetched.",
-          "",
-          "Local networking",
-          "  Daemon observations: unavailable",
-          "  Updated: unknown",
-          "  Control-plane verified: unknown",
-          "  Observation error: No daemon observations.",
-          "  Connections observed: unknown (unavailable)",
-          "  Connection error: Owned Kubo API is unavailable.",
-          "No declared Pivots.",
-          "  Selected is configuration, not connection success. Relay connectivity does not guarantee content availability.",
-        ].join("\n"),
-      );
-      const json = await cli(work.stateDir, [
-        "--json",
-        "--swarm",
-        url,
-        "swarm",
-        "status",
-        ...localOptions,
-      ]);
-      expect(json.code, json.err).toBe(0);
-      expect(JSON.parse(json.out)).toEqual({
-        configUrl: url,
-        owner,
-        ownerFingerprint: fingerprint,
-        epoch: 1,
-        scopeId: header.config.scopeId,
-        headId: header.config.headId,
-        networking,
-        cache,
-        state: contentState,
-        root: another,
-        valueCid: schema,
-        lastWriter: null,
-        properties: { name: "Family\nContent", description: "" },
-      });
-      header.config.description = "Shared family notes";
-      const described = await cli(work.stateDir, [
-        "--swarm",
-        url,
-        "swarm",
-        "status",
-        ...localOptions,
-      ]);
-      expect(described.code, described.err).toBe(0);
-      expect(described.out).toContain("  Description: Shared family notes\n");
-      networking.connections.error = null;
-      networking.connections.freshness = "current";
-      networking.connections.peers = [
-        { peerId, address: addresses[0]!, transport: "direct" },
-      ];
-      const connected = await cli(work.stateDir, [
-        "--swarm",
-        url,
-        "swarm",
-        "status",
-      ]);
-      expect(connected.code, connected.err).toBe(0);
-      expect(connected.out).toContain("No declared Pivots.");
-      expect(connected.out).toContain("CONNECTED PEER ID");
-      expect(connected.out).toContain(addresses[0]);
-      expect(connected.out).toContain("Selected is configuration");
-      expect(connected.out).not.toContain("Connection error:");
-      expect(swarmModule.swarmHeader).not.toHaveBeenCalled();
-      expect(shared).not.toHaveBeenCalled();
-      expect(protect).not.toHaveBeenCalled();
-      expect(inspect.mock.calls[0]![0].pointerApiKey).toBeUndefined();
-      expect(inspect.mock.calls[0]![2]).toBe(false);
-      for (const flag of ["refresh", "force", "no-refresh", "no-force"]) {
-        const response = await cli(work.stateDir, [
-          "--json",
-          "--swarm",
-          url,
-          "swarm",
-          "status",
-          `--${flag}`,
-        ]);
-        expect(response.code, response.err).toBe(0);
-        expect(inspect.mock.lastCall?.[2]).toBe(!flag.startsWith("no-"));
-      }
-    },
-  );
-
   it("registers and renames local Swarm aliases offline without identity or membership", async () => {
     const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
     const fetch = vi
@@ -1679,143 +1187,73 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     }
   });
 
-  it("persists stdin-only pointer API keys with account-only storage", async () => {
-    const key = Buffer.alloc(32, 7).toString("base64url");
-    expect(() => parse(["config", "set", "pointers.apiKey", key])).toThrow(
-      "piped stdin",
-    );
-    const saved = await cli(
-      work.stateDir,
-      ["--json", "config", "set", "pointers.apiKey", "-"],
-      {
-        readSecret: () => Promise.resolve(key),
-      },
-    );
-    expect(saved.code).toBe(0);
-    expect(JSON.parse(saved.out) as unknown).toEqual({
-      key: "pointers.apiKey",
-      value: "<redacted>",
-      source: "user",
-    });
-    const reopened = new State(work.stateDir);
-    try {
-      expect(reopened.config()["pointers.apiKey"]).toBe(key);
-    } finally {
-      reopened.close();
+  it("safely ignores retired pointers configuration fields in user config and state database", async () => {
+    const { validateUserConfig } = await import("../src/config.js");
+    expect(
+      validateUserConfig({
+        pointers: { service: "https://legacy.example", apiKey: "secret" },
+        "pointers.service": "https://legacy.example",
+        "pointers.apiKey": "A".repeat(43),
+        "history.limit": 42,
+      }),
+    ).toEqual({ "history.limit": 42 });
+
+    const state = new State(work.stateDir);
+    state.db
+      .prepare("INSERT OR REPLACE INTO config VALUES (?,?)")
+      .run("pointers.service", JSON.stringify("https://legacy.example"));
+    state.db
+      .prepare("INSERT OR REPLACE INTO config VALUES (?,?)")
+      .run("pointers.apiKey", JSON.stringify("A".repeat(43)));
+    state.setConfig("history.limit", 35);
+    expect(state.config()).toEqual({ "history.limit": 35 });
+    state.close();
+
+    const listed = await cli(work.stateDir, ["--json", "config", "get"]);
+    expect(listed.code, listed.err).toBe(0);
+    const items = (JSON.parse(listed.out) as { items: { key: string }[] })
+      .items;
+    expect(items.some((item) => item.key.startsWith("pointers."))).toBe(false);
+  });
+
+  it("rejects config set and get for retired pointers.service and pointers.apiKey", async () => {
+    for (const args of [
+      ["config", "set", "pointers.service", "https://legacy.example"],
+      ["config", "set", "pointers.apiKey", "-"],
+      ["config", "get", "pointers.service"],
+      ["config", "get", "pointers.apiKey"],
+    ]) {
+      const res = await cli(work.stateDir, args);
+      expect(res.code).toBe(2);
+      expect(res.err).toContain("Unknown configuration key");
     }
   });
+
   it.each([
-    ["config", "get"],
-    ["config", "get", "pointers.apiKey"],
-    ["--json", "config", "get", "pointers.apiKey"],
+    ["swarm", "create"],
+    [
+      "swarm",
+      "request",
+      "https://example.com/v1/1111111111111111/2222222222222222",
+    ],
+    ["swarm", "approve", "request.json", "--yes"],
+    ["swarm", "exclude", "A".repeat(43), "--yes"],
+    ["swarm", "pivot"],
+    ["swarm", "pivot", "grant", "A".repeat(43), "--yes"],
+    ["swarm", "profile"],
+    ["swarm", "profile", "--pivot", "true"],
+    ["swarm", "replicate"],
   ])(
-    "redacts protected pointer API keys in configuration query %j",
+    "returns a clear non-zero migration error for retired command %j",
     async (...args) => {
-      const key = Buffer.alloc(32, 7).toString("base64url");
-      const state = new State(work.stateDir);
-      state.setConfig("pointers.apiKey", key);
-      state.close();
-      const result = await cli(work.stateDir, args);
-      expect(result.code).toBe(0);
-      expect(result.out).toContain("<redacted>");
-      expect(result.out + result.err).not.toContain(key);
+      const res = await cli(work.stateDir, args);
+      expect(res.code).not.toBe(0);
+      expect(res.err).toMatch(/retired/i);
+      expect(res.err).toContain("ipab hub");
+      expect(res.err).toContain("ipab swarm join");
+      expect(res.err).toContain("ipab swarm connect");
     },
   );
-  it("redacts an environment-masked pointer key save", async () => {
-    const key = Buffer.alloc(32, 7).toString("base64url");
-    const human = await cli(
-      work.stateDir,
-      ["config", "set", "pointers.apiKey", "-"],
-      {
-        readSecret: () => Promise.resolve(key),
-        env: {
-          IPAB_POINTERS_API_KEY: Buffer.alloc(32, 8).toString("base64url"),
-        },
-      },
-    );
-    expect(human.code, human.err).toBe(0);
-    expect(human.out).toContain("<redacted>");
-    expect(human.err).toContain("masked by env");
-    expect(human.out + human.err).not.toContain(key);
-  });
-  it("rejects invalid stdin credentials without echoing them", async () => {
-    const invalid = await cli(
-      work.stateDir,
-      ["--json", "config", "set", "pointers.apiKey", "-"],
-      {
-        readSecret: () => Promise.resolve("private-invalid-value"),
-      },
-    );
-    expect(invalid.code).toBe(2);
-    expect(invalid.err).not.toContain("private-invalid-value");
-  });
-  it("resets a protected pointer key and reports the default", async () => {
-    const state = new State(work.stateDir);
-    state.setConfig(
-      "pointers.apiKey",
-      Buffer.alloc(32, 7).toString("base64url"),
-    );
-    state.close();
-    expect(
-      (await cli(work.stateDir, ["config", "reset", "pointers.apiKey"])).code,
-    ).toBe(0);
-    expect(
-      JSON.parse(
-        (
-          await cli(work.stateDir, [
-            "--json",
-            "config",
-            "get",
-            "pointers.apiKey",
-          ])
-        ).out,
-      ) as unknown,
-    ).toEqual({
-      items: [{ key: "pointers.apiKey", value: null, source: "default" }],
-    });
-  });
-
-  it("saves a pointer service origin and applies aligned environment overrides independently of API key output", async () => {
-    expect(
-      (
-        await cli(work.stateDir, [
-          "config",
-          "set",
-          "pointers.service",
-          "https://pointer.example",
-        ])
-      ).code,
-    ).toBe(0);
-    const result = await cli(
-      work.stateDir,
-      ["--json", "config", "get", "pointers.service"],
-      {
-        env: { IPAB_POINTERS_SERVICE: "http://127.0.0.1:8787" },
-      },
-    );
-    expect(result.code).toBe(0);
-    expect(JSON.parse(result.out) as unknown).toEqual({
-      items: [
-        {
-          key: "pointers.service",
-          value: "http://127.0.0.1:8787",
-          source: "env",
-        },
-      ],
-    });
-    const key = Buffer.alloc(32, 9).toString("base64url");
-    const secret = await cli(
-      work.stateDir,
-      ["--json", "config", "get", "pointers.apiKey"],
-      { env: { IPAB_POINTERS_API_KEY: key } },
-    );
-    expect(secret.code).toBe(0);
-    expect(secret.out).not.toContain(key);
-    expect(JSON.parse(secret.out) as unknown).toEqual({
-      items: [{ key: "pointers.apiKey", value: "<redacted>", source: "env" }],
-    });
-  });
-
   it("rejects removed RPC flags and environment, and explicitly resets legacy configuration without changing pins", async () => {
     const configPath = join(work.root, "store.json");
     await writeFile(configPath, JSON.stringify(work.store.configuration));
@@ -3057,339 +2495,15 @@ describe(
       });
     });
 
-    it("enforces swarm approve confirmation gates and formats swarm status diagnostics", async () => {
+    it("formats pending shared Name pins and rejects removed swarm subcommands", async () => {
       const url =
         "https://pointer.example/v1/1111111111111111/2222222222222222";
       const otherUrl =
         "https://pointer.example/v1/3333333333333333/4444444444444444";
-      const state = new State(work.stateDir);
-      state.registerSwarm(url, "team");
-      state.close();
-
-      // stdin "-" without --yes fails with syntax error
-      const stdinNoYes = await cli(work.stateDir, ["swarm", "approve", "-"]);
-      expect(stdinNoYes.code).toBe(2);
-      expect(stdinNoYes.err).toContain("requires explicit --yes");
-
-      const fakeRequest = {
-        v: 2 as const,
-        configUrl: otherUrl,
-        member: "A".repeat(43),
-        peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
-        role: "pivot" as const,
-        name: "Alice",
-        addresses: [],
-        timestamp: 1_750_000_000,
-        nonce: "n".repeat(24),
-        signature: "s".repeat(86),
-      };
-      vi.spyOn(swarmModule, "verifiedRequest").mockResolvedValue(
-        fakeRequest as unknown as Awaited<
-          ReturnType<typeof swarmModule.verifiedRequest>
-        >,
-      );
-      vi.spyOn(swarmModule, "membershipRequestSummary").mockResolvedValue(
-        "Request summary",
-      );
-
-      // Mismatched swarm URL
-      const wrongSwarm = await cli(work.stateDir, [
-        "swarm",
-        "approve",
-        "req.json",
-        "--yes",
-      ]);
-      expect(wrongSwarm.code).toBe(2);
-      expect(wrongSwarm.err).toContain("belongs to");
-
-      // Matching swarm URL, non-tty without --yes
-      vi.spyOn(swarmModule, "verifiedRequest").mockResolvedValue({
-        ...fakeRequest,
-        configUrl: url,
-      } as unknown as Awaited<ReturnType<typeof swarmModule.verifiedRequest>>);
-      const noConfirm = await cli(work.stateDir, [
-        "swarm",
-        "approve",
-        "req.json",
-      ]);
-      expect(noConfirm.code).toBe(1);
-      expect(noConfirm.err).toContain("explicit --yes or interactive");
-
-      // Interactive confirm returns false
-      const declined = await cli(
-        work.stateDir,
-        ["swarm", "approve", "req.json"],
-        { tty: true, confirm: () => Promise.resolve(false) },
-      );
-      expect(declined.code).toBe(1);
-
-      // Interactive confirm returns true
-      const approveSpy = vi
-        .spyOn(swarmModule, "approveMembership")
-        .mockResolvedValue(url);
-      const accepted = await cli(
-        work.stateDir,
-        ["--json", "swarm", "approve", "req.json", "--pivot"],
-        { tty: true, confirm: () => Promise.resolve(true) },
-      );
-      expect(accepted.code, accepted.err).toBe(0);
-      expect(approveSpy).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ configUrl: url }),
-        { again: false, pivot: true },
-      );
-
-      // swarm status human formatting with lastWriter, daemon error, connection error, and pivot probe error
       const headCid =
         "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
-      vi.spyOn(swarmModule, "inspectSwarmStatus").mockResolvedValue({
-        head: { root: headCid, cid: headCid },
-        config: {
-          owner: "A".repeat(43),
-          epoch: 3,
-          scopeId: "1111111111111111",
-          headId: "2222222222222222",
-          name: "Team Swarm",
-          description: "",
-        },
-        cache: {
-          source: "cache",
-          freshness: "fresh",
-          updatedAt: "2026-12-01T00:00:00Z",
-        },
-        lastWriter: {
-          name: null,
-          subject: "W".repeat(43),
-          peerId: null,
-          updatedAt: "2026-12-01T00:00:00Z",
-        },
-        state: { status: "missing", error: "not cached locally" },
-        networking: {
-          daemon: {
-            status: "running",
-            updatedAt: "2026-12-01T00:00:00Z",
-            verifiedAt: null,
-            error: "daemon warning",
-          },
-          connections: {
-            observedAt: null,
-            freshness: "stale",
-            error: "conn err",
-            peers: [],
-          },
-          pivots: [
-            {
-              peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
-              localStatus: null,
-              probe: {
-                result: "failed",
-                freshness: "fresh",
-                at: null,
-                error: "dial timeout",
-              },
-              failures: null,
-              retryAt: null,
-              connection: { status: "disconnected" },
-              readiness: {
-                status: "unknown",
-                observedAt: null,
-                headCid: null,
-                indexedHeadCid: null,
-                error: null,
-              },
-            },
-          ],
-        },
-      } as unknown as Awaited<
-        ReturnType<typeof swarmModule.inspectSwarmStatus>
-      >);
-      const statusHuman = await cli(work.stateDir, ["swarm", "status"]);
-      expect(statusHuman.code, statusHuman.err).toBe(0);
-      expect(statusHuman.out).toContain("profile name unavailable");
-      expect(statusHuman.out).toContain("Observation error: daemon warning");
-      expect(statusHuman.out).toContain("Connection error: conn err");
-      expect(statusHuman.out).toContain("probe error: dial timeout");
-
-      // parse() flag conflicts & missing values
-      expect(() => parse(["--swarm"])).toThrow("--swarm needs a value");
-      expect(() => parse(["--swarm", "-x"])).toThrow("--swarm needs a value");
-      expect(() =>
-        parse(["build", ".", "--with-source", "--without-source"]),
-      ).toThrow();
-      expect(() =>
-        parse(["publish", "a", headCid, "--expect", headCid, "--snapshot"]),
-      ).toThrow();
-
-      // --json daemon is rejected cleanly
-      const jsonDaemon = await cli(work.stateDir, ["--json", "daemon"]);
-      expect(jsonDaemon.code).toBe(2);
-
-      // swarm list with unregistered --swarm URL and no saved default
-      const stReset = new State(work.stateDir);
-      stReset.resetConfig("swarm.default");
-      stReset.close();
-      const unregList = await cli(work.stateDir, [
-        "--swarm",
-        otherUrl,
-        "swarm",
-        "list",
-      ]);
-      expect(unregList.code, unregList.err).toBe(0);
-      expect(unregList.out).toContain(`Selected via --swarm: ${otherUrl}`);
-
-      // swarm remove when default is null
-      const rem = await cli(work.stateDir, [
-        "--json",
-        "swarm",
-        "remove",
-        "team",
-      ]);
-      expect(rem.code, rem.err).toBe(0);
-      expect(JSON.parse(rem.out)).toMatchObject({ savedCurrent: null });
-
-      // swarm status with loopback, pivot, pointerService, pointerApiKey configured
-      const stCfg = new State(work.stateDir);
-      stCfg.registerSwarm(url, "team");
-      stCfg.setConfig("swarm.listen", "loopback");
-      stCfg.setConfig("swarm.pivot", true);
-      stCfg.setConfig("pointers.service", "https://pointer.example");
-      stCfg.setConfig("pointers.apiKey", "A".repeat(43));
-      stCfg.close();
-      const statusConfigured = await cli(work.stateDir, ["swarm", "status"]);
-      expect(statusConfigured.code, statusConfigured.err).toBe(0);
-
-      // swarm members with local.error
-      vi.spyOn(swarmModule, "swarmMembers").mockResolvedValue({
-        cache: {
-          source: "cache",
-          freshness: "fresh",
-          updatedAt: "2026-12-01T00:00:00Z",
-        },
-        local: { status: "unavailable", error: "daemon not running" },
-        members: [],
-      } as unknown as Awaited<ReturnType<typeof swarmModule.swarmMembers>>);
-      const membersRes = await cli(work.stateDir, ["swarm", "members"]);
-      expect(membersRes.code, membersRes.err).toBe(0);
-      expect(membersRes.out + membersRes.err).toContain("daemon not running");
-
-      // swarm approve ordinary request interactive confirm (false)
-      vi.spyOn(swarmModule, "verifiedRequest").mockResolvedValue({
-        ...fakeRequest,
-        configUrl: url,
-        role: "ordinary",
-      } as unknown as Awaited<ReturnType<typeof swarmModule.verifiedRequest>>);
-      const ordDeclined = await cli(
-        work.stateDir,
-        ["swarm", "approve", "req.json"],
-        { tty: true, confirm: () => Promise.resolve(false) },
-      );
-      expect(ordDeclined.code).toBe(1);
-
-      // swarm create with --service and --resume (human output)
-      vi.spyOn(swarmModule, "createSwarm").mockResolvedValue(url);
-      const created = await cli(work.stateDir, [
-        "swarm",
-        "create",
-        "--service",
-        "https://pointer.example",
-        "--resume",
-        "op-123",
-      ]);
-      expect(created.code, created.err).toBe(0);
-      expect(created.err).toContain("Registered swarm");
-
-      // swarm request with --pivot
-      vi.spyOn(swarmModule, "requestMembership").mockResolvedValue({
-        ownerFingerprint: "fp-1",
-        file: null,
-        request: fakeRequest,
-      } as unknown as Awaited<
-        ReturnType<typeof swarmModule.requestMembership>
-      >);
-      const reqRes = await cli(work.stateDir, [
-        "--json",
-        "swarm",
-        "request",
-        url,
-        "--pivot",
-      ]);
-      expect(reqRes.code, reqRes.err).toBe(0);
-
-      // swarm status with lastWriter.name, numeric failures, and connected peers
-      vi.spyOn(swarmModule, "inspectSwarmStatus").mockResolvedValue({
-        head: { root: headCid, cid: headCid },
-        config: {
-          owner: "A".repeat(43),
-          epoch: 3,
-          scopeId: "1111111111111111",
-          headId: "2222222222222222",
-          name: "Team Swarm",
-          description: "Desc",
-        },
-        cache: {
-          source: "cache",
-          freshness: "fresh",
-          updatedAt: "2026-12-01T00:00:00Z",
-        },
-        lastWriter: {
-          name: "Alice",
-          subject: "W".repeat(43),
-          peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
-          updatedAt: "2026-12-01T00:00:00Z",
-        },
-        state: { status: "ready", error: "" },
-        networking: {
-          daemon: {
-            status: "running",
-            updatedAt: "2026-12-01T00:00:00Z",
-            verifiedAt: "2026-12-01T00:00:00Z",
-            error: null,
-          },
-          connections: {
-            observedAt: "2026-12-01T00:00:00Z",
-            freshness: "fresh",
-            error: null,
-            peers: [
-              {
-                peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
-                transport: "direct",
-                address: "/ip4/10.0.0.1/tcp/4001",
-              },
-            ],
-          },
-          pivots: [
-            {
-              peerId: "12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE",
-              localStatus: "selected",
-              probe: {
-                result: "ok",
-                freshness: "fresh",
-                at: "2026-12-01T00:00:00Z",
-                error: null,
-              },
-              failures: 2,
-              retryAt: "2026-12-01T00:01:00Z",
-              connection: { status: "direct" },
-              readiness: {
-                status: "not-ready",
-                observedAt: null,
-                headCid: null,
-                indexedHeadCid: null,
-                error: "Missing blocks",
-              },
-            },
-          ],
-        },
-      } as unknown as Awaited<
-        ReturnType<typeof swarmModule.inspectSwarmStatus>
-      >);
-      const statusRich = await cli(work.stateDir, ["swarm", "status"]);
-      expect(statusRich.code, statusRich.err).toBe(0);
-      expect(statusRich.out).toContain("Alice");
-      expect(statusRich.out).toContain("/ip4/10.0.0.1/tcp/4001");
-
-      // pin list human output with a pending following shared Name pin with error and null cid
       const stPin = new State(work.stateDir);
+      stPin.registerSwarm(url, "team");
       stPin.saveContentPin({
         reference: `ipab://${url}/docs/guide`,
         owner: `ipab:${stPin.identity}:pin:test-1`,
@@ -3408,7 +2522,6 @@ describe(
       expect(pinListHuman.out).toContain("fetch failed");
       expect(pinListHuman.out).toContain("following shared Name");
 
-      // Additional cli.ts & state.ts guards
       expect(
         (await cli(work.stateDir, ["swarm", "remove-member", "A".repeat(43)]))
           .code,

@@ -425,7 +425,7 @@ describe(
           first.db
             .prepare("INSERT INTO runs VALUES (?,?)")
             .run("old-run", "history-sentinel");
-          if (keySet) first.setConfig("pointers.apiKey", key);
+          if (keySet) first.setConfig("bundle.outputDir", key);
           privatePaths(
             [dir],
             sqlite.map((name) => join(dir, name)),
@@ -482,7 +482,7 @@ describe(
               .prepare("SELECT value FROM runs WHERE id='old-run'")
               .get()?.value,
           ).toBe("history-sentinel");
-          expect(reopened.config()["pointers.apiKey"]).toBe(
+          expect(reopened.config()["bundle.outputDir"]).toBe(
             keySet ? key : undefined,
           );
           privatePaths([dir, runtimePath()], paths(), {
@@ -505,7 +505,7 @@ describe(
             [IO.File]::SetAccessControl($path,$acl)`,
               );
             else chmodSync(paths()[0]!, 0o644);
-            expect(reopened.config()["pointers.apiKey"]).toBe(key);
+            expect(reopened.config()["bundle.outputDir"]).toBe(key);
           } finally {
             reopened.close();
           }
@@ -514,7 +514,7 @@ describe(
 
     it("reopens initialized state without scanning backups or repairing existing permissions", () => {
       const first = new State(dir);
-      first.setConfig("pointers.apiKey", key);
+      first.setConfig("bundle.outputDir", key);
       first.close();
       const database = join(dir, "state.sqlite");
       if (isWindows)
@@ -535,7 +535,7 @@ describe(
       writeFileSync(backup, "backup sentinel");
       const reopened = new State(dir);
       try {
-        expect(reopened.config()["pointers.apiKey"]).toBe(key);
+        expect(reopened.config()["bundle.outputDir"]).toBe(key);
         reopened.setConfig("history.limit", 30);
         expect(reopened.config()["history.limit"]).toBe(30);
         expect(permissions()).toBe(before);
@@ -571,7 +571,7 @@ describe(
       const dir = process.argv[1], state = new State(dir);
       try {
         if (process.platform !== 'win32') {
-          if (process.argv[2] === 'with-key') state.setConfig('pointers.apiKey',Buffer.alloc(32,9).toString('base64url'));
+          if (process.argv[2] === 'with-key') state.setConfig('bundle.outputDir','custom-out');
           for (const [file, mode] of [['',448],['state.sqlite',384],['state.sqlite-wal',384],['state.sqlite-shm',384]]) {
             if ((lstatSync(join(dir,file)).mode & 511) !== mode) throw new Error('insecure ' + file);
           }

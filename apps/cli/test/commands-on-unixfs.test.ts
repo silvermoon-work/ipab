@@ -15,10 +15,8 @@ import {
   streamChunks,
 } from "@ipab/bundle-builder";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { ScopeApiError } from "@ipab/bundle/pointer/scope";
 import { appSchema } from "../src/app-definition.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
-import type * as ContentProviderModule from "../src/content-provider.js";
 import { HostError } from "../src/errors.js";
 import { skillType } from "../src/skill-definition.js";
 import { State } from "../src/state.js";
@@ -58,35 +56,9 @@ import {
 import { templateSchema } from "../src/template-definition.js";
 import { setUnixfsPath } from "../src/unixfs-tree.js";
 
-const mockProvideShallow = vi.hoisted(() => ({
-  fn: undefined as
-    typeof ContentProviderModule.provideShallowContent | undefined,
-}));
-
-vi.mock("../src/content-provider.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof ContentProviderModule>();
-  return {
-    ...actual,
-    provideShallowContent: (
-      ...args: Parameters<typeof actual.provideShallowContent>
-    ) =>
-      mockProvideShallow.fn
-        ? mockProvideShallow.fn(...args)
-        : actual.provideShallowContent(...args),
-  };
-});
-
-const REMOTE_SWARM_URL =
+const REMOTE_SWARM_URL = LOCAL_SWARM_URL;
+const READ_REMOTE_URL =
   "https://pointer.example/scopes/0123456789abcdef/variables/0123456789abcdef";
-
-const FAKE_NODE: NonNullable<SwarmContext["node"]> = {
-  api: "http://127.0.0.1:5001",
-  auth: "test-token",
-  peerId: "12D3KooWTestPeer",
-  addresses: [],
-  repo: "",
-  gateway: "http://127.0.0.1:8080",
-};
 
 const NOTE_TYPE: BundleType = {
   contentType: "application/json",
@@ -116,7 +88,6 @@ function createTestEnv(): {
     state,
     stateDir: join(dir, "state"),
     env: {},
-    node: FAKE_NODE,
   };
   return {
     dir,
@@ -358,10 +329,6 @@ function makeHeadState(initialRoot: string, initialHeadCid = "bafyhead0") {
       cid = `bafyhead${++seq}`;
       return Promise.resolve({ cid, value: { root } });
     }),
-    writeWithReceipt: vi.fn(() => {
-      cid = `bafyhead${++seq}`;
-      return Promise.resolve({ cid, value: { root } });
-    }),
   };
   return {
     head,
@@ -376,7 +343,6 @@ function makeHeadState(initialRoot: string, initialHeadCid = "bafyhead0") {
 
 describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
   afterEach(() => {
-    mockProvideShallow.fn = undefined;
     vi.restoreAllMocks();
   });
 
@@ -428,8 +394,6 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           return head.write(nextRoot, prevCid, "k1");
         },
       );
-
-      mockProvideShallow.fn = vi.fn(async () => {});
 
       const transport: SwarmFsTransport = {
         pointer: vi.fn(() => Promise.resolve(headState.head)),
@@ -546,7 +510,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         header: makeFakeHeader(snapshot, rootCid, "cache", "bafycache1"),
         account: "acc-1",
       };
-      const q1 = await fs.readSwarmFsSnapshot(env.context, REMOTE_SWARM_URL, {
+      const q1 = await fs.readSwarmFsSnapshot(env.context, READ_REMOTE_URL, {
         mode: "active",
         preferLocalCache: true,
       });
@@ -557,7 +521,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       // 2. localHeader miss + { mode: "active", preferLocalCache: true }
       warmHit = undefined;
       swarmHeaderSpy.mockClear();
-      const q2 = await fs.readSwarmFsSnapshot(env.context, REMOTE_SWARM_URL, {
+      const q2 = await fs.readSwarmFsSnapshot(env.context, READ_REMOTE_URL, {
         mode: "active",
         preferLocalCache: true,
       });
@@ -565,7 +529,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       expect(swarmHeaderSpy).toHaveBeenCalledTimes(1);
       expect(swarmHeaderSpy).toHaveBeenCalledWith(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         false,
         "active",
       );
@@ -577,7 +541,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       };
       localHeaderSpy.mockClear();
       swarmHeaderSpy.mockClear();
-      const q3a = await fs.readSwarmFsSnapshot(env.context, REMOTE_SWARM_URL, {
+      const q3a = await fs.readSwarmFsSnapshot(env.context, READ_REMOTE_URL, {
         mode: "local-first",
       });
       expect(q3a.source).toBe("cache");
@@ -587,7 +551,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       // 3b. preferLocalCache omitted + { mode: "active" } -> skips localHeader
       localHeaderSpy.mockClear();
       swarmHeaderSpy.mockClear();
-      const q3b = await fs.readSwarmFsSnapshot(env.context, REMOTE_SWARM_URL, {
+      const q3b = await fs.readSwarmFsSnapshot(env.context, READ_REMOTE_URL, {
         mode: "active",
       });
       expect(q3b.source).toBe("network");
@@ -595,7 +559,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       expect(swarmHeaderSpy).toHaveBeenCalledTimes(1);
       expect(swarmHeaderSpy).toHaveBeenCalledWith(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         false,
         "active",
       );
@@ -603,7 +567,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       // 4. forceRefresh: true bypasses localHeader and calls swarmHeader(true, "local-first")
       localHeaderSpy.mockClear();
       swarmHeaderSpy.mockClear();
-      const q4 = await fs.readSwarmFsSnapshot(env.context, REMOTE_SWARM_URL, {
+      const q4 = await fs.readSwarmFsSnapshot(env.context, READ_REMOTE_URL, {
         mode: "local-first",
         preferLocalCache: true,
         forceRefresh: true,
@@ -613,7 +577,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       expect(swarmHeaderSpy).toHaveBeenCalledTimes(1);
       expect(swarmHeaderSpy).toHaveBeenCalledWith(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         true,
         "local-first",
       );
@@ -703,25 +667,6 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           () => {},
         );
 
-        const shallowCalls: Array<{
-          recursiveRoots: string[];
-          retainedRecursive: string[];
-        }> = [];
-        mockProvideShallow.fn = vi.fn(
-          (
-            _store: IpfsStore,
-            opts: Parameters<
-              typeof ContentProviderModule.provideShallowContent
-            >[1],
-          ) => {
-            shallowCalls.push({
-              recursiveRoots: [...opts.recursiveRoots],
-              retainedRecursive: [...(opts.retainedRecursive ?? [])],
-            });
-            return Promise.resolve();
-          },
-        );
-
         // 3. snapshot && expect rejected
         await expect(
           publish(env.context, newContent, {
@@ -738,25 +683,15 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
             swarm: REMOTE_SWARM_URL,
             name: "docs/note",
           }),
-        ).rejects.toMatchObject({
-          exitCode: 3,
-          code: "EDIT_CONFLICT",
-          phase: "publication",
-        });
+        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
 
-        // 5. Normal publish with exact --expect -> recursiveRoots includes newContent, retainedRecursive does not
+        // 5. Update with exact --expect succeeds
         const publishedArtifact = await publish(env.context, newContent, {
           swarm: REMOTE_SWARM_URL,
           name: "docs/note",
           expect: expectedArtifact,
         });
-        expect(shallowCalls).toHaveLength(1);
-        expect(shallowCalls[0]!.recursiveRoots).toContain(newContent);
-        expect(shallowCalls[0]!.recursiveRoots).toContain(publishedArtifact);
-        expect(shallowCalls[0]!.recursiveRoots).toContain(expectedArtifact);
-        expect(shallowCalls[0]!.retainedRecursive).toContain(publishedArtifact);
-        expect(shallowCalls[0]!.retainedRecursive).toContain(expectedArtifact);
-        expect(shallowCalls[0]!.retainedRecursive).not.toContain(newContent);
+        expect(publishedArtifact).not.toBe(expectedArtifact);
 
         // Same payload still makes a new version with the exact direct Bundle tail.
         writeSpy.mockClear();
@@ -796,7 +731,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
 
         // 7c. 8x 412 CAS conflicts -> HEAD is busy
         writeSpy.mockRejectedValue(
-          new ScopeApiError(412, "cas_conflict", "conflict", undefined),
+          new HostError("conflict", 1, "HEAD_CONFLICT", "publication"),
         );
         const busyErr = await publish(env.context, newContent, {
           swarm: REMOTE_SWARM_URL,
@@ -894,7 +829,6 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         vi.spyOn(swarmFsTransport, "invalidateSwarmHeader").mockImplementation(
           () => {},
         );
-        mockProvideShallow.fn = vi.fn(async () => {});
 
         await expect(
           publish(env.context, noteCid, {
@@ -979,7 +913,6 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       vi.spyOn(swarmFsTransport, "invalidateSwarmHeader").mockImplementation(
         () => {},
       );
-      mockProvideShallow.fn = vi.fn(async () => {});
 
       // 2. Missing Name -> exitCode 1
       await expect(
@@ -1008,7 +941,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
 
       // 4 & 5. CAS 412 retry then success via writeNamesHead
       writeNamesHeadSpy.mockRejectedValueOnce(
-        new ScopeApiError(412, "cas_conflict", "retry", undefined),
+        new HostError("retry", 1, "HEAD_CONFLICT", "publication"),
       );
       const removed = await unpublish(env.context, {
         swarm: REMOTE_SWARM_URL,
@@ -1059,7 +992,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       currentSnapshot = snap2;
       headState.setRoot(root2, "bafyhead-busy");
       writeNamesHeadSpy.mockRejectedValue(
-        new ScopeApiError(412, "cas_conflict", "busy", undefined),
+        new HostError("busy", 1, "HEAD_CONFLICT", "publication"),
       );
       await expect(
         unpublish(env.context, {
@@ -1125,7 +1058,6 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         () => {},
       );
       const shallowSpy = vi.fn(() => Promise.resolve());
-      mockProvideShallow.fn = shallowSpy;
 
       // 1. Set (schemaCid -> appA) succeeds with 0 post-commit swarmHeader calls
       await setSwarmAssociation(env.context, REMOTE_SWARM_URL, {
@@ -1249,12 +1181,12 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         )
         .mockResolvedValueOnce(makeFakeHeader(v7Snap, v7Root, "network"));
 
-      const listed = await swarmRegistrations(env.context, REMOTE_SWARM_URL);
+      const listed = await swarmRegistrations(env.context, READ_REMOTE_URL);
       expect(regHeaderSpy).toHaveBeenCalledTimes(2);
       expect(regHeaderSpy).toHaveBeenNthCalledWith(
         2,
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         true,
         "active",
       );
@@ -1279,7 +1211,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       regHeaderSpy.mockResolvedValue(makeFakeHeader(v7Snap, v7Root, "network"));
       const hitAfterRefresh = await swarmAssociation(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         schemaA,
         "local-first",
       );
@@ -1293,7 +1225,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       regHeaderSpy.mockClear();
       const missAfterRefresh = await swarmAssociation(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         schemaMissing,
         "local-first",
       );
@@ -1307,7 +1239,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       );
       const v7Found = await swarmAssociation(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         schemaB,
         "active",
       );
@@ -1317,7 +1249,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       );
       const legacyFound = await swarmAssociation(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         schemaB,
         "active",
       );
@@ -1369,7 +1301,6 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       vi.spyOn(swarmFsTransport, "invalidateSwarmHeader").mockImplementation(
         () => {},
       );
-      mockProvideShallow.fn = vi.fn(() => Promise.resolve());
 
       // 1. setSwarmTemplate drift after 412
       const writeSpy = vi
@@ -1378,7 +1309,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           currentSnap = snapV2;
           headState.setRoot(rootV2, "bafydrift");
           return Promise.reject(
-            new ScopeApiError(412, "cas_conflict", "conflict", undefined),
+            new HostError("conflict", 1, "HEAD_CONFLICT", "publication"),
           );
         });
 
@@ -1407,7 +1338,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         currentSnap = snapV2;
         headState.setRoot(rootV2, "bafydrift2");
         return Promise.reject(
-          new ScopeApiError(412, "cas_conflict", "conflict", undefined),
+          new HostError("conflict", 1, "HEAD_CONFLICT", "publication"),
         );
       });
 
@@ -1518,7 +1449,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       currentSnap = snapV1;
       headState.setRoot(rootV1, "bafyhead-busy");
       writeSpy.mockRejectedValue(
-        new ScopeApiError(412, "cas_conflict", "busy", undefined),
+        new HostError("busy", 1, "HEAD_CONFLICT", "publication"),
       );
       await expect(
         removeSwarmTemplate(
@@ -1577,13 +1508,13 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       vi.spyOn(swarmFsTransport, "localHeader").mockResolvedValue(undefined);
       vi.spyOn(swarmFsTransport, "lazyPrivateSource").mockResolvedValue();
 
-      const v7List = await swarmTemplates(env.context, REMOTE_SWARM_URL);
+      const v7List = await swarmTemplates(env.context, READ_REMOTE_URL);
       expect(v7List.map((item) => item.selector)).toEqual([
         "org/app/starter",
         "team/node",
       ]);
 
-      const legacyList = await swarmTemplates(env.context, REMOTE_SWARM_URL);
+      const legacyList = await swarmTemplates(env.context, READ_REMOTE_URL);
       expect(legacyList.map((item) => item.selector)).toEqual([
         "org/app/starter",
         "team/node",
@@ -1595,7 +1526,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       );
       const selected = await swarmTemplates(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         "team/node",
       );
       expect(selected).toHaveLength(1);
@@ -1617,7 +1548,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       const resolvedWarm = await resolveTemplateSelector(
         env.context,
         "team/node",
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
       );
       expect(resolvedWarm).toBe(tplNode);
       expect(swarmHeaderSpy).toHaveBeenCalledTimes(0);
@@ -1626,7 +1557,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         resolveTemplateSelector(
           env.context,
           "nonexistent/tpl",
-          REMOTE_SWARM_URL,
+          READ_REMOTE_URL,
         ),
       ).rejects.toThrow(
         'Template Name "ipab/templates/nonexistent/tpl" was not found after refreshing HEAD.',
@@ -1696,7 +1627,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       // 1. Requested missing skill-b triggers 1 forced refresh and succeeds
       const found = await swarmSkills(
         env.context,
-        REMOTE_SWARM_URL,
+        READ_REMOTE_URL,
         ["skill-a", "skill-b"],
         owner,
       );
@@ -1708,7 +1639,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       await expect(
         swarmSkills(
           env.context,
-          REMOTE_SWARM_URL,
+          READ_REMOTE_URL,
           ["skill-a", "skill-c"],
           owner,
         ),
@@ -1739,7 +1670,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         makeFakeHeader(noSkillStateSnap, noSkillStateCid, "network"),
       );
       await expect(
-        swarmSkills(env.context, REMOTE_SWARM_URL, [], owner),
+        swarmSkills(env.context, READ_REMOTE_URL, [], owner),
       ).rejects.toThrow("earlier exact State Bundle type without skillPath");
 
       const legacyMetaNoSkill = await createJsonBundle(
@@ -1755,7 +1686,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         makeFakeHeader(legacySnapNoSkill, "bafylegacynoskill", "network"),
       );
       await expect(
-        swarmSkills(env.context, REMOTE_SWARM_URL, [], owner),
+        swarmSkills(env.context, READ_REMOTE_URL, [], owner),
       ).rejects.toThrow("legacy exact Meta type without skillPath");
 
       // 3b. Nested skill path rejected
@@ -1775,7 +1706,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         makeFakeHeader(nestedLegacySnap, "bafynested", "network"),
       );
       await expect(
-        swarmSkills(env.context, REMOTE_SWARM_URL, [], owner),
+        swarmSkills(env.context, READ_REMOTE_URL, [], owner),
       ).rejects.toThrow(
         'Skill Name "ipab/skills/global/nested/skill" must be flat under ipab/skills/global.',
       );
@@ -1792,7 +1723,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         makeFakeHeader(badSchemaSnap, badSchemaRoot, "network"),
       );
       await expect(
-        swarmSkills(env.context, REMOTE_SWARM_URL, [], owner),
+        swarmSkills(env.context, READ_REMOTE_URL, [], owner),
       ).rejects.toThrow(
         'Name "ipab/skills/global/bad" is not an exact Skill type Bundle.',
       );
@@ -1821,7 +1752,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         makeFakeHeader(badFmSnap, badFmRoot, "network"),
       );
       await expect(
-        swarmSkills(env.context, REMOTE_SWARM_URL, [], owner),
+        swarmSkills(env.context, READ_REMOTE_URL, [], owner),
       ).rejects.toThrow(
         "Skill must use the exact Skill type and a validated root SKILL.md entry.",
       );
@@ -1836,7 +1767,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         makeFakeHeader(dupSnap, dupRoot, "network"),
       );
       await expect(
-        swarmSkills(env.context, REMOTE_SWARM_URL, [], owner),
+        swarmSkills(env.context, READ_REMOTE_URL, [], owner),
       ).rejects.toThrow(
         'Duplicate Skill installation name "skill-a" in this Swarm.',
       );

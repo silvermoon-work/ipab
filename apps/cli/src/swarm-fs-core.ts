@@ -3,13 +3,8 @@ import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import {
-  ScopeApiError,
-  type ScopeWriteReceipt,
-  type Variable,
-} from "@ipab/bundle/pointer/scope";
+import type { Variable } from "@ipab/bundle/pointer/scope";
 import { isLocalSwarm } from "./config.js";
-import { provideShallowContent } from "./content-provider.js";
 import { HostError, message, syntax } from "./errors.js";
 import { exactCid } from "./state.js";
 import {
@@ -53,7 +48,6 @@ export type SwarmReadMode = "active" | "local-first";
 export interface BoundHead {
   read(): Promise<Variable & { root: string; etag: string }>;
   write(root: string, cid: string, key: string): Promise<Variable>;
-  writeWithReceipt(receipt: ScopeWriteReceipt): Promise<Variable>;
 }
 
 export interface SwarmFsTransport {
@@ -1614,26 +1608,12 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
           );
         }
         if (!isLocal) {
-          const recursiveRoots = [
-            ...new Set(planned.recursiveRoots ?? defaultSetRoots),
-          ];
-          const retainedRecursive = [
-            ...new Set(planned.retainedRecursive ?? recursiveRoots),
-          ];
-          await provideShallowContent(context.store, {
-            directBlocks: applied.createdDirCids,
-            recursiveRoots,
-            retainedDirect: applied.createdDirCids,
-            retainedRecursive,
-            endpoint: context.node!.api,
-            ...(context.fetch ? { fetcher: context.fetch } : {}),
-            ...(context.node!.auth
-              ? { authorizationToken: context.node!.auth }
-              : {}),
-            owner: `publication:${nextRoot}`,
-            ...(options.signal ? { signal: options.signal } : {}),
-          });
-          transport.invalidateSwarmHeader(context, configUrl);
+          throw new HostError(
+            `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,
+            1,
+            "LEGACY_SWARM_RETIRED",
+            "publication",
+          );
         }
       } else {
         let names: Record<string, CID>;
@@ -1679,9 +1659,8 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
           currentHead.cid,
         );
       } catch (cause) {
-        if (cause instanceof HostError && cause.code === "PIVOT_PIN_FAILED")
-          throw cause;
-        if (cause instanceof ScopeApiError && cause.status === 412) continue;
+        if (cause instanceof HostError && cause.code === "HEAD_CONFLICT")
+          continue;
         throw new HostError(
           options.messages?.unconfirmed?.(cause, configUrl) ??
             `HEAD update could not be confirmed for ${configUrl}: ${message(cause)}. Inspect HEAD before retrying.`,

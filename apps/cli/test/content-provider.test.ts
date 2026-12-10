@@ -4,30 +4,16 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CarBlockIterator } from "@ipld/car/iterator";
-import {
-  contentCar,
-  provideContent,
-  provideShallowContent,
-  shallowContentCar,
-} from "../src/content-provider.js";
-import { pinPublication, parsePublicationPins } from "../src/pivot-service.js";
+import { contentCar, shallowContentCar } from "../src/content-provider.js";
 import { frozenPublicationClosure, jsonBundle } from "../src/swarm.js";
 import { swarmStateType } from "../src/swarm-meta.js";
 
-describe("selected-node CAR publication", { tags: ["mock"] }, () => {
+describe("CAR content packaging", { tags: ["mock"] }, () => {
   let store: IpfsStore, root: string;
-  let retainCalls: number;
   beforeEach(async () => {
     store = IpfsStore.fromClient({
       block: { get: () => Promise.reject(new Error("missing")) },
     });
-    vi.spyOn(store, "registerOwner").mockImplementation(() => {});
-    retainCalls = 0;
-    vi.spyOn(store, "retain").mockImplementation(() => {
-      retainCalls++;
-      return Promise.resolve();
-    });
-    vi.spyOn(store, "confirmRetained").mockResolvedValue();
     const bytes = new TextEncoder().encode("private network payload");
     const cid = CID.createV1(0x55, await sha256.digest(bytes));
     await store.put(cid, bytes);
@@ -36,48 +22,6 @@ describe("selected-node CAR publication", { tags: ["mock"] }, () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     await store.close();
-  });
-  it("publishes all distinct roots with or without a protected node token and requires every pin acknowledgment", async () => {
-    const requests: Request[] = [];
-    const fetcher: typeof fetch = (input, init) => {
-      requests.push(new Request(input, init));
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({ Root: { Cid: { "/": root }, PinErrorMsg: "" } }),
-        ),
-      );
-    };
-    await provideContent(store, [root], "https://node.example", fetcher);
-    expect(requests[0]!.headers.has("authorization")).toBe(false);
-    await provideContent(
-      store,
-      [root],
-      "http://127.0.0.1:55001",
-      fetcher,
-      "account-local-secret",
-    );
-    expect(requests[1]!.headers.get("authorization")).toBe(
-      "Bearer account-local-secret",
-    );
-    expect(retainCalls).toBe(2);
-    await expect(
-      provideContent(store, [root], "http://10.0.0.1:5001", fetcher),
-    ).rejects.toThrow("HTTPS");
-  });
-  it("does not confirm publication after import rejection, missing response, failed pins, malformed output or incomplete root acknowledgments", async () => {
-    for (const response of [
-      new Response("unavailable", { status: 503 }),
-      new Response(null),
-      new Response(JSON.stringify({ ErrMsg: "disk full" })),
-      new Response(JSON.stringify({ Root: { PinErrorMsg: "cannot pin" } })),
-      new Response("not JSON"),
-      new Response(JSON.stringify({ Root: {} })),
-    ])
-      await expect(
-        provideContent(store, [root], "http://127.0.0.1:5001", () =>
-          Promise.resolve(response),
-        ),
-      ).rejects.toThrow();
   });
   it("walks nested linked data and deduplicates roots without treating ordinary values as dependencies", async () => {
     const bytes = dagCbor.encode({
@@ -104,7 +48,7 @@ describe("selected-node CAR publication", { tags: ["mock"] }, () => {
     expect(blocks).toHaveLength(2);
   });
 
-  it("requires the complete published content closure, not just the State root, for a Pivot pin", async () => {
+  it("collects the complete published content closure for a legacy publication", async () => {
     const put = async (value: unknown) => {
       const bytes = dagCbor.encode(value);
       const cid = CID.createV1(dagCbor.code, await sha256.digest(bytes));
@@ -125,65 +69,12 @@ describe("selected-node CAR publication", { tags: ["mock"] }, () => {
     });
     const publication = await put({ v: 1, state: CID.parse(state) });
     const roots = await frozenPublicationClosure(store, publication.toString());
-    expect(roots).toContain(payload);
-    const included: string[] = [];
-    const fetcher: typeof fetch = async (input, init) => {
-      const request = new Request(input, init);
-      expect(request.url).toContain("pin-roots=true");
-      const form = await request.formData();
-      const file = form.get("file");
-      if (!(file instanceof Blob)) throw new Error("Missing replica CAR");
-      const car = await CarBlockIterator.fromBytes(
-        new Uint8Array(await file.arrayBuffer()),
-      );
-      for await (const block of car) included.push(block.cid.toString());
-      return new Response(
-        roots
-          .map((root) => JSON.stringify({ Root: { Cid: { "/": root } } }))
-          .join("\n"),
-      );
-    };
-    await pinPublication(
-      store,
-      roots,
-      {
-        repo: "",
-        peerId: "",
-        addresses: [],
-        gateway: "",
-        api: "http://127.0.0.1:5001",
-        auth: "protected-token",
-      },
-      new AbortController().signal,
-      fetcher,
-    );
-    expect(included).toEqual(
-      expect.arrayContaining([publication.toString(), state, payload]),
+    expect(roots).toEqual(
+      expect.arrayContaining([publication.toString(), payload]),
     );
   });
 
-  it("rejects malformed publication requests and confirmations instead of treating them as successful pins", () => {
-    expect(parsePublicationPins({})).toEqual({});
-    expect(() =>
-      parsePublicationPins({
-        publicationPin: { root, epoch: 1, addresses: [], extra: true },
-      }),
-    ).toThrow();
-    expect(() =>
-      parsePublicationPins({
-        publicationPins: { ["A".repeat(43)]: { root, epoch: 0 } },
-      }),
-    ).toThrow();
-    expect(
-      parsePublicationPins({
-        publicationPins: { ["A".repeat(43)]: { root, epoch: 2 } },
-      }),
-    ).toMatchObject({
-      publicationPins: { ["A".repeat(43)]: { root, epoch: 2 } },
-    });
-  });
-
-  it("handles shallowContentCar DAG-CBOR recursion and provideShallowContent error branches", async () => {
+  it("handles shallowContentCar DAG-CBOR recursion", async () => {
     const cborBytes = dagCbor.encode({
       items: [{ ref: CID.parse(root) }, "plain"],
       obj: { nested: CID.parse(root) },
@@ -202,64 +93,5 @@ describe("selected-node CAR publication", { tags: ["mock"] }, () => {
     for await (const block of reader) cids.push(block.cid.toV1().toString());
     expect(cids).toContain(root);
     expect(cids).toContain(cborCid.toString());
-
-    vi.spyOn(store, "retainDirect").mockResolvedValue();
-    vi.spyOn(store, "confirmDirectRetained").mockResolvedValue();
-
-    // Rejects non-HTTPS non-loopback endpoint
-    await expect(
-      provideShallowContent(store, {
-        directBlocks: [root],
-        recursiveRoots: [cborCid.toString()],
-        endpoint: "http://10.0.0.1:5001",
-      }),
-    ).rejects.toThrow("HTTPS");
-
-    // Rejects HTTP failure on dag/import
-    await expect(
-      provideShallowContent(store, {
-        directBlocks: [root],
-        recursiveRoots: [],
-        endpoint: "http://127.0.0.1:5001",
-        authorizationToken: "secret-tok",
-        signal: AbortSignal.timeout(5_000),
-        fetcher: () => Promise.resolve(new Response("fail", { status: 500 })),
-      }),
-    ).rejects.toThrow("import failed");
-
-    // Rejects ErrMsg in dag/import response
-    await expect(
-      provideShallowContent(store, {
-        directBlocks: [root],
-        recursiveRoots: [],
-        endpoint: "http://127.0.0.1:5001",
-        fetcher: () =>
-          Promise.resolve(
-            new Response(JSON.stringify({ ErrMsg: "corrupt car" }) + "\n", {
-              status: 200,
-            }),
-          ),
-      }),
-    ).rejects.toThrow("failed to import shallow blocks");
-
-    // Rejects pin failure
-    await expect(
-      provideShallowContent(store, {
-        directBlocks: [root],
-        recursiveRoots: [cborCid.toString()],
-        endpoint: "http://127.0.0.1:5001",
-        authorizationToken: "secret-tok",
-        fetcher: (input) => {
-          const u = input instanceof Request ? input.url : input.toString();
-          if (u.includes("dag/import"))
-            return Promise.resolve(
-              new Response(JSON.stringify({ Root: {} }) + "\n", {
-                status: 200,
-              }),
-            );
-          return Promise.resolve(new Response("pin denied", { status: 503 }));
-        },
-      }),
-    ).rejects.toThrow("pin failed");
   });
 });

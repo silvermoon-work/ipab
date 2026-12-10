@@ -2,10 +2,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import * as dagPb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { readCatStream } from "../src/swarm-fs-core.js";
+import { inspectBlockMetadata, readCatStream } from "../src/swarm-fs-core.js";
 import { importFiles } from "./helpers.js";
 
 describe("readCatStream edge cases", { tags: ["unit"] }, () => {
@@ -87,5 +89,54 @@ describe("readCatStream edge cases", { tags: ["unit"] }, () => {
     await expect(
       collect(readCatStream(store, rawCid, "raw", { signal: aborted.signal })),
     ).rejects.toThrow();
+  });
+
+  it("classifies non-UnixFS dag-pb, corrupt dag-pb, symlink, and unknown-codec blocks as other", async () => {
+    const hash = await sha256.digest(new Uint8Array([1, 2, 3]));
+    const unknownCid = CID.createV1(0x72, hash);
+    expect(inspectBlockMetadata(unknownCid, new Uint8Array([1, 2, 3]))).toEqual(
+      {
+        kind: "other",
+        size: 3,
+        fileSize: 3,
+      },
+    );
+
+    // Corrupt dag-pb bytes
+    const dagPbCid = CID.createV1(dagPb.code, hash);
+    expect(
+      inspectBlockMetadata(dagPbCid, new Uint8Array([0xff, 0xff, 0xff])),
+    ).toMatchObject({ kind: "other" });
+
+    // Valid dag-pb with no Data field and a Link with Tsize
+    const emptyPbBytes = dagPb.encode({
+      Links: [{ Name: "x", Tsize: 10, Hash: dagPbCid }],
+    });
+    expect(inspectBlockMetadata(dagPbCid, emptyPbBytes)).toEqual({
+      kind: "other",
+      size: emptyPbBytes.byteLength + 10,
+      fileSize: emptyPbBytes.byteLength,
+    });
+
+    // Valid dag-pb with corrupt UnixFS Data bytes
+    const badUnixfsPb = dagPb.encode({
+      Data: new Uint8Array([0xff, 0xff, 0xff]),
+      Links: [],
+    });
+    expect(inspectBlockMetadata(dagPbCid, badUnixfsPb)).toMatchObject({
+      kind: "other",
+    });
+
+    // Valid dag-pb with UnixFS symlink (not file/raw/directory)
+    const symlinkPb = dagPb.encode({
+      Data: new UnixFS({
+        type: "symlink",
+        data: new TextEncoder().encode("target"),
+      }).marshal(),
+      Links: [],
+    });
+    expect(inspectBlockMetadata(dagPbCid, symlinkPb)).toMatchObject({
+      kind: "other",
+    });
   });
 });

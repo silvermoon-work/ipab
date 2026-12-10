@@ -24,3 +24,5 @@
 {"at":"2026-12-10T11:05:10.000Z","authority":"delegate","object":"test-spec","revision":"409f803c37e702f0c1aa1cbad7bc8a9b0f205070","type":"accept","upstream":"715770f6744d1253879c1ea298680bbb03bf9b76"}
 {"at":"2026-12-10T11:05:11.000Z","object":"implementation","revision":"d66c0ed5bd5f02be31e276f166dcf46d7738a00a","type":"submit","upstream":"409f803c37e702f0c1aa1cbad7bc8a9b0f205070"}
 {"at":"2026-12-10T11:05:12.000Z","authority":"delegate","object":"implementation","revision":"d66c0ed5bd5f02be31e276f166dcf46d7738a00a","type":"accept","upstream":"409f803c37e702f0c1aa1cbad7bc8a9b0f205070"}
+{"at":"2026-12-10T12:33:44.000Z","object":"deployment","revision":"72dc8d72fd166aa281238468ee1e05cc45e1a82c","type":"submit","upstream":"d66c0ed5bd5f02be31e276f166dcf46d7738a00a"}
+{"at":"2026-12-10T12:33:45.000Z","authority":"user","object":"deployment","revision":"72dc8d72fd166aa281238468ee1e05cc45e1a82c","type":"accept","upstream":"d66c0ed5bd5f02be31e276f166dcf46d7738a00a"}

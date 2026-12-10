@@ -73,22 +73,9 @@ Windows 的离线 Skills E2E 使用隔离的 npm 风格 bin shim 调用真实 Sk
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
 Markdown Reader 也是 private App；构建只生成 CAR，运行需要当前 CLI 的
 `context.inspectBundle`。它不自动注册、发布或执行链接目标。
-Swarm Explorer 同样为 private Bundle
-App，使用共享 State 类型契约，只读浏览快照；
-构建不导入设备 Store、不注册关联或发布到 Swarm。当前状态查询由用户显式触发，
-不因打开 Bundle 自动访问其声明的 Config Variable 地址。
-private `@ipab/variables-worker` 是 Scope / Variable 服务（Cloudflare Worker），
-不属于 npm 交付项；CLI 已接入其授权与共享 Name/HEAD 同步。
-portable Scope 协议在 Bundle 包复用；创建 Scope 使用受保护、origin-bound API
-key（安全 STDIN 设置、查询掩码）与 Owner 持钥证明。每 Scope 一个 SQLite DO
-原子协调 Variable 内容 CID CAS、freeze/delete 和 nonce；公开读、准确 ID
-certificate 写，不设过期或历史 revision，无旧 Swarm/Pointer fallback。
-生成 Worker binding types 后须检查配置／类型一致。
-完整 [Onboarding](docs/onboarding.md) 及
-`bundles/variables-worker/test/mvp.test.ts` 覆盖真实 checksum-installed Kubo、
-独立 repo/key/PeerID/ports、receiver 缓存 miss 后双向新内容获取、CLI 退出常驻，
-以及 Owner freeze 中断与 resume。测试只控制本次创建并验证 PeerID 的节点；
-不读取 HOME 身份或管理已有 daemon。首版仅 LAN/VPN。
+Swarm Explorer 同样为 private Bundle App，使用共享 State 类型契约，只读浏览内置
+`local` Swarm 与自托管 Hub Swarm 快照；
+构建不导入设备 Store、不注册关联或发布到 Swarm。
 根 `ipab build` 只做通用组装，App 准备由项目显式调用 `prepareApp` 完成；
 迁移及验收边界见 [MVP 实现](docs/mvp-implementation.md)。
 Check SDK 同样 private；其显式模板的真实测试覆盖 STDIN 输入、正常业务失败报告
@@ -237,9 +224,9 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
   新 workspace 使用无冒号的同名 Node 脚本接口，不重构既有成员的直接工具脚本。
 - 新建成员按交付方式分类，不仅按是否可执行或是否 private 分类：
   - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
-    用于显式发布到 Swarm；包括系统控制面 App、Worker 和测试配套 Bundle 产物。
-    当前成员为 cf-tools、open-note、swarm-explorer、template-viewer、
-    testcase-template、testcase-viewer、variables-worker。
+    用于显式发布到 Swarm；包括系统控制面 App 和测试配套 Bundle 产物。
+    当前成员为 open-note、swarm-explorer、system-console、template-viewer、
+    testcase-template、testcase-viewer。
     构建不得自动导入设备 Store、发布到 Swarm 或 npm。
   - `packages/`：可复用代码库、SDK 和开发工具，无论是否 private。
     被 Bundle 引用、使用 esbuild 编译 JS 或名称含 bundle 都不是迁入
@@ -456,11 +443,6 @@ CAR 替换失败保护、Viewer 三种输入和跨账号发布仍在完整测试
 CLI 构建保留四种 Swarm seed 模板和 Skill 源码，不读取 `apps/cli/test/`；
 只改 CLI 测试或夹具会使测试缓存失效，但不需要重建 CLI。
 CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageManager`。
-
-完整 Kubo / Worker 真实设备旅程由 `@ipab/variables-worker` 的
-`test/mvp.test.ts` 独立执行一次，不再由 `@ipab/cli` 重复导入；`@ipab/cli` 的
-`test`、`test-ci` 和 `test-coverage` 缓存键不再依赖
-`bundles/variables-worker/`。
 
 ### 发布前完整验证（只读）
 

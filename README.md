@@ -781,21 +781,13 @@ ipab --help
 
 - [MVP 主链路](docs/mvp-user-journey.md)：两台设备按同一个正式名称运行、修改并验证 App
   Bundle（目标场景）。
-- [Swarm onboarding](docs/onboarding.md)：文件 Request、加密批准、懒接入、托管私网和可恢复成员移除；
-  对应的签名指针服务见 [variables-worker](bundles/variables-worker)。
-- [Scope / Variable 服务](bundles/variables-worker)：Scope 持 Owner，多资源公开读，
-  Ed25519 subject 持钥写、内容 CID CAS 与不可逆 freeze/delete。
+- [Swarm onboarding](docs/onboarding.md)：内置单机 `local` Swarm 与自托管 Hub
+  Swarm 的接入、审批与管理说明。
 - [IPAB Testlab](packages/testlab)：private
   Docker 开发工具；声明客户端与重叠网络，
-  在离线 Linux 客户端中执行任意命令／真实 IPAB，使用独立本地 TLS Variables
-  Worker。
+  在离线 Linux 客户端中执行任意命令／真实 IPAB。
   测试情景可使用 Vitest 或显式信任的 YAML Test-case Content Bundle；
-  原生持久 shell 变量、命名 JS 断言与本地报告，不把 Swarm／身份／Pivot 角色混入网络拓扑。
-- [Cloudflare 自安装 Apps](bundles/cf-tools)：将 Pointer
-  Worker 构建为内容 Bundle，
-  用两个普通 App 本地运行／部署；首次安装锁定的 npm 依赖，支持 `--reinstall`。
-- [Scope service API](docs/pointers-service.md)：独立随机 Scope/Variable ID，
-  API key 仅创建 Scope、Owner 管理、准确 ID 证书写与 nonce 防重放。
+  原生持久 shell 变量、命名 JS 断言与本地报告，不把 Swarm／身份角色混入网络拓扑。
 - [命令参考](docs/reference.md)：CID／共享 Name
   pin、发布、应用关联、配置、历史与隐私。
 - [创建应用](docs/reference.md#app-开发上层-node-profile)：Node / Web

@@ -1,24 +1,17 @@
-# Member（Ordinary Member & Pivot Member）
+# Member
 
 ## 定位与定义
 
-**Member** 是 [Swarm](./swarm.md) 中经过显式批准、拥有独立身份与节点归属的参与
-者（人或设备上的 Agent 节点）。
+**Member** 是 [Swarm](./swarm.md)
+中经过显式批准、拥有独立 Ed25519 密钥身份的参与者（一设备一密钥，每个设备代表一个 Agent 或操作者）。
 
-每个已批准的 Member 在 Swarm 控制层中采用**账号 Ed25519 一钥三用**：
+在自托管 Hub Swarm 模型中：
 
-- 单一账号 Ed25519 密钥同时承担：① 控制层签名与 Request 签名、② 托管 Kubo 节点
-  身份（`PeerID` 由 `publicKey` 确定性推导）、③ 经双有理映射转换为 X25519 用于
-  解封 [Approval Variable](./approval-variable.md)
-- 在 [Config Variable](./config-variable.md) 中直接拍平登记 `publicKey`、
-  `role`（`"ordinary" | "pivot"`，由 Owner 权威锚定）、`profileId` 与
-  `approvalId`（Owner 为 `approvalId: null`）
-- 各自的 [**Profile Variable**](./profile-variable.md)（公开资料、候选地址与
-  `pivot` 声明），以及非 Owner 成员专属的
-  [**Approval Variable**](./approval-variable.md)（2 字段 `{ v: 2, ciphertext }`
-  双 ECDH 认证加密信封，按 `role` 分别授予 `[profileId]` 或
-  `[headId, profileId]`
-  写证书与 Swarm PSK）
+- 每台设备通过独立的 Ed25519 密钥对向自托管 Hub 发起加入申请（`ipab swarm join`）并签名认证后续读写请求；
+- Hub 控制面维护权威成员目录与角色（Owner
+  / 成员），由 Owner 审批新设备接入或吊销已有设备；
+- 旧版基于 Scope / Config Variable / Profile Variable / Approval
+  Variable 与托管 Kubo Pivot 的 P2P 成员模型已退役。
 
 ## 两个正交维度：权限角色 vs. 组网角色
 

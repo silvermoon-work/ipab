@@ -1,2 +1,7 @@
 {"at":"2026-12-10T14:44:13.096Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"2026121014442dc4","language":"zh-CN","type":"created"}
 {"alias":"retire-variables-worker-and-legacy-p2p","at":"2026-12-10T14:44:30.000Z","type":"setAlias"}
+{"at":"2026-12-10T15:52:09.687Z","object":"requirements","revision":"a83776169ff6961b4fa46598d5171ce560e81041","type":"submit","upstream":null}
+{"at":"2026-12-10T15:52:09.697Z","authority":"user","object":"requirements","revision":"a83776169ff6961b4fa46598d5171ce560e81041","type":"accept","upstream":null}
+{"at":"2026-12-10T15:52:09.707Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-10T15:52:09.717Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-10T15:52:09.727Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

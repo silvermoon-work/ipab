@@ -113,7 +113,28 @@ Apps，保留 Web 回退）：
 
 ### M4：正式版冻结与零 Kubo 跨设备验收（由 `202612061518501a` / `ga-release-roadmap` 统筹）
 
-**当前状态：尚未整体验收。** 核心仓 `bba7bd962244e786a5fec7dd29ad44d815592882`
+**当前状态：放缓 GA 冻结，先完成两项架构瘦身与拆包前置 Idea，再进入最终跨设备验收。**
+
+2026-12-10 多设备架构专题讨论结论（GA 正式版定型边界）：
+
+- **核心多设备画像**：聚焦同一个人的 2–3 台设备（面向 Agent
+  Team，每台设备代表一个 Agent），暂不展开多人/多团队治理；
+- **身份模型**：维持“一设备一密钥”（Ed25519），不引入“人”的身份抽象；
+- **离线与 `local`
+  语义**：离线仅支持只读本机已缓存/已 Pin 内容，写入必须在线连 Hub；`exec`/`open`
+  产物始终输出到本机 `ipab://local/runs/<runId>/output`，通过显式 `publish`
+  共享至 Hub Swarm；
+- **并发冲突体验**：保持路径级自动合并 +
+  `PATH_CONFLICT`，补全面向 AI 的 Three-Way Merge 三方 CID（`baseCid` /
+  `oursCid` / `theirsCid`）及 MCP 结构化透传；
+- **新增 GA 前置 Idea（按顺序推进）**：
+  1. `2026121014442dc4`（`retire-variables-worker-and-legacy-p2p`）：退役
+     `bundles/variables-worker` 并彻底清理 CLI 旧 `pointers.service` / Scope
+     Variable / Pivot / managed Kubo 路径；
+  2. `20261210144423ea`（`split-hub-app`）：将自托管 Hub 服务端拆分为独立 App（`@ipab/hub`），`@ipab/cli`
+     保留客户端与 Owner 远程管理命令。
+
+核心仓 `bba7bd962244e786a5fec7dd29ad44d815592882`
 已通过 [CI](https://github.com/silvermoon-work/ipab/actions/runs/48152852612) 与
 [完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/48152853935)
 三环境及聚合检查（含四项 90% 覆盖率、E2E、七包安装 smoke），并已发布

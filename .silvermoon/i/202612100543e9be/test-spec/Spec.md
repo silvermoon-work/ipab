@@ -1,11 +1,14 @@
 # 测试规格（索引）：执行结果的便捷访问
 
-> 本文件承接 `test-scope/Spec.md` 的分组结构，每条测试用例对应 `cases/` 下独立文件。
+> 本文件承接 `test-scope/Spec.md` 的分组结构，每条测试用例对应 `cases/`
+> 下独立文件。
 
 ## 公共测试环境与前置条件
 
-- 工作目录：`D:\Code\ipab.worktrees\exec-output-access`（Node.js `>=22.20.0`，`pnpm` 已安装）。
-- 自动化测试基于 Vitest + 隔离临时 `stateDir` 与内存/本地测试 `IpfsStore` / `DaemonService` 运行，不污染宿主真实 `~/.ipab`。
+- 工作目录：`D:\Code\ipab.worktrees\exec-output-access`（Node.js
+  `>=22.20.0`，`pnpm` 已安装）。
+- 自动化测试基于 Vitest + 隔离临时 `stateDir` 与内存/本地测试 `IpfsStore` /
+  `DaemonService` 运行，不污染宿主真实 `~/.ipab`。
 
 ## 实现测试（自动化）
 
@@ -25,4 +28,3 @@
 
 - **单机真实 `ipab exec` 到 `ipab fs` 访问闭环**
   - [TC-08：构建后 CLI 端到端实操验收](./cases/TC-08.md)
-

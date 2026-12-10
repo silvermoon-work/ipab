@@ -1,12 +1,17 @@
 # 核心设计：Phase 2 — `@ipab/mcp-apps-sdk` 独立零双轨 MCP Apps 层与单 Session 虚拟化
 
-> **状态**：已对齐 Phase 1（`202612090906ae07`，`af4d426` / `09d76ed`）最终契约与已确认边界，进入 Phase 2 实施基线。
+> **状态**：已对齐 Phase 1（`202612090906ae07`，`af4d426` /
+> `09d76ed`）最终契约与已确认边界，进入 Phase 2 实施基线。
 >
 > **所属总追踪 Idea**：`202612090608be75`；**前置依赖**：`202612090906ae07`（Phase
-> 1，已完成并验收）；**关联既有 Idea**：`202612061518b5b5`、`202612071003a689`；**后续阶段**：`2026120909067f73`（Phase 3）。
+> 1，已完成并验收）；**关联既有 Idea**：`202612061518b5b5`、`202612071003a689`；**后续阶段**：`2026120909067f73`（Phase
+> 3）。
 >
-> 本文系统回答[调研范围](../research-scope/Spec.md)中已确认的全部 **4 项**用户关注问题，并在第五节明确 `@ipab/mcp-apps-sdk` 的包边界、开发者体验与 Phase 2 落地路径。规范基准为官方
-> [MCP Apps 稳定规范 `2026-01-26`](https://github.com/modelcontextprotocol/ext-apps/blob/87bcdc8cb626d214917f7485595169d1540db61d/specification/2026-01-26/apps.mdx) 与 Phase 1 落地的 `@ipab/app-sdk`。补充说明见
+> 本文系统回答[调研范围](../research-scope/Spec.md)中已确认的全部
+> **4 项**用户关注问题，并在第五节明确 `@ipab/mcp-apps-sdk`
+> 的包边界、开发者体验与 Phase 2 落地路径。规范基准为官方
+> [MCP Apps 稳定规范 `2026-01-26`](https://github.com/modelcontextprotocol/ext-apps/blob/87bcdc8cb626d214917f7485595169d1540db61d/specification/2026-01-26/apps.mdx)
+> 与 Phase 1 落地的 `@ipab/app-sdk`。补充说明见
 > [Supplemental.md](./Supplemental.md)。
 
 ---
@@ -93,17 +98,30 @@
 **显示合成器**），整个 App ABI 抽象层次就可以一步拉齐：
 
 1. **三层解耦的用户态 App ABI / SDK 体系**：
-   - **`@ipab/app-sdk`（Layer 0 / `libc`，Phase 1 已验收）**：定义 `globalThis.ipab`
-     的权威进程侧契约——6 项正交原语（`abiVersion`、`appCid`、`capabilities`、`get`、`put`、`openChannel`）及 `IpabChannel` / `readBoundedStream` / `hasOpenExtension` / `hasRawBlockExtension`。**不感知 MCP，也不感知 Open**，服务所有 Node App Bundle。
-   - **`@ipab/mcp-apps-sdk`（Layer 1 / 用户态交互框架，零双轨，本阶段核心交付）**：构建在 `@ipab/app-sdk`
-     之上，将通用 `openChannel("ipab.mcp")` 封装为标准 MCP `Transport`，提供服务端工具/视图/资源声明与纯浏览器 `/view` 客户端；**不再支持 Web App**，也不含 `OpenSession`。
-   - **`@ipab/open-sdk`（Layer 2 / 文档编辑领域框架，Phase 3 迁移）**：构建在 `@ipab/app-sdk` 与 `@ipab/mcp-apps-sdk` 之上，专注文档模型、事务、Checkpoint、Finish 与 Cancel（既有老应用的 Web UI 与 `OpenDescriptor` HTTP 兼容留在 Open SDK 与 Daemon 兼容路径中，不污染下层）。
-2. **按 Session 虚拟化 MCP（与全局 IPAB MCP 及 Daemon 系统级 MCP 严格隔离）**：`IPAB Daemon` +
-   `Session Shell` 充当 **Virtual MCP Multiplexer（虚拟 MCP 多路复用器）**，向上与向下呈现两个完全隔离的 MCP 视图：
+   - **`@ipab/app-sdk`（Layer 0 / `libc`，Phase 1 已验收）**：定义
+     `globalThis.ipab`
+     的权威进程侧契约——6 项正交原语（`abiVersion`、`appCid`、`capabilities`、`get`、`put`、`openChannel`）及
+     `IpabChannel` / `readBoundedStream` / `hasOpenExtension` /
+     `hasRawBlockExtension`。**不感知 MCP，也不感知 Open**，服务所有 Node App
+     Bundle。
+   - **`@ipab/mcp-apps-sdk`（Layer 1
+     / 用户态交互框架，零双轨，本阶段核心交付）**：构建在 `@ipab/app-sdk`
+     之上，将通用 `openChannel("ipab.mcp")` 封装为标准 MCP
+     `Transport`，提供服务端工具/视图/资源声明与纯浏览器 `/view`
+     客户端；**不再支持 Web App**，也不含 `OpenSession`。
+   - **`@ipab/open-sdk`（Layer 2 / 文档编辑领域框架，Phase 3 迁移）**：构建在
+     `@ipab/app-sdk` 与 `@ipab/mcp-apps-sdk`
+     之上，专注文档模型、事务、Checkpoint、Finish 与 Cancel（既有老应用的 Web
+     UI 与 `OpenDescriptor` HTTP 兼容留在 Open
+     SDK 与 Daemon 兼容路径中，不污染下层）。
+2. **按 Session 虚拟化 MCP（与全局 IPAB
+   MCP 及 Daemon 系统级 MCP 严格隔离）**：`IPAB Daemon` + `Session Shell` 充当
+   **Virtual MCP
+   Multiplexer（虚拟 MCP 多路复用器）**，向上与向下呈现两个完全隔离的 MCP 视图：
 
-| MCP 视图                  | 面向谁              | 可访问的能力范围                                                                                                                                                                                                                                                                                                     |
-| ------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **全局 IPAB MCP**         | `Agent Host`（LLM） | 完整的 7 域系统能力（`swarm_*`、`fs_*`、`session_*`、`app_*`、`template_*`、`skill_*`、`profile_*`），可列举、切换和关闭任意 Session。                                                                                                                                                                               |
+| MCP 视图                  | 面向谁              | 可访问的能力范围                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **全局 IPAB MCP**         | `Agent Host`（LLM） | 完整的 7 域系统能力（`swarm_*`、`fs_*`、`session_*`、`app_*`、`template_*`、`skill_*`、`profile_*`），可列举、切换和关闭任意 Session。                                                                                                                                                                                                                                                                                                                                             |
 | **单 Session 虚拟化 MCP** | 单个 `App View`     | **仅限当前绑定的这一个 execution session**：由 **(1) 标准 MCP Apps `ui/*` 宿主 `postMessage` 协议** + **(2) 该 `App Process` 后端自身声明的 MCP 接口**（`visibility` 含 `"app"` 的工具与声明的资源）组成。**严禁**透传全局 IPAB MCP、直连 `IPAB Daemon` 系统级 MCP（包括不提供 View 侧委托直连）或跨 Session 访问。若 App 需要系统级能力，一律由 `App Process` 通过 Layer 0（`capabilities` / `get`/`put` / `openChannel("ipab.sys.*")`）向内核申请后封装为自身业务 MCP 工具暴露。 |
 
 #### 视图形态：按会话隔离的独立自包含 SPA（非全局大 SPA，非 MPA）
@@ -175,7 +193,7 @@
 | ABI 边界                                    | 通信双方                      | 传输方式                                  | 版本体系                                              | 传递内容                                                           |
 | ------------------------------------------- | ----------------------------- | ----------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------ |
 | **进程侧通用 ABI**（`@ipab/app-sdk`）       | `App Process` ↔ `IPAB Daemon` | 通道 E：专用 Node IPC                     | **独立整数版本**（`abiVersion: 1`）                   | 仅可序列化数据：基础宿主 RPC（Bundle 读写/输出）与中性逻辑子通道帧 |
-| **进程侧 MCP 承载**（`@ipab/mcp-apps-sdk`） | `App Process` ↔ `IPAB Daemon` | 复用通道 E 上的 `ipab.mcp` 逻辑子通道 | 标准 MCP 协议版本 + `io.modelcontextprotocol/ui` 扩展 | 官方 MCP SDK 标准 `JSONRPCMessage`（工具/资源发现、调用与取消） |
+| **进程侧 MCP 承载**（`@ipab/mcp-apps-sdk`） | `App Process` ↔ `IPAB Daemon` | 复用通道 E 上的 `ipab.mcp` 逻辑子通道     | 标准 MCP 协议版本 + `io.modelcontextprotocol/ui` 扩展 | 官方 MCP SDK 标准 `JSONRPCMessage`（工具/资源发现、调用与取消）    |
 | **视图侧 ABI**（`@ipab/mcp-apps-sdk/view`） | `App View` ↔ `Session Shell`  | 通道 B：`window.postMessage` JSON-RPC 2.0 | **MCP Apps 日期版本**（`2026-01-26`）                 | UI 握手、宿主上下文、工具输入/结果、UI 发起的工具/资源调用与卸载   |
 
 > **关键原则**：
@@ -192,27 +210,53 @@
 
 ### 2.2 进程侧注入 ABI（Phase 1 已落地契约对齐）
 
-Phase 1（`af4d426` / `09d76ed`）已落地 `@ipab/app-sdk`（[packages/app-sdk/src/types.ts](../../../../packages/app-sdk/src/types.ts)、[index.ts](../../../../packages/app-sdk/src/index.ts)、[protocol.ts](../../../../packages/app-sdk/src/protocol.ts)）与内核侧 [ContextServer](../../../../apps/cli/src/ipc.ts)，权威契约如下：
+Phase 1（`af4d426` / `09d76ed`）已落地
+`@ipab/app-sdk`（[packages/app-sdk/src/types.ts](../../../../packages/app-sdk/src/types.ts)、[index.ts](../../../../packages/app-sdk/src/index.ts)、[protocol.ts](../../../../packages/app-sdk/src/protocol.ts)）与内核侧
+[ContextServer](../../../../apps/cli/src/ipc.ts)，权威契约如下：
 
-- **6 项正交原语（`IpabAppContext`）**：`abiVersion`（当前为 `1`）、`appCid`、`capabilities`（`ReadonlySet<string>`）、`get(target, path?, options?)`、`put(path, content, options?)`、`openChannel(name, options?)`。
+- **6 项正交原语（`IpabAppContext`）**：`abiVersion`（当前为
+  `1`）、`appCid`、`capabilities`（`ReadonlySet<string>`）、`get(target, path?, options?)`、`put(path, content, options?)`、`openChannel(name, options?)`。
 - **通用子通道接口（`IpabChannel`）**：
   - `readonly channelId: string`、`readonly name: string`、`readonly closed: boolean`
   - `send(message: JsonRpcMessage): Promise<void>`、`onMessage(listener: (message: JsonRpcMessage) => void): () => void`、`onClose(listener: (reason?: string) => void): () => void`、`close(reason?: string): Promise<void>`
-  - 天然承载 JSON-RPC 2.0 plain object，由 `validateChannelPayload` 校验（默认单帧上限 `IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES = 1 MiB`、在途上限 `IPAB_CHANNEL_MAX_IN_FLIGHT = 64`、监听前缓冲 `IPAB_CHANNEL_PRE_LISTENER_BUFFER = 64`）。
+  - 天然承载 JSON-RPC 2.0 plain object，由 `validateChannelPayload`
+    校验（默认单帧上限 `IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES = 1 MiB`、在途上限
+    `IPAB_CHANNEL_MAX_IN_FLIGHT = 64`、监听前缓冲
+    `IPAB_CHANNEL_PRE_LISTENER_BUFFER = 64`）。
 - **资产读取与扩展能力**：
-  - App 内部资产读取统一走 `context.get(context.appCid, path)`（返回 `VfsNode`）+ `readBoundedStream(node.content, maxBytes)`；
-  - Open 扩展通过 `hasOpenExtension(context)` / `requireOpenExtension(context)` 访问；原始块扩展通过 `hasRawBlockExtension(context)` / `requireRawBlockExtension(context)` 访问。
-- **唯一 `ipab.*` 顶层通道命名空间**：MCP Apps 内置通道定名为 **`"ipab.mcp"`**（由 `isReservedIpabChannel` 归属 `ipab.*` 内核命名空间）。
-- **`IPAB Daemon` 托管接入点**：`cli-daemon.ts` 与 `daemon-api.ts` 代理路径强制 `enableChannels: false`（调用 `openChannel` 返回 `CHANNEL_UNSUPPORTED`）。因此 Phase 2 中由 `IPAB Daemon` 直接托管的 `SessionRegistry` 子进程必须通过 `ContextServer`（`enableChannels: true` + `channels: new Map([["ipab.mcp", mcpChannelHandler]])`）建立直接 Node IPC 通道，从而在 `IPAB Daemon` 进程内直接收发 `"ipab.mcp"` 帧并对接下游 MCP `Client`。
+  - App 内部资产读取统一走 `context.get(context.appCid, path)`（返回
+    `VfsNode`）+ `readBoundedStream(node.content, maxBytes)`；
+  - Open 扩展通过 `hasOpenExtension(context)` / `requireOpenExtension(context)`
+    访问；原始块扩展通过 `hasRawBlockExtension(context)` /
+    `requireRawBlockExtension(context)` 访问。
+- **唯一 `ipab.*` 顶层通道命名空间**：MCP Apps 内置通道定名为
+  **`"ipab.mcp"`**（由 `isReservedIpabChannel` 归属 `ipab.*` 内核命名空间）。
+- **`IPAB Daemon` 托管接入点**：`cli-daemon.ts` 与 `daemon-api.ts` 代理路径强制
+  `enableChannels: false`（调用 `openChannel` 返回
+  `CHANNEL_UNSUPPORTED`）。因此 Phase 2 中由 `IPAB Daemon` 直接托管的
+  `SessionRegistry` 子进程必须通过 `ContextServer`（`enableChannels: true` +
+  `channels: new Map([["ipab.mcp", mcpChannelHandler]])`）建立直接 Node
+  IPC 通道，从而在 `IPAB Daemon` 进程内直接收发 `"ipab.mcp"` 帧并对接下游 MCP
+  `Client`。
 
 #### `@ipab/mcp-apps-sdk` 如何基于 `IpabChannel` 封装 MCP Transport
 
 `@ipab/mcp-apps-sdk` 在 `App Process` 内完全不需要启动 HTTP 服务器，只需两步：
 
-1. 检查 `context.abiVersion >= 1` 与 `context.capabilities.has("channels")`，调用 `context.openChannel("ipab.mcp", { metadata, signal })` 开启逻辑子通道（若旧运行时缺失支持或通道不可用，直接透出 `IpabAbiError`，绝不伪造 `OpenDescriptor` 写 `stdout`）；
-2. 用独立模块把 `IpabChannel` 包装成 `@modelcontextprotocol/sdk` 的标准 `Transport`（实现 `start` / `send` / `close` / `onmessage` / `onerror` / `onclose`），直接交给 `mcpServer.connect(transport)`。
+1. 检查 `context.abiVersion >= 1` 与
+   `context.capabilities.has("channels")`，调用
+   `context.openChannel("ipab.mcp", { metadata, signal })`
+   开启逻辑子通道（若旧运行时缺失支持或通道不可用，直接透出
+   `IpabAbiError`，绝不伪造 `OpenDescriptor` 写 `stdout`）；
+2. 用独立模块把 `IpabChannel` 包装成 `@modelcontextprotocol/sdk` 的标准
+   `Transport`（实现 `start` / `send` / `close` / `onmessage` / `onerror` /
+   `onclose`），直接交给 `mcpServer.connect(transport)`。
 
-`IPAB Daemon` 在 `ContextServer` 上注册的 `"ipab.mcp"` `KernelChannelHandler` 收到 `onOpen(endpoint, ctx)` 后，在同一条 Node IPC 的对端把 `KernelChannelEndpoint` 包装成标准 `Transport`，连上标准 MCP `Client` 并完成 `initialize` 与 `tools/list` / `resources/list` 发现后，确认通道就绪并登记到 `SessionRegistry`：
+`IPAB Daemon` 在 `ContextServer` 上注册的 `"ipab.mcp"` `KernelChannelHandler`
+收到 `onOpen(endpoint, ctx)` 后，在同一条 Node IPC 的对端把
+`KernelChannelEndpoint` 包装成标准 `Transport`，连上标准 MCP `Client` 并完成
+`initialize` 与 `tools/list` / `resources/list` 发现后，确认通道就绪并登记到
+`SessionRegistry`：
 
 ```text
 App Process (@ipab/app-sdk + @ipab/mcp-apps-sdk)            IPAB Daemon (ContextServer + SessionRegistry)
@@ -229,15 +273,32 @@ App Process (@ipab/app-sdk + @ipab/mcp-apps-sdk)            IPAB Daemon (Context
 
 #### 关键契约约束
 
-1. **宿主掌握权威身份**：`openChannel("ipab.mcp")` 不接受应用自报 `sessionId`、`runId`、`appCid` 或虚构的 `bundleCid`；`IPAB Daemon` 直接从当前 `ContextServer` 对应的 execution 绑定真实身份。
-2. **底层信道协议中立**：非 MCP App（如纯命令行批处理 App）不调用 `openChannel("ipab.mcp")`，`IPAB Daemon` 不会为其创建任何 MCP Client 或 Session，既有 `argv`/`stdin`/`stdout` 与输出空间行为 100% 保持不变。
-3. **单执行单 `ipab.mcp` 通道与帧界限**：Phase 1 `ContextServer` 已强制同一通道名同时仅允许一条活跃通道，重复开启 `"ipab.mcp"` 明确以 `CHANNEL_ALREADY_OPEN` 拒绝；单帧上限、在途背压（64）与监听前缓冲（64）均直接复用 Phase 1 协议层校验。
-4. **零监听端口与天然进程隔离**：`App Process` 不再监听任何 `127.0.0.1` TCP 端口，不存在本机其他进程直连、DNS rebinding 或端口泄漏风险；`App Process` 退出时 OS 管道原子关闭，彻底消除僵尸 socket。
+1. **宿主掌握权威身份**：`openChannel("ipab.mcp")` 不接受应用自报
+   `sessionId`、`runId`、`appCid` 或虚构的 `bundleCid`；`IPAB Daemon` 直接从当前
+   `ContextServer` 对应的 execution 绑定真实身份。
+2. **底层信道协议中立**：非 MCP App（如纯命令行批处理 App）不调用
+   `openChannel("ipab.mcp")`，`IPAB Daemon` 不会为其创建任何 MCP
+   Client 或 Session，既有 `argv`/`stdin`/`stdout`
+   与输出空间行为 100% 保持不变。
+3. **单执行单 `ipab.mcp` 通道与帧界限**：Phase 1 `ContextServer`
+   已强制同一通道名同时仅允许一条活跃通道，重复开启 `"ipab.mcp"` 明确以
+   `CHANNEL_ALREADY_OPEN`
+   拒绝；单帧上限、在途背压（64）与监听前缓冲（64）均直接复用 Phase
+   1 协议层校验。
+4. **零监听端口与天然进程隔离**：`App Process` 不再监听任何 `127.0.0.1`
+   TCP 端口，不存在本机其他进程直连、DNS rebinding 或端口泄漏风险；`App Process`
+   退出时 OS 管道原子关闭，彻底消除僵尸 socket。
 5. **关闭与故障边界**：
-   - `channel.close()` 仅关闭 `"ipab.mcp"` 逻辑子通道并撤销 MCP 接口暴露，不等于执行完成、取消或保存；进程退出时由 `IPAB Daemon` 兜底回收。
-   - 若开启或 MCP `initialize` 失败、或被 `AbortSignal` 取消，SDK 自动关闭子通道并清理 `McpServer`，错误保留阶段、错误码与诊断信息。
-   - 区分 **Node IPC 断开**（进程与 Daemon 失联，接口不可用）与 **`Agent Host` 断连**（仅视口脱管，`App Process` 与通道 E 保持存活）。
-   - `metadata.lifecycle = { kind: "open-v1" }` 仅在 `IPAB Daemon` 已验证 `beginOpenSession` 的 execution 上允许声明，不能绕过 Open 结果协议。
+   - `channel.close()` 仅关闭 `"ipab.mcp"`
+     逻辑子通道并撤销 MCP 接口暴露，不等于执行完成、取消或保存；进程退出时由
+     `IPAB Daemon` 兜底回收。
+   - 若开启或 MCP `initialize` 失败、或被 `AbortSignal`
+     取消，SDK 自动关闭子通道并清理
+     `McpServer`，错误保留阶段、错误码与诊断信息。
+   - 区分 **Node IPC 断开**（进程与 Daemon 失联，接口不可用）与 **`Agent Host`
+     断连**（仅视口脱管，`App Process` 与通道 E 保持存活）。
+   - `metadata.lifecycle = { kind: "open-v1" }` 仅在 `IPAB Daemon` 已验证
+     `beginOpenSession` 的 execution 上允许声明，不能绕过 Open 结果协议。
 
 #### 方案对比：为什么选择“通用 IPC 子通道 + 标准 MCP Transport”
 
@@ -313,7 +374,14 @@ Agent Host               Session Shell (外层)                 App View (内层
 
 #### 能力交集与严格单 Session 虚拟化边界
 
-- **严格单 Session 虚拟化隔离**：内层 `App View` 只能看到当前绑定的这一个 execution session 的封闭 MCP 视图——由标准 MCP Apps `ui/*` 宿主 `postMessage` 协议 + 该 `App Process` 后端声明且 `visibility` 含 `"app"` 的工具与声明的资源组成。全局 `fs_*`、`swarm_*`、`session_*` 等 IPAB Daemon 系统级 MCP 接口**绝不**暴露给内层 View（也不提供经后端申请后让 View 委托直连 Daemon 系统 MCP 的旁路）；若 App 需要系统级能力，一律由 `App Process` 通过 Layer 0（`capabilities` / `get`/`put` / `openChannel("ipab.sys.*")`）向内核申请并自行封装为业务 MCP 工具暴露。View 侧不引入 `ipab/*` 保留命名空间，保持 100% 纯粹的标准 MCP Apps 协议。
+- **严格单 Session 虚拟化隔离**：内层 `App View`
+  只能看到当前绑定的这一个 execution session 的封闭 MCP 视图——由标准 MCP Apps
+  `ui/*` 宿主 `postMessage` 协议 + 该 `App Process` 后端声明且 `visibility` 含
+  `"app"` 的工具与声明的资源组成。全局 `fs_*`、`swarm_*`、`session_*` 等 IPAB
+  Daemon 系统级 MCP 接口**绝不**暴露给内层 View（也不提供经后端申请后让 View 委托直连 Daemon 系统 MCP 的旁路）；若 App 需要系统级能力，一律由
+  `App Process` 通过 Layer 0（`capabilities` / `get`/`put` /
+  `openChannel("ipab.sys.*")`）向内核申请并自行封装为业务 MCP 工具暴露。View 侧不引入
+  `ipab/*` 保留命名空间，保持 100% 纯粹的标准 MCP Apps 协议。
 - **能力交集原则**：Shell 返回给内层的 `hostCapabilities`
   中，由外层宿主承担的能力（如
   `openLinks`、对话消息/上下文更新）必须取“外层实际支持 ∩
@@ -333,10 +401,22 @@ Agent Host               Session Shell (外层)                 App View (内层
 1. **创建 execution**：`Agent Host` 调用 `session_exec` / `session_open`，经
    `MCP Proxy` 转发至 `IPAB Daemon`；由 `IPAB Daemon` 拉起 `App Process`
    并分配权威 `runId`。
-2. **按需开启 `ipab.mcp` 子通道**：未接入 MCP Apps 的普通 App 照常运行，`argv`、`stdin`、`stdout` 与普通输出空间完全不变。接入 `@ipab/mcp-apps-sdk` 的 `App Process` 通过 `context.openChannel("ipab.mcp")` 在既有 Node IPC（通道 E，`ContextServer` 路径）上挂载标准 `McpServer`；非 Open App 不会额外解析内容 CID 或 `--no-open`，也不会监听任何 TCP 端口。
-3. **完成发现后就绪**：`IPAB Daemon` 在对端 `KernelChannelEndpoint` 接上标准 MCP `Client`，完成 `initialize` 与工具/资源拉取后，在 `SessionRegistry` 中将会话标记为可调用。若 `session_exec` 明确要求交互会话，但 `App Process` 在启动超时内既未开启 `"ipab.mcp"` 子通道也未输出兼容 `OpenDescriptor`，则明确报启动超时，不把任意 `stdout` 当作 Descriptor。
-4. **静态统一入口**：Agent 仍只看到固定的 `session_list` / `session_inspect` / `session_call` / `session_view` / `session_close` 等静态工具；单个 App 的业务工具不注入顶级 `tools/list`，避免多会话污染。
-5. **视图绑定与失效**：`Session Shell` 绑定到准确的 execution session；一旦 `"ipab.mcp"` 子通道关闭或进程退出，绑定立即失效，后续调用明确报错。
+2. **按需开启 `ipab.mcp` 子通道**：未接入 MCP
+   Apps 的普通 App 照常运行，`argv`、`stdin`、`stdout`
+   与普通输出空间完全不变。接入 `@ipab/mcp-apps-sdk` 的 `App Process` 通过
+   `context.openChannel("ipab.mcp")` 在既有 Node IPC（通道 E，`ContextServer`
+   路径）上挂载标准 `McpServer`；非 Open App 不会额外解析内容 CID 或
+   `--no-open`，也不会监听任何 TCP 端口。
+3. **完成发现后就绪**：`IPAB Daemon` 在对端 `KernelChannelEndpoint` 接上标准 MCP
+   `Client`，完成 `initialize` 与工具/资源拉取后，在 `SessionRegistry`
+   中将会话标记为可调用。若 `session_exec` 明确要求交互会话，但 `App Process`
+   在启动超时内既未开启 `"ipab.mcp"` 子通道也未输出兼容
+   `OpenDescriptor`，则明确报启动超时，不把任意 `stdout` 当作 Descriptor。
+4. **静态统一入口**：Agent 仍只看到固定的 `session_list` / `session_inspect` /
+   `session_call` / `session_view` / `session_close`
+   等静态工具；单个 App 的业务工具不注入顶级 `tools/list`，避免多会话污染。
+5. **视图绑定与失效**：`Session Shell` 绑定到准确的 execution session；一旦
+   `"ipab.mcp"` 子通道关闭或进程退出，绑定立即失效，后续调用明确报错。
 
 ### 3.2 并行会话隔离、多视图发现与挂载绑定
 
@@ -454,7 +534,8 @@ Agent Host               Session Shell (外层)                 App View (内层
   时，必须明确返回参数/能力错误。
 - `saved: true` 与 `outputCid`
   必须来自宿主已验证的真实结果协议与正常进程退出，而不能仅凭调用入参的布尔值或下游工具返回的任意字符串判定。
-- `@ipab/mcp-apps-sdk` 暴露的 `close()` / `stop()` 仅关闭 `McpServer` 与 `"ipab.mcp"`
+- `@ipab/mcp-apps-sdk` 暴露的 `close()` / `stop()` 仅关闭 `McpServer` 与
+  `"ipab.mcp"`
   逻辑子通道，普通 App 自行决定何时自然退出以及是否写入普通输出空间。
 
 ---
@@ -463,7 +544,8 @@ Agent Host               Session Shell (外层)                 App View (内层
 
 ### 6.1 目标分层与依赖方向
 
-Phase 1 已落地 `@ipab/app-sdk`（Layer 0）；本阶段（Phase 2）新增独立包 **`@ipab/mcp-apps-sdk`**（Layer 1），依赖方向严格单向，禁止任何反向耦合：
+Phase 1 已落地 `@ipab/app-sdk`（Layer 0）；本阶段（Phase 2）新增独立包
+**`@ipab/mcp-apps-sdk`**（Layer 1），依赖方向严格单向，禁止任何反向耦合：
 
 ```text
 @ipab/app-sdk (Layer 0 / Phase 1 已验收：IpabAppContext 6 原语 + IpabChannel)
@@ -477,13 +559,13 @@ Phase 1 已落地 `@ipab/app-sdk`（Layer 0）；本阶段（Phase 2）新增独
 @ipab/open-sdk (Layer 2 / 文档编辑领域框架)
 ```
 
-| 层级                                              | 类比 OS 分层              | 核心职责                                                                                                                                                           | 严禁出现的耦合                                                     |
-| ------------------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
-| **`@ipab/app-sdk`**（Phase 1 已验收）             | `libc` / 内核 ABI         | 权威定义 `globalThis.ipab`（6 项正交原语：`abiVersion`、`appCid`、`capabilities`、`get`、`put`、`openChannel`）、`IpabChannel`、`readBoundedStream` 及扩展守卫     | 不依赖 MCP SDK、Open 或 Web 桥接；普通 Node App 可单独依赖         |
+| 层级                                              | 类比 OS 分层              | 核心职责                                                                                                                                                               | 严禁出现的耦合                                                     |
+| ------------------------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| **`@ipab/app-sdk`**（Phase 1 已验收）             | `libc` / 内核 ABI         | 权威定义 `globalThis.ipab`（6 项正交原语：`abiVersion`、`appCid`、`capabilities`、`get`、`put`、`openChannel`）、`IpabChannel`、`readBoundedStream` 及扩展守卫         | 不依赖 MCP SDK、Open 或 Web 桥接；普通 Node App 可单独依赖         |
 | **`@ipab/mcp-apps-sdk`**（服务端入口）            | 用户态交互框架            | 将 `@ipab/app-sdk` 的 `"ipab.mcp"` 子通道封装为标准 MCP `Transport`；提供工具/视图/资源定义与基于 `context.get(context.appCid, path)` + `readBoundedStream` 的资产读取 | 不开 TCP/HTTP 端口，不依赖 `@ipab/open-sdk` 或 `@ipab/web-app-sdk` |
-| **`@ipab/mcp-apps-sdk/view`**（视图入口）         | 前端桥接库                | 零额外运行时依赖的 MCP Apps `2026-01-26` 浏览器客户端（支持 `tools/call`、`resources/read`、宿主上下文、轮询与卸载确认）                                            | 不导入任何 `node:*` 模块、Open 类型或 CLI 代码                     |
-| **`apps/cli`**（`IPAB Daemon` / `Session Shell`） | 虚拟 OS 内核 + 显示合成器 | 在 `ContextServer` 路径注册 `"ipab.mcp"` `KernelChannelHandler`，管理 `SessionRegistry`，提供单 Session 虚拟化 `Session Shell`、6 项协议保真修正与普通退出归因     | 不加载 App 业务模型，不向 `App View` 暴露全局或 Daemon 系统级 MCP  |
-| **`@ipab/open-sdk`**（Phase 3 迁移）              | 领域应用框架              | Phase 3 负责改造为复用 Layer 0 + Layer 1；Phase 2 保持既有导出与 HTTP `OpenDescriptor` 兼容路径不破坏                                                              | 本阶段不修改 `@ipab/open-sdk` 与 `open-note`                       |
+| **`@ipab/mcp-apps-sdk/view`**（视图入口）         | 前端桥接库                | 零额外运行时依赖的 MCP Apps `2026-01-26` 浏览器客户端（支持 `tools/call`、`resources/read`、宿主上下文、轮询与卸载确认）                                               | 不导入任何 `node:*` 模块、Open 类型或 CLI 代码                     |
+| **`apps/cli`**（`IPAB Daemon` / `Session Shell`） | 虚拟 OS 内核 + 显示合成器 | 在 `ContextServer` 路径注册 `"ipab.mcp"` `KernelChannelHandler`，管理 `SessionRegistry`，提供单 Session 虚拟化 `Session Shell`、6 项协议保真修正与普通退出归因         | 不加载 App 业务模型，不向 `App View` 暴露全局或 Daemon 系统级 MCP  |
+| **`@ipab/open-sdk`**（Phase 3 迁移）              | 领域应用框架              | Phase 3 负责改造为复用 Layer 0 + Layer 1；Phase 2 保持既有导出与 HTTP `OpenDescriptor` 兼容路径不破坏                                                                  | 本阶段不修改 `@ipab/open-sdk` 与 `open-note`                       |
 
 ### 6.2 开发者体验示意
 
@@ -523,7 +605,10 @@ const app = defineMcpApp({
 });
 
 // 直接复用通用 Node IPC 的 "ipab.mcp" 子通道接入 IPAB Daemon，不监听任何 TCP 端口
-const running = await startMcpApp({ context: getAppContext({ minAbiVersion: 1 }), mcpApp: app });
+const running = await startMcpApp({
+  context: getAppContext({ minAbiVersion: 1 }),
+  mcpApp: app,
+});
 await running.closed;
 ```
 
@@ -552,17 +637,55 @@ render(fresh.structuredContent);
 
 ### 6.3 Phase 2 实施顺序与跨阶段衔接
 
-1. **创建独立 `@ipab/mcp-apps-sdk`（`packages/mcp-apps-sdk`）**：实现基于 `IpabChannel`（`"ipab.mcp"`）的标准 MCP `Transport`（`createIpabChannelTransport`）、Open 无关的 `defineMcpApp` / `createMcpAppServer` / `startMcpApp`、基于 `context.get(context.appCid, path)` + `readBoundedStream` 的资产读取，以及纯浏览器 `@ipab/mcp-apps-sdk/view` 客户端（零 `node:*` 依赖、零 HTTP 监听端口）。
-2. **`IPAB Daemon` 接入 `ContextServer` `"ipab.mcp"` 子通道**：在 `SessionRegistry` 的 Daemon 托管子进程路径直接通过 `ContextServer` 注册 `"ipab.mcp"` `KernelChannelHandler`，将对端 `KernelChannelEndpoint` 封装为下游 MCP `Client` `Transport`，并保留旧版 HTTP `OpenDescriptor` 兼容路径以不破坏现有 Open App（若同一 execution 同时出现 `"ipab.mcp"` 与旧 Descriptor，按 `runId` 核验去重、冲突报错；`cli-daemon.ts` 与 `daemon-api.ts` 代理路径维持 `enableChannels: false`）。
-3. **补齐 `Session Shell` 与 `SessionRegistry` 的 6 项协议保真修正**：落地第四节 4.3 列出的 6 项修正（`capabilities.extensions`、内层 `ui/initialize` 版本校验与能力交集协商、首帧输入/结果有界缓存与解包重放、`session_ui_fetch` / `session_ui_call` `_meta` 全链路保真、绑定会话 `resources/read` 转发 via `session_ui_read_resource` 与不支持方法明确报错、普通 `exec` 可写性/Open 保存能力/正常退出归因拆解）以及 `Session Shell` 离线自包含 CSP 校验与渐进增强回退。
-4. **独立零端口非 Open 示例 App 与端到端验证**：提供一个仅依赖 `@ipab/app-sdk` + `@ipab/mcp-apps-sdk`、无输入 Content Bundle、零 TCP 端口的普通 App 示例与完整自动化测试；`@ipab/open-sdk` 与 `open-note` 的迁移留待 Phase 3（`2026120909067f73`）。
+1. **创建独立 `@ipab/mcp-apps-sdk`（`packages/mcp-apps-sdk`）**：实现基于
+   `IpabChannel`（`"ipab.mcp"`）的标准 MCP
+   `Transport`（`createIpabChannelTransport`）、Open 无关的 `defineMcpApp` /
+   `createMcpAppServer` / `startMcpApp`、基于
+   `context.get(context.appCid, path)` + `readBoundedStream`
+   的资产读取，以及纯浏览器 `@ipab/mcp-apps-sdk/view` 客户端（零 `node:*`
+   依赖、零 HTTP 监听端口）。
+2. **`IPAB Daemon` 接入 `ContextServer` `"ipab.mcp"` 子通道**：在
+   `SessionRegistry` 的 Daemon 托管子进程路径直接通过 `ContextServer` 注册
+   `"ipab.mcp"` `KernelChannelHandler`，将对端 `KernelChannelEndpoint`
+   封装为下游 MCP `Client` `Transport`，并保留旧版 HTTP `OpenDescriptor`
+   兼容路径以不破坏现有 Open App（若同一 execution 同时出现 `"ipab.mcp"`
+   与旧 Descriptor，按 `runId` 核验去重、冲突报错；`cli-daemon.ts` 与
+   `daemon-api.ts` 代理路径维持 `enableChannels: false`）。
+3. **补齐 `Session Shell` 与 `SessionRegistry`
+   的 6 项协议保真修正**：落地第四节 4.3 列出的 6 项修正（`capabilities.extensions`、内层
+   `ui/initialize`
+   版本校验与能力交集协商、首帧输入/结果有界缓存与解包重放、`session_ui_fetch` /
+   `session_ui_call` `_meta` 全链路保真、绑定会话 `resources/read` 转发 via
+   `session_ui_read_resource` 与不支持方法明确报错、普通 `exec`
+   可写性/Open 保存能力/正常退出归因拆解）以及 `Session Shell`
+   离线自包含 CSP 校验与渐进增强回退。
+4. **独立零端口非 Open 示例 App 与端到端验证**：提供一个仅依赖 `@ipab/app-sdk` +
+   `@ipab/mcp-apps-sdk`、无输入 Content
+   Bundle、零 TCP 端口的普通 App 示例与完整自动化测试；`@ipab/open-sdk` 与
+   `open-note` 的迁移留待 Phase 3（`2026120909067f73`）。
 
 ---
 
 ## 七、已确认的架构共识与边界
 
-1. **虚拟 OS 内核与三层 App ABI 分层**：`IPAB Daemon` 作为虚拟内核，底层进程通信收拢为单一通用 Node IPC（通道 E，零 TCP 端口），按 `@ipab/app-sdk`（Layer 0，Phase 1 已验收）→ `@ipab/mcp-apps-sdk`（Layer 1，Phase 2 交付，走 `"ipab.mcp"` 子通道）→ `@ipab/open-sdk`（Layer 2，Phase 3 迁移）严格单向分层。
-2. **零双轨（不再支持 Web App）**：独立 `@ipab/mcp-apps-sdk` 只面向 MCP Apps，前端 UI 与 Agent 共享同一套 MCP 接口，不维护平行的 Web 桥接或 REST API。
-3. **严格单 Session 虚拟化 MCP（无视图侧 `ipab/*` 命名空间）**：每个 `App View` 只能访问标准 MCP Apps `ui/*` 宿主 `postMessage` 协议 + 所属 `App Process` 后端声明的 MCP 工具/资源；严禁访问全局 IPAB MCP、直连 `IPAB Daemon` 系统级 MCP（亦不提供 View 侧委托直连）或跨 Session 访问；系统级能力统一由 `App Process` 通过 Layer 0（`capabilities` / `get`/`put` / `openChannel("ipab.sys.*")`）向内核申请并封装暴露。
-4. **`Session Shell` 离线自包含 CSP 边界**：维持 [SESSION_HOST_CSP](../../../../apps/cli/src/daemon-mcp-shell.ts) 全空域策略，本期仅支持自包含离线视图（无外部网络域、无额外浏览器权限、无专属 `domain`），超范围视图明确报错并回退为纯文本工具交互（`session_call`），不放宽固定 `Session Shell` 的 CSP。
-5. **6 项协议保真修正**：统一按第四节 4.3 落地，保证普通零端口 MCP App 与既有 Open App 在统一 `ipab mcp` 入口下行为一致。
+1. **虚拟 OS 内核与三层 App ABI 分层**：`IPAB Daemon`
+   作为虚拟内核，底层进程通信收拢为单一通用 Node IPC（通道 E，零 TCP 端口），按
+   `@ipab/app-sdk`（Layer 0，Phase 1 已验收）→ `@ipab/mcp-apps-sdk`（Layer
+   1，Phase 2 交付，走 `"ipab.mcp"` 子通道）→ `@ipab/open-sdk`（Layer 2，Phase
+   3 迁移）严格单向分层。
+2. **零双轨（不再支持 Web App）**：独立 `@ipab/mcp-apps-sdk` 只面向 MCP
+   Apps，前端 UI 与 Agent 共享同一套 MCP 接口，不维护平行的 Web 桥接或 REST
+   API。
+3. **严格单 Session 虚拟化 MCP（无视图侧 `ipab/*` 命名空间）**：每个 `App View`
+   只能访问标准 MCP Apps `ui/*` 宿主 `postMessage` 协议 + 所属 `App Process`
+   后端声明的 MCP 工具/资源；严禁访问全局 IPAB MCP、直连 `IPAB Daemon`
+   系统级 MCP（亦不提供 View 侧委托直连）或跨 Session 访问；系统级能力统一由
+   `App Process` 通过 Layer 0（`capabilities` / `get`/`put` /
+   `openChannel("ipab.sys.*")`）向内核申请并封装暴露。
+4. **`Session Shell` 离线自包含 CSP 边界**：维持
+   [SESSION_HOST_CSP](../../../../apps/cli/src/daemon-mcp-shell.ts)
+   全空域策略，本期仅支持自包含离线视图（无外部网络域、无额外浏览器权限、无专属
+   `domain`），超范围视图明确报错并回退为纯文本工具交互（`session_call`），不放宽固定
+   `Session Shell` 的 CSP。
+5. **6 项协议保真修正**：统一按第四节 4.3 落地，保证普通零端口 MCP
+   App 与既有 Open App 在统一 `ipab mcp` 入口下行为一致。

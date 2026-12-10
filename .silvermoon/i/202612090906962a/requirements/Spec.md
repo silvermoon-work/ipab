@@ -12,8 +12,9 @@
 ## 问题背景
 
 在 Phase 1 确立 `@ipab/app-sdk` 通用内核 ABI 与中性 IPC 子通道（含 `ipab.*`
-顶层通道命名空间）后，任意 IPAB App Bundle 都应能够以**零双轨（纯 MCP Apps，不再支持 Web
-App）、零 TCP 端口**的方式接入统一 `IPAB Daemon` MCP，而不必依赖
+顶层通道命名空间）后，任意 IPAB App Bundle 都应能够以**零双轨（纯 MCP
+Apps，不再支持 Web App）、零 TCP 端口**的方式接入统一 `IPAB Daemon`
+MCP，而不必依赖
 `@ipab/open-sdk` 或输入 Content Bundle。
 
 同时，`IPAB Daemon` + `Session Shell` 必须为每个活跃 execution
@@ -69,7 +70,8 @@ session 提供严格隔离的**单 Session 虚拟化 MCP**，并补齐现有 She
    接入、不监听任何 TCP 端口、不污染业务 `stdout`，通过统一 `ipab mcp`
    完成工具调用与 `App View` 展示。
 2. **单 Session 虚拟化与并行隔离**：两个同名工具/视图的并行 execution 互不串用；`App View`
-   仅能访问标准 `ui/*` 宿主协议与所属 `App Process` 声明的 MCP 工具/资源，无法访问全局 IPAB MCP、`IPAB Daemon`
+   仅能访问标准 `ui/*` 宿主协议与所属 `App Process`
+   声明的 MCP 工具/资源，无法访问全局 IPAB MCP、`IPAB Daemon`
    系统级 MCP 或跨 Session 资源。
 3. **协议保真与生命周期**：标准握手、首次输入/结果重放、`resources/read`、`_meta`
    保真、`visibility` 双向校验以及普通执行正常退出归因全部通过验证。

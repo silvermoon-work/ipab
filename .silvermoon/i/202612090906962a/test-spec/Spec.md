@@ -4,7 +4,8 @@
 
 - Node.js 版本符合根目录 `.node-version`，依赖通过 `pnpm install` 安装；
 - Phase 1（`@ipab/app-sdk` 与 `ContextServer` 通用子通道）已合入基线；
-- 自动化测试通过 Vitest 单次运行（`pnpm test` / `pnpm check`），真实进程 E2E 在隔离临时 `state-dir` 中运行。
+- 自动化测试通过 Vitest 单次运行（`pnpm test` /
+  `pnpm check`），真实进程 E2E 在隔离临时 `state-dir` 中运行。
 
 ## 实现测试（自动化）
 

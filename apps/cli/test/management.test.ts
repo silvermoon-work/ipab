@@ -2067,6 +2067,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           endedAt: succeeded.endedAt,
           status: succeeded.status,
           outputCid: succeeded.outputCid,
+          outputPath: null,
         },
       ],
       nextBefore: "run-002",
@@ -2222,6 +2223,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       removed: [firstId],
       retentionClaimsReleased: true,
       garbageCollectionGuaranteed: false,
+      unmountedPaths: [],
+      skippedMountPaths: [],
     });
     for (const wildcard of ["0123456*", "0123456?"]) {
       const rejected = await cli(work.stateDir, [
@@ -2381,6 +2384,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           endedAt,
           status,
           outputCid: null,
+          outputPath: null,
         },
       ]);
     },

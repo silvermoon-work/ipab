@@ -11,10 +11,12 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { encodeSchema } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
+import { LOCAL_SWARM_URL } from "../src/config.js";
 import { OutputSpace } from "../src/space.js";
 import { State } from "../src/state.js";
 import { removeHistory } from "../src/history.js";
 import { pinCid } from "../src/pins.js";
+import { removeSwarmFsPath } from "../src/swarm-fs.js";
 import { app, content, fixture, schemaCar } from "./helpers.js";
 
 describe("explicit Bundle result lifecycle", { tags: ["release-e2e"] }, () => {
@@ -94,14 +96,25 @@ describe("explicit Bundle result lifecycle", { tags: ["release-e2e"] }, () => {
       expect(result.record.status).toBe("succeeded");
       const cid = result.record.outputCid!;
       expect(cid).not.toBe(input.root);
-      expect(result.record.retention.state).toBe("retained");
-      expect(state.holds().map((hold) => hold.owner)).toEqual([
-        result.record.retention.owner,
-      ]);
+      expect(result.record.outputPath).toBe(`runs/${result.record.id}/output`);
+      expect(result.record.retention.state).toBe("none");
+      expect(state.holds()).toEqual([]);
       expect((await work.store.read(`${cid}/data.json`)).type).toBe("raw");
       await work.store.gc();
       await expect(diskBlock(cid)).resolves.toBeInstanceOf(Uint8Array);
       if (pin) await pinCid(state, cid, work.store);
+      await removeSwarmFsPath(
+        {
+          store: work.store,
+          env: process.env,
+          stateDir: state.directory,
+          state,
+          diagnostic: () => {},
+        },
+        LOCAL_SWARM_URL,
+        result.record.outputPath!,
+        { expect: cid },
+      );
       await removeHistory(state, [result.record.id]);
       await work.store.gc();
       if (pin) await expect(diskBlock(cid)).resolves.toBeInstanceOf(Uint8Array);

@@ -24,7 +24,11 @@ pnpm check
 pnpm install-hooks
 ```
 
-`pre-push` 会执行根 `pnpm check`，失败则阻止推送；只检查，不自动修改文件。
+`pre-push` 仅在推送包含远端 `refs/heads/main` 更新时执行根 `pnpm check`，
+失败则阻止推送；只检查，不自动修改文件。它按远端目标判断，而非本地分支名：
+例如 `git push origin HEAD:main` 也会检查；一次推送多个引用时，只要包含
+远端 main 就检查一次。其他分支（包括 `release/*`）、标签或没有引用更新时
+明确跳过，便于在远端保存中间进度。
 它检查当前工作区，而非仅待推送的提交，因此推送前应先保存并提交预期改动。
 Git for Windows 使用自带的 shell 执行 hook；Node 和 pnpm 必须在 Git 进程的
 PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构建和测试。
@@ -37,6 +41,10 @@ PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构
 
 这是本地提前反馈，不替代远端 CI 和 Node 兼容矩阵；Git 仍允许通过
 `--no-verify` 绕过，不能将 hook 作为强制质量门禁。
+
+远端日常 CI 仅由 main 推送或目标为 main 的 PR 触发；普通分支推送不触发，
+但已有以 main 为目标的 PR 时，推送该 PR 分支仍会触发 PR 检查。
+发布标签触发的 npm workflow 和手动 Release validation 保持不变。
 
 根 check 依次执行格式、构建、类型、全仓库 lint、成员 unit/mock 测试
 和交付包检查，是提交前的日常质量验证，与 CI 使用的 check-ci 范围一致。
@@ -448,8 +456,9 @@ CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageM
 
 需要准备发布时，从最新 `origin/main` 拉出独立 `release/<target>`
 分支锁定主线版本，
-在该分支上完成版本候选准备与所有 gate failure 修复；`ci.yaml` 会对 `release/*`
-推送自动执行日常验证。准备就绪后，从 **main** 或 **`release/*`** 分支手动触发
+在该分支上完成版本候选准备与所有 gate failure 修复；`release/*` 推送不自动
+执行日常 CI，可通过目标为 main 的 PR 获取提前反馈。准备就绪后，从
+**main** 或 **`release/*`** 分支手动触发
 [Release validation](.github/workflows/release-validation.yaml)，输入当前 dispatch
 选定的完整分支 SHA。输入必须等于 workflow 自身 `head_sha`，不能用另一个
 提交的 workflow 状态为目标提交背书；分支前移后需要重新选择并验证新的准确 SHA。
@@ -461,7 +470,9 @@ CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageM
    推送 release tag 前，须先将通过全部门禁的 `release/<target>` 分支合并回
    `main`，
    使该准确发布提交进入 `origin/main` 历史，满足 `publish-gate` 的 main
-   ancestry 校验。
+   ancestry 校验。合并后等待该准确 main SHA 的日常 CI 成功；
+   若提交 SHA 改变，须对新的准确 main SHA 重新执行完整 Release validation，
+   不能用 PR 或旧 release 分支 SHA 的成功结果替代发布证据。
 2. 冻结安装，在默认 Node、22.20.0、24.11.1 上执行真实
    `pnpm check-release`：格式、构建、类型、lint、完整 test-coverage
    （不带 tag filter，所有测试及四项 90% 覆盖率门槛）、包检查，

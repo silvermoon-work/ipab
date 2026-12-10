@@ -2267,5 +2267,125 @@ describe(
         await rm(dir, { recursive: true, force: true });
       }
     });
+
+    it("covers session-only combined runs and runLog/closeStatus argument validation", async () => {
+      const historyRec: RunRecord = {
+        id: "run-hist-only",
+        origin: "open",
+        appCid: "cid-editor",
+        argv: [],
+        startedAt: "2026-12-10T00:00:00Z",
+        endedAt: "2026-12-10T00:00:05Z",
+        status: "succeeded",
+        outputCid: "cid-out-1",
+        appExitCode: 0,
+        error: null,
+        log: "complete",
+        retention: { owned: false, state: "none" },
+      };
+      const cCid = await fakeCid("console-app-branches");
+      const { host } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => cCid,
+        },
+        {
+          activeRuns: [],
+          history: [historyRec],
+          sessions: [
+            sampleSession({
+              sessionId: "sess-no-run",
+              runId: null,
+              mode: "exec",
+              status: "active",
+              sdkMetadata: null,
+              error: "some-err",
+            }),
+            sampleSession({
+              sessionId: "sess-with-hist",
+              runId: "run-hist-only",
+              status: "detached",
+              sdkMetadata: null,
+            }),
+            sampleSession({
+              sessionId: "sess-finished-skip",
+              runId: "run-hist-only",
+              status: "finished",
+            }),
+            sampleSession({
+              sessionId: "sess-sdk-open",
+              runId: "run-sdk-only",
+              mode: "open",
+              status: "active",
+              sdkMetadata: {
+                sequence: 1,
+                revision: 2,
+                dirty: true,
+                status: "open",
+                inputCid: "cid-sdk-in",
+                lastSavedRevision: 1,
+                changedFromInput: true,
+                outcomeStatus: "finished",
+                receivedAt: "2026-12-10T00:01:00Z",
+              },
+            }),
+          ],
+        },
+      );
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+
+      const sig = new AbortController().signal;
+      const activeRes = await host.query(
+        grant,
+        { kind: "runs", scope: "active" },
+        sig,
+      );
+      expect(activeRes).toBeDefined();
+      const histRes = await host.query(
+        grant,
+        { kind: "runs", scope: "history" },
+        sig,
+      );
+      expect(histRes).toBeDefined();
+
+      await expect(
+        host.query(
+          grant,
+          {
+            kind: "log",
+            runId: "run-hist-only",
+            stream: "stdout",
+            offsetBytes: -1,
+          },
+          sig,
+        ),
+      ).rejects.toThrow(/offsetBytes/);
+      await expect(
+        host.query(
+          grant,
+          {
+            kind: "log",
+            runId: "run-hist-only",
+            stream: "stdout",
+            limitBytes: 0,
+          },
+          sig,
+        ),
+      ).rejects.toThrow(/limitBytes/);
+      await expect(
+        host.query(grant, { kind: "closeStatus", operationId: "" }, sig),
+      ).rejects.toThrow(/operationId/);
+      await expect(
+        host.query(
+          grant,
+          { kind: "closeStatus", operationId: "missing-op" },
+          sig,
+        ),
+      ).rejects.toThrow(/not found/i);
+    });
   },
 );

@@ -1,10 +1,11 @@
 # Contributing
 
-本仓库为 IPAB 核心仓，包含 7 个 npm 交付包（`@ipab/ipfs-store`、`@ipab/bundle`、
-`@ipab/bundle-builder`、`@ipab/web-app-sdk`、`@ipab/bundle-viewer-sdk`、
-`@ipab/open-sdk`、`@ipab/cli`）、系统控制面 App Bundles 与核心自测框架
-（`@ipab/testlab` / `test/*`）。Check/Silvermoon、Slides 与孵化期领域 Apps
-已迁出至独立仓库，详见 [正式版路线图与仓库拆分](docs/release-roadmap.md)。
+本仓库为 IPAB 核心仓，包含 8 个 npm 交付包（内核与 CLI：`@ipab/ipfs-store`、
+`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/cli`；App SDK：`@ipab/app-sdk`、
+`@ipab/mcp-apps-sdk`、`@ipab/open-sdk`、`@ipab/web-app-sdk`）、系统控制面 App
+Bundles 与核心自测框架（`@ipab/testlab` / `test/*`）。Check/Silvermoon、Slides
+与孵化期领域 Apps 已迁出至独立仓库，详见
+[正式版路线图与仓库拆分](docs/release-roadmap.md)。
 
 使用 `.node-version` 指定的 Node 和根 `packageManager` 指定的 pnpm：
 
@@ -167,8 +168,8 @@ ESLint 命令。缓存输入包含整个仓库的非忽略文件和所有代码�
 定向重新解析，再执行 `pnpm install --frozen-lockfile` 和 `pnpm check`。
 不要将设备专用 registry／代理地址写入共享锁文件。
 
-`pnpm build` 将 `templates/{node,web-app,check,bundle-viewer}` 构建为
-`apps/cli/dist/builtins/template.{node,web-app,check,bundle-viewer}.car`，检查准确模板类型、CAR 完整性
+`pnpm build` 将 `templates/{node,web-app}` 构建为
+`apps/cli/dist/builtins/template.{node,web-app}.car`，检查准确模板类型、CAR 完整性
 和实际渲染；失败阻止 CLI 构建成功。CLI 交付清单包含这些 CAR，
 这些 CAR 仅用于新 Swarm 首个 HEAD 的初始化 seed，不提供 builtin
 pin 或运行时回退。

@@ -261,13 +261,15 @@ App 不是沙箱，只运行信任的 App。`exec` 与 `open` 产生的输出会
 `outputPath` 定位，并直接用 `fs ls` / `fs stat` / `fs cat` 读取）。
 
 `open` 支持内容 CID、Swarm IPAB URI、本地 CAR 或本地 Bundle 目录快照（遵循
-`.bundle-ignore`，
-不编译、不发布、不 pin；不接受单个普通文件），使用已保存的准确类型到 App 的关联，要求 App
-声明支持该类型；不是自动选择应用。`open`
-固定只传一个内容 CID 参数，需要其他参数请用 `exec`。
-`open` 仅查询内容 URI 的 Swarm，其次全局
-`--swarm`，最后当前默认 Swarm；不回退到其他 Swarm
-或本机旧关联，已登记 App 失败也不会回退。
+`.bundle-ignore`，不编译、不发布、不 pin；不接受单个普通文件），使用已保存的
+准确类型到 App 的关联，要求 App 声明支持该类型；不是自动选择应用。`open` 固定
+只传一个内容 CID 参数，需要其他参数请用 `exec`。对于基于 `@ipab/open-sdk` /
+`@ipab/mcp-apps-sdk` 的纯 MCP App，CLI 会通过 IPAB Daemon 托管的本地回环浏览
+器伪 Agent Host（Standalone MCP App Host）在系统浏览器中渲染 `ui://` View（与
+MCP 宿主 `ipab mcp` 共享同一套 UI 与 Session；关闭浏览器标签页不结束 Session，
+传入 `--no-open` 可禁用自动弹浏览器）。`open` 仅查询内容 URI 的 Swarm，其次
+全局 `--swarm`，最后当前默认 Swarm；不回退到其他 Swarm 或本机旧关联，已登记
+App 失败也不会回退。
 
 `register` 仅操作 Swarm；省略 `--swarm` 时使用当前默认 Swarm（未显式配置时为
 `local`）。

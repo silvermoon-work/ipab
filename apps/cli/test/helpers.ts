@@ -233,14 +233,16 @@ export async function cli(
   options: {
     env?: NodeJS.ProcessEnv;
     tty?: boolean;
+    stdoutIsTty?: boolean;
     columns?: number;
     confirm?: IO["confirm"];
     readSecret?: IO["readSecret"];
     requestInput?: IO["requestInput"];
     diagnostic?: (text: string) => void;
   } = {},
-): Promise<{ code: number; out: string; err: string }> {
+): Promise<{ code: number; out: string; outBytes: Buffer; err: string }> {
   const out: string[] = [],
+    rawChunks: Uint8Array[] = [],
     err: string[] = [];
   const inheritedTaskConfig =
     process.env.TASK_CONTENT_CONFIG !== undefined
@@ -257,11 +259,17 @@ export async function cli(
       out(text) {
         out.push(text);
       },
+      outBytes(chunk) {
+        rawChunks.push(Uint8Array.from(chunk));
+      },
       err(text) {
         err.push(text);
         options.diagnostic?.(text);
       },
       tty: options.tty ?? false,
+      ...(options.stdoutIsTty !== undefined
+        ? { stdoutIsTty: options.stdoutIsTty }
+        : {}),
       columns() {
         return options.columns;
       },
@@ -271,7 +279,12 @@ export async function cli(
     },
     env,
   );
-  return { code, out: out.join("\n"), err: err.join("\n") };
+  return {
+    code,
+    out: out.join("\n"),
+    outBytes: Buffer.concat(rawChunks),
+    err: err.join("\n"),
+  };
 }
 
 async function subprocess(

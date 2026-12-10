@@ -58,7 +58,12 @@ import {
   formalName,
   templateName,
 } from "./name-reference.js";
-import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
+import {
+  BINARY_SNIFF_BYTES,
+  isBinaryBuffer,
+  normalizeSwarmFsPath,
+  parseFsReadTarget,
+} from "./swarm-fs-path.js";
 import { readSecretStream } from "./config-secret.js";
 import {
   openCliClient,
@@ -70,8 +75,10 @@ import {
 
 export interface IO {
   out(text: string): void;
+  outBytes?(chunk: Uint8Array): void | Promise<void>;
   err(text: string, progress?: boolean): void;
   tty: boolean;
+  stdoutIsTty?: boolean;
   columns?(): number | undefined;
   confirm(text: string, signal?: AbortSignal): Promise<boolean>;
   readSecret?(): Promise<string>;
@@ -81,6 +88,15 @@ let progressLine = false;
 export const processIO: IO = {
   out(text) {
     process.stdout.write(`${text}\n`);
+  },
+  outBytes(chunk) {
+    if (chunk.byteLength === 0) return;
+    if (!process.stdout.write(chunk)) {
+      return new Promise<void>((resolveDrain) => {
+        process.stdout.once("drain", resolveDrain);
+      });
+    }
+    return;
   },
   err(text, progress = false) {
     if (progress && process.stderr.isTTY) {
@@ -94,6 +110,7 @@ export const processIO: IO = {
     }
   },
   tty: Boolean(process.stdin.isTTY && process.stderr.isTTY),
+  stdoutIsTty: Boolean(process.stdout.isTTY),
   columns() {
     return process.stdout.columns;
   },
@@ -201,15 +218,17 @@ const commands: Record<string, string> = {
   "config reset": "config reset KEY",
   "store usage": "store usage",
   "store gc": "store gc",
-  "fs ls": "fs ls [PATH] [--all] [--recursive] [--refresh | --no-refresh]",
-  "fs stat": "fs stat PATH [--refresh | --no-refresh]",
+  "fs ls": "fs ls [TARGET] [--all] [--recursive] [--refresh | --no-refresh]",
+  "fs stat": "fs stat TARGET [--refresh | --no-refresh]",
+  "fs cat":
+    "fs cat TARGET [--offset N] [--limit N] [--raw] [--refresh | --no-refresh]",
   "fs set":
     "fs set PATH CID [--expect OLD_CID | --replace]\n       ipab fs set PATH --source SOURCE [--expect OLD_CID | --replace]",
   "fs rm": "fs rm PATH [--expect OLD_CID]",
   "history list": "history list [OPTIONS]",
   "history show": "history show RUN_ID",
   "history remove":
-    "history remove RUN_ID... [--yes]\n       ipab history remove FILTERS [--yes]",
+    "history remove RUN_ID... [--delete-output] [--yes]\n       ipab history remove FILTERS [--delete-output] [--yes]",
 };
 const groups: Record<string, string> = {
   skills: "Discover, associate, and synchronize Swarm Skills",
@@ -1134,10 +1153,35 @@ const commandHelp: Record<
     examples: [
       "ipab fs stat /",
       "ipab fs stat ipab/skills",
-      "ipab --json fs stat docs/guide",
+      "ipab fs stat ipab://local/runs/<runId>/output",
+      "ipab --json fs stat ipfs://<CID>",
     ],
     notes: [
+      "Supports Swarm paths, ipab://<swarm>/<path> URIs, and ipfs://<CID>[/<subpath>] direct CID addressing.",
       "On legacy (v2-v6) Swarms, reports a read-only virtual view projected from snapshot names.",
+    ],
+  },
+  "fs cat": {
+    summary:
+      "Stream file or raw IPLD block bytes to stdout from a Swarm path, ipab:// URI, or ipfs://<CID>[/<subpath>]",
+    arguments: [
+      "TARGET  Swarm path, ipab://<swarm>/<path> URI, or ipfs://<CID>[/<subpath>] URI.",
+    ],
+    options: [
+      "--offset N    Start reading at byte offset N (non-negative integer, default: 0).",
+      "--limit N     Read at most N bytes (positive integer).",
+      "--raw         Allow binary output on a TTY and raw bytes of dag-cbor / other IPLD blocks.",
+      "--refresh     Fetch the latest Swarm HEAD before reading.",
+      "--no-refresh  Use only the cached Swarm HEAD without contacting network.",
+    ],
+    examples: [
+      "ipab fs cat runs/<runId>/output/result.txt",
+      "ipab fs cat ipab://local/demo/hello.txt --offset 4 --limit 6",
+      "ipab fs cat ipfs://<CID> > output.bin",
+    ],
+    notes: [
+      "--json is not supported; stdout is reserved for raw file content.",
+      "Refuses to write binary content to a TTY unless --raw is passed.",
     ],
   },
   "fs set": {
@@ -1466,6 +1510,7 @@ function runDetails(record: RunRecord): string {
       record.appExitCode === null ? "unavailable" : String(record.appExitCode),
     ],
     ["Output CID", record.outputCid ?? "none"],
+    ["Mount", record.outputPath ? `ipab://local/${record.outputPath}` : "none"],
     [
       "Retention",
       `${record.retention.state} (${record.retention.owned ? "record-owned" : "not record-owned"})`,
@@ -1684,6 +1729,10 @@ export function parse(argv: readonly string[]): Parsed {
     syntax(
       "Skills operations select exactly one Swarm; repeated --swarm is not supported.",
     );
+  if (result.path === "fs cat" && flags.json)
+    syntax(
+      "--json is not supported for fs cat; stdout is reserved for raw file content.",
+    );
   if (group === "fs" && swarms.length > 1)
     syntax(
       "fs operations select at most one Swarm; repeated --swarm is not supported.",
@@ -1721,54 +1770,61 @@ export function parse(argv: readonly string[]): Parsed {
             ? ["all", "recursive", "force", "no-force"]
             : result.path === "fs stat"
               ? ["force", "no-force"]
-              : result.path === "fs set"
-                ? ["replace"]
-                : result.path === "doctor"
-                  ? ["fix", "yes"]
-                  : result.path === "bundle build"
-                    ? ["replace", "schema-only", "no-import"]
-                    : result.path === "build"
-                      ? ["replace", "no-import"]
-                      : result.path === "publish"
-                        ? ["snapshot"]
-                        : [
-                              "get",
-                              "templates render",
-                              "templates list",
-                              "templates show",
-                            ].includes(result.path)
-                          ? result.path === "templates render"
-                            ? ["force", "no-force"]
-                            : result.path === "get"
-                              ? ["raw", "force", "no-force"]
-                              : ["force", "no-force"]
-                          : result.path === "search"
-                            ? ["all", "current", "force", "no-force"]
-                            : result.path === "swarm request"
-                              ? ["pivot"]
-                              : result.path === "swarm approve"
-                                ? ["yes", "again", "pivot"]
-                                : ["swarm status", "swarm members"].includes(
-                                      result.path,
-                                    )
-                                  ? ["local", "force", "no-force"]
-                                  : [
-                                        "swarm exclude",
-                                        "swarm set",
-                                        "swarm pivot grant",
-                                      ].includes(result.path)
-                                    ? ["yes"]
-                                    : result.path === "register set"
-                                      ? ["replace"]
-                                      : result.path === "history remove"
-                                        ? ["yes"]
-                                        : result.path === "open"
-                                          ? ["log", "raw", "force", "no-force"]
-                                          : result.path === "pin"
-                                            ? ["force", "no-force"]
-                                            : result.path === "daemon ui"
-                                              ? ["open"]
-                                              : [];
+              : result.path === "fs cat"
+                ? ["raw", "force", "no-force"]
+                : result.path === "fs set"
+                  ? ["replace"]
+                  : result.path === "doctor"
+                    ? ["fix", "yes"]
+                    : result.path === "bundle build"
+                      ? ["replace", "schema-only", "no-import"]
+                      : result.path === "build"
+                        ? ["replace", "no-import"]
+                        : result.path === "publish"
+                          ? ["snapshot"]
+                          : [
+                                "get",
+                                "templates render",
+                                "templates list",
+                                "templates show",
+                              ].includes(result.path)
+                            ? result.path === "templates render"
+                              ? ["force", "no-force"]
+                              : result.path === "get"
+                                ? ["raw", "force", "no-force"]
+                                : ["force", "no-force"]
+                            : result.path === "search"
+                              ? ["all", "current", "force", "no-force"]
+                              : result.path === "swarm request"
+                                ? ["pivot"]
+                                : result.path === "swarm approve"
+                                  ? ["yes", "again", "pivot"]
+                                  : ["swarm status", "swarm members"].includes(
+                                        result.path,
+                                      )
+                                    ? ["local", "force", "no-force"]
+                                    : [
+                                          "swarm exclude",
+                                          "swarm set",
+                                          "swarm pivot grant",
+                                        ].includes(result.path)
+                                      ? ["yes"]
+                                      : result.path === "register set"
+                                        ? ["replace"]
+                                        : result.path === "history remove"
+                                          ? ["yes", "delete-output"]
+                                          : result.path === "open"
+                                            ? [
+                                                "log",
+                                                "raw",
+                                                "force",
+                                                "no-force",
+                                              ]
+                                            : result.path === "pin"
+                                              ? ["force", "no-force"]
+                                              : result.path === "daemon ui"
+                                                ? ["open"]
+                                                : [];
   if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
     result.path === "swarm create"
@@ -1812,10 +1868,13 @@ export function parse(argv: readonly string[]): Parsed {
                                       "templates remove",
                                       "fs set",
                                       "fs rm",
+                                      "fs cat",
                                     ].includes(result.path)
                                   ? result.path === "fs set"
                                     ? ["expect", "source"]
-                                    : ["expect"]
+                                    : result.path === "fs cat"
+                                      ? ["offset", "limit"]
+                                      : ["expect"]
                                   : result.path === "get"
                                     ? ["output"]
                                     : result.path === "search"
@@ -2055,6 +2114,7 @@ export function parse(argv: readonly string[]): Parsed {
     "templates remove": [1, 1],
     "fs ls": [0, 1],
     "fs stat": [1, 1],
+    "fs cat": [1, 1],
     "fs set": [1, 2],
     "fs rm": [1, 1],
     "config get": [0, 1],
@@ -2130,16 +2190,40 @@ export function parse(argv: readonly string[]): Parsed {
       syntax("templates remove requires --expect OLD_TARGET_CID.");
   }
   if (result.path === "fs ls" && result.positional[0] !== undefined) {
-    normalizeSwarmFsPath(result.positional[0], {
+    parseFsReadTarget(result.positional[0], {
       allowRoot: true,
       allowTrailingSlash: true,
     });
   }
   if (result.path === "fs stat") {
-    normalizeSwarmFsPath(result.positional[0], {
+    parseFsReadTarget(result.positional[0], {
       allowRoot: true,
       allowTrailingSlash: true,
     });
+  }
+  if (result.path === "fs cat") {
+    parseFsReadTarget(result.positional[0], {
+      allowRoot: true,
+      allowTrailingSlash: false,
+    });
+    if (typeof result.options.offset === "string") {
+      if (!/^\d+$/.test(result.options.offset)) {
+        syntax("Invalid --offset; expected a non-negative integer.");
+      }
+      const offset = Number(result.options.offset);
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        syntax("Invalid --offset; expected a non-negative integer.");
+      }
+    }
+    if (typeof result.options.limit === "string") {
+      if (!/^\d+$/.test(result.options.limit)) {
+        syntax("Invalid --limit; expected a positive integer.");
+      }
+      const limit = Number(result.options.limit);
+      if (!Number.isSafeInteger(limit) || limit < 1) {
+        syntax("Invalid --limit; expected a positive integer.");
+      }
+    }
   }
   if (result.path === "fs set") {
     normalizeSwarmFsPath(result.positional[0], {
@@ -3256,10 +3340,48 @@ async function performCli(
         break;
       }
       case "fs ls": {
+        const parsedTarget = parseFsReadTarget(first, {
+          allowRoot: true,
+          allowTrailingSlash: true,
+          allowEmpty: true,
+        });
+        let requestParams: {
+          target?: string;
+          swarm?: string;
+          path?: string;
+        };
+        if (parsedTarget.mode === "cid") {
+          requestParams = {
+            target: first!,
+            ...(parsed.flags.swarm !== undefined
+              ? { swarm: resolveSwarm(parsed.flags.swarm) }
+              : {}),
+          };
+        } else {
+          if (
+            parsedTarget.swarm !== undefined &&
+            parsed.flags.swarm !== undefined
+          ) {
+            const uriSwarmUrl = resolveSwarm(parsedTarget.swarm);
+            const flagSwarmUrl = resolveSwarm(parsed.flags.swarm);
+            if (uriSwarmUrl !== flagSwarmUrl) {
+              syntax(
+                `Target URI selects Swarm "${parsedTarget.swarm}" which conflicts with --swarm "${parsed.flags.swarm}".`,
+              );
+            }
+          }
+          const swarmUrl =
+            parsedTarget.swarm !== undefined
+              ? resolveSwarm(parsedTarget.swarm)
+              : requireSwarm();
+          requestParams = {
+            swarm: swarmUrl,
+            path: parsedTarget.path,
+          };
+        }
         const result = await client.swarms.fsLs(
           {
-            swarm: requireSwarm(),
-            path: first,
+            ...requestParams,
             all: Boolean(parsed.options.all),
             recursive: Boolean(parsed.options.recursive),
             refresh: explicitRefresh,
@@ -3283,10 +3405,47 @@ async function performCli(
         break;
       }
       case "fs stat": {
+        const parsedTarget = parseFsReadTarget(first, {
+          allowRoot: true,
+          allowTrailingSlash: true,
+        });
+        let requestParams: {
+          target?: string;
+          swarm?: string;
+          path?: string;
+        };
+        if (parsedTarget.mode === "cid") {
+          requestParams = {
+            ...(first !== undefined ? { target: first } : {}),
+            ...(parsed.flags.swarm !== undefined
+              ? { swarm: resolveSwarm(parsed.flags.swarm) }
+              : {}),
+          };
+        } else {
+          if (
+            parsedTarget.swarm !== undefined &&
+            parsed.flags.swarm !== undefined
+          ) {
+            const uriSwarmUrl = resolveSwarm(parsedTarget.swarm);
+            const flagSwarmUrl = resolveSwarm(parsed.flags.swarm);
+            if (uriSwarmUrl !== flagSwarmUrl) {
+              syntax(
+                `Target URI selects Swarm "${parsedTarget.swarm}" which conflicts with --swarm "${parsed.flags.swarm}".`,
+              );
+            }
+          }
+          const swarmUrl =
+            parsedTarget.swarm !== undefined
+              ? resolveSwarm(parsedTarget.swarm)
+              : requireSwarm();
+          requestParams = {
+            swarm: swarmUrl,
+            path: parsedTarget.path,
+          };
+        }
         const result = await client.swarms.fsStat(
           {
-            swarm: requireSwarm(),
-            path: first!,
+            ...requestParams,
             ...(explicitRefresh !== undefined
               ? { refresh: explicitRefresh }
               : {}),
@@ -3304,10 +3463,136 @@ async function performCli(
           ...(result.kind === "directory" && result.entryCount !== undefined
             ? [`Entries: ${result.entryCount}`]
             : []),
-          `Swarm: ${result.swarm}`,
-          `Snapshot: ${result.snapshotVersion === "legacy" ? "legacy (read-only virtual)" : "v7"}`,
+          result.snapshotVersion === "cid"
+            ? `Source: ipfs://${result.rootCid}`
+            : `Swarm: ${result.swarm}`,
+          `Snapshot: ${
+            result.snapshotVersion === "cid"
+              ? "direct CID (read-only)"
+              : result.snapshotVersion === "legacy"
+                ? "legacy (read-only virtual)"
+                : "v7"
+          }`,
         ];
         emit(result, lines.join("\n"));
+        break;
+      }
+      case "fs cat": {
+        const parsedTarget = parseFsReadTarget(first, {
+          allowRoot: true,
+          allowTrailingSlash: false,
+        });
+        const raw = Boolean(parsed.options.raw);
+        const offset =
+          typeof parsed.options.offset === "string"
+            ? Number(parsed.options.offset)
+            : undefined;
+        const limit =
+          typeof parsed.options.limit === "string"
+            ? Number(parsed.options.limit)
+            : undefined;
+
+        let requestParams: {
+          target?: string;
+          swarm?: string;
+          path?: string;
+        };
+        if (parsedTarget.mode === "cid") {
+          requestParams = {
+            ...(first !== undefined ? { target: first } : {}),
+            ...(parsed.flags.swarm !== undefined
+              ? { swarm: resolveSwarm(parsed.flags.swarm) }
+              : {}),
+          };
+        } else {
+          if (
+            parsedTarget.swarm !== undefined &&
+            parsed.flags.swarm !== undefined
+          ) {
+            const uriSwarmUrl = resolveSwarm(parsedTarget.swarm);
+            const flagSwarmUrl = resolveSwarm(parsed.flags.swarm);
+            if (uriSwarmUrl !== flagSwarmUrl) {
+              syntax(
+                `Target URI selects Swarm "${parsedTarget.swarm}" which conflicts with --swarm "${parsed.flags.swarm}".`,
+              );
+            }
+          }
+          const swarmUrl =
+            parsedTarget.swarm !== undefined
+              ? resolveSwarm(parsedTarget.swarm)
+              : requireSwarm();
+          requestParams = {
+            ...(first !== undefined ? { target: first } : {}),
+            swarm: swarmUrl,
+          };
+        }
+
+        const writeRaw = async (chunk: Uint8Array): Promise<void> => {
+          if (chunk.byteLength === 0) return;
+          if (io.outBytes) {
+            await io.outBytes(chunk);
+          } else {
+            process.stdout.write(chunk);
+          }
+        };
+
+        const catResponse = await client.swarms.fsCat({
+          ...requestParams,
+          ...(offset !== undefined ? { offset } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          raw,
+          ...(explicitRefresh !== undefined
+            ? { refresh: explicitRefresh }
+            : {}),
+        });
+
+        const stdoutIsTty = io.stdoutIsTty ?? io.tty;
+        if (!raw && stdoutIsTty) {
+          const sniffChunks: Uint8Array[] = [];
+          let sniffBytes = 0;
+          let sniffPassed = false;
+          for await (const chunk of catResponse.stream) {
+            if (sniffPassed) {
+              await writeRaw(chunk);
+              continue;
+            }
+            sniffChunks.push(chunk);
+            sniffBytes += chunk.byteLength;
+            if (sniffBytes >= BINARY_SNIFF_BYTES) {
+              const combined = Buffer.concat(sniffChunks);
+              if (
+                isBinaryBuffer(combined.subarray(0, BINARY_SNIFF_BYTES), false)
+              ) {
+                catResponse.abort();
+                throw new HostError(
+                  "Refusing to write binary content to a terminal. Redirect output, pipe to another command, or pass --raw.",
+                  1,
+                  "BINARY_OUTPUT",
+                  "state",
+                );
+              }
+              sniffPassed = true;
+              await writeRaw(combined);
+              sniffChunks.length = 0;
+            }
+          }
+          if (!sniffPassed && sniffChunks.length > 0) {
+            const combined = Buffer.concat(sniffChunks);
+            if (isBinaryBuffer(combined, true)) {
+              throw new HostError(
+                "Refusing to write binary content to a terminal. Redirect output, pipe to another command, or pass --raw.",
+                1,
+                "BINARY_OUTPUT",
+                "state",
+              );
+            }
+            await writeRaw(combined);
+          }
+        } else {
+          for await (const chunk of catResponse.stream) {
+            await writeRaw(chunk);
+          }
+        }
         break;
       }
       case "fs set": {
@@ -4436,6 +4721,9 @@ async function performCli(
                   `  Duration: ${runDuration(record)}`,
                   `  App:      ${reference(record.appCid)}`,
                   `  Output:   ${reference(record.outputCid)}`,
+                  ...(record.outputPath
+                    ? [`  Mount:    ipab://local/${record.outputPath}`]
+                    : []),
                   `  Argv:     ${record.argv.join(" ")}`,
                 ]
                   .map(printable)
@@ -4465,6 +4753,7 @@ async function performCli(
         break;
       }
       case "history remove": {
+        const deleteOutput = Boolean(parsed.options["delete-output"]);
         const removeParams = parsed.positional.length
           ? { ids: parsed.positional }
           : {
@@ -4486,26 +4775,34 @@ async function performCli(
           const preview = await client.runs.remove({
             ...removeParams,
             dryRun: true,
+            deleteOutput,
           });
           const ids = preview.ids ?? [];
-          if (
-            ids.length &&
-            !(await io.confirm(
-              `Remove ${ids.length} ended records selected by ${JSON.stringify(
-                parsed.positional.length ? { ids } : parsed.options,
-              )}? Release only their retention; no GC or disk reclamation is guaranteed.`,
-            ))
-          )
+          const mountableCount = (preview.mountablePaths ?? []).length;
+          const selector = JSON.stringify(
+            parsed.positional.length ? { ids } : parsed.options,
+          );
+          const promptText = deleteOutput
+            ? `Remove ${ids.length} ended records selected by ${selector} and unmount ${mountableCount} local Swarm outputs (runs/<runId>/output)? Unreferenced outputs may be reclaimed on next Store GC.`
+            : `Remove ${ids.length} ended records selected by ${selector}? Mounted outputs in local Swarm are kept; legacy history retention (if any) will be released.`;
+          if (ids.length && !(await io.confirm(promptText)))
             throw new HostError("History removal cancelled.");
           idsToRemove = ids;
         }
         const result = await client.runs.remove(
-          idsToRemove !== undefined ? { ids: idsToRemove } : removeParams,
+          {
+            ...(idsToRemove !== undefined
+              ? { ids: idsToRemove }
+              : removeParams),
+            deleteOutput,
+          },
+          { ndjson: true },
         );
-        emit(
-          result,
-          `Removed ${(result.removed ?? []).length} records; garbage collection is not guaranteed.`,
-        );
+        const removedCount = (result.removed ?? []).length;
+        const summary = deleteOutput
+          ? `Removed ${removedCount} records; unmounted ${(result.unmountedPaths ?? []).length} local outputs (skipped ${(result.skippedMountPaths ?? []).length} missing/modified). Garbage collection is not guaranteed.`
+          : `Removed ${removedCount} records; local mounted outputs are unchanged.`;
+        emit(result, summary);
         break;
       }
       case "exec":

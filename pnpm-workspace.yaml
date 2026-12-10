@@ -10,7 +10,6 @@ strictPeerDependencies: true
 
 allowBuilds:
   esbuild: true
-  workerd: true
 
 catalog:
   "@modelcontextprotocol/sdk": 1.32.2
@@ -51,7 +50,6 @@ catalog:
   "@noble/curves": 2.4.0
   string-width: 8.2.1
   ignore: 7.0.16
-  "@cloudflare/workers-types": 5.20261123.1
   "@eslint/js": 10.0.1
   "@types/node": 26.6.6
   "@vitest/coverage-v8": 5.1.0
@@ -66,7 +64,6 @@ catalog:
   typescript: 6.0.3
   typescript-eslint: 8.72.2
   vitest: 5.1.0
-  wrangler: 4.168.0
 
 minimumReleaseAgeExclude:
   - "@eslint/config-array@0.23.6"

@@ -21,7 +21,6 @@ import {
 
 export const DEFAULT_IMAGE = "ipab-testlab:local";
 export const DEFAULT_STARTUP_TIMEOUT = 120_000;
-export const SERVICE_ORIGIN = "https://variables.test:8787";
 export const OWNER_LABEL = "io.ipab.testlab.run";
 export const IMAGE_LABEL = "io.ipab.testlab.image";
 
@@ -163,54 +162,25 @@ export class Testlab {
       throw new Error(
         "Image is not prepared for Testlab. Run ipab-testlab prepare first.",
       );
-    const apiKey = randomBytes(32).toString("base64url");
     try {
       for (const name of Object.keys(this.state.topology.networks))
         await this.network(this.name("net", name));
-      for (const client of this.state.topology.clients)
-        await this.network(this.name("service", client));
-      await this.create(
-        this.name("worker"),
-        "worker",
-        apiKey,
-        this.state.topology.clients[0]!,
-      );
-      for (const [index, client] of this.state.topology.clients.entries()) {
-        if (index !== 0)
+      for (const client of this.state.topology.clients) {
+        const container = this.client(client);
+        const clientNetworks = Object.entries(this.state.topology.networks)
+          .filter(([, network]) => network.clients.includes(client))
+          .map(([name]) => this.name("net", name));
+        await this.create(container, clientNetworks[0], client);
+        for (const networkName of clientNetworks.slice(1)) {
           await this.command(
-            [
-              "network",
-              "connect",
-              "--alias",
-              "variables.test",
-              this.name("service", client),
-              this.name("worker"),
-            ],
+            ["network", "connect", "--alias", client, networkName, container],
             startup,
           );
-        const container = this.client(client);
-        await this.create(container, "client", apiKey, client);
-        for (const [name, network] of Object.entries(
-          this.state.topology.networks,
-        )) {
-          if (network.clients.includes(client))
-            await this.command(
-              [
-                "network",
-                "connect",
-                "--alias",
-                client,
-                this.name("net", name),
-                container,
-              ],
-              startup,
-            );
         }
       }
       await this.command(
         [
           "start",
-          this.name("worker"),
           ...this.state.topology.clients.map((client) => this.client(client)),
         ],
         startup,
@@ -279,9 +249,8 @@ export class Testlab {
 
   private async create(
     name: string,
-    role: string,
-    apiKey: string,
-    serviceClient: string,
+    networkName: string | undefined,
+    alias: string,
   ): Promise<void> {
     await this.command(
       [
@@ -292,8 +261,8 @@ export class Testlab {
         "--label",
         `${OWNER_LABEL}=${this.state.runId}`,
         "--network",
-        this.name("service", serviceClient),
-        ...(role === "worker" ? ["--network-alias", "variables.test"] : []),
+        networkName ?? "none",
+        ...(networkName ? ["--network-alias", alias] : []),
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -301,10 +270,8 @@ export class Testlab {
         "--sysctl",
         "net.ipv4.ip_forward=0",
         "--init",
-        "--env",
-        `TESTLAB_API_KEY=${apiKey}`,
         this.state.image,
-        role,
+        "client",
       ],
       { timeout: this.startupTimeout },
     );

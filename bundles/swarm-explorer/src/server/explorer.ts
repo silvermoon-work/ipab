@@ -9,9 +9,6 @@ import {
   artifactType,
 } from "@ipab/bundle/swarm-state/contract";
 import { encodeSchema } from "@ipab/bundle/data";
-import { ScopeClient } from "@ipab/bundle/pointer/scope";
-import { isCanonicalPublicKey } from "@ipab/bundle/pointer/protocol";
-import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
@@ -19,7 +16,6 @@ import { sha256 } from "multiformats/hashes/sha2";
 import type { BundleInspection } from "../../../../apps/cli/src/context-types.js";
 import {
   isLocalSwarmUrl,
-  isHubPlaceholder,
   parseCurrent,
   parseInspection,
   parseDirectory,
@@ -189,11 +185,7 @@ export async function loadSnapshot(
       state: { ...rootState, names: {} },
       directory,
       canInspect: typeof context.inspectBundle === "function",
-      canCheck:
-        typeof context.readBlock === "function" &&
-        !!rootState.configUrl &&
-        !isLocalSwarmUrl(rootState.configUrl) &&
-        !isHubPlaceholder(rootState.configUrl),
+      canCheck: false,
     };
   }
   const state = parseSwarmState(entryJson);
@@ -209,94 +201,25 @@ export async function loadSnapshot(
     cid: bundle.cid,
     state,
     canInspect: typeof context.inspectBundle === "function",
-    canCheck:
-      typeof context.readBlock === "function" &&
-      !!state.configUrl &&
-      !isLocalSwarmUrl(state.configUrl),
+    canCheck: false,
   };
 }
-export async function checkCurrent(
-  context: ExplorerContext,
-  snapshot: Snapshot,
-  signal: AbortSignal,
-  fetcher: typeof fetch = fetch,
-): Promise<Current> {
+export function checkCurrent(snapshot: Snapshot): Promise<Current> {
   if (!snapshot.state.configUrl)
-    throw new Error("Origin unavailable: this v5 State has no Config URL");
-  if (isLocalSwarmUrl(snapshot.state.configUrl))
-    throw new Error(
-      "Current-state checks are unavailable for the built-in local Swarm",
+    return Promise.reject(
+      new Error("Origin unavailable: this v5 State has no Config URL"),
     );
-  if (!context.readBlock)
-    throw new Error("Current-state checks require host readBlock support");
-  const url = new URL(snapshot.state.configUrl);
-  const [, , scopeId, configId] = url.pathname.split("/");
-  const api = new ScopeClient({ service: url.origin, fetch: fetcher });
-  const options = { signal };
-  const [variable, scopeValue] = await Promise.all([
-    api.read(scopeId!, configId!, options),
-    api.send<unknown>("GET", scopeId, "", undefined, options),
-  ]);
-  const config = record(variable.value);
-  const scope = record(scopeValue);
-  if (
-    (config.v !== 1 && config.v !== 2 && config.v !== 3) ||
-    config.scopeId !== scopeId ||
-    !isCanonicalPublicKey(config.owner) ||
-    scope.owner !== config.owner ||
-    typeof config.headId !== "string" ||
-    !/^[a-f0-9]{16}$/u.test(config.headId) ||
-    !Number.isSafeInteger(config.epoch) ||
-    Number(config.epoch) < 1
-  )
-    throw new Error("Config does not match its immutable Scope owner");
-  const head = record((await api.read(scopeId!, config.headId, options)).value);
-  if (Object.keys(head).join() !== "root")
-    throw new Error("Invalid HEAD value");
-  const root = CID.parse(text(head.root, 256));
-  if (root.toString() !== head.root || root.multihash.code !== sha256.code)
-    throw new Error("HEAD must be a canonical SHA-256 CID");
-  if (root.code === DAG_PB_CODE) {
-    const current = await loadSnapshot(context, root.toString(), signal);
-    signal.throwIfAborted();
-    if (current.state.configUrl !== snapshot.state.configUrl)
-      throw new Error("Current State does not bind the same Config URL");
-    return {
-      stateCid: current.cid,
-      owner: config.owner,
-    };
-  }
-  if (root.code !== dagCbor.code)
-    throw new Error("Publication must be canonical SHA-256 DAG-CBOR");
-  const bytes = await context.readBlock(root.toString(), {
-    signal,
-    maxBytes: 65536,
-  });
-  if (bytes.byteLength > 65536) throw new Error("Publication exceeds 64 KiB");
-  const digest = await sha256.digest(bytes);
-  if (!CID.createV1(dagCbor.code, digest).equals(root))
-    throw new Error("Publication block does not match its CID");
-  const publication = record(dagCbor.decode(bytes));
-  const state = CID.asCID(publication.state);
-  if (
-    publication.v !== 1 ||
-    !state ||
-    Object.keys(publication).some(
-      (key) => !["v", "state", "previous"].includes(key),
-    ) ||
-    (publication.previous !== undefined && !CID.asCID(publication.previous))
-  )
-    throw new Error("Invalid Publication record");
-  // Inspect validates both the referenced Bundle and its exact State type.
-  const current = await loadSnapshot(context, state.toString(), signal);
-  signal.throwIfAborted();
-  if (current.state.configUrl !== snapshot.state.configUrl)
-    throw new Error("Current State does not bind the same Config URL");
-  return {
-    stateCid: current.cid,
-    publicationCid: root.toString(),
-    owner: config.owner,
-  };
+  if (isLocalSwarmUrl(snapshot.state.configUrl))
+    return Promise.reject(
+      new Error(
+        "Current-state checks are unavailable for the built-in local Swarm",
+      ),
+    );
+  return Promise.reject(
+    new Error(
+      "Legacy Scope/Variable current-state checks have been retired; use Hub Swarm browsing instead",
+    ),
+  );
 }
 export function explorerMethods(
   context: ExplorerContext,
@@ -304,7 +227,6 @@ export function explorerMethods(
   host: ExplorerHostContext = context,
 ) {
   let snapshot = initialSnapshot;
-  let verifiedCurrent: string | undefined;
   let checking = false;
   let generation = 0;
   let selectedSource: ReturnType<typeof parseHubSource> | undefined;
@@ -400,7 +322,6 @@ export function explorerMethods(
           generation++;
           selectedSource = next;
           observation = undefined;
-          verifiedCurrent = undefined;
           return JSON.stringify(next);
         }
         if (data.operation === "status") {
@@ -589,56 +510,19 @@ export function explorerMethods(
         },
       },
       response: { parse: parseCurrent },
-      async handle(_value, { signal }) {
-        if (checking)
-          throw new Error("Current-state check already in progress");
-        checking = true;
-        const version = generation;
-        verifiedCurrent = undefined;
-        const timeout = AbortSignal.timeout(20_000);
-        try {
-          const current = await checkCurrent(
-            context,
-            snapshot,
-            AbortSignal.any([signal, timeout]),
-          );
-          signal.throwIfAborted();
-          if (version !== generation)
-            throw new Error("State changed during this check; try again");
-          verifiedCurrent = current.stateCid;
-          return current;
-        } finally {
-          checking = false;
-        }
+      handle() {
+        return checkCurrent(snapshot);
       },
     }),
     view: defineWebAppMethod({
       request: { parse: (value) => text(value, 256) },
       response: { parse: (value) => text(value, 4 * 1024 * 1024) },
-      async handle(cid, { signal }) {
-        if (!verifiedCurrent || cid !== verifiedCurrent)
-          throw new Error("Check the current State before viewing it");
-        const version = generation;
-        const next = await loadSnapshot(context, cid, signal);
-        signal.throwIfAborted();
-        if (version !== generation || verifiedCurrent !== cid)
-          throw new Error("State changed during navigation; try again");
-        if (next.state.configUrl !== snapshot.state.configUrl)
-          throw new Error("State origin changed");
-        const serialized = JSON.stringify(next);
-        if (Buffer.byteLength(serialized) > 48 * 1024)
-          throw new Error(
-            "Current State is too large for navigation; open its CID with the CLI",
-          );
-        signal.throwIfAborted();
-        snapshot = next;
-        generation++;
-        history.clear();
-        knownCids.clear();
-        knownCids.add(next.cid);
-        knownTargets.clear();
-        remember(next.directory);
-        return serialized;
+      handle() {
+        return Promise.reject(
+          new Error(
+            "Legacy Scope/Variable navigation has been retired; use Hub Swarm browsing instead",
+          ),
+        );
       },
     }),
   };

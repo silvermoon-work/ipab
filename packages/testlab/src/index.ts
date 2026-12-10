@@ -2,7 +2,6 @@ export {
   Testlab,
   DEFAULT_IMAGE,
   DEFAULT_STARTUP_TIMEOUT,
-  SERVICE_ORIGIN,
   OWNER_LABEL,
   IMAGE_LABEL,
 } from "./lab.js";

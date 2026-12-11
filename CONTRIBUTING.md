@@ -62,6 +62,8 @@ Vitest worker，避免在同一 runner 放大并发。三种 Node 环境的九�
 而删除其他宿主 Node 下的 Testlab 验证。本地 `pnpm check-release` 仍保留原来的
 单机完整串行验证，需要事先显式准备 Docker 镜像。此拆分优先改善等待时间，
 会增加同时占用的 runner；实际提速仍需远端完整运行确认。
+CLI 的完整测试任务显式依赖 MCP Apps SDK 的构建，确保零端口 App 子进程测试
+在独立 runner 上也能加载 SDK 的交付入口，不依赖其他分组先构建或已有 dist。
 
 当前为七个 npm 交付包：Store `0.1.0-rc.9`、Bundle／Builder `0.1.0-rc.13`、
 Open SDK `0.1.0-rc.2`、CLI `0.1.0-rc.19`，Web App SDK／Bundle Viewer SDK

@@ -3,6 +3,7 @@ export interface DaemonErrorPayload {
   message: string;
   exitCode: number;
   phase: string;
+  details?: Record<string, unknown>;
 }
 
 export type DaemonNdjsonFrame =

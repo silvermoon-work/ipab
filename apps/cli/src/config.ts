@@ -203,7 +203,7 @@ export function parseValue(
   }
   if (key.startsWith("swarm.") && value === null) return null;
   if (key === "swarm.default" && typeof value === "string") {
-    return swarmUrl(value);
+    return swarmDefaultValue(value);
   }
   if (key === "store.gateway" && value === null) return null;
   if (
@@ -269,6 +269,28 @@ export function swarmUrl(value: string): string {
     rejectLegacySwarmCid(value);
     return syntax(
       "Swarm requires an exact /v1/{scope}/{variable} configuration URL (HTTPS or HTTP loopback), with two 16-character lowercase hex IDs and no credentials, query or fragment.",
+    );
+  }
+}
+
+export function swarmDefaultValue(value: string): string {
+  try {
+    return swarmUrl(value);
+  } catch {
+    // Allow Remote Hub URLs (HTTPS or HTTP loopback, without credentials/query/fragment).
+  }
+  try {
+    const url = new URL(value);
+    canonicalOrigin(url.origin);
+    if (url.username || url.password || url.search || url.hash) {
+      throw new Error();
+    }
+    const trimmedPath = url.pathname.replace(/\/+$/, "");
+    return `${url.origin}${trimmedPath}`;
+  } catch {
+    rejectLegacySwarmCid(value);
+    return syntax(
+      "Swarm requires a valid Hub URL (HTTPS or HTTP loopback) or built-in local Swarm URL.",
     );
   }
 }

@@ -71,8 +71,15 @@ export async function openCliClient(
         ? { ...env, IPAB_STORE_GATEWAY: flags.storeGateway }
         : env;
     if (options.lightweight) {
-      const [{ State }, { effectiveConfig, visibleConfig, LOCAL_SWARM_ALIAS }] =
-        await Promise.all([import("./state.js"), import("./config.js")]);
+      const [
+        { State },
+        { effectiveConfig, visibleConfig, LOCAL_SWARM_ALIAS },
+        { listHubSwarms },
+      ] = await Promise.all([
+        import("./state.js"),
+        import("./config.js"),
+        import("./hub-store.js"),
+      ]);
       const state = new State(stateDir, [], effectiveEnv);
       let closeServer: (() => Promise<void>) | undefined;
       let endpoint: DaemonClientEndpointInfo | undefined;
@@ -84,9 +91,10 @@ export async function openCliClient(
           onEndpoint: (info) => {
             endpoint = info;
           },
-          apiHandler: (req, res) => {
+          apiHandler: async (req, res) => {
             const url = new URL(req.url ?? "/", "http://127.0.0.1");
             if (req.method === "GET" && url.pathname === "/v1/swarms") {
+              const hubSwarms = await listHubSwarms(stateDir);
               res.writeHead(200, {
                 "content-type": "application/json; charset=utf-8",
                 "cache-control": "no-store",
@@ -96,10 +104,35 @@ export async function openCliClient(
                   swarms: [
                     {
                       cid: LOCAL_SWARM_URL,
+                      url: LOCAL_SWARM_URL,
                       alias: LOCAL_SWARM_ALIAS,
                       local: true,
+                      kind: "local",
                     },
-                    ...state.swarms(),
+                    ...state.swarms().map((entry) => ({
+                      ...entry,
+                      url: entry.cid,
+                      kind: entry.local ? "local" : "legacy",
+                    })),
+                    ...hubSwarms.map((entry) => ({
+                      cid: entry.url,
+                      url: entry.url,
+                      alias: entry.alias,
+                      local: false,
+                      hub: true,
+                      kind: "hub",
+                      owner: entry.owner,
+                      ...(entry.swarmId !== undefined
+                        ? { swarmId: entry.swarmId }
+                        : {}),
+                      knownAuthorityEpoch: entry.knownAuthorityEpoch,
+                      ...(entry.lastSeq !== undefined
+                        ? { lastSeq: entry.lastSeq }
+                        : {}),
+                      ...(entry.lastHeadCid !== undefined
+                        ? { lastHeadCid: entry.lastHeadCid }
+                        : {}),
+                    })),
                   ],
                 }),
               );
@@ -107,11 +140,20 @@ export async function openCliClient(
             }
             if (req.method === "GET" && url.pathname === "/v1/host/config") {
               const saved = state.config({ includeSecrets: false });
+              const hubSwarms = await listHubSwarms(stateDir);
               const items = effectiveConfig(
                 saved,
                 { json: false, stateDir },
                 effectiveEnv,
-                (ref) => state.resolveSwarm(ref),
+                (ref) => {
+                  const hub = hubSwarms.find(
+                    (entry) =>
+                      entry.alias === ref ||
+                      entry.url === ref ||
+                      entry.swarmId === ref,
+                  );
+                  return hub ? hub.url : state.resolveSwarm(ref);
+                },
               ).map(visibleConfig);
               res.writeHead(200, {
                 "content-type": "application/json; charset=utf-8",
@@ -269,7 +311,7 @@ export async function resolveLocalPathIfPresent(
 }
 
 export function resolveSwarmFromList(
-  swarms: readonly RegisteredSwarm[],
+  swarms: readonly (RegisteredSwarm & { swarmId?: string })[],
   reference: string,
 ): string {
   const input = reference.trim();
@@ -279,6 +321,11 @@ export function resolveSwarmFromList(
   if (byAlias) return byAlias.cid;
   const byCid = swarms.find((entry) => entry.cid === input);
   if (byCid) return byCid.cid;
+  const normalizedUrl = input.replace(/\/+$/, "");
+  const byTrimmedUrl = swarms.find((entry) => entry.cid === normalizedUrl);
+  if (byTrimmedUrl) return byTrimmedUrl.cid;
+  const bySwarmId = swarms.find((entry) => entry.swarmId === input);
+  if (bySwarmId) return bySwarmId.cid;
   try {
     return swarmUrl(input);
   } catch {

@@ -1,0 +1,1338 @@
+import {
+  access,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { encodeSchema } from "@ipab/bundle";
+import { initHub, startHubServer } from "@ipab/hub";
+import { runCli, type IO } from "../src/cli.js";
+import { LOCAL_SWARM_URL } from "../src/config.js";
+import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
+import { DaemonClient } from "../src/daemon-client.js";
+import { createDaemonMcpHandler, DaemonMcpServer } from "../src/daemon-mcp.js";
+import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
+import {
+  listHubHealthObservations,
+  queryDiagnosticEvents,
+} from "../src/diagnostics-journal.js";
+import { HostError } from "../src/host-error.js";
+import {
+  getDefaultHubSwarmAlias,
+  getHubSwarm,
+  saveHubSwarm,
+  setDefaultHubSwarmAlias,
+} from "../src/hub-store.js";
+import { accountIdentity } from "../src/identity.js";
+import { createConsoleGrant } from "../src/system-console.js";
+import { app, content, importFiles, schemaCar } from "./helpers.js";
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()!;
+    await fn().catch(() => {});
+  }
+});
+
+async function setupDaemonAndHub(options?: {
+  readonly publishEndpoint?: boolean;
+}) {
+  const root = await mkdtemp(
+    join(await realpath(tmpdir()), "ipab-daemon-hub-"),
+  );
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+  const ownerHome = join(root, "owner-home");
+  const memberHome = join(root, "member-home");
+  const memberState = join(root, "member-state");
+  const hubDir = join(root, "hub-data");
+  const ownerEnv: NodeJS.ProcessEnv = {
+    HOME: ownerHome,
+    USERPROFILE: ownerHome,
+  };
+  const memberEnv: NodeJS.ProcessEnv = {
+    HOME: memberHome,
+    USERPROFILE: memberHome,
+  };
+
+  const ownerIdentity = await accountIdentity(ownerEnv, true);
+  const initialized = await initHub({
+    hubDir,
+    name: "Daemon Hub Test",
+    ownerIdentity,
+  });
+  const hub = await startHubServer({
+    hubDir,
+    host: "127.0.0.1",
+    port: 0,
+  });
+  cleanups.push(() => hub.close());
+
+  const service = await DaemonService.create({
+    stateDir: memberState,
+    env: memberEnv,
+  });
+  cleanups.push(() => service.close());
+
+  const mcpServer = new DaemonMcpServer({
+    backend: service.createMcpBackend(),
+  });
+  cleanups.push(() => mcpServer.close());
+
+  let endpoint!: DaemonClientEndpointInfo;
+  const closeServer = await serveDaemon(memberState, {
+    port: 0,
+    env: memberEnv,
+    publishEndpoint: options?.publishEndpoint ?? false,
+    onEndpoint: (info) => {
+      endpoint = info;
+      service.setDaemonPort(info.port);
+    },
+    apiHandler: createDaemonApiHandler(service),
+    mcpHandler: createDaemonMcpHandler(mcpServer),
+  });
+  cleanups.push(() => closeServer());
+
+  const client = new DaemonClient({
+    stateDir: memberState,
+    env: memberEnv,
+    endpoint,
+    autoStart: false,
+  });
+
+  return {
+    root,
+    ownerEnv,
+    memberEnv,
+    memberState,
+    ownerIdentity,
+    initialized,
+    hub,
+    service,
+    mcpServer,
+    endpoint,
+    client,
+  };
+}
+
+function makeCliIo() {
+  const out: string[] = [];
+  const err: string[] = [];
+  const chunks: Buffer[] = [];
+  const io: IO = {
+    out: (text) => out.push(text),
+    outBytes: (bytes) => {
+      chunks.push(Buffer.from(bytes));
+    },
+    err: (text) => err.push(text),
+    tty: false,
+    stdoutIsTty: false,
+    columns: () => 100,
+    confirm: () => Promise.resolve(true),
+    readSecret: () => Promise.resolve(""),
+  };
+  return { io, out, err, chunks };
+}
+
+function parseMcpToolJson(res: {
+  content: Array<{ type: string; text?: string }>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}): Record<string, unknown> {
+  const text = res.content
+    .filter((c) => c.type === "text" && typeof c.text === "string")
+    .map((c) => c.text!)
+    .join("\n");
+  expect(res.isError, text).toBeFalsy();
+  if (res.structuredContent && typeof res.structuredContent === "object") {
+    return res.structuredContent;
+  }
+  return JSON.parse(text) as Record<string, unknown>;
+}
+
+describe(
+  "Daemon unified Remote Hub Swarms (Idea 20261211062292ca)",
+  { tags: ["unit"] },
+  () => {
+    it("handles full Daemon HTTP API lifecycle, Swarm neutrality, PATH_CONFLICT (exitCode 3), and offline verified read fallback", async () => {
+      const { root, memberState, initialized, hub, service, client } =
+        await setupDaemonAndHub();
+
+      // 1. Join via Daemon API + approve on Hub.
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "Alice",
+        alias: "work",
+      });
+      expect(joined.alias).toBe("work");
+      expect(joined.requestId).toBeTruthy();
+
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+
+      // 2. Connect verifies authority chain & persists metadata.
+      const connected = await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "work",
+      });
+      expect(connected.swarmId).toBe(initialized.swarmId);
+      expect(connected.authorityEpoch).toBeGreaterThanOrEqual(1);
+
+      // 3. GET /v1/swarms lists both local and Remote Hub.
+      const listed = await client.swarms.list();
+      expect(listed.swarms.some((s) => s.kind === "local")).toBe(true);
+      expect(
+        listed.swarms.some(
+          (s) =>
+            s.kind === "hub" &&
+            s.alias === "work" &&
+            s.url === hub.url &&
+            s.swarmId === initialized.swarmId,
+        ),
+      ).toBe(true);
+
+      // 4. Swarm neutrality: even after setting swarm.default = work, omitted swarm returns 400.
+      await client.host.setConfig("swarm.default", "work");
+      await expect(
+        client.request("POST", "/v1/swarms/fs/ls", { path: "/" }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT", exitCode: 2 });
+      await expect(
+        client.request("POST", "/v1/sessions/open", { target: "docs/note" }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT", exitCode: 2 });
+
+      // 5. Status, members, meta, sync, profile.
+      const status = (await client.swarms.status({ swarm: "work" })) as {
+        mode: string;
+        alias: string;
+        headCid: string;
+      };
+      expect(status.mode).toBe("hub");
+      expect(status.alias).toBe("work");
+
+      const profileRes = await client.swarms.hubProfile({
+        swarm: "work",
+        name: "Alice Daemon",
+        description: "Builder",
+      });
+      expect(profileRes.name).toBe("Alice Daemon");
+
+      const members = (await client.swarms.members({ swarm: "work" })) as {
+        mode: string;
+        members: Array<{ profile?: { name?: string } }>;
+      };
+      expect(members.mode).toBe("hub");
+      expect(
+        members.members.some((m) => m.profile?.name === "Alice Daemon"),
+      ).toBe(true);
+
+      const meta = (await client.swarms.meta("work")) as {
+        swarmId: string;
+        headCid: string;
+      };
+      expect(meta.swarmId).toBe(initialized.swarmId);
+
+      const synced = (await client.swarms.sync({ swarm: "work" })) as {
+        headCid: string;
+        updated: boolean;
+      };
+      expect(synced.headCid).toBeTruthy();
+
+      // 6. Publish, fs ls/stat/cat, get, and 409 PATH_CONFLICT (exitCode 3 + details).
+      const srcFile = join(root, "hello.txt");
+      await writeFile(srcFile, "Hello Daemon Hub!", "utf8");
+      const published = await client.request<{
+        path: string;
+        cid: string;
+        seq: number;
+        headCid: string;
+      }>("POST", "/v1/publish", {
+        swarm: "work",
+        name: "docs/hello",
+        source: srcFile,
+      });
+      expect(published.path).toBe("docs/hello");
+
+      const lsRes = await client.swarms.fsLs({ swarm: "work", path: "docs" });
+      expect(lsRes.entries.map((e) => e.name)).toEqual(["hello"]);
+
+      const statRes = await client.swarms.fsStat({
+        swarm: "work",
+        path: "docs/hello",
+      });
+      expect(statRes.cid).toBe(published.cid);
+
+      const catStream = await client.swarms.fsCat({
+        target: "ipab://work/docs/hello",
+      });
+      const chunks: Uint8Array[] = [];
+      for await (const c of catStream.stream) chunks.push(c);
+      expect(Buffer.concat(chunks).toString("utf8")).toBe("Hello Daemon Hub!");
+
+      const exportDir = join(root, "exported");
+      const getRes = await client.request<{ cid: string; directory: string }>(
+        "POST",
+        "/v1/get",
+        {
+          ref: "ipab://work/docs/hello",
+          destination: exportDir,
+        },
+      );
+      expect(getRes.cid).toBe(published.cid);
+      expect(await readFile(join(exportDir, "hello.txt"), "utf8")).toBe(
+        "Hello Daemon Hub!",
+      );
+
+      // Conflict check: setting existing path without --replace/--expect -> 409 PATH_CONFLICT, exitCode 3.
+      const srcFile2 = join(root, "hello2.txt");
+      await writeFile(srcFile2, "Conflict content", "utf8");
+      let conflictErr: unknown;
+      try {
+        await client.swarms.fsSet({
+          swarm: "work",
+          path: "docs/hello",
+          source: srcFile2,
+        });
+      } catch (e) {
+        conflictErr = e;
+      }
+      expect(conflictErr).toBeInstanceOf(HostError);
+      expect((conflictErr as HostError).code).toBe("PATH_CONFLICT");
+      expect((conflictErr as HostError).exitCode).toBe(3);
+      expect((conflictErr as HostError).details).toBeDefined();
+
+      // 7. Bridge verified blocks to Daemon IpfsStore & probe read-only semantics.
+      const store = await service.getStore();
+      const bridged = await service.hubManager.bridgeCidToStore(
+        "work",
+        published.cid,
+        store,
+      );
+      expect(bridged.copiedBlocks).toBeGreaterThanOrEqual(1);
+      const bridgedBlock = await store.block.get(published.cid);
+      expect(bridgedBlock.byteLength).toBeGreaterThan(0);
+
+      const hubEntry = (await service.hubManager.resolve("work"))!;
+      await service.hubManager.probe(hubEntry, new AbortController().signal);
+      const healthObs = listHubHealthObservations(memberState).get(
+        `${hub.url}\n${initialized.owner}`,
+      );
+      expect(healthObs?.reachability).toBe("ok");
+      expect(healthObs?.read).toBe("ok");
+      // Prior verified write ("ok" from publish/profile) must be preserved across subsequent read-only probes.
+      expect(healthObs?.write).toBe("ok");
+      expect(healthObs?.lastSuccessAt).toBeTruthy();
+      const priorSuccessAt = healthObs?.lastSuccessAt;
+
+      // 8. Verified offline read-only fallback when Hub is stopped; writes MUST fail with HUB_UNAVAILABLE.
+      await hub.close();
+
+      const offlineStatus = (await client.swarms.status({
+        swarm: "work",
+      })) as { offline?: boolean; headCid: string };
+      expect(offlineStatus.offline).toBe(true);
+      expect(offlineStatus.headCid).toBe(published.headCid);
+
+      const offlineLs = (await client.swarms.fsLs({
+        swarm: "work",
+        path: "docs",
+      })) as { offline?: boolean; entries: Array<{ name: string }> };
+      expect(offlineLs.offline).toBe(true);
+      expect(offlineLs.entries.map((e) => e.name)).toEqual(["hello"]);
+
+      const offlineCat = await client.swarms.fsCat({
+        swarm: "work",
+        path: "docs/hello",
+      });
+      const offlineChunks: Uint8Array[] = [];
+      for await (const c of offlineCat.stream) offlineChunks.push(c);
+      expect(Buffer.concat(offlineChunks).toString("utf8")).toBe(
+        "Hello Daemon Hub!",
+      );
+
+      // Offline fallback must preserve prior lastSuccessAt and write status.
+      const offlineHealth = listHubHealthObservations(memberState).get(
+        `${hub.url}\n${initialized.owner}`,
+      );
+      expect(offlineHealth?.reachability).toBe("error");
+      expect(offlineHealth?.read).toBe("ok");
+      expect(offlineHealth?.write).toBe("ok");
+      expect(offlineHealth?.lastSuccessAt).toBe(priorSuccessAt);
+      expect(offlineHealth?.lastFailureAt).toBeTruthy();
+
+      await expect(
+        client.swarms.fsRm({ swarm: "work", path: "docs/hello" }),
+      ).rejects.toMatchObject({ code: "HUB_UNAVAILABLE", exitCode: 1 });
+
+      // 9. Remove Hub registration (and refuse removing local).
+      await expect(client.swarms.remove({ swarm: "local" })).rejects.toThrow();
+      const removed = await client.swarms.remove({ swarm: "work" });
+      expect(removed.removed).toBe("work");
+    }, 30_000);
+
+    it("supports Remote Hub Swarms and 4 new Swarm tools in Daemon MCP backend with deterministic local default", async () => {
+      const { initialized, hub, service } = await setupDaemonAndHub();
+      const mcp = service.createMcpBackend();
+
+      // 1. swarm_join + approve + swarm_connect.
+      const joined = await mcp.swarmJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "McpAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: String(joined.requestId),
+        decision: "approve",
+      });
+
+      const connected = await mcp.swarmConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+      expect(connected.swarmId).toBe(initialized.swarmId);
+
+      // Even if CLI's swarm.default is set to "team", MCP omitted swarm stays deterministic "local"!
+      service.state.setConfig("swarm.default", hub.url);
+      const listRes = await mcp.swarmList();
+      expect(listRes.defaultSwarm).toBe(LOCAL_SWARM_URL);
+      expect(
+        (listRes.swarms as Array<{ kind?: string; alias?: string }>).some(
+          (s) => s.kind === "hub" && s.alias === "team",
+        ),
+      ).toBe(true);
+
+      const defaultStatus = await mcp.swarmStatus({});
+      expect(defaultStatus.swarm).toBe(LOCAL_SWARM_URL);
+
+      // 2. Explicit Hub swarm tools: status, profile_update, members, meta, sync.
+      const hubStatus = await mcp.swarmStatus({ swarm: "team" });
+      expect(hubStatus.transport).toBe("hub");
+
+      const prof = await mcp.swarmProfileUpdate({
+        swarm: "team",
+        displayName: "Agent One",
+        bio: "MCP worker",
+      });
+      expect(prof.updated).toBe(true);
+
+      const members = await mcp.swarmMembers({ swarm: "team" });
+      expect(
+        (members.members as Array<{ profile?: { name?: string } }>).some(
+          (m) => m.profile?.name === "Agent One",
+        ),
+      ).toBe(true);
+
+      const meta = await mcp.swarmMeta({ swarm: "team" });
+      expect(meta.swarmId).toBe(initialized.swarmId);
+
+      const sync = await mcp.swarmSync({ swarm: "team" });
+      expect(sync.swarmId).toBe(initialized.swarmId);
+
+      // 3. FS tools on Remote Hub: fsSet (from Daemon IpfsStore CID!), fsLs, fsStat, fsCat, fsRm.
+      const store = await service.getStore();
+      const fileCid = await importFiles(store, {
+        "mcp-doc.txt": new TextEncoder().encode(
+          "Written via MCP to Remote Hub",
+        ),
+      });
+
+      const setRes = await mcp.fsSet({
+        target: "ipab://team/notes/mcp-doc",
+        cid: fileCid,
+      });
+      expect(setRes.cid).toBe(fileCid);
+
+      const lsRes = await mcp.fsLs({ target: "ipab://team/notes" });
+      expect(
+        (lsRes.entries as Array<{ name: string }>).map((e) => e.name),
+      ).toEqual(["mcp-doc"]);
+
+      const statRes = await mcp.fsStat({
+        target: "ipab://team/notes/mcp-doc",
+      });
+      expect(statRes.cid).toBe(fileCid);
+
+      const catRes = await mcp.fsCat({
+        target: "ipab://team/notes/mcp-doc/mcp-doc.txt",
+      });
+      expect(catRes.content).toBe("Written via MCP to Remote Hub");
+
+      const rmRes = await mcp.fsRm({ target: "ipab://team/notes/mcp-doc" });
+      expect(rmRes.removedCid).toBe(fileCid);
+
+      // 4. swarm_remove refuses "local" and removes "team" locally only.
+      await expect(mcp.swarmRemove({ swarm: "local" })).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+      });
+      const rmSwarm = await mcp.swarmRemove({ swarm: "team" });
+      expect(rmSwarm.removed).toBe("team");
+      expect(rmSwarm.localRegistrationOnly).toBe(true);
+    }, 30_000);
+
+    it("TC-01 Step 3: rejects duplicate alias with different owner (409 ALIAS_CONFLICT) without overwriting and preserves monotonic metadata on join", async () => {
+      const { root, memberState, initialized, hub, endpoint, client } =
+        await setupDaemonAndHub();
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "Alice",
+        alias: "work",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      const connected = await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "work",
+      });
+      expect(connected.swarmId).toBe(initialized.swarmId);
+
+      // Rotate authority epoch by approving a second member or issuing a second Hub with a different owner.
+      const otherOwnerHome = join(root, "other-owner-home");
+      const otherOwner = await accountIdentity(
+        { HOME: otherOwnerHome, USERPROFILE: otherOwnerHome },
+        true,
+      );
+      const hub2Dir = join(root, "hub2-data");
+      await initHub({
+        hubDir: hub2Dir,
+        name: "Second Hub",
+        ownerIdentity: otherOwner,
+      });
+      const hub2 = await startHubServer({
+        hubDir: hub2Dir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      cleanups.push(() => hub2.close());
+
+      const beforeEntry = await getHubSwarm(memberState, "work");
+      expect(beforeEntry?.owner).toBe(initialized.owner);
+
+      // Direct HTTP check for exact 409 ALIAS_CONFLICT status code.
+      const res = await fetch(
+        `http://127.0.0.1:${endpoint.port}/v1/swarms/hub/connect`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            url: hub2.url,
+            owner: otherOwner.publicKey,
+            alias: "work",
+          }),
+        },
+      );
+      expect(res.status).toBe(409);
+      const errBody = (await res.json()) as { code?: string };
+      expect(errBody.code).toBe("ALIAS_CONFLICT");
+
+      // Existing entry must remain untouched.
+      const afterEntry = await getHubSwarm(memberState, "work");
+      expect(afterEntry).toEqual(beforeEntry);
+
+      // Re-joining an existing alias with same owner (before approval on hub2) must NOT regress knownAuthorityEpoch/swarmId/lastSeq/lastHeadCid.
+      await saveHubSwarm(memberState, {
+        alias: "work2",
+        url: hub2.url,
+        owner: otherOwner.publicKey,
+        swarmId: beforeEntry!.swarmId!,
+        knownAuthorityEpoch: 5,
+        lastSeq: 7,
+        lastHeadCid: beforeEntry!.lastHeadCid!,
+      });
+      const reJoined = await client.swarms.hubJoin({
+        url: hub2.url,
+        owner: otherOwner.publicKey,
+        name: "Alice Rejoin",
+        alias: "work2",
+      });
+      expect(reJoined.alias).toBe("work2");
+      const afterRejoin = await getHubSwarm(memberState, "work2");
+      expect(afterRejoin?.swarmId).toBe(beforeEntry?.swarmId);
+      expect(afterRejoin?.knownAuthorityEpoch).toBe(5);
+      expect(afterRejoin?.lastSeq).toBe(7);
+      expect(afterRejoin?.lastHeadCid).toBe(beforeEntry?.lastHeadCid);
+    }, 30_000);
+
+    it("TC-02: handles concurrent fs/set + fs/cat without SQLITE_BUSY, stale expectCid 409 PATH_CONFLICT, and offline headers/503", async () => {
+      const { root, memberState, initialized, hub, endpoint, client } =
+        await setupDaemonAndHub();
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "ConcurrentAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      // Seed initial file for concurrent reads.
+      const seedPath = join(root, "seed.txt");
+      await writeFile(seedPath, "seed-value", "utf8");
+      const seeded = (await client.swarms.fsSet({
+        swarm: "team",
+        path: "concurrent/seed",
+        source: seedPath,
+      })) as unknown as { cid: string; seq: number; headCid: string };
+
+      // Concurrent multi-way fs/set + fs/cat.
+      const writeJobs = Array.from({ length: 4 }, async (_, idx) => {
+        const f = join(root, `c-${idx}.txt`);
+        await writeFile(f, `concurrent-payload-${idx}`, "utf8");
+        return client.swarms.fsSet({
+          swarm: "team",
+          path: `concurrent/item-${idx}`,
+          source: f,
+        });
+      });
+      const readJobs = Array.from({ length: 4 }, async () => {
+        const streamRes = await client.swarms.fsCat({
+          target: "ipab://team/concurrent/seed",
+        });
+        const chunks: Uint8Array[] = [];
+        for await (const c of streamRes.stream) chunks.push(c);
+        return Buffer.concat(chunks).toString("utf8");
+      });
+      const [writeResults, readResults] = await Promise.all([
+        Promise.all(writeJobs),
+        Promise.all(readJobs),
+      ]);
+      expect(writeResults).toHaveLength(4);
+      expect(readResults).toEqual([
+        "seed-value",
+        "seed-value",
+        "seed-value",
+        "seed-value",
+      ]);
+
+      // Update seed once so seeded.cid becomes stale.
+      const seedV2 = join(root, "seed-v2.txt");
+      await writeFile(seedV2, "seed-value-v2", "utf8");
+      const updatedSeed = (await client.swarms.fsSet({
+        swarm: "team",
+        path: "concurrent/seed",
+        source: seedV2,
+        expect: seeded.cid,
+      })) as unknown as { cid: string; seq: number; headCid: string };
+      expect(updatedSeed.cid).not.toBe(seeded.cid);
+
+      // Stale expectCid via raw HTTP -> 409 PATH_CONFLICT, exitCode 3, details.conflicts/headCid/seq.
+      const staleFile = join(root, "seed-stale.txt");
+      await writeFile(staleFile, "stale-write", "utf8");
+      const conflictRes = await fetch(
+        `http://127.0.0.1:${endpoint.port}/v1/swarms/fs/set`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            swarm: "team",
+            path: "concurrent/seed",
+            source: staleFile,
+            expect: seeded.cid,
+          }),
+        },
+      );
+      expect(conflictRes.status).toBe(409);
+      const conflictBody = (await conflictRes.json()) as {
+        code?: string;
+        exitCode?: number;
+        details?: {
+          conflicts?: unknown[];
+          headCid?: string;
+          seq?: number;
+        };
+      };
+      expect(conflictBody.code).toBe("PATH_CONFLICT");
+      expect(conflictBody.exitCode).toBe(3);
+      expect(Array.isArray(conflictBody.details?.conflicts)).toBe(true);
+      expect(conflictBody.details?.headCid).toBe(updatedSeed.headCid);
+      expect(conflictBody.details?.seq).toBe(updatedSeed.seq);
+
+      // Record prior lastSuccessAt before stopping Hub.
+      const healthBeforeOffline = listHubHealthObservations(memberState).get(
+        `${hub.url}\n${initialized.owner}`,
+      );
+      expect(healthBeforeOffline?.lastSuccessAt).toBeTruthy();
+
+      await hub.close();
+
+      // Offline fs/cat returns 200 with x-ipab-offline: true and preserves lastSuccessAt.
+      const offlineCatRes = await fetch(
+        `http://127.0.0.1:${endpoint.port}/v1/swarms/fs/cat`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            target: "ipab://team/concurrent/seed",
+          }),
+        },
+      );
+      expect(offlineCatRes.status).toBe(200);
+      expect(offlineCatRes.headers.get("x-ipab-offline")).toBe("true");
+      expect(await offlineCatRes.text()).toBe("seed-value-v2");
+
+      const healthAfterOffline = listHubHealthObservations(memberState).get(
+        `${hub.url}\n${initialized.owner}`,
+      );
+      expect(healthAfterOffline?.lastSuccessAt).toBe(
+        healthBeforeOffline?.lastSuccessAt,
+      );
+
+      // Offline fs/set returns HTTP 503 HUB_UNAVAILABLE.
+      const offlineSetRes = await fetch(
+        `http://127.0.0.1:${endpoint.port}/v1/swarms/fs/set`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            swarm: "team",
+            path: "concurrent/offline-write",
+            source: staleFile,
+          }),
+        },
+      );
+      expect(offlineSetRes.status).toBe(503);
+      const offlineErr = (await offlineSetRes.json()) as { code?: string };
+      expect(offlineErr.code).toBe("HUB_UNAVAILABLE");
+    }, 30_000);
+
+    it("TC-03: exempt CLI commands do not spawn Daemon, while swarm/fs CLI commands route through Daemon and clear legacy defaultAlias", async () => {
+      const root = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-cli-tc03-"),
+      );
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+      const ownerHome = join(root, "owner-home");
+      const memberHome = join(root, "member-home");
+      const memberState = join(root, "member-state");
+      const hubDir = join(root, "hub-data");
+      const ownerEnv: NodeJS.ProcessEnv = {
+        HOME: ownerHome,
+        USERPROFILE: ownerHome,
+      };
+      const memberEnv: NodeJS.ProcessEnv = {
+        HOME: memberHome,
+        USERPROFILE: memberHome,
+      };
+
+      const ownerIdentity = await accountIdentity(ownerEnv, true);
+      const initialized = await initHub({
+        hubDir,
+        name: "CLI TC-03 Hub",
+        ownerIdentity,
+      });
+      const hub = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      cleanups.push(() => hub.close());
+
+      const endpointFile = join(memberState, "daemon-endpoint.json");
+      const runMemberCli = async (args: string[], env = memberEnv) => {
+        const { io, out, err, chunks } = makeCliIo();
+        const code = await runCli(
+          ["--state-dir", memberState, ...args],
+          io,
+          env,
+        );
+        return {
+          code,
+          out: out.join("\n"),
+          err: err.join("\n"),
+          bytes: Buffer.concat(chunks),
+        };
+      };
+
+      // 1. Exempt Daemon-free commands must NOT spawn Daemon.
+      expect((await runMemberCli(["--version"])).code).toBe(0);
+      await runMemberCli(["doctor"]);
+      const ownerMembers = await runMemberCli(
+        [
+          "--json",
+          "hub",
+          "member",
+          "list",
+          "--url",
+          hub.url,
+          "--owner",
+          initialized.owner,
+        ],
+        ownerEnv,
+      );
+      expect(ownerMembers.code).toBe(0);
+      await expect(access(endpointFile)).rejects.toThrow();
+
+      // 2. Start in-process Daemon publishing its endpoint file so CLI routes through Daemon.
+      const service = await DaemonService.create({
+        stateDir: memberState,
+        env: memberEnv,
+      });
+      cleanups.push(() => service.close());
+      const closeServer = await serveDaemon(memberState, {
+        port: 0,
+        env: memberEnv,
+        publishEndpoint: true,
+        onEndpoint: (info) => {
+          service.setDaemonPort(info.port);
+        },
+        apiHandler: createDaemonApiHandler(service),
+      });
+      cleanups.push(() => closeServer());
+
+      // Join & approve member.
+      const joined = await service.hubManager.join({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "CliUser",
+        alias: "work",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+
+      // Seed a legacy defaultAlias in hub-swarms.json to verify Daemon clears it on `swarm use`.
+      await setDefaultHubSwarmAlias(memberState, "work");
+      expect(await getDefaultHubSwarmAlias(memberState)).toBe("work");
+
+      // 3. CLI swarm connect / use / list / status / members through Daemon.
+      const connectCli = await runMemberCli([
+        "--json",
+        "swarm",
+        "connect",
+        hub.url,
+        "--owner",
+        initialized.owner,
+        "--alias",
+        "work",
+      ]);
+      expect(connectCli.code, connectCli.err).toBe(0);
+
+      const useCli = await runMemberCli(["--json", "swarm", "use", "work"]);
+      expect(useCli.code, useCli.err).toBe(0);
+      expect(await getDefaultHubSwarmAlias(memberState)).toBeNull();
+
+      const listCli = await runMemberCli(["--json", "swarm", "list"]);
+      expect(listCli.code, listCli.err).toBe(0);
+      expect(listCli.out).toContain(hub.url);
+
+      const statusCli = await runMemberCli(["--json", "swarm", "status"]);
+      expect(statusCli.code, statusCli.err).toBe(0);
+      expect(JSON.parse(statusCli.out)).toMatchObject({
+        mode: "hub",
+        alias: "work",
+      });
+
+      const membersCli = await runMemberCli(["--json", "swarm", "members"]);
+      expect(membersCli.code, membersCli.err).toBe(0);
+      expect(JSON.parse(membersCli.out)).toMatchObject({ mode: "hub" });
+
+      // 4. CLI fs set / ls / stat / cat / rm through Daemon.
+      const sampleFile = join(root, "cli-note.txt");
+      await writeFile(sampleFile, "Hello via CLI->Daemon->Hub!", "utf8");
+
+      const setCli = await runMemberCli([
+        "--json",
+        "fs",
+        "set",
+        "notes/hello",
+        "--source",
+        sampleFile,
+      ]);
+      expect(setCli.code, setCli.err).toBe(0);
+
+      const lsCli = await runMemberCli(["--json", "fs", "ls", "notes"]);
+      expect(lsCli.code, lsCli.err).toBe(0);
+      expect(
+        (
+          JSON.parse(lsCli.out) as { entries: Array<{ name: string }> }
+        ).entries.map((e) => e.name),
+      ).toEqual(["hello"]);
+
+      const statCli = await runMemberCli([
+        "--json",
+        "fs",
+        "stat",
+        "notes/hello",
+      ]);
+      expect(statCli.code, statCli.err).toBe(0);
+
+      const catCli = await runMemberCli(["fs", "cat", "notes/hello"]);
+      expect(catCli.code, catCli.err).toBe(0);
+      expect(catCli.bytes.toString("utf8")).toBe("Hello via CLI->Daemon->Hub!");
+
+      const rmCli = await runMemberCli(["--json", "fs", "rm", "notes/hello"]);
+      expect(rmCli.code, rmCli.err).toBe(0);
+    }, 30_000);
+
+    it("TC-04: opens Remote Hub bundle via local schema association, saves via equivalent publishTarget, and preserves outputCid on PATH_CONFLICT for retry", async () => {
+      const { initialized, hub, service, endpoint, client } =
+        await setupDaemonAndHub();
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "SessionUser",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const noteSchema = {
+        type: "object",
+        properties: { title: { type: "string" } },
+        required: ["title"],
+      } as const;
+      const v1 = await content(store, { title: "v1" }, noteSchema);
+      const v2 = await content(store, { title: "v2" }, noteSchema);
+      const v3 = await content(store, { title: "v3-external" }, noteSchema);
+      const v4 = await content(store, { title: "v4-conflict" }, noteSchema);
+
+      // Publish v1 to Remote Hub at ipab://team/notes/demo.
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/demo",
+        cid: v1.root,
+      });
+
+      // Build a minimal real open-v1 App using globalThis.ipab + ipab.mcp channel with a `finish` tool.
+      const appSource = `
+        const inputCid = process.argv[2];
+        const nextCid = inputCid === ${JSON.stringify(v1.root)}
+          ? ${JSON.stringify(v2.root)}
+          : ${JSON.stringify(v4.root)};
+        async function main() {
+          await globalThis.ipab.beginOpenSession(inputCid);
+          const ch = await globalThis.ipab.openChannel("ipab.mcp", {
+            metadata: { lifecycle: { kind: "open-v1" } },
+          });
+          ch.onMessage(async (msg) => {
+            if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+            if (msg.method === "initialize") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "tc04-open-app", version: "1.0.0" },
+                },
+              });
+            } else if (msg.method === "tools/list") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  tools: [
+                    {
+                      name: "finish",
+                      description: "Finish and save",
+                      inputSchema: { type: "object", properties: {} },
+                    },
+                  ],
+                },
+              });
+            } else if (msg.method === "resources/list") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { resources: [] },
+              });
+            } else if (msg.method === "tools/call" && msg.params && msg.params.name === "finish") {
+              await globalThis.ipab.submitBundleResult(nextCid);
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  content: [{ type: "text", text: "saved" }],
+                  structuredContent: { bundleCid: nextCid },
+                },
+              });
+              setTimeout(() => process.exit(0), 20);
+            } else {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {},
+              });
+            }
+          });
+          setInterval(() => {}, 1000);
+        }
+        main().catch((err) => {
+          process.stderr.write(String(err) + "\\n");
+          process.exit(1);
+        });
+      `;
+      const encodedNoteSchema = await encodeSchema(v1.definition);
+      const appCid = await app(
+        store,
+        appSource,
+        schemaCar(
+          [encodedNoteSchema.cid],
+          [{ cid: encodedNoteSchema.cid, bytes: encodedNoteSchema.bytes }],
+        ),
+      );
+
+      // Register App for noteSchema in LOCAL Swarm (tests Fix 6: local Swarm schema association fallback for Remote Hub!).
+      await client.request("POST", "/v1/swarms/fs/set", {
+        kind: "register",
+        swarm: LOCAL_SWARM_URL,
+        schema: v1.schema,
+        app: appCid,
+        replace: true,
+      });
+
+      // 1. Open Remote Hub bundle with NO explicit app -> resolves via local Swarm association.
+      const opened1 = await client.request<{
+        session: { sessionId: string; bundleCid: string };
+      }>("POST", "/v1/sessions/open", {
+        target: "ipab://team/notes/demo",
+      });
+      expect(opened1.session.bundleCid).toBe(v1.root);
+
+      // Close with save: true and equivalent leading-slash publishTarget "/notes/demo" (tests Fix 2 canonicalization).
+      const closed1 = await client.request<{
+        status: string;
+        saved: boolean;
+        outputCid: string;
+        published?: { target: string; cid: string };
+      }>("POST", `/v1/sessions/${opened1.session.sessionId}/close`, {
+        save: true,
+        publishTarget: "/notes/demo",
+      });
+      expect(closed1.status).toBe("finished");
+      expect(closed1.saved).toBe(true);
+      expect(closed1.outputCid).toBe(v2.root);
+      expect(closed1.published?.cid).toBe(v2.root);
+
+      // Verify Remote Hub now serves v2.
+      const catV2 = await client.swarms.fsCat({
+        target: "ipab://team/notes/demo/data.json",
+      });
+      const v2Chunks: Uint8Array[] = [];
+      for await (const c of catV2.stream) v2Chunks.push(c);
+      expect(JSON.parse(Buffer.concat(v2Chunks).toString("utf8"))).toEqual({
+        title: "v2",
+      });
+
+      // 2. Open second session (now at v2), externally update notes/demo to v3, then close with equivalent "/notes/demo".
+      const opened2 = await client.request<{
+        session: { sessionId: string; bundleCid: string };
+      }>("POST", "/v1/sessions/open", {
+        target: "ipab://team/notes/demo",
+      });
+      expect(opened2.session.bundleCid).toBe(v2.root);
+
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/demo",
+        cid: v3.root,
+        expect: v2.root,
+      });
+
+      // Closing must fail with HTTP 409 PATH_CONFLICT (exitCode 3) and NOT lose outputCid or stick in "closing".
+      const conflictCloseRes = await fetch(
+        `http://127.0.0.1:${endpoint.port}/v1/sessions/${opened2.session.sessionId}/close`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            save: true,
+            publishTarget: "/notes/demo",
+          }),
+        },
+      );
+      expect(conflictCloseRes.status).toBe(409);
+      const conflictCloseBody = (await conflictCloseRes.json()) as {
+        code?: string;
+        exitCode?: number;
+        details?: unknown;
+      };
+      expect(conflictCloseBody.code).toBe("PATH_CONFLICT");
+      expect(conflictCloseBody.exitCode).toBe(3);
+      expect(conflictCloseBody.details).toBeDefined();
+
+      // Inspect session: status must be retryable ("detached", not "closing") and outputCid preserved.
+      const inspected = await client.request<{
+        session: {
+          status: string;
+          outputCid: string | null;
+          saved?: boolean;
+          published?: unknown;
+        };
+      }>("GET", `/v1/sessions/${opened2.session.sessionId}`);
+      expect(inspected.session.status).toBe("detached");
+      expect(inspected.session.outputCid).toBe(v4.root);
+      expect(inspected.session.saved).toBe(false);
+      expect(inspected.session.published).toBeNull();
+      const snapshot = service.sessionRegistry.snapshotSession(
+        opened2.session.sessionId,
+      );
+      expect(snapshot?.candidateOutputCid).toBe(v4.root);
+
+      // Retry close to a new publishTarget succeeds cleanly without re-running the App.
+      const retried = await client.request<{
+        status: string;
+        saved: boolean;
+        outputCid: string;
+        published?: { target: string; cid: string };
+      }>("POST", `/v1/sessions/${opened2.session.sessionId}/close`, {
+        save: true,
+        publishTarget: "ipab://team/notes/demo-retry",
+      });
+      expect(retried.status).toBe("finished");
+      expect(retried.saved).toBe(true);
+      expect(retried.outputCid).toBe(v4.root);
+      expect(retried.published?.cid).toBe(v4.root);
+    }, 30_000);
+
+    it("TC-05: exercises Remote Hub tools over Streamable HTTP /mcp and verifies SystemConsoleHost + diagnostics health transitions", async () => {
+      const { memberState, initialized, hub, service, endpoint, client } =
+        await setupDaemonAndHub();
+
+      const transport = new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${endpoint.port}/mcp`),
+        {
+          requestInit: {
+            headers: { authorization: `Bearer ${endpoint.token}` },
+          },
+        },
+      );
+      const mcpClient = new Client(
+        { name: "tc05-mcp-client", version: "0.0.0" },
+        { capabilities: {} },
+      );
+      await mcpClient.connect(transport);
+      cleanups.push(async () => {
+        await mcpClient.close().catch(() => {});
+        await transport.close().catch(() => {});
+      });
+
+      const callTool = async (
+        name: string,
+        args: Record<string, unknown> = {},
+      ) =>
+        parseMcpToolJson(
+          (await mcpClient.callTool({ name, arguments: args })) as {
+            content: Array<{ type: string; text?: string }>;
+            structuredContent?: Record<string, unknown>;
+            isError?: boolean;
+          },
+        );
+
+      // 1. Join via MCP + approve on Hub + connect via MCP.
+      const joined = await callTool("swarm_join", {
+        url: hub.url,
+        owner: initialized.owner,
+        name: "StreamableAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: String(joined.requestId),
+        decision: "approve",
+      });
+      const connected = await callTool("swarm_connect", {
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+      expect(connected.swarmId).toBe(initialized.swarmId);
+
+      // Read-only connect/probe must report write: "unknown".
+      const healthKey = `${hub.url}\n${initialized.owner}`;
+      const hubEntry = (await service.hubManager.resolve("team"))!;
+      await service.hubManager.probe(hubEntry, new AbortController().signal);
+      const readOnlyHealth =
+        listHubHealthObservations(memberState).get(healthKey);
+      expect(readOnlyHealth?.reachability).toBe("ok");
+      expect(readOnlyHealth?.read).toBe("ok");
+      expect(readOnlyHealth?.write).toBe("unknown");
+
+      // 2. Swarm read tools over /mcp.
+      const listed = await callTool("swarm_list");
+      expect(listed.defaultSwarm).toBe(LOCAL_SWARM_URL);
+      expect(
+        (listed.swarms as Array<{ kind?: string; alias?: string }>).some(
+          (s) => s.kind === "hub" && s.alias === "team",
+        ),
+      ).toBe(true);
+
+      const status = await callTool("swarm_status", { swarm: "team" });
+      expect(status.transport).toBe("hub");
+
+      const members = await callTool("swarm_members", { swarm: "team" });
+      expect(Array.isArray(members.members)).toBe(true);
+
+      const meta = await callTool("swarm_meta", { swarm: "team" });
+      expect(meta.swarmId).toBe(initialized.swarmId);
+
+      const synced = await callTool("swarm_sync", { swarm: "team" });
+      expect(synced.swarmId).toBe(initialized.swarmId);
+
+      // 3. Write tools over /mcp (fs_set, swarm_profile_update) transition health write -> "ok".
+      const store = await service.getStore();
+      const docBundle = await content(store, {
+        text: "Hello from Streamable HTTP MCP",
+      });
+      const docCid = docBundle.root;
+      const setRes = await callTool("fs_set", {
+        target: "ipab://team/docs/hello",
+        cid: docCid,
+      });
+      expect(setRes.cid).toBe(docCid);
+
+      const lsRes = await callTool("fs_ls", { target: "ipab://team/docs" });
+      expect(
+        (lsRes.entries as Array<{ name: string }>).map((e) => e.name),
+      ).toEqual(["hello"]);
+
+      const statRes = await callTool("fs_stat", {
+        target: "ipab://team/docs/hello",
+      });
+      expect(statRes.cid).toBe(docCid);
+
+      const catRes = await callTool("fs_cat", {
+        target: "ipab://team/docs/hello/data.json",
+      });
+      expect(JSON.parse(String(catRes.content))).toEqual({
+        text: "Hello from Streamable HTTP MCP",
+      });
+
+      const getRes = await callTool("fs_get", {
+        target: "ipab://team/docs/hello",
+      });
+      expect(getRes.cid).toBe(docCid);
+
+      const profRes = await callTool("swarm_profile_update", {
+        swarm: "team",
+        displayName: "Streamable Agent",
+        bio: "Verified via /mcp",
+      });
+      expect(profRes.updated).toBe(true);
+
+      const rmRes = await callTool("fs_rm", {
+        target: "ipab://team/docs/hello",
+      });
+      expect(rmRes.removedCid).toBe(docCid);
+
+      // Subsequent read + probe must preserve write: "ok"!
+      await callTool("swarm_status", { swarm: "team" });
+      await service.hubManager.probe(hubEntry, new AbortController().signal);
+      const afterWriteHealth =
+        listHubHealthObservations(memberState).get(healthKey);
+      expect(afterWriteHealth?.write).toBe("ok");
+
+      // 4. Diagnostics journal + SystemConsoleHost assertions.
+      const diag = queryDiagnosticEvents(memberState, { limit: 50 });
+      expect(diag.items.some((ev) => ev.source === "daemon-hub")).toBe(true);
+
+      const consoleCid = service.builtins.appCids.get("system-console")!;
+      const preparedConsoleRun = await client.request<{ runId: string }>(
+        "POST",
+        "/v1/runs/prepare",
+        {
+          origin: "exec",
+          appCid: "builtin:app.system-console",
+          history: false,
+          retain: false,
+        },
+      );
+      cleanups.push(async () => {
+        await client
+          .request("POST", `/v1/runs/${preparedConsoleRun.runId}/cancel`, {
+            exitCode: 0,
+          })
+          .catch(() => {});
+      });
+      const grant = createConsoleGrant({
+        runId: preparedConsoleRun.runId,
+        appCid: consoleCid,
+        currentBuiltinConsoleCid: consoleCid,
+        generation: service.generation,
+      });
+      const consoleDiag = await service.systemConsole.query(
+        grant,
+        { kind: "diagnostics" },
+        new AbortController().signal,
+      );
+      expect(
+        (consoleDiag as { items: Array<{ source: string }> }).items.some(
+          (ev) => ev.source === "daemon-hub",
+        ),
+      ).toBe(true);
+
+      const consoleConnections = await service.systemConsole.query(
+        grant,
+        { kind: "connections" },
+        new AbortController().signal,
+      );
+      expect(
+        (
+          consoleConnections as {
+            items: Array<{ alias?: string; write?: string }>;
+          }
+        ).items.some((s) => s.alias === "team" && s.write === "ok"),
+      ).toBe(true);
+
+      // 5. swarm_remove refuses "local" and removes "team".
+      const removeLocal = (await mcpClient.callTool({
+        name: "swarm_remove",
+        arguments: { swarm: "local" },
+      })) as { isError?: boolean };
+      expect(removeLocal.isError).toBe(true);
+
+      const removeTeam = await callTool("swarm_remove", { swarm: "team" });
+      expect(removeTeam.removed).toBe("team");
+    }, 30_000);
+  },
+);

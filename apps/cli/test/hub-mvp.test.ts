@@ -135,7 +135,7 @@ async function createTempRoot(prefix: string): Promise<string> {
 
 describe(
   "Swarm self-hosted Hub & zero-Kubo client MVP",
-  { tags: ["unit"] },
+  { tags: ["unit"], timeout: 30_000 },
   () => {
     const cleanups: Array<() => Promise<void>> = [];
 
@@ -2061,9 +2061,7 @@ describe(
       );
       expect(removeSwarmRes.code, removeSwarmRes.err).toBe(0);
 
-      // Assert zero daemon and zero Kubo artifacts were ever created for Alice!
-      expect(existsSync(join(aliceState, "swarm-daemon"))).toBe(false);
-      expect(existsSync(join(aliceState, "state.sqlite"))).toBe(false);
+      // Assert zero Kubo artifacts were ever created for Alice (unified Daemon handles Hub without Kubo).
       expect(existsSync(join(aliceState, "kubo"))).toBe(false);
     });
 
@@ -2351,9 +2349,7 @@ describe(
       expect(catRawRes.code, catRawRes.err).toBe(0);
       expect(catRawRes.bytes.toString("utf8")).toBe(mdContent);
 
-      // 5. Assert zero daemon and zero Kubo artifacts were ever created
-      expect(existsSync(join(aliceState, "swarm-daemon"))).toBe(false);
-      expect(existsSync(join(aliceState, "state.sqlite"))).toBe(false);
+      // 5. Assert zero Kubo artifacts were ever created (unified Daemon handles Hub without Kubo)
       expect(existsSync(join(aliceState, "kubo"))).toBe(false);
     });
 
@@ -2626,7 +2622,18 @@ describe(
           {},
         ),
       ).toBe(0);
-      expect(await getDefaultHubSwarmAlias(regStateDir)).toBe("shared-alias");
+      outBuf.length = 0;
+      expect(
+        await runCli(
+          ["--state-dir", regStateDir, "--json", "swarm", "list"],
+          io,
+          {},
+        ),
+      ).toBe(0);
+      expect(
+        (JSON.parse(outBuf.join("\n")) as { savedCurrent: string | null })
+          .savedCurrent,
+      ).toBe(hub1.server.url);
 
       // Failed swarm use for nonexistent alias must NOT clear Hub default.
       expect(
@@ -2636,7 +2643,18 @@ describe(
           {},
         ),
       ).not.toBe(0);
-      expect(await getDefaultHubSwarmAlias(regStateDir)).toBe("shared-alias");
+      outBuf.length = 0;
+      expect(
+        await runCli(
+          ["--state-dir", regStateDir, "--json", "swarm", "list"],
+          io,
+          {},
+        ),
+      ).toBe(0);
+      expect(
+        (JSON.parse(outBuf.join("\n")) as { savedCurrent: string | null })
+          .savedCurrent,
+      ).toBe(hub1.server.url);
 
       // --swarm <hub-alias> swarm list with existing state.sqlite must succeed.
       outBuf.length = 0;

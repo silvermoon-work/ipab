@@ -1,9 +1,11 @@
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import { openLoopbackUrl } from "./daemon.js";
+import { wrapHubError } from "./daemon-hub.js";
 import { HubClient } from "./hub-client.js";
+import { State } from "./state.js";
 import {
-  HubError,
   normalizeHubUrl,
   parseHubPermissions,
   type HubPermission,
@@ -85,45 +87,32 @@ function deriveDefaultAlias(url: string): string {
   }
 }
 
-function wrapHubError(cause: unknown): never {
-  if (cause instanceof HubError) {
-    if (cause.status === 409 && cause.code === "PATH_CONFLICT") {
-      const details = cause.details ?? {};
-      const conflicts = Array.isArray(details.conflicts)
-        ? (details.conflicts as Array<{
-            path: string;
-            expectedCid: string | null;
-            actualCid: string | null;
-          }>)
-        : [];
-      const summary = conflicts
-        .map(
-          (c) =>
-            `${c.path} (expected=${c.expectedCid ?? "null"}, actual=${c.actualCid ?? "null"})`,
-        )
-        .join("; ");
-      const seqText =
-        typeof details.seq === "number" || typeof details.seq === "string"
-          ? String(details.seq)
-          : "?";
-      const headInfo =
-        typeof details.headCid === "string"
-          ? ` Latest headCid=${details.headCid} (seq=${seqText}).`
-          : "";
-      throw new HostError(
-        `PATH_CONFLICT: ${cause.message}${summary ? ` [${summary}]` : ""}${headInfo}`,
-        3,
-        "PATH_CONFLICT",
-      );
+async function resolveDefaultHubEntry(
+  stateDir: string,
+  env: NodeJS.ProcessEnv,
+): Promise<HubSwarmEntry | undefined> {
+  if (existsSync(join(stateDir, "state.sqlite"))) {
+    const localState = new State(stateDir, [], env);
+    try {
+      const savedDefault = localState.config({ includeSecrets: false })[
+        "swarm.default"
+      ];
+      if (typeof savedDefault === "string" && savedDefault.trim()) {
+        const entry = await resolveHubSwarm(stateDir, savedDefault.trim());
+        if (entry) return entry;
+      }
+    } finally {
+      localState.close();
     }
-    throw new HostError(`${cause.code}: ${cause.message}`, 1, cause.code);
   }
-  throw cause;
+  const legacyAlias = await getDefaultHubSwarmAlias(stateDir);
+  return legacyAlias ? await getHubSwarm(stateDir, legacyAlias) : undefined;
 }
 
 async function resolveAdminTarget(
   stateDir: string,
   parsed: HubCliParsed,
+  env: NodeJS.ProcessEnv,
 ): Promise<{
   url: string;
   owner: string;
@@ -141,19 +130,26 @@ async function resolveAdminTarget(
     }
     return { url: normalizeHubUrl(optUrl), owner: optOwner };
   }
-  const ref = parsed.flags.swarm ?? (await getDefaultHubSwarmAlias(stateDir));
-  if (!ref) {
+  if (parsed.flags.swarm) {
+    const entry = await resolveHubSwarm(stateDir, parsed.flags.swarm);
+    if (!entry) {
+      throw new HostError(
+        `Unknown Hub Swarm "${parsed.flags.swarm}". Connect first with ipab swarm connect <hub-url> --owner <owner-pubkey> --alias <alias>.`,
+      );
+    }
+    return { url: entry.url, owner: entry.owner, entry };
+  }
+  const defaultEntry = await resolveDefaultHubEntry(stateDir, env);
+  if (!defaultEntry) {
     syntax(
       "Select a Hub Swarm with --swarm ALIAS, set a default with ipab swarm use ALIAS, or pass --url and --owner.",
     );
   }
-  const entry = await resolveHubSwarm(stateDir, ref);
-  if (!entry) {
-    throw new HostError(
-      `Unknown Hub Swarm "${ref}". Connect first with ipab swarm connect <hub-url> --owner <owner-pubkey> --alias <alias>.`,
-    );
-  }
-  return { url: entry.url, owner: entry.owner, entry };
+  return {
+    url: defaultEntry.url,
+    owner: defaultEntry.owner,
+    entry: defaultEntry,
+  };
 }
 
 function makeHubClient(
@@ -353,10 +349,7 @@ export async function runHubCommand(
             "INVALID_ARGUMENT",
           );
         } else {
-          const defaultAlias = await getDefaultHubSwarmAlias(stateDir);
-          const defaultEntry = defaultAlias
-            ? await getHubSwarm(stateDir, defaultAlias)
-            : undefined;
+          const defaultEntry = await resolveDefaultHubEntry(stateDir, env);
           if (defaultEntry && defaultEntry.owner === identity.publicKey) {
             targetHubUrl = defaultEntry.url;
             expectedOwner = optOwner ?? defaultEntry.owner;
@@ -457,7 +450,7 @@ export async function runHubCommand(
       }
 
       case "hub request list": {
-        const target = await resolveAdminTarget(stateDir, parsed);
+        const target = await resolveAdminTarget(stateDir, parsed, env);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
         const result = await client.listRequests();
@@ -476,7 +469,7 @@ export async function runHubCommand(
       }
 
       case "hub request review": {
-        const target = await resolveAdminTarget(stateDir, parsed);
+        const target = await resolveAdminTarget(stateDir, parsed, env);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
         const requestId = parsed.positional[0]!;
@@ -504,7 +497,7 @@ export async function runHubCommand(
       }
 
       case "hub member list": {
-        const target = await resolveAdminTarget(stateDir, parsed);
+        const target = await resolveAdminTarget(stateDir, parsed, env);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
         const result = await client.listMembers();
@@ -523,7 +516,7 @@ export async function runHubCommand(
       }
 
       case "hub member add": {
-        const target = await resolveAdminTarget(stateDir, parsed);
+        const target = await resolveAdminTarget(stateDir, parsed, env);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
         const publicKey = parsed.positional[0]!;
@@ -545,7 +538,7 @@ export async function runHubCommand(
       }
 
       case "hub member remove": {
-        const target = await resolveAdminTarget(stateDir, parsed);
+        const target = await resolveAdminTarget(stateDir, parsed, env);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
         const publicKey = parsed.positional[0]!;
@@ -558,7 +551,7 @@ export async function runHubCommand(
       }
 
       case "hub authority update": {
-        const target = await resolveAdminTarget(stateDir, parsed);
+        const target = await resolveAdminTarget(stateDir, parsed, env);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
         const keys = [...(parsed.hubKeys ?? []), ...parsed.positional];

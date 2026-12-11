@@ -41,7 +41,31 @@ import type {
   KernelChannelHandler,
 } from "./ipc.js";
 import { readPrivate, writePrivate } from "./swarm-files.js";
+import { parseFsReadTarget } from "./swarm-fs-path.js";
 import type { RunRecord } from "./state.js";
+
+function canonicalizeSwarmTarget(
+  target: string | null | undefined,
+  defaultSwarm: string | null | undefined,
+): { readonly swarm: string | null; readonly path: string } | null {
+  if (!target) return null;
+  try {
+    const parsed = parseFsReadTarget(target.trim(), {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      allowEmpty: false,
+    });
+    if (parsed.mode !== "swarm") return null;
+    const swarm =
+      parsed.swarm?.trim() ||
+      (defaultSwarm && defaultSwarm.trim().length > 0
+        ? defaultSwarm.trim()
+        : null);
+    return { swarm, path: parsed.path };
+  } catch {
+    return null;
+  }
+}
 
 export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
 
@@ -370,6 +394,7 @@ export interface SessionRunHost {
     publishTarget: string,
     outputCid: string,
     swarm?: string,
+    options?: { readonly expectCid?: string },
   ): Promise<{ readonly target: string; readonly cid: string }>;
 }
 
@@ -408,19 +433,14 @@ export interface SessionRegistryOptions {
 }
 
 export class SessionRegistryError extends HostError {
-  readonly details?: Record<string, unknown>;
-
   constructor(
     code: string,
     messageText: string,
     details?: Record<string, unknown>,
     exitCode = 1,
   ) {
-    super(messageText, exitCode, code, "session");
+    super(messageText, exitCode, code, "session", details);
     this.name = "SessionRegistryError";
-    if (details !== undefined) {
-      this.details = details;
-    }
   }
 }
 
@@ -3179,192 +3199,234 @@ export class SessionRegistry {
     await this.persist();
 
     const closeTask = (async (): Promise<SessionCloseResult> => {
-      let outputCid: string | null = null;
+      let outputCid: string | null =
+        session.outputCid ?? session.candidateOutputCid ?? null;
       let published: { readonly target: string; readonly cid: string } | null =
         null;
 
-      if (session.origin === "daemon") {
-        // Trigger downstream finish/cancel tool if available so open-sdk submits/cancels cleanly
-        if (session.downstreamClient && !session.readOnly) {
-          const lifecycleTool = effectiveSave ? "finish" : "cancel";
-          const hasLifecycleTool = session.allTools.some(
-            (t) => t.name === lifecycleTool,
-          );
-          if (hasLifecycleTool) {
-            try {
-              const res = await withTimeout(
-                (signal) =>
-                  session.downstreamClient!.callTool(
-                    { name: lifecycleTool, arguments: {} },
-                    { signal, timeoutMs: this.downstreamTimeoutMs },
-                  ),
-                this.downstreamTimeoutMs,
-                `Downstream ${lifecycleTool} for session ${session.sessionId}`,
-              );
-              if (
-                effectiveSave &&
-                !res.isError &&
-                isRecord(res.structuredContent) &&
-                typeof res.structuredContent.bundleCid === "string"
-              ) {
-                outputCid = res.structuredContent.bundleCid;
+      try {
+        if (session.origin === "daemon") {
+          // Trigger downstream finish/cancel tool if available so open-sdk submits/cancels cleanly
+          if (session.downstreamClient && !session.readOnly) {
+            const lifecycleTool = effectiveSave ? "finish" : "cancel";
+            const hasLifecycleTool = session.allTools.some(
+              (t) => t.name === lifecycleTool,
+            );
+            if (hasLifecycleTool) {
+              try {
+                const res = await withTimeout(
+                  (signal) =>
+                    session.downstreamClient!.callTool(
+                      { name: lifecycleTool, arguments: {} },
+                      { signal, timeoutMs: this.downstreamTimeoutMs },
+                    ),
+                  this.downstreamTimeoutMs,
+                  `Downstream ${lifecycleTool} for session ${session.sessionId}`,
+                );
+                if (
+                  effectiveSave &&
+                  !res.isError &&
+                  isRecord(res.structuredContent) &&
+                  typeof res.structuredContent.bundleCid === "string"
+                ) {
+                  outputCid = res.structuredContent.bundleCid;
+                }
+              } catch (cause) {
+                this.onDiagnostic(
+                  `[session][${session.sessionId}] Downstream ${lifecycleTool} error: ${formatError(cause)}`,
+                );
               }
-            } catch (cause) {
-              this.onDiagnostic(
-                `[session][${session.sessionId}] Downstream ${lifecycleTool} error: ${formatError(cause)}`,
-              );
             }
           }
-        }
 
-        session.unsubChannelClose?.();
-        session.unsubChannelClose = undefined;
-        session.channelEndpoint = undefined;
-        const client = session.downstreamClient;
-        session.downstreamClient = undefined;
-        await client?.close().catch(() => {});
+          session.unsubChannelClose?.();
+          session.unsubChannelClose = undefined;
+          session.channelEndpoint = undefined;
+          const client = session.downstreamClient;
+          session.downstreamClient = undefined;
+          await client?.close().catch(() => {});
 
-        if (session.managedApp) {
-          const shouldCancel =
-            session.supportsOpenSave && !effectiveSave && !session.readOnly;
-          let exit: ManagedDaemonAppExit | undefined;
-          if (effectiveSave) {
-            exit = await new Promise<ManagedDaemonAppExit | undefined>(
-              (resolveWait) => {
-                let settled = false;
-                const timer = setTimeout(() => {
-                  if (!settled) {
-                    settled = true;
-                    resolveWait(undefined);
-                  }
-                }, this.graceMs);
-                timer.unref();
-                session.managedApp!.exited.then(
-                  (result) => {
+          if (session.managedApp) {
+            const shouldCancel =
+              session.supportsOpenSave && !effectiveSave && !session.readOnly;
+            let exit: ManagedDaemonAppExit | undefined;
+            if (effectiveSave) {
+              exit = await new Promise<ManagedDaemonAppExit | undefined>(
+                (resolveWait) => {
+                  let settled = false;
+                  const timer = setTimeout(() => {
                     if (!settled) {
                       settled = true;
-                      clearTimeout(timer);
-                      resolveWait(result);
-                    }
-                  },
-                  () => {
-                    if (!settled) {
-                      settled = true;
-                      clearTimeout(timer);
                       resolveWait(undefined);
                     }
-                  },
-                );
-              },
-            );
-          }
-          if (!exit) {
-            await session.managedApp.close({
-              cancel: shouldCancel,
-              reason: effectiveSave
-                ? "Session closed with save."
-                : "Session closed without saving.",
-            });
-            exit = await session.managedApp.exited;
-          }
-          if (effectiveSave || session.mode === "exec") {
-            outputCid = exit.outputCid ?? outputCid;
-          } else {
-            outputCid = null;
-          }
-          session.managedApp = undefined;
-        }
-      } else {
-        // origin === "cli"
-        session.pendingCloseRequest = {
-          save: effectiveSave,
-          ...(params.publishTarget !== undefined
-            ? { publishTarget: params.publishTarget }
-            : {}),
-          requestedAt: new Date().toISOString(),
-        };
-
-        // Best-effort trigger downstream finish/cancel tool if connected
-        if (session.downstreamClient) {
-          const lifecycleTool = effectiveSave ? "finish" : "cancel";
-          const hasLifecycleTool = session.allTools.some(
-            (t) => t.name === lifecycleTool,
-          );
-          if (hasLifecycleTool) {
-            try {
-              const res = await withTimeout(
-                (signal) =>
-                  session.downstreamClient!.callTool(
-                    { name: lifecycleTool, arguments: {} },
-                    { signal, timeoutMs: this.graceMs },
-                  ),
-                this.graceMs,
-                `CLI downstream ${lifecycleTool} for session ${session.sessionId}`,
+                  }, this.graceMs);
+                  timer.unref();
+                  session.managedApp!.exited.then(
+                    (result) => {
+                      if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        resolveWait(result);
+                      }
+                    },
+                    () => {
+                      if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        resolveWait(undefined);
+                      }
+                    },
+                  );
+                },
               );
-              if (
-                effectiveSave &&
-                !res.isError &&
-                isRecord(res.structuredContent) &&
-                typeof res.structuredContent.bundleCid === "string"
-              ) {
-                outputCid = res.structuredContent.bundleCid;
+            }
+            if (!exit) {
+              await session.managedApp.close({
+                cancel: shouldCancel,
+                reason: effectiveSave
+                  ? "Session closed with save."
+                  : "Session closed without saving.",
+              });
+              exit = await session.managedApp.exited;
+            }
+            if (effectiveSave || session.mode === "exec") {
+              outputCid = exit.outputCid ?? outputCid;
+            } else {
+              outputCid = null;
+            }
+            session.managedApp = undefined;
+          }
+        } else {
+          // origin === "cli"
+          session.pendingCloseRequest = {
+            save: effectiveSave,
+            ...(params.publishTarget !== undefined
+              ? { publishTarget: params.publishTarget }
+              : {}),
+            requestedAt: new Date().toISOString(),
+          };
+
+          // Best-effort trigger downstream finish/cancel tool if connected
+          if (session.downstreamClient) {
+            const lifecycleTool = effectiveSave ? "finish" : "cancel";
+            const hasLifecycleTool = session.allTools.some(
+              (t) => t.name === lifecycleTool,
+            );
+            if (hasLifecycleTool) {
+              try {
+                const res = await withTimeout(
+                  (signal) =>
+                    session.downstreamClient!.callTool(
+                      { name: lifecycleTool, arguments: {} },
+                      { signal, timeoutMs: this.graceMs },
+                    ),
+                  this.graceMs,
+                  `CLI downstream ${lifecycleTool} for session ${session.sessionId}`,
+                );
+                if (
+                  effectiveSave &&
+                  !res.isError &&
+                  isRecord(res.structuredContent) &&
+                  typeof res.structuredContent.bundleCid === "string"
+                ) {
+                  outputCid = res.structuredContent.bundleCid;
+                }
+              } catch {
+                // CLI process may handle close via heartbeat signal.
               }
-            } catch {
-              // CLI process may handle close via heartbeat signal.
             }
           }
-        }
 
-        // Wait briefly for CLI to unregister cleanly
-        const isAlreadyFinished = (): boolean => session.status === "finished";
-        if (!isAlreadyFinished()) {
-          await new Promise<void>((resolveWait) => {
-            const timer = setTimeout(resolveWait, Math.min(this.graceMs, 1000));
-            timer.unref();
-            session.cliCloseWaiters.push(() => {
-              clearTimeout(timer);
-              resolveWait();
+          // Wait briefly for CLI to unregister cleanly
+          const isAlreadyFinished = (): boolean =>
+            session.status === "finished";
+          if (!isAlreadyFinished()) {
+            await new Promise<void>((resolveWait) => {
+              const timer = setTimeout(
+                resolveWait,
+                Math.min(this.graceMs, 1000),
+              );
+              timer.unref();
+              session.cliCloseWaiters.push(() => {
+                clearTimeout(timer);
+                resolveWait();
+              });
             });
-          });
+          }
+
+          const client = session.downstreamClient;
+          session.downstreamClient = undefined;
+          await client?.close().catch(() => {});
+          if (session.outputCid) {
+            outputCid = session.outputCid;
+          }
         }
 
-        const client = session.downstreamClient;
-        session.downstreamClient = undefined;
-        await client?.close().catch(() => {});
-        if (session.outputCid) {
-          outputCid = session.outputCid;
+        if (
+          effectiveSave &&
+          params.publishTarget &&
+          outputCid &&
+          this.runHost?.publishOutput
+        ) {
+          const canonicalSession = canonicalizeSwarmTarget(
+            session.target,
+            session.swarm,
+          );
+          const effectiveSwarm =
+            session.swarm ?? canonicalSession?.swarm ?? undefined;
+          const canonicalPublish = canonicalizeSwarmTarget(
+            params.publishTarget,
+            effectiveSwarm,
+          );
+          const sameTargetExpect =
+            session.bundleCid &&
+            canonicalSession !== null &&
+            canonicalPublish !== null &&
+            canonicalSession.path === canonicalPublish.path &&
+            canonicalSession.swarm === canonicalPublish.swarm
+              ? { expectCid: session.bundleCid }
+              : undefined;
+          try {
+            published = await this.runHost.publishOutput(
+              params.publishTarget,
+              outputCid,
+              effectiveSwarm,
+              sameTargetExpect,
+            );
+          } catch (cause) {
+            session.outputCid = outputCid;
+            session.candidateOutputCid = outputCid;
+            session.saved = false;
+            session.published = null;
+            session.status = "detached";
+            session.error = formatError(cause);
+            session.updatedAt = new Date().toISOString();
+            session.closingPromise = undefined;
+            await this.persist();
+            throw cause;
+          }
         }
+
+        session.status = "finished";
+        session.saved = effectiveSave;
+        session.outputCid =
+          effectiveSave || session.mode === "exec" ? outputCid : null;
+        session.published = published;
+        session.error = null;
+        session.updatedAt = new Date().toISOString();
+        session.closingPromise = undefined;
+        await this.persist();
+
+        return {
+          sessionId: session.sessionId,
+          status: "finished",
+          saved: session.saved,
+          outputCid: session.outputCid,
+          ...(published ? { published } : {}),
+        };
+      } finally {
+        session.closingPromise = undefined;
       }
-
-      if (
-        effectiveSave &&
-        params.publishTarget &&
-        outputCid &&
-        this.runHost?.publishOutput
-      ) {
-        published = await this.runHost.publishOutput(
-          params.publishTarget,
-          outputCid,
-          session.swarm ?? undefined,
-        );
-      }
-
-      session.status = "finished";
-      session.saved = effectiveSave;
-      session.outputCid =
-        effectiveSave || session.mode === "exec" ? outputCid : null;
-      session.published = published;
-      session.updatedAt = new Date().toISOString();
-      session.closingPromise = undefined;
-      await this.persist();
-
-      return {
-        sessionId: session.sessionId,
-        status: "finished",
-        saved: session.saved,
-        outputCid: session.outputCid,
-        ...(published ? { published } : {}),
-      };
     })();
 
     session.closingPromise = closeTask;

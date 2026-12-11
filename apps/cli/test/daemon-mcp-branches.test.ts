@@ -304,6 +304,27 @@ function createStubBackend(overrides?: {
       updated: true,
       headCid: "bafyhead",
     }),
+    swarmJoin: record("swarmJoin", {
+      alias: "work",
+      url: "https://hub.example.com",
+      requestId: "req-1",
+    }),
+    swarmConnect: record("swarmConnect", {
+      alias: "work",
+      url: "https://hub.example.com",
+      seq: 1,
+      headCid: "bafyhead",
+    }),
+    swarmRemove: record("swarmRemove", {
+      removed: "work",
+      localRegistrationOnly: true,
+    }),
+    swarmProfileUpdate: record("swarmProfileUpdate", {
+      alias: "work",
+      seq: 2,
+      headCid: "bafyhead2",
+      updated: true,
+    }),
     fsLs: record("fsLs", {
       swarm: "local",
       path: "/",

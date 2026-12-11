@@ -5,8 +5,6 @@ import { join, resolve } from "node:path";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import stringWidth from "string-width";
 import {
-  LOCAL_SWARM_ALIAS,
-  LOCAL_SWARM_URL,
   configKey,
   effectiveConfig,
   parseValue,
@@ -18,20 +16,13 @@ import {
   type ConfigKey,
   type GlobalOptions,
 } from "./config.js";
-import {
-  getDefaultHubSwarmAlias,
-  getHubSwarm,
-  listHubSwarms,
-  resolveHubSwarm,
-  setDefaultHubSwarmAlias,
-} from "./hub-store.js";
+import { getDefaultHubSwarmAlias } from "./hub-store.js";
 import { HostError, object, syntax } from "./host-error.js";
 import {
   exactCid,
   swarmAlias,
   State,
   type Association,
-  type RegisteredSwarm,
   type RunRecord,
 } from "./state.js";
 import type {
@@ -2398,134 +2389,11 @@ async function performCli(
       }
     }
 
-    // Hub commands and zero-Kubo Hub Swarm operations never start a local Daemon or Kubo.
-    if (
-      parsed.path.startsWith("hub ") ||
-      parsed.path === "swarm join" ||
-      parsed.path === "swarm connect"
-    ) {
+    // Exempt Owner/admin Hub commands (`hub ui`, `hub request *`, `hub member *`,
+    // `hub authority update`) stay Daemon-free.
+    if (parsed.path.startsWith("hub ")) {
       const { runHubCommand } = await import("./hub-cli.js");
       return await runHubCommand(parsed, stateDir, io, env);
-    }
-
-    if (parsed.path === "swarm remove" || parsed.path === "swarm use") {
-      const hubEntry = await resolveHubSwarm(stateDir, parsed.positional[0]!);
-      if (hubEntry) {
-        const { runHubSwarmOperation } = await import("./hub-cli.js");
-        return await runHubSwarmOperation(parsed, hubEntry, stateDir, io, env);
-      }
-    }
-
-    if (
-      [
-        "swarm status",
-        "swarm members",
-        "swarm profile",
-        "fs ls",
-        "fs stat",
-        "fs cat",
-        "fs set",
-        "fs rm",
-        "publish",
-        "get",
-      ].includes(parsed.path)
-    ) {
-      const uriSwarm =
-        (parsed.path === "publish" || parsed.path === "get") &&
-        parsed.positional[0]
-          ? (() => {
-              try {
-                return parseNameReference(parsed.positional[0])?.swarm;
-              } catch {
-                return undefined;
-              }
-            })()
-          : parsed.path === "fs cat" && parsed.positional[0]
-            ? (() => {
-                try {
-                  const target = parseFsReadTarget(parsed.positional[0], {
-                    allowRoot: true,
-                    allowTrailingSlash: false,
-                  });
-                  return target.mode === "swarm" ? target.swarm : undefined;
-                } catch {
-                  return undefined;
-                }
-              })()
-            : undefined;
-      const candidateRef = uriSwarm ?? parsed.flags.swarm;
-      let hubEntry = candidateRef
-        ? await resolveHubSwarm(stateDir, candidateRef)
-        : undefined;
-      if (!hubEntry && candidateRef === undefined) {
-        const defaultHubAlias = await getDefaultHubSwarmAlias(stateDir);
-        if (defaultHubAlias) {
-          hubEntry = await getHubSwarm(stateDir, defaultHubAlias);
-        }
-      }
-      if (hubEntry) {
-        const { runHubSwarmOperation } = await import("./hub-cli.js");
-        return await runHubSwarmOperation(parsed, hubEntry, stateDir, io, env);
-      }
-      if (parsed.path === "swarm profile") {
-        throw new HostError(
-          '"ipab swarm profile" for legacy Scope/Pivot Swarms has been retired. Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or "ipab profile" for your personal account profile.',
-          1,
-          "LEGACY_COMMAND_RETIRED",
-          "cli",
-        );
-      }
-    }
-
-    if (parsed.path === "swarm list") {
-      const hubSwarms = await listHubSwarms(stateDir);
-      if (hubSwarms.length > 0 && !existsSync(join(stateDir, "state.sqlite"))) {
-        const defaultHubAlias = await getDefaultHubSwarmAlias(stateDir);
-        const savedHub = defaultHubAlias
-          ? hubSwarms.find((entry) => entry.alias === defaultHubAlias)
-          : undefined;
-        const flagHub = parsed.flags.swarm
-          ? await resolveHubSwarm(stateDir, parsed.flags.swarm)
-          : undefined;
-        const savedCurrent = savedHub ? savedHub.url : null;
-        const effectiveCurrent = flagHub
-          ? flagHub.url
-          : parsed.flags.swarm === LOCAL_SWARM_ALIAS
-            ? LOCAL_SWARM_URL
-            : (savedCurrent ?? LOCAL_SWARM_URL);
-        const source = parsed.flags.swarm
-          ? "flag"
-          : savedCurrent
-            ? "user"
-            : "default";
-        const allSwarms = [
-          { configUrl: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS, local: true },
-          ...hubSwarms.map((entry) => ({
-            configUrl: entry.url,
-            alias: entry.alias,
-            local: false,
-            hub: true,
-            owner: entry.owner,
-            ...(entry.swarmId ? { swarmId: entry.swarmId } : {}),
-          })),
-        ];
-        io.out(
-          parsed.flags.json
-            ? JSON.stringify({
-                swarms: allSwarms,
-                savedCurrent,
-                effectiveCurrent,
-                source,
-              })
-            : alignedRows(
-                allSwarms.map((entry) => [
-                  `${entry.configUrl === effectiveCurrent ? "*" : " "} ${entry.alias}${entry.local ? " [local]" : " [hub]"}`,
-                  entry.configUrl,
-                ]),
-              ).join("\n"),
-        );
-        return 0;
-      }
     }
 
     if (parsed.path === "mcp") {
@@ -2605,6 +2473,9 @@ async function performCli(
       "profile",
       "swarm status",
       "swarm set",
+      "swarm join",
+      "swarm connect",
+      "swarm profile",
     ].includes(parsed.path);
     const [configSnapshot, swarmsSnapshot] = await Promise.all([
       client.host.getConfig(undefined, {
@@ -2612,30 +2483,64 @@ async function performCli(
       }),
       client.swarms.list(),
     ]);
-    const registeredSwarms: RegisteredSwarm[] = swarmsSnapshot.swarms;
+    const registeredSwarms = swarmsSnapshot.swarms;
     const resolveSwarm = (reference: string) =>
       resolveSwarmFromList(registeredSwarms, reference);
 
-    const flagHubForList =
-      parsed.path === "swarm list" && parsed.flags.swarm !== undefined
-        ? await resolveHubSwarm(stateDir, parsed.flags.swarm)
-        : undefined;
-    const effectiveFlagsForDaemon: GlobalOptions = flagHubForList
-      ? {
-          json: parsed.flags.json,
-          ...(parsed.flags.stateDir !== undefined
-            ? { stateDir: parsed.flags.stateDir }
-            : {}),
-          ...(parsed.flags.storeGateway !== undefined
-            ? { storeGateway: parsed.flags.storeGateway }
-            : {}),
+    // Check explicit URI swarm vs --swarm flag conflict before resolving global flags,
+    // so conflicting flags report a syntax error (exit code 2) even if one ref is unregistered.
+    if (
+      parsed.flags.swarm !== undefined &&
+      (parsed.path === "fs ls" ||
+        parsed.path === "fs stat" ||
+        parsed.path === "fs cat") &&
+      parsed.positional[0] !== undefined
+    ) {
+      const targetCheck = parseFsReadTarget(parsed.positional[0], {
+        allowRoot: true,
+        allowTrailingSlash: parsed.path !== "fs cat",
+        allowEmpty: parsed.path === "fs ls",
+      });
+      if (targetCheck.mode === "swarm" && targetCheck.swarm !== undefined) {
+        let uriResolved: string | undefined;
+        let flagResolved: string | undefined;
+        try {
+          uriResolved = resolveSwarm(targetCheck.swarm);
+        } catch {
+          uriResolved = undefined;
         }
-      : parsed.flags;
+        try {
+          flagResolved = resolveSwarm(parsed.flags.swarm);
+        } catch {
+          flagResolved = undefined;
+        }
+        if (
+          uriResolved === undefined ||
+          flagResolved === undefined ||
+          uriResolved !== flagResolved
+        ) {
+          syntax(
+            `Target URI selects Swarm "${targetCheck.swarm}" which conflicts with --swarm "${parsed.flags.swarm}".`,
+          );
+        }
+      }
+    }
 
-    const savedConfig = configSnapshot.saved ?? {};
+    const savedConfig = { ...(configSnapshot.saved ?? {}) };
+    if (savedConfig["swarm.default"] === undefined) {
+      const legacyHubDefault = await getDefaultHubSwarmAlias(stateDir);
+      if (legacyHubDefault) {
+        const matchedHub = registeredSwarms.find(
+          (entry) => entry.hub && entry.alias === legacyHubDefault,
+        );
+        if (matchedHub) {
+          savedConfig["swarm.default"] = matchedHub.cid;
+        }
+      }
+    }
     const computedItems = effectiveConfig(
       savedConfig,
-      effectiveFlagsForDaemon,
+      parsed.flags,
       env,
       resolveSwarm,
     );
@@ -2656,7 +2561,7 @@ async function performCli(
           : savedConfig;
       const current = effectiveConfig(
         saved,
-        effectiveFlagsForDaemon,
+        parsed.flags,
         env,
         resolveSwarm,
       ).find((item) => item.key === "swarm.default")!;
@@ -2701,62 +2606,37 @@ async function performCli(
     const [first, second] = parsed.positional;
 
     if (parsed.path === "swarm list") {
-      const hubSwarms = await listHubSwarms(stateDir);
-      const defaultHubAlias = hubSwarms.length
-        ? await getDefaultHubSwarmAlias(stateDir)
-        : null;
       const result = { swarms: registeredSwarms, ...selection() };
-      const savedHub = defaultHubAlias
-        ? hubSwarms.find((entry) => entry.alias === defaultHubAlias)
-        : undefined;
-      const effectiveCurrent = flagHubForList
-        ? flagHubForList.url
-        : parsed.flags.swarm !== undefined
-          ? result.effectiveCurrent
-          : (savedHub?.url ?? result.effectiveCurrent);
-      const savedCurrent = savedHub?.url ?? result.savedCurrent;
-      const source = flagHubForList
-        ? "flag"
-        : savedHub && result.source === "default"
-          ? "user"
-          : result.source;
-      const jsonSwarms = [
-        ...result.swarms.map((entry) => ({
-          configUrl: entry.cid,
-          alias: entry.alias,
-          local: Boolean(entry.local),
-        })),
-        ...hubSwarms.map((entry) => ({
-          configUrl: entry.url,
-          alias: entry.alias,
-          local: false,
-          hub: true,
-          owner: entry.owner,
-          ...(entry.swarmId ? { swarmId: entry.swarmId } : {}),
-        })),
-      ];
+      const jsonSwarms = result.swarms.map((entry) => ({
+        configUrl: entry.cid,
+        alias: entry.alias,
+        local: Boolean(entry.local),
+        ...(entry.hub
+          ? {
+              hub: true,
+              owner: entry.owner,
+              ...(entry.swarmId !== undefined
+                ? { swarmId: entry.swarmId }
+                : {}),
+            }
+          : {}),
+      }));
       emit(
         {
           ...result,
-          source,
-          savedCurrent,
-          effectiveCurrent,
           swarms: jsonSwarms,
         },
         [
-          ...alignedRows([
-            ...result.swarms.map((entry) => [
-              `${entry.cid === effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}${entry.local ? " [local]" : ""}`,
+          ...alignedRows(
+            result.swarms.map((entry) => [
+              `${entry.cid === result.effectiveCurrent ? "*" : " "} ${entry.alias ?? entry.cid}${entry.local ? " [local]" : entry.hub ? " [hub]" : ""}`,
               entry.cid,
             ]),
-            ...hubSwarms.map((entry) => [
-              `${entry.url === effectiveCurrent ? "*" : " "} ${entry.alias} [hub]`,
-              entry.url,
-            ]),
-          ]),
-          ...(source === "flag" && effectiveCurrent !== savedCurrent
+          ),
+          ...(result.source === "flag" &&
+          result.effectiveCurrent !== result.savedCurrent
             ? [
-                `Selected via --swarm: ${printable(String(jsonSwarms.find((entry) => entry.configUrl === effectiveCurrent)?.alias ?? effectiveCurrent ?? "(none)"))}; saved default: ${printable(String(jsonSwarms.find((entry) => entry.configUrl === savedCurrent)?.alias ?? savedCurrent ?? "(none)"))}.`,
+                `Selected via --swarm: ${printable(String(jsonSwarms.find((entry) => entry.configUrl === result.effectiveCurrent)?.alias ?? result.effectiveCurrent ?? "(none)"))}; saved default: ${printable(String(jsonSwarms.find((entry) => entry.configUrl === result.savedCurrent)?.alias ?? result.savedCurrent ?? "(none)"))}.`,
               ]
             : []),
         ].join("\n"),
@@ -3069,9 +2949,100 @@ async function performCli(
         }
         break;
       }
+      case "swarm join": {
+        const result = await client.swarms.hubJoin({
+          url: first!,
+          owner: String(parsed.options.owner),
+          ...(typeof parsed.options.name === "string"
+            ? { name: parsed.options.name }
+            : {}),
+          ...(typeof parsed.options.note === "string"
+            ? { note: parsed.options.note }
+            : {}),
+          ...(typeof parsed.options.code === "string"
+            ? { joinCode: parsed.options.code }
+            : {}),
+          ...(typeof parsed.options.alias === "string"
+            ? { alias: parsed.options.alias }
+            : {}),
+          ...(typeof parsed.options["swarm-id"] === "string"
+            ? { swarmId: parsed.options["swarm-id"] }
+            : {}),
+        });
+        emit(
+          result,
+          [
+            `Submitted join request ${result.requestId} to ${result.url}`,
+            `  Alias: ${result.alias}`,
+            `  Public Key: ${result.publicKey}`,
+            `  Expires At: ${result.expiresAt}`,
+          ].join("\n"),
+        );
+        break;
+      }
+      case "swarm connect": {
+        const result = await client.swarms.hubConnect({
+          url: first!,
+          owner: String(parsed.options.owner),
+          ...(typeof parsed.options.alias === "string"
+            ? { alias: parsed.options.alias }
+            : {}),
+          ...(typeof parsed.options["swarm-id"] === "string"
+            ? { swarmId: parsed.options["swarm-id"] }
+            : {}),
+        });
+        emit(
+          result,
+          [
+            `Connected to Hub Swarm "${result.name}" (${result.alias})`,
+            `  URL: ${result.url}`,
+            `  Swarm ID: ${result.swarmId}`,
+            `  Authority Epoch: ${result.authorityEpoch}`,
+            `  HEAD (seq ${result.seq}): ${result.headCid}`,
+          ].join("\n"),
+        );
+        break;
+      }
+      case "swarm profile": {
+        const targetUrl = requireSwarm();
+        const hubEntry = registeredSwarms.find(
+          (entry) => entry.hub && entry.cid === targetUrl,
+        );
+        if (!hubEntry) {
+          throw new HostError(
+            '"ipab swarm profile" for legacy Scope/Pivot Swarms has been retired. Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or "ipab profile" for your personal account profile.',
+            1,
+            "LEGACY_COMMAND_RETIRED",
+            "cli",
+          );
+        }
+        const name =
+          typeof parsed.options.name === "string"
+            ? parsed.options.name
+            : undefined;
+        const description =
+          typeof parsed.options.description === "string"
+            ? parsed.options.description
+            : undefined;
+        if (!name) {
+          syntax(
+            "Hub Swarm profile update requires --name NAME (and optional --description TEXT).",
+          );
+        }
+        const result = await client.swarms.hubProfile({
+          swarm: hubEntry.alias ?? targetUrl,
+          name,
+          ...(description !== undefined ? { description } : {}),
+        });
+        emit(
+          result,
+          `Updated Hub profile "${result.name}" (seq ${result.seq}, HEAD ${result.headCid}).`,
+        );
+        break;
+      }
       case "swarm use": {
         const resolvedUrl = resolveSwarm(first!);
-        const registered = registeredSwarms.some(
+        const registered = registeredSwarms.find(
           (entry) => entry.cid === resolvedUrl,
         );
         if (!registered) {
@@ -3082,11 +3053,19 @@ async function performCli(
         await client.host.setConfig("swarm.default", resolvedUrl, {
           fromString: true,
         });
-        if ((await getDefaultHubSwarmAlias(stateDir)) !== null) {
-          await setDefaultHubSwarmAlias(stateDir, null);
-        }
         const result = selection(resolvedUrl);
-        emit(result, `Saved current swarm: ${result.savedCurrent}`);
+        emit(
+          registered.hub
+            ? {
+                ...result,
+                alias: registered.alias,
+                hub: true,
+              }
+            : result,
+          registered.hub
+            ? `Saved current Hub swarm: ${registered.alias} (${resolvedUrl})`
+            : `Saved current swarm: ${result.savedCurrent}`,
+        );
         if (result.source === "flag" || result.source === "env")
           io.err(
             `The saved default is overridden by ${result.source}: ${result.effectiveCurrent}.`,
@@ -3094,10 +3073,18 @@ async function performCli(
         break;
       }
       case "swarm remove": {
-        const result = await client.swarms.remove({ swarm: first! });
+        const result = (await client.swarms.remove({
+          swarm: first!,
+        })) as {
+          removed: string;
+          savedCurrent: string | null;
+          hub?: boolean;
+        };
         emit(
           result,
-          `Removed registration ${result.removed}. Credentials, content and remote membership are unchanged.`,
+          result.hub
+            ? `Removed Hub Swarm registration ${result.removed}.`
+            : `Removed registration ${result.removed}. Credentials, content and remote membership are unchanged.`,
         );
         break;
       }
@@ -3241,27 +3228,51 @@ async function performCli(
           },
           { ndjson: true },
         );
+        const statRecord = result as unknown as {
+          path: string;
+          cid: string | null;
+          kind: string;
+          size: number | null;
+          isBundle?: boolean;
+          entryCount?: number;
+          swarm?: string;
+          alias?: string;
+          rootCid?: string;
+          snapshotVersion?: string;
+          headCid?: string;
+          seq?: number;
+        };
         const lines = [
-          `Path: ${result.path || "/"}`,
-          `CID: ${result.cid ?? "(virtual)"}`,
-          `Kind: ${result.kind}`,
-          `Size: ${result.size !== null ? String(result.size) : "unavailable"}`,
-          ...(result.kind === "directory" && result.isBundle !== undefined
-            ? [`Bundle: ${result.isBundle ? "yes" : "no"}`]
+          `Path: ${statRecord.path || "/"}`,
+          `CID: ${statRecord.cid ?? "(virtual)"}`,
+          `Kind: ${statRecord.kind}`,
+          `Size: ${statRecord.size !== null ? String(statRecord.size) : "unavailable"}`,
+          ...(statRecord.kind === "directory" &&
+          statRecord.isBundle !== undefined
+            ? [`Bundle: ${statRecord.isBundle ? "yes" : "no"}`]
             : []),
-          ...(result.kind === "directory" && result.entryCount !== undefined
-            ? [`Entries: ${result.entryCount}`]
+          ...(statRecord.kind === "directory" &&
+          statRecord.entryCount !== undefined
+            ? [`Entries: ${statRecord.entryCount}`]
             : []),
-          result.snapshotVersion === "cid"
-            ? `Source: ipfs://${result.rootCid}`
-            : `Swarm: ${result.swarm}`,
-          `Snapshot: ${
-            result.snapshotVersion === "cid"
-              ? "direct CID (read-only)"
-              : result.snapshotVersion === "legacy"
-                ? "legacy (read-only virtual)"
-                : "v7"
-          }`,
+          statRecord.snapshotVersion === "cid"
+            ? `Source: ipfs://${statRecord.rootCid}`
+            : statRecord.snapshotVersion === "hub"
+              ? `Swarm: ${statRecord.alias ?? ""} (${statRecord.swarm ?? ""})`
+              : `Swarm: ${statRecord.swarm}`,
+          ...(statRecord.snapshotVersion === "hub" && statRecord.headCid
+            ? [
+                `HEAD: ${statRecord.headCid} (seq ${String(statRecord.seq ?? "?")})`,
+              ]
+            : [
+                `Snapshot: ${
+                  statRecord.snapshotVersion === "cid"
+                    ? "direct CID (read-only)"
+                    : statRecord.snapshotVersion === "legacy"
+                      ? "legacy (read-only virtual)"
+                      : "v7"
+                }`,
+              ]),
         ];
         emit(result, lines.join("\n"));
         break;
@@ -3686,15 +3697,40 @@ async function performCli(
             refresh: Boolean(parsed.options.refresh || parsed.options.force),
           },
           { ndjson: true },
-        )) as Awaited<ReturnType<typeof swarmMembers>>;
-        emit(
-          result,
-          [
-            "Swarm: local (Built-in single-machine Swarm)",
-            "Mode: local",
-            "Members: local user only (single-machine; no remote collaborators or HOME identity required)",
-          ].join("\n"),
-        );
+        )) as
+          | Awaited<ReturnType<typeof swarmMembers>>
+          | {
+              mode: "hub";
+              alias: string;
+              url: string;
+              members: Array<{
+                publicKey: string;
+                permissions: string[];
+                profile?: { name?: string };
+              }>;
+            };
+        if ("mode" in result && result.mode === "hub") {
+          emit(
+            result,
+            result.members.length === 0
+              ? "No members."
+              : result.members
+                  .map(
+                    (m) =>
+                      `${m.profile?.name ?? "-"}\t${m.permissions.join(",")}\t${m.publicKey}`,
+                  )
+                  .join("\n"),
+          );
+        } else {
+          emit(
+            result,
+            [
+              "Swarm: local (Built-in single-machine Swarm)",
+              "Mode: local",
+              "Members: local user only (single-machine; no remote collaborators or HOME identity required)",
+            ].join("\n"),
+          );
+        }
         break;
       }
       case "search": {
@@ -3737,35 +3773,72 @@ async function performCli(
             refresh: Boolean(parsed.options.refresh || parsed.options.force),
           },
           { ndjson: true },
-        )) as Awaited<ReturnType<typeof inspectSwarmStatus>>;
-        emit(
-          {
-            mode: "local",
-            configUrl: cid,
-            root: status.head.root,
-            valueCid: status.head.cid,
-            properties: {
-              name: status.config.name,
-              description: status.config.description,
+        )) as
+          | Awaited<ReturnType<typeof inspectSwarmStatus>>
+          | {
+              mode: "hub";
+              alias: string;
+              url: string;
+              swarmId: string;
+              name: string;
+              owner: string;
+              hubPublicKey: string | null;
+              authorityEpoch: number;
+              seq: number;
+              headCid: string;
+              fsRootCid: string;
+              limits: Record<string, unknown>;
+              offline?: boolean;
+            };
+        if ("mode" in status && status.mode === "hub") {
+          emit(
+            status,
+            [
+              "Swarm",
+              `  Mode: hub${status.offline ? " (offline verified cache)" : " (Daemon-managed HTTP client)"}`,
+              `  Alias: ${status.alias}`,
+              `  Name: ${status.name}`,
+              `  URL: ${status.url}`,
+              `  Swarm ID: ${status.swarmId}`,
+              `  Owner: ${status.owner}`,
+              ...(status.hubPublicKey
+                ? [`  Hub Public Key: ${status.hubPublicKey}`]
+                : []),
+              `  Authority Epoch: ${status.authorityEpoch}`,
+              `  HEAD (seq ${status.seq}): ${status.headCid}`,
+              `  FS Root: ${status.fsRootCid}`,
+            ].join("\n"),
+          );
+        } else {
+          emit(
+            {
+              mode: "local",
+              configUrl: cid,
+              root: status.head.root,
+              valueCid: status.head.cid,
+              properties: {
+                name: status.config.name,
+                description: status.config.description,
+              },
+              local: status.local,
             },
-            local: status.local,
-          },
-          [
-            "Swarm",
-            "  Mode: local (built-in single-machine Swarm)",
-            `  Name: ${printable(status.config.name)}`,
-            `  Description: ${printable(status.config.description)}`,
-            "  Config URL:",
-            `    ${cid}`,
-            "",
-            "Content",
-            "  HEAD (publication root):",
-            `    ${status.head.root}`,
-            "  Content CID (HEAD value):",
-            `    ${status.head.cid}`,
-            `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Registrations: ${status.local.registrations})`,
-          ].join("\n"),
-        );
+            [
+              "Swarm",
+              "  Mode: local (built-in single-machine Swarm)",
+              `  Name: ${printable(status.config.name)}`,
+              `  Description: ${printable(status.config.description)}`,
+              "  Config URL:",
+              `    ${cid}`,
+              "",
+              "Content",
+              "  HEAD (publication root):",
+              `    ${status.head.root}`,
+              "  Content CID (HEAD value):",
+              `    ${status.head.cid}`,
+              `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Registrations: ${status.local.registrations})`,
+            ].join("\n"),
+          );
+        }
         break;
       }
       case "get": {
@@ -3800,7 +3873,7 @@ async function performCli(
           ? resolveSwarm(named.swarm)
           : requireSwarm();
         const source = await resolveLocalPathIfPresent(second!);
-        const result = await client.swarms.fsSet(
+        const result = (await client.swarms.fsSet(
           {
             swarm: targetSwarm,
             kind: "publish",
@@ -3811,10 +3884,12 @@ async function performCli(
               : {}),
           },
           { ndjson: true },
-        );
-        io.err(
-          `Locally protected payload: ${result.contentCid}. Use ipab unpin ${result.contentCid} to release this CID pin only; Name subscriptions and publication/history owners remain.`,
-        );
+        )) as { cid: string; contentCid: string; seq?: number };
+        if (result.seq === undefined) {
+          io.err(
+            `Locally protected payload: ${result.contentCid}. Use ipab unpin ${result.contentCid} to release this CID pin only; Name subscriptions and publication/history owners remain.`,
+          );
+        }
         emit(result, result.cid);
         break;
       }

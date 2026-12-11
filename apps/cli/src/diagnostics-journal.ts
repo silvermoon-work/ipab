@@ -19,7 +19,7 @@ export interface DiagnosticJournalEntry {
   readonly schemaVersion: 1;
   readonly eventId: string;
   readonly observedAt: string;
-  readonly source: "cli-hub" | "daemon-hub" | "daemon-swarm";
+  readonly source: "cli-hub" | "daemon-hub" | "daemon-probe" | "daemon-swarm";
   readonly swarm: DiagnosticSwarmIdentity;
   readonly operation: string;
   readonly status: DiagnosticStatus;

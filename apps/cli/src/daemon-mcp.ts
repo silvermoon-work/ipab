@@ -47,6 +47,29 @@ export interface DaemonMcpBackend {
   swarmSync(params: {
     readonly swarm?: string;
   }): Promise<Record<string, unknown>>;
+  swarmJoin(params: {
+    readonly url: string;
+    readonly owner: string;
+    readonly name?: string;
+    readonly note?: string;
+    readonly joinCode?: string;
+    readonly alias?: string;
+    readonly swarmId?: string;
+  }): Promise<Record<string, unknown>>;
+  swarmConnect(params: {
+    readonly url: string;
+    readonly owner: string;
+    readonly alias?: string;
+    readonly swarmId?: string;
+  }): Promise<Record<string, unknown>>;
+  swarmRemove(params: {
+    readonly swarm: string;
+  }): Promise<Record<string, unknown>>;
+  swarmProfileUpdate(params: {
+    readonly swarm: string;
+    readonly displayName?: string;
+    readonly bio?: string;
+  }): Promise<Record<string, unknown>>;
 
   // File System
   fsLs(params: {
@@ -242,10 +265,119 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {
         swarm: {
           type: "string",
-          description:
-            "Swarm alias or URL (defaults to current default Swarm).",
+          description: 'Swarm alias or URL (defaults to "local" when omitted).',
         },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "swarm_join",
+    description:
+      "Submit a signed join request to a Remote Hub Swarm and register it locally. Does not change any default Swarm or grant remote permissions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "Remote Hub base URL (HTTPS or loopback HTTP).",
+        },
+        owner: {
+          type: "string",
+          description: "Pinned Owner Ed25519 public key for the Remote Hub.",
+        },
+        name: {
+          type: "string",
+          description: "Optional display name for the join request.",
+        },
+        note: {
+          type: "string",
+          description: "Optional note sent to the Hub Owner.",
+        },
+        joinCode: {
+          type: "string",
+          description: "Optional join code if required by the Remote Hub.",
+        },
+        alias: {
+          type: "string",
+          description: "Optional local alias for this Remote Hub Swarm.",
+        },
+        swarmId: {
+          type: "string",
+          description: "Optional 16-char lowercase hex swarmId to pin against.",
+        },
+      },
+      required: ["url", "owner"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "swarm_connect",
+    description:
+      "Read-only verify a Remote Hub Swarm authority chain (HubAuthority + HubHead) and register it locally without performing any remote write.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "Remote Hub base URL (HTTPS or loopback HTTP).",
+        },
+        owner: {
+          type: "string",
+          description: "Pinned Owner Ed25519 public key for the Remote Hub.",
+        },
+        alias: {
+          type: "string",
+          description: "Optional local alias for this Remote Hub Swarm.",
+        },
+        swarmId: {
+          type: "string",
+          description: "Optional 16-char lowercase hex swarmId to pin against.",
+        },
+      },
+      required: ["url", "owner"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "swarm_remove",
+    description:
+      'Remove a locally registered Remote Hub Swarm entry. Only removes local registration; never deletes remote Hub data. Refuses to remove the built-in "local" Swarm.',
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: {
+          type: "string",
+          description:
+            'Alias, URL, or swarmId of the Remote Hub Swarm to unregister locally (cannot be "local").',
+        },
+      },
+      required: ["swarm"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "swarm_profile_update",
+    description:
+      "Update the current account's member display profile on a specific Remote Hub Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: {
+          type: "string",
+          description: "Remote Hub Swarm alias, URL, or swarmId.",
+        },
+        displayName: {
+          type: "string",
+          description: "Member display name on this Remote Hub Swarm.",
+        },
+        bio: {
+          type: "string",
+          description:
+            "Optional member bio / description on this Remote Hub Swarm.",
+        },
+      },
+      required: ["swarm"],
       additionalProperties: false,
     },
   },
@@ -1051,7 +1183,11 @@ function normalizeErrorCode(cause: unknown): {
     } else if (code === "SYNTAX") {
       code = "VALIDATION_ERROR";
     }
-    return { code, message: cause.message };
+    return {
+      code,
+      message: cause.message,
+      ...(cause.details !== undefined ? { details: cause.details } : {}),
+    };
   }
   return {
     code: "INTERNAL_ERROR",
@@ -1273,6 +1409,66 @@ export class DaemonMcpServer {
         );
         return okResult(
           `Swarm ${displayVal(data.swarm)} synced (updated=${displayVal(data.updated, "false")}, headCid=${displayVal(data.headCid, "none")}).`,
+          data,
+        );
+      }
+      case "swarm_join": {
+        const url = strArg(args, "url", true);
+        const owner = strArg(args, "owner", true);
+        const name = strArg(args, "name");
+        const note = strArg(args, "note");
+        const joinCode = strArg(args, "joinCode");
+        const alias = strArg(args, "alias");
+        const swarmId = strArg(args, "swarmId");
+        const data = await backend.swarmJoin({
+          url,
+          owner,
+          ...(name !== undefined ? { name } : {}),
+          ...(note !== undefined ? { note } : {}),
+          ...(joinCode !== undefined ? { joinCode } : {}),
+          ...(alias !== undefined ? { alias } : {}),
+          ...(swarmId !== undefined ? { swarmId } : {}),
+        });
+        return okResult(
+          `Submitted join request ${displayVal(data.requestId)} to ${displayVal(data.url)} (alias=${displayVal(data.alias)}).`,
+          data,
+        );
+      }
+      case "swarm_connect": {
+        const url = strArg(args, "url", true);
+        const owner = strArg(args, "owner", true);
+        const alias = strArg(args, "alias");
+        const swarmId = strArg(args, "swarmId");
+        const data = await backend.swarmConnect({
+          url,
+          owner,
+          ...(alias !== undefined ? { alias } : {}),
+          ...(swarmId !== undefined ? { swarmId } : {}),
+        });
+        return okResult(
+          `Connected to Remote Hub Swarm ${displayVal(data.alias)} (${displayVal(data.url)}, seq=${displayVal(data.seq)}, headCid=${displayVal(data.headCid)}).`,
+          data,
+        );
+      }
+      case "swarm_remove": {
+        const swarm = strArg(args, "swarm", true);
+        const data = await backend.swarmRemove({ swarm });
+        return okResult(
+          `Removed local registration for Remote Hub Swarm ${displayVal(data.removed)} (remote data untouched).`,
+          data,
+        );
+      }
+      case "swarm_profile_update": {
+        const swarm = strArg(args, "swarm", true);
+        const displayName = strArg(args, "displayName");
+        const bio = strArg(args, "bio");
+        const data = await backend.swarmProfileUpdate({
+          swarm,
+          ...(displayName !== undefined ? { displayName } : {}),
+          ...(bio !== undefined ? { bio } : {}),
+        });
+        return okResult(
+          `Updated member profile on Hub Swarm ${displayVal(data.alias, swarm)} (seq=${displayVal(data.seq)}, headCid=${displayVal(data.headCid)}).`,
           data,
         );
       }

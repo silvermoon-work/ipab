@@ -1020,7 +1020,7 @@ describe(
         "https://alpha.example/v1/0123456789abcdef/fedcba9876543210";
       env.service.state.setSwarm("alpha", alphaUrl, null);
       const listed = await backend.swarmList();
-      expect(listed.defaultSwarm).toBe(alphaUrl);
+      expect(listed.defaultSwarm).toBe(LOCAL_SWARM_URL);
       expect(
         (listed.swarms as Array<{ alias?: string }>).some(
           (s) => s.alias === "alpha",

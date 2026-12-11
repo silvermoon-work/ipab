@@ -823,7 +823,19 @@ describe("Session exit attribution", { tags: ["unit"] }, () => {
     });
     const opened = await open(client);
     const id = String(opened.sessionId);
+    const waiting = current.registry.waitForSessionExit(id);
+    const events: string[] = [];
+    const unsubscribe = current.registry.subscribeSessionEvents(id, (event) => {
+      events.push(event.status);
+    });
     await current.registry.disconnectSession(id, "Transport disconnected.");
+    await expect(waiting).resolves.toMatchObject({
+      status: "disconnected",
+      exitCode: 1,
+    });
+    expect(current.registry.getSessionStateEvent(id)?.reason?.code).toBe(
+      "channel_disconnected",
+    );
     expect(current.registry.snapshotSession(id)).toMatchObject({
       status: "disconnected",
       endedAt: null,
@@ -848,6 +860,11 @@ describe("Session exit attribution", { tags: ["unit"] }, () => {
       reason: { code: "completed" },
     });
     expect(current.registry.hasActiveWork()).toBe(false);
+    expect(events).toEqual(["disconnected", "finished"]);
+    await expect(
+      current.registry.waitForSessionExit(id),
+    ).resolves.toMatchObject({ status: "finished", exitCode: 0 });
+    unsubscribe();
   });
 
   it.each([

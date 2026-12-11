@@ -287,11 +287,23 @@ describe(
           "--json",
           "--help",
         ];
-        expect(
-          JSON.parse(
-            (await run(["exec", "ipab://local/versions/app", ...tail])).stdout,
-          ),
-        ).toEqual(tail);
+        const execResult = JSON.parse(
+          (
+            await run([
+              "exec",
+              "--wait",
+              "--json",
+              "ipab://local/versions/app",
+              ...tail,
+            ])
+          ).stdout,
+        ) as { runId: string; status: string; exitCode: number };
+        expect(execResult.status).toBe("finished");
+        expect(execResult.exitCode).toBe(0);
+        const execHistory = JSON.parse(
+          (await run(["--json", "history", "show", execResult.runId])).stdout,
+        ) as { argv: string[] };
+        expect(execHistory.argv).toEqual(tail);
         await run(["--json", "fs", "set", "notes/x", "--source", note]);
         await run([
           "register",
@@ -299,9 +311,13 @@ describe(
           schema.cid.toString(),
           "ipab://local/versions/app",
         ]);
-        expect(
-          JSON.parse((await run(["open", "ipab://local/notes/x"])).stdout),
-        ).toEqual([noteCid]);
+        const openResult = JSON.parse(
+          (await run(["open", "--wait", "--json", "ipab://local/notes/x"]))
+            .stdout,
+        ) as { bundleCid: string; status: string; exitCode: number };
+        expect(openResult.bundleCid).toBe(noteCid);
+        expect(openResult.status).toBe("finished");
+        expect(openResult.exitCode).toBe(0);
         const payloadDir = join(root, "payload"),
           rawDir = join(root, "raw");
         const payload = JSON.parse(
@@ -1913,9 +1929,12 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       readOnly: true,
       revision: 1,
     });
-    const open = vi
-      .spyOn(registry, "openSession")
-      .mockResolvedValue({ session: registered, tools: [], views: [] });
+    const open = vi.spyOn(registry, "openSession").mockResolvedValue({
+      session: registered,
+      tools: [],
+      views: [],
+      reused: false,
+    });
     const exec = vi
       .spyOn(registry, "execSession")
       .mockResolvedValue({ session: registered, tools: [], views: [] });

@@ -765,11 +765,10 @@ export class SystemConsoleHost {
     // Sessions whose runId is not in activeRuns (e.g., recovered after restart or finished history not yet fetched)
     for (const session of sessions) {
       if (session.runId && seenRunIds.has(session.runId)) continue;
-      if (session.status === "finished" && scope === "active") continue;
+      if (session.status === "finished") continue;
       const historyRec = session.runId
         ? this.ports.getHistoryRun(session.runId)
         : null;
-      if (historyRec && session.status === "finished") continue;
       const sdk = session.sdkMetadata;
       activeEntries.push({
         key: `session:${session.sessionId}`,

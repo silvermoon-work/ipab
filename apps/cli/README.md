@@ -99,10 +99,10 @@ reason, not a crash. `finished` does not itself mean saved: inspect `saved`,
 `outputCid` and the associated Run outcome.
 
 The System Console keeps disconnected, interrupted and crashed records in
-**Needs attention**, separate from **Active & Sessions**. Details retain the
-reason, observation source and exit evidence. `session-only` means no Run
-history, not another failure. Archiving a dead record does not kill a process,
-publish content or delete checkpoints.
+**Needs attention**, separate from **Active**. Details retain the reason,
+observation source and exit evidence. `session-only` means no Run history, not
+another failure. Archiving a dead record does not kill a process, publish
+content or delete checkpoints.
 
 Session API/MCP results advertise `sessionStatusVersion: 2` on listing and
 Daemon MCP status. `session_list` and `GET /v1/sessions` accept an optional

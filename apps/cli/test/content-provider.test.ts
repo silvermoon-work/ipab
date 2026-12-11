@@ -94,4 +94,24 @@ describe("CAR content packaging", { tags: ["mock"] }, () => {
     expect(cids).toContain(root);
     expect(cids).toContain(cborCid.toString());
   });
+
+  it("enforces byte and block budget limits in contentCar and shallowContentCar", async () => {
+    const oversized = new Uint8Array(1024);
+    const fakeStore = IpfsStore.fromClient({
+      block: {
+        get: () => Promise.resolve(oversized),
+      },
+    });
+    const fakeBlock = vi
+      .spyOn(fakeStore.block, "get")
+      .mockResolvedValue(new Uint8Array(65 * 1024 * 1024));
+    await expect(contentCar(fakeStore, [root])).rejects.toThrow(
+      "exceeds byte budget",
+    );
+    await expect(shallowContentCar(fakeStore, [root], [])).rejects.toThrow(
+      "exceeds byte budget",
+    );
+    fakeBlock.mockRestore();
+    await fakeStore.close();
+  });
 });

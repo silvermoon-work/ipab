@@ -151,7 +151,7 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       cid,
       ...tail,
     ]);
-    expect(() => parse(["--json", "exec", cid])).toThrow();
+    expect(parse(["--json", "exec", cid]).flags.json).toBe(true);
     expect(() => parse(["exec", "--refresh", "--no-force", cid])).toThrow();
   });
 });
@@ -1973,8 +1973,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ["--version", "exec"],
     ["exec"],
     ["exec", "--cid"],
-    ["--json", "exec", another],
-    ["--json", "open", another],
     ["alias", "list"],
     ["pin", "bad"],
     ["pin", "add"],
@@ -1996,7 +1994,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ["history", "list", "--limit"],
     ["history", "list", "--limit", "0"],
     ["history", "show"],
-    ["open", another, "--app", another],
   ])("syntax errors precede execution: %j", async (...args) => {
     const result = await cli(work.stateDir, args);
     expect(result.code).toBe(2);

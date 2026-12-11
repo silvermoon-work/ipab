@@ -104,11 +104,14 @@ jobs:
         run: |
           pnpm exec turbo run build --filter=@ipab/testlab
           node packages/testlab/dist/bin.js prepare
-      - name: Static checks and deliverable validation
+      - name: Lint workspace
         if: matrix.suite == 'static'
         run: |
-          pnpm check-prepare
-          pnpm exec run-p check-static lint
+          pnpm build
+          pnpm lint
+      - name: Format, package, and type checks
+        if: matrix.suite == 'workspace'
+        run: pnpm exec run-p format-check check-static
       - name: Full coverage and real E2E for the selected suite
         if: matrix.suite != 'static'
         env:
@@ -116,7 +119,7 @@ jobs:
         run: |
           case "$VALIDATION_SUITE" in
             cli)
-              pnpm exec turbo run test-coverage --filter=@ipab/cli --concurrency=1 -- --maxWorkers=4
+              VITEST_MAX_WORKERS=4 pnpm exec turbo run test-coverage --filter=@ipab/cli --concurrency=1
               ;;
             workspace)
               pnpm exec turbo run test-coverage --filter='!@ipab/cli' --filter='!@ipab/testlab' --concurrency=2

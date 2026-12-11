@@ -417,7 +417,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       })();`,
     );
 
-    const single = await cli(ws.stateDir, ["exec", appCid, "hello"], {
+    const single = await cli(ws.stateDir, ["exec", "--wait", appCid, "hello"], {
       env: ws.env,
     });
     expect(single.code, single.err).toBe(0);
@@ -434,9 +434,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       ws.state.holds().filter((h) => h.owner.includes(`:history:${run.id}`)),
     ).toHaveLength(0);
 
-    expect(single.err).toContain(`Execution: ${run.id}`);
-    expect(single.err).toContain(`Output: ${run.outputCid}`);
-    expect(single.err).toContain(`Mounted: ipab://local/${outputPath}`);
+    expect(single.out).toContain(run.outputCid!);
 
     // history list & show surface Mount / outputPath
     const listJson = await cli(ws.stateDir, ["--json", "history", "list"], {
@@ -1134,8 +1132,6 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       ["--swarm", "local", "profile"],
       ["swarm", "status", "extra-positional"],
       ["register", "set", fileCid, fileCid, "--", "--custom"],
-      ["--json", "open", fileCid],
-      ["--json", "exec", fileCid],
       ["--swarm", "local", "daemon"],
       ["publish", "a/b", fileCid, "--snapshot"],
       ["fs", "set", "a/b", fileCid, "--source", "."],

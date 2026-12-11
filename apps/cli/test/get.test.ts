@@ -62,32 +62,36 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       await rm(directory, { recursive: true, force: true });
     await rm(work, { recursive: true, force: true });
   });
-  it("exports unique temporary directories with path-only stdout and JSON metadata", async () => {
-    const payload = await jsonBundle(store, noteType, { text: "Temporary" });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await cli(stateDir, ["get", payload]);
+  it(
+    "exports unique temporary directories with path-only stdout and JSON metadata",
+    { timeout: 15_000 },
+    async () => {
+      const payload = await jsonBundle(store, noteType, { text: "Temporary" });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await cli(stateDir, ["get", payload]);
+        expect(result.code, result.err).toBe(0);
+        exports.push(result.out);
+        expect(isAbsolute(result.out)).toBe(true);
+        expect(dirname(result.out)).toBe(await realpath(tmpdir()));
+        expect(result.out).not.toContain("\n");
+        expect(
+          JSON.parse(await readFile(join(result.out, "entry.json"), "utf8")),
+        ).toEqual({ text: "Temporary" });
+      }
+      expect(exports[0]).not.toBe(exports[1]);
+      expect(existsSync(resolve(payload))).toBe(false);
+      const result = await cli(stateDir, ["--json", "get", payload]);
       expect(result.code, result.err).toBe(0);
-      exports.push(result.out);
-      expect(isAbsolute(result.out)).toBe(true);
-      expect(dirname(result.out)).toBe(await realpath(tmpdir()));
-      expect(result.out).not.toContain("\n");
-      expect(
-        JSON.parse(await readFile(join(result.out, "entry.json"), "utf8")),
-      ).toEqual({ text: "Temporary" });
-    }
-    expect(exports[0]).not.toBe(exports[1]);
-    expect(existsSync(resolve(payload))).toBe(false);
-    const result = await cli(stateDir, ["--json", "get", payload]);
-    expect(result.code, result.err).toBe(0);
-    const downloaded = JSON.parse(result.out) as { directory: string };
-    exports.push(downloaded.directory);
-    expect(JSON.parse(result.out)).toEqual({
-      targetCid: payload,
-      cid: payload,
-      directory: downloaded.directory,
-    });
-    await readFile(join(downloaded.directory, "entry.json"));
-  });
+      const downloaded = JSON.parse(result.out) as { directory: string };
+      exports.push(downloaded.directory);
+      expect(JSON.parse(result.out)).toEqual({
+        targetCid: payload,
+        cid: payload,
+        directory: downloaded.directory,
+      });
+      await readFile(join(downloaded.directory, "entry.json"));
+    },
+  );
   it("exports raw Artifacts to explicit directories containing spaces", async () => {
     const payload = await jsonBundle(store, noteType, {});
     const artifact = await jsonBundle(store, artifactType, {

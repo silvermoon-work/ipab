@@ -794,7 +794,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Active & Sessions")!
+          .find((b) => b.textContent === "Active")!
           .click();
         await Promise.resolve();
       });

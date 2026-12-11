@@ -392,7 +392,13 @@ export function createSessionHostController(
         if (seq > lastWaitEventSeq) {
           lastWaitEventSeq = seq;
         }
-        if (isNew || ev.status === "finished" || ev.status === "crashed") {
+        if (
+          isNew ||
+          ev.status === "finished" ||
+          ev.status === "crashed" ||
+          ev.status === "interrupted" ||
+          ev.status === "disconnected"
+        ) {
           postToInner({
             jsonrpc: "2.0",
             method: "ui/notifications/session-updated",
@@ -412,7 +418,12 @@ export function createSessionHostController(
             },
           });
         }
-        if (ev.status === "finished" || ev.status === "crashed") {
+        if (
+          ev.status === "finished" ||
+          ev.status === "crashed" ||
+          ev.status === "interrupted" ||
+          ev.status === "disconnected"
+        ) {
           return;
         }
       }
@@ -1231,7 +1242,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
         var seq = (typeof ev.eventSeq === "number" && Number.isFinite(ev.eventSeq)) ? ev.eventSeq : lastSeq;
         var isNew = ev.changed === true || seq > lastSeq;
         if (seq > lastSeq) lastSeq = seq;
-        if (isNew || ev.status === "finished" || ev.status === "crashed") {
+        if (isNew || ev.status === "finished" || ev.status === "crashed" || ev.status === "interrupted" || ev.status === "disconnected") {
           postInner({
             jsonrpc: "2.0",
             method: "ui/notifications/session-updated",
@@ -1247,7 +1258,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
             }
           });
         }
-        if (ev.status === "finished" || ev.status === "crashed") return;
+        if (ev.status === "finished" || ev.status === "crashed" || ev.status === "interrupted" || ev.status === "disconnected") return;
         step();
       }, function(){
         // Stop wait loop on host error or unsupported tool.

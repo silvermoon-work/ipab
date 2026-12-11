@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { privateDirectory, writePrivate } from "../src/swarm-files.js";
+import { SessionRegistry } from "../src/daemon-session-registry.js";
+import type { RunRecord } from "../src/state.js";
+import {
+  privateDirectory,
+  readPrivate,
+  writePrivate,
+} from "../src/swarm-files.js";
 
 import {
   FAKE_BUNDLE_CID,
@@ -495,7 +502,10 @@ describe(
       const { client, managed } = await boot({
         app,
         managedFactory: () => {
-          managedHandle = fakeManagedApp({ outputCid: FAKE_BUNDLE_CID });
+          managedHandle = fakeManagedApp({
+            exitCode: 0,
+            outputCid: FAKE_BUNDLE_CID,
+          });
           return managedHandle;
         },
       });
@@ -632,8 +642,7 @@ describe(
         managed,
         harness: current,
       } = await boot({
-        managedFactory: () =>
-          fakeManagedApp({ exitCode: 3, signal: "SIGKILL" }),
+        managedFactory: () => fakeManagedApp({ exitCode: 3 }),
       });
       const opened = await open(client);
       const sessionId = opened.sessionId as string;
@@ -656,10 +665,10 @@ describe(
 );
 
 describe(
-  "TC-27: restart probe marks lost processes crashed",
+  "TC-27: restart probe marks lost processes interrupted",
   { tags: ["unit"] },
   () => {
-    it("marks persisted non-terminal sessions with dead pids as crashed on init", async () => {
+    it("marks persisted non-terminal sessions with dead pids as interrupted on init", async () => {
       workDir = await mkdtemp(
         join(resolve(".test-work"), `lifecycle-restart-${randomUUID()}-`),
       ).catch(() => resolve(".test-work", `lifecycle-restart-${randomUUID()}`));
@@ -696,13 +705,238 @@ describe(
       await registry.init();
       const sessions = registry.listSessions({ includeCrashed: true });
       expect(sessions).toHaveLength(1);
-      expect(sessions[0]!.status).toBe("crashed");
+      expect(sessions[0]!.status).toBe("interrupted");
+      expect(sessions[0]!.reason?.code).toBe("daemon_restart_lost_process");
       expect(sessions[0]!.sessionId).toBe("s1");
       expect(sessions[0]!.pid).toBe(987654);
       await registry.shutdown();
     });
   },
 );
+
+describe("Session exit attribution", { tags: ["unit"] }, () => {
+  it.each([
+    ["succeeded", 0, "finished", "completed", false],
+    ["cancelled", null, "finished", "daemon_shutdown", false],
+    ["failed", 3221225786, "interrupted", "external_interrupt", false],
+    ["failed", 3, "crashed", "app_error", false],
+    ["cancelled", null, "finished", "daemon_shutdown", true],
+  ] as const)(
+    "uses a persisted %s Run as stronger legacy evidence",
+    async (status, appExitCode, expectedStatus, reason, shutdownIntent) => {
+      workDir = await mkdtemp(join(tmpdir(), "session-run-migration-"));
+      const directory = await privateDirectory(workDir, "swarm-daemon");
+      await writePrivate(directory, "sessions.json", {
+        v: shutdownIntent ? 2 : 1,
+        nextSessionNumber: 2,
+        sessions: [
+          {
+            sessionId: "s1",
+            status: shutdownIntent ? "closing" : "crashed",
+            ...(shutdownIntent
+              ? {
+                  reason: {
+                    code: "daemon_shutdown",
+                    source: "daemon",
+                    observedAt: "2026-12-11T00:00:30Z",
+                  },
+                }
+              : {}),
+            runId: "run-1",
+            pid: 123,
+            error: "Old coarse classification.",
+          },
+        ],
+      });
+      const record: RunRecord = {
+        id: "run-1",
+        origin: "exec",
+        appCid: FAKE_BUNDLE_CID,
+        argv: [],
+        startedAt: "2026-12-11T00:00:00Z",
+        endedAt: "2026-12-11T00:01:00Z",
+        status,
+        appExitCode,
+        outputCid: null,
+        error:
+          status === "succeeded"
+            ? null
+            : {
+                phase: "execution",
+                code: status === "cancelled" ? "CANCELLED" : "APP_EXIT",
+                message:
+                  status === "cancelled"
+                    ? shutdownIntent
+                      ? "Session cancelled."
+                      : "Daemon shutting down."
+                    : "App exited.",
+              },
+        retention: { owned: false, state: "none" },
+      };
+      const registry = new SessionRegistry({
+        stateDir: workDir,
+        isProcessAlive: () => false,
+        getRunRecord: () => record,
+      });
+      await registry.init();
+      expect(registry.snapshotSession("s1")).toMatchObject({
+        status: expectedStatus,
+        reason: { code: reason, source: "migration", exitCode: appExitCode },
+        endedAt: record.endedAt,
+      });
+      await registry.shutdown();
+    },
+  );
+
+  it("persists a confirmed daemon shutdown without classifying its cancellation as a crash", async () => {
+    const { client, harness: current, managed } = await boot();
+    const opened = await open(client);
+    await current.registry.shutdown();
+    expect(managed[0]!.closeCount).toBe(1);
+    const session = current.registry.snapshotSession(String(opened.sessionId));
+    expect(session).toMatchObject({
+      status: "finished",
+      error: null,
+      saved: false,
+      outputCid: null,
+      reason: { code: "daemon_shutdown", source: "daemon" },
+    });
+    expect(session?.endedAt).toBeTypeOf("string");
+    const persisted = await readPrivate<{
+      v: number;
+      sessions: Array<{ status: string }>;
+    }>(join(current.stateDir, "swarm-daemon"), "sessions.json");
+    expect(persisted?.v).toBe(2);
+    expect(persisted?.sessions[0]?.status).toBe("finished");
+    await expect(
+      current.registry.execSession({ app: FAKE_BUNDLE_CID }),
+    ).rejects.toMatchObject({ code: "DAEMON_SHUTTING_DOWN" });
+  });
+
+  it("keeps a disconnected managed process accounted for and lets observed exit settle it", async () => {
+    const {
+      client,
+      harness: current,
+      managed,
+    } = await boot({
+      managedFactory: () => fakeManagedApp({ exitCode: 0 }),
+    });
+    const opened = await open(client);
+    const id = String(opened.sessionId);
+    const waiting = current.registry.waitForSessionExit(id);
+    const events: string[] = [];
+    const unsubscribe = current.registry.subscribeSessionEvents(id, (event) => {
+      events.push(event.status);
+    });
+    await current.registry.disconnectSession(id, "Transport disconnected.");
+    await expect(waiting).resolves.toMatchObject({
+      status: "disconnected",
+      exitCode: 1,
+    });
+    expect(current.registry.getSessionStateEvent(id)?.reason?.code).toBe(
+      "channel_disconnected",
+    );
+    expect(current.registry.snapshotSession(id)).toMatchObject({
+      status: "disconnected",
+      endedAt: null,
+      reason: { code: "channel_disconnected" },
+    });
+    expect(current.registry.hasActiveWork()).toBe(true);
+    await expect(
+      current.registry.closeSession({ sessionId: id }),
+    ).rejects.toMatchObject({ code: "SESSION_DISCONNECTED" });
+    managed[0]!.crash();
+    await until(
+      () => current.registry.snapshotSession(id)?.status === "finished",
+    );
+    await current.registry.disconnectSession(id, "Late disconnect.");
+    await current.registry.unregisterCliSession(id, {
+      crashed: true,
+      error: "Late failure.",
+    });
+    expect(current.registry.snapshotSession(id)).toMatchObject({
+      status: "finished",
+      error: null,
+      reason: { code: "completed" },
+    });
+    expect(current.registry.hasActiveWork()).toBe(false);
+    expect(events).toEqual(["disconnected", "finished"]);
+    await expect(
+      current.registry.waitForSessionExit(id),
+    ).resolves.toMatchObject({ status: "finished", exitCode: 0 });
+    unsubscribe();
+  });
+
+  it.each([
+    [3221225786, null, "interrupted", "external_interrupt"],
+    [null, "SIGTERM", "interrupted", "external_interrupt"],
+    [null, "SIGSEGV", "crashed", "app_exit_nonzero"],
+  ] as const)(
+    "classifies exit %s / %s using the observed cause",
+    async (code, signal, status, reason) => {
+      const {
+        client,
+        harness: current,
+        managed,
+      } = await boot({
+        managedFactory: () => fakeManagedApp({ exitCode: code, signal }),
+      });
+      const opened = await open(client);
+      managed[0]!.crash();
+      const id = String(opened.sessionId);
+      await until(
+        () => current.registry.snapshotSession(id)?.status === status,
+      );
+      expect(current.registry.snapshotSession(id)).toMatchObject({
+        reason: { code: reason, signal },
+      });
+    },
+  );
+
+  it("migrates known legacy loss without losing checkpoints or inventing a saved output", async () => {
+    workDir = await mkdtemp(
+      join(tmpdir(), `status-migration-${randomUUID()}-`),
+    );
+    const directory = await privateDirectory(workDir, "swarm-daemon");
+    await writePrivate(directory, "sessions.json", {
+      v: 1,
+      nextSessionNumber: 3,
+      sessions: [
+        {
+          sessionId: "s1",
+          status: "crashed",
+          pid: 123,
+          error: "CLI channel stream disconnected.",
+          checkpoints: [{ bundleCid: FAKE_BUNDLE_CID, revision: 4 }],
+        },
+        { sessionId: "s2", status: "active", pid: 456 },
+      ],
+    });
+    const registry = makeRegistry(workDir, {
+      isProcessAlive: (pid) => pid === 123,
+    });
+    await registry.init();
+    expect(registry.snapshotSession("s1")).toMatchObject({
+      status: "disconnected",
+      checkpoints: [{ bundleCid: FAKE_BUNDLE_CID, revision: 4 }],
+      reason: { code: "daemon_restart_lost_ipc" },
+      endedAt: null,
+    });
+    expect(registry.snapshotSession("s1")?.saved).toBeUndefined();
+    expect(registry.snapshotSession("s2")?.status).toBe("interrupted");
+    expect(registry.hasActiveWork()).toBe(false);
+    await expect(
+      registry.closeSession({ sessionId: "s1" }),
+    ).rejects.toMatchObject({ code: "SESSION_DISCONNECTED" });
+    const reloaded = makeRegistry(workDir, {
+      isProcessAlive: (pid) => pid === 123,
+    });
+    await reloaded.init();
+    expect(reloaded.snapshotSession("s1")?.checkpoints).toHaveLength(1);
+    await reloaded.shutdown();
+    await registry.shutdown();
+  });
+});
 
 describe(
   "TC-28: explicit cleanup of crashed records",
@@ -714,8 +948,7 @@ describe(
         managed,
         harness: current,
       } = await boot({
-        managedFactory: () =>
-          fakeManagedApp({ exitCode: 2, signal: "SIGTERM" }),
+        managedFactory: () => fakeManagedApp({ exitCode: 2 }),
       });
       const opened = await open(client);
       const sessionId = opened.sessionId as string;

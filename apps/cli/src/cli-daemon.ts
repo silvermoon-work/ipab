@@ -1411,7 +1411,7 @@ export interface RunDaemonOpenSessionOptions {
 export interface RunDaemonOpenSessionResult {
   readonly sessionId: string;
   readonly browserHostUrl: string | null;
-  readonly status: "finished" | "crashed";
+  readonly status: "finished" | "crashed" | "interrupted" | "disconnected";
   readonly saved: boolean;
   readonly outputCid: string | null;
   readonly exitCode: number;
@@ -1474,7 +1474,12 @@ export async function runDaemonOpenSession(
     for (;;) {
       const inspected = await client.sessions.inspect(sessionId);
       const session = inspected.session;
-      if (session.status === "finished" || session.status === "crashed") {
+      if (
+        session.status === "finished" ||
+        session.status === "crashed" ||
+        session.status === "interrupted" ||
+        session.status === "disconnected"
+      ) {
         const saved = Boolean(session.saved);
         const outputCid = session.outputCid ?? null;
         if (saved && outputCid) {
@@ -1483,13 +1488,20 @@ export async function runDaemonOpenSession(
         const exitCode =
           cancelState.exitCode !== null
             ? cancelState.exitCode
-            : session.status === "crashed"
+            : session.status !== "finished"
               ? 1
               : 0;
         return {
           sessionId,
           browserHostUrl,
-          status: session.status,
+          status:
+            session.status === "finished"
+              ? "finished"
+              : session.status === "interrupted"
+                ? "interrupted"
+                : session.status === "disconnected"
+                  ? "disconnected"
+                  : "crashed",
           saved,
           outputCid,
           exitCode,

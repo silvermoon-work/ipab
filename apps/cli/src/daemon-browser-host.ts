@@ -4,6 +4,7 @@ import type { DaemonApiHandler } from "./daemon.js";
 import { MCP_APPS_PROTOCOL_VERSION } from "./daemon-mcp-shell.js";
 import {
   SessionRegistryError,
+  isSessionTerminal,
   type AppViewSpec,
   type SessionRegistry,
   type SessionStateEvent,
@@ -287,13 +288,17 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
   const viewUrl = `/ui/sessions/${encodedId}/view`;
   const frameClass = params.prefersBorder ? "app-frame bordered" : "app-frame";
   const isTerminal =
-    params.status === "finished" || params.status === "crashed";
+    isSessionTerminal(params.status) || params.status === "disconnected";
   const initialBannerText = isTerminal
-    ? params.status === "crashed"
-      ? `Session ended with error: ${params.error ?? "App process exited unexpectedly."}`
-      : params.saved && params.outputCid
-        ? `Session finished (saved: ${params.outputCid}).`
-        : "Session finished."
+    ? params.status === "disconnected"
+      ? "Session connection lost; the App may still be running. Inspect the session before cleanup."
+      : params.status === "interrupted"
+        ? "Session interrupted; App failure was not confirmed."
+        : params.status === "crashed"
+          ? `Session ended with error: ${params.error ?? "App process exited unexpectedly."}`
+          : params.saved && params.outputCid
+            ? `Session finished (saved: ${params.outputCid}).`
+            : "Session finished."
     : "";
   const initialFrameSrc =
     !isTerminal && params.activeViewUri
@@ -523,12 +528,16 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
       function handleTerminalStatus(payload) {
         currentStatus = payload.status;
         if (statusEl) statusEl.textContent = payload.status;
-        closeEventSource();
-        if (pollTimer !== null) {
+        if (payload.status !== "disconnected") closeEventSource();
+        if (pollTimer !== null && payload.status !== "disconnected") {
           clearInterval(pollTimer);
           pollTimer = null;
         }
-        if (payload.status === "crashed") {
+        if (payload.status === "disconnected") {
+          showBanner("Session connection lost; the App may still be running. Inspect the session before cleanup.", false);
+        } else if (payload.status === "interrupted") {
+          showBanner("Session interrupted; App failure was not confirmed.", false);
+        } else if (payload.status === "crashed") {
           showBanner("Session ended with error: " + (payload.error || "App process exited unexpectedly."), true);
         } else if (payload.saved && payload.outputCid) {
           showBanner("Session finished (saved: " + payload.outputCid + ").", false);
@@ -701,7 +710,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
       }
 
       async function pollStatus() {
-        if (currentStatus === "finished" || currentStatus === "crashed") return;
+        if (currentStatus === "finished" || currentStatus === "crashed" || currentStatus === "interrupted") return;
         try {
           const res = await fetch(config.statusUrl, {
             method: "GET",
@@ -710,7 +719,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           });
           if (!res.ok) return;
           const payload = await res.json();
-          if (payload && (payload.status === "finished" || payload.status === "crashed")) {
+          if (payload && (payload.status === "finished" || payload.status === "crashed" || payload.status === "interrupted" || payload.status === "disconnected")) {
             handleTerminalStatus(payload);
           }
         } catch (_err) {
@@ -724,7 +733,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           if (ev.eventSeq <= lastEventSeq) return;
           lastEventSeq = ev.eventSeq;
         }
-        if (ev.status === "finished" || ev.status === "crashed") {
+        if (ev.status === "finished" || ev.status === "crashed" || ev.status === "interrupted" || ev.status === "disconnected") {
           handleTerminalStatus(ev);
         } else if (typeof ev.status === "string") {
           currentStatus = ev.status;
@@ -746,7 +755,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         });
       }
 
-      if (currentStatus !== "finished" && currentStatus !== "crashed") {
+      if (currentStatus !== "finished" && currentStatus !== "crashed" && currentStatus !== "interrupted") {
         if (typeof EventSource === "function" && config.eventsUrl) {
           try {
             eventSource = new EventSource(config.eventsUrl);
@@ -1109,7 +1118,7 @@ export function createDaemonBrowserHostHandler(
       const initial = registry.getSessionStateEvent(sessionId);
       if (initial) {
         writeSseEvent(initial);
-        if (initial.status === "finished" || initial.status === "crashed") {
+        if (isSessionTerminal(initial.status)) {
           response.end();
           return true;
         }
@@ -1131,7 +1140,7 @@ export function createDaemonBrowserHostHandler(
 
       unsubscribe = registry.subscribeSessionEvents(sessionId, (ev) => {
         writeSseEvent(ev);
-        if (ev.status === "finished" || ev.status === "crashed") {
+        if (isSessionTerminal(ev.status)) {
           cleanup();
           if (!response.writableEnded) response.end();
         }

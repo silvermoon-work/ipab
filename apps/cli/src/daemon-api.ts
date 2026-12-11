@@ -156,6 +156,8 @@ import type { PreparedRun } from "./daemon-client.js";
 import type { DaemonMcpBackend } from "./daemon-mcp.js";
 import {
   SessionRegistry,
+  isSessionStatus,
+  isExternalInterruption,
   SessionRegistryError,
   type SessionMode,
   type SessionRunHost,
@@ -733,6 +735,12 @@ export class DaemonService {
       stateDir,
       env,
       runHost: this.createSessionRunHost(),
+      getRunRecord: (runId) => {
+        const row = this.state.db
+          .prepare("SELECT id FROM runs WHERE id=?")
+          .get(runId);
+        return row ? this.state.run(runId) : undefined;
+      },
       getDaemonPort: () => this.daemonPort,
       openBrowserUrl: (url) => {
         openBrowserSessionUrl(url, this.env);
@@ -1852,8 +1860,15 @@ export class DaemonService {
         params: {},
         handler: ({ searchParams }) => {
           const includeCrashed = searchParams.get("includeCrashed") !== "false";
+          const status = searchParams.get("status");
+          if (status !== null && !isSessionStatus(status))
+            syntax(`Invalid Session status "${status}".`);
           return {
-            sessions: this.sessionRegistry.listSessions({ includeCrashed }),
+            sessionStatusVersion: 2,
+            sessions: this.sessionRegistry.listSessions({
+              includeCrashed,
+              ...(isSessionStatus(status) ? { status } : {}),
+            }),
           };
         },
       };
@@ -4304,12 +4319,10 @@ export class DaemonService {
     if (!session!.finished && signal.aborted) {
       channel.closeFromRemote("CLI channel stream disconnected.");
       if (channel.sessionId) {
-        await this.sessionRegistry
-          .unregisterCliSession(channel.sessionId, {
-            crashed: true,
-            error: "CLI channel stream disconnected.",
-          })
-          .catch(() => {});
+        await this.sessionRegistry.disconnectSession(
+          channel.sessionId,
+          "CLI channel stream disconnected.",
+        );
       }
     }
   }
@@ -4413,6 +4426,18 @@ export class DaemonService {
       if (fatalError && !cancellation) {
         throw new HostError(fatalError, 1, "EXECUTION_FAILED", "execution");
       }
+      if (
+        procSignal &&
+        !cancellation &&
+        !isExternalInterruption(code, procSignal)
+      ) {
+        throw new HostError(
+          `App terminated by ${procSignal}.`,
+          1,
+          "APP_EXIT",
+          "execution",
+        );
+      }
       if (cancellation || procSignal) {
         const cancelCode =
           cancellation || (procSignal === "SIGINT" ? 130 : 143);
@@ -4458,6 +4483,10 @@ export class DaemonService {
       await this.finalizeRunCleanup(session, diagnostic);
     }
 
+    await this.sessionRegistry.reconcileCliRun(record, {
+      signal: procSignal,
+      cancelled: cancellation !== 0,
+    });
     return { exitCode, record };
   }
 
@@ -4497,6 +4526,7 @@ export class DaemonService {
     };
     diagnostic?.(`Error: ${reason}`);
     await this.finalizeRunCleanup(session, diagnostic);
+    await this.sessionRegistry.reconcileCliRun(session.record);
     return { exitCode: cancelCode, record: session.record };
   }
 

@@ -1429,13 +1429,14 @@ export class DaemonClient {
 
   readonly sessions = {
     list: (
-      params: { includeCrashed?: boolean } = {},
+      params: { includeCrashed?: boolean; status?: SessionStatus } = {},
       options?: DaemonRequestOptions,
     ) => {
       const qs = new URLSearchParams();
       if (params.includeCrashed === false) {
         qs.set("includeCrashed", "false");
       }
+      if (params.status !== undefined) qs.set("status", params.status);
       const suffix = qs.size ? `?${qs.toString()}` : "";
       return this.request<{ sessions: SessionSummary[] }>(
         "GET",

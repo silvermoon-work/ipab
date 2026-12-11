@@ -1206,6 +1206,7 @@ export function startManagedPreparedApp(
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         serialization: "advanced",
         shell: false,
+        windowsHide: true,
       },
     );
   } catch (error) {

@@ -44,6 +44,7 @@ import type { DaemonClient, PreparedRun } from "../src/daemon-client.js";
 import { DaemonMcpServer } from "../src/daemon-mcp.js";
 import { HostError } from "../src/host-error.js";
 import { State } from "../src/state.js";
+import { IPAB_CHANNEL_PRE_LISTENER_BUFFER } from "@ipab/app-sdk/protocol";
 
 const SAMPLE_CID =
   "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
@@ -176,7 +177,13 @@ function createMockDaemonClient() {
         return Promise.resolve({
           abiVersion: 1,
           appCid: SAMPLE_APP_CID,
-          capabilities: ["vfs", "output", "open-session", "raw-block"],
+          capabilities: [
+            "vfs",
+            "output",
+            "open-session",
+            "raw-block",
+            "channels",
+          ],
         });
       }
       if (operation === "identity") return Promise.resolve(SAMPLE_APP_CID);
@@ -223,12 +230,44 @@ function createMockDaemonClient() {
     }),
   );
   const unregisterMock = vi.fn(() => Promise.resolve({}));
+  const channelOpenMock = vi
+    .fn<DaemonClient["runs"]["channelOpen"]>()
+    .mockResolvedValue({
+      channelId: "ch-1",
+      maxFrameBytes: 65536,
+      sessionId: "sess-1",
+      browserHostPath: "/ui/sessions/sess-1?token=ui-token",
+    });
+  const closeStreamMock = vi.fn();
+  const channelStreamMock = vi
+    .fn<DaemonClient["runs"]["channelStream"]>()
+    .mockResolvedValue({ close: closeStreamMock, done: Promise.resolve() });
+  const channelMessageMock = vi
+    .fn<DaemonClient["runs"]["channelMessage"]>()
+    .mockResolvedValue({ ok: true });
+  const channelCloseMock = vi
+    .fn<DaemonClient["runs"]["channelClose"]>()
+    .mockResolvedValue({ ok: true });
+  const resolveEndpointMock = vi
+    .fn<DaemonClient["resolveEndpoint"]>()
+    .mockResolvedValue({
+      port: 43210,
+      token: "daemon-token",
+      pid: process.pid,
+      stateDir: "/unused",
+      url: "http://127.0.0.1:43210",
+    });
 
   const client = {
+    resolveEndpoint: resolveEndpointMock,
     runs: {
       ipc: ipcMock,
       finish: finishMock,
       cancel: cancelMock,
+      channelOpen: channelOpenMock,
+      channelStream: channelStreamMock,
+      channelMessage: channelMessageMock,
+      channelClose: channelCloseMock,
     },
     sessions: {
       register: registerMock,
@@ -245,6 +284,11 @@ function createMockDaemonClient() {
     registerMock,
     heartbeatMock,
     unregisterMock,
+    channelOpenMock,
+    channelStreamMock,
+    channelMessageMock,
+    channelCloseMock,
+    closeStreamMock,
   };
 }
 
@@ -973,6 +1017,215 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     await writeFile(entryPath, code, "utf8");
     return entryPath;
   }
+
+  it.each(["open", "exec"] as const)(
+    "bridges %s App channels, routes replies, opens only the Browser Host URL, and closes by IPC",
+    async (origin) => {
+      const entryPath = await writeChildScript(`
+        const assert = require("node:assert/strict");
+        (async () => {
+          const channel = await globalThis.ipab.openChannel("ipab.mcp", {
+            metadata: { title: "Channel App" }
+          });
+          const payload = { jsonrpc: "2.0", id: 7, method: "fixture" };
+          const echoed = new Promise((resolve) => channel.onMessage((message) => {
+            assert.deepEqual(message, payload);
+            resolve();
+          }));
+          await channel.send(payload);
+          await echoed;
+          const closed = new Promise((resolve) => process.on("message", (frame) => {
+            if (frame.id !== 900) return;
+            assert.equal(frame.result, null);
+            resolve();
+          }));
+          process.send({
+            version: 1, id: 900, operation: "channelClose",
+            args: { channelId: channel.channelId, reason: "App finished" }
+          });
+          await closed;
+          await channel.close();
+          process.exit(0);
+        })().catch((error) => { console.error(error); process.exit(1); });
+      `);
+      const mock = createMockDaemonClient();
+      mock.channelMessageMock.mockImplementation(
+        (_runId, channelId, payload) => {
+          const streamOptions = mock.channelStreamMock.mock.calls[0]?.[2];
+          if (!streamOptions) throw new Error("Channel stream not attached");
+          streamOptions.onFrame({
+            version: 1,
+            kind: "channel.message",
+            channelId,
+            payload,
+          });
+          return Promise.resolve({ ok: true });
+        },
+      );
+      const openUrl = vi.fn();
+      const prepared = makePreparedRun({ entryPath, origin });
+      expect(
+        await runPreparedApp(mock.client, prepared, () => {}, {
+          openUrl,
+          openBrowser: origin === "open",
+        }),
+      ).toBe(0);
+      expect(mock.channelOpenMock).toHaveBeenCalledWith(
+        prepared.runId,
+        expect.objectContaining({
+          name: "ipab.mcp",
+          metadata: { title: "Channel App" },
+          target: SAMPLE_CID,
+          readOnly: origin === "exec",
+        }),
+        expect.anything(),
+      );
+      expect(mock.channelOpenMock.mock.calls[0]?.[1].pid).toBeGreaterThan(0);
+      expect(mock.channelMessageMock).toHaveBeenCalledExactlyOnceWith(
+        prepared.runId,
+        "ch-1",
+        { jsonrpc: "2.0", id: 7, method: "fixture" },
+      );
+      expect(mock.closeStreamMock).toHaveBeenCalledExactlyOnceWith();
+      expect(mock.channelCloseMock).toHaveBeenCalledWith(
+        prepared.runId,
+        "ch-1",
+        "App finished",
+        expect.anything(),
+      );
+      expect(mock.registerMock).not.toHaveBeenCalled();
+      expect(mock.unregisterMock).toHaveBeenCalledWith("sess-1", {
+        saved: true,
+        outputCid: SAMPLE_CID,
+      });
+      if (origin === "open") {
+        expect(openUrl).toHaveBeenCalledExactlyOnceWith(
+          "http://127.0.0.1:43210/ui/sessions/sess-1?token=ui-token",
+        );
+      } else {
+        expect(openUrl).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("orders immediate stream frames after the open reply and cleans up rejected or abandoned channels", async () => {
+    const entryPath = await writeChildScript(`
+      const assert = require("node:assert/strict");
+      process.channel.ref();
+      let opened = false;
+      const firstFrame = new Promise((resolve) => process.on("message", (frame) => {
+        if (frame.id === 101) opened = true;
+        if (frame.kind === "channel.message") {
+          assert.equal(opened, true);
+          resolve(frame);
+        }
+      }));
+      const rpc = (id, operation, args) => new Promise((resolve) => {
+        const listener = (frame) => {
+          if (frame.id !== id) return;
+          process.off("message", listener);
+          resolve(frame);
+        };
+        process.on("message", listener);
+        process.send({ version: 1, id, operation, args });
+      });
+      (async () => {
+        const rejected = await rpc(100, "channelOpen", []);
+        assert.equal(rejected.errorCode, "CHANNEL_UNSUPPORTED");
+        const result = await rpc(101, "channelOpen", { name: "ipab.mcp", metadata: [] });
+        assert.equal(result.result.channelId, "ch-1");
+        assert.equal((await firstFrame).payload.method, "initialize");
+        process.send({ version: 1, kind: "channel.message", channelId: "unknown", payload: {} });
+        process.send({ version: 1, kind: "channel.close", channelId: "unknown" });
+        assert.equal((await rpc(102, "channelClose", null)).result, null);
+        assert.equal((await rpc(103, "channelClose", { channelId: "ch-1" })).result, null);
+        await rpc(104, "channelOpen", { name: "ipab.mcp" });
+        process.exit(0);
+      })().catch((error) => { console.error(error); process.exit(1); });
+    `);
+    const mock = createMockDaemonClient();
+    mock.channelOpenMock.mockRejectedValueOnce(
+      new HostError("Channels unavailable", 1, "CHANNEL_UNSUPPORTED"),
+    );
+    mock.channelOpenMock.mockResolvedValue({
+      channelId: "ch-1",
+      maxFrameBytes: 65536,
+      sessionId: "sess-1",
+      browserHostPath: null,
+    });
+    mock.channelStreamMock.mockImplementation((_runId, channelId, options) => {
+      options.onFrame({
+        version: 1,
+        kind: "channel.message",
+        channelId,
+        payload: { jsonrpc: "2.0", id: 1, method: "initialize" },
+      });
+      return Promise.resolve({
+        close: mock.closeStreamMock,
+        done: Promise.resolve(),
+      });
+    });
+    mock.closeStreamMock.mockImplementation(() => {
+      mock.channelStreamMock.mock.calls.at(-1)?.[2].onClose?.();
+    });
+    mock.channelCloseMock.mockRejectedValueOnce(
+      new Error("Already disconnected"),
+    );
+    const prepared = makePreparedRun({ entryPath, origin: "exec" });
+    expect(await runPreparedApp(mock.client, prepared, () => {})).toBe(0);
+    expect(mock.channelOpenMock.mock.calls[0]?.[1].name).toBe("");
+    expect(mock.channelOpenMock.mock.calls[1]?.[1].metadata).toBeUndefined();
+    expect(mock.closeStreamMock).toHaveBeenCalledTimes(2);
+    expect(mock.channelCloseMock).toHaveBeenLastCalledWith(
+      prepared.runId,
+      "ch-1",
+      "CLI run ended.",
+    );
+    expect(mock.registerMock).not.toHaveBeenCalled();
+  });
+
+  it("fails explicitly when the Host floods a channel before the open reply", async () => {
+    const entryPath = await writeChildScript(`
+      globalThis.ipab.openChannel("ipab.mcp").catch(() => {});
+    `);
+    const mock = createMockDaemonClient();
+    mock.channelStreamMock.mockImplementation((_runId, channelId, options) => {
+      for (
+        let index = 0;
+        index <= IPAB_CHANNEL_PRE_LISTENER_BUFFER;
+        index += 1
+      ) {
+        options.onFrame({
+          version: 1,
+          kind: "channel.message",
+          channelId,
+          payload: { jsonrpc: "2.0", method: "fixture" },
+        });
+      }
+      return Promise.resolve({
+        close: mock.closeStreamMock,
+        done: Promise.resolve(),
+      });
+    });
+    mock.finishMock.mockResolvedValue({
+      exitCode: 1,
+      record: { status: "failed", outputCid: null },
+    });
+    const prepared = makePreparedRun({ entryPath, origin: "exec" });
+    expect(
+      await runPreparedApp(mock.client, prepared, () => {}, {
+        openBrowser: false,
+      }),
+    ).toBe(1);
+    expect(mock.finishMock).toHaveBeenCalledWith(
+      prepared.runId,
+      expect.objectContaining({
+        fatalError: "Channel pre-open buffer overflow.",
+      }),
+      expect.anything(),
+    );
+    expect(mock.closeStreamMock).toHaveBeenCalledExactlyOnceWith();
+  });
 
   it("runs a child app with logs enabled, sniffs OpenDescriptor, runs IPC & cancel, and unregisters on completion", async () => {
     const stateDir = await makeTempDir("cli-daemon-logs");

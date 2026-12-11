@@ -375,6 +375,31 @@ function makeMockPort(): SystemConsoleHostPort {
 }
 
 describe("System Console model and server handlers", { tags: ["unit"] }, () => {
+  it.each([
+    { abiVersion: 0, capabilities: new Set<string>(), code: "ABI_UNSUPPORTED" },
+    {
+      abiVersion: 1,
+      capabilities: new Set<string>(),
+      code: "CHANNEL_UNSUPPORTED",
+    },
+  ])(
+    "rejects unsupported runtime capabilities before reading config: $code",
+    async ({ abiVersion, capabilities, code }) => {
+      const get = vi.fn<SystemConsoleHostContext["get"]>();
+      await expect(
+        startSystemConsole({
+          abiVersion,
+          capabilities,
+          appCid: "fixture",
+          get,
+          put: vi.fn(),
+          openChannel: vi.fn(),
+        }),
+      ).rejects.toMatchObject({ code });
+      expect(get).not.toHaveBeenCalled();
+    },
+  );
+
   it("formats bytes, shortens CIDs, validates loopback URLs, and builds overview text", () => {
     expect(formatBytes(null)).toBe("unknown");
     expect(formatBytes(500)).toBe("500 B");
@@ -434,6 +459,36 @@ describe("System Console model and server handlers", { tags: ["unit"] }, () => {
         openChannel: () => Promise.reject(new Error("unused")),
       }),
     ).toThrow(/context\.systemConsole/);
+  });
+
+  it("preserves individual source errors while using unknown only for missing diagnostics", () => {
+    const overview = sampleOverview();
+    const summary = formatOverviewSummary({
+      ...overview,
+      runs: { ...overview.runs, value: null, error: null },
+      connections: {
+        ...overview.connections,
+        value: null,
+        error: { code: "OFFLINE", message: "Connection state unavailable" },
+      },
+      storage: { ...overview.storage, value: null, error: null },
+      diagnostics: {
+        ...overview.diagnostics,
+        value: null,
+        error: {
+          code: "READ_FAILED",
+          message: "Diagnostic journal unreadable",
+        },
+      },
+    });
+    expect(summary).toContain(
+      "Connections: unavailable (Connection state unavailable)",
+    );
+    expect(summary).toContain(
+      "Diagnostics: unavailable (Diagnostic journal unreadable)",
+    );
+    expect(summary).toContain("Runs & Sessions: unavailable (unknown)");
+    expect(summary).toContain("Storage: unavailable (unknown)");
   });
 });
 

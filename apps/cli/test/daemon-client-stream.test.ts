@@ -1,4 +1,4 @@
-import { createServer, type Server } from "node:http";
+import { createServer, type RequestListener, type Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DaemonClient } from "../src/daemon-client.js";
 import { HostError } from "../src/host-error.js";
@@ -15,6 +15,167 @@ describe("DaemonClient stream and error branches", { tags: ["unit"] }, () => {
       );
       server = undefined;
     }
+  });
+
+  async function channelClient(handler: RequestListener) {
+    server = createServer(handler);
+    await new Promise<void>((resolve) =>
+      server!.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new Error("Expected TCP address");
+    return new DaemonClient({
+      stateDir: "/tmp/unused",
+      autoStart: false,
+      endpoint: {
+        port: address.port,
+        token: "channel-token",
+        pid: process.pid,
+        url: `http://127.0.0.1:${address.port}`,
+        stateDir: "/tmp/unused",
+      },
+    });
+  }
+
+  it("authenticates channel streams and decodes split UTF-8, malformed lines, and an unterminated final frame", async () => {
+    const first = { text: "\u4e2d" };
+    const last = { kind: "channel.close", reason: "finished" };
+    const client = await channelClient((req, res) => {
+      expect(req.url).toBe("/v1/runs/run%2Fone/channels/channel%20one/stream");
+      expect(req.headers.authorization).toBe("Bearer channel-token");
+      expect(req.headers.accept).toBe("application/x-ndjson");
+      res.writeHead(200);
+      const bytes = Buffer.from(`${JSON.stringify(first)}\n`);
+      const split = bytes.indexOf(Buffer.from("\u4e2d")) + 1;
+      res.write(bytes.subarray(0, split));
+      setImmediate(() => {
+        res.end(
+          Buffer.concat([
+            bytes.subarray(split),
+            Buffer.from(` \nnot-json\n${JSON.stringify(last)}`),
+          ]),
+        );
+      });
+    });
+    const onFrame = vi.fn();
+    const onClose = vi.fn();
+    const stream = await client.runs.channelStream("run/one", "channel one", {
+      onFrame,
+      onClose,
+    });
+    await stream.done;
+    expect(onFrame.mock.calls).toEqual([[first], [last]]);
+    expect(onClose).toHaveBeenCalledExactlyOnceWith();
+    stream.close();
+    stream.close();
+  });
+
+  it.each([
+    {
+      body: JSON.stringify({
+        message: "Channel missing",
+        code: "NOT_FOUND",
+        exitCode: 1,
+        phase: "execution",
+      }),
+      expected: { message: "Channel missing", code: "NOT_FOUND" },
+    },
+    {
+      body: "unavailable",
+      expected: {
+        message: "Daemon request failed with HTTP 503.",
+        code: "DAEMON_ERROR",
+      },
+    },
+    {
+      body: "",
+      expected: {
+        message: "Daemon request failed with HTTP 503.",
+        code: "DAEMON_ERROR",
+      },
+    },
+  ])(
+    "rejects unsuccessful channel streams: $body",
+    async ({ body, expected }) => {
+      const client = await channelClient((_req, res) => {
+        res.writeHead(503);
+        res.end(body);
+      });
+      const onFrame = vi.fn();
+      await expect(
+        client.runs.channelStream("run", "channel", { onFrame }),
+      ).rejects.toMatchObject(expected);
+      expect(onFrame).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cancels a channel stream before headers and closes an established stream idempotently", async () => {
+    const pending = new AbortController();
+    const client = await channelClient((req, res) => {
+      if (req.url?.includes("/pending/")) {
+        pending.abort();
+        return;
+      }
+      res.writeHead(200);
+      res.flushHeaders();
+    });
+    const before = new AbortController();
+    before.abort();
+    await expect(
+      client.runs.channelStream("pending", "channel", {
+        signal: before.signal,
+        onFrame: vi.fn(),
+      }),
+    ).rejects.toMatchObject({ code: "CANCELLED", exitCode: 130 });
+    await expect(
+      client.runs.channelStream("pending", "channel", {
+        signal: pending.signal,
+        onFrame: vi.fn(),
+      }),
+    ).rejects.toMatchObject({ code: "CANCELLED", exitCode: 130 });
+
+    for (const cancel of ["close", "abort"] as const) {
+      const controller = new AbortController();
+      const onClose = vi.fn();
+      const stream = await client.runs.channelStream("running", "channel", {
+        signal: controller.signal,
+        onFrame: vi.fn(),
+        onClose,
+      });
+      if (cancel === "close") {
+        stream.close();
+        stream.close();
+      }
+      controller.abort();
+      await stream.done;
+      expect(onClose).not.toHaveBeenCalled();
+    }
+  });
+
+  it("reports connection failures before headers and notifies once on a disconnected stream", async () => {
+    const client = await channelClient((_req, res) => {
+      res.writeHead(200);
+      res.flushHeaders();
+      res.write('{"ready":true}\n');
+      setImmediate(() => res.destroy());
+    });
+    const onClose = vi.fn();
+    const stream = await client.runs.channelStream("run", "channel", {
+      onFrame: vi.fn(),
+      onClose,
+    });
+    await stream.done;
+    expect(onClose).toHaveBeenCalledExactlyOnceWith();
+    await new Promise<void>((resolve) =>
+      server!.close(() => {
+        resolve();
+      }),
+    );
+    server = undefined;
+    await expect(
+      client.runs.channelStream("run", "channel", { onFrame: vi.fn() }),
+    ).rejects.toMatchObject({ code: "DAEMON_UNAVAILABLE" });
   });
 
   it("throws DAEMON_UNAVAILABLE when autoStart is false and no endpoint exists", async () => {

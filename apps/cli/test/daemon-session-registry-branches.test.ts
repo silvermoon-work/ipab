@@ -19,6 +19,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { MAX_OPEN_DESCRIPTOR_LINE_BYTES } from "../src/cli-daemon.js";
+import { HostError } from "../src/host-error.js";
 import {
   DEFAULT_MAX_MANAGED_SESSIONS,
   defaultCreateDownstreamClient,
@@ -98,6 +99,117 @@ function makeSimpleClient(
     ...overrides,
   };
 }
+
+describe("owned legacy App startup failures", { tags: ["unit"] }, () => {
+  it.each([
+    {
+      name: "invalid descriptor",
+      script:
+        'process.stdout.write("not-json\\n"); setInterval(() => {}, 1000);',
+      message: "Invalid OpenDescriptor",
+    },
+    {
+      name: "oversized unterminated descriptor",
+      script: `process.stdout.write("x".repeat(${String(MAX_OPEN_DESCRIPTOR_LINE_BYTES + 1)})); setInterval(() => {}, 1000);`,
+      message: "descriptor line exceeded",
+    },
+    {
+      name: "oversized complete descriptor",
+      script: `process.stdout.write("x".repeat(${String(MAX_OPEN_DESCRIPTOR_LINE_BYTES + 1)}) + "\\n"); setInterval(() => {}, 1000);`,
+      message: "descriptor line exceeded",
+    },
+    {
+      name: "invalid IPC frame",
+      script: 'process.send("invalid-frame"); setInterval(() => {}, 1000);',
+      message: "Invalid IPAB context frame",
+    },
+    {
+      name: "duplicate pending request",
+      script:
+        'const frame = { version: 1, id: 100, operation: "wait" }; process.send(frame); process.send(frame); setInterval(() => {}, 1000);',
+      message: "capacity or identity violation",
+    },
+    {
+      name: "request capacity exceeded",
+      script:
+        'for (let id = 100; id < 133; id++) process.send({ version: 1, id, operation: "wait" }); setInterval(() => {}, 1000);',
+      message: "capacity or identity violation",
+    },
+    {
+      name: "early process exit",
+      script: "process.exit(7);",
+      message: "App exited before emitting OpenDescriptor",
+    },
+    {
+      name: "classified IPC error",
+      script: `
+        const assert = require("node:assert/strict");
+        process.channel.ref();
+        process.on("message", (frame) => {
+          if (frame.id !== 100) return;
+          assert.equal(frame.errorCode, "FIXTURE_REJECTED");
+          process.exit(7);
+        });
+        process.send({ version: 1, id: 100, operation: "reject" });
+      `,
+      message: "App exited before emitting OpenDescriptor",
+    },
+  ])(
+    "rejects $name and finalizes only its owned run",
+    { timeout: 10_000 },
+    async ({ script, message }) => {
+      const stateDir = await makeTempDir("legacy-startup");
+      const entryPath = join(stateDir, "app.cjs");
+      await writeFile(entryPath, script);
+      const backing = new FakeSessionRunHost({ descriptor: { entryPath } });
+      const runHost: SessionRunHost = {
+        prepareRun: (params) => backing.prepareRun(params),
+        runIpc: (_runId, operation, _args, signal) => {
+          if (operation === "handshake") {
+            return Promise.resolve({
+              abiVersion: 1,
+              appCid: FAKE_APP_CID,
+              capabilities: ["vfs", "output", "raw-block"],
+            });
+          }
+          if (operation === "reject") {
+            return Promise.reject(
+              new HostError("Request rejected", 1, "FIXTURE_REJECTED"),
+            );
+          }
+          if (operation === "wait") {
+            return new Promise((_resolve, reject) => {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  reject(new Error("Request cancelled"));
+                },
+                { once: true },
+              );
+            });
+          }
+          return Promise.resolve(FAKE_APP_CID);
+        },
+        finishRun: (runId, params) => backing.finishRun(runId, params),
+        cancelRun: (runId, params) => backing.cancelRun(runId, params),
+      };
+      const registry = new SessionRegistry({
+        stateDir,
+        runHost,
+        startupTimeoutMs: 5_000,
+        graceMs: 50,
+      });
+      cleanups.push(() => registry.shutdown());
+      await expect(registry.execSession({ app: FAKE_APP_CID })).rejects.toThrow(
+        message,
+      );
+      expect(registry.listSessions()).toEqual([]);
+      const finalized = [...backing.finished, ...backing.cancelled];
+      expect(finalized).toHaveLength(1);
+      expect(finalized[0]?.runId).toBe(backing.prepared[0]?.runId);
+    },
+  );
+});
 
 describe("session registry utility helpers", { tags: ["unit"] }, () => {
   it("defaultIsProcessAlive handles invalid PIDs, alive/dead PIDs, and EPERM", () => {

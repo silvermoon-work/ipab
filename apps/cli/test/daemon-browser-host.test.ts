@@ -27,6 +27,7 @@ import { DaemonMcpServer, createDaemonMcpHandler } from "../src/daemon-mcp.js";
 import { MCP_APPS_PROTOCOL_VERSION } from "../src/daemon-mcp-shell.js";
 import {
   createKernelChannelTransport,
+  SessionRegistryError,
   type ManagedDaemonApp,
 } from "../src/daemon-session-registry.js";
 import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
@@ -428,7 +429,9 @@ interface TestHarness {
   close(): Promise<void>;
 }
 
-async function startBrowserHostHarness(): Promise<TestHarness> {
+async function startBrowserHostHarness(
+  browserHostOptions: { maxRpcBodyBytes?: number } = {},
+): Promise<TestHarness> {
   const workDir = await mkdtemp(
     join(await realpath(tmpdir()), "ipab-browser-host-"),
   );
@@ -508,7 +511,10 @@ async function startBrowserHostHarness(): Promise<TestHarness> {
     },
     apiHandler: createDaemonApiHandler(service),
     mcpHandler: createDaemonMcpHandler(mcpServer),
-    browserHostHandler: createDaemonBrowserHostHandler(service.sessionRegistry),
+    browserHostHandler: createDaemonBrowserHostHandler(
+      service.sessionRegistry,
+      browserHostOptions,
+    ),
     hasActiveWork: () =>
       service.hasActiveWork() || mcpServer.hasActiveViewports(),
   });
@@ -547,6 +553,459 @@ afterEach(async () => {
 });
 
 describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
+  it("allows explicit CSP domains without accepting malformed directives", () => {
+    const csp = buildAppViewCsp({
+      ui: {
+        csp: {
+          resourceDomains: [
+            null,
+            "",
+            " ",
+            "https://assets.example",
+            "https://evil.example; script-src *",
+          ],
+          connectDomains: "https://not-an-array.example",
+          frameDomains: ["https://frames.example"],
+          baseUriDomains: ["https://base.example"],
+        },
+      },
+    });
+    expect(csp).toContain("script-src 'unsafe-inline' https://assets.example;");
+    expect(csp).toContain("connect-src 'none';");
+    expect(csp).toContain("frame-src https://frames.example;");
+    expect(csp).toContain("base-uri https://base.example;");
+    expect(csp).not.toContain("evil.example");
+    expect(csp).not.toContain("not-an-array.example");
+  });
+
+  it("keeps unavailable View errors escaped inside the sandbox and renders crashed sessions without a live iframe", async () => {
+    activeHarness = await startBrowserHostHarness();
+    const { endpoint, service } = activeHarness;
+    const registry = service.sessionRegistry;
+    const app = await createChannelMcpApp();
+    activeHarness.queueApp(app);
+    const opened = await registry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+    const sessionId = opened.session.sessionId;
+    const token = registry.getSessionUiToken(sessionId);
+    if (!token) throw new Error("Missing session UI token");
+    const path = `/ui/sessions/${sessionId}`;
+    const headers = {
+      host: `127.0.0.1:${endpoint.port}`,
+      cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+    };
+    const missing = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `${path}/view?uri=${encodeURIComponent("ui://missing/view")}`,
+      headers,
+    });
+    expect(missing.status).toBe(404);
+    const fetchView = vi.spyOn(registry, "fetchViewHtml");
+    for (const cause of [
+      new Error("<unsafe-view-error>"),
+      "<unsafe-view-error>",
+    ] as const) {
+      fetchView.mockRejectedValueOnce(cause);
+      const failed = await sendRawHttp({
+        port: endpoint.port,
+        method: "GET",
+        path: `${path}/view`,
+        headers,
+      });
+      expect(failed.status).toBe(200);
+      expect(failed.body).toContain("&lt;unsafe-view-error&gt;");
+      expect(failed.body).not.toContain("<unsafe-view-error>");
+      expect(failed.headers["content-security-policy"]).toContain(
+        "connect-src 'none'",
+      );
+    }
+    fetchView.mockRestore();
+    app.triggerExit({ code: 1 });
+    await expect
+      .poll(() => registry.getSessionBrowserSnapshot(sessionId)?.status)
+      .toBe("crashed");
+    const terminal = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path,
+      headers,
+    });
+    expect(terminal.status).toBe(200);
+    expect(terminal.body).toContain("Session ended with error:");
+    expect(terminal.body).toContain('src="about:blank"');
+  });
+
+  it("validates Browser Host routes and RPC envelopes and preserves session error classifications", async () => {
+    activeHarness = await startBrowserHostHarness();
+    const { endpoint, service } = activeHarness;
+    const registry = service.sessionRegistry;
+    activeHarness.queueApp(await createChannelMcpApp());
+    const opened = await registry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+    const sessionId = opened.session.sessionId;
+    const path = `/ui/sessions/${sessionId}`;
+    const token = registry.getSessionUiToken(sessionId);
+    if (!token) throw new Error("Missing session UI token");
+    const headers = {
+      host: `localhost:${endpoint.port}`,
+      cookie: `malformed; =ignored; ${UI_SESSION_COOKIE_NAME}=${token}`,
+      [UI_RPC_HEADER_NAME]: "1",
+    };
+    for (const [suffix, method, status] of [
+      ["/a/b", "GET", 404],
+      ["/unknown", "GET", 404],
+      ["", "POST", 405],
+      ["/view", "POST", 405],
+      ["/status", "POST", 405],
+      ["/rpc", "GET", 405],
+    ] as const) {
+      expect(
+        (
+          await sendRawHttp({
+            port: endpoint.port,
+            method,
+            path: `${path}${suffix}`,
+            headers,
+          })
+        ).status,
+      ).toBe(status);
+    }
+    for (const invalidPath of ["/ui/sessions/", "/ui/sessions/%ZZ"]) {
+      expect(
+        (
+          await sendRawHttp({
+            port: endpoint.port,
+            method: "GET",
+            path: invalidPath,
+            headers,
+          })
+        ).status,
+      ).toBe(400);
+    }
+    for (const missing of [
+      "/ui/sessions/missing",
+      "/ui/sessions/missing/rpc",
+    ]) {
+      expect(
+        (
+          await sendRawHttp({
+            port: endpoint.port,
+            method: "GET",
+            path: missing,
+            headers,
+          })
+        ).status,
+      ).toBe(404);
+    }
+    const rpc = (body: string) =>
+      sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `${path}/rpc`,
+        headers,
+        body,
+      });
+    for (const body of [
+      "not-json",
+      "null",
+      '{"jsonrpc":"1.0","method":"tools/list"}',
+      '{"jsonrpc":"2.0"}',
+    ]) {
+      expect((await rpc(body)).status).toBe(400);
+    }
+    for (const method of ["tools/call", "resources/read"]) {
+      const result = await rpc(
+        JSON.stringify({ jsonrpc: "2.0", method, params: [] }),
+      );
+      expect(JSON.parse(result.body)).toMatchObject({
+        id: null,
+        error: { code: -32602 },
+      });
+    }
+    const callTool = vi.spyOn(registry, "callTool");
+    for (const [code, rpcCode] of [
+      ["TOOL_NOT_FOUND", -32601],
+      ["INVALID_ARGUMENTS", -32602],
+      ["RESOURCE_NOT_FOUND", -32002],
+      ["VIEW_NOT_FOUND", -32002],
+      ["SESSION_NOT_CALLABLE", -32000],
+      ["SESSION_CLOSED", -32000],
+      ["SESSION_NOT_FOUND", -32000],
+      ["DOWNSTREAM_ERROR", -32603],
+    ] as const) {
+      callTool.mockRejectedValueOnce(
+        new SessionRegistryError(code, "Request rejected", { fixture: true }),
+      );
+      const result = await rpc(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: "request",
+          method: "tools/call",
+          params: { name: "get_doc", arguments: [] },
+        }),
+      );
+      expect(JSON.parse(result.body)).toMatchObject({
+        id: "request",
+        error: { code: rpcCode, data: { errorCode: code, fixture: true } },
+      });
+    }
+    callTool.mockRestore();
+    for (const suffix of ["", "/view"]) {
+      const response = await sendRawHttp({
+        port: endpoint.port,
+        method: "HEAD",
+        path: `${path}${suffix}`,
+        headers,
+      });
+      expect(response.status).toBe(200);
+      expect(response.body).toBe("");
+    }
+  });
+
+  it.each(["ready", "removed", "empty"] as const)(
+    "renders a cold View safely when readiness leaves the session %s",
+    async (outcome) => {
+      activeHarness = await startBrowserHostHarness();
+      const { endpoint, service } = activeHarness;
+      const registry = service.sessionRegistry;
+      activeHarness.queueApp(await createChannelMcpApp());
+      const opened = await registry.openSession({
+        target: FAKE_BUNDLE_CID,
+        swarm: LOCAL_SWARM_URL,
+        openBrowser: false,
+      });
+      const sessionId = opened.session.sessionId;
+      const snapshot = registry.getSessionBrowserSnapshot(sessionId);
+      const token = registry.getSessionUiToken(sessionId);
+      if (!snapshot || !token) throw new Error("Missing session fixture");
+      const cold = {
+        ...snapshot,
+        status: "detached" as const,
+        preferredViewUri: null,
+        viewUri: null,
+        views: [],
+      };
+      const snapshots = vi.spyOn(registry, "getSessionBrowserSnapshot");
+      const readiness = vi.spyOn(registry, "ensureSessionReady");
+      try {
+        for (const suffix of ["", "/view"]) {
+          snapshots.mockReturnValue(
+            outcome === "ready"
+              ? snapshot
+              : outcome === "removed"
+                ? null
+                : cold,
+          );
+          snapshots.mockReturnValueOnce(cold);
+          const result = await sendRawHttp({
+            port: endpoint.port,
+            method: "GET",
+            path: `/ui/sessions/${sessionId}${suffix}`,
+            headers: {
+              host: `127.0.0.1:${endpoint.port}`,
+              cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+            },
+          });
+          expect(result.status).toBe(200);
+          if (suffix === "/view") {
+            expect(result.body).toContain(
+              outcome === "ready"
+                ? "PRIMARY VIEW"
+                : "<html><body></body></html>",
+            );
+          } else {
+            expect(result.body).toContain(
+              outcome === "ready" ? "view?uri=" : 'src="about:blank"',
+            );
+          }
+        }
+        expect(readiness).toHaveBeenCalledTimes(2);
+      } finally {
+        snapshots.mockRestore();
+        readiness.mockRestore();
+      }
+    },
+  );
+
+  it("rejects oversized RPC bodies without breaking discovery or hiding downstream errors", async () => {
+    activeHarness = await startBrowserHostHarness({ maxRpcBodyBytes: 256 });
+    const { endpoint, service } = activeHarness;
+    const registry = service.sessionRegistry;
+    activeHarness.queueApp(await createChannelMcpApp());
+    const opened = await registry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+    const sessionId = opened.session.sessionId;
+    const token = registry.getSessionUiToken(sessionId);
+    if (!token) throw new Error("Missing session UI token");
+    const rpc = (body: string) =>
+      sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: {
+          host: `127.0.0.1:${endpoint.port}`,
+          cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+          [UI_RPC_HEADER_NAME]: "1",
+        },
+        body,
+      });
+    const oversized = await rpc(" ".repeat(512));
+    expect(oversized.status).toBe(413);
+    expect(JSON.parse(oversized.body)).toMatchObject({
+      error: { message: "RPC request body exceeded 256 byte limit." },
+    });
+    for (const [method, key] of [
+      ["tools/list", "tools"],
+      ["resources/list", "resources"],
+    ] as const) {
+      const discovered = await rpc(
+        JSON.stringify({ jsonrpc: "2.0", id: 9, method }),
+      );
+      expect(discovered.status).toBe(200);
+      expect(JSON.parse(discovered.body)).toHaveProperty("id", 9);
+      expect(JSON.parse(discovered.body)).toHaveProperty(
+        `result.${key}`,
+        expect.any(Array),
+      );
+    }
+    const unknown = await rpc(
+      JSON.stringify({ jsonrpc: "2.0", method: "missing" }),
+    );
+    expect(JSON.parse(unknown.body)).toMatchObject({
+      id: null,
+      error: { code: -32601, message: "Method not found: missing" },
+    });
+    const calls = vi.spyOn(registry, "callTool");
+    try {
+      for (const cause of [
+        new Error("Downstream unavailable"),
+        "Downstream unavailable",
+      ]) {
+        calls.mockRejectedValueOnce(cause);
+        const rejected = await rpc(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 10,
+            method: "tools/call",
+            params: { name: "get_doc" },
+          }),
+        );
+        expect(JSON.parse(rejected.body)).toMatchObject({
+          id: 10,
+          error: { code: -32603, message: "Downstream unavailable" },
+        });
+      }
+    } finally {
+      calls.mockRestore();
+    }
+  });
+
+  it.each(["saved", "crashed", "SIGINT", "SIGTERM"] as const)(
+    "cleans up CLI session polling after %s and requests cancellation only once",
+    async (outcome) => {
+      activeHarness = await startBrowserHostHarness();
+      const { client, service } = activeHarness;
+      activeHarness.queueApp(await createChannelMcpApp());
+      const opened = await service.sessionRegistry.openSession({
+        target: FAKE_BUNDLE_CID,
+        swarm: LOCAL_SWARM_URL,
+        openBrowser: false,
+      });
+      const inspected = await service.sessionRegistry.inspectSession(
+        opened.session.sessionId,
+      );
+      const detail = {
+        ...inspected,
+        tools: [...inspected.tools],
+        views: [...inspected.views],
+      };
+      const signalCounts = [
+        process.listenerCount("SIGINT"),
+        process.listenerCount("SIGTERM"),
+      ];
+      const open = vi.spyOn(client.sessions, "open").mockResolvedValue({
+        ...opened,
+        views: [...opened.views],
+        browserHostPath: null,
+      });
+      const close = vi
+        .spyOn(client.sessions, "close")
+        .mockRejectedValue(new Error("Daemon disconnected while cancelling"));
+      let interrupted = false;
+      const inspect = vi
+        .spyOn(client.sessions, "inspect")
+        .mockImplementation(() => {
+          if ((outcome === "SIGINT" || outcome === "SIGTERM") && !interrupted) {
+            interrupted = true;
+            process.emit(outcome);
+            process.emit(outcome);
+            return Promise.resolve(detail);
+          }
+          return Promise.resolve({
+            ...detail,
+            session: {
+              ...detail.session,
+              status: outcome === "crashed" ? "crashed" : "finished",
+              saved: outcome === "saved",
+              outputCid: outcome === "saved" ? FAKE_BUNDLE_CID : null,
+            },
+          });
+        });
+      const output = vi.fn();
+      try {
+        const finished = await runDaemonOpenSession(
+          client,
+          { target: FAKE_BUNDLE_CID, app: FAKE_APP_CID, refresh: true },
+          { onOutputCid: output },
+        );
+        expect(finished).toMatchObject({
+          browserHostUrl: null,
+          status: outcome === "crashed" ? "crashed" : "finished",
+          saved: outcome === "saved",
+          exitCode:
+            outcome === "SIGINT"
+              ? 130
+              : outcome === "SIGTERM"
+                ? 143
+                : outcome === "crashed"
+                  ? 1
+                  : 0,
+        });
+        if (outcome === "saved") {
+          expect(output).toHaveBeenCalledExactlyOnceWith(FAKE_BUNDLE_CID);
+        } else {
+          expect(output).not.toHaveBeenCalled();
+        }
+        if (outcome === "SIGINT" || outcome === "SIGTERM") {
+          expect(close).toHaveBeenCalledExactlyOnceWith(
+            opened.session.sessionId,
+            { save: false },
+          );
+        } else {
+          expect(close).not.toHaveBeenCalled();
+        }
+        expect([
+          process.listenerCount("SIGINT"),
+          process.listenerCount("SIGTERM"),
+        ]).toEqual(signalCounts);
+      } finally {
+        open.mockRestore();
+        close.mockRestore();
+        inspect.mockRestore();
+      }
+    },
+  );
+
   it("TC-05: enforces per-session uiToken, loopback Host/Origin, HttpOnly SameSite=Strict cookie, nonce CSP, and sandboxed iframe", async () => {
     activeHarness = await startBrowserHostHarness();
     const { service, endpoint } = activeHarness;

@@ -8,6 +8,7 @@ import { isAbsolute, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
+  IPAB_CHANNEL_PRE_LISTENER_BUFFER,
   isChannelCloseFrame,
   isChannelMessageFrame,
 } from "@ipab/app-sdk/protocol";
@@ -564,6 +565,7 @@ export async function runPreparedApp(
     }
     const controller = new AbortController();
     ipcRequests.set(frame.id, controller);
+    let flushChannelFrames: (() => void) | undefined;
     const executeRequest = async (): Promise<unknown> => {
       if (frame.operation === "channelOpen") {
         const raw =
@@ -590,13 +592,22 @@ export async function runPreparedApp(
           },
           { signal: controller.signal },
         );
+        const pendingFrames: unknown[] = [];
+        let channelReady = false;
         const stream = await client.runs.channelStream(
           prepared.runId,
           opened.channelId,
           {
             onFrame: (outbound) => {
-              if (!ipcClosed) {
+              if (ipcClosed) return;
+              if (channelReady) {
                 sendToChild(outbound);
+              } else if (
+                pendingFrames.length < IPAB_CHANNEL_PRE_LISTENER_BUFFER
+              ) {
+                pendingFrames.push(outbound);
+              } else {
+                stop(new HostError("Channel pre-open buffer overflow."));
               }
             },
             onClose: () => {
@@ -615,6 +626,14 @@ export async function runPreparedApp(
           },
           closed: false,
         });
+        // The App must register the IPC open reply before receiving channel frames.
+        flushChannelFrames = () => {
+          channelReady = true;
+          for (const outbound of pendingFrames.splice(0)) {
+            if (ipcClosed) break;
+            sendToChild(outbound);
+          }
+        };
         if (!registeredSessionId) {
           registeredSessionId = opened.sessionId;
           startCliSessionHeartbeat();
@@ -673,6 +692,7 @@ export async function runPreparedApp(
       .then(
         (result) => {
           reply({ version: 1, id: frame.id, result });
+          flushChannelFrames?.();
         },
         (error: unknown) => {
           const errorCode = error instanceof HostError ? error.code : undefined;

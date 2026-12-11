@@ -194,8 +194,8 @@ ESLint 命令。缓存输入包含整个仓库的非忽略文件和所有代码�
 定向重新解析，再执行 `pnpm install --frozen-lockfile` 和 `pnpm check`。
 不要将设备专用 registry／代理地址写入共享锁文件。
 
-`pnpm build` 将 `templates/{node,web-app}` 构建为
-`apps/cli/dist/builtins/template.{node,web-app}.car`，检查准确模板类型、CAR 完整性
+`pnpm build` 将 `templates/{node,web-app,mcp-app,open-app}` 构建为
+`apps/cli/dist/builtins/template.{node,web-app,mcp-app,open-app}.car`，检查准确模板类型、CAR 完整性
 和实际渲染；失败阻止 CLI 构建成功。CLI 交付清单包含这些 CAR，
 这些 CAR 仅用于新 Swarm 首个 HEAD 的初始化 seed，不提供 builtin
 pin 或运行时回退。

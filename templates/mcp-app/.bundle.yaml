@@ -1,0 +1,4 @@
+title: IPAB MCP App Project Template
+description: Data-only Liquid project content bundle for zero-port MCP Apps.
+entry: template.yaml
+type: .bundle-type.yaml

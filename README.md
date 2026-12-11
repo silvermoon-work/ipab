@@ -733,7 +733,7 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 `templatePath: ipab/templates`、`registryPath: ipab/registry`、`skillPath: ipab/skills`
 根配置，
 不需要特殊 Name `ipab`；同名用户内容不会覆盖根配置。
-默认模板 `node`、`web-app` 都是该 Swarm 内的普通 Bundle，
+默认模板 `node`、`web-app`、`mcp-app`、`open-app` 都是该 Swarm 内的普通 Bundle，
 `templates render TEMPLATE NAME [DIR]`
 的显式选择器通过 Meta 解析；没有默认模板，显式目录／CAR／可用 CID 仍支持离线。
 注册表只是 `${registryPath}/${exactTypeCid}` 到准确 App CID 的 Names 映射，

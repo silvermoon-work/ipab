@@ -41,6 +41,8 @@
   },
   "devDependencies": {
     "@eslint/js": "catalog:",
+    "@ipab/mcp-apps-sdk": "workspace:*",
+    "@ipab/open-sdk": "workspace:*",
     "@ipab/web-app-sdk": "workspace:*",
     "@silvermoon-work/devtool.package-smoke": "0.1.0",
     "@silvermoon-work/devtool.publish-gate": "0.2.0",
@@ -56,6 +58,7 @@
     "typescript": "catalog:",
     "typescript-eslint": "catalog:",
     "vite": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "catalog:",
+    "zod": "catalog:"
   }
 }

@@ -49,6 +49,40 @@ if (process.exitCode === 0) {
       "utf8",
     ),
   );
+  const mcpAppsSdk = JSON.parse(
+    readFileSync(
+      fileURLToPath(
+        new URL("../../../packages/mcp-apps-sdk/package.json", import.meta.url),
+      ),
+      "utf8",
+    ),
+  );
+  const openSdk = JSON.parse(
+    readFileSync(
+      fileURLToPath(
+        new URL("../../../packages/open-sdk/package.json", import.meta.url),
+      ),
+      "utf8",
+    ),
+  );
+  const cliPkg = JSON.parse(
+    readFileSync(
+      fileURLToPath(new URL("../package.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  const templateCheckParameters = {
+    node: [],
+    "web-app": [`webAppDependency=${framework.version}`],
+    "mcp-app": [
+      `mcpAppsSdkDependency=${mcpAppsSdk.version}`,
+      `cliDependency=${cliPkg.version}`,
+    ],
+    "open-app": [
+      `openSdkDependency=${openSdk.version}`,
+      `cliDependency=${cliPkg.version}`,
+    ],
+  };
   for (const selector of seedTemplateNames) {
     const built = await buildBundle(
       fileURLToPath(
@@ -65,8 +99,7 @@ if (process.exitCode === 0) {
     if (template.cid !== built.cid)
       throw new Error(`Built-in ${selector} template CID does not match.`);
     await renderTemplate(template.tree, "template-check", {
-      parameters:
-        selector === "web-app" ? [`webAppDependency=${framework.version}`] : [],
+      parameters: templateCheckParameters[selector],
     });
   }
   const skill = await buildBundle(

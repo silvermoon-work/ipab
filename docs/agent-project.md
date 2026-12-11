@@ -23,7 +23,8 @@
 与 `stdout OpenDescriptor`，统一经 `openChannel("ipab.mcp")` 承载；CLI
 `ipab open` 通过 Daemon 本地浏览器伪 Agent Host（`daemon-browser-host.ts`）渲染
 同一套 `ui://` View。下线并移除 `@ipab/bundle-viewer-sdk` 与
-`templates/bundle-viewer`；`apps/cli` 内置 seed 模板收敛为 `node` 与 `web-app`
+`templates/bundle-viewer`；`apps/cli` 内置 seed 模板包含 `node`、`web-app`、
+`mcp-app`（`@ipab/mcp-apps-sdk`）与 `open-app`（`@ipab/open-sdk`）
 （见 `docs/release-roadmap.md`、`scripts/package-smoke.mjs` 与
 `.github/workflows/publish-npm.yaml`）。此条优先于下文历史记录。
 

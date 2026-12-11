@@ -11,7 +11,7 @@ import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { help, parse, runCli, type IO } from "../src/cli.js";
+import { help, runCli, type IO } from "../src/cli.js";
 import {
   HubClient,
   createHubBlockClient,
@@ -43,7 +43,7 @@ import {
   type HubMemberProfile,
   type HubProfilesMap,
   type HubSnapshot,
-} from "../src/hub-protocol.js";
+} from "@ipab/hub-protocol";
 import {
   getHubSwarm,
   hubSwarmsPath,
@@ -52,11 +52,7 @@ import {
   resolveHubSwarm,
   setDefaultHubSwarmAlias,
 } from "../src/hub-store.js";
-import {
-  initHub,
-  startHubServer,
-  type RunningHubServer,
-} from "../src/hub-server.js";
+import { initHub, startHubServer, type RunningHubServer } from "@ipab/hub";
 import type * as IdentityModule from "../src/identity.js";
 import type { Identity } from "../src/identity.js";
 import * as identities from "../src/identity.js";
@@ -1713,30 +1709,35 @@ describe(
         return { code, out: out.join("\n"), err: err.join("\n") };
       }
 
-      // Verify help & parse wiring.
+      // Verify help & migration guidance for removed hub init / hub serve (TC-05).
       expect(help()).toContain("hub");
-      expect(help("hub")).toContain("init");
-      expect(help("hub serve")).toContain("--trust-proxy");
-      expect(
-        parse(["hub", "serve", "--listen", "127.0.0.1:0", "--trust-proxy"])
-          .options,
-      ).toEqual({
-        listen: "127.0.0.1:0",
-        "trust-proxy": true,
-      });
+      expect(help("hub")).not.toContain("hub init");
+      expect(help("hub")).not.toContain("hub serve");
+      expect(help("hub")).toContain("request");
+      expect(help("hub")).toContain("member");
+      expect(help("hub")).toContain("authority");
+      expect(help("hub")).toContain("ui");
+      for (const removedArgs of [
+        ["hub", "init"],
+        ["hub", "init", "--name", "demo", "--dir", hubDir],
+        ["--json", "hub", "init"],
+        ["hub", "serve"],
+        ["hub", "serve", "--listen", "127.0.0.1:8787"],
+      ]) {
+        const res = await invoke(removedArgs, ownerState, ownerEnv);
+        expect(res.code).toBe(2);
+        expect(res.err).toContain("@ipab/hub");
+        expect(res.err).toContain(
+          removedArgs.includes("init") ? "ipab-hub init" : "ipab-hub serve",
+        );
+      }
 
-      // 1. Owner runs `ipab hub init`.
-      const initRes = await invoke(
-        ["--json", "hub", "init", "--name", "E2E Hub", "--dir", hubDir],
-        ownerState,
-        ownerEnv,
-      );
-      expect(initRes.code, initRes.err).toBe(0);
-      const initialized = JSON.parse(initRes.out) as {
-        owner: string;
-        swarmId: string;
-        hubPublicKey: string;
-      };
+      // 1. Initialize standalone Hub via @ipab/hub.
+      const initialized = await initHub({
+        hubDir,
+        name: "E2E Hub",
+        ownerIdentity: await identities.accountIdentity(ownerEnv, true),
+      });
 
       // 2. Start Hub HTTP server on 127.0.0.1:0 (zero Kubo).
       const cliHub = await startHubServer({
@@ -1924,7 +1925,6 @@ describe(
       cleanups.push(() => rm(cliRoot, { recursive: true, force: true }));
 
       const ownerHome = join(cliRoot, "owner-home");
-      const ownerState = join(cliRoot, "owner-state");
       const aliceHome = join(cliRoot, "alice-home");
       const aliceState = join(cliRoot, "alice-state");
       const hubDir = join(cliRoot, "hub-data");
@@ -1954,13 +1954,11 @@ describe(
         return { code, out: out.join("\n"), err: err.join("\n") };
       }
 
-      const initRes = await invoke(
-        ["--json", "hub", "init", "--name", "E2E FS Hub", "--dir", hubDir],
-        ownerState,
-        ownerEnv,
-      );
-      expect(initRes.code, initRes.err).toBe(0);
-      const initialized = JSON.parse(initRes.out) as { owner: string };
+      const initialized = await initHub({
+        hubDir,
+        name: "E2E FS Hub",
+        ownerIdentity: await identities.accountIdentity(ownerEnv, true),
+      });
 
       const cliHub = await startHubServer({
         hubDir,
@@ -3566,83 +3564,13 @@ describe(
         return { code, out: out.join("\n"), err: err.join("\n") };
       };
 
-      // hub init validation + human output with --max-history
-      const badHist = await invoke(
-        ["hub", "init", "--dir", hubDir, "--max-history", "0"],
-        ownerState,
-        ownerEnv,
-      );
-      expect(badHist.code).toBe(2);
-
-      const initHuman = await invoke(
-        [
-          "hub",
-          "init",
-          "--name",
-          "Human Hub",
-          "--dir",
-          hubDir,
-          "--max-history",
-          "12",
-        ],
-        ownerState,
-        ownerEnv,
-      );
-      expect(initHuman.code, initHuman.err).toBe(0);
-      expect(initHuman.out).toContain('Initialized Hub Swarm "Human Hub"');
-
-      // hub init with default --dir and default --name
-      const defaultInitState = join(cliRoot, "default-init-state");
-      const defaultInit = await invoke(
-        ["hub", "init"],
-        defaultInitState,
-        ownerEnv,
-      );
-      expect(defaultInit.code, defaultInit.err).toBe(0);
-
-      // hub serve invalid --listen errors
-      for (const badListen of [
-        "[::1]",
-        "nocolon",
-        "127.0.0.1:abc",
-        "127.0.0.1:99999",
-      ]) {
-        const badRes = await invoke(
-          ["hub", "serve", "--dir", hubDir, "--listen", badListen],
-          ownerState,
-          ownerEnv,
-        );
-        expect(badRes.code).toBe(2);
-      }
-
-      // hub serve real start & graceful SIGINT stop (human + IPv6 bracket parsing)
-      {
-        const { io, out } = makeIo((t) => {
-          if (t.includes("Hub listening on")) {
-            setImmediate(() => {
-              process.emit("SIGINT");
-            });
-          }
-        });
-        const serveCode = await runCli(
-          [
-            "--state-dir",
-            ownerState,
-            "hub",
-            "serve",
-            "--dir",
-            hubDir,
-            "--listen",
-            "127.0.0.1:0",
-            "--join-code",
-            "secret-code",
-          ],
-          io,
-          ownerEnv,
-        );
-        expect(serveCode).toBe(0);
-        expect(out.join("\n")).toContain("Hub listening on");
-      }
+      // Initialize standalone Hub via @ipab/hub
+      const initialized = await initHub({
+        hubDir,
+        name: "Human Hub",
+        ownerIdentity: await identities.accountIdentity(ownerEnv, true),
+        maxHistory: 12,
+      });
 
       // Start persistent Hub for remaining CLI checks
       const hub = await startHubServer({
@@ -4007,7 +3935,7 @@ describe(
       expect(memRmHuman.code, memRmHuman.err).toBe(0);
       expect(memRmHuman.out).toContain("Removed member");
 
-      const initHubPubKey = /Hub Public Key:\s+(\S+)/.exec(initHuman.out)![1]!;
+      const initHubPubKey = initialized.hubPublicKey;
       const authHuman = await invoke(
         [
           "hub",
@@ -4059,12 +3987,11 @@ describe(
         return { code, out: out.join("\n"), err: err.join("\n") };
       };
 
-      const initHuman = await invoke(
-        ["hub", "init", "--name", "Human Hub", "--dir", hubDir],
-        ownerState,
-        ownerEnv,
-      );
-      expect(initHuman.code, initHuman.err).toBe(0);
+      await initHub({
+        hubDir,
+        name: "Human Hub",
+        ownerIdentity: await identities.accountIdentity(ownerEnv, true),
+      });
       const hub = await startHubServer({
         hubDir,
         host: "127.0.0.1",
@@ -4225,13 +4152,12 @@ describe(
         return { code, out: out.join("\n"), err: err.join("\n") };
       };
 
-      const initHuman = await invoke(
-        ["hub", "init", "--name", "Human Hub", "--dir", hubDir],
-        ownerState,
-        ownerEnv,
-      );
-      expect(initHuman.code, initHuman.err).toBe(0);
-      const initHubPubKey = /Hub Public Key:\s+(\S+)/.exec(initHuman.out)![1]!;
+      const initialized = await initHub({
+        hubDir,
+        name: "Human Hub",
+        ownerIdentity: await identities.accountIdentity(ownerEnv, true),
+      });
+      const initHubPubKey = initialized.hubPublicKey;
       const hub = await startHubServer({
         hubDir,
         host: "127.0.0.1",
@@ -4475,31 +4401,6 @@ describe(
         );
         expect(unreachUiCode).toBe(0);
         expect(out.join("\n")).toContain("IPAB Hub Owner UI listening on");
-      }
-
-      // hub serve IPv6 bracket listen syntax ([::1]:0)
-      {
-        const { io } = makeIo((t) => {
-          if (t.includes("Hub listening on")) {
-            setImmediate(() => {
-              process.emit("SIGINT");
-            });
-          }
-        });
-        await runCli(
-          [
-            "--state-dir",
-            ownerState,
-            "hub",
-            "serve",
-            "--dir",
-            hubDir,
-            "--listen",
-            "[::1]:0",
-          ],
-          io,
-          ownerEnv,
-        );
       }
     });
   },

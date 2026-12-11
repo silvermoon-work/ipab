@@ -57,6 +57,14 @@
       "dependsOn": ["build"],
       "outputs": []
     },
+    "@ipab/hub#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
+    "@ipab/hub-protocol#lint-package": {
+      "dependsOn": ["build"],
+      "outputs": []
+    },
     "@ipab/ipfs-store#lint-package": {
       "dependsOn": ["build"],
       "outputs": []

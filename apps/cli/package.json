@@ -59,6 +59,7 @@
     "@ipld/car": "catalog:",
     "@ipld/dag-pb": "catalog:",
     "@ipab/bundle": "workspace:*",
+    "@ipab/hub-protocol": "workspace:*",
     "@ipab/ipfs-store": "workspace:*",
     "ipfs-unixfs": "catalog:",
     "ipfs-unixfs-importer": "catalog:",
@@ -71,6 +72,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@ipab/hub": "workspace:*",
     "@tailwindcss/vite": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",

@@ -14,7 +14,11 @@ import {
   signEd25519,
   verifyEd25519,
 } from "@ipab/bundle/pointer/crypto";
-import type { Identity } from "./identity.js";
+
+export interface Identity {
+  publicKey: string;
+  privateKey: string;
+}
 
 export type HubPermission = "read" | "write";
 

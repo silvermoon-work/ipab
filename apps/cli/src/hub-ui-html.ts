@@ -2,7 +2,7 @@ import type {
   HubInfoResponse,
   HubMemberSummary,
   HubPendingRequest,
-} from "./hub-protocol.js";
+} from "@ipab/hub-protocol";
 
 export type HubUiMode = "remote-proxy" | "same-host-local";
 

@@ -35,7 +35,7 @@ import {
 import { ContextHandler } from "../src/ipc.js";
 import { startHarness } from "./daemon-mcp-harness.js";
 import { HubClient } from "../src/hub-client.js";
-import { HubError } from "../src/hub-protocol.js";
+import { HubError } from "@ipab/hub-protocol";
 import { accountIdentity } from "../src/identity.js";
 import type { RunRecord } from "../src/state.js";
 

@@ -124,6 +124,25 @@ ipab --json history list --status succeeded
 ipab history remove --status failed --until 2026-11-01T00:00:00Z --yes
 ```
 
+### 自托管 Hub 与 Owner 远程管理
+
+自托管 Hub 服务端已拆分为独立包 `@ipab/hub`（可执行命令 `ipab-hub`），与
+`@ipab/cli`（`ipab`）的职责分界如下：
+
+- **独立服务端（`@ipab/hub`）**：
+  - `ipab-hub init [--dir DIR] [--name NAME] [--json]`：初始化新 Hub 数据目录（默认
+    `~/.ipab/hub`）。
+  - `ipab-hub serve [--dir DIR] [--listen HOST:PORT] [--trust-proxy] [--join-code CODE | --no-join-requests] [--json]`：启动纯无头 HTTP
+    API 服务（默认 `127.0.0.1:8787`，永不挂载 Web
+    UI，运行期绝不读取 Owner 私钥）。
+- **Owner 远程管理（保留在 `@ipab/cli`）**：
+  - `ipab hub request list|review`、`ipab hub member list|add|remove`、`ipab hub authority update`、`ipab hub ui [HUB_URL]`。
+  - 原 `ipab hub init` 与 `ipab hub serve` 已从 `@ipab/cli`
+    移除，执行时返回退出码 `2` 并提示迁移至 `ipab-hub init` / `ipab-hub serve`。
+
+完整部署、HTTPS 接入（Cloudflare Tunnel / Tailscale / Caddy /
+Nginx）与环境变量说明见 [自托管 Hub 指南](self-hosted-hub.md)。
+
 ### 模板管理
 
 ```sh

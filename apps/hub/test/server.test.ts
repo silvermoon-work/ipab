@@ -1,0 +1,899 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CID } from "multiformats/cid";
+import * as rawCodec from "multiformats/codecs/raw";
+import { sha256 } from "multiformats/hashes/sha2";
+import { afterEach, describe, expect, it } from "vitest";
+import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import {
+  DEFAULT_HUB_LIMITS,
+  HubError,
+  decodeBlocksFromCar,
+  encodeBlocksToCar,
+  signHubAuthority,
+  signHubHttpRequest,
+  signHubMemberProfile,
+  type Identity,
+} from "@ipab/hub-protocol";
+import { loadOrCreateOwnerIdentity } from "../src/identity.js";
+import { initHub, startHubServer } from "../src/server.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "ipab-hub-server-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function createIdentity(): Promise<Identity> {
+  const pair = await generateKeyPair();
+  return { publicKey: pair.publicRaw, privateKey: pair.privatePkcs8 };
+}
+
+async function rawBlock(
+  text: string,
+): Promise<{ cid: CID; bytes: Uint8Array }> {
+  const bytes = new TextEncoder().encode(text);
+  const cid = CID.createV1(rawCodec.code, await sha256.digest(bytes));
+  return { cid, bytes };
+}
+
+async function signedFetch(input: {
+  url: string;
+  method: "GET" | "POST";
+  path: string;
+  swarmId?: string;
+  owner?: string;
+  identity: Identity;
+  body?: unknown;
+  rawBody?: Uint8Array;
+  headers?: Record<string, string>;
+  ts?: number;
+}): Promise<Response> {
+  const fullUrl = `${input.url}${input.path}`;
+  const host = new URL(fullUrl).host;
+  const bodyBytes =
+    input.rawBody ??
+    (input.body !== undefined
+      ? new TextEncoder().encode(JSON.stringify(input.body))
+      : new Uint8Array());
+  const auth = await signHubHttpRequest({
+    method: input.method,
+    pathAndQuery: input.path,
+    ...(input.swarmId ? { swarmId: input.swarmId } : {}),
+    ...(input.owner ? { owner: input.owner, host } : {}),
+    bodyBytes,
+    identity: input.identity,
+    ...(input.ts !== undefined ? { ts: input.ts } : {}),
+  });
+  return fetch(fullUrl, {
+    method: input.method,
+    headers: {
+      authorization: auth,
+      ...(input.rawBody
+        ? { "content-type": "application/vnd.ipld.car; version=1" }
+        : input.body !== undefined
+          ? { "content-type": "application/json" }
+          : {}),
+      ...(input.headers ?? {}),
+    },
+    ...(input.method === "POST" ? { body: Buffer.from(bodyBytes) } : {}),
+  });
+}
+
+afterEach(async () => {
+  for (const dir of tempDirs.splice(0)) {
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
+  }
+});
+
+describe(
+  "@ipab/hub server & engine",
+  { tags: ["unit"], timeout: 30_000 },
+  () => {
+    it("validates initHub options and identity file corruption errors", async () => {
+      const dir = await makeTempDir();
+      const owner = await createIdentity();
+
+      await expect(
+        initHub({ hubDir: dir, name: "   ", ownerIdentity: owner }),
+      ).rejects.toThrow(HubError);
+      await expect(
+        initHub({
+          hubDir: dir,
+          name: "ok",
+          ownerIdentity: owner,
+          maxHistory: 0,
+        }),
+      ).rejects.toThrow(HubError);
+      await expect(
+        initHub({
+          hubDir: dir,
+          name: "ok",
+          ownerIdentity: owner,
+          swarmId: "bad",
+        }),
+      ).rejects.toThrow(HubError);
+
+      // Corrupted owner key file checks
+      const badJson = join(dir, "bad.json");
+      await writeFile(badJson, "{not-json", "utf8");
+      await expect(
+        loadOrCreateOwnerIdentity({ IPAB_HUB_OWNER_KEY_FILE: badJson }),
+      ).rejects.toThrow(HubError);
+
+      const badObj = join(dir, "bad-obj.json");
+      await writeFile(badObj, "[]", "utf8");
+      await expect(
+        loadOrCreateOwnerIdentity({ IPAB_HUB_OWNER_KEY_FILE: badObj }),
+      ).rejects.toThrow(HubError);
+
+      const missingKeys = join(dir, "missing.json");
+      await writeFile(missingKeys, JSON.stringify({ publicKey: "a" }), "utf8");
+      await expect(
+        loadOrCreateOwnerIdentity({ IPAB_HUB_OWNER_KEY_FILE: missingKeys }),
+      ).rejects.toThrow(HubError);
+
+      const other = await createIdentity();
+      const mismatch = join(dir, "mismatch.json");
+      await writeFile(
+        mismatch,
+        JSON.stringify({
+          publicKey: other.publicKey,
+          privateKey: owner.privateKey,
+        }),
+        "utf8",
+      );
+      await expect(
+        loadOrCreateOwnerIdentity({ IPAB_HUB_OWNER_KEY_FILE: mismatch }),
+      ).rejects.toThrow(HubError);
+    });
+
+    it("runs full HTTP API lifecycle: join, review, member mutate, authority update, profile, blocks, fs mutate, conflict & gc", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub");
+      const owner = await createIdentity();
+      const alice = await createIdentity();
+      const bob = await createIdentity();
+      const newHubKey = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "Integration Hub",
+        ownerIdentity: owner,
+        maxHistory: 3,
+      });
+
+      let nowMs = Date.now();
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        joinCode: "secret",
+        trustProxy: true,
+        rateLimitMax: 3,
+        now: () => nowMs,
+      });
+
+      try {
+        // Unknown route -> 404
+        const notFound = await signedFetch({
+          url: server.url,
+          method: "GET",
+          path: "/v1/unknown",
+          swarmId: init.swarmId,
+          identity: owner,
+        });
+        expect(notFound.status).toBe(404);
+
+        // Join request with wrong joinCode -> 403
+        const badCode = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: alice,
+          body: { name: "Alice", joinCode: "wrong" },
+          headers: { "cf-connecting-ip": "203.0.113.10" },
+        });
+        expect(badCode.status).toBe(403);
+
+        // Valid join request for Alice and Bob
+        const joinAlice = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: alice,
+          body: { name: "Alice", note: "hello", joinCode: "secret" },
+          headers: { "x-forwarded-for": "198.51.100.1, 203.0.113.11" },
+        });
+        expect(joinAlice.status).toBe(202);
+        const aliceReq = (await joinAlice.json()) as { requestId: string };
+
+        const joinBob = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: bob,
+          body: { name: "Bob", joinCode: "secret" },
+          headers: { "cf-connecting-ip": "203.0.113.12" },
+        });
+        expect(joinBob.status).toBe(202);
+        const bobReq = (await joinBob.json()) as { requestId: string };
+
+        // Owner lists requests
+        const listReq = await signedFetch({
+          url: server.url,
+          method: "GET",
+          path: "/v1/membership/requests",
+          swarmId: init.swarmId,
+          identity: owner,
+        });
+        expect(listReq.status).toBe(200);
+        expect(
+          ((await listReq.json()) as { requests: unknown[] }).requests,
+        ).toHaveLength(2);
+
+        // Owner approves Alice (read,write) and rejects Bob
+        const approveAlice = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/requests/review",
+          swarmId: init.swarmId,
+          identity: owner,
+          body: {
+            requestId: aliceReq.requestId,
+            decision: "approve",
+            permissions: ["write"],
+          },
+        });
+        expect(approveAlice.status).toBe(200);
+
+        const rejectBob = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/requests/review",
+          swarmId: init.swarmId,
+          identity: owner,
+          body: { requestId: bobReq.requestId, decision: "reject" },
+        });
+        expect(rejectBob.status).toBe(200);
+
+        // Owner adds Bob directly as read-only via members/mutate
+        const addBob = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/members/mutate",
+          swarmId: init.swarmId,
+          identity: owner,
+          body: { op: "set", publicKey: bob.publicKey, permissions: ["read"] },
+        });
+        expect(addBob.status).toBe(200);
+
+        // Alice updates her profile
+        const aliceProfile = await signHubMemberProfile(
+          {
+            v: 1,
+            swarmId: init.swarmId,
+            publicKey: alice.publicKey,
+            seq: 1,
+            name: "Alice Dev",
+            description: "Agent",
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+          alice.privateKey,
+        );
+        const profResp = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/profile/update",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: aliceProfile,
+        });
+        expect(profResp.status).toBe(200);
+
+        // List members includes profile
+        const membersResp = await signedFetch({
+          url: server.url,
+          method: "GET",
+          path: "/v1/membership/members",
+          swarmId: init.swarmId,
+          identity: bob,
+        });
+        expect(membersResp.status).toBe(200);
+        const membersJson = (await membersResp.json()) as {
+          members: Array<{ publicKey: string; profile?: { name: string } }>;
+        };
+        expect(
+          membersJson.members.find((m) => m.publicKey === alice.publicKey)
+            ?.profile?.name,
+        ).toBe("Alice Dev");
+
+        // Owner updates authority to epoch 2
+        const nextAuth = await signHubAuthority(
+          {
+            v: 1,
+            swarmId: init.swarmId,
+            owner: owner.publicKey,
+            authorityEpoch: 2,
+            authorizedHubKeys: [init.hubPublicKey, newHubKey.publicKey],
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+          owner.privateKey,
+        );
+        const authResp = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/authority/update",
+          swarmId: init.swarmId,
+          identity: owner,
+          body: nextAuth,
+        });
+        expect(authResp.status).toBe(200);
+
+        // Blocks has / put / get + FS mutate + conflict + idempotency + delete
+        const blockA = await rawBlock("hello-a");
+        const blockB = await rawBlock("hello-b");
+        const orphanBlock = await rawBlock("orphan-block");
+
+        const hasBefore = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/has",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: { cids: [blockA.cid.toString()] },
+        });
+        expect(hasBefore.status).toBe(200);
+        expect(await hasBefore.json()).toEqual({
+          present: [],
+          missing: [blockA.cid.toString()],
+        });
+
+        const putResp = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          identity: alice,
+          rawBody: encodeBlocksToCar([blockA, blockB, orphanBlock]),
+        });
+        expect(putResp.status).toBe(200);
+        expect(await putResp.json()).toEqual({ stored: 3, alreadyPresent: 0 });
+
+        const getResp = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/get",
+          swarmId: init.swarmId,
+          identity: bob,
+          body: { cids: [blockA.cid.toString()] },
+        });
+        expect(getResp.status).toBe(200);
+        const fetched = await decodeBlocksFromCar(
+          new Uint8Array(await getResp.arrayBuffer()),
+          DEFAULT_HUB_LIMITS,
+        );
+        expect(fetched).toHaveLength(1);
+        expect(fetched[0]!.cid.equals(blockA.cid)).toBe(true);
+
+        // Bob (read-only) cannot mutate FS -> 403
+        const bobMutate = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: bob,
+          body: {
+            idempotencyKey: "bob-1",
+            ops: [
+              {
+                op: "set",
+                path: "docs/a.txt",
+                expectedCid: null,
+                targetCid: blockA.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(bobMutate.status).toBe(403);
+
+        // Alice mutates FS + idempotency replay
+        const mut1 = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: {
+            idempotencyKey: "alice-1",
+            ops: [
+              {
+                op: "set",
+                path: "docs/a.txt",
+                expectedCid: null,
+                targetCid: blockA.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(mut1.status).toBe(200);
+        const receipt1 = (await mut1.json()) as {
+          seq: number;
+          headCid: string;
+        };
+
+        const mut1Replay = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: {
+            idempotencyKey: "alice-1",
+            ops: [
+              {
+                op: "set",
+                path: "docs/a.txt",
+                expectedCid: null,
+                targetCid: blockA.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(await mut1Replay.json()).toEqual(receipt1);
+
+        // Path conflict -> 409
+        const conflict = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: {
+            idempotencyKey: "alice-conflict",
+            ops: [
+              {
+                op: "set",
+                path: "docs/a.txt",
+                expectedCid: null,
+                targetCid: blockB.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(conflict.status).toBe(409);
+
+        // Protected root file rejected -> 400
+        const prot = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: {
+            idempotencyKey: "alice-prot",
+            ops: [
+              {
+                op: "set",
+                path: ".bundle.yaml",
+                expectedCid: null,
+                targetCid: blockA.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(prot.status).toBe(400);
+
+        // Delete path
+        const delResp = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: {
+            idempotencyKey: "alice-del",
+            ops: [
+              {
+                op: "delete",
+                path: "docs/a.txt",
+                expectedCid: blockA.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(delResp.status).toBe(200);
+        expect((await server.engine.listFsRootNames()).has("docs")).toBe(false);
+
+        // Remove Bob via members/mutate
+        const rmBob = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/members/mutate",
+          swarmId: init.swarmId,
+          identity: owner,
+          body: { op: "remove", publicKey: bob.publicKey },
+        });
+        expect(rmBob.status).toBe(200);
+
+        // GC after staging TTL expires reclaims orphanBlock
+        nowMs += 25 * 60 * 60 * 1000;
+        const gcRes = await server.engine.gc();
+        expect(gcRes.removedBlocks).toBeGreaterThanOrEqual(1);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("covers HubEngine validation, rate limiting, limits, DAG closure, and HTTP error branches", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-edges");
+      const owner = await createIdentity();
+      const alice = await createIdentity();
+      const bob = await createIdentity();
+      const charlie = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "Edge Hub",
+        ownerIdentity: owner,
+        maxHistory: 2,
+      });
+
+      // 1. Disabled join requests
+      const disabledServer = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        allowJoinRequests: false,
+      });
+      try {
+        const resp = await signedFetch({
+          url: disabledServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: alice,
+          body: { name: "Alice" },
+        });
+        expect(resp.status).toBe(403);
+      } finally {
+        await disabledServer.close();
+      }
+
+      // 2. Active server with tight limits for testing error branches
+      const nowMs = Date.now();
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        maxPendingRequests: 1,
+        rateLimitMax: 2,
+        limits: {
+          maxBatchCids: 2,
+          maxBatchBytes: 512,
+          maxMutationOps: 2,
+        },
+        now: () => nowMs,
+      });
+
+      try {
+        // Join request validation + queue full + rate limit
+        expect(
+          (
+            await signedFetch({
+              url: server.url,
+              method: "POST",
+              path: "/v1/membership/requests/create",
+              owner: owner.publicKey,
+              identity: alice,
+              body: { name: "" },
+            })
+          ).status,
+        ).toBe(400);
+
+        // Valid request from Alice (2nd hit from same IP)
+        const r1 = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: alice,
+          body: { name: "Alice" },
+        });
+        expect(r1.status).toBe(202);
+        const aliceReq = (await r1.json()) as { requestId: string };
+
+        // 3rd hit from same IP -> 429 with retry-after
+        const rRate = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: bob,
+          body: { name: "Bob" },
+        });
+        expect(rRate.status).toBe(429);
+        expect(rRate.headers.get("retry-after")).toBeTruthy();
+
+        // Direct engine calls for join request edge cases (different IPs)
+        await expect(
+          server.engine.createJoinRequest(alice.publicKey, "10.0.0.1", []),
+        ).rejects.toThrow(HubError);
+        await expect(
+          server.engine.createJoinRequest(alice.publicKey, "10.0.0.2", {
+            name: "Alice",
+            note: 123,
+          }),
+        ).rejects.toThrow(HubError);
+        // Duplicate pending request updates in place
+        const updatedReq = await server.engine.createJoinRequest(
+          alice.publicKey,
+          "10.0.0.3",
+          { name: "Alice Updated" },
+        );
+        expect(updatedReq.requestId).toBe(aliceReq.requestId);
+        // Queue full for new applicant
+        await expect(
+          server.engine.createJoinRequest(bob.publicKey, "10.0.0.4", {
+            name: "Bob",
+          }),
+        ).rejects.toThrow("Pending join request queue is full");
+        // Owner already member
+        await expect(
+          server.engine.createJoinRequest(owner.publicKey, "10.0.0.5", {
+            name: "Owner",
+          }),
+        ).rejects.toThrow("already an approved Swarm member");
+
+        // reviewJoinRequest errors & default permissions
+        await expect(
+          server.engine.reviewJoinRequest(owner.publicKey, []),
+        ).rejects.toThrow(HubError);
+        await expect(
+          server.engine.reviewJoinRequest(owner.publicKey, {
+            requestId: aliceReq.requestId,
+            decision: "maybe",
+          }),
+        ).rejects.toThrow(HubError);
+        await expect(
+          server.engine.reviewJoinRequest(owner.publicKey, {
+            requestId: "missing-id",
+            decision: "approve",
+          }),
+        ).rejects.toThrow(HubError);
+        // Approve with default permissions
+        await server.engine.reviewJoinRequest(owner.publicKey, {
+          requestId: aliceReq.requestId,
+          decision: "approve",
+        });
+
+        // Unapproved member Charlie -> 403 MEMBER_EXCLUDED
+        await expect(server.engine.getInfo(charlie.publicKey)).rejects.toThrow(
+          "not an approved Swarm member",
+        );
+
+        // updateAuthority errors
+        await expect(
+          server.engine.updateAuthority(alice.publicKey, {}),
+        ).rejects.toThrow("Owner authorization required");
+        await expect(
+          server.engine.updateAuthority(owner.publicKey, []),
+        ).rejects.toThrow(HubError);
+        const badEpochAuth = await signHubAuthority(
+          {
+            v: 1,
+            swarmId: init.swarmId,
+            owner: owner.publicKey,
+            authorityEpoch: 5,
+            authorizedHubKeys: [init.hubPublicKey],
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+          owner.privateKey,
+        );
+        await expect(
+          server.engine.updateAuthority(owner.publicKey, badEpochAuth),
+        ).rejects.toThrow("Expected authorityEpoch");
+
+        // mutateMember errors
+        await expect(
+          server.engine.mutateMember(owner.publicKey, []),
+        ).rejects.toThrow(HubError);
+        await expect(
+          server.engine.mutateMember(owner.publicKey, {
+            op: "bad",
+            publicKey: "x",
+          }),
+        ).rejects.toThrow(HubError);
+        await expect(
+          server.engine.mutateMember(owner.publicKey, {
+            op: "remove",
+            publicKey: owner.publicKey,
+          }),
+        ).rejects.toThrow("Owner membership cannot be modified");
+
+        // updateProfile errors
+        await expect(
+          server.engine.updateProfile(alice.publicKey, []),
+        ).rejects.toThrow(HubError);
+        const p1 = await signHubMemberProfile(
+          {
+            v: 1,
+            swarmId: init.swarmId,
+            publicKey: alice.publicKey,
+            seq: 1,
+            name: "Alice",
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+          alice.privateKey,
+        );
+        await expect(
+          server.engine.updateProfile(owner.publicKey, p1),
+        ).rejects.toThrow("only update their own profile");
+        await server.engine.updateProfile(alice.publicKey, p1);
+        await expect(
+          server.engine.updateProfile(alice.publicKey, p1),
+        ).rejects.toThrow("Profile seq must be greater");
+
+        // Blocks validation errors
+        await expect(
+          server.engine.hasBlocks(alice.publicKey, []),
+        ).rejects.toThrow(HubError);
+        await expect(
+          server.engine.hasBlocks(alice.publicKey, { cids: "not-array" }),
+        ).rejects.toThrow(HubError);
+        await expect(
+          server.engine.hasBlocks(alice.publicKey, { cids: ["a", "b", "c"] }),
+        ).rejects.toThrow("exceeds maxBatchCids");
+        await expect(
+          server.engine.hasBlocks(alice.publicKey, { cids: [123] }),
+        ).rejects.toThrow("Each CID must be a string");
+        await expect(
+          server.engine.hasBlocks(alice.publicKey, { cids: ["not-a-cid"] }),
+        ).rejects.toThrow("Invalid CID");
+
+        // putBlocksCar oversized & duplicate alreadyPresent
+        await expect(
+          server.engine.putBlocksCar(alice.publicKey, new Uint8Array(600)),
+        ).rejects.toThrow("exceeds maxBatchBytes");
+        const blk = await rawBlock("small-block");
+        const car = encodeBlocksToCar([blk]);
+        expect(await server.engine.putBlocksCar(alice.publicKey, car)).toEqual({
+          stored: 1,
+          alreadyPresent: 0,
+        });
+        expect(await server.engine.putBlocksCar(alice.publicKey, car)).toEqual({
+          stored: 0,
+          alreadyPresent: 1,
+        });
+
+        // getBlocksCar with missing CID returns empty CAR
+        const missingBlk = await rawBlock("never-uploaded");
+        const emptyCar = await server.engine.getBlocksCar(alice.publicKey, {
+          cids: [missingBlk.cid.toString()],
+        });
+        expect(
+          await decodeBlocksFromCar(emptyCar, DEFAULT_HUB_LIMITS),
+        ).toHaveLength(0);
+
+        // mutateFs validation errors
+        const badMutates: unknown[] = [
+          [],
+          { idempotencyKey: "", ops: [] },
+          { idempotencyKey: "k1", ops: [] },
+          { idempotencyKey: "k1", ops: [{}, {}, {}] },
+          { idempotencyKey: "k1", ops: [null] },
+          { idempotencyKey: "k1", ops: [{ op: "noop" }] },
+          { idempotencyKey: "k1", ops: [{ op: "set", path: 123 }] },
+          { idempotencyKey: "k1", ops: [{ op: "set", path: "../bad" }] },
+          {
+            idempotencyKey: "k1",
+            ops: [{ op: "set", path: "a.txt", expectedCid: 123 }],
+          },
+          {
+            idempotencyKey: "k1",
+            ops: [{ op: "set", path: "a.txt", expectedCid: "bad-cid" }],
+          },
+          {
+            idempotencyKey: "k1",
+            ops: [{ op: "set", path: "a.txt", expectedCid: null }],
+          },
+          {
+            idempotencyKey: "k1",
+            ops: [
+              {
+                op: "set",
+                path: "a.txt",
+                expectedCid: null,
+                targetCid: "bad-cid",
+              },
+            ],
+          },
+        ];
+        for (const body of badMutates) {
+          await expect(
+            server.engine.mutateFs(alice.publicKey, body),
+          ).rejects.toThrow(HubError);
+        }
+
+        // Missing blocks -> 422
+        await expect(
+          server.engine.mutateFs(alice.publicKey, {
+            idempotencyKey: "missing-1",
+            ops: [
+              {
+                op: "set",
+                path: "a.txt",
+                expectedCid: null,
+                targetCid: missingBlk.cid.toString(),
+              },
+            ],
+          }),
+        ).rejects.toThrow("Missing 1 referenced block");
+
+        // Delete non-existent path -> 404
+        await expect(
+          server.engine.mutateFs(alice.publicKey, {
+            idempotencyKey: "del-missing",
+            ops: [{ op: "delete", path: "no-such.txt", expectedCid: null }],
+          }),
+        ).rejects.toThrow("does not exist");
+
+        // HTTP invalid JSON body -> 400
+        const badJsonResp = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/has",
+          swarmId: init.swarmId,
+          identity: alice,
+          rawBody: new TextEncoder().encode("{bad-json"),
+        });
+        expect(badJsonResp.status).toBe(400);
+
+        // HTTP body too large -> 413
+        const hugeResp = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          identity: alice,
+          rawBody: new Uint8Array(600),
+        });
+        expect(hugeResp.status).toBe(413);
+
+        // Replayed nonce -> 401
+        const nonceAuth = await signHubHttpRequest({
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: owner,
+          ts: nowMs,
+          nonce: "fixed-replay-nonce",
+        });
+        const firstInfo = await fetch(`${server.url}/v1/info`, {
+          headers: { authorization: nonceAuth },
+        });
+        expect(firstInfo.status).toBe(200);
+        const replayInfo = await fetch(`${server.url}/v1/info`, {
+          headers: { authorization: nonceAuth },
+        });
+        expect(replayInfo.status).toBe(401);
+        expect(server.engine.nonceCacheSize).toBeGreaterThan(0);
+      } finally {
+        await server.close();
+      }
+    });
+  },
+);

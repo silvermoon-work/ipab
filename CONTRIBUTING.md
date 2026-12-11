@@ -1,7 +1,8 @@
 # Contributing
 
-本仓库为 IPAB 核心仓，包含 8 个 npm 交付包（内核与 CLI：`@ipab/ipfs-store`、
-`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/cli`；App SDK：`@ipab/app-sdk`、
+本仓库为 IPAB 核心仓，包含 10 个 npm 交付包（内核、协议与宿主：
+`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、
+`@ipab/hub-protocol`、`@ipab/hub`、`@ipab/cli`；App SDK：`@ipab/app-sdk`、
 `@ipab/mcp-apps-sdk`、`@ipab/open-sdk`、`@ipab/web-app-sdk`）、系统控制面 App
 Bundles 与核心自测框架（`@ipab/testlab` / `test/*`）。Check/Silvermoon、Slides
 与孵化期领域 Apps 已迁出至独立仓库，详见

@@ -7,8 +7,7 @@ import {
   normalizeHubUrl,
   parseHubPermissions,
   type HubPermission,
-} from "./hub-protocol.js";
-import { initHub, startHubServer } from "./hub-server.js";
+} from "@ipab/hub-protocol";
 import {
   recordDiagnosticEvent,
   recordHubHealthObservation,
@@ -50,35 +49,6 @@ export interface HubCliParsed {
 
 function hubCacheDir(stateDir: string): string {
   return join(stateDir, "hub-cache");
-}
-
-function parseListenAddress(raw: string): { host: string; port: number } {
-  const trimmed = raw.trim();
-  let host: string;
-  let portStr: string;
-  if (trimmed.startsWith("[")) {
-    const end = trimmed.indexOf("]:");
-    if (end === -1) {
-      syntax(`Invalid --listen address "${raw}". Expected host:port.`);
-    }
-    host = trimmed.slice(1, end);
-    portStr = trimmed.slice(end + 2);
-  } else {
-    const colon = trimmed.lastIndexOf(":");
-    if (colon <= 0) {
-      syntax(`Invalid --listen address "${raw}". Expected host:port.`);
-    }
-    host = trimmed.slice(0, colon);
-    portStr = trimmed.slice(colon + 1);
-  }
-  if (!/^\d+$/.test(portStr)) {
-    syntax(`Invalid port in --listen "${raw}".`);
-  }
-  const port = Number(portStr);
-  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
-    syntax(`Port in --listen "${raw}" must be between 0 and 65535.`);
-  }
-  return { host, port };
 }
 
 function parsePermissionsOption(raw: string | undefined): HubPermission[] {
@@ -293,90 +263,6 @@ export async function runHubCommand(
 
   try {
     switch (parsed.path) {
-      case "hub init": {
-        const hubDir =
-          typeof parsed.options.dir === "string"
-            ? resolve(parsed.options.dir)
-            : join(stateDir, "hub");
-        const name =
-          typeof parsed.options.name === "string"
-            ? parsed.options.name
-            : "ipab-hub";
-        let maxHistory: number | undefined;
-        if (typeof parsed.options["max-history"] === "string") {
-          const num = Number(parsed.options["max-history"]);
-          if (!Number.isSafeInteger(num) || num < 1) {
-            syntax("--max-history must be a positive integer.");
-          }
-          maxHistory = num;
-        }
-        const ownerIdentity = await accountIdentity(env, true);
-        const result = await initHub({
-          hubDir,
-          name,
-          ownerIdentity,
-          ...(maxHistory !== undefined ? { maxHistory } : {}),
-        });
-        emit(
-          result,
-          [
-            `Initialized Hub Swarm "${result.name}"`,
-            `  Directory: ${result.hubDir}`,
-            `  Swarm ID: ${result.swarmId}`,
-            `  Owner: ${result.owner}`,
-            `  Hub Public Key: ${result.hubPublicKey}`,
-            `  HEAD (seq ${result.seq}): ${result.headCid}`,
-          ].join("\n"),
-        );
-        return 0;
-      }
-
-      case "hub serve": {
-        const hubDir =
-          typeof parsed.options.dir === "string"
-            ? resolve(parsed.options.dir)
-            : join(stateDir, "hub");
-        const listen = parseListenAddress(
-          typeof parsed.options.listen === "string"
-            ? parsed.options.listen
-            : "127.0.0.1:8787",
-        );
-        const server = await startHubServer({
-          hubDir,
-          host: listen.host,
-          port: listen.port,
-          trustProxy: Boolean(parsed.options["trust-proxy"]),
-          allowJoinRequests: !parsed.options["no-join-requests"],
-          ...(typeof parsed.options["join-code"] === "string"
-            ? { joinCode: parsed.options["join-code"] }
-            : {}),
-        });
-        emit(
-          {
-            url: server.url,
-            host: server.host,
-            port: server.port,
-            swarmId: server.engine.swarmId,
-            owner: server.engine.owner,
-            seq: server.engine.seq,
-            headCid: server.engine.headCid,
-          },
-          `Hub listening on ${server.url} (swarm ${server.engine.swarmId}, owner ${server.engine.owner})`,
-        );
-
-        await new Promise<void>((resolveStop) => {
-          const stop = () => {
-            process.removeListener("SIGINT", stop);
-            process.removeListener("SIGTERM", stop);
-            resolveStop();
-          };
-          process.once("SIGINT", stop);
-          process.once("SIGTERM", stop);
-        });
-        await server.close();
-        return 0;
-      }
-
       case "hub ui": {
         const portRaw =
           typeof parsed.options.port === "string"

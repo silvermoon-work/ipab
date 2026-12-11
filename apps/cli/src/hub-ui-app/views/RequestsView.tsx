@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Check, Clock, Inbox, Search, X } from "lucide-react";
 import type { HubOwnerUiSnapshot } from "../../hub-ui-html.js";
-import type { HubPermission } from "../../hub-protocol.js";
+import type { HubPermission } from "@ipab/hub-protocol";
 import {
   HubApiError,
   fmtRelativeRemaining,

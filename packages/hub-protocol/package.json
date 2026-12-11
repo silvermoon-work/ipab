@@ -1,0 +1,66 @@
+{
+  "name": "@ipab/hub-protocol",
+  "version": "0.1.0-rc.0",
+  "private": false,
+  "description": "Shared IPAB Swarm Hub wire protocol, cryptographic signing, CAR helpers, and UnixFS tree mutations.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "files": [
+    "dist",
+    "src"
+  ],
+  "homepage": "https://github.com/silvermoon-work/ipab#readme",
+  "bugs": {
+    "url": "https://github.com/silvermoon-work/ipab/issues"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./unixfs": {
+      "types": "./dist/unixfs.d.ts",
+      "import": "./dist/unixfs.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/silvermoon-work/ipab.git",
+    "directory": "packages/hub-protocol"
+  },
+  "scripts": {
+    "prepublishOnly": "publish-gate check --workflow ci.yaml --workflow release-validation.yaml",
+    "build": "tsc --project tsconfig.build.json",
+    "lint-package": "publint --strict",
+    "typecheck": "tsc --noEmit --project tsconfig.json",
+    "test": "vitest run --root . --config ../../vitest.config.ts",
+    "test-ci": "vitest run --root . --config ../../vitest.config.ts --tags-filter \"(unit or mock) and !release-e2e\"",
+    "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
+  },
+  "dependencies": {
+    "@ipab/bundle": "workspace:*",
+    "@ipab/ipfs-store": "workspace:*",
+    "@ipld/car": "catalog:",
+    "@ipld/dag-cbor": "catalog:",
+    "@ipld/dag-pb": "catalog:",
+    "ipfs-unixfs": "catalog:",
+    "multiformats": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

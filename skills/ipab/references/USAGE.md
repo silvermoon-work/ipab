@@ -53,13 +53,13 @@ Swarm（未保存默认时为 `local`；v7 匹配路径及 Bundle
 ### 创建、接入与管理自托管 Hub Swarm
 
 ```sh
-# 1. 初始化并启动自托管 Hub
-ipab hub init --name "Work" --url https://hub.example.com
-ipab hub serve --port 8787
+# 1. 在 Hub 主机安装独立服务端 `@ipab/hub` 并初始化、启动
+ipab-hub init --name "Work"
+ipab-hub serve --listen 127.0.0.1:8787
 
-# 2. 新设备接入已有 Hub Swarm
+# 2. 新设备接入已有 Hub Swarm（需通过反向代理/Tunnel/Tailscale 提供 HTTPS URL）
 ipab swarm join https://hub.example.com --alias work
-# Owner 在 Hub 控制面或 CLI 批准后，新设备完成连接：
+# Owner 在个人设备通过 `ipab hub request review` 或 `ipab hub ui` 远程批准后，新设备完成连接：
 ipab swarm connect https://hub.example.com --alias work
 ```
 

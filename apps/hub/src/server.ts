@@ -22,18 +22,18 @@ import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { bundleLimits } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { protectAccountOnly } from "@ipab/bundle/pointer/protected-files";
 import { parseSwarmRootState, swarmRootType } from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { HostError } from "./host-error.js";
 import {
   DEFAULT_HUB_LIMITS,
   DEFAULT_MAX_HISTORY,
   DEFAULT_MAX_PENDING_REQUESTS,
   DEFAULT_REQUEST_RATE_LIMIT_MAX,
   DEFAULT_REQUEST_RATE_LIMIT_WINDOW_MS,
+  DEFAULT_REQUEST_TTL_MS,
   DEFAULT_STAGING_TTL_MS,
   MAX_JOIN_REQUEST_BODY_BYTES,
-  DEFAULT_REQUEST_TTL_MS,
   HubError,
   NonceReplayCache,
   bootstrapAuthScope,
@@ -62,17 +62,16 @@ import {
   type HubPermission,
   type HubProfilesMap,
   type HubSnapshot,
-} from "./hub-protocol.js";
-import type { Identity } from "./identity.js";
-import { secureNew } from "./identity.js";
-import { jsonBundle } from "./swarm.js";
-import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
+  type Identity,
+} from "@ipab/hub-protocol";
 import {
   applyUnixfsMutations,
+  createJsonBundle,
   listUnixfsDirectory,
+  normalizeSwarmFsPath,
   resolveUnixfsPath,
   type UnixfsMutation,
-} from "./unixfs-tree.js";
+} from "@ipab/hub-protocol/unixfs";
 
 const DEFAULT_PROTECTED_ROOT_FILES = new Set([
   ".bundle.yaml",
@@ -183,12 +182,12 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
   await mkdir(options.hubDir, { recursive: true });
   const identityPath = join(options.hubDir, "hub-identity.json");
   await atomicWriteJson(identityPath, hubIdentity);
-  await secureNew(identityPath, false).catch(() => {});
+  await protectAccountOnly(identityPath).catch(() => {});
 
   const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
   try {
     const configUrl = `https://example.invalid/v1/${swarmId}/${swarmId}`;
-    const fsRootStr = await jsonBundle(
+    const fsRootStr = await createJsonBundle(
       store,
       swarmRootType,
       parseSwarmRootState({
@@ -1353,19 +1352,11 @@ export class HubEngine {
             ? { op: "set", path: op.path, targetCid: CID.parse(op.targetCid) }
             : { op: "delete", path: op.path },
         );
-        let applied;
-        try {
-          applied = await applyUnixfsMutations(
-            reader,
-            currentFsRoot,
-            unixfsOps,
-          );
-        } catch (cause) {
-          if (cause instanceof HostError) {
-            throw new HubError(400, "INVALID_REQUEST", cause.message);
-          }
-          throw cause;
-        }
+        const applied = await applyUnixfsMutations(
+          reader,
+          currentFsRoot,
+          unixfsOps,
+        );
         const receipt = await this.advanceSnapshot({
           fsRootCid: applied.newRootCid.toV1(),
         });
@@ -1373,7 +1364,6 @@ export class HubEngine {
           this.stagedBlocks.delete(committedCid);
         }
         this.state.idempotency[scopedKey] = receipt;
-        // Keep idempotency map bounded.
         const keys = Object.keys(this.state.idempotency);
         if (keys.length > 512) {
           for (const old of keys.slice(0, keys.length - 512)) {

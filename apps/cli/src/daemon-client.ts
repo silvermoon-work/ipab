@@ -1222,12 +1222,6 @@ export class DaemonClient {
           }
           resolveDone();
         };
-        if (options.signal?.aborted) {
-          onAbort();
-          return;
-        }
-        options.signal?.addEventListener("abort", onAbort, { once: true });
-
         req.on("error", (cause) => {
           options.signal?.removeEventListener("abort", onAbort);
           if (!headerSettled) {
@@ -1246,6 +1240,11 @@ export class DaemonClient {
           }
           resolveDone();
         });
+        if (options.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal?.addEventListener("abort", onAbort, { once: true });
         req.end();
       });
     },

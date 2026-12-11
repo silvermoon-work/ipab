@@ -190,6 +190,203 @@ describe(
       vi.restoreAllMocks();
     });
 
+    it.each([
+      "read",
+      "link",
+      "beginOpenSession",
+      "cancelOpenSession",
+      "submitBundleResult",
+    ])(
+      "reclaims %s results when cancellation wins before the IPC reply",
+      async (operation) => {
+        let resolveOperation!: (value: unknown) => void;
+        const pending = new Promise<unknown>((resolve) => {
+          resolveOperation = resolve;
+        });
+        vi.spyOn(ContextHandler.prototype, "handle").mockReturnValueOnce(
+          pending,
+        );
+        const cancelRead = vi
+          .spyOn(ContextHandler.prototype, "cancelRead")
+          .mockResolvedValue(undefined);
+        const discarded = vi.spyOn(output, "discardBundleResult");
+        const reply = new Promise<unknown>((accept) => {
+          transport.client.once("message", accept);
+        });
+        transport.emit("message", {
+          version: 1,
+          id: 5001,
+          operation,
+          args: {},
+        });
+        transport.emit("message", {
+          version: 1,
+          id: 5002,
+          operation: "cancel",
+          args: 5001,
+        });
+        resolveOperation(7);
+        expect(await reply).toMatchObject({
+          id: 5001,
+          error: "Context operation cancelled.",
+          errorCode: "OPERATION_ABORTED",
+        });
+        if (operation === "read") {
+          expect(cancelRead).toHaveBeenCalledWith(7, expect.any(Error));
+        } else if (operation === "submitBundleResult") {
+          expect(discarded).toHaveBeenCalledOnce();
+        } else {
+          await expect(output.finalize()).rejects.toThrow(
+            "Context operation cancelled.",
+          );
+        }
+        expect(fatal).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects queued Host sends when the channel closes before the open reply", async () => {
+      let queued!: Promise<unknown>;
+      await setupServer({
+        grantedCapabilities: new Set(["channels"]),
+        channels: new Map([
+          [
+            "ipab.early-close",
+            {
+              onOpen(endpoint) {
+                queued = endpoint
+                  .send({ jsonrpc: "2.0", method: "initialize" })
+                  .then(
+                    () => null,
+                    (error: unknown) => error,
+                  );
+                return endpoint.close("Host cancelled startup");
+              },
+            },
+          ],
+        ]),
+      });
+      await client.initialize();
+      const channel = await client.context.openChannel("ipab.early-close");
+      await expect(queued).resolves.toMatchObject({ code: "CHANNEL_CLOSED" });
+      await expect.poll(() => channel.closed).toBe(true);
+      await expect(
+        channel.send({ jsonrpc: "2.0", method: "after-close" }),
+      ).rejects.toMatchObject({ code: "CHANNEL_CLOSED" });
+      expect(fatal).not.toHaveBeenCalled();
+    });
+
+    it("stops buffered and live channel delivery immediately when a listener closes the endpoint", async () => {
+      let endpoint!: Parameters<KernelChannelHandler["onOpen"]>[0];
+      await setupServer({
+        grantedCapabilities: new Set(["channels"]),
+        channels: new Map([
+          [
+            "ipab.reentrant",
+            {
+              onOpen(opened) {
+                endpoint = opened;
+              },
+            },
+          ],
+        ]),
+      });
+      await client.initialize();
+      const channel = await client.context.openChannel("ipab.reentrant");
+      const second = vi.fn();
+      const unsubscribedClose = vi.fn();
+      endpoint.onClose(unsubscribedClose)();
+      for (const id of [1, 2, 3]) {
+        transport.emit("message", {
+          version: 1,
+          kind: "channel.message",
+          channelId: channel.channelId,
+          payload: { jsonrpc: "2.0", method: "buffered", id },
+        });
+      }
+      const first = vi.fn((message: JsonRpcMessage) => {
+        if (message.id === 1) endpoint.onMessage(second);
+        else void endpoint.close("Listener stopped delivery");
+      });
+      endpoint.onMessage(first);
+      expect(first.mock.calls.map(([message]) => message.id)).toEqual([1, 2]);
+      expect(second).not.toHaveBeenCalled();
+      expect(unsubscribedClose).not.toHaveBeenCalled();
+      await expect.poll(() => channel.closed).toBe(true);
+
+      const live = await client.context.openChannel("ipab.reentrant");
+      endpoint.onMessage(() => {
+        void endpoint.close("Stopped live delivery");
+      });
+      endpoint.onMessage(second);
+      transport.emit("message", {
+        version: 1,
+        kind: "channel.message",
+        channelId: live.channelId,
+        payload: { jsonrpc: "2.0", method: "live" },
+      });
+      expect(second).not.toHaveBeenCalled();
+      await expect.poll(() => live.closed).toBe(true);
+      expect(fatal).not.toHaveBeenCalled();
+    });
+
+    it("surfaces Host channel send callback failures without reporting success", async () => {
+      let endpoint!: Parameters<KernelChannelHandler["onOpen"]>[0];
+      await setupServer({
+        grantedCapabilities: new Set(["channels"]),
+        channels: new Map([
+          [
+            "ipab.failed-send",
+            {
+              onOpen(opened) {
+                endpoint = opened;
+              },
+            },
+          ],
+        ]),
+      });
+      await client.initialize();
+      await client.context.openChannel("ipab.failed-send");
+      const failure = new Error("Owned IPC transport disconnected");
+      vi.spyOn(transport, "send").mockImplementationOnce((_frame, callback) => {
+        callback?.(failure);
+        return false;
+      });
+      await expect(
+        endpoint.send({ jsonrpc: "2.0", method: "ping" }),
+      ).rejects.toMatchObject({ code: "OPERATION_FAILED", cause: failure });
+    });
+
+    it("rejects malformed legacy reads and inspections without allocating streams and refuses RPC after close", async () => {
+      const handler = new ContextHandler({
+        store: work.store,
+        owner,
+        output,
+        appCid,
+        enableChannels: true,
+      });
+      const signal = new AbortController().signal;
+      expect(await handler.handle("handshake", {}, signal)).toHaveProperty(
+        "capabilities",
+        expect.arrayContaining(["channels"]),
+      );
+      for (const [operation, args, message] of [
+        ["inspectBundle", { reference: "" }, "1..2048"],
+        ["inspectBundle", { reference: "x".repeat(2049) }, "1..2048"],
+        ["read", { rootCid: 123 }, "Invalid read request"],
+        ["read", { rootCid: appCid, path: 123 }, "Invalid read request"],
+      ] as const) {
+        await expect(handler.handle(operation, args, signal)).rejects.toThrow(
+          message,
+        );
+      }
+      expect(handler.activeStreamCount).toBe(0);
+      await handler.close();
+      await expect(handler.handle("handshake", {}, signal)).rejects.toThrow(
+        "Context handler is closed.",
+      );
+      expect(handler.activeStreamCount).toBe(0);
+    });
+
     it("TC-05: performs v1 handshake without legacy fallback and exposes immutable 6 primitives", async () => {
       // Uninitialized appCid throws IpabAbiError("OPERATION_FAILED")
       expect(() => client.context.appCid).toThrow(IpabAbiError);

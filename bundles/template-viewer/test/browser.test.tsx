@@ -3,6 +3,10 @@ import { act, createElement } from "react";
 import { createRoot, hydrateRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  ConnectMcpAppViewOptions,
+  McpAppViewClient,
+} from "@ipab/open-sdk/mcp-apps/view";
 import {
   canonicalTemplateSchemaCid,
   type TemplateBundleViewData,
@@ -109,7 +113,87 @@ function findButton(label: string): HTMLButtonElement {
   return match;
 }
 
+function viewClient() {
+  return {
+    hostContext: {},
+    hostCapabilities: {},
+    closed: false,
+    callTool: vi.fn<McpAppViewClient["callTool"]>(),
+    readResource: vi.fn<McpAppViewClient["readResource"]>(),
+    close: vi.fn(),
+    updateModelContext: vi.fn(),
+    scheduleModelContext: vi.fn(),
+    sendMessage: vi.fn(),
+    notifySizeChanged: vi.fn(),
+    startPolling: vi.fn(),
+  };
+}
+
 describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
+  it("uses a tool notification arriving during handshake without fetching stale session state", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const client = viewClient();
+    let callbacks: ConnectMcpAppViewOptions | undefined;
+    await act(async () => {
+      root = mountMcpTemplateView(container, {
+        connect(options) {
+          callbacks = options;
+          options.onToolResult?.({ structuredContent: { model: fixture } });
+          return Promise.resolve(client);
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(client.callTool).not.toHaveBeenCalled();
+    expect(container.querySelector(".tv-title")?.textContent).toBe(
+      fixture.title,
+    );
+    act(() => {
+      callbacks?.onToolResult?.({ structuredContent: {} });
+      callbacks?.onHostContextChanged?.({ theme: "" });
+    });
+    expect(container.querySelector(".tv-title")?.textContent).toBe(
+      fixture.title,
+    );
+    act(() => {
+      callbacks?.onToolResult?.({
+        structuredContent: { model: { ...fixture, title: "Updated template" } },
+      });
+      callbacks?.onHostContextChanged?.({ theme: "dark" });
+    });
+    expect(container.querySelector(".tv-title")?.textContent).toBe(
+      "Updated template",
+    );
+    expect(
+      container.querySelector("[data-theme]")?.getAttribute("data-theme"),
+    ).toBe("dark");
+  });
+
+  it("closes a handshake that completes after unmount without requesting session state", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const client = viewClient();
+    let connected!: (client: McpAppViewClient) => void;
+    await act(async () => {
+      root = mountMcpTemplateView(container, {
+        connect: () =>
+          new Promise<McpAppViewClient>((resolve) => {
+            connected = resolve;
+          }),
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      root?.unmount();
+      root = undefined;
+      connected(client);
+      await Promise.resolve();
+    });
+    expect(client.close).toHaveBeenCalledExactlyOnceWith();
+    expect(client.callTool).not.toHaveBeenCalled();
+  });
+
   it("hydrates SSR output cleanly and live-renders parameter changes", async () => {
     await mount(fixture, true);
     expect(document.querySelector(".tv-title")?.textContent).toBe(

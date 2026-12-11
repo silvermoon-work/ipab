@@ -219,6 +219,441 @@ function makeMockHost(
 }
 
 describe("System Console unit contracts", { tags: ["unit"] }, () => {
+  it("rejects malformed paging requests before querying logs or session data", async () => {
+    const cid = await fakeCid("console-paging-validation");
+    const grant = createConsoleGrant({
+      runId: "run-console-1",
+      appCid: cid,
+      currentBuiltinConsoleCid: cid,
+      generation: "gen-1",
+    })!;
+    const readLogPage = vi.fn<NonNullable<SystemConsolePorts["readLogPage"]>>();
+    const { host } = makeMockHost({ readLogPage });
+    const signal = new AbortController().signal;
+    for (const request of [
+      { kind: 123 },
+      { kind: "session", sessionId: 123 },
+      { kind: "runs", cursor: 123 },
+      {
+        kind: "diagnostics",
+        cursor: Buffer.from("null").toString("base64url"),
+      },
+      { kind: "log", runId: 123, stream: "stdout" },
+      ...[
+        { offsetBytes: "0" },
+        { offsetBytes: 0.5 },
+        { limitBytes: "1" },
+        { limitBytes: 1.5 },
+        { limitBytes: 1_048_577 },
+      ].map((paging) => ({
+        kind: "log",
+        runId: "run-console-1",
+        stream: "stdout",
+        ...paging,
+      })),
+    ]) {
+      await expect(host.query(grant, request, signal)).rejects.toMatchObject({
+        code: "CONSOLE_INVALID_ARGUMENT",
+      });
+    }
+    expect(readLogPage).not.toHaveBeenCalled();
+  });
+
+  it("releases the query slot after an oversized session response", async () => {
+    const cid = await fakeCid("console-response-limit");
+    const grant = createConsoleGrant({
+      runId: "run-console-1",
+      appCid: cid,
+      currentBuiltinConsoleCid: cid,
+      generation: "gen-1",
+    })!;
+    const sessions = [
+      sampleSession({
+        checkpoints: Array.from({ length: 15_000 }, (_, revision) => ({
+          bundleCid: "cid-checkpoint",
+          revision,
+          createdAt: "2026-12-08T00:00:00.000Z",
+        })),
+      }),
+    ];
+    const { host } = makeMockHost({}, { sessions });
+    const signal = new AbortController().signal;
+    const request = { kind: "session", sessionId: "sess-1" };
+    await expect(host.query(grant, request, signal)).rejects.toMatchObject({
+      code: "CONSOLE_LIMIT_EXCEEDED",
+    });
+    sessions[0] = sampleSession();
+    await expect(host.query(grant, request, signal)).resolves.toMatchObject({
+      session: { sessionId: "sess-1", checkpoints: sessions[0].checkpoints },
+    });
+  });
+
+  it("reports non-Error observation failures without suppressing healthy domains", async () => {
+    const cid = await fakeCid("console-non-error-observation");
+    const grant = createConsoleGrant({
+      runId: "run-console-1",
+      appCid: cid,
+      currentBuiltinConsoleCid: cid,
+      generation: "gen-1",
+    })!;
+    const { host } = makeMockHost({
+      observeStorage: vi
+        .fn<SystemConsolePorts["observeStorage"]>()
+        .mockRejectedValue("Storage unavailable"),
+      listHubSwarms: vi
+        .fn<NonNullable<SystemConsolePorts["listHubSwarms"]>>()
+        .mockRejectedValue("Hub registry unavailable"),
+    });
+    await expect(
+      host.query(grant, { kind: "overview" }, new AbortController().signal),
+    ).resolves.toMatchObject({
+      storage: {
+        completeness: "unknown",
+        error: { code: "STORAGE_UNAVAILABLE", message: "Storage unavailable" },
+      },
+      connections: {
+        completeness: "unknown",
+        error: {
+          code: "CONNECTIONS_UNAVAILABLE",
+          message: "Hub registry unavailable",
+        },
+      },
+      runs: { completeness: "complete", error: null },
+      diagnostics: { completeness: "complete", error: null },
+    });
+  });
+
+  it("paginates active sessions and deduplicated connections without dropping or repeating entries", async () => {
+    const cid = await fakeCid("console-active-pagination");
+    const grant = createConsoleGrant({
+      runId: "run-console-1",
+      appCid: cid,
+      currentBuiltinConsoleCid: cid,
+      generation: "gen-1",
+    })!;
+    const local = { cid: "local", alias: "local", local: true };
+    const hub = {
+      alias: "shared",
+      url: "https://hub.example.invalid",
+      owner: "owner",
+      knownAuthorityEpoch: 1,
+    };
+    const { host } = makeMockHost(
+      {
+        listSwarms: () => [
+          local,
+          local,
+          { cid: "legacy-a", alias: "a" },
+          { cid: "legacy-b", alias: "b" },
+        ],
+        listHubSwarms: () => Promise.resolve([hub, hub]),
+      },
+      {
+        sessions: Array.from({ length: 3 }, (_, index) =>
+          sampleSession({
+            sessionId: `s${String(index)}`,
+            runId: null,
+          }),
+        ),
+      },
+    );
+    const signal = new AbortController().signal;
+    const keys: string[] = [];
+    let cursor: string | null = null;
+    for (let index = 0; index < 3; index += 1) {
+      const page = (await host.query(
+        grant,
+        {
+          kind: "runs",
+          limit: 1,
+          ...(cursor ? { cursor } : {}),
+        },
+        signal,
+      )) as { items: Array<{ key: string }>; nextCursor: string | null };
+      expect(page.items).toHaveLength(1);
+      keys.push(page.items[0]!.key);
+      cursor = page.nextCursor;
+    }
+    expect(keys.sort()).toEqual(["session:s0", "session:s1", "session:s2"]);
+    expect(cursor).toBeNull();
+    const first = (await host.query(
+      grant,
+      {
+        kind: "connections",
+        limit: 2,
+      },
+      signal,
+    )) as { items: Array<{ identityKey: string }>; nextCursor: string };
+    const last = (await host.query(
+      grant,
+      {
+        kind: "connections",
+        limit: 2,
+        cursor: first.nextCursor,
+      },
+      signal,
+    )) as { items: Array<{ identityKey: string }>; nextCursor: null };
+    const identities = [...first.items, ...last.items].map(
+      (item) => item.identityKey,
+    );
+    expect(identities).toHaveLength(4);
+    expect(new Set(identities).size).toBe(4);
+    expect(last.nextCursor).toBeNull();
+  });
+
+  it("does not pass incomplete diagnostic cursors to the journal", async () => {
+    const cid = await fakeCid("console-diagnostic-cursor");
+    const grant = createConsoleGrant({
+      runId: "run-console-1",
+      appCid: cid,
+      currentBuiltinConsoleCid: cid,
+      generation: "gen-1",
+    })!;
+    const queryDiagnostics = vi
+      .fn<NonNullable<SystemConsolePorts["queryDiagnostics"]>>()
+      .mockReturnValue({
+        items: [],
+        nextCursor: null,
+        coverageStart: null,
+        totalRetained: 0,
+      });
+    const { host, ports } = makeMockHost({ queryDiagnostics });
+    for (const fields of [
+      {},
+      { observedAt: "2026-12-08T00:00:00.000Z", eventId: 123 },
+    ]) {
+      const cursor = Buffer.from(
+        JSON.stringify({
+          scope: "diagnostics",
+          generation: "gen-1",
+          ...fields,
+        }),
+      ).toString("base64url");
+      await host.query(
+        grant,
+        { kind: "diagnostics", cursor },
+        new AbortController().signal,
+      );
+      expect(queryDiagnostics).toHaveBeenLastCalledWith(ports.stateDir, {
+        limit: 25,
+        cursor: null,
+      });
+    }
+  });
+
+  it("uses the on-disk observation defaults and recovers confirmed operations after ticket expiry", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ipab-console-defaults-"));
+    try {
+      const cid = await fakeCid("console-observation-defaults");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cid,
+        currentBuiltinConsoleCid: cid,
+        generation: "gen-1",
+      })!;
+      const { ports, nowRef } = makeMockHost({ stateDir: root });
+      const diskPorts: SystemConsolePorts = {
+        stateDir: root,
+        generation: ports.generation,
+        now: () => nowRef.value,
+        isRunActive: ports.isRunActive,
+        currentBuiltinConsoleCid: ports.currentBuiltinConsoleCid,
+        listActiveRuns: ports.listActiveRuns,
+        listHistoryRuns: ports.listHistoryRuns,
+        getHistoryRun: ports.getHistoryRun,
+        listSessions: ports.listSessions,
+        getSession: ports.getSession,
+        closeSessionVerified: ports.closeSessionVerified,
+        listSwarms: ports.listSwarms,
+        observeStorage: ports.observeStorage,
+        builtinSummary: ports.builtinSummary,
+        persistOperations: true,
+      };
+      const host = new SystemConsoleHost(diskPorts);
+      const signal = new AbortController().signal;
+      await expect(
+        host.query(grant, { kind: "overview" }, signal),
+      ).resolves.toMatchObject({
+        diagnostics: { value: { totalRetained: 0 }, error: null },
+        connections: { value: { total: 1 }, error: null },
+      });
+      await expect(
+        host.refresh(grant, undefined, signal),
+      ).resolves.toMatchObject({
+        refreshed: 0,
+        failed: 0,
+      });
+      await expect(
+        host.query(grant, { kind: "diagnostics" }, signal),
+      ).resolves.toMatchObject({ items: [], nextCursor: null });
+      await expect(
+        host.query(
+          grant,
+          {
+            kind: "log",
+            runId: "missing",
+            stream: "stdout",
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ page: { state: "disabled", text: "" } });
+      const request = { sessionId: "sess-1", action: "save" };
+      const expired = await host.closePreview(grant, request, signal);
+      nowRef.value += CONSOLE_TICKET_TTL_MS;
+      const fresh = await host.closePreview(grant, request, signal);
+      await expect(
+        host.closeCommit(
+          grant,
+          {
+            ticket: expired.ticket,
+            expectedControlVersion: expired.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_CONFIRMATION_EXPIRED" });
+      const operation = await host.closeCommit(
+        grant,
+        {
+          ticket: fresh.ticket,
+          expectedControlVersion: fresh.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      const recovered = new SystemConsoleHost(diskPorts);
+      await expect(
+        recovered.query(
+          grant,
+          {
+            kind: "closeStatus",
+            operationId: operation.operationId,
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ operation });
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it.each(["unlinked", "running", "committed"] as const)(
+    "keeps close confirmation uncertain with %s history instead of inventing a saved result",
+    async (historyState) => {
+      const cid = await fakeCid("console-close-evidence");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cid,
+        currentBuiltinConsoleCid: cid,
+        generation: "gen-1",
+      })!;
+      const session = sampleSession({
+        runId: historyState === "unlinked" ? null : "run-editor-1",
+        readOnly: true,
+      });
+      const history: RunRecord[] =
+        historyState === "committed"
+          ? [
+              {
+                id: "run-editor-1",
+                origin: "open",
+                appCid: cid,
+                argv: [],
+                startedAt: "2026-12-08T00:00:00.000Z",
+                endedAt: "2026-12-08T00:01:00.000Z",
+                status: "succeeded",
+                appExitCode: 0,
+                outputCid: "cid-history-output",
+                retention: { owned: false, state: "none" },
+                error: null,
+              },
+            ]
+          : [];
+      const close = vi
+        .fn<SystemConsolePorts["closeSessionVerified"]>()
+        .mockResolvedValue({
+          sessionId: session.sessionId,
+          status: "uncertain",
+          action: "close",
+          saveRequested: false,
+          savedConfirmed: false,
+          processExited: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          error: "Process is still active",
+        });
+      const { host } = makeMockHost(
+        { closeSessionVerified: close },
+        {
+          sessions: [session],
+          history,
+        },
+      );
+      const signal = new AbortController().signal;
+      const preview = await host.closePreview(
+        grant,
+        {
+          sessionId: session.sessionId,
+          action: "close",
+        },
+        signal,
+      );
+      const operation = await host.closeCommit(
+        grant,
+        {
+          ticket: preview.ticket,
+          expectedControlVersion: preview.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      expect(operation).toMatchObject({
+        status: "uncertain",
+        savedConfirmed: false,
+        processExited: false,
+        historyState: historyState === "committed" ? "committed" : "pending",
+        outputCid: historyState === "committed" ? "cid-history-output" : null,
+        error: "Process is still active",
+      });
+      expect(close).toHaveBeenCalledExactlyOnceWith({
+        sessionId: session.sessionId,
+        action: "close",
+      });
+    },
+  );
+
+  it("preserves partial storage completeness in overview and detailed observations", async () => {
+    const cid = await fakeCid("console-partial-observation");
+    const grant = createConsoleGrant({
+      runId: "run-console-1",
+      appCid: cid,
+      currentBuiltinConsoleCid: cid,
+      generation: "gen-1",
+    })!;
+    const signal = new AbortController().signal;
+    const sampled = await makeMockHost().ports.observeStorage(signal);
+    const { host } = makeMockHost({
+      observeStorage: () =>
+        Promise.resolve({
+          ...sampled,
+          complete: false,
+          incompleteReason: "Observation budget exhausted",
+        }),
+    });
+    await expect(
+      host.query(grant, { kind: "overview" }, signal),
+    ).resolves.toMatchObject({
+      storage: {
+        completeness: "partial",
+        value: { complete: false },
+        error: null,
+      },
+    });
+    await expect(
+      host.query(grant, { kind: "storage" }, signal),
+    ).resolves.toMatchObject({ completeness: "partial" });
+  });
+
   it("classifies owners, computes stable controlVersion ignoring viewports, and redacts sensitive text", () => {
     expect(classifyOwner("builtin:app.system-console").category).toBe(
       "builtin",

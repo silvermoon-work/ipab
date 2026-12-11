@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { IPAB_CHANNEL_PRE_LISTENER_BUFFER } from "@ipab/app-sdk/protocol";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createServer, request as httpRequest } from "node:http";
@@ -56,6 +57,7 @@ import { DaemonClient } from "../src/daemon-client.js";
 import { decodeIpcValue, encodeIpcValue } from "../src/daemon-protocol.js";
 import { DaemonTelemetry } from "../src/daemon-telemetry.js";
 import {
+  MAX_OPEN_DESCRIPTOR_LINE_BYTES,
   openCliClient,
   resolveSwarmFromList,
   runPreparedApp,
@@ -1856,6 +1858,450 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
 
     // Zero network calls throughout
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps MCP root directory reads consistent with explicit local HTTP reads", async () => {
+    const { client } = await mountDaemon();
+    const backend = service!.createMcpBackend();
+    const listed = await backend.fsLs({
+      target: "ipab://local/",
+      recursive: true,
+      all: true,
+    });
+    const direct = await client.swarms.fsLs({
+      swarm: "local",
+      path: "/",
+      recursive: true,
+      all: true,
+    });
+    expect(listed.entries).toEqual(direct.entries);
+    expect(listed).toMatchObject({
+      recursive: true,
+      all: true,
+      swarm: LOCAL_SWARM_URL,
+    });
+    const directStat = await client.swarms.fsStat({
+      swarm: "local",
+      path: "/",
+    });
+    for (const target of ["/", "ipab://local/"]) {
+      const stat = await backend.fsStat({ target });
+      expect(stat).toMatchObject({
+        target,
+        cid: directStat.cid,
+        path: directStat.path,
+        exists: true,
+      });
+    }
+    const root = await backend.fsStat({ swarm: "local" });
+    expect(root.cid).toBe(directStat.cid);
+  });
+
+  it("preserves session options and checkpoints through the HTTP boundary without starting another run", async () => {
+    const { client } = await mountDaemon();
+    const registry = service!.sessionRegistry;
+    const doc = await makeContentBundle(store!, { value: "checkpoint" });
+    const registered = await client.sessions.register({
+      mode: "open",
+      sessionId: "http-session",
+      runId: "owned-http-run",
+      target: "ipab://local/docs/checkpoint",
+      appCid: doc.root,
+      bundleCid: doc.root,
+      webUrl: "http://127.0.0.1:0",
+      pid: process.pid,
+      readOnly: true,
+      revision: 1,
+    });
+    const open = vi
+      .spyOn(registry, "openSession")
+      .mockResolvedValue({ session: registered, tools: [], views: [] });
+    const exec = vi
+      .spyOn(registry, "execSession")
+      .mockResolvedValue({ session: registered, tools: [], views: [] });
+    try {
+      const options = {
+        swarm: "local",
+        app: doc.root,
+        openBrowser: false,
+        refresh: true,
+      };
+      await client.sessions.open({ target: doc.root, ...options });
+      expect(open).toHaveBeenCalledExactlyOnceWith({
+        target: doc.root,
+        ...options,
+      });
+      await client.sessions.exec({ ...options, argv: ["--opaque", "value"] });
+      expect(exec).toHaveBeenLastCalledWith({
+        ...options,
+        argv: ["--opaque", "value"],
+      });
+      await client.sessions.exec({ app: doc.root });
+      expect(exec).toHaveBeenLastCalledWith({ app: doc.root });
+
+      await client.sessions.heartbeat(registered.sessionId, {
+        revision: 2,
+        webUrl: "http://127.0.0.1:0/updated",
+        mcpUrl: "http://127.0.0.1:0/mcp",
+        checkpoint: { bundleCid: doc.root, revision: 2 },
+      });
+      for (const checkpoint of [
+        [],
+        {},
+        { bundleCid: doc.root, revision: "bad" },
+      ]) {
+        await client.request(
+          "POST",
+          `/v1/sessions/${registered.sessionId}/heartbeat`,
+          { checkpoint },
+        );
+      }
+      await client.sessions.unregister(registered.sessionId, {
+        saved: false,
+        outputCid: null,
+        crashed: true,
+        error: "Owned App disconnected",
+      });
+      expect(
+        (await client.sessions.list({ includeCrashed: false })).sessions,
+      ).toEqual([]);
+      const inspected = (await client.sessions.inspect(registered.sessionId))
+        .session;
+      expect(inspected).toMatchObject({
+        status: "crashed",
+        error: "Owned App disconnected",
+        revision: 2,
+        checkpoints: [{ bundleCid: doc.root, revision: 2 }],
+        webUrl: "http://127.0.0.1:0/updated",
+        mcpUrl: "http://127.0.0.1:0/mcp",
+      });
+      expect(inspected.checkpoints).toHaveLength(1);
+      await expect(client.sessions.uiUrl("missing")).rejects.toMatchObject({
+        code: "SESSION_NOT_FOUND",
+      });
+    } finally {
+      open.mockRestore();
+      exec.mockRestore();
+    }
+  });
+
+  it.each(["cli", "daemon"] as const)(
+    "connects a real zero-port MCP App through the %s run channel",
+    { timeout: 20_000 },
+    async (runner) => {
+      const { client } = await mountDaemon();
+      const registry = service!.sessionRegistry;
+      const appCid = await makeAppBundle(
+        store!,
+        `
+        (async () => {
+          const { McpServer } = await import(${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/mcp.js"))});
+          const { createIpabChannelTransport } = await import(${JSON.stringify(new URL("../../../packages/mcp-apps-sdk/dist/index.js", import.meta.url).href)});
+          const server = new McpServer({ name: "channel-fixture", version: "1" });
+          server.registerTool("ping", {
+            description: "Read a fixture value", inputSchema: {},
+            annotations: { readOnlyHint: true }
+          }, async () => ({
+            content: [{ type: "text", text: "pong" }]
+          }));
+          const channel = await globalThis.ipab.openChannel("ipab.mcp");
+          await server.connect(createIpabChannelTransport(channel));
+          ${
+            runner === "daemon"
+              ? `
+            process.stdout.write("\\nApp ready\\n{ordinary-json}\\n");
+            process.stdout.write("x".repeat(${String(MAX_OPEN_DESCRIPTOR_LINE_BYTES + 1)}));
+            process.stdout.write("\\n");
+            process.stdout.write(JSON.stringify({
+              version: 1, appCid: globalThis.ipab.appCid, bundleCid: globalThis.ipab.appCid,
+              interfaces: { mcp: { transport: "streamable-http", url: "http://127.0.0.1:12345/mcp" } }
+            }) + "\\n");
+            process.stderr.write("App diagnostic\\n");
+          `
+              : ""
+          }
+        })().catch((error) => { console.error(error); process.exit(1); });
+      `,
+      );
+      if (runner === "daemon") {
+        const opened = await registry.execSession({ app: appCid });
+        expect(opened.session).toHaveProperty("sessionId");
+        try {
+          const called = await registry.callTool(
+            opened.session.sessionId,
+            "ping",
+          );
+          expect(called.result.content).toEqual([
+            { type: "text", text: "pong" },
+          ]);
+          expect(opened.session).not.toHaveProperty("mcpUrl");
+          expect(
+            registry.getSessionBrowserHostPath(opened.session.sessionId),
+          ).toContain("/ui/sessions/");
+        } finally {
+          await registry.closeSession({
+            sessionId: opened.session.sessionId,
+            save: false,
+          });
+        }
+        return;
+      }
+      const prepared = await client.runs.prepare({
+        origin: "exec",
+        appCid,
+        enableChannels: true,
+      });
+      let opened!: (url: string) => void;
+      const browser = new Promise<string>((resolve) => {
+        opened = resolve;
+      });
+      const running = runPreparedApp(client, prepared, () => {}, {
+        openUrl: opened,
+      });
+      try {
+        const url = await Promise.race([
+          browser,
+          running.then((code) => {
+            throw new Error(
+              `App exited before channel registration: ${String(code)}`,
+            );
+          }),
+        ]);
+        const sessionId = new URL(url).pathname.split("/").at(-1)!;
+        const inspected = await client.sessions.inspect(sessionId);
+        expect(inspected.tools.map((tool) => tool.name)).toContain("ping");
+        const called = await registry.callTool(sessionId, "ping");
+        expect(called.result.content).toEqual([{ type: "text", text: "pong" }]);
+        expect(inspected.session.mcpUrl).toBeNull();
+      } finally {
+        process.emit("SIGTERM");
+        expect(await running).toBe(143);
+      }
+    },
+  );
+
+  it("bridges authenticated run channels with buffered messages, listener isolation, and host close", async () => {
+    const { client } = await mountDaemon();
+    const registry = service!.sessionRegistry;
+    vi.spyOn(registry, "ensureSessionReady").mockResolvedValue();
+    const register = vi.spyOn(registry, "registerCliChannelSession");
+    const prepared = await client.runs.prepare({
+      origin: "exec",
+      appCid: await makeAppBundle(store!, ""),
+      enableChannels: true,
+    });
+    const opened = await client.runs.channelOpen(prepared.runId, {
+      name: "ipab.mcp",
+      metadata: { title: "Channel fixture" },
+      target: prepared.appCid,
+      pid: process.pid,
+      readOnly: false,
+    });
+    expect(opened.browserHostPath).toContain(
+      `/ui/sessions/${opened.sessionId}?token=`,
+    );
+    const endpoint = register.mock.calls[0]![0].channelEndpoint;
+    expect(endpoint.name).toBe("ipab.mcp");
+    expect(endpoint.channelId).toBe(opened.channelId);
+    const outbound = { jsonrpc: "2.0" as const, id: 1, method: "initialize" };
+    const inbound = { jsonrpc: "2.0" as const, id: 1, result: {} };
+    await endpoint.send(outbound);
+    await client.runs.channelMessage(prepared.runId, opened.channelId, inbound);
+    const received = vi.fn();
+    const unsubscribe = endpoint.onMessage(received);
+    expect(received).toHaveBeenCalledExactlyOnceWith(inbound);
+    unsubscribe();
+    endpoint.onMessage(() => {
+      throw new Error("Faulty consumer");
+    });
+    endpoint.onMessage(received);
+    await client.runs.channelMessage(prepared.runId, opened.channelId, inbound);
+    expect(received).toHaveBeenCalledTimes(2);
+
+    const onFrame = vi.fn();
+    const onClose = vi.fn();
+    const stream = await client.runs.channelStream(
+      prepared.runId,
+      opened.channelId,
+      { onFrame, onClose },
+    );
+    await expect.poll(() => onFrame.mock.calls.length).toBe(1);
+    expect(onFrame).toHaveBeenCalledWith({
+      version: 1,
+      kind: "channel.message",
+      channelId: opened.channelId,
+      payload: outbound,
+    });
+    const closeListener = vi.fn();
+    endpoint.onClose(closeListener);
+    endpoint.onClose(() => {
+      throw new Error("Faulty close consumer");
+    });
+    await endpoint.close("Host finished");
+    await endpoint.close();
+    await stream.done;
+    expect(onFrame).toHaveBeenLastCalledWith({
+      version: 1,
+      kind: "channel.close",
+      channelId: opened.channelId,
+      reason: "Host finished",
+    });
+    expect(onClose).toHaveBeenCalledExactlyOnceWith();
+    expect(closeListener).toHaveBeenCalledExactlyOnceWith("Host finished");
+    await expect(endpoint.send(outbound)).rejects.toMatchObject({
+      code: "CHANNEL_CLOSED",
+    });
+    const lateClose = vi.fn();
+    endpoint.onClose(lateClose)();
+    endpoint.onMessage(received)();
+    await Promise.resolve();
+    expect(lateClose).toHaveBeenCalledExactlyOnceWith("Channel closed.");
+    await client.runs.channelClose(prepared.runId, opened.channelId, "Done");
+    await client.runs.channelClose(prepared.runId, opened.channelId);
+    await client.runs.finish(prepared.runId, { code: 0 });
+  });
+
+  it("bounds unconsumed channel messages and replays terminal frames when a stream attaches late", async () => {
+    const { client } = await mountDaemon();
+    const registry = service!.sessionRegistry;
+    vi.spyOn(registry, "ensureSessionReady").mockResolvedValue();
+    const register = vi.spyOn(registry, "registerCliChannelSession");
+    const prepared = await client.runs.prepare({
+      origin: "exec",
+      appCid: await makeAppBundle(store!, ""),
+      enableChannels: true,
+    });
+    const opened = await client.runs.channelOpen(prepared.runId, {
+      name: "ipab.mcp",
+    });
+    const endpoint = register.mock.calls[0]![0].channelEndpoint;
+    const payload = { jsonrpc: "2.0" as const, method: "fixture" };
+    await endpoint.send(payload);
+    for (let index = 0; index <= IPAB_CHANNEL_PRE_LISTENER_BUFFER; index += 1) {
+      await client.runs.channelMessage(
+        prepared.runId,
+        opened.channelId,
+        payload,
+      );
+    }
+    expect(endpoint.closed).toBe(true);
+    await client.runs.channelMessage(prepared.runId, opened.channelId, payload);
+    const onFrame = vi.fn();
+    const stream = await client.runs.channelStream(
+      prepared.runId,
+      opened.channelId,
+      { onFrame },
+    );
+    await stream.done;
+    expect(onFrame.mock.calls).toEqual([
+      [
+        {
+          version: 1,
+          kind: "channel.message",
+          channelId: opened.channelId,
+          payload,
+        },
+      ],
+      [
+        {
+          version: 1,
+          kind: "channel.close",
+          channelId: opened.channelId,
+          reason: "Channel inbound buffer overflow.",
+        },
+      ],
+    ]);
+    await client.runs.finish(prepared.runId, { code: 0 });
+  });
+
+  it("unregisters only the CLI session whose channel stream disconnects", async () => {
+    const { client } = await mountDaemon();
+    const registry = service!.sessionRegistry;
+    vi.spyOn(registry, "ensureSessionReady").mockResolvedValue();
+    const unregister = vi.spyOn(registry, "unregisterCliSession");
+    const prepared = await client.runs.prepare({
+      origin: "exec",
+      appCid: await makeAppBundle(store!, ""),
+      enableChannels: true,
+    });
+    const opened = await client.runs.channelOpen(prepared.runId, {
+      name: "ipab.mcp",
+    });
+    const stream = await client.runs.channelStream(
+      prepared.runId,
+      opened.channelId,
+      { onFrame: vi.fn() },
+    );
+    stream.close();
+    await stream.done;
+    await expect
+      .poll(() => unregister.mock.calls)
+      .toEqual([
+        [
+          opened.sessionId,
+          { crashed: true, error: "CLI channel stream disconnected." },
+        ],
+      ]);
+    await unregister.mock.results[0]!.value;
+    await client.runs.finish(prepared.runId, { code: 0 });
+  });
+
+  it("rejects unavailable, unsupported, duplicate, and invalid run channels without poisoning a retry", async () => {
+    const { client } = await mountDaemon();
+    const registry = service!.sessionRegistry;
+    const register = vi.spyOn(registry, "registerCliChannelSession");
+    const appCid = await makeAppBundle(store!, "");
+    await expect(
+      client.runs.channelOpen("missing", { name: "ipab.mcp" }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(
+      client.runs.channelStream("missing", "missing", { onFrame: vi.fn() }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(
+      client.runs.channelMessage("missing", "missing", {}),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await client.runs.channelClose("missing", "missing");
+
+    const disabled = await client.runs.prepare({ origin: "exec", appCid });
+    await expect(
+      client.runs.channelOpen(disabled.runId, { name: "ipab.mcp" }),
+    ).rejects.toMatchObject({ code: "CHANNEL_UNSUPPORTED" });
+    await client.runs.finish(disabled.runId, { code: 0 });
+
+    const prepared = await client.runs.prepare({
+      origin: "exec",
+      appCid,
+      enableChannels: true,
+    });
+    for (const [name, code] of [
+      ["invalid name", "INVALID_CHANNEL_NAME"],
+      ["another.channel", "CHANNEL_NOT_FOUND"],
+    ] as const) {
+      await expect(
+        client.runs.channelOpen(prepared.runId, { name }),
+      ).rejects.toMatchObject({ code });
+    }
+    register.mockRejectedValueOnce(new Error("Session persistence failed"));
+    await expect(
+      client.runs.channelOpen(prepared.runId, { name: "ipab.mcp" }),
+    ).rejects.toThrow("Session persistence failed");
+    const opened = await client.runs.channelOpen(prepared.runId, {
+      name: "ipab.mcp",
+    });
+    await expect(
+      client.runs.channelOpen(prepared.runId, { name: "ipab.mcp" }),
+    ).rejects.toMatchObject({ code: "CHANNEL_ALREADY_OPEN" });
+    const endpoint = register.mock.calls.at(-1)![0].channelEndpoint;
+    await expect(
+      client.runs.channelMessage(prepared.runId, opened.channelId, []),
+    ).rejects.toMatchObject({ code: "INVALID_CHANNEL_PAYLOAD" });
+    expect(endpoint.closed).toBe(true);
+    const replacement = await client.runs.channelOpen(prepared.runId, {
+      name: "ipab.mcp",
+    });
+    expect(replacement.channelId).not.toBe(opened.channelId);
+    await client.runs.channelClose(prepared.runId, replacement.channelId);
+    await client.runs.finish(prepared.runId, { code: 0 });
   });
 
   it("mounts a run crossing local midnight under its start date", async () => {

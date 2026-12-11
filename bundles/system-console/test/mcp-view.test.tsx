@@ -184,4 +184,50 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
     });
     expect(lateClose).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["resolve", "reject"] as const)(
+    "ignores an overview that settles after viewport teardown: %s",
+    async (outcome) => {
+      let teardown: ((params: Record<string, unknown>) => void) | undefined;
+      let settle!: () => void;
+      const close = vi.fn();
+      const callTool = vi.fn<McpAppViewClient["callTool"]>(
+        () =>
+          new Promise((resolve, reject) => {
+            settle = () => {
+              if (outcome === "reject")
+                reject(new Error("Late overview failure"));
+              else resolve({ content: [], structuredContent: {} });
+            };
+          }),
+      );
+      vi.mocked(connectMcpAppView).mockImplementationOnce((options) => {
+        teardown = options.onTeardown;
+        return Promise.resolve({
+          hostContext: {},
+          hostCapabilities: {},
+          closed: false,
+          callTool,
+          readResource: vi.fn(),
+          close,
+          updateModelContext: vi.fn(),
+          scheduleModelContext: vi.fn(),
+          sendMessage: vi.fn(),
+          notifySizeChanged: vi.fn(),
+          startPolling: vi.fn(),
+        });
+      });
+      await act(async () => {
+        await import("../src/web/mcp-view.js");
+      });
+      expect(callTool).toHaveBeenCalledExactlyOnceWith("console_overview", {});
+      await act(async () => {
+        teardown?.({});
+        settle();
+        await Promise.resolve();
+      });
+      expect(close).toHaveBeenCalledExactlyOnceWith();
+      expect(document.body.textContent).not.toContain("Late overview failure");
+    },
+  );
 });

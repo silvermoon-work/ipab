@@ -1638,9 +1638,14 @@ export function parse(argv: readonly string[]): Parsed {
   if (group === "exec") {
     if (flags.json) syntax("--json is not supported for exec/open.");
     while (
-      ["--log", "--force", "--no-force", "--refresh", "--no-refresh"].includes(
-        tokens[0] ?? "",
-      )
+      [
+        "--log",
+        "--force",
+        "--no-force",
+        "--refresh",
+        "--no-refresh",
+        "--no-open",
+      ].includes(tokens[0] ?? "")
     ) {
       const option = tokens.shift()!.slice(2);
       if (Object.hasOwn(result.options, option))
@@ -4834,9 +4839,13 @@ async function performCli(
             log: Boolean(parsed.options.log),
             raw: Boolean(parsed.options.raw),
             refresh: explicitRefresh,
+            enableChannels: true,
           },
           { ndjson: true },
         );
+        const execNoOpen =
+          Boolean(parsed.options["no-open"]) ||
+          parsed.positional.slice(1).includes("--no-open");
         return await runPreparedApp(
           client,
           prepared,
@@ -4848,7 +4857,9 @@ async function performCli(
                 target: first,
                 openBrowser: !parsed.options["no-open"],
               }
-            : {},
+            : execNoOpen
+              ? { openBrowser: false }
+              : {},
         );
       }
       default:

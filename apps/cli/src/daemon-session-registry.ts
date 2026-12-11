@@ -247,6 +247,19 @@ export interface RegisterCliSessionParams {
   readonly revision?: number | null;
 }
 
+export interface RegisterCliChannelSessionParams {
+  readonly sessionId?: string;
+  readonly mode: SessionMode;
+  readonly runId: string;
+  readonly channelEndpoint: KernelChannelEndpoint;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+  readonly target?: string | null;
+  readonly bundleCid?: string | null;
+  readonly appCid?: string | null;
+  readonly pid?: number | null;
+  readonly readOnly?: boolean;
+}
+
 export interface HeartbeatCliSessionParams {
   readonly revision?: number | null;
   readonly checkpoint?: {
@@ -2587,6 +2600,77 @@ export class SessionRegistry {
     return this.toSummary(session);
   }
 
+  async registerCliChannelSession(
+    params: RegisterCliChannelSessionParams,
+  ): Promise<{
+    readonly session: SessionSummary;
+    readonly browserHostPath: string | null;
+  }> {
+    this.enforceCapacity();
+    const sessionId =
+      params.sessionId && params.sessionId.trim().length > 0
+        ? params.sessionId.trim()
+        : this.allocateSessionId();
+    const now = new Date().toISOString();
+    const hasOpenV1Lifecycle =
+      isRecord(params.metadata) &&
+      isRecord(params.metadata.lifecycle) &&
+      params.metadata.lifecycle.kind === "open-v1";
+
+    const session: InternalSession = {
+      sessionId,
+      uiToken: randomBytes(32).toString("hex"),
+      mode: params.mode,
+      origin: "cli",
+      status: "active",
+      target: params.target ?? null,
+      swarm: null,
+      bundleCid: params.bundleCid ?? null,
+      appCid: params.appCid ?? null,
+      runId: params.runId,
+      readOnly: params.readOnly ?? params.mode === "exec",
+      webUrl: null,
+      mcpUrl: null,
+      channelEndpoint: params.channelEndpoint,
+      viewUri: null,
+      pid: params.pid ?? null,
+      revision: null,
+      checkpoints: [],
+      openedAt: now,
+      updatedAt: now,
+      allTools: [],
+      views: [],
+      declaredResources: new Set<string>(),
+      supportsOpenSave: params.mode === "open" || hasOpenV1Lifecycle,
+      toolsLoaded: false,
+      attachedViewports: new Set<string>(),
+      cliCloseWaiters: [],
+    };
+    session.unsubChannelClose = params.channelEndpoint.onClose(() => {
+      if (session.status === "active" || session.status === "detached") {
+        session.channelEndpoint = undefined;
+        const client = session.downstreamClient;
+        session.downstreamClient = undefined;
+        void client?.close().catch(() => {});
+      }
+    });
+    this.sessions.set(sessionId, session);
+    await this.persist();
+    return {
+      session: this.toSummary(session),
+      browserHostPath: this.getSessionBrowserHostPath(sessionId),
+    };
+  }
+
+  async ensureSessionReady(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (session.status !== "active" && session.status !== "detached") return;
+    if (session.toolsLoaded) return;
+    if (!session.channelEndpoint && !session.mcpUrl) return;
+    await this.ensureDownstreamConnected(session);
+  }
+
   async heartbeatCliSession(
     sessionId: string,
     params: HeartbeatCliSessionParams = {},
@@ -2620,9 +2704,14 @@ export class SessionRegistry {
     params: UnregisterCliSessionParams = {},
   ): Promise<SessionSummary> {
     const session = this.requireSession(sessionId);
+    session.unsubChannelClose?.();
+    session.unsubChannelClose = undefined;
+    const channelEndpoint = session.channelEndpoint;
+    session.channelEndpoint = undefined;
     const client = session.downstreamClient;
     session.downstreamClient = undefined;
     await client?.close().catch(() => {});
+    await channelEndpoint?.close("CLI session ended.").catch(() => {});
 
     session.updatedAt = new Date().toISOString();
     if (params.crashed) {

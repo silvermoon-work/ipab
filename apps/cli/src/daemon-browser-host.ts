@@ -749,13 +749,26 @@ export function createDaemonBrowserHostHandler(
         `connect-src 'self'; frame-src 'self' data: blob:; frame-ancestors 'none'; ` +
         `base-uri 'none'; form-action 'none'`;
 
+      let currentSnapshot = snapshot;
+      if (
+        (currentSnapshot.status === "active" ||
+          currentSnapshot.status === "detached") &&
+        !currentSnapshot.preferredViewUri &&
+        currentSnapshot.views.length === 0
+      ) {
+        await registry.ensureSessionReady(sessionId).catch(() => {});
+        currentSnapshot =
+          registry.getSessionBrowserSnapshot(sessionId) ?? currentSnapshot;
+      }
+
       const requestedView = parsedUrl.searchParams.get("view") ?? undefined;
-      let activeViewUri = requestedView ?? snapshot.preferredViewUri;
+      let activeViewUri = requestedView ?? currentSnapshot.preferredViewUri;
       let initialHtml = "";
       let prefersBorder = false;
 
       if (
-        (snapshot.status === "active" || snapshot.status === "detached") &&
+        (currentSnapshot.status === "active" ||
+          currentSnapshot.status === "detached") &&
         activeViewUri
       ) {
         try {

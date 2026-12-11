@@ -7,6 +7,10 @@ import { lstat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
+import {
+  isChannelCloseFrame,
+  isChannelMessageFrame,
+} from "@ipab/app-sdk/protocol";
 import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { CID } from "multiformats/cid";
 import {
@@ -351,10 +355,74 @@ export async function runPreparedApp(
     }
   };
 
-  const registerCliSession = (descriptor: OpenDescriptor) => {
-    if (registerPromise || sessionUnregistered) return;
+  const activeChannels = new Map<
+    string,
+    {
+      sendChain: Promise<void>;
+      closeStream: () => void;
+      closed: boolean;
+    }
+  >();
+
+  const closeActiveChannels = () => {
+    for (const [channelId, ch] of activeChannels) {
+      if (!ch.closed) {
+        ch.closed = true;
+        ch.closeStream();
+        void client.runs
+          .channelClose(prepared.runId, channelId, "CLI run ended.")
+          .catch(() => {});
+      }
+    }
+    activeChannels.clear();
+  };
+
+  const startCliSessionHeartbeat = () => {
+    if (heartbeatTimer || sessionUnregistered || ipcClosed) return;
     const heartbeatMs =
       options.heartbeatIntervalMs ?? DEFAULT_CLI_SESSION_HEARTBEAT_MS;
+    heartbeatTimer = setInterval(() => {
+      if (
+        !registeredSessionId ||
+        heartbeatInFlight ||
+        sessionUnregistered ||
+        ipcClosed
+      ) {
+        return;
+      }
+      heartbeatInFlight = true;
+      void client.sessions
+        .heartbeat(registeredSessionId)
+        .then((hb) => {
+          if (hb.closeRequest && !closeRequestHandled) {
+            closeRequestHandled = true;
+            if (hb.closeRequest.save) {
+              stopGracefulFinish();
+            } else {
+              stop(
+                new HostError(
+                  "Session closed without saving.",
+                  130,
+                  "CANCELLED",
+                  "execution",
+                ),
+                130,
+              );
+            }
+          }
+        })
+        .catch(() => {
+          // Best-effort heartbeat; daemon may have restarted or closed.
+        })
+        .finally(() => {
+          heartbeatInFlight = false;
+        });
+    }, heartbeatMs);
+    heartbeatTimer.unref();
+  };
+
+  const registerCliSession = (descriptor: OpenDescriptor) => {
+    if (registerPromise || registeredSessionId || sessionUnregistered) return;
     registerPromise = client.sessions
       .register({
         mode: prepared.origin === "open" ? "open" : "exec",
@@ -370,11 +438,7 @@ export async function runPreparedApp(
       .then((summary) => {
         registeredSessionId = summary.sessionId;
         if (sessionUnregistered || ipcClosed) return;
-        if (
-          options.openBrowser !== false &&
-          !descriptor.interfaces.web?.url &&
-          descriptor.interfaces.mcp?.url
-        ) {
+        if (!descriptor.interfaces.web?.url && descriptor.interfaces.mcp?.url) {
           void Promise.all([
             client.resolveEndpoint(),
             client.sessions.uiUrl(summary.sessionId),
@@ -382,51 +446,17 @@ export async function runPreparedApp(
             .then(([endpoint, uiUrl]) => {
               if (!uiUrl.path) return;
               const fullUrl = `http://127.0.0.1:${endpoint.port}${uiUrl.path}`;
-              const opener = options.openUrl ?? openBrowserSessionUrl;
-              opener(fullUrl);
+              diagnostic(`Browser UI: ${fullUrl}`);
+              if (options.openBrowser !== false) {
+                const opener = options.openUrl ?? openBrowserSessionUrl;
+                opener(fullUrl);
+              }
             })
             .catch(() => {
               // Best-effort browser launch.
             });
         }
-        heartbeatTimer = setInterval(() => {
-          if (
-            !registeredSessionId ||
-            heartbeatInFlight ||
-            sessionUnregistered ||
-            ipcClosed
-          ) {
-            return;
-          }
-          heartbeatInFlight = true;
-          void client.sessions
-            .heartbeat(registeredSessionId)
-            .then((hb) => {
-              if (hb.closeRequest && !closeRequestHandled) {
-                closeRequestHandled = true;
-                if (hb.closeRequest.save) {
-                  stopGracefulFinish();
-                } else {
-                  stop(
-                    new HostError(
-                      "Session closed without saving.",
-                      130,
-                      "CANCELLED",
-                      "execution",
-                    ),
-                    130,
-                  );
-                }
-              }
-            })
-            .catch(() => {
-              // Best-effort heartbeat; daemon may have restarted or closed.
-            })
-            .finally(() => {
-              heartbeatInFlight = false;
-            });
-        }, heartbeatMs);
-        heartbeatTimer.unref();
+        startCliSessionHeartbeat();
       })
       .catch(() => {
         // Best-effort session registration; CLI execution continues normally.
@@ -467,15 +497,49 @@ export async function runPreparedApp(
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
 
-  const reply = (frame: Reply) => {
+  const sendToChild = (frame: unknown) => {
     if (child?.connected) {
-      child.send(frame, (error) => {
+      child.send(frame as Reply, (error) => {
         if (error && !ipcClosed) stop(error);
       });
     }
   };
 
+  const reply = (frame: Reply) => {
+    sendToChild(frame);
+  };
+
   const onMessage = (frame: unknown) => {
+    if (isChannelMessageFrame(frame)) {
+      if (ipcClosed) return;
+      const ch = activeChannels.get(frame.channelId);
+      if (!ch || ch.closed) return;
+      ch.sendChain = ch.sendChain.then(() =>
+        client.runs
+          .channelMessage(prepared.runId, frame.channelId, frame.payload)
+          .then(() => {})
+          .catch(() => {
+            if (!ch.closed) {
+              ch.closed = true;
+              ch.closeStream();
+              activeChannels.delete(frame.channelId);
+            }
+          }),
+      );
+      return;
+    }
+    if (isChannelCloseFrame(frame)) {
+      const ch = activeChannels.get(frame.channelId);
+      if (ch) {
+        ch.closed = true;
+        ch.closeStream();
+        activeChannels.delete(frame.channelId);
+        void client.runs
+          .channelClose(prepared.runId, frame.channelId, frame.reason)
+          .catch(() => {});
+      }
+      return;
+    }
     if (!requestFrame(frame)) {
       stop(new HostError("Invalid IPAB context frame."));
       return;
@@ -500,10 +564,112 @@ export async function runPreparedApp(
     }
     const controller = new AbortController();
     ipcRequests.set(frame.id, controller);
-    const task = client.runs
-      .ipc(prepared.runId, frame.operation, frame.args, {
+    const executeRequest = async (): Promise<unknown> => {
+      if (frame.operation === "channelOpen") {
+        const raw =
+          frame.args &&
+          typeof frame.args === "object" &&
+          !Array.isArray(frame.args)
+            ? (frame.args as Record<string, unknown>)
+            : {};
+        const name = typeof raw.name === "string" ? raw.name : "";
+        const metadata =
+          raw.metadata &&
+          typeof raw.metadata === "object" &&
+          !Array.isArray(raw.metadata)
+            ? (raw.metadata as Record<string, unknown>)
+            : undefined;
+        const opened = await client.runs.channelOpen(
+          prepared.runId,
+          {
+            name,
+            metadata,
+            target: options.target ?? prepared.targetCid ?? null,
+            pid: child?.pid ?? null,
+            readOnly: prepared.origin === "exec",
+          },
+          { signal: controller.signal },
+        );
+        const stream = await client.runs.channelStream(
+          prepared.runId,
+          opened.channelId,
+          {
+            onFrame: (outbound) => {
+              if (!ipcClosed) {
+                sendToChild(outbound);
+              }
+            },
+            onClose: () => {
+              const ch = activeChannels.get(opened.channelId);
+              if (ch) {
+                ch.closed = true;
+                activeChannels.delete(opened.channelId);
+              }
+            },
+          },
+        );
+        activeChannels.set(opened.channelId, {
+          sendChain: Promise.resolve(),
+          closeStream: () => {
+            stream.close();
+          },
+          closed: false,
+        });
+        if (!registeredSessionId) {
+          registeredSessionId = opened.sessionId;
+          startCliSessionHeartbeat();
+        }
+        if (opened.browserHostPath && !sessionUnregistered && !ipcClosed) {
+          const browserHostPath = opened.browserHostPath;
+          void client
+            .resolveEndpoint()
+            .then((endpoint) => {
+              const fullUrl = `http://127.0.0.1:${endpoint.port}${browserHostPath}`;
+              diagnostic(`Browser UI: ${fullUrl}`);
+              if (options.openBrowser !== false) {
+                const opener = options.openUrl ?? openBrowserSessionUrl;
+                opener(fullUrl);
+              }
+            })
+            .catch(() => {
+              // Best-effort browser launch.
+            });
+        }
+        return {
+          channelId: opened.channelId,
+          maxFrameBytes: opened.maxFrameBytes,
+        };
+      }
+      if (frame.operation === "channelClose") {
+        const raw =
+          frame.args &&
+          typeof frame.args === "object" &&
+          !Array.isArray(frame.args)
+            ? (frame.args as Record<string, unknown>)
+            : {};
+        const channelId =
+          typeof raw.channelId === "string" ? raw.channelId : "";
+        const reason = typeof raw.reason === "string" ? raw.reason : undefined;
+        if (channelId) {
+          const ch = activeChannels.get(channelId);
+          if (ch) {
+            ch.closed = true;
+            ch.closeStream();
+            activeChannels.delete(channelId);
+          }
+          await client.runs
+            .channelClose(prepared.runId, channelId, reason, {
+              signal: controller.signal,
+            })
+            .catch(() => {});
+        }
+        return null;
+      }
+      return client.runs.ipc(prepared.runId, frame.operation, frame.args, {
         signal: controller.signal,
-      })
+      });
+    };
+    const task = executeRequest()
       .then(
         (result) => {
           reply({ version: 1, id: frame.id, result });
@@ -648,6 +814,7 @@ export async function runPreparedApp(
 
     ipcClosed = true;
     stopHeartbeat();
+    closeActiveChannels();
     child.off("message", onMessage);
     for (const req of ipcRequests.values()) {
       req.abort(new HostError("App finished."));
@@ -689,6 +856,7 @@ export async function runPreparedApp(
   } catch (cause) {
     ipcClosed = true;
     stopHeartbeat();
+    closeActiveChannels();
     child?.off("message", onMessage);
     for (const req of ipcRequests.values()) {
       req.abort(new HostError("App failed."));

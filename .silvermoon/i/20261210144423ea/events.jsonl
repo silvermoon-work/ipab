@@ -2,3 +2,5 @@
 {"alias":"split-hub-app","at":"2026-12-10T14:44:31.000Z","type":"setAlias"}
 {"at":"2026-12-11T00:21:00.000Z","object":"requirements","revision":"44b28a72f9f8f800f8fe92797f28467df99d311f","type":"submit","upstream":null}
 {"at":"2026-12-11T00:21:01.000Z","authority":"user","object":"requirements","revision":"44b28a72f9f8f800f8fe92797f28467df99d311f","type":"accept","upstream":null}
+{"at":"2026-12-11T00:52:00.000Z","object":"research-scope","revision":"fe48d1f60a8f35804c102c13eb3004a92bf5d9eb","type":"submit","upstream":"44b28a72f9f8f800f8fe92797f28467df99d311f"}
+{"at":"2026-12-11T00:52:01.000Z","authority":"user","object":"research-scope","revision":"fe48d1f60a8f35804c102c13eb3004a92bf5d9eb","type":"accept","upstream":"44b28a72f9f8f800f8fe92797f28467df99d311f"}

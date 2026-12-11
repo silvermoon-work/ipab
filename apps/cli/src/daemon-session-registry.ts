@@ -3875,11 +3875,13 @@ export class SessionRegistry {
 
         session.status = "finished";
         session.saved = effectiveSave;
+        session.exitCode = 0;
         session.outputCid =
           effectiveSave || session.mode === "exec" ? outputCid : null;
         session.published = published;
         session.updatedAt = new Date().toISOString();
         await this.persist();
+        this.emitSessionState(session);
 
         return {
           sessionId: session.sessionId,
@@ -3891,41 +3893,6 @@ export class SessionRegistry {
       } finally {
         session.closingPromise = undefined;
       }
-<<<<<<< HEAD
-
-      if (
-        effectiveSave &&
-        params.publishTarget &&
-        outputCid &&
-        this.runHost?.publishOutput
-      ) {
-        published = await this.runHost.publishOutput(
-          params.publishTarget,
-          outputCid,
-          session.swarm ?? undefined,
-        );
-      }
-
-      session.status = "finished";
-      session.exitCode = 0;
-      session.saved = effectiveSave;
-      session.outputCid =
-        effectiveSave || session.mode === "exec" ? outputCid : null;
-      session.published = published;
-      session.updatedAt = new Date().toISOString();
-      session.closingPromise = undefined;
-      await this.persist();
-      this.emitSessionState(session);
-
-      return {
-        sessionId: session.sessionId,
-        status: "finished",
-        saved: session.saved,
-        outputCid: session.outputCid,
-        ...(published ? { published } : {}),
-      };
-=======
->>>>>>> 0d301d8ff012b29794c14ccc34f8dc807e576061
     })();
 
     session.closingPromise = closeTask;

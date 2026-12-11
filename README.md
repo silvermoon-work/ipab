@@ -38,6 +38,25 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
+### 自托管 Hub 独立拆分（2026-12-11）
+
+核心仓 npm 交付包扩展为 **11 个**：新增共享协议包 `@ipab/hub-protocol`
+与独立无头自托管 Hub 服务端 `@ipab/hub`（命令
+`ipab-hub`），客户端与 Owner 远程管理命令仍保留在 `@ipab/cli`（命令 `ipab`）。
+
+跨设备（单人 2–3 台设备 / Agent Team）自托管 Hub 快速启动：
+
+```sh
+# 在 Hub 主机安装并启动独立无头服务端
+npm install --global @ipab/hub
+ipab-hub init --name "My Team"
+ipab-hub serve
+```
+
+HTTPS 接入方案（Cloudflare Tunnel / Tailscale Serve / Caddy /
+Nginx）、Owner 私钥冷存分离与 `systemd` 保活示例见
+[自托管 Hub 指南](docs/self-hosted-hub.md)。
+
 ### rc.20 与新 SDK 交付包准备（2026-12-10）
 
 核心仓 npm 交付包扩展为 9 个，新增 Layer 0 内核 ABI 包 `@ipab/app-sdk` 与 Layer
@@ -770,7 +789,7 @@ ipab --help
   包括 App 和 Worker，供显式发布到 Swarm。新建这类成员统一放在这里。
 - `packages/`：可复用代码库、SDK 和开发工具；即使是 private，也不因其被
   Bundle 使用而搬入 `bundles/`。
-- `apps/`：以 npm 包交付的可执行应用，当前为 CLI。
+- `apps/`：以 npm 包交付的可执行应用，当前为客户端 CLI（`@ipab/cli`）与独立自托管 Hub 服务端（`@ipab/hub`）。
 - `test/`：private E2E 测试源码 workspace；构建 Test Case Content Bundle，
   不在普通 build/check 中执行 Docker 场景。
 - `templates/`、`skills/`、`examples/`：模板、Skill 源码和示例，保持各自布局；
@@ -781,6 +800,8 @@ ipab --help
 
 - [MVP 主链路](docs/mvp-user-journey.md)：两台设备按同一个正式名称运行、修改并验证 App
   Bundle（目标场景）。
+- [自托管 Hub 指南](docs/self-hosted-hub.md)：`@ipab/hub`（`ipab-hub`）两步启动、Owner 私钥分离、Cloudflare
+  Tunnel / Tailscale / Caddy / Nginx HTTPS 接入与客户端闭环。
 - [Swarm onboarding](docs/onboarding.md)：内置单机 `local` Swarm 与自托管 Hub
   Swarm 的接入、审批与管理说明。
 - [IPAB Testlab](packages/testlab)：private

@@ -21,12 +21,17 @@ import { windowsStateAccess } from "./state-storage-windows.js";
 // open. A competing first opener need not guess whether an empty DB is ours.
 const marker = ".ipab-state-v1";
 const database = "state.sqlite";
+const diagnosticsDatabase = "console-diagnostics.sqlite";
 const files = [
   marker,
   database,
   `${database}-journal`,
   `${database}-wal`,
   `${database}-shm`,
+  diagnosticsDatabase,
+  `${diagnosticsDatabase}-journal`,
+  `${diagnosticsDatabase}-wal`,
+  `${diagnosticsDatabase}-shm`,
   "hub-swarms.json",
 ];
 const directories = [
@@ -241,7 +246,11 @@ function access(directory: string, initialize: boolean, sealed = false): void {
     const info = lstatSync(join(directory, name), { throwIfNoEntry: false });
     // SQLite may unlink a transient sidecar as another connection closes.
     if (!info) {
-      if (name.startsWith(`${database}-`)) continue;
+      if (
+        name.startsWith(`${database}-`) ||
+        name.startsWith(`${diagnosticsDatabase}-`)
+      )
+        continue;
       unsafe();
     }
     inspect(info, dir);

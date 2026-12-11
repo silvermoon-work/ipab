@@ -155,6 +155,19 @@ export interface HubFsStatResult {
   fsRootCid: string;
 }
 
+export interface HubFsCatResult {
+  bytes: Uint8Array;
+  cid: string;
+  kind: "file" | "cbor" | "other";
+  path: string;
+  size: number;
+  offset: number;
+  truncated: boolean;
+  seq: number;
+  headCid: string;
+  entryPath?: string;
+}
+
 export interface HubUploadDagResult {
   rootCid: string;
   totalBlocks: number;
@@ -1260,6 +1273,212 @@ export class HubClient {
         offset += chunk.byteLength;
       }
       return out;
+    } finally {
+      await store.close();
+    }
+  }
+
+  async catTarget(
+    target: { path?: string; cid?: string; subpath?: string },
+    options?: {
+      offset?: number;
+      limit?: number;
+      raw?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<HubFsCatResult> {
+    const offset = options?.offset ?? 0;
+    const limit = options?.limit;
+    const raw = Boolean(options?.raw);
+    const { info, snapshot } = await this.fetchVerifiedInfo({
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const fsRootCid = snapshot.fsRootCid.toV1();
+    const { store, blockClient } = this.createHubStore();
+    try {
+      let targetCid: CID;
+      let displayPath: string;
+      if (target.cid) {
+        const rootCid = CID.parse(target.cid).toV1();
+        if (target.subpath) {
+          const normalizedSub = normalizeSwarmFsPath(target.subpath, {
+            allowRoot: false,
+            allowTrailingSlash: false,
+          });
+          const resolved = await resolveUnixfsPath(
+            store,
+            rootCid,
+            normalizedSub.path,
+          );
+          if (!resolved) {
+            throw new HubError(
+              404,
+              "NOT_FOUND",
+              `Path "${normalizedSub.path}" does not exist under ${rootCid.toString()}.`,
+            );
+          }
+          targetCid = resolved.toV1();
+          displayPath = `ipfs://${rootCid.toString()}/${normalizedSub.path}`;
+        } else {
+          targetCid = rootCid;
+          displayPath = `ipfs://${rootCid.toString()}`;
+        }
+      } else {
+        const normalized = normalizeSwarmFsPath(target.path ?? "", {
+          allowRoot: true,
+          allowTrailingSlash: false,
+        });
+        displayPath = normalized.path || "/";
+        if (normalized.isRoot) {
+          targetCid = fsRootCid;
+        } else {
+          const resolved = await resolveUnixfsPath(
+            store,
+            fsRootCid,
+            normalized.path,
+          );
+          if (!resolved) {
+            throw new HubError(
+              404,
+              "NOT_FOUND",
+              `Path "${normalized.path}" does not exist.`,
+            );
+          }
+          targetCid = resolved.toV1();
+        }
+      }
+
+      const sliceResult = (
+        fullBytes: Uint8Array,
+        cid: CID,
+        kind: "file" | "cbor" | "other",
+        entryPath?: string,
+      ): HubFsCatResult => {
+        const end = limit !== undefined ? offset + limit : undefined;
+        const sliced =
+          offset >= fullBytes.byteLength
+            ? new Uint8Array(0)
+            : fullBytes.subarray(offset, end);
+        const truncated = end !== undefined && end < fullBytes.byteLength;
+        return {
+          bytes: sliced,
+          cid: cid.toString(),
+          kind,
+          path: displayPath,
+          size: fullBytes.byteLength,
+          offset,
+          truncated,
+          seq: info.seq,
+          headCid: info.headCid,
+          ...(entryPath !== undefined ? { entryPath } : {}),
+        };
+      };
+
+      const rootBytes = await store.block.get(targetCid.toString(), {
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      if (targetCid.code !== 0x55 && targetCid.code !== dagPb.code) {
+        const kind = targetCid.code === dagCbor.code ? "cbor" : "other";
+        if (!raw) {
+          throw new HostError(
+            `Target is a ${kind} IPLD block, not a UnixFS file. Pass --raw to output raw block bytes.`,
+            1,
+            "NOT_A_FILE",
+            "state",
+          );
+        }
+        return sliceResult(rootBytes, targetCid, kind);
+      }
+
+      let fileCid = targetCid;
+      let fileBlockBytes = rootBytes;
+      let classified = classifyUnixfsBlock(fileCid, fileBlockBytes);
+      let entryPath: string | undefined;
+
+      if (classified.kind === "directory") {
+        let resolvedEntryCid: CID | undefined;
+        try {
+          const bundle = await openBundle(targetCid, {
+            resolveCid: (cid, req) =>
+              store.block.get(cid.toString(), {
+                ...(req.signal ? { signal: req.signal } : {}),
+              }),
+            ...(options?.signal ? { signal: options.signal } : {}),
+          });
+          const contentFiles = bundle.files.filter(
+            (file) => file !== ".bundle.yaml" && file !== ".bundle-type.yaml",
+          );
+          if (
+            contentFiles.length === 1 &&
+            contentFiles[0] === bundle.manifest.entry
+          ) {
+            const candidate = await resolveUnixfsPath(
+              store,
+              targetCid,
+              bundle.manifest.entry,
+            );
+            if (candidate) {
+              resolvedEntryCid = candidate.toV1();
+              entryPath = bundle.manifest.entry;
+            }
+          }
+        } catch {
+          resolvedEntryCid = undefined;
+        }
+
+        if (!resolvedEntryCid) {
+          throw new HostError(
+            `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+            1,
+            "IS_DIRECTORY",
+            "state",
+          );
+        }
+        fileCid = resolvedEntryCid;
+        fileBlockBytes = await store.block.get(fileCid.toString(), {
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+        classified = classifyUnixfsBlock(fileCid, fileBlockBytes);
+        if (classified.kind === "directory") {
+          throw new HostError(
+            `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+            1,
+            "IS_DIRECTORY",
+            "state",
+          );
+        }
+      }
+
+      if (classified.links.length > 0) {
+        await blockClient.prefetchBlocks(
+          classified.links.map((link) => link.Hash),
+          ...(options?.signal ? [{ signal: options.signal }] : []),
+        );
+      }
+      const node = await store.read(fileCid, {
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      if (node.type === "directory") {
+        throw new HostError(
+          `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+          1,
+          "IS_DIRECTORY",
+          "state",
+        );
+      }
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for await (const chunk of node.content()) {
+        chunks.push(chunk);
+        total += chunk.byteLength;
+      }
+      const fullBytes = new Uint8Array(total);
+      let pos = 0;
+      for (const chunk of chunks) {
+        fullBytes.set(chunk, pos);
+        pos += chunk.byteLength;
+      }
+      return sliceResult(fullBytes, fileCid, "file", entryPath);
     } finally {
       await store.close();
     }

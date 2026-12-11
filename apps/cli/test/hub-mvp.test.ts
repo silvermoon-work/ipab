@@ -2067,6 +2067,139 @@ describe(
       expect(existsSync(join(aliceState, "kubo"))).toBe(false);
     });
 
+    it("TC-11d: routes Hub Swarm fs cat directly to Hub without starting Daemon (single-file Bundle, nested file, URI, offset/limit, raw)", async () => {
+      const cliRoot = await createTempRoot("hub-cli-fs-cat");
+      cleanups.push(() => rm(cliRoot, { recursive: true, force: true }));
+
+      const ownerHome = join(cliRoot, "owner-home");
+      const aliceHome = join(cliRoot, "alice-home");
+      const aliceState = join(cliRoot, "alice-state");
+      const hubDir = join(cliRoot, "hub-data");
+      const ownerEnv: NodeJS.ProcessEnv = {
+        HOME: ownerHome,
+        USERPROFILE: ownerHome,
+      };
+      const aliceEnv: NodeJS.ProcessEnv = {
+        HOME: aliceHome,
+        USERPROFILE: aliceHome,
+      };
+
+      async function invoke(
+        args: string[],
+        stateDir: string,
+        env: NodeJS.ProcessEnv,
+        options?: { tty?: boolean },
+      ): Promise<{ code: number; out: string; bytes: Buffer; err: string }> {
+        const out: string[] = [];
+        const chunks: Uint8Array[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (text) => out.push(text),
+          outBytes: (chunk) => {
+            chunks.push(Uint8Array.from(chunk));
+          },
+          err: (text) => err.push(text),
+          tty: options?.tty ?? false,
+          confirm: () => Promise.resolve(false),
+        };
+        const code = await runCli(["--state-dir", stateDir, ...args], io, env);
+        return {
+          code,
+          out: out.join("\n"),
+          bytes: Buffer.concat(chunks),
+          err: err.join("\n"),
+        };
+      }
+
+      const initialized = await initHub({
+        hubDir,
+        name: "FS Cat Hub",
+        ownerIdentity: await identities.accountIdentity(ownerEnv, true),
+      });
+      const cliHub = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      cleanups.push(() => cliHub.close());
+
+      const joinRes = await invoke(
+        [
+          "--json",
+          "swarm",
+          "join",
+          cliHub.url,
+          "--owner",
+          initialized.owner,
+          "--name",
+          "Alice",
+          "--alias",
+          "work",
+        ],
+        aliceState,
+        aliceEnv,
+      );
+      expect(joinRes.code, joinRes.err).toBe(0);
+      const joined = JSON.parse(joinRes.out) as { requestId: string };
+      await cliHub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+
+      const mdContent = "# Hello Hub\n\nZero-Kubo fs cat works!\n";
+      const mdFile = join(cliRoot, "note.md");
+      await writeFile(mdFile, mdContent, "utf8");
+
+      const pubRes = await invoke(
+        ["--json", "--swarm", "work", "publish", "docs/note", mdFile],
+        aliceState,
+        aliceEnv,
+      );
+      expect(pubRes.code, pubRes.err).toBe(0);
+
+      // 1. Read single-file Bundle entry directly via --swarm <alias> fs cat <path>
+      const catBundleRes = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs/note"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catBundleRes.code, catBundleRes.err).toBe(0);
+      expect(catBundleRes.bytes.toString("utf8")).toBe(mdContent);
+
+      // 2. Read nested file directly inside the Bundle directory
+      const catFileRes = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs/note/note.md"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catFileRes.code, catFileRes.err).toBe(0);
+      expect(catFileRes.bytes.toString("utf8")).toBe(mdContent);
+
+      // 3. Read via ipab://<hub-alias>/<path> URI with --offset and --limit
+      const catUriRes = await invoke(
+        ["fs", "cat", "ipab://work/docs/note", "--offset", "2", "--limit", "9"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catUriRes.code, catUriRes.err).toBe(0);
+      expect(catUriRes.bytes.toString("utf8")).toBe("Hello Hub");
+
+      // 4. Read with --raw
+      const catRawRes = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs/note", "--raw"],
+        aliceState,
+        aliceEnv,
+        { tty: true },
+      );
+      expect(catRawRes.code, catRawRes.err).toBe(0);
+      expect(catRawRes.bytes.toString("utf8")).toBe(mdContent);
+
+      // 5. Assert zero daemon and zero Kubo artifacts were ever created
+      expect(existsSync(join(aliceState, "swarm-daemon"))).toBe(false);
+      expect(existsSync(join(aliceState, "state.sqlite"))).toBe(false);
+      expect(existsSync(join(aliceState, "kubo"))).toBe(false);
+    });
+
     it("Security & Durability regressions: traversal rejection, cross-Swarm replay, nonce DoS, rightmost XFF, limits guard, CAR errors, staging GC, and CLI alias/list fixes", async () => {
       const owner = await newIdentity();
       const member = await newIdentity();

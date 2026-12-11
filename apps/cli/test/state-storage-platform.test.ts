@@ -322,6 +322,29 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     }
   });
 
+  it("allows console-diagnostics.sqlite and its SQLite sidecar files in the state directory", () => {
+    for (const platform of ["linux", "win32"]) {
+      disk.entries.clear();
+      disk.platform = platform;
+      const path = platform === "win32" ? "C:\\fixtures\\state" : root;
+      put(path, true);
+      put(join(path, ".ipab-state-v1"), false);
+      put(join(path, "state.sqlite"), false);
+      for (const name of [
+        "console-diagnostics.sqlite",
+        "console-diagnostics.sqlite-wal",
+        "console-diagnostics.sqlite-shm",
+        "console-diagnostics.sqlite-journal",
+      ]) {
+        put(join(path, name), false);
+      }
+      expect(() => {
+        verifyStateStorage(path);
+      }).not.toThrow();
+      expect(prepareStateStorage(path)).toBe(join(path, "state.sqlite"));
+    }
+  });
+
   it("creates private files, repairs only managed paths and preserves children", () => {
     expect(prepareStateStorage(root)).toBe(db);
     expect(disk.entries.get(db)?.mode).toBe(0o600);

@@ -2423,6 +2423,7 @@ async function performCli(
         "swarm profile",
         "fs ls",
         "fs stat",
+        "fs cat",
         "fs set",
         "fs rm",
         "publish",
@@ -2439,7 +2440,19 @@ async function performCli(
                 return undefined;
               }
             })()
-          : undefined;
+          : parsed.path === "fs cat" && parsed.positional[0]
+            ? (() => {
+                try {
+                  const target = parseFsReadTarget(parsed.positional[0], {
+                    allowRoot: true,
+                    allowTrailingSlash: false,
+                  });
+                  return target.mode === "swarm" ? target.swarm : undefined;
+                } catch {
+                  return undefined;
+                }
+              })()
+            : undefined;
       const candidateRef = uriSwarm ?? parsed.flags.swarm;
       let hubEntry = candidateRef
         ? await resolveHubSwarm(stateDir, candidateRef)

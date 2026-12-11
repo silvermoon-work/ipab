@@ -2,7 +2,8 @@
 
 > 所属总追踪 Idea：`202612061518501a`（`ga-release-roadmap` /
 > GA 前置架构定型）。
-> 建议前置：`2026121014442dc4`（`retire-variables-worker-and-legacy-p2p`）。
+> 前置 Idea：`2026121014442dc4`（`retire-variables-worker-and-legacy-p2p`，已完成并合入
+> `main`）。
 
 ## 问题背景
 
@@ -18,8 +19,12 @@
   等）、Hub Client 以及 Owner 远程管理命令。
 - **Hub 服务端（`@ipab/hub` /
   `ipab-hub`）**：运行在常在线服务器/NAS/云主机上，本身依赖极轻（仅需
-  `@ipab/ipfs-store`、`@ipab/bundle` 与基础 IPLD/CAR 库），且 Post-GA 的
-  `hub-fs-api`（服务端检索索引）、`backbone-hub-failover`（多骨干互备与切主）及无头/容器化运维能力都将持续在服务端演进。
+  `@ipab/ipfs-store`、`@ipab/bundle`
+  与基础 IPLD/CAR 库）。单节点部署时它直接作为
+  Swarm 的唯一中心 Hub；未来多节点演进（`backbone-hub-failover`）时亦由多个
+  `ipab-hub` 实例组成 P2P 互联同步网络，按主备角色承接热备与切主，对外保持统一的
+  `Hub` 产品概念。此外，Post-GA 的
+  `hub-fs-api`（服务端检索索引）与无头/容器化运维能力也将持续在服务端演进。
 
 与其在 GA 后再做破坏性命令迁移，不如放缓 GA 冻结节奏，在正式版前就把 Hub 服务端拆为独立 App，一次性定型对外包边界与命令面。
 

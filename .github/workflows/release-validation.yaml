@@ -53,7 +53,7 @@ jobs:
       fail-fast: false
       matrix:
         name: [default, Node.js 22.20.0, Node.js 24.11.1]
-        suite: [cli, workspace, testlab]
+        suite: [static, cli, workspace, testlab]
         include:
           - name: default
             node-version-file: .node-version
@@ -105,21 +105,21 @@ jobs:
           pnpm exec turbo run build --filter=@ipab/testlab
           node packages/testlab/dist/bin.js prepare
       - name: Static checks and deliverable validation
-        if: matrix.suite == 'workspace'
+        if: matrix.suite == 'static'
         run: |
           pnpm check-prepare
-          pnpm check-static
-          pnpm lint
+          pnpm exec run-p check-static lint
       - name: Full coverage and real E2E for the selected suite
+        if: matrix.suite != 'static'
         env:
           VALIDATION_SUITE: ${{ matrix.suite }}
         run: |
           case "$VALIDATION_SUITE" in
             cli)
-              pnpm exec turbo run test-coverage --filter=@ipab/cli --concurrency=1
+              pnpm exec turbo run test-coverage --filter=@ipab/cli --concurrency=1 -- --maxWorkers=4
               ;;
             workspace)
-              pnpm exec turbo run test-coverage --filter='!@ipab/cli' --filter='!@ipab/testlab' --concurrency=1
+              pnpm exec turbo run test-coverage --filter='!@ipab/cli' --filter='!@ipab/testlab' --concurrency=2
               ;;
             testlab)
               pnpm exec turbo run test-coverage --filter=@ipab/testlab --concurrency=1

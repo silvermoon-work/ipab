@@ -1,2 +1,4 @@
 {"at":"2026-12-10T14:44:19.323Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"20261210144423ea","language":"zh-CN","type":"created"}
 {"alias":"split-hub-app","at":"2026-12-10T14:44:31.000Z","type":"setAlias"}
+{"at":"2026-12-11T00:21:00.000Z","object":"requirements","revision":"44b28a72f9f8f800f8fe92797f28467df99d311f","type":"submit","upstream":null}
+{"at":"2026-12-11T00:21:01.000Z","authority":"user","object":"requirements","revision":"44b28a72f9f8f800f8fe92797f28467df99d311f","type":"accept","upstream":null}

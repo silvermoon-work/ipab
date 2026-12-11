@@ -136,9 +136,11 @@ ipab config set KEY VALUE
 ipab config reset KEY
 
 ipab doctor [--fix [--yes]]
-ipab daemon [start]                                   # 前台运行守护进程（无子命令默认 start）
-ipab daemon status                                    # [新增] 查看本机 Daemon 状态（对齐 MCP daemon_status）
+ipab daemon start                                     # [新增] 后台启动当前 state-dir 的守护进程（与 stop 对称）
 ipab daemon stop                                      # [新增] 优雅排干并停止当前 state-dir 的后台守护进程
+ipab daemon restart                                   # [新增] 等价于先 stop（未运行时忽略）再后台 start
+ipab daemon run                                       # 前台运行守护进程（替代原裸 ipab daemon；裸 ipab daemon 仅显示帮助）
+ipab daemon status                                    # [新增] 查看本机 Daemon 状态（对齐 MCP daemon_status）
                                                       # 注：取消原 daemon ui，系统控制台统一通过 ipab exec builtin://console 打开
 ```
 
@@ -181,8 +183,10 @@ ipab daemon stop                                      # [新增] 优雅排干并
 | `ipab session kill <ID>` | `SIGKILL` / `docker kill` | 立刻强制终止卡死或无响应的会话进程（不保存、不等待优雅退出） |
 | `ipab session rm <ID...>` | `docker rm` | 清理已结束/崩溃会话记录及可选 `--delete-output` 输出挂载 |
 | `ipab swarm sync` | MCP `swarm_sync` | 显式触发远端 Swarm HEAD 同步，不再只能靠读命令附带 `--refresh` |
+| `ipab daemon start` | `systemctl start` | 后台启动当前 `state-dir` 的守护进程（与 `stop` 对称） |
 | `ipab daemon status` | `systemctl status` / MCP `daemon_status` | CLI 侧直接查看 Daemon PID、stateDir、活跃会话数与健康状态 |
-| `ipab daemon stop` | `systemctl stop` | 优雅排干并停止当前 `state-dir` 的后台守护进程，形成 `start \| status \| stop` 完整闭环 |
+| `ipab daemon stop` | `systemctl stop` | 优雅排干并停止当前 `state-dir` 的后台守护进程 |
+| `ipab daemon restart` | `systemctl restart` | 等价于先 `stop`（当前未运行则忽略不报错）再后台 `start` |
 | `ipab binding resolve` | `xdg-mime query` / MCP `app_resolve` | 预检给定 Bundle 或 Schema 会解析到哪个绑定 App，便于排障与脚本编排 |
 
 #### C. 动词、单复数与参数规整（统一对称性）
@@ -192,7 +196,7 @@ ipab daemon stop                                      # [新增] 优雅排干并
 | `register` / `templates` / `skills` | `binding` / `template` / `skill` | `register` 更名为语义更精准的 `binding`（Schema → App 绑定关系）；`templates`/`skills` 统一为单数，实现全 CLI 命令组 100% 单数名词 |
 | `swarm remove` / `register remove` / `templates remove` / `skills remove` | 统一为 `rm`（`swarm rm` / `binding rm` / `template rm` / `skill rm`） | 与 `fs rm`、`session rm` 统一，全 CLI 删除动词 100% 归一为 `rm` |
 | `skills remove --global NAME --type SCHEMA` | `skill rm [NAME] [--type SCHEMA]...` | 位置参数 `NAME` 删除全局 Skill，`--type` 删除类型关联 Skill，消除 `--global` 在 `set`（boolean）与 `rm`（string）中的类型分裂 |
-| `daemon` + `daemon ui` | `daemon [start]` + `daemon status` + `daemon stop` | 保持裸 `ipab daemon` 可用，补齐 `status` / `stop`；`daemon ui` 改由 `ipab exec builtin://console` 承载 |
+| `daemon` + `daemon ui` | `daemon start \| stop \| restart \| run \| status` | 消除裸 `ipab daemon` 既当动作又当命令组的不对称：前台运行改为 `daemon run`，后台控制对称提供 `start`/`stop`/`restart`/`status`；`daemon ui` 改由 `ipab exec builtin://console` 承载 |
 | `builtin:app.system-console` / `builtin:<schema>` | `builtin://console` / `builtin://schema/<name>` | 废弃冗长的 `builtin:app.*` 点号语法，统一采用类 Chrome 风格的 `builtin://` URI |
 | `fs cat --limit N` | `fs cat --bytes N` | 与列表分页的 `--limit`（条数）解耦，对齐 MCP `maxBytes`，修复误用 `history.limit` 校验的隐患 |
 | `skills sync --override-existing` | `skill sync --replace` | 与其他命令的显式覆写开关命名统一 |
@@ -246,7 +250,7 @@ ipab daemon stop                                      # [新增] 优雅排干并
 | Binding | `binding list/resolve/set/rm` | `app_list`, `app_resolve`, `app_associate`（后续可对齐 `binding_*`） | CLI 补齐 `resolve`，精准表达 Schema → App 绑定关系 |
 | Template | `template list/show/set/rm/render` | `template_list`, `template_inspect`, `template_set` | 100% 单数对齐，明确 `render` 为脚手架渲染 |
 | Skill | `skill list/show/set/rm/sync` | `skill_list`, `skill_get`, `skill_set`, `skill_sync` | 100% 单数对齐，修正 `skill set`/`rm` 参数对称性 |
-| Host / Profile | `profile`, `config`, `store`, `daemon [start\|status\|stop]`, `doctor` | `profile_get`, `profile_update`, `config_get`, `daemon_status` | CLI 补齐 `daemon status` 与 `daemon stop`；UI 控制台统一通过 `exec builtin://console` 打开 |
+| Host / Profile | `profile`, `config`, `store`, `daemon start\|stop\|restart\|run\|status`, `doctor` | `profile_get`, `profile_update`, `config_get`, `daemon_status` | CLI 补齐 `daemon start/stop/restart/run/status`；UI 控制台统一通过 `exec builtin://console` 打开 |
 
 ---
 

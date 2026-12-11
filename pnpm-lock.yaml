@@ -162,8 +162,8 @@ importers:
         specifier: workspace:*
         version: link:packages/web-app-sdk
       '@silvermoon-work/devtool.package-smoke':
-        specifier: workspace:*
-        version: link:packages/devtool.package-smoke
+        specifier: 0.1.0
+        version: 0.1.0
       '@silvermoon-work/devtool.publish-gate':
         specifier: 0.2.0
         version: 0.2.0
@@ -813,21 +813,6 @@ importers:
       react-dom:
         specifier: 'catalog:'
         version: 19.3.1(react@19.3.1)
-      typescript:
-        specifier: 'catalog:'
-        version: 6.0.3
-      vitest:
-        specifier: 'catalog:'
-        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/devtool.package-smoke:
-    devDependencies:
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.6.6
-      '@vitest/coverage-v8':
-        specifier: 'catalog:'
-        version: 5.1.0(vitest@5.1.0)
       typescript:
         specifier: 'catalog:'
         version: 6.0.3
@@ -2350,6 +2335,11 @@ packages:
 
   '@rolldown/pluginutils@1.1.1':
     resolution: {integrity: sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA==}
+
+  '@silvermoon-work/devtool.package-smoke@0.1.0':
+    resolution: {integrity: sha512-LRiWlYd93U1r27kiDcAFsyXQ1Plstj0+5aWCsd5UIuBlp9ItyWWxBQ1Sf/AKxwcH7XrqU08m2jmU7hA4f9QNwQ==}
+    engines: {node: '>=22.15.0'}
+    hasBin: true
 
   '@silvermoon-work/devtool.publish-gate@0.2.0':
     resolution: {integrity: sha512-5KYmQ9AbUHkMl8iWjdqMTf00mQ60fGPMrCmR1e4CMXNqYHaicJ2l7GaGDwYN5rI5D5gv0vDAK06ed29kLlk9WQ==}
@@ -5806,6 +5796,8 @@ snapshots:
     optional: true
 
   '@rolldown/pluginutils@1.1.1': {}
+
+  '@silvermoon-work/devtool.package-smoke@0.1.0': {}
 
   '@silvermoon-work/devtool.publish-gate@0.2.0':
     dependencies:

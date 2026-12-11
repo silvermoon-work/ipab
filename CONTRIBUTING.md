@@ -51,6 +51,20 @@ PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构
 真实构建／执行链路和服务／持久存储集成测试只在发布前完整验证中执行；
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
+
+远端 Release validation 在每个 Node 环境中将同一验证范围拆为三个独立 runner：
+`cli` 执行 CLI 的完整覆盖率与真实 E2E，`workspace` 执行其余成员
+（不含 Testlab）的完整覆盖率、全部静态／交付包检查及安装 smoke，
+`testlab` 显式准备 Docker 镜像并执行 Testlab 的完整覆盖率与真实 E2E。
+三个分组互不重复且覆盖全部测试成员；每个分组内仍串行调度成员，成员最多两个
+Vitest worker，避免在同一 runner 放大并发。三种 Node 环境的九个组合必须全部
+成功，才允许 Release verification (v2) 通过；不因容器内 Node 固定为开发版本
+而删除其他宿主 Node 下的 Testlab 验证。本地 `pnpm check-release` 仍保留原来的
+单机完整串行验证，需要事先显式准备 Docker 镜像。此拆分优先改善等待时间，
+会增加同时占用的 runner；实际提速仍需远端完整运行确认。
+CLI 的完整测试任务显式依赖 MCP Apps SDK 的构建，确保零端口 App 子进程测试
+在独立 runner 上也能加载 SDK 的交付入口，不依赖其他分组先构建或已有 dist。
+
 当前为七个 npm 交付包：Store `0.1.0-rc.9`、Bundle／Builder `0.1.0-rc.13`、
 Open SDK `0.1.0-rc.2`、CLI `0.1.0-rc.19`，Web App SDK／Bundle Viewer SDK
 复用 `0.1.0-rc.0`；准确 SHA 与发布记录见下文“rc.19 发布与验证基线”。
@@ -195,9 +209,9 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
 使用当前设备 registry，关闭 Corepack 联网；临时配置只允许既有 esbuild 构建脚本，
 不修改设备策略、个人 Store 或 CLI 状态，结束后清理本次临时目录。
 该 smoke 仅在发布前的默认环境和 Node 兼容矩阵执行，不进入每次 PR/main push。
-通用机制由 private 试验包 `@silvermoon-work/devtool.package-smoke` 提供：
+通用机制由独立 devtool 包 `@silvermoon-work/devtool.package-smoke` 提供：
 通过真实 pnpm workspace 列表发现非 private 成员、打包、隔离安装及清理，
-不参与 npm 发布，不自动构建源码。根命令直接调用
+不自动构建源码。根命令直接调用
 `package-smoke --verify scripts/package-smoke.mjs --allow-build esbuild`；
 `scripts/package-smoke.mjs` 只声明 IPAB 的基本启动验证，复制到临时消费目录执行，
 其 package imports 解析到安装后的 tarball。验证文件须是独立 `.mjs`，

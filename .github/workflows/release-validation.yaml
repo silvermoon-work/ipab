@@ -43,13 +43,15 @@ jobs:
             git merge-base --is-ancestor "$TARGET_SHA" origin/main
           fi
   full:
-    name: Full release / ${{ matrix.name }}
+    name: Full release / ${{ matrix.name }} / ${{ matrix.suite }}
     needs: evidence
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        name: [default, Node.js 22.20.0, Node.js 24.11.1]
+        suite: [cli, workspace, testlab]
         include:
           - name: default
             node-version-file: .node-version
@@ -70,13 +72,41 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - name: Full coverage, real E2E and package installation
+      - name: Prepare the offline Docker laboratory
+        if: matrix.suite == 'testlab'
         # Docker tests never prepare images implicitly or skip missing prerequisites.
         # Image preparation is the explicit online phase before offline scenarios.
         run: |
           pnpm exec turbo run build --filter=@ipab/testlab
           node packages/testlab/dist/bin.js prepare
-          pnpm check-release
+      - name: Static checks and deliverable validation
+        if: matrix.suite == 'workspace'
+        run: |
+          pnpm check-prepare
+          pnpm check-static
+          pnpm lint
+      - name: Full coverage and real E2E for the selected suite
+        env:
+          VALIDATION_SUITE: ${{ matrix.suite }}
+        run: |
+          case "$VALIDATION_SUITE" in
+            cli)
+              pnpm exec turbo run test-coverage --filter=@ipab/cli --concurrency=1
+              ;;
+            workspace)
+              pnpm exec turbo run test-coverage --filter='!@ipab/cli' --filter='!@ipab/testlab' --concurrency=1
+              ;;
+            testlab)
+              pnpm exec turbo run test-coverage --filter=@ipab/testlab --concurrency=1
+              ;;
+            *)
+              echo "::error::Unknown release validation suite: $VALIDATION_SUITE"
+              exit 1
+              ;;
+          esac
+      - name: Package installation smoke
+        if: matrix.suite == 'workspace'
+        run: pnpm test-package-smoke
   release-verification:
     name: Release verification (v2)
     needs: [evidence, full]

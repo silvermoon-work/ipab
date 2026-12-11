@@ -40,7 +40,7 @@
     "typecheck": "tsc --noEmit --project tsconfig.json && turbo run typecheck"
   },
   "devDependencies": {
-    "@silvermoon-work/devtool.package-smoke": "workspace:*",
+    "@silvermoon-work/devtool.package-smoke": "0.1.0",
     "@silvermoon-work/devtool.publish-gate": "0.2.0",
     "@ipab/bundle-viewer-sdk": "workspace:*",
     "@types/react": "catalog:",

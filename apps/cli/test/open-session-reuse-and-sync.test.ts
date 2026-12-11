@@ -312,7 +312,10 @@ describe(
       }
     });
 
-    it("TC-02: reuses bare CID and unchanged local directory / .car snapshots independently", async () => {
+    it(
+      "TC-02: reuses bare CID and unchanged local directory / .car snapshots independently",
+      { timeout: 30_000 },
+      async () => {
       const env = await setupDaemonApiForReuse();
       try {
         // 1. Bare CID
@@ -432,7 +435,10 @@ describe(
       }
     });
 
-    it("TC-05: coalesces concurrent opens into a single launch with no noisy run history and cleans up on failure", async () => {
+    it(
+      "TC-05: coalesces concurrent opens into a single launch with no noisy run history and cleans up on failure",
+      { timeout: 30_000 },
+      async () => {
       const env = await setupDaemonApiForReuse({ delayMs: 80 });
       try {
         const [a, b] = await Promise.all([

@@ -1357,6 +1357,7 @@ function startInProcessManagedApp(
 
     if (!readySettled) {
       if (
+        useContextServer &&
         !spawnError &&
         !fatalError &&
         (prepared.origin === "exec" || (code === 0 && !signal))

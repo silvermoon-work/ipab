@@ -285,4 +285,47 @@ describe("runner ownership and failure boundary", { tags: ["mock"] }, () => {
     ).rejects.toThrow("factory failed");
     expect(mocks.cancelOpenSession).toHaveBeenCalledOnce();
   });
+
+  it.each(["before-connect", "connecting"] as const)(
+    "revokes startup and removes signal listeners when aborted at %s",
+    async (boundary) => {
+      const { context, channel, closeMock, mocks } = fixture();
+      const controller = new AbortController();
+      const reason = new Error("startup cancelled");
+      const connecting = deferred<void>();
+      const server = new McpServer({ name: "startup-abort", version: "1" });
+      const listeners = process.listenerCount("SIGINT");
+      if (boundary === "before-connect") {
+        mocks.openChannel.mockImplementation(() => {
+          controller.abort(reason);
+          return Promise.resolve(channel);
+        });
+      } else {
+        vi.spyOn(server, "connect").mockImplementation(() => {
+          connecting.resolve();
+          return new Promise<void>(() => {});
+        });
+      }
+      const startup = runOpenApp({
+        app,
+        context,
+        bundleCid: cid,
+        signal: controller.signal,
+        mcp: () => server,
+      });
+      const rejected = expect(startup).rejects.toMatchObject({
+        code: "OPERATION_ABORTED",
+        cause: reason,
+      });
+      if (boundary === "connecting") {
+        await connecting.promise;
+        controller.abort(reason);
+      }
+      await rejected;
+      expect(mocks.cancelOpenSession).toHaveBeenCalled();
+      expect(mocks.submitBundleResult).not.toHaveBeenCalled();
+      expect(closeMock).toHaveBeenCalledWith("startup-failed");
+      expect(process.listenerCount("SIGINT")).toBe(listeners);
+    },
+  );
 });

@@ -79,15 +79,25 @@ describe("real packaged Explorer session", { tags: ["release-e2e"] }, () => {
         expect(inspected.session.appCid).toBe(
           (await builtinContent()).pins[0]!.cid,
         );
-        const webUrl = inspected.session.webUrl;
-        if (!webUrl) throw new Error("Missing Web fallback");
-        const response = await fetch(new URL("frame/index.html", webUrl));
+        expect(inspected.session.webUrl).toBeNull();
+        const hostPath = harness.registry.getSessionBrowserHostPath(sessionId);
+        if (!hostPath) throw new Error("Missing Daemon browser host");
+        const hostUrl = new URL(hostPath, harness.mcpEndpoint.url);
+        const hostResponse = await fetch(hostUrl);
+        expect(hostResponse.status).toBe(200);
+        const framePath = /<iframe[^>]+src="([^"]+)"/.exec(
+          await hostResponse.text(),
+        )?.[1];
+        if (!framePath) throw new Error("Missing browser-host App View");
+        const response = await fetch(
+          new URL(framePath.replaceAll("&amp;", "&"), hostUrl),
+        );
         expect(response.status).toBe(200);
         const html = await response.text();
-        expect(html).toContain(state);
-        expect(html).toContain("README.md");
-        expect(html).toContain("explorer-state");
+        expect(html).toContain('id="explorer"');
+        expect(html).toContain("explorer_action");
         expect(html).not.toContain('src="https://');
+        expect(html).not.toContain(harness.mcpEndpoint.token);
         const view = await client.callTool({
           name: "session_view",
           arguments: { sessionId },

@@ -1,0 +1,27 @@
+{
+  "name": {{ name | json }},
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": {{ description | json }},
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "packageManager": "pnpm@12.29.0",
+  "scripts": {
+    "prepare-app": "node scripts/prepare.mjs",
+    "build": "node scripts/prepare.mjs && node node_modules/@ipab/cli/dist/main.js bundle assemble dist/prepared-app --output dist/app.car --replace",
+    "ipab-prebuild": "node scripts/ipab-prebuild.mjs",
+    "typecheck": "node scripts/typecheck.mjs"
+  },
+  "dependencies": {
+    "@ipab/mcp-apps-sdk": {{ mcpAppsSdkDependency | json }},
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@ipab/cli": {{ cliDependency | json }},
+    "@types/node": "26.6.6",
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3"
+  }
+}

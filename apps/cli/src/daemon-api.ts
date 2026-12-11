@@ -4844,7 +4844,8 @@ export class DaemonService {
                   { path: normalizedFs.path, signal },
                 );
                 writable =
-                  stat.kind === "file" && !normalizedFs.path.startsWith(".");
+                  (stat.kind === "file" || stat.isBundle === true) &&
+                  !normalizedFs.path.startsWith(".");
               } catch {
                 writable = false;
               }
@@ -5196,30 +5197,30 @@ export class DaemonService {
         } catch (cause) {
           if (isCasConflictError(cause)) {
             let remoteCid: string | null = null;
-            const refreshRemote = !isLocalSwarm(liveOpenTarget.swarmUrl);
-            const lookup = await this.createSwarmContext(diagnostic, {
-              forceRefresh: refreshRemote,
-            });
-            try {
+            const hubEntry = await this.hubManager.resolve(
+              liveOpenTarget.swarmUrl,
+            );
+            if (hubEntry) {
               try {
-                const stat = await statSwarmFsPath(
-                  lookup,
-                  liveOpenTarget.swarmUrl,
-                  liveOpenTarget.path,
-                  {
-                    mode: "local-first",
-                    forceRefresh: refreshRemote,
-                  },
-                );
-                remoteCid = stat.cid ?? null;
+                const stat = await this.hubManager.fsStat(hubEntry.alias, {
+                  path: liveOpenTarget.path,
+                  refresh: true,
+                  signal: reqSignal,
+                });
+                remoteCid = stat.cid;
               } catch {
                 // Path may have been removed concurrently; keep remoteCid = null.
               }
               if (remoteCid) {
                 const resolvedRemoteCid = remoteCid;
+                await this.hubManager
+                  .bridgeCidToStore(hubEntry.alias, resolvedRemoteCid, store, {
+                    signal: reqSignal,
+                  })
+                  .catch(() => {});
                 await validatedBundle(
                   resolvedRemoteCid,
-                  lookup.store,
+                  store,
                   owner,
                   reqSignal,
                 ).catch(async () => {
@@ -5228,8 +5229,42 @@ export class DaemonService {
                     .catch(() => {});
                 });
               }
-            } finally {
-              await this.finishSwarmContext(lookup);
+            } else {
+              const refreshRemote = !isLocalSwarm(liveOpenTarget.swarmUrl);
+              const lookup = await this.createSwarmContext(diagnostic, {
+                forceRefresh: refreshRemote,
+              });
+              try {
+                try {
+                  const stat = await statSwarmFsPath(
+                    lookup,
+                    liveOpenTarget.swarmUrl,
+                    liveOpenTarget.path,
+                    {
+                      mode: "local-first",
+                      forceRefresh: refreshRemote,
+                    },
+                  );
+                  remoteCid = stat.cid ?? null;
+                } catch {
+                  // Path may have been removed concurrently; keep remoteCid = null.
+                }
+                if (remoteCid) {
+                  const resolvedRemoteCid = remoteCid;
+                  await validatedBundle(
+                    resolvedRemoteCid,
+                    lookup.store,
+                    owner,
+                    reqSignal,
+                  ).catch(async () => {
+                    await owner
+                      .retain([resolvedRemoteCid], reqSignal)
+                      .catch(() => {});
+                  });
+                }
+              } finally {
+                await this.finishSwarmContext(lookup);
+              }
             }
             return {
               status: "conflict",
@@ -6435,7 +6470,8 @@ export class DaemonService {
                 { path: normalizedFs.path, signal },
               );
               writable =
-                stat.kind === "file" && !normalizedFs.path.startsWith(".");
+                (stat.kind === "file" || stat.isBundle === true) &&
+                !normalizedFs.path.startsWith(".");
             } catch {
               writable = false;
             }

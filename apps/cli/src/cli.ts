@@ -73,7 +73,7 @@ const GLOBAL_OPTION_NAMES = new Set([
   "store-gateway",
 ]);
 const PUBKEY_43_RE = /^[A-Za-z0-9_-]{43}$/;
-const PUBKEY_DASH_PREFIX_RE = /^--[A-Za-z0-9_-]{41}$/;
+const PUBKEY_DASH_PREFIX_RE = /^-[A-Za-z0-9_-]{42}$/;
 const KEBAB_SKILL_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 
 export interface IO {

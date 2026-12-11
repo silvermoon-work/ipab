@@ -250,7 +250,7 @@ ipab template render ipab://work/templates/custom custom-app --param enabled=tru
 模板是 **Content Bundle 数据**，不是可执行 App Bundle。`node` 是默认短选择器，
 通过所选 Swarm 根 State Bundle entry 声明的 templatePath 解析；
 旧 v2/v3/v4 State 仍使用准确类型 Meta Name `ipab`，不隐式迁移。
-创建 Swarm 的首个 HEAD 包含全部仓库默认模板（`node`、`web-app`），包内 CAR 仅用于初始化，
+创建 Swarm 的首个 HEAD 包含全部仓库默认模板（`node`、`web-app`、`mcp-app`、`open-app`），包内 CAR 仅用于初始化，
 不是运行时 builtin lookup 或 fallback。目录、自足单根 CAR、可用准确 CID
 无需 Swarm；IPAB URI 沿用显式域优先规则。
 缺失／无效 Meta 对依赖操作报错，升级不自动改写已有 Swarm。
@@ -319,10 +319,14 @@ date 及任意自定义 JavaScript filter 不支持。未带后缀的普通文�
 1 MiB 分配与累计输出，以及 1 秒渲染时间；定期让出事件循环检查取消，
 失败或取消不留下已创建项目文件。
 
-模板源码分别位于 [templates/node](../templates/node) 和
-[templates/web-app](../templates/web-app)。`web-app` 是真实 Liquid Template
+模板源码分别位于 [templates/node](../templates/node)、
+[templates/web-app](../templates/web-app)、
+[templates/mcp-app](../templates/mcp-app) 和
+[templates/open-app](../templates/open-app)。`web-app` 是真实 Liquid Template
 Bundle，包含 Vite + 原生 TypeScript 前端、自包含 Node 后端和
-`ipab.yaml`。`node`／`web-app` 是所选 Swarm 模板前缀下的普通 Names。
+`ipab.yaml`；`mcp-app` 与 `open-app` 分别是基于 `@ipab/mcp-apps-sdk` 与
+`@ipab/open-sdk` 的零端口单轨 MCP App / Open App 模板。`node`／`web-app`／
+`mcp-app`／`open-app` 是所选 Swarm 模板前缀下的普通 Names。
 短选择器与目录／CAR／CID 使用相同校验及展开协议，
 `templateCid` 报告准确内容身份。
 Web App 模板的所有来源均须显式提供 `webAppDependency`，例如已发布

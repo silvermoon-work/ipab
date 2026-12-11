@@ -1,0 +1,17 @@
+version: 1
+root: project
+render:
+  suffix: .liquid
+parameters:
+  name:
+    type: string
+    required: true
+  description:
+    type: string
+    default: ""
+  mcpAppsSdkDependency:
+    type: string
+    required: true
+  cliDependency:
+    type: string
+    default: "0.1.0-rc.20"

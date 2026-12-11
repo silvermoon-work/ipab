@@ -1,0 +1,5 @@
+title: IPAB Open App Project Template
+description:
+  Data-only Liquid project content bundle for editable IPAB Open Apps.
+entry: template.yaml
+type: .bundle-type.yaml

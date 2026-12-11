@@ -224,11 +224,19 @@ ipab session rm s1 --delete-output --yes
 
 ### 模板、Skill 与 Bundle 工具
 
+新 Swarm 默认包含 `node`、`web-app`、`mcp-app` 与 `open-app` 四个官方项目模板，
+均作为 Swarm 内的普通 Content Bundle 存放（`mcp-app` 基于 `@ipab/mcp-apps-sdk`，
+`open-app` 基于 `@ipab/open-sdk`）。通过 `ipab template render`
+按模板名称或本地目录／CAR／CID 展开项目，完整 Meta 结构见
+[Swarm Meta](docs/swarm-meta.md)：
+
 ```sh
-# 项目模板
+# 项目模板（默认提供 node / web-app / mcp-app / open-app）
 ipab template list --swarm work
 ipab template show node --refresh --swarm work
 ipab template render node my-app
+ipab template render mcp-app my-mcp-app --param mcpAppsSdkDependency=0.1.0-rc.0
+ipab template render open-app my-open-app --param openSdkDependency=0.1.0-rc.2
 ipab template set team/node ./template.car --swarm work
 ipab template rm team/node --expect OLD_TARGET_CID --swarm work
 

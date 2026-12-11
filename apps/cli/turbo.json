@@ -8,6 +8,8 @@
         "!test/**",
         "$TURBO_ROOT$/templates/node/**",
         "$TURBO_ROOT$/templates/web-app/**",
+        "$TURBO_ROOT$/templates/mcp-app/**",
+        "$TURBO_ROOT$/templates/open-app/**",
         "$TURBO_ROOT$/skills/ipab/**",
         "$TURBO_ROOT$/bundles/swarm-explorer/**",
         "!$TURBO_ROOT$/bundles/swarm-explorer/dist/**",

@@ -1420,5 +1420,123 @@ describe(
 
       view.dispose();
     });
+
+    it("handles unchanged/invalid save responses, direct Apply click, and aborts save/checkpoint/finish when dirty flush conflicts", async () => {
+      const host = createHostHarness();
+      const targetUri = "ipab://local/demo/memo-edge";
+      const baseCid = "bafyreiedge0001";
+      let updateMode: "updated" | "conflict" = "updated";
+      let saveMode: "unchanged" | "invalid" = "unchanged";
+
+      host.toolHandlers.set("session_state", () => ({
+        structuredContent: {
+          model: { title: "Edge", text: "Body" },
+          revision: 1,
+          readOnly: false,
+          status: "open",
+          bundle: { cid: baseCid },
+          target: { uri: targetUri, writable: true, baseCid },
+        },
+      }));
+      host.toolHandlers.set("update_note", (args) => {
+        if (updateMode === "conflict") {
+          return {
+            structuredContent: {
+              status: "conflict",
+              model: { title: "Remote", text: "Remote body" },
+              revision: 3,
+              expectedRevision: args["expectedRevision"],
+            },
+          };
+        }
+        return {
+          structuredContent: {
+            status: "updated",
+            model: {
+              title: typeof args["title"] === "string" ? args["title"] : "Edge",
+              text: typeof args["text"] === "string" ? args["text"] : "Body",
+            },
+            revision: 2,
+          },
+        };
+      });
+      host.toolHandlers.set("save", () => {
+        if (saveMode === "invalid") {
+          return { structuredContent: { status: "bogus" } };
+        }
+        return {
+          structuredContent: {
+            status: "unchanged",
+            uri: targetUri,
+            bundleCid: baseCid,
+            revision: 2,
+          },
+        };
+      });
+      const checkpointSpy = vi.fn(() => ({
+        structuredContent: { bundleCid: baseCid },
+      }));
+      const finishSpy = vi.fn(() => ({
+        structuredContent: { bundleCid: baseCid },
+      }));
+      host.toolHandlers.set("checkpoint", checkpointSpy);
+      host.toolHandlers.set("finish", finishSpy);
+
+      const root = document.createElement("div");
+      document.body.appendChild(root);
+      const view = await mountMcpNoteView({
+        root,
+        document,
+        window,
+        pollIntervalMs: 1500,
+      });
+      await view.refresh();
+      await flushMicrotasks();
+
+      const titleEl = root.querySelector<HTMLInputElement>("#title")!;
+      const formEl = root.querySelector<HTMLFormElement>("#note-form")!;
+      const applyBtn = root.querySelector<HTMLButtonElement>("#apply")!;
+      const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
+      const checkpointBtn =
+        root.querySelector<HTMLButtonElement>("#checkpoint")!;
+      const finishBtn = root.querySelector<HTMLButtonElement>("#finish")!;
+      const statusEl = root.querySelector<HTMLElement>("#status")!;
+
+      // Direct Apply button click
+      titleEl.value = "Applied Direct";
+      formEl.dispatchEvent(new Event("input", { bubbles: true }));
+      applyBtn.click();
+      await flushMicrotasks();
+      expect(view.draft.dirty).toBe(false);
+
+      // Save returning unchanged status
+      saveBtn.click();
+      await flushMicrotasks();
+      expect(statusEl.textContent).toContain("目标无变更");
+
+      // Save returning invalid payload
+      saveMode = "invalid";
+      saveBtn.click();
+      await flushMicrotasks();
+      expect(statusEl.textContent).toContain("Invalid save response");
+
+      // Dirty flush returning conflict aborts save, checkpoint, and finish
+      updateMode = "conflict";
+      titleEl.value = "Conflicting";
+      formEl.dispatchEvent(new Event("input", { bubbles: true }));
+      saveBtn.click();
+      await flushMicrotasks();
+      expect(view.draft.conflict).toBe(true);
+
+      checkpointBtn.click();
+      await flushMicrotasks();
+      expect(checkpointSpy).not.toHaveBeenCalled();
+
+      finishBtn.click();
+      await flushMicrotasks();
+      expect(finishSpy).not.toHaveBeenCalled();
+
+      view.dispose();
+    });
   },
 );

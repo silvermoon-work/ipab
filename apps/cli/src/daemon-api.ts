@@ -4903,7 +4903,7 @@ export class DaemonService {
       let effectiveTarget = params.target;
       if (!localInput) {
         effectiveTarget = stripIpabUriTrailingSlash(params.target);
-        if (effectiveTarget.startsWith("/") && swarm) {
+        if (effectiveTarget.startsWith("/") && params.swarm) {
           const normalizedPath = normalizeSwarmFsPath(effectiveTarget, {
             allowRoot: true,
           });

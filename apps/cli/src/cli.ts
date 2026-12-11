@@ -4297,7 +4297,9 @@ async function performCli(
               : undefined;
           const opened = await client.sessions.open({
             target: resolvedFirst,
-            ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+            ...(parsed.flags.swarm !== undefined && selectedSwarm
+              ? { swarm: selectedSwarm }
+              : {}),
             ...(resolvedApp !== undefined ? { app: resolvedApp } : {}),
             ...(explicitRefresh !== undefined
               ? { refresh: explicitRefresh }

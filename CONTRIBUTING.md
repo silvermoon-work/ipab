@@ -209,9 +209,9 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
 使用当前设备 registry，关闭 Corepack 联网；临时配置只允许既有 esbuild 构建脚本，
 不修改设备策略、个人 Store 或 CLI 状态，结束后清理本次临时目录。
 该 smoke 仅在发布前的默认环境和 Node 兼容矩阵执行，不进入每次 PR/main push。
-通用机制由 private 试验包 `@silvermoon-work/devtool.package-smoke` 提供：
+通用机制由独立 devtool 包 `@silvermoon-work/devtool.package-smoke` 提供：
 通过真实 pnpm workspace 列表发现非 private 成员、打包、隔离安装及清理，
-不参与 npm 发布，不自动构建源码。根命令直接调用
+不自动构建源码。根命令直接调用
 `package-smoke --verify scripts/package-smoke.mjs --allow-build esbuild`；
 `scripts/package-smoke.mjs` 只声明 IPAB 的基本启动验证，复制到临时消费目录执行，
 其 package imports 解析到安装后的 tarball。验证文件须是独立 `.mjs`，

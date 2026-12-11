@@ -10,7 +10,6 @@ export default tseslint.config(
       "bundles/*/impl/**",
       "**/.test-work/**",
       "**/.cache/**",
-      "**/.wrangler/**",
       "**/.content-*/**",
       ".turbo/**",
     ],

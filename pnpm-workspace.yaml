@@ -64,3 +64,5 @@ minimumReleaseAgeExclude:
   - eslint@10.15.0
   - "@silvermoon-work/devtool.package-smoke@0.1.0"
   - "@silvermoon-work/devtool.publish-gate@0.2.0"
+patchedDependencies:
+  "@silvermoon-work/devtool.package-smoke@0.1.0": patches/@silvermoon-work__devtool.package-smoke@0.1.0.patch

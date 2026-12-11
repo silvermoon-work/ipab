@@ -1,0 +1,13 @@
+diff --git a/dist/index.js b/dist/index.js
+index 1fa0d3467f00bf285ea8cd8274ca80ca3f3c642b..e704835fa4c295dacb8037034c1e54837b3b6e94 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -39,7 +39,7 @@ export async function packageSmoke(options) {
+     const verify = resolve(root, options.verify);
+     const bytes = await readFile(verify);
+     const manifest = object(JSON.parse(await readFile(join(root, "package.json"), "utf8")), "Workspace manifest");
+-    const native = options.pnpm.endsWith(".exe");
++    const native = !/\.[cm]?js$/i.test(options.pnpm);
+     const pnpm = (args, cwd = root, capture = false) => execute(native ? options.pnpm : process.execPath, [...(native ? [] : [options.pnpm]), ...args], cwd, timeout, capture);
+     const version = pnpm(["--version"], root, true).trim();
+     if (manifest.packageManager !== `pnpm@${version}`)

@@ -519,9 +519,22 @@ describe(
         env,
       });
       let daemonPort = 0;
+      const baseApiHandler = createDaemonApiHandler(service);
+      let onWaitRequest: (() => void) | undefined;
+      const awaitNextWaitRequest = () =>
+        new Promise<void>((resolve) => {
+          onWaitRequest = resolve;
+        });
       const stopDaemon = await serveDaemon(stateDir, {
         env,
-        apiHandler: createDaemonApiHandler(service),
+        apiHandler: (req, res) => {
+          if (req.url?.includes("/wait") && onWaitRequest) {
+            const notify = onWaitRequest;
+            onWaitRequest = undefined;
+            notify();
+          }
+          return baseApiHandler(req, res);
+        },
         browserHostHandler: createDaemonBrowserHostHandler(
           service.sessionRegistry,
           { getPort: () => daemonPort },
@@ -633,6 +646,7 @@ describe(
         const cliMain = fileURLToPath(
           new URL("../dist/main.js", import.meta.url),
         );
+        const wait1Attached = awaitNextWaitRequest();
         const waitChild1 = spawn(
           process.execPath,
           [
@@ -647,7 +661,7 @@ describe(
           ],
           { env, stdio: ["ignore", "pipe", "pipe"] },
         );
-        await new Promise((r) => setTimeout(r, 400));
+        await wait1Attached;
         expect(waitChild1.exitCode).toBeNull();
         waitChild1.kill("SIGINT");
         await new Promise<void>((resolve) => {
@@ -665,12 +679,13 @@ describe(
         ).toBe(true);
 
         // Second --wait attaches to s1 and exits 0 with outputCid when s1 finishes
+        const wait2Attached = awaitNextWaitRequest();
         const waitPromise = cli(
           stateDir,
           ["open", "ipab://local/demo/note", "--no-open", "--wait", "--json"],
           { env },
         );
-        await new Promise((r) => setTimeout(r, 200));
+        await wait2Attached;
         await client.sessions.close(jsonA.sessionId, { save: true });
         const waited = await waitPromise;
         expect(waited.code, waited.err).toBe(0);

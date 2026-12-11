@@ -29,10 +29,18 @@ import {
 import { HostError, syntax } from "./host-error.js";
 import { accountIdentity } from "./identity.js";
 import { parseNameReference } from "./name-reference.js";
+import {
+  BINARY_SNIFF_BYTES,
+  isBinaryBuffer,
+  parseFsReadTarget,
+} from "./swarm-fs-path.js";
 
 export interface HubCliIO {
   out(text: string): void;
+  outBytes?(chunk: Uint8Array): void | Promise<void>;
   err(text: string, progress?: boolean): void;
+  tty?: boolean;
+  stdoutIsTty?: boolean;
 }
 
 export interface HubCliParsed {
@@ -883,6 +891,104 @@ export async function runHubSwarmOperation(
           `HEAD: ${result.headCid} (seq ${result.seq})`,
         ];
         emit(result, lines.join("\n"));
+        return 0;
+      }
+
+      case "fs cat": {
+        const parsedTarget = parseFsReadTarget(first, {
+          allowRoot: true,
+          allowTrailingSlash: false,
+        });
+        if (
+          parsedTarget.mode === "swarm" &&
+          parsedTarget.swarm !== undefined &&
+          parsed.flags.swarm !== undefined
+        ) {
+          const flagHub = await resolveHubSwarm(stateDir, parsed.flags.swarm);
+          if (!flagHub || flagHub.url !== entry.url) {
+            syntax(
+              `Target URI selects Swarm "${parsedTarget.swarm}" which conflicts with --swarm "${parsed.flags.swarm}".`,
+            );
+          }
+        }
+        const raw = Boolean(parsed.options.raw);
+        const offset =
+          typeof parsed.options.offset === "string"
+            ? Number(parsed.options.offset)
+            : undefined;
+        const limit =
+          typeof parsed.options.limit === "string"
+            ? Number(parsed.options.limit)
+            : undefined;
+        const catTarget =
+          parsedTarget.mode === "cid"
+            ? {
+                cid: parsedTarget.rootCid,
+                ...(parsedTarget.subpath
+                  ? { subpath: parsedTarget.subpath }
+                  : {}),
+              }
+            : { path: parsedTarget.path };
+        const result = await client.catTarget(catTarget, {
+          ...(offset !== undefined ? { offset } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          raw,
+        });
+
+        if (parsed.flags.json) {
+          const binary = isBinaryBuffer(result.bytes, !result.truncated);
+          const buf = Buffer.from(
+            result.bytes.buffer,
+            result.bytes.byteOffset,
+            result.bytes.byteLength,
+          );
+          io.out(
+            JSON.stringify({
+              cid: result.cid,
+              path: result.path,
+              swarm: entry.url,
+              alias: entry.alias,
+              kind: result.kind,
+              size: result.size,
+              offset: result.offset,
+              bytesRead: result.bytes.byteLength,
+              truncated: result.truncated,
+              encoding: binary ? "base64" : "utf8",
+              content: binary ? buf.toString("base64") : buf.toString("utf8"),
+              seq: result.seq,
+              headCid: result.headCid,
+              ...(result.entryPath !== undefined
+                ? { entryPath: result.entryPath }
+                : {}),
+            }),
+          );
+          return 0;
+        }
+
+        const stdoutIsTty = io.stdoutIsTty ?? io.tty ?? false;
+        if (!raw && stdoutIsTty && result.bytes.byteLength > 0) {
+          const sniffLen = Math.min(
+            result.bytes.byteLength,
+            BINARY_SNIFF_BYTES,
+          );
+          const isComplete =
+            !result.truncated && sniffLen === result.bytes.byteLength;
+          if (isBinaryBuffer(result.bytes.subarray(0, sniffLen), isComplete)) {
+            throw new HostError(
+              "Refusing to write binary content to a terminal. Redirect output, pipe to another command, or pass --raw.",
+              1,
+              "BINARY_OUTPUT",
+              "state",
+            );
+          }
+        }
+        if (result.bytes.byteLength > 0) {
+          if (io.outBytes) {
+            await io.outBytes(result.bytes);
+          } else {
+            process.stdout.write(result.bytes);
+          }
+        }
         return 0;
       }
 

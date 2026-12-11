@@ -325,19 +325,30 @@ describe("publicationSource edge cases", { tags: ["mock"] }, () => {
       "File entry/type is ambiguous",
     );
 
-    const dotfile = join(work, ".hidden.json");
-    await writeFile(dotfile, "{}");
-    await expect(publicationSource(dotfile, store)).rejects.toThrow(
-      "File entry/type is ambiguous",
+    const reserved = join(work, ".bundle.yaml");
+    await writeFile(reserved, "title: x\n");
+    await expect(publicationSource(reserved, store)).rejects.toThrow(
+      "reserved Bundle metadata filenames",
+    );
+
+    const reservedType = join(work, ".bundle-type.yaml");
+    await writeFile(reservedType, "contentType: text/plain\n");
+    await expect(publicationSource(reservedType, store)).rejects.toThrow(
+      "reserved Bundle metadata filenames",
     );
   });
 
-  it("publishes standalone text files and detects concurrent source directory mutation", async () => {
+  it("publishes standalone text files (including dotfiles) and detects concurrent source directory mutation", async () => {
     const mdFile = join(work, "note.md");
     await writeFile(mdFile, "# Hello\n");
     const mdCid = await publicationSource(mdFile, store);
     expect(mdCid).toMatch(/^bafy/u);
     expect(await publicationSource(mdCid, store)).toBe(mdCid);
+
+    const dotMdFile = join(work, ".acceptance-note.md");
+    await writeFile(dotMdFile, "# Hidden note\n");
+    const dotMdCid = await publicationSource(dotMdFile, store);
+    expect(dotMdCid).toMatch(/^bafy/u);
 
     // Directory with explicit .bundle.yaml
     const bundleDir = join(work, "explicit-bundle");

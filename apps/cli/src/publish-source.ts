@@ -115,8 +115,17 @@ export async function publicationSource(
       ".md": "text/markdown",
       ".txt": "text/plain",
     };
+    const reservedNames = new Set([
+      ".bundle.yaml",
+      ".bundle-type.yaml",
+      ".bundle-ignore",
+    ]);
+    if (reservedNames.has(name.toLowerCase()))
+      throw new HostError(
+        `Cannot publish standalone file "${name}" because it conflicts with reserved Bundle metadata filenames.`,
+      );
     const contentType = types[extname(path).toLowerCase()];
-    if (!contentType || name.startsWith("."))
+    if (!contentType)
       throw new HostError(
         "File entry/type is ambiguous. Put the file in a directory with an explicit .bundle.yaml and referenced type file; standalone .json, .yaml, .yml, .md and .txt files are supported.",
       );

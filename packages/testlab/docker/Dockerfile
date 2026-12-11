@@ -12,6 +12,7 @@ WORKDIR /workspace
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY --parents apps/*/package.json bundles/*/package.json packages/*/package.json test/*/package.json ./
 COPY --parents scripts/prepare.mjs ./
+COPY patches ./patches
 RUN --mount=type=secret,id=registry --mount=type=cache,target=/root/.local/share/pnpm/store \
     PNPM_CONFIG_REGISTRY="$(cat /run/secrets/registry)" \
     PNPM_CONFIG_FETCH_TIMEOUT=60000 PNPM_CONFIG_FETCH_RETRIES=2 \

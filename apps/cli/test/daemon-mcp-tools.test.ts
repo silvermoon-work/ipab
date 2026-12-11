@@ -154,6 +154,7 @@ const APP_ONLY_TOOLS = [
   "session_ui_fetch",
   "session_ui_call",
   "session_ui_read_resource",
+  "session_ui_wait",
 ] as const;
 
 function textOf(result: unknown): string {

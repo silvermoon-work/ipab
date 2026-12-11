@@ -794,7 +794,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Active & Sessions")!
+          .find((b) => b.textContent === "Active")!
           .click();
         await Promise.resolve();
       });
@@ -1046,5 +1046,218 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         Promise.resolve({ isError: true }),
       ).overview(),
     ).rejects.toThrow(/returned an error/);
+  });
+
+  it("renders session lifecycle reason details, nullable diagnostic fields, and close-preview cancel dismissal", async () => {
+    const boot = sampleBootstrap();
+    const client: ConsoleClientPort = {
+      overview: vi.fn().mockResolvedValue(boot.overview!),
+      runs: vi.fn().mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        scope: "attention",
+        items: [
+          {
+            itemId: "session:s-attn",
+            kind: "session",
+            runId: null,
+            sessionId: "s-attn",
+            origin: "daemon",
+            appCid: "bafy-app-attn",
+            inputCid: null,
+            outputCid: null,
+            candidateOutputCid: null,
+            status: "crashed",
+            startedAt: "2026-12-08T00:00:00.000Z",
+            endedAt: "2026-12-08T00:05:00.000Z",
+            pid: null,
+            processAlive: null,
+            mode: "open",
+            readOnly: false,
+            dirty: null,
+            revision: null,
+            reason: {
+              code: "app_crash",
+              source: "daemon_exit",
+              observedAt: "2026-12-08T00:05:00.000Z",
+              exitCode: 1,
+              signal: "SIGKILL",
+            },
+            controlVersion: "cv-attn",
+            logAvailable: false,
+            allowedCloseActions: [
+              {
+                action: "cleanup",
+                label: "Cleanup",
+                destructive: false,
+                enabled: true,
+              },
+            ],
+            closeOperation: null,
+          },
+        ],
+        nextCursor: null,
+      }),
+      session: vi.fn().mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        session: {
+          sessionId: "s-attn",
+          runId: null,
+          origin: "daemon",
+          mode: "open",
+          status: "crashed",
+          readOnly: false,
+          appCid: "bafy-app-attn",
+          bundleCid: null,
+          target: null,
+          pid: null,
+          processAlive: null,
+          revision: null,
+          dirty: null,
+          candidateOutputCid: null,
+          metadataSource: "registry",
+          checkpoints: [],
+          reason: {
+            code: "app_crash",
+            source: "daemon_exit",
+            observedAt: "2026-12-08T00:05:00.000Z",
+            exitCode: null,
+            signal: null,
+          },
+          controlVersion: "cv-attn",
+          allowedCloseActions: [
+            {
+              action: "cleanup",
+              label: "Cleanup",
+              destructive: false,
+              enabled: true,
+            },
+          ],
+          closeOperation: null,
+        },
+        run: null,
+      }),
+      connections: vi.fn().mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        items: [],
+        nextCursor: null,
+      }),
+      storage: vi.fn().mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        summary: boot.overview!.storage.value,
+        owners: [],
+      }),
+      diagnostics: vi.fn().mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        coverageStart: null,
+        totalRetained: 1,
+        items: [
+          {
+            eventId: "ev-nulls",
+            observedAt: "2026-12-08T00:10:00.000Z",
+            source: "daemon",
+            swarm: { alias: null, url: null, owner: null, swarmId: null },
+            operation: "fs.mutate",
+            status: "conflict",
+            code: "PATH_CONFLICT",
+            path: null,
+            expectedCid: null,
+            actualCid: null,
+            seq: null,
+            headCid: null,
+            mergeEvidence: "unknown",
+            message: null,
+          },
+        ],
+        nextCursor: null,
+      }),
+      log: vi.fn(),
+      refresh: vi.fn().mockResolvedValue(boot.overview!),
+      closePreview: vi.fn().mockResolvedValue({
+        ticket: "t-attn",
+        expiresAt: "2026-12-08T01:10:00.000Z",
+        controlVersion: "cv-attn",
+        warnings: ["Cleanup will archive this crashed session."],
+        target: {
+          sessionId: "s-attn",
+          runId: null,
+          appCid: "bafy-app-attn",
+          revision: null,
+          dirty: null,
+        },
+      }),
+      closeCommit: vi.fn(),
+      closeStatus: vi.fn(),
+    };
+
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(createElement(ConsoleApp, { initial: boot, client }));
+        await flush();
+      });
+      // Switch to Runs tab -> inspect session with reason -> open close preview -> click Cancel
+      const runsBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent.includes("Runs"),
+      )!;
+      await act(async () => {
+        runsBtn.click();
+        await flush();
+      });
+      const inspectBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent.includes("Inspect"),
+      )!;
+      await act(async () => {
+        inspectBtn.click();
+        await flush();
+      });
+      expect(host.textContent).toContain("reason=app_crash");
+      expect(host.textContent).toContain("exit=unknown");
+      expect(host.textContent).toContain("signal=none");
+
+      const cleanupBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent.includes("Cleanup"),
+      )!;
+      await act(async () => {
+        cleanupBtn.click();
+        await flush();
+      });
+      expect(host.textContent).toContain("Confirm Session Action: cleanup");
+      const cancelModalBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent.trim() === "Cancel",
+      )!;
+      await act(async () => {
+        cancelModalBtn.click();
+        await flush();
+      });
+      expect(host.textContent).not.toContain("Confirm Session Action: cleanup");
+
+      // Switch to Diagnostics tab to render nullable swarm/path/seq fields
+      const diagBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent.includes("Diagnostics"),
+      )!;
+      await act(async () => {
+        diagBtn.click();
+        await flush();
+      });
+      expect(host.textContent).toContain("PATH_CONFLICT");
+      expect(host.textContent).toContain("seq=—");
+    } finally {
+      await act(async () => {
+        root.unmount();
+        await flush();
+      });
+      host.remove();
+    }
   });
 });

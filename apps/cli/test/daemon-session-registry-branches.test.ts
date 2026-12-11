@@ -568,8 +568,9 @@ describe(
       // 2. Non-record file
       await writePrivate(daemonDir, SESSIONS_PERSIST_FILE, "not-an-object");
       const badRoot = new SessionRegistry({ stateDir });
-      await badRoot.init();
-      expect(badRoot.listSessions()).toEqual([]);
+      await expect(badRoot.init()).rejects.toMatchObject({
+        code: "INVALID_SESSION_STATE",
+      });
 
       // 3. Non-array sessions with nextSessionNumber
       await writePrivate(daemonDir, SESSIONS_PERSIST_FILE, {
@@ -578,17 +579,29 @@ describe(
         sessions: "oops",
       });
       const nonArray = new SessionRegistry({ stateDir });
-      await nonArray.init();
-      const regd = await nonArray.registerCliSession({ mode: "exec" });
-      expect(regd.sessionId).toBe("s12");
+      await expect(nonArray.init()).rejects.toMatchObject({
+        code: "INVALID_SESSION_STATE",
+      });
+
+      for (const invalid of [
+        null,
+        { sessionId: 123 },
+        { sessionId: "s1", status: "invalid" },
+      ]) {
+        await writePrivate(daemonDir, SESSIONS_PERSIST_FILE, {
+          v: 2,
+          sessions: [invalid],
+        });
+        await expect(
+          new SessionRegistry({ stateDir }).init(),
+        ).rejects.toMatchObject({ code: "INVALID_SESSION_STATE" });
+      }
 
       // 4. Rich mixed records
       await writePrivate(daemonDir, SESSIONS_PERSIST_FILE, {
         v: 1,
         nextSessionNumber: 2,
         sessions: [
-          null,
-          { sessionId: 123 },
           {
             sessionId: "s1",
             mode: "open",
@@ -661,21 +674,23 @@ describe(
 
       const listed = reg.listSessions();
       expect(listed.map((s) => `${s.sessionId}:${s.status}`)).toEqual([
-        "s2:detached",
-        "s3:crashed",
-        "s4:crashed",
-        "s5:active",
+        "s2:disconnected",
+        "s3:disconnected",
+        "s4:interrupted",
+        "s5:disconnected",
         "s20:crashed",
       ]);
       expect(
         reg.listSessions({ includeCrashed: false }).map((s) => s.sessionId),
-      ).toEqual(["s2", "s5"]);
+      ).toEqual(["s2", "s3", "s4", "s5"]);
       expect(reg.counts()).toEqual({
-        activeSessions: 1,
-        detachedSessions: 1,
-        crashedSessions: 3,
+        activeSessions: 0,
+        detachedSessions: 0,
+        crashedSessions: 1,
+        disconnectedSessions: 3,
+        interruptedSessions: 1,
       });
-      expect(reg.hasActiveWork()).toBe(true);
+      expect(reg.hasActiveWork()).toBe(false);
 
       // Next allocated ID advances past s20
       const next = await reg.registerCliSession({ mode: "exec" });
@@ -1254,13 +1269,12 @@ describe(
         code: "VALIDATION_ERROR",
       });
 
-      // Concurrent closeSession calls share closingPromise once closeTask starts
+      // Concurrent closeSession calls share closingPromise immediately without duplicate publishOutput
       const close1 = reg1.closeSession({
         sessionId: s1,
         save: true,
         publishTarget: "my-doc",
       });
-      await new Promise((r) => setTimeout(r, 5));
       const close2 = reg1.closeSession({
         sessionId: s1,
         save: true,
@@ -1301,8 +1315,14 @@ describe(
       });
       const s2 = (await reg2.openSession({ target: FAKE_BUNDLE_CID })).session
         .sessionId;
-      const closed2 = await reg2.closeSession({ sessionId: s2, save: true });
-      expect(closed2.status).toBe("finished");
+      await expect(
+        reg2.closeSession({ sessionId: s2, save: true }),
+      ).rejects.toMatchObject({ code: "SESSION_SAVE_UNCONFIRMED" });
+      expect(reg2.snapshotSession(s2)).toMatchObject({
+        status: "finished",
+        saved: false,
+        outputCid: null,
+      });
       expect(managedStuck.closeCount).toBe(1);
       expect(
         diagnostics.some((d) => d.includes("Downstream finish error")),
@@ -1398,12 +1418,13 @@ describe(
         readOnly: false,
         mcpUrl: "http://127.0.0.1:2/mcp",
       });
-      const closed2 = await reg2.closeSession({
-        sessionId: s2.sessionId,
-        save: false,
-      });
-      expect(closed2.status).toBe("finished");
-      expect(closed2.outputCid).toBeNull();
+      await expect(
+        reg2.closeSession({
+          sessionId: s2.sessionId,
+          save: false,
+        }),
+      ).rejects.toMatchObject({ code: "SESSION_CLOSE_UNCONFIRMED" });
+      expect(reg2.snapshotSession(s2.sessionId)?.status).toBe("disconnected");
     });
 
     it("tolerates client.close, managedApp.close, and cancelRun rejections across cleanup paths", async () => {
@@ -1513,7 +1534,9 @@ describe(
         mode: "exec",
         mcpUrl: "http://127.0.0.1:203/mcp",
       });
-      await regDaemonClose.closeSession({ sessionId: sCliClose.sessionId });
+      await expect(
+        regDaemonClose.closeSession({ sessionId: sCliClose.sessionId }),
+      ).rejects.toMatchObject({ code: "SESSION_CLOSE_UNCONFIRMED" });
 
       // 4. shutdown() when both downstreamClient.close and managedApp.close reject
       const regShut = new SessionRegistry({
@@ -2123,10 +2146,12 @@ describe(
         onDiagnostic: (t) => diagnostics.push(t),
       });
       const opened = await regStubborn.openSession({ target: FAKE_BUNDLE_CID });
-      await regStubborn.closeSession({
-        sessionId: opened.session.sessionId,
-        save: true,
-      });
+      await expect(
+        regStubborn.closeSession({
+          sessionId: opened.session.sessionId,
+          save: true,
+        }),
+      ).rejects.toMatchObject({ code: "SESSION_SAVE_UNCONFIRMED" });
       expect(
         diagnostics.some((d) => d.includes("Failed to finalize run")),
       ).toBe(true);
@@ -2158,6 +2183,276 @@ describe(
           "ui://test/view",
         ),
       ).rejects.toMatchObject({ code: "SESSION_NOT_CALLABLE" });
+    });
+
+    it("covers channel-mode open-v1 lifecycle, channel onClose, openBrowser diagnostic on error, and normal vs crashed exit", async () => {
+      const dir = await makeTempDir("channel-open-v1");
+      const diagnostics: string[] = [];
+      const runHost = new FakeSessionRunHost();
+      const app = new FakeDownstreamApp().addTool({
+        name: "ping",
+        inputSchema: { type: "object", properties: {} },
+        handler: () => ({ content: [{ type: "text", text: "pong" }] }),
+      });
+
+      let onCloseHandler: (() => void) | undefined;
+      type FakeExit = {
+        code: number | null;
+        exitCode: number;
+        signal: NodeJS.Signals | null;
+        cancelled: boolean;
+        outputCid: string | null;
+      };
+      let resolveExit1: ((v: FakeExit) => void) | undefined;
+      let resolveExit2: ((v: FakeExit) => void) | undefined;
+      let callCount = 0;
+
+      const reg = new SessionRegistry({
+        stateDir: dir,
+        graceMs: 100,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        getDaemonPort: () => 43210,
+        openBrowserUrl: () => {
+          throw new Error("browser launch failed");
+        },
+        createDownstreamClient: () => Promise.resolve(app.asClient()),
+        createDownstreamClientFromChannel: () =>
+          Promise.resolve(app.asClient()),
+        onDiagnostic: (t) => diagnostics.push(t),
+        startManagedApp: () => {
+          callCount++;
+          const isFirst = callCount === 1;
+          const exited = new Promise<FakeExit>((res) => {
+            if (isFirst) resolveExit1 = res;
+            else resolveExit2 = res;
+          });
+          return {
+            pid: isFirst ? 55001 : 55002,
+            ready: Promise.resolve({
+              kind: "channel" as const,
+              metadata: { lifecycle: { kind: "open-v1" } },
+              endpoint: {
+                channelId: isFirst ? "ch-1" : "ch-2",
+                name: "ipab.mcp",
+                closed: false,
+                send: () => Promise.resolve(),
+                onMessage: () => () => {},
+                onClose: (cb: () => void) => {
+                  onCloseHandler = cb;
+                  return () => {};
+                },
+                close: () => Promise.resolve(),
+              },
+            }),
+            exited,
+            close: () => Promise.resolve(),
+            requestStop: () => {},
+            forceKill: () => {},
+          };
+        },
+      });
+
+      // 1. Channel-mode open-v1 session with openBrowser: true (openBrowserUrl throws -> diagnostic logged)
+      const s1 = await reg.openSession({
+        target: FAKE_BUNDLE_CID,
+        openBrowser: true,
+      });
+      expect(s1.session.status).toBe("active");
+      expect(
+        diagnostics.some((d) => d.includes("Failed to open browser host URL")),
+      ).toBe(true);
+
+      // Channel close callback while active clears channelEndpoint & downstreamClient
+      onCloseHandler?.();
+      // Normal code-0 exit transitions active session -> finished
+      resolveExit1?.({
+        code: 0,
+        exitCode: 0,
+        signal: null,
+        cancelled: false,
+        outputCid: FAKE_BUNDLE_CID,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(reg.snapshotSession(s1.session.sessionId)?.status).toBe(
+        "finished",
+      );
+
+      // 2. Second session exits abnormally -> transitions active -> crashed
+      const s2 = await reg.openSession({ target: FAKE_BUNDLE_CID });
+      resolveExit2?.({
+        code: 1,
+        exitCode: 1,
+        signal: null,
+        cancelled: false,
+        outputCid: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(reg.snapshotSession(s2.session.sessionId)?.status).toBe("crashed");
+
+      // 3. registerCliChannelSession (explicit + auto sessionId, open-v1 lifecycle, onClose), ensureSessionReady, and heartbeatCliSession
+      let cliOnClose: (() => void) | undefined;
+      const cliReg = await reg.registerCliChannelSession({
+        sessionId: "  custom-cli-s1  ",
+        runId: "run-cli-1",
+        mode: "exec",
+        target: FAKE_BUNDLE_CID,
+        bundleCid: FAKE_BUNDLE_CID,
+        appCid: FAKE_APP_CID,
+        pid: 55100,
+        metadata: { lifecycle: { kind: "open-v1" } },
+        channelEndpoint: {
+          channelId: "cli-ch-1",
+          name: "ipab.mcp",
+          closed: false,
+          send: () => Promise.resolve(),
+          onMessage: () => () => {},
+          onClose: (cb: () => void) => {
+            cliOnClose = cb;
+            return () => {};
+          },
+          close: () => Promise.resolve(),
+        },
+      });
+      expect(cliReg.session.sessionId).toBe("custom-cli-s1");
+      await reg.ensureSessionReady("nonexistent-session");
+      await reg.ensureSessionReady(s1.session.sessionId); // finished
+      await reg.ensureSessionReady("custom-cli-s1"); // connects channel
+      await reg.ensureSessionReady("custom-cli-s1"); // already toolsLoaded
+
+      const hb = await reg.heartbeatCliSession("custom-cli-s1", {
+        revision: 3,
+        webUrl: "http://127.0.0.1:4444/",
+        mcpUrl: "http://127.0.0.1:4445/mcp",
+        checkpoint: { bundleCid: FAKE_BUNDLE_CID, revision: 3 },
+      });
+      expect(hb.ok).toBe(true);
+      expect(reg.snapshotSession("custom-cli-s1")?.revision).toBe(3);
+
+      cliOnClose?.();
+      await reg.shutdown();
+    });
+
+    it("covers lifecycle status helpers, disconnectSession, and reconcileCliRun attribution branches", async () => {
+      const {
+        isSessionTerminal,
+        isSessionUnavailable,
+        isExternalInterruption,
+        isSessionStatus,
+      } = await import("../src/daemon-session-registry.js");
+
+      expect(isSessionTerminal("finished")).toBe(true);
+      expect(isSessionTerminal("interrupted")).toBe(true);
+      expect(isSessionTerminal("crashed")).toBe(true);
+      expect(isSessionTerminal("active")).toBe(false);
+
+      expect(isSessionUnavailable("disconnected")).toBe(true);
+      expect(isSessionUnavailable("closing")).toBe(true);
+      expect(isSessionUnavailable("active")).toBe(false);
+
+      expect(isExternalInterruption(3221225786, null)).toBe(true);
+      expect(isExternalInterruption(-1073741510, null)).toBe(true);
+      expect(isExternalInterruption(null, "SIGTERM")).toBe(true);
+      expect(isExternalInterruption(null, "SIGSEGV")).toBe(false);
+      expect(isExternalInterruption(1, null)).toBe(false);
+
+      expect(isSessionStatus("active")).toBe(true);
+      expect(isSessionStatus("disconnected")).toBe(true);
+      expect(isSessionStatus("bogus")).toBe(false);
+      expect(isSessionStatus(123)).toBe(false);
+
+      const dir = await makeTempDir("reconcile-cli-run");
+      const reg = new SessionRegistry({
+        stateDir: dir,
+        graceMs: 100,
+        resolveTarget: (x) => Promise.resolve(x),
+      });
+      const mkChannel = (id: string) => ({
+        channelId: id,
+        name: "ipab.mcp" as const,
+        closed: false,
+        send: () => Promise.resolve(),
+        onMessage: () => () => {},
+        onClose: () => () => {},
+        close: () => Promise.resolve(),
+      });
+      const mkRecord = (
+        id: string,
+        status: "succeeded" | "failed" | "cancelled",
+        appExitCode: number | null,
+        errMsg?: string,
+      ) => ({
+        id,
+        origin: "open" as const,
+        appCid: FAKE_APP_CID,
+        argv: [FAKE_BUNDLE_CID],
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        status,
+        outputCid: status === "succeeded" ? FAKE_BUNDLE_CID : null,
+        appExitCode,
+        error: errMsg
+          ? { phase: "execution", code: "ERROR", message: errMsg }
+          : null,
+        retention: { owned: false, state: "none" as const },
+      });
+
+      // 1. disconnectSession on active session -> disconnected
+      await reg.registerCliChannelSession({
+        sessionId: "s-disc",
+        runId: "r-disc",
+        mode: "open",
+        channelEndpoint: mkChannel("ch-disc"),
+      });
+      await reg.disconnectSession("s-disc", "stream closed");
+      expect(reg.snapshotSession("s-disc")?.status).toBe("disconnected");
+
+      // 2. reconcileCliRun -> succeeded (finished) + disconnectSession no-op on terminal
+      await reg.reconcileCliRun(mkRecord("r-disc", "succeeded", 0));
+      expect(reg.snapshotSession("s-disc")?.status).toBe("finished");
+      await reg.disconnectSession("s-disc", "ignored after terminal");
+      expect(reg.snapshotSession("s-disc")?.status).toBe("finished");
+
+      // 3. reconcileCliRun -> daemon shutdown cancelled
+      await reg.registerCliChannelSession({
+        sessionId: "s-shut",
+        runId: "r-shut",
+        mode: "open",
+        channelEndpoint: mkChannel("ch-shut"),
+      });
+      await reg.reconcileCliRun(
+        mkRecord("r-shut", "cancelled", null, "Daemon shutting down."),
+        { signal: "SIGTERM", cancelled: true },
+      );
+      expect(reg.snapshotSession("s-shut")?.status).toBe("finished");
+
+      // 4. reconcileCliRun -> external interruption (Ctrl+C / SIGTERM)
+      await reg.registerCliChannelSession({
+        sessionId: "s-int",
+        runId: "r-int",
+        mode: "open",
+        channelEndpoint: mkChannel("ch-int"),
+      });
+      await reg.reconcileCliRun(mkRecord("r-int", "cancelled", null), {
+        signal: "SIGINT",
+        cancelled: false,
+      });
+      expect(reg.snapshotSession("s-int")?.status).toBe("interrupted");
+
+      // 5. reconcileCliRun -> application crash (failed / SIGSEGV)
+      await reg.registerCliChannelSession({
+        sessionId: "s-crash",
+        runId: "r-crash",
+        mode: "open",
+        channelEndpoint: mkChannel("ch-crash"),
+      });
+      await reg.reconcileCliRun(
+        mkRecord("r-crash", "failed", 1, "uncaught exception"),
+        { signal: "SIGSEGV", cancelled: false },
+      );
+      expect(reg.snapshotSession("s-crash")?.status).toBe("crashed");
+
+      await reg.shutdown();
     });
   },
 );

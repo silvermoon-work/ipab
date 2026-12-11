@@ -4,6 +4,7 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IpabAbiError } from "@ipab/app-sdk";
@@ -28,7 +29,7 @@ import {
   resolveLocalPathIfPresent,
 } from "./cli-daemon.js";
 import { requestFrame, type Reply } from "./context.js";
-import type { PreparedRun } from "./daemon-client.js";
+import type { PreparedOpenTargetInfo, PreparedRun } from "./daemon-client.js";
 import {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
@@ -78,7 +79,114 @@ export const SESSIONS_PERSIST_FILE = "sessions.json";
 export type SessionMode = "open" | "exec";
 export type SessionOrigin = "daemon" | "cli";
 export type SessionStatus =
-  "starting" | "active" | "detached" | "closing" | "finished" | "crashed";
+  | "starting"
+  | "active"
+  | "detached"
+  | "disconnected"
+  | "closing"
+  | "finished"
+  | "interrupted"
+  | "crashed";
+
+export interface SessionStatusReason {
+  readonly code:
+    | "completed"
+    | "user_cancelled"
+    | "daemon_shutdown"
+    | "channel_disconnected"
+    | "daemon_restart_lost_process"
+    | "daemon_restart_lost_ipc"
+    | "app_exit_nonzero"
+    | "app_error"
+    | "external_interrupt"
+    | "legacy_unknown";
+  readonly source:
+    "app_exit" | "cli_ack" | "daemon" | "startup_probe" | "migration";
+  readonly observedAt: string;
+  readonly exitCode?: number | null;
+  readonly signal?: string | null;
+}
+
+export function isSessionTerminal(status: SessionStatus): boolean {
+  return (
+    status === "finished" || status === "interrupted" || status === "crashed"
+  );
+}
+
+export function isSessionUnavailable(status: SessionStatus): boolean {
+  return (
+    isSessionTerminal(status) ||
+    status === "disconnected" ||
+    status === "closing"
+  );
+}
+
+export function isExternalInterruption(
+  code: number | null,
+  signal: string | null,
+): boolean {
+  return (
+    code === 3221225786 ||
+    code === -1073741510 ||
+    (signal !== null &&
+      [
+        "SIGINT",
+        "SIGTERM",
+        "SIGHUP",
+        "SIGKILL",
+        "SIGQUIT",
+        "SIGBREAK",
+      ].includes(signal))
+  );
+}
+
+export function isSessionStatus(value: unknown): value is SessionStatus {
+  return (
+    typeof value === "string" &&
+    [
+      "starting",
+      "active",
+      "detached",
+      "disconnected",
+      "closing",
+      "finished",
+      "interrupted",
+      "crashed",
+    ].includes(value)
+  );
+}
+
+const REASON_CODES: readonly SessionStatusReason["code"][] = [
+  "completed",
+  "user_cancelled",
+  "daemon_shutdown",
+  "channel_disconnected",
+  "daemon_restart_lost_process",
+  "daemon_restart_lost_ipc",
+  "app_exit_nonzero",
+  "app_error",
+  "external_interrupt",
+  "legacy_unknown",
+];
+
+function isStatusReason(value: unknown): value is SessionStatusReason {
+  return (
+    isRecord(value) &&
+    REASON_CODES.some((code) => code === value.code) &&
+    ["app_exit", "cli_ack", "daemon", "startup_probe", "migration"].some(
+      (source) => source === value.source,
+    ) &&
+    typeof value.observedAt === "string" &&
+    Number.isFinite(Date.parse(value.observedAt)) &&
+    (value.exitCode === undefined ||
+      value.exitCode === null ||
+      (typeof value.exitCode === "number" &&
+        Number.isSafeInteger(value.exitCode))) &&
+    (value.signal === undefined ||
+      value.signal === null ||
+      typeof value.signal === "string")
+  );
+}
 
 export interface SessionCheckpoint {
   readonly bundleCid: string;
@@ -110,6 +218,8 @@ export interface SessionBrowserSnapshot {
   readonly outputCid?: string | null;
   readonly error?: string | null;
   readonly updatedAt: string;
+  readonly reason?: SessionStatusReason;
+  readonly endedAt?: string | null;
 }
 
 export interface AppToolInlineSummary {
@@ -146,6 +256,8 @@ export interface SessionSummary {
   readonly saved?: boolean;
   readonly outputCid?: string | null;
   readonly error?: string | null;
+  readonly reason?: SessionStatusReason;
+  readonly endedAt?: string | null;
 }
 
 export interface SessionSdkMetadata {
@@ -169,6 +281,43 @@ export interface SessionReadOnlySnapshot extends SessionDetail {
   readonly processAlive: boolean | null;
 }
 
+export type PreparedOpenTarget = PreparedOpenTargetInfo;
+
+export interface ResolvedOpenTarget {
+  readonly reuseKey: string;
+  readonly kind: "uri" | "cid" | "local";
+  readonly targetLabel: string;
+  readonly normalizedTarget: string;
+  readonly bundleCid: string;
+  readonly appCid: string;
+  readonly inputSchema?: string;
+  readonly swarmUrl: string | null;
+  readonly openTarget: PreparedOpenTarget | null;
+}
+
+export interface SessionStateEvent {
+  readonly sessionId: string;
+  readonly eventSeq: number;
+  readonly status: SessionStatus;
+  readonly revision: number | null;
+  readonly targetBaseCid: string | null;
+  readonly saved: boolean;
+  readonly outputCid: string | null;
+  readonly error: string | null;
+  readonly updatedAt: string;
+  readonly reason?: SessionStatusReason;
+  readonly endedAt?: string | null;
+}
+
+export interface SessionWaitResult {
+  readonly sessionId: string;
+  readonly status: "finished" | "crashed" | "interrupted" | "disconnected";
+  readonly exitCode: number;
+  readonly saved: boolean;
+  readonly outputCid: string | null;
+  readonly error: string | null;
+}
+
 export interface OpenSessionMetadataReportInput {
   readonly sequence: number;
   readonly revision: number;
@@ -177,6 +326,7 @@ export interface OpenSessionMetadataReportInput {
   readonly lastSavedRevision: number | null;
   readonly dirty: boolean;
   readonly changedFromInput: boolean;
+  readonly targetBaseCid?: string | null;
   readonly checkpoint?: {
     readonly bundleCid: string;
     readonly revision: number;
@@ -247,6 +397,9 @@ export interface SessionOpenParams {
   readonly app?: string;
   readonly refresh?: boolean;
   readonly openBrowser?: boolean;
+  readonly newSession?: boolean;
+  readonly raw?: boolean;
+  readonly log?: boolean;
 }
 
 export interface SessionExecParams {
@@ -255,6 +408,7 @@ export interface SessionExecParams {
   readonly argv?: readonly string[];
   readonly refresh?: boolean;
   readonly openBrowser?: boolean;
+  readonly log?: boolean;
 }
 
 export interface RegisterCliSessionParams {
@@ -328,6 +482,7 @@ export interface ManagedDaemonAppExit {
   readonly exitCode: number;
   readonly cancelled: boolean;
   readonly outputCid: string | null;
+  readonly error?: string | null;
 }
 
 export type ManagedAppReadyResult =
@@ -340,6 +495,11 @@ export type ManagedAppReadyResult =
       readonly kind: "channel";
       readonly endpoint: KernelChannelEndpoint;
       readonly metadata?: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "exited";
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
     };
 
 export interface ManagedDaemonApp {
@@ -353,6 +513,13 @@ export interface ManagedDaemonApp {
 }
 
 export interface SessionRunHost {
+  resolveOpenTarget?(params: {
+    readonly target: string;
+    readonly swarm?: string;
+    readonly appCid?: string;
+    readonly refresh?: boolean;
+    readonly raw?: boolean;
+  }): Promise<ResolvedOpenTarget>;
   prepareRun(params: {
     readonly origin: "open" | "exec";
     readonly target?: string;
@@ -360,8 +527,11 @@ export interface SessionRunHost {
     readonly appCid?: string;
     readonly argv?: readonly string[];
     readonly refresh?: boolean;
+    readonly raw?: boolean;
+    readonly log?: boolean;
     readonly history?: boolean;
     readonly retain?: boolean;
+    readonly preResolved?: ResolvedOpenTarget;
   }): Promise<PreparedRun>;
   runIpc(
     runId: string,
@@ -384,6 +554,7 @@ export interface SessionRunHost {
       readonly signal: NodeJS.Signals | null;
       readonly fatalError?: string;
       readonly cancellation?: number;
+      readonly logComplete?: boolean;
     },
   ): Promise<{ readonly exitCode: number; readonly record: RunRecord }>;
   cancelRun(
@@ -430,6 +601,7 @@ export interface SessionRegistryOptions {
   readonly onDiagnostic?: (text: string) => void;
   readonly getDaemonPort?: () => number | null;
   readonly openBrowserUrl?: (url: string) => void;
+  readonly getRunRecord?: (runId: string) => RunRecord | undefined;
 }
 
 export class SessionRegistryError extends HostError {
@@ -463,10 +635,14 @@ interface PersistedSessionRecord {
   readonly openedAt: string;
   readonly updatedAt: string;
   readonly error?: string | null;
+  readonly reason?: SessionStatusReason;
+  readonly endedAt?: string | null;
+  readonly saved?: boolean;
+  readonly outputCid?: string | null;
 }
 
 interface PersistedSessionsFile {
-  readonly v: 1;
+  readonly v: 2;
   readonly nextSessionNumber: number;
   readonly sessions: readonly PersistedSessionRecord[];
 }
@@ -495,6 +671,9 @@ interface InternalSession {
   outputCid?: string | null;
   published?: { readonly target: string; readonly cid: string } | null;
   error?: string | null;
+  reason?: SessionStatusReason;
+  endedAt?: string | null;
+  owned?: boolean;
   allTools: AppToolSpec[];
   views: AppViewSpec[];
   declaredResources: Set<string>;
@@ -512,6 +691,12 @@ interface InternalSession {
   sdkMetadata?: SessionSdkMetadata | undefined;
   candidateOutputCid?: string | null | undefined;
   metadataSource?: "sdk-report" | "mcp-tool" | "none" | undefined;
+  reuseKey: string | null;
+  targetBaseCid: string | null;
+  eventSeq: number;
+  eventListeners: Set<(event: SessionStateEvent) => void>;
+  exitCode: number | null;
+  exitWaiters: Set<(result: SessionWaitResult) => void>;
 }
 
 const RESERVED_BUILTIN_APP_NAMES = new Set(
@@ -1120,11 +1305,7 @@ function startInProcessManagedApp(
     ((command: string, args: readonly string[], spawnOptions: SpawnOptions) =>
       spawn(command, [...args], spawnOptions));
 
-  const appArgv = options.openBrowser
-    ? [...prepared.argv]
-    : prepared.argv.includes("--no-open")
-      ? [...prepared.argv]
-      : [...prepared.argv, "--no-open"];
+  const appArgv = [...prepared.argv];
 
   let resolveReady!: (readyResult: ManagedAppReadyResult) => void;
   let rejectReady!: (error: Error) => void;
@@ -1157,6 +1338,43 @@ function startInProcessManagedApp(
 
   const ipcRequests = new Map<number, AbortController>();
   const ipcTasks = new Set<Promise<void>>();
+  let logChain: Promise<void> = Promise.resolve();
+  let logFailed = false;
+  let stdoutLogPath: string | undefined;
+  let stderrLogPath: string | undefined;
+  if (prepared.logConfig.enabled) {
+    const logDir = join(
+      prepared.logConfig.stateDir,
+      "logs",
+      prepared.logConfig.runId,
+    );
+    stdoutLogPath = join(logDir, "stdout.log");
+    stderrLogPath = join(logDir, "stderr.log");
+    const outPath = stdoutLogPath;
+    const errPath = stderrLogPath;
+    logChain = mkdir(logDir, { recursive: true, mode: 0o700 })
+      .then(() =>
+        Promise.all([
+          writeFile(outPath, "", { mode: 0o600 }),
+          writeFile(errPath, "", { mode: 0o600 }),
+        ]),
+      )
+      .then(() => undefined)
+      .catch(() => {
+        logFailed = true;
+      });
+  }
+  const appendLogChunk = (
+    targetPath: string | undefined,
+    chunk: Buffer,
+  ): void => {
+    if (!targetPath) return;
+    logChain = logChain
+      .then(() => appendFile(targetPath, chunk))
+      .catch(() => {
+        logFailed = true;
+      });
+  };
   let child: ChildProcess | undefined;
   let graceTimer: NodeJS.Timeout | undefined;
   let ipcClosed = false;
@@ -1279,25 +1497,38 @@ function startInProcessManagedApp(
     for (const req of ipcRequests.values()) req.abort(drainError);
 
     if (!readySettled) {
-      rejectReady(
-        spawnError ??
-          fatalError ??
-          new HostError(
-            `App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
-            code ?? 1,
-            "APP_EXITED_EARLY",
-            "execution",
-          ),
-      );
+      if (
+        useContextServer &&
+        !spawnError &&
+        !fatalError &&
+        (prepared.origin === "exec" || (code === 0 && !signal))
+      ) {
+        resolveReady({ kind: "exited", code, signal });
+      } else {
+        rejectReady(
+          spawnError ??
+            fatalError ??
+            new HostError(
+              `App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
+              code ?? 1,
+              "APP_EXITED_EARLY",
+              "execution",
+            ),
+        );
+      }
     }
 
     void (async () => {
+      await logChain;
       if (contextServer) {
         await contextServer.close().catch(() => {});
       }
       await Promise.allSettled([...ipcTasks]);
       let exitCode = code ?? (cancellation || (signal ? 143 : 1));
       let outputCid: string | null = null;
+      let runErrorMessage: string | null = fatalError
+        ? formatError(fatalError)
+        : null;
       try {
         if (cancellation) {
           const cancelled = await runHost.cancelRun(prepared.runId, {
@@ -1306,14 +1537,17 @@ function startInProcessManagedApp(
           });
           exitCode = cancelled.exitCode;
           outputCid = null;
+          runErrorMessage = cancelled.record.error?.message ?? runErrorMessage;
         } else {
           const finished = await runHost.finishRun(prepared.runId, {
             code,
             signal,
             ...(fatalError ? { fatalError: formatError(fatalError) } : {}),
+            ...(prepared.logConfig.enabled ? { logComplete: !logFailed } : {}),
           });
           exitCode = finished.exitCode;
           outputCid = finished.record.outputCid ?? null;
+          runErrorMessage = finished.record.error?.message ?? runErrorMessage;
         }
       } catch (finishError) {
         options.onDiagnostic(
@@ -1326,6 +1560,7 @@ function startInProcessManagedApp(
         exitCode,
         cancelled: cancellation !== 0,
         outputCid,
+        error: runErrorMessage,
       });
     })();
   };
@@ -1436,6 +1671,7 @@ function startInProcessManagedApp(
     child.stdout?.on("data", (rawChunk: Buffer | string) => {
       const chunk =
         typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+      appendLogChunk(stdoutLogPath, chunk);
       let offset = 0;
       while (offset < chunk.length) {
         const nlIndex = chunk.indexOf(0x0a, offset);
@@ -1541,8 +1777,10 @@ function startInProcessManagedApp(
   }
 
   child.stderr?.on("data", (rawChunk: Buffer | string) => {
-    const text =
-      typeof rawChunk === "string" ? rawChunk : rawChunk.toString("utf8");
+    const chunk =
+      typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+    appendLogChunk(stderrLogPath, chunk);
+    const text = chunk.toString("utf8");
     const trimmed = text.trim();
     if (trimmed) {
       options.onDiagnostic(`[session][${options.sessionId}] ${trimmed}`);
@@ -1609,14 +1847,27 @@ export class SessionRegistry {
   private readonly onDiagnostic: (text: string) => void;
   private readonly getDaemonPort: (() => number | null) | undefined;
   private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
+  private readonly getRunRecord:
+    ((runId: string) => RunRecord | undefined) | undefined;
+  private shuttingDown = false;
 
   private readonly sessions = new Map<string, InternalSession>();
+  private readonly inFlightOpenByKey = new Map<
+    string,
+    Promise<{
+      readonly session: SessionSummary;
+      readonly tools: AppToolInlineSummary[];
+      readonly views: readonly AppViewSpec[];
+      readonly reused: boolean;
+    }>
+  >();
   private pendingSessionStarts = 0;
   private nextSessionNumber = 1;
   private persistChain: Promise<void> = Promise.resolve();
 
   constructor(options: SessionRegistryOptions) {
     this.stateDir = options.stateDir;
+    this.getRunRecord = options.getRunRecord;
     this.maxSessions = parseMaxSessions(
       options.maxSessions,
       options.env ?? process.env,
@@ -1640,10 +1891,7 @@ export class SessionRegistry {
     this.openBrowserUrlFn = options.openBrowserUrl;
   }
 
-  /**
-   * Load persisted session metadata on Daemon startup and probe PIDs.
-   * Any non-finished session whose process is no longer alive is marked `"crashed"`.
-   */
+  /** Restore observations without inferring an App crash from lost control. */
   async init(): Promise<void> {
     let raw: unknown;
     try {
@@ -1651,10 +1899,23 @@ export class SessionRegistry {
         join(this.stateDir, "swarm-daemon"),
         SESSIONS_PERSIST_FILE,
       );
-    } catch {
-      return;
+    } catch (cause) {
+      this.onDiagnostic(
+        `[session] Cannot restore sessions: ${formatError(cause)}`,
+      );
+      throw cause;
     }
-    if (!isRecord(raw)) return;
+    if (raw === undefined) return;
+    if (
+      !isRecord(raw) ||
+      (raw.v !== 1 && raw.v !== 2) ||
+      !Array.isArray(raw.sessions)
+    ) {
+      throw new SessionRegistryError(
+        "INVALID_SESSION_STATE",
+        "Invalid or unsupported persisted session state.",
+      );
+    }
     if (
       typeof raw.nextSessionNumber === "number" &&
       Number.isSafeInteger(raw.nextSessionNumber) &&
@@ -1662,19 +1923,24 @@ export class SessionRegistry {
     ) {
       this.nextSessionNumber = raw.nextSessionNumber;
     }
-    if (!Array.isArray(raw.sessions)) return;
     const now = new Date().toISOString();
     let changed = false;
 
     for (const item of raw.sessions) {
-      if (!isRecord(item) || typeof item.sessionId !== "string") continue;
+      if (
+        !isRecord(item) ||
+        typeof item.sessionId !== "string" ||
+        !isSessionStatus(item.status) ||
+        (item.reason !== undefined && !isStatusReason(item.reason))
+      ) {
+        throw new SessionRegistryError(
+          "INVALID_SESSION_STATE",
+          "Invalid persisted session status or reason.",
+        );
+      }
       const mode: SessionMode = item.mode === "exec" ? "exec" : "open";
       const origin: SessionOrigin = item.origin === "cli" ? "cli" : "daemon";
-      const persistedStatus =
-        typeof item.status === "string"
-          ? (item.status as SessionStatus)
-          : "crashed";
-      if (persistedStatus === "finished") continue;
+      const persistedStatus = item.status;
 
       const pid = typeof item.pid === "number" ? item.pid : null;
       const alive = pid !== null && this.isProcessAlive(pid);
@@ -1682,27 +1948,83 @@ export class SessionRegistry {
       let nextStatus: SessionStatus = persistedStatus;
       let errorMsg: string | null =
         typeof item.error === "string" ? item.error : null;
-
-      if (!alive) {
-        if (nextStatus !== "crashed") {
-          nextStatus = "crashed";
-          errorMsg =
-            errorMsg ??
-            "Session process is no longer running after daemon restart.";
-          changed = true;
+      let reason = isStatusReason(item.reason) ? item.reason : undefined;
+      const legacyLoss =
+        raw.v === 1 &&
+        persistedStatus === "crashed" &&
+        (errorMsg ===
+          "Session process is no longer running after daemon restart." ||
+          errorMsg === "Session lost daemon IPC after restart." ||
+          errorMsg === "CLI channel stream disconnected.");
+      const run =
+        typeof item.runId === "string"
+          ? this.getRunRecord?.(item.runId)
+          : undefined;
+      const shutdownIntent = reason?.code === "daemon_shutdown";
+      if (
+        run &&
+        (!isSessionTerminal(persistedStatus) ||
+          legacyLoss ||
+          (raw.v === 1 && persistedStatus === "crashed"))
+      ) {
+        const externalInterrupt =
+          run.appExitCode === 3221225786 || run.appExitCode === -1073741510;
+        nextStatus = externalInterrupt
+          ? "interrupted"
+          : run.status === "failed"
+            ? "crashed"
+            : "finished";
+        reason = {
+          code: externalInterrupt
+            ? "external_interrupt"
+            : run.status === "succeeded"
+              ? "completed"
+              : run.status === "cancelled"
+                ? "user_cancelled"
+                : "app_error",
+          source: "migration",
+          observedAt: now,
+          exitCode: run.appExitCode,
+        };
+        if (
+          run.status === "cancelled" &&
+          (shutdownIntent || run.error?.message === "Daemon shutting down.")
+        ) {
+          reason = { ...reason, code: "daemon_shutdown" };
         }
-      } else if (origin === "daemon") {
-        // After a daemon restart, previous daemon-owned sessions lost their IPC channel;
-        // mark detached if still alive or crashed if no mcpUrl.
-        nextStatus =
-          typeof item.mcpUrl === "string" && item.mcpUrl.length > 0
-            ? "detached"
-            : "crashed";
-        if (nextStatus === "crashed") {
-          errorMsg = errorMsg ?? "Session lost daemon IPC after restart.";
-        }
+        errorMsg =
+          run.status === "failed" || externalInterrupt
+            ? (run.error?.message ?? errorMsg)
+            : null;
+        changed = true;
+      } else if (!isSessionTerminal(persistedStatus) || legacyLoss) {
+        nextStatus = alive ? "disconnected" : "interrupted";
+        reason = {
+          code:
+            reason?.code === "daemon_shutdown"
+              ? "daemon_shutdown"
+              : alive
+                ? "daemon_restart_lost_ipc"
+                : "daemon_restart_lost_process",
+          source: "startup_probe",
+          observedAt: now,
+        };
+        errorMsg = alive
+          ? "Session control was lost after daemon restart; the process may still be running."
+          : "Session was interrupted before its exit could be confirmed.";
+        changed = true;
+      } else if (!reason) {
+        reason = {
+          code: "legacy_unknown",
+          source: "migration",
+          observedAt: now,
+        };
         changed = true;
       }
+      if (legacyLoss)
+        this.onDiagnostic(
+          `[session][${item.sessionId}] Migrated legacy crashed record to ${nextStatus}: ${errorMsg ?? "confirmed Run outcome"}`,
+        );
 
       const checkpoints: SessionCheckpoint[] = Array.isArray(item.checkpoints)
         ? item.checkpoints
@@ -1725,6 +2047,18 @@ export class SessionRegistry {
         mode,
         origin,
         status: nextStatus,
+        reason,
+        endedAt: isSessionTerminal(nextStatus)
+          ? typeof item.endedAt === "string"
+            ? item.endedAt
+            : (run?.endedAt ?? now)
+          : null,
+        ...(typeof item.saved === "boolean" ? { saved: item.saved } : {}),
+        ...(typeof item.outputCid === "string"
+          ? { outputCid: item.outputCid }
+          : run?.outputCid
+            ? { outputCid: run.outputCid }
+            : {}),
         target: typeof item.target === "string" ? item.target : null,
         swarm: null,
         bundleCid: typeof item.bundleCid === "string" ? item.bundleCid : null,
@@ -1751,6 +2085,12 @@ export class SessionRegistry {
         toolsLoaded: false,
         attachedViewports: new Set<string>(),
         cliCloseWaiters: [],
+        reuseKey: null,
+        targetBaseCid: null,
+        eventSeq: 0,
+        eventListeners: new Set(),
+        exitCode: nextStatus === "crashed" ? 1 : null,
+        exitWaiters: new Set(),
       };
       this.sessions.set(session.sessionId, session);
 
@@ -1771,7 +2111,6 @@ export class SessionRegistry {
   private persist(): Promise<void> {
     const records: PersistedSessionRecord[] = [];
     for (const s of this.sessions.values()) {
-      if (s.status === "finished") continue;
       records.push({
         sessionId: s.sessionId,
         mode: s.mode,
@@ -1790,11 +2129,15 @@ export class SessionRegistry {
         checkpoints: [...s.checkpoints],
         openedAt: s.openedAt,
         updatedAt: s.updatedAt,
-        ...(s.error ? { error: s.error } : {}),
+        ...(s.error !== undefined ? { error: s.error } : {}),
+        ...(s.reason ? { reason: s.reason } : {}),
+        ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
+        ...(s.saved !== undefined ? { saved: s.saved } : {}),
+        ...(s.outputCid !== undefined ? { outputCid: s.outputCid } : {}),
       });
     }
     const payload: PersistedSessionsFile = {
-      v: 1,
+      v: 2,
       nextSessionNumber: this.nextSessionNumber,
       sessions: records,
     };
@@ -1821,6 +2164,110 @@ export class SessionRegistry {
     }
   }
 
+  private setStatus(
+    session: InternalSession,
+    status: SessionStatus,
+    code: SessionStatusReason["code"],
+    source: SessionStatusReason["source"],
+    error: string | null = null,
+    exit?: { code: number | null; signal: string | null },
+  ): void {
+    const now = new Date().toISOString();
+    session.status = status;
+    session.updatedAt = now;
+    session.endedAt = isSessionTerminal(status) ? now : null;
+    session.reason = {
+      code,
+      source,
+      observedAt: now,
+      ...(exit ? { exitCode: exit.code, signal: exit.signal } : {}),
+    };
+    session.error = error;
+    if (isSessionTerminal(status) || status === "disconnected") {
+      session.exitCode = status === "finished" ? 0 : exit?.code || 1;
+    }
+    if (isSessionTerminal(status)) session.owned = false;
+  }
+
+  async disconnectSession(sessionId: string, reason: string): Promise<void> {
+    const session = this.requireSession(sessionId);
+    if (isSessionTerminal(session.status) || session.status === "closing")
+      return;
+    this.setStatus(
+      session,
+      "disconnected",
+      "channel_disconnected",
+      "daemon",
+      reason,
+    );
+    session.channelEndpoint = undefined;
+    const client = session.downstreamClient;
+    session.downstreamClient = undefined;
+    try {
+      await client?.close();
+    } finally {
+      await this.persist();
+      this.emitSessionState(session);
+    }
+  }
+
+  async reconcileCliRun(
+    record: RunRecord,
+    observation?: { signal: string | null; cancelled: boolean },
+  ): Promise<void> {
+    const changed: InternalSession[] = [];
+    for (const session of this.sessions.values()) {
+      if (
+        session.origin !== "cli" ||
+        session.runId !== record.id ||
+        isSessionTerminal(session.status)
+      )
+        continue;
+      const failed =
+        record.status === "failed" ||
+        (Boolean(observation?.signal) &&
+          !observation?.cancelled &&
+          !isExternalInterruption(
+            record.appExitCode,
+            observation?.signal ?? null,
+          ));
+      const cancelled = record.status === "cancelled";
+      const shutdown = record.error?.message === "Daemon shutting down.";
+      const interrupted =
+        !shutdown &&
+        !observation?.cancelled &&
+        isExternalInterruption(record.appExitCode, observation?.signal ?? null);
+      this.setStatus(
+        session,
+        failed && !interrupted
+          ? "crashed"
+          : interrupted
+            ? "interrupted"
+            : "finished",
+        shutdown
+          ? "daemon_shutdown"
+          : interrupted
+            ? "external_interrupt"
+            : failed
+              ? "app_error"
+              : cancelled
+                ? "user_cancelled"
+                : "completed",
+        "cli_ack",
+        failed || interrupted
+          ? (record.error?.message ?? "App execution failed.")
+          : null,
+        { code: record.appExitCode, signal: observation?.signal ?? null },
+      );
+      session.outputCid = record.outputCid;
+      session.saved = Boolean(record.outputCid);
+      changed.push(session);
+      for (const wake of session.cliCloseWaiters.splice(0)) wake();
+    }
+    await this.persist();
+    for (const session of changed) this.emitSessionState(session);
+  }
+
   private activeSlotCount(): number {
     let count = this.pendingSessionStarts;
     for (const s of this.sessions.values()) {
@@ -1828,7 +2275,8 @@ export class SessionRegistry {
         s.status === "starting" ||
         s.status === "active" ||
         s.status === "detached" ||
-        s.status === "closing"
+        s.status === "closing" ||
+        (s.status === "disconnected" && s.owned)
       ) {
         count++;
       }
@@ -1837,6 +2285,12 @@ export class SessionRegistry {
   }
 
   private enforceCapacity(): void {
+    if (this.shuttingDown) {
+      throw new SessionRegistryError(
+        "DAEMON_SHUTTING_DOWN",
+        "Daemon is shutting down; retry after it restarts.",
+      );
+    }
     if (this.activeSlotCount() >= this.maxSessions) {
       throw new SessionRegistryError(
         "MAX_SESSIONS_REACHED",
@@ -1864,7 +2318,9 @@ export class SessionRegistry {
       if (
         s.status === "starting" ||
         s.status === "active" ||
-        s.status === "detached"
+        s.status === "detached" ||
+        s.status === "closing" ||
+        (s.status === "disconnected" && s.owned)
       ) {
         return true;
       }
@@ -1876,16 +2332,28 @@ export class SessionRegistry {
     readonly activeSessions: number;
     readonly detachedSessions: number;
     readonly crashedSessions: number;
+    readonly disconnectedSessions: number;
+    readonly interruptedSessions: number;
   } {
     let activeSessions = 0;
     let detachedSessions = 0;
     let crashedSessions = 0;
+    let disconnectedSessions = 0;
+    let interruptedSessions = 0;
     for (const s of this.sessions.values()) {
       if (s.status === "active" || s.status === "starting") activeSessions++;
       else if (s.status === "detached") detachedSessions++;
       else if (s.status === "crashed") crashedSessions++;
+      else if (s.status === "disconnected") disconnectedSessions++;
+      else if (s.status === "interrupted") interruptedSessions++;
     }
-    return { activeSessions, detachedSessions, crashedSessions };
+    return {
+      activeSessions,
+      detachedSessions,
+      crashedSessions,
+      disconnectedSessions,
+      interruptedSessions,
+    };
   }
 
   private toSummary(s: InternalSession): SessionSummary {
@@ -1906,9 +2374,11 @@ export class SessionRegistry {
       checkpointsCount: s.checkpoints.length,
       openedAt: s.openedAt,
       updatedAt: s.updatedAt,
+      ...(s.reason ? { reason: s.reason } : {}),
+      ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
       ...(s.saved !== undefined ? { saved: s.saved } : {}),
       ...(s.outputCid !== undefined ? { outputCid: s.outputCid } : {}),
-      ...(s.error ? { error: s.error } : {}),
+      ...(s.error !== undefined ? { error: s.error } : {}),
     };
   }
 
@@ -2014,6 +2484,8 @@ export class SessionRegistry {
         : {}),
       ...(session.error !== undefined ? { error: session.error } : {}),
       updatedAt: session.updatedAt,
+      ...(session.reason ? { reason: session.reason } : {}),
+      ...(session.endedAt !== undefined ? { endedAt: session.endedAt } : {}),
     };
   }
 
@@ -2074,8 +2546,196 @@ export class SessionRegistry {
     if (report.outcome?.status === "finished") {
       target.candidateOutputCid = report.outcome.bundleCid;
     }
+    if (report.targetBaseCid !== undefined) {
+      target.targetBaseCid = report.targetBaseCid;
+    }
     target.updatedAt = receivedAt;
+    this.emitSessionState(target);
     return true;
+  }
+
+  /** Update live targetBaseCid after a successful host saveOpenTarget and broadcast. */
+  notifyOpenTargetSaved(runId: string, newCid: string): boolean {
+    for (const candidate of this.sessions.values()) {
+      if (candidate.runId === runId) {
+        candidate.targetBaseCid = newCid;
+        candidate.updatedAt = new Date().toISOString();
+        this.emitSessionState(candidate);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private buildSessionStateEvent(s: InternalSession): SessionStateEvent {
+    return {
+      sessionId: s.sessionId,
+      eventSeq: s.eventSeq,
+      status: s.status,
+      revision: s.revision,
+      targetBaseCid: s.targetBaseCid,
+      saved: Boolean(s.saved),
+      outputCid: s.outputCid ?? null,
+      error: s.error ?? null,
+      updatedAt: s.updatedAt,
+      ...(s.reason ? { reason: s.reason } : {}),
+      ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
+    };
+  }
+
+  private buildWaitResult(s: InternalSession): SessionWaitResult {
+    const status =
+      s.status === "interrupted"
+        ? "interrupted"
+        : s.status === "disconnected"
+          ? "disconnected"
+          : s.status === "crashed"
+            ? "crashed"
+            : "finished";
+    const exitCode =
+      status !== "finished" ? s.exitCode || 1 : (s.exitCode ?? 0);
+    return {
+      sessionId: s.sessionId,
+      status,
+      exitCode,
+      saved: Boolean(s.saved),
+      outputCid: s.outputCid ?? null,
+      error: s.error ?? null,
+    };
+  }
+
+  private emitSessionState(s: InternalSession): void {
+    s.eventSeq += 1;
+    const event = this.buildSessionStateEvent(s);
+    for (const listener of [...s.eventListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore individual subscriber errors.
+      }
+    }
+    if (isSessionTerminal(s.status) || s.status === "disconnected") {
+      const waitResult = this.buildWaitResult(s);
+      const waiters = [...s.exitWaiters];
+      s.exitWaiters.clear();
+      for (const wake of waiters) {
+        try {
+          wake(waitResult);
+        } catch {
+          // Ignore waiter callback errors.
+        }
+      }
+    }
+  }
+
+  getSessionStateEvent(sessionId: string): SessionStateEvent | null {
+    const s = this.sessions.get(sessionId);
+    return s ? this.buildSessionStateEvent(s) : null;
+  }
+
+  subscribeSessionEvents(
+    sessionId: string,
+    listener: (event: SessionStateEvent) => void,
+  ): () => void {
+    const s = this.requireSession(sessionId);
+    s.eventListeners.add(listener);
+    return () => {
+      s.eventListeners.delete(listener);
+    };
+  }
+
+  waitForSessionEvent(
+    sessionId: string,
+    afterSeq = 0,
+    timeoutMs = 15_000,
+    signal?: AbortSignal,
+  ): Promise<{ readonly event: SessionStateEvent; readonly changed: boolean }> {
+    const s = this.requireSession(sessionId);
+    const clampedTimeout = Math.max(0, Math.min(25_000, Math.floor(timeoutMs)));
+    if (
+      s.eventSeq > afterSeq ||
+      isSessionTerminal(s.status) ||
+      s.status === "disconnected" ||
+      clampedTimeout === 0
+    ) {
+      return Promise.resolve({
+        event: this.buildSessionStateEvent(s),
+        changed: s.eventSeq > afterSeq,
+      });
+    }
+    if (signal?.aborted) {
+      return Promise.resolve({
+        event: this.buildSessionStateEvent(s),
+        changed: false,
+      });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (event: SessionStateEvent, changed: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        s.eventListeners.delete(onEvent);
+        signal?.removeEventListener("abort", onAbort);
+        resolve({ event, changed });
+      };
+      const onEvent = (event: SessionStateEvent) => {
+        if (
+          event.eventSeq > afterSeq ||
+          isSessionTerminal(event.status) ||
+          event.status === "disconnected"
+        ) {
+          finish(event, event.eventSeq > afterSeq);
+        }
+      };
+      const onAbort = () => {
+        finish(this.buildSessionStateEvent(s), s.eventSeq > afterSeq);
+      };
+      const timer = setTimeout(() => {
+        finish(this.buildSessionStateEvent(s), s.eventSeq > afterSeq);
+      }, clampedTimeout);
+      timer.unref();
+      s.eventListeners.add(onEvent);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  waitForSessionExit(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<SessionWaitResult> {
+    const s = this.requireSession(sessionId);
+    if (isSessionTerminal(s.status) || s.status === "disconnected") {
+      return Promise.resolve(this.buildWaitResult(s));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new HostError("Wait aborted.", 130, "CANCELLED", "session"),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onExit = (result: SessionWaitResult) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        s.exitWaiters.delete(onExit);
+        reject(
+          signal?.reason instanceof Error
+            ? signal.reason
+            : new HostError("Wait aborted.", 130, "CANCELLED", "session"),
+        );
+      };
+      s.exitWaiters.add(onExit);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   private modelVisibleTools(s: InternalSession): AppToolSpec[] {
@@ -2097,11 +2757,7 @@ export class SessionRegistry {
   private async ensureDownstreamConnected(
     session: InternalSession,
   ): Promise<DownstreamMcpClient> {
-    if (
-      session.status === "closing" ||
-      session.status === "finished" ||
-      session.status === "crashed"
-    ) {
+    if (isSessionUnavailable(session.status)) {
       throw new SessionRegistryError(
         "SESSION_CLOSED",
         `Session "${session.sessionId}" is in status "${session.status}" and cannot connect to downstream MCP.`,
@@ -2154,11 +2810,7 @@ export class SessionRegistry {
             `Downstream MCP connect for session ${session.sessionId}`,
           );
           createdHere = true;
-          if (
-            session.status === "closing" ||
-            session.status === "finished" ||
-            session.status === "crashed"
-          ) {
+          if (isSessionUnavailable(session.status)) {
             throw new SessionRegistryError(
               "SESSION_CLOSED",
               `Session "${session.sessionId}" transitioned to "${session.status}" while connecting to downstream MCP.`,
@@ -2176,11 +2828,7 @@ export class SessionRegistry {
             this.startupTimeoutMs,
             `Downstream MCP discovery for session ${session.sessionId}`,
           );
-          if (
-            session.status === "closing" ||
-            session.status === "finished" ||
-            session.status === "crashed"
-          ) {
+          if (isSessionUnavailable(session.status)) {
             throw new SessionRegistryError(
               "SESSION_CLOSED",
               `Session "${session.sessionId}" transitioned to "${session.status}" during downstream MCP discovery.`,
@@ -2270,6 +2918,80 @@ export class SessionRegistry {
     });
   }
 
+  private maybeOpenBrowserForSession(session: InternalSession): void {
+    if (session.webUrl) {
+      try {
+        this.openBrowserUrlFn?.(session.webUrl);
+      } catch (cause) {
+        this.onDiagnostic(
+          `[session][${session.sessionId}] Failed to open browser URL: ${formatError(cause)}`,
+        );
+      }
+      return;
+    }
+    if (session.channelEndpoint || session.mcpUrl) {
+      const hostPath = this.getSessionBrowserHostPath(session.sessionId);
+      const daemonPort = this.getDaemonPort?.() ?? null;
+      if (hostPath && daemonPort && daemonPort > 0) {
+        const browserUrl = `http://127.0.0.1:${daemonPort}${hostPath}`;
+        try {
+          this.openBrowserUrlFn?.(browserUrl);
+        } catch (cause) {
+          this.onDiagnostic(
+            `[session][${session.sessionId}] Failed to open browser host URL: ${formatError(cause)}`,
+          );
+        }
+      }
+    }
+  }
+
+  private findReusableSession(reuseKey: string): InternalSession | undefined {
+    for (const s of this.sessions.values()) {
+      if (s.mode !== "open") continue;
+      if (s.reuseKey !== reuseKey) continue;
+      if (s.status !== "active" && s.status !== "detached") continue;
+      if (s.pid !== null && !this.isProcessAlive(s.pid)) continue;
+      return s;
+    }
+    return undefined;
+  }
+
+  private async attachReusableSession(
+    session: InternalSession,
+    options: {
+      readonly viewportId?: string;
+      readonly openBrowser?: boolean;
+    },
+  ): Promise<{
+    readonly session: SessionSummary;
+    readonly tools: AppToolInlineSummary[];
+    readonly views: readonly AppViewSpec[];
+    readonly reused: true;
+  }> {
+    let changed = false;
+    if (options.viewportId) {
+      session.attachedViewports.add(options.viewportId);
+    }
+    if (session.status === "detached") {
+      session.status = "active";
+      changed = true;
+    }
+    session.updatedAt = new Date().toISOString();
+    if (changed) {
+      await this.persist();
+      this.emitSessionState(session);
+    }
+    if (options.openBrowser === true) {
+      this.maybeOpenBrowserForSession(session);
+    }
+    return {
+      session: this.toSummary(session),
+      tools: summarizeToolsForInline(this.modelVisibleTools(session)),
+      views: [...session.views],
+      reused: true,
+    };
+  }
+
   private async launchDaemonSession(
     mode: SessionMode,
     prepared: PreparedRun,
@@ -2278,6 +3000,8 @@ export class SessionRegistry {
       readonly swarm: string | null;
       readonly openBrowser?: boolean;
       readonly viewportId?: string;
+      readonly reuseKey?: string | null;
+      readonly targetBaseCid?: string | null;
     },
     releaseReservedSlot?: () => void,
   ): Promise<{
@@ -2318,6 +3042,13 @@ export class SessionRegistry {
       toolsLoaded: false,
       attachedViewports: new Set(meta.viewportId ? [meta.viewportId] : []),
       cliCloseWaiters: [],
+      reuseKey: meta.reuseKey ?? null,
+      targetBaseCid:
+        meta.targetBaseCid ?? prepared.openTarget?.initialCid ?? null,
+      eventSeq: 0,
+      eventListeners: new Set(),
+      exitCode: null,
+      exitWaiters: new Set(),
     };
     releaseReservedSlot?.();
     this.sessions.set(sessionId, session);
@@ -2331,28 +3062,71 @@ export class SessionRegistry {
         meta.openBrowser,
       );
       session.managedApp = managedApp;
+      session.owned = true;
       session.pid = managedApp.pid;
 
-      // Monitor process exit -> normal code 0 exit transitions to finished; non-zero or signal transitions to crashed
       void managedApp.exited.then((exit) => {
-        if (session.status === "active" || session.status === "detached") {
+        if (
+          session.status === "active" ||
+          session.status === "detached" ||
+          session.status === "disconnected" ||
+          (session.status === "closing" &&
+            session.reason?.code === "daemon_shutdown")
+        ) {
           session.unsubChannelClose?.();
           session.unsubChannelClose = undefined;
           session.channelEndpoint = undefined;
           const client = session.downstreamClient;
           session.downstreamClient = undefined;
           void client?.close().catch(() => {});
-          if (exit.code === 0 && !exit.signal && !exit.cancelled) {
-            session.status = "finished";
+          session.exitCode = exit.exitCode;
+          if (session.reason?.code === "daemon_shutdown" || exit.cancelled) {
+            this.setStatus(
+              session,
+              "finished",
+              session.reason?.code === "daemon_shutdown"
+                ? "daemon_shutdown"
+                : "user_cancelled",
+              "daemon",
+              null,
+              exit,
+            );
+            session.saved = false;
+            session.outputCid = null;
+          } else if (exit.code === 0 && !exit.signal && exit.exitCode === 0) {
+            this.setStatus(
+              session,
+              "finished",
+              "completed",
+              "app_exit",
+              null,
+              exit,
+            );
             session.saved = false;
             session.outputCid = exit.outputCid ?? null;
-            session.error = null;
+          } else if (isExternalInterruption(exit.code, exit.signal)) {
+            this.setStatus(
+              session,
+              "interrupted",
+              "external_interrupt",
+              "app_exit",
+              `App was interrupted (code=${String(exit.code)}, signal=${String(exit.signal)}).`,
+              exit,
+            );
           } else {
-            session.status = "crashed";
-            session.error = `App process exited unexpectedly (code=${String(exit.code)}, signal=${String(exit.signal)}).`;
+            this.setStatus(
+              session,
+              "crashed",
+              exit.code === 0 ? "app_error" : "app_exit_nonzero",
+              "app_exit",
+              `App process exited unexpectedly (code=${String(exit.code)}, signal=${String(exit.signal)}).`,
+              exit,
+            );
           }
+          session.exitCode = exit.exitCode;
           session.updatedAt = new Date().toISOString();
           void this.persist();
+          this.emitSessionState(session);
         }
       });
 
@@ -2361,6 +3135,60 @@ export class SessionRegistry {
         this.startupTimeoutMs,
         `Starting ${mode} app for session ${sessionId}`,
       );
+      if ("kind" in readyResult && readyResult.kind === "exited") {
+        // Non-MCP batch exec App finished before opening an MCP channel.
+        const exit = await managedApp.exited;
+        session.exitCode = exit.exitCode;
+        session.outputCid = exit.outputCid ?? null;
+        session.saved = false;
+        if (exit.cancelled) {
+          this.setStatus(
+            session,
+            "finished",
+            "user_cancelled",
+            "daemon",
+            null,
+            exit,
+          );
+        } else if (exit.exitCode === 0 && !exit.signal) {
+          this.setStatus(
+            session,
+            "finished",
+            "completed",
+            "app_exit",
+            null,
+            exit,
+          );
+        } else if (isExternalInterruption(exit.code, exit.signal)) {
+          this.setStatus(
+            session,
+            "interrupted",
+            "external_interrupt",
+            "app_exit",
+            exit.error ?? "App execution was interrupted.",
+            exit,
+          );
+        } else {
+          this.setStatus(
+            session,
+            "crashed",
+            "app_error",
+            "app_exit",
+            exit.error ??
+              `App process exited with code ${String(exit.exitCode)}${exit.signal ? ` (signal=${exit.signal})` : ""}.`,
+            exit,
+          );
+        }
+        session.exitCode = exit.exitCode;
+        session.updatedAt = new Date().toISOString();
+        await this.persist();
+        this.emitSessionState(session);
+        return {
+          session: this.toSummary(session),
+          tools: [],
+          views: [],
+        };
+      }
       if ("kind" in readyResult && readyResult.kind === "channel") {
         session.webUrl = null;
         session.mcpUrl = null;
@@ -2374,10 +3202,14 @@ export class SessionRegistry {
         }
         session.unsubChannelClose = readyResult.endpoint.onClose(() => {
           if (session.status === "active" || session.status === "detached") {
-            session.channelEndpoint = undefined;
-            const client = session.downstreamClient;
-            session.downstreamClient = undefined;
-            void client?.close().catch(() => {});
+            void this.disconnectSession(
+              sessionId,
+              "App channel disconnected.",
+            ).catch((cause: unknown) => {
+              this.onDiagnostic(
+                `[session][${sessionId}] ${formatError(cause)}`,
+              );
+            });
           }
         });
         await this.ensureDownstreamConnected(session);
@@ -2397,24 +3229,10 @@ export class SessionRegistry {
       session.status = "active";
       session.updatedAt = new Date().toISOString();
       await this.persist();
+      this.emitSessionState(session);
 
-      if (
-        meta.openBrowser === true &&
-        !session.webUrl &&
-        (session.channelEndpoint || session.mcpUrl)
-      ) {
-        const hostPath = this.getSessionBrowserHostPath(session.sessionId);
-        const daemonPort = this.getDaemonPort?.() ?? null;
-        if (hostPath && daemonPort && daemonPort > 0) {
-          const browserUrl = `http://127.0.0.1:${daemonPort}${hostPath}`;
-          try {
-            this.openBrowserUrlFn?.(browserUrl);
-          } catch (cause) {
-            this.onDiagnostic(
-              `[session][${sessionId}] Failed to open browser host URL: ${formatError(cause)}`,
-            );
-          }
-        }
+      if (meta.openBrowser === true && !session.webUrl) {
+        this.maybeOpenBrowserForSession(session);
       }
 
       return {
@@ -2454,6 +3272,7 @@ export class SessionRegistry {
     readonly session: SessionSummary;
     readonly tools: AppToolInlineSummary[];
     readonly views: readonly AppViewSpec[];
+    readonly reused: boolean;
   }> {
     if (!this.runHost) {
       throw new SessionRegistryError(
@@ -2461,51 +3280,126 @@ export class SessionRegistry {
         "SessionRegistry is not configured with a runHost.",
       );
     }
-    const releaseSlot = this.reserveCapacitySlot();
-    let prepared: PreparedRun | undefined;
-    let handedOff = false;
-    try {
-      const resolvedTarget = await this.resolveTarget(params.target);
-      const resolvedApp =
-        params.app !== undefined
-          ? await this.resolveTarget(params.app)
-          : undefined;
-      prepared = await this.runHost.prepareRun({
-        origin: "open",
+
+    const resolvedTarget = await this.resolveTarget(params.target);
+    const resolvedApp =
+      params.app !== undefined
+        ? await this.resolveTarget(params.app)
+        : undefined;
+
+    let preResolved: ResolvedOpenTarget | undefined;
+    if (this.runHost.resolveOpenTarget) {
+      preResolved = await this.runHost.resolveOpenTarget({
         target: resolvedTarget,
         ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
         ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
         ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
-        history: true,
-        retain: true,
+        ...(params.raw !== undefined ? { raw: params.raw } : {}),
       });
-      handedOff = true;
-      return await this.launchDaemonSession(
-        "open",
-        prepared,
-        {
-          target: params.target,
-          swarm: params.swarm ?? null,
+    }
+
+    const reuseKey = preResolved?.reuseKey ?? null;
+
+    // 1. Check reusable active/detached session & in-flight coalescing unless newSession is true.
+    if (!params.newSession && reuseKey !== null) {
+      const existing = this.findReusableSession(reuseKey);
+      if (existing) {
+        return await this.attachReusableSession(existing, {
+          ...(viewportId !== undefined ? { viewportId } : {}),
           ...(params.openBrowser !== undefined
             ? { openBrowser: params.openBrowser }
             : {}),
-          ...(viewportId !== undefined ? { viewportId } : {}),
-        },
-        releaseSlot,
-      );
-    } catch (cause) {
-      if (prepared && !handedOff) {
-        await this.runHost
-          .cancelRun(prepared.runId, {
+        });
+      }
+
+      const inFlight = this.inFlightOpenByKey.get(reuseKey);
+      if (inFlight) {
+        const created = await inFlight;
+        const targetSession = this.sessions.get(created.session.sessionId);
+        if (
+          targetSession &&
+          targetSession.mode === "open" &&
+          (targetSession.status === "active" ||
+            targetSession.status === "detached") &&
+          (targetSession.pid === null || this.isProcessAlive(targetSession.pid))
+        ) {
+          return await this.attachReusableSession(targetSession, {
+            ...(viewportId !== undefined ? { viewportId } : {}),
+            ...(params.openBrowser !== undefined
+              ? { openBrowser: params.openBrowser }
+              : {}),
+          });
+        }
+      }
+    }
+
+    const launchTask = (async (): Promise<{
+      readonly session: SessionSummary;
+      readonly tools: AppToolInlineSummary[];
+      readonly views: readonly AppViewSpec[];
+      readonly reused: boolean;
+    }> => {
+      const releaseSlot = this.reserveCapacitySlot();
+      let prepared: PreparedRun | undefined;
+      let handedOff = false;
+      try {
+        prepared = await this.runHost!.prepareRun({
+          origin: "open",
+          target: preResolved?.normalizedTarget ?? resolvedTarget,
+          ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
+          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+          ...(params.raw !== undefined ? { raw: params.raw } : {}),
+          ...(params.log !== undefined ? { log: params.log } : {}),
+          ...(preResolved !== undefined ? { preResolved } : {}),
+          history: true,
+          retain: true,
+        });
+        handedOff = true;
+        const launched = await this.launchDaemonSession(
+          "open",
+          prepared,
+          {
+            target: preResolved?.targetLabel ?? params.target,
+            swarm: preResolved?.swarmUrl ?? params.swarm ?? null,
+            reuseKey,
+            targetBaseCid:
+              preResolved?.openTarget?.initialCid ??
+              prepared.openTarget?.initialCid ??
+              null,
+            ...(params.openBrowser !== undefined
+              ? { openBrowser: params.openBrowser }
+              : {}),
+            ...(viewportId !== undefined ? { viewportId } : {}),
+          },
+          releaseSlot,
+        );
+        return { ...launched, reused: false };
+      } catch (cause) {
+        if (prepared && !handedOff) {
+          await this.runHost!.cancelRun(prepared.runId, {
             exitCode: 1,
             reason: formatError(cause),
-          })
-          .catch(() => {});
+          }).catch(() => {});
+        }
+        throw cause;
+      } finally {
+        releaseSlot();
       }
-      throw cause;
-    } finally {
-      releaseSlot();
+    })();
+
+    if (!params.newSession && reuseKey !== null) {
+      this.inFlightOpenByKey.set(reuseKey, launchTask);
+      void launchTask
+        .finally(() => {
+          if (this.inFlightOpenByKey.get(reuseKey) === launchTask) {
+            this.inFlightOpenByKey.delete(reuseKey);
+          }
+        })
+        .catch(() => {});
     }
+
+    return await launchTask;
   }
 
   async execSession(
@@ -2539,6 +3433,7 @@ export class SessionRegistry {
         ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
         ...(params.argv !== undefined ? { argv: params.argv } : {}),
         ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+        ...(params.log !== undefined ? { log: params.log } : {}),
         history: true,
         retain: true,
       });
@@ -2549,6 +3444,8 @@ export class SessionRegistry {
         {
           target: null,
           swarm: params.swarm ?? null,
+          reuseKey: null,
+          targetBaseCid: null,
           ...(params.openBrowser !== undefined
             ? { openBrowser: params.openBrowser }
             : {}),
@@ -2587,6 +3484,7 @@ export class SessionRegistry {
       mode: params.mode,
       origin: "cli",
       status: "active",
+      owned: true,
       target: params.target ?? null,
       swarm: null,
       bundleCid: params.bundleCid ?? null,
@@ -2608,6 +3506,12 @@ export class SessionRegistry {
       toolsLoaded: false,
       attachedViewports: new Set<string>(),
       cliCloseWaiters: [],
+      reuseKey: null,
+      targetBaseCid: null,
+      eventSeq: 0,
+      eventListeners: new Set(),
+      exitCode: null,
+      exitWaiters: new Set(),
     };
     this.sessions.set(sessionId, session);
     if (session.mcpUrl) {
@@ -2666,16 +3570,25 @@ export class SessionRegistry {
       toolsLoaded: false,
       attachedViewports: new Set<string>(),
       cliCloseWaiters: [],
+      reuseKey: null,
+      targetBaseCid: null,
+      eventSeq: 0,
+      eventListeners: new Set(),
+      exitCode: null,
+      exitWaiters: new Set(),
     };
     session.unsubChannelClose = params.channelEndpoint.onClose(() => {
       if (session.status === "active" || session.status === "detached") {
-        session.channelEndpoint = undefined;
-        const client = session.downstreamClient;
-        session.downstreamClient = undefined;
-        void client?.close().catch(() => {});
+        void this.disconnectSession(
+          sessionId,
+          "CLI channel stream disconnected.",
+        ).catch((cause: unknown) => {
+          this.onDiagnostic(`[session][${sessionId}] ${formatError(cause)}`);
+        });
       }
     });
     this.sessions.set(sessionId, session);
+    session.owned = true;
     await this.persist();
     return {
       session: this.toSummary(session),
@@ -2725,6 +3638,7 @@ export class SessionRegistry {
     params: UnregisterCliSessionParams = {},
   ): Promise<SessionSummary> {
     const session = this.requireSession(sessionId);
+    if (isSessionTerminal(session.status)) return this.toSummary(session);
     session.unsubChannelClose?.();
     session.unsubChannelClose = undefined;
     const channelEndpoint = session.channelEndpoint;
@@ -2736,10 +3650,24 @@ export class SessionRegistry {
 
     session.updatedAt = new Date().toISOString();
     if (params.crashed) {
-      session.status = "crashed";
-      session.error = params.error ?? "CLI session exited abnormally.";
+      session.exitCode = 1;
+      this.setStatus(
+        session,
+        "crashed",
+        "app_error",
+        "cli_ack",
+        params.error ?? "CLI session exited abnormally.",
+      );
     } else {
-      session.status = "finished";
+      session.exitCode = 0;
+      this.setStatus(
+        session,
+        "finished",
+        session.pendingCloseRequest?.save === false
+          ? "user_cancelled"
+          : "completed",
+        "cli_ack",
+      );
       session.saved = params.saved ?? false;
       session.outputCid = params.outputCid ?? null;
     }
@@ -2748,17 +3676,22 @@ export class SessionRegistry {
     for (const wake of waiters) wake();
 
     await this.persist();
+    this.emitSessionState(session);
     return this.toSummary(session);
   }
 
   listSessions(
-    options: { readonly includeCrashed?: boolean } = {},
+    options: {
+      readonly includeCrashed?: boolean;
+      readonly status?: SessionStatus;
+    } = {},
   ): SessionSummary[] {
     const includeCrashed = options.includeCrashed ?? true;
     const result: SessionSummary[] = [];
     for (const s of this.sessions.values()) {
-      if (s.status === "finished") continue;
+      if (s.status === "finished" && options.status !== "finished") continue;
       if (!includeCrashed && s.status === "crashed") continue;
+      if (options.status !== undefined && s.status !== options.status) continue;
       result.push(this.toSummary(s));
     }
     return result;
@@ -2804,6 +3737,7 @@ export class SessionRegistry {
         session.status = "detached";
         session.updatedAt = now;
         changed = true;
+        this.emitSessionState(session);
       }
     }
     if (changed) {
@@ -2853,7 +3787,10 @@ export class SessionRegistry {
       session.attachedViewports.add(viewportId);
     }
     session.updatedAt = new Date().toISOString();
-    if (changed) await this.persist();
+    if (changed) {
+      await this.persist();
+      this.emitSessionState(session);
+    }
 
     const summary = `Session ${session.sessionId} (${session.mode}, ${session.status})${session.webUrl ? ` — Web UI: ${session.webUrl}` : ""}`;
     return {
@@ -3061,6 +3998,7 @@ export class SessionRegistry {
     }
 
     // 4. Forward to downstream MCP server & sync observation state
+    const seqBeforeCall = session.eventSeq;
     const result = await withTimeout(
       (signal) =>
         client.callTool(
@@ -3079,6 +4017,14 @@ export class SessionRegistry {
       session.checkpoints.length > 0
     ) {
       await this.persist();
+    }
+    if (
+      statusChanged ||
+      (!result.isError &&
+        toolSpec.annotations?.readOnlyHint !== true &&
+        session.eventSeq === seqBeforeCall)
+    ) {
+      this.emitSessionState(session);
     }
 
     return {
@@ -3142,16 +4088,32 @@ export class SessionRegistry {
       return session.closingPromise;
     }
 
-    // Crashed session cleanup -> finished
-    if (session.status === "crashed") {
+    if (session.status === "disconnected") {
+      throw new SessionRegistryError(
+        "SESSION_DISCONNECTED",
+        "Session control is disconnected; inspect its process before closing or cleaning up.",
+      );
+    }
+
+    if (session.status === "crashed" || session.status === "interrupted") {
+      if (session.pid !== null && this.isProcessAlive(session.pid)) {
+        throw new SessionRegistryError(
+          "SESSION_PROCESS_ALIVE",
+          "Session PID still appears alive without verified control; refusing cleanup.",
+        );
+      }
       const client = session.downstreamClient;
       session.downstreamClient = undefined;
       await client?.close().catch(() => {});
       session.status = "finished";
+      session.error = null;
+      session.endedAt ??= new Date().toISOString();
+      session.exitCode = session.exitCode ?? 0;
       session.saved = false;
       session.outputCid = null;
       session.updatedAt = new Date().toISOString();
       await this.persist();
+      this.emitSessionState(session);
       return {
         sessionId: session.sessionId,
         status: "finished",
@@ -3195,16 +4157,23 @@ export class SessionRegistry {
       typeof params.save === "boolean" ? params.save : false;
 
     session.status = "closing";
+    session.reason = {
+      code: effectiveSave ? "completed" : "user_cancelled",
+      source: "daemon",
+      observedAt: new Date().toISOString(),
+    };
     session.updatedAt = new Date().toISOString();
-    await this.persist();
 
     const closeTask = (async (): Promise<SessionCloseResult> => {
-      let outputCid: string | null =
-        session.outputCid ?? session.candidateOutputCid ?? null;
-      let published: { readonly target: string; readonly cid: string } | null =
-        null;
-
       try {
+        await this.persist();
+        this.emitSessionState(session);
+        let outputCid: string | null =
+          session.outputCid ?? session.candidateOutputCid ?? null;
+        let published: {
+          readonly target: string;
+          readonly cid: string;
+        } | null = null;
         if (session.origin === "daemon") {
           // Trigger downstream finish/cancel tool if available so open-sdk submits/cancels cleanly
           if (session.downstreamClient && !session.readOnly) {
@@ -3295,6 +4264,40 @@ export class SessionRegistry {
               outputCid = null;
             }
             session.managedApp = undefined;
+            session.exitCode = exit.exitCode;
+            if (
+              effectiveSave &&
+              (exit.exitCode !== 0 || exit.cancelled || !exit.outputCid)
+            ) {
+              const interrupted = isExternalInterruption(
+                exit.code,
+                exit.signal,
+              );
+              const failed =
+                exit.exitCode !== 0 && !exit.cancelled && !interrupted;
+              this.setStatus(
+                session,
+                failed ? "crashed" : interrupted ? "interrupted" : "finished",
+                failed
+                  ? "app_error"
+                  : interrupted
+                    ? "external_interrupt"
+                    : exit.cancelled
+                      ? "user_cancelled"
+                      : "completed",
+                "app_exit",
+                failed ? "App failed while finishing." : null,
+                exit,
+              );
+              session.saved = false;
+              session.outputCid = null;
+              await this.persist();
+              this.emitSessionState(session);
+              throw new SessionRegistryError(
+                "SESSION_SAVE_UNCONFIRMED",
+                "App exit did not confirm a committed output CID; no save was reported.",
+              );
+            }
           }
         } else {
           // origin === "cli"
@@ -3360,6 +4363,29 @@ export class SessionRegistry {
           if (session.outputCid) {
             outputCid = session.outputCid;
           }
+          if (session.status !== "finished") {
+            if (!isSessionTerminal(session.status)) {
+              this.setStatus(
+                session,
+                "disconnected",
+                "channel_disconnected",
+                "daemon",
+                "CLI did not confirm process exit after the close request.",
+              );
+            }
+            await this.persist();
+            this.emitSessionState(session);
+            throw new SessionRegistryError(
+              "SESSION_CLOSE_UNCONFIRMED",
+              "CLI has not confirmed process exit. Inspect the session before retrying or cleanup.",
+            );
+          }
+          if (effectiveSave && (!session.saved || !session.outputCid)) {
+            throw new SessionRegistryError(
+              "SESSION_SAVE_UNCONFIRMED",
+              "CLI exited without confirming saved output; no save was reported.",
+            );
+          }
         }
 
         if (
@@ -3373,7 +4399,7 @@ export class SessionRegistry {
             session.swarm,
           );
           const effectiveSwarm =
-            session.swarm ?? canonicalSession?.swarm ?? undefined;
+            canonicalSession?.swarm ?? session.swarm ?? undefined;
           const canonicalPublish = canonicalizeSwarmTarget(
             params.publishTarget,
             effectiveSwarm,
@@ -3403,19 +4429,22 @@ export class SessionRegistry {
             session.updatedAt = new Date().toISOString();
             session.closingPromise = undefined;
             await this.persist();
+            this.emitSessionState(session);
             throw cause;
           }
         }
 
         session.status = "finished";
+        session.error = null;
+        session.endedAt = new Date().toISOString();
         session.saved = effectiveSave;
+        session.exitCode = 0;
         session.outputCid =
           effectiveSave || session.mode === "exec" ? outputCid : null;
         session.published = published;
-        session.error = null;
         session.updatedAt = new Date().toISOString();
-        session.closingPromise = undefined;
         await this.persist();
+        this.emitSessionState(session);
 
         return {
           sessionId: session.sessionId,
@@ -3464,7 +4493,11 @@ export class SessionRegistry {
     }
 
     if (params.action === "cleanup") {
-      if (session.status !== "crashed") {
+      if (
+        session.status !== "crashed" &&
+        session.status !== "interrupted" &&
+        session.status !== "disconnected"
+      ) {
         return {
           sessionId: session.sessionId,
           status: "failed",
@@ -3474,10 +4507,13 @@ export class SessionRegistry {
           processExited: false,
           outputCid: null,
           candidateOutputCid: session.candidateOutputCid ?? null,
-          error: `Cleanup only applies to crashed sessions (current status: ${session.status}).`,
+          error: `Cleanup only applies to crashed, interrupted or disconnected sessions (current status: ${session.status}).`,
         };
       }
-      if (session.pid !== null && this.isProcessAlive(session.pid)) {
+      if (
+        (session.pid === null && session.status === "disconnected") ||
+        (session.pid !== null && this.isProcessAlive(session.pid))
+      ) {
         return {
           sessionId: session.sessionId,
           status: "failed",
@@ -3495,6 +4531,8 @@ export class SessionRegistry {
       session.downstreamClient = undefined;
       await client?.close().catch(() => {});
       session.status = "finished";
+      session.error = null;
+      session.endedAt ??= new Date().toISOString();
       session.saved = false;
       session.outputCid = null;
       session.updatedAt = new Date().toISOString();
@@ -3509,6 +4547,24 @@ export class SessionRegistry {
         outputCid: null,
         candidateOutputCid: session.candidateOutputCid ?? null,
         error: null,
+      };
+    }
+
+    if (
+      isSessionTerminal(session.status) ||
+      session.status === "disconnected"
+    ) {
+      return {
+        sessionId: session.sessionId,
+        status: "failed",
+        action: params.action,
+        saveRequested,
+        savedConfirmed: false,
+        processExited: false,
+        outputCid: null,
+        candidateOutputCid: session.candidateOutputCid ?? null,
+        error:
+          "Session is not controllable; inspect the process before cleanup.",
       };
     }
 
@@ -3533,6 +4589,7 @@ export class SessionRegistry {
     session.status = "closing";
     session.updatedAt = new Date().toISOString();
     await this.persist();
+    this.emitSessionState(session);
 
     let candidateOutputCid: string | null = session.candidateOutputCid ?? null;
 
@@ -3671,7 +4728,26 @@ export class SessionRegistry {
         const committedCid = exit.outputCid ?? null;
         const savedConfirmed =
           exit.exitCode === 0 && !exit.cancelled && Boolean(committedCid);
-        session.status = "finished";
+        this.setStatus(
+          session,
+          exit.cancelled
+            ? "finished"
+            : isExternalInterruption(exit.code, exit.signal)
+              ? "interrupted"
+              : exit.exitCode !== 0
+                ? "crashed"
+                : "finished",
+          exit.cancelled
+            ? "user_cancelled"
+            : isExternalInterruption(exit.code, exit.signal)
+              ? "external_interrupt"
+              : exit.exitCode !== 0
+                ? "app_error"
+                : "completed",
+          "app_exit",
+          exit.exitCode !== 0 ? "App did not finish successfully." : null,
+          exit,
+        );
         session.saved = savedConfirmed;
         session.outputCid = committedCid;
         session.updatedAt = new Date().toISOString();
@@ -3737,6 +4813,15 @@ export class SessionRegistry {
           ? exit.outputCid
           : null;
       session.status = "finished";
+      session.error = null;
+      session.endedAt = new Date().toISOString();
+      session.reason = {
+        code: params.action === "discard" ? "user_cancelled" : "completed",
+        source: "daemon",
+        observedAt: session.endedAt,
+        exitCode: exit.code,
+        signal: exit.signal,
+      };
       session.saved = false;
       session.outputCid = committedCid;
       session.updatedAt = new Date().toISOString();
@@ -3869,6 +4954,13 @@ export class SessionRegistry {
   }
 
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    for (const session of this.sessions.values()) {
+      if (!isSessionTerminal(session.status) && session.managedApp) {
+        this.setStatus(session, "closing", "daemon_shutdown", "daemon");
+      }
+    }
+    await this.persist();
     const tasks: Promise<void>[] = [];
     for (const session of this.sessions.values()) {
       session.unsubChannelClose?.();
@@ -3885,11 +4977,22 @@ export class SessionRegistry {
         tasks.push(
           app
             .close({ cancel: true, reason: "Daemon shutting down." })
-            .catch(() => {}),
+            .catch((cause: unknown) => {
+              this.setStatus(
+                session,
+                "disconnected",
+                "daemon_shutdown",
+                "daemon",
+                formatError(cause),
+              );
+              this.onDiagnostic(
+                `[session][${session.sessionId}] Shutdown not confirmed: ${formatError(cause)}`,
+              );
+            }),
         );
       }
     }
     await Promise.allSettled(tasks);
-    await this.persistChain;
+    await this.persist();
   }
 }

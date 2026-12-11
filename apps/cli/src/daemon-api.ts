@@ -7,6 +7,7 @@ import { CID } from "multiformats/cid";
 import { ContentBundleError, openBundle } from "@ipab/bundle";
 import {
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IpabAbiError,
   type JsonRpcMessage,
 } from "@ipab/app-sdk";
 import {
@@ -43,7 +44,10 @@ import {
 import {
   IPAB_MCP_CHANNEL_NAME,
   type OpenSessionMetadataReportInput,
+  type PreparedOpenTarget,
+  type ResolvedOpenTarget,
 } from "./daemon-session-registry.js";
+import type { OpenTargetDescriptor, SaveOpenTargetResult } from "./context.js";
 type BuiltinContent = Awaited<ReturnType<typeof builtinContent>>;
 import {
   configKey,
@@ -89,6 +93,7 @@ import { ContextHandler, ContextServer } from "./ipc.js";
 import { logFiles } from "./logs.js";
 import {
   formalName,
+  formatNameReference,
   parseNameReference,
   templateName,
 } from "./name-reference.js";
@@ -151,6 +156,8 @@ import type { PreparedRun } from "./daemon-client.js";
 import type { DaemonMcpBackend } from "./daemon-mcp.js";
 import {
   SessionRegistry,
+  isSessionStatus,
+  isExternalInterruption,
   SessionRegistryError,
   type SessionMode,
   type SessionRunHost,
@@ -418,8 +425,38 @@ interface ActiveRunSession {
   finished: boolean;
   phase: "prepared" | "running" | "finalizing";
   inputCid: string | null;
+  openTarget: (PreparedOpenTarget & { baseCid: string }) | null;
+  knownBundleCids: Set<string>;
   pid: number | null;
   historyWriteError: string | null;
+}
+
+function canonicalLocalPath(inputPath: string): string {
+  const abs = resolve(inputPath);
+  if (process.platform === "win32") {
+    const slashed = abs.replaceAll("\\", "/").toLowerCase();
+    return slashed.length > 3 && slashed.endsWith("/")
+      ? slashed.replace(/\/+$/, "")
+      : slashed;
+  }
+  return abs.length > 1 && abs.endsWith("/") ? abs.replace(/\/+$/, "") : abs;
+}
+
+function stripIpabUriTrailingSlash(reference: string): string {
+  const match = /^(ipab:\/\/[^/]*\/)(.*)$/is.exec(reference);
+  if (!match) return reference;
+  const trimmedPath = match[2]!.replace(/\/+$/, "");
+  return `${match[1]!}${trimmedPath}`;
+}
+
+function isCasConflictError(cause: unknown): boolean {
+  return (
+    cause instanceof HostError &&
+    (cause.code === "EDIT_CONFLICT" ||
+      cause.code === "CAS_CONFLICT" ||
+      cause.code === "CONFLICT" ||
+      cause.code === "PATH_CONFLICT")
+  );
 }
 
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
@@ -721,6 +758,12 @@ export class DaemonService {
       stateDir,
       env,
       runHost: this.createSessionRunHost(),
+      getRunRecord: (runId) => {
+        const row = this.state.db
+          .prepare("SELECT id FROM runs WHERE id=?")
+          .get(runId);
+        return row ? this.state.run(runId) : undefined;
+      },
       getDaemonPort: () => this.daemonPort,
       openBrowserUrl: (url) => {
         openBrowserSessionUrl(url, this.env);
@@ -928,12 +971,20 @@ export class DaemonService {
             ? await this.storeInit.catch(() => undefined)
             : undefined);
         if (store) {
+          let closeError: unknown;
           try {
             await store.close();
+          } catch (error) {
+            closeError = error;
+          }
+          try {
             await this.builtinBaseStore?.close();
           } catch (error) {
+            closeError ??= error;
+          }
+          if (closeError !== undefined) {
             throw new HostError(
-              `Store cleanup failed: ${message(error)}`,
+              `Store cleanup failed: ${message(closeError)}`,
               1,
               "CLEANUP_FAILED",
               "cleanup",
@@ -1992,8 +2043,15 @@ export class DaemonService {
         params: {},
         handler: ({ searchParams }) => {
           const includeCrashed = searchParams.get("includeCrashed") !== "false";
+          const status = searchParams.get("status");
+          if (status !== null && !isSessionStatus(status))
+            syntax(`Invalid Session status "${status}".`);
           return {
-            sessions: this.sessionRegistry.listSessions({ includeCrashed }),
+            sessionStatusVersion: 2,
+            sessions: this.sessionRegistry.listSessions({
+              includeCrashed,
+              ...(isSessionStatus(status) ? { status } : {}),
+            }),
           };
         },
       };
@@ -2008,6 +2066,9 @@ export class DaemonService {
           const app = optionalString(body, "app");
           const openBrowser = optionalBoolean(body, "openBrowser");
           const refresh = optionalBoolean(body, "refresh");
+          const newSession = optionalBoolean(body, "newSession");
+          const raw = optionalBoolean(body, "raw");
+          const log = optionalBoolean(body, "log");
           // Daemon is Swarm-neutral: if target is a Swarm path without an embedded swarm,
           // require explicit `swarm` unless target is a CID, builtin, or local file/dir.
           if (!swarm) {
@@ -2026,8 +2087,19 @@ export class DaemonService {
               let isLocalBundle = false;
               try {
                 isLocalBundle = Boolean(await resolveLocalBundleInput(target));
-              } catch {
-                // Non-local target; treat as Swarm path requiring explicit swarm.
+              } catch (cause) {
+                const looksExplicitLocalPath =
+                  target.startsWith(".") ||
+                  target.startsWith("/") ||
+                  target.startsWith("\\") ||
+                  /^[A-Za-z]:[\\/]/.test(target);
+                if (
+                  looksExplicitLocalPath ||
+                  !(cause instanceof HostError) ||
+                  !cause.message.includes("does not exist")
+                ) {
+                  throw cause;
+                }
               }
               if (!isLocalBundle) {
                 syntax(
@@ -2042,6 +2114,9 @@ export class DaemonService {
             ...(app !== undefined ? { app } : {}),
             ...(openBrowser !== undefined ? { openBrowser } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
+            ...(newSession !== undefined ? { newSession } : {}),
+            ...(raw !== undefined ? { raw } : {}),
+            ...(log !== undefined ? { log } : {}),
           });
           return {
             ...opened,
@@ -2061,6 +2136,7 @@ export class DaemonService {
           const swarm = optionalString(body, "swarm");
           const openBrowser = optionalBoolean(body, "openBrowser");
           const refresh = optionalBoolean(body, "refresh");
+          const log = optionalBoolean(body, "log");
           const argv = Array.isArray(body.argv)
             ? body.argv.map((item) => String(item))
             : undefined;
@@ -2070,6 +2146,7 @@ export class DaemonService {
             ...(swarm !== undefined ? { swarm } : {}),
             ...(openBrowser !== undefined ? { openBrowser } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
+            ...(log !== undefined ? { log } : {}),
           });
           return {
             ...opened,
@@ -2152,6 +2229,14 @@ export class DaemonService {
                 path: this.sessionRegistry.getSessionBrowserHostPath(id),
               };
             },
+          };
+        }
+        if (sub === "wait") {
+          return {
+            pattern: "/v1/sessions/:id/wait",
+            params: { id },
+            handler: ({ signal }) =>
+              this.sessionRegistry.waitForSessionExit(id, signal),
           };
         }
       }
@@ -3901,6 +3986,7 @@ export class DaemonService {
     body: Record<string, unknown>,
     signal: AbortSignal,
     diagnostic: (text: string, progress?: boolean) => void,
+    preResolved?: ResolvedOpenTarget,
   ): Promise<unknown> {
     const origin = optionalString(body, "origin");
     if (origin !== "open" && origin !== "exec") {
@@ -3985,6 +4071,7 @@ export class DaemonService {
       // Resolve target if origin === "open"
       const explicitAppOverride = Boolean(appCid);
       let resolvedTargetCid: string | undefined;
+      let preparedOpenTarget: PreparedOpenTarget | null = null;
       const explorer = new ExplorerHost(
         this.state,
         store,
@@ -3992,9 +4079,49 @@ export class DaemonService {
         this.env,
         this.customFetch,
       );
-      if (origin === "open" && rawTarget) {
+      if (origin === "open" && preResolved) {
+        resolvedTargetCid = preResolved.bundleCid;
+        appCid = preResolved.appCid;
+        if (preResolved.inputSchema !== undefined) {
+          inputSchema = preResolved.inputSchema;
+        }
+        preparedOpenTarget = preResolved.openTarget;
+        localInputUsed = preResolved.kind === "local";
+        await owner.retain([resolvedTargetCid], signal);
+        if (!argv.length) {
+          argv = [resolvedTargetCid];
+        }
+      } else if (origin === "open" && rawTarget) {
         let localDefaultProbe = false;
-        const named = parseNameReference(rawTarget);
+        let localInput: Awaited<ReturnType<typeof resolveLocalBundleInput>>;
+        if (rawTarget.startsWith("/") && !rawTarget.startsWith("//") && swarm) {
+          try {
+            localInput = await resolveLocalBundleInput(rawTarget);
+          } catch (cause) {
+            if (
+              !(cause instanceof HostError) ||
+              !cause.message.includes("does not exist")
+            ) {
+              throw cause;
+            }
+            localInput = undefined;
+          }
+        } else {
+          localInput = await resolveLocalBundleInput(rawTarget);
+        }
+        let effectiveTarget = rawTarget;
+        if (!localInput) {
+          effectiveTarget = stripIpabUriTrailingSlash(rawTarget);
+          if (effectiveTarget.startsWith("/") && swarm) {
+            const normalizedPath = normalizeSwarmFsPath(effectiveTarget, {
+              allowRoot: true,
+            });
+            effectiveTarget = formatNameReference(swarm, normalizedPath.path);
+          }
+        }
+        const named = localInput
+          ? undefined
+          : parseNameReference(effectiveTarget);
         const explicitSwarmTarget = swarm
           ? await this.resolveTargetSwarm(swarm)
           : undefined;
@@ -4009,7 +4136,6 @@ export class DaemonService {
             ? explicitSwarmTarget.url
             : undefined;
         const registrySwarm = resolvedSwarmTarget?.url;
-        const localInput = await resolveLocalBundleInput(rawTarget);
         if (localInput) {
           localInputUsed = true;
           resolvedTargetCid = await snapshotLocalBundle(
@@ -4025,7 +4151,7 @@ export class DaemonService {
           );
         } else if (
           resolvedSwarmTarget?.kind === "hub" &&
-          !rawTarget.startsWith("builtin:")
+          !effectiveTarget.startsWith("builtin:")
         ) {
           if (named) {
             const resolved = await this.hubManager.resolvePath(
@@ -4044,7 +4170,7 @@ export class DaemonService {
             );
             resolvedTargetCid = resolved.cid;
           } else {
-            const bareCid = tryParseCid(rawTarget);
+            const bareCid = tryParseCid(effectiveTarget);
             if (bareCid) {
               await this.hubManager.bridgeCidToStore(
                 resolvedSwarmTarget.entry,
@@ -4056,7 +4182,7 @@ export class DaemonService {
             } else {
               const resolved = await this.hubManager.resolvePath(
                 resolvedSwarmTarget.entry.alias,
-                rawTarget,
+                effectiveTarget,
                 {
                   ...(refresh !== undefined ? { refresh } : {}),
                   signal,
@@ -4071,13 +4197,17 @@ export class DaemonService {
               resolvedTargetCid = resolved.cid;
             }
           }
-        } else if (!appCid && !named && !rawTarget.startsWith("builtin:")) {
-          resolvedTargetCid = this.state.resolve(rawTarget);
+        } else if (
+          !appCid &&
+          !named &&
+          !effectiveTarget.startsWith("builtin:")
+        ) {
+          resolvedTargetCid = this.state.resolve(effectiveTarget);
           localDefaultProbe = true;
         } else {
           const resolved = await resolveReference(
             swarmCtx,
-            rawTarget,
+            effectiveTarget,
             fallbackSwarmUrl,
             (localRef) => this.state.resolve(localRef),
             raw,
@@ -4100,7 +4230,7 @@ export class DaemonService {
             resolvedTargetCid = (
               await resolveReference(
                 swarmCtx,
-                rawTarget,
+                effectiveTarget,
                 fallbackSwarmUrl,
                 (localRef) => this.state.resolve(localRef),
                 raw,
@@ -4114,6 +4244,65 @@ export class DaemonService {
             owner,
           );
           inputSchema ??= content.schemaKey;
+        }
+
+        if (named && resolvedTargetCid) {
+          const openSwarmTarget =
+            resolvedSwarmTarget ??
+            (await this.resolveTargetSwarm(
+              named.swarm ?? swarm ?? LOCAL_SWARM_ALIAS,
+            ));
+          const canonicalSwarmUrl = openSwarmTarget.url;
+          const normalizedFs = normalizeSwarmFsPath(named.name, {
+            allowRoot: true,
+          });
+          const canonicalPath = normalizedFs.isRoot
+            ? "/"
+            : `/${normalizedFs.path}`;
+          const swarmAlias =
+            openSwarmTarget.kind === "hub"
+              ? openSwarmTarget.entry.alias
+              : isLocalSwarm(canonicalSwarmUrl)
+                ? LOCAL_SWARM_ALIAS
+                : (this.state
+                    .allSwarms()
+                    .find((entry) => entry.cid === canonicalSwarmUrl)?.alias ??
+                  canonicalSwarmUrl);
+          const uri = `ipab://${swarmAlias}${canonicalPath}`;
+          let writable = false;
+          if (!normalizedFs.isRoot) {
+            if (openSwarmTarget.kind === "hub") {
+              try {
+                const stat = await this.hubManager.fsStat(
+                  openSwarmTarget.entry.alias,
+                  { path: normalizedFs.path, signal },
+                );
+                writable =
+                  stat.kind === "file" && !normalizedFs.path.startsWith(".");
+              } catch {
+                writable = false;
+              }
+            } else {
+              try {
+                const stat = await statSwarmFsPath(
+                  swarmCtx,
+                  canonicalSwarmUrl,
+                  normalizedFs.path,
+                  { mode: "local-first" },
+                );
+                writable = !stat.readOnly && !stat.virtual;
+              } catch {
+                writable = false;
+              }
+            }
+          }
+          preparedOpenTarget = {
+            uri,
+            swarmUrl: canonicalSwarmUrl,
+            path: normalizedFs.path,
+            writable,
+            initialCid: resolvedTargetCid,
+          };
         }
 
         if (!appCid) {
@@ -4163,7 +4352,7 @@ export class DaemonService {
 
       // Support reserved built-in names first (never shadowed by local dir or remote Registry),
       // then local directory, CAR, Swarm URI, builtin alias, or exact CID.
-      if (origin === "exec" || explicitAppOverride) {
+      if (origin === "exec" || (explicitAppOverride && !preResolved)) {
         const reservedCid = resolveReservedBuiltinApp(appCid, this.builtins);
         if (reservedCid) {
           appCid = reservedCid;
@@ -4180,30 +4369,46 @@ export class DaemonService {
           } else {
             const appNamed = parseNameReference(appCid);
             const appSwarmRef = appNamed?.swarm ?? swarm;
-            const appSwarmTarget = appSwarmRef
-              ? await this.resolveTargetSwarm(appSwarmRef)
+            const hubList = appSwarmRef ? await this.hubManager.list() : [];
+            const appHubEntry = appSwarmRef
+              ? hubList.find(
+                  (entry) =>
+                    entry.alias === appSwarmRef ||
+                    entry.url === appSwarmRef ||
+                    entry.swarmId === appSwarmRef,
+                )
               : undefined;
-            if (appNamed && appSwarmTarget?.kind === "hub") {
+            if (appNamed && appHubEntry) {
               const resolved = await this.hubManager.resolvePath(
-                appSwarmTarget.entry.alias,
+                appHubEntry.alias,
                 appNamed.name,
                 { ...(refresh !== undefined ? { refresh } : {}), signal },
               );
               await this.hubManager.bridgeCidToStore(
-                appSwarmTarget.entry,
+                appHubEntry,
                 resolved.cid,
                 store,
                 { signal },
               );
               appCid = resolved.cid;
             } else {
+              const swarmIsHub = swarm
+                ? hubList.some(
+                    (entry) =>
+                      entry.alias === swarm ||
+                      entry.url === swarm ||
+                      entry.swarmId === swarm,
+                  )
+                : false;
+              const appFallbackSwarm =
+                swarm && !swarmIsHub
+                  ? this.state.resolveSwarm(swarm)
+                  : undefined;
               appCid = (
                 await resolveReference(
                   swarmCtx,
                   appCid,
-                  appSwarmTarget && appSwarmTarget.kind !== "hub"
-                    ? appSwarmTarget.url
-                    : undefined,
+                  appFallbackSwarm,
                   (localRef) => this.state.resolve(localRef),
                   raw,
                   "local-first",
@@ -4354,6 +4559,132 @@ export class DaemonService {
         return Promise.resolve();
       };
 
+      const liveOpenTarget: (PreparedOpenTarget & { baseCid: string }) | null =
+        preparedOpenTarget
+          ? { ...preparedOpenTarget, baseCid: preparedOpenTarget.initialCid }
+          : null;
+      const knownBundleCids = new Set<string>(
+        resolvedTargetCid
+          ? [CID.parse(resolvedTargetCid).toV1().toString()]
+          : [],
+      );
+      const getOpenTarget = (
+        reqSignal: AbortSignal,
+      ): Promise<OpenTargetDescriptor | null> => {
+        reqSignal.throwIfAborted();
+        if (!liveOpenTarget) return Promise.resolve(null);
+        return Promise.resolve({
+          uri: liveOpenTarget.uri,
+          writable: liveOpenTarget.writable,
+          baseCid: liveOpenTarget.baseCid,
+        });
+      };
+      const saveOpenTarget = async (
+        params: { readonly cid: string; readonly expectCid: string },
+        reqSignal: AbortSignal,
+      ): Promise<SaveOpenTargetResult> => {
+        reqSignal.throwIfAborted();
+        if (!liveOpenTarget || !liveOpenTarget.writable) {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "Current session does not have a writable open target.",
+          );
+        }
+        let canonicalCid: string;
+        let canonicalExpectCid: string;
+        try {
+          canonicalCid = CID.parse(params.cid).toV1().toString();
+          canonicalExpectCid = CID.parse(params.expectCid).toV1().toString();
+        } catch (cause) {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "saveOpenTarget requires valid canonical CIDs.",
+            { cause },
+          );
+        }
+        if (!knownBundleCids.has(canonicalCid)) {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            `Refusing to save CID "${canonicalCid}": CID was not opened or derived in this session.`,
+          );
+        }
+        try {
+          await this.handleSwarmFsSet(
+            {
+              kind: "fs",
+              swarm: liveOpenTarget.swarmUrl,
+              path: liveOpenTarget.path,
+              cid: canonicalCid,
+              expect: canonicalExpectCid,
+            },
+            diagnostic,
+            reqSignal,
+          );
+          liveOpenTarget.baseCid = canonicalCid;
+          this.sessionRegistry.notifyOpenTargetSaved(id, canonicalCid);
+          return {
+            status: "saved",
+            uri: liveOpenTarget.uri,
+            cid: canonicalCid,
+            previousCid: canonicalExpectCid,
+          };
+        } catch (cause) {
+          if (isCasConflictError(cause)) {
+            let remoteCid: string | null = null;
+            const refreshRemote = !isLocalSwarm(liveOpenTarget.swarmUrl);
+            const lookup = await this.createSwarmContext(diagnostic, {
+              forceRefresh: refreshRemote,
+            });
+            try {
+              try {
+                const stat = await statSwarmFsPath(
+                  lookup,
+                  liveOpenTarget.swarmUrl,
+                  liveOpenTarget.path,
+                  {
+                    mode: "local-first",
+                    forceRefresh: refreshRemote,
+                  },
+                );
+                remoteCid = stat.cid ?? null;
+              } catch {
+                // Path may have been removed concurrently; keep remoteCid = null.
+              }
+              if (remoteCid) {
+                const resolvedRemoteCid = remoteCid;
+                await validatedBundle(
+                  resolvedRemoteCid,
+                  lookup.store,
+                  owner,
+                  reqSignal,
+                ).catch(async () => {
+                  await owner
+                    .retain([resolvedRemoteCid], reqSignal)
+                    .catch(() => {});
+                });
+              }
+            } finally {
+              await this.finishSwarmContext(lookup);
+            }
+            return {
+              status: "conflict",
+              uri: liveOpenTarget.uri,
+              baseCid: canonicalExpectCid,
+              localCid: canonicalCid,
+              remoteCid,
+            };
+          }
+          throw new IpabAbiError("OPERATION_FAILED", message(cause), { cause });
+        }
+      };
+      const onDerivedBundle = (derivedCid: string): void => {
+        try {
+          knownBundleCids.add(CID.parse(derivedCid).toV1().toString());
+        } catch {
+          knownBundleCids.add(derivedCid);
+        }
+      };
+
       const handler = new ContextHandler({
         store,
         owner,
@@ -4365,6 +4696,9 @@ export class DaemonService {
           explorer.handle(request, reqSignal),
         ...(consoleHandlers !== undefined ? { consoleHandlers } : {}),
         reportOpenSession,
+        getOpenTarget,
+        saveOpenTarget,
+        onDerivedBundle,
         enableChannels,
       });
 
@@ -4400,6 +4734,8 @@ export class DaemonService {
         finished: false,
         phase: "prepared",
         inputCid: resolvedTargetCid ?? null,
+        openTarget: liveOpenTarget,
+        knownBundleCids,
         pid: null,
         historyWriteError: null,
       });
@@ -4413,6 +4749,7 @@ export class DaemonService {
         localInput: localInputUsed,
         ...(resolvedTargetCid ? { targetCid: resolvedTargetCid } : {}),
         ...(inputSchema ? { inputSchema } : {}),
+        openTarget: preparedOpenTarget,
         supportedSchemas: [...app.supportedSchemas],
         logConfig: log
           ? { enabled: true, stateDir: this.state.directory, runId: id }
@@ -4618,12 +4955,10 @@ export class DaemonService {
     if (!session!.finished && signal.aborted) {
       channel.closeFromRemote("CLI channel stream disconnected.");
       if (channel.sessionId) {
-        await this.sessionRegistry
-          .unregisterCliSession(channel.sessionId, {
-            crashed: true,
-            error: "CLI channel stream disconnected.",
-          })
-          .catch(() => {});
+        await this.sessionRegistry.disconnectSession(
+          channel.sessionId,
+          "CLI channel stream disconnected.",
+        );
       }
     }
   }
@@ -4727,6 +5062,18 @@ export class DaemonService {
       if (fatalError && !cancellation) {
         throw new HostError(fatalError, 1, "EXECUTION_FAILED", "execution");
       }
+      if (
+        procSignal &&
+        !cancellation &&
+        !isExternalInterruption(code, procSignal)
+      ) {
+        throw new HostError(
+          `App terminated by ${procSignal}.`,
+          1,
+          "APP_EXIT",
+          "execution",
+        );
+      }
       if (cancellation || procSignal) {
         const cancelCode =
           cancellation || (procSignal === "SIGINT" ? 130 : 143);
@@ -4772,6 +5119,10 @@ export class DaemonService {
       await this.finalizeRunCleanup(session, diagnostic);
     }
 
+    await this.sessionRegistry.reconcileCliRun(record, {
+      signal: procSignal,
+      cancelled: cancellation !== 0,
+    });
     return { exitCode, record };
   }
 
@@ -4811,6 +5162,7 @@ export class DaemonService {
     };
     diagnostic?.(`Error: ${reason}`);
     await this.finalizeRunCleanup(session, diagnostic);
+    await this.sessionRegistry.reconcileCliRun(session.record);
     return { exitCode: cancelCode, record: session.record };
   }
 
@@ -5180,11 +5532,404 @@ export class DaemonService {
     };
   }
 
+  private async resolveOpenTargetForReuse(params: {
+    readonly target: string;
+    readonly swarm?: string;
+    readonly appCid?: string;
+    readonly refresh?: boolean;
+    readonly raw?: boolean;
+  }): Promise<ResolvedOpenTarget> {
+    const noopDiagnostic = (text: string) => {
+      this.diagnostic?.(text);
+    };
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const store = await this.getStore();
+    const probeId = randomUUID();
+    const probeSession = `ipab-probe:${this.state.identity}:${probeId}`;
+    const owner = await Ownership.create(
+      this.state,
+      store,
+      `probe:${probeId}`,
+      probeSession,
+    );
+    const swarmCtx = await this.createSwarmContext(noopDiagnostic, {
+      forceRefresh: params.refresh,
+    });
+
+    try {
+      const explicitSwarmTarget = params.swarm
+        ? await this.resolveTargetSwarm(params.swarm)
+        : undefined;
+      const raw = params.raw ?? false;
+      let appCid = params.appCid;
+      const explicitAppOverride = Boolean(appCid);
+      const explorer = new ExplorerHost(
+        this.state,
+        store,
+        this.builtins,
+        this.env,
+        this.customFetch,
+      );
+
+      let localInput: Awaited<ReturnType<typeof resolveLocalBundleInput>>;
+      if (
+        params.target.startsWith("/") &&
+        !params.target.startsWith("//") &&
+        params.swarm
+      ) {
+        try {
+          localInput = await resolveLocalBundleInput(params.target);
+        } catch (cause) {
+          if (
+            !(cause instanceof HostError) ||
+            !cause.message.includes("does not exist")
+          ) {
+            throw cause;
+          }
+          localInput = undefined;
+        }
+      } else {
+        localInput = await resolveLocalBundleInput(params.target);
+      }
+      let effectiveTarget = params.target;
+      if (!localInput) {
+        effectiveTarget = stripIpabUriTrailingSlash(params.target);
+        if (effectiveTarget.startsWith("/") && params.swarm) {
+          const normalizedPath = normalizeSwarmFsPath(effectiveTarget, {
+            allowRoot: true,
+          });
+          effectiveTarget = formatNameReference(
+            explicitSwarmTarget?.kind === "hub"
+              ? explicitSwarmTarget.entry.alias
+              : (explicitSwarmTarget?.url ?? params.swarm),
+            normalizedPath.path,
+          );
+        }
+      }
+
+      const named = localInput
+        ? undefined
+        : parseNameReference(effectiveTarget);
+      const candidateSwarmRef = named?.swarm ?? params.swarm;
+      const resolvedSwarmTarget = candidateSwarmRef
+        ? named?.swarm
+          ? await this.resolveTargetSwarm(named.swarm)
+          : explicitSwarmTarget
+        : undefined;
+      const fallbackSwarmUrl =
+        explicitSwarmTarget && explicitSwarmTarget.kind !== "hub"
+          ? explicitSwarmTarget.url
+          : undefined;
+      const registrySwarm =
+        resolvedSwarmTarget?.url ?? this.state.resolveSwarm(LOCAL_SWARM_ALIAS);
+
+      let resolvedTargetCid: string;
+      let localDefaultProbe = false;
+      if (localInput) {
+        resolvedTargetCid = await snapshotLocalBundle(
+          localInput,
+          owner,
+          probeSession,
+          { signal, diagnostic: noopDiagnostic },
+        );
+      } else if (
+        resolvedSwarmTarget?.kind === "hub" &&
+        !effectiveTarget.startsWith("builtin:")
+      ) {
+        if (named) {
+          const resolved = await this.hubManager.resolvePath(
+            resolvedSwarmTarget.entry.alias,
+            named.name,
+            {
+              ...(params.refresh !== undefined
+                ? { refresh: params.refresh }
+                : {}),
+              signal,
+            },
+          );
+          await this.hubManager.bridgeCidToStore(
+            resolvedSwarmTarget.entry,
+            resolved.cid,
+            store,
+            { signal },
+          );
+          resolvedTargetCid = resolved.cid;
+        } else {
+          const bareCid = tryParseCid(effectiveTarget);
+          if (bareCid) {
+            await this.hubManager.bridgeCidToStore(
+              resolvedSwarmTarget.entry,
+              bareCid,
+              store,
+              { signal },
+            );
+            resolvedTargetCid = bareCid;
+          } else {
+            const resolved = await this.hubManager.resolvePath(
+              resolvedSwarmTarget.entry.alias,
+              effectiveTarget,
+              {
+                ...(params.refresh !== undefined
+                  ? { refresh: params.refresh }
+                  : {}),
+                signal,
+              },
+            );
+            await this.hubManager.bridgeCidToStore(
+              resolvedSwarmTarget.entry,
+              resolved.cid,
+              store,
+              { signal },
+            );
+            resolvedTargetCid = resolved.cid;
+          }
+        }
+      } else if (!appCid && !named && !effectiveTarget.startsWith("builtin:")) {
+        resolvedTargetCid = this.state.resolve(effectiveTarget);
+        localDefaultProbe = true;
+      } else {
+        const resolved = await resolveReference(
+          swarmCtx,
+          effectiveTarget,
+          fallbackSwarmUrl,
+          (localRef) => this.state.resolve(localRef),
+          raw,
+          "local-first",
+        );
+        resolvedTargetCid = resolved.cid;
+      }
+
+      let inputSchema: string | undefined;
+      const stateDefault: unknown = !appCid
+        ? await explorer.handle(
+            { operation: "association", cid: resolvedTargetCid },
+            signal,
+          )
+        : null;
+      if (stateDefault !== null) {
+        const selected = object(stateDefault, "State App association");
+        inputSchema = requireString(selected, "inputSchema");
+        appCid = requireString(selected, "appCid");
+      } else {
+        if (localDefaultProbe) {
+          resolvedTargetCid = (
+            await resolveReference(
+              swarmCtx,
+              effectiveTarget,
+              fallbackSwarmUrl,
+              (localRef) => this.state.resolve(localRef),
+              raw,
+              "local-first",
+            )
+          ).cid;
+        }
+        const content = await validatedBundle(
+          resolvedTargetCid,
+          swarmCtx.store,
+          owner,
+        );
+        inputSchema = content.schemaKey;
+      }
+
+      if (!appCid) {
+        const association =
+          resolvedSwarmTarget?.kind === "hub"
+            ? await swarmAssociation(
+                swarmCtx,
+                LOCAL_SWARM_URL,
+                inputSchema,
+                "local-first",
+              )
+            : await swarmAssociation(
+                swarmCtx,
+                registrySwarm,
+                inputSchema,
+                "local-first",
+              );
+        if (!association) {
+          throw new HostError(
+            `No App registered for Schema ${inputSchema} in Swarm ${registrySwarm}. Use ipab register set ${inputSchema} APP_CID --swarm ${registrySwarm} or ipab exec.`,
+            1,
+            "NO_ASSOCIATION",
+            "validation",
+          );
+        }
+        if (association.argv.length !== 1 || association.argv[0] !== "%") {
+          throw new HostError(
+            "Custom per-association argv is unsupported; adapt the App to accept only the content CID or use ipab exec APP_CID ARGS.",
+          );
+        }
+        appCid = association.appCid;
+      }
+
+      if (explicitAppOverride) {
+        const reservedCid = resolveReservedBuiltinApp(appCid, this.builtins);
+        if (reservedCid) {
+          appCid = reservedCid;
+        } else {
+          const localApp = await resolveLocalBundleInput(appCid);
+          if (localApp) {
+            appCid = await snapshotLocalBundle(localApp, owner, probeSession, {
+              signal,
+              diagnostic: noopDiagnostic,
+            });
+          } else {
+            const appNamed = parseNameReference(appCid);
+            const appSwarmRef = appNamed?.swarm ?? params.swarm;
+            const appHubEntry = appSwarmRef
+              ? (await this.hubManager.list()).find(
+                  (entry) =>
+                    entry.alias === appSwarmRef ||
+                    entry.url === appSwarmRef ||
+                    entry.swarmId === appSwarmRef,
+                )
+              : undefined;
+            if (appNamed && appHubEntry) {
+              const resolved = await this.hubManager.resolvePath(
+                appHubEntry.alias,
+                appNamed.name,
+                {
+                  ...(params.refresh !== undefined
+                    ? { refresh: params.refresh }
+                    : {}),
+                  signal,
+                },
+              );
+              await this.hubManager.bridgeCidToStore(
+                appHubEntry,
+                resolved.cid,
+                store,
+                { signal },
+              );
+              appCid = resolved.cid;
+            } else {
+              appCid = (
+                await resolveReference(
+                  swarmCtx,
+                  appCid,
+                  fallbackSwarmUrl,
+                  (localRef) => this.state.resolve(localRef),
+                  raw,
+                  "local-first",
+                )
+              ).cid;
+            }
+          }
+        }
+      } else {
+        appCid = exactCid(appCid);
+      }
+
+      const canonicalBundleCid = CID.parse(resolvedTargetCid).toV1().toString();
+
+      if (localInput) {
+        const canonicalAbs = canonicalLocalPath(localInput.path);
+        return {
+          reuseKey: `local:${canonicalAbs}::snapshot:${canonicalBundleCid}::app:${appCid}`,
+          kind: "local",
+          targetLabel: params.target,
+          normalizedTarget: localInput.path,
+          bundleCid: canonicalBundleCid,
+          appCid,
+          inputSchema,
+          swarmUrl: null,
+          openTarget: null,
+        };
+      }
+
+      if (named) {
+        const openSwarmTarget =
+          resolvedSwarmTarget ??
+          (await this.resolveTargetSwarm(
+            named.swarm ?? params.swarm ?? LOCAL_SWARM_ALIAS,
+          ));
+        const canonicalSwarmUrl = openSwarmTarget.url;
+        const normalizedFs = normalizeSwarmFsPath(named.name, {
+          allowRoot: true,
+        });
+        const canonicalPath = normalizedFs.isRoot
+          ? "/"
+          : `/${normalizedFs.path}`;
+        const swarmAlias =
+          openSwarmTarget.kind === "hub"
+            ? openSwarmTarget.entry.alias
+            : isLocalSwarm(canonicalSwarmUrl)
+              ? LOCAL_SWARM_ALIAS
+              : (this.state
+                  .allSwarms()
+                  .find((entry) => entry.cid === canonicalSwarmUrl)?.alias ??
+                canonicalSwarmUrl);
+        const uri = `ipab://${swarmAlias}${canonicalPath}`;
+        let writable = false;
+        if (!normalizedFs.isRoot) {
+          if (openSwarmTarget.kind === "hub") {
+            try {
+              const stat = await this.hubManager.fsStat(
+                openSwarmTarget.entry.alias,
+                { path: normalizedFs.path, signal },
+              );
+              writable =
+                stat.kind === "file" && !normalizedFs.path.startsWith(".");
+            } catch {
+              writable = false;
+            }
+          } else {
+            try {
+              const stat = await statSwarmFsPath(
+                swarmCtx,
+                canonicalSwarmUrl,
+                normalizedFs.path,
+                { mode: "local-first" },
+              );
+              writable = !stat.readOnly && !stat.virtual;
+            } catch {
+              writable = false;
+            }
+          }
+        }
+        return {
+          reuseKey: `uri:${canonicalSwarmUrl}:${canonicalPath}::app:${appCid}`,
+          kind: "uri",
+          targetLabel: uri,
+          normalizedTarget: effectiveTarget,
+          bundleCid: canonicalBundleCid,
+          appCid,
+          inputSchema,
+          swarmUrl: canonicalSwarmUrl,
+          openTarget: {
+            uri,
+            swarmUrl: canonicalSwarmUrl,
+            path: normalizedFs.path,
+            writable,
+            initialCid: canonicalBundleCid,
+          },
+        };
+      }
+
+      return {
+        reuseKey: `cid:${canonicalBundleCid}::app:${appCid}`,
+        kind: "cid",
+        targetLabel: canonicalBundleCid,
+        normalizedTarget: effectiveTarget,
+        bundleCid: canonicalBundleCid,
+        appCid,
+        inputSchema,
+        swarmUrl: null,
+        openTarget: null,
+      };
+    } finally {
+      await this.finishSwarmContext(swarmCtx);
+      await owner.release().catch(() => {});
+    }
+  }
+
   private createSessionRunHost(): SessionRunHost {
     const noopDiagnostic = (text: string) => {
       this.diagnostic?.(text);
     };
     return {
+      resolveOpenTarget: (params) => this.resolveOpenTargetForReuse(params),
       prepareRun: async (params) => {
         const controller = new AbortController();
         const body: Record<string, unknown> = {
@@ -5194,6 +5939,8 @@ export class DaemonService {
           ...(params.appCid !== undefined ? { appCid: params.appCid } : {}),
           ...(params.argv !== undefined ? { argv: [...params.argv] } : {}),
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+          ...(params.raw !== undefined ? { raw: params.raw } : {}),
+          ...(params.log !== undefined ? { log: params.log } : {}),
           ...(params.history !== undefined ? { history: params.history } : {}),
           ...(params.retain !== undefined ? { retain: params.retain } : {}),
         };
@@ -5201,6 +5948,7 @@ export class DaemonService {
           body,
           controller.signal,
           noopDiagnostic,
+          params.preResolved,
         )) as PreparedRun;
       },
       runIpc: async (runId, operation, args, signal) => {
@@ -5256,6 +6004,15 @@ export class DaemonService {
           ...(h.reportOpenSession !== undefined
             ? { reportOpenSession: h.reportOpenSession }
             : {}),
+          ...(h.getOpenTarget !== undefined
+            ? { getOpenTarget: h.getOpenTarget }
+            : {}),
+          ...(h.saveOpenTarget !== undefined
+            ? { saveOpenTarget: h.saveOpenTarget }
+            : {}),
+          ...(h.onDerivedBundle !== undefined
+            ? { onDerivedBundle: h.onDerivedBundle }
+            : {}),
           ...(options.channels !== undefined
             ? { channels: options.channels }
             : {}),
@@ -5275,6 +6032,9 @@ export class DaemonService {
               : {}),
             ...(params.cancellation !== undefined
               ? { cancellation: params.cancellation }
+              : {}),
+            ...(params.logComplete !== undefined
+              ? { logComplete: params.logComplete }
               : {}),
           },
           noopDiagnostic,

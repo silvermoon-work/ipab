@@ -36,6 +36,7 @@ import type {
   SessionDetail,
   SessionStatus,
   SessionSummary,
+  SessionWaitResult,
   UnregisterCliSessionParams,
 } from "./daemon-session-registry.js";
 
@@ -112,6 +113,14 @@ export interface DaemonRequestOptions {
   onDiagnostic?: (text: string, progress?: boolean) => void;
 }
 
+export interface PreparedOpenTargetInfo {
+  readonly uri: string;
+  readonly swarmUrl: string;
+  readonly path: string;
+  readonly writable: boolean;
+  readonly initialCid: string;
+}
+
 export interface PreparedRun {
   runId: string;
   origin: "open" | "exec";
@@ -121,6 +130,7 @@ export interface PreparedRun {
   localInput?: boolean;
   targetCid?: string;
   inputSchema?: string;
+  openTarget?: PreparedOpenTargetInfo | null;
   supportedSchemas: string[];
   logConfig:
     { enabled: false } | { enabled: true; stateDir: string; runId: string };
@@ -1496,13 +1506,14 @@ export class DaemonClient {
 
   readonly sessions = {
     list: (
-      params: { includeCrashed?: boolean } = {},
+      params: { includeCrashed?: boolean; status?: SessionStatus } = {},
       options?: DaemonRequestOptions,
     ) => {
       const qs = new URLSearchParams();
       if (params.includeCrashed === false) {
         qs.set("includeCrashed", "false");
       }
+      if (params.status !== undefined) qs.set("status", params.status);
       const suffix = qs.size ? `?${qs.toString()}` : "";
       return this.request<{ sessions: SessionSummary[] }>(
         "GET",
@@ -1531,6 +1542,9 @@ export class DaemonClient {
         app?: string;
         openBrowser?: boolean;
         refresh?: boolean;
+        newSession?: boolean;
+        raw?: boolean;
+        log?: boolean;
       },
       options?: DaemonRequestOptions,
     ) =>
@@ -1538,6 +1552,7 @@ export class DaemonClient {
         session: SessionSummary;
         tools: Array<{ name: string; description: string }>;
         views: AppViewSpec[];
+        reused: boolean;
         browserHostPath: string | null;
       }>("POST", "/v1/sessions/open", params, options),
 
@@ -1548,6 +1563,7 @@ export class DaemonClient {
         swarm?: string;
         openBrowser?: boolean;
         refresh?: boolean;
+        log?: boolean;
       },
       options?: DaemonRequestOptions,
     ) =>
@@ -1557,6 +1573,14 @@ export class DaemonClient {
         views: AppViewSpec[];
         browserHostPath: string | null;
       }>("POST", "/v1/sessions/exec", params, options),
+
+    wait: (sessionId: string, options?: DaemonRequestOptions) =>
+      this.request<SessionWaitResult>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/wait`,
+        undefined,
+        options,
+      ),
 
     uiUrl: (sessionId: string, options?: DaemonRequestOptions) =>
       this.request<{ sessionId: string; path: string | null }>(

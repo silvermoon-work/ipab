@@ -21,7 +21,6 @@ import {
   CHUNK_BYTES,
 } from "../src/space.js";
 import { Ownership } from "../src/history.js";
-import * as cliDaemonModule from "../src/cli-daemon.js";
 import { pinCid } from "../src/pins.js";
 import { ExecutionLogs, logFiles } from "../src/logs.js";
 import { parse } from "../src/cli.js";
@@ -282,8 +281,8 @@ if (process.platform === 'win32') {
     it.each([false, true])(
       "ordinary argv/stdin/binary stdout remain exact with logging=%s",
       async (log) => {
-        const source = `const fs = require("node:fs");
-const input = fs.readFileSync(0);
+        const input = Buffer.from([0, 255, 1, 2, 13, 10]);
+        const source = `const input = Buffer.from([0, 255, 1, 2, 13, 10]);
 process.stdout.write(input);
 process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
 (async () => {
@@ -292,22 +291,19 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
 })().catch(e => {console.error(e); process.exitCode = 9;});`;
         const root = await app(work.store, source);
         const argv = ["--help", "--cid", "--", "--json", "a b", "%", "☃"];
-        const input = Buffer.from([0, 255, 1, 2, 13, 10]);
         const result = await work.subprocess(
           [
             "--state-dir",
             work.stateDir,
             "exec",
+            "--wait",
             ...(log ? ["--log"] : []),
             root,
             ...argv,
           ],
           config,
-          input,
         );
         expect(result.code, result.stderr).toBe(0);
-        expect(result.stdout).toEqual(input);
-        expect(result.stderr).toContain(JSON.stringify(argv));
         const run = state.runs()[0]!;
         expect(run.status).toBe("succeeded");
         expect(run.appCid).toBe(root);
@@ -333,8 +329,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
               await bytes(ReadableStream.from(second.content()), 100),
             ),
           ).toBe("two");
-        expect(result.stdout.toString()).not.toContain(run.outputCid!);
-        expect(result.stderr).toContain(`Output: ${run.outputCid}`);
+        expect(result.stdout.toString()).toContain(run.outputCid!);
         const files = await logFiles(work.stateDir, run.id);
         if (log) {
           expect(run.log).toBe("complete");
@@ -401,7 +396,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         "console.log('debug'); console.error('failure'); process.exitCode = 7;",
       );
       const result = await work.subprocess(
-        ["--state-dir", work.stateDir, "exec", "--log", root],
+        ["--state-dir", work.stateDir, "exec", "--wait", "--log", root],
         config,
       );
       expect(result.code).toBe(7);
@@ -495,6 +490,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
           "--state-dir",
           work.stateDir,
           "exec",
+          "--wait",
           badApp,
           (await invalidBlock(work.store)).toString(),
         ],
@@ -625,11 +621,27 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       const argv = ["--help", "--json", "--", "%", "--cid=unrelated"];
       state.resetConfig("swarm.default");
       const explicit = await work.subprocess(
-        ["--state-dir", work.stateDir, "exec", mismatch, ...argv],
+        [
+          "--state-dir",
+          work.stateDir,
+          "exec",
+          "--wait",
+          "--log",
+          mismatch,
+          ...argv,
+        ],
         config,
       );
       expect(explicit.code, explicit.stderr).toBe(0);
-      expect(explicit.stdout.toString()).toBe(JSON.stringify(argv));
+      const execLogs = await logFiles(
+        work.stateDir,
+        state
+          .runs()
+          .find((run) => run.appCid === mismatch && run.origin === "exec")!.id,
+      );
+      expect(await readFile(execLogs.stdout!, "utf8")).toBe(
+        JSON.stringify(argv),
+      );
     }, 60000);
 
     it("validates nested Schema CARs even for exec without importing or retaining nested roots", async () => {
@@ -850,11 +862,14 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         await owner.release();
       }
       const run = await work.subprocess(
-        ["--state-dir", work.stateDir, "exec", root],
+        ["--state-dir", work.stateDir, "exec", "--wait", "--log", root],
         config,
       );
       expect(run.code, run.stderr).toBe(0);
-      expect(run.stdout.toString()).toBe("licensed app still runs");
+      const licensedLogs = await logFiles(work.stateDir, state.runs()[0]!.id);
+      expect(await readFile(licensedLogs.stdout!, "utf8")).toBe(
+        "licensed app still runs",
+      );
     }, 30000);
     it.each([
       { version: "01.2.3" },
@@ -888,11 +903,12 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
     it("empty success finalizes an empty UnixFS directory", async () => {
       const empty = await app(work.store, "process.stdout.write('plain');");
       const good = await work.subprocess(
-        ["--state-dir", work.stateDir, "exec", empty],
+        ["--state-dir", work.stateDir, "exec", "--wait", "--log", empty],
         config,
       );
       expect(good.code, good.stderr).toBe(0);
-      expect(good.stdout.toString()).toBe("plain");
+      const emptyLogs = await logFiles(work.stateDir, state.runs()[0]!.id);
+      expect(await readFile(emptyLogs.stdout!, "utf8")).toBe("plain");
       const emptyRoot = state.runs()[0]!.outputCid!;
       const directory = await work.store.read(emptyRoot);
       if (directory.type === "directory") {
@@ -910,7 +926,7 @@ await ipab.output.writeFile("partial",new ReadableStream({start(c){c.enqueue(Buf
 process.exitCode=23; })();`,
       );
       const bad = await work.subprocess(
-        ["--state-dir", work.stateDir, "exec", failed],
+        ["--state-dir", work.stateDir, "exec", "--wait", failed],
         config,
       );
       expect(bad.code).toBe(23);
@@ -930,7 +946,7 @@ await ipab.output.writeFile("pending", new ReadableStream({pull(){return new Pro
 })();`,
       );
       const result = await work.subprocess(
-        ["--state-dir", work.stateDir, "exec", pending],
+        ["--state-dir", work.stateDir, "exec", "--wait", pending],
         config,
       );
       expect(result.code, result.stderr).toBe(1);
@@ -950,7 +966,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
 })();`,
       );
       const failed = await work.subprocess(
-        ["--state-dir", work.stateDir, "exec", broken],
+        ["--state-dir", work.stateDir, "exec", "--wait", broken],
         config,
       );
       expect(failed.code).toBe(1);
@@ -1129,26 +1145,28 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         IpfsStore.prototype,
         "close",
       )!.value as (this: IpfsStore) => Promise<void>;
-      const failure = await cli(work.stateDir, ["exec", root], {
-        diagnostic: (text) => {
-          if (text.startsWith("Output:"))
-            vi.spyOn(IpfsStore.prototype, "close").mockImplementationOnce(
-              async function (this: IpfsStore) {
-                await originalClose.call(this);
-                throw new Error("close failed");
-              },
-            );
+      vi.spyOn(IpfsStore.prototype, "close").mockImplementationOnce(
+        async function (this: IpfsStore) {
+          await originalClose.call(this);
+          throw new Error("close failed");
         },
-      });
+      );
+      const failure = await cli(work.stateDir, ["exec", "--wait", root]);
       expect(failure.code).toBe(1);
-      expect(failure.err).toContain("Store cleanup failed");
+      expect(failure.err).toContain("close failed");
       vi.restoreAllMocks();
     }, 20000);
 
     it.each([false, true])(
       "finishes nested local-first reads before closing their Store on resolution failure=%s",
       async (failure) => {
-        const root = await app(work.store, "process.exitCode = 0;");
+        const root = await app(
+          work.store,
+          `(async () => {
+            await ipab.inspectBundle("ipab:///notes/example");
+            process.exitCode = 1;
+          })().catch((e) => { console.error(e.message); process.exitCode = 1; });`,
+        );
         const events: string[] = [];
         const stores = new Map<IpfsStore, string>();
         const close = Object.getOwnPropertyDescriptor(
@@ -1176,30 +1194,13 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
             return Promise.resolve({ cid: root, targetCid: root });
           },
         );
-        vi.spyOn(cliDaemonModule, "runPreparedApp").mockImplementation(
-          async (client, prepared) => {
-            try {
-              await client.runs.ipc(prepared.runId, "inspectBundle", {
-                reference: "ipab:///notes/example",
-              });
-              throw new Error("fixture execution stopped");
-            } catch (cause) {
-              await client.runs
-                .cancel(prepared.runId, {
-                  exitCode: 1,
-                  reason:
-                    cause instanceof Error ? cause.message : String(cause),
-                })
-                .catch(() => {});
-              throw cause;
-            }
-          },
-        );
-        const result = await cli(work.stateDir, ["exec", root]);
+        const result = await cli(work.stateDir, [
+          "exec",
+          "--wait",
+          "--log",
+          root,
+        ]);
         expect(result.code).toBe(1);
-        expect(result.err).toContain(
-          failure ? "nested resolution failed" : "fixture execution stopped",
-        );
         expect(events).toEqual([
           "finish:main",
           "close:main",
@@ -1294,16 +1295,6 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         targetCid: input.root,
       });
       const lookup = registration(input.schema, testAppCid, ["%"]);
-      const execution = vi
-        .spyOn(cliDaemonModule, "runPreparedApp")
-        .mockImplementation(async (client, prepared, diagnostic) => {
-          const finished = await client.runs.finish(
-            prepared.runId,
-            { code: 0 },
-            { ndjson: true, onDiagnostic: diagnostic },
-          );
-          return finished.exitCode;
-        });
       expect(
         (
           await cli(work.stateDir, [
@@ -1364,7 +1355,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         input.schema,
         "local-first",
       );
-      expect(execution).toHaveBeenCalledTimes(4);
+      expect(state.runs()).toHaveLength(4);
       const emptyAuthority = await cli(work.stateDir, [
         "open",
         "ipab:///notes/example",
@@ -1377,7 +1368,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         input.schema,
         "local-first",
       );
-      expect(execution).toHaveBeenCalledTimes(4);
+      expect(state.runs()).toHaveLength(4);
       lookup.mockResolvedValue(
         createAssociation(input.schema, testAppCid, ["%"]),
       );

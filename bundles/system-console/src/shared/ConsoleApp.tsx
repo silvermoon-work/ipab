@@ -53,6 +53,8 @@ function badgeTone(status: string | null | undefined): string {
   }
   if (
     s === "detached" ||
+    s === "disconnected" ||
+    s === "interrupted" ||
     s === "closing" ||
     s === "finalizing" ||
     s === "uncertain" ||
@@ -71,7 +73,9 @@ export function ConsoleApp({
   pollIntervalMs = POLL_INTERVAL_MS,
 }: ConsoleAppProps) {
   const [tab, setTab] = useState<ConsoleTab>(initial.config.defaultTab);
-  const [runsScope, setRunsScope] = useState<"active" | "history">("active");
+  const [runsScope, setRunsScope] = useState<
+    "active" | "attention" | "history"
+  >("active");
   const [overview, setOverview] = useState<OverviewResponse | null>(
     initial.overview,
   );
@@ -103,7 +107,7 @@ export function ConsoleApp({
   const loadTab = useCallback(
     async (
       targetTab: ConsoleTab,
-      targetScope: "active" | "history",
+      targetScope: "active" | "attention" | "history",
       signal?: AbortSignal,
     ) => {
       if (!client) return;
@@ -570,7 +574,20 @@ export function ConsoleApp({
                     setRunsScope("active");
                   }}
                 >
-                  Active &amp; Sessions
+                  Active
+                </button>
+                <button
+                  type="button"
+                  className={
+                    runsScope === "attention"
+                      ? "btn btn-primary"
+                      : "btn btn-ghost"
+                  }
+                  onClick={() => {
+                    setRunsScope("attention");
+                  }}
+                >
+                  Needs attention
                 </button>
                 <button
                   type="button"
@@ -616,12 +633,27 @@ export function ConsoleApp({
                           </td>
                           <td>
                             <span className={badgeTone(item.phase)}>
-                              {item.phase}
+                              {item.phase === "session-only"
+                                ? "No Run history"
+                                : item.phase}
                             </span>
                             {item.sessionStatus && (
                               <span className={badgeTone(item.sessionStatus)}>
                                 {item.sessionStatus}
                               </span>
+                            )}
+                            {item.sessionReason && (
+                              <div
+                                className="muted"
+                                title={`Observed by ${item.sessionReason.source} at ${item.sessionReason.observedAt}`}
+                              >
+                                {item.sessionReason.code}
+                              </div>
+                            )}
+                            {item.sessionStatus === "disconnected" && (
+                              <div className="muted">
+                                Connection lost; App may still be running.
+                              </div>
                             )}
                           </td>
                           <td className="mono">
@@ -711,6 +743,17 @@ export function ConsoleApp({
                   {String(selectedSession.session.processAlive ?? "unknown")} ·
                   source={selectedSession.session.metadataSource}
                 </p>
+                {selectedSession.session.reason && (
+                  <p className="mono">
+                    reason={selectedSession.session.reason.code} · observed by{" "}
+                    {selectedSession.session.reason.source} at{" "}
+                    {selectedSession.session.reason.observedAt} · exit=
+                    {String(
+                      selectedSession.session.reason.exitCode ?? "unknown",
+                    )}{" "}
+                    · signal={selectedSession.session.reason.signal ?? "none"}
+                  </p>
+                )}
                 <div className="row-actions">
                   {selectedSession.session.allowedCloseActions.map((opt) => (
                     <button

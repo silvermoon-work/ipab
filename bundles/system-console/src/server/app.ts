@@ -51,7 +51,7 @@ const configModel = defineModel<ConsoleConfig>({
 const emptyInput = z.object({}).strict();
 const runsInput = z
   .object({
-    scope: z.enum(["active", "history"]).optional(),
+    scope: z.enum(["active", "attention", "history"]).optional(),
     limit: z.number().int().min(1).max(100).optional(),
     cursor: z.string().min(1).max(512).optional(),
   })

@@ -58,6 +58,7 @@ export interface OverviewResponse {
   };
   readonly runs: ObservationEnvelope<{
     readonly activeCount: number;
+    readonly attentionCount?: number;
     readonly historySampleCount: number;
     readonly sessionsCount: number;
     readonly closeOperationsCount: number;
@@ -93,6 +94,13 @@ export interface RunEntry {
   readonly candidateOutputCid: string | null;
   readonly phase: string;
   readonly sessionStatus: string | null;
+  readonly sessionReason?: {
+    readonly code: string;
+    readonly source: string;
+    readonly observedAt: string;
+    readonly exitCode?: number | null;
+    readonly signal?: string | null;
+  };
   readonly readOnly: boolean | null;
   readonly startedAt: string | null;
   readonly endedAt: string | null;
@@ -116,7 +124,7 @@ export interface RunEntry {
 export interface RunsResponse {
   readonly snapshotVersion: number;
   readonly sampledAt: string;
-  readonly scope: "active" | "history";
+  readonly scope: "active" | "attention" | "history";
   readonly items: readonly RunEntry[];
   readonly nextCursor: string | null;
 }
@@ -135,6 +143,8 @@ export interface SessionDetailResponse {
     readonly mode: string;
     readonly origin: string;
     readonly status: string;
+    readonly reason?: RunEntry["sessionReason"];
+    readonly endedAt?: string | null;
     readonly runId: string | null;
     readonly appCid: string | null;
     readonly bundleCid: string | null;
@@ -343,7 +353,11 @@ export interface ConsoleClientPort {
   overview(this: void, signal?: AbortSignal): Promise<OverviewResponse>;
   runs(
     this: void,
-    input: { scope?: "active" | "history"; limit?: number; cursor?: string },
+    input: {
+      scope?: "active" | "attention" | "history";
+      limit?: number;
+      cursor?: string;
+    },
     signal?: AbortSignal,
   ): Promise<RunsResponse>;
   session(

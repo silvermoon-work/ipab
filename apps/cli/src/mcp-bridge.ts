@@ -38,6 +38,7 @@ const IDEMPOTENT_READONLY_TOOLS = new Set<string>([
   "session_inspect",
   "session_view",
   "session_ui_fetch",
+  "session_ui_wait",
   "profile_get",
   "config_get",
   "daemon_status",

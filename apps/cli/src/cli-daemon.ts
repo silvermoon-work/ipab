@@ -72,15 +72,21 @@ export async function openCliClient(
         : env;
     if (options.lightweight) {
       const [
+        { existsSync },
+        { join },
         { State },
         { effectiveConfig, visibleConfig, LOCAL_SWARM_ALIAS },
-        { listHubSwarms },
+        { getDefaultHubSwarmAlias, listHubSwarms },
       ] = await Promise.all([
+        import("node:fs"),
+        import("node:path"),
         import("./state.js"),
         import("./config.js"),
         import("./hub-store.js"),
       ]);
-      const state = new State(stateDir, [], effectiveEnv);
+      const state = existsSync(join(stateDir, "state.sqlite"))
+        ? new State(stateDir, [], effectiveEnv)
+        : undefined;
       let closeServer: (() => Promise<void>) | undefined;
       let endpoint: DaemonClientEndpointInfo | undefined;
       try {
@@ -109,7 +115,7 @@ export async function openCliClient(
                       local: true,
                       kind: "local",
                     },
-                    ...state.swarms().map((entry) => ({
+                    ...(state ? state.swarms() : []).map((entry) => ({
                       ...entry,
                       url: entry.cid,
                       kind: entry.local ? "local" : "legacy",
@@ -139,8 +145,21 @@ export async function openCliClient(
               return true;
             }
             if (req.method === "GET" && url.pathname === "/v1/host/config") {
-              const saved = state.config({ includeSecrets: false });
-              const hubSwarms = await listHubSwarms(stateDir);
+              const saved = state
+                ? state.config({ includeSecrets: false })
+                : {};
+              const [hubSwarms, legacyDefaultAlias] = await Promise.all([
+                listHubSwarms(stateDir),
+                getDefaultHubSwarmAlias(stateDir),
+              ]);
+              if (saved["swarm.default"] === undefined && legacyDefaultAlias) {
+                const defaultHub = hubSwarms.find(
+                  (entry) => entry.alias === legacyDefaultAlias,
+                );
+                if (defaultHub) {
+                  saved["swarm.default"] = defaultHub.url;
+                }
+              }
               const items = effectiveConfig(
                 saved,
                 { json: false, stateDir },
@@ -152,7 +171,9 @@ export async function openCliClient(
                       entry.url === ref ||
                       entry.swarmId === ref,
                   );
-                  return hub ? hub.url : state.resolveSwarm(ref);
+                  if (hub) return hub.url;
+                  if (state) return state.resolveSwarm(ref);
+                  return ref;
                 },
               ).map(visibleConfig);
               res.writeHead(200, {
@@ -163,9 +184,9 @@ export async function openCliClient(
                 JSON.stringify({
                   items,
                   saved,
-                  legacyPinCount: state.legacyPinCount,
-                  legacyRegistrationCount: state.legacyRegistrationCount,
-                  stateDir: state.directory,
+                  legacyPinCount: state?.legacyPinCount ?? 0,
+                  legacyRegistrationCount: state?.legacyRegistrationCount ?? 0,
+                  stateDir: state?.directory ?? stateDir,
                 }),
               );
               return true;
@@ -185,13 +206,13 @@ export async function openCliClient(
             try {
               await closeServer?.();
             } finally {
-              state.close();
+              state?.close();
             }
           },
         };
       } catch (cause) {
         await closeServer?.().catch(() => {});
-        state.close();
+        state?.close();
         throw cause;
       }
     }
@@ -282,7 +303,8 @@ export async function openCliClient(
 export async function resolveLocalPathIfPresent(
   input: string,
 ): Promise<string> {
-  if (parseNameReference(input) || input.startsWith("builtin:")) return input;
+  if (/^ipab:\/\//i.test(input) || input.startsWith("builtin:")) return input;
+  if (parseNameReference(input)) return input;
   try {
     CID.parse(input);
     return input;
@@ -298,7 +320,7 @@ export async function resolveLocalPathIfPresent(
     input.startsWith("..\\") ||
     input === "." ||
     input === ".." ||
-    isAbsolute(input)
+    (isAbsolute(input) && !(input.startsWith("/") && !input.startsWith("//")))
   ) {
     return candidate;
   }
@@ -1457,7 +1479,7 @@ export interface RunDaemonOpenSessionOptions {
 export interface RunDaemonOpenSessionResult {
   readonly sessionId: string;
   readonly browserHostUrl: string | null;
-  readonly status: "finished" | "crashed";
+  readonly status: "finished" | "crashed" | "interrupted" | "disconnected";
   readonly saved: boolean;
   readonly outputCid: string | null;
   readonly exitCode: number;
@@ -1520,7 +1542,12 @@ export async function runDaemonOpenSession(
     for (;;) {
       const inspected = await client.sessions.inspect(sessionId);
       const session = inspected.session;
-      if (session.status === "finished" || session.status === "crashed") {
+      if (
+        session.status === "finished" ||
+        session.status === "crashed" ||
+        session.status === "interrupted" ||
+        session.status === "disconnected"
+      ) {
         const saved = Boolean(session.saved);
         const outputCid = session.outputCid ?? null;
         if (saved && outputCid) {
@@ -1529,13 +1556,20 @@ export async function runDaemonOpenSession(
         const exitCode =
           cancelState.exitCode !== null
             ? cancelState.exitCode
-            : session.status === "crashed"
+            : session.status !== "finished"
               ? 1
               : 0;
         return {
           sessionId,
           browserHostUrl,
-          status: session.status,
+          status:
+            session.status === "finished"
+              ? "finished"
+              : session.status === "interrupted"
+                ? "interrupted"
+                : session.status === "disconnected"
+                  ? "disconnected"
+                  : "crashed",
           saved,
           outputCid,
           exitCode,

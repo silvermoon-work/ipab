@@ -92,6 +92,7 @@ export interface ConsoleRunEntry {
     | "cancelled"
     | "session-only";
   readonly sessionStatus: SessionReadOnlySnapshot["status"] | null;
+  readonly sessionReason?: SessionReadOnlySnapshot["reason"];
   readonly readOnly: boolean | null;
   readonly startedAt: string | null;
   readonly endedAt: string | null;
@@ -701,8 +702,11 @@ export class SystemConsoleHost {
     return new Date(this.now()).toISOString();
   }
 
-  private buildCombinedRuns(scope: "active" | "history" | "all"): {
+  private buildCombinedRuns(
+    scope: "active" | "attention" | "history" | "all",
+  ): {
     readonly active: readonly ConsoleRunEntry[];
+    readonly attention: readonly ConsoleRunEntry[];
     readonly history: readonly ConsoleRunEntry[];
   } {
     const activeRuns = this.ports.listActiveRuns();
@@ -736,6 +740,7 @@ export class SystemConsoleHost {
         candidateOutputCid: linked?.candidateOutputCid ?? null,
         phase: run.phase,
         sessionStatus: linked?.status ?? null,
+        ...(linked?.reason ? { sessionReason: linked.reason } : {}),
         readOnly: linked?.readOnly ?? run.origin === "exec",
         startedAt: run.startedAt,
         endedAt: null,
@@ -760,11 +765,10 @@ export class SystemConsoleHost {
     // Sessions whose runId is not in activeRuns (e.g., recovered after restart or finished history not yet fetched)
     for (const session of sessions) {
       if (session.runId && seenRunIds.has(session.runId)) continue;
-      if (session.status === "finished" && scope === "active") continue;
+      if (session.status === "finished") continue;
       const historyRec = session.runId
         ? this.ports.getHistoryRun(session.runId)
         : null;
-      if (historyRec && session.status === "finished") continue;
       const sdk = session.sdkMetadata;
       activeEntries.push({
         key: `session:${session.sessionId}`,
@@ -778,9 +782,10 @@ export class SystemConsoleHost {
         candidateOutputCid: session.candidateOutputCid,
         phase: historyRec ? historyRec.status : "session-only",
         sessionStatus: session.status,
+        ...(session.reason ? { sessionReason: session.reason } : {}),
         readOnly: session.readOnly,
         startedAt: historyRec?.startedAt ?? session.openedAt,
-        endedAt: historyRec?.endedAt ?? null,
+        endedAt: session.endedAt ?? historyRec?.endedAt ?? null,
         revision: session.revision,
         dirty: sdk ? sdk.dirty : null,
         submitted: historyRec
@@ -852,7 +857,15 @@ export class SystemConsoleHost {
       }
     }
 
-    return { active: activeEntries, history: historyEntries };
+    const needsAttention = (entry: ConsoleRunEntry) =>
+      entry.sessionStatus === "crashed" ||
+      entry.sessionStatus === "interrupted" ||
+      entry.sessionStatus === "disconnected";
+    return {
+      active: activeEntries.filter((entry) => !needsAttention(entry)),
+      attention: activeEntries.filter(needsAttention),
+      history: historyEntries,
+    };
   }
 
   private async buildConnections(sampledMs: number): Promise<{
@@ -1100,6 +1113,7 @@ export class SystemConsoleHost {
           runs: {
             value: {
               activeCount: runs.active.length,
+              attentionCount: runs.attention.length,
               historySampleCount: runs.history.length,
               sessionsCount: this.ports.listSessions().length,
               closeOperationsCount: this.operations.list().length,
@@ -1126,12 +1140,14 @@ export class SystemConsoleHost {
         const scope =
           req.scope === undefined
             ? "active"
-            : req.scope === "active" || req.scope === "history"
+            : req.scope === "active" ||
+                req.scope === "history" ||
+                req.scope === "attention"
               ? req.scope
               : (() => {
                   throw consoleError(
                     "CONSOLE_INVALID_ARGUMENT",
-                    'Field "scope" must be "active" or "history".',
+                    'Field "scope" must be "active", "attention" or "history".',
                   );
                 })();
         const limit = parseLimit(req.limit, 25);
@@ -1140,8 +1156,8 @@ export class SystemConsoleHost {
           `runs:${scope}`,
           this.ports.generation,
         );
-        if (scope === "active") {
-          const combined = this.buildCombinedRuns("active").active;
+        if (scope === "active" || scope === "attention") {
+          const combined = this.buildCombinedRuns(scope)[scope];
           const offset =
             typeof cursor?.offset === "number" && cursor.offset >= 0
               ? cursor.offset
@@ -1150,7 +1166,7 @@ export class SystemConsoleHost {
           const nextCursor =
             offset + limit < combined.length
               ? encodeCursor({
-                  scope: "runs:active",
+                  scope: `runs:${scope}`,
                   generation: this.ports.generation,
                   offset: offset + limit,
                 })
@@ -1191,6 +1207,7 @@ export class SystemConsoleHost {
             candidateOutputCid: linked?.candidateOutputCid ?? null,
             phase: rec.status,
             sessionStatus: linked?.status ?? null,
+            ...(linked?.reason ? { sessionReason: linked.reason } : {}),
             readOnly: linked?.readOnly ?? null,
             startedAt: rec.startedAt,
             endedAt: rec.endedAt,
@@ -1648,14 +1665,18 @@ export class SystemConsoleHost {
     session: SessionReadOnlySnapshot,
   ): readonly CloseActionOption[] {
     if (session.status === "finished") return [];
-    if (session.status === "crashed") {
+    if (
+      session.status === "crashed" ||
+      session.status === "interrupted" ||
+      session.status === "disconnected"
+    ) {
       if (session.pid !== null && session.processAlive === true) return [];
       return [
         {
           action: "cleanup",
-          label: "Clean up crashed record",
+          label: "Archive inactive record",
           consequence:
-            "Marks the crashed session record finished without killing any live process or publishing outputs.",
+            "Archives the record only after its PID is no longer alive, without deleting checkpoints, killing processes or publishing outputs.",
         },
       ];
     }

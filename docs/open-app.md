@@ -48,7 +48,8 @@ these exact identities.
 ## Session semantics
 
 The input Bundle and original CID stay immutable. A Session keeps an isolated
-working model and a monotonic revision; Bundle files remain lazily readable.
+working model and a monotonic in-memory `revision` (the local memory sync
+watermark for uncommitted draft edits); Bundle files remain lazily readable.
 Read Actions receive isolated snapshots. Write Actions execute in acceptance
 order on isolated drafts; input, output and resulting model are
 runtime-validated before commit. Failed or cancelled writes do not leak partial
@@ -57,9 +58,8 @@ the SDK and must not be treated as part of this model transaction.
 
 MCP tools and the `ui://` MCP App View invoke these same Actions. MCP exposure
 is opt-in: no automatic filesystem, environment, identity, Store or host-tool
-proxy. UI can subscribe to revision changes or poll a shared read Action; the
-Note example polls and warns about remote edits while the user's local form is
-dirty.
+proxy. `session_state` exposes `target: { uri, writable, baseCid } | null`
+alongside the model and `revision`.
 
 A Format without `save` is read-only. By default the opened Format is also the
 saved Format. Old-type load into a modern model does **not** upgrade content.
@@ -69,13 +69,77 @@ for save; supporting both types alone is not a migration declaration. A future
 migration must declare its direction, describe loss and obtain explicit
 confirmation before a lossy operation.
 
-## Checkpoint and retention
+## Active session auto-reuse and realtime sync
 
-Checkpoint captures one ordered revision, derives a normal Bundle and returns
-`{ bundleCid, revision }` only after successful save and target-type validation.
-Concurrent edits cannot enter that snapshot. Save failure leaves the Session's
-working model and revision available for retry. Checkpoint does not finish,
-update a Swarm Name or publish anything.
+Active session auto-reuse belongs strictly to the Layer 2 Open semantics (`open`
+mode only). `ipab exec` and `session_exec` never participate in target reuse or
+target URI write-back.
+
+- **Reuse matching**: when `ipab open <target>` or MCP `session_open(target)`
+  opens a target and an `active` or `detached` `open` Session (never `finished`,
+  `crashed`, or `closing`) already matches it, the Daemon reuses/attaches to
+  that existing Session instead of spawning a duplicate process and reports
+  `reused: true` (concurrent opens for the same key are coalesced):
+  - **Swarm URI (`ipab://<swarm>/<path>`)**: normalized Swarm URL + normalized
+    path + resolved App CID.
+  - **Bare Content Bundle CID**: normalized CID + resolved App CID.
+  - **Local directory / `.car`**: normalized absolute path + snapshot Bundle
+    CID + resolved App CID (modifying local files produces a new snapshot CID
+    and starts a fresh Session).
+  - Specifying a different `--app` / `app` resolves to a different App CID and
+    does not reuse. Pass `--new` (CLI) or `newSession: true` (MCP) to explicitly
+    bypass reuse and start an independent Session.
+- **Realtime multi-client sync**: CLI browser views, MCP embedded views, and
+  `session_call` share the single in-memory `OpenSession`. `revision` serves as
+  the local memory sync watermark; the Daemon `SessionRegistry` tracks a
+  per-session monotonic `eventSeq` and broadcasts changes (`revision`,
+  `targetBaseCid`, lifecycle transitions) over two channels:
+  - **Browser Host**: same-origin SSE `GET /ui/sessions/:id/events` (with
+    low-frequency `/status` polling fallback).
+  - **MCP embedded shell (`ui://ipab/session-host`)**: app-only long-poll tool
+    `session_ui_wait({ sessionId, afterSeq, timeoutMs })`.
+  - Both hosts forward the unified JSON-RPC notification
+    `ui/notifications/session-updated` into the App iframe. Views use
+    `subscribeOpenSessionUpdates` from `@ipab/open-sdk/mcp-apps/view` to
+    auto-refresh when clean, protect dirty local drafts with a remote-update
+    notice, and switch to read-only snapshot mode immediately on session end.
+
+## Target URI Save, Checkpoint and retention
+
+Target write-back is opt-in and App-controlled—the Host never performs implicit
+write-back on Finish. Layer 0 `@ipab/app-sdk` and Layer 1 `@ipab/mcp-apps-sdk`
+are unchanged.
+
+- **Least-privilege Host primitives**: when an `open` Session is launched from a
+  writable `ipab://<swarm>/<path>` URI, the Host binds that exact target to the
+  Session and exposes optional `getOpenTarget()` and
+  `saveOpenTarget({ cid, expectCid })` methods on the `open-session` extension.
+  Apps cannot write to arbitrary Swarm paths. Bare CIDs and local
+  directories/`.car` snapshots have `target: null` and never write back to a
+  Swarm URI or the local filesystem.
+- **`session.saveTarget({ expectCid?, signal? })`**: exposed on `@ipab/open-sdk`
+  `OpenSession` for writable targets. It derives the normalized Content Bundle
+  CID, writes that **Content Bundle CID directly** to the bound Swarm Path via
+  atomic CAS (Version Bundle chains belong to higher-layer SDKs above
+  `@ipab/open-sdk`), updates `target.baseCid` on success, and keeps the Session
+  open for repeated saves. It returns a discriminated result:
+  - `saved`: `{ status: "saved", uri, bundleCid, previousCid, revision }`
+  - `unchanged`: `{ status: "unchanged", uri, bundleCid, revision }`
+  - `conflict`:
+    `{ status: "conflict", uri, baseCid, localCid, remoteCid, revision }` — the
+    target path is left untouched, `localCid` stays retained locally, and the
+    App owns 3-way conflict resolution (for example reading `remoteCid` via
+    `context.get` or explicitly retrying with `expectCid: remoteCid`).
+- **Opt-in `save` tool boundary**: `@ipab/open-sdk` does **not** auto-register a
+  `save` MCP tool. Each App opts in by declaring its own `save` tool when
+  `!session.readOnly && session.target?.writable`, returning `isError: false`
+  with the structured `conflict` payload on CAS conflict so UIs and Agents can
+  handle conflict resolution cleanly.
+- **Checkpoint and Finish unchanged**: Checkpoint still captures one ordered
+  revision, derives a normal Bundle, and returns `{ bundleCid, revision }`
+  without finishing, updating a Swarm Name, or publishing anything. Finish still
+  submits the final `outputCid` and closes the Session without implicit Host URI
+  write-back.
 
 Saving patches preserves untouched files by their original UnixFS links,
 including control files and metadata; it never wraps just the entry in an
@@ -118,6 +182,8 @@ The Node host `IpabOpenSessionExtension` provides these explicit IPC operations:
 - `submitBundleResult(cid, { signal? })`: select an actual valid result Bundle;
   it may be the original input. It is **not** stdout parsing or output wrapping.
 - `cancelOpenSession()`: explicitly abandon successful completion.
+- `getOpenTarget()` / `saveOpenTarget({ cid, expectCid })` (optional): inspect
+  and perform atomic CAS write-back strictly to the opened writable Swarm URI.
 
 The host commits a selected result only after a normal successful process exit.
 A submitted candidate followed by an exception, nonzero exit, signal or caller
@@ -138,16 +204,23 @@ finish or stop the Session. SIGINT/SIGTERM, startup failures and exceptional
 exit never imply Finish. Forced termination may lose uncheckpointed memory
 edits.
 
-When opened from the CLI (`ipab open <target>`, `ipab explore`, `ipab console`),
-the IPAB Daemon serves a local loopback **Standalone MCP App Host** (pseudo
-Agent Host) on `127.0.0.1` protected by Host/Origin checks and a per-session
-`uiToken` (stripped from the URL via `history.replaceState` after establishing a
-scoped `HttpOnly; SameSite=Strict` cookie). The App's `ui://` View runs inside a
+When opened from the CLI (`ipab open <target>`, `ipab exec <app>`,
+`ipab explore`, `ipab console`), both `ipab open` and `ipab exec` delegate to
+the IPAB Daemon and **return immediately (exit code 0)** once the managed
+Session is ready (printing `sessionId`, `webUrl`, `reused`, etc. and opening the
+browser unless `--no-open`). Pass `--wait` to block until the managed Session
+finishes and return its exit status and `outputCid` (Ctrl+C during `--wait` only
+detaches the CLI without terminating the shared Session). The Daemon serves a
+local loopback **Standalone MCP App Host** (pseudo Agent Host) on `127.0.0.1`
+protected by Host/Origin checks and a per-session `uiToken` (stripped from the
+URL via `history.replaceState` after establishing a scoped
+`HttpOnly; SameSite=Strict` cookie). The App's `ui://` View runs inside a
 sandboxed `<iframe sandbox="allow-scripts" srcdoc="...">` communicating over
-postMessage and same-origin `/ui/sessions/<sessionId>/rpc`, which forwards
-directly to the Session's `ipab.mcp` channel. No remote identity/authentication
-system is implied; local clients share the user's trust boundary. IPAB Node Apps
-are **not a sandbox**: only run trusted Apps.
+postMessage, same-origin `/ui/sessions/<sessionId>/rpc`, and same-origin SSE
+`/ui/sessions/<sessionId>/events`, which connect directly to the Session's
+`ipab.mcp` channel and `SessionRegistry` event stream. No remote
+identity/authentication system is implied; local clients share the user's trust
+boundary. IPAB Node Apps are **not a sandbox**: only run trusted Apps.
 
 ## MCP Apps and `ipab mcp` stdio bridge
 
@@ -185,8 +258,10 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   inside the embedded MCP Apps UI (`daemon_status` returns read-only status data
   only).
 - Presents App views through `ui://ipab/session-host`. The Shell forwards UI
-  calls through app-only `session_ui_call`, preserving downstream results and
-  app-only tools such as `session_state`; model calls use `session_call`.
+  calls through app-only `session_ui_call` and subscribes to live state changes
+  via app-only `session_ui_wait`, forwarding `ui/notifications/session-updated`
+  to the App iframe while preserving downstream results and app-only tools such
+  as `session_state`; model calls use `session_call`.
 - An iframe error, blocked `srcdoc`, or missing App initialization within 10
   seconds displays a fallback prompt directing users to `session_call` or the
   Daemon local browser host URL when available. This fallback does not require

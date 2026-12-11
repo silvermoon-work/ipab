@@ -25,11 +25,13 @@ separate `@ipab/web-app-sdk` Web UI).
   Layer 0 `IpabAppContext` (`globalThis.ipab`), opens `ipab.mcp`, and serves
   both model/app tools and the interactive `ui://ipab-open-note/editor` view
   from `resources/mcp/editor.html`.
-- **MCP App View**: `src/mcp-view.ts` connects via `connectMcpAppView` from
+- **MCP App View**: `src/mcp-view.ts` connects via `connectMcpAppView` and
+  subscribes to live session updates via `subscribeOpenSessionUpdates` from
   `@ipab/open-sdk/mcp-apps/view`, invokes session tools directly by name (no
-  `toolMap`), renders Markdown blocks with focus-context resonance, polls
-  `session_state`, and preserves dirty local drafts on optimistic concurrency
-  conflicts (`expectedRevision` / `force`).
+  `toolMap`), renders Markdown blocks with focus-context resonance, preserves
+  dirty local drafts on remote updates, conditionally renders a **Save** button
+  for writable Swarm URI targets, and displays an inline CAS conflict banner
+  with overwrite (`expectCid: remoteCid`) or dismiss actions.
 
 ## Build
 
@@ -54,15 +56,16 @@ MCP exposes the interactive editor view (`ui://ipab-open-note/editor`), the
 shared model as the `entry` resource, and fixed input Bundle metadata as
 `metadata`, plus these explicit tools:
 
-| Tool            | Visibility     | Input                                   | Effect                                                              |
-| --------------- | -------------- | --------------------------------------- | ------------------------------------------------------------------- |
-| `show_note`     | `model`, `app` | `{}`                                    | Open the interactive editor view and return a plain-text summary    |
-| `read_entry`    | `model`, `app` | `{}`                                    | Read current `{title,text}`                                         |
-| `update_note`   | `model`, `app` | `{title,text,expectedRevision?,force?}` | Validate and replace shared model with optimistic concurrency check |
-| `session_state` | `app`          | `{}`                                    | Read current session snapshot, revision, and bundle metadata        |
-| `checkpoint`    | `model`, `app` | `{}`                                    | Persist immutable snapshot Bundle CID, keep session open            |
-| `finish`        | `model`, `app` | `{}`                                    | Persist final result Bundle CID, submit, and close session          |
-| `cancel`        | `model`, `app` | `{}`                                    | End session without submitting a final result                       |
+| Tool            | Visibility     | Input                                   | Effect                                                                     |
+| --------------- | -------------- | --------------------------------------- | -------------------------------------------------------------------------- |
+| `show_note`     | `model`, `app` | `{}`                                    | Open the interactive editor view and return a plain-text summary           |
+| `read_entry`    | `model`, `app` | `{}`                                    | Read current `{title,text}`                                                |
+| `update_note`   | `model`, `app` | `{title,text,expectedRevision?,force?}` | Validate and replace shared model with optimistic concurrency check        |
+| `save`          | `model`, `app` | `{expectCid?}`                          | Opt-in (writable URI target only): CAS write-back to opened URI, stay open |
+| `session_state` | `app`          | `{}`                                    | Read current session snapshot, revision, target info, and bundle metadata  |
+| `checkpoint`    | `model`, `app` | `{}`                                    | Persist immutable snapshot Bundle CID, keep session open                   |
+| `finish`        | `model`, `app` | `{}`                                    | Persist final result Bundle CID, submit, and close session                 |
+| `cancel`        | `model`, `app` | `{}`                                    | End session without submitting a final result                              |
 
 No arbitrary path, CID, Store, or secret is exposed.
 

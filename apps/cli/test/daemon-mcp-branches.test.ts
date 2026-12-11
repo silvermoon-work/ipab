@@ -877,6 +877,240 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       rig3.outerMessages.find((m) => m.id === "td-3" && m.result !== undefined),
     ).toBeUndefined();
   });
+
+  it("covers resources/read, tool-result unwrapping, and outer capability guards for update-model-context, message, and open-link", async () => {
+    const rig = createShellRig({ teardownTimeoutMs: 50 });
+
+    // Start with explicit empty capabilities so updateModelContext/message/openLinks are disallowed
+    const startPromise = rig.controller.start();
+    const initReq = rig.outerMessages.at(-1)!;
+    rig.controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: initReq.id,
+        result: {
+          hostCapabilities: {},
+          hostContext: { theme: "light" },
+        },
+      },
+      rig.outerParent,
+    );
+    await startPromise;
+
+    // resources/read before mounted -> -32000
+    rig.controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: "rr-unmounted",
+        method: "resources/read",
+        params: { uri: "ui://app/a" },
+      },
+      rig.innerWindow,
+    );
+    expect(rig.innerMessages.at(-1)).toMatchObject({
+      id: "rr-unmounted",
+      error: { code: -32000 },
+    });
+
+    // Disallowed outer capabilities -> -32601
+    for (const [id, method] of [
+      ["cap-umc", "ui/update-model-context"],
+      ["cap-msg", "ui/message"],
+      ["cap-link", "ui/open-link"],
+    ] as const) {
+      rig.controller.handleMessage(
+        { jsonrpc: "2.0", id, method, params: {} },
+        rig.innerWindow,
+      );
+      expect(rig.innerMessages.at(-1)).toMatchObject({
+        id,
+        error: { code: -32601 },
+      });
+    }
+
+    // Mount session s-rr
+    rig.controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: { structuredContent: { sessionId: "s-rr" } },
+      },
+      rig.outerParent,
+    );
+    const fetchReq = rig.outerMessages.at(-1)!;
+    rig.controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: fetchReq.id,
+        result: { structuredContent: { html: "<html>rr</html>" } },
+      },
+      rig.outerParent,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Tool-result unwrapping variants: structuredContent.result (record with content, plain record with isError+_meta, array) and legacy sessionId+tool+result
+    for (const params of [
+      {
+        structuredContent: {
+          result: { content: [{ type: "text", text: "inner" }] },
+        },
+      },
+      {
+        content: [{ type: "text", text: "outer" }],
+        structuredContent: { result: { value: 1 }, isError: true },
+        _meta: { trace: "t1" },
+      },
+      {
+        structuredContent: {
+          result: [{ type: "text", text: "arr" }],
+          isError: true,
+        },
+      },
+      { sessionId: "s-rr", tool: "ping", result: { ok: true } },
+      {
+        sessionId: "s-rr",
+        tool: "ping",
+        result: [{ type: "text", text: "a" }],
+      },
+    ]) {
+      rig.controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params,
+        },
+        rig.outerParent,
+      );
+    }
+
+    // resources/read: isError with structuredContent.error.message, isError fallback, unwrapped contents+_meta, raw passthrough, and outer RPC rejection
+    const runRead = async (
+      id: string,
+      uri: unknown,
+      reply: { result?: unknown; error?: { code: number; message: string } },
+    ) => {
+      rig.controller.handleMessage(
+        { jsonrpc: "2.0", id, method: "resources/read", params: { uri } },
+        rig.innerWindow,
+      );
+      const outer = rig.outerMessages.at(-1)!;
+      rig.controller.handleMessage(
+        { jsonrpc: "2.0", id: outer.id, ...reply },
+        rig.outerParent,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      return rig.innerMessages.at(-1);
+    };
+
+    expect(
+      await runRead("rr-err-struct", "ui://a", {
+        result: {
+          isError: true,
+          structuredContent: { error: { message: "bad resource" } },
+        },
+      }),
+    ).toMatchObject({
+      id: "rr-err-struct",
+      error: { code: -32002, message: "bad resource" },
+    });
+
+    expect(
+      await runRead("rr-err-fallback", 42, {
+        result: { isError: true },
+      }),
+    ).toMatchObject({
+      id: "rr-err-fallback",
+      error: { code: -32002 },
+    });
+
+    expect(
+      await runRead("rr-unwrapped", "ui://b", {
+        result: {
+          structuredContent: {
+            contents: [{ uri: "ui://b", text: "ok" }],
+            _meta: { v: 1 },
+          },
+        },
+      }),
+    ).toEqual({
+      jsonrpc: "2.0",
+      id: "rr-unwrapped",
+      result: {
+        contents: [{ uri: "ui://b", text: "ok" }],
+        _meta: { v: 1 },
+      },
+    });
+
+    expect(
+      await runRead("rr-raw", "ui://c", {
+        result: { custom: true },
+      }),
+    ).toEqual({
+      jsonrpc: "2.0",
+      id: "rr-raw",
+      result: { custom: true },
+    });
+
+    expect(
+      await runRead("rr-reject", "ui://d", {
+        error: { code: -32050, message: "upstream failed" },
+      }),
+    ).toEqual({
+      jsonrpc: "2.0",
+      id: "rr-reject",
+      error: { code: -32050, message: "upstream failed" },
+    });
+
+    // Allowed capabilities on second rig: ui/update-model-context and ui/open-link success & error paths
+    const rigAllowed = createShellRig({ teardownTimeoutMs: 50 });
+    const start2 = rigAllowed.controller.start();
+    const init2 = rigAllowed.outerMessages.at(-1)!;
+    rigAllowed.controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: init2.id,
+        result: {
+          hostCapabilities: {
+            updateModelContext: {},
+            message: {},
+            openLinks: {},
+          },
+        },
+      },
+      rigAllowed.outerParent,
+    );
+    await start2;
+
+    for (const [id, method, reply] of [
+      ["umc-ok", "ui/update-model-context", { result: { ok: true } }],
+      [
+        "umc-err",
+        "ui/update-model-context",
+        { error: { code: -32030, message: "umc fail" } },
+      ],
+      ["link-ok", "ui/open-link", { result: { opened: true } }],
+      [
+        "link-err",
+        "ui/open-link",
+        { error: { code: -32031, message: "link fail" } },
+      ],
+    ] as const) {
+      rigAllowed.controller.handleMessage(
+        { jsonrpc: "2.0", id, method, params: {} },
+        rigAllowed.innerWindow,
+      );
+      const outer = rigAllowed.outerMessages.at(-1)!;
+      rigAllowed.controller.handleMessage(
+        { jsonrpc: "2.0", id: outer.id, ...reply },
+        rigAllowed.outerParent,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(rigAllowed.innerMessages.at(-1)).toMatchObject({ id, ...reply });
+    }
+  });
 });
 
 describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
@@ -1301,7 +1535,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
 
     const listed = await server.dispatchTool("session_list", {});
     expect((listed.content[0] as { text: string }).text).toContain(
-      "No active, detached, or crashed sessions",
+      "No matching sessions",
     );
 
     const called = await server.dispatchTool("session_call", {

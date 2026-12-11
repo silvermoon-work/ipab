@@ -1,3 +1,10 @@
+import type {
+  McpAppMessageEventLike,
+  McpAppToolCallResult,
+  McpAppViewClient,
+  McpAppWindowLike,
+} from "@ipab/mcp-apps-sdk/view";
+
 export {
   connectMcpAppView,
   MCP_APPS_PROTOCOL_VERSION,
@@ -18,3 +25,355 @@ export {
   type McpAppViewClient,
   type McpAppWindowLike,
 } from "@ipab/mcp-apps-sdk/view";
+
+export const OPEN_SESSION_UPDATED_NOTIFICATION =
+  "ui/notifications/session-updated" as const;
+
+export interface OpenSessionUpdatedNotificationParams {
+  readonly sessionId: string;
+  readonly eventSeq: number;
+  readonly status: string;
+  readonly revision: number | null;
+  readonly targetBaseCid: string | null;
+  readonly saved?: boolean;
+  readonly outputCid?: string | null;
+  readonly error?: string | null;
+}
+
+export interface SubscribeOpenSessionUpdatesOptions<
+  State = McpAppToolCallResult,
+> {
+  readonly stateToolName?: string;
+  readonly stateToolArgs?: Record<string, unknown>;
+  readonly fetchState?: () => Promise<State>;
+  readonly initialRevision?: number | null;
+  readonly initialTargetBaseCid?: string | null;
+  readonly initialEventSeq?: number;
+  readonly debounceMs?: number;
+  readonly fallbackPollIntervalMs?: number;
+  readonly window?: McpAppWindowLike;
+  readonly isDirty?: () => boolean;
+  readonly onRemoteUpdate: (
+    state: State,
+    event: OpenSessionUpdatedNotificationParams | null,
+  ) => void;
+  readonly onDirtyRemoteUpdate?: (
+    state: State,
+    event: OpenSessionUpdatedNotificationParams | null,
+  ) => void;
+  readonly onSessionEnded?: (
+    event: OpenSessionUpdatedNotificationParams,
+  ) => void;
+  readonly onError?: (error: unknown) => void;
+}
+
+export interface OpenSessionUpdateSubscription {
+  syncState(known: {
+    readonly revision?: number | null;
+    readonly targetBaseCid?: string | null;
+  }): void;
+  refresh(): Promise<void>;
+  unsubscribe(): void;
+}
+
+const DEFAULT_DEBOUNCE_MS = 50;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseSessionUpdatedParams(
+  raw: unknown,
+): OpenSessionUpdatedNotificationParams | null {
+  if (!isRecord(raw)) return null;
+  const sessionId = raw["sessionId"];
+  const eventSeq = raw["eventSeq"];
+  const status = raw["status"];
+  if (
+    typeof sessionId !== "string" ||
+    sessionId.length === 0 ||
+    typeof eventSeq !== "number" ||
+    !Number.isFinite(eventSeq) ||
+    typeof status !== "string" ||
+    status.length === 0
+  ) {
+    return null;
+  }
+  const rawRevision = raw["revision"];
+  const revision =
+    typeof rawRevision === "number" && Number.isFinite(rawRevision)
+      ? rawRevision
+      : null;
+  const rawTargetBaseCid = raw["targetBaseCid"];
+  const targetBaseCid =
+    typeof rawTargetBaseCid === "string" ? rawTargetBaseCid : null;
+
+  return {
+    sessionId,
+    eventSeq,
+    status,
+    revision,
+    targetBaseCid,
+    ...(typeof raw["saved"] === "boolean" ? { saved: raw["saved"] } : {}),
+    ...(typeof raw["outputCid"] === "string" || raw["outputCid"] === null
+      ? { outputCid: raw["outputCid"] }
+      : {}),
+    ...(typeof raw["error"] === "string" || raw["error"] === null
+      ? { error: raw["error"] }
+      : {}),
+  };
+}
+
+function extractStateMeta(state: unknown): {
+  readonly revision?: number;
+  readonly targetBaseCid?: string | null;
+} {
+  if (!isRecord(state)) return {};
+  const container = isRecord(state["structuredContent"])
+    ? state["structuredContent"]
+    : state;
+  const revision =
+    typeof container["revision"] === "number" &&
+    Number.isFinite(container["revision"])
+      ? container["revision"]
+      : undefined;
+  let targetBaseCid: string | null | undefined;
+  if (container["target"] === null) {
+    targetBaseCid = null;
+  } else if (
+    isRecord(container["target"]) &&
+    typeof container["target"]["baseCid"] === "string"
+  ) {
+    targetBaseCid = container["target"]["baseCid"];
+  }
+  return {
+    ...(revision !== undefined ? { revision } : {}),
+    ...(targetBaseCid !== undefined ? { targetBaseCid } : {}),
+  };
+}
+
+export function subscribeOpenSessionUpdates<State = McpAppToolCallResult>(
+  client: Pick<McpAppViewClient, "callTool"> & { readonly closed?: boolean },
+  options: SubscribeOpenSessionUpdatesOptions<State>,
+): OpenSessionUpdateSubscription {
+  const globals = globalThis as unknown as {
+    readonly window?: McpAppWindowLike;
+  };
+  const win = options.window ?? globals.window;
+  const stateToolName = options.stateToolName ?? "session_state";
+  const stateToolArgs = options.stateToolArgs ?? {};
+  const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_DEBOUNCE_MS);
+  const fallbackPollIntervalMs = options.fallbackPollIntervalMs ?? 0;
+
+  let knownRevision: number | null = options.initialRevision ?? null;
+  let knownTargetBaseCid: string | null = options.initialTargetBaseCid ?? null;
+  let knownEventSeq: number = options.initialEventSeq ?? -1;
+  let unsubscribed = false;
+  let ended = false;
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | undefined;
+  let pendingEvent: OpenSessionUpdatedNotificationParams | null = null;
+  let needsRefetch = false;
+
+  const loadState: () => Promise<State> =
+    options.fetchState ??
+    (() => client.callTool(stateToolName, stateToolArgs) as Promise<State>);
+
+  function clearDebounceTimer(): void {
+    if (debounceTimer !== undefined) {
+      clearTimeout(debounceTimer);
+      debounceTimer = undefined;
+    }
+  }
+
+  function clearFallbackTimer(): void {
+    if (fallbackTimer !== undefined) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = undefined;
+    }
+  }
+
+  function scheduleFallbackPoll(): void {
+    clearFallbackTimer();
+    if (unsubscribed || ended || client.closed || fallbackPollIntervalMs <= 0) {
+      return;
+    }
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = undefined;
+      void runFetch(null, true).finally(() => {
+        scheduleFallbackPoll();
+      });
+    }, fallbackPollIntervalMs);
+  }
+
+  function deliverState(
+    state: State,
+    event: OpenSessionUpdatedNotificationParams | null,
+    fromFallbackPoll: boolean,
+  ): void {
+    if (unsubscribed || ended) return;
+    const meta = extractStateMeta(state);
+    const nextRevision =
+      meta.revision !== undefined
+        ? meta.revision
+        : event?.revision !== undefined
+          ? event.revision
+          : knownRevision;
+    const nextTargetBaseCid =
+      meta.targetBaseCid !== undefined
+        ? meta.targetBaseCid
+        : event !== null
+          ? event.targetBaseCid
+          : knownTargetBaseCid;
+
+    const changed =
+      nextRevision !== knownRevision ||
+      nextTargetBaseCid !== knownTargetBaseCid;
+
+    if (event !== null && event.eventSeq > knownEventSeq) {
+      knownEventSeq = event.eventSeq;
+    }
+    knownRevision = nextRevision;
+    knownTargetBaseCid = nextTargetBaseCid;
+
+    if (fromFallbackPoll && !changed) {
+      return;
+    }
+
+    const dirty = Boolean(options.isDirty?.());
+    if (dirty) {
+      options.onDirtyRemoteUpdate?.(state, event);
+    } else {
+      options.onRemoteUpdate(state, event);
+    }
+  }
+
+  function runFetch(
+    event: OpenSessionUpdatedNotificationParams | null,
+    fromFallbackPoll = false,
+  ): Promise<void> {
+    if (unsubscribed || ended || client.closed) {
+      return Promise.resolve();
+    }
+    if (inFlight) {
+      if (event !== null) {
+        pendingEvent = event;
+      }
+      needsRefetch = true;
+      return inFlight;
+    }
+
+    const activeEvent = event;
+    const task = loadState()
+      .then(
+        (state) => {
+          deliverState(state, activeEvent, fromFallbackPoll);
+        },
+        (error: unknown) => {
+          if (!unsubscribed && !ended) {
+            options.onError?.(error);
+          }
+        },
+      )
+      .finally(() => {
+        inFlight = undefined;
+        if (needsRefetch && !unsubscribed && !ended && !client.closed) {
+          const nextEvent = pendingEvent;
+          pendingEvent = null;
+          needsRefetch = false;
+          void runFetch(nextEvent, false);
+        }
+      });
+
+    inFlight = task;
+    return task;
+  }
+
+  function scheduleDebouncedFetch(
+    event: OpenSessionUpdatedNotificationParams,
+  ): void {
+    pendingEvent = event;
+    clearDebounceTimer();
+    if (debounceMs === 0) {
+      const next = pendingEvent;
+      pendingEvent = null;
+      void runFetch(next, false);
+      return;
+    }
+    debounceTimer = setTimeout(() => {
+      debounceTimer = undefined;
+      const next = pendingEvent;
+      pendingEvent = null;
+      if (next !== null) {
+        void runFetch(next, false);
+      }
+    }, debounceMs);
+  }
+
+  function onMessage(event: McpAppMessageEventLike): void {
+    if (unsubscribed || ended) return;
+    if (win && event.source !== win.parent) return;
+    const data = event.data;
+    if (!isRecord(data) || data["jsonrpc"] !== "2.0") return;
+    if ("id" in data && data["id"] !== undefined) return;
+    if (data["method"] !== OPEN_SESSION_UPDATED_NOTIFICATION) return;
+
+    const params = parseSessionUpdatedParams(data["params"]);
+    if (!params) return;
+    if (knownEventSeq >= 0 && params.eventSeq <= knownEventSeq) return;
+
+    if (params.status === "finished" || params.status === "crashed") {
+      knownEventSeq = params.eventSeq;
+      ended = true;
+      clearDebounceTimer();
+      clearFallbackTimer();
+      pendingEvent = null;
+      needsRefetch = false;
+      options.onSessionEnded?.(params);
+      return;
+    }
+
+    const targetChanged = params.targetBaseCid !== knownTargetBaseCid;
+    const revisionChanged =
+      params.revision !== null
+        ? params.revision !== knownRevision
+        : params.eventSeq > knownEventSeq;
+
+    if (!revisionChanged && !targetChanged) {
+      knownEventSeq = params.eventSeq;
+      return;
+    }
+
+    scheduleDebouncedFetch(params);
+  }
+
+  win?.addEventListener("message", onMessage);
+  scheduleFallbackPoll();
+
+  return {
+    syncState(known) {
+      if (known.revision !== undefined) {
+        knownRevision = known.revision;
+      }
+      if (known.targetBaseCid !== undefined) {
+        knownTargetBaseCid = known.targetBaseCid;
+      }
+    },
+    refresh() {
+      clearDebounceTimer();
+      const next = pendingEvent;
+      pendingEvent = null;
+      return runFetch(next, false);
+    },
+    unsubscribe() {
+      if (unsubscribed) return;
+      unsubscribed = true;
+      clearDebounceTimer();
+      clearFallbackTimer();
+      pendingEvent = null;
+      needsRefetch = false;
+      win?.removeEventListener("message", onMessage);
+    },
+  };
+}

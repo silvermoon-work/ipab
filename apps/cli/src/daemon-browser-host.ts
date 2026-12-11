@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { DaemonApiHandler } from "./daemon.js";
 import { MCP_APPS_PROTOCOL_VERSION } from "./daemon-mcp-shell.js";
@@ -21,16 +21,71 @@ export interface DaemonBrowserHostOptions {
 export interface BrowserHostPageParams {
   readonly sessionId: string;
   readonly nonce: string;
+  readonly viewToken: string;
   readonly mode: string;
   readonly status: SessionStatus;
   readonly target: string | null;
   readonly views: readonly AppViewSpec[];
   readonly activeViewUri: string | null;
-  readonly initialHtml: string;
   readonly prefersBorder?: boolean;
   readonly saved?: boolean;
   readonly outputCid?: string | null;
   readonly error?: string | null;
+}
+
+function verifyOpaqueToken(
+  expected: string | undefined,
+  actual: string | null | undefined,
+): boolean {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(actual, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function sanitizeCspDomains(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (/[\s;,'"`\r\n]/.test(trimmed)) continue;
+    result.push(trimmed);
+  }
+  return result;
+}
+
+export function buildAppViewCsp(meta: unknown): string {
+  const ui = isRecord(meta) && isRecord(meta.ui) ? meta.ui : undefined;
+  const csp = ui && isRecord(ui.csp) ? ui.csp : undefined;
+  const resourceDomains = sanitizeCspDomains(csp?.resourceDomains);
+  const connectDomains = sanitizeCspDomains(csp?.connectDomains);
+  const frameDomains = sanitizeCspDomains(csp?.frameDomains);
+  const baseUriDomains = sanitizeCspDomains(csp?.baseUriDomains);
+
+  const extraResources =
+    resourceDomains.length > 0 ? ` ${resourceDomains.join(" ")}` : "";
+  const connectSrc =
+    connectDomains.length > 0 ? connectDomains.join(" ") : "'none'";
+  const frameSrc = frameDomains.length > 0 ? frameDomains.join(" ") : "'none'";
+  const baseUri =
+    baseUriDomains.length > 0 ? baseUriDomains.join(" ") : "'none'";
+
+  return (
+    `default-src 'none'; ` +
+    `script-src 'unsafe-inline'${extraResources}; ` +
+    `style-src 'unsafe-inline'${extraResources}; ` +
+    `img-src data: blob:${extraResources}; ` +
+    `font-src data:${extraResources}; ` +
+    `media-src data: blob:${extraResources}; ` +
+    `connect-src ${connectSrc}; ` +
+    `frame-src ${frameSrc}; ` +
+    `base-uri ${baseUri}; ` +
+    `form-action 'none'; ` +
+    `frame-ancestors 'self'`
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -227,6 +282,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
   const encodedId = encodeURIComponent(params.sessionId);
   const rpcUrl = `/ui/sessions/${encodedId}/rpc`;
   const statusUrl = `/ui/sessions/${encodedId}/status`;
+  const viewUrl = `/ui/sessions/${encodedId}/view`;
   const frameClass = params.prefersBorder ? "app-frame bordered" : "app-frame";
   const isTerminal =
     params.status === "finished" || params.status === "crashed";
@@ -237,6 +293,10 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         ? `Session finished (saved: ${params.outputCid}).`
         : "Session finished."
     : "";
+  const initialFrameSrc =
+    !isTerminal && params.activeViewUri
+      ? `${viewUrl}?uri=${encodeURIComponent(params.activeViewUri)}&viewToken=${encodeURIComponent(params.viewToken)}`
+      : "about:blank";
 
   const bootstrap = {
     sessionId: params.sessionId,
@@ -244,6 +304,8 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
     status: params.status,
     rpcUrl,
     statusUrl,
+    viewUrl,
+    viewToken: params.viewToken,
     protocolVersion: MCP_APPS_PROTOCOL_VERSION,
     views: params.views.map((v) => ({
       uri: v.uri,
@@ -407,7 +469,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
     </header>
     <div id="status-banner" class="status-banner${isTerminal ? " visible" : ""}${params.status === "crashed" ? " error" : ""}" role="status">${escapeHtmlText(initialBannerText)}</div>
     <main class="frame-wrap">
-      <iframe id="app-frame" class="${frameClass}" sandbox="allow-scripts" srcdoc="${escapeHtmlAttr(params.initialHtml)}"></iframe>
+      <iframe id="app-frame" class="${frameClass}" sandbox="allow-scripts" src="${escapeHtmlAttr(initialFrameSrc)}"></iframe>
     </main>
   </div>
   <script nonce="${escapeHtmlAttr(params.nonce)}">
@@ -611,17 +673,17 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           if (!(target instanceof HTMLButtonElement)) return;
           const uri = target.getAttribute("data-view-uri");
           if (!uri) return;
-          void callDaemonRpc("switch-view-" + Date.now(), "resources/read", { uri: uri }).then(function (rpcRes) {
-            if (!rpcRes || !rpcRes.result || !Array.isArray(rpcRes.result.contents)) return;
-            const entry = rpcRes.result.contents.find(function (c) {
-              return c && typeof c.text === "string";
-            });
-            if (!entry || typeof entry.text !== "string") return;
-            if (frame) frame.srcdoc = entry.text;
-            for (const btn of tabsEl.querySelectorAll(".view-tab")) {
-              btn.classList.toggle("active", btn.getAttribute("data-view-uri") === uri);
-            }
-          });
+          if (frame) {
+            frame.src =
+              config.viewUrl +
+              "?uri=" +
+              encodeURIComponent(uri) +
+              "&viewToken=" +
+              encodeURIComponent(config.viewToken);
+          }
+          for (const btn of tabsEl.querySelectorAll(".view-tab")) {
+            btn.classList.toggle("active", btn.getAttribute("data-view-uri") === uri);
+          }
         });
       }
 
@@ -663,6 +725,16 @@ export function createDaemonBrowserHostHandler(
   const maxRpcBodyBytes =
     options.maxRpcBodyBytes ?? DEFAULT_BROWSER_HOST_MAX_RPC_BODY_BYTES;
   const cachedModelContext = new Map<string, Record<string, unknown>>();
+  const viewTokens = new Map<string, string>();
+
+  function getOrCreateViewToken(sessionId: string): string {
+    let token = viewTokens.get(sessionId);
+    if (!token) {
+      token = randomBytes(32).toString("hex");
+      viewTokens.set(sessionId, token);
+    }
+    return token;
+  }
 
   return async (
     request: IncomingMessage,
@@ -698,7 +770,12 @@ export function createDaemonBrowserHostHandler(
     }
 
     const subRoute = parts.length === 2 ? parts[1] : null;
-    if (subRoute !== null && subRoute !== "rpc" && subRoute !== "status") {
+    if (
+      subRoute !== null &&
+      subRoute !== "rpc" &&
+      subRoute !== "status" &&
+      subRoute !== "view"
+    ) {
       writeText(response, 404, "Not Found");
       return true;
     }
@@ -763,7 +840,6 @@ export function createDaemonBrowserHostHandler(
 
       const requestedView = parsedUrl.searchParams.get("view") ?? undefined;
       let activeViewUri = requestedView ?? currentSnapshot.preferredViewUri;
-      let initialHtml = "";
       let prefersBorder = false;
 
       if (
@@ -777,7 +853,6 @@ export function createDaemonBrowserHostHandler(
             activeViewUri,
           );
           activeViewUri = fetched.viewUri;
-          initialHtml = fetched.html;
           if (
             isRecord(fetched.meta) &&
             isRecord(fetched.meta.ui) &&
@@ -785,23 +860,23 @@ export function createDaemonBrowserHostHandler(
           ) {
             prefersBorder = fetched.meta.ui.prefersBorder;
           }
-        } catch (cause) {
-          const errMsg = cause instanceof Error ? cause.message : String(cause);
-          initialHtml = `<!DOCTYPE html><html><body><p>${escapeHtmlText(errMsg)}</p></body></html>`;
+        } catch {
+          // View endpoint will surface the error inside the sandboxed iframe.
         }
       }
 
       const freshSnapshot =
         registry.getSessionBrowserSnapshot(sessionId) ?? snapshot;
+      const viewToken = getOrCreateViewToken(sessionId);
       const html = renderBrowserHostHtml({
         sessionId,
         nonce,
+        viewToken,
         mode: freshSnapshot.mode,
         status: freshSnapshot.status,
         target: freshSnapshot.target,
         views: freshSnapshot.views,
         activeViewUri,
-        initialHtml,
         prefersBorder,
         ...(freshSnapshot.saved !== undefined
           ? { saved: freshSnapshot.saved }
@@ -828,6 +903,84 @@ export function createDaemonBrowserHostHandler(
       }
       response.writeHead(200, headers);
       response.end(request.method === "HEAD" ? undefined : html);
+      return true;
+    }
+
+    // 1b. GET /ui/sessions/:sessionId/view
+    if (subRoute === "view") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        writeText(response, 405, "Method Not Allowed", { allow: "GET, HEAD" });
+        return true;
+      }
+      const queryViewToken = parsedUrl.searchParams.get("viewToken");
+      const verifiedViewToken = verifyOpaqueToken(
+        viewTokens.get(sessionId),
+        queryViewToken,
+      );
+      const verifiedCookie =
+        !verifiedViewToken &&
+        cookieToken !== undefined &&
+        registry.verifySessionUiToken(sessionId, cookieToken);
+      if (!verifiedViewToken && !verifiedCookie) {
+        writeText(
+          response,
+          401,
+          "Unauthorized: invalid or missing view token.",
+        );
+        return true;
+      }
+
+      let currentSnapshot = snapshot;
+      if (
+        (currentSnapshot.status === "active" ||
+          currentSnapshot.status === "detached") &&
+        !currentSnapshot.preferredViewUri &&
+        currentSnapshot.views.length === 0
+      ) {
+        await registry.ensureSessionReady(sessionId).catch(() => {});
+        currentSnapshot =
+          registry.getSessionBrowserSnapshot(sessionId) ?? currentSnapshot;
+      }
+
+      const requestedUri =
+        parsedUrl.searchParams.get("uri") ??
+        currentSnapshot.preferredViewUri ??
+        undefined;
+      let viewHtml = "<!DOCTYPE html><html><body></body></html>";
+      let viewCsp = buildAppViewCsp(undefined);
+      let statusCode = 200;
+
+      if (
+        (currentSnapshot.status === "active" ||
+          currentSnapshot.status === "detached") &&
+        requestedUri
+      ) {
+        try {
+          const fetched = await registry.fetchViewHtml(sessionId, requestedUri);
+          viewHtml = fetched.html;
+          viewCsp = buildAppViewCsp(fetched.meta);
+        } catch (cause) {
+          const errMsg = cause instanceof Error ? cause.message : String(cause);
+          if (
+            cause instanceof SessionRegistryError &&
+            (cause.code === "VIEW_NOT_FOUND" ||
+              cause.code === "RESOURCE_NOT_FOUND")
+          ) {
+            statusCode = 404;
+          }
+          viewHtml = `<!DOCTYPE html><html><body><p>${escapeHtmlText(errMsg)}</p></body></html>`;
+        }
+      }
+
+      response.writeHead(statusCode, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "content-security-policy": viewCsp,
+      });
+      response.end(request.method === "HEAD" ? undefined : viewHtml);
       return true;
     }
 

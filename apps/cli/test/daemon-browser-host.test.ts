@@ -17,6 +17,7 @@ import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import {
+  buildAppViewCsp,
   createDaemonBrowserHostHandler,
   UI_RPC_HEADER_NAME,
   UI_SESSION_COOKIE_NAME,
@@ -670,10 +671,83 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
     expect(okGet.body).toContain("history.replaceState");
     expect(okGet.body).toContain('sandbox="allow-scripts"');
     expect(okGet.body).not.toContain("allow-same-origin");
-    expect(okGet.body).toContain("srcdoc=");
-    // Daemon main bearer token must never appear in HTML or headers
+    // App View must be loaded via dedicated /view endpoint (not srcdoc, which inherits parent nonce CSP)
+    expect(okGet.body).not.toContain("srcdoc=");
+    const iframeSrcMatch = /<iframe[^>]+src="([^"]+)"/.exec(okGet.body);
+    expect(iframeSrcMatch).not.toBeNull();
+    const iframeSrc = iframeSrcMatch![1]!.replaceAll("&amp;", "&");
+    expect(iframeSrc).toContain(`/ui/sessions/${sessionA}/view?`);
+    const viewSrcUrl = new URL(iframeSrc, loopbackOrigin);
+    const viewTokenA = viewSrcUrl.searchParams.get("viewToken");
+    expect(viewTokenA).toMatch(/^[a-f0-9]{64}$/);
+    expect(viewTokenA).not.toBe(tokenA);
+    expect(viewTokenA).not.toBe(endpoint.token);
+    // Daemon main bearer token and session uiToken must never appear in HTML body
     expect(okGet.body).not.toContain(endpoint.token);
+    expect(okGet.body).not.toContain(tokenA);
     expect(JSON.stringify(okGet.headers)).not.toContain(endpoint.token);
+
+    // Sandboxed iframe fetches /view with viewToken (without cookie) and gets its own CSP allowing inline scripts
+    const viewRes = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: iframeSrc,
+      headers: { host: loopbackHost },
+    });
+    expect(viewRes.status).toBe(200);
+    expect(viewRes.body).toContain("PRIMARY VIEW");
+    expect(viewRes.headers["x-frame-options"]).toBe("SAMEORIGIN");
+    const viewCsp = String(viewRes.headers["content-security-policy"] ?? "");
+    expect(viewCsp).toContain("script-src 'unsafe-inline'");
+    expect(viewCsp).toContain("connect-src 'none'");
+    expect(viewCsp).toContain("frame-ancestors 'self'");
+    expect(viewCsp).not.toContain(`nonce-${nonce}`);
+
+    // viewToken must NOT authorize the Host page, /status, /rpc, or another session's /view
+    const viewTokenOnHost = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionA}?token=${viewTokenA}`,
+      headers: { host: loopbackHost },
+    });
+    expect(viewTokenOnHost.status).toBe(401);
+
+    const viewTokenOnStatus = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionA}/status?token=${viewTokenA}`,
+      headers: { host: loopbackHost },
+    });
+    expect(viewTokenOnStatus.status).toBe(401);
+
+    const viewTokenOnRpc = await sendRawHttp({
+      port: endpoint.port,
+      method: "POST",
+      path: `/ui/sessions/${sessionA}/rpc`,
+      headers: {
+        host: loopbackHost,
+        origin: loopbackOrigin,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${viewTokenA}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(viewTokenOnRpc.status).toBe(401);
+
+    // /view rejects missing token, uiToken passed as viewToken, and cross-session viewToken
+    for (const badViewPath of [
+      `/ui/sessions/${sessionA}/view`,
+      `/ui/sessions/${sessionA}/view?viewToken=${tokenA}`,
+      `/ui/sessions/${sessionB}/view?viewToken=${viewTokenA}`,
+    ]) {
+      const badView = await sendRawHttp({
+        port: endpoint.port,
+        method: "GET",
+        path: badViewPath,
+        headers: { host: loopbackHost },
+      });
+      expect(badView.status).toBe(401);
+    }
 
     // Reload using Cookie only (without ?token=)
     const cookieVal = extractCookieValue(
@@ -691,7 +765,20 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
       },
     });
     expect(reload.status).toBe(200);
-    expect(reload.body).toContain("PRIMARY VIEW");
+    expect(reload.body).toContain(`/ui/sessions/${sessionA}/view?`);
+
+    // /view also accepts valid session cookie directly (e.g. secondary view)
+    const secondaryView = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionA}/view?uri=${encodeURIComponent("ui://demo/secondary")}`,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${cookieVal}`,
+      },
+    });
+    expect(secondaryView.status).toBe(200);
+    expect(secondaryView.body).toContain("SECONDARY VIEW");
 
     // Cross-session cookie rejected on sessionB RPC
     const crossSessionRpc = await sendRawHttp({
@@ -755,10 +842,43 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
       headers: { host: loopbackHost },
     });
     expect(page.status).toBe(200);
-    expect(page.body).toContain("PRIMARY VIEW");
+    expect(page.body).toContain(
+      `uri=${encodeURIComponent("ui://demo/primary")}`,
+    );
     expect(page.body).toContain("app-frame bordered");
     expect(page.body).toContain('data-view-uri="ui://demo/primary"');
     expect(page.body).toContain('data-view-uri="ui://demo/secondary"');
+
+    const primaryIframeMatch = /<iframe[^>]+src="([^"]+)"/.exec(page.body);
+    expect(primaryIframeMatch).not.toBeNull();
+    const primaryViewPage = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: primaryIframeMatch![1]!.replaceAll("&amp;", "&"),
+      headers: { host: loopbackHost },
+    });
+    expect(primaryViewPage.status).toBe(200);
+    expect(primaryViewPage.body).toContain("PRIMARY VIEW");
+
+    // Verify buildAppViewCsp derives view CSP from _meta.ui.csp and drops unsafe directives
+    const customCsp = buildAppViewCsp({
+      ui: {
+        csp: {
+          connectDomains: ["https://api.example.com", "bad; inject"],
+          resourceDomains: ["https://cdn.example.com"],
+          frameDomains: ["https://embed.example.com"],
+          baseUriDomains: ["https://base.example.com"],
+        },
+      },
+    });
+    expect(customCsp).toContain(
+      "script-src 'unsafe-inline' https://cdn.example.com",
+    );
+    expect(customCsp).toContain("connect-src https://api.example.com");
+    expect(customCsp).not.toContain("inject");
+    expect(customCsp).toContain("frame-src https://embed.example.com");
+    expect(customCsp).toContain("base-uri https://base.example.com");
+    expect(customCsp).toContain("frame-ancestors 'self'");
 
     // Verify inline Host script handles ui/initialize, ui/notifications/initialized, ui/size-changed, ui/update-model-context
     const scriptMatch = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(

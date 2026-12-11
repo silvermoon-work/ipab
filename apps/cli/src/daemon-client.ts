@@ -138,11 +138,18 @@ function toHostError(payload: unknown, fallbackStatus: number): HostError {
   if (payload && typeof payload === "object") {
     const record = payload as Partial<DaemonErrorPayload>;
     if (typeof record.message === "string") {
+      const details =
+        record.details &&
+        typeof record.details === "object" &&
+        !Array.isArray(record.details)
+          ? record.details
+          : undefined;
       return new HostError(
         record.message,
         typeof record.exitCode === "number" ? record.exitCode : 1,
         typeof record.code === "string" ? record.code : "DAEMON_ERROR",
         typeof record.phase === "string" ? record.phase : "daemon",
+        details,
       );
     }
   }
@@ -810,12 +817,79 @@ export class DaemonClient {
 
   readonly swarms = {
     list: (options?: DaemonRequestOptions) =>
-      this.request<{ swarms: RegisteredSwarm[] }>(
-        "GET",
-        "/v1/swarms",
-        undefined,
-        options,
-      ),
+      this.request<{
+        swarms: (RegisteredSwarm & {
+          kind?: "local" | "hub" | "legacy";
+          url?: string;
+          hub?: boolean;
+          owner?: string;
+          swarmId?: string;
+          knownAuthorityEpoch?: number;
+          lastSeq?: number;
+          lastHeadCid?: string;
+        })[];
+      }>("GET", "/v1/swarms", undefined, options),
+
+    hubJoin: (
+      params: {
+        url: string;
+        owner: string;
+        name?: string | undefined;
+        note?: string | undefined;
+        joinCode?: string | undefined;
+        alias?: string | undefined;
+        swarmId?: string | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        alias: string;
+        url: string;
+        owner: string;
+        publicKey: string;
+        requestId: string;
+        expiresAt: string;
+      }>("POST", "/v1/swarms/hub/join", params, options),
+
+    hubConnect: (
+      params: {
+        url: string;
+        owner: string;
+        alias?: string | undefined;
+        swarmId?: string | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        alias: string;
+        url: string;
+        owner: string;
+        swarmId: string;
+        name: string;
+        seq: number;
+        headCid: string;
+        authorityEpoch: number;
+      }>("POST", "/v1/swarms/hub/connect", params, options),
+
+    hubProfile: (
+      params: {
+        swarm: string;
+        name?: string | undefined;
+        displayName?: string | undefined;
+        description?: string | undefined;
+        bio?: string | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        mode: "hub";
+        alias: string;
+        url: string;
+        name: string;
+        description?: string;
+        seq: number;
+        headCid: string;
+      }>("POST", "/v1/swarms/hub/profile", params, options),
 
     identity: (options?: DaemonRequestOptions) =>
       this.request("GET", "/v1/swarms/identity", undefined, options),
@@ -1336,7 +1410,6 @@ export class DaemonClient {
       ): Promise<{
         items: ConfigItem[];
         saved?: Partial<Record<ConfigKey, ConfigValue>>;
-        legacyPinCount?: number;
         legacyRegistrationCount?: number;
         stateDir?: string;
       }>;

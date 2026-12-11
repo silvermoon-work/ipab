@@ -4,6 +4,7 @@ export class HostError extends Error {
     readonly exitCode = 1,
     readonly code = "OPERATION_FAILED",
     readonly phase = "state",
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "HostError";

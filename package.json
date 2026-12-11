@@ -16,7 +16,7 @@
   "engines": {
     "node": "^22.15.0 || >=23.5.0"
   },
-  "packageManager": "pnpm@11.28.12",
+  "packageManager": "pnpm@12.29.0",
   "scripts": {
     "build": "turbo run build",
     "check": "run-s check-prepare check-static lint test-ci",
@@ -40,27 +40,22 @@
     "typecheck": "tsc --noEmit --project tsconfig.json && turbo run typecheck"
   },
   "devDependencies": {
+    "@eslint/js": "catalog:",
+    "@ipab/web-app-sdk": "workspace:*",
     "@silvermoon-work/devtool.package-smoke": "0.1.0",
     "@silvermoon-work/devtool.publish-gate": "0.2.0",
-    "@types/react": "catalog:",
-    "@types/react-dom": "catalog:",
-    "react": "catalog:",
-    "react-dom": "catalog:",
-    "@ipab/web-app-sdk": "workspace:*",
-    "@eslint/js": "catalog:",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "eslint": "catalog:",
     "globals": "catalog:",
-    "prettier": "catalog:",
     "npm-run-all2": "8.0.4",
+    "prettier": "catalog:",
     "publint": "catalog:",
     "rimraf": "catalog:",
     "turbo": "catalog:",
     "typescript": "catalog:",
     "typescript-eslint": "catalog:",
-    "vitest": "catalog:",
     "vite": "catalog:",
-    "yaml": "catalog:"
+    "vitest": "catalog:"
   }
 }

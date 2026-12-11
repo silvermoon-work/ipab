@@ -1,0 +1,2010 @@
+import { join } from "node:path";
+import * as dagCbor from "@ipld/dag-cbor";
+import * as dagPb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
+import { CID } from "multiformats/cid";
+import { openBundle } from "@ipab/bundle";
+import {
+  DEFAULT_HUB_LIMITS,
+  HubError,
+  decodeDagCborBlock,
+  normalizeHubUrl,
+  verifyHubAuthority,
+  type HubAuthority,
+  type HubHead,
+  type HubMemberSummary,
+  type HubSnapshot,
+} from "@ipab/hub-protocol";
+import { IpfsStore } from "@ipab/ipfs-store";
+import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
+import {
+  listHubHealthObservations,
+  recordDiagnosticEvent,
+  recordHubHealthObservation,
+  type HubHealthObservation,
+} from "./diagnostics-journal.js";
+import { exportFsTarget, type FsExportResult } from "./fs-export.js";
+import { HostError, syntax } from "./host-error.js";
+import {
+  HubClient,
+  type HubFsCatResult,
+  type HubFsListEntry,
+  type HubFsListResult,
+  type HubFsStatResult,
+  type HubUploadDagResult,
+} from "./hub-client.js";
+import {
+  getDefaultHubSwarmAlias,
+  getHubSwarm,
+  listHubSwarms,
+  removeHubSwarm,
+  resolveHubSwarm,
+  saveHubSwarm,
+  setDefaultHubSwarmAlias,
+  type HubSwarmEntry,
+} from "./hub-store.js";
+import { accountIdentity } from "./identity.js";
+import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
+import type { InProcessKeyedMutex } from "./swarm.js";
+import {
+  decodeUnixfsDirectory,
+  listUnixfsDirectoryLinks,
+  resolveUnixfsPath,
+} from "./unixfs-tree.js";
+
+const ROOT_METADATA_FILES = new Set([
+  ".bundle.yaml",
+  ".bundle-type.yaml",
+  "entry.json",
+  "index.json",
+  "data.json",
+]);
+
+const HUB_REGISTRY_LOCK = "hub-registry";
+
+export function wrapHubError(cause: unknown): never {
+  if (cause instanceof HubError) {
+    if (cause.status === 409 && cause.code === "PATH_CONFLICT") {
+      const details = cause.details ?? {};
+      const conflicts = Array.isArray(details.conflicts)
+        ? (details.conflicts as Array<{
+            path: string;
+            expectedCid: string | null;
+            actualCid: string | null;
+          }>)
+        : [];
+      const summary = conflicts
+        .map(
+          (c) =>
+            `${c.path} (expected=${c.expectedCid ?? "null"}, actual=${c.actualCid ?? "null"})`,
+        )
+        .join("; ");
+      const seqText =
+        typeof details.seq === "number" || typeof details.seq === "string"
+          ? String(details.seq)
+          : "?";
+      const headInfo =
+        typeof details.headCid === "string"
+          ? ` Latest headCid=${details.headCid} (seq=${seqText}).`
+          : "";
+      throw new HostError(
+        `PATH_CONFLICT: ${cause.message}${summary ? ` [${summary}]` : ""}${headInfo}`,
+        3,
+        "PATH_CONFLICT",
+        "hub",
+        cause.details,
+      );
+    }
+    throw new HostError(
+      `${cause.code}: ${cause.message}`,
+      1,
+      cause.code,
+      "hub",
+      cause.details,
+    );
+  }
+  throw cause;
+}
+
+function deriveDefaultAlias(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const cleaned = parsed.hostname
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    return cleaned || "hub";
+  } catch {
+    return "hub";
+  }
+}
+
+function isHubUnavailable(cause: unknown): boolean {
+  return cause instanceof HubError && cause.code === "HUB_UNAVAILABLE";
+}
+
+function classifyUnixfsBlock(
+  cid: CID,
+  bytes: Uint8Array,
+): { kind: "file" | "directory"; size: number | null; links: dagPb.PBLink[] } {
+  if (cid.code === 0x55) {
+    return { kind: "file", size: bytes.byteLength, links: [] };
+  }
+  if (cid.code === dagPb.code) {
+    const node = dagPb.decode(bytes);
+    if (node.Data) {
+      const meta = UnixFS.unmarshal(node.Data);
+      if (meta.type === "directory" || meta.type === "hamt-sharded-directory") {
+        return { kind: "directory", size: null, links: node.Links };
+      }
+      return {
+        kind: "file",
+        size: Number(meta.fileSize()),
+        links: node.Links,
+      };
+    }
+    return { kind: "file", size: bytes.byteLength, links: node.Links };
+  }
+  return { kind: "file", size: bytes.byteLength, links: [] };
+}
+
+async function storeHasBlock(
+  store: IpfsStore,
+  cidStr: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await store.block.get(cidStr, signal ? { signal } : undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function copyReachableBlocks(
+  sourceStore: IpfsStore,
+  targetStore: IpfsStore,
+  rootCid: CID,
+  signal?: AbortSignal,
+): Promise<number> {
+  const visited = new Set<string>();
+  let copied = 0;
+
+  const visit = async (cidInput: CID): Promise<void> => {
+    signal?.throwIfAborted();
+    const cid = cidInput.toV1();
+    const key = cid.toString();
+    if (visited.has(key)) return;
+    visited.add(key);
+
+    const bytes = await sourceStore.block.get(
+      key,
+      signal ? { signal } : undefined,
+    );
+    await targetStore.put(cid, bytes, signal ? { signal } : undefined);
+    copied += 1;
+
+    if (cid.code === dagPb.code) {
+      for (const link of dagPb.decode(bytes).Links) {
+        await visit(link.Hash);
+      }
+    } else if (cid.code === dagCbor.code) {
+      const scan = async (val: unknown): Promise<void> => {
+        const linked = CID.asCID(val);
+        if (linked) {
+          await visit(linked);
+        } else if (Array.isArray(val)) {
+          for (const item of val) await scan(item);
+        } else if (
+          val &&
+          typeof val === "object" &&
+          !(val instanceof Uint8Array)
+        ) {
+          for (const item of Object.values(val)) await scan(item);
+        }
+      };
+      await scan(dagCbor.decode(bytes));
+    }
+  };
+
+  await visit(rootCid);
+  return copied;
+}
+
+export interface DaemonHubManagerOptions {
+  readonly stateDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly mutex: InProcessKeyedMutex;
+  readonly fetchImpl?: typeof fetch;
+  readonly onDiagnostic?: (text: string) => void;
+}
+
+export interface HubJoinResult {
+  readonly alias: string;
+  readonly url: string;
+  readonly owner: string;
+  readonly publicKey: string;
+  readonly requestId: string;
+  readonly expiresAt: string;
+}
+
+export interface HubConnectResult {
+  readonly alias: string;
+  readonly url: string;
+  readonly owner: string;
+  readonly swarmId: string;
+  readonly name: string;
+  readonly seq: number;
+  readonly headCid: string;
+  readonly authorityEpoch: number;
+}
+
+export interface HubRemoveResult {
+  readonly removed: string;
+  readonly url: string;
+  readonly hub: true;
+}
+
+export interface HubStatusResult {
+  readonly mode: "hub";
+  readonly alias: string;
+  readonly url: string;
+  readonly swarmId: string;
+  readonly name: string;
+  readonly owner: string;
+  readonly hubPublicKey: string | null;
+  readonly authorityEpoch: number;
+  readonly seq: number;
+  readonly headCid: string;
+  readonly fsRootCid: string;
+  readonly limits: typeof DEFAULT_HUB_LIMITS;
+  readonly meta?: {
+    readonly templatePath?: string;
+    readonly registryPath?: string;
+    readonly skillPath?: string;
+  } | null;
+  readonly offline?: true;
+}
+
+export interface HubMembersResult {
+  readonly mode: "hub";
+  readonly alias: string;
+  readonly url: string;
+  readonly members: HubMemberSummary[];
+}
+
+export interface HubMetaResult {
+  readonly swarm: string;
+  readonly alias: string;
+  readonly swarmId: string;
+  readonly headCid: string;
+  readonly seq: number;
+  readonly authorityEpoch: number;
+  readonly fsRootCid: string;
+  readonly meta: {
+    readonly name: string;
+    readonly title: string;
+    readonly description: string;
+    readonly owner: string;
+    readonly swarmId: string;
+  };
+  readonly offline?: true;
+}
+
+export interface HubSyncResult {
+  readonly swarm: string;
+  readonly alias: string;
+  readonly swarmId: string;
+  readonly previousHeadCid: string | null;
+  readonly headCid: string;
+  readonly seq: number;
+  readonly authorityEpoch: number;
+  readonly updated: boolean;
+}
+
+export interface HubProfileUpdateResult {
+  readonly mode: "hub";
+  readonly alias: string;
+  readonly url: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly seq: number;
+  readonly headCid: string;
+}
+
+interface OfflineVerifiedState {
+  readonly store: IpfsStore;
+  readonly head: HubHead;
+  readonly snapshot: HubSnapshot;
+  readonly authority: HubAuthority;
+  readonly swarmId: string;
+  readonly headCid: string;
+  readonly seq: number;
+  readonly fsRootCid: CID;
+}
+
+export class DaemonHubManager {
+  readonly stateDir: string;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly mutex: InProcessKeyedMutex;
+  private readonly fetchImpl: typeof fetch | undefined;
+  private readonly onDiagnostic: ((text: string) => void) | undefined;
+
+  constructor(options: DaemonHubManagerOptions) {
+    this.stateDir = options.stateDir;
+    this.env = options.env;
+    this.mutex = options.mutex;
+    this.fetchImpl = options.fetchImpl;
+    this.onDiagnostic = options.onDiagnostic;
+  }
+
+  get cacheDir(): string {
+    return join(this.stateDir, "hub-cache");
+  }
+
+  private cacheLockKey(entry: { url: string; owner: string }): string {
+    return `hub-cache:${entry.url}\n${entry.owner}`;
+  }
+
+  private healthKey(entry: { url: string; owner: string }): string {
+    return `${entry.url}\n${entry.owner}`;
+  }
+
+  async list(): Promise<HubSwarmEntry[]> {
+    return listHubSwarms(this.stateDir);
+  }
+
+  async resolve(ref: string): Promise<HubSwarmEntry | undefined> {
+    return resolveHubSwarm(this.stateDir, ref);
+  }
+
+  async requireEntry(ref: string): Promise<HubSwarmEntry> {
+    const entry = await this.resolve(ref);
+    if (!entry) {
+      throw new HostError(
+        `Unknown Hub Swarm "${ref}". Connect first with ipab swarm connect <hub-url> --owner <owner-pubkey> --alias <alias>.`,
+        1,
+        "SWARM_NOT_FOUND",
+        "hub",
+      );
+    }
+    return entry;
+  }
+
+  private recordMergedHealth(input: {
+    readonly key: string;
+    readonly url: string;
+    readonly owner: string;
+    readonly swarmId: string | null;
+    readonly observedAt: string;
+    readonly reachability: HubHealthObservation["reachability"];
+    readonly trust: HubHealthObservation["trust"];
+    readonly read: HubHealthObservation["read"];
+    /** Omit on read-only / probe / offline-fallback observations to preserve prior write status. */
+    readonly write?: HubHealthObservation["write"];
+    readonly lastSeq: number | null;
+    readonly lastHeadCid: string | null;
+    readonly outcome: "success" | "failure";
+    readonly errorCode: string | null;
+    readonly errorMessage: string | null;
+  }): void {
+    const prev = listHubHealthObservations(this.stateDir).get(input.key);
+    recordHubHealthObservation(
+      this.stateDir,
+      {
+        key: input.key,
+        url: input.url,
+        owner: input.owner,
+        swarmId: input.swarmId ?? prev?.swarmId ?? null,
+        observedAt: input.observedAt,
+        reachability: input.reachability,
+        trust: input.trust,
+        read: input.read,
+        write: input.write ?? prev?.write ?? "unknown",
+        lastSeq: input.lastSeq ?? prev?.lastSeq ?? null,
+        lastHeadCid: input.lastHeadCid ?? prev?.lastHeadCid ?? null,
+        lastSuccessAt:
+          input.outcome === "success"
+            ? input.observedAt
+            : (prev?.lastSuccessAt ?? null),
+        lastFailureAt:
+          input.outcome === "failure"
+            ? input.observedAt
+            : (prev?.lastFailureAt ?? null),
+        errorCode: input.errorCode,
+        errorMessage: input.errorMessage,
+      },
+      this.onDiagnostic ? { onDiagnostic: this.onDiagnostic } : {},
+    );
+  }
+
+  private recordOfflineFallbackObservation(
+    entry: HubSwarmEntry,
+    operation: string,
+    verified: OfflineVerifiedState,
+    cause: unknown,
+  ): void {
+    const now = new Date().toISOString();
+    const errMsg =
+      cause instanceof Error ? cause.message : "Hub unreachable (offline).";
+    recordDiagnosticEvent(
+      this.stateDir,
+      {
+        observedAt: now,
+        source: "daemon-hub",
+        swarm: {
+          alias: entry.alias,
+          url: entry.url,
+          owner: entry.owner,
+          swarmId: verified.swarmId,
+        },
+        operation,
+        status: "failed",
+        seq: verified.seq,
+        headCid: verified.headCid,
+        code: "HUB_UNAVAILABLE",
+        message: `${errMsg} Serving read-only result from verified offline cache.`,
+        mergeEvidence: "unknown",
+      },
+      this.onDiagnostic ? { onDiagnostic: this.onDiagnostic } : {},
+    );
+    this.recordMergedHealth({
+      key: this.healthKey(entry),
+      url: entry.url,
+      owner: entry.owner,
+      swarmId: verified.swarmId,
+      observedAt: now,
+      reachability: "error",
+      trust: "ok",
+      read: "ok",
+      lastSeq: verified.seq,
+      lastHeadCid: verified.headCid,
+      outcome: "failure",
+      errorCode: "HUB_UNAVAILABLE",
+      errorMessage: "Offline read-only fallback from verified cache.",
+    });
+  }
+
+  private async openOfflineVerifiedState(
+    entry: HubSwarmEntry,
+    signal?: AbortSignal,
+  ): Promise<OfflineVerifiedState | null> {
+    if (!entry.lastHeadCid || !entry.swarmId) return null;
+    const store = new IpfsStore({ dataDir: this.cacheDir });
+    try {
+      const headCid = CID.parse(entry.lastHeadCid).toV1();
+      const headBytes = await store.block.get(
+        headCid.toString(),
+        signal ? { signal } : undefined,
+      );
+      const head = decodeDagCborBlock<HubHead>(headCid, headBytes);
+      if ((head.v as unknown) !== 1 || !CID.asCID(head.current)) {
+        await store.close();
+        return null;
+      }
+      const snapshotCid = head.current.toV1();
+      const snapshotBytes = await store.block.get(
+        snapshotCid.toString(),
+        signal ? { signal } : undefined,
+      );
+      const snapshot = decodeDagCborBlock<HubSnapshot>(
+        snapshotCid,
+        snapshotBytes,
+      );
+      if (
+        (snapshot.v as unknown) !== 1 ||
+        !CID.asCID(snapshot.fsRootCid) ||
+        !CID.asCID(snapshot.authorityCid)
+      ) {
+        await store.close();
+        return null;
+      }
+      const authorityCid = snapshot.authorityCid.toV1();
+      const authorityBytes = await store.block.get(
+        authorityCid.toString(),
+        signal ? { signal } : undefined,
+      );
+      const authority = decodeDagCborBlock<HubAuthority>(
+        authorityCid,
+        authorityBytes,
+      );
+      await verifyHubAuthority(authority, entry.swarmId, entry.owner);
+      if (authority.authorityEpoch < entry.knownAuthorityEpoch) {
+        await store.close();
+        return null;
+      }
+      return {
+        store,
+        head,
+        snapshot,
+        authority,
+        swarmId: entry.swarmId,
+        headCid: headCid.toString(),
+        seq: snapshot.seq,
+        fsRootCid: snapshot.fsRootCid.toV1(),
+      };
+    } catch {
+      await store.close().catch(() => {});
+      return null;
+    }
+  }
+
+  private async createClient(
+    entry: HubSwarmEntry,
+    source: "daemon-hub" | "daemon-probe" = "daemon-hub",
+    options?: { createIdentity?: boolean; skipOnVerifiedHead?: boolean },
+  ): Promise<HubClient> {
+    const identity = await accountIdentity(
+      this.env,
+      options?.createIdentity ?? false,
+    );
+    const healthKey = this.healthKey(entry);
+    return new HubClient({
+      url: entry.url,
+      owner: entry.owner,
+      identity,
+      cacheDir: this.cacheDir,
+      ...(entry.swarmId ? { swarmId: entry.swarmId } : {}),
+      knownAuthorityEpoch: entry.knownAuthorityEpoch,
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      onObservation: (obs) => {
+        const now = new Date().toISOString();
+        recordDiagnosticEvent(
+          this.stateDir,
+          {
+            observedAt: now,
+            source,
+            swarm: {
+              alias: entry.alias,
+              url: obs.url,
+              owner: obs.owner,
+              swarmId: obs.swarmId ?? entry.swarmId ?? null,
+            },
+            operation: obs.operation,
+            status: obs.status,
+            path: obs.path,
+            expectedCid: obs.expectedCid,
+            actualCid: obs.actualCid,
+            seq: obs.seq,
+            headCid: obs.headCid,
+            code: obs.code,
+            message: obs.message,
+            mergeEvidence: "unknown",
+          },
+          this.onDiagnostic ? { onDiagnostic: this.onDiagnostic } : {},
+        );
+        const isAuthDenied =
+          obs.httpStatus === 401 ||
+          obs.httpStatus === 403 ||
+          obs.code === "FORBIDDEN" ||
+          obs.code === "UNAUTHORIZED";
+        const isUnavailable = obs.code === "HUB_UNAVAILABLE";
+        this.recordMergedHealth({
+          key: healthKey,
+          url: obs.url,
+          owner: obs.owner,
+          swarmId: obs.swarmId ?? entry.swarmId ?? null,
+          observedAt: now,
+          reachability: isUnavailable ? "error" : "ok",
+          trust: isUnavailable ? "unknown" : "ok",
+          read: isUnavailable ? "unknown" : "ok",
+          ...(isUnavailable
+            ? {}
+            : {
+                write:
+                  obs.status === "succeeded"
+                    ? "ok"
+                    : isAuthDenied
+                      ? "denied"
+                      : obs.status === "conflict"
+                        ? "ok"
+                        : "error",
+              }),
+          lastSeq: obs.seq ?? entry.lastSeq ?? null,
+          lastHeadCid: obs.headCid ?? entry.lastHeadCid ?? null,
+          outcome: obs.status === "succeeded" ? "success" : "failure",
+          errorCode: obs.code,
+          errorMessage: obs.message,
+        });
+      },
+      ...(!options?.skipOnVerifiedHead
+        ? {
+            onVerifiedHead: async (verified) => {
+              const now = new Date().toISOString();
+              this.recordMergedHealth({
+                key: healthKey,
+                url: entry.url,
+                owner: entry.owner,
+                swarmId: verified.swarmId,
+                observedAt: now,
+                reachability: "ok",
+                trust: "ok",
+                read: "ok",
+                lastSeq: verified.seq,
+                lastHeadCid: verified.headCid,
+                outcome: "success",
+                errorCode: null,
+                errorMessage: null,
+              });
+              await this.mutex.run(HUB_REGISTRY_LOCK, async () => {
+                const current =
+                  (await getHubSwarm(this.stateDir, entry.alias)) ?? entry;
+                await saveHubSwarm(this.stateDir, {
+                  ...current,
+                  swarmId: verified.swarmId,
+                  knownAuthorityEpoch: Math.max(
+                    current.knownAuthorityEpoch,
+                    verified.authorityEpoch,
+                  ),
+                  lastSeq: verified.seq,
+                  lastHeadCid: verified.headCid,
+                });
+              });
+            },
+          }
+        : {}),
+    });
+  }
+
+  async join(params: {
+    readonly url: string;
+    readonly owner: string;
+    readonly name?: string;
+    readonly note?: string;
+    readonly joinCode?: string;
+    readonly alias?: string;
+    readonly swarmId?: string;
+  }): Promise<HubJoinResult> {
+    try {
+      const url = normalizeHubUrl(params.url);
+      const owner = params.owner.trim();
+      if (!owner) {
+        syntax("swarm join requires a non-empty owner public key.");
+      }
+      const swarmIdOpt = params.swarmId?.trim();
+      if (swarmIdOpt !== undefined && !/^[a-f0-9]{16}$/u.test(swarmIdOpt)) {
+        syntax("--swarm-id must be 16 lowercase hexadecimal characters.");
+      }
+      const alias = params.alias?.trim() || deriveDefaultAlias(url);
+      const name = params.name?.trim() || "member";
+
+      // Pre-check alias conflict before network I/O.
+      const preExisting = await getHubSwarm(this.stateDir, alias);
+      if (preExisting && preExisting.owner !== owner) {
+        throw new HostError(
+          `Hub Swarm alias "${alias}" is already bound to a different Owner (${preExisting.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
+          1,
+          "ALIAS_CONFLICT",
+          "hub",
+        );
+      }
+
+      const identity = await accountIdentity(this.env, true);
+      const client = new HubClient({
+        url,
+        owner,
+        identity,
+        cacheDir: this.cacheDir,
+        ...(swarmIdOpt ? { swarmId: swarmIdOpt } : {}),
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      });
+      const receipt = await client.join({
+        name,
+        ...(params.note !== undefined ? { note: params.note } : {}),
+        ...(params.joinCode !== undefined ? { joinCode: params.joinCode } : {}),
+      });
+
+      const saved = await this.mutex.run(HUB_REGISTRY_LOCK, async () => {
+        const current = await getHubSwarm(this.stateDir, alias);
+        if (current && current.owner !== owner) {
+          throw new HostError(
+            `Hub Swarm alias "${alias}" is already bound to a different Owner (${current.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
+            1,
+            "ALIAS_CONFLICT",
+            "hub",
+          );
+        }
+        const mergedSwarmId = swarmIdOpt ?? current?.swarmId;
+        return saveHubSwarm(this.stateDir, {
+          alias,
+          url,
+          owner,
+          ...(mergedSwarmId !== undefined ? { swarmId: mergedSwarmId } : {}),
+          knownAuthorityEpoch: Math.max(current?.knownAuthorityEpoch ?? 1, 1),
+          ...(current?.lastSeq !== undefined
+            ? { lastSeq: current.lastSeq }
+            : {}),
+          ...(current?.lastHeadCid !== undefined
+            ? { lastHeadCid: current.lastHeadCid }
+            : {}),
+        });
+      });
+      return {
+        alias: saved.alias,
+        url: saved.url,
+        owner: saved.owner,
+        publicKey: identity.publicKey,
+        requestId: receipt.requestId,
+        expiresAt: receipt.expiresAt,
+      };
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async connect(params: {
+    readonly url: string;
+    readonly owner: string;
+    readonly alias?: string;
+    readonly swarmId?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<HubConnectResult> {
+    try {
+      const url = normalizeHubUrl(params.url);
+      const owner = params.owner.trim();
+      if (!owner) {
+        syntax("swarm connect requires a non-empty owner public key.");
+      }
+      const swarmIdOpt = params.swarmId?.trim();
+      if (swarmIdOpt !== undefined && !/^[a-f0-9]{16}$/u.test(swarmIdOpt)) {
+        syntax("--swarm-id must be 16 lowercase hexadecimal characters.");
+      }
+      const alias = params.alias?.trim() || deriveDefaultAlias(url);
+
+      const preExisting = await getHubSwarm(this.stateDir, alias);
+      if (preExisting && preExisting.owner !== owner) {
+        throw new HostError(
+          `Hub Swarm alias "${alias}" is already bound to a different Owner (${preExisting.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
+          1,
+          "ALIAS_CONFLICT",
+          "hub",
+        );
+      }
+
+      const identity = await accountIdentity(this.env, true);
+      const pinnedSwarmId = swarmIdOpt ?? preExisting?.swarmId;
+      const client = new HubClient({
+        url,
+        owner,
+        identity,
+        cacheDir: this.cacheDir,
+        ...(pinnedSwarmId ? { swarmId: pinnedSwarmId } : {}),
+        knownAuthorityEpoch: preExisting?.knownAuthorityEpoch ?? 1,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      });
+
+      const verified = await this.mutex.run(
+        this.cacheLockKey({ url, owner }),
+        () =>
+          client.fetchVerifiedInfo(
+            params.signal ? { signal: params.signal } : undefined,
+          ),
+      );
+
+      const now = new Date().toISOString();
+      this.recordMergedHealth({
+        key: this.healthKey({ url, owner }),
+        url,
+        owner,
+        swarmId: verified.info.swarmId,
+        observedAt: now,
+        reachability: "ok",
+        trust: "ok",
+        read: "ok",
+        lastSeq: verified.info.seq,
+        lastHeadCid: verified.info.headCid,
+        outcome: "success",
+        errorCode: null,
+        errorMessage: null,
+      });
+
+      const saved = await this.mutex.run(HUB_REGISTRY_LOCK, async () => {
+        const current = await getHubSwarm(this.stateDir, alias);
+        if (current && current.owner !== owner) {
+          throw new HostError(
+            `Hub Swarm alias "${alias}" is already bound to a different Owner (${current.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
+            1,
+            "ALIAS_CONFLICT",
+            "hub",
+          );
+        }
+        return saveHubSwarm(this.stateDir, {
+          alias,
+          url,
+          owner,
+          swarmId: verified.info.swarmId,
+          knownAuthorityEpoch: Math.max(
+            current?.knownAuthorityEpoch ?? 1,
+            preExisting?.knownAuthorityEpoch ?? 1,
+            verified.authority.authorityEpoch,
+          ),
+          lastSeq: verified.info.seq,
+          lastHeadCid: verified.info.headCid,
+        });
+      });
+
+      return {
+        alias: saved.alias,
+        url: saved.url,
+        owner: saved.owner,
+        swarmId: verified.info.swarmId,
+        name: verified.info.name,
+        seq: verified.info.seq,
+        headCid: verified.info.headCid,
+        authorityEpoch: verified.authority.authorityEpoch,
+      };
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async clearLegacyDefaultAlias(): Promise<void> {
+    await this.mutex.run(HUB_REGISTRY_LOCK, async () => {
+      if ((await getDefaultHubSwarmAlias(this.stateDir)) !== null) {
+        await setDefaultHubSwarmAlias(this.stateDir, null);
+      }
+    });
+  }
+
+  async remove(ref: string): Promise<HubRemoveResult | undefined> {
+    const trimmed = ref.trim();
+    if (trimmed === LOCAL_SWARM_ALIAS || trimmed === LOCAL_SWARM_URL) {
+      throw new HostError(
+        'Cannot remove the built-in "local" Swarm.',
+        2,
+        "INVALID_ARGUMENT",
+        "hub",
+      );
+    }
+    return this.mutex.run(HUB_REGISTRY_LOCK, async () => {
+      const removed = await removeHubSwarm(this.stateDir, trimmed);
+      if (!removed) return undefined;
+      return {
+        removed: removed.alias,
+        url: removed.url,
+        hub: true,
+      };
+    });
+  }
+
+  async updateProfile(
+    ref: string,
+    params: { readonly name: string; readonly description?: string },
+  ): Promise<HubProfileUpdateResult> {
+    const entry = await this.requireEntry(ref);
+    const name = params.name.trim();
+    if (!name) {
+      syntax("Hub Swarm profile update requires a non-empty name.");
+    }
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const receipt = await client.updateProfile({
+          name,
+          ...(params.description !== undefined
+            ? { description: params.description }
+            : {}),
+        });
+        const now = new Date().toISOString();
+        recordDiagnosticEvent(
+          this.stateDir,
+          {
+            observedAt: now,
+            source: "daemon-hub",
+            swarm: {
+              alias: entry.alias,
+              url: entry.url,
+              owner: entry.owner,
+              swarmId: client.swarmId ?? entry.swarmId ?? null,
+            },
+            operation: "profile.update",
+            status: "succeeded",
+            seq: receipt.seq,
+            headCid: receipt.headCid,
+            mergeEvidence: "unknown",
+          },
+          this.onDiagnostic ? { onDiagnostic: this.onDiagnostic } : {},
+        );
+        this.recordMergedHealth({
+          key: this.healthKey(entry),
+          url: entry.url,
+          owner: entry.owner,
+          swarmId: client.swarmId ?? entry.swarmId ?? null,
+          observedAt: now,
+          reachability: "ok",
+          trust: "ok",
+          read: "ok",
+          write: "ok",
+          lastSeq: receipt.seq,
+          lastHeadCid: receipt.headCid,
+          outcome: "success",
+          errorCode: null,
+          errorMessage: null,
+        });
+        return {
+          mode: "hub" as const,
+          alias: entry.alias,
+          url: entry.url,
+          name,
+          ...(params.description !== undefined
+            ? { description: params.description }
+            : {}),
+          seq: receipt.seq,
+          headCid: receipt.headCid,
+        };
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async status(
+    ref: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<HubStatusResult> {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        try {
+          const verified = await client.fetchVerifiedInfo(
+            options?.signal ? { signal: options.signal } : undefined,
+          );
+          let meta: {
+            templatePath?: string;
+            registryPath?: string;
+            skillPath?: string;
+          } | null = null;
+          try {
+            const metaCat = await client.catTarget(
+              { path: ".ipab/meta" },
+              options?.signal ? { signal: options.signal } : undefined,
+            );
+            const parsedMeta: unknown = JSON.parse(
+              new TextDecoder("utf-8").decode(metaCat.bytes),
+            );
+            if (
+              typeof parsedMeta === "object" &&
+              parsedMeta !== null &&
+              !Array.isArray(parsedMeta)
+            ) {
+              const record = parsedMeta as Record<string, unknown>;
+              meta = {
+                ...(typeof record.templatePath === "string"
+                  ? { templatePath: record.templatePath }
+                  : {}),
+                ...(typeof record.registryPath === "string"
+                  ? { registryPath: record.registryPath }
+                  : {}),
+                ...(typeof record.skillPath === "string"
+                  ? { skillPath: record.skillPath }
+                  : {}),
+              };
+            }
+          } catch {
+            meta = null;
+          }
+          return {
+            mode: "hub" as const,
+            alias: entry.alias,
+            url: entry.url,
+            swarmId: verified.info.swarmId,
+            name: verified.info.name,
+            owner: verified.info.owner,
+            hubPublicKey: verified.info.hubPublicKey,
+            authorityEpoch: verified.authority.authorityEpoch,
+            seq: verified.info.seq,
+            headCid: verified.info.headCid,
+            fsRootCid: verified.snapshot.fsRootCid.toV1().toString(),
+            limits: verified.info.limits,
+            meta,
+          };
+        } catch (cause) {
+          if (!options?.refresh && isHubUnavailable(cause)) {
+            const offline = await this.openOfflineVerifiedState(
+              entry,
+              options?.signal,
+            );
+            if (offline) {
+              try {
+                this.recordOfflineFallbackObservation(
+                  entry,
+                  "swarm.status",
+                  offline,
+                  cause,
+                );
+                return {
+                  mode: "hub" as const,
+                  alias: entry.alias,
+                  url: entry.url,
+                  swarmId: offline.swarmId,
+                  name: entry.alias,
+                  owner: entry.owner,
+                  hubPublicKey: null,
+                  authorityEpoch: offline.authority.authorityEpoch,
+                  seq: offline.seq,
+                  headCid: offline.headCid,
+                  fsRootCid: offline.fsRootCid.toString(),
+                  limits: { ...DEFAULT_HUB_LIMITS },
+                  offline: true as const,
+                };
+              } finally {
+                await offline.store.close();
+              }
+            }
+          }
+          throw cause;
+        }
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async members(
+    ref: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<HubMembersResult> {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        await client.fetchVerifiedInfo(
+          options?.signal ? { signal: options.signal } : undefined,
+        );
+        const result = await client.listMembers();
+        return {
+          mode: "hub" as const,
+          alias: entry.alias,
+          url: entry.url,
+          members: result.members,
+        };
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async meta(
+    ref: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<HubMetaResult> {
+    const statusResult = await this.status(ref, options);
+    return {
+      swarm: statusResult.url,
+      alias: statusResult.alias,
+      swarmId: statusResult.swarmId,
+      headCid: statusResult.headCid,
+      seq: statusResult.seq,
+      authorityEpoch: statusResult.authorityEpoch,
+      fsRootCid: statusResult.fsRootCid,
+      meta: {
+        name: statusResult.name,
+        title: statusResult.name,
+        description: "",
+        owner: statusResult.owner,
+        swarmId: statusResult.swarmId,
+      },
+      ...(statusResult.offline ? { offline: true as const } : {}),
+    };
+  }
+
+  async sync(
+    ref: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<HubSyncResult> {
+    const entry = await this.requireEntry(ref);
+    const previousHeadCid = entry.lastHeadCid ?? null;
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const verified = await client.fetchVerifiedInfo(
+          options?.signal ? { signal: options.signal } : undefined,
+        );
+        return {
+          swarm: entry.url,
+          alias: entry.alias,
+          swarmId: verified.info.swarmId,
+          previousHeadCid,
+          headCid: verified.info.headCid,
+          seq: verified.info.seq,
+          authorityEpoch: verified.authority.authorityEpoch,
+          updated: previousHeadCid !== verified.info.headCid,
+        };
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async fsLs(
+    ref: string,
+    params: {
+      readonly path?: string;
+      readonly all?: boolean;
+      readonly recursive?: boolean;
+      readonly refresh?: boolean;
+      readonly signal?: AbortSignal;
+    } = {},
+  ): Promise<
+    HubFsListResult & {
+      readonly swarm: string;
+      readonly alias: string;
+      readonly rootCid: string;
+      readonly all: boolean;
+      readonly offline?: true;
+    }
+  > {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        try {
+          const result = await client.ls(params.path, {
+            all: Boolean(params.all),
+            recursive: Boolean(params.recursive),
+            ...(params.signal ? { signal: params.signal } : {}),
+          });
+          return {
+            ...result,
+            swarm: entry.url,
+            alias: entry.alias,
+            rootCid: result.fsRootCid,
+            all: Boolean(params.all),
+          };
+        } catch (cause) {
+          if (!params.refresh && isHubUnavailable(cause)) {
+            const offline = await this.openOfflineVerifiedState(
+              entry,
+              params.signal,
+            );
+            if (offline) {
+              try {
+                const normalized = normalizeSwarmFsPath(params.path ?? "", {
+                  allowRoot: true,
+                  allowTrailingSlash: true,
+                });
+                const targetCid = normalized.isRoot
+                  ? offline.fsRootCid
+                  : await resolveUnixfsPath(
+                      offline.store,
+                      offline.fsRootCid,
+                      normalized.path,
+                    );
+                if (!targetCid) {
+                  throw new HubError(
+                    404,
+                    "NOT_FOUND",
+                    `Path "${normalized.path}" does not exist.`,
+                  );
+                }
+                const entries: HubFsListEntry[] = [];
+                const walk = async (
+                  dirCid: CID,
+                  prefix: string,
+                ): Promise<void> => {
+                  const links = await listUnixfsDirectoryLinks(
+                    offline.store,
+                    dirCid,
+                  );
+                  const childEntries = [...links.entries()]
+                    .filter(
+                      ([name]) =>
+                        prefix !== "" ||
+                        Boolean(params.all) ||
+                        !ROOT_METADATA_FILES.has(name),
+                    )
+                    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+                  for (const [name, link] of childEntries) {
+                    const entryPath = prefix ? `${prefix}/${name}` : name;
+                    const bytes = await offline.store.block.get(
+                      link.cid.toString(),
+                      params.signal ? { signal: params.signal } : undefined,
+                    );
+                    const classified = classifyUnixfsBlock(link.cid, bytes);
+                    entries.push({
+                      name,
+                      path: entryPath,
+                      cid: link.cid.toString(),
+                      kind: classified.kind,
+                      size: classified.size,
+                    });
+                    if (params.recursive && classified.kind === "directory") {
+                      await walk(link.cid, entryPath);
+                    }
+                  }
+                };
+                await walk(targetCid.toV1(), normalized.path);
+                this.recordOfflineFallbackObservation(
+                  entry,
+                  "fs.ls",
+                  offline,
+                  cause,
+                );
+                return {
+                  path: normalized.path,
+                  kind: "directory" as const,
+                  entries,
+                  recursive: Boolean(params.recursive),
+                  truncated: false,
+                  skippedSubtrees: 0,
+                  seq: offline.seq,
+                  headCid: offline.headCid,
+                  fsRootCid: offline.fsRootCid.toString(),
+                  swarm: entry.url,
+                  alias: entry.alias,
+                  rootCid: offline.fsRootCid.toString(),
+                  all: Boolean(params.all),
+                  offline: true as const,
+                };
+              } catch (offlineErr) {
+                if (
+                  offlineErr instanceof HubError &&
+                  offlineErr.code === "NOT_FOUND"
+                ) {
+                  throw offlineErr;
+                }
+                // Missing cached blocks -> fall through to original HUB_UNAVAILABLE.
+              } finally {
+                await offline.store.close();
+              }
+            }
+          }
+          throw cause;
+        }
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async fsStat(
+    ref: string,
+    params: {
+      readonly path: string;
+      readonly refresh?: boolean;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<
+    HubFsStatResult & {
+      readonly swarm: string;
+      readonly alias: string;
+      readonly rootCid: string;
+      readonly snapshotVersion: "hub";
+      readonly offline?: true;
+    }
+  > {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        try {
+          const result = await client.stat(
+            params.path,
+            params.signal ? { signal: params.signal } : undefined,
+          );
+          return {
+            ...result,
+            swarm: entry.url,
+            alias: entry.alias,
+            rootCid: result.fsRootCid,
+            snapshotVersion: "hub" as const,
+          };
+        } catch (cause) {
+          if (!params.refresh && isHubUnavailable(cause)) {
+            const offline = await this.openOfflineVerifiedState(
+              entry,
+              params.signal,
+            );
+            if (offline) {
+              try {
+                const normalized = normalizeSwarmFsPath(params.path, {
+                  allowRoot: true,
+                  allowTrailingSlash: true,
+                });
+                const targetCid = normalized.isRoot
+                  ? offline.fsRootCid
+                  : await resolveUnixfsPath(
+                      offline.store,
+                      offline.fsRootCid,
+                      normalized.path,
+                    );
+                if (!targetCid) {
+                  throw new HubError(
+                    404,
+                    "NOT_FOUND",
+                    `Path "${normalized.path}" does not exist.`,
+                  );
+                }
+                const bytes = await offline.store.block.get(
+                  targetCid.toString(),
+                  params.signal ? { signal: params.signal } : undefined,
+                );
+                const classified = classifyUnixfsBlock(targetCid, bytes);
+                this.recordOfflineFallbackObservation(
+                  entry,
+                  "fs.stat",
+                  offline,
+                  cause,
+                );
+                if (classified.kind === "directory") {
+                  const dir = decodeUnixfsDirectory(bytes);
+                  return {
+                    path: normalized.path,
+                    cid: targetCid.toString(),
+                    kind: "directory" as const,
+                    size: null,
+                    isBundle: dir.links.has(".bundle.yaml"),
+                    entryCount: dir.links.size,
+                    seq: offline.seq,
+                    headCid: offline.headCid,
+                    fsRootCid: offline.fsRootCid.toString(),
+                    swarm: entry.url,
+                    alias: entry.alias,
+                    rootCid: offline.fsRootCid.toString(),
+                    snapshotVersion: "hub" as const,
+                    offline: true as const,
+                  };
+                }
+                return {
+                  path: normalized.path,
+                  cid: targetCid.toString(),
+                  kind: "file" as const,
+                  size: classified.size,
+                  seq: offline.seq,
+                  headCid: offline.headCid,
+                  fsRootCid: offline.fsRootCid.toString(),
+                  swarm: entry.url,
+                  alias: entry.alias,
+                  rootCid: offline.fsRootCid.toString(),
+                  snapshotVersion: "hub" as const,
+                  offline: true as const,
+                };
+              } catch (offlineErr) {
+                if (
+                  offlineErr instanceof HubError &&
+                  offlineErr.code === "NOT_FOUND"
+                ) {
+                  throw offlineErr;
+                }
+              } finally {
+                await offline.store.close();
+              }
+            }
+          }
+          throw cause;
+        }
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async fsCat(
+    ref: string,
+    params: {
+      readonly path?: string;
+      readonly cid?: string;
+      readonly subpath?: string;
+      readonly offset?: number;
+      readonly limit?: number;
+      readonly raw?: boolean;
+      readonly refresh?: boolean;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<
+    HubFsCatResult & {
+      readonly swarm: string;
+      readonly alias: string;
+      readonly offline?: true;
+    }
+  > {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const target = params.cid
+          ? {
+              cid: params.cid,
+              ...(params.subpath ? { subpath: params.subpath } : {}),
+            }
+          : { path: params.path ?? "" };
+        try {
+          const result = await client.catTarget(target, {
+            ...(params.offset !== undefined ? { offset: params.offset } : {}),
+            ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            ...(params.raw !== undefined ? { raw: params.raw } : {}),
+            ...(params.signal ? { signal: params.signal } : {}),
+          });
+          return {
+            ...result,
+            swarm: entry.url,
+            alias: entry.alias,
+          };
+        } catch (cause) {
+          if (!params.refresh && isHubUnavailable(cause)) {
+            const offline = await this.openOfflineVerifiedState(
+              entry,
+              params.signal,
+            );
+            if (offline) {
+              try {
+                const offset = params.offset ?? 0;
+                const limit = params.limit;
+                const raw = Boolean(params.raw);
+                let targetCid: CID;
+                let displayPath: string;
+                if (params.cid) {
+                  const rootCid = CID.parse(params.cid).toV1();
+                  if (params.subpath) {
+                    const normalizedSub = normalizeSwarmFsPath(params.subpath, {
+                      allowRoot: false,
+                      allowTrailingSlash: false,
+                    });
+                    const resolved = await resolveUnixfsPath(
+                      offline.store,
+                      rootCid,
+                      normalizedSub.path,
+                    );
+                    if (!resolved) {
+                      throw new HubError(
+                        404,
+                        "NOT_FOUND",
+                        `Path "${normalizedSub.path}" does not exist under ${rootCid.toString()}.`,
+                      );
+                    }
+                    targetCid = resolved.toV1();
+                    displayPath = `ipfs://${rootCid.toString()}/${normalizedSub.path}`;
+                  } else {
+                    targetCid = rootCid;
+                    displayPath = `ipfs://${rootCid.toString()}`;
+                  }
+                } else {
+                  const normalized = normalizeSwarmFsPath(params.path ?? "", {
+                    allowRoot: true,
+                    allowTrailingSlash: false,
+                  });
+                  displayPath = normalized.path || "/";
+                  if (normalized.isRoot) {
+                    targetCid = offline.fsRootCid;
+                  } else {
+                    const resolved = await resolveUnixfsPath(
+                      offline.store,
+                      offline.fsRootCid,
+                      normalized.path,
+                    );
+                    if (!resolved) {
+                      throw new HubError(
+                        404,
+                        "NOT_FOUND",
+                        `Path "${normalized.path}" does not exist.`,
+                      );
+                    }
+                    targetCid = resolved.toV1();
+                  }
+                }
+
+                const sliceResult = (
+                  fullBytes: Uint8Array,
+                  cid: CID,
+                  kind: "file" | "cbor" | "other",
+                  entryPath?: string,
+                ) => {
+                  const end = limit !== undefined ? offset + limit : undefined;
+                  const sliced =
+                    offset >= fullBytes.byteLength
+                      ? new Uint8Array(0)
+                      : fullBytes.subarray(offset, end);
+                  const truncated =
+                    end !== undefined && end < fullBytes.byteLength;
+                  return {
+                    bytes: sliced,
+                    cid: cid.toString(),
+                    kind,
+                    path: displayPath,
+                    size: fullBytes.byteLength,
+                    offset,
+                    truncated,
+                    seq: offline.seq,
+                    headCid: offline.headCid,
+                    ...(entryPath !== undefined ? { entryPath } : {}),
+                    swarm: entry.url,
+                    alias: entry.alias,
+                    offline: true as const,
+                  };
+                };
+
+                const rootBytes = await offline.store.block.get(
+                  targetCid.toString(),
+                  params.signal ? { signal: params.signal } : undefined,
+                );
+                if (targetCid.code !== 0x55 && targetCid.code !== dagPb.code) {
+                  const kind =
+                    targetCid.code === dagCbor.code ? "cbor" : "other";
+                  if (!raw) {
+                    throw new HostError(
+                      `Target is a ${kind} IPLD block, not a UnixFS file. Pass --raw to output raw block bytes.`,
+                      1,
+                      "NOT_A_FILE",
+                      "state",
+                    );
+                  }
+                  this.recordOfflineFallbackObservation(
+                    entry,
+                    "fs.cat",
+                    offline,
+                    cause,
+                  );
+                  return sliceResult(rootBytes, targetCid, kind);
+                }
+
+                let fileCid = targetCid;
+                let fileBlockBytes = rootBytes;
+                let classified = classifyUnixfsBlock(fileCid, fileBlockBytes);
+                let entryPath: string | undefined;
+
+                if (classified.kind === "directory") {
+                  let resolvedEntryCid: CID | undefined;
+                  try {
+                    const bundle = await openBundle(targetCid, {
+                      resolveCid: (cid, req) =>
+                        offline.store.block.get(cid.toString(), {
+                          ...(req.signal ? { signal: req.signal } : {}),
+                        }),
+                      ...(params.signal ? { signal: params.signal } : {}),
+                    });
+                    const contentFiles = bundle.files.filter(
+                      (file) =>
+                        file !== ".bundle.yaml" && file !== ".bundle-type.yaml",
+                    );
+                    if (
+                      contentFiles.length === 1 &&
+                      contentFiles[0] === bundle.manifest.entry
+                    ) {
+                      const candidate = await resolveUnixfsPath(
+                        offline.store,
+                        targetCid,
+                        bundle.manifest.entry,
+                      );
+                      if (candidate) {
+                        resolvedEntryCid = candidate.toV1();
+                        entryPath = bundle.manifest.entry;
+                      }
+                    }
+                  } catch {
+                    resolvedEntryCid = undefined;
+                  }
+                  if (!resolvedEntryCid) {
+                    throw new HostError(
+                      `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+                      1,
+                      "IS_DIRECTORY",
+                      "state",
+                    );
+                  }
+                  fileCid = resolvedEntryCid;
+                  fileBlockBytes = await offline.store.block.get(
+                    fileCid.toString(),
+                    params.signal ? { signal: params.signal } : undefined,
+                  );
+                  classified = classifyUnixfsBlock(fileCid, fileBlockBytes);
+                  if (classified.kind === "directory") {
+                    throw new HostError(
+                      `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+                      1,
+                      "IS_DIRECTORY",
+                      "state",
+                    );
+                  }
+                }
+
+                const node = await offline.store.read(
+                  fileCid,
+                  params.signal ? { signal: params.signal } : undefined,
+                );
+                if (node.type === "directory") {
+                  throw new HostError(
+                    `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+                    1,
+                    "IS_DIRECTORY",
+                    "state",
+                  );
+                }
+                const chunks: Uint8Array[] = [];
+                let total = 0;
+                for await (const chunk of node.content()) {
+                  chunks.push(chunk);
+                  total += chunk.byteLength;
+                }
+                const fullBytes = new Uint8Array(total);
+                let pos = 0;
+                for (const chunk of chunks) {
+                  fullBytes.set(chunk, pos);
+                  pos += chunk.byteLength;
+                }
+                this.recordOfflineFallbackObservation(
+                  entry,
+                  "fs.cat",
+                  offline,
+                  cause,
+                );
+                return sliceResult(fullBytes, fileCid, "file", entryPath);
+              } catch (offlineErr) {
+                if (
+                  offlineErr instanceof HostError ||
+                  (offlineErr instanceof HubError &&
+                    offlineErr.code === "NOT_FOUND")
+                ) {
+                  throw offlineErr;
+                }
+              } finally {
+                await offline.store.close();
+              }
+            }
+          }
+          throw cause;
+        }
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async fsSet(
+    ref: string,
+    params: {
+      readonly path: string;
+      readonly cid?: string;
+      readonly source?: string;
+      readonly expect?: string | null;
+      readonly replace?: boolean;
+      readonly sourceStore?: IpfsStore;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly path: string;
+    readonly cid: string;
+    readonly changed: boolean;
+    readonly seq: number;
+    readonly headCid: string;
+    readonly swarm: string;
+    readonly alias: string;
+  }> {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        // When writing a CID that exists in Daemon's local IpfsStore (e.g. App Session outputCid
+        // or previously imported content), upload its reachable DAG blocks to the Hub first.
+        if (params.cid !== undefined && params.sourceStore) {
+          const cidV1 = CID.parse(params.cid).toV1().toString();
+          if (await storeHasBlock(params.sourceStore, cidV1, params.signal)) {
+            await client.fetchVerifiedInfo(
+              params.signal ? { signal: params.signal } : undefined,
+            );
+            await client.uploadDag(
+              params.sourceStore,
+              cidV1,
+              params.signal ? { signal: params.signal } : undefined,
+            );
+          }
+        }
+        const target =
+          params.source !== undefined
+            ? { source: params.source }
+            : { cid: params.cid! };
+        const result = await client.setPathCid(params.path, target, {
+          ...(params.expect !== undefined ? { expect: params.expect } : {}),
+          ...(params.replace !== undefined ? { replace: params.replace } : {}),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        return {
+          ...result,
+          swarm: entry.url,
+          alias: entry.alias,
+        };
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async fsRm(
+    ref: string,
+    params: {
+      readonly path: string;
+      readonly expect?: string;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly path: string;
+    readonly removedCid: string;
+    readonly seq: number;
+    readonly headCid: string;
+    readonly swarm: string;
+    readonly alias: string;
+  }> {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const result = await client.removePath(params.path, {
+          ...(params.expect !== undefined ? { expect: params.expect } : {}),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        return {
+          ...result,
+          swarm: entry.url,
+          alias: entry.alias,
+        };
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async publish(
+    ref: string,
+    params: {
+      readonly path: string;
+      readonly source: string;
+      readonly expect?: string | null;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly path: string;
+    readonly cid: string;
+    readonly contentCid: string;
+    readonly expectedCid: string | null;
+    readonly seq: number;
+    readonly headCid: string;
+    readonly upload: HubUploadDagResult;
+    readonly swarm: string;
+    readonly alias: string;
+  }> {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const result = await client.publishSource(params.path, params.source, {
+          ...(params.expect !== undefined ? { expect: params.expect } : {}),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        return {
+          ...result,
+          contentCid: result.cid,
+          swarm: entry.url,
+          alias: entry.alias,
+        };
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async get(
+    ref: string,
+    params: {
+      readonly path?: string;
+      readonly cid?: string;
+      readonly destination?: string;
+      readonly raw?: boolean;
+      readonly refresh?: boolean;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<
+    FsExportResult & {
+      readonly directory: string;
+      readonly seq: number;
+      readonly headCid: string;
+      readonly swarm: string;
+      readonly alias: string;
+      readonly offline?: true;
+    }
+  > {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const target: { path?: string; cid?: string } = {
+          ...(params.path !== undefined ? { path: params.path } : {}),
+          ...(params.cid !== undefined ? { cid: params.cid } : {}),
+        };
+        try {
+          const result = await client.exportTarget(target, params.destination, {
+            ...(params.raw !== undefined ? { raw: params.raw } : {}),
+            ...(params.signal ? { signal: params.signal } : {}),
+          });
+          return {
+            ...result,
+            destination: result.destination,
+            directory: result.directory,
+            swarm: entry.url,
+            alias: entry.alias,
+          };
+        } catch (cause) {
+          if (!params.refresh && isHubUnavailable(cause)) {
+            const offline = await this.openOfflineVerifiedState(
+              entry,
+              params.signal,
+            );
+            if (offline) {
+              try {
+                let targetCid: CID;
+                let sourcePath: string | undefined;
+                if (params.cid) {
+                  targetCid = CID.parse(params.cid).toV1();
+                  sourcePath = params.path;
+                } else {
+                  const normalized = normalizeSwarmFsPath(params.path ?? "", {
+                    allowRoot: true,
+                    allowTrailingSlash: true,
+                  });
+                  sourcePath = normalized.path;
+                  const resolved = normalized.isRoot
+                    ? offline.fsRootCid
+                    : await resolveUnixfsPath(
+                        offline.store,
+                        offline.fsRootCid,
+                        normalized.path,
+                      );
+                  if (!resolved) {
+                    throw new HubError(
+                      404,
+                      "NOT_FOUND",
+                      `Path "${normalized.path}" does not exist.`,
+                    );
+                  }
+                  targetCid = resolved.toV1();
+                }
+
+                const exported = await exportFsTarget(
+                  offline.store,
+                  targetCid.toString(),
+                  {
+                    ...(params.destination !== undefined
+                      ? { output: params.destination }
+                      : {}),
+                    ...(params.raw !== undefined ? { raw: params.raw } : {}),
+                    ...(sourcePath !== undefined ? { sourcePath } : {}),
+                    ...(params.signal ? { signal: params.signal } : {}),
+                  },
+                );
+                this.recordOfflineFallbackObservation(
+                  entry,
+                  "get",
+                  offline,
+                  cause,
+                );
+                return {
+                  ...exported,
+                  directory: exported.destination,
+                  seq: offline.seq,
+                  headCid: offline.headCid,
+                  swarm: entry.url,
+                  alias: entry.alias,
+                  offline: true as const,
+                };
+              } catch (offlineErr) {
+                if (
+                  offlineErr instanceof HostError ||
+                  (offlineErr instanceof HubError &&
+                    offlineErr.code === "NOT_FOUND")
+                ) {
+                  throw offlineErr;
+                }
+              } finally {
+                await offline.store.close();
+              }
+            }
+          }
+          throw cause;
+        }
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async resolvePath(
+    ref: string,
+    path: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<{
+    readonly entry: HubSwarmEntry;
+    readonly cid: string;
+    readonly path: string;
+    readonly seq: number;
+    readonly headCid: string;
+    readonly fsRootCid: string;
+    readonly offline?: true;
+  }> {
+    const entry = await this.requireEntry(ref);
+    const statResult = await this.fsStat(entry.alias, {
+      path,
+      ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    return {
+      entry,
+      cid: statResult.cid,
+      path: statResult.path,
+      seq: statResult.seq,
+      headCid: statResult.headCid,
+      fsRootCid: statResult.fsRootCid,
+      ...(statResult.offline ? { offline: true as const } : {}),
+    };
+  }
+
+  async bridgeCidToStore(
+    entryOrRef: HubSwarmEntry | string,
+    cid: string | CID,
+    targetStore: IpfsStore,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{ readonly cid: string; readonly copiedBlocks: number }> {
+    const entry =
+      typeof entryOrRef === "string"
+        ? await this.requireEntry(entryOrRef)
+        : entryOrRef;
+    const rootCid =
+      typeof cid === "string" ? CID.parse(cid).toV1() : cid.toV1();
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const { store: hubStore } = client.createHubStore();
+        try {
+          const copiedBlocks = await copyReachableBlocks(
+            hubStore,
+            targetStore,
+            rootCid,
+            options?.signal,
+          );
+          return { cid: rootCid.toString(), copiedBlocks };
+        } catch (cause) {
+          if (isHubUnavailable(cause)) {
+            const offlineStore = new IpfsStore({ dataDir: this.cacheDir });
+            try {
+              const copiedBlocks = await copyReachableBlocks(
+                offlineStore,
+                targetStore,
+                rootCid,
+                options?.signal,
+              );
+              return { cid: rootCid.toString(), copiedBlocks };
+            } catch {
+              // Fall through to original HUB_UNAVAILABLE.
+            } finally {
+              await offlineStore.close();
+            }
+          }
+          throw cause;
+        } finally {
+          await hubStore.close();
+        }
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
+  async probe(
+    entry: HubSwarmEntry,
+    signal: AbortSignal,
+  ): Promise<{
+    readonly swarmId: string;
+    readonly seq: number;
+    readonly headCid: string;
+    readonly authorityEpoch: number;
+  }> {
+    return this.mutex.run(this.cacheLockKey(entry), async () => {
+      const client = await this.createClient(entry, "daemon-probe");
+      const verified = await client.fetchVerifiedInfo({ signal });
+      return {
+        swarmId: verified.info.swarmId,
+        seq: verified.snapshot.seq,
+        headCid: verified.info.headCid,
+        authorityEpoch: verified.authority.authorityEpoch,
+      };
+    });
+  }
+}

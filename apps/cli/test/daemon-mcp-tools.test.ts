@@ -246,8 +246,8 @@ describe(
       const visible = namesA.filter(
         (name) => !(APP_ONLY_TOOLS as readonly string[]).includes(name),
       );
-      expect(visible).toHaveLength(35);
-      expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(5);
+      expect(visible).toHaveLength(39);
+      expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(9);
       expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(9);
       expect(
         visible.filter(

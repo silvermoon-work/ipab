@@ -43,7 +43,31 @@ import type {
   KernelChannelHandler,
 } from "./ipc.js";
 import { readPrivate, writePrivate } from "./swarm-files.js";
+import { parseFsReadTarget } from "./swarm-fs-path.js";
 import type { RunRecord } from "./state.js";
+
+function canonicalizeSwarmTarget(
+  target: string | null | undefined,
+  defaultSwarm: string | null | undefined,
+): { readonly swarm: string | null; readonly path: string } | null {
+  if (!target) return null;
+  try {
+    const parsed = parseFsReadTarget(target.trim(), {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      allowEmpty: false,
+    });
+    if (parsed.mode !== "swarm") return null;
+    const swarm =
+      parsed.swarm?.trim() ||
+      (defaultSwarm && defaultSwarm.trim().length > 0
+        ? defaultSwarm.trim()
+        : null);
+    return { swarm, path: parsed.path };
+  } catch {
+    return null;
+  }
+}
 
 export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
 
@@ -551,6 +575,7 @@ export interface SessionRunHost {
     publishTarget: string,
     outputCid: string,
     swarm?: string,
+    options?: { readonly expectCid?: string },
   ): Promise<{ readonly target: string; readonly cid: string }>;
 }
 
@@ -590,19 +615,14 @@ export interface SessionRegistryOptions {
 }
 
 export class SessionRegistryError extends HostError {
-  readonly details?: Record<string, unknown>;
-
   constructor(
     code: string,
     messageText: string,
     details?: Record<string, unknown>,
     exitCode = 1,
   ) {
-    super(messageText, exitCode, code, "session");
+    super(messageText, exitCode, code, "session", details);
     this.name = "SessionRegistryError";
-    if (details !== undefined) {
-      this.details = details;
-    }
   }
 }
 
@@ -4194,12 +4214,12 @@ export class SessionRegistry {
       try {
         await this.persist();
         this.emitSessionState(session);
-        let outputCid: string | null = null;
+        let outputCid: string | null =
+          session.outputCid ?? session.candidateOutputCid ?? null;
         let published: {
           readonly target: string;
           readonly cid: string;
         } | null = null;
-
         if (session.origin === "daemon") {
           // Trigger downstream finish/cancel tool if available so open-sdk submits/cancels cleanly
           if (session.downstreamClient && !session.readOnly) {
@@ -4420,11 +4440,44 @@ export class SessionRegistry {
           outputCid &&
           this.runHost?.publishOutput
         ) {
-          published = await this.runHost.publishOutput(
-            params.publishTarget,
-            outputCid,
-            session.swarm ?? undefined,
+          const canonicalSession = canonicalizeSwarmTarget(
+            session.target,
+            session.swarm,
           );
+          const effectiveSwarm =
+            canonicalSession?.swarm ?? session.swarm ?? undefined;
+          const canonicalPublish = canonicalizeSwarmTarget(
+            params.publishTarget,
+            effectiveSwarm,
+          );
+          const sameTargetExpect =
+            session.bundleCid &&
+            canonicalSession !== null &&
+            canonicalPublish !== null &&
+            canonicalSession.path === canonicalPublish.path &&
+            canonicalSession.swarm === canonicalPublish.swarm
+              ? { expectCid: session.bundleCid }
+              : undefined;
+          try {
+            published = await this.runHost.publishOutput(
+              params.publishTarget,
+              outputCid,
+              effectiveSwarm,
+              sameTargetExpect,
+            );
+          } catch (cause) {
+            session.outputCid = outputCid;
+            session.candidateOutputCid = outputCid;
+            session.saved = false;
+            session.published = null;
+            session.status = "detached";
+            session.error = formatError(cause);
+            session.updatedAt = new Date().toISOString();
+            session.closingPromise = undefined;
+            await this.persist();
+            this.emitSessionState(session);
+            throw cause;
+          }
         }
 
         session.status = "finished";

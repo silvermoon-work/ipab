@@ -670,7 +670,7 @@ describe("Template rendering", { tags: ["unit"] }, () => {
           selector === "web-app" ? ["webAppDependency=0.1.0-rc.2"] : [],
       });
       expect(JSON.parse(String(files.get("package.json")))).toMatchObject({
-        packageManager: "pnpm@11.28.12",
+        packageManager: "pnpm@12.29.0",
         devDependencies: {
           "@ipab/cli": "0.1.0-rc.5",
           esbuild: "0.28.2",

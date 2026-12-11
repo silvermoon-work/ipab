@@ -129,10 +129,6 @@ export function isIdempotentMcpMessage(message: unknown): boolean {
     if (NON_IDEMPOTENT_WRITE_TOOLS.has(toolName)) {
       return false;
     }
-    if (toolName === "fs_pin") {
-      const args = params.arguments;
-      return isRecord(args) && args.action === "list";
-    }
     return IDEMPOTENT_READONLY_TOOLS.has(toolName);
   }
 

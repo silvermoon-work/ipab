@@ -171,7 +171,7 @@ Bundle 均使用自身声明的参数规则，不再有内置模板专用的 npm
 `pnpm build`，无需全局 CLI 或手动链接开发依赖。
 `pnpm-workspace.yaml` 仅通过 `allowBuilds` 允许 esbuild 安装脚本，
 无需交互执行 `pnpm approve-builds`，不全局开放其他依赖的生命周期脚本。
-项目声明 `packageManager: pnpm@11.28.12`，避免旧 pnpm 忽略 `allowBuilds`。
+项目声明 `packageManager: pnpm@12.29.0`，避免旧 pnpm 忽略 `allowBuilds`。
 开发未发布 CLI 时仍可显式将项目中的 CLI 依赖替换为本地链接。
 
 ### 模板与扩展
@@ -369,7 +369,7 @@ stdout／stderr 流失败或诊断接收器抛错同样失败，先停止自有�
 模板同时支持 npm 和 pnpm；使用 pnpm 时可执行 `pnpm install`、
 `pnpm typecheck`、`pnpm build`。生成的 `pnpm-workspace.yaml` 仅允许
 esbuild 必需的安装脚本，不全局开放第三方生命周期脚本。
-与 Node 模板相同，项目声明 `packageManager: pnpm@11.28.12` 和
+与 Node 模板相同，项目声明 `packageManager: pnpm@12.29.0` 和
 `@ipab/cli@0.1.0-rc.5` 开发依赖，安装后无需手动 approve 或链接 CLI 即可构建。
 
 ```powershell

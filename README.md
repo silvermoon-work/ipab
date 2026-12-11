@@ -55,7 +55,8 @@ pnpm link-cli
 ipab --version
 ```
 
-`pnpm link-cli` 会构建并链接本地命令，不发布 npm 包。
+`pnpm link-cli` 会构建并链接本地命令，不发布 npm 包，兼容 pnpm 的 JavaScript
+入口与原生可执行文件。
 如果提示全局 bin 目录未配置，先执行 `pnpm setup`，重启终端后重试。
 
 ### 自托管 Hub 服务端（`@ipab/hub`）

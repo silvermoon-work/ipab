@@ -1254,13 +1254,12 @@ describe(
         code: "VALIDATION_ERROR",
       });
 
-      // Concurrent closeSession calls share closingPromise once closeTask starts
+      // Concurrent closeSession calls share closingPromise immediately without duplicate publishOutput
       const close1 = reg1.closeSession({
         sessionId: s1,
         save: true,
         publishTarget: "my-doc",
       });
-      await new Promise((r) => setTimeout(r, 5));
       const close2 = reg1.closeSession({
         sessionId: s1,
         save: true,

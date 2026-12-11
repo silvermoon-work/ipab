@@ -380,5 +380,88 @@ describe(
       ])
         expect(() => parseNameReference(reference), reference).toThrow();
     });
+
+    it("enforces parse() syntax guards for mutual exclusions, skills, fs cat bounds, and legacy target forms", () => {
+      // Missing value or unexpected flag for value option
+      expect(() => parse(["get", "--output"])).toThrow("needs a value");
+      expect(() => parse(["get", "--output", "--raw"])).toThrow(
+        "needs a value",
+      );
+      expect(() => parse(["get", "--output", ""])).toThrow("needs a value");
+      expect(() => parse(["search", "q", "--unknown-flag"])).toThrow(
+        "Unknown option",
+      );
+
+      // Search and register mutual exclusions
+      expect(() =>
+        parse(["--swarm", "work", "search", "q", "--current"]),
+      ).toThrow("mutually exclusive");
+      expect(() => parse(["search", "q", "--all", "--current"])).toThrow(
+        "mutually exclusive",
+      );
+      expect(() => parse(["--swarm", "work", "search", "q", "--all"])).toThrow(
+        "mutually exclusive",
+      );
+      expect(() =>
+        parse(["--swarm", "a", "--swarm", "b", "register", "list"]),
+      ).toThrow("at most once");
+
+      // Skills set/remove validation
+      expect(() => parse(["skills", "set", "src"])).toThrow(
+        "--global and/or at least one --type",
+      );
+      expect(() =>
+        parse(["skills", "set", "src", "--type", "not-a-cid"]),
+      ).toThrow();
+      expect(() => parse(["skills", "remove"])).toThrow(
+        "--global NAME and/or at least one --type",
+      );
+      expect(() => parse(["skills", "remove", "--global", "Bad_Name"])).toThrow(
+        "Invalid global Skill name",
+      );
+      expect(() =>
+        parse(["skills", "remove", "--type", "not-a-cid"]),
+      ).toThrow();
+
+      // Profile --swarm and legacy swarm positionals
+      expect(() => parse(["--swarm", "work", "profile"])).toThrow(
+        "account-wide",
+      );
+      expect(() => parse(["swarm", "status", "work"])).toThrow(
+        "no longer supported",
+      );
+      expect(() =>
+        parse(["history", "remove", "id-1", "--status", "failed"]),
+      ).toThrow("not both");
+      expect(() => parse(["history", "remove"])).toThrow("not both");
+
+      // Builtin pin/unpin guard and templates remove --expect guard
+      expect(() => parse(["pin", "builtin:swarm-explorer"])).toThrow(
+        "read-only",
+      );
+      expect(() => parse(["unpin", "builtin:swarm-explorer"])).toThrow(
+        "read-only",
+      );
+      expect(() => parse(["templates", "remove", "my-tpl"])).toThrow(
+        "--expect",
+      );
+
+      // fs cat --offset and --limit bounds
+      expect(() => parse(["fs", "cat", "docs/a", "--offset", "abc"])).toThrow(
+        "Invalid --offset",
+      );
+      expect(() =>
+        parse(["fs", "cat", "docs/a", "--offset", "99999999999999999999"]),
+      ).toThrow("Invalid --offset");
+      expect(() => parse(["fs", "cat", "docs/a", "--limit", "abc"])).toThrow(
+        "Invalid --limit",
+      );
+      expect(() => parse(["fs", "cat", "docs/a", "--limit", "0"])).toThrow(
+        "Invalid --limit",
+      );
+      expect(() =>
+        parse(["fs", "cat", "docs/a", "--limit", "99999999999999999999"]),
+      ).toThrow("Invalid --limit");
+    });
   },
 );

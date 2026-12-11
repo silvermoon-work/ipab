@@ -956,12 +956,20 @@ export class DaemonService {
             ? await this.storeInit.catch(() => undefined)
             : undefined);
         if (store) {
+          let closeError: unknown;
           try {
             await store.close();
+          } catch (error) {
+            closeError = error;
+          }
+          try {
             await this.builtinBaseStore?.close();
           } catch (error) {
+            closeError ??= error;
+          }
+          if (closeError !== undefined) {
             throw new HostError(
-              `Store cleanup failed: ${message(error)}`,
+              `Store cleanup failed: ${message(closeError)}`,
               1,
               "CLEANUP_FAILED",
               "cleanup",

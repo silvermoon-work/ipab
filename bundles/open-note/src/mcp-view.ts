@@ -653,7 +653,7 @@ export async function mountMcpNoteView(
   });
   runtime.subscription = subscription;
 
-  async function submitUpdate(force: boolean): Promise<void> {
+  async function submitUpdate(force: boolean): Promise<boolean> {
     const payload: Record<string, unknown> = {
       title: draft.value.title,
       text: draft.value.text,
@@ -672,7 +672,7 @@ export async function mountMcpNoteView(
       draft.markConflict(parsed.model, parsed.revision);
       renderConflictBanner();
       statusEl.textContent = `提交冲突：服务端已更新至 rev ${String(parsed.revision)}。`;
-      return;
+      return false;
     }
     draft.accept(parsed.model, parsed.revision);
     subscription.syncState({
@@ -681,9 +681,14 @@ export async function mountMcpNoteView(
     });
     syncFormFromDraft();
     statusEl.textContent = `已应用至共享会话（rev ${String(parsed.revision)}）。`;
+    return true;
   }
 
   async function submitSave(expectCid?: string): Promise<void> {
+    if (draft.dirty) {
+      const applied = await submitUpdate(false);
+      if (!applied) return;
+    }
     const args: Record<string, unknown> =
       expectCid !== undefined ? { expectCid } : {};
     const raw = await client.callTool("save", args);
@@ -726,7 +731,9 @@ export async function mountMcpNoteView(
 
   formEl.addEventListener("submit", (event) => {
     event.preventDefault();
-    void runAction(() => submitUpdate(false));
+    void runAction(async () => {
+      await submitUpdate(false);
+    });
   });
 
   keepLocalBtn.addEventListener("click", () => {
@@ -774,6 +781,10 @@ export async function mountMcpNoteView(
 
   checkpointBtn.addEventListener("click", () => {
     void runAction(async () => {
+      if (draft.dirty) {
+        const applied = await submitUpdate(false);
+        if (!applied) return;
+      }
       const result = await client.callTool("checkpoint", {});
       assertToolSucceeded(result, "checkpoint");
       const payload = extractStructuredPayload(result);
@@ -787,6 +798,10 @@ export async function mountMcpNoteView(
 
   finishBtn.addEventListener("click", () => {
     void runAction(async () => {
+      if (draft.dirty) {
+        const applied = await submitUpdate(false);
+        if (!applied) return;
+      }
       const result = await client.callTool("finish", {});
       assertToolSucceeded(result, "finish");
       terminated = true;

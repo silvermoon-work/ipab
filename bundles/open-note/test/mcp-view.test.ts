@@ -1119,6 +1119,10 @@ describe(
       expect(view.draft.dirty).toBe(true);
       expect(conflictBannerEl.classList.contains("visible")).toBe(false);
 
+      // Accept remote to clear dirty state before testing clean Save flow.
+      root.querySelector<HTMLButtonElement>("#conflict-accept-remote")!.click();
+      expect(view.draft.dirty).toBe(false);
+
       // Step 4: Normal Save updates baseCid and keeps session open.
       saveBtn.click();
       await flushMicrotasks();
@@ -1239,6 +1243,180 @@ describe(
       expect(saveBtn.disabled).toBe(true);
       expect(targetBadgeEl.hidden).toBe(false);
       expect(targetBadgeEl.textContent).toContain("read-only");
+
+      view.dispose();
+    });
+
+    it("flushes dirty local draft via update_note before save, checkpoint, and finish, and aborts on revision conflict", async () => {
+      const host = createHostHarness();
+      const targetUri = "ipab://local/demo/direct-save";
+      const baseCid = "bafyreibase0001";
+      const savedCid = "bafyreisaved0002";
+
+      let remoteState = {
+        model: { title: "Initial", text: "Initial body" },
+        revision: 1,
+        readOnly: false,
+        status: "open",
+        bundle: { cid: baseCid },
+        target: { uri: targetUri, writable: true, baseCid },
+      };
+
+      const callOrder: string[] = [];
+      let conflictNextUpdate = false;
+
+      host.toolHandlers.set("session_state", () => ({
+        structuredContent: remoteState,
+      }));
+      host.toolHandlers.set("update_note", (args) => {
+        callOrder.push("update_note");
+        if (conflictNextUpdate) {
+          conflictNextUpdate = false;
+          return {
+            structuredContent: {
+              status: "conflict",
+              model: { title: "Remote Newer", text: "Remote body" },
+              revision: remoteState.revision + 1,
+              expectedRevision: args["expectedRevision"],
+            },
+          };
+        }
+        remoteState = {
+          ...remoteState,
+          model: {
+            title: String(args["title"]),
+            text: String(args["text"]),
+          },
+          revision: remoteState.revision + 1,
+        };
+        return {
+          structuredContent: {
+            status: "updated",
+            model: remoteState.model,
+            revision: remoteState.revision,
+          },
+        };
+      });
+      host.toolHandlers.set("save", () => {
+        callOrder.push("save");
+        remoteState = {
+          ...remoteState,
+          target: { ...remoteState.target, baseCid: savedCid },
+        };
+        return {
+          isError: false,
+          structuredContent: {
+            status: "saved",
+            uri: targetUri,
+            bundleCid: savedCid,
+            previousCid: baseCid,
+            revision: remoteState.revision,
+          },
+        };
+      });
+      host.toolHandlers.set("checkpoint", () => {
+        callOrder.push("checkpoint");
+        return {
+          structuredContent: {
+            bundleCid: "bafy-cp-direct",
+            revision: remoteState.revision,
+          },
+        };
+      });
+      host.toolHandlers.set("finish", () => {
+        callOrder.push("finish");
+        return {
+          structuredContent: {
+            status: "finished",
+            bundleCid: "bafy-fin-direct",
+          },
+        };
+      });
+
+      const root = document.createElement("div");
+      document.body.appendChild(root);
+
+      const view = await mountMcpNoteView({
+        root,
+        document,
+        window,
+        pollIntervalMs: 60_000,
+      });
+
+      host.dispatchFromHost({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: { structuredContent: remoteState },
+      });
+      await flushMicrotasks();
+
+      const titleEl = root.querySelector<HTMLInputElement>("#title")!;
+      const textEl = root.querySelector<HTMLTextAreaElement>("#text")!;
+      const formEl = root.querySelector<HTMLFormElement>("#note-form")!;
+      const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
+      const checkpointBtn =
+        root.querySelector<HTMLButtonElement>("#checkpoint")!;
+      const finishBtn = root.querySelector<HTMLButtonElement>("#finish")!;
+      const conflictBannerEl =
+        root.querySelector<HTMLElement>("#conflict-banner")!;
+
+      // 1. Edit form and click Save directly -> flushes update_note then calls save.
+      titleEl.value = "Edited Directly";
+      textEl.value = "Body edited without clicking Apply";
+      formEl.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(view.draft.dirty).toBe(true);
+
+      saveBtn.click();
+      await flushMicrotasks();
+
+      expect(callOrder).toEqual(["update_note", "save"]);
+      expect(view.draft.dirty).toBe(false);
+      expect(remoteState.model).toEqual({
+        title: "Edited Directly",
+        text: "Body edited without clicking Apply",
+      });
+      expect(root.querySelector("#target-badge")!.textContent).toContain(
+        savedCid,
+      );
+
+      // 2. Edit form and click Save when update_note returns conflict -> aborts save.
+      callOrder.length = 0;
+      titleEl.value = "Conflicting Edit";
+      textEl.value = "Will hit revision conflict";
+      formEl.dispatchEvent(new Event("input", { bubbles: true }));
+      conflictNextUpdate = true;
+
+      saveBtn.click();
+      await flushMicrotasks();
+
+      expect(callOrder).toEqual(["update_note"]);
+      expect(view.draft.dirty).toBe(true);
+      expect(conflictBannerEl.classList.contains("visible")).toBe(true);
+
+      // 3. Edit and click Checkpoint directly -> flushes update_note then calls checkpoint.
+      callOrder.length = 0;
+      titleEl.value = "Checkpoint Direct";
+      textEl.value = "Checkpoint body";
+      formEl.dispatchEvent(new Event("input", { bubbles: true }));
+
+      checkpointBtn.click();
+      await flushMicrotasks();
+
+      expect(callOrder).toEqual(["update_note", "checkpoint"]);
+      expect(view.draft.dirty).toBe(false);
+
+      // 4. Edit and click Finish directly -> flushes update_note then calls finish.
+      callOrder.length = 0;
+      titleEl.value = "Finish Direct";
+      textEl.value = "Finish body";
+      formEl.dispatchEvent(new Event("input", { bubbles: true }));
+
+      finishBtn.click();
+      await flushMicrotasks();
+
+      expect(callOrder).toEqual(["update_note", "finish"]);
+      expect(view.draft.dirty).toBe(false);
+      expect(root.querySelector("#status")!.textContent).toContain("已完成");
 
       view.dispose();
     });

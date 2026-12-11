@@ -1001,30 +1001,8 @@ export class DaemonClient {
       options?: DaemonRequestOptions,
     ) => this.request("POST", "/v1/swarms/status", params, options),
 
-    update: (
-      params: {
-        swarm: string;
-        name?: string | undefined;
-        description?: string | undefined;
-      },
-      options?: DaemonRequestOptions,
-    ) => this.request("POST", "/v1/swarms/update", params, options),
-
-    replicate: (
-      params: { swarm: string; pivot?: string | undefined },
-      options?: DaemonRequestOptions,
-    ) => this.request("POST", "/v1/swarms/replicate", params, options),
-
     governance: (
-      action:
-        | "create"
-        | "request"
-        | "approve"
-        | "pivot-grant"
-        | "export"
-        | "exclude"
-        | "resume"
-        | "profile",
+      action: "profile",
       params: Record<string, unknown>,
       options?: DaemonRequestOptions,
     ) =>

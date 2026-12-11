@@ -14,8 +14,6 @@ export type ConfigKey =
   | "swarm.syncInterval"
   | "swarm.forceRefresh"
   | "store.gateway"
-  | "pointers.service"
-  | "pointers.apiKey"
   | "history.enabled"
   | "history.limit"
   | "output.retention"
@@ -59,8 +57,6 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
   "swarm.syncInterval": 60,
   "swarm.forceRefresh": false,
   "store.gateway": null,
-  "pointers.service": null,
-  "pointers.apiKey": null,
   "history.enabled": true,
   "history.limit": 20,
   "output.retention": "history",
@@ -74,8 +70,6 @@ const environments: Partial<Record<ConfigKey, string>> = {
   "swarm.syncInterval": "IPAB_SWARM_SYNC_INTERVAL",
   "swarm.forceRefresh": "IPAB_SWARM_FORCE_REFRESH",
   "store.gateway": "IPAB_STORE_GATEWAY",
-  "pointers.service": "IPAB_POINTERS_SERVICE",
-  "pointers.apiKey": "IPAB_POINTERS_API_KEY",
   "history.enabled": "IPAB_HISTORY_ENABLED",
   "history.limit": "IPAB_HISTORY_LIMIT",
   "output.retention": "IPAB_OUTPUT_RETENTION",
@@ -110,14 +104,12 @@ export function publicUrl(value: string): string {
   return url.toString();
 }
 
-export function pointerService(value: string): string {
+function canonicalOrigin(value: string): string {
   let url: URL;
   try {
     url = new URL(value);
   } catch {
-    syntax(
-      "Pointer service must be a canonical HTTPS origin (HTTP loopback allowed).",
-    );
+    syntax("Origin must be a canonical HTTPS origin (HTTP loopback allowed).");
   }
   if (
     url.username ||
@@ -132,16 +124,12 @@ export function pointerService(value: string): string {
       )) ||
     value !== url.origin
   )
-    syntax(
-      "Pointer service must be a canonical HTTPS origin (HTTP loopback allowed).",
-    );
+    syntax("Origin must be a canonical HTTPS origin (HTTP loopback allowed).");
   return url.origin;
 }
 
 export function visibleConfig(item: ConfigItem): ConfigItem {
-  return item.key === "pointers.apiKey" && item.value !== null
-    ? { ...item, value: "<redacted>" }
-    : item;
+  return item;
 }
 
 export function parseValue(
@@ -178,28 +166,7 @@ export function parseValue(
       /^(0|[1-9]\d*)$/.test(value)
     )
       value = Number(value);
-    if (
-      ["store.gateway", "pointers.service", "pointers.apiKey"].includes(key) &&
-      value === "default"
-    )
-      return null;
-  }
-  if (key === "pointers.service" || key === "pointers.apiKey") {
-    if (value === null) return null;
-    if (key === "pointers.service" && typeof value === "string")
-      return pointerService(value);
-    if (
-      key === "pointers.apiKey" &&
-      typeof value === "string" &&
-      /^[A-Za-z0-9_-]{43}$/.test(value) &&
-      Buffer.from(value, "base64url").toString("base64url") === value
-    )
-      return value;
-    syntax(
-      key === "pointers.apiKey"
-        ? "Invalid pointers.apiKey; expected a canonical base64url encoding of 32 bytes."
-        : "Invalid pointers.service; expected a canonical HTTPS origin or default.",
-    );
+    if (key === "store.gateway" && value === "default") return null;
   }
   if (key === "daemon.uiPort") {
     if (
@@ -287,7 +254,7 @@ export function rejectLegacySwarmCid(value: string): void {
 export function swarmUrl(value: string): string {
   try {
     const url = new URL(value);
-    pointerService(url.origin);
+    canonicalOrigin(url.origin);
     if (
       url.username ||
       url.password ||
@@ -311,8 +278,10 @@ export function validateUserConfig(
   const record = object(value, "user configuration");
   const result: Partial<Record<ConfigKey, ConfigValue>> = {};
   try {
-    for (const [key, value] of Object.entries(record))
-      result[configKey(key)] = parseValue(configKey(key), value);
+    for (const [key, entry] of Object.entries(record)) {
+      if (key === "pointers" || key.startsWith("pointers.")) continue;
+      result[configKey(key)] = parseValue(configKey(key), entry);
+    }
   } catch {
     throw new HostError(
       "Malformed user configuration; inspect the state database configuration.",

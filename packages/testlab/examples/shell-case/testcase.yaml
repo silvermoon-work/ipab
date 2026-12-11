@@ -14,7 +14,7 @@ steps:
     client: a
     # Roles/configuration are scenario commands, never topology declarations.
     run: |
-      ipab config set swarm.pivot true
+      ipab --version >/dev/null
       token='原生 shell value'
       mkdir -p /home/lab/case
       cd /home/lab/case

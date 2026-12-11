@@ -9,7 +9,7 @@ import { prepare } from "./prepare.js";
 import { timeoutMs } from "./process.js";
 import { runCase } from "./run-case.js";
 
-const HELP = `IPAB Testlab — isolated, offline Linux clients and a real Variables Worker.
+const HELP = `IPAB Testlab — isolated, offline Linux clients with the workspace IPAB CLI.
 
 Usage:
   ipab-testlab prepare [--image NAME] [--json]
@@ -210,7 +210,7 @@ export async function runCli(
       await mkdir(dirname(statePath), { recursive: true });
       const file = await open(statePath, "wx", 0o600);
       try {
-        io.err("Starting isolated clients and Variables Worker.\n");
+        io.err("Starting isolated clients.\n");
         const lab = await deps.up(topology, {
           ...(parsed.values.image ? { image: parsed.values.image } : {}),
           ...(startupTimeout === undefined ? {} : { startupTimeout }),
@@ -223,7 +223,6 @@ export async function runCli(
           {
             runId: lab.state.runId,
             state: statePath,
-            serviceOrigin: "https://variables.test:8787",
           },
           `Started ${lab.state.runId}. State: ${statePath}`,
         );

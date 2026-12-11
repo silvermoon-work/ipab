@@ -35,7 +35,6 @@
   },
   "devDependencies": {
     "@ipab/cli": "workspace:*",
-    "@ipab/variables-worker": "workspace:*",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "typescript": "catalog:",

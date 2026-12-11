@@ -1699,6 +1699,43 @@ describe(
         handlerNoCaps.handle("readBlock", { cid: 123, maxBytes: 0 }, sig),
       ).rejects.toThrow();
       await expect(
+        handlerNoCaps.handle(
+          "readBlock",
+          { cid: appCid, maxBytes: 70000 },
+          sig,
+        ),
+      ).rejects.toThrow(/1\.\.65536/);
+      const storedCid = await importFiles(work.store, { "a.txt": "hello" });
+      await expect(
+        handlerNoCaps.handle("readBlock", { cid: storedCid, maxBytes: 1 }, sig),
+      ).rejects.toThrow(/exceeds/i);
+      const v0Cid = CID.parse(storedCid).toV0().toString();
+      await expect(
+        handlerNoCaps.handle("readBlock", { cid: v0Cid, maxBytes: 1024 }, sig),
+      ).rejects.toThrow(/canonical CID/i);
+      expect(
+        (await handlerNoCaps.handle(
+          "readBlock",
+          { cid: storedCid, maxBytes: 1024 },
+          sig,
+        )) instanceof Uint8Array,
+      ).toBe(true);
+      await expect(
+        handlerNoCaps.handle("deriveBundle", { inputCid: 123 }, sig),
+      ).rejects.toThrow(/input CID/);
+      await expect(
+        handlerNoCaps.handle("beginOpenSession", { inputCid: 123 }, sig),
+      ).rejects.toThrow(/exact CID/);
+      await expect(
+        handlerNoCaps.handle("submitBundleResult", { cid: 123 }, sig),
+      ).rejects.toThrow(/exact CID/);
+      await expect(
+        handlerNoCaps.handle("readCancel", 99999, sig),
+      ).rejects.toThrow(/Unknown read stream/);
+      await expect(
+        handlerNoCaps.handle("writeCancel", 99999, sig),
+      ).rejects.toThrow(/Unknown write stream/);
+      await expect(
         handlerNoCaps.handle("inspectBundle", { reference: "" }, sig),
       ).rejects.toThrow(/1\.\.2048/);
       await expect(
@@ -1717,22 +1754,48 @@ describe(
       await expect(
         handlerNoCaps.handle("read", { rootCid: appCid, path: 123 }, sig),
       ).rejects.toThrow(/Invalid read request/);
-      await expect(
-        handlerNoCaps.handle("readNext", 99999, sig),
-      ).rejects.toThrow();
+      await expect(handlerNoCaps.handle("pull", 99999, sig)).rejects.toThrow(
+        /Unknown read stream/,
+      );
       await expect(
         handlerNoCaps.handle("write", { path: 123 }, sig),
+      ).rejects.toThrow(/Invalid write path/);
+      await expect(
+        handlerNoCaps.handle(
+          "chunk",
+          { id: 99999, bytes: new Uint8Array([1]) },
+          sig,
+        ),
+      ).rejects.toThrow(/Unknown write stream/);
+      await expect(handlerNoCaps.handle("end", 99999, sig)).rejects.toThrow(
+        /Unknown write stream/,
+      );
+      // Open a write stream, send invalid chunk bytes, then writeCancel it
+      const writeId = (await handlerNoCaps.handle(
+        "write",
+        { path: "bad-chunk.bin" },
+        sig,
+      )) as number;
+      await expect(
+        handlerNoCaps.handle("chunk", { id: writeId, bytes: "not-bytes" }, sig),
       ).rejects.toThrow();
       await expect(
         handlerNoCaps.handle(
-          "writeChunk",
-          { id: 99999, chunk: new Uint8Array([1]) },
+          "chunk",
+          { id: writeId, bytes: new Uint8Array(CHUNK_BYTES + 1) },
           sig,
         ),
       ).rejects.toThrow();
-      await expect(
-        handlerNoCaps.handle("writeFinish", 99999, sig),
-      ).rejects.toThrow();
+      expect(
+        await handlerNoCaps.handle("writeCancel", writeId, sig),
+      ).toBeNull();
+      // Open a read stream and readCancel it
+      const readId = (await handlerNoCaps.handle(
+        "read",
+        { rootCid: storedCid, path: "a.txt" },
+        sig,
+      )) as number;
+      expect(await handlerNoCaps.handle("readCancel", readId, sig)).toBeNull();
       await expect(
         handlerNoCaps.handle("link", { path: 123, rootCid: 456 }, sig),
       ).rejects.toThrow();

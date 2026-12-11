@@ -1,17 +1,8 @@
-import {
-  lstat,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { requireAccountOnlyMany } from "@ipab/bundle/pointer/protected-files";
-import { RESOURCE_ID_PATTERN, ScopeClient } from "@ipab/bundle/pointer/scope";
 import { nodeError } from "./authoring.js";
 import { accountIdentity, protectedPath, secureNew } from "./identity.js";
 import {
@@ -24,39 +15,19 @@ import {
   type ConfigKey,
   type ConfigValue,
 } from "./config.js";
+import { listHubSwarms } from "./hub-store.js";
 import { swarmAlias } from "./state.js";
 import {
   prepareStateStorage,
   verifyStateLocation,
   verifyStateStorage,
 } from "./state-storage.js";
-import {
-  inspectKubo,
-  inspectKuboCache,
-  kuboBinary,
-  verifyExistingKuboArchive,
-  recoverableInstallation,
-  runningManagedNodes,
-  type InstallOptions,
-} from "./kubo-install.js";
-import {
-  KUBO_RANGE,
-  compareKuboVersions,
-  latestKuboRelease,
-  sameVersionKuboArchive,
-  type KuboArchive,
-  type KuboRelease,
-} from "./kubo-release.js";
 import { HostError, message } from "./errors.js";
 import {
   inspectBundledSkills,
   installBundledSkills,
 } from "./bundled-skills.js";
 import type { SkillsPort } from "./skills.js";
-import { inspectLocalMembership } from "./swarm.js";
-import { nodeRecord } from "./kubo.js";
-import { readPrivate } from "./swarm-files.js";
-import { KUBO_REPO_VERSION } from "./kubo-release.js";
 
 export type CheckStatus =
   | "ok"
@@ -84,7 +55,9 @@ export interface DoctorReport {
     status: "completed" | "failed" | "skipped";
   }[];
 }
-export interface DoctorOptions extends InstallOptions {
+export interface DoctorOptions {
+  signal?: AbortSignal;
+  diagnostic?: (text: string, progress?: boolean) => void;
   fetch?: typeof fetch;
   skillsPort?: SkillsPort;
   fix?: boolean;
@@ -126,82 +99,6 @@ async function present(path: string): Promise<boolean> {
     throw cause;
   }
 }
-async function inspectRegistryResources(
-  stateDir: string,
-  account: string | undefined,
-): Promise<void> {
-  const credentials = join(stateDir, "swarm-credentials");
-  const peers = new Map<string, string>();
-  if (await present(credentials)) {
-    await protectedPath(credentials, true);
-    await requireAccountOnlyMany([credentials]);
-    for (const name of await readdir(credentials)) {
-      const file = join(credentials, name);
-      const publicationLock = /^state-pin-[a-f0-9]{64}$/.test(name);
-      await protectedPath(file, publicationLock);
-      await requireAccountOnlyMany([file]);
-      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-      const membership = await inspectLocalMembership(
-        await readPrivate(credentials, name),
-        account,
-      );
-      if (
-        `${createHash("sha256").update(membership.configUrl).digest("hex")}.json` !==
-        name
-      )
-        throw new Error("Membership filename mismatch.");
-      if (membership.peer) {
-        const previous = peers.get(membership.scope);
-        if (previous && previous !== membership.peer)
-          throw new Error("Conflicting node identity bindings.");
-        peers.set(membership.scope, membership.peer);
-      }
-    }
-  }
-  const nodes = join(stateDir, "swarm-nodes");
-  if (!(await present(nodes))) return;
-  await protectedPath(nodes, true);
-  await requireAccountOnlyMany([nodes]);
-  for (const scope of await readdir(nodes)) {
-    if (!/^[a-f0-9]{64}$/.test(scope))
-      throw new Error("Invalid managed node scope.");
-    const directory = join(nodes, scope),
-      repo = join(directory, "repo");
-    await protectedPath(directory, true);
-    await protectedPath(repo, true);
-    await requireAccountOnlyMany([
-      directory,
-      repo,
-      join(directory, "node.json"),
-      join(repo, "config"),
-      join(repo, "version"),
-    ]);
-    const node = nodeRecord(await readPrivate(directory, "node.json"), scope);
-    const config = await readPrivate<{ Identity?: { PeerID?: unknown } }>(
-      repo,
-      "config",
-    );
-    if (
-      config?.Identity?.PeerID !== node.peerId ||
-      (peers.has(scope) && peers.get(scope) !== node.peerId) ||
-      (await readFile(join(repo, "version"), "utf8")).trim() !==
-        KUBO_REPO_VERSION
-    )
-      throw new Error("Managed node identity/repo mismatch.");
-    const key = join(repo, "swarm.key");
-    if (await present(key)) {
-      await requireAccountOnlyMany([key]);
-      if (
-        (await lstat(key)).size > 128 ||
-        !/^\/key\/swarm\/psk\/1\.0\.0\/\n\/base16\/\n[a-f0-9]{64}\n$/.test(
-          await readFile(key, "utf8"),
-        )
-      )
-        throw new Error("Invalid managed swarm key.");
-    } else if (node.epoch !== undefined)
-      throw new Error("Managed node key is missing.");
-  }
-}
 function check(
   id: string,
   status: CheckStatus,
@@ -224,134 +121,10 @@ function ready(report: DoctorReport): boolean {
     !report.checks.some(
       (item) =>
         item.status === "invalid" ||
-        (item.status === "blocked" && item.id !== "kubo-update") ||
+        item.status === "blocked" ||
         (item.required && item.status !== "ok"),
     ) && !report.repairs.some((item) => item.status === "failed")
   );
-}
-function publicObject(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error("Invalid public declaration.");
-  return value as Record<string, unknown>;
-}
-async function declaredPivot(
-  configUrl: string,
-  fetcher: typeof fetch,
-  signal: AbortSignal,
-): Promise<boolean> {
-  const url = new URL(configUrl);
-  const [, , scopeId, configId] = url.pathname.split("/");
-  const api = new ScopeClient({ service: url.origin, fetch: fetcher });
-  const options = { signal };
-  const config = publicObject(
-    (await api.read(scopeId!, configId!, options)).value,
-  );
-  const scope = await api.send<{ owner: string }>(
-    "GET",
-    scopeId,
-    "",
-    undefined,
-    options,
-  );
-  if (
-    typeof config.owner !== "string" ||
-    config.owner !== scope.owner ||
-    (config.v !== 1 && config.v !== 2 && config.v !== 3) ||
-    !Array.isArray(config.members) ||
-    config.members.length < 1 ||
-    config.members.length > 256
-  )
-    throw new Error("Invalid public member directory.");
-  for (const entry of config.members) {
-    let member = publicObject(entry);
-    if (config.v === 3) {
-      const isOwner = member.publicKey === config.owner;
-      if (
-        Object.keys(member).sort().join() !==
-          "approvalId,profileId,publicKey,role" ||
-        typeof member.publicKey !== "string" ||
-        (member.role !== "ordinary" && member.role !== "pivot") ||
-        typeof member.profileId !== "string" ||
-        !RESOURCE_ID_PATTERN.test(member.profileId) ||
-        (isOwner
-          ? member.approvalId !== null
-          : typeof member.approvalId !== "string" ||
-            !RESOURCE_ID_PATTERN.test(member.approvalId))
-      )
-        throw new Error("Invalid public member binding.");
-    } else if (config.v === 2) {
-      if (
-        typeof member.memberId !== "string" ||
-        !RESOURCE_ID_PATTERN.test(member.memberId) ||
-        typeof member.publicKey !== "string"
-      )
-        throw new Error("Invalid public member binding.");
-      const record = publicObject(
-        (await api.read(scopeId!, member.memberId, options)).value,
-      );
-      if (record.publicKey !== member.publicKey)
-        throw new Error("Public member identity mismatch.");
-      member = record;
-    }
-    if (
-      typeof member.profileId !== "string" ||
-      !RESOURCE_ID_PATTERN.test(member.profileId)
-    )
-      throw new Error("Invalid public profile binding.");
-    const profile = publicObject(
-      (await api.read(scopeId!, member.profileId, options)).value,
-    );
-    if (profile.pivot !== undefined && typeof profile.pivot !== "boolean")
-      throw new Error("Invalid Pivot declaration.");
-    if (
-      config.v === 3
-        ? member.role === "pivot" && profile.pivot !== false
-        : profile.pivot === true
-    )
-      return true;
-  }
-  return false;
-}
-async function inspectPivotMembers(
-  swarms: readonly { url: string; name: string }[],
-  options: Pick<DoctorOptions, "fetch" | "signal">,
-): Promise<DoctorCheck[]> {
-  if (!swarms.length) return [];
-  const deadline = AbortSignal.timeout(5_000);
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, deadline])
-    : deadline;
-  const checks: DoctorCheck[] = [];
-  for (const { url, name } of swarms) {
-    try {
-      const pivot = await declaredPivot(url, options.fetch ?? fetch, signal);
-      checks.push(
-        check(
-          `swarm-pivots:${url}`,
-          pivot ? "ok" : "warning",
-          pivot
-            ? `Swarm ${url} has an approved member declaring Pivot mode for durable published-content replication; availability was not checked.`
-            : `Swarm ${url} has no approved Pivot member. Published content may become unavailable when ordinary members are offline.`,
-          false,
-          pivot
-            ? ""
-            : `On an approved member intended to retain published Swarm content, explicitly declare Pivot mode with ipab --swarm ${name} swarm profile --pivot true, then run ipab daemon. Doctor does not enable Pivot mode or start a daemon.`,
-        ),
-      );
-    } catch {
-      options.signal?.throwIfAborted();
-      checks.push(
-        check(
-          `swarm-pivots:${url}`,
-          "not-checked",
-          `Pivot declarations for Swarm ${url} could not be checked; public lookup failed or exceeded the diagnostic budget. This does not mean there are no approved Pivot members or nodes.`,
-          false,
-          "Retry when the public Swarm configuration and member profiles are reachable. No local resources were initialized.",
-        ),
-      );
-    }
-  }
-  return checks;
 }
 async function stateSnapshot(file: string, signal?: AbortSignal) {
   const read = async () => {
@@ -437,13 +210,11 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
 async function inspect(
   stateDir: string,
   env: NodeJS.ProcessEnv,
-  options: InstallOptions & Pick<DoctorOptions, "skillsPort" | "fetch">,
-  verificationFact?: KuboArchive,
-): Promise<{
-  report: DoctorReport;
-  release?: KuboRelease;
-  verification?: KuboArchive;
-}> {
+  options: Pick<
+    DoctorOptions,
+    "signal" | "diagnostic" | "skillsPort" | "fetch"
+  >,
+): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
   const report: DoctorReport = { ready: false, checks, repairs: [] };
   let registry: Awaited<ReturnType<typeof stateSnapshot>>["swarms"] | undefined;
@@ -512,135 +283,9 @@ async function inspect(
       ),
     );
   }
-  let release: KuboRelease | undefined;
-  if (!options.release)
-    options.diagnostic?.(
-      "Checking official compatible Kubo release metadata...",
-    );
-  try {
-    release = options.release ?? (await latestKuboRelease(options.signal));
-  } catch {
-    options.signal?.throwIfAborted();
-    options.diagnostic?.(
-      "Could not check Kubo updates; no claim about the latest compatible release.",
-    );
-  }
-  let installed: Awaited<ReturnType<typeof inspectKubo>>;
-  let verification: KuboArchive | undefined;
-  let cacheInvalid = false;
-  try {
-    installed = await inspectKubo(stateDir, release, options.signal);
-    if (installed?.provenance === false) {
-      try {
-        verification =
-          verificationFact?.version === installed.version
-            ? verificationFact
-            : await sameVersionKuboArchive(
-                installed.version,
-                release,
-                options.signal,
-              );
-      } catch {
-        options.signal?.throwIfAborted();
-        options.diagnostic?.(
-          "Trusted same-version archive metadata is unavailable; no verification archive was downloaded.",
-        );
-      }
-      if (verification && (await inspectKuboCache(stateDir, verification)))
-        installed = await inspectKubo(
-          stateDir,
-          release,
-          options.signal,
-          verification,
-        );
-    }
-    checks.push(
-      installed
-        ? installed.provenance === false
-          ? check(
-              "kubo",
-              "not-checked",
-              `Managed Kubo ${installed.version} matches its protected receipt, but official archive provenance is unverified.`,
-              Boolean(verification),
-              verification
-                ? `Run ipab doctor --fix to download/cache the official ${installed.version} archive for verification only, without reinstall or node stopping.`
-                : "Trusted same-version official metadata/digest is unavailable; verification and dependent repairs remain blocked. No archive was downloaded.",
-            )
-          : check(
-              "kubo",
-              "ok",
-              `Managed Kubo ${installed.version} is verified.`,
-            )
-        : check(
-            "kubo",
-            "missing",
-            "Managed Kubo is missing (optional Swarm component).",
-            true,
-            "Run ipab doctor --fix.",
-          ),
-    );
-  } catch (cause) {
-    verification = undefined;
-    let recoverable = false;
-    try {
-      recoverable = await recoverableInstallation(stateDir);
-    } catch {
-      /* Unsafe or unrecognized journals remain manual-only. */
-    }
-    checks.push(
-      recoverable
-        ? check(
-            "kubo",
-            "blocked",
-            "Managed Kubo has a verified recoverable installation journal.",
-            true,
-            "Run ipab doctor --fix to recover only the journaled installation.",
-          )
-        : cause instanceof HostError && cause.code === "KUBO_CACHE_INVALID"
-          ? check(
-              "kubo",
-              "invalid",
-              cause.message,
-              false,
-              "Restore the vetted protected archive cache; it was not overwritten or redownloaded.",
-            )
-          : check(
-              "kubo",
-              "invalid",
-              "Existing managed Kubo is invalid, unprotected or interrupted.",
-              false,
-              "Inspect the protected installation and journal manually; damaged installations are never replaced.",
-            ),
-    );
-  }
-  if (
-    release &&
-    (!installed ||
-      compareKuboVersions(release.version, installed.version) > 0) &&
-    checks[0]?.status === "ok"
-  ) {
-    try {
-      await inspectKuboCache(stateDir, release);
-    } catch {
-      cacheInvalid = true;
-      if (
-        !installed &&
-        checks.find((item) => item.id === "kubo")?.status === "missing"
-      ) {
-        const item = checks.find((item) => item.id === "kubo")!;
-        item.status = "blocked";
-        item.repairable = false;
-        item.message =
-          "Managed Kubo is unavailable and the target official archive cache is invalid or unprotected.";
-        item.guidance =
-          "Inspect the archive cache manually. It was not deleted, adopted or redownloaded.";
-      }
-    }
-  }
   const home = resolve(env.HOME ?? env.USERPROFILE ?? homedir());
   const parent = join(home, ".ipab"),
     identity = join(parent, "identity");
-  let account: string | undefined;
   try {
     if (!(await present(identity))) {
       if (await present(parent)) {
@@ -659,7 +304,7 @@ async function inspect(
         ),
       );
     } else {
-      account = (await accountIdentity(env, false, true)).publicKey;
+      await accountIdentity(env, false, true);
       checks.push(
         check("identity", "ok", "HOME identity is consistent and protected."),
       );
@@ -675,7 +320,6 @@ async function inspect(
       ),
     );
   }
-  let pivotSwarms: { url: string; name: string }[] | undefined;
   try {
     const urls = new Set<string>(),
       aliases = new Set<string>();
@@ -708,35 +352,29 @@ async function inspect(
         !urls.has(user["swarm.default"])
       )
         throw new Error("Unregistered default.");
-      if (checks[0]?.status === "ok")
-        pivotSwarms = registry.map((row) => ({
-          url: row.cid as string,
-          name: (row.alias ?? row.cid) as string,
-        }));
     }
-    if (checks[0]?.status === "ok")
-      await inspectRegistryResources(stateDir, account);
-    if (registry) {
+    const hubSwarms =
+      checks[0]?.status === "ok" ? await listHubSwarms(stateDir) : [];
+    const totalSwarms = urls.size + hubSwarms.length;
+    if (registry || checks[0]?.status === "ok") {
       checks.push(
         check(
           "swarm-registry",
-          urls.size ? "ok" : "missing",
-          urls.size
+          totalSwarms ? "ok" : "missing",
+          totalSwarms
             ? "Local Swarm registry is consistent."
             : "No Swarms are registered (optional).",
           false,
-          urls.size
+          totalSwarms
             ? ""
-            : "Use ipab swarm create or ipab swarm request to prepare sharing.",
+            : "Use ipab hub, ipab swarm join or ipab swarm connect to prepare sharing.",
         ),
       );
     } else
       checks.push(
         check(
           "swarm-registry",
-          checks[0]?.status === "missing" || checks[0]?.status === "ok"
-            ? "missing"
-            : "not-checked",
+          checks[0]?.status === "missing" ? "missing" : "not-checked",
           "Local Swarm registry is absent or cannot be checked.",
           false,
           "Resolve local state issues first; no registry was created.",
@@ -753,92 +391,6 @@ async function inspect(
       ),
     );
   }
-  if (pivotSwarms)
-    checks.push(...(await inspectPivotMembers(pivotSwarms, options)));
-  if (!release)
-    checks.push(
-      check(
-        "kubo-update",
-        "not-checked",
-        `Compatible Kubo updates (${KUBO_RANGE}) were not checked.`,
-        false,
-        "Retry when official release metadata is available.",
-      ),
-    );
-  else if (
-    installed &&
-    compareKuboVersions(release.version, installed.version) > 0
-  ) {
-    try {
-      if (installed.provenance === false && !verification)
-        checks.push(
-          check(
-            "kubo-update",
-            "blocked",
-            "A compatible Kubo update exists, but the existing installation's official provenance is unverified.",
-            false,
-            "Restore a vetted official archive cache before authorizing an upgrade; the existing installation was retained.",
-          ),
-        );
-      else if (cacheInvalid)
-        checks.push(
-          check(
-            "kubo-update",
-            "blocked",
-            "The target official Kubo archive cache is invalid or unprotected; upgrade is blocked.",
-            false,
-            "Inspect the cache manually; it was not deleted or redownloaded.",
-          ),
-        );
-      else if (await runningManagedNodes(stateDir))
-        checks.push(
-          check(
-            "kubo-update",
-            "blocked",
-            `Kubo ${installed.version} → ${release.version} is blocked by running or uncertain managed nodes.`,
-            false,
-            "Stop your managed nodes explicitly before upgrading; doctor never stops or contacts daemons.",
-          ),
-        );
-      else
-        checks.push(
-          check(
-            "kubo-update",
-            "update-available",
-            `Managed Kubo ${installed.version}; latest compatible stable ${release.version} (${KUBO_RANGE})${installed.provenance === false ? "; upgrade depends on successful same-version archive verification" : ""}.`,
-            true,
-            "Run ipab doctor --fix to authorize the upgrade.",
-          ),
-        );
-    } catch {
-      checks.push(
-        check(
-          "kubo-update",
-          "blocked",
-          "Managed node state cannot be verified for a safe upgrade.",
-          false,
-          "Inspect local managed node records; no daemon was contacted.",
-        ),
-      );
-    }
-  } else if (installed?.provenance === false)
-    checks.push(
-      check(
-        "kubo-update",
-        "not-checked",
-        `Latest verified compatible stable Kubo is ${release.version} (${KUBO_RANGE}); installed receipt version ${installed.version} has unverified provenance, so its update state is unconfirmed.`,
-        false,
-        "Restore vetted archive provenance before confirming the installed version or authorizing an upgrade.",
-      ),
-    );
-  else
-    checks.push(
-      check(
-        "kubo-update",
-        "ok",
-        `Latest verified compatible stable Kubo is ${release.version} (${KUBO_RANGE}); installed ${installed?.version ?? "none"}.`,
-      ),
-    );
   try {
     const skill = await inspectBundledSkills(options.skillsPort, env);
     checks.push(
@@ -864,11 +416,7 @@ async function inspect(
   }
   report.ready = ready(report);
   options.signal?.throwIfAborted();
-  return {
-    report,
-    ...(release ? { release } : {}),
-    ...(verification ? { verification } : {}),
-  };
+  return report;
 }
 export async function doctorDevice(
   stateDir: string,
@@ -876,84 +424,25 @@ export async function doctorDevice(
   options: DoctorOptions,
 ): Promise<DoctorReport> {
   options.signal?.throwIfAborted();
-  const initial = await inspect(stateDir, env, options);
-  let report = initial.report;
-  const release = initial.release;
-  const verification = initial.verification;
+  let report = await inspect(stateDir, env, options);
   if (!options.fix) return report;
   const state = report.checks.find((item) => item.id === "state")!;
-  const kubo = report.checks.find((item) => item.id === "kubo")!;
-  const unverifiedInstall = kubo.repairable && !verification && !release;
-  if (unverifiedInstall) {
-    options.diagnostic?.(
-      "Kubo repair is blocked: no verified latest compatible target. Retry doctor when official metadata is available.",
-    );
-    kubo.status = "blocked";
-    kubo.repairable = false;
-    kubo.message =
-      "Managed Kubo repair is blocked because the latest compatible official target is unverified.";
-    kubo.guidance =
-      "Retry when official release metadata is available; no installation was attempted.";
-  }
-  const blockedRepairs: DoctorReport["repairs"] = [];
-  const update = report.checks.find((item) => item.id === "kubo-update")!;
-  if (update.status === "blocked") {
-    blockedRepairs.push({
-      id: "kubo-update",
-      action: `Upgrade managed Kubo blocked: ${update.message}`,
-      status: "skipped",
-    });
-    options.diagnostic?.(`Repair blocked: ${update.message}`);
-  }
-  const identity = report.checks.find((item) => item.id === "identity")!;
-  const blockedIdentity =
-    identity.status === "missing" &&
-    kubo.status === "not-checked" &&
-    !verification;
-  if (blockedIdentity) {
-    identity.status = "blocked";
-    identity.repairable = false;
-    identity.message =
-      "Missing HOME identity repair is blocked by unverified managed Kubo provenance.";
-    identity.guidance =
-      "Restore verified Kubo provenance before creating the dependent identity; no identity was created.";
-    blockedRepairs.push({
-      id: "identity",
-      action: identity.message,
-      status: "skipped",
-    });
-    options.diagnostic?.(`Repair blocked: ${identity.message}`);
-  }
   const actions = report.checks
     .filter((item) => item.repairable)
     .filter(
       (item) =>
-        (item.id === "state" || state.status === "ok" || state.repairable) &&
-        (item.id !== "kubo" || verification || release) &&
-        (item.id !== "identity" ||
-          kubo.status === "ok" ||
-          (kubo.repairable && (verification || release))),
+        item.id === "state" || state.status === "ok" || state.repairable,
     )
     .map((item) => ({
       id: item.id,
       action:
-        item.id === "kubo-update"
-          ? `Upgrade managed Kubo to ${release!.version}`
-          : item.id === "kubo"
-            ? kubo.status === "not-checked" && verification
-              ? `Download/cache the official Kubo ${verification.version} archive to verify the existing executable (no reinstall or node stopping)`
-              : `${kubo.status === "blocked" ? "Recover journaled installation using verified managed Kubo" : "Install verified managed Kubo"} ${release!.version}`
-            : item.id === "identity"
-              ? "Create missing protected HOME account identity"
-              : item.id === "ipab-skill"
-                ? `Install/update bundled IPAB Skill: ${item.message}`
-                : "Create missing protected local state",
+        item.id === "identity"
+          ? "Create missing protected HOME account identity"
+          : item.id === "ipab-skill"
+            ? `Install/update bundled IPAB Skill: ${item.message}`
+            : "Create missing protected local state",
     }));
-  if (!actions.length) {
-    report.repairs = blockedRepairs;
-    if (unverifiedInstall || blockedRepairs.length) report.ready = false;
-    return report;
-  }
+  if (!actions.length) return report;
   for (const item of actions)
     options.diagnostic?.(`Planned repair: ${item.action}.`);
   if (
@@ -967,37 +456,21 @@ export async function doctorDevice(
     options.diagnostic?.(
       "Repairs were not authorized; use ipab doctor --fix --yes outside an interactive terminal.",
     );
-    report.repairs = [
-      ...blockedRepairs,
-      ...actions.map((item) => ({ ...item, status: "skipped" as const })),
-    ];
+    report.repairs = actions.map((item) => ({
+      ...item,
+      status: "skipped" as const,
+    }));
     report.ready = false;
     return report;
   }
   const repairs: DoctorReport["repairs"] = [];
-  let installationFailed = false;
   for (const action of actions) {
     options.signal?.throwIfAborted();
-    if (
-      (action.id === "identity" || action.id === "kubo-update") &&
-      installationFailed
-    ) {
-      repairs.push({ ...action, status: "skipped" });
-      continue;
-    }
     try {
       // Inspect again immediately before each action; concurrent actors may
       // have filled a missing resource or made its path unsafe.
-      const current = await inspect(
-        stateDir,
-        env,
-        {
-          ...options,
-          ...(release ? { release } : {}),
-        },
-        verification,
-      );
-      const item = current.report.checks.find((item) => item.id === action.id)!;
+      const current = await inspect(stateDir, env, options);
+      const item = current.checks.find((entry) => entry.id === action.id)!;
       if (item.status === "ok") {
         repairs.push({ ...action, status: "skipped" });
         continue;
@@ -1005,35 +478,18 @@ export async function doctorDevice(
       if (!item.repairable) throw new Error("Repair is no longer safe.");
       if (
         action.id !== "state" &&
-        current.report.checks.find((item) => item.id === "state")?.status !==
-          "ok"
+        current.checks.find((entry) => entry.id === "state")?.status !== "ok"
       )
         throw new Error("State dependency is invalid.");
       if (action.id === "state") prepareStateStorage(stateDir, env);
-      else if (action.id === "identity") {
-        if (
-          current.report.checks.find((item) => item.id === "kubo")?.status !==
-          "ok"
-        )
-          throw new Error("Kubo dependency is unavailable.");
-        await accountIdentity(env, true, true);
-      } else if (action.id === "ipab-skill") {
+      else if (action.id === "identity") await accountIdentity(env, true, true);
+      else if (action.id === "ipab-skill") {
         await installBundledSkills(
           env,
           (text) => options.diagnostic?.(text),
           options.skillsPort,
         );
-      } else if (action.id === "kubo" && verification)
-        await verifyExistingKuboArchive(stateDir, verification, {
-          ...options,
-          ...(release ? { release } : {}),
-        });
-      else
-        await kuboBinary(stateDir, {
-          ...options,
-          ...(release ? { release } : {}),
-          upgrade: action.id === "kubo-update",
-        });
+      }
       repairs.push({ ...action, status: "completed" });
     } catch (cause) {
       options.signal?.throwIfAborted();
@@ -1041,38 +497,11 @@ export async function doctorDevice(
         `Repair failed: ${action.action}. ${message(cause)} Existing resources were not replaced; inspect the protected installation/cache and retry.`,
       );
       repairs.push({ ...action, status: "failed" });
-      if (action.id === "kubo" || action.id === "kubo-update")
-        installationFailed = true;
     }
   }
-  ({ report } = await inspect(
-    stateDir,
-    env,
-    {
-      ...options,
-      ...(release ? { release } : {}),
-    },
-    verification,
-  ));
-  report.repairs = [...blockedRepairs, ...repairs];
-  if (unverifiedInstall) {
-    const item = report.checks.find((item) => item.id === "kubo")!;
-    item.status = kubo.status;
-    item.repairable = false;
-    item.message = kubo.message;
-    item.guidance = kubo.guidance;
-  }
-  if (blockedIdentity) {
-    const item = report.checks.find((item) => item.id === "identity")!;
-    if (item.status === "missing") Object.assign(item, identity);
-  }
-  report.ready =
-    ready(report) &&
-    !unverifiedInstall &&
-    blockedRepairs.length === 0 &&
-    !report.checks.some(
-      (item) => item.id === "kubo-update" && item.status === "blocked",
-    );
+  report = await inspect(stateDir, env, options);
+  report.repairs = repairs;
+  report.ready = ready(report);
   options.signal?.throwIfAborted();
   return report;
 }

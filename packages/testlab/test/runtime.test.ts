@@ -91,71 +91,31 @@ describe("container command termination", { tags: ["mock"] }, () => {
   });
 });
 
-describe("container service health diagnostics", { tags: ["mock"] }, () => {
-  test.each([
-    {
-      name: "missing client readiness",
-      accessError: new Error("ENOENT .ready"),
-      expected: "ENOENT .ready",
-    },
-    {
-      name: "TLS/network failure",
-      fetchError: new Error("certificate has expired"),
-      expected: "certificate has expired",
-    },
-    {
-      name: "HTTP failure",
-      response: new Response("unavailable", { status: 503 }),
-      expected: "HTTP 503",
-    },
-    {
-      name: "wrong service response",
-      response: Response.json({ ok: true, protocol: "other" }),
-      expected: "unexpected readiness response",
-    },
-  ])("reports $name to stderr", async (scenario) => {
+describe("container health diagnostics", { tags: ["mock"] }, () => {
+  test("reports missing client readiness to stderr", async () => {
     const output = vi.fn();
     const process = { exitCode: 0 };
-    const access =
-      "accessError" in scenario
-        ? vi.fn().mockRejectedValue(scenario.accessError)
-        : vi.fn().mockResolvedValue(undefined);
-    const fetch =
-      "fetchError" in scenario
-        ? vi.fn().mockRejectedValue(scenario.fetchError)
-        : vi
-            .fn()
-            .mockResolvedValue(
-              "response" in scenario ? scenario.response : undefined,
-            );
+    const access = vi.fn().mockRejectedValue(new Error("ENOENT .ready"));
     await runtime("health", {
       access,
-      fetch,
       process,
       console: { error: output },
-      AbortSignal,
     });
     expect(process.exitCode).toBe(1);
     expect(output.mock.calls[0]?.[0]).toBe("Testlab health check failed:");
     expect(output.mock.calls[0]?.[1]).toHaveProperty(
       "message",
-      expect.stringContaining(scenario.expected),
+      expect.stringContaining("ENOENT .ready"),
     );
   });
 
-  test("accepts only the ready Variables protocol without error output", async () => {
+  test("succeeds once client readiness marker exists without error output", async () => {
     const output = vi.fn();
     const process = { exitCode: 0 };
     await runtime("health", {
       access: vi.fn().mockResolvedValue(undefined),
-      fetch: vi
-        .fn()
-        .mockResolvedValue(
-          Response.json({ ok: true, protocol: "scope-variable/1" }),
-        ),
       process,
       console: { error: output },
-      AbortSignal,
     });
     expect(process.exitCode).toBe(0);
     expect(output).not.toHaveBeenCalled();

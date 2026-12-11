@@ -2,20 +2,6 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
-  resolve: {
-    alias: {
-      // Durable Object classes import this Workers-only module. Node tests run
-      // them against an in-memory DurableObjectState instead, so the import is
-      // resolved to a local stand-in at test time while TypeScript keeps using
-      // the real declarations from @cloudflare/workers-types.
-      "cloudflare:workers": fileURLToPath(
-        new URL(
-          "./bundles/variables-worker/test/cloudflare-workers.ts",
-          import.meta.url,
-        ),
-      ),
-    },
-  },
   test: {
     maxWorkers: 2,
     setupFiles: [fileURLToPath(new URL("./vitest.setup.ts", import.meta.url))],

@@ -419,13 +419,8 @@ export class State {
   config({ includeSecrets = true }: { includeSecrets?: boolean } = {}): Partial<
     Record<ConfigKey, ConfigValue>
   > {
-    const entries = this.db
-      .prepare(
-        includeSecrets
-          ? "SELECT key,value FROM config"
-          : "SELECT key,value FROM config WHERE key != 'pointers.apiKey'",
-      )
-      .all();
+    void includeSecrets;
+    const entries = this.db.prepare("SELECT key,value FROM config").all();
     if (entries.some((row) => row.key === "store.rpc"))
       throw new HostError(
         "store.rpc is no longer supported. Run ipab config reset store.rpc, then configure store.gateway with an HTTP gateway URL. Existing Kubo pins are not migrated or released.",

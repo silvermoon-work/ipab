@@ -1,7 +1,0 @@
-{
-  "name": "Daemon synchronized Node App",
-  "version": "1.0.0",
-  "description": "Node App retained by daemon sync.",
-  "entry": "resources/app.cjs",
-  "supportedSchemas": "resources/supported-schemas.car"
-}

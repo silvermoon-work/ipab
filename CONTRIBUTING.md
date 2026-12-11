@@ -24,7 +24,11 @@ pnpm check
 pnpm install-hooks
 ```
 
-`pre-push` 会执行根 `pnpm check`，失败则阻止推送；只检查，不自动修改文件。
+`pre-push` 仅在推送包含远端 `refs/heads/main` 更新时执行根 `pnpm check`，
+失败则阻止推送；只检查，不自动修改文件。它按远端目标判断，而非本地分支名：
+例如 `git push origin HEAD:main` 也会检查；一次推送多个引用时，只要包含
+远端 main 就检查一次。其他分支（包括 `release/*`）、标签或没有引用更新时
+明确跳过，便于在远端保存中间进度。
 它检查当前工作区，而非仅待推送的提交，因此推送前应先保存并提交预期改动。
 Git for Windows 使用自带的 shell 执行 hook；Node 和 pnpm 必须在 Git 进程的
 PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构建和测试。
@@ -37,6 +41,10 @@ PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构
 
 这是本地提前反馈，不替代远端 CI 和 Node 兼容矩阵；Git 仍允许通过
 `--no-verify` 绕过，不能将 hook 作为强制质量门禁。
+
+远端日常 CI 仅由 main 推送或目标为 main 的 PR 触发；普通分支推送不触发，
+但已有以 main 为目标的 PR 时，推送该 PR 分支仍会触发 PR 检查。
+发布标签触发的 npm workflow 和手动 Release validation 保持不变。
 
 根 check 依次执行格式、构建、类型、全仓库 lint、成员 unit/mock 测试
 和交付包检查，是提交前的日常质量验证，与 CI 使用的 check-ci 范围一致。
@@ -85,22 +93,9 @@ Windows 的离线 Skills E2E 使用隔离的 npm 风格 bin shim 调用真实 Sk
 Check Spec 组件和 Check viewer App 是 private 成员，不加入这五个 npm 交付项。
 Markdown Reader 也是 private App；构建只生成 CAR，运行需要当前 CLI 的
 `context.inspectBundle`。它不自动注册、发布或执行链接目标。
-Swarm Explorer 同样为 private Bundle
-App，使用共享 State 类型契约，只读浏览快照；
-构建不导入设备 Store、不注册关联或发布到 Swarm。当前状态查询由用户显式触发，
-不因打开 Bundle 自动访问其声明的 Config Variable 地址。
-private `@ipab/variables-worker` 是 Scope / Variable 服务（Cloudflare Worker），
-不属于 npm 交付项；CLI 已接入其授权与共享 Name/HEAD 同步。
-portable Scope 协议在 Bundle 包复用；创建 Scope 使用受保护、origin-bound API
-key（安全 STDIN 设置、查询掩码）与 Owner 持钥证明。每 Scope 一个 SQLite DO
-原子协调 Variable 内容 CID CAS、freeze/delete 和 nonce；公开读、准确 ID
-certificate 写，不设过期或历史 revision，无旧 Swarm/Pointer fallback。
-生成 Worker binding types 后须检查配置／类型一致。
-完整 [Onboarding](docs/onboarding.md) 及
-`bundles/variables-worker/test/mvp.test.ts` 覆盖真实 checksum-installed Kubo、
-独立 repo/key/PeerID/ports、receiver 缓存 miss 后双向新内容获取、CLI 退出常驻，
-以及 Owner freeze 中断与 resume。测试只控制本次创建并验证 PeerID 的节点；
-不读取 HOME 身份或管理已有 daemon。首版仅 LAN/VPN。
+Swarm Explorer 同样为 private Bundle App，使用共享 State 类型契约，只读浏览内置
+`local` Swarm 与自托管 Hub Swarm 快照；
+构建不导入设备 Store、不注册关联或发布到 Swarm。
 根 `ipab build` 只做通用组装，App 准备由项目显式调用 `prepareApp` 完成；
 迁移及验收边界见 [MVP 实现](docs/mvp-implementation.md)。
 Check SDK 同样 private；其显式模板的真实测试覆盖 STDIN 输入、正常业务失败报告
@@ -249,9 +244,9 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
   新 workspace 使用无冒号的同名 Node 脚本接口，不重构既有成员的直接工具脚本。
 - 新建成员按交付方式分类，不仅按是否可执行或是否 private 分类：
   - `bundles/`：`private: true` 且构建交付 Bundle/CAR 的 code workspace，
-    用于显式发布到 Swarm；包括系统控制面 App、Worker 和测试配套 Bundle 产物。
-    当前成员为 cf-tools、open-note、swarm-explorer、template-viewer、
-    testcase-template、testcase-viewer、variables-worker。
+    用于显式发布到 Swarm；包括系统控制面 App 和测试配套 Bundle 产物。
+    当前成员为 open-note、swarm-explorer、system-console、template-viewer、
+    testcase-template、testcase-viewer。
     构建不得自动导入设备 Store、发布到 Swarm 或 npm。
   - `packages/`：可复用代码库、SDK 和开发工具，无论是否 private。
     被 Bundle 引用、使用 esbuild 编译 JS 或名称含 bundle 都不是迁入
@@ -469,17 +464,13 @@ CLI 构建保留四种 Swarm seed 模板和 Skill 源码，不读取 `apps/cli/t
 只改 CLI 测试或夹具会使测试缓存失效，但不需要重建 CLI。
 CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageManager`。
 
-完整 Kubo / Worker 真实设备旅程由 `@ipab/variables-worker` 的
-`test/mvp.test.ts` 独立执行一次，不再由 `@ipab/cli` 重复导入；`@ipab/cli` 的
-`test`、`test-ci` 和 `test-coverage` 缓存键不再依赖
-`bundles/variables-worker/`。
-
 ### 发布前完整验证（只读）
 
 需要准备发布时，从最新 `origin/main` 拉出独立 `release/<target>`
 分支锁定主线版本，
-在该分支上完成版本候选准备与所有 gate failure 修复；`ci.yaml` 会对 `release/*`
-推送自动执行日常验证。准备就绪后，从 **main** 或 **`release/*`** 分支手动触发
+在该分支上完成版本候选准备与所有 gate failure 修复；`release/*` 推送不自动
+执行日常 CI，可通过目标为 main 的 PR 获取提前反馈。准备就绪后，从
+**main** 或 **`release/*`** 分支手动触发
 [Release validation](.github/workflows/release-validation.yaml)，输入当前 dispatch
 选定的完整分支 SHA。输入必须等于 workflow 自身 `head_sha`，不能用另一个
 提交的 workflow 状态为目标提交背书；分支前移后需要重新选择并验证新的准确 SHA。
@@ -491,7 +482,9 @@ CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageM
    推送 release tag 前，须先将通过全部门禁的 `release/<target>` 分支合并回
    `main`，
    使该准确发布提交进入 `origin/main` 历史，满足 `publish-gate` 的 main
-   ancestry 校验。
+   ancestry 校验。合并后等待该准确 main SHA 的日常 CI 成功；
+   若提交 SHA 改变，须对新的准确 main SHA 重新执行完整 Release validation，
+   不能用 PR 或旧 release 分支 SHA 的成功结果替代发布证据。
 2. 冻结安装，在默认 Node、22.20.0、24.11.1 上执行真实
    `pnpm check-release`：格式、构建、类型、lint、完整 test-coverage
    （不带 tag filter，所有测试及四项 90% 覆盖率门槛）、包检查，

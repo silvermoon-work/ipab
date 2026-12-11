@@ -1104,7 +1104,6 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       ["--json", "mcp"],
       ["--swarm", "a", "--swarm", "b", "fs", "ls"],
       ["--swarm", "a", "--swarm", "b", "skills", "list"],
-      ["swarm", "add", "work", "https://example.com"],
       ["config", "set", "pointers.apiKey", "plain-secret"],
       ["hub", "authority", "update", "--hub-key"],
       ["skills", "sync", "--agent"],
@@ -1113,8 +1112,6 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       ["register", "list", "--swarm"],
       ["templates", "render", "--template", "node"],
       ["templates", "render", "node", "demo", "--param", "invalid"],
-      ["swarm", "request", "work", "--alias", "x"],
-      ["swarm", "request", "work", "--name", "Alice"],
       ["--swarm", "local", "search", "hi", "--current"],
       ["--swarm", "local", "search", "hi", "--all"],
       ["register", "list", "--swarm", "a", "--swarm", "b"],
@@ -1152,7 +1149,6 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       expect(r.code).toBe(2);
     }
     for (const helpArgs of [
-      ["swarm", "pivot", "--help"],
       ["hub", "request", "--help"],
       ["hub", "member", "--help"],
       ["hub", "authority", "--help"],
@@ -1242,13 +1238,13 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     );
     expect(catIpfsWithSwarm.code).toBe(0);
 
-    // swarm profile --name rejected with guidance
+    // swarm profile --name rejected on local Swarm (retired legacy command)
     const swarmProfileName = await cli(
       ws.stateDir,
       ["swarm", "profile", "--name", "Alice"],
       { env: ws.env },
     );
-    expect(swarmProfileName.code).toBe(2);
+    expect(swarmProfileName.code).toBe(1);
 
     // processIO.outBytes / err / columns / requestInput / readSecret branches
     expect(processIO.outBytes!(new Uint8Array(0))).toBeUndefined();

@@ -13,7 +13,6 @@ import {
   streamChunks,
 } from "@ipab/bundle-builder";
 import { CarBlockIterator } from "@ipld/car/iterator";
-import { ScopeApiError } from "@ipab/bundle/pointer/scope";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
@@ -435,7 +434,7 @@ describe(
       ).toBe(true);
     });
 
-    it("maps SessionRegistryError, HostError, ScopeApiError, AbortError, and generic Error to HTTP statuses", async () => {
+    it("maps SessionRegistryError, HostError, AbortError, and generic Error to HTTP statuses", async () => {
       const spy = vi.spyOn(env.service.sessionRegistry, "listSessions");
       try {
         spy.mockImplementationOnce(() => {
@@ -457,32 +456,6 @@ describe(
         });
         expect((await reqJson(env.baseUrl, "GET", "/v1/sessions")).status).toBe(
           409,
-        );
-
-        spy.mockImplementationOnce(() => {
-          throw new ScopeApiError(
-            412,
-            "precondition_failed",
-            "precondition",
-            {},
-          );
-        });
-        const scope412 = await reqJson(env.baseUrl, "GET", "/v1/sessions");
-        expect(scope412.status).toBe(409);
-        expect(scope412.json.code).toBe("CAS_CONFLICT");
-
-        spy.mockImplementationOnce(() => {
-          throw new ScopeApiError(502, "bad_gateway", "bad gateway", {});
-        });
-        const scope502 = await reqJson(env.baseUrl, "GET", "/v1/sessions");
-        expect(scope502.status).toBe(502);
-        expect(scope502.json.code).toBe("SCOPE_API_ERROR");
-
-        spy.mockImplementationOnce(() => {
-          throw new ScopeApiError(200, "unexpected", "weird status", {});
-        });
-        expect((await reqJson(env.baseUrl, "GET", "/v1/sessions")).status).toBe(
-          500,
         );
 
         spy.mockImplementationOnce(() => {
@@ -735,7 +708,7 @@ describe(
         "/v1/swarms/governance/request",
         { swarm: "local", role: "superuser" },
       );
-      expect(badRole.status).toBe(400);
+      expect(badRole.json.code).toBe("LEGACY_SWARM_RETIRED");
 
       const missingApprove = await reqJson(
         env.baseUrl,
@@ -743,7 +716,7 @@ describe(
         "/v1/swarms/governance/approve",
         {},
       );
-      expect(missingApprove.status).toBe(400);
+      expect(missingApprove.json.code).toBe("LEGACY_SWARM_RETIRED");
 
       const profileUpdate = await reqJson(
         env.baseUrl,

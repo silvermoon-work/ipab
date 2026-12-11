@@ -72,29 +72,6 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - name: Prepare the pinned official Kubo archive
-        if: matrix.suite != 'testlab'
-        run: |
-          pnpm exec turbo run build --filter=@ipab/cli
-          node --input-type=module <<'JS'
-          import { execFileSync } from "node:child_process";
-          import { createHash } from "node:crypto";
-          import { appendFile, readFile } from "node:fs/promises";
-          import { join } from "node:path";
-          import { KUBO_VERSION, releaseDigests } from "./apps/cli/dist/kubo-release.js";
-          const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
-          if (process.platform !== "linux" || !arch) throw new Error("Unsupported release runner");
-          const filename = `kubo_v${KUBO_VERSION}_linux-${arch}.tar.gz`;
-          const expected = releaseDigests[filename];
-          if (!expected) throw new Error("Missing pinned Kubo digest");
-          const archive = join(process.env.RUNNER_TEMP, filename);
-          const url = `https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${filename}`;
-          execFileSync("curl", ["--fail", "--location", "--max-time", "120", "--output", archive, url], { stdio: "inherit" });
-          const bytes = await readFile(archive);
-          if (createHash("sha256").update(bytes).digest("hex") !== expected)
-            throw new Error("Official Kubo archive checksum mismatch");
-          await appendFile(process.env.GITHUB_ENV, `IPAB_TEST_KUBO_ARCHIVE=${archive}\n`);
-          JS
       - name: Prepare the offline Docker laboratory
         if: matrix.suite == 'testlab'
         # Docker tests never prepare images implicitly or skip missing prerequisites.

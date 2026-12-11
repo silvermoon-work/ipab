@@ -20,8 +20,6 @@ import { CarBlockIterator } from "@ipld/car/iterator";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import type * as StateStorageModule from "../src/state-storage.js";
 import type * as IdentityModule from "../src/identity.js";
-import type * as KuboInstallModule from "../src/kubo-install.js";
-import type * as KuboReleaseModule from "../src/kubo-release.js";
 import type * as BundledSkillsModule from "../src/bundled-skills.js";
 import {
   LOCAL_SWARM_ALIAS,
@@ -33,14 +31,9 @@ import { State } from "../src/state.js";
 import { doctorDevice } from "../src/doctor.js";
 import {
   LOCAL_SWARM_HOLD_OWNER,
-  createSwarm,
-  handlePivotReceiptRequest,
   inspectSwarmStatus,
-  pointer,
   publish,
   searchNames,
-  swarmNetworking,
-  syncPivotPublications,
   unpublish,
   type SwarmContext,
 } from "../src/swarm.js";
@@ -90,28 +83,6 @@ vi.mock("../src/identity.js", async (importOriginal) => {
     ) {
       if (!mockPorts.enabled) return actual.protectedPaths(paths);
       for (const item of paths) await lstat(item.path);
-    },
-  };
-});
-
-vi.mock("../src/kubo-install.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof KuboInstallModule>();
-  return {
-    ...actual,
-    inspectKubo(stateDir: string) {
-      if (!mockPorts.enabled) return actual.inspectKubo(stateDir);
-      return Promise.resolve(undefined);
-    },
-  };
-});
-
-vi.mock("../src/kubo-release.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof KuboReleaseModule>();
-  return {
-    ...actual,
-    latestKuboRelease(signal?: AbortSignal) {
-      if (!mockPorts.enabled) return actual.latestKuboRelease(signal);
-      return Promise.reject(new Error("offline"));
     },
   };
 });
@@ -548,39 +519,6 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
     }).toThrow(/reserved/);
     expect(() => state.removeSwarm("local")).toThrow(/Cannot remove/);
     state.close();
-
-    const ctx = localContext(work.store);
-    await expect(createSwarm(ctx, { alias: "local" })).rejects.toThrow(
-      /reserved/,
-    );
-    await expect(
-      swarmNetworking(ctx, LOCAL_SWARM_URL, {
-        v: 3,
-        scopeId: "0000000000000000",
-        owner: "local",
-        name: "Local",
-        description: "",
-        headId: "0000000000000000",
-        epoch: 1,
-        bootstrap: [],
-        members: [],
-      }),
-    ).rejects.toThrow(/built-in "local" Swarm/);
-    await expect(
-      handlePivotReceiptRequest(
-        ctx,
-        LOCAL_SWARM_URL,
-        {},
-        new AbortController().signal,
-      ),
-    ).rejects.toThrow(/built-in "local" Swarm/);
-    await expect(
-      syncPivotPublications(ctx, LOCAL_SWARM_URL, new AbortController().signal),
-    ).rejects.toThrow(/built-in "local" Swarm/);
-    const head = await pointer(ctx, LOCAL_SWARM_URL);
-    await expect(head.writeWithReceipt({} as never)).rejects.toThrow(
-      /built-in "local" Swarm/,
-    );
   });
 
   it("retries cleanly on concurrent CAS conflicts without losing writes", async () => {

@@ -128,48 +128,8 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
         argv: ["%"],
       });
       const references = vi.spyOn(swarm, "resolveReference");
-      let root = "";
-      const stageBlockSpy = vi.spyOn(IpfsStore.prototype, "stageBlock");
+      let root: string;
       const importBlocksSpy = vi.spyOn(IpfsStore.prototype, "importBlocks");
-      let stageCallsBeforeFinish = -1;
-      vi.spyOn(cliDaemon, "runPreparedApp").mockImplementation(
-        async (client, prepared, diagnostic) => {
-          diagnostic("Starting App...");
-          stageCallsBeforeFinish = stageBlockSpy.mock.calls.length;
-          expect(prepared).toMatchObject({
-            origin: "open",
-            appCid: testAppCid,
-          });
-          expect(prepared.argv).toHaveLength(1);
-          expect(prepared.inputSchema).toBe(schema);
-          root = prepared.argv[0]!;
-          expect(state.holds().some((hold) => hold.roots.includes(root))).toBe(
-            true,
-          );
-          await store.gc();
-          const bundle = await openBundle(CID.parse(root), {
-            resolveCid: (cid) => store.block.get(cid.toString()),
-          });
-          expect(bundle.schemaKey).toBe(schema);
-          expect(
-            new TextDecoder().decode(
-              await bytes(await bundle.readFile("data.json"), 1024),
-            ),
-          ).toBe('{"title":"Local snapshot"}');
-          await expect(bundle.readFile("ignored.txt")).rejects.toThrow();
-          expect(
-            new TextDecoder().decode(
-              await bytes(await bundle.readFile("source.ts"), 1024),
-            ),
-          ).toBe("not compilable TypeScript");
-          const finished = await client.runs.finish(
-            prepared.runId,
-            { code: 0 },
-            { ndjson: true, onDiagnostic: diagnostic },
-          );
-          return finished.exitCode;
-        },
-      );
       const path =
         kind === "absolute"
           ? source
@@ -185,19 +145,37 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
           "open",
           "--raw",
           "--refresh",
+          "--wait",
+          "--json",
           path,
         ]);
         expect(result.code, result.err).toBe(0);
-        expect(result.out).toBe("");
-        expect(result.err).toContain(
-          "Validating and packing local Bundle directory...",
-        );
-        expect(result.err).toContain("Importing local Bundle snapshot...");
-        expect(result.err).toContain("Starting App...");
+        const parsed = JSON.parse(result.out) as {
+          bundleCid: string;
+          appCid: string;
+          status: string;
+        };
+        expect(parsed.appCid).toBe(testAppCid);
+        expect(parsed.status).toBe("finished");
+        root = parsed.bundleCid;
+        const openedBundle = await openBundle(CID.parse(root), {
+          resolveCid: (cid) => store.block.get(cid.toString()),
+        });
+        expect(openedBundle.schemaKey).toBe(schema);
+        expect(
+          new TextDecoder().decode(
+            await bytes(await openedBundle.readFile("data.json"), 1024),
+          ),
+        ).toBe('{"title":"Local snapshot"}');
+        await expect(openedBundle.readFile("ignored.txt")).rejects.toThrow();
+        expect(
+          new TextDecoder().decode(
+            await bytes(await openedBundle.readFile("source.ts"), 1024),
+          ),
+        ).toBe("not compilable TypeScript");
       } finally {
         cwd?.mockRestore();
       }
-      expect(stageCallsBeforeFinish).toBe(0);
       expect(importBlocksSpy).toHaveBeenCalledOnce();
       expect(references).not.toHaveBeenCalled();
       expect(lookup).toHaveBeenCalledOnce();
@@ -284,21 +262,19 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     const missing = await cli(state.directory, ["open", source]);
     expect(missing.code).toBe(1);
     expect(missing.err).toContain("No App registered");
+    const encodedSchema = await encodeSchema(definition);
+    const failingAppCid = await makeAppBundle(
+      store,
+      'throw new Error("App execution failed");',
+      schemaCar([encodedSchema.cid], [encodedSchema]),
+    );
     lookup.mockResolvedValue({
-      schemaCid: (await encodeSchema(definition)).cid.toString(),
-      appCid: testAppCid,
+      schemaCid: encodedSchema.cid.toString(),
+      appCid: failingAppCid,
       argv: ["%"],
     });
-    run.mockImplementation(async (client, prepared) => {
-      await client.runs.cancel(prepared.runId, {
-        exitCode: 1,
-        reason: "App execution failed",
-      });
-      throw new Error("App execution failed");
-    });
-    const appFailure = await cli(state.directory, ["open", source]);
+    const appFailure = await cli(state.directory, ["open", "--wait", source]);
     expect(appFailure.code).toBe(1);
-    expect(appFailure.err).toContain("App execution failed");
     expect(state.holds()).toEqual([]);
     expect(state.pins()).toEqual([]);
   });
@@ -318,13 +294,17 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       appCid: testAppCid,
       argv: ["%"],
     });
-    const run = execution();
     for (const reference of [
       input.root,
       "builtin:app",
       "ipab://team/notes/example",
     ]) {
-      const result = await cli(state.directory, ["open", reference]);
+      const result = await cli(state.directory, [
+        "open",
+        "--wait",
+        "--json",
+        reference,
+      ]);
       expect(result.code, result.err).toBe(0);
       expect(references).toHaveBeenLastCalledWith(
         expect.anything(),
@@ -334,16 +314,20 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
         false,
         "local-first",
       );
-      expect(run).toHaveBeenLastCalledWith(
-        expect.anything(),
-        expect.objectContaining({ origin: "open", argv: [input.root] }),
-        expect.any(Function),
-        // `ipab open` forwards the original reference for CLI session
-        // registration and close-request routing.
-        expect.objectContaining({ target: reference }),
-      );
+      const opened = JSON.parse(result.out) as {
+        bundleCid: string;
+        appCid: string;
+      };
+      expect(opened.bundleCid).toBe(input.root);
+      expect(opened.appCid).toBe(testAppCid);
     }
-    const result = await cli(state.directory, ["exec", testAppCid, "--help"]);
+    const result = await cli(state.directory, [
+      "exec",
+      "--wait",
+      "--json",
+      testAppCid,
+      "--help",
+    ]);
     expect(result.code, result.err).toBe(0);
     expect(references).toHaveBeenLastCalledWith(
       expect.anything(),
@@ -353,12 +337,8 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       false,
       "local-first",
     );
-    expect(run).toHaveBeenLastCalledWith(
-      expect.anything(),
-      expect.objectContaining({ origin: "exec", argv: ["--help"] }),
-      expect.any(Function),
-      {},
-    );
+    const execRun = state.runs().find((r) => r.origin === "exec");
+    expect(execRun?.argv).toEqual(["--help"]);
   });
 
   it("opens a local .car Bundle and rejects a schema-only .car explicitly", async () => {
@@ -383,33 +363,22 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       argv: ["%"],
     });
     const references = vi.spyOn(swarm, "resolveReference");
-    let openedRoot = "";
-    vi.spyOn(cliDaemon, "runPreparedApp").mockImplementation(
-      async (client, prepared, diagnostic) => {
-        diagnostic("Starting App...");
-        openedRoot = prepared.argv[0]!;
-        expect(prepared.inputSchema).toBe(schema);
-        const bundle = await openBundle(CID.parse(openedRoot), {
-          resolveCid: (cid) => store.block.get(cid.toString()),
-        });
-        expect(bundle.schemaKey).toBe(schema);
-        const finished = await client.runs.finish(
-          prepared.runId,
-          { code: 0 },
-          { ndjson: true, onDiagnostic: diagnostic },
-        );
-        return finished.exitCode;
-      },
-    );
-    const opened = await cli(state.directory, ["open", carPath]);
+    const opened = await cli(state.directory, [
+      "open",
+      "--wait",
+      "--json",
+      carPath,
+    ]);
     expect(opened.code, opened.err).toBe(0);
-    expect(opened.out).toBe("");
-    expect(opened.err).toContain("Validating local Bundle CAR...");
-    expect(opened.err).toContain("Importing local Bundle snapshot...");
-    expect(opened.err).toContain("Starting App...");
+    const parsedOpen = JSON.parse(opened.out) as { bundleCid: string };
+    const openedRoot = parsedOpen.bundleCid;
     expect(references).not.toHaveBeenCalled();
     expect(lookup).toHaveBeenCalledOnce();
     expect(openedRoot).not.toBe("");
+    const openedBundle = await openBundle(CID.parse(openedRoot), {
+      resolveCid: (cid) => store.block.get(cid.toString()),
+    });
+    expect(openedBundle.schemaKey).toBe(schema);
     expect(state.holds()).toEqual([]);
     expect(state.pins()).toEqual([]);
 
@@ -458,33 +427,22 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     );
     const references = vi.spyOn(swarm, "resolveReference");
     const executed: { appCid: string; argv: string[] }[] = [];
-    vi.spyOn(cliDaemon, "runPreparedApp").mockImplementation(
-      async (client, prepared, diagnostic) => {
-        expect(prepared.origin).toBe("exec");
-        expect(
-          state.holds().some((hold) => hold.roots.includes(prepared.appCid)),
-        ).toBe(true);
-        const bundle = await openBundle(CID.parse(prepared.appCid), {
-          resolveCid: (cid) => store.block.get(cid.toString()),
-        });
-        expect(bundle.manifest.title).toBe("Local App");
-        executed.push({ appCid: prepared.appCid, argv: prepared.argv });
-        const finished = await client.runs.finish(
-          prepared.runId,
-          { code: 0 },
-          { ndjson: true, onDiagnostic: diagnostic },
-        );
-        return finished.exitCode;
-      },
-    );
     for (const target of [appSource, carPath]) {
       const result = await cli(state.directory, [
         "exec",
+        "--wait",
+        "--json",
         target,
         "--help",
         "--flag",
       ]);
       expect(result.code, result.err).toBe(0);
+      const parsed = JSON.parse(result.out) as {
+        runId: string;
+        appCid: string;
+      };
+      const runRecord = state.run(parsed.runId);
+      executed.push({ appCid: parsed.appCid, argv: runRecord.argv });
       expect(state.holds()).toEqual([]);
       expect(state.pins()).toEqual([]);
     }

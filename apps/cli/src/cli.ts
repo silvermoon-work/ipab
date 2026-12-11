@@ -64,7 +64,6 @@ import {
   openCliClient,
   resolveLocalPathIfPresent,
   resolveSwarmFromList,
-  runPreparedApp,
   type CliClientHandle,
 } from "./cli-daemon.js";
 
@@ -820,19 +819,22 @@ const commandHelp: Record<
       "--log  Record stdout/stderr; must precede APP. Requires history enabled.",
       "--refresh  Refresh the shared Name's swarm HEAD; must precede APP.",
       "--no-refresh  Override swarm.forceRefresh; must precede APP.",
+      "--no-open  Do not open the Web UI in a browser; must precede APP.",
+      "--wait  Wait for the Daemon-managed exec session to exit and return its exit code; must precede APP.",
+      "--json  Output structured JSON session metadata; must precede APP.",
     ],
     examples: [
       "ipab exec APP_CID",
-      "ipab exec .\\dist\\app.car --help",
+      "ipab exec --wait .\\dist\\app.car --help",
       "ipab exec ipab://work/apps/hello --help",
     ],
     notes: [
       "Apps are NOT sandboxed; run only Apps you trust.",
       "Local App directories must already contain valid assembled Bundle metadata; exec does not compile source, pin or modify the directory.",
       "ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH selects its own swarm; ipab:///PATH uses --swarm or swarm.default.",
+      "Exec sessions are hosted by the local Daemon and return immediately by default; pass --wait to block until completion.",
       "History stores argv by default; do not put secrets in arguments.",
       "Logs may contain secrets; stdin is never logged. Logging makes output non-TTY.",
-      "--json is not supported; App stdio is passed through.",
     ],
   },
   open: {
@@ -841,6 +843,11 @@ const commandHelp: Record<
       "CONTENT  Local Bundle directory or .car file, Bundle CID, packaged builtin reference or Swarm IPAB URI.",
     ],
     options: [
+      "--app APP  Override the registered App with an explicit App CID, URI, or local Bundle.",
+      "--new  Start a new independent session instead of reusing an active session for the same target.",
+      "--wait  Wait for the Daemon-managed session to finish and return its exit code.",
+      "--no-open  Do not open the Web UI in a browser.",
+      "--json  Output structured JSON session metadata.",
       "--log  Record stdout/stderr; requires history enabled.",
       "--raw  Open the Artifact node rather than its value.",
       "--refresh  Refresh the shared Name's swarm HEAD.",
@@ -848,20 +855,15 @@ const commandHelp: Record<
     ],
     examples: [
       "ipab open .",
-      "ipab open .\\dist\\bundle.car",
-      "ipab open --log --refresh ipab:///documents/readme",
+      "ipab open --new ipab://local/documents/readme",
+      "ipab open --wait --json ipab:///documents/readme",
     ],
     notes: [
-      "Requires a saved registration and App support for the exact content type.",
-      "Local directories and .car files must contain a valid Content Bundle; quote paths with spaces. Directory snapshots honor .bundle-ignore without compiling, publishing, pinning, writing CAR files or updating the source.",
-      "An empty URI Name (ipab:/// or ipab://ALIAS/) resolves to that Swarm's verified root State CID, not its publication CID. The root binding cannot be overwritten.",
-      "Uses only the content URI's Swarm, otherwise --swarm, otherwise swarm.default. A selected Swarm is required.",
-      "A registered App's retrieval, compatibility or execution failure never triggers fallback.",
-      "Legacy User registrations are inactive and preserved in the state database's legacy_user_registrations table; review them before explicit Swarm registration.",
-      "ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH selects its own swarm; ipab:///PATH uses --swarm or swarm.default.",
-      "Apps are NOT sandboxed; run only Apps you trust.",
-      "Logs may contain secrets; stdin is never logged. Logging makes output non-TTY.",
-      "--json is not supported; App stdio is passed through.",
+      "Open sessions are hosted by the local Daemon, reuse matching active sessions by default, and return immediately unless --wait is passed.",
+      "Requires a saved registration (or --app) and App support for the exact content type; failure never falls back.",
+      "Local directories and .car files must contain a valid Content Bundle; directory snapshots honor .bundle-ignore without modifying the source.",
+      "ipab://ALIAS_OR_ENCODED_CONFIG_URL/PATH selects its own swarm; ipab:///PATH uses --swarm or swarm.default. Empty URI Name resolves to Swarm root State CID.",
+      "Apps are NOT sandboxed; run only Apps you trust. Logs may contain secrets; stdin is never logged.",
     ],
   },
   mcp: {
@@ -1480,7 +1482,6 @@ export function parse(argv: readonly string[]): Parsed {
   };
   if (!group) return result;
   if (group === "exec") {
-    if (flags.json) syntax("--json is not supported for exec/open.");
     while (
       [
         "--log",
@@ -1489,9 +1490,15 @@ export function parse(argv: readonly string[]): Parsed {
         "--refresh",
         "--no-refresh",
         "--no-open",
+        "--wait",
+        "--json",
       ].includes(tokens[0] ?? "")
     ) {
       const option = tokens.shift()!.slice(2);
+      if (option === "json") {
+        flags.json = true;
+        continue;
+      }
       if (Object.hasOwn(result.options, option))
         syntax(`Duplicate option --${option}.`);
       result.options[option] = true;
@@ -1558,9 +1565,7 @@ export function parse(argv: readonly string[]): Parsed {
       }
       result.path = `${result.path} ${tokens.shift()!}`;
     }
-  } else if (group === "open" && flags.json)
-    syntax("--json is not supported for exec/open.");
-  else if (group === "mcp" && flags.json)
+  } else if (group === "mcp" && flags.json)
     syntax(
       "--json is not supported for mcp; stdout is reserved for MCP JSON-RPC.",
     );
@@ -1683,6 +1688,9 @@ export function parse(argv: readonly string[]): Parsed {
                                             "force",
                                             "no-force",
                                             "no-open",
+                                            "new",
+                                            "wait",
+                                            "json",
                                           ]
                                         : result.path === "pin"
                                           ? ["force", "no-force"]
@@ -1746,7 +1754,9 @@ export function parse(argv: readonly string[]): Parsed {
                                   ? ["app", "status", "since", "until"]
                                   : result.path === "skills remove"
                                     ? ["global"]
-                                    : [];
+                                    : result.path === "open"
+                                      ? ["app"]
+                                      : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1820,8 +1830,10 @@ export function parse(argv: readonly string[]): Parsed {
         );
       if (Object.hasOwn(result.options, option))
         syntax(`Duplicate option ${value}.`);
-      if (booleans.includes(option)) result.options[option] = true;
-      else if (values.includes(option)) {
+      if (booleans.includes(option)) {
+        if (option === "json") flags.json = true;
+        else result.options[option] = true;
+      } else if (values.includes(option)) {
         const input = tokens.shift();
         if (
           input === undefined ||
@@ -4236,7 +4248,11 @@ async function performCli(
         const registrySwarm = named?.swarm
           ? resolveSwarm(named.swarm)
           : selectedSwarm;
-        if (parsed.path === "open" && !registrySwarm)
+        if (
+          parsed.path === "open" &&
+          !registrySwarm &&
+          typeof parsed.options.app !== "string"
+        )
           throw new HostError(
             "Open requires a selected Swarm. Use ipab://URL_OR_ALIAS/PATH, pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS. To select an App directly, use ipab exec.",
           );
@@ -4245,40 +4261,197 @@ async function performCli(
             "Execution logging requires history.enabled=true.",
           );
         const resolvedFirst = await resolveLocalPathIfPresent(first!);
-        const prepared = await client.runs.prepare(
-          {
-            origin: parsed.path,
-            ...(parsed.path === "open"
-              ? { target: resolvedFirst }
-              : { appCid: resolvedFirst, argv: parsed.positional.slice(1) }),
-            swarm: selectedSwarm,
-            history: Boolean(value("history.enabled")),
-            retain: value("output.retention") === "history",
-            log: Boolean(parsed.options.log),
-            raw: Boolean(parsed.options.raw),
-            refresh: explicitRefresh,
-            enableChannels: true,
-          },
-          { ndjson: true },
-        );
+        const waitForExit = Boolean(parsed.options.wait);
+
+        const waitWithDetach = async (sessionId: string) => {
+          const waitController = new AbortController();
+          const onSignal = () => {
+            waitController.abort(
+              new HostError("Detached from session.", 130, "CANCELLED", "cli"),
+            );
+          };
+          process.on("SIGINT", onSignal);
+          process.on("SIGTERM", onSignal);
+          try {
+            const waited = await client.sessions.wait(sessionId, {
+              signal: waitController.signal,
+            });
+            return { detached: false as const, waited };
+          } catch (cause) {
+            if (waitController.signal.aborted) {
+              return { detached: true as const };
+            }
+            throw cause;
+          } finally {
+            process.off("SIGINT", onSignal);
+            process.off("SIGTERM", onSignal);
+          }
+        };
+
+        const openBrowserIfNeeded = async (
+          shouldOpen: boolean,
+          webUrl: string | null,
+        ): Promise<void> => {
+          if (!shouldOpen || !webUrl) return;
+          try {
+            const { openBrowserSessionUrl } = await import("./daemon.js");
+            openBrowserSessionUrl(webUrl, env);
+          } catch (cause) {
+            const { message } = await import("./errors.js");
+            io.err(`Warning: failed to open browser: ${message(cause)}`);
+          }
+        };
+
+        if (parsed.path === "open") {
+          const resolvedApp =
+            typeof parsed.options.app === "string"
+              ? await resolveLocalPathIfPresent(parsed.options.app)
+              : undefined;
+          const opened = await client.sessions.open({
+            target: resolvedFirst,
+            ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+            ...(resolvedApp !== undefined ? { app: resolvedApp } : {}),
+            ...(explicitRefresh !== undefined
+              ? { refresh: explicitRefresh }
+              : {}),
+            ...(parsed.options.new ? { newSession: true } : {}),
+            ...(parsed.options.raw ? { raw: true } : {}),
+            ...(parsed.options.log ? { log: true } : {}),
+            openBrowser: false,
+          });
+          let effectiveWebUrl = opened.session.webUrl;
+          if (!effectiveWebUrl && opened.browserHostPath) {
+            const endpoint = await client.resolveEndpoint();
+            effectiveWebUrl = `http://127.0.0.1:${endpoint.port}${opened.browserHostPath}`;
+          }
+          await openBrowserIfNeeded(
+            !parsed.options["no-open"],
+            effectiveWebUrl,
+          );
+
+          const basePayload = {
+            sessionId: opened.session.sessionId,
+            mode: "open" as const,
+            reused: opened.reused,
+            status: opened.session.status,
+            target: opened.session.target,
+            bundleCid: opened.session.bundleCid,
+            appCid: opened.session.appCid,
+            webUrl: effectiveWebUrl,
+            viewUri: opened.session.viewUri,
+          };
+
+          if (!waitForExit) {
+            emit(
+              basePayload,
+              `Opened session ${opened.session.sessionId}${opened.reused ? " (reused)" : ""}${effectiveWebUrl ? `: ${effectiveWebUrl}` : ""}`,
+            );
+            return 0;
+          }
+
+          const outcome = await waitWithDetach(opened.session.sessionId);
+          if (outcome.detached) {
+            io.err(
+              `Detached from session ${opened.session.sessionId}; session remains running in Daemon.`,
+            );
+            return 130;
+          }
+          const { waited } = outcome;
+          const finalPayload = {
+            ...basePayload,
+            status: waited.status,
+            exitCode: waited.exitCode,
+            saved: waited.saved,
+            outputCid: waited.outputCid,
+            error: waited.error,
+          };
+          if (waited.exitCode !== 0 && waited.error) {
+            if (parsed.flags.json) {
+              io.out(JSON.stringify(finalPayload, null, 2));
+            }
+            io.err(`Error: ${waited.error}`);
+            return waited.exitCode;
+          }
+          emit(
+            finalPayload,
+            waited.outputCid
+              ? `Session ${waited.sessionId} ${waited.status} (outputCid: ${waited.outputCid}).`
+              : `Session ${waited.sessionId} ${waited.status}.`,
+          );
+          return waited.exitCode;
+        }
+
+        // exec
+        const appArgv = parsed.positional.slice(1);
         const execNoOpen =
-          Boolean(parsed.options["no-open"]) ||
-          parsed.positional.slice(1).includes("--no-open");
-        return await runPreparedApp(
-          client,
-          prepared,
-          (text, prog) => {
-            io.err(text, prog);
-          },
-          parsed.path === "open" && first
-            ? {
-                target: first,
-                openBrowser: !parsed.options["no-open"],
-              }
-            : execNoOpen
-              ? { openBrowser: false }
-              : {},
+          Boolean(parsed.options["no-open"]) || appArgv.includes("--no-open");
+        const launched = await client.sessions.exec({
+          app: resolvedFirst,
+          ...(appArgv.length ? { argv: appArgv } : {}),
+          ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+          ...(explicitRefresh !== undefined
+            ? { refresh: explicitRefresh }
+            : {}),
+          ...(parsed.options.log ? { log: true } : {}),
+          openBrowser: false,
+        });
+        let effectiveWebUrl = launched.session.webUrl;
+        if (!effectiveWebUrl && launched.browserHostPath) {
+          const endpoint = await client.resolveEndpoint();
+          effectiveWebUrl = `http://127.0.0.1:${endpoint.port}${launched.browserHostPath}`;
+        }
+        await openBrowserIfNeeded(!execNoOpen, effectiveWebUrl);
+
+        const basePayload = {
+          sessionId: launched.session.sessionId,
+          runId: launched.session.runId,
+          mode: "exec" as const,
+          status: launched.session.status,
+          appCid: launched.session.appCid,
+          webUrl: effectiveWebUrl,
+          viewUri: launched.session.viewUri,
+          tools: launched.tools,
+          views: launched.views,
+        };
+
+        if (!waitForExit) {
+          emit(
+            basePayload,
+            `Started exec session ${launched.session.sessionId} (${launched.session.status})${effectiveWebUrl ? `: ${effectiveWebUrl}` : ""}`,
+          );
+          return 0;
+        }
+
+        const outcome = await waitWithDetach(launched.session.sessionId);
+        if (outcome.detached) {
+          io.err(
+            `Detached from session ${launched.session.sessionId}; session remains running in Daemon.`,
+          );
+          return 130;
+        }
+        const { waited } = outcome;
+        const finalPayload = {
+          ...basePayload,
+          status: waited.status,
+          exitCode: waited.exitCode,
+          saved: waited.saved,
+          outputCid: waited.outputCid,
+          error: waited.error,
+        };
+        if (waited.exitCode !== 0 && waited.error) {
+          if (parsed.flags.json) {
+            io.out(JSON.stringify(finalPayload, null, 2));
+          }
+          io.err(`Error: ${waited.error}`);
+          return waited.exitCode;
+        }
+        emit(
+          finalPayload,
+          waited.outputCid
+            ? `Session ${waited.sessionId} ${waited.status} (outputCid: ${waited.outputCid}).`
+            : `Session ${waited.sessionId} ${waited.status}.`,
         );
+        return waited.exitCode;
       }
       default:
         syntax("Unknown command.");

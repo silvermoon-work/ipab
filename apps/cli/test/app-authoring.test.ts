@@ -18,6 +18,7 @@ import { appSchema, appSchemaCid } from "../src/space.js";
 import { appDescription, schemaAlias } from "../src/app-definition.js";
 import { object } from "../src/errors.js";
 import { cli, fixture } from "./helpers.js";
+import { logFiles } from "../src/logs.js";
 import { State } from "../src/state.js";
 import { readCar } from "../src/authoring.js";
 import { templateSchema } from "../src/template-definition.js";
@@ -393,22 +394,27 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     const pinned = await cli(work.stateDir, ["pin", cid]);
     expect(pinned.code, pinned.err).toBe(0);
     const executed = await work.subprocess(
-      ["--state-dir", work.stateDir, "exec", cid],
+      ["--state-dir", work.stateDir, "exec", "--wait", "--log", cid],
       storeConfig,
     );
     expect(executed.code, executed.stderr).toBe(0);
-    expect(executed.stdout.toString().trim()).toBe("Hello from your IPAB App.");
     expect((await cli(work.stateDir, ["unpin", cid])).code).toBe(0);
     const again = await work.subprocess(
-      ["--state-dir", work.stateDir, "exec", cid],
+      ["--state-dir", work.stateDir, "exec", "--wait", "--log", cid],
       storeConfig,
     );
     expect(again.code, again.stderr).toBe(0);
-    expect(again.stdout.toString().trim()).toBe("Hello from your IPAB App.");
     const state = new State(work.stateDir);
     try {
-      expect(state.runs()).toHaveLength(2);
-      expect(state.runs().every((run) => run.appCid === cid)).toBe(true);
+      const runs = state.runs();
+      expect(runs).toHaveLength(2);
+      expect(runs.every((run) => run.appCid === cid)).toBe(true);
+      for (const run of runs) {
+        const logs = await logFiles(work.stateDir, run.id);
+        expect((await readFile(logs.stdout!, "utf8")).trim()).toBe(
+          "Hello from your IPAB App.",
+        );
+      }
       expect(state.contentPin(cid)).toBeUndefined();
     } finally {
       state.close();

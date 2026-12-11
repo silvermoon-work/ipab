@@ -938,3 +938,309 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     view.dispose();
   });
 });
+
+describe(
+  "open-note realtime sync, conditional Save & CAS conflict UI (TC-16)",
+  { tags: ["unit"] },
+  () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      document.head.replaceChildren();
+      document.body.replaceChildren();
+      document.documentElement.removeAttribute("data-theme");
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it("auto-syncs non-dirty view on session-updated, guards dirty edits, handles Save + CAS conflict overwrite, and ends on session-ended", async () => {
+      const host = createHostHarness();
+      const targetUri = "ipab://local/demo/memo-doc";
+      const initialBaseCid =
+        "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
+      const savedCid1 = "bafyreisavedcid0001";
+      const remoteCid = "bafyreiremotecid0002";
+      const localCid = "bafyreilocalcid0003";
+
+      let remoteState = {
+        model: { title: "Initial Note", text: "Initial body" },
+        revision: 0,
+        readOnly: false,
+        status: "open",
+        bundle: { cid: initialBaseCid },
+        target: {
+          uri: targetUri,
+          writable: true,
+          baseCid: initialBaseCid,
+        },
+      };
+
+      const saveCalls: Array<Record<string, unknown>> = [];
+      let saveMode: "ok" | "conflict" = "ok";
+
+      host.toolHandlers.set("session_state", () => ({
+        structuredContent: remoteState,
+      }));
+      host.toolHandlers.set("save", (args) => {
+        saveCalls.push(args);
+        if (saveMode === "conflict" && args["expectCid"] !== remoteCid) {
+          return {
+            isError: false,
+            structuredContent: {
+              status: "conflict",
+              uri: targetUri,
+              baseCid: remoteState.target.baseCid,
+              localCid,
+              remoteCid,
+              revision: remoteState.revision,
+            },
+          };
+        }
+        const nextCid = args["expectCid"] === remoteCid ? localCid : savedCid1;
+        const previousCid =
+          typeof args["expectCid"] === "string"
+            ? args["expectCid"]
+            : remoteState.target.baseCid;
+        remoteState = {
+          ...remoteState,
+          target: { ...remoteState.target, baseCid: nextCid },
+        };
+        return {
+          isError: false,
+          structuredContent: {
+            status: "saved",
+            uri: targetUri,
+            bundleCid: nextCid,
+            previousCid,
+            revision: remoteState.revision,
+          },
+        };
+      });
+
+      const root = document.createElement("div");
+      document.body.appendChild(root);
+
+      const view = await mountMcpNoteView({
+        root,
+        document,
+        window,
+        pollIntervalMs: 60_000,
+        updateDebounceMs: 20,
+      });
+
+      // Initial snapshot via tool-result renders Save button and baseCid badge.
+      host.dispatchFromHost({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: { structuredContent: remoteState },
+      });
+      await flushMicrotasks();
+
+      const titleEl = root.querySelector<HTMLInputElement>("#title")!;
+      const textEl = root.querySelector<HTMLTextAreaElement>("#text")!;
+      const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
+      const targetBadgeEl = root.querySelector<HTMLElement>("#target-badge")!;
+      const conflictBannerEl =
+        root.querySelector<HTMLElement>("#conflict-banner")!;
+      const saveConflictBannerEl = root.querySelector<HTMLElement>(
+        "#save-conflict-banner",
+      )!;
+      const saveConflictMsgEl = root.querySelector<HTMLElement>(
+        "#save-conflict-message",
+      )!;
+
+      expect(saveBtn.hidden).toBe(false);
+      expect(saveBtn.disabled).toBe(false);
+      expect(targetBadgeEl.hidden).toBe(false);
+      expect(targetBadgeEl.textContent).toContain(targetUri);
+      expect(targetBadgeEl.textContent).toContain(initialBaseCid);
+
+      // Step 2: Non-dirty realtime update via ui/notifications/session-updated (no fallback poll needed).
+      remoteState = {
+        ...remoteState,
+        model: { title: "Agent Push", text: "Realtime synced body" },
+        revision: 1,
+      };
+      host.dispatchFromHost({
+        jsonrpc: "2.0",
+        method: "ui/notifications/session-updated",
+        params: {
+          sessionId: "s1",
+          eventSeq: 1,
+          status: "active",
+          revision: 1,
+          targetBaseCid: initialBaseCid,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(25);
+      await flushMicrotasks();
+
+      expect(titleEl.value).toBe("Agent Push");
+      expect(textEl.value).toBe("Realtime synced body");
+      expect(root.querySelector("#revision")!.textContent).toBe("rev 1");
+
+      // Step 3: Dirty local draft + realtime update protects local input & shows notice banner.
+      titleEl.value = "My Unsaved Draft";
+      textEl.value = "Do not overwrite me";
+      root
+        .querySelector<HTMLFormElement>("#note-form")!
+        .dispatchEvent(new Event("input", { bubbles: true }));
+      expect(view.draft.dirty).toBe(true);
+
+      remoteState = {
+        ...remoteState,
+        model: { title: "Remote Rev 2", text: "Remote body 2" },
+        revision: 2,
+      };
+      host.dispatchFromHost({
+        jsonrpc: "2.0",
+        method: "ui/notifications/session-updated",
+        params: {
+          sessionId: "s1",
+          eventSeq: 2,
+          status: "active",
+          revision: 2,
+          targetBaseCid: initialBaseCid,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(25);
+      await flushMicrotasks();
+
+      expect(titleEl.value).toBe("My Unsaved Draft");
+      expect(textEl.value).toBe("Do not overwrite me");
+      expect(conflictBannerEl.classList.contains("visible")).toBe(true);
+      expect(conflictBannerEl.textContent).toContain("rev 2");
+
+      // Dismiss notice ("保留本地草稿") keeps dirty draft intact and hides banner.
+      root.querySelector<HTMLButtonElement>("#conflict-dismiss")!.click();
+      expect(titleEl.value).toBe("My Unsaved Draft");
+      expect(view.draft.dirty).toBe(true);
+      expect(conflictBannerEl.classList.contains("visible")).toBe(false);
+
+      // Step 4: Normal Save updates baseCid and keeps session open.
+      saveBtn.click();
+      await flushMicrotasks();
+      expect(saveCalls).toHaveLength(1);
+      expect(saveCalls[0]).toEqual({});
+      expect(targetBadgeEl.textContent).toContain(savedCid1);
+      expect(saveConflictBannerEl.classList.contains("visible")).toBe(false);
+
+      // Step 5: Save returning status: "conflict" (isError: false) renders conflict banner with 3 CIDs.
+      saveMode = "conflict";
+      saveBtn.click();
+      await flushMicrotasks();
+
+      expect(saveConflictBannerEl.classList.contains("visible")).toBe(true);
+      expect(saveConflictMsgEl.textContent).toContain(savedCid1);
+      expect(saveConflictMsgEl.textContent).toContain(localCid);
+      expect(saveConflictMsgEl.textContent).toContain(remoteCid);
+
+      // Dismiss conflict banner cleanly.
+      root.querySelector<HTMLButtonElement>("#save-conflict-dismiss")!.click();
+      expect(saveConflictBannerEl.classList.contains("visible")).toBe(false);
+
+      // Trigger conflict again and overwrite with expectCid: remoteCid.
+      saveBtn.click();
+      await flushMicrotasks();
+      expect(saveConflictBannerEl.classList.contains("visible")).toBe(true);
+
+      root
+        .querySelector<HTMLButtonElement>("#save-conflict-overwrite")!
+        .click();
+      await flushMicrotasks();
+
+      expect(saveCalls[saveCalls.length - 1]).toEqual({ expectCid: remoteCid });
+      expect(saveConflictBannerEl.classList.contains("visible")).toBe(false);
+      expect(targetBadgeEl.textContent).toContain(localCid);
+
+      // Session-ended push notification immediately switches view to read-only snapshot.
+      host.dispatchFromHost({
+        jsonrpc: "2.0",
+        method: "ui/notifications/session-updated",
+        params: {
+          sessionId: "s1",
+          eventSeq: 3,
+          status: "finished",
+          revision: 2,
+          targetBaseCid: localCid,
+        },
+      });
+      await flushMicrotasks();
+
+      expect(saveBtn.disabled).toBe(true);
+      expect(root.querySelector<HTMLButtonElement>("#apply")!.disabled).toBe(
+        true,
+      );
+      expect(titleEl.readOnly).toBe(true);
+      expect(textEl.readOnly).toBe(true);
+      expect(root.querySelector("#status")!.textContent).toContain("只读快照");
+
+      view.dispose();
+    });
+
+    it("hides and disables Save button when target is null (bare CID / local dir) or not writable", async () => {
+      const host = createHostHarness();
+      const root = document.createElement("div");
+      document.body.appendChild(root);
+
+      const view = await mountMcpNoteView({
+        root,
+        document,
+        window,
+        pollIntervalMs: 60_000,
+      });
+
+      host.dispatchFromHost({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: {
+            model: { title: "Bare CID Note", text: "Body" },
+            revision: 0,
+            readOnly: false,
+            status: "open",
+            bundle: { cid: "bafy-bare" },
+            target: null,
+          },
+        },
+      });
+      await flushMicrotasks();
+
+      const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
+      const targetBadgeEl = root.querySelector<HTMLElement>("#target-badge")!;
+      expect(saveBtn.hidden).toBe(true);
+      expect(saveBtn.disabled).toBe(true);
+      expect(targetBadgeEl.hidden).toBe(true);
+
+      // Non-writable URI target also hides/disables Save button.
+      host.dispatchFromHost({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: {
+            model: { title: "Readonly URI Note", text: "Body" },
+            revision: 1,
+            readOnly: false,
+            status: "open",
+            bundle: { cid: "bafy-ro-uri" },
+            target: {
+              uri: "ipab://remote/ro/note",
+              writable: false,
+              baseCid: "bafy-ro-uri",
+            },
+          },
+        },
+      });
+      await flushMicrotasks();
+
+      expect(saveBtn.hidden).toBe(true);
+      expect(saveBtn.disabled).toBe(true);
+      expect(targetBadgeEl.hidden).toBe(false);
+      expect(targetBadgeEl.textContent).toContain("read-only");
+
+      view.dispose();
+    });
+  },
+);

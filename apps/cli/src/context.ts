@@ -26,8 +26,16 @@ import {
 import { HostError } from "./host-error.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
 
-import type { BundleInspection } from "./context-types.js";
-export type { BundleInspection } from "./context-types.js";
+import type {
+  BundleInspection,
+  OpenTargetDescriptor,
+  SaveOpenTargetResult,
+} from "./context-types.js";
+export type {
+  BundleInspection,
+  OpenTargetDescriptor,
+  SaveOpenTargetResult,
+} from "./context-types.js";
 
 export interface SystemConsoleContext {
   query(
@@ -65,6 +73,15 @@ export interface AppContext
     report: unknown,
     options?: { signal?: AbortSignal },
   ): Promise<void>;
+  getOpenTarget?(
+    this: void,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<OpenTargetDescriptor | null>;
+  saveOpenTarget?(
+    this: void,
+    params: { readonly cid: string; readonly expectCid: string },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SaveOpenTargetResult>;
   /** Opt into explicit Bundle results; exiting without submission cancels the session. */
   beginOpenSession(
     inputCid: string,
@@ -846,6 +863,94 @@ export function createContext(port: Port): {
     },
     async reportOpenSession(report, options = {}) {
       await rpc("reportOpenSession", report, options.signal);
+    },
+    async getOpenTarget(options = {}) {
+      const result = await rpc("getOpenTarget", null, options.signal);
+      if (result === null || result === undefined) return null;
+      if (typeof result !== "object" || Array.isArray(result)) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid getOpenTarget response.",
+        );
+      }
+      const data = result as Record<string, unknown>;
+      if (
+        typeof data.uri !== "string" ||
+        typeof data.writable !== "boolean" ||
+        typeof data.baseCid !== "string"
+      ) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid getOpenTarget response.",
+        );
+      }
+      return {
+        uri: data.uri,
+        writable: data.writable,
+        baseCid: data.baseCid,
+      };
+    },
+    async saveOpenTarget(params, options = {}) {
+      if (
+        typeof params.cid !== "string" ||
+        !params.cid ||
+        typeof params.expectCid !== "string" ||
+        !params.expectCid
+      ) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "saveOpenTarget requires non-empty cid and expectCid.",
+        );
+      }
+      let result: unknown;
+      try {
+        result = await rpc(
+          "saveOpenTarget",
+          { cid: params.cid, expectCid: params.expectCid },
+          options.signal,
+        );
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
+      if (!result || typeof result !== "object" || Array.isArray(result)) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid saveOpenTarget response.",
+        );
+      }
+      const data = result as Record<string, unknown>;
+      if (
+        data.status === "saved" &&
+        typeof data.uri === "string" &&
+        typeof data.cid === "string" &&
+        typeof data.previousCid === "string"
+      ) {
+        return {
+          status: "saved",
+          uri: data.uri,
+          cid: data.cid,
+          previousCid: data.previousCid,
+        };
+      }
+      if (
+        data.status === "conflict" &&
+        typeof data.uri === "string" &&
+        typeof data.baseCid === "string" &&
+        typeof data.localCid === "string" &&
+        (data.remoteCid === null || typeof data.remoteCid === "string")
+      ) {
+        return {
+          status: "conflict",
+          uri: data.uri,
+          baseCid: data.baseCid,
+          localCid: data.localCid,
+          remoteCid: data.remoteCid,
+        };
+      }
+      throw new IpabAbiError(
+        "OPERATION_FAILED",
+        "Invalid saveOpenTarget response.",
+      );
     },
     async beginOpenSession(inputCid, options = {}) {
       await rpc(

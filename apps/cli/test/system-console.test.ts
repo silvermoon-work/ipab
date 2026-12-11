@@ -2149,7 +2149,11 @@ describe(
           expect(
             started.views.some((v) => v.uri === "ui://ipab/system-console"),
           ).toBe(true);
-          expect(started.session.webUrl).toMatch(/^http:\/\/127\.0\.0\.1:/);
+          expect(
+            service.sessionRegistry.getSessionBrowserHostPath(
+              started.session.sessionId,
+            ),
+          ).toMatch(/^\/ui\/sessions\/[^?]+\?token=[a-f0-9]+$/);
 
           // Call console_overview and console_storage through the real SessionRegistry MCP bridge
           const overviewCall = await service.sessionRegistry.callTool(
@@ -2182,15 +2186,6 @@ describe(
           );
           expect(viewHtml.viewUri).toBe("ui://ipab/system-console");
           expect(viewHtml.html).toContain("IPAB System Console");
-
-          // Verify independent loopback Web UI frame responds without exposing Daemon Bearer token
-          const webFrame = await fetch(
-            new URL("/frame/index.html", started.session.webUrl!),
-          );
-          expect(webFrame.status).toBe(200);
-          const webHtml = await webFrame.text();
-          expect(webHtml).toContain("IPAB System Console");
-          expect(webHtml).toContain('id="console-state"');
 
           // Close cleanly via verified close path
           const closed = await service.sessionRegistry.closeSessionVerified({

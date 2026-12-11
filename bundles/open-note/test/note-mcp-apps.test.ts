@@ -390,6 +390,175 @@ describe(
 );
 
 describe(
+  "open-note opt-in save tool, target exposure & CAS conflict (TC-16)",
+  { tags: ["unit"] },
+  () => {
+    it("registers opt-in save tool for writable URI targets, supports repeated saves, and returns isError:false on CAS conflict", async () => {
+      const targetUri = "ipab://local/demo/note-doc";
+      const { session, setRemoteCid } = await sessionFixture(1, {
+        target: { uri: targetUri, writable: true, baseCid: cid },
+      });
+      const mcp = await connectMcp(session);
+      try {
+        const { tools } = await mcp.client.listTools();
+        const saveTool = tools.find((tool) => tool.name === "save");
+        expect(saveTool).toBeDefined();
+        expect(saveTool?._meta).toEqual({
+          ui: { visibility: ["model", "app"] },
+        });
+
+        // session_state and show_note expose target metadata.
+        const state = await mcp.client.callTool({
+          name: "session_state",
+          arguments: {},
+        });
+        expect(state.structuredContent).toMatchObject({
+          target: { uri: targetUri, writable: true, baseCid: cid },
+        });
+        const shown = await mcp.client.callTool({
+          name: "show_note",
+          arguments: {},
+        });
+        expect(shown.structuredContent).toMatchObject({
+          target: { uri: targetUri, writable: true, baseCid: cid },
+        });
+
+        // Unchanged save returns status: "unchanged" with isError: false.
+        const unchanged = await mcp.client.callTool({
+          name: "save",
+          arguments: {},
+        });
+        expect(unchanged.isError).toBe(false);
+        expect(unchanged.structuredContent).toEqual({
+          status: "unchanged",
+          uri: targetUri,
+          bundleCid: cid,
+          revision: 0,
+        });
+
+        // Edit and save: returns saved, updates baseCid, keeps session open.
+        await mcp.client.callTool({
+          name: "update_note",
+          arguments: { title: "Saved v1", text: "First saved body" },
+        });
+        const firstSave = await mcp.client.callTool({
+          name: "save",
+          arguments: {},
+        });
+        expect(firstSave.isError).toBe(false);
+        const firstPayload = firstSave.structuredContent as Record<
+          string,
+          unknown
+        >;
+        expect(firstPayload).toMatchObject({
+          status: "saved",
+          uri: targetUri,
+          previousCid: cid,
+          revision: 1,
+        });
+        const savedCid1 = firstPayload["bundleCid"] as string;
+        expect(savedCid1).not.toBe(cid);
+        expect(session.status).toBe("open");
+        expect(session.target?.baseCid).toBe(savedCid1);
+
+        // Simulate external concurrent update to target URI.
+        const externalRemoteCid =
+          "bafyreidexternalremotecid000000000000000000000000000000000";
+        setRemoteCid(externalRemoteCid);
+
+        await mcp.client.callTool({
+          name: "update_note",
+          arguments: { title: "Saved v2", text: "Conflicting local edit" },
+        });
+        const conflict = await mcp.client.callTool({
+          name: "save",
+          arguments: {},
+        });
+        expect(conflict.isError).toBe(false);
+        const conflictPayload = conflict.structuredContent as Record<
+          string,
+          unknown
+        >;
+        expect(conflictPayload).toMatchObject({
+          status: "conflict",
+          uri: targetUri,
+          baseCid: savedCid1,
+          remoteCid: externalRemoteCid,
+          revision: 2,
+        });
+        const localCid = conflictPayload["localCid"] as string;
+        expect(typeof localCid).toBe("string");
+        expect(session.status).toBe("open");
+
+        // Resolve conflict by explicitly overwriting with expectCid: remoteCid.
+        const overwrite = await mcp.client.callTool({
+          name: "save",
+          arguments: { expectCid: externalRemoteCid },
+        });
+        expect(overwrite.isError).toBe(false);
+        expect(overwrite.structuredContent).toMatchObject({
+          status: "saved",
+          uri: targetUri,
+          previousCid: externalRemoteCid,
+          revision: 2,
+        });
+        expect(session.target?.baseCid).toBe(
+          (overwrite.structuredContent as Record<string, unknown>)["bundleCid"],
+        );
+      } finally {
+        await mcp.close();
+        await session.close();
+      }
+    });
+
+    it("omits save tool for non-writable targets, bare CID sessions, and read-only sessions", async () => {
+      const bare = await sessionFixture(1);
+      const bareMcp = await connectMcp(bare.session);
+      try {
+        const { tools } = await bareMcp.client.listTools();
+        expect(tools.some((tool) => tool.name === "save")).toBe(false);
+      } finally {
+        await bareMcp.close();
+        await bare.session.close();
+      }
+
+      const nonWritable = await sessionFixture(1, {
+        target: {
+          uri: "ipab://remote/readonly/note",
+          writable: false,
+          baseCid: cid,
+        },
+      });
+      const nonWritableMcp = await connectMcp(nonWritable.session);
+      try {
+        const { tools } = await nonWritableMcp.client.listTools();
+        expect(tools.some((tool) => tool.name === "save")).toBe(false);
+      } finally {
+        await nonWritableMcp.close();
+        await nonWritable.session.close();
+      }
+
+      const readOnly = await sessionFixture(1, {
+        readOnly: true,
+        target: {
+          uri: "ipab://local/demo/note-doc",
+          writable: true,
+          baseCid: cid,
+        },
+      });
+      const readOnlyMcp = await connectMcp(readOnly.session);
+      try {
+        const { tools } = await readOnlyMcp.client.listTools();
+        expect(tools.some((tool) => tool.name === "save")).toBe(false);
+      } finally {
+        await readOnlyMcp.close();
+        await readOnly.session.close();
+      }
+    });
+  },
+);
+
+describe(
   "open-note prebuild inline HTML & ipab.yaml validation (TC-22)",
   { tags: ["release-e2e"] },
   () => {

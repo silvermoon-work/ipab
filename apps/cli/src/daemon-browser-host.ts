@@ -6,6 +6,7 @@ import {
   SessionRegistryError,
   type AppViewSpec,
   type SessionRegistry,
+  type SessionStateEvent,
   type SessionStatus,
 } from "./daemon-session-registry.js";
 
@@ -282,6 +283,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
   const encodedId = encodeURIComponent(params.sessionId);
   const rpcUrl = `/ui/sessions/${encodedId}/rpc`;
   const statusUrl = `/ui/sessions/${encodedId}/status`;
+  const eventsUrl = `/ui/sessions/${encodedId}/events`;
   const viewUrl = `/ui/sessions/${encodedId}/view`;
   const frameClass = params.prefersBorder ? "app-frame bordered" : "app-frame";
   const isTerminal =
@@ -304,6 +306,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
     status: params.status,
     rpcUrl,
     statusUrl,
+    eventsUrl,
     viewUrl,
     viewToken: params.viewToken,
     protocolVersion: MCP_APPS_PROTOCOL_VERSION,
@@ -494,6 +497,15 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
       const tabsEl = document.getElementById("view-tabs");
       let currentStatus = config.status;
       let pollTimer = null;
+      let eventSource = null;
+      let lastEventSeq = -1;
+
+      function closeEventSource() {
+        if (eventSource) {
+          try { eventSource.close(); } catch (_err) {}
+          eventSource = null;
+        }
+      }
 
       function detectTheme() {
         return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -511,6 +523,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
       function handleTerminalStatus(payload) {
         currentStatus = payload.status;
         if (statusEl) statusEl.textContent = payload.status;
+        closeEventSource();
         if (pollTimer !== null) {
           clearInterval(pollTimer);
           pollTimer = null;
@@ -705,12 +718,56 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         }
       }
 
+      function handleSessionStateEvent(ev) {
+        if (!ev || typeof ev !== "object") return;
+        if (typeof ev.eventSeq === "number") {
+          if (ev.eventSeq <= lastEventSeq) return;
+          lastEventSeq = ev.eventSeq;
+        }
+        if (ev.status === "finished" || ev.status === "crashed") {
+          handleTerminalStatus(ev);
+        } else if (typeof ev.status === "string") {
+          currentStatus = ev.status;
+          if (statusEl) statusEl.textContent = ev.status;
+        }
+        postToFrame({
+          jsonrpc: "2.0",
+          method: "ui/notifications/session-updated",
+          params: {
+            sessionId: ev.sessionId || config.sessionId,
+            eventSeq: typeof ev.eventSeq === "number" ? ev.eventSeq : 0,
+            status: ev.status || currentStatus,
+            revision: typeof ev.revision === "number" ? ev.revision : null,
+            targetBaseCid: typeof ev.targetBaseCid === "string" ? ev.targetBaseCid : null,
+            saved: Boolean(ev.saved),
+            outputCid: typeof ev.outputCid === "string" ? ev.outputCid : null,
+            error: typeof ev.error === "string" ? ev.error : null
+          }
+        });
+      }
+
       if (currentStatus !== "finished" && currentStatus !== "crashed") {
+        if (typeof EventSource === "function" && config.eventsUrl) {
+          try {
+            eventSource = new EventSource(config.eventsUrl);
+            eventSource.addEventListener("session_state", function (event) {
+              try {
+                const payload = JSON.parse(event.data);
+                handleSessionStateEvent(payload);
+              } catch (_err) {
+                // Ignore malformed SSE payload.
+              }
+            });
+          } catch (_err) {
+            eventSource = null;
+          }
+        }
         pollTimer = setInterval(function () {
           if (document.visibilityState === "visible") {
             void pollStatus();
           }
-        }, 2000);
+        }, 5000);
+        window.addEventListener("beforeunload", closeEventSource);
       }
     })();
   </script>
@@ -774,7 +831,8 @@ export function createDaemonBrowserHostHandler(
       subRoute !== null &&
       subRoute !== "rpc" &&
       subRoute !== "status" &&
-      subRoute !== "view"
+      subRoute !== "view" &&
+      subRoute !== "events"
     ) {
       writeText(response, 404, "Not Found");
       return true;
@@ -1013,6 +1071,83 @@ export function createDaemonBrowserHostHandler(
         error: snapshot.error ?? null,
         updatedAt: snapshot.updatedAt,
       });
+      return true;
+    }
+
+    // 2b. GET /ui/sessions/:sessionId/events (same-origin SSE)
+    if (subRoute === "events") {
+      if (request.method !== "GET") {
+        writeText(response, 405, "Method Not Allowed", { allow: "GET" });
+        return true;
+      }
+      if (
+        cookieToken === undefined ||
+        !registry.verifySessionUiToken(sessionId, cookieToken)
+      ) {
+        writeJson(response, 401, {
+          error: "Unauthorized: invalid or missing UI session cookie.",
+        });
+        return true;
+      }
+
+      response.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+      });
+
+      const writeSseEvent = (ev: SessionStateEvent): void => {
+        if (response.writableEnded || response.destroyed) return;
+        response.write(
+          `id: ${String(ev.eventSeq)}\nevent: session_state\ndata: ${JSON.stringify(ev)}\n\n`,
+        );
+      };
+
+      const initial = registry.getSessionStateEvent(sessionId);
+      if (initial) {
+        writeSseEvent(initial);
+        if (initial.status === "finished" || initial.status === "crashed") {
+          response.end();
+          return true;
+        }
+      }
+
+      let closed = false;
+      let keepalive: NodeJS.Timeout | undefined;
+      let unsubscribe: (() => void) | undefined;
+      const cleanup = (): void => {
+        if (closed) return;
+        closed = true;
+        if (keepalive !== undefined) {
+          clearInterval(keepalive);
+          keepalive = undefined;
+        }
+        unsubscribe?.();
+        unsubscribe = undefined;
+      };
+
+      unsubscribe = registry.subscribeSessionEvents(sessionId, (ev) => {
+        writeSseEvent(ev);
+        if (ev.status === "finished" || ev.status === "crashed") {
+          cleanup();
+          if (!response.writableEnded) response.end();
+        }
+      });
+
+      keepalive = setInterval(() => {
+        if (response.writableEnded || response.destroyed) {
+          cleanup();
+          return;
+        }
+        response.write(": keepalive\n\n");
+      }, 15_000);
+      keepalive.unref();
+
+      request.on("close", cleanup);
+      response.on("close", cleanup);
       return true;
     }
 

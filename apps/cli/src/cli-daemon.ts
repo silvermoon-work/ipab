@@ -239,7 +239,8 @@ export async function openCliClient(
 export async function resolveLocalPathIfPresent(
   input: string,
 ): Promise<string> {
-  if (parseNameReference(input) || input.startsWith("builtin:")) return input;
+  if (/^ipab:\/\//i.test(input) || input.startsWith("builtin:")) return input;
+  if (parseNameReference(input)) return input;
   try {
     CID.parse(input);
     return input;
@@ -255,7 +256,7 @@ export async function resolveLocalPathIfPresent(
     input.startsWith("..\\") ||
     input === "." ||
     input === ".." ||
-    isAbsolute(input)
+    (isAbsolute(input) && !(input.startsWith("/") && !input.startsWith("//")))
   ) {
     return candidate;
   }

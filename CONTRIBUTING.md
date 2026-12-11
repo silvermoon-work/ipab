@@ -65,6 +65,15 @@ Vitest worker，避免在同一 runner 放大并发。三种 Node 环境的九�
 CLI 的完整测试任务显式依赖 MCP Apps SDK 的构建，确保零端口 App 子进程测试
 在独立 runner 上也能加载 SDK 的交付入口，不依赖其他分组先构建或已有 dist。
 
+Release validation 跨运行保存仅含 build 任务的 Turbo 缓存快照，按操作系统、
+架构、实际 Node 版本及根依赖声明／锁文件隔离；源码变更仍由 Turbo 任务哈希校验。
+只有 workspace 分组在完整构建成功后、任何静态检查或测试之前保存快照，其他分组
+只恢复，不在 job 结束时保存，防止把测试或覆盖率成功记录带到下次验证。
+同一 SHA 再验证可命中准确缓存，后续 SHA 可复用兼容前缀内未变化的构建任务。
+缓存缺失时正常构建，失败仍阻断；缓存不代替静态检查、完整测试、门槛及安装 smoke。
+首次冷运行和 Docker 内构建不因此加速；首轮同时启动的分组不会等待或共享尚未保存
+的快照。
+
 当前为七个 npm 交付包：Store `0.1.0-rc.9`、Bundle／Builder `0.1.0-rc.13`、
 Open SDK `0.1.0-rc.2`、CLI `0.1.0-rc.19`，Web App SDK／Bundle Viewer SDK
 复用 `0.1.0-rc.0`；准确 SHA 与发布记录见下文“rc.19 发布与验证基线”。

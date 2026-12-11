@@ -2156,6 +2156,7 @@ describe(
         aliceEnv,
       );
       expect(pubRes.code, pubRes.err).toBe(0);
+      const pubJson = JSON.parse(pubRes.out) as { cid: string };
 
       // 1. Read single-file Bundle entry directly via --swarm <alias> fs cat <path>
       const catBundleRes = await invoke(
@@ -2165,6 +2166,162 @@ describe(
       );
       expect(catBundleRes.code, catBundleRes.err).toBe(0);
       expect(catBundleRes.bytes.toString("utf8")).toBe(mdContent);
+
+      // 1b. CLI rejects --json for fs cat (stdout is reserved for raw file content)
+      const catJsonCliRes = await invoke(
+        ["--json", "--swarm", "work", "fs", "cat", "docs/note"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catJsonCliRes.code).toBe(2);
+      expect(catJsonCliRes.err).toContain("--json is not supported");
+
+      // 1c. Read binary file: TTY binary refusal, TTY --raw bypass, and direct Hub JSON metadata (UTF-8 & base64)
+      const binBytes = Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe]);
+      const binFile = join(cliRoot, "payload.txt");
+      await writeFile(binFile, binBytes);
+      const pubBinRes = await invoke(
+        ["--json", "--swarm", "work", "publish", "docs/bin", binFile],
+        aliceState,
+        aliceEnv,
+      );
+      expect(pubBinRes.code, pubBinRes.err).toBe(0);
+
+      const { runHubSwarmOperation } = await import("../src/hub-cli.js");
+      const { resolveHubSwarm } = await import("../src/hub-store.js");
+      const workEntry = await resolveHubSwarm(aliceState, "work");
+      expect(workEntry).toBeDefined();
+
+      const jsonOutUtf8: string[] = [];
+      const jsonCodeUtf8 = await runHubSwarmOperation(
+        {
+          path: "fs cat",
+          positional: ["docs/note"],
+          options: { offset: "2", limit: "9" },
+          flags: { json: true, swarm: "work" },
+        },
+        workEntry!,
+        aliceState,
+        {
+          out: (t) => {
+            jsonOutUtf8.push(t);
+          },
+          err: () => {},
+        },
+        aliceEnv,
+      );
+      expect(jsonCodeUtf8).toBe(0);
+      expect(JSON.parse(jsonOutUtf8.join("\n"))).toMatchObject({
+        encoding: "utf8",
+        content: "Hello Hub",
+        truncated: true,
+        entryPath: "note.md",
+      });
+
+      const jsonOutBin: string[] = [];
+      const jsonCodeBin = await runHubSwarmOperation(
+        {
+          path: "fs cat",
+          positional: ["docs/bin/payload.txt"],
+          options: {},
+          flags: { json: true, swarm: "work" },
+        },
+        workEntry!,
+        aliceState,
+        {
+          out: (t) => {
+            jsonOutBin.push(t);
+          },
+          err: () => {},
+        },
+        aliceEnv,
+      );
+      expect(jsonCodeBin).toBe(0);
+      expect(JSON.parse(jsonOutBin.join("\n"))).toMatchObject({
+        encoding: "base64",
+        content: binBytes.toString("base64"),
+        truncated: false,
+      });
+
+      const catBinTty = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs/bin/payload.txt"],
+        aliceState,
+        aliceEnv,
+        { tty: true },
+      );
+      expect(catBinTty.code).toBe(1);
+      expect(catBinTty.err).toContain("binary content");
+
+      const catBinRawTty = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs/bin/payload.txt", "--raw"],
+        aliceState,
+        aliceEnv,
+        { tty: true },
+      );
+      expect(catBinRawTty.code, catBinRawTty.err).toBe(0);
+      expect(catBinRawTty.bytes.equals(binBytes)).toBe(true);
+
+      // 1d. Offset past EOF returns empty content; CID + subpath, missing path, directory, and conflicting --swarm fail explicitly
+      const catPastEof = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs/note", "--offset", "9999"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catPastEof.code, catPastEof.err).toBe(0);
+      expect(catPastEof.bytes.byteLength).toBe(0);
+
+      const catByCid = await invoke(
+        ["--swarm", "work", "fs", "cat", `ipfs://${pubJson.cid}/note.md`],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catByCid.code, catByCid.err).toBe(0);
+      expect(catByCid.bytes.toString("utf8")).toBe(mdContent);
+
+      const catByCidRoot = await invoke(
+        ["--swarm", "work", "fs", "cat", `ipfs://${pubJson.cid}`],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catByCidRoot.code, catByCidRoot.err).toBe(0);
+      expect(catByCidRoot.bytes.toString("utf8")).toBe(mdContent);
+
+      const catMissingSub = await invoke(
+        ["--swarm", "work", "fs", "cat", `ipfs://${pubJson.cid}/missing.txt`],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catMissingSub.code).not.toBe(0);
+
+      const catMissingPath = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs/missing"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catMissingPath.code).not.toBe(0);
+
+      const catDir = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catDir.code).toBe(1);
+      expect(catDir.err).toContain("directory");
+
+      const catRoot = await invoke(
+        ["--swarm", "work", "fs", "cat", "/"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catRoot.code).toBe(1);
+      expect(catRoot.err).toContain("directory");
+
+      const catConflict = await invoke(
+        ["--swarm", "other-swarm", "fs", "cat", "ipab://work/docs/note"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catConflict.code).toBe(2);
 
       // 2. Read nested file directly inside the Bundle directory
       const catFileRes = await invoke(

@@ -2633,7 +2633,6 @@ describe(
           expect(webHtml).toContain("IPAB System Console");
           expect(webHtml).toContain("console_overview");
           expect(webHtml).not.toContain(harness.mcpEndpoint.token);
-
           // Close cleanly via verified close path
           const closed = await service.sessionRegistry.closeSessionVerified({
             sessionId: started.session.sessionId,

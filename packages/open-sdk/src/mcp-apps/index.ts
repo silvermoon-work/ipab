@@ -316,6 +316,7 @@ export function createMcpAppServer<
           revision: snapshot.revision,
           readOnly: session.readOnly,
           status: session.status,
+          target: session.target,
           bundle: {
             cid: session.bundle.cid,
             typeCid: session.bundle.typeCid,

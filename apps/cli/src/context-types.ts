@@ -9,3 +9,24 @@ export interface BundleInspection {
   files: string[];
   swarm?: string;
 }
+
+export interface OpenTargetDescriptor {
+  readonly uri: string;
+  readonly writable: boolean;
+  readonly baseCid: string;
+}
+
+export type SaveOpenTargetResult =
+  | {
+      readonly status: "saved";
+      readonly uri: string;
+      readonly cid: string;
+      readonly previousCid: string;
+    }
+  | {
+      readonly status: "conflict";
+      readonly uri: string;
+      readonly baseCid: string;
+      readonly localCid: string;
+      readonly remoteCid: string | null;
+    };

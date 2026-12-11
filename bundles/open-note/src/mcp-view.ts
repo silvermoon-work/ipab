@@ -1,9 +1,10 @@
 import {
   connectMcpAppView,
+  subscribeOpenSessionUpdates,
   type McpAppHostContext,
-  type McpAppPoller,
   type McpAppToolCallResult,
   type McpAppViewClient,
+  type OpenSessionUpdateSubscription,
 } from "@ipab/open-sdk/mcp-apps/view";
 import { NoteDraft, type NoteState } from "./browser-state.js";
 import { parseMarkdownBlocks, type MarkdownBlock } from "./markdown-blocks.js";
@@ -13,15 +14,22 @@ export interface MountMcpNoteViewOptions {
   readonly document?: Document;
   readonly window?: Window;
   readonly pollIntervalMs?: number;
+  readonly updateDebounceMs?: number;
   readonly modelContextDebounceMs?: number;
 }
 
 export interface McpNoteViewHandle {
   readonly client: McpAppViewClient;
   readonly draft: NoteDraft;
-  readonly poller: McpAppPoller;
+  readonly subscription: OpenSessionUpdateSubscription;
   refresh(): Promise<void>;
   dispose(): void;
+}
+
+interface SessionTargetPayload {
+  readonly uri: string;
+  readonly writable: boolean;
+  readonly baseCid: string;
 }
 
 interface SessionSnapshotPayload {
@@ -30,6 +38,7 @@ interface SessionSnapshotPayload {
   readonly readOnly: boolean;
   readonly status: string;
   readonly bundleCid: string;
+  readonly target: SessionTargetPayload | null;
 }
 
 type UpdateResponsePayload =
@@ -44,6 +53,31 @@ type UpdateResponsePayload =
       readonly revision: number;
       readonly expectedRevision: number;
     };
+
+type SaveResponsePayload =
+  | {
+      readonly status: "saved";
+      readonly uri: string;
+      readonly bundleCid: string;
+      readonly previousCid?: string;
+      readonly revision: number;
+    }
+  | {
+      readonly status: "unchanged";
+      readonly uri: string;
+      readonly bundleCid: string;
+      readonly revision: number;
+    }
+  | {
+      readonly status: "conflict";
+      readonly uri: string;
+      readonly baseCid: string;
+      readonly localCid: string;
+      readonly remoteCid: string | null;
+      readonly revision: number;
+    };
+
+type SaveConflictState = Extract<SaveResponsePayload, { status: "conflict" }>;
 
 const SESSION_ENDED_MESSAGE =
   "会话已结束（可能已由 Agent 完成或关闭），当前视图已切换为只读快照。";
@@ -127,6 +161,22 @@ function assertToolSucceeded(
   }
 }
 
+function parseTarget(value: unknown): SessionTargetPayload | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value["uri"] !== "string" ||
+    typeof value["writable"] !== "boolean" ||
+    typeof value["baseCid"] !== "string"
+  ) {
+    return null;
+  }
+  return {
+    uri: value["uri"],
+    writable: value["writable"],
+    baseCid: value["baseCid"],
+  };
+}
+
 function parseSessionSnapshot(
   result: Record<string, unknown>,
 ): SessionSnapshotPayload | null {
@@ -144,7 +194,56 @@ function parseSessionSnapshot(
     readOnly: payload["readOnly"] === true,
     status: typeof payload["status"] === "string" ? payload["status"] : "open",
     bundleCid,
+    target: parseTarget(payload["target"]),
   };
+}
+
+function parseSaveResponse(
+  result: McpAppToolCallResult,
+): SaveResponsePayload | null {
+  const payload = extractStructuredPayload(result);
+  if (!payload) return null;
+  const status = payload["status"];
+  const uri = payload["uri"];
+  const revision = payload["revision"];
+  if (typeof uri !== "string" || typeof revision !== "number") {
+    return null;
+  }
+  if (status === "saved" && typeof payload["bundleCid"] === "string") {
+    return {
+      status: "saved",
+      uri,
+      bundleCid: payload["bundleCid"],
+      ...(typeof payload["previousCid"] === "string"
+        ? { previousCid: payload["previousCid"] }
+        : {}),
+      revision,
+    };
+  }
+  if (status === "unchanged" && typeof payload["bundleCid"] === "string") {
+    return {
+      status: "unchanged",
+      uri,
+      bundleCid: payload["bundleCid"],
+      revision,
+    };
+  }
+  if (
+    status === "conflict" &&
+    typeof payload["baseCid"] === "string" &&
+    typeof payload["localCid"] === "string" &&
+    (typeof payload["remoteCid"] === "string" || payload["remoteCid"] === null)
+  ) {
+    return {
+      status: "conflict",
+      uri,
+      baseCid: payload["baseCid"],
+      localCid: payload["localCid"],
+      remoteCid: payload["remoteCid"],
+      revision,
+    };
+  }
+  return null;
 }
 
 function parseUpdateResponse(
@@ -216,6 +315,7 @@ export async function mountMcpNoteView(
   <div class="meta">
     <span class="badge" id="revision">rev -</span>
     <span class="badge" id="mode-badge">read-write</span>
+    <span class="badge cid-meta" id="target-badge" hidden></span>
     <button type="button" id="refresh">刷新</button>
   </div>
 </div>
@@ -224,6 +324,14 @@ export async function mountMcpNoteView(
   <div class="conflict-actions">
     <button type="button" id="conflict-keep-local" class="primary">保留本地并强制应用</button>
     <button type="button" id="conflict-accept-remote">放弃本地并重新加载</button>
+    <button type="button" id="conflict-dismiss">保留本地草稿</button>
+  </div>
+</div>
+<div class="conflict" id="save-conflict-banner" role="alert">
+  <div id="save-conflict-message" class="cid-meta"></div>
+  <div class="conflict-actions">
+    <button type="button" id="save-conflict-overwrite" class="primary">以远端为基线覆盖保存</button>
+    <button type="button" id="save-conflict-dismiss">放弃</button>
   </div>
 </div>
 <div class="layout">
@@ -239,7 +347,8 @@ export async function mountMcpNoteView(
       <label for="text">正文 (Markdown)</label>
       <textarea id="text" name="text"></textarea>
       <div class="actions">
-        <button type="submit" id="apply" class="primary">Apply</button>
+        <button type="button" id="apply" class="primary">Apply</button>
+        <button type="button" id="save" hidden>Save</button>
         <button type="button" id="checkpoint">Checkpoint</button>
         <button type="button" id="finish">Finish</button>
         <button type="button" id="cancel">Cancel</button>
@@ -251,6 +360,7 @@ export async function mountMcpNoteView(
 
   const revisionEl = root.querySelector<HTMLElement>("#revision")!;
   const modeBadgeEl = root.querySelector<HTMLElement>("#mode-badge")!;
+  const targetBadgeEl = root.querySelector<HTMLElement>("#target-badge")!;
   const refreshBtn = root.querySelector<HTMLButtonElement>("#refresh")!;
   const conflictBannerEl = root.querySelector<HTMLElement>("#conflict-banner")!;
   const conflictMsgEl = root.querySelector<HTMLElement>("#conflict-message")!;
@@ -260,11 +370,26 @@ export async function mountMcpNoteView(
   const acceptRemoteBtn = root.querySelector<HTMLButtonElement>(
     "#conflict-accept-remote",
   )!;
+  const dismissConflictBtn =
+    root.querySelector<HTMLButtonElement>("#conflict-dismiss")!;
+  const saveConflictBannerEl = root.querySelector<HTMLElement>(
+    "#save-conflict-banner",
+  )!;
+  const saveConflictMsgEl = root.querySelector<HTMLElement>(
+    "#save-conflict-message",
+  )!;
+  const saveConflictOverwriteBtn = root.querySelector<HTMLButtonElement>(
+    "#save-conflict-overwrite",
+  )!;
+  const saveConflictDismissBtn = root.querySelector<HTMLButtonElement>(
+    "#save-conflict-dismiss",
+  )!;
   const blocksEl = root.querySelector<HTMLElement>("#blocks")!;
   const formEl = root.querySelector<HTMLFormElement>("#note-form")!;
   const titleEl = root.querySelector<HTMLInputElement>("#title")!;
   const textEl = root.querySelector<HTMLTextAreaElement>("#text")!;
   const applyBtn = root.querySelector<HTMLButtonElement>("#apply")!;
+  const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
   const checkpointBtn = root.querySelector<HTMLButtonElement>("#checkpoint")!;
   const finishBtn = root.querySelector<HTMLButtonElement>("#finish")!;
   const cancelBtn = root.querySelector<HTMLButtonElement>("#cancel")!;
@@ -272,6 +397,8 @@ export async function mountMcpNoteView(
 
   const draft = new NoteDraft();
   let bundleCid = "unknown";
+  let target: SessionTargetPayload | null = null;
+  let saveConflict: SaveConflictState | null = null;
   let readOnly = false;
   let terminated = false;
   let busy = false;
@@ -279,17 +406,47 @@ export async function mountMcpNoteView(
   let currentBlocks: readonly MarkdownBlock[] = [];
   const runtime: {
     client?: McpAppViewClient;
-    poller?: McpAppPoller;
+    subscription?: OpenSessionUpdateSubscription;
   } = {};
+
+  function renderTargetState(): void {
+    const canSaveTarget = !readOnly && target?.writable === true;
+    saveBtn.hidden = !canSaveTarget;
+    if (target !== null) {
+      targetBadgeEl.hidden = false;
+      targetBadgeEl.textContent = target.writable
+        ? `${target.uri} @ ${target.baseCid}`
+        : `${target.uri} @ ${target.baseCid} (read-only)`;
+    } else {
+      targetBadgeEl.hidden = true;
+      targetBadgeEl.textContent = "";
+    }
+  }
+
+  function renderSaveConflictBanner(): void {
+    if (saveConflict !== null) {
+      saveConflictBannerEl.classList.add("visible");
+      saveConflictMsgEl.textContent = `保存冲突（${saveConflict.uri}）：基线 ${saveConflict.baseCid}，本地候选 ${saveConflict.localCid}，远端当前 ${saveConflict.remoteCid ?? "无"}。`;
+    } else {
+      saveConflictBannerEl.classList.remove("visible");
+      saveConflictMsgEl.textContent = "";
+    }
+  }
 
   function updateControlsDisabled(): void {
     const writeDisabled = terminated || readOnly || busy;
+    const canSaveTarget = !readOnly && target?.writable === true;
     applyBtn.disabled = writeDisabled;
+    saveBtn.disabled = writeDisabled || !canSaveTarget;
     checkpointBtn.disabled = writeDisabled;
     finishBtn.disabled = writeDisabled;
     cancelBtn.disabled = writeDisabled;
     keepLocalBtn.disabled = writeDisabled;
     acceptRemoteBtn.disabled = terminated || busy;
+    dismissConflictBtn.disabled = terminated || busy;
+    saveConflictOverwriteBtn.disabled =
+      writeDisabled || saveConflict === null || saveConflict.remoteCid === null;
+    saveConflictDismissBtn.disabled = terminated || busy;
     refreshBtn.disabled = terminated || busy;
     titleEl.readOnly = terminated || readOnly;
     textEl.readOnly = terminated || readOnly;
@@ -374,17 +531,24 @@ export async function mountMcpNoteView(
     textEl.value = draft.value.text;
     revisionEl.textContent = `rev ${String(draft.revision)}`;
     modeBadgeEl.textContent = readOnly ? "read-only" : "read-write";
+    renderTargetState();
     renderBlocks();
     renderConflictBanner();
+    renderSaveConflictBanner();
     updateControlsDisabled();
   }
 
   function applySnapshot(snapshot: SessionSnapshotPayload): void {
     bundleCid = snapshot.bundleCid;
     readOnly = snapshot.readOnly;
+    target = snapshot.target;
+    runtime.subscription?.syncState({
+      revision: snapshot.revision,
+      targetBaseCid: snapshot.target?.baseCid ?? null,
+    });
     if (snapshot.status !== "open") {
       terminated = true;
-      runtime.poller?.stop();
+      runtime.subscription?.unsubscribe();
     }
     const updated = draft.receive(snapshot.model, snapshot.revision);
     if (updated) {
@@ -392,14 +556,16 @@ export async function mountMcpNoteView(
       statusEl.textContent = `已同步至 rev ${String(draft.revision)}。`;
     } else {
       modeBadgeEl.textContent = readOnly ? "read-only" : "read-write";
+      renderTargetState();
       renderConflictBanner();
+      renderSaveConflictBanner();
       updateControlsDisabled();
     }
   }
 
   function handleSessionEnded(): void {
     terminated = true;
-    runtime.poller?.stop();
+    runtime.subscription?.unsubscribe();
     updateControlsDisabled();
     statusEl.textContent = SESSION_ENDED_MESSAGE;
   }
@@ -449,33 +615,45 @@ export async function mountMcpNoteView(
     },
     onTeardown() {
       terminated = true;
-      runtime.poller?.stop();
+      runtime.subscription?.unsubscribe();
     },
   });
   runtime.client = client;
 
   applyTheme(doc, client.hostContext);
 
-  const poller = client.startPolling({
-    intervalMs: options.pollIntervalMs ?? 1500,
-    toolName: "session_state",
-    onData(result) {
+  const subscription = subscribeOpenSessionUpdates(client, {
+    window: win,
+    debounceMs: options.updateDebounceMs ?? 50,
+    fallbackPollIntervalMs: options.pollIntervalMs ?? 1500,
+    isDirty: () => draft.dirty,
+    async fetchState() {
+      const result = await client.callTool("session_state", {});
       if (result.isError === true) {
-        handlePollError(
-          new Error(extractToolErrorMessage(result, "session_state")),
-        );
-        return;
+        throw new Error(extractToolErrorMessage(result, "session_state"));
       }
+      return result;
+    },
+    onRemoteUpdate(result) {
       const snapshot = parseSessionSnapshot(result);
       if (snapshot) {
         applySnapshot(snapshot);
       }
     },
+    onDirtyRemoteUpdate(result) {
+      const snapshot = parseSessionSnapshot(result);
+      if (snapshot) {
+        applySnapshot(snapshot);
+      }
+    },
+    onSessionEnded() {
+      handleSessionEnded();
+    },
     onError: handlePollError,
   });
-  runtime.poller = poller;
+  runtime.subscription = subscription;
 
-  async function submitUpdate(force: boolean): Promise<void> {
+  async function submitUpdate(force: boolean): Promise<boolean> {
     const payload: Record<string, unknown> = {
       title: draft.value.title,
       text: draft.value.text,
@@ -494,11 +672,55 @@ export async function mountMcpNoteView(
       draft.markConflict(parsed.model, parsed.revision);
       renderConflictBanner();
       statusEl.textContent = `提交冲突：服务端已更新至 rev ${String(parsed.revision)}。`;
-      return;
+      return false;
     }
     draft.accept(parsed.model, parsed.revision);
+    subscription.syncState({
+      revision: parsed.revision,
+      targetBaseCid: target?.baseCid ?? null,
+    });
     syncFormFromDraft();
     statusEl.textContent = `已应用至共享会话（rev ${String(parsed.revision)}）。`;
+    return true;
+  }
+
+  async function submitSave(expectCid?: string): Promise<void> {
+    if (draft.dirty) {
+      const applied = await submitUpdate(false);
+      if (!applied) return;
+    }
+    const args: Record<string, unknown> =
+      expectCid !== undefined ? { expectCid } : {};
+    const raw = await client.callTool("save", args);
+    assertToolSucceeded(raw, "save");
+    const parsed = parseSaveResponse(raw);
+    if (!parsed) {
+      throw new Error("Invalid save response");
+    }
+    if (parsed.status === "conflict") {
+      saveConflict = parsed;
+      renderSaveConflictBanner();
+      updateControlsDisabled();
+      statusEl.textContent = `保存冲突：远端已更新为 ${parsed.remoteCid ?? "未知"}。`;
+      return;
+    }
+    saveConflict = null;
+    target = {
+      uri: parsed.uri,
+      writable: target?.writable ?? true,
+      baseCid: parsed.bundleCid,
+    };
+    subscription.syncState({
+      revision: parsed.revision,
+      targetBaseCid: parsed.bundleCid,
+    });
+    renderTargetState();
+    renderSaveConflictBanner();
+    updateControlsDisabled();
+    statusEl.textContent =
+      parsed.status === "saved"
+        ? `已保存至 ${parsed.uri}（${parsed.bundleCid}）。`
+        : `目标无变更（${parsed.bundleCid}）。`;
   }
 
   formEl.addEventListener("input", () => {
@@ -509,7 +731,15 @@ export async function mountMcpNoteView(
 
   formEl.addEventListener("submit", (event) => {
     event.preventDefault();
-    void runAction(() => submitUpdate(false));
+    void runAction(async () => {
+      await submitUpdate(false);
+    });
+  });
+
+  applyBtn.addEventListener("click", () => {
+    void runAction(async () => {
+      await submitUpdate(false);
+    });
   });
 
   keepLocalBtn.addEventListener("click", () => {
@@ -526,14 +756,41 @@ export async function mountMcpNoteView(
     }
   });
 
+  dismissConflictBtn.addEventListener("click", () => {
+    draft.conflict = false;
+    renderConflictBanner();
+    statusEl.textContent = "已保留本地草稿（未同步远端更新）。";
+  });
+
+  saveBtn.addEventListener("click", () => {
+    void runAction(() => submitSave());
+  });
+
+  saveConflictOverwriteBtn.addEventListener("click", () => {
+    const remoteCid = saveConflict?.remoteCid;
+    if (remoteCid === null || remoteCid === undefined) return;
+    void runAction(() => submitSave(remoteCid));
+  });
+
+  saveConflictDismissBtn.addEventListener("click", () => {
+    saveConflict = null;
+    renderSaveConflictBanner();
+    updateControlsDisabled();
+    statusEl.textContent = "已取消本次保存冲突处理，可继续编辑。";
+  });
+
   refreshBtn.addEventListener("click", () => {
     void runAction(async () => {
-      await poller.refresh();
+      await subscription.refresh();
     });
   });
 
   checkpointBtn.addEventListener("click", () => {
     void runAction(async () => {
+      if (draft.dirty) {
+        const applied = await submitUpdate(false);
+        if (!applied) return;
+      }
       const result = await client.callTool("checkpoint", {});
       assertToolSucceeded(result, "checkpoint");
       const payload = extractStructuredPayload(result);
@@ -547,10 +804,14 @@ export async function mountMcpNoteView(
 
   finishBtn.addEventListener("click", () => {
     void runAction(async () => {
+      if (draft.dirty) {
+        const applied = await submitUpdate(false);
+        if (!applied) return;
+      }
       const result = await client.callTool("finish", {});
       assertToolSucceeded(result, "finish");
       terminated = true;
-      poller.stop();
+      subscription.unsubscribe();
       statusEl.textContent = "会话已完成并保存最终 Bundle。";
     });
   });
@@ -560,22 +821,24 @@ export async function mountMcpNoteView(
       const result = await client.callTool("cancel", {});
       assertToolSucceeded(result, "cancel");
       terminated = true;
-      poller.stop();
+      subscription.unsubscribe();
       statusEl.textContent = "会话已取消。";
     });
   });
 
   statusEl.textContent = "已连接共享会话。";
+  renderTargetState();
+  renderSaveConflictBanner();
   updateControlsDisabled();
 
   return {
     client,
     draft,
-    poller,
-    refresh: () => poller.refresh(),
+    subscription,
+    refresh: () => subscription.refresh(),
     dispose() {
       terminated = true;
-      poller.stop();
+      subscription.unsubscribe();
       client.close();
     },
   };

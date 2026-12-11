@@ -859,6 +859,7 @@ describe(
           revision: 0,
           readOnly: false,
           status: "open",
+          target: null,
           bundle: {
             cid: BUNDLE_CID,
             typeCid: session.bundle.typeCid,

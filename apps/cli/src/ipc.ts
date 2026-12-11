@@ -24,7 +24,13 @@ import {
 import { isSwarmRootSchema } from "./swarm-meta.js";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
-import { requestFrame, type BundleInspection, type Reply } from "./context.js";
+import {
+  requestFrame,
+  type BundleInspection,
+  type OpenTargetDescriptor,
+  type Reply,
+  type SaveOpenTargetResult,
+} from "./context.js";
 import {
   CHUNK_BYTES,
   deriveBundle,
@@ -124,6 +130,14 @@ export interface ContextHandlerOptions {
     report: unknown,
     signal: AbortSignal,
   ) => Promise<void>;
+  readonly getOpenTarget?: (
+    signal: AbortSignal,
+  ) => Promise<OpenTargetDescriptor | null>;
+  readonly saveOpenTarget?: (
+    params: { readonly cid: string; readonly expectCid: string },
+    signal: AbortSignal,
+  ) => Promise<SaveOpenTargetResult>;
+  readonly onDerivedBundle?: (cid: string) => void;
   readonly enableChannels?: boolean;
   readonly grantedCapabilities?: ReadonlySet<string>;
 }
@@ -146,6 +160,15 @@ export class ContextHandler {
   readonly consoleHandlers?: ContextConsoleHandlers | undefined;
   readonly reportOpenSession?:
     ((report: unknown, signal: AbortSignal) => Promise<void>) | undefined;
+  readonly getOpenTarget?:
+    ((signal: AbortSignal) => Promise<OpenTargetDescriptor | null>) | undefined;
+  readonly saveOpenTarget?:
+    | ((
+        params: { readonly cid: string; readonly expectCid: string },
+        signal: AbortSignal,
+      ) => Promise<SaveOpenTargetResult>)
+    | undefined;
+  readonly onDerivedBundle?: ((cid: string) => void) | undefined;
   readonly enableChannels: boolean;
   readonly grantedCapabilities: ReadonlySet<string>;
   private readonly reads = new Map<number, ReadStream>();
@@ -165,6 +188,9 @@ export class ContextHandler {
     this.explorerRead = options.explorerRead;
     this.consoleHandlers = options.consoleHandlers;
     this.reportOpenSession = options.reportOpenSession;
+    this.getOpenTarget = options.getOpenTarget;
+    this.saveOpenTarget = options.saveOpenTarget;
+    this.onDerivedBundle = options.onDerivedBundle;
     this.enableChannels = options.enableChannels ?? false;
     this.grantedCapabilities = options.grantedCapabilities ?? new Set<string>();
   }
@@ -383,6 +409,34 @@ export class ContextHandler {
       await this.reportOpenSession(args, signal);
       return null;
     }
+    if (operation === "getOpenTarget") {
+      if (!this.getOpenTarget) return null;
+      return this.getOpenTarget(signal);
+    }
+    if (operation === "saveOpenTarget") {
+      if (!this.saveOpenTarget) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Current session does not have a writable open target.",
+        );
+      }
+      const data = object(args, "saveOpenTarget request");
+      if (
+        typeof data.cid !== "string" ||
+        !data.cid ||
+        typeof data.expectCid !== "string" ||
+        !data.expectCid
+      ) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "saveOpenTarget requires non-empty cid and expectCid.",
+        );
+      }
+      return this.saveOpenTarget(
+        { cid: data.cid, expectCid: data.expectCid },
+        signal,
+      );
+    }
     if (operation === "readBlock") {
       const data = object(args, "block read request");
       if (
@@ -406,13 +460,15 @@ export class ContextHandler {
       const data = object(args, "Bundle derivation request");
       if (typeof data.inputCid !== "string")
         throw new HostError("Bundle derivation requires an exact input CID.");
-      return deriveBundle(
+      const derived = await deriveBundle(
         data.inputCid,
         data.replacements,
         this.store,
         this.owner,
         signal,
       );
+      this.onDerivedBundle?.(derived);
+      return derived;
     }
     if (
       ["beginOpenSession", "submitBundleResult", "cancelOpenSession"].includes(
@@ -741,6 +797,14 @@ export interface ContextServerOptions {
     report: unknown,
     signal: AbortSignal,
   ) => Promise<void>;
+  readonly getOpenTarget?: (
+    signal: AbortSignal,
+  ) => Promise<OpenTargetDescriptor | null>;
+  readonly saveOpenTarget?: (
+    params: { readonly cid: string; readonly expectCid: string },
+    signal: AbortSignal,
+  ) => Promise<SaveOpenTargetResult>;
+  readonly onDerivedBundle?: (cid: string) => void;
   readonly channels?: ReadonlyMap<string, KernelChannelHandler>;
   readonly grantedCapabilities?: ReadonlySet<string>;
 }
@@ -814,6 +878,15 @@ export class ContextServer {
         : {}),
       ...(options.reportOpenSession !== undefined
         ? { reportOpenSession: options.reportOpenSession }
+        : {}),
+      ...(options.getOpenTarget !== undefined
+        ? { getOpenTarget: options.getOpenTarget }
+        : {}),
+      ...(options.saveOpenTarget !== undefined
+        ? { saveOpenTarget: options.saveOpenTarget }
+        : {}),
+      ...(options.onDerivedBundle !== undefined
+        ? { onDerivedBundle: options.onDerivedBundle }
         : {}),
       enableChannels: true,
       grantedCapabilities: this.grantedCapabilities,

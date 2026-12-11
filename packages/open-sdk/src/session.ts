@@ -15,6 +15,40 @@ import {
   type OpenFormat,
   type OpenOperationOptions,
 } from "./declarations.js";
+import type { OpenTargetHostSaveResult } from "./host.js";
+
+export interface OpenTargetInfo {
+  readonly uri: string;
+  readonly writable: boolean;
+  readonly baseCid: string;
+}
+
+export interface OpenTargetSaveOptions extends OpenSaveOptions {
+  readonly expectCid?: string;
+}
+
+export type OpenTargetSaveResult =
+  | {
+      readonly status: "saved";
+      readonly uri: string;
+      readonly bundleCid: string;
+      readonly previousCid: string;
+      readonly revision: number;
+    }
+  | {
+      readonly status: "unchanged";
+      readonly uri: string;
+      readonly bundleCid: string;
+      readonly revision: number;
+    }
+  | {
+      readonly status: "conflict";
+      readonly uri: string;
+      readonly baseCid: string;
+      readonly localCid: string;
+      readonly remoteCid: string | null;
+      readonly revision: number;
+    };
 
 export interface OpenSessionReportCheckpoint {
   readonly bundleCid: string;
@@ -29,6 +63,7 @@ export interface OpenSessionReport {
   readonly lastSavedRevision: number | null;
   readonly dirty: boolean;
   readonly changedFromInput: boolean;
+  readonly targetBaseCid?: string | null;
   readonly checkpoint?: OpenSessionReportCheckpoint;
   readonly outcome?: OpenSessionOutcome;
 }
@@ -58,6 +93,17 @@ export interface OpenStorage {
     report: OpenSessionReport,
     options?: OpenOperationOptions,
   ): Promise<void>;
+  /** Optional target URI metadata for sessions opened from a Swarm path URI. */
+  getOpenTarget?(
+    options?: OpenOperationOptions,
+  ): Promise<OpenTargetInfo | null>;
+  /** Optional atomic CAS write-back to the session's bound target URI. */
+  saveOpenTarget?(
+    options: OpenOperationOptions & {
+      readonly cid: string;
+      readonly expectCid: string;
+    },
+  ): Promise<OpenTargetHostSaveResult>;
 }
 export interface OpenSnapshot<Model> {
   readonly model: Model;
@@ -83,6 +129,7 @@ export interface OpenSession<
   readonly editor: OpenEditor;
   readonly format: OpenFormat;
   readonly bundle: OpenBundleReader;
+  readonly target: OpenTargetInfo | null;
   readonly model: Model;
   readonly revision: number;
   readonly readOnly: boolean;
@@ -96,6 +143,7 @@ export interface OpenSession<
   ): Promise<ActionOutput<Actions[Name]>>;
   subscribe(listener: (snapshot: OpenSnapshot<Model>) => void): () => void;
   save(options?: OpenSaveOptions): Promise<OpenSavedSnapshot>;
+  saveTarget(options?: OpenTargetSaveOptions): Promise<OpenTargetSaveResult>;
   checkpoint(options?: OpenSaveOptions): Promise<OpenSavedSnapshot>;
   finish(options?: OpenSaveOptions): Promise<OpenSessionOutcome>;
   cancel(): Promise<OpenSessionOutcome>;
@@ -153,6 +201,15 @@ export async function createOpenSession<App extends OpenAppDefinition>(
     ),
   );
   options.signal?.throwIfAborted();
+  const initialTarget = options.storage.getOpenTarget
+    ? await options.storage.getOpenTarget(
+        options.signal ? { signal: options.signal } : {},
+      )
+    : null;
+  options.signal?.throwIfAborted();
+  const targetUri = initialTarget?.uri ?? null;
+  const targetWritable = initialTarget?.writable ?? false;
+  let currentTargetBaseCid: string | null = initialTarget?.baseCid ?? null;
   const originalModel = structuredClone(model);
   let savedModel = structuredClone(model);
   let savedCid = bundle.cid;
@@ -192,6 +249,7 @@ export async function createOpenSession<App extends OpenAppDefinition>(
       lastSavedRevision,
       dirty: !isDeepStrictEqual(model, savedModel),
       changedFromInput: !isDeepStrictEqual(model, originalModel),
+      targetBaseCid: currentTargetBaseCid,
       ...(extra?.checkpoint ? { checkpoint: extra.checkpoint } : {}),
       ...(extra?.outcome ? { outcome: extra.outcome } : {}),
     };
@@ -344,6 +402,14 @@ export async function createOpenSession<App extends OpenAppDefinition>(
     editor,
     format,
     bundle,
+    get target(): OpenTargetInfo | null {
+      if (targetUri === null || currentTargetBaseCid === null) return null;
+      return Object.freeze({
+        uri: targetUri,
+        writable: targetWritable,
+        baseCid: currentTargetBaseCid,
+      });
+    },
     get model() {
       return structuredClone(model);
     },
@@ -404,6 +470,68 @@ export async function createOpenSession<App extends OpenAppDefinition>(
         const saved = await saveSnapshot(request);
         void scheduleReport();
         return saved;
+      });
+    },
+    async saveTarget(request = {}) {
+      assertOpen();
+      if (session.readOnly) {
+        throw new Error("Read-only session prohibits saving to target");
+      }
+      if (targetUri === null || currentTargetBaseCid === null) {
+        throw new Error("Open session has no target URI");
+      }
+      if (!targetWritable) {
+        throw new Error(`Open target "${targetUri}" is not writable`);
+      }
+      if (!options.storage.saveOpenTarget) {
+        throw new Error("Open storage does not support saving to target");
+      }
+      return enqueue(async () => {
+        assertOpen();
+        const saved = await saveSnapshot(request);
+        const localCid = saved.bundleCid;
+        const effectiveExpectCid = request.expectCid ?? currentTargetBaseCid!;
+        if (
+          localCid === effectiveExpectCid &&
+          request.expectCid === undefined
+        ) {
+          return {
+            status: "unchanged",
+            uri: targetUri,
+            bundleCid: localCid,
+            revision: saved.revision,
+          };
+        }
+        const signal = operationSignal(request.signal);
+        signal.throwIfAborted();
+        const result = await options.storage.saveOpenTarget!({
+          cid: localCid,
+          expectCid: effectiveExpectCid,
+          signal,
+        });
+        if (result.status === "saved") {
+          currentTargetBaseCid = localCid;
+          savedModel = structuredClone(model);
+          savedCid = localCid;
+          lastSavedRevision = saved.revision;
+          publish();
+          void scheduleReport();
+          return {
+            status: "saved",
+            uri: targetUri,
+            bundleCid: localCid,
+            previousCid: effectiveExpectCid,
+            revision: saved.revision,
+          };
+        }
+        return {
+          status: "conflict",
+          uri: targetUri,
+          baseCid: result.baseCid,
+          localCid: result.localCid,
+          remoteCid: result.remoteCid,
+          revision: saved.revision,
+        };
       });
     },
     async checkpoint(request = {}) {

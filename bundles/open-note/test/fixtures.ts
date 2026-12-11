@@ -57,11 +57,26 @@ export async function fixture(
   return { bundle, files, paths };
 }
 
-export async function sessionFixture(version = 1) {
+export interface SessionFixtureOptions {
+  readonly readOnly?: boolean;
+  readonly target?: {
+    readonly uri: string;
+    readonly writable: boolean;
+    readonly baseCid?: string;
+  };
+}
+
+export async function sessionFixture(
+  version = 1,
+  options: SessionFixtureOptions = {},
+) {
   const source = await fixture(version);
   const saves: Record<string, Uint8Array>[] = [];
   const submitted: string[] = [];
   const snapshots = new Map([[cid, source.files]]);
+  let remoteCid: string | null = options.target
+    ? (options.target.baseCid ?? cid)
+    : null;
   const storage: OpenStorage = {
     async open(root, { signal } = {}) {
       signal?.throwIfAborted();
@@ -87,11 +102,55 @@ export async function sessionFixture(version = 1) {
       submitted.push(root);
       return Promise.resolve();
     },
+    ...(options.target
+      ? {
+          getOpenTarget() {
+            return Promise.resolve({
+              uri: options.target!.uri,
+              writable: options.target!.writable,
+              baseCid: remoteCid ?? cid,
+            });
+          },
+          saveOpenTarget({ cid: nextCid, expectCid }) {
+            if (!options.target!.writable) {
+              return Promise.reject(new Error("Target is not writable"));
+            }
+            if (remoteCid !== expectCid) {
+              return Promise.resolve({
+                status: "conflict" as const,
+                uri: options.target!.uri,
+                baseCid: expectCid,
+                localCid: nextCid,
+                remoteCid,
+              });
+            }
+            const previousCid = remoteCid;
+            remoteCid = nextCid;
+            return Promise.resolve({
+              status: "saved" as const,
+              uri: options.target!.uri,
+              cid: nextCid,
+              previousCid,
+            });
+          },
+        }
+      : {}),
   };
   const session = await createOpenSession({
     app: noteApp,
     bundleCid: cid,
     storage,
+    ...(options.readOnly !== undefined ? { readOnly: options.readOnly } : {}),
   });
-  return { session, storage, saves, submitted, snapshots };
+  return {
+    session,
+    storage,
+    saves,
+    submitted,
+    snapshots,
+    getRemoteCid: () => remoteCid,
+    setRemoteCid: (next: string | null) => {
+      remoteCid = next;
+    },
+  };
 }

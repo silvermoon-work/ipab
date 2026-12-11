@@ -202,7 +202,10 @@ async function packageManager(pkg: Record<string, unknown>): Promise<{
           const expected = declaration.split("@")[1]!.split("+")[0];
           const versionArgs = [
             ...(name === "pnpm"
-              ? ["--config.manage-package-manager-versions=false"]
+              ? [
+                  "--config.manage-package-manager-versions=false",
+                  "--config.pm-on-fail=ignore",
+                ]
               : []),
             "--version",
           ];
@@ -246,6 +249,7 @@ export async function runPrebuild(
       ? ["run", "--ignore-scripts", "ipab-prebuild"]
       : [
           "--config.manage-package-manager-versions=false",
+          "--config.pm-on-fail=ignore",
           "--config.enable-pre-post-scripts=false",
           "run",
           "ipab-prebuild",

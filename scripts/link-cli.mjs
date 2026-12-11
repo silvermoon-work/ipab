@@ -11,12 +11,13 @@ for (const args of [
   ["run", "build"],
   ["add", "--global", `@ipab/cli@link:${cli}`],
 ]) {
-  const native = pnpm.endsWith(".exe");
+  const native = !/\.[cm]?js$/.test(pnpm);
   const result = spawnSync(
     native ? pnpm : process.execPath,
     [
       ...(native ? [] : [pnpm]),
       "--config.manage-package-manager-versions=false",
+      "--config.pm-on-fail=ignore",
       ...args,
     ],
     { cwd: root, stdio: "inherit", shell: false },

@@ -387,6 +387,7 @@ setTimeout(() => process.stderr.write(Buffer.from([0xad])), 50);
         expect.any(String),
         expect.arrayContaining([
           "--config.manage-package-manager-versions=false",
+          "--config.pm-on-fail=ignore",
           "--config.enable-pre-post-scripts=false",
         ]),
         expect.any(Object),
@@ -446,8 +447,11 @@ setTimeout(() => process.stderr.write(Buffer.from([0xad])), 50);
       ).rejects.toThrow("Corepack shims are not executed");
     }
     await expect(readFile(marker)).rejects.toThrow();
-    if (runner.endsWith(".exe"))
-      await symlink(await realpath(runner), join(installed, "pnpm.exe"));
+    if (!/\.[cm]?js$/.test(runner))
+      await symlink(
+        await realpath(runner),
+        join(installed, process.platform === "win32" ? "pnpm.exe" : "pnpm"),
+      );
     else
       await symlink(
         resolve(dirname(await realpath(runner)), ".."),

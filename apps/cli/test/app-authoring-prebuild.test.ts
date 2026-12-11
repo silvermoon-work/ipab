@@ -308,9 +308,10 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
       );
       const runner = process.env.npm_execpath!;
       expect(runner).toMatch(/pnpm(?:\.cjs|\.mjs|\.js|\.exe)?$/);
+      const native = !/\.[cm]?js$/.test(runner);
       const built = await promisify(execFile)(
-        runner.endsWith(".exe") ? runner : process.execPath,
-        [...(runner.endsWith(".exe") ? [] : [runner]), "run", "build"],
+        native ? runner : process.execPath,
+        [...(native ? [] : [runner]), "run", "build"],
         { cwd: project },
       );
       expect(result(built.stdout)).toMatchObject({

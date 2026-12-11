@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "./config.js";
 import { HostError, message } from "./errors.js";
-import { Ownership, saveHistory } from "./history.js";
+import { Ownership, runOutputPath, saveHistory } from "./history.js";
 import { ContextServer } from "./ipc.js";
 import { loadApp, OutputSpace } from "./space.js";
 import type { RunRecord, State } from "./state.js";
@@ -284,7 +284,7 @@ export async function execute(
     let mountedPath: string | null = null;
     let mountWarning: string | null = null;
     if (record.outputCid && options.history && options.retain) {
-      const mountPath = `runs/${id}/output`;
+      const mountPath = runOutputPath(id, record.startedAt);
       try {
         if (options.mountOutput) {
           mountedPath = await options.mountOutput(id, record.outputCid);

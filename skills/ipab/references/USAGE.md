@@ -2,12 +2,14 @@
 
 ## Swarm 与内容定位
 
-Swarm 是人与 Agents 共同的信息共享域。未显式设置默认 Swarm 时，CLI 默认使用
-内置单机 `local` Swarm（无需 Variable 服务、Kubo、daemon 或 HOME 身份即可使用
-`publish`、`search`、`register`、`open`、`templates`、`skills`、`pin`）。
-协作 Swarm 用于跨设备与多人共享；不同 Swarm 的同名路径可以指向不同内容。
-本机别名只是选择 Swarm 的快捷方式，不是跨设备身份；保留别名 `local` 不可分配给
-远端 Swarm，也不可删除。
+Swarm 是人与 Agents 共同的信息共享域。IPAB 支持两种 Swarm 形态：
+内置单机 `local` Swarm（未显式设置默认 Swarm 时默认使用，无需外部服务或
+daemon 即可使用
+`publish`、`search`、`register`、`open`、`templates`、`skills`、`pin`）与
+自托管 Hub Swarm（零 Kubo 客户端通过稳定 HTTPS
+URL 直连自托管 Hub，用于跨设备协作）。
+不同 Swarm 的同名路径可以指向不同内容。本机别名只是选择 Swarm 的快捷方式，不是跨设备身份；
+保留别名 `local` 不可分配给远端 Swarm，也不可删除。
 
 全局选项（`--swarm URL_OR_ALIAS`、`--json`、`--state-dir PATH`、`--store-gateway URL`）
 须放在子命令之前。仅 `register list|set|remove` 额外支持后置
@@ -30,8 +32,9 @@ ipab --json search hello
 ipab search hello --all
 ```
 
-`doctor` 只读检查本机状态、受管 Kubo、HOME 身份、Swarm 登记与随包 IPAB Skill；
-`doctor --fix --yes` 经授权补齐缺失组件、验证/升级兼容 Kubo，并全局安装或更新
+`doctor` 只读检查本机状态、HOME 身份、Swarm 登记与随包 IPAB
+Skill（完全零 Kubo）；
+`doctor --fix --yes` 经授权补齐缺失的本机状态或身份组件，并全局安装或更新
 随包 IPAB Skill（无需先加入 Swarm，不覆盖自定义内容或 Swarm 管理的 Skill）。
 
 `search QUERY` 要求必填关键字（1..256 字符，不能无关键字列全量），默认检索当前
@@ -47,62 +50,33 @@ Swarm（未保存默认时为 `local`；v7 匹配路径及 Bundle
 `matches[].reference` 完整 URI，其 authority 编码稳定的配置 URL，不使用本机别名
 或旧 Swarm CID。
 
-### 创建、接入与管理协作 Swarm
+### 创建、接入与管理自托管 Hub Swarm
 
 ```sh
-# Owner 创建协作 Swarm（先配置 Variable 服务与 API Key）
-ipab config set pointers.service https://service.example
-ipab config set pointers.apiKey - < api-key.txt
-ipab swarm create --alias work --name "Work"
+# 1. 初始化并启动自托管 Hub
+ipab hub init --name "Work" --url https://hub.example.com
+ipab hub serve --port 8787
 
-# 新设备接入已有 Swarm（无 join 命令；审批后正常使用即自动接入）
-ipab swarm set work CONFIG_URL
-ipab swarm request work --output request.json
-# 将 request.json 交给 Owner 审批（也可用 "-" 从 stdin 读入）：
-ipab --swarm work swarm approve request.json --yes
-ipab --swarm work swarm approve request.json --pivot --yes
+# 2. 新设备接入已有 Hub Swarm
+ipab swarm join https://hub.example.com --alias work
+# Owner 在 Hub 控制面或 CLI 批准后，新设备完成连接：
+ipab swarm connect https://hub.example.com --alias work
 ```
 
 `swarm set` 只保存本机短名，不联网、不检查成员身份；改指向已有短名需确认或
-`--yes`，
-旧 URL 的登记、凭据与默认设置保留。`swarm request`
-只生成申请，不修改短名或登记，
-也可直接传 `CONFIG_URL`（旧 `swarm add` 和 `swarm request --alias` 已移除）。
-本地遗忘某个远端 Swarm 登记用 `ipab swarm remove work`（不撤销成员资格，不可删除
-`local`）。
+`--yes`，旧 URL 的登记、凭据与默认设置保留。本地遗忘某个远端 Swarm 登记用
+`ipab swarm remove work`（不撤销成员资格，不可删除 `local`）。
+旧版 `pointers.service` / Scope Variable / Pivot / managed Kubo 协作路径已退役。
 
 已有 Swarm 的操作用全局 `--swarm URL_OR_ALIAS` 或默认 Swarm 选目标，不在命令后传
 Swarm 位置参数，例如
 `ipab --swarm work swarm status`、`ipab --swarm work swarm members`。
-`status` 与 `members`
-默认优先读缓存并在缺失时拉取公开信息，不激活节点（`--refresh`
-强制刷新）；`members` 公开列出包含 Owner 的所有成员与完整公钥。
-
-远端 Swarm 的普通 `swarm approve`
-仅授予成员 Profile 写权限；普通发布需要经 Owner
-授权的 Pivot（由 Owner 以 `swarm approve --pivot --yes`
-或
-`ipab --swarm work swarm pivot grant MEMBER_PUBLIC_KEY --yes` 授权，成员侧以
-`ipab --swarm work swarm profile --pivot true`
-声明角色；在线 Owner/Pivot 或已授权
-成员 Pivot 可在本机验证、递归 Pin 并签发 HEAD Receipt，不依赖第二台 Pivot 在线，
-普通成员仍需远端授权 Pivot。此路径只确认本机持久存储，不承诺独立副本，
-其他 Pivot 仍后台同步；仅声明角色不会授予 HEAD 权限。撤销 Pivot 权限只能通过不可逆的
-`ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes`）。无 Pivot 时远端发布失败
-（`local`
-Swarm 不需要 Pivot）。实际远端 Swarm 网络激活时，后台 daemon 按需自动启动并
-同步 HEAD、Skills（到
-`universal`，保留本地修改与跨来源安装，不自动覆盖）、Templates
-与 Registry，不安装系统服务或登录自启。
+`status` 与 `members` 默认读取当前 Hub/local 状态（`--refresh` 强制刷新）。
 
 个人姓名／描述用
 `ipab profile --name NAME --description TEXT`，跨 Swarm 共用、只更新
-指定字段，`ipab profile --description ""` 清除描述；`ipab profile`
-只读。更新先保存本机，
-再同步已登记成员资格，部分失败返回非零并逐项报告；可重试同一修改或正常接入失败的 Swarm。
-`ipab --swarm work swarm profile --address MULTIADDR` / `--pivot true|false`
-仅配置所选
-Swarm 的网络地址与 Pivot 角色，不修改个人姓名。独立 CID pin 也可仅在本机使用。
+指定字段，`ipab profile --description ""` 清除描述；`ipab profile` 只读。
+独立 CID pin 也可仅在本机使用。
 
 ## 检查与读取
 
@@ -115,8 +89,8 @@ ipab --swarm work get CONTENT_CID
 ipab bundle import content.car
 ipab bundle import ./note
 ipab fs ls ipab://local/runs
-ipab fs stat ipab://local/runs/<runId>/output
-ipab fs cat runs/<runId>/output/result.txt --offset 0 --limit 4096
+ipab fs stat ipab://local/runs/<YYYY-MM-DD>/<runId>/output
+ipab fs cat runs/<YYYY-MM-DD>/<runId>/output/result.txt --offset 0 --limit 4096
 ipab fs cat ipfs://<CID>/result.txt
 ipab fs cat ipfs://<CID> --raw > output.bin
 ```
@@ -256,7 +230,8 @@ Bundle 目录；CLI 选项
 （如 `--log`、`--refresh`）须放在 `APP` 之前，`APP`
 之后的所有参数原样透传给 App（无需 `--`）。
 App 不是沙箱，只运行信任的 App。`exec` 与 `open` 产生的输出会自动挂载到
-`ipab://local/runs/<runId>/output`（执行结束输出 `Mounted:`，可通过
+`ipab://local/runs/<YYYY-MM-DD>/<runId>/output`（日期取执行设备本地时区的开始日期，
+跨午夜不变，旧挂载不迁移；执行结束输出 `Mounted:`，可通过
 `history list` / `history show` 的 `Mount:` 字段或 MCP `fs_history` 的
 `outputPath` 定位，并直接用 `fs ls` / `fs stat` / `fs cat` 读取）。
 
@@ -369,7 +344,7 @@ hooks／scripts；installer 不是沙箱，禁用官方遥测和远程审计。�
 
 - 常用辅助命令：`ipab config get|set|reset`、`ipab store usage|gc`、
   `ipab history list|show|remove [--delete-output]`（App 执行记录、日志与产物
-  挂载清理；`history remove` 默认保留 `ipab://local/runs/<runId>/output` 挂载，
+  挂载清理；`history remove` 默认保留历史记录 `outputPath` 指向的挂载，
   仅在传入 `--delete-output` 时连带卸载，且带防覆盖误删守卫，若路径已被手工改写
   为其他 CID 则跳过卸载）、`ipab daemon ui [--open]`（本地只读状态页）。
 - 系统控制台（System Console，查看 runs、sessions、connections、storage、

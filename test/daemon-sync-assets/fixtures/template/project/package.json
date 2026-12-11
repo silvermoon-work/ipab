@@ -1,6 +1,0 @@
-{
-  "private": true,
-  "scripts": {
-    "postinstall": "touch /home/lab/template-hook-ran"
-  }
-}

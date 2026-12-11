@@ -31,7 +31,6 @@ import {
   swarmHeader,
   swarmSkills,
   swarmTypeSkills,
-  syncPivotReplicationAndIndex,
   syncSwarmRegistry,
   syncSwarmTemplates,
   syncSwarmTypeSkills,
@@ -608,7 +607,6 @@ export async function syncDaemonSwarm(
   };
   const errors: string[] = [];
   for (const [label, task] of [
-    ["pivot-index", () => syncPivotReplicationAndIndex(context, swarm, header)],
     ["skills", () => syncDaemonSkills(context, swarm, port, false)],
     ["typeSkills", () => syncSwarmTypeSkills(context, swarm, header)],
     ["templates", () => syncSwarmTemplates(context, swarm, header)],
@@ -616,17 +614,15 @@ export async function syncDaemonSwarm(
   ] as const) {
     try {
       const count = await task();
-      if (label !== "pivot-index")
-        summary[label] = {
-          status: "ok",
-          count: typeof count === "number" ? count : 0,
-          error: null,
-        };
+      summary[label] = {
+        status: "ok",
+        count: typeof count === "number" ? count : 0,
+        error: null,
+      };
     } catch (cause) {
       const detail = message(cause);
       context.diagnostic?.(`[${swarm}] ${label} sync failed: ${detail}`);
-      if (label !== "pivot-index")
-        summary[label] = { status: "error", count: 0, error: detail };
+      summary[label] = { status: "error", count: 0, error: detail };
       errors.push(`${label}: ${detail}`);
     }
   }

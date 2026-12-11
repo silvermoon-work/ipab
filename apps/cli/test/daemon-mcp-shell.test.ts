@@ -1028,4 +1028,445 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
       await vi.advanceTimersByTimeAsync(1_500);
     },
   );
+
+  it("covers controller protocol guards, teardown timeout, pre-mount queuing, and srcdoc failure", async () => {
+    vi.useFakeTimers();
+    const errors: string[] = [];
+    const statuses: string[] = [];
+    let throwOnSrcdoc = false;
+
+    const host = new FakeHost((req) => {
+      if (req.method === "ui/initialize") {
+        return {
+          hostContext: { theme: "dark" },
+          hostCapabilities: { sizeChanged: true },
+        };
+      }
+      if (req.method === "tools/call" && req.params.name === "session_ui_get") {
+        return {
+          structuredContent: {
+            html: "<html><body>ok</body></html>",
+            viewUri: "ui://app/main",
+          },
+        };
+      }
+      return new Error("unexpected outer error");
+    });
+
+    const origSetSrcdoc = (html: string) => {
+      host.innerFrame.setSrcdoc(html);
+    };
+    const innerFrame: SessionHostInnerFrameLike = {
+      get contentWindow() {
+        return host.innerFrame.contentWindow;
+      },
+      setSrcdoc(html: string) {
+        if (throwOnSrcdoc) throw new Error("srcdoc boom");
+        origSetSrcdoc(html);
+      },
+    };
+
+    controller = createSessionHostController({
+      outerParent: host.outer,
+      innerFrame,
+      mountTimeoutMs: 500,
+      teardownTimeoutMs: 200,
+      onError: (msg) => errors.push(msg),
+      onStatus: (msg) => statuses.push(msg),
+    });
+
+    await controller.start();
+    const innerSrc = innerFrame.contentWindow;
+    const outerSrc = host.outer;
+
+    // Inner ui/initialize with invalid protocolVersion -> -32602 error
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: "init-bad",
+        method: "ui/initialize",
+        params: { protocolVersion: "1999-01-01" },
+      },
+      innerSrc,
+    );
+    expect(
+      host.recorded.some(
+        (r) =>
+          r.origin === "inner" &&
+          r.message.id === "init-bad" &&
+          (r.message.error as { code?: number } | undefined)?.code === -32602,
+      ),
+    ).toBe(true);
+
+    // Inner tools/call before any session is mounted -> -32000 error
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: "call-early",
+        method: "tools/call",
+        params: { name: "ping", arguments: {} },
+      },
+      innerSrc,
+    );
+    expect(
+      host.recorded.some(
+        (r) =>
+          r.origin === "inner" &&
+          r.message.id === "call-early" &&
+          (r.message.error as { code?: number } | undefined)?.code === -32000,
+      ),
+    ).toBe(true);
+
+    // Outer notifications before mount are queued
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/host-context-changed",
+        params: { locale: "zh-CN" },
+      },
+      outerSrc,
+    );
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-input",
+        params: { arguments: { a: 1 } },
+      },
+      outerSrc,
+    );
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: { content: [{ type: "text", text: "no-session" }] },
+      },
+      outerSrc,
+    );
+
+    // Trigger mount failure when setSrcdoc throws
+    throwOnSrcdoc = true;
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: { sessionId: "s-err", viewUri: "ui://app/main" },
+        },
+      },
+      outerSrc,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(errors.length).toBeGreaterThan(0);
+
+    // Now allow srcdoc and mount cleanly, then verify initialized replays queued notifications
+    throwOnSrcdoc = false;
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: { sessionId: "s-ok", viewUri: "ui://app/main" },
+        },
+      },
+      outerSrc,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: "init-ok",
+        method: "ui/initialize",
+        params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+      },
+      innerSrc,
+    );
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/initialized",
+      },
+      innerSrc,
+    );
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/size-changed",
+        params: { width: 800, height: 600 },
+      },
+      innerSrc,
+    );
+    expect(statuses.some((s) => s.includes("s-ok"))).toBe(true);
+    expect(
+      host.recorded.some(
+        (r) =>
+          r.origin === "outer" &&
+          r.message.method === "ui/notifications/size-changed",
+      ),
+    ).toBe(true);
+
+    // Outer host-context-changed / tool-input / tool-result after mount forwards directly
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/host-context-changed",
+        params: { theme: "light" },
+      },
+      outerSrc,
+    );
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-input",
+        params: { arguments: { b: 2 } },
+      },
+      outerSrc,
+    );
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: { content: [{ type: "text", text: "after-mount" }] },
+      },
+      outerSrc,
+    );
+
+    // Outer teardown when inner does not respond times out cleanly and replies to outer
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: "td-1",
+        method: "ui/resource-teardown",
+        params: {},
+      },
+      outerSrc,
+    );
+    await vi.advanceTimersByTimeAsync(250);
+    expect(
+      host.recorded.some(
+        (r) => r.origin === "outer" && r.message.id === "td-1",
+      ),
+    ).toBe(true);
+  });
+
+  it("covers resources/read, capability forwarding, unwrapToolResultParams shapes, and unknown methods", async () => {
+    vi.useFakeTimers();
+    let caps: Record<string, unknown> = {};
+    let outerMode: "ok" | "isError" | "plain" | "reject" = "ok";
+    const host = new FakeHost((req) => {
+      if (req.method === "ui/initialize") {
+        return {
+          hostContext: { theme: "dark" },
+          hostCapabilities: caps,
+        };
+      }
+      if (req.method === "tools/call" && req.params.name === "session_ui_get") {
+        return {
+          structuredContent: {
+            html: "<html><body>v</body></html>",
+            viewUri: "ui://app/v",
+          },
+        };
+      }
+      if (
+        req.method === "tools/call" &&
+        req.params.name === "session_ui_read_resource"
+      ) {
+        if (outerMode === "isError") {
+          return {
+            isError: true,
+            structuredContent: { error: { message: "resource denied" } },
+          };
+        }
+        if (outerMode === "plain") {
+          return { content: [{ type: "text", text: "plain" }] };
+        }
+        if (outerMode === "reject") {
+          return new Error("read transport error");
+        }
+        return {
+          structuredContent: {
+            contents: [{ uri: "ui://app/data", text: "hello" }],
+            _meta: { v: 1 },
+          },
+        };
+      }
+      if (
+        req.method === "ui/update-model-context" ||
+        req.method === "ui/message" ||
+        req.method === "ui/open-link"
+      ) {
+        if (outerMode === "reject") return new Error("outer reject");
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+
+    // First run with NO capabilities enabled to test capability-denied paths + unmounted resources/read + unknown method
+    controller = createSessionHostController({
+      outerParent: host.outer,
+      innerFrame: host.innerFrame,
+    });
+    await controller.start();
+    const innerSrc = host.innerFrame.contentWindow;
+    const outerSrc = host.outer;
+
+    for (const [id, method, params] of [
+      ["rr-unmounted", "resources/read", { uri: "ui://x" }],
+      ["umc-denied", "ui/update-model-context", { content: [] }],
+      ["msg-denied", "ui/message", { role: "user", content: [] }],
+      ["link-denied", "ui/open-link", { url: "https://example.com" }],
+      ["unknown-m", "ui/does-not-exist", {}],
+    ] as const) {
+      controller.handleMessage(
+        { jsonrpc: "2.0", id, method, params },
+        innerSrc,
+      );
+      expect(
+        host.recorded.some(
+          (r) =>
+            r.origin === "inner" &&
+            r.message.id === id &&
+            r.message.error !== undefined,
+        ),
+      ).toBe(true);
+    }
+
+    // Teardown while unmounted immediately replies
+    controller.handleMessage(
+      { jsonrpc: "2.0", id: "td-unmounted", method: "ui/resource-teardown" },
+      outerSrc,
+    );
+    expect(
+      host.recorded.some(
+        (r) => r.origin === "outer" && r.message.id === "td-unmounted",
+      ),
+    ).toBe(true);
+
+    // Second run with ALL capabilities enabled
+    caps = {
+      updateModelContext: { text: {} },
+      message: { text: {} },
+      openLinks: {},
+    };
+    host.recorded.length = 0;
+    controller = createSessionHostController({
+      outerParent: host.outer,
+      innerFrame: host.innerFrame,
+    });
+    await controller.start();
+
+    // Mount session
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: { sessionId: "s-cap", viewUri: "ui://app/v" },
+        },
+      },
+      outerSrc,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: "init-cap",
+        method: "ui/initialize",
+        params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+      },
+      innerSrc,
+    );
+    controller.handleMessage(
+      { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+      innerSrc,
+    );
+
+    // Test unwrapToolResultParams shapes via tool-result notifications
+    for (const params of [
+      {
+        structuredContent: {
+          sessionId: "s-cap",
+          tool: "t1",
+          result: { content: [{ type: "text", text: "a" }] },
+        },
+      },
+      {
+        structuredContent: {
+          sessionId: "s-cap",
+          tool: "t2",
+          isError: true,
+          result: { plainField: 42 },
+        },
+        content: [{ type: "text", text: "raw" }],
+        _meta: { trace: "x" },
+      },
+      {
+        structuredContent: {
+          sessionId: "s-cap",
+          tool: "t3",
+          result: [{ type: "text", text: "arr" }],
+        },
+      },
+      {
+        sessionId: "s-cap",
+        tool: "t4",
+        result: { directObj: true },
+      },
+      {
+        sessionId: "s-cap",
+        tool: "t5",
+        result: [{ type: "text", text: "directArr" }],
+      },
+    ]) {
+      controller.handleMessage(
+        { jsonrpc: "2.0", method: "ui/notifications/tool-result", params },
+        outerSrc,
+      );
+    }
+
+    // resources/read: ok, isError, plain, reject
+    for (const [mode, id] of [
+      ["ok", "rr-ok"],
+      ["isError", "rr-err"],
+      ["plain", "rr-plain"],
+      ["reject", "rr-rej"],
+    ] as const) {
+      outerMode = mode;
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id,
+          method: "resources/read",
+          params: { uri: "ui://app/data" },
+        },
+        innerSrc,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        host.recorded.some((r) => r.origin === "inner" && r.message.id === id),
+      ).toBe(true);
+    }
+
+    // Capability-allowed methods: success and reject
+    for (const mode of ["ok", "reject"] as const) {
+      outerMode = mode;
+      for (const method of [
+        "ui/update-model-context",
+        "ui/message",
+        "ui/open-link",
+      ] as const) {
+        const id = `${method}-${mode}`;
+        controller.handleMessage(
+          { jsonrpc: "2.0", id, method, params: {} },
+          innerSrc,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(
+          host.recorded.some(
+            (r) => r.origin === "inner" && r.message.id === id,
+          ),
+        ).toBe(true);
+      }
+    }
+  });
 });

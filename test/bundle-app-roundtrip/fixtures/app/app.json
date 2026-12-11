@@ -1,7 +1,0 @@
-{
-  "name": "Roundtrip Node calculator",
-  "version": "1.0.0",
-  "description": "Reads exact Bundle bytes over IPC, calculates and submits a Bundle result without browser APIs.",
-  "entry": "resources/app.cjs",
-  "supportedSchemas": "resources/supported-schemas.car"
-}

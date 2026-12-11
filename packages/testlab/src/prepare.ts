@@ -1,5 +1,4 @@
 import { readFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { DEFAULT_IMAGE } from "./lab.js";
@@ -49,8 +48,6 @@ export async function prepare(options: {
       `NODE_VERSION=${node}`,
       "--build-arg",
       `PNPM_VERSION=${manifest.packageManager.slice(5)}`,
-      "--build-arg",
-      `TLS_NONCE=${randomUUID()}`,
       "--secret",
       "id=registry,env=IPAB_TESTLAB_REGISTRY",
       root,

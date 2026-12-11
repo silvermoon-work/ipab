@@ -22,14 +22,14 @@
       ]
     },
     "test": {
-      "dependsOn": ["build"],
+      "dependsOn": ["build", "@ipab/mcp-apps-sdk#build"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/package.json"]
     },
     "test-ci": {
       "inputs": ["$TURBO_DEFAULT$"]
     },
     "test-coverage": {
-      "dependsOn": ["build"],
+      "dependsOn": ["build", "@ipab/mcp-apps-sdk#build"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/package.json"]
     }
   }

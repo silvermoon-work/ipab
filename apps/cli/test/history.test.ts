@@ -12,6 +12,7 @@ import {
   Ownership,
   recoverInactive,
   removeHistory,
+  runOutputPath,
   saveHistory,
   timestamp,
 } from "../src/history.js";
@@ -23,6 +24,28 @@ import {
   cli,
   seedDisplayPin,
 } from "./helpers.js";
+
+describe("run output date grouping", { tags: ["unit"] }, () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ["Asia/Shanghai", "2026-12-31T16:30:00.000Z", "2027-01-01"],
+    ["America/Los_Angeles", "2027-01-01T07:30:00.000Z", "2026-12-31"],
+  ])(
+    "uses the local start date in %s even when finishing the next day",
+    (timezone, startedAt, date) => {
+      vi.stubEnv("TZ", timezone);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(Date.parse(startedAt) + 86_400_000));
+      expect(runOutputPath("run-1", startedAt)).toBe(
+        `runs/${date}/run-1/output`,
+      );
+    },
+  );
+});
 
 describe("history and durable retention", { tags: ["release-e2e"] }, () => {
   let work: Awaited<ReturnType<typeof fixture>>;

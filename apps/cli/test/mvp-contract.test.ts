@@ -86,20 +86,9 @@ describe(
         true,
       );
       expect(() => parse(["build", "--with-source"])).toThrow("Unknown option");
-      for (const path of [
-        "swarm create",
-        "swarm request",
-        "swarm approve",
-        "swarm export",
-        "swarm exclude",
-        "swarm resume",
-        "swarm profile",
-        "swarm status",
-        "get",
-        "publish",
-      ])
+      for (const path of ["swarm profile", "swarm status", "get", "publish"])
         expect(help(path)).toContain("Examples:");
-      expect(() => parse(["--owner", "key", "swarm", "create"])).toThrow(
+      expect(() => parse(["--owner", "key", "swarm", "status"])).toThrow(
         "Unknown global",
       );
     });
@@ -126,14 +115,7 @@ describe(
       ).toThrow("Malformed");
     });
     it("uses global selection only for existing Swarms and keeps personal profiles independent", () => {
-      for (const command of [
-        "status",
-        "update",
-        "resume",
-        "profile",
-        "export",
-        "members",
-      ]) {
+      for (const command of ["status", "profile", "members"]) {
         expect(() => parse(["swarm", command, "work"])).toThrow(
           "--swarm URL_OR_ALIAS",
         );
@@ -147,34 +129,30 @@ describe(
       expect(() => parse(["--swarm", "work", "profile"])).toThrow(
         "account-wide",
       );
-      expect(() => parse(["swarm", "profile", "--name", "Wei"])).toThrow(
-        "ipab profile --name",
-      );
-      expect(() => parse(["swarm", "request", url, "--name", "Wei"])).toThrow(
-        "ipab profile --name",
-      );
-      expect(
+      expect(parse(["swarm", "profile", "--name", "Wei"]).options).toEqual({
+        name: "Wei",
+      });
+      expect(() =>
         parse([
           "swarm",
           "profile",
           "--address",
           "/ip4/192.168.1.2/tcp/4001/p2p/PEER",
-        ]).options,
-      ).toEqual({ address: "/ip4/192.168.1.2/tcp/4001/p2p/PEER" });
-      expect(
-        parse(["swarm", "approve", "request.json", "--yes"]).positional,
-      ).toEqual(["request.json"]);
-      expect(parse(["swarm", "request", url]).positional).toEqual([url]);
+        ]),
+      ).toThrow(/retired/i);
       expect(parse(["swarm", "set", "work", url, "--yes"]).options).toEqual({
         yes: true,
       });
-      expect(parse(["swarm", "request", "work"]).positional).toEqual(["work"]);
-      expect(() => parse(["swarm", "add", url])).toThrow(
-        "ipab swarm set ALIAS CONFIG_URL",
-      );
-      expect(() => parse(["swarm", "request", url, "--alias", "work"])).toThrow(
-        "First run ipab swarm set",
-      );
+      for (const command of [
+        "create",
+        "request",
+        "approve",
+        "exclude",
+        "pivot",
+        "replicate",
+        "add",
+      ])
+        expect(() => parse(["swarm", command, url])).toThrow(/retired/i);
       for (const command of ["use", "remove"])
         expect(parse(["swarm", command, url]).positional).toEqual([url]);
     });
@@ -187,14 +165,7 @@ describe(
       expect(() => parse(["swarm", "status", "--local", "--local"])).toThrow(
         "Duplicate",
       );
-      expect(help("swarm status")).toContain("--local");
-      const opaque = `--${"A".repeat(41)}`;
-      expect(parse(["swarm", "exclude", opaque, "--yes"]).positional).toEqual([
-        opaque,
-      ]);
-      expect(
-        parse(["swarm", "create", "--resume", opaque]).options.resume,
-      ).toBe(opaque);
+      expect(help("swarm status")).toContain("--refresh");
       expect(
         parse([
           "--swarm",
@@ -248,30 +219,9 @@ describe(
       ])
         expect(help(path)).toContain("Examples:");
       expect(parse(["search", "--help"]).help).toBe(true);
-      expect(
-        parse([
-          "--swarm",
-          "work",
-          "swarm",
-          "update",
-          "--name",
-          "Team",
-          "--description",
-          "",
-        ]).options,
-      ).toEqual({ name: "Team", description: "" });
-      expect(
-        parse(["swarm", "update", "--description", "Shared"]).positional,
-      ).toEqual([]);
-      expect(() => parse(["swarm", "update", "--name"])).toThrow(
-        "needs a value",
-      );
-      expect(() => parse(["swarm", "update", "--expect", cid])).toThrow(
-        "Unknown option",
-      );
-      expect(help("swarm update")).toContain(
-        "Members can change only their own profile",
-      );
+      expect(() =>
+        parse(["--swarm", "work", "swarm", "update", "--name", "Team"]),
+      ).toThrow(/retired/i);
     });
     it("validates the daemon sync interval and applies environment precedence", () => {
       expect(parseValue("swarm.syncInterval", "default", true)).toBe(60);

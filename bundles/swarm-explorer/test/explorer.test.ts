@@ -5,11 +5,9 @@ import {
   swarmRootSchema,
   swarmStateSchema,
 } from "@ipab/bundle/swarm-state";
-import { valueCid } from "@ipab/bundle/pointer/scope";
 import { artifactType } from "@ipab/bundle/swarm-state/contract";
 import { encodeSchema } from "@ipab/bundle/data";
 import { localExplorerContext } from "../src/server/host.js";
-import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
@@ -53,33 +51,6 @@ function context() {
       .fn<NonNullable<ExplorerContext["readBlock"]>>()
       .mockResolvedValue(publication),
   };
-}
-function service(
-  overrides: {
-    config?: unknown;
-    head?: unknown;
-    scope?: unknown;
-    fail?: boolean;
-  } = {},
-) {
-  return vi.fn<typeof fetch>().mockImplementation(async (input) => {
-    if (overrides.fail) throw new Error("Offline");
-    const url = input instanceof Request ? input.url : input.toString();
-    if (url.endsWith("/0123456789abcdef"))
-      return Response.json(overrides.scope ?? { owner });
-    const value = url.endsWith("/fedcba9876543210")
-      ? (overrides.config ?? {
-          v: 3,
-          scopeId: "0123456789abcdef",
-          owner,
-          epoch: 1,
-          headId: "aaaaaaaaaaaaaaaa",
-        })
-      : (overrides.head ?? { root: publicationCid });
-    return Response.json(value, {
-      headers: { etag: `"${await valueCid(value)}"` },
-    });
-  });
 }
 describe("bounded State reads and exact types", { tags: ["unit"] }, () => {
   it("keeps Artifact bindings and one-step history distinct, bounded and generation-safe", async () => {
@@ -413,7 +384,10 @@ describe("bounded State reads and exact types", { tags: ["unit"] }, () => {
   it("loads immutable content without contacting its embedded locator or targets", async () => {
     const ctx = context();
     const network = vi.spyOn(globalThis, "fetch");
-    expect(await loadSnapshot(ctx, cid, signal)).toEqual(snapshot);
+    expect(await loadSnapshot(ctx, cid, signal)).toEqual({
+      ...snapshot,
+      canCheck: false,
+    });
     expect(ctx.inspectBundle).toHaveBeenCalledExactlyOnceWith(cid, { signal });
     expect(ctx.readBlock).not.toHaveBeenCalled();
     expect(network).not.toHaveBeenCalled();
@@ -452,9 +426,7 @@ describe("bounded State reads and exact types", { tags: ["unit"] }, () => {
       const result = await loadSnapshot(ctx, cid, signal);
       expect(result.state).toEqual(state);
       expect(result.canCheck).toBe(false);
-      await expect(checkCurrent(ctx, result, signal)).rejects.toThrow(
-        "Origin unavailable",
-      );
+      await expect(checkCurrent(result)).rejects.toThrow("Origin unavailable");
     },
   );
   it("requires a canonical direct State CID rather than a mutable reference or Artifact", async () => {
@@ -506,92 +478,10 @@ describe("bounded State reads and exact types", { tags: ["unit"] }, () => {
   });
 });
 describe(
-  "explicit public current-State verification",
+  "retired legacy Scope/Variable checks and v7 Hub/local browsing",
   { tags: ["mock"] },
   () => {
-    it("checks Scope owner, Config, HEAD, hashed Publication and exact State without executing targets", async () => {
-      const ctx = context();
-      const fetcher = service();
-      expect(await checkCurrent(ctx, snapshot, signal, fetcher)).toEqual({
-        stateCid: cid,
-        publicationCid,
-        owner,
-      });
-      expect(fetcher).toHaveBeenCalledTimes(3);
-      expect(ctx.readBlock).toHaveBeenCalledExactlyOnceWith(publicationCid, {
-        signal,
-        maxBytes: 65536,
-      });
-      expect(ctx.inspectBundle).toHaveBeenCalledExactlyOnceWith(cid, {
-        signal,
-      });
-    });
-    it("reports unavailable hosts and network failures, never claiming current", async () => {
-      const ctx = context();
-      const noBlocks: ExplorerContext = {
-        inspectBundle: ctx.inspectBundle,
-        readFile: ctx.readFile,
-      };
-      await expect(checkCurrent(noBlocks, snapshot, signal)).rejects.toThrow(
-        "readBlock",
-      );
-      await expect(
-        checkCurrent(ctx, snapshot, signal, service({ fail: true })),
-      ).rejects.toThrow();
-    });
-    it.each([
-      { scope: { owner: "different" } },
-      { config: { v: 4 } },
-      { head: { root: publicationCid, extra: true } },
-      { head: { root: cid } },
-    ])("rejects an invalid public trust chain %j", async (overrides) => {
-      const ctx = context();
-      await expect(
-        checkCurrent(ctx, snapshot, signal, service(overrides)),
-      ).rejects.toThrow();
-      expect(ctx.readBlock).not.toHaveBeenCalled();
-    });
-    it("rejects oversized, corrupt, malformed and origin-mismatched current records", async () => {
-      const ctx = context();
-      ctx.readBlock.mockResolvedValue(new Uint8Array(65537));
-      await expect(
-        checkCurrent(ctx, snapshot, signal, service()),
-      ).rejects.toThrow("64 KiB");
-      ctx.readBlock.mockResolvedValue(new Uint8Array([1]));
-      await expect(
-        checkCurrent(ctx, snapshot, signal, service()),
-      ).rejects.toThrow("does not match");
-      for (const value of [
-        { v: 2, state: CID.parse(cid) },
-        { v: 1, state: "not-link" },
-        { v: 1, state: CID.parse(cid), previous: "not-link" },
-        { v: 1, state: CID.parse(cid), unknown: true },
-      ]) {
-        const bytes = dagCbor.encode(value);
-        const root = CID.createV1(
-          dagCbor.code,
-          await sha256.digest(bytes),
-        ).toString();
-        ctx.readBlock.mockResolvedValue(bytes);
-        await expect(
-          checkCurrent(ctx, snapshot, signal, service({ head: { root } })),
-        ).rejects.toThrow("Publication record");
-      }
-      ctx.readBlock.mockResolvedValue(publication);
-      ctx.readFile.mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            ...snapshot.state,
-            configUrl:
-              "https://other.invalid/v1/0123456789abcdef/fedcba9876543210",
-          }),
-        ).body!,
-      );
-      await expect(
-        checkCurrent(ctx, snapshot, signal, service()),
-      ).rejects.toThrow("same Config");
-    });
-    it("restricts selected inspection to exact current Names and navigation to a checked CID", async () => {
+    it("rejects legacy Scope/Variable current-state checks and navigation while restricting inspection to exact Names", async () => {
       const ctx = context();
       const methods = explorerMethods(ctx, snapshot);
       await expect(methods.inspect.invoke("missing", call)).rejects.toThrow(
@@ -610,85 +500,13 @@ describe(
       await expect(methods.inspect.invoke("notes/field", call)).rejects.toThrow(
         "preserve",
       );
-      await expect(methods.view.invoke(cid, call)).rejects.toThrow("Check");
+      await expect(methods.view.invoke(cid, call)).rejects.toThrow("retired");
       await expect(methods.check.invoke("bad", call)).rejects.toThrow(
         "Authorize",
       );
+      await expect(methods.check.invoke(true, call)).rejects.toThrow("retired");
     });
-    it("retains a fixed snapshot on failed checks and only views the most recent checked State", async () => {
-      const ctx = context();
-      const fetcher = service();
-      vi.stubGlobal("fetch", fetcher);
-      try {
-        const methods = explorerMethods(ctx, snapshot);
-        expect(await methods.check.invoke(true, call)).toMatchObject({
-          stateCid: cid,
-        });
-        await expect(methods.view.invoke(other, call)).rejects.toThrow("Check");
-        const viewed = await methods.view.invoke(cid, call);
-        if (typeof viewed !== "string")
-          throw new Error("Expected serialized State");
-        expect(JSON.parse(viewed)).toEqual(snapshot);
-        ctx.readFile.mockResolvedValue(
-          new Response(
-            JSON.stringify({
-              ...snapshot.state,
-              configUrl:
-                "https://other.invalid/v1/0123456789abcdef/fedcba9876543210",
-            }),
-          ).body!,
-        );
-        await expect(methods.view.invoke(cid, call)).rejects.toThrow(
-          "origin changed",
-        );
-        fetcher.mockRejectedValue(new Error("Offline"));
-        await expect(methods.check.invoke(true, call)).rejects.toThrow();
-        await expect(methods.view.invoke(cid, call)).rejects.toThrow("Check");
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
-    it("does not commit an aborted navigation and rejects oversized navigation without changing Names", async () => {
-      const ctx = context();
-      vi.stubGlobal("fetch", service());
-      try {
-        const methods = explorerMethods(ctx, snapshot);
-        await methods.check.invoke(true, call);
-        const names = Object.fromEntries(
-          Array.from({ length: 700 }, (_, index) => [`notes/${index}`, other]),
-        );
-        ctx.readFile.mockImplementation(() =>
-          Promise.resolve(
-            new Response(JSON.stringify({ ...snapshot.state, names })).body!,
-          ),
-        );
-        await expect(methods.view.invoke(cid, call)).rejects.toThrow(
-          "too large for navigation",
-        );
-        await expect(methods.inspect.invoke("notes/0", call)).rejects.toThrow(
-          "does not exist",
-        );
-
-        const controller = new AbortController();
-        ctx.readFile.mockImplementation(() => {
-          controller.abort();
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({ ...snapshot.state, names: { changed: other } }),
-            ).body!,
-          );
-        });
-        await expect(
-          methods.view.invoke(cid, { ...call, signal: controller.signal }),
-        ).rejects.toThrow();
-        await expect(methods.inspect.invoke("changed", call)).rejects.toThrow(
-          "does not exist",
-        );
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
-    it("loads v7 UnixFS root snapshots and verifies v7 dag-pb HEADs directly without a DAG-CBOR publication", async () => {
+    it("loads v7 UnixFS root snapshots for Hub and built-in local Swarm browsing", async () => {
       const v7Entry = {
         v: 7 as const,
         configUrl: snapshot.state.configUrl!,
@@ -786,7 +604,7 @@ describe(
           ],
         },
         canInspect: true,
-        canCheck: true,
+        canCheck: false,
       });
       expect(readBlocks).not.toHaveBeenCalledWith(
         leafBundle.cid.toString(),
@@ -872,16 +690,7 @@ describe(
         listDirectory({ ...ctx, readBlock }, v7Cid, "", aborted),
       ).rejects.toThrow();
 
-      const current = await checkCurrent(
-        ctx,
-        loaded,
-        signal,
-        service({ head: { root: v7Cid } }),
-      );
-      expect(current).toEqual({
-        stateCid: v7Cid,
-        owner,
-      });
+      await expect(checkCurrent(loaded)).rejects.toThrow("retired");
 
       const localEntry = { ...v7Entry, configUrl: LOCAL_SWARM_URL };
       const localCtx = {
@@ -892,11 +701,9 @@ describe(
       };
       const localLoaded = await loadSnapshot(localCtx, v7Cid, signal);
       expect(localLoaded.canCheck).toBe(false);
-      const fetcher = service();
-      await expect(
-        checkCurrent(localCtx, localLoaded, signal, fetcher),
-      ).rejects.toThrow("built-in local Swarm");
-      expect(fetcher).not.toHaveBeenCalled();
+      await expect(checkCurrent(localLoaded)).rejects.toThrow(
+        "built-in local Swarm",
+      );
     });
   },
 );

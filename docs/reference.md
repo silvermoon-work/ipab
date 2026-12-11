@@ -1445,12 +1445,15 @@ show 展示现存日志的路径而不直接输出日志内容；记录日志的
 删除全部匹配已结束记录，不限 20。确认之前固定目标集合；TTY 展示数量和保留
 后果并确认，非 TTY 要求 `--yes`。部分失败明确报告已完成／剩余 ID。
 
-`exec` 与 `open` 产生的输出会自动挂载到 `ipab://local/runs/<runId>/output`
+`exec` 与 `open` 产生的输出会自动挂载到
+`ipab://local/runs/<YYYY-MM-DD>/<runId>/output`
 （执行结束提示 `Mounted:`，`history list` / `history show` 展示 `Mount:`，MCP
 `fs_history` 返回 `outputPath`），便于直接通过 `ipab fs ls|stat|cat`
-浏览和读取。
+浏览和读取。日期按执行设备本地时区的开始日期计算，跨午夜仍归开始当天；
+历史时间戳仍为 UTC。旧的 `runs/<runId>/output` 挂载不迁移，仍可访问与清理。
+仅调整目录组织，不自动清理输出，也不改变 Run ID 或输出 CID。
 `history remove` 默认仅删除历史记录并保留 `local` Swarm 上的输出挂载；显式传入
-`--delete-output` 时才连带卸载对应 `runs/<runId>/output` 路径，且带防覆盖误删
+`--delete-output` 时才按历史记录的 `outputPath` 连带卸载对应路径，且带防覆盖误删
 守卫（仅当挂载路径当前指向的 CID 仍等于该 Run 的 `outputCid` 时才卸载，避免误删
 用户手工改写后的内容）。
 

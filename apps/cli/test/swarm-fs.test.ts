@@ -10,12 +10,10 @@ import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { ScopeApiError } from "@ipab/bundle/pointer/scope";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { HostError } from "../src/errors.js";
 import { State } from "../src/state.js";
 import type * as SwarmModule from "../src/swarm.js";
-import type * as ContentProviderModule from "../src/content-provider.js";
 import {
   assertWritableSwarmFsPath,
   commitSwarmPaths,
@@ -46,8 +44,6 @@ const mockHooks = vi.hoisted(() => ({
     typeof SwarmModule.prepareNamesPublication | undefined,
   invalidateSwarmHeader: undefined as
     typeof SwarmModule.invalidateSwarmHeader | undefined,
-  provideShallowContent: undefined as
-    typeof ContentProviderModule.provideShallowContent | undefined,
 }));
 
 vi.mock("../src/swarm.js", async (importOriginal) => {
@@ -94,19 +90,6 @@ vi.mock("../src/swarm.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/content-provider.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof ContentProviderModule>();
-  return {
-    ...actual,
-    provideShallowContent: (
-      ...args: Parameters<typeof actual.provideShallowContent>
-    ) =>
-      mockHooks.provideShallowContent
-        ? mockHooks.provideShallowContent(...args)
-        : actual.provideShallowContent(...args),
-  };
-});
-
 function resetMocks(): void {
   mockHooks.localHeader = undefined;
   mockHooks.swarmHeader = undefined;
@@ -116,7 +99,6 @@ function resetMocks(): void {
   mockHooks.writeNamesHead = undefined;
   mockHooks.prepareNamesPublication = undefined;
   mockHooks.invalidateSwarmHeader = undefined;
-  mockHooks.provideShallowContent = undefined;
 }
 
 async function putRaw(store: IpfsStore, text: string): Promise<CID> {
@@ -177,12 +159,6 @@ const FAKE_META = {
   registryPath: "ipab/registry",
   skillPath: "ipab/skills",
 };
-
-const FAKE_NODE: NonNullable<SwarmModule.SwarmContext["node"]> = {
-  api: "http://127.0.0.1:5001",
-  auth: "tok",
-  peerId: "peer-1",
-} as NonNullable<SwarmModule.SwarmContext["node"]>;
 
 async function makeV7Root(
   store: IpfsStore,
@@ -970,7 +946,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         Promise.resolve({
           read: () => Promise.resolve(legacyHeader.head),
           write: vi.fn(),
-          writeWithReceipt: vi.fn(),
         });
       mockHooks.readSnapshot = () => Promise.resolve(legacySnapshot);
 
@@ -1002,9 +977,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
   it("commitSwarmPaths commits via SQLite CAS on local Swarm and retries on 412 conflict", async () => {
     const env = createLocalEnv();
     try {
-      const provideSpy = vi.fn();
-      mockHooks.provideShallowContent = provideSpy;
-
       const cid1 = await putRaw(env.store, "val-1");
       const cid2 = await putRaw(env.store, "val-2");
       const cid3 = await putRaw(env.store, "val-3");
@@ -1024,7 +996,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       expect(first.changed).toBe(true);
       expect(first.attempts).toBe(1);
       expect(first.result).toBe("ok");
-      expect(provideSpy).not.toHaveBeenCalled();
       expect(env.store.pins()).toContain(first.rootCid);
       // Verify LOCAL_SWARM_HOLD_OWNER holds the pin
       expect(LOCAL_SWARM_HOLD_OWNER).toBe("local-swarm-head");
@@ -1071,8 +1042,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
   it("commitSwarmPaths handles networked Pivot Receipt, 412 retries, exhaustion, and custom error messages", async () => {
     const env = createLocalEnv();
     try {
-      env.context.node = FAKE_NODE;
-
       const cid1 = await putRaw(env.store, "net-1");
       const v7 = await makeV7Root(env.store);
       let currentHeadCid = "bafyhead0";
@@ -1089,7 +1058,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
               etag: `"${currentHeadCid}"`,
             }),
           write: vi.fn(),
-          writeWithReceipt: vi.fn(),
         });
       mockHooks.readSnapshot = () =>
         Promise.resolve({
@@ -1099,10 +1067,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
             cid: currentRootCid,
           },
         });
-      mockHooks.provideShallowContent = () => {
-        order.push("provide");
-        return Promise.resolve();
-      };
+
       mockHooks.invalidateSwarmHeader = () => {
         order.push("invalidate");
       };
@@ -1134,7 +1099,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         });
       };
 
-      const committed = await commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+      const committed = await commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
         plan: () =>
           Promise.resolve({
             kind: "commit",
@@ -1142,7 +1107,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
             result: undefined,
           }),
       });
-      expect(order).toEqual(["provide", "invalidate", "writeHead", "refresh"]);
+      expect(order).toEqual(["writeHead", "refresh"]);
       expect(committed.headCid).toBe("bafyhead1");
       expect(committed.attempts).toBe(1);
 
@@ -1158,7 +1123,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         writeCount++;
         if (writeCount <= 2)
           return Promise.reject(
-            new ScopeApiError(412, "cas_conflict", "conflict", {}),
+            new HostError("conflict", 1, "HEAD_CONFLICT", "publication"),
           );
         currentRootCid = nextRoot;
         currentHeadCid = "bafyhead2";
@@ -1168,7 +1133,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         });
       };
 
-      const retried = await commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+      const retried = await commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
         plan: () =>
           Promise.resolve({
             kind: "commit",
@@ -1181,11 +1146,11 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       // 3. Exhaust maxAttempts -> OPERATION_FAILED ("HEAD is busy")
       mockHooks.writeNamesHead = () =>
         Promise.reject(
-          new ScopeApiError(412, "cas_conflict", "always busy", {}),
+          new HostError("always busy", 1, "HEAD_CONFLICT", "publication"),
         );
 
       await expect(
-        commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+        commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
           maxAttempts: 3,
           plan: () =>
             Promise.resolve({
@@ -1200,11 +1165,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         phase: "publication",
       });
 
-      // 4. PIVOT_PIN_FAILED, HEAD_UNCONFIRMED, PIN_STALE, and custom messages
-      mockHooks.writeNamesHead = () =>
-        Promise.reject(
-          new HostError("pivot down", 1, "PIVOT_PIN_FAILED", "publication"),
-        );
+      // 4. LEGACY_SWARM_RETIRED for non-local v7 commit
       await expect(
         commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
           plan: () =>
@@ -1214,12 +1175,12 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
               result: undefined,
             }),
         }),
-      ).rejects.toMatchObject({ code: "PIVOT_PIN_FAILED", exitCode: 1 });
+      ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED", exitCode: 1 });
 
       mockHooks.writeNamesHead = () =>
         Promise.reject(new Error("socket reset"));
       await expect(
-        commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+        commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
           plan: () =>
             Promise.resolve({
               kind: "commit",
@@ -1232,7 +1193,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         exitCode: 1,
       });
       await expect(
-        commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+        commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
           messages: { unconfirmed: () => "custom-unconfirmed" },
           plan: () =>
             Promise.resolve({
@@ -1255,7 +1216,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       ) => Promise.resolve({ cid: "bafyhead3", value: { root: nextRoot } });
       mockHooks.swarmHeader = () => Promise.reject(new Error("refresh failed"));
       await expect(
-        commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+        commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
           plan: () =>
             Promise.resolve({
               kind: "commit",
@@ -1268,7 +1229,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         exitCode: 1,
       });
       await expect(
-        commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+        commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
           messages: { pinStale: () => "custom-stale" },
           plan: () =>
             Promise.resolve({
@@ -1291,8 +1252,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
   it("commitSwarmPaths supports planner drift, noop/unchanged early exit, separate roots, refreshAfterCommit=false, and allowLegacyNames", async () => {
     const env = createLocalEnv();
     try {
-      env.context.node = FAKE_NODE;
-
       const cid1 = await putRaw(env.store, "d1");
       const cid2 = await putRaw(env.store, "d2");
       const cid3 = await putRaw(env.store, "d3");
@@ -1306,7 +1265,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       ]);
 
       let activeRoot = v7Initial.rootCid.toString();
-      const provideSpy = vi.fn();
       const writeSpy = vi.fn();
       const refreshSpy = vi.fn();
 
@@ -1320,14 +1278,12 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
               etag: '"bafyhead"',
             }),
           write: vi.fn(),
-          writeWithReceipt: vi.fn(),
         });
       mockHooks.readSnapshot = () =>
         Promise.resolve({
           ...v7Initial.snapshot,
           stateBundle: { ...v7Initial.snapshot.stateBundle!, cid: activeRoot },
         });
-      mockHooks.provideShallowContent = provideSpy;
       mockHooks.invalidateSwarmHeader = vi.fn();
       mockHooks.writeNamesHead = writeSpy;
       mockHooks.swarmHeader = refreshSpy;
@@ -1337,7 +1293,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       writeSpy.mockImplementationOnce(() => {
         activeRoot = v7Drifted.rootCid.toString();
         return Promise.reject(
-          new ScopeApiError(412, "cas_conflict", "drift", {}),
+          new HostError("drift", 1, "HEAD_CONFLICT", "publication"),
         );
       });
       writeSpy.mockImplementationOnce(
@@ -1349,7 +1305,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       );
 
       const seenDrifted: boolean[] = [];
-      const driftRes = await commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+      const driftRes = await commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
         refreshAfterCommit: false,
         plan: async (planCtx) => {
           calls++;
@@ -1366,21 +1322,11 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       });
       expect(seenDrifted).toEqual([false, true]);
       expect(driftRes.attempts).toBe(2);
-      // 3. recursiveRoots vs retainedRecursive separation
-      expect(provideSpy).toHaveBeenLastCalledWith(
-        env.store,
-        expect.objectContaining({
-          recursiveRoots: [cid3.toString()],
-          retainedRecursive: [cid3.toString(), cid1.toString()],
-        }),
-      );
-      // 4. refreshAfterCommit: false skips swarmHeader
       expect(refreshSpy).toHaveBeenCalledTimes(0);
 
       // 2. Idempotent noop & !applied.changed early exit
-      provideSpy.mockClear();
       writeSpy.mockClear();
-      const noopRes = await commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
+      const noopRes = await commitSwarmPaths(env.context, LOCAL_SWARM_URL, {
         plan: () => Promise.resolve({ kind: "noop", result: "noop-val" }),
       });
       expect(noopRes.changed).toBe(false);
@@ -1388,7 +1334,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
 
       const unchangedRes = await commitSwarmPaths(
         env.context,
-        REMOTE_SWARM_URL,
+        LOCAL_SWARM_URL,
         {
           plan: () =>
             Promise.resolve({
@@ -1399,7 +1345,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         },
       );
       expect(unchangedRes.changed).toBe(false);
-      expect(provideSpy).not.toHaveBeenCalled();
       expect(writeSpy).not.toHaveBeenCalled();
 
       // 5. allowLegacyNames: true (auto-mapped operations & explicit legacyNames)
@@ -1489,7 +1434,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
           await putRaw(env.store, "source business dependency")
         ).toString();
         const v7 = await makeV7Root(env.store);
-        env.context.node = FAKE_NODE;
         mockHooks.pointer = () =>
           Promise.resolve({
             read: () =>
@@ -1500,8 +1444,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
                 etag: '"bafyhead"',
               }),
             write: () => Promise.resolve({ value: {}, cid: "bafywritten" }),
-            writeWithReceipt: () =>
-              Promise.resolve({ value: {}, cid: "bafywritten" }),
           });
         mockHooks.readSnapshot = () => Promise.resolve(v7.snapshot);
         mockHooks.writeNamesHead = (_ctx, _url, _head, root) =>
@@ -1515,13 +1457,9 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
               "bafywritten",
             ),
           );
-        const provide = vi
-          .fn<typeof ContentProviderModule.provideShallowContent>()
-          .mockResolvedValue();
-        mockHooks.provideShallowContent = provide;
         const prepared = await setSwarmFsPath(
           env.context,
-          REMOTE_SWARM_URL,
+          LOCAL_SWARM_URL,
           "source/prepared",
           target,
           { recursiveRoots: [target, dependency] },
@@ -1536,19 +1474,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
             )
           )?.toString(),
         ).toBe(target);
-        expect(provide.mock.calls[0]![1].recursiveRoots).toEqual([
-          target,
-          dependency,
-        ]);
-        expect(provide.mock.calls[0]![1].retainedRecursive).toEqual([target]);
-        await setSwarmFsPath(
-          env.context,
-          REMOTE_SWARM_URL,
-          "source/raw",
-          target,
-        );
-        expect(provide.mock.calls[1]![1].recursiveRoots).toEqual([target]);
-        expect(provide.mock.calls[1]![1].retainedRecursive).toEqual([target]);
       } finally {
         await env.cleanup();
       }
@@ -1704,7 +1629,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       expect(afterRoot.entries.map((e) => e.name)).not.toContain("a");
 
       // 1b. Rebuild and remove with matching expect on mocked networked v7 Swarm
-      env.context.node = FAKE_NODE;
       const v7 = await makeV7Root(env.store);
       const mounted = await setUnixfsPath(
         env.store,
@@ -1719,7 +1643,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
           cid: mounted.newRootCid.toString(),
         },
       };
-      const provideSpy = vi.fn();
       mockHooks.pointer = () =>
         Promise.resolve({
           read: () =>
@@ -1730,10 +1653,8 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
               etag: '"bafyhead-net"',
             }),
           write: vi.fn(),
-          writeWithReceipt: vi.fn(),
         });
       mockHooks.readSnapshot = () => Promise.resolve(snapWithPath);
-      mockHooks.provideShallowContent = provideSpy;
       mockHooks.invalidateSwarmHeader = vi.fn();
       mockHooks.writeNamesHead = (
         _ctx: SwarmModule.SwarmContext,
@@ -1757,15 +1678,11 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
 
       const netRemoved = await removeSwarmFsPath(
         env.context,
-        REMOTE_SWARM_URL,
+        LOCAL_SWARM_URL,
         "a/b/c",
         { expect: cidA },
       );
       expect(netRemoved.removedCid).toBe(cidA);
-      expect(provideSpy).toHaveBeenCalledWith(
-        env.store,
-        expect.objectContaining({ recursiveRoots: [] }),
-      );
     } finally {
       await env.cleanup();
     }

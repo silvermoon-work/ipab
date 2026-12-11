@@ -1,5 +1,0 @@
-POINTER_SERVICE="http://127.0.0.1:8787"
-# Operator: pnpm cli api-key, then copy its SHA-256 digest below.
-# Do not put the raw API key in this Worker configuration.
-POINTER_API_KEY_SHA256=""
-ALLOWED_ORIGIN=""

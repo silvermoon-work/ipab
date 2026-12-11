@@ -23,24 +23,17 @@ node packages/testlab/dist/bin.js down --json
 ```
 
 `prepare` is explicitly online: Docker base image, Linux packages, exact pnpm,
-locked dependencies, workspace CLI build, workerd, and the CLI's pinned,
-checksum-verified managed Kubo. It uses the active `npm config get registry` via
-an ephemeral Docker build secret, not a committed registry setting. Re-run it
-after changing workspace source or when the one-year, test-only TLS certificate
-expires. Ordinary builds/typechecks/tests never prepare an image. Each explicit
-preparation refreshes the TLS certificate using a build nonce; the dependency
-installation and managed Kubo layers remain cacheable.
+locked dependencies, and the workspace CLI build. It uses the active
+`npm config get registry` via an ephemeral Docker build secret, not a committed
+registry setting. Re-run it after changing workspace source. Ordinary
+builds/typechecks/tests never prepare an image.
 
 `up` requires that prepared local image (`--image` selects another tag); it
-never pulls/builds/downloads. Every run gets random, labelled Docker names, an
-independent Worker with SQLite Durable Objects, and independent client
-HOME/state/Store/Kubo repositories. No developer HOME/Store is mounted. Kubo is
-installed in advance, not downloaded on first Swarm use. Runtime npm is offline;
-missing optional tools fail rather than download. Clients trust the local
-certificate; production `canonicalService` is unchanged. All clients use
-**`https://variables.test:8787`**, including request signatures. The built
-`ipab` command is also on each client's PATH for generic exec and explicit shell
-scripts.
+never pulls/builds/downloads. Every run gets random, labelled Docker names and
+independent client HOME/state directories. No developer HOME/Store is mounted.
+Runtime npm is offline; missing optional tools fail rather than download. The
+built `ipab` command is on each client's PATH for generic exec and explicit
+shell scripts.
 
 The CLI stores an exclusive receipt at `.test-work/testlab.json` (or `--state`).
 It writes the run identity before allocating resources, so failed startup can be
@@ -77,24 +70,17 @@ typed API accepts the same data object:
 
 IDs are lowercase ASCII `[a-z][a-z0-9-]{0,31}`. There are at most 32 clients and
 32 networks. A network contains 1–32 distinct, declared clients; clients may
-belong to no data network. Unknown fields, duplicate clients, invalid IDs and
-missing references fail before allocation. Swarm membership, identities,
-authorization and Pivot roles belong **only to the test scenario**; topology
+belong to no data network (`--network none`). Unknown fields, duplicate clients,
+invalid IDs and missing references fail before allocation. Swarm membership,
+identities and authorization belong **only to the test scenario**; topology
 never configures them.
 
 Each named network is an internal, isolated Docker bridge. Overlapping client
 `b` has interfaces on both bridges, but **does not route or forward packets**.
-Every client and the Worker explicitly have IPv4 forwarding disabled, all Linux
-capabilities dropped, and no-new-privileges enabled. Docker isolated gateway
-mode avoids a bridge-address path to host services. There is no default external
-data-plane route.
-
-Service access does **not** put clients on one shared service bridge. Each
-client has its own internal point-to-point service bridge containing only that
-client and the multihomed Worker. The Worker has no IP forwarding. Consequently,
-access to the same Variables API does not provide a direct client-client
-transport path. Public Variables remain a shared control plane, as in
-production; do not use them to carry test payloads around the topology.
+Every client explicitly has IPv4 forwarding disabled, all Linux capabilities
+dropped, and no-new-privileges enabled. Docker isolated gateway mode avoids a
+bridge-address path to host services. There is no default external data-plane
+route.
 
 **Network membership is not NAT simulation.** This MVP proves reachability and
 isolation between bridge groups, not real WAN latency, firewall behavior, NAT
@@ -127,17 +113,8 @@ try {
     stdout: "literal ; no shell\n",
     stderr: "",
   });
-  const creation = await lab.ipab("owner", [
-    "--json",
-    "swarm",
-    "create",
-    "--name",
-    "Example",
-    "--alias",
-    "work",
-  ]);
-  expect(creation.exitCode, creation.stderr).toBe(0);
-  // Scenario code can request/approve membership and configure Pivot normally.
+  const version = await lab.ipab("owner", ["--version"]);
+  expect(version.exitCode, version.stderr).toBe(0);
   await waitFor(
     async () =>
       (await lab.exec("member", ["test", "-f", "/home/lab/.ready"]))
@@ -279,11 +256,10 @@ Case bounds: `timeout` defaults to 30000 ms (1–3600000, per-run-step override)
 assertions pass or the deadline expires; `maxOutput` defaults to 1048576 bytes
 combined stdout/stderr (1–16777216); `assertionTimeout` defaults to 2000 ms
 (1–30000, includes module import). There are at most 256 steps and 32 named
-assertions per step. Existing bounded Worker startup/readiness and copy limits
-still apply. Timeout, cancellation and closure kill the owned shell process
-group, including command descendants. On cancellation during startup, existing
-bounded startup finishes/rolls back before cleanup; no further scenario step
-starts.
+assertions per step. Existing bounded startup/readiness and copy limits still
+apply. Timeout, cancellation and closure kill the owned shell process group,
+including command descendants. On cancellation during startup, existing bounded
+startup finishes/rolls back before cleanup; no further scenario step starts.
 
 For Request approval or fixture seeding, an explicit `copy` step replaces
 `client`/`run` using URI endpoints `{ from, to }`:
@@ -310,8 +286,8 @@ the Test Case Bundle, confined without symlinks escaping the bundle) or
 existing bounded regular-file primitive (up to 8 MiB per file). Its successful
 `actual` is `{exitCode:0,stdout:"",stderr:""}`; verify content in a subsequent
 run step. Topology remains only clients and network groups: configure
-identities, Swarms, approval and Pivot roles explicitly in shell commands, as
-the example does.
+identities, Swarms and authorization explicitly in shell commands, as the
+example does.
 
 Reports retain each step's natural-language `expected`, actual command/client
 (or copy operands), exit/stdout/stderr, and independent named assertion
@@ -345,17 +321,10 @@ The shared Vitest config, strict TypeScript, type-aware root lint, and all four
 90% global coverage gates apply unchanged. `test-ci` runs only unit/mock;
 `test`/`test-coverage` include `release-e2e` and require prepared Docker.
 Release validation explicitly prepares the image before full validation. Turbo
-recognizes CLI/Worker workspace dependencies and all standard tasks. New
-workspace script entries follow the colon-free same-name Node interface;
-existing members' direct tooling scripts are not refactored.
+recognizes CLI workspace dependencies and all standard tasks. New workspace
+script entries follow the colon-free same-name Node interface; existing members'
+direct tooling scripts are not refactored.
 
 See `test/docker.test.ts` for an actual command-by-command scenario covering
-overlap, nonshared/service-only isolation, arbitrary execution, bounded
-execution, real Worker provisioning, independent clients, Request transfer,
-Owner approval, Pivot configuration, fresh A→B receipt replication, and a
-subsequent B get/export. The Pivot already holds Kubo blocks after issuing the
-receipt; this is not a claim of an uncached Kubo/Bitswap get. That content
-transfer uses the shared LAN; it does not claim transitive content delivery
-through an overlapping client. The scenario uses a long periodic sync interval
-and bounded initial-daemon readiness to separate background refresh from the
-receipt/payload assertion.
+overlap, isolation, arbitrary execution, bounded execution, independent clients,
+file handoff and offline CLI execution.

@@ -8,9 +8,11 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { IpfsStore } from "@ipab/ipfs-store";
+import { processIO } from "../src/cli.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { DaemonService } from "../src/daemon-api.js";
 import { saveHistory } from "../src/history.js";
+import { saveHubSwarm, setDefaultHubSwarmAlias } from "../src/hub-store.js";
 import { State, type RunRecord } from "../src/state.js";
 import { setSwarmFsPath } from "../src/swarm-fs.js";
 import { app, cli, importFiles } from "./helpers.js";
@@ -403,7 +405,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     expect(Uint8Array.from(cborRaw.outBytes)).toEqual(cbor.bytes);
   });
 
-  it("TC-05: exec mounts output to local runs/<runId>/output, uses SQLite weak reference, and is concurrency-safe", async () => {
+  it("TC-05: exec mounts output by local start date, uses SQLite weak reference, and is concurrency-safe", async () => {
     ws = await createWorkspace();
     const appCid = await app(
       ws.store,
@@ -423,7 +425,10 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     const run = ws.state.runs()[0]!;
     expect(run).toBeDefined();
     expect(run.outputCid).toBeTruthy();
-    expect(run.outputPath).toBe(`runs/${run.id}/output`);
+    const localDate = new Date(run.startedAt);
+    const date = `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, "0")}-${String(localDate.getDate()).padStart(2, "0")}`;
+    const outputPath = `runs/${date}/${run.id}/output`;
+    expect(run.outputPath).toBe(outputPath);
     expect(run.retention).toEqual({ owned: false, state: "none" });
     expect(
       ws.state.holds().filter((h) => h.owner.includes(`:history:${run.id}`)),
@@ -431,7 +436,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     expect(single.err).toContain(`Execution: ${run.id}`);
     expect(single.err).toContain(`Output: ${run.outputCid}`);
-    expect(single.err).toContain(`Mounted: ipab://local/runs/${run.id}/output`);
+    expect(single.err).toContain(`Mounted: ipab://local/${outputPath}`);
 
     // history list & show surface Mount / outputPath
     const listJson = await cli(ws.stateDir, ["--json", "history", "list"], {
@@ -442,7 +447,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       items: [
         expect.objectContaining({
           id: run.id,
-          outputPath: `runs/${run.id}/output`,
+          outputPath,
         }),
       ],
     });
@@ -451,14 +456,12 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       env: ws.env,
     });
     expect(showHuman.code, showHuman.err).toBe(0);
-    expect(showHuman.out).toContain(
-      `Mount: ipab://local/runs/${run.id}/output`,
-    );
+    expect(showHuman.out).toContain(`Mount: ipab://local/${outputPath}`);
 
     // Direct fs ls / stat / cat on mounted path
     const catOut = await cli(
       ws.stateDir,
-      ["fs", "cat", `runs/${run.id}/output/result.txt`],
+      ["fs", "cat", `${outputPath}/result.txt`],
       { env: ws.env },
     );
     expect(catOut.code, catOut.err).toBe(0);
@@ -477,144 +480,153 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     const allRuns = ws.state.runs();
     expect(allRuns).toHaveLength(6);
     for (const r of allRuns) {
-      expect(r.outputPath).toBe(`runs/${r.id}/output`);
-      const check = await cli(
-        ws.stateDir,
-        ["fs", "stat", `runs/${r.id}/output`],
-        { env: ws.env },
+      expect(r.outputPath).toMatch(
+        new RegExp(`^runs/\\d{4}-\\d{2}-\\d{2}/${r.id}/output$`),
       );
+      const check = await cli(ws.stateDir, ["fs", "stat", r.outputPath!], {
+        env: ws.env,
+      });
       expect(check.code, check.err).toBe(0);
     }
   }, 60000);
 
-  it("TC-06: history remove keeps mounts by default, unmounts matching on --delete-output, and releases legacy holds", async () => {
-    ws = await createWorkspace();
-    const out1 = await putRawBlock(ws.store, "out-1");
-    const out2 = await putRawBlock(ws.store, "out-2");
-    const out3 = await putRawBlock(ws.store, "out-3");
-    const out4 = await putRawBlock(ws.store, "out-4");
-    const customCid = await putRawBlock(ws.store, "user-overwritten");
-    const legacyOut = await putRawBlock(ws.store, "legacy-out");
-    const appCid = await putRawBlock(ws.store, "fake-app");
+  it.each(["runs/run-4/output", "runs/2026-12-10/run-4/output"])(
+    "TC-06: history remove preserves mounts by default and safely deletes recorded path %s with --delete-output",
+    async (datedPath) => {
+      ws = await createWorkspace();
+      const out1 = await putRawBlock(ws.store, "out-1");
+      const out2 = await putRawBlock(ws.store, "out-2");
+      const out3 = await putRawBlock(ws.store, "out-3");
+      const out4 = await putRawBlock(ws.store, "out-4");
+      const customCid = await putRawBlock(ws.store, "user-overwritten");
+      const legacyOut = await putRawBlock(ws.store, "legacy-out");
+      const appCid = await putRawBlock(ws.store, "fake-app");
 
-    const ctx = {
-      store: ws.store,
-      env: ws.env,
-      stateDir: ws.stateDir,
-      state: ws.state,
-    };
-    const makeRun = (
-      id: string,
-      outputCid: string,
-      outputPath: string | null,
-    ): RunRecord => ({
-      id,
-      origin: "exec",
-      appCid,
-      argv: [],
-      startedAt: "2026-12-10T00:00:00.000Z",
-      endedAt: "2026-12-10T00:00:01.000Z",
-      status: "succeeded",
-      outputCid,
-      outputPath,
-      appExitCode: 0,
-      error: null,
-      retention: { owned: false, state: "none" },
-    });
+      const ctx = {
+        store: ws.store,
+        env: ws.env,
+        stateDir: ws.stateDir,
+        state: ws.state,
+      };
+      const makeRun = (
+        id: string,
+        outputCid: string,
+        outputPath: string | null,
+      ): RunRecord => ({
+        id,
+        origin: "exec",
+        appCid,
+        argv: [],
+        startedAt: "2026-12-10T00:00:00.000Z",
+        endedAt: "2026-12-10T00:00:01.000Z",
+        status: "succeeded",
+        outputCid,
+        outputPath,
+        appExitCode: 0,
+        error: null,
+        retention: { owned: false, state: "none" },
+      });
 
-    // Mount R1, R3 (modified), R4; leave R2 unmounted (missing)
-    await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-1/output", out1, {
-      replace: true,
-    });
-    await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-3/output", customCid, {
-      replace: true,
-    });
-    await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-4/output", out4, {
-      replace: true,
-    });
+      // Mount R1, R3 (modified), R4; leave R2 unmounted (missing)
+      await setSwarmFsPath(ctx, LOCAL_SWARM_URL, "runs/run-1/output", out1, {
+        replace: true,
+      });
+      await setSwarmFsPath(
+        ctx,
+        LOCAL_SWARM_URL,
+        "runs/run-3/output",
+        customCid,
+        {
+          replace: true,
+        },
+      );
+      await setSwarmFsPath(ctx, LOCAL_SWARM_URL, datedPath, out4, {
+        replace: true,
+      });
 
-    ws.state.saveRun(makeRun("run-1", out1, "runs/run-1/output"));
-    ws.state.saveRun(makeRun("run-2", out2, "runs/run-2/output"));
-    ws.state.saveRun(makeRun("run-3", out3, "runs/run-3/output"));
-    ws.state.saveRun(makeRun("run-4", out4, "runs/run-4/output"));
+      ws.state.saveRun(makeRun("run-1", out1, "runs/run-1/output"));
+      ws.state.saveRun(makeRun("run-2", out2, "runs/run-2/output"));
+      ws.state.saveRun(makeRun("run-3", out3, "runs/run-3/output"));
+      ws.state.saveRun(makeRun("run-4", out4, datedPath));
 
-    // Legacy record with history:<id> hold
-    const legacyRecord = makeRun("run-legacy", legacyOut, null);
-    await saveHistory(ws.state, ws.store, legacyRecord, true);
-    expect(ws.state.run("run-legacy").retention.owned).toBe(true);
+      // Legacy record with history:<id> hold
+      const legacyRecord = makeRun("run-legacy", legacyOut, null);
+      await saveHistory(ws.state, ws.store, legacyRecord, true);
+      expect(ws.state.run("run-legacy").retention.owned).toBe(true);
 
-    // Step 1: default history remove keeps local mount intact
-    const rmDefault = await cli(
-      ws.stateDir,
-      ["--json", "history", "remove", "run-1", "--yes"],
-      { env: ws.env },
-    );
-    expect(rmDefault.code, rmDefault.err).toBe(0);
-    expect(JSON.parse(rmDefault.out)).toMatchObject({
-      removed: ["run-1"],
-      unmountedPaths: [],
-      skippedMountPaths: [],
-    });
-    const stillMounted = await cli(
-      ws.stateDir,
-      ["fs", "cat", "runs/run-1/output"],
-      { env: ws.env },
-    );
-    expect(stillMounted.code, stillMounted.err).toBe(0);
-    expect(stillMounted.outBytes.toString("utf8")).toBe("out-1");
+      // Step 1: default history remove keeps local mount intact
+      const rmDefault = await cli(
+        ws.stateDir,
+        ["--json", "history", "remove", "run-1", "--yes"],
+        { env: ws.env },
+      );
+      expect(rmDefault.code, rmDefault.err).toBe(0);
+      expect(JSON.parse(rmDefault.out)).toMatchObject({
+        removed: ["run-1"],
+        unmountedPaths: [],
+        skippedMountPaths: [],
+      });
+      const stillMounted = await cli(
+        ws.stateDir,
+        ["fs", "cat", "runs/run-1/output"],
+        { env: ws.env },
+      );
+      expect(stillMounted.code, stillMounted.err).toBe(0);
+      expect(stillMounted.outBytes.toString("utf8")).toBe("out-1");
 
-    // Step 2: --delete-output unmounts R4, skips R2 (missing) and R3 (modified)
-    const rmDelete = await cli(
-      ws.stateDir,
-      [
-        "--json",
-        "history",
-        "remove",
-        "run-4",
-        "run-2",
-        "run-3",
-        "--delete-output",
-        "--yes",
-      ],
-      { env: ws.env },
-    );
-    expect(rmDelete.code, rmDelete.err).toBe(0);
-    expect(JSON.parse(rmDelete.out)).toMatchObject({
-      removed: ["run-4", "run-2", "run-3"],
-      unmountedPaths: ["runs/run-4/output"],
-      skippedMountPaths: [
-        { path: "runs/run-2/output", reason: "missing" },
-        { path: "runs/run-3/output", reason: "modified" },
-      ],
-    });
-    expect(rmDelete.err).toContain("modified");
+      // Step 2: --delete-output unmounts R4, skips R2 (missing) and R3 (modified)
+      const rmDelete = await cli(
+        ws.stateDir,
+        [
+          "--json",
+          "history",
+          "remove",
+          "run-4",
+          "run-2",
+          "run-3",
+          "--delete-output",
+          "--yes",
+        ],
+        { env: ws.env },
+      );
+      expect(rmDelete.code, rmDelete.err).toBe(0);
+      expect(JSON.parse(rmDelete.out)).toMatchObject({
+        removed: ["run-4", "run-2", "run-3"],
+        unmountedPaths: [datedPath],
+        skippedMountPaths: [
+          { path: "runs/run-2/output", reason: "missing" },
+          { path: "runs/run-3/output", reason: "modified" },
+        ],
+      });
+      expect(rmDelete.err).toContain("modified");
 
-    // R4 is gone from local Swarm
-    const r4Gone = await cli(ws.stateDir, ["fs", "stat", "runs/run-4/output"], {
-      env: ws.env,
-    });
-    expect(r4Gone.code).toBe(1);
+      // R4 is gone from local Swarm
+      const r4Gone = await cli(ws.stateDir, ["fs", "stat", datedPath], {
+        env: ws.env,
+      });
+      expect(r4Gone.code).toBe(1);
 
-    // R3 still points to user's customCid
-    const r3Intact = await cli(
-      ws.stateDir,
-      ["fs", "cat", "runs/run-3/output"],
-      { env: ws.env },
-    );
-    expect(r3Intact.code, r3Intact.err).toBe(0);
-    expect(r3Intact.outBytes.toString("utf8")).toBe("user-overwritten");
+      // R3 still points to user's customCid
+      const r3Intact = await cli(
+        ws.stateDir,
+        ["fs", "cat", "runs/run-3/output"],
+        { env: ws.env },
+      );
+      expect(r3Intact.code, r3Intact.err).toBe(0);
+      expect(r3Intact.outBytes.toString("utf8")).toBe("user-overwritten");
 
-    // Step 3: legacy record releases its old history hold
-    const rmLegacy = await cli(
-      ws.stateDir,
-      ["--json", "history", "remove", "run-legacy", "--yes"],
-      { env: ws.env },
-    );
-    expect(rmLegacy.code, rmLegacy.err).toBe(0);
-    expect(
-      ws.state.holds().filter((h) => h.owner.includes("history:run-legacy")),
-    ).toHaveLength(0);
-  });
+      // Step 3: legacy record releases its old history hold
+      const rmLegacy = await cli(
+        ws.stateDir,
+        ["--json", "history", "remove", "run-legacy", "--yes"],
+        { env: ws.env },
+      );
+      expect(rmLegacy.code, rmLegacy.err).toBe(0);
+      expect(
+        ws.state.holds().filter((h) => h.owner.includes("history:run-legacy")),
+      ).toHaveLength(0);
+    },
+  );
 
   it("TC-07: Daemon MCP fs_cat, fs_ls, fs_stat, and fs_history symmetry", async () => {
     ws = await createWorkspace();
@@ -907,5 +919,469 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     } finally {
       await service.close();
     }
+  });
+
+  it("covers ipfs:// direct read edge cases (missing CID, missing subpath, non-directory ls, recursive ls, bare CID hints)", async () => {
+    ws = await createWorkspace();
+    const fileCid = await putRawBlock(ws.store, "plain-file");
+    const cbor = await putCborBlock(ws.store, { hello: "cbor" });
+    const dirCid = await importFiles(ws.store, {
+      "top.txt": "top",
+      "sub/a.txt": "a",
+      "sub/deep/b.txt": "b",
+    });
+    const missingCid = CID.createV1(
+      0x55,
+      await sha256.digest(new TextEncoder().encode("never-stored")),
+    ).toString();
+
+    // Missing root CID on stat / ls / cat
+    const statMissing = await cli(
+      ws.stateDir,
+      ["fs", "stat", `ipfs://${missingCid}`],
+      { env: ws.env },
+    );
+    expect(statMissing.code).toBe(1);
+    expect(statMissing.err).toMatch(/not found/i);
+
+    const lsMissing = await cli(
+      ws.stateDir,
+      ["fs", "ls", `ipfs://${missingCid}`],
+      { env: ws.env },
+    );
+    expect(lsMissing.code).toBe(1);
+
+    // Missing subpath under existing directory CID
+    const statMissingSub = await cli(
+      ws.stateDir,
+      ["fs", "stat", `ipfs://${dirCid}/no/such/file.txt`],
+      { env: ws.env },
+    );
+    expect(statMissingSub.code).toBe(1);
+    expect(statMissingSub.err).toMatch(/not found/i);
+
+    // Non-directory fs ls on raw block and cbor block
+    const lsRaw = await cli(ws.stateDir, ["fs", "ls", `ipfs://${fileCid}`], {
+      env: ws.env,
+    });
+    expect(lsRaw.code).toBe(1);
+    expect(lsRaw.err).toMatch(/not a directory/i);
+
+    const lsCbor = await cli(ws.stateDir, ["fs", "ls", `ipfs://${cbor.cid}`], {
+      env: ws.env,
+    });
+    expect(lsCbor.code).toBe(1);
+    expect(lsCbor.err).toMatch(/not a directory/i);
+
+    // Direct ipfs:// ls on subpath (non-recursive and recursive)
+    const lsSub = await cli(
+      ws.stateDir,
+      ["--json", "fs", "ls", `ipfs://${dirCid}/sub`],
+      { env: ws.env },
+    );
+    expect(lsSub.code, lsSub.err).toBe(0);
+    expect(JSON.parse(lsSub.out)).toMatchObject({
+      rootCid: dirCid,
+      path: "sub",
+      recursive: false,
+      snapshotVersion: "cid",
+    });
+
+    const lsRec = await cli(
+      ws.stateDir,
+      ["--json", "fs", "ls", `ipfs://${dirCid}/sub`, "--recursive"],
+      { env: ws.env },
+    );
+    expect(lsRec.code, lsRec.err).toBe(0);
+    const recParsed = JSON.parse(lsRec.out) as {
+      recursive: boolean;
+      entries: Array<{ path: string }>;
+    };
+    expect(recParsed.recursive).toBe(true);
+    expect(recParsed.entries.map((e) => e.path)).toEqual(
+      expect.arrayContaining(["sub/a.txt", "sub/deep", "sub/deep/b.txt"]),
+    );
+
+    // Bare CID hint on fs ls and fs stat
+    const bareStat = await cli(ws.stateDir, ["fs", "stat", fileCid], {
+      env: ws.env,
+    });
+    expect(bareStat.code).toBe(1);
+    expect(bareStat.err).toContain(`ipfs://${fileCid}`);
+
+    const bareLs = await cli(ws.stateDir, ["fs", "ls", `${dirCid}/sub`], {
+      env: ws.env,
+    });
+    expect(bareLs.code).toBe(1);
+    expect(bareLs.err).toContain(`ipfs://${dirCid}/sub`);
+
+    // fs cat --json rejected with exit code 2
+    const catJson = await cli(
+      ws.stateDir,
+      ["--json", "fs", "cat", `ipfs://${fileCid}`],
+      { env: ws.env },
+    );
+    expect(catJson.code).toBe(2);
+
+    // fs cat invalid --offset / --limit / conflicting --refresh + --no-refresh
+    const badOffset = await cli(
+      ws.stateDir,
+      ["fs", "cat", `ipfs://${fileCid}`, "--offset", "-1"],
+      { env: ws.env },
+    );
+    expect(badOffset.code).toBe(2);
+
+    const badLimit = await cli(
+      ws.stateDir,
+      ["fs", "cat", `ipfs://${fileCid}`, "--limit", "0"],
+      { env: ws.env },
+    );
+    expect(badLimit.code).toBe(2);
+
+    const badRefresh = await cli(
+      ws.stateDir,
+      ["fs", "cat", `ipfs://${fileCid}`, "--refresh", "--no-refresh"],
+      { env: ws.env },
+    );
+    expect(badRefresh.code).toBe(2);
+
+    // TTY binary sniff protection for short/long text and short/long binary
+    const shortBinCid = await putRawBlock(
+      ws.store,
+      new Uint8Array([0x00, 0x01, 0x02, 0x03]),
+    );
+    const longText = "A".repeat(12_000);
+    const longTextCid = await putRawBlock(ws.store, longText);
+    const longBin = new Uint8Array(12_000);
+    longBin[100] = 0x00;
+    longBin.fill(0x41, 0, 100);
+    const longBinCid = await putRawBlock(ws.store, longBin);
+
+    const ttyShortText = await cli(
+      ws.stateDir,
+      ["fs", "cat", `ipfs://${fileCid}`],
+      { env: ws.env, stdoutIsTty: true },
+    );
+    expect(ttyShortText.code).toBe(0);
+    expect(ttyShortText.outBytes.toString("utf8")).toBe("plain-file");
+
+    const ttyShortBin = await cli(
+      ws.stateDir,
+      ["fs", "cat", `ipfs://${shortBinCid}`],
+      { env: ws.env, stdoutIsTty: true },
+    );
+    expect(ttyShortBin.code).toBe(1);
+    expect(ttyShortBin.err).toMatch(/binary/i);
+
+    const ttyShortBinRaw = await cli(
+      ws.stateDir,
+      ["fs", "cat", `ipfs://${shortBinCid}`, "--raw"],
+      { env: ws.env, stdoutIsTty: true },
+    );
+    expect(ttyShortBinRaw.code).toBe(0);
+    expect(ttyShortBinRaw.outBytes).toEqual(
+      Buffer.from([0x00, 0x01, 0x02, 0x03]),
+    );
+
+    const ttyLongText = await cli(
+      ws.stateDir,
+      ["fs", "cat", `ipfs://${longTextCid}`],
+      { env: ws.env, stdoutIsTty: true },
+    );
+    expect(ttyLongText.code).toBe(0);
+    expect(ttyLongText.outBytes.byteLength).toBe(12_000);
+
+    const ttyLongBin = await cli(
+      ws.stateDir,
+      ["fs", "cat", `ipfs://${longBinCid}`],
+      { env: ws.env, stdoutIsTty: true },
+    );
+    expect(ttyLongBin.code).toBe(1);
+    expect(ttyLongBin.err).toMatch(/binary/i);
+
+    // CLI syntax guards & subcommand help branches
+    for (const badArgs of [
+      ["--json", "mcp"],
+      ["--swarm", "a", "--swarm", "b", "fs", "ls"],
+      ["--swarm", "a", "--swarm", "b", "skills", "list"],
+      ["config", "set", "pointers.apiKey", "plain-secret"],
+      ["hub", "authority", "update", "--hub-key"],
+      ["skills", "sync", "--agent"],
+      ["skills", "set", "--type"],
+      ["skills", "remove", "--global", "a", "--global", "b"],
+      ["register", "list", "--swarm"],
+      ["templates", "render", "--template", "node"],
+      ["templates", "render", "node", "demo", "--param", "invalid"],
+      ["--swarm", "local", "search", "hi", "--current"],
+      ["--swarm", "local", "search", "hi", "--all"],
+      ["register", "list", "--swarm", "a", "--swarm", "b"],
+      ["skills", "set", fileCid],
+      ["skills", "remove"],
+      ["skills", "remove", "--global", "Bad_Name"],
+      ["fs", "cat", `ipfs://${fileCid}`, "--offset", "999999999999999999999"],
+      ["fs", "cat", `ipfs://${fileCid}`, "--limit", "abc"],
+      ["fs", "cat", `ipfs://${fileCid}`, "--limit", "999999999999999999999"],
+      ["fs", "set", "a/b"],
+      ["fs", "set", "a/b", fileCid, "--expect", fileCid, "--replace"],
+      ["bundle", "build", ".", "--output", "-"],
+      ["swarm", "join", "http://127.0.0.1:4100"],
+      ["swarm", "connect", "http://127.0.0.1:4100"],
+      ["hub", "request", "review", "req-1"],
+      ["hub", "request", "review", "req-1", "--approve", "--reject"],
+      ["hub", "authority", "update"],
+      ["doctor", "--yes"],
+      ["build", "--with-source", "--without-source"],
+      ["--swarm", "local", "profile"],
+      ["swarm", "status", "extra-positional"],
+      ["register", "set", fileCid, fileCid, "--", "--custom"],
+      ["--json", "open", fileCid],
+      ["--json", "exec", fileCid],
+      ["--swarm", "local", "daemon"],
+      ["publish", "a/b", fileCid, "--snapshot"],
+      ["fs", "set", "a/b", fileCid, "--source", "."],
+      ["history", "remove"],
+      ["history", "remove", "run-1", "--status", "failed"],
+      ["history", "list", "--limit", "0"],
+      ["--json", "daemon"],
+      ["history", "remove", "run-1"],
+    ]) {
+      const r = await cli(ws.stateDir, badArgs, { env: ws.env });
+      expect(r.code).toBe(2);
+    }
+    for (const helpArgs of [
+      ["hub", "request", "--help"],
+      ["hub", "member", "--help"],
+      ["hub", "authority", "--help"],
+    ]) {
+      const r = await cli(ws.stateDir, helpArgs, { env: ws.env });
+      expect(r.code).toBe(0);
+    }
+
+    // Exempt recovery: config reset store.rpc (text and --json)
+    const resetText = await cli(ws.stateDir, ["config", "reset", "store.rpc"], {
+      env: ws.env,
+    });
+    expect(resetText.code).toBe(0);
+    const resetJson = await cli(
+      ws.stateDir,
+      ["--json", "config", "reset", "store.rpc"],
+      { env: ws.env },
+    );
+    expect(resetJson.code).toBe(0);
+    expect(JSON.parse(resetJson.out)).toEqual({ reset: ["store.rpc"] });
+
+    // history remove --delete-output interactive confirm & overwrite guard (modified mount skipped)
+    const runId = "run-guard-001";
+    const mountPath = `runs/${runId}/output`;
+    const otherCid = await putRawBlock(ws.store, "user-overwritten-content");
+    await setSwarmFsPath(
+      { store: ws.store, env: ws.env, stateDir: ws.stateDir, state: ws.state },
+      LOCAL_SWARM_URL,
+      mountPath,
+      otherCid,
+      { replace: true },
+    );
+    await saveHistory(
+      ws.state,
+      ws.store,
+      {
+        id: runId,
+        origin: "exec",
+        appCid: fileCid,
+        argv: [],
+        startedAt: "2026-12-10T00:00:00Z",
+        endedAt: "2026-12-10T00:00:01Z",
+        status: "succeeded",
+        outputCid: dirCid,
+        outputPath: mountPath,
+        appExitCode: 0,
+        error: null,
+        retention: { owned: false, state: "none" },
+      },
+      false,
+    );
+    const rmGuard = await cli(
+      ws.stateDir,
+      ["history", "remove", runId, "--delete-output"],
+      {
+        env: ws.env,
+        tty: true,
+        confirm: () => Promise.resolve(true),
+      },
+    );
+    expect(rmGuard.code, rmGuard.err).toBe(0);
+    expect(rmGuard.out).toContain("skipped 1");
+    expect(rmGuard.err).toContain("modified");
+
+    // fs cat conflicting --swarm vs ipab:// URI and ipfs:// with --swarm
+    await cli(
+      ws.stateDir,
+      [
+        "swarm",
+        "set",
+        "other",
+        "https://other.example.com/v1/0123456789abcdef/fedcba9876543210",
+      ],
+      { env: ws.env },
+    );
+    const catConflict = await cli(
+      ws.stateDir,
+      ["--swarm", "other", "fs", "cat", "ipab://local/demo/hello.txt"],
+      { env: ws.env },
+    );
+    expect(catConflict.code).toBe(2);
+
+    const catIpfsWithSwarm = await cli(
+      ws.stateDir,
+      ["--swarm", "local", "fs", "cat", `ipfs://${fileCid}`],
+      { env: ws.env },
+    );
+    expect(catIpfsWithSwarm.code).toBe(0);
+
+    // swarm profile --name rejected on local Swarm (retired legacy command)
+    const swarmProfileName = await cli(
+      ws.stateDir,
+      ["swarm", "profile", "--name", "Alice"],
+      { env: ws.env },
+    );
+    expect(swarmProfileName.code).toBe(1);
+
+    // processIO.outBytes / err / columns / requestInput / readSecret branches
+    expect(processIO.outBytes!(new Uint8Array(0))).toBeUndefined();
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockReturnValueOnce(true)
+      .mockReturnValueOnce(false);
+    const errSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const origStderrTty = Object.getOwnPropertyDescriptor(
+      process.stderr,
+      "isTTY",
+    );
+    const origStdinTty = Object.getOwnPropertyDescriptor(
+      process.stdin,
+      "isTTY",
+    );
+    try {
+      expect(processIO.outBytes!(Uint8Array.from([65]))).toBeUndefined();
+      const drainPromise = processIO.outBytes!(Uint8Array.from([66]));
+      process.stdout.emit("drain");
+      await drainPromise;
+
+      Object.defineProperty(process.stderr, "isTTY", {
+        value: true,
+        configurable: true,
+      });
+      processIO.err("progress line", true);
+      processIO.err("final line", false);
+      processIO.columns?.();
+
+      Object.defineProperty(process.stdin, "isTTY", {
+        value: true,
+        configurable: true,
+      });
+      expect(() => processIO.requestInput!()).toThrow(/Pipe Request JSON/i);
+      await expect(processIO.readSecret!()).rejects.toThrow(
+        /Pipe the API key/i,
+      );
+    } finally {
+      writeSpy.mockRestore();
+      errSpy.mockRestore();
+      if (origStderrTty)
+        Object.defineProperty(process.stderr, "isTTY", origStderrTty);
+      if (origStdinTty)
+        Object.defineProperty(process.stdin, "isTTY", origStdinTty);
+    }
+
+    // Hub-only stateDir (no state.sqlite) swarm list text & --json & --swarm branches
+    const hubOnlyStateDir = join(ws.root, "hub-only-state");
+    await mkdir(hubOnlyStateDir, { recursive: true });
+    await saveHubSwarm(hubOnlyStateDir, {
+      alias: "myhub",
+      url: "http://127.0.0.1:4199",
+      owner: "owner-pub-key",
+      swarmId: "swarm-1",
+      knownAuthorityEpoch: 0,
+    });
+    const listDefault = await cli(hubOnlyStateDir, ["swarm", "list"], {
+      env: ws.env,
+    });
+    expect(listDefault.code).toBe(0);
+    expect(listDefault.out).toContain("myhub [hub]");
+
+    await setDefaultHubSwarmAlias(hubOnlyStateDir, "myhub");
+    const listSavedJson = await cli(
+      hubOnlyStateDir,
+      ["--json", "swarm", "list"],
+      { env: ws.env },
+    );
+    expect(listSavedJson.code).toBe(0);
+    expect(JSON.parse(listSavedJson.out)).toMatchObject({
+      savedCurrent: "http://127.0.0.1:4199",
+      source: "user",
+    });
+
+    const listFlagHub = await cli(
+      hubOnlyStateDir,
+      ["--swarm", "myhub", "--json", "swarm", "list"],
+      { env: ws.env },
+    );
+    expect(listFlagHub.code).toBe(0);
+    expect(JSON.parse(listFlagHub.out)).toMatchObject({ source: "flag" });
+
+    const listFlagLocal = await cli(
+      hubOnlyStateDir,
+      ["--swarm", "local", "--json", "swarm", "list"],
+      { env: ws.env },
+    );
+    expect(listFlagLocal.code).toBe(0);
+    expect(JSON.parse(listFlagLocal.out)).toMatchObject({
+      effectiveCurrent: LOCAL_SWARM_URL,
+      source: "flag",
+    });
+
+    // Stateless bundle build --no-import (text + --json) and stateless bundle inspect on local .car
+    const bundleDir = join(ws.root, "stateless-note");
+    await mkdir(bundleDir, { recursive: true });
+    await writeFile(
+      join(bundleDir, ".bundle.yaml"),
+      "title: Stateless\nentry: note.md\ntype: .bundle-type.yaml\n",
+    );
+    await writeFile(
+      join(bundleDir, ".bundle-type.yaml"),
+      "contentType: text/markdown\n",
+    );
+    await writeFile(join(bundleDir, "note.md"), "# Hello\n");
+    const carOut = join(ws.root, "stateless.car");
+    const builtText = await cli(
+      hubOnlyStateDir,
+      ["bundle", "build", bundleDir, "--no-import", "--output", carOut],
+      { env: ws.env },
+    );
+    expect(builtText.code, builtText.err).toBe(0);
+    expect(builtText.out).toContain("Store: not imported (--no-import)");
+
+    const builtJson = await cli(
+      ws.stateDir,
+      [
+        "--json",
+        "bundle",
+        "build",
+        bundleDir,
+        "--no-import",
+        "--replace",
+        "--output",
+        carOut,
+      ],
+      { env: ws.env },
+    );
+    expect(builtJson.code, builtJson.err).toBe(0);
+    expect(JSON.parse(builtJson.out)).toMatchObject({ imported: false });
+
+    const inspectCar = await cli(
+      hubOnlyStateDir,
+      ["--json", "bundle", "inspect", carOut],
+      { env: ws.env },
+    );
+    expect(inspectCar.code, inspectCar.err).toBe(0);
   });
 });

@@ -293,8 +293,6 @@ describe("human and machine CLI contracts", { tags: ["mock"] }, () => {
     const [args, options] = runner.mock.calls[0]!;
     expect(args).toContain("NODE_VERSION=26.14.0");
     expect(args).toContain("PNPM_VERSION=11.28.12");
-    const firstTlsNonce = args.find((arg) => arg.startsWith("TLS_NONCE="));
-    expect(firstTlsNonce).toBeDefined();
     expect(args).toContain("id=registry,env=IPAB_TESTLAB_REGISTRY");
     expect(args.join(" ")).not.toContain("mirror.example");
     expect(options?.env?.IPAB_TESTLAB_REGISTRY).toBe(
@@ -309,11 +307,6 @@ describe("human and machine CLI contracts", { tags: ["mock"] }, () => {
       runner,
       diagnostic: () => {},
     });
-    const nextTlsNonce = runner.mock.calls
-      .at(-1)![0]
-      .find((arg) => arg.startsWith("TLS_NONCE="));
-    expect(nextTlsNonce).toBeDefined();
-    expect(nextTlsNonce).not.toBe(firstTlsNonce);
     await writeFile(join(dir, ".node-version"), "latest");
     await expect(
       prepare({ root: dir, registry: "https://example.com", runner }),

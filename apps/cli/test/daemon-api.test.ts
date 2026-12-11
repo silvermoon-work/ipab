@@ -41,7 +41,6 @@ import { skillType } from "../src/skill-definition.js";
 import * as skillSources from "../src/skill-source.js";
 import { Ownership } from "../src/history.js";
 import { Retention } from "../../../packages/ipfs-store/dist/retention.js";
-import { ScopeApiError } from "@ipab/bundle/pointer/scope";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
   daemonClientEndpoint,
@@ -1496,7 +1495,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             new HostError("retry canceled", 130, "CANCELLED", "publication"),
           );
           return Promise.reject(
-            new ScopeApiError(412, "cas_conflict", "retry", undefined),
+            new HostError("retry", 1, "HEAD_CONFLICT", "publication"),
           );
         });
       await expect(
@@ -1857,6 +1856,31 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
 
     // Zero network calls throughout
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("mounts a run crossing local midnight under its start date", async () => {
+    const { client } = await mountDaemon();
+    const appCid = await makeAppBundle(store!, "");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 11, 31, 23, 59));
+      const prepared = await client.runs.prepare({
+        origin: "exec",
+        appCid,
+        argv: [],
+        history: true,
+        retain: true,
+      });
+      vi.setSystemTime(new Date(2027, 0, 1, 0, 1));
+      const finished = await client.runs.finish(prepared.runId, { code: 0 });
+      expect(finished.exitCode).toBe(0);
+      const path = `runs/2026-12-31/${prepared.runId}/output`;
+      expect(finished.record.outputPath).toBe(path);
+      const mounted = await client.swarms.fsStat({ swarm: "local", path });
+      expect(mounted.cid).toBe(finished.record.outputCid);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("manages /v1/runs/* prepare, IPC, finish, cancel, and history CRUD (TC-API-04)", async () => {
@@ -2701,52 +2725,20 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         }),
       ).resolves.toMatchObject({ path: "valid-bundle" });
 
-      // Governance validation errors + ScopeApiError / AbortError mapping
+      // Governance validation errors + AbortError mapping
       await expect(
         client.request("POST", "/v1/swarms/governance/unknown", {}),
       ).rejects.toMatchObject({ code: "UNKNOWN_ACTION" });
       await expect(
-        client.swarms.governance("request", {
+        client.request("POST", "/v1/swarms/governance/request", {
           swarm: swarmUrl,
-          role: "admin",
         }),
-      ).rejects.toMatchObject({ exitCode: 2 });
+      ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
       await expect(
-        client.swarms.governance("approve", {}),
-      ).rejects.toMatchObject({ exitCode: 2 });
+        client.request("POST", "/v1/swarms/governance/approve", {}),
+      ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
 
       const metaSpy = vi.spyOn(swarmModule, "swarmHeader");
-      metaSpy.mockRejectedValueOnce(
-        new ScopeApiError(412, "precondition_failed", "precondition", {}),
-      );
-      const casRes = await rawRequest({
-        port: endpoint.port,
-        path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta?refresh=true`,
-        headers: authHeaders,
-      });
-      expect(casRes.status).toBe(409);
-      expect(JSON.parse(casRes.body)).toMatchObject({ code: "CAS_CONFLICT" });
-
-      metaSpy.mockRejectedValueOnce(
-        new ScopeApiError(400, "bad_request", "bad req", {}),
-      );
-      const scopeBad = await rawRequest({
-        port: endpoint.port,
-        path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta`,
-        headers: authHeaders,
-      });
-      expect(scopeBad.status).toBe(400);
-
-      metaSpy.mockRejectedValueOnce(
-        new ScopeApiError(200, "unexpected", "unexpected status", {}),
-      );
-      const scopeUnexpected = await rawRequest({
-        port: endpoint.port,
-        path: `/v1/swarms/${encodeURIComponent(LOCAL_SWARM_URL)}/meta`,
-        headers: authHeaders,
-      });
-      expect(scopeUnexpected.status).toBe(500);
-
       const abortErr = new Error("aborted");
       abortErr.name = "AbortError";
       metaSpy.mockRejectedValueOnce(abortErr);
@@ -2873,23 +2865,16 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     },
   );
 
-  it("covers replicate, skills sync modes, governance cwd resolution, and search pagination", async () => {
+  it("covers retired replicate, skills sync modes, and search pagination", async () => {
     const { client } = await mountDaemon();
     const swarmUrl =
       "https://pointer.example/v1/1212121212121212/3434343434343434";
     await client.swarms.set({ alias: "beta", url: swarmUrl });
 
-    // 1. /v1/swarms/replicate with and without pivot
-    const repSpy = vi.spyOn(swarmModule, "replicateSwarm").mockResolvedValue({
-      swarm: swarmUrl,
-      headCid: "bafyhead",
-      pivots: [],
-    } as unknown as Awaited<ReturnType<typeof swarmModule.replicateSwarm>>);
-    await client.swarms.replicate({ swarm: swarmUrl });
-    await client.swarms.replicate({ swarm: swarmUrl, pivot: "peer-1" });
-    expect(repSpy).toHaveBeenCalledTimes(2);
-    expect(repSpy.mock.calls[1]?.[3]).toEqual({ pivot: "peer-1" });
-    repSpy.mockRestore();
+    // 1. /v1/swarms/replicate is retired
+    await expect(
+      client.request("POST", "/v1/swarms/replicate", { swarm: swarmUrl }),
+    ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
 
     // 2. /v1/host/skills/sync daemonSync & quietPreview modes
     const daemonSyncSpy = vi
@@ -2938,29 +2923,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(diags).toEqual(["preview text"]);
     manageSpy.mockRestore();
 
-    // 3. Governance request with cwd differing from process.cwd()
-    const reqSpy = vi
-      .spyOn(swarmModule, "requestMembership")
-      .mockResolvedValue({
-        ownerFingerprint: "fp",
-        request: {} as Awaited<
-          ReturnType<typeof swarmModule.requestMembership>
-        >["request"],
-        file: join(workDir, "req.json"),
-      });
-    await client.swarms.governance("request", {
-      swarm: swarmUrl,
-      output: "req.json",
-      cwd: workDir,
-      role: "ordinary",
-    });
-    expect(reqSpy).toHaveBeenCalledWith(expect.anything(), swarmUrl, {
-      output: resolve(workDir, "req.json"),
-      role: "ordinary",
-    });
-    reqSpy.mockRestore();
-
-    // 4. Search with numeric limit/offset and invalid string limit
+    // 3. Search with numeric limit/offset and invalid string limit
     const searchSpy = vi
       .spyOn(swarmModule, "searchNames")
       .mockResolvedValue({ matches: [], swarms: [] });
@@ -3094,83 +3057,39 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     );
     await reused.close();
 
-    // 2. Governance actions: create, approve, pivot-grant, export, profile (swarm & account)
-    const createSpy = vi
-      .spyOn(swarmModule, "createSwarm")
-      .mockImplementation(() => {
-        service!.state.registerSwarm(swarmUrl, "gamma");
-        return Promise.resolve(swarmUrl);
-      });
+    // 2. Governance actions: retired actions reject, account profile succeeds
+    for (const action of [
+      "create",
+      "approve",
+      "pivot-grant",
+      "export",
+      "exclude",
+      "resume",
+    ]) {
+      await expect(
+        client.request("POST", `/v1/swarms/governance/${action}`, {
+          swarm: swarmUrl,
+        }),
+      ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
+    }
     await expect(
-      client.swarms.governance("create", {
-        service: "https://pointer.example",
-        alias: "gamma",
-        addresses: ["/ip4/127.0.0.1/tcp/4001"],
-        name: "Gamma",
-        description: "Desc",
-      }),
-    ).resolves.toMatchObject({ configUrl: swarmUrl, alias: "gamma" });
-    createSpy.mockRestore();
-
-    const approveSpy = vi
-      .spyOn(swarmModule, "approveMembership")
-      .mockResolvedValue(swarmUrl);
-    await expect(
-      client.swarms.governance("approve", {
-        input: "req.json",
-        again: true,
-        pivot: true,
-      }),
-    ).resolves.toEqual({ approved: swarmUrl });
-    approveSpy.mockRestore();
-
-    const grantSpy = vi
-      .spyOn(swarmModule, "grantPivotAuthority")
-      .mockResolvedValue({
+      client.swarms.governance("profile", {
         swarm: swarmUrl,
-        member: "pub",
-        granted: true,
-      } as unknown as Awaited<
-        ReturnType<typeof swarmModule.grantPivotAuthority>
-      >);
-    await client.swarms.governance("pivot-grant", {
-      swarm: swarmUrl,
-      member: "pub",
-    });
-    expect(grantSpy).toHaveBeenCalledOnce();
-    grantSpy.mockRestore();
-
-    const exportSpy = vi
-      .spyOn(swarmModule, "exportRequest")
-      .mockResolvedValue("exported-member");
-    await expect(
-      client.swarms.governance("export", { swarm: swarmUrl }),
-    ).resolves.toEqual({ member: "exported-member", file: "exported-member" });
-    exportSpy.mockRestore();
-
-    const profSwarmSpy = vi
-      .spyOn(swarmModule, "updateProfile")
-      .mockResolvedValue({
-        swarm: swarmUrl,
-      } as unknown as Awaited<ReturnType<typeof swarmModule.updateProfile>>);
-    await client.swarms.governance("profile", {
-      swarm: swarmUrl,
-      addresses: ["/ip4/127.0.0.1/tcp/4001"],
-      pivot: true,
-    });
-    expect(profSwarmSpy).toHaveBeenCalledOnce();
-    profSwarmSpy.mockRestore();
+      }),
+    ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
 
     const profAcctSpy = vi
       .spyOn(swarmModule, "updateAccountProfile")
       .mockResolvedValue({
-        account: "acct",
-        name: "Alice",
-        description: "Dev",
+        profile: {
+          publicKey: "acct",
+          name: "Alice",
+          description: "Dev",
+          updatedAt: new Date().toISOString(),
+        },
+        localPersisted: true,
         swarms: [],
-      } as unknown as Awaited<
-        ReturnType<typeof swarmModule.updateAccountProfile>
-      >);
+      });
     await client.swarms.governance("profile", {
       name: "Alice",
       description: "Dev",
@@ -3483,15 +3402,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       globalName: "demo",
     });
     rmSkillSpy.mockRestore();
-
-    const createSpy = vi
-      .spyOn(swarmModule, "createSwarm")
-      .mockImplementation(() => {
-        customState.registerSwarm(unregistered, "unreg");
-        return Promise.resolve(unregistered);
-      });
-    await customClient.swarms.governance("create", {});
-    createSpy.mockRestore();
 
     await rm(join(customStateDir, "swarm-daemon", "endpoint.json"), {
       force: true,

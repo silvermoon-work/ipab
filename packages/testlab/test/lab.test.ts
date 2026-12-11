@@ -5,7 +5,6 @@ import {
   Testlab,
   IMAGE_LABEL,
   OWNER_LABEL,
-  SERVICE_ORIGIN,
   type LabState,
 } from "../src/lab.js";
 import { timeoutMs, waitFor, type Runner } from "../src/process.js";
@@ -61,7 +60,7 @@ function fixture() {
 }
 
 describe("Docker lifecycle and command contract", { tags: ["mock"] }, () => {
-  test("creates per-client service links, internal bridges and nonforwarding clients then scopes cleanup", async () => {
+  test("creates internal bridges and nonforwarding clients then scopes cleanup", async () => {
     const f = fixture();
     const created = vi
       .fn<(state: LabState) => Promise<void>>()
@@ -74,7 +73,7 @@ describe("Docker lifecycle and command contract", { tags: ["mock"] }, () => {
     const calls = f.runner.mock.calls.map(([argv]) => argv);
     expect(
       calls.filter((args) => args[0] === "network" && args[1] === "create"),
-    ).toHaveLength(5);
+    ).toHaveLength(2);
     for (const args of calls.filter(
       (args) => args[1] === "create" && args[0] === "network",
     ))
@@ -86,14 +85,21 @@ describe("Docker lifecycle and command contract", { tags: ["mock"] }, () => {
       expect(args).not.toContain("--privileged");
       expect(args).not.toContain("--publish");
     }
-    expect(
-      calls.filter((args) => args.includes("variables.test")),
-    ).toHaveLength(3);
     expect(calls.some((args) => args.includes("prune"))).toBe(false);
     await lab.down();
     await lab.down();
     expect(f.resources.container.size + f.resources.network.size).toBe(0);
-    expect(SERVICE_ORIGIN).toBe("https://variables.test:8787");
+
+    const isolated = fixture();
+    await Testlab.up(
+      { clients: ["solo"], networks: {} },
+      { runner: isolated.runner },
+    );
+    const createSolo = isolated.runner.mock.calls.find(
+      ([args]) => args[0] === "create",
+    )?.[0];
+    expect(createSolo).toContain("--network");
+    expect(createSolo).toContain("none");
   });
 
   test("passes opaque argv, stdin/env/cwd and retains nonzero command results", async () => {

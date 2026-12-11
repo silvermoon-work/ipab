@@ -17,35 +17,16 @@ Names）与内容分发私网，使文档、数据、应用、模板、Skills �
 - **一个独立的 IPFS 私有网络**：由该 Swarm 专属的预共享密钥（PSK /
   `swarm.key`）与 `LIBP2P_FORCE_PNET=1` 强制隔离。
 
-## 两层结构：控制层与数据层
+## 两种受支持的 Swarm 形态
 
-Swarm 将自身的状态划分为**控制层**与**数据层**两层：
+1. **内置单机 `local`
+   Swarm**：默认可用，所有块数据与 HEAD 指针保存在本机状态目录中，无需网络服务或托管 Kubo。
+2. **自托管 Hub Swarm**：零 Kubo 客户端通过稳定 HTTPS URL 直连自托管 Hub，经由
+   `/v1/*` HTTP 协议完成成员审批、HEAD CAS 更新、块同步与搜索（旧版 Scope /
+   Variable / Pivot / 托管 Kubo P2P 协议已退役）。
 
-1. **控制层（Scope / `2N + 1` 个 Variables）**
-   负责成员身份、授权包、公开资料与最新指针的发现与一致性更新，不存放业务内容
-   本身。对包含 Owner 在内的 `N` 个成员，一个正常 Swarm 的控制层由 **`2N + 1`
-   个存活 Variable** 组成（1 Config + 1 HEAD + `N` Profile + `N - 1` Approval；
-   Scope 本身持有不可变 Owner 信任根，不计入 Variable，Owner 自身不需要
-   Approval Variable）：
-
-   | 名称                                                       | Description（记录信息）                                                                                                                                                                                                    | 谁可以写                                                                                                                             |
-   | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-   | [**Config Variable**](./config-variable.md)（`configUrl`） | Swarm 全局配置与跨设备稳定入口：不可变 `scopeId` / Owner 绑定、名称与描述、当前 `headId`、`epoch` 与拍平的成员目录（`publicKey`/`role`/`profileId`/`approvalId`，`peerId` 由 `publicKey` 确定性推导）；成员轮换时 URL 不变 | 仅 **Owner**（直接签名）                                                                                                             |
-   | [**HEAD Variable**](./head-variable.md)                    | 指向当前最新 Publication CID 的可变指针（`{ root: PUBLICATION_CID }`），通过 content-CID CAS 更新                                                                                                                          | **Owner**、**Pivot Member**（持含 `headId` 证书），或持 Pivot 签发 `ScopeWriteReceipt` 的 **Ordinary Member**（冻结/轮换仅限 Owner） |
-   | [**Approval Variable**](./approval-variable.md)            | 单名非 Owner 成员的 2 字段 `{ v: 2, ciphertext }` 双 ECDH 认证加密信封（隐式绑定 Config 上下文保护 Swarm PSK 与按 `role` 签发的写证书）；Owner 无此 Variable（`approvalId: null`）                                         | 仅 **Owner**（直接签名）                                                                                                             |
-   | [**Profile Variable**](./profile-variable.md)              | 单名成员的公开资料（`name`、`description`）、候选监听地址快照（`addresses`，绑定 `peerId`）、`pivot` 声明与 `updatedAt`                                                                                                    | **Owner** 及**该 Profile 对应的 Member 本人**（持精确 `profileId` 证书，仅限写自身 Profile）                                         |
-
-2. **数据层（IPFS 私有网络与 State Bundle）**
-   负责实际 Artifact Bundle 字节块的传输与存储。HEAD 指向的 Publication 关联准确
-   的 **Swarm State Bundle**（一个普通 Artifact Bundle，包含根配置与完整的
-   `Name → CID` 映射）。
-
-```text
-Config Variable (configUrl)
-  ├── members[].profileId  ──▶ Profile Variables（公开资料、候选地址与 Pivot 声明；0 次读 Approval）
-  ├── members[].approvalId ──▶ Approval Variables（仅成员本人首次/轮换解封，或 Owner 轮换重加密）
-  └── headId               ──▶ HEAD Variable ──▶ Publication ──▶ Swarm State Bundle (Name → CID)
-```
+两种形态共用统一的 **Swarm State Bundle**（一个普通 Artifact
+Bundle，包含根配置与完整的 `Name → CID` 映射）。
 
 ## 跨设备身份与本机别名
 

@@ -628,6 +628,12 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   不按快慢挑选。混合文件逐用例分类，不为提速删断言、加 skip 或提高 timeout。
   发布前 `pnpm check-release` 独立执行全部静态检查、未过滤的完整 test-coverage
   及四项 90% 门槛、包检查和真实安装 smoke。门禁详情见 CONTRIBUTING.md。
+  远端 Release validation 在三个 Node 环境中分别以独立 runner 执行 `cli`、
+  `workspace`、`testlab` 三个互斥且穷尽的包分组：CLI 与 Testlab 各自执行完整
+  覆盖率／E2E，其余成员由 workspace 执行完整覆盖率并承担全部静态检查及安装
+  smoke；只有 Testlab 分组准备 Docker。保留每个 Node 的全部用例和每包门槛，
+  九个组合全部成功才通过聚合门禁，不依赖其他 workflow 或旧 SHA 的成功。
+  不提高单 runner 内的测试并发，本地 check-release 的完整范围和执行方式不变。
 - 当前设备的 registry 由设备配置决定，不在仓库中写镜像或凭据。
 - Cloudflare Worker 成员保留 `wrangler.toml`／DO 迁移与空的管理公钥占位，
   不提交个人域名、线上实例地址或 `.dev.vars`／`.keys` 私钥材料。
@@ -870,13 +876,17 @@ limits 假装修复。真实同机测试只绑 loopback 并清理自己的 PID�
 当前有只读手动 Release validation 和单包 publish-npm workflow，
 五个 code package 已登记交付，根保持 private。
 发版必须从最新 `origin/main` 拉出独立 `release/<target>` 分支锁定主线版本：
-`ci.yaml` 对 `main` 与 `release/*` 推送执行日常验证，`release-validation.yaml`
+`ci.yaml` 仅对 `main` 推送与目标为 `main` 的 PR 执行日常验证，
+普通分支（包括 `release/*`）推送不自动运行；本地 pre-push 也仅检查包含
+远端 `refs/heads/main` 更新的推送。`release-validation.yaml`
 允许从 `main` 或 `release/*` 分支对准确提交 SHA 手动触发三环境完整验证，产生
 Release verification (v2)；各 workflow 自己传播矩阵失败。发版过程中遇到任何
 gate failure 都在 `release/<target>` 分支上修复并重新验证，不向 `main`
-直接追加试探性修复；最终准确提交同时通过 `ci.yaml` 与
-`release-validation.yaml` 后，先将 `release/<target>` 合并回 `main`（满足
-`publish-gate` 的 `origin/main` 祖先校验），再推送准确 tag 逐包执行 Trusted
+直接追加试探性修复；release 分支可通过目标为 main 的 PR 获取日常检查反馈，
+完整验证成功后将 `release/<target>` 合并回 `main`（满足
+`publish-gate` 的 `origin/main` 祖先校验），等待最终准确 main SHA 的日常 CI
+成功；若 SHA 改变，重新对该 main SHA 执行完整验证。最终准确提交同时通过
+`ci.yaml` 与 `release-validation.yaml` 后，再推送准确 tag 逐包执行 Trusted
 Publishing，发版完成后保持整个 `release/<target>` 分支已合并回 `main`。
 日常 CI verification (v2) 与旧 Release verification (v1) 不是完整发布证据。
 Trusted Publisher 使用 publish-npm.yaml 和 environment npm，允许直接 npm

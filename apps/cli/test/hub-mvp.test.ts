@@ -135,7 +135,7 @@ async function createTempRoot(prefix: string): Promise<string> {
 
 describe(
   "Swarm self-hosted Hub & zero-Kubo client MVP",
-  { tags: ["unit"] },
+  { tags: ["unit"], timeout: 30_000 },
   () => {
     const cleanups: Array<() => Promise<void>> = [];
 

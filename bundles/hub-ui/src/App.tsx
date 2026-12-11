@@ -22,7 +22,7 @@ import {
   Sun,
   Users,
 } from "lucide-react";
-import type { HubOwnerUiSnapshot } from "../hub-ui-html.js";
+import type { HubOwnerUiSnapshot } from "./types.js";
 import {
   cn,
   fetchHubSnapshot,

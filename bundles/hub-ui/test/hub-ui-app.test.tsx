@@ -2,8 +2,8 @@
 import { act, createElement, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HubOwnerUiSnapshot } from "../../src/hub-ui-html.js";
-import { App } from "../../src/hub-ui-app/App.js";
+import type { HubOwnerUiSnapshot } from "../src/types.js";
+import { App } from "../src/App.js";
 import {
   HubApiError,
   cn,
@@ -21,13 +21,13 @@ import {
   reviewJoinRequest,
   shortKey,
   updateHubAuthority,
-} from "../../src/hub-ui-app/api.js";
+} from "../src/api.js";
 import {
   ConfirmDialog,
   type ConfirmDialogRequest,
-} from "../../src/hub-ui-app/components/ConfirmDialog.js";
-import { ShortcutsDialog } from "../../src/hub-ui-app/components/ShortcutsDialog.js";
-import { ToastStack } from "../../src/hub-ui-app/components/ToastStack.js";
+} from "../src/components/ConfirmDialog.js";
+import { ShortcutsDialog } from "../src/components/ShortcutsDialog.js";
+import { ToastStack } from "../src/components/ToastStack.js";
 import {
   Badge,
   Button,
@@ -43,11 +43,11 @@ import {
   Separator,
   Tooltip,
   TooltipProvider,
-} from "../../src/hub-ui-app/components/ui/primitives.js";
-import { AuthorityView } from "../../src/hub-ui-app/views/AuthorityView.js";
-import { MembersView } from "../../src/hub-ui-app/views/MembersView.js";
-import { OverviewView } from "../../src/hub-ui-app/views/OverviewView.js";
-import { RequestsView } from "../../src/hub-ui-app/views/RequestsView.js";
+} from "../src/components/ui/primitives.js";
+import { AuthorityView } from "../src/views/AuthorityView.js";
+import { MembersView } from "../src/views/MembersView.js";
+import { OverviewView } from "../src/views/OverviewView.js";
+import { RequestsView } from "../src/views/RequestsView.js";
 
 const OWNER_KEY = "OwnerPubKey_0123456789abcdefghijklmnopqrstu";
 const HUB_KEY_1 = "HubKeyOne___0123456789abcdefghijklmnopqrstu";
@@ -2081,7 +2081,7 @@ describe(
       rootDiv.id = "root";
       document.body.appendChild(rootDiv);
       await act(async () => {
-        await import("../../src/hub-ui-app/main.js");
+        await import("../src/main.js");
         await Promise.resolve();
         await Promise.resolve();
       });

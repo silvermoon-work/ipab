@@ -11,7 +11,7 @@ import {
   Terminal,
   Users,
 } from "lucide-react";
-import type { HubOwnerUiSnapshot, HubUiChangeKind } from "../../hub-ui-html.js";
+import type { HubOwnerUiSnapshot, HubUiChangeKind } from "../types.js";
 import { cn, fmtBytes, fmtTime, type ViewId } from "../api.js";
 import {
   Badge,

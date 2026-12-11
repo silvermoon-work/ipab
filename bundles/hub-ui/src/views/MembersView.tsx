@@ -1,9 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Crown, Lock, Search, Trash2, UserPlus, Users } from "lucide-react";
-import type {
-  HubOwnerUiMemberRow,
-  HubOwnerUiSnapshot,
-} from "../../hub-ui-html.js";
+import type { HubOwnerUiMemberRow, HubOwnerUiSnapshot } from "../types.js";
 import { getInitials, isValidPubkeyShape, mutateHubMember } from "../api.js";
 import type { ConfirmDialogRequest } from "../components/ConfirmDialog.js";
 import type { ToastTone } from "../components/ToastStack.js";

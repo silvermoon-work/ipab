@@ -2,13 +2,14 @@
   "extends": ["//"],
   "tasks": {
     "build": {
-      "dependsOn": ["^build", "@ipab/open-sdk#build"],
+      "dependsOn": ["^build", "@ipab/open-sdk#build", "@ipab/hub-ui#build"],
       "inputs": [
         "$TURBO_DEFAULT$",
         "!test/**",
         "$TURBO_ROOT$/templates/node/**",
         "$TURBO_ROOT$/templates/web-app/**",
         "$TURBO_ROOT$/skills/ipab/**",
+        "$TURBO_ROOT$/bundles/hub-ui/dist/**",
         "$TURBO_ROOT$/bundles/swarm-explorer/**",
         "!$TURBO_ROOT$/bundles/swarm-explorer/dist/**",
         "!$TURBO_ROOT$/bundles/swarm-explorer/node_modules/**",

@@ -694,13 +694,13 @@ describe("Hub Owner Web UI (local loopback BFF)", { tags: ["unit"] }, () => {
 
     // Verify React UI app source contains no unsafe HTML sinks.
     const appSourceFiles = [
-      "src/hub-ui-app/App.tsx",
-      "src/hub-ui-app/views/OverviewView.tsx",
-      "src/hub-ui-app/views/RequestsView.tsx",
-      "src/hub-ui-app/views/MembersView.tsx",
-      "src/hub-ui-app/views/AuthorityView.tsx",
-      "src/hub-ui-app/components/ui/primitives.tsx",
-      "src/hub-ui-app/components/ConfirmDialog.tsx",
+      "../../bundles/hub-ui/src/App.tsx",
+      "../../bundles/hub-ui/src/views/OverviewView.tsx",
+      "../../bundles/hub-ui/src/views/RequestsView.tsx",
+      "../../bundles/hub-ui/src/views/MembersView.tsx",
+      "../../bundles/hub-ui/src/views/AuthorityView.tsx",
+      "../../bundles/hub-ui/src/components/ui/primitives.tsx",
+      "../../bundles/hub-ui/src/components/ConfirmDialog.tsx",
     ];
     for (const rel of appSourceFiles) {
       const srcText = await readFile(resolve(rel), "utf8");
@@ -711,16 +711,16 @@ describe("Hub Owner Web UI (local loopback BFF)", { tags: ["unit"] }, () => {
 
     // Verify Owner UI surfaces authorized Hub counts rather than raw "Epoch" jargon while keeping protocol concurrency handling.
     for (const rel of [
-      "src/hub-ui-app/App.tsx",
-      "src/hub-ui-app/views/OverviewView.tsx",
-      "src/hub-ui-app/views/AuthorityView.tsx",
+      "../../bundles/hub-ui/src/App.tsx",
+      "../../bundles/hub-ui/src/views/OverviewView.tsx",
+      "../../bundles/hub-ui/src/views/AuthorityView.tsx",
     ]) {
       const srcText = await readFile(resolve(rel), "utf8");
       expect(srcText).not.toMatch(/\bEpoch\s*[\d{]/);
       expect(srcText).not.toContain("e${snapshot.authority.authorityEpoch}");
     }
     const authorityViewSrc = await readFile(
-      resolve("src/hub-ui-app/views/AuthorityView.tsx"),
+      resolve("../../bundles/hub-ui/src/views/AuthorityView.tsx"),
       "utf8",
     );
     expect(authorityViewSrc).toContain("Revision #{auth.authorityEpoch}");

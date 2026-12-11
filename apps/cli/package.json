@@ -43,7 +43,7 @@
     "prepublishOnly": "publish-gate check --workflow ci.yaml --workflow release-validation.yaml",
     "build": "node scripts/build.mjs",
     "lint-package": "publint --strict",
-    "typecheck": "tsc --noEmit --project tsconfig.json && tsc --noEmit --project src/hub-ui-app/tsconfig.json",
+    "typecheck": "tsc --noEmit --project tsconfig.json",
     "test": "vitest run --root . --config ../../vitest.config.ts",
     "test-ci": "vitest run --root . --config ../../vitest.config.ts --tags-filter \"(unit or mock) and !release-e2e\"",
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
@@ -73,19 +73,9 @@
   },
   "devDependencies": {
     "@ipab/hub": "workspace:*",
-    "@tailwindcss/vite": "catalog:",
     "@types/node": "catalog:",
-    "@types/react": "catalog:",
-    "@types/react-dom": "catalog:",
     "@vitest/coverage-v8": "catalog:",
-    "jsdom": "catalog:",
-    "lucide-react": "catalog:",
-    "radix-ui": "catalog:",
-    "react": "catalog:",
-    "react-dom": "catalog:",
-    "tailwindcss": "catalog:",
     "typescript": "catalog:",
-    "vite": "catalog:",
     "vitest": "catalog:"
   }
 }

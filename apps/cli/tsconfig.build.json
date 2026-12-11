@@ -8,6 +8,5 @@
     "declaration": true,
     "declarationMap": true
   },
-  "include": ["src/**/*.ts"],
-  "exclude": ["src/hub-ui-app/**"]
+  "include": ["src/**/*.ts"]
 }

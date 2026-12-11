@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import type { HubOwnerUiSnapshot } from "../../hub-ui-html.js";
+import type { HubOwnerUiSnapshot } from "../types.js";
 import {
   HubApiError,
   fmtTime,

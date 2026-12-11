@@ -1,6 +1,5 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": { "rootDir": ".", "noEmit": true },
-  "include": ["src/**/*.ts", "test/**/*.ts"],
-  "exclude": ["src/hub-ui-app/**"]
+  "include": ["src/**/*.ts", "test/**/*.ts"]
 }

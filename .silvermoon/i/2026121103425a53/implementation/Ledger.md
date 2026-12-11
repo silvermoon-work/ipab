@@ -33,11 +33,11 @@
   - `bundles/open-note/test/fixtures.ts`、`note-mcp-apps.test.ts`、`mcp-view.test.ts`（新增 `TC-16` opt-in `save` 工具、实时同步与 CAS 冲突 UI 测试）
   - `apps/cli/test/daemon-mcp-tools.test.ts`、`daemon-api.test.ts`、`exec-output-access.test.ts`、`management.test.ts`、`system-console.test.ts`、`app-authoring.test.ts`、`open.test.ts`、`runtime.test.ts`（适配新增 `session_ui_wait` 工具及 Daemon 托管 `open`/`exec` 默认即时返回 + `--wait` 契约）
 - **删除**：无
-- **提交 commit**：`e61118f6`
+- **提交 commit**：`e61118f6`、`326a9f6f`（`fix(open-note): flush dirty draft before save, checkpoint, and finish`）、`a7e1c442`（`fix(browser-host,open-note): allow forms in browser host iframe and bind Apply click directly`）
 
 ## 验证记录（验了哪些东西）
 
-以下检查均在 commit `e61118f6` 对应代码上真实运行并通过：
+以下检查均在最新实现提交（`e61118f6`、`326a9f6f`、`a7e1c442`）上真实运行并通过：
 
 - `pnpm exec prettier --check packages/open-sdk apps/cli bundles/open-note docs/open-app.md`：**PASS**
 - `pnpm run typecheck`（16 个包，26/26 turbo tasks）：**PASS**

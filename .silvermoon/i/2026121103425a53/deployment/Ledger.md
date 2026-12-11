@@ -4,7 +4,7 @@
 
 ## 部署内容（部署了哪些东西）
 
-- **代码提交**：分支 `agents/open-session-reuse-uri-auto-write`，核心实现 commit `e61118f6`（`feat(open): add active session reuse, realtime sync, CLI daemon detach, and target saveTarget`）。
+- **代码提交**：分支 `agents/open-session-reuse-uri-auto-write`，实现 commit `e61118f6` 及用户验收期间发现并修复的两笔提交：`326a9f6f`（Save/Checkpoint/Finish 前自动提交本地 dirty 草稿）与 `a7e1c442`（Browser Host iframe 补齐 `allow-forms` 且 Apply 按钮直接绑定 click 事件）。
 - **本地构建产物**：
   - `@ipab/open-sdk`：`packages/open-sdk/dist/`
   - `@ipab/cli`：`apps/cli/dist/main.js`

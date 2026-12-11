@@ -41,7 +41,7 @@ import {
   type HubPermission,
   type HubProfilesMap,
   type HubSnapshot,
-} from "./hub-protocol.js";
+} from "@ipab/hub-protocol";
 import {
   getDefaultHubSwarmAlias,
   getHubSwarm,

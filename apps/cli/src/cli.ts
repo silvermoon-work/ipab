@@ -162,9 +162,6 @@ const commands: Record<string, string> = {
     "swarm join HUB_URL --owner OWNER_PUBLIC_KEY [--swarm-id ID] [--name NAME] [--note TEXT] [--code JOIN_CODE] [--alias ALIAS]",
   "swarm connect":
     "swarm connect HUB_URL --owner OWNER_PUBLIC_KEY [--swarm-id ID] [--alias ALIAS]",
-  "hub init": "hub init [--name NAME] [--dir DIR] [--max-history N]",
-  "hub serve":
-    "hub serve [--dir DIR] [--listen HOST:PORT] [--trust-proxy] [--join-code CODE] [--no-join-requests]",
   "hub ui":
     "hub ui [HUB_URL] [--hub-url URL] [--owner PUBKEY] [--swarm ALIAS] [--hub-dir DIR] [--port PORT] [--open] [--read-only]",
   "hub request list": "hub request list",
@@ -218,7 +215,7 @@ const commands: Record<string, string> = {
 const groups: Record<string, string> = {
   skills: "Discover, associate, and synchronize Swarm Skills",
   swarm: "Create, authorize, select and manage personal swarms",
-  hub: "Initialize, serve, and administer a self-hosted Swarm Hub",
+  hub: "Administer a self-hosted Swarm Hub remotely (Owner commands & local Web UI)",
   "hub request": "Inspect and review Hub join requests",
   "hub member": "List, add, update, and remove Hub Swarm members",
   "hub authority": "Update Owner-signed Hub authority keys",
@@ -546,26 +543,6 @@ const commandHelp: Record<
       "Verifies the 2-hop trust chain (Owner -> HubAuthority -> Hub headSignature) before saving.",
     ],
   },
-  "hub init": {
-    summary: "Initialize a self-hosted Swarm Hub state directory",
-    options: [
-      "--name NAME        Swarm display name (default: ipab-hub).",
-      "--dir DIR          Hub data directory (default: <state-dir>/hub).",
-      "--max-history N    Bounded snapshot history window (default: 30).",
-    ],
-    examples: ['ipab hub init --name "Team Hub" --dir ./hub-data'],
-  },
-  "hub serve": {
-    summary: "Start the self-hosted Swarm Hub HTTP server",
-    options: [
-      "--dir DIR             Hub data directory (default: <state-dir>/hub).",
-      "--listen HOST:PORT    Bind address (default: 127.0.0.1:8787).",
-      "--trust-proxy         Trust CF-Connecting-IP / X-Forwarded-For for join rate limiting.",
-      "--join-code CODE      Require an invitation code for join requests.",
-      "--no-join-requests    Disable public join requests.",
-    ],
-    examples: ["ipab hub serve --dir ./hub-data --listen 127.0.0.1:8787"],
-  },
   "hub ui": {
     summary:
       "Start the Owner's local loopback Hub management Web UI (127.0.0.1 only)",
@@ -589,7 +566,7 @@ const commandHelp: Record<
     notes: [
       "Binds strictly to 127.0.0.1 with Host/Origin/Sec-Fetch-Site validation, per-process CSRF token, and per-response nonce CSP.",
       "Owner private keys stay strictly inside this local process and are never exposed to the browser or remote Hub.",
-      "ipab hub serve never mounts any Web UI routes.",
+      "ipab-hub serve never mounts any Web UI routes.",
     ],
   },
   "hub request list": {
@@ -1598,6 +1575,12 @@ export function parse(argv: readonly string[]): Parsed {
       "cli",
     );
   }
+  if (result.path === "hub init" || result.path === "hub serve") {
+    const sub = result.path.slice("hub ".length);
+    syntax(
+      `"ipab ${result.path}" has been moved to the standalone @ipab/hub package. Install @ipab/hub and run "ipab-hub ${sub}" instead.`,
+    );
+  }
   if (!commands[result.path]) syntax(`Unknown command "${result.path}".`);
   if (group === "skills" && swarms.length > 1)
     syntax(
@@ -1626,116 +1609,110 @@ export function parse(argv: readonly string[]): Parsed {
         : result.path === "skills remove"
           ? []
           : ["force", "no-force"]
-    : result.path === "hub serve"
-      ? ["trust-proxy", "no-join-requests"]
-      : result.path === "hub ui"
-        ? ["open", "read-only"]
-        : result.path === "hub request review"
-          ? ["approve", "reject"]
-          : result.path === "fs ls"
-            ? ["all", "recursive", "force", "no-force"]
-            : result.path === "fs stat"
-              ? ["force", "no-force"]
-              : result.path === "fs cat"
-                ? ["raw", "force", "no-force"]
-                : result.path === "fs set"
-                  ? ["replace"]
-                  : result.path === "doctor"
-                    ? ["fix", "yes"]
-                    : result.path === "bundle build"
-                      ? ["replace", "schema-only", "no-import"]
-                      : result.path === "build"
-                        ? ["replace", "no-import"]
-                        : result.path === "publish"
-                          ? ["snapshot"]
-                          : [
-                                "get",
-                                "templates render",
-                                "templates list",
-                                "templates show",
-                              ].includes(result.path)
-                            ? result.path === "templates render"
-                              ? ["force", "no-force"]
-                              : result.path === "get"
-                                ? ["raw", "force", "no-force"]
-                                : ["force", "no-force"]
-                            : result.path === "search"
-                              ? ["all", "current", "force", "no-force"]
-                              : ["swarm status", "swarm members"].includes(
-                                    result.path,
-                                  )
-                                ? ["local", "force", "no-force"]
-                                : result.path === "swarm set"
-                                  ? ["yes"]
-                                  : result.path === "register set"
-                                    ? ["replace"]
-                                    : result.path === "history remove"
-                                      ? ["yes", "delete-output"]
-                                      : result.path === "open"
-                                        ? ["log", "raw", "force", "no-force"]
-                                        : result.path === "pin"
-                                          ? ["force", "no-force"]
-                                          : result.path === "daemon ui"
-                                            ? ["open"]
-                                            : [];
+    : result.path === "hub ui"
+      ? ["open", "read-only"]
+      : result.path === "hub request review"
+        ? ["approve", "reject"]
+        : result.path === "fs ls"
+          ? ["all", "recursive", "force", "no-force"]
+          : result.path === "fs stat"
+            ? ["force", "no-force"]
+            : result.path === "fs cat"
+              ? ["raw", "force", "no-force"]
+              : result.path === "fs set"
+                ? ["replace"]
+                : result.path === "doctor"
+                  ? ["fix", "yes"]
+                  : result.path === "bundle build"
+                    ? ["replace", "schema-only", "no-import"]
+                    : result.path === "build"
+                      ? ["replace", "no-import"]
+                      : result.path === "publish"
+                        ? ["snapshot"]
+                        : [
+                              "get",
+                              "templates render",
+                              "templates list",
+                              "templates show",
+                            ].includes(result.path)
+                          ? result.path === "templates render"
+                            ? ["force", "no-force"]
+                            : result.path === "get"
+                              ? ["raw", "force", "no-force"]
+                              : ["force", "no-force"]
+                          : result.path === "search"
+                            ? ["all", "current", "force", "no-force"]
+                            : ["swarm status", "swarm members"].includes(
+                                  result.path,
+                                )
+                              ? ["local", "force", "no-force"]
+                              : result.path === "swarm set"
+                                ? ["yes"]
+                                : result.path === "register set"
+                                  ? ["replace"]
+                                  : result.path === "history remove"
+                                    ? ["yes", "delete-output"]
+                                    : result.path === "open"
+                                      ? ["log", "raw", "force", "no-force"]
+                                      : result.path === "pin"
+                                        ? ["force", "no-force"]
+                                        : result.path === "daemon ui"
+                                          ? ["open"]
+                                          : [];
   if (booleans.includes("force")) booleans.push("refresh", "no-refresh");
   const values =
     result.path === "swarm join"
       ? ["owner", "swarm-id", "name", "note", "code", "alias"]
       : result.path === "swarm connect"
         ? ["owner", "swarm-id", "alias"]
-        : result.path === "hub init"
-          ? ["name", "dir", "max-history"]
-          : result.path === "hub serve"
-            ? ["dir", "listen", "join-code"]
-            : result.path === "hub ui"
-              ? ["hub-url", "owner", "swarm", "hub-dir", "port"]
-              : result.path === "hub request list" ||
-                  result.path === "hub member list" ||
-                  result.path === "hub member remove" ||
-                  result.path === "hub authority update"
-                ? ["url", "owner"]
-                : result.path === "hub request review" ||
-                    result.path === "hub member add"
-                  ? ["permissions", "url", "owner"]
-                  : result.path === "swarm profile" || result.path === "profile"
-                    ? ["name", "description"]
-                    : [
-                          "publish",
-                          "templates set",
-                          "templates remove",
-                          "fs set",
-                          "fs rm",
-                          "fs cat",
-                        ].includes(result.path)
-                      ? result.path === "fs set"
-                        ? ["expect", "source"]
-                        : result.path === "fs cat"
-                          ? ["offset", "limit"]
-                          : ["expect"]
-                      : result.path === "get"
-                        ? ["output"]
-                        : result.path === "search"
-                          ? ["prefix", "kind", "schema", "limit", "offset"]
-                          : result.path === "templates render"
-                            ? ["description"]
-                            : result.path === "bundle build" ||
-                                result.path === "build"
-                              ? ["output"]
-                              : result.path === "history list"
-                                ? [
-                                    "app",
-                                    "status",
-                                    "since",
-                                    "until",
-                                    "limit",
-                                    "before",
-                                  ]
-                                : result.path === "history remove"
-                                  ? ["app", "status", "since", "until"]
-                                  : result.path === "skills remove"
-                                    ? ["global"]
-                                    : [];
+        : result.path === "hub ui"
+          ? ["hub-url", "owner", "swarm", "hub-dir", "port"]
+          : result.path === "hub request list" ||
+              result.path === "hub member list" ||
+              result.path === "hub member remove" ||
+              result.path === "hub authority update"
+            ? ["url", "owner"]
+            : result.path === "hub request review" ||
+                result.path === "hub member add"
+              ? ["permissions", "url", "owner"]
+              : result.path === "swarm profile" || result.path === "profile"
+                ? ["name", "description"]
+                : [
+                      "publish",
+                      "templates set",
+                      "templates remove",
+                      "fs set",
+                      "fs rm",
+                      "fs cat",
+                    ].includes(result.path)
+                  ? result.path === "fs set"
+                    ? ["expect", "source"]
+                    : result.path === "fs cat"
+                      ? ["offset", "limit"]
+                      : ["expect"]
+                  : result.path === "get"
+                    ? ["output"]
+                    : result.path === "search"
+                      ? ["prefix", "kind", "schema", "limit", "offset"]
+                      : result.path === "templates render"
+                        ? ["description"]
+                        : result.path === "bundle build" ||
+                            result.path === "build"
+                          ? ["output"]
+                          : result.path === "history list"
+                            ? [
+                                "app",
+                                "status",
+                                "since",
+                                "until",
+                                "limit",
+                                "before",
+                              ]
+                            : result.path === "history remove"
+                              ? ["app", "status", "since", "until"]
+                              : result.path === "skills remove"
+                                ? ["global"]
+                                : [];
   while (tokens.length) {
     const value = tokens.shift()!;
     if (
@@ -1900,8 +1877,6 @@ export function parse(argv: readonly string[]): Parsed {
     "swarm remove": [1, 1],
     "swarm join": [1, 1],
     "swarm connect": [1, 1],
-    "hub init": [0, 0],
-    "hub serve": [0, 0],
     "hub ui": [0, 1],
     "hub request list": [0, 0],
     "hub request review": [1, 1],

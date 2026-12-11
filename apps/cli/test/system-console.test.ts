@@ -36,7 +36,7 @@ import { ContextHandler } from "../src/ipc.js";
 import { DaemonService } from "../src/daemon-api.js";
 import { fixture } from "./helpers.js";
 import { HubClient } from "../src/hub-client.js";
-import { HubError } from "../src/hub-protocol.js";
+import { HubError } from "@ipab/hub-protocol";
 import { accountIdentity } from "../src/identity.js";
 import type { RunRecord } from "../src/state.js";
 

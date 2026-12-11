@@ -24,12 +24,8 @@ import {
   encodeDagCborBlock,
   signHubAuthority,
   signHubHttpRequest,
-} from "../src/hub-protocol.js";
-import {
-  initHub,
-  startHubServer,
-  type RunningHubServer,
-} from "../src/hub-server.js";
+} from "@ipab/hub-protocol";
+import { initHub, startHubServer, type RunningHubServer } from "@ipab/hub";
 import {
   readLocalHubDirMetadata,
   redactHubUiText,

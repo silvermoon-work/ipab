@@ -8,7 +8,7 @@ import {
 } from "@ipab/bundle/swarm-state/contract";
 import { ContentError, IpfsStore, prepareContent } from "@ipab/ipfs-store";
 import { HubClient } from "./hub-client.js";
-import { normalizeHubUrl } from "./hub-protocol.js";
+import { normalizeHubUrl } from "@ipab/hub-protocol";
 import { listHubSwarms } from "./hub-store.js";
 import { accountIdentity } from "./identity.js";
 import { HostError, object } from "./errors.js";

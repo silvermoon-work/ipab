@@ -44,7 +44,7 @@ import {
   type HubPendingRequest,
   type HubPermission,
   type HubSnapshot,
-} from "./hub-protocol.js";
+} from "@ipab/hub-protocol";
 import {
   redactHubUiText,
   renderHubOwnerUiHtml,

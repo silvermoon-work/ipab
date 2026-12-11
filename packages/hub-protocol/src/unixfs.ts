@@ -1,0 +1,607 @@
+import * as dagPb from "@ipld/dag-pb";
+import { UnixFS } from "ipfs-unixfs";
+import { CID } from "multiformats/cid";
+import * as rawCodec from "multiformats/codecs/raw";
+import { sha256 } from "multiformats/hashes/sha2";
+import type { BundleType } from "@ipab/bundle";
+import type { IpfsStore } from "@ipab/ipfs-store";
+import { HubError } from "./protocol.js";
+
+const DIRECTORY_DATA = new UnixFS({ type: "directory" }).marshal();
+// eslint-disable-next-line no-control-regex
+const FORBIDDEN_PATH_CHARS = /[\\:%*?"<>|\u0000-\u001f\u007f]/;
+
+export interface NormalizedFsPath {
+  /** Normalized relative path; empty string for root "/". */
+  path: string;
+  /** Path segments; empty array for root "/". */
+  segments: string[];
+  /** True when the normalized path is root "/". */
+  isRoot: boolean;
+}
+
+export interface NormalizeSwarmFsPathOptions {
+  allowRoot?: boolean;
+  allowTrailingSlash?: boolean;
+  onError?: (message: string) => never;
+}
+
+function defaultInvalidPath(message: string): never {
+  throw new HubError(400, "INVALID_PATH", message);
+}
+
+/**
+ * Normalizes a Swarm UnixFS path and rejects unsafe or invalid syntax.
+ */
+export function normalizeSwarmFsPath(
+  input: string | undefined,
+  options?: NormalizeSwarmFsPathOptions,
+): NormalizedFsPath {
+  const allowRoot = options?.allowRoot ?? false;
+  const allowTrailingSlash = options?.allowTrailingSlash ?? false;
+  const fail: (message: string) => never =
+    options?.onError ?? defaultInvalidPath;
+
+  if (input === undefined || input === "") {
+    if (allowRoot) return { path: "", segments: [], isRoot: true };
+    fail("Path must not be empty.");
+  }
+
+  if (input.length > 1024)
+    fail("Path exceeds maximum length of 1024 characters.");
+
+  if (FORBIDDEN_PATH_CHARS.test(input))
+    fail(`Path "${input}" contains forbidden characters.`);
+
+  if (input.includes("//"))
+    fail(`Path "${input}" must not contain consecutive slashes.`);
+
+  if (input === "/" || input === ".") {
+    if (allowRoot) return { path: "", segments: [], isRoot: true };
+    fail("Root path is not allowed for this operation.");
+  }
+
+  let normalized = input.startsWith("/") ? input.slice(1) : input;
+
+  if (normalized.endsWith("/")) {
+    if (!allowTrailingSlash)
+      fail(`Trailing slash is not allowed in path "${input}".`);
+    normalized = normalized.slice(0, -1);
+  }
+
+  const segments = normalized.split("/");
+  for (const segment of segments) {
+    if (!segment || segment === "." || segment === "..")
+      fail(`Path "${input}" contains an invalid segment "${segment}".`);
+    if (segment.endsWith(".") || segment.endsWith(" "))
+      fail(
+        `Path "${input}" segment "${segment}" must not end with a dot or space.`,
+      );
+  }
+
+  return {
+    path: segments.join("/"),
+    segments,
+    isRoot: false,
+  };
+}
+
+export interface DecodedUnixfsDirectory {
+  links: Map<string, dagPb.PBLink>;
+}
+
+export function decodeUnixfsDirectory(
+  bytes: Uint8Array,
+): DecodedUnixfsDirectory {
+  let node: dagPb.PBNode;
+  try {
+    node = dagPb.decode(bytes);
+  } catch {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "Invalid UnixFS directory block.",
+    );
+  }
+  if (!node.Data) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "UnixFS directory block is missing UnixFS metadata.",
+    );
+  }
+  let unixfs: UnixFS;
+  try {
+    unixfs = UnixFS.unmarshal(node.Data);
+  } catch {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "Invalid UnixFS metadata in directory block.",
+    );
+  }
+  if (unixfs.type !== "directory") {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "Expected a UnixFS directory node.",
+    );
+  }
+  const links = new Map<string, dagPb.PBLink>();
+  for (const link of node.Links) {
+    if (link.Name === undefined) continue;
+    links.set(link.Name, {
+      Name: link.Name,
+      Hash: link.Hash.toV1(),
+      ...(link.Tsize !== undefined ? { Tsize: link.Tsize } : {}),
+    });
+  }
+  return { links };
+}
+
+export async function encodeUnixfsDirectory(
+  links: Iterable<dagPb.PBLink>,
+): Promise<{ cid: CID; bytes: Uint8Array; tsize: number }> {
+  const linkList = [...links].map((link) => ({
+    Name: link.Name ?? "",
+    Hash: link.Hash.toV1(),
+    ...(link.Tsize !== undefined ? { Tsize: link.Tsize } : {}),
+  }));
+  const bytes = dagPb.encode(
+    dagPb.prepare({
+      Data: DIRECTORY_DATA,
+      Links: linkList,
+    }),
+  );
+  const cid = CID.createV1(dagPb.code, await sha256.digest(bytes));
+  const tsize =
+    bytes.byteLength +
+    linkList.reduce((sum, link) => sum + (link.Tsize ?? 0), 0);
+  return { cid, bytes, tsize };
+}
+
+async function nodeTsize(store: IpfsStore, cid: CID): Promise<number> {
+  const bytes = await store.block.get(cid.toV1().toString());
+  if (cid.code === dagPb.code) {
+    const decoded = dagPb.decode(bytes);
+    return (
+      bytes.byteLength +
+      decoded.Links.reduce((sum, link) => sum + (link.Tsize ?? 0), 0)
+    );
+  }
+  return bytes.byteLength;
+}
+
+function splitPath(path: string): string[] {
+  const segments = path.split("/");
+  if (
+    !path ||
+    segments.some((segment) => !segment || segment === "." || segment === "..")
+  ) {
+    throw new HubError(400, "INVALID_PATH", `Invalid UnixFS path: ${path}`);
+  }
+  return segments;
+}
+
+/**
+ * Shallow O(depth) path resolution inside a UnixFS directory tree.
+ * Reads only the directory blocks along the path without touching siblings.
+ */
+export async function resolveUnixfsPath(
+  store: IpfsStore,
+  rootCid: CID,
+  path: string,
+): Promise<CID | undefined> {
+  const segments = splitPath(path);
+  let current = rootCid.toV1();
+  for (const segment of segments) {
+    if (current.code !== dagPb.code) return undefined;
+    const bytes = await store.block.get(current.toString());
+    let dir: DecodedUnixfsDirectory;
+    try {
+      dir = decodeUnixfsDirectory(bytes);
+    } catch {
+      return undefined;
+    }
+    const link = dir.links.get(segment);
+    if (!link) return undefined;
+    current = link.Hash.toV1();
+  }
+  return current;
+}
+
+/**
+ * Reads direct entries of a single UnixFS directory block without fetching children.
+ */
+export async function listUnixfsDirectory(
+  store: IpfsStore,
+  dirCid: CID,
+): Promise<Map<string, CID>> {
+  const links = await listUnixfsDirectoryLinks(store, dirCid);
+  const result = new Map<string, CID>();
+  for (const [name, entry] of links) result.set(name, entry.cid);
+  return result;
+}
+
+/**
+ * Reads direct entries of a single UnixFS directory block (including Tsize) without fetching children.
+ */
+export async function listUnixfsDirectoryLinks(
+  store: IpfsStore,
+  dirCid: CID,
+): Promise<Map<string, { cid: CID; tsize: number | undefined }>> {
+  if (dirCid.code !== dagPb.code) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "Expected a UnixFS directory CID.",
+    );
+  }
+  const bytes = await store.block.get(dirCid.toV1().toString());
+  const dir = decodeUnixfsDirectory(bytes);
+  const result = new Map<string, { cid: CID; tsize: number | undefined }>();
+  for (const [name, link] of dir.links) {
+    result.set(name, {
+      cid: link.Hash.toV1(),
+      tsize: link.Tsize,
+    });
+  }
+  return result;
+}
+
+export type UnixfsMutation =
+  { op: "set"; path: string; targetCid: CID } | { op: "delete"; path: string };
+
+export interface ApplyUnixfsMutationsResult {
+  newRootCid: CID;
+  changed: boolean;
+  createdDirCids: string[];
+  removedCids: Map<string, CID>;
+}
+
+function compareSegments(a: readonly string[], b: readonly string[]): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i]! < b[i]!) return -1;
+    if (a[i]! > b[i]!) return 1;
+  }
+  return a.length - b.length;
+}
+
+interface MutableDirNode {
+  originalCid: CID | undefined;
+  links: Map<string, dagPb.PBLink>;
+  children: Map<string, MutableDirNode>;
+  dirty: boolean;
+  encodedCid?: CID;
+  newlyWritten?: boolean;
+}
+
+/**
+ * Batch O(affected depth) atomic UnixFS tree mutation: applies all set/delete
+ * operations and empty parent pruning on an in-memory overlay tree, then encodes
+ * and writes each modified directory block at most once.
+ */
+export async function applyUnixfsMutations(
+  store: IpfsStore,
+  rootCid: CID,
+  mutations: readonly UnixfsMutation[],
+  writeBlock?: (cid: CID, bytes: Uint8Array) => Promise<void>,
+): Promise<ApplyUnixfsMutationsResult> {
+  const canonicalRoot = rootCid.toV1();
+  if (mutations.length === 0) {
+    return {
+      newRootCid: canonicalRoot,
+      changed: false,
+      createdDirCids: [],
+      removedCids: new Map(),
+    };
+  }
+
+  // 1. Validate all paths and check for duplicates or ancestor/descendant conflicts.
+  const parsed = mutations.map((mutation) => ({
+    mutation,
+    segments: splitPath(mutation.path),
+  }));
+  const sorted = [...parsed].sort((a, b) =>
+    compareSegments(a.segments, b.segments),
+  );
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i]!;
+    const b = sorted[i + 1]!;
+    if (
+      a.segments.length === b.segments.length &&
+      a.segments.every((seg, idx) => seg === b.segments[idx])
+    ) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        `Duplicate UnixFS mutation path: ${a.mutation.path}`,
+      );
+    }
+    if (
+      a.segments.length < b.segments.length &&
+      a.segments.every((seg, idx) => seg === b.segments[idx])
+    ) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        `Conflicting ancestor/descendant UnixFS mutation paths: ${a.mutation.path} and ${b.mutation.path}`,
+      );
+    }
+  }
+
+  // 2. Pre-resolve all set target blocks before modifying any directory blocks.
+  const resolvedTargets = new Map<string, { cid: CID; tsize: number }>();
+  for (const { mutation } of parsed) {
+    if (mutation.op !== "set") continue;
+    const canonicalTarget = mutation.targetCid.toV1();
+    const tsize = await nodeTsize(store, canonicalTarget);
+    resolvedTargets.set(mutation.path, { cid: canonicalTarget, tsize });
+  }
+
+  // 3. Load root directory block on demand.
+  let rootDir: DecodedUnixfsDirectory;
+  if (canonicalRoot.code !== dagPb.code) {
+    const first = parsed[0]!.mutation;
+    throw new HubError(
+      first.op === "delete" ? 404 : 400,
+      first.op === "delete" ? "NOT_FOUND" : "INVALID_REQUEST",
+      first.op === "delete"
+        ? `Path does not exist: ${first.path}`
+        : `Cannot write path '${first.path}': ancestor '' is not a directory.`,
+    );
+  }
+  const rootBytes = await store.block.get(canonicalRoot.toString());
+  try {
+    rootDir = decodeUnixfsDirectory(rootBytes);
+  } catch {
+    const first = parsed[0]!.mutation;
+    throw new HubError(
+      first.op === "delete" ? 404 : 400,
+      first.op === "delete" ? "NOT_FOUND" : "INVALID_REQUEST",
+      first.op === "delete"
+        ? `Path does not exist: ${first.path}`
+        : `Cannot write path '${first.path}': ancestor '' is not a directory.`,
+    );
+  }
+
+  const rootNode: MutableDirNode = {
+    originalCid: canonicalRoot,
+    links: rootDir.links,
+    children: new Map(),
+    dirty: false,
+  };
+
+  // 4. Apply all mutations onto the in-memory overlay tree.
+  const removedCids = new Map<string, CID>();
+  for (const { mutation, segments } of parsed) {
+    const trail: MutableDirNode[] = [rootNode];
+    let current = rootNode;
+
+    if (mutation.op === "set") {
+      for (let i = 0; i < segments.length - 1; i++) {
+        const seg = segments[i]!;
+        let child = current.children.get(seg);
+        if (!child) {
+          const existingLink = current.links.get(seg);
+          if (existingLink) {
+            const childCid = existingLink.Hash.toV1();
+            if (childCid.code !== dagPb.code) {
+              throw new HubError(
+                400,
+                "INVALID_REQUEST",
+                `Cannot write path '${mutation.path}': ancestor '${segments.slice(0, i + 1).join("/")}' is not a directory.`,
+              );
+            }
+            const childBytes = await store.block.get(childCid.toString());
+            let decoded: DecodedUnixfsDirectory;
+            try {
+              decoded = decodeUnixfsDirectory(childBytes);
+            } catch {
+              throw new HubError(
+                400,
+                "INVALID_REQUEST",
+                `Cannot write path '${mutation.path}': ancestor '${segments.slice(0, i + 1).join("/")}' is not a directory.`,
+              );
+            }
+            child = {
+              originalCid: childCid,
+              links: decoded.links,
+              children: new Map(),
+              dirty: false,
+            };
+          } else {
+            child = {
+              originalCid: undefined,
+              links: new Map(),
+              children: new Map(),
+              dirty: true,
+            };
+          }
+          current.children.set(seg, child);
+        }
+        current = child;
+        trail.push(current);
+      }
+
+      const leaf = segments[segments.length - 1]!;
+      const target = resolvedTargets.get(mutation.path)!;
+      current.links.set(leaf, {
+        Name: leaf,
+        Hash: target.cid,
+        Tsize: target.tsize,
+      });
+      for (const node of trail) node.dirty = true;
+    } else {
+      for (let i = 0; i < segments.length - 1; i++) {
+        const seg = segments[i]!;
+        let child = current.children.get(seg);
+        if (!child) {
+          const existingLink = current.links.get(seg);
+          if (!existingLink) {
+            throw new HubError(
+              404,
+              "NOT_FOUND",
+              `Path does not exist: ${mutation.path}`,
+            );
+          }
+          const childCid = existingLink.Hash.toV1();
+          if (childCid.code !== dagPb.code) {
+            throw new HubError(
+              404,
+              "NOT_FOUND",
+              `Path does not exist: ${mutation.path}`,
+            );
+          }
+          const childBytes = await store.block.get(childCid.toString());
+          let decoded: DecodedUnixfsDirectory;
+          try {
+            decoded = decodeUnixfsDirectory(childBytes);
+          } catch {
+            throw new HubError(
+              404,
+              "NOT_FOUND",
+              `Path does not exist: ${mutation.path}`,
+            );
+          }
+          child = {
+            originalCid: childCid,
+            links: decoded.links,
+            children: new Map(),
+            dirty: false,
+          };
+          current.children.set(seg, child);
+        }
+        current = child;
+        trail.push(current);
+      }
+
+      const leaf = segments[segments.length - 1]!;
+      const existing = current.links.get(leaf);
+      if (!existing) {
+        throw new HubError(
+          404,
+          "NOT_FOUND",
+          `Path does not exist: ${mutation.path}`,
+        );
+      }
+      removedCids.set(mutation.path, existing.Hash.toV1());
+      current.links.delete(leaf);
+      for (const node of trail) node.dirty = true;
+    }
+  }
+
+  // 5. Single bottom-up pass: prune empty non-root directories and encode dirty blocks once.
+  const finalize = async (
+    node: MutableDirNode,
+    isRoot: boolean,
+  ): Promise<{ pruned: true } | { pruned: false; cid: CID; tsize: number }> => {
+    const childNames = [...node.children.keys()].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const childName of childNames) {
+      const child = node.children.get(childName)!;
+      if (!child.dirty) continue;
+      const result = await finalize(child, false);
+      if (result.pruned) {
+        node.links.delete(childName);
+        node.children.delete(childName);
+      } else {
+        node.links.set(childName, {
+          Name: childName,
+          Hash: result.cid,
+          Tsize: result.tsize,
+        });
+      }
+    }
+
+    if (!isRoot && node.links.size === 0) {
+      return { pruned: true };
+    }
+
+    const encoded = await encodeUnixfsDirectory(node.links.values());
+    if (!node.originalCid || !encoded.cid.equals(node.originalCid)) {
+      if (writeBlock) await writeBlock(encoded.cid, encoded.bytes);
+      else await store.put(encoded.cid, encoded.bytes);
+      node.newlyWritten = true;
+      node.encodedCid = encoded.cid;
+    } else {
+      node.newlyWritten = false;
+      node.encodedCid = node.originalCid;
+    }
+    return { pruned: false, cid: node.encodedCid, tsize: encoded.tsize };
+  };
+
+  const rootResult = await finalize(rootNode, true);
+  const finalRootCid = rootResult.pruned ? canonicalRoot : rootResult.cid;
+  const changed = !finalRootCid.equals(canonicalRoot);
+
+  // 6. Collect newly written directory CIDs in deterministic pre-order (root first, deduplicated).
+  const createdDirCids: string[] = [];
+  const seen = new Set<string>();
+  const collect = (node: MutableDirNode): void => {
+    if (node.newlyWritten && node.encodedCid) {
+      const key = node.encodedCid.toString();
+      if (!seen.has(key)) {
+        seen.add(key);
+        createdDirCids.push(key);
+      }
+    }
+    const childNames = [...node.children.keys()].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const name of childNames) {
+      collect(node.children.get(name)!);
+    }
+  };
+  if (changed) collect(rootNode);
+
+  return {
+    newRootCid: finalRootCid,
+    changed,
+    createdDirCids,
+    removedCids,
+  };
+}
+
+/**
+ * Creates a lightweight UnixFS Content Bundle containing `.bundle.yaml`,
+ * `.bundle-type.yaml`, and `entry.json` stored directly into `store`.
+ */
+export async function createJsonBundle(
+  store: IpfsStore,
+  type: BundleType,
+  data: unknown,
+): Promise<string> {
+  const encoder = new TextEncoder();
+  const entries: Array<[string, Uint8Array]> = [
+    [
+      ".bundle.yaml",
+      encoder.encode(
+        `${JSON.stringify({
+          title: "IPAB Data",
+          entry: "entry.json",
+          type: ".bundle-type.yaml",
+        })}\n`,
+      ),
+    ],
+    [".bundle-type.yaml", encoder.encode(`${JSON.stringify(type)}\n`)],
+    ["entry.json", encoder.encode(`${JSON.stringify(data)}\n`)],
+  ];
+
+  const links: dagPb.PBLink[] = [];
+  for (const [name, bytes] of entries) {
+    const cid = CID.createV1(rawCodec.code, await sha256.digest(bytes));
+    await store.put(cid, bytes);
+    links.push({
+      Name: name,
+      Hash: cid,
+      Tsize: bytes.byteLength,
+    });
+  }
+
+  const root = await encodeUnixfsDirectory(links);
+  await store.put(root.cid, root.bytes);
+  return root.cid.toString();
+}

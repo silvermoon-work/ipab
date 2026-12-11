@@ -1,5 +1,5 @@
 import type { HubOwnerUiSnapshot, HubUiMode } from "../hub-ui-html.js";
-import type { HubPermission } from "../hub-protocol.js";
+import type { HubPermission } from "@ipab/hub-protocol";
 
 export type ViewId = "overview" | "requests" | "members" | "authority";
 

@@ -233,6 +233,9 @@ importers:
       '@ipab/bundle-builder':
         specifier: workspace:*
         version: link:../../packages/bundle-builder
+      '@ipab/hub-protocol':
+        specifier: workspace:*
+        version: link:../../packages/hub-protocol
       '@ipab/ipfs-store':
         specifier: workspace:*
         version: link:../../packages/ipfs-store
@@ -288,6 +291,9 @@ importers:
       '@ipab/bundle-viewer-sdk':
         specifier: workspace:*
         version: link:../../packages/bundle-viewer-sdk
+      '@ipab/hub':
+        specifier: workspace:*
+        version: link:../hub
       '@tailwindcss/vite':
         specifier: 'catalog:'
         version: 4.3.5(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
@@ -327,6 +333,43 @@ importers:
       vite:
         specifier: 'catalog:'
         version: 8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  apps/hub:
+    dependencies:
+      '@ipab/bundle':
+        specifier: workspace:*
+        version: link:../../packages/bundle
+      '@ipab/hub-protocol':
+        specifier: workspace:*
+        version: link:../../packages/hub-protocol
+      '@ipab/ipfs-store':
+        specifier: workspace:*
+        version: link:../../packages/ipfs-store
+      '@ipld/car':
+        specifier: 'catalog:'
+        version: 5.4.6
+      '@ipld/dag-cbor':
+        specifier: 'catalog:'
+        version: 10.0.2
+      '@ipld/dag-pb':
+        specifier: 'catalog:'
+        version: 4.2.0
+      multiformats:
+        specifier: 'catalog:'
+        version: 14.0.5
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
       vitest:
         specifier: 'catalog:'
         version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
@@ -778,6 +821,43 @@ importers:
         version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 
   packages/devtool.package-smoke:
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/hub-protocol:
+    dependencies:
+      '@ipab/bundle':
+        specifier: workspace:*
+        version: link:../bundle
+      '@ipab/ipfs-store':
+        specifier: workspace:*
+        version: link:../ipfs-store
+      '@ipld/car':
+        specifier: 'catalog:'
+        version: 5.4.6
+      '@ipld/dag-cbor':
+        specifier: 'catalog:'
+        version: 10.0.2
+      '@ipld/dag-pb':
+        specifier: 'catalog:'
+        version: 4.2.0
+      ipfs-unixfs:
+        specifier: 'catalog:'
+        version: 13.1.2
+      multiformats:
+        specifier: 'catalog:'
+        version: 14.0.5
     devDependencies:
       '@types/node':
         specifier: 'catalog:'

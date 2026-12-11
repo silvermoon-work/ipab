@@ -347,7 +347,7 @@ export async function mountMcpNoteView(
       <label for="text">正文 (Markdown)</label>
       <textarea id="text" name="text"></textarea>
       <div class="actions">
-        <button type="submit" id="apply" class="primary">Apply</button>
+        <button type="button" id="apply" class="primary">Apply</button>
         <button type="button" id="save" hidden>Save</button>
         <button type="button" id="checkpoint">Checkpoint</button>
         <button type="button" id="finish">Finish</button>
@@ -731,6 +731,12 @@ export async function mountMcpNoteView(
 
   formEl.addEventListener("submit", (event) => {
     event.preventDefault();
+    void runAction(async () => {
+      await submitUpdate(false);
+    });
+  });
+
+  applyBtn.addEventListener("click", () => {
     void runAction(async () => {
       await submitUpdate(false);
     });

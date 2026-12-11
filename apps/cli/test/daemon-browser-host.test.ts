@@ -669,7 +669,7 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
     const nonce = nonceMatch![1]!;
     expect(okGet.body).toContain(`<script nonce="${nonce}">`);
     expect(okGet.body).toContain("history.replaceState");
-    expect(okGet.body).toContain('sandbox="allow-scripts"');
+    expect(okGet.body).toContain('sandbox="allow-scripts allow-forms"');
     expect(okGet.body).not.toContain("allow-same-origin");
     // App View must be loaded via dedicated /view endpoint (not srcdoc, which inherits parent nonce CSP)
     expect(okGet.body).not.toContain("srcdoc=");

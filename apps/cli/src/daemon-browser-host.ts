@@ -472,7 +472,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
     </header>
     <div id="status-banner" class="status-banner${isTerminal ? " visible" : ""}${params.status === "crashed" ? " error" : ""}" role="status">${escapeHtmlText(initialBannerText)}</div>
     <main class="frame-wrap">
-      <iframe id="app-frame" class="${frameClass}" sandbox="allow-scripts" src="${escapeHtmlAttr(initialFrameSrc)}"></iframe>
+      <iframe id="app-frame" class="${frameClass}" sandbox="allow-scripts allow-forms" src="${escapeHtmlAttr(initialFrameSrc)}"></iframe>
     </main>
   </div>
   <script nonce="${escapeHtmlAttr(params.nonce)}">

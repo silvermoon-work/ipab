@@ -2013,7 +2013,8 @@ describe(
       const handlerWithTarget = new ContextHandler({
         store: work.store,
         owner,
-        output: new OutputSpace(work.store, owner),
+        output: new OutputSpace(work.store, owner, "output"),
+        appCid: storedCid,
         getOpenTarget: () =>
           Promise.resolve({
             uri: "ipab://local/t",
@@ -2072,7 +2073,6 @@ describe(
         { result: null };
       const emitter = new EventEmitter();
       const port: Port = {
-        connected: true,
         send(frame: unknown) {
           const req = frame as Request;
           queueMicrotask(() => {
@@ -2097,14 +2097,14 @@ describe(
         },
         on(
           event: "message" | "disconnect",
-          listener: (...args: never[]) => void,
+          listener: (...args: unknown[]) => void,
         ) {
           emitter.on(event, listener);
           return this;
         },
         off(
           event: "message" | "disconnect",
-          listener: (...args: never[]) => void,
+          listener: (...args: unknown[]) => void,
         ) {
           emitter.off(event, listener);
           return this;

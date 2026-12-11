@@ -3594,7 +3594,13 @@ export class DaemonService {
         if (rawTarget.startsWith("/") && !rawTarget.startsWith("//") && swarm) {
           try {
             localInput = await resolveLocalBundleInput(rawTarget);
-          } catch {
+          } catch (cause) {
+            if (
+              !(cause instanceof HostError) ||
+              !cause.message.includes("does not exist")
+            ) {
+              throw cause;
+            }
             localInput = undefined;
           }
         } else {
@@ -4878,11 +4884,17 @@ export class DaemonService {
       if (
         params.target.startsWith("/") &&
         !params.target.startsWith("//") &&
-        swarm
+        params.swarm
       ) {
         try {
           localInput = await resolveLocalBundleInput(params.target);
-        } catch {
+        } catch (cause) {
+          if (
+            !(cause instanceof HostError) ||
+            !cause.message.includes("does not exist")
+          ) {
+            throw cause;
+          }
           localInput = undefined;
         }
       } else {

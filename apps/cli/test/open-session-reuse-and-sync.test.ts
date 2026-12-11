@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeSchema, type BundleType } from "@ipab/bundle/data";
 import { IpfsStore } from "@ipab/ipfs-store";
@@ -330,7 +330,7 @@ describe(
           await writeLocalBundleDir(localDir, "v1");
           const dir1 = await env.registry.openSession({ target: localDir });
           const dir2 = await env.registry.openSession({
-            target: `${localDir}\\`,
+            target: `${localDir}${sep}`,
           });
           expect(dir1.reused).toBe(false);
           expect(dir2.reused).toBe(true);

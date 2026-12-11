@@ -1929,9 +1929,12 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       readOnly: true,
       revision: 1,
     });
-    const open = vi
-      .spyOn(registry, "openSession")
-      .mockResolvedValue({ session: registered, tools: [], views: [] });
+    const open = vi.spyOn(registry, "openSession").mockResolvedValue({
+      session: registered,
+      tools: [],
+      views: [],
+      reused: false,
+    });
     const exec = vi
       .spyOn(registry, "execSession")
       .mockResolvedValue({ session: registered, tools: [], views: [] });

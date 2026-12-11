@@ -1,8 +1,8 @@
 # 需求规格：IPAB CLI 命令体系重整与 OS 心智模型统一规划
 
 > Idea ID：`2026121109584d8f`  
-> 调研代码基线：`origin/main`（`9f3fec27`）  
-> 核心参考：`apps/cli/src/cli.ts`、`apps/cli/src/hub-cli.ts`、`apps/cli/src/daemon-mcp.ts`、`docs/reference.md`、`skills/ipab/references/USAGE.md`，以及前置语义整理 Idea `.silvermoon/i/202612050208f4a6/`。
+> 调研代码基线：`origin/main`（`72dfb8ce`）  
+> 核心参考：`apps/cli/src/cli.ts`、`apps/cli/src/hub-cli.ts`、`apps/cli/src/daemon-mcp.ts`、`apps/cli/src/daemon-api.ts`、`docs/reference.md`、`skills/ipab/references/USAGE.md`，以及前置语义整理 Idea `.silvermoon/i/202612050208f4a6/`。
 
 ---
 
@@ -60,15 +60,16 @@ Layer 2: 进程、应用执行与运行态会话（4 个入口，类比 exec / o
 ipab open CONTENT [--app APP] [--new] [--wait] [--open | --no-open] [--log] [--raw] [--refresh | --no-refresh]
 ipab exec [--wait] [--open | --no-open] [--log] [--refresh | --no-refresh] APP [APP_ARGS...]
 
-# 合并原运行态 session 与终态 history（类比 docker ps / ps -a / inspect / stop / kill / rm）
-ipab session list [--all] [--status ...] [--app ...] [--since ...] [--until ...] [--limit N] [--before ...]
-                                                      # 默认列活跃/分离/崩溃会话；--all 包含已结束历史会话
+# 合并原运行态 session 与终态 history（类比 docker ps / ps -a / inspect / stop / kill / rm；对齐 SessionStatus v2 8 状态模型）
+ipab session list [--all] [--status STATUS] [--app ...] [--since ...] [--until ...] [--limit N] [--before ...]
+                                                      # 默认列非终态及未清理的 disconnected/interrupted/crashed 会话；--all 包含已归档 finished 会话
+                                                      # --status 枚举对齐 SessionStatus v2：starting|active|detached|disconnected|closing|finished|interrupted|crashed
 ipab session show SESSION_ID                          # 活跃态看状态/views/工具 schema；终态看退出码/耗时/日志/输出挂载
 ipab session view SESSION_ID [--view-uri URI] [--open | --no-open]  # 打开或重连活跃会话 UI
 ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]  # 调用活跃会话领域工具
 ipab session close SESSION_ID [--save | --discard] [--publish TARGET] # 优雅关闭会话（可编辑会话显式保存或放弃）
-ipab session kill SESSION_ID                          # 强制终止无响应或卡死的会话进程（不保存、不等待优雅退出）
-ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]   # 清理已结束/崩溃会话记录及可选输出挂载
+ipab session kill SESSION_ID                          # 强制终止无响应或卡死的会话进程（不保存、不等待优雅退出，结果按 SessionStatus v2 精确归因）
+ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]   # 清理已结束/中断/崩溃会话记录及可选输出挂载
 
 ipab mcp                                              # stdio -> Daemon Streamable HTTP MCP 代理
 
@@ -116,7 +117,7 @@ ipab template render TEMPLATE NAME [DIR] [--description TEXT] [--param KEY=VALUE
 ipab skill list [--refresh | --no-refresh]
 ipab skill show SCHEMA_OR_CONTENT [--refresh | --no-refresh]
 ipab skill set SKILL [--global] [--type SCHEMA]... [--replace]
-ipab skill rm [--global [NAME]] [--type SCHEMA]...    # 修正参数对称性，在技术规格细化明确形态
+ipab skill rm [NAME] [--type SCHEMA]...               # 位置参数 NAME 删全局 Skill，--type 删类型关联 Skill（至少其一），彻底消除 --global 类型分裂
 ipab skill sync [NAMES...] [--agent AGENT]... [--replace] [--dry-run] [--yes] [--refresh | --no-refresh]
 
 # Bundle 打包、配方组装与本地导入（原顶层 build 收编为 bundle assemble）
@@ -137,6 +138,7 @@ ipab config reset KEY
 ipab doctor [--fix [--yes]]
 ipab daemon [start]                                   # 前台运行守护进程（无子命令默认 start）
 ipab daemon status                                    # [新增] 查看本机 Daemon 状态（对齐 MCP daemon_status）
+ipab daemon stop                                      # [新增] 优雅排干并停止当前 state-dir 的后台守护进程
                                                       # 注：取消原 daemon ui，系统控制台统一通过 ipab exec builtin://console 打开
 ```
 
@@ -180,6 +182,7 @@ ipab daemon status                                    # [新增] 查看本机 Da
 | `ipab session rm <ID...>` | `docker rm` | 清理已结束/崩溃会话记录及可选 `--delete-output` 输出挂载 |
 | `ipab swarm sync` | MCP `swarm_sync` | 显式触发远端 Swarm HEAD 同步，不再只能靠读命令附带 `--refresh` |
 | `ipab daemon status` | `systemctl status` / MCP `daemon_status` | CLI 侧直接查看 Daemon PID、stateDir、活跃会话数与健康状态 |
+| `ipab daemon stop` | `systemctl stop` | 优雅排干并停止当前 `state-dir` 的后台守护进程，形成 `start \| status \| stop` 完整闭环 |
 | `ipab binding resolve` | `xdg-mime query` / MCP `app_resolve` | 预检给定 Bundle 或 Schema 会解析到哪个绑定 App，便于排障与脚本编排 |
 
 #### C. 动词、单复数与参数规整（统一对称性）
@@ -188,7 +191,8 @@ ipab daemon status                                    # [新增] 查看本机 Da
 | :--- | :--- | :--- |
 | `register` / `templates` / `skills` | `binding` / `template` / `skill` | `register` 更名为语义更精准的 `binding`（Schema → App 绑定关系）；`templates`/`skills` 统一为单数，实现全 CLI 命令组 100% 单数名词 |
 | `swarm remove` / `register remove` / `templates remove` / `skills remove` | 统一为 `rm`（`swarm rm` / `binding rm` / `template rm` / `skill rm`） | 与 `fs rm`、`session rm` 统一，全 CLI 删除动词 100% 归一为 `rm` |
-| `daemon` + `daemon ui` | `daemon [start]` + `daemon status` | 保持裸 `ipab daemon` 可用，补齐 `status`；`daemon ui` 改由 `ipab exec builtin://console` 承载 |
+| `skills remove --global NAME --type SCHEMA` | `skill rm [NAME] [--type SCHEMA]...` | 位置参数 `NAME` 删除全局 Skill，`--type` 删除类型关联 Skill，消除 `--global` 在 `set`（boolean）与 `rm`（string）中的类型分裂 |
+| `daemon` + `daemon ui` | `daemon [start]` + `daemon status` + `daemon stop` | 保持裸 `ipab daemon` 可用，补齐 `status` / `stop`；`daemon ui` 改由 `ipab exec builtin://console` 承载 |
 | `builtin:app.system-console` / `builtin:<schema>` | `builtin://console` / `builtin://schema/<name>` | 废弃冗长的 `builtin:app.*` 点号语法，统一采用类 Chrome 风格的 `builtin://` URI |
 | `fs cat --limit N` | `fs cat --bytes N` | 与列表分页的 `--limit`（条数）解耦，对齐 MCP `maxBytes`，修复误用 `history.limit` 校验的隐患 |
 | `skills sync --override-existing` | `skill sync --replace` | 与其他命令的显式覆写开关命名统一 |
@@ -227,7 +231,8 @@ ipab daemon status                                    # [新增] 查看本机 Da
    - `ipab://<swarm>/<path>`：Swarm 共享命名空间引用；
    - `ipfs://<CID>[/<subpath>]`：不可变内容直读；
    - `builtin://<name>`：随包内置系统 App（类 Chrome `chrome://` 风格，使用极短 kebab-case 名，如 `builtin://console`、`builtin://swarm-admin`），内置只读 Schema 归入 `builtin://schema/<name>`（如 `builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`）。
-8. **流与退出码契约**：主输出/JSON 仅走 `stdout`，进度/提示/错误走 `stderr`；`0` 成功、`1` 运行失败、`2` 参数/用法错误、`3` CAS/命名冲突、`130`/`143` 信号中断。
+8. **本地前导 `/` 路径与 Swarm 路径消歧规则（对齐 `3bae839d`）**：在跨边界命令（如 `open`、`exec`）中，前导 `/` 裸路径默认严格按宿主机本地路径解析；仅当用户显式传入 `--swarm` 且本地路径不存在时，才回退为该 Swarm 路径。指向 Swarm 内容时优先推荐使用显式 `ipab://` URI。
+9. **流与退出码契约**：主输出/JSON 仅走 `stdout`，进度/提示/错误走 `stderr`；`0` 成功、`1` 运行失败、`2` 参数/用法错误、`3` CAS/命名冲突、`130`/`143` 信号中断。
 
 ---
 
@@ -241,7 +246,7 @@ ipab daemon status                                    # [新增] 查看本机 Da
 | Binding | `binding list/resolve/set/rm` | `app_list`, `app_resolve`, `app_associate`（后续可对齐 `binding_*`） | CLI 补齐 `resolve`，精准表达 Schema → App 绑定关系 |
 | Template | `template list/show/set/rm/render` | `template_list`, `template_inspect`, `template_set` | 100% 单数对齐，明确 `render` 为脚手架渲染 |
 | Skill | `skill list/show/set/rm/sync` | `skill_list`, `skill_get`, `skill_set`, `skill_sync` | 100% 单数对齐，修正 `skill set`/`rm` 参数对称性 |
-| Host / Profile | `profile`, `config`, `store`, `daemon [start\|status]`, `doctor` | `profile_get`, `profile_update`, `config_get`, `daemon_status` | CLI 补齐 `daemon status`；UI 控制台统一通过 `exec builtin://console` 打开 |
+| Host / Profile | `profile`, `config`, `store`, `daemon [start\|status\|stop]`, `doctor` | `profile_get`, `profile_update`, `config_get`, `daemon_status` | CLI 补齐 `daemon status` 与 `daemon stop`；UI 控制台统一通过 `exec builtin://console` 打开 |
 
 ---
 
@@ -283,5 +288,10 @@ ipab daemon status                                    # [新增] 查看本机 Da
 4. **动作动词与单复数对称**：全 CLI 命令组 100% 单数名词（含 `binding`/`template`/`skill`），删除动词 100% 统一为 `rm`，`skill set`/`rm` 参数形态消除无理由的不对称。
 5. **GC Roots 安全不变量**：移除 `pin`/`unpin` 后，`store gc` 明确受 `local` Swarm 完整 UnixFS 树、活跃/未清理 Session 及输出挂载、Artifact 版本历史 owner 与已同步 Swarm 缓存保护，无误删有效数据风险。
 6. **CLI 与 MCP 心智对齐**：CLI 与 `daemon-mcp.ts` 的能力覆盖和概念映射清晰一致，无关键管理能力断层。
-7. **文档与帮助同步**：根帮助、叶子命令 `--help`、`docs/reference.md` 与 `skills/ipab/references/USAGE.md` 与最终命令契约 100% 一致，并通过后续完整自动化与端到端验证。
+7. **文档与帮助同步**：根帮助、叶子命令 `--help`、`docs/reference.md` 与 `skills/ipab/references/USAGE.md`（及 `skills/ipab/SKILL.md`、`README.md` 等直接引用文档）与最终命令契约 100% 一致，并通过后续完整自动化与端到端验证。
+
+### 阶段委托与执行分工
+
+- 用户已审阅并认可本需求规格，并明确授权将本 Idea `2026121109584d8f` 的全部 7 个 checkpoint（`requirements`、`research-scope`、`technical-spec`、`test-scope`、`test-spec`、`implementation`、`deployment`）均设为 `delegated`，以 7 条 Idea 级 `setCheckpointAcceptance` 事件记录。
+- 各阶段实质性工作（调研、技术规格、测试范围与用例编写、代码/文档/Skill 改造与测试执行）由子 Agent 承担；父 Agent 负责整体节奏把控、真实评审与验证、事件记录以及与用户的关键进展沟通。
 

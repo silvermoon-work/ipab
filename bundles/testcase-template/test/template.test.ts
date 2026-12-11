@@ -71,7 +71,7 @@ describe(
             cli,
             "--state-dir",
             join(work, "state"),
-            "templates",
+            "template",
             "render",
             resolve("dist", "template.car"),
             "rendered-smoke",

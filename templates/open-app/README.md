@@ -8,13 +8,13 @@ with `@ipab/open-sdk`, `@ipab/open-sdk/mcp-apps`, and
 
 ```sh
 ipab template render open-app my-open-app \
-  --param openSdkDependency=0.1.0-rc.2
+  --param openSdkDependency=0.1.0-rc.3
 ```
 
 Optional parameters:
 
 - `description`: Package and bundle description (default `""`).
-- `cliDependency`: `@ipab/cli` devDependency version (default `"0.1.0-rc.20"`).
+- `cliDependency`: `@ipab/cli` devDependency version (default `"0.1.0-rc.21"`).
 
 ## Build
 

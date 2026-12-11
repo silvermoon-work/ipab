@@ -13,7 +13,7 @@ ipab template render mcp-app my-mcp-app \
 Optional parameters:
 
 - `description`: Package and bundle description (default `""`).
-- `cliDependency`: `@ipab/cli` devDependency version (default `"0.1.0-rc.20"`).
+- `cliDependency`: `@ipab/cli` devDependency version (default `"0.1.0-rc.21"`).
 
 ## Build
 

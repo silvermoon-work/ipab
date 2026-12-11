@@ -661,12 +661,12 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     {
       selector: "mcp-app" as const,
       parameters: ["mcpAppsSdkDependency=0.1.0-rc.0"],
-      expectedCli: "0.1.0-rc.20",
+      expectedCli: "0.1.0-rc.21",
     },
     {
       selector: "open-app" as const,
-      parameters: ["openSdkDependency=0.1.0-rc.2"],
-      expectedCli: "0.1.0-rc.20",
+      parameters: ["openSdkDependency=0.1.0-rc.3"],
+      expectedCli: "0.1.0-rc.21",
     },
   ])(
     "renders a $selector project with its local build tools and only esbuild install scripts approved",
@@ -705,7 +705,7 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     const mcpFiles = await renderTemplate(mcpSeed.tree, "mcp-demo", {
       parameters: [
         "mcpAppsSdkDependency=0.1.0-rc.0",
-        "cliDependency=0.1.0-rc.20",
+        "cliDependency=0.1.0-rc.21",
         "description=Zero-port MCP App",
       ],
     });
@@ -716,7 +716,7 @@ describe("Template rendering", { tags: ["unit"] }, () => {
         "@ipab/mcp-apps-sdk": "0.1.0-rc.0",
       },
       devDependencies: {
-        "@ipab/cli": "0.1.0-rc.20",
+        "@ipab/cli": "0.1.0-rc.21",
       },
     });
     expect(mcpFiles.has("ipab.yaml")).toBe(true);
@@ -729,8 +729,8 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     ).rejects.toThrow("openSdkDependency");
     const openFiles = await renderTemplate(openSeed.tree, "open-demo", {
       parameters: [
-        "openSdkDependency=0.1.0-rc.2",
-        "cliDependency=0.1.0-rc.20",
+        "openSdkDependency=0.1.0-rc.3",
+        "cliDependency=0.1.0-rc.21",
         "description=Editable Open App",
       ],
     });
@@ -738,10 +738,10 @@ describe("Template rendering", { tags: ["unit"] }, () => {
       name: "open-demo",
       description: "Editable Open App",
       dependencies: {
-        "@ipab/open-sdk": "0.1.0-rc.2",
+        "@ipab/open-sdk": "0.1.0-rc.3",
       },
       devDependencies: {
-        "@ipab/cli": "0.1.0-rc.20",
+        "@ipab/cli": "0.1.0-rc.21",
       },
     });
     expect(openFiles.has("ipab.yaml")).toBe(true);

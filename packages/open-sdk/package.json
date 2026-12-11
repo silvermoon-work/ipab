@@ -1,6 +1,6 @@
 {
   "name": "@ipab/open-sdk",
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0-rc.3",
   "private": false,
   "type": "module",
   "description": "IPAB Open document domain framework built on @ipab/app-sdk and @ipab/mcp-apps-sdk.",

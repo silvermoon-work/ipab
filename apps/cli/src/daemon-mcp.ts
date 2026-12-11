@@ -22,6 +22,7 @@ import {
 } from "./daemon-mcp-shell.js";
 import {
   SessionRegistryError,
+  isSessionStatus,
   type SessionRegistry,
 } from "./daemon-session-registry.js";
 import { HostError } from "./host-error.js";
@@ -534,10 +535,25 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_list",
     description:
-      "List all active, detached, and optionally crashed Sessions managed by the Daemon.",
+      "List active, detached, disconnected, interrupted and optionally crashed Sessions. Disconnected does not imply process exit; interrupted does not confirm App failure.",
     inputSchema: {
       type: "object",
       properties: {
+        status: {
+          type: "string",
+          enum: [
+            "starting",
+            "active",
+            "detached",
+            "disconnected",
+            "closing",
+            "finished",
+            "interrupted",
+            "crashed",
+          ],
+          description:
+            "Filter by lifecycle status (finished sessions are normally available through history).",
+        },
         includeCrashed: {
           type: "boolean",
           description:
@@ -1497,14 +1513,22 @@ export class DaemonMcpServer {
       }
       case "session_list": {
         const includeCrashed = boolArg(args, "includeCrashed");
-        const sessions = registry.listSessions(
-          includeCrashed !== undefined ? { includeCrashed } : {},
-        );
+        const status = strArg(args, "status");
+        if (status !== undefined && !isSessionStatus(status)) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            `Invalid session status "${status}".`,
+          );
+        }
+        const sessions = registry.listSessions({
+          ...(includeCrashed !== undefined ? { includeCrashed } : {}),
+          ...(isSessionStatus(status) ? { status } : {}),
+        });
         return okResult(
           sessions.length === 0
-            ? "No active, detached, or crashed sessions."
+            ? "No matching sessions."
             : `Found ${sessions.length} session(s): ${sessions.map((s) => `${s.sessionId}(${s.mode},${s.status},${s.origin})`).join(", ")}.`,
-          { sessions },
+          { sessions, sessionStatusVersion: 2 },
         );
       }
       case "session_inspect": {
@@ -1680,6 +1704,9 @@ export class DaemonMcpServer {
           activeSessions: counts.activeSessions,
           detachedSessions: counts.detachedSessions,
           crashedSessions: counts.crashedSessions,
+          disconnectedSessions: counts.disconnectedSessions,
+          interruptedSessions: counts.interruptedSessions,
+          sessionStatusVersion: 2,
           activeViewports: this.viewports.size,
         };
         return okResult(

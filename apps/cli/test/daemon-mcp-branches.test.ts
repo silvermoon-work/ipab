@@ -1280,7 +1280,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
 
     const listed = await server.dispatchTool("session_list", {});
     expect((listed.content[0] as { text: string }).text).toContain(
-      "No active, detached, or crashed sessions",
+      "No matching sessions",
     );
 
     const called = await server.dispatchTool("session_call", {

@@ -2214,11 +2214,11 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     await client.runs.finish(prepared.runId, { code: 0 });
   });
 
-  it("unregisters only the CLI session whose channel stream disconnects", async () => {
+  it("marks only the disconnected CLI session lost and reconciles its final run outcome", async () => {
     const { client } = await mountDaemon();
     const registry = service!.sessionRegistry;
     vi.spyOn(registry, "ensureSessionReady").mockResolvedValue();
-    const unregister = vi.spyOn(registry, "unregisterCliSession");
+    const disconnect = vi.spyOn(registry, "disconnectSession");
     const prepared = await client.runs.prepare({
       origin: "exec",
       appCid: await makeAppBundle(store!, ""),
@@ -2235,16 +2235,59 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     stream.close();
     await stream.done;
     await expect
-      .poll(() => unregister.mock.calls)
-      .toEqual([
-        [
-          opened.sessionId,
-          { crashed: true, error: "CLI channel stream disconnected." },
-        ],
-      ]);
-    await unregister.mock.results[0]!.value;
+      .poll(() => registry.snapshotSession(opened.sessionId)?.status)
+      .toBe("disconnected");
+    expect(disconnect).toHaveBeenCalledWith(
+      opened.sessionId,
+      "CLI channel stream disconnected.",
+    );
+    expect(registry.hasActiveWork()).toBe(true);
+    expect(
+      await client.sessions.list({ status: "disconnected" }),
+    ).toMatchObject({
+      sessions: [
+        { sessionId: opened.sessionId, status: "disconnected", endedAt: null },
+      ],
+    });
+    await expect(
+      client.request("GET", "/v1/sessions?status=invalid"),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     await client.runs.finish(prepared.runId, { code: 0 });
+    expect(registry.snapshotSession(opened.sessionId)).toMatchObject({
+      status: "finished",
+      error: null,
+      reason: { code: "completed" },
+    });
   });
+
+  it.each([
+    ["SIGTERM", "cancelled", "interrupted"],
+    ["SIGSEGV", "failed", "crashed"],
+  ] as const)(
+    "keeps Run and Session attribution consistent for %s",
+    async (signal, runStatus, sessionStatus) => {
+      const { client } = await mountDaemon();
+      const prepared = await client.runs.prepare({
+        origin: "exec",
+        appCid: await makeAppBundle(store!, ""),
+        enableChannels: true,
+      });
+      const opened = await client.runs.channelOpen(prepared.runId, {
+        name: "ipab.mcp",
+      });
+      const finished = await client.runs.finish(prepared.runId, {
+        code: null,
+        signal,
+      });
+      expect(finished.record.status).toBe(runStatus);
+      expect(
+        service!.sessionRegistry.snapshotSession(opened.sessionId),
+      ).toMatchObject({
+        status: sessionStatus,
+        reason: { signal },
+      });
+    },
+  );
 
   it("rejects unavailable, unsupported, duplicate, and invalid run channels without poisoning a retry", async () => {
     const { client } = await mountDaemon();

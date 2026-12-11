@@ -568,8 +568,9 @@ describe(
       // 2. Non-record file
       await writePrivate(daemonDir, SESSIONS_PERSIST_FILE, "not-an-object");
       const badRoot = new SessionRegistry({ stateDir });
-      await badRoot.init();
-      expect(badRoot.listSessions()).toEqual([]);
+      await expect(badRoot.init()).rejects.toMatchObject({
+        code: "INVALID_SESSION_STATE",
+      });
 
       // 3. Non-array sessions with nextSessionNumber
       await writePrivate(daemonDir, SESSIONS_PERSIST_FILE, {
@@ -578,17 +579,29 @@ describe(
         sessions: "oops",
       });
       const nonArray = new SessionRegistry({ stateDir });
-      await nonArray.init();
-      const regd = await nonArray.registerCliSession({ mode: "exec" });
-      expect(regd.sessionId).toBe("s12");
+      await expect(nonArray.init()).rejects.toMatchObject({
+        code: "INVALID_SESSION_STATE",
+      });
+
+      for (const invalid of [
+        null,
+        { sessionId: 123 },
+        { sessionId: "s1", status: "invalid" },
+      ]) {
+        await writePrivate(daemonDir, SESSIONS_PERSIST_FILE, {
+          v: 2,
+          sessions: [invalid],
+        });
+        await expect(
+          new SessionRegistry({ stateDir }).init(),
+        ).rejects.toMatchObject({ code: "INVALID_SESSION_STATE" });
+      }
 
       // 4. Rich mixed records
       await writePrivate(daemonDir, SESSIONS_PERSIST_FILE, {
         v: 1,
         nextSessionNumber: 2,
         sessions: [
-          null,
-          { sessionId: 123 },
           {
             sessionId: "s1",
             mode: "open",
@@ -661,21 +674,23 @@ describe(
 
       const listed = reg.listSessions();
       expect(listed.map((s) => `${s.sessionId}:${s.status}`)).toEqual([
-        "s2:detached",
-        "s3:crashed",
-        "s4:crashed",
-        "s5:active",
+        "s2:disconnected",
+        "s3:disconnected",
+        "s4:interrupted",
+        "s5:disconnected",
         "s20:crashed",
       ]);
       expect(
         reg.listSessions({ includeCrashed: false }).map((s) => s.sessionId),
-      ).toEqual(["s2", "s5"]);
+      ).toEqual(["s2", "s3", "s4", "s5"]);
       expect(reg.counts()).toEqual({
-        activeSessions: 1,
-        detachedSessions: 1,
-        crashedSessions: 3,
+        activeSessions: 0,
+        detachedSessions: 0,
+        crashedSessions: 1,
+        disconnectedSessions: 3,
+        interruptedSessions: 1,
       });
-      expect(reg.hasActiveWork()).toBe(true);
+      expect(reg.hasActiveWork()).toBe(false);
 
       // Next allocated ID advances past s20
       const next = await reg.registerCliSession({ mode: "exec" });
@@ -1301,8 +1316,14 @@ describe(
       });
       const s2 = (await reg2.openSession({ target: FAKE_BUNDLE_CID })).session
         .sessionId;
-      const closed2 = await reg2.closeSession({ sessionId: s2, save: true });
-      expect(closed2.status).toBe("finished");
+      await expect(
+        reg2.closeSession({ sessionId: s2, save: true }),
+      ).rejects.toMatchObject({ code: "SESSION_SAVE_UNCONFIRMED" });
+      expect(reg2.snapshotSession(s2)).toMatchObject({
+        status: "finished",
+        saved: false,
+        outputCid: null,
+      });
       expect(managedStuck.closeCount).toBe(1);
       expect(
         diagnostics.some((d) => d.includes("Downstream finish error")),
@@ -1398,12 +1419,13 @@ describe(
         readOnly: false,
         mcpUrl: "http://127.0.0.1:2/mcp",
       });
-      const closed2 = await reg2.closeSession({
-        sessionId: s2.sessionId,
-        save: false,
-      });
-      expect(closed2.status).toBe("finished");
-      expect(closed2.outputCid).toBeNull();
+      await expect(
+        reg2.closeSession({
+          sessionId: s2.sessionId,
+          save: false,
+        }),
+      ).rejects.toMatchObject({ code: "SESSION_CLOSE_UNCONFIRMED" });
+      expect(reg2.snapshotSession(s2.sessionId)?.status).toBe("disconnected");
     });
 
     it("tolerates client.close, managedApp.close, and cancelRun rejections across cleanup paths", async () => {
@@ -1513,7 +1535,9 @@ describe(
         mode: "exec",
         mcpUrl: "http://127.0.0.1:203/mcp",
       });
-      await regDaemonClose.closeSession({ sessionId: sCliClose.sessionId });
+      await expect(
+        regDaemonClose.closeSession({ sessionId: sCliClose.sessionId }),
+      ).rejects.toMatchObject({ code: "SESSION_CLOSE_UNCONFIRMED" });
 
       // 4. shutdown() when both downstreamClient.close and managedApp.close reject
       const regShut = new SessionRegistry({
@@ -2123,10 +2147,12 @@ describe(
         onDiagnostic: (t) => diagnostics.push(t),
       });
       const opened = await regStubborn.openSession({ target: FAKE_BUNDLE_CID });
-      await regStubborn.closeSession({
-        sessionId: opened.session.sessionId,
-        save: true,
-      });
+      await expect(
+        regStubborn.closeSession({
+          sessionId: opened.session.sessionId,
+          save: true,
+        }),
+      ).rejects.toMatchObject({ code: "SESSION_SAVE_UNCONFIRMED" });
       expect(
         diagnostics.some((d) => d.includes("Failed to finalize run")),
       ).toBe(true);

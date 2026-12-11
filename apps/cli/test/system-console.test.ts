@@ -323,6 +323,68 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     });
   });
 
+  it("separates lost and terminal sessions from active work without hiding their evidence", async () => {
+    const cid = await fakeCid("console-attention");
+    const grant = createConsoleGrant({
+      runId: "run-console-1",
+      appCid: cid,
+      currentBuiltinConsoleCid: cid,
+      generation: "gen-1",
+    })!;
+    const { host } = makeMockHost(
+      {},
+      {
+        sessions: [
+          sampleSession({ sessionId: "active", runId: null }),
+          sampleSession({
+            sessionId: "lost",
+            runId: null,
+            status: "disconnected",
+            processAlive: true,
+            reason: {
+              code: "channel_disconnected",
+              source: "daemon",
+              observedAt: "2026-12-11T00:00:00Z",
+            },
+          }),
+          sampleSession({
+            sessionId: "stopped",
+            runId: null,
+            status: "interrupted",
+          }),
+          sampleSession({
+            sessionId: "failed",
+            runId: null,
+            status: "crashed",
+          }),
+        ],
+      },
+    );
+    const signal = new AbortController().signal;
+    const active = await host.query(
+      grant,
+      { kind: "runs", scope: "active" },
+      signal,
+    );
+    expect(active).toMatchObject({ items: [{ sessionId: "active" }] });
+    const attention = await host.query(
+      grant,
+      { kind: "runs", scope: "attention" },
+      signal,
+    );
+    expect(attention).toMatchObject({
+      items: [
+        {
+          sessionId: "lost",
+          processAlive: true,
+          sessionReason: { code: "channel_disconnected" },
+        },
+        { sessionId: "stopped" },
+        { sessionId: "failed" },
+      ],
+    });
+  });
+
   it("paginates active sessions and deduplicated connections without dropping or repeating entries", async () => {
     const cid = await fakeCid("console-active-pagination");
     const grant = createConsoleGrant({

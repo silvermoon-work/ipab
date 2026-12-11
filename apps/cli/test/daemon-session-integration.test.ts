@@ -42,6 +42,15 @@ function editableApp(): FakeDownstreamApp {
       }),
     })
     .addTool({
+      name: "cancel",
+      inputSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      handler: () => ({ content: [{ type: "text", text: "cancelled" }] }),
+    })
+    .addTool({
       name: "edit_note",
       inputSchema: {
         type: "object",
@@ -199,6 +208,17 @@ describe(
     it("sends a controlled close request and finishes with the chosen save semantics", async () => {
       const { harness: current, app, client } = await boot();
       const sessionId = await registerCliSession(current);
+      app.addTool({
+        name: "finish",
+        inputSchema: { type: "object" },
+        handler: async () => {
+          await current.registry.unregisterCliSession(sessionId, {
+            saved: true,
+            outputCid: FAKE_BUNDLE_CID,
+          });
+          return { content: [{ type: "text", text: "finished" }] };
+        },
+      });
 
       const closed = await client.callTool({
         name: "session_close",
@@ -285,7 +305,7 @@ describe(
   { tags: ["unit"] },
   () => {
     it("returns polymorphic session data linked to run ids and supports explicit close", async () => {
-      const { harness: current } = await boot();
+      const { harness: current, app } = await boot();
       const cliSession = await registerCliSession(current, {
         runId: "run-cli-1",
       });
@@ -310,6 +330,17 @@ describe(
       expect(detail.session.origin).toBe("cli");
       expect(Array.isArray(detail.tools)).toBe(true);
 
+      app.addTool({
+        name: "cancel",
+        inputSchema: { type: "object" },
+        handler: async () => {
+          await current.registry.unregisterCliSession(cliSession, {
+            saved: false,
+            outputCid: null,
+          });
+          return { content: [{ type: "text", text: "cancelled" }] };
+        },
+      });
       const closed = await current.client.sessions.close(cliSession, {
         save: false,
       });

@@ -88,6 +88,36 @@ result. Ordinary output Space writes cannot be mixed with explicit Bundle
 results. Apps that never opt in or submit keep their existing output Space and
 stdio behavior. Stdout text is never interpreted as a result CID.
 
+### Session status and exit attribution
+
+Session state and its structured `reason` describe different observations:
+`disconnected` means control was lost and the App may still be running;
+`interrupted` means the session cannot continue without evidence of an App
+failure; `crashed` requires an observed unexpected failure. A normal Daemon
+shutdown or explicit cancellation finishes the Session with its cancellation
+reason, not a crash. `finished` does not itself mean saved: inspect `saved`,
+`outputCid` and the associated Run outcome.
+
+The System Console keeps disconnected, interrupted and crashed records in
+**Needs attention**, separate from **Active & Sessions**. Details retain the
+reason, observation source and exit evidence. `session-only` means no Run
+history, not another failure. Archiving a dead record does not kill a process,
+publish content or delete checkpoints.
+
+Session API/MCP results advertise `sessionStatusVersion: 2` on listing and
+Daemon MCP status. `session_list` and `GET /v1/sessions` accept an optional
+`status` filter; `includeCrashed: false` excludes only actual crashed records.
+Use updated clients with these expanded status values. CLI waits return nonzero
+on interrupted or disconnected sessions rather than reporting success or waiting
+indefinitely.
+
+Persisted Session state v2 reads v1 records, conservatively reclassifying known
+restart/transport-loss records and reconciling available Run outcomes.
+Unexplained old crashes retain `legacy_unknown`. Session summaries and
+checkpoint references survive restart and explicit record archival; this does
+not add permanent retention of their referenced content or recover unsaved
+in-memory edits. Invalid state fails explicitly instead of being silently reset.
+
 Current source replaces `setup` with `ipab doctor`: read-only inspection of
 state/configuration, managed Kubo, HOME identity, local Swarm registration and
 compatible updates, plus the bundled IPAB Skill for detected global Agents.

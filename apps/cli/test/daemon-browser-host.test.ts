@@ -553,6 +553,58 @@ afterEach(async () => {
 });
 
 describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
+  it.each(["disconnected", "interrupted"] as const)(
+    "returns a nonzero CLI result and an honest browser banner for %s sessions",
+    async (status) => {
+      activeHarness = await startBrowserHostHarness();
+      const { service, client, endpoint } = activeHarness;
+      const app = await createChannelMcpApp();
+      activeHarness.queueApp(app);
+      const waiting = runDaemonOpenSession(
+        client,
+        { target: FAKE_BUNDLE_CID, openBrowser: false },
+        { pollIntervalMs: 10 },
+      );
+      await vi.waitFor(() => {
+        expect(service.sessionRegistry.listSessions()[0]?.status).toBe(
+          "active",
+        );
+      });
+      const session = service.sessionRegistry.listSessions()[0]!;
+      if (status === "disconnected") {
+        await service.sessionRegistry.disconnectSession(
+          session.sessionId,
+          "Test transport closed.",
+        );
+      } else {
+        app.triggerExit({ code: 3221225786 });
+      }
+      await expect(waiting).resolves.toMatchObject({
+        status,
+        exitCode: 1,
+        saved: false,
+      });
+      const token = service.sessionRegistry.getSessionUiToken(
+        session.sessionId,
+      )!;
+      const page = await sendRawHttp({
+        port: endpoint.port,
+        method: "GET",
+        path: `/ui/sessions/${session.sessionId}`,
+        headers: {
+          host: `127.0.0.1:${endpoint.port}`,
+          cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+        },
+      });
+      expect(page.status).toBe(200);
+      expect(page.body).toContain(
+        status === "disconnected"
+          ? "Session connection lost; the App may still be running."
+          : "Session interrupted; App failure was not confirmed.",
+      );
+    },
+  );
+
   it("allows explicit CSP domains without accepting malformed directives", () => {
     const csp = buildAppViewCsp({
       ui: {

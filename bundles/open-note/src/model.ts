@@ -24,6 +24,13 @@ export const updateNoteResultSchema = z
   })
   .strict();
 
+export const saveNoteTargetInputSchema = z
+  .object({
+    expectCid: z.string().min(1).optional(),
+  })
+  .strict();
+
 export type NoteModel = z.infer<typeof noteSchema>;
 export type UpdateNoteInput = z.infer<typeof updateNoteInputSchema>;
 export type UpdateNoteResult = z.infer<typeof updateNoteResultSchema>;
+export type SaveNoteTargetInput = z.infer<typeof saveNoteTargetInputSchema>;

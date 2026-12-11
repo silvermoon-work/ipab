@@ -236,6 +236,7 @@ export function createSessionHostController(
   let mounted = false;
   let innerInitialized = false;
   let mountGeneration = 0;
+  let lastWaitEventSeq = 0;
   let cachedHostContext: Record<string, unknown> = {};
   let outerHostCapabilities: Record<string, unknown> | null = null;
   let pendingToolInput: Record<string, unknown> | null = null;
@@ -340,6 +341,83 @@ export function createSessionHostController(
       pendingOuter.set(id, { resolve, reject, timer });
       postToOuter({ jsonrpc: "2.0", id, method, params });
     });
+  };
+
+  const startSessionWaitLoop = (
+    boundSessionId: string,
+    boundGeneration: number,
+  ): void => {
+    lastWaitEventSeq = 0;
+    const step = async (): Promise<void> => {
+      while (
+        !disposed &&
+        mounted &&
+        innerInitialized &&
+        currentSessionId === boundSessionId &&
+        mountGeneration === boundGeneration
+      ) {
+        let result: unknown;
+        try {
+          result = await sendOuterRequest("tools/call", {
+            name: "session_ui_wait",
+            arguments: {
+              sessionId: boundSessionId,
+              afterSeq: lastWaitEventSeq,
+              timeoutMs: 15_000,
+            },
+          });
+        } catch {
+          return;
+        }
+        if (
+          currentSessionId !== boundSessionId ||
+          mountGeneration !== boundGeneration
+        ) {
+          return;
+        }
+        if (!isRecord(result) || result.isError === true) {
+          return;
+        }
+        const ev = isRecord(result.structuredContent)
+          ? result.structuredContent
+          : result;
+        if (!isRecord(ev) || typeof ev.status !== "string") {
+          return;
+        }
+        const seq =
+          typeof ev.eventSeq === "number" && Number.isFinite(ev.eventSeq)
+            ? ev.eventSeq
+            : lastWaitEventSeq;
+        const isNew = ev.changed === true || seq > lastWaitEventSeq;
+        if (seq > lastWaitEventSeq) {
+          lastWaitEventSeq = seq;
+        }
+        if (isNew || ev.status === "finished" || ev.status === "crashed") {
+          postToInner({
+            jsonrpc: "2.0",
+            method: "ui/notifications/session-updated",
+            params: {
+              sessionId:
+                typeof ev.sessionId === "string"
+                  ? ev.sessionId
+                  : boundSessionId,
+              eventSeq: seq,
+              status: ev.status,
+              revision: typeof ev.revision === "number" ? ev.revision : null,
+              targetBaseCid:
+                typeof ev.targetBaseCid === "string" ? ev.targetBaseCid : null,
+              saved: Boolean(ev.saved),
+              outputCid: typeof ev.outputCid === "string" ? ev.outputCid : null,
+              error: typeof ev.error === "string" ? ev.error : null,
+            },
+          });
+        }
+        if (ev.status === "finished" || ev.status === "crashed") {
+          return;
+        }
+      }
+    };
+    void step();
   };
 
   const replyToInner = (
@@ -596,6 +674,9 @@ export function createSessionHostController(
             method: "ui/notifications/tool-result",
             params: resultToReplay,
           });
+        }
+        if (currentSessionId) {
+          startSessionWaitLoop(currentSessionId, mountGeneration);
         }
         return;
       }
@@ -1135,6 +1216,45 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       showFallback(currentWebUrl, true);
     });
   }
+  function startSessionWaitLoop(boundSessionId, boundGen){
+    var lastSeq = 0;
+    function step(){
+      if (disposed || !mounted || !innerInitialized || currentSessionId !== boundSessionId || mountGeneration !== boundGen) return;
+      sendOuterRequest("tools/call", {
+        name: "session_ui_wait",
+        arguments: { sessionId: boundSessionId, afterSeq: lastSeq, timeoutMs: 15000 }
+      }).then(function(res){
+        if (disposed || !mounted || currentSessionId !== boundSessionId || mountGeneration !== boundGen) return;
+        if (!isRecord(res) || res.isError === true) return;
+        var ev = isRecord(res.structuredContent) ? res.structuredContent : res;
+        if (!isRecord(ev) || typeof ev.status !== "string") return;
+        var seq = (typeof ev.eventSeq === "number" && Number.isFinite(ev.eventSeq)) ? ev.eventSeq : lastSeq;
+        var isNew = ev.changed === true || seq > lastSeq;
+        if (seq > lastSeq) lastSeq = seq;
+        if (isNew || ev.status === "finished" || ev.status === "crashed") {
+          postInner({
+            jsonrpc: "2.0",
+            method: "ui/notifications/session-updated",
+            params: {
+              sessionId: typeof ev.sessionId === "string" ? ev.sessionId : boundSessionId,
+              eventSeq: seq,
+              status: ev.status,
+              revision: typeof ev.revision === "number" ? ev.revision : null,
+              targetBaseCid: typeof ev.targetBaseCid === "string" ? ev.targetBaseCid : null,
+              saved: Boolean(ev.saved),
+              outputCid: typeof ev.outputCid === "string" ? ev.outputCid : null,
+              error: typeof ev.error === "string" ? ev.error : null
+            }
+          });
+        }
+        if (ev.status === "finished" || ev.status === "crashed") return;
+        step();
+      }, function(){
+        // Stop wait loop on host error or unsupported tool.
+      });
+    }
+    step();
+  }
   function cleanup(){
     if (disposed) return;
     disposed = true;
@@ -1236,6 +1356,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
             var resultReplay = pendingToolResult;
             pendingToolResult = null;
             postInner({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: resultReplay });
+          }
+          if (currentSessionId) {
+            startSessionWaitLoop(currentSessionId, mountGeneration);
           }
           return;
         }

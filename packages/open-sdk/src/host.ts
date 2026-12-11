@@ -15,8 +15,44 @@ import type { OpenStorage } from "./session.js";
 const MAX_TRAVERSAL_DEPTH = 32;
 const MAX_TRAVERSAL_ENTRIES = 10_000;
 
+/** Narrow Layer 2 target metadata returned by an open-session host that supports target URI write-back. */
+export interface OpenTargetHostInfo {
+  readonly uri: string;
+  readonly writable: boolean;
+  readonly baseCid: string;
+}
+
+/** Narrow Layer 2 result returned by an open-session host's saveOpenTarget primitive. */
+export type OpenTargetHostSaveResult =
+  | {
+      readonly status: "saved";
+      readonly uri: string;
+      readonly cid: string;
+      readonly previousCid: string;
+    }
+  | {
+      readonly status: "conflict";
+      readonly uri: string;
+      readonly baseCid: string;
+      readonly localCid: string;
+      readonly remoteCid: string | null;
+    };
+
+/** Optional Layer 2 extension detected on the open-session host context without modifying @ipab/app-sdk. */
+export interface OpenTargetHostExtension {
+  getOpenTarget?(options?: {
+    readonly signal?: AbortSignal;
+  }): Promise<OpenTargetHostInfo | null>;
+  saveOpenTarget?(
+    params: { readonly cid: string; readonly expectCid: string },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<OpenTargetHostSaveResult>;
+}
+
 /** Narrow host port built on Layer 0 IpabAppContext and the open-session extension. */
-export type OpenHostContext = IpabAppContext & IpabOpenSessionExtension;
+export type OpenHostContext = IpabAppContext &
+  IpabOpenSessionExtension &
+  OpenTargetHostExtension;
 
 function assertExactBundleCid(cid: string): void {
   if (typeof cid !== "string" || cid.length === 0 || cid.length > 256) {
@@ -148,6 +184,23 @@ export function createHostStorage(context: OpenHostContext): OpenStorage {
       ? {
           reportOpenSession: (report, options) =>
             context.reportOpenSession!(report, options),
+        }
+      : {}),
+    ...(typeof context.getOpenTarget === "function"
+      ? {
+          getOpenTarget: (options) =>
+            context.getOpenTarget!(
+              options?.signal ? { signal: options.signal } : undefined,
+            ),
+        }
+      : {}),
+    ...(typeof context.saveOpenTarget === "function"
+      ? {
+          saveOpenTarget: ({ cid, expectCid, signal }) =>
+            context.saveOpenTarget!(
+              { cid, expectCid },
+              signal ? { signal } : undefined,
+            ),
         }
       : {}),
   };

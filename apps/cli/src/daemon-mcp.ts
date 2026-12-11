@@ -492,6 +492,11 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           type: "boolean",
           description: "Also open Web UI in browser (default: false).",
         },
+        newSession: {
+          type: "boolean",
+          description:
+            "Force creating a new independent session instead of reusing an active session for the same target (default: false).",
+        },
       },
       required: ["target"],
       additionalProperties: false,
@@ -669,6 +674,36 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         uri: { type: "string", description: "Declared resource URI." },
       },
       required: ["sessionId", "uri"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+  },
+  {
+    name: "session_ui_wait",
+    description:
+      "Internal MCP App shell tool: long-poll for the next session state event on a mounted Session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Target Session ID." },
+        afterSeq: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "Return immediately when the session eventSeq is greater than afterSeq.",
+        },
+        timeoutMs: {
+          type: "integer",
+          minimum: 0,
+          maximum: 25000,
+          description:
+            "Maximum wait duration in milliseconds (default: 15000, max: 25000).",
+        },
+      },
+      required: ["sessionId"],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true },
@@ -1431,6 +1466,7 @@ export class DaemonMcpServer {
         const app = strArg(args, "app");
         const refresh = boolArg(args, "refresh");
         const openBrowser = boolArg(args, "openBrowser");
+        const newSession = boolArg(args, "newSession");
         const opened = await registry.openSession(
           {
             target,
@@ -1438,6 +1474,7 @@ export class DaemonMcpServer {
             ...(app !== undefined ? { app } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
             ...(openBrowser !== undefined ? { openBrowser } : {}),
+            ...(newSession !== undefined ? { newSession } : {}),
           },
           viewportId,
         );
@@ -1447,6 +1484,7 @@ export class DaemonMcpServer {
         const payload: Record<string, unknown> = {
           sessionId: s.sessionId,
           mode: "open",
+          reused: opened.reused,
           status: s.status,
           target: s.target,
           bundleCid: s.bundleCid,
@@ -1457,7 +1495,7 @@ export class DaemonMcpServer {
           tools: opened.tools,
         };
         return okResult(
-          `Opened session ${s.sessionId} for ${target} (${s.readOnly ? "read-only" : "editable"}). Tools: ${toolNames}.${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
+          `Opened session ${s.sessionId}${opened.reused ? " (reused)" : ""} for ${target} (${s.readOnly ? "read-only" : "editable"}). Tools: ${toolNames}.${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
           payload,
         );
       }
@@ -1640,6 +1678,36 @@ export class DaemonMcpServer {
           },
           ...(resource._meta !== undefined ? { _meta: resource._meta } : {}),
         };
+      }
+      case "session_ui_wait": {
+        const sessionId = strArg(args, "sessionId", true);
+        const afterSeq = numArg(args, "afterSeq") ?? 0;
+        const rawTimeout = numArg(args, "timeoutMs");
+        const timeoutMs =
+          rawTimeout === undefined
+            ? 15_000
+            : Math.max(0, Math.min(25_000, Math.floor(rawTimeout)));
+        const waited = await registry.waitForSessionEvent(
+          sessionId,
+          afterSeq,
+          timeoutMs,
+        );
+        const ev = waited.event;
+        return okResult(
+          `Session ${ev.sessionId} state seq=${String(ev.eventSeq)} status=${ev.status}${waited.changed ? " (updated)" : " (unchanged)"}.`,
+          {
+            sessionId: ev.sessionId,
+            eventSeq: ev.eventSeq,
+            changed: waited.changed,
+            status: ev.status,
+            revision: ev.revision,
+            targetBaseCid: ev.targetBaseCid,
+            saved: ev.saved,
+            outputCid: ev.outputCid,
+            error: ev.error,
+            updatedAt: ev.updatedAt,
+          },
+        );
       }
 
       // ---- 4. Profile ----

@@ -316,41 +316,42 @@ describe(
       "TC-02: reuses bare CID and unchanged local directory / .car snapshots independently",
       { timeout: 30_000 },
       async () => {
-      const env = await setupDaemonApiForReuse();
-      try {
-        // 1. Bare CID
-        const cid1 = await env.registry.openSession({ target: env.noteCid });
-        const cid2 = await env.registry.openSession({ target: env.noteCid });
-        expect(cid1.reused).toBe(false);
-        expect(cid2.reused).toBe(true);
-        expect(cid2.session.sessionId).toBe(cid1.session.sessionId);
+        const env = await setupDaemonApiForReuse();
+        try {
+          // 1. Bare CID
+          const cid1 = await env.registry.openSession({ target: env.noteCid });
+          const cid2 = await env.registry.openSession({ target: env.noteCid });
+          expect(cid1.reused).toBe(false);
+          expect(cid2.reused).toBe(true);
+          expect(cid2.session.sessionId).toBe(cid1.session.sessionId);
 
-        // 2. Local directory
-        const localDir = join(env.work, "local-note");
-        await writeLocalBundleDir(localDir, "v1");
-        const dir1 = await env.registry.openSession({ target: localDir });
-        const dir2 = await env.registry.openSession({
-          target: `${localDir}\\`,
-        });
-        expect(dir1.reused).toBe(false);
-        expect(dir2.reused).toBe(true);
-        expect(dir2.session.sessionId).toBe(dir1.session.sessionId);
-        expect(dir1.session.sessionId).not.toBe(cid1.session.sessionId);
+          // 2. Local directory
+          const localDir = join(env.work, "local-note");
+          await writeLocalBundleDir(localDir, "v1");
+          const dir1 = await env.registry.openSession({ target: localDir });
+          const dir2 = await env.registry.openSession({
+            target: `${localDir}\\`,
+          });
+          expect(dir1.reused).toBe(false);
+          expect(dir2.reused).toBe(true);
+          expect(dir2.session.sessionId).toBe(dir1.session.sessionId);
+          expect(dir1.session.sessionId).not.toBe(cid1.session.sessionId);
 
-        // 3. Local .car file
-        const carPath = join(env.work, "note.car");
-        await buildBundle(localDir, { output: carPath });
-        const car1 = await env.registry.openSession({ target: carPath });
-        const car2 = await env.registry.openSession({ target: carPath });
-        expect(car1.reused).toBe(false);
-        expect(car2.reused).toBe(true);
-        expect(car2.session.sessionId).toBe(car1.session.sessionId);
-        expect(car1.session.sessionId).not.toBe(dir1.session.sessionId);
-        expect(car1.session.sessionId).not.toBe(cid1.session.sessionId);
-      } finally {
-        await env.close();
-      }
-    });
+          // 3. Local .car file
+          const carPath = join(env.work, "note.car");
+          await buildBundle(localDir, { output: carPath });
+          const car1 = await env.registry.openSession({ target: carPath });
+          const car2 = await env.registry.openSession({ target: carPath });
+          expect(car1.reused).toBe(false);
+          expect(car2.reused).toBe(true);
+          expect(car2.session.sessionId).toBe(car1.session.sessionId);
+          expect(car1.session.sessionId).not.toBe(dir1.session.sessionId);
+          expect(car1.session.sessionId).not.toBe(cid1.session.sessionId);
+        } finally {
+          await env.close();
+        }
+      },
+    );
 
     it("TC-03: does not reuse across different app, changed local snapshot, or finished/crashed/closing sessions", async () => {
       const env = await setupDaemonApiForReuse();
@@ -439,90 +440,91 @@ describe(
       "TC-05: coalesces concurrent opens into a single launch with no noisy run history and cleans up on failure",
       { timeout: 30_000 },
       async () => {
-      const env = await setupDaemonApiForReuse({ delayMs: 80 });
-      try {
-        const [a, b] = await Promise.all([
-          env.registry.openSession({ target: "ipab://local/demo/note" }),
-          env.registry.openSession({ target: "ipab://local/demo/note" }),
-        ]);
-        expect(a.session.sessionId).toBe(b.session.sessionId);
-        expect([a.reused, b.reused].sort()).toEqual([false, true]);
-        expect(env.launches).toHaveLength(1);
+        const env = await setupDaemonApiForReuse({ delayMs: 80 });
+        try {
+          const [a, b] = await Promise.all([
+            env.registry.openSession({ target: "ipab://local/demo/note" }),
+            env.registry.openSession({ target: "ipab://local/demo/note" }),
+          ]);
+          expect(a.session.sessionId).toBe(b.session.sessionId);
+          expect([a.reused, b.reused].sort()).toEqual([false, true]);
+          expect(env.launches).toHaveLength(1);
 
-        const c = await env.registry.openSession({
-          target: "ipab://local/demo/note",
-        });
-        expect(c.reused).toBe(true);
-        expect(c.session.sessionId).toBe(a.session.sessionId);
-        expect(env.launches).toHaveLength(1);
-      } finally {
-        await env.close();
-      }
+          const c = await env.registry.openSession({
+            target: "ipab://local/demo/note",
+          });
+          expect(c.reused).toBe(true);
+          expect(c.session.sessionId).toBe(a.session.sessionId);
+          expect(env.launches).toHaveLength(1);
+        } finally {
+          await env.close();
+        }
 
-      // Failure cleanup allows subsequent retry
-      let shouldFail = true;
-      const failEnv = await setupDaemonApiForReuse();
-      try {
-        const retryRegistry = new SessionRegistry({
-          stateDir: failEnv.work,
-          runHost: failEnv.runHost,
-          startManagedApp: (prepared, opts) => {
-            if (shouldFail) {
+        // Failure cleanup allows subsequent retry
+        let shouldFail = true;
+        const failEnv = await setupDaemonApiForReuse();
+        try {
+          const retryRegistry = new SessionRegistry({
+            stateDir: failEnv.work,
+            runHost: failEnv.runHost,
+            startManagedApp: (prepared, opts) => {
+              if (shouldFail) {
+                return {
+                  pid: null,
+                  ready: Promise.reject(new Error("boom")),
+                  exited: Promise.resolve({
+                    code: 1,
+                    signal: null,
+                    exitCode: 1,
+                    cancelled: true,
+                    outputCid: null,
+                  }),
+                  close: () => Promise.resolve(),
+                };
+              }
               return {
-                pid: null,
-                ready: Promise.reject(new Error("boom")),
-                exited: Promise.resolve({
-                  code: 1,
-                  signal: null,
-                  exitCode: 1,
-                  cancelled: true,
-                  outputCid: null,
+                pid: 99999,
+                ready: Promise.resolve({
+                  version: 1 as const,
+                  bundleCid: prepared.targetCid ?? prepared.appCid,
+                  appCid: prepared.appCid,
+                  interfaces: {
+                    mcp: {
+                      transport: "streamable-http" as const,
+                      url: `http://127.0.0.1:43210/mcp/${opts.sessionId}`,
+                    },
+                  },
                 }),
+                exited: new Promise(() => {}),
                 close: () => Promise.resolve(),
               };
-            }
-            return {
-              pid: 99999,
-              ready: Promise.resolve({
-                version: 1 as const,
-                bundleCid: prepared.targetCid ?? prepared.appCid,
-                appCid: prepared.appCid,
-                interfaces: {
-                  mcp: {
-                    transport: "streamable-http" as const,
-                    url: `http://127.0.0.1:43210/mcp/${opts.sessionId}`,
-                  },
-                },
+            },
+            createDownstreamClient: () =>
+              Promise.resolve({
+                listTools: () => Promise.resolve({ tools: [] }),
+                listResources: () => Promise.resolve({ resources: [] }),
+                callTool: () => Promise.resolve({ content: [] }),
+                readResource: () => Promise.resolve({ contents: [] }),
+                close: () => Promise.resolve(),
               }),
-              exited: new Promise(() => {}),
-              close: () => Promise.resolve(),
-            };
-          },
-          createDownstreamClient: () =>
-            Promise.resolve({
-              listTools: () => Promise.resolve({ tools: [] }),
-              listResources: () => Promise.resolve({ resources: [] }),
-              callTool: () => Promise.resolve({ content: [] }),
-              readResource: () => Promise.resolve({ contents: [] }),
-              close: () => Promise.resolve(),
-            }),
-          isProcessAlive: () => true,
-        });
+            isProcessAlive: () => true,
+          });
 
-        await expect(
-          retryRegistry.openSession({ target: "ipab://local/demo/note" }),
-        ).rejects.toThrow("boom");
+          await expect(
+            retryRegistry.openSession({ target: "ipab://local/demo/note" }),
+          ).rejects.toThrow("boom");
 
-        shouldFail = false;
-        const recovered = await retryRegistry.openSession({
-          target: "ipab://local/demo/note",
-        });
-        expect(recovered.reused).toBe(false);
-        expect(recovered.session.status).toBe("active");
-      } finally {
-        await failEnv.close();
-      }
-    });
+          shouldFail = false;
+          const recovered = await retryRegistry.openSession({
+            target: "ipab://local/demo/note",
+          });
+          expect(recovered.reused).toBe(false);
+          expect(recovered.session.status).toBe("active");
+        } finally {
+          await failEnv.close();
+        }
+      },
+    );
 
     it("TC-06: merges attachedViewports, restores detached -> active, and honors caller openBrowser", async () => {
       const env = await setupDaemonApiForReuse();

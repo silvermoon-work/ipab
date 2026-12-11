@@ -1334,5 +1334,203 @@ describe(
       const removeTeam = await callTool("swarm_remove", { swarm: "team" });
       expect(removeTeam.removed).toBe("team");
     }, 30_000);
+
+    it("marks Remote Hub Content Bundles as writable open targets and handles saveOpenTarget + CAS conflict remoteCid", async () => {
+      const { initialized, hub, service, client } = await setupDaemonAndHub();
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "SaveTargetAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const noteSchema = {
+        type: "object",
+        properties: { title: { type: "string" } },
+        required: ["title"],
+      } as const;
+      const v1 = await content(store, { title: "initial" }, noteSchema);
+      const vExternal = await content(store, { title: "external" }, noteSchema);
+
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/live-save",
+        cid: v1.root,
+      });
+
+      const appSource = `
+        const inputCid = process.argv[2];
+        async function main() {
+          await globalThis.ipab.beginOpenSession(inputCid);
+          const ch = await globalThis.ipab.openChannel("ipab.mcp", {
+            metadata: { lifecycle: { kind: "open-v1" } },
+          });
+          ch.onMessage(async (msg) => {
+            if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+            if (msg.method === "initialize") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "save-target-app", version: "1.0.0" },
+                },
+              });
+            } else if (msg.method === "tools/list") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  tools: [
+                    { name: "inspect_target", description: "Inspect open target", inputSchema: { type: "object", properties: {} } },
+                    { name: "save_title", description: "Derive and save to open target", inputSchema: { type: "object", properties: { title: { type: "string" }, expectCid: { type: "string" } }, required: ["title"] } },
+                  ],
+                },
+              });
+            } else if (msg.method === "resources/list") {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+            } else if (msg.method === "tools/call" && msg.params?.name === "inspect_target") {
+              const target = await globalThis.ipab.getOpenTarget();
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { content: [{ type: "text", text: JSON.stringify(target) }], structuredContent: target },
+              });
+            } else if (msg.method === "tools/call" && msg.params?.name === "save_title") {
+              const args = msg.params.arguments || {};
+              const target = await globalThis.ipab.getOpenTarget();
+              const derived = await globalThis.ipab.deriveBundle(inputCid, {
+                "data.json": new TextEncoder().encode(JSON.stringify({ title: args.title })),
+              });
+              const saved = await globalThis.ipab.saveOpenTarget({
+                cid: derived,
+                expectCid: args.expectCid ?? target.baseCid,
+              });
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { content: [{ type: "text", text: JSON.stringify(saved) }], structuredContent: saved },
+              });
+            } else {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+            }
+          });
+          setInterval(() => {}, 1000);
+        }
+        main().catch((err) => {
+          process.stderr.write(String(err) + "\\n");
+          process.exit(1);
+        });
+      `;
+      const encodedNoteSchema = await encodeSchema(v1.definition);
+      const appCid = await app(
+        store,
+        appSource,
+        schemaCar(
+          [encodedNoteSchema.cid],
+          [{ cid: encodedNoteSchema.cid, bytes: encodedNoteSchema.bytes }],
+        ),
+      );
+      await client.request("POST", "/v1/swarms/fs/set", {
+        kind: "register",
+        swarm: LOCAL_SWARM_URL,
+        schema: v1.schema,
+        app: appCid,
+        replace: true,
+      });
+
+      const opened = await client.request<{
+        session: { sessionId: string; bundleCid: string };
+      }>("POST", "/v1/sessions/open", {
+        target: "ipab://team/notes/live-save",
+      });
+
+      // 1. Open target on Remote Hub Content Bundle must be writable.
+      const targetRes = await service.sessionRegistry.callTool(
+        opened.session.sessionId,
+        "inspect_target",
+        {},
+      );
+      expect(targetRes.result.structuredContent).toEqual({
+        uri: "ipab://team/notes/live-save",
+        writable: true,
+        baseCid: v1.root,
+      });
+
+      // 2. Live saveOpenTarget writes directly back to Remote Hub.
+      const save1 = await service.sessionRegistry.callTool(
+        opened.session.sessionId,
+        "save_title",
+        { title: "saved-live" },
+      );
+      const saved1 = save1.result.structuredContent as {
+        status: string;
+        cid: string;
+        previousCid: string;
+      };
+      expect(saved1.status).toBe("saved");
+      expect(saved1.previousCid).toBe(v1.root);
+
+      const cat1 = await client.swarms.fsCat({
+        target: "ipab://team/notes/live-save/data.json",
+      });
+      const chunks1: Uint8Array[] = [];
+      for await (const c of cat1.stream) chunks1.push(c);
+      expect(JSON.parse(Buffer.concat(chunks1).toString("utf8"))).toEqual({
+        title: "saved-live",
+      });
+
+      // 3. Concurrent external update causes saveOpenTarget to return conflict with accurate remoteCid.
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/live-save",
+        cid: vExternal.root,
+        expect: saved1.cid,
+      });
+      const conflictCall = await service.sessionRegistry.callTool(
+        opened.session.sessionId,
+        "save_title",
+        { title: "local-conflict" },
+      );
+      const conflict = conflictCall.result.structuredContent as {
+        status: string;
+        baseCid: string;
+        remoteCid: string | null;
+      };
+      expect(conflict.status).toBe("conflict");
+      expect(conflict.baseCid).toBe(saved1.cid);
+      expect(conflict.remoteCid).toBe(vExternal.root);
+
+      // 4. Overwrite using remoteCid succeeds.
+      const overwriteCall = await service.sessionRegistry.callTool(
+        opened.session.sessionId,
+        "save_title",
+        { title: "overwritten", expectCid: conflict.remoteCid },
+      );
+      expect(overwriteCall.result.structuredContent?.status).toBe("saved");
+
+      const cat2 = await client.swarms.fsCat({
+        target: "ipab://team/notes/live-save/data.json",
+      });
+      const chunks2: Uint8Array[] = [];
+      for await (const c of cat2.stream) chunks2.push(c);
+      expect(JSON.parse(Buffer.concat(chunks2).toString("utf8"))).toEqual({
+        title: "overwritten",
+      });
+
+      await client.sessions.close(opened.session.sessionId, { save: false });
+    }, 30_000);
   },
 );

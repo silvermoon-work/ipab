@@ -90,14 +90,14 @@ Daemon 在启动前通过只读预解析（不创建持久化 `RunRecord`）确�
    - 校验：
      - 当前 Session 存在 `openTarget` 且 `openTarget.writable === true`；
      - `cid` 为合法 CID 且属于本 Session 已知的有效 Content Bundle（原始输入 CID 或本 Session `deriveBundle` 产出的 CID，防止任意未校验块被写入）；
-   - 执行原子 CAS 写入：调用 `handleSwarmFsSet({ swarm: openTarget.swarmUrl, path: openTarget.path, cid, expect: expectCid })`；
+   - 执行原子 CAS 写入：调用 `handleSwarmFsSet({ swarm: openTarget.swarmUrl, path: openTarget.path, cid, expect: expectCid })`（一律直接将新内容 Bundle CID 写入目标 Path，不包装 Version Bundle）；
    - **写入成功**：更新运行态 `openTarget.baseCid = cid`，通知 `SessionRegistry` 刷新并广播 `SessionStateEvent`，返回：
      ```ts
      { status: "saved", uri: openTarget.uri, cid, previousCid: expectCid }
      ```
-   - **CAS 冲突**：捕获 `CAS_CONFLICT` / `CONFLICT` 错误后，读取该 URI 当前最新绑定的 `currentCid`（通过 `handleSwarmFsStat`），并确保该 `currentCid` 对应的 Bundle 块对本地 Store 可读（若为远端 Swarm 则按需拉取元数据/内容块，使 App 随后调用 `context.get(currentCid, ...)` 能够读取远端最新版本执行冲突解决），返回：
+   - **CAS 冲突**：捕获 `CAS_CONFLICT` / `CONFLICT` 错误后，目标 Path 不做任何变更；读取该 URI 当前最新绑定的 `remoteCid`（通过 `handleSwarmFsStat`），并确保该 `remoteCid` 对应的 Bundle 块对本地 Store 可读（若为远端 Swarm 则按需拉取元数据/内容块，使 App 随后调用 `context.get(remoteCid, ...)` 能够读取远端最新版本执行冲突解决），同时本次派生出的 `localCid`（即传入的 `cid`）继续保留在本地 Store 中，返回：
      ```ts
-     { status: "conflict", uri: openTarget.uri, expectedCid: expectCid, currentCid }
+     { status: "conflict", uri: openTarget.uri, baseCid: expectCid, localCid: cid, remoteCid }
      ```
    - **其他失败（网络/权限/存储错误）**：抛出 `IpabAbiError("OPERATION_FAILED", ...)`，Session 保持活跃不崩溃，已派生的 `cid` 仍被当前执行保留。
 

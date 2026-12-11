@@ -24,7 +24,7 @@ Daemon SessionRegistry (内存事件广播器，按 sessionId 维护单调 event
 
 #### 2. `revision` 来源与状态事件载荷（`SessionStateEvent`）
 
-- **`revision` 唯一源头**：Layer 2 `@ipab/open-sdk` 的 `OpenSession` 内部状态机（加载初始模型时为 `0`，每次 `kind: "write"` 的 Action 实际改变模型时在串行队列内自动 `revision++`，并通过既有 `context.reportOpenSession(...)` IPC 上报给 Daemon）。
+- **不新增运行时版本概念，复用既有内存 `revision`**：`OpenSession.revision` 是 Phase 3 `@ipab/open-sdk` 原本就已存在的单调内存修改计数（初始为 `0`，每次 `kind: "write"` 的 Action 实际改变内存模型时 `revision++`，并经既有 `context.reportOpenSession(...)` IPC 上报给 Daemon），仅用于尚未 Save 到 Swarm Path 之前的内存草稿变更感知。
 - **自定义 Open App 兜底**：若某个不基于 `@ipab/open-sdk` 的自定义 Open App 未调用 `reportOpenSession`，Daemon 在拦截到任意非只读 `tools/call` 成功返回时同样递增 `eventSeq` 广播一次更新信号（此时 `revision` 可为 `null`，视图端仍可感知变化并按需刷新）。
 
 `SessionRegistry` 为每个活跃 Session 维护递增的 `eventSeq` 与订阅集合，当以下任一事件发生时立即广播：
@@ -112,23 +112,23 @@ export type OpenTargetSaveResult =
   | {
       readonly status: "conflict";
       readonly uri: string;
-      readonly bundleCid: string;
-      readonly expectedCid: string;
-      readonly currentCid: string | null;
+      readonly baseCid: string;
+      readonly localCid: string;
+      readonly remoteCid: string | null;
       readonly revision: number;
     };
 ```
 
 三个核心操作职责严格分离：
-1. **`session.saveTarget(options?: { expectCid?: string; signal?: AbortSignal }): Promise<OpenTargetSaveResult>`**：
+1. **`session.saveTarget(options?: { expectCid?: string; signal?: AbortSignal }): Promise<OpenTargetSaveResult>`**（仅暴露给 Open App 后端的单一 Save API）：
    - 仅在 `!session.readOnly && session.target?.writable` 时可调用（否则抛出明确错误）；
    - 在串行操作队列内执行：
-     1. 调用内部 `saveSnapshot()` 派生当前模型的规范化 Bundle CID（自动完成 Format 序列化、原类型校验、round-trip 完整性检查及本地 Store 保留）；
+     1. 调用内部 `saveSnapshot()` 派生当前模型的规范化 Bundle CID（`localCid`，自动完成 Format 序列化、原类型校验、round-trip 完整性检查及本地 Store 保留）；
      2. 计算 `effectiveExpectCid = options?.expectCid ?? currentTargetBaseCid`；
-     3. 若 `bundleCid === effectiveExpectCid`（且未强制），返回 `{ status: "unchanged", uri, bundleCid, revision }`，跳过冗余 Swarm 写入；
-     4. 调用 `storage.saveTarget({ bundleCid, expectCid: effectiveExpectCid, signal })`；
-     5. **成功（`saved`）**：更新 `currentTargetBaseCid = bundleCid`、`savedModel`、`lastSavedRevision = revision`，触发 `publish()` 与 `scheduleReport()`（同步推送给所有已附着端），**Session 保持 `open` 活跃状态**，可继续编辑并多次 Save；
-     6. **CAS 冲突（`conflict`）**：返回 `{ status: "conflict", uri, bundleCid, expectedCid, currentCid, revision }`；**Session 保持 `open` 活跃状态**，且已派生的 `bundleCid` 仍由当前执行保留，绝不丢失。
+     3. 若 `localCid === effectiveExpectCid`（且未强制），返回 `{ status: "unchanged", uri, bundleCid: localCid, revision }`，跳过冗余 Swarm 写入；
+     4. 调用 `storage.saveTarget({ cid: localCid, expectCid: effectiveExpectCid, signal })`（一律直接将新内容 Bundle CID 写入目标 Path，不包装 Version Bundle；消费与维护 Version Bundle 版本链归属在 `@ipab/open-sdk` 之上的更高层 SDK）；
+     5. **成功（`saved`）**：更新 `currentTargetBaseCid = localCid`、`savedModel`、`lastSavedRevision = revision`，触发 `publish()` 与 `scheduleReport()`（同步推送给所有已附着端），**Session 保持 `open` 活跃状态**，可继续编辑并多次 Save；
+     6. **CAS 冲突（`conflict`）**：返回 `{ status: "conflict", uri, baseCid: effectiveExpectCid, localCid, remoteCid, revision }`；**目标 Swarm Path 不做任何变更**，**`localCid` 完整保留在本地 Store**，且 **Session 保持 `open` 活跃状态**。
 2. **`session.checkpoint()`**：保持既有语义——仅派生并保留不可变中间快照 CID，不写入目标 URI。
 3. **`session.finish()`**：保持既有语义——停止接收写操作、派生并提交最终 `outputCid`、flush 响应并关闭会话；**Host 不做 Finish 隐式自动回写**。
 
@@ -136,13 +136,14 @@ export type OpenTargetSaveResult =
 
 Conflict Resolution 与 `save` 工具暴露完全由 App 自己掌控，SDK 保持极简边界：
 1. **极简冲突返回（3-way CID 由 App 自行处理）**：
-   - `session.saveTarget()` 遇到 CAS 冲突时，返回包含完整三方标识的结构化结果 `{ status: "conflict", uri, bundleCid, expectedCid, currentCid, revision }`；
-   - SDK **不额外内置** `loadRemoteModel` 或 `onSaveConflict` 钩子：如何根据 `expectedCid`（基线）、`bundleCid`（本地新版本）与 `currentCid`（远端最新版本）读取内容并做 3-way merge、覆盖或放弃，完全属于 App 自身逻辑；
-   - 解决冲突后，App 调用 `session.saveTarget({ expectCid: currentCid })` 即可完成写回。
+   - `session.saveTarget()` 遇到 CAS 冲突时，返回包含完整三方标识的结构化结果 `{ status: "conflict", uri, baseCid, localCid, remoteCid, revision }`；
+   - 冲突发生时目标 Path 不变更，且 `localCid` 仍保留在本地 Store、`remoteCid` 可通过 `context.get(cid, ...)` 读取；
+   - SDK **不额外内置** `loadRemoteModel` 或 `onSaveConflict` 钩子：如何根据 `baseCid`（共同基线）、`localCid`（本次本地候选）与 `remoteCid`（远端当前版本）拉取内容并呈现 merge UI 或自动做三路合并，完全属于 App 自身逻辑；
+   - 解决冲突后，App 调用 `session.saveTarget({ expectCid: remoteCid })` 即可完成写回。
 2. **MCP / UI 工具层（`packages/open-sdk/src/mcp-apps/index.ts`）**：
    - `session_state` 响应中新增 `target: OpenTargetInfo | null`（裸 CID / 本地目录为 `null`），供视图和 Agent 明确感知当前会话是否具备可写目标 URI 及当前基线 `baseCid`；
    - SDK **不自动注册**默认 `save` 工具（opt-in by App only），由各个 App 在 `defineMcpApp({ tools: [...] })` 中按需自行声明与暴露 `save` 工具；
-   - 推荐约定：App 自行暴露的 `save` 工具遇到 CAS 冲突时，返回 `isError: false` 的结构化 `status: "conflict"` 载荷（含 `uri`、`bundleCid`、`expectedCid`、`currentCid`、`revision`），以便 UI 和 Agent 正常进入冲突解决流程而非误判为工具崩溃。
+   - 推荐约定：App 自行暴露的 `save` 工具遇到 CAS 冲突时，返回 `isError: false` 的结构化 `status: "conflict"` 载荷（含 `uri`、`baseCid`、`localCid`、`remoteCid`、`revision`），以便 UI 和 Agent 正常进入冲突解决流程而非误判为工具崩溃。
 
 ---
 
@@ -174,7 +175,7 @@ Conflict Resolution 与 `save` 工具暴露完全由 App 自己掌控，SDK 保�
 - **仓库内置标准示例 `bundles/open-note`**：
   - 视图接入 `subscribeOpenSessionUpdates`，实现多端免刷新实时同步 + dirty 输入保护；
   - 由 `open-note` 自身 opt-in 声明 `save` 工具，并根据 `session_state.target?.writable` 条件渲染 **Save** 按钮（支持多次 Save 并显示当前已保存基线 CID）；
-  - 当 `save` 返回 `status === "conflict"`（`isError: false`）时，在视图内展示冲突提示条（显示 `expectedCid`、`currentCid`、`bundleCid`，提供“以远端为基线覆盖保存”或“放弃”交互）。
+  - 当 `save` 返回 `status === "conflict"`（`isError: false`）时，在视图内展示冲突提示条（显示 `baseCid`、`localCid`、`remoteCid`，提供“以远端为基线覆盖保存”或“放弃”交互）。
 - **本机临时目录 Demo（`D:\Temp\ipab-phase3-demos\` 的 `open-memo` / `memo-doc`）**：
   - 在实现完成后用于端到端验证 CLI ↔ MCP 双向复用、实时同步、CLI 即时返回/`--wait` 及可写 URI Save 与 CAS 冲突处理（不将临时目录文件提交至仓库）。
 

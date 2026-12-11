@@ -430,7 +430,7 @@ export function TemplateViewer({ data }: { data: TemplateBundleViewData }) {
         <div className="tv-banner tv-banner-warn" role="status">
           {data.truncatedCount} file(s) exceeded the 640 KiB viewer preview
           budget and were omitted from inline preview. Use{" "}
-          <code>ipab templates render</code> for full output.
+          <code>ipab template render</code> for full output.
         </div>
       )}
 

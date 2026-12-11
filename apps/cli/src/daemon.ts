@@ -12,7 +12,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
-import { renderDaemonUiHtml, type DaemonStatusSnapshot } from "./daemon-ui.js";
+import { isProcessAlive } from "./process-kill.js";
+import { type DaemonStatusSnapshot } from "./daemon-ui.js";
 import {
   privateDirectory,
   readPrivate,
@@ -399,7 +400,7 @@ export async function serveDaemon(
       return;
     }
 
-    if (pathname === "/" || pathname === "/api/status") {
+    if (pathname === "/api/status") {
       applyShortTimeout(request, response);
       if (
         !allowedLoopbackHost(request.headers.host, boundPort) ||
@@ -422,24 +423,13 @@ export async function serveDaemon(
             "cache-control": "no-store",
             "x-content-type-options": "nosniff",
           })
-          .end("Method Not Allowed: daemon status UI is read-only.");
+          .end("Method Not Allowed: daemon status endpoint is read-only.");
         return;
       }
       response.setHeader("cache-control", "no-store");
       response.setHeader("x-content-type-options", "nosniff");
       response.setHeader("referrer-policy", "no-referrer");
       response.setHeader("x-frame-options", "DENY");
-      if (pathname === "/") {
-        response.setHeader("content-type", "text/html; charset=utf-8");
-        response.setHeader(
-          "content-security-policy",
-          "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-        );
-        const body = renderDaemonUiHtml();
-        response.writeHead(200);
-        response.end(request.method === "HEAD" ? undefined : body);
-        return;
-      }
       response.setHeader("content-type", "application/json; charset=utf-8");
       const snapshot = options.status ? options.status() : defaultSnapshot();
       const payload = JSON.stringify(snapshot).split(token).join("[redacted]");
@@ -802,6 +792,7 @@ export async function ensureDaemon(
         "--state-dir",
         resolve(stateDir),
         "daemon",
+        "run",
       ],
       {
         env,
@@ -830,7 +821,7 @@ export async function ensureDaemon(
         const live = await daemonEndpoint(stateDir);
         if (live) {
           diagnostic?.(
-            `IPAB daemon is running in the background. UI: ${live.url} Log: ${logfile}`,
+            `IPAB daemon is running in the background. Log: ${logfile}`,
           );
           return;
         }
@@ -850,4 +841,175 @@ export async function ensureDaemon(
       await log.close();
     }
   });
+}
+
+export interface DaemonStartResult {
+  readonly status: "started" | "already_running";
+  readonly pid: number;
+  readonly port: number;
+  readonly stateDir: string;
+}
+
+export async function startDaemon(
+  stateDir: string,
+  env: NodeJS.ProcessEnv,
+  diagnostic?: (text: string) => void,
+): Promise<DaemonStartResult> {
+  const resolved = resolve(stateDir);
+  const existing = await daemonClientEndpoint(resolved);
+  if (existing) {
+    return {
+      status: "already_running",
+      pid: existing.pid,
+      port: existing.port,
+      stateDir: resolved,
+    };
+  }
+  await ensureDaemon(resolved, env, diagnostic);
+  const live = await daemonClientEndpoint(resolved);
+  if (!live) {
+    throw new HostError(
+      `Daemon started for ${resolved} but endpoint is not reachable.`,
+      1,
+      "DAEMON_START_FAILED",
+      "daemon",
+    );
+  }
+  return {
+    status: "started",
+    pid: live.pid,
+    port: live.port,
+    stateDir: resolved,
+  };
+}
+
+export interface DaemonStopResult {
+  readonly running: false;
+  readonly stopped: boolean;
+  readonly pid: number | null;
+  readonly stateDir: string;
+}
+
+export async function stopDaemon(
+  stateDir: string,
+  options: {
+    readonly ignoreNotRunning?: boolean;
+    readonly timeoutMs?: number;
+  } = {},
+): Promise<DaemonStopResult> {
+  const resolved = resolve(stateDir);
+  const info = await daemonClientEndpoint(resolved);
+  if (!info) {
+    return {
+      running: false,
+      stopped: false,
+      pid: null,
+      stateDir: resolved,
+    };
+  }
+  const response = await fetch(`${info.url}/v1/daemon/shutdown`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${info.token}`,
+      "content-type": "application/json",
+    },
+    body: "{}",
+    signal: AbortSignal.timeout(5000),
+  }).catch((cause: unknown) => {
+    if (options.ignoreNotRunning && !isProcessAlive(info.pid)) return null;
+    throw new HostError(
+      `Failed to request daemon shutdown: ${cause instanceof Error ? cause.message : String(cause)}`,
+      1,
+      "DAEMON_STOP_FAILED",
+      "daemon",
+    );
+  });
+  if (response && !response.ok) {
+    throw new HostError(
+      `Daemon rejected shutdown request (HTTP ${String(response.status)}).`,
+      1,
+      "DAEMON_STOP_FAILED",
+      "daemon",
+    );
+  }
+  const deadline = Date.now() + (options.timeoutMs ?? 10_000);
+  while (Date.now() < deadline) {
+    const stillAlive = isProcessAlive(info.pid);
+    const endpoint = await daemonClientEndpoint(resolved);
+    if (!stillAlive && endpoint === null) {
+      return {
+        running: false,
+        stopped: true,
+        pid: info.pid,
+        stateDir: resolved,
+      };
+    }
+    await delay(100);
+  }
+  throw new HostError(
+    "Timed out waiting for daemon to stop.",
+    1,
+    "DAEMON_STOP_TIMEOUT",
+    "daemon",
+  );
+}
+
+export type DaemonStatusResult =
+  | {
+      readonly running: false;
+      readonly stateDir: string;
+    }
+  | {
+      readonly running: true;
+      readonly pid: number;
+      readonly port: number;
+      readonly stateDir: string;
+      readonly startedAt: string;
+      readonly uptimeMs: number;
+      readonly activeSessions: number;
+      readonly totalSessions: number;
+      readonly swarmsCount: number;
+    };
+
+export async function daemonStatus(
+  stateDir: string,
+): Promise<DaemonStatusResult> {
+  const resolved = resolve(stateDir);
+  const info = await daemonClientEndpoint(resolved);
+  if (!info) {
+    return { running: false, stateDir: resolved };
+  }
+  const response = await fetch(`${info.url}/v1/daemon/status`, {
+    method: "GET",
+    headers: {
+      authorization: `Bearer ${info.token}`,
+    },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) {
+    throw new HostError(
+      `Failed to fetch daemon status (HTTP ${String(response.status)}).`,
+      1,
+      "DAEMON_STATUS_FAILED",
+      "daemon",
+    );
+  }
+  const body = (await response.json()) as {
+    startedAt?: string;
+    uptimeMs?: number;
+    activeSessions?: number;
+    totalSessions?: number;
+    swarmsCount?: number;
+  };
+  return {
+    running: true,
+    pid: info.pid,
+    port: info.port,
+    stateDir: resolved,
+    startedAt: body.startedAt ?? new Date().toISOString(),
+    uptimeMs: body.uptimeMs ?? 0,
+    activeSessions: body.activeSessions ?? 0,
+    totalSessions: body.totalSessions ?? 0,
+    swarmsCount: body.swarmsCount ?? 0,
+  };
 }

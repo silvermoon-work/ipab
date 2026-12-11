@@ -367,7 +367,7 @@ async function inspect(
           false,
           totalSwarms
             ? ""
-            : "Use ipab hub, ipab swarm join or ipab swarm connect to prepare sharing.",
+            : "Use ipab swarm join or ipab swarm connect to prepare sharing.",
         ),
       );
     } else

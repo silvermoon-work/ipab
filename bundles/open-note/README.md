@@ -76,7 +76,7 @@ Inspect either note to obtain its exact type CID, then explicitly register both
 formats if desired:
 
 ```powershell
-ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS
+ipab binding set TYPE_CID APP_CID --swarm URL_OR_ALIAS
 ipab open CONTENT_CID --swarm URL_OR_ALIAS
 ```
 

@@ -111,10 +111,10 @@ Artifact values; `get --raw` and `open --raw` select the node itself. `exec` has
 no raw mode. One operation freezes its resolved target/content CIDs.
 
 ```sh
-ipab publish apps/hello dist/app.car
-ipab --json get ipab:///apps/hello -o downloaded-app
-ipab get ipab://work/apps/hello -o downloaded-app
-ipab publish apps/hello APP_V2 --expect RELEASE_V1
+ipab fs publish apps/hello dist/app.car
+ipab fs get ipab:///apps/hello -o downloaded-app --json
+ipab fs get ipab://work/apps/hello -o downloaded-app
+ipab fs publish apps/hello APP_V2 --expect RELEASE_V1
 ipab fs set documents/snapshot --source CONTENT_CID
 ```
 
@@ -150,11 +150,10 @@ the shared swarm display name. A configuration URL can be registered before
 requesting membership or receiving approval:
 
 ```sh
-ipab swarm set work CONFIG_URL
-ipab swarm request work --output request.json
+ipab swarm connect HUB_URL --owner OWNER_PUBKEY --alias work
 ipab swarm list
 ipab swarm use work
-ipab swarm remove work
+ipab swarm rm work
 ```
 
 `set ALIAS CONFIG_URL` only saves the local URL/alias mapping. It requires no
@@ -225,7 +224,7 @@ local pin resolution do not request a swarm header.
 ipab config set swarm.cacheTtl 300
 ipab config set swarm.forceRefresh false
 ipab exec --refresh ipab://work/apps/hello --help
-ipab --swarm work get --refresh ipab:///documents/readme -o readme
+ipab fs get --refresh ipab:///documents/readme -o readme --swarm work
 ipab config reset swarm.cacheTtl
 ```
 
@@ -294,16 +293,16 @@ includes `properties`. No new owner-only permission or credential is introduced.
 
 ### Search named entries
 
-`ipab search QUERY` performs case-insensitive literal substring matching on
+`ipab fs search QUERY` performs case-insensitive literal substring matching on
 formal Names, including Artifact nodes and directly named snapshots. It does not
 search Check `pass` booleans, unnamed content, payload text or history. The
 query must be 1..256 characters without control characters.
 
 ```sh
-ipab search hello
-ipab search hello --all
-ipab --swarm work search hello --refresh
-ipab --json search hello
+ipab fs search hello
+ipab fs search hello --all
+ipab fs search hello --refresh --swarm work
+ipab fs search hello --json
 ```
 
 By default it searches only the effective current Swarm (`--swarm`, then the
@@ -404,7 +403,7 @@ are retained there, outside root build. Generated templates provide:
 # Explicitly link this candidate CLI as a project dependency first:
 pnpm add --save-dev @ipab/cli@link:PATH_TO_THIS_WORKTREE/apps/cli
 pnpm build
-ipab publish apps/hello dist/app.car
+ipab fs publish apps/hello dist/app.car
 ```
 
 Replace the link with an authorized released version when one actually exists;

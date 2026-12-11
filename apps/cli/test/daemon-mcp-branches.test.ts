@@ -330,7 +330,6 @@ function createStubBackend(overrides?: {
     fsSet: record("fsSet", { target: "ipab://local/a", cid: "bafya" }),
     fsRm: record("fsRm", { target: "ipab://local/a", removedCid: "bafya" }),
     fsSearch: record("fsSearch", { items: [{ path: "/a" }] }),
-    fsPin: record("fsPin", { pinned: true }),
     fsHistory: record("fsHistory", { runs: [{ id: "r1" }] }),
     profileGet: record("profileGet", {
       identityId: "id-1",

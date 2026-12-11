@@ -18,7 +18,6 @@ import {
   DaemonLogBuffer,
   emptySyncState,
   redactDaemonText,
-  renderDaemonUiHtml,
   type DaemonStatusSnapshot,
 } from "../src/daemon-ui.js";
 import { runCli } from "../src/cli.js";
@@ -140,10 +139,9 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
       "https://example.test/v1/0123456789abcdef/fedcba9876543210",
     );
     expect(tagged.message).toBe("synced ok");
-    expect(renderDaemonUiHtml()).toContain("/api/status");
   });
 
-  it("serves read-only HTML and JSON on 127.0.0.1 with strict Host/Origin validation and no CORS", async () => {
+  it("serves read-only JSON on 127.0.0.1 with strict Host/Origin validation, no HTML root, and no CORS", async () => {
     let listened: { port: number; url: string } | undefined;
     let secretToken = "";
     const telemetry = new DaemonTelemetry({ slowSqlMs: 0 });
@@ -224,44 +222,25 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
     });
     expect("token" in (info as unknown as Record<string, unknown>)).toBe(false);
 
-    const html = await rawRequest({
+    const rootResp = await rawRequest({
       port,
       path: "/",
       headers: { host: `127.0.0.1:${port}` },
     });
-    expect(html.status).toBe(200);
-    expect(html.headers["content-type"]).toContain("text/html");
-    expect(html.headers["cache-control"]).toBe("no-store");
-    expect(html.headers["x-frame-options"]).toBe("DENY");
-    expect(html.headers["x-content-type-options"]).toBe("nosniff");
-    expect(html.headers["content-security-policy"]).toContain(
-      "default-src 'none'",
-    );
-    expect(html.headers["access-control-allow-origin"]).toBeUndefined();
-    expect(html.body).toContain("IPAB Daemon");
-    expect(html.body).toContain("Overview & Observability");
-    expect(html.body).toContain("Active Tasks");
-    expect(html.body).toContain("Recent Requests");
-    expect(html.body).toContain("Slow Events (SQL / Coordination / Errors)");
-    expect(html.body).toContain("SQL Fingerprint Stats (Top)");
-    expect(html.body).toContain("Slow / Errors only");
-    expect(html.body).toContain(
-      'renderSyncPill("Type Skills", s.sync.typeSkills)',
-    );
+    expect(rootResp.status).toBe(404);
     expect(emptySyncState().typeSkills).toEqual({
       status: "skipped",
       count: 0,
       error: null,
     });
 
-    const headHtml = await rawRequest({
+    const headRoot = await rawRequest({
       port,
       method: "HEAD",
       path: "/",
       headers: { host: `localhost:${port}` },
     });
-    expect(headHtml.status).toBe(200);
-    expect(headHtml.body).toBe("");
+    expect(headRoot.status).toBe(404);
 
     const api = await rawRequest({
       port,
@@ -375,7 +354,7 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
     ).toEqual({ key: "daemon.uiPort", value: 19090, source: "env" });
   });
 
-  it("supports ipab daemon ui [--open] via on-demand daemon and rejects non-loopback browser URLs", async () => {
+  it("rejects removed ipab daemon ui with exit 2 and rejects non-loopback browser URLs", async () => {
     expect(() => {
       openLoopbackUrl("https://evil.example/");
     }).toThrow("non-loopback");
@@ -389,71 +368,22 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
       confirm: () => Promise.resolve(false),
     };
 
-    const autoStartCode = await runCli(
+    const removedCode = await runCli(
       ["--state-dir", stateDir, "daemon", "ui"],
       io,
       {},
     );
-    expect(autoStartCode, err.join("\n")).toBe(0);
-    expect(out[0]).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
+    expect(removedCode).toBe(2);
     expect(mocks.spawn).not.toHaveBeenCalled();
-
-    let port = 0;
-    close = await serveDaemon(stateDir, {
-      onListen: (info) => {
-        port = info.port;
-      },
-    });
-
-    out.length = 0;
-    err.length = 0;
-    const okCode = await runCli(
-      ["--state-dir", stateDir, "daemon", "ui"],
-      io,
-      {},
-    );
-    expect(okCode).toBe(0);
-    expect(out).toEqual([`http://127.0.0.1:${port}/`]);
-
-    out.length = 0;
-    const jsonCode = await runCli(
-      ["--state-dir", stateDir, "--json", "daemon", "ui"],
-      io,
-      {},
-    );
-    expect(jsonCode).toBe(0);
-    expect(JSON.parse(out[0]!)).toEqual({
-      pid: process.pid,
-      port,
-      url: `http://127.0.0.1:${port}/`,
-      stateDir,
-      opened: false,
-    });
 
     mocks.spawn.mockReturnValue({
       unref: vi.fn(),
     } as unknown as ChildProcess.ChildProcess);
-    out.length = 0;
-    const openCode = await runCli(
-      ["--state-dir", stateDir, "daemon", "ui", "--open"],
-      io,
-      {},
-    );
-    expect(openCode).toBe(0);
-    expect(out[0]).toContain(`http://127.0.0.1:${port}/`);
+    openLoopbackUrl("http://127.0.0.1:18080/");
     expect(mocks.spawn).toHaveBeenCalledOnce();
     expect(mocks.spawn.mock.calls[0]?.[2]).toMatchObject({
       detached: true,
       shell: false,
     });
-
-    err.length = 0;
-    const swarmReject = await runCli(
-      ["--state-dir", stateDir, "daemon", "ui", "--swarm", "work"],
-      io,
-      {},
-    );
-    expect(swarmReject).toBe(2);
-    expect(err.join("\n")).toContain("does not accept --swarm");
   });
 });

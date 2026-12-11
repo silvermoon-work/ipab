@@ -165,7 +165,7 @@ describe(
 
     beforeEach(async () => {
       work = await fixture();
-      state = new State(work.stateDir, (await builtinContent()).pins);
+      state = new State(work.stateDir, (await builtinContent()).apps);
       owner = await Ownership.create(state, work.store, "abi-ipc", "abi-stage");
       output = new OutputSpace(work.store, owner, "abi-stage");
       transport = new MockIpcTransport();

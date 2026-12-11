@@ -4,19 +4,19 @@
 
 Explorer 保持独立标准 App Bundle。CLI 构建时使用通用内置 App 声明，
 预编译至 `apps/cli/dist/builtins/app.swarm-explorer.car`；宿主提供只读
-`builtin:app.swarm-explorer` Pin 和块源，不把 App 强制写入远端 Swarm。
+`builtin://swarm-explorer` 内置块源，不把 App 强制写入远端 Swarm。
 安装 CLI 即可离线使用，随 CLI 升级。四种准确 State 类型默认回退到本机
 Explorer；State 自身 Registry 的显式定制关联优先，关联损坏必须报错。
 
 ```sh
-ipab exec builtin:app.swarm-explorer STATE_CID
+ipab exec builtin://swarm-explorer STATE_CID
 ipab open STATE_CID
 ```
 
 应用基于单轨 `@ipab/open-sdk/mcp-apps`（底层经零端口 `openChannel("ipab.mcp")`
 通信，不自建独立 Web Server），在 MCP Agent Host 中通过 Daemon 的
 `session_open`／`session_exec` 和通用 `ui://ipab/session-host` 容器渲染，在
-CLI（`ipab open` / `ipab explore`）中通过 Daemon 本地浏览器伪 Agent Host
+CLI（`ipab open` / `ipab exec builtin://swarm-explorer`）中通过 Daemon 本地浏览器伪 Agent Host
 （Standalone MCP App Host）渲染同一套 `ui://` MCP App UI，并同时提供文本工具。
 所有入口共享同一 Session 导航状态。视口卸载、关闭浏览器标签页和取消单次请求
 不等于结束 Session；结束须显式调用宿主 Session close 或退出 CLI。Daemon 不包

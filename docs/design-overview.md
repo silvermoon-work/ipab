@@ -48,8 +48,8 @@ Content Bundle 校验存储完整性、路径、`.bundle.yaml`
 其他资源及子 Bundle 的业务语义、
 引用格式与依赖校验完全交给 App，不通过 `x-content-ref` 递归验证。当前协议详见
 [Bundle runtime](../packages/bundle/README.md)。旧 Schema Bundle 目录及 builtin
-注册键已移除，无兼容或注册表自动迁移；当前 `builtin:node-app.v1`
-只是本地完整类型定义的快捷解析；register set/remove 可接受它，
+注册键已移除，无兼容或注册表自动迁移；当前 `builtin://schema/node-app.v1`
+只是本地完整类型定义的快捷解析；`binding set/rm` 可接受它，
 但注册状态永远保存准确 CID，builtin 字符串不成为协议身份。
 
 .bundle.yaml 是实例 manifest：必填非空 title、缺省为空字符串的 description，
@@ -83,8 +83,8 @@ build
 导入失败命令非零但保留 CAR，可显式重试。导入不执行 App、不自动启动 daemon，
 不切换后端或 GC，不删除共享 block／已有保留；未 pin 内容可能被外部 GC 回收。
 
-`ipab templates render TEMPLATE NAME [DIR]` 使用显式通用 Template Bundle，根
-`ipab build [DIR]`
+`ipab template render TEMPLATE NAME [DIR]` 使用显式通用 Template Bundle，
+`ipab bundle assemble [DIR]`
 仍是 App-first 上层，不改变上述通用工具的编译自由。默认 Node 模板创建普通 private
 TypeScript npm 项目，
 默认 src/main.ts、严格 tsconfig 与注释式数据文件 ipab.yaml，无隐式安装。
@@ -229,7 +229,7 @@ schema:
 上述完整定义通过 encodeSchema 生成单个 DAG-CBOR block；
 准确 CID 为 `bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm`。
 CLI 的 app-definition.ts 集中保存完整定义与固定 CID，authoring 重新编码核对身份；
-runtime 不在启动时构造 VFS/CAR。`builtin:node-app.v1`
+runtime 不在启动时构造 VFS/CAR。`builtin://schema/node-app.v1`
 离线映射到此完整定义／CID，
 不是另一套协议身份，也不能作为任意 App 执行目标。
 

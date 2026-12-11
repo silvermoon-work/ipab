@@ -1,10 +1,11 @@
+import { isBuiltinReference } from "./builtin-uri.js";
 import { swarmUrl } from "./config.js";
 import { HostError } from "./host-error.js";
 import { relativePath } from "./space-path.js";
 
 export function formalName(name: string): string {
   relativePath(name);
-  if (name.length > 256 || name.startsWith("builtin:"))
+  if (name.length > 256 || isBuiltinReference(name))
     throw new HostError("Invalid formal Name.");
   return name;
 }

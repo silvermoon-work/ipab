@@ -87,7 +87,7 @@ describe(
     let fatal: ReturnType<typeof vi.fn<(error: Error) => void>>;
     beforeEach(async () => {
       work = await fixture();
-      state = new State(work.stateDir, (await builtinContent()).pins);
+      state = new State(work.stateDir, (await builtinContent()).apps);
       owner = await Ownership.create(state, work.store, "ipc", "ipc-stage");
       output = new OutputSpace(work.store, owner, "ipc-stage");
       transport = new Transport();

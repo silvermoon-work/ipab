@@ -3,28 +3,25 @@
 ## 当前 CLI 写入语义
 
 `fs set PATH CID` 是原始绑定；互斥的 `fs set PATH --source SOURCE` 显式
-准备有效 Bundle 并直接绑定 `result.cid`。`publish NAME SOURCE [--expect E]`
+准备有效 Bundle 并直接绑定 `result.cid`。`fs publish NAME SOURCE [--expect E]`
 总是新 Artifact（包括 App／Meta），准确旧 target E 原样成为 previous，
-payload 相同也迭代。`--snapshot` 已移除，早期退出 2 并指引 source FS；
-FS same-target no-op 不等同于旧 initial-only snapshot。
+payload 相同也迭代。
 准备、stage 和路径提交由一次受保护 Daemon 操作完成，durable ownership
 接管后才释放临时归属。local HEAD owner 保护当前原生树；publication owner
-另保护准确 previous 历史／App source 字符串依赖。当前 payload 只有普通 CID
-pin，不因新 Artifact 自动永久保留；解除 Name／pin 后可显式 GC 回收。
+另保护准确 previous 历史／App source 字符串依赖。内容保留由 UnixFS 树与
+GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
 `fs rm` 不释放其他 owners 或 GC，不触及已有数据／远程协议／用户 daemon。
 
 ## 1. 背景与目标
 
-当前使用 IPAB 的核心能力（`publish`、`unpublish`、`search`、`register`、`open`、`templates`、`skills`、`pin ipab:///...`）必须先接入外部 HTTPS
-Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手门槛高。
+当前使用 IPAB 的核心能力（`fs publish`、`fs rm`、`fs search`、`binding`、`open`、`template`、`skill`）无需先接入外部服务，开箱即用。
 
 本方案引入**设备级全局唯一内置的 `local` Swarm**（一等公民单机 Swarm），目标：
 
-- **开箱即用、零外部依赖**：无需 Variable 服务、无需
-  `pointers.service`/`apiKey`、无需 Kubo、无需手动配置远端 daemon、无需 HOME
+- **开箱即用、零外部依赖**：无需外部服务、无需 Kubo、无需手动配置远端 daemon、无需 HOME
   Ed25519 身份（CLI 常规命令统一经同 `state-dir` 按需拉起的本机单实例 daemon
   回环 API 执行，不安装系统／登录自启；`--help`/`--version`、`doctor`、前台
-  `daemon`、`build --no-import` 及纯本地 `.car` 的 `bundle inspect` 不拉起后台
+  `daemon run`、`bundle assemble --no-import` 及纯本地 `.car` 的 `bundle inspect` 不拉起后台
   daemon）。
 - **完全复用 v7 Swarm 协议与数据模型**：底层仍是标准 v7
   UnixFS 根树（`dag-pb`）和本机 Local
@@ -47,13 +44,12 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
 - **固定元数据**：
   - 名称固定为 `"Local"`，描述固定为 `"Built-in single-machine Swarm"`（不支持
     `swarm update` 修改）。
-  - 不可创建第二个，不可删除（`swarm remove local` 显式拒绝）。
+  - 不可创建第二个，不可删除（`swarm rm local` 显式拒绝）。
 - **保留冲突拦截**：
-  - `swarm set` / `registerSwarm` / `checkSwarmAlias` 拒绝将别名 `local`
+  - `swarm join` / `swarm connect` / `registerSwarm` / `checkSwarmAlias` 拒绝将别名 `local`
     分配给任何远端 Swarm。
-  - `swarm set` / `registerSwarm` 拒绝注册 `LOCAL_SWARM_URL` 或任意 `.invalid`
+  - `swarm join` / `swarm connect` / `registerSwarm` 拒绝注册 `LOCAL_SWARM_URL` 或任意 `.invalid`
     域名作为远端 Swarm。
-  - `swarm create --alias local` 拒绝占用 `local` 别名。
 - **网络硬拦截**：
   - 所有远端控制面/网络操作在识别到 `isLocalSwarm(url)`（或 `.invalid`
     host）时立即报错，禁止发起 HTTP 请求、Kubo 启动或 daemon 激活。
@@ -67,9 +63,9 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
 - **URI 语义不变**：`ipab:///PATH` 严格遵循 `--swarm` >
   `swarm.default`，绝不隐式 fallback 到 `local`。
 - **与远端 Swarm 共存**：
-  - 用户执行 `ipab swarm set <alias> <url>` 或 `ipab swarm create` 时，如果
+  - 用户执行 `ipab swarm connect ... --alias <alias>` 时，如果
     `config` 表中尚未显式保存
-    `swarm.default`，仍保持现有行为将其设为新注册的远端 Swarm（覆盖默认值）；
+    `swarm.default`，可将其设为新注册的远端 Swarm（或通过 `ipab swarm use <alias>` 切换）；
   - 用户可随时通过 `ipab swarm use local` 显式切回 `local`，或通过
     `ipab config reset swarm.default` 恢复默认。
 
@@ -122,12 +118,12 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
 
 - **触发时机**：首次对 `local`
   Swarm 执行需要读取或写入其内容/HEAD 的操作时触发（如
-  `publish`、`unpublish`、`fs ls/stat/set/rm`、`search`、`register`、`open`、`templates`、`skills`、`pin ipab://local/...`、`swarm status`）。
+  `fs publish`、`fs ls/stat/cat/get/set/rm`、`fs search`、`binding`、`open`、`template`、`skill`、`swarm status`）。
 - **禁止触发的场景**：
   - `ipab doctor`（严格只读，绝不创建数据库或写入 `local_swarm`）
   - `ipab swarm list`（即使尚未初始化，也直接列出内置 `local`
     项，不触发 seed 写入）
-  - `ipab daemon`（完全忽略 `local` Swarm）
+  - `ipab daemon run` / `start`（远端同步循环跳过 `local` Swarm）
 - **Seed 内容**：
   - 复用 `createSwarm`
     现有的 seed 逻辑：导入 4 个内置模板 CAR（`seedTemplateNames`）和内置 `ipab`
@@ -174,33 +170,23 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
        增量更新本地 SQLite 索引；
      - 再调用 `queryLocalSearchIndex(state, LOCAL_SWARM_URL, validated)`
        返回完全一致的 `SearchApiResponse`。
-   - `ipab search QUERY --all`：使用 `state.allSwarms()`，自动包含 `local`
+   - `ipab fs search QUERY --all`：使用 `state.allSwarms()`，自动包含 `local`
      Swarm。
 
 4. **状态与成员查询**：
    - `inspectSwarmStatus(context, LOCAL_SWARM_URL, options)`：
      - 纯本地执行，无需 HOME identity、Kubo 或网络；
      - 返回 `mode: "local"`、名称 `"Local"`、描述、当前 `head`（`root` /
-       `valueCid`）、`configUrl: LOCAL_SWARM_URL`、以及本地已有内容统计；`--local`
-       也不尝试读取 Kubo 节点或成员凭证。
-   - `swarmMembers(context, LOCAL_SWARM_URL)`：
+       `valueCid`）、`configUrl: LOCAL_SWARM_URL`、Meta 摘要以及本地已有内容统计。
+   - `swarmMembers(context, LOCAL_SWARM_URL)`（`ipab swarm member list`）：
      - 纯本地返回，标识
        `mode: "local"`，成员仅为本机单用户（无公钥/PeerID 强制要求，不触发 HOME 身份生成）。
 
 5. **显式拒绝的命令**：
-   - 统一 helper `rejectLocalSwarm(url, action)`，对以下操作返回明确错误（说明
-     `local` 是内置单机 Swarm，不支持该操作）：
-     - `swarm update`
-     - `swarm request`
-     - `swarm export`
-     - `swarm approve`
-     - `swarm exclude`
-     - `swarm resume`
-     - `swarm profile`
-     - `swarm networking`
-     - `swarm remove`（已在 `State.removeSwarm` 层拦截）
-     - `grantPivotAuthority` / `handlePivotReceiptRequest` /
-       `syncPivotPublications`
+   - 统一 helper `rejectLocalSwarm(url, action)`，对不适用于单机 `local` Swarm 的操作返回明确错误：
+     - `ipab --swarm local profile`（单机 `local` 直接使用账号级 `ipab profile`）
+     - `ipab swarm rm local`（已在 `State.removeSwarm` 层拦截）
+     - Hub 远程管理操作（`swarm member set/rm`、`swarm request *`、`swarm authority update`）
 
 ### 2.6 CLI 表现（[apps/cli/src/cli.ts](../apps/cli/src/cli.ts)）
 
@@ -210,11 +196,10 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
     标记），并与当前默认标记（`*`）配合展示；
   - `--json` 输出每项包含 `local: boolean`（`local` 项为 `true`，远端项为
     `false`）。
-- **`swarm status` / `swarm members`**：
-  - 文本与 JSON 输出适配 `local` 模式，不打印无意义的 `ownerFingerprint` /
-    `peerId` / `Pivot` 报错提示。
+- **`swarm status` / `swarm member list`**：
+  - 文本与 JSON 输出适配 `local` 模式。
 - **帮助文案与错误提示**：
-  - 更新 `cli.ts` 帮助文本及 README / docs，说明 `local`
+  - 更新 `cli.ts` / `cli-spec.ts` 帮助文本及 README / docs，说明 `local`
     Swarm 开箱即用且默认为当前 Swarm。
 
 ## 3. 涉及文件清单
@@ -226,36 +211,35 @@ Scope/Variable 服务并准备 managed Kubo 与后台 daemon，新用户上手�
   `localHeader`/`swarmHeader`/`pointer`/`writeNamesHead`、`searchNames`
   本地索引路径、`inspectSwarmStatus`/`swarmMembers`
   本地路径、不适用命令拦截、`swarmDaemon` 跳过 `local`。
-- `apps/cli/src/cli.ts`：`swarm list` 特殊显示、`search --all` 包含
-  `local`、`swarm status`/`swarm members` 渲染适配、帮助文本更新。
+- `apps/cli/src/cli.ts` / `apps/cli/src/cli-spec.ts`：`swarm list` 特殊显示、`fs search --all` 包含
+  `local`、`swarm status`/`swarm member list` 渲染适配、帮助文本更新。
 - `apps/cli/test/*`：补充完整单元与集成测试，并调整假设 `swarm.default === null`
   的存量测试。
 - 文档更新：`README.md`、`apps/cli/README.md`、`docs/onboarding.md`（按需更新相关段落）。
 
 ## 4. 测试与验证计划
 
-1. **全新环境开箱即用（无 HOME 身份、无 Kubo、无网络、无 pointers 配置）**：
+1. **全新环境开箱即用（无 HOME 身份、无 Kubo、无网络）**：
    - `ipab swarm list` 显示 `local` 且标记为默认和本地内置；
-   - `ipab templates list` 自动懒初始化并列出 4 个内置模板；
-   - `ipab skills list` 列出内置 `ipab/skills/global/ipab`；
-   - `ipab publish` / `ipab get ipab:///...` / `ipab unpublish` 完整闭环；
+   - `ipab template list` 自动懒初始化并列出内置模板；
+   - `ipab skill list` 列出内置 `ipab/skills/global/ipab`；
+   - `ipab fs publish` / `ipab fs get ipab:///...` / `ipab fs rm` 完整闭环；
    - `ipab fs ls` / `ipab fs stat` / `ipab fs set` /
      `ipab fs rm`（含根元数据保护与空父目录自动裁剪）在 `local`
      Swarm 下零网络请求直接通过 SQLite CAS 提交；
-   - `ipab register set` / `ipab register list` / `ipab open` 完整闭环；
-   - `ipab search QUERY` 与 `ipab search QUERY --all` 均能命中 `local`
+   - `ipab binding set` / `ipab binding list` / `ipab open` 完整闭环；
+   - `ipab fs search QUERY` 与 `ipab fs search QUERY --all` 均能命中 `local`
      中的内容；
-   - `ipab pin ipab://local/...` 订阅与跟随更新正常；
-   - `ipab swarm status` 与 `ipab swarm members`
-     正常输出且不生成 HOME 身份、不启动 daemon/Kubo。
+   - `ipab swarm status` 与 `ipab swarm member list`
+     正常输出且不生成 HOME 身份、不启动外部服务。
 2. **保护与边界**：
-   - `swarm set local <url>`、`swarm set foo https://example.invalid/...`、`swarm remove local`、`swarm update`、`swarm request`、`swarm approve`、`swarm exclude`、`swarm resume`、`swarm profile`、`swarm networking`
+   - `swarm rm local`、`--swarm local profile` 以及 Hub 管理子命令对 `local`
      均明确报错拒绝；
    - 并发写 `local` Swarm 触发 CAS 冲突时正确重试，无静默覆盖；
    - `ipab doctor` 在全新目录下保持只读，不触发 `local_swarm` 初始化；
    - 切换到远端 Swarm（`swarm use work`）后，`ipab:///...` 指向
      `work`，不隐式 fallback 到 `local`；`swarm use local` 可切回；
-   - `ipab daemon` 忽略 `local` Swarm。
+   - 远端同步循环忽略 `local` Swarm。
 3. **仓库标准门禁**：
    - 严格通过
      `pnpm --filter @ipab/cli typecheck`、`lint`、`format-check`、`test`、`test-coverage`

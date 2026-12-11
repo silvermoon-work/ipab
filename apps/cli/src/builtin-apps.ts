@@ -7,7 +7,7 @@ export interface BuiltinAppDefinition {
 export const builtinApps: readonly BuiltinAppDefinition[] = [
   { name: "swarm-explorer", directory: "bundles/swarm-explorer" },
   {
-    name: "system-console",
+    name: "console",
     directory: "bundles/system-console",
     reserved: true,
   },

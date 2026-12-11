@@ -18,6 +18,7 @@ import {
   sep,
 } from "node:path";
 import { randomUUID } from "node:crypto";
+import { isBuiltinReference } from "./builtin-uri.js";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
@@ -259,7 +260,7 @@ export async function resolveLocalBundleInput(
 ): Promise<LocalBundleInput | undefined> {
   if (
     /^(ipab|name):/i.test(source) ||
-    source.startsWith("builtin:") ||
+    isBuiltinReference(source) ||
     cidInput(source)
   )
     return undefined;
@@ -344,9 +345,9 @@ export async function snapshotLocalBundle(
   }
 }
 async function artifact(source: string, options: AuthoringOptions) {
-  if (source.startsWith("builtin:")) {
-    schemaAlias(source);
-    const schema = await (source === templateBuiltinAlias
+  if (isBuiltinReference(source)) {
+    const resolvedCid = schemaAlias(source);
+    const schema = await (resolvedCid === schemaAlias(templateBuiltinAlias)
       ? builtinTemplateSchema()
       : builtinAppSchema());
     return {
@@ -420,10 +421,10 @@ export async function inspectBundle(
   source: string,
   options: AuthoringOptions = {},
 ): Promise<InspectResult> {
-  if (source.startsWith("builtin:")) schemaAlias(source);
+  if (isBuiltinReference(source)) schemaAlias(source);
   const cid = cidInput(source);
   if (
-    !source.startsWith("builtin:") &&
+    !isBuiltinReference(source) &&
     !cid &&
     (await lstat(resolve(source))).isDirectory()
   ) {

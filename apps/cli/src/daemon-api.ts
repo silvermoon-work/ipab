@@ -32,8 +32,10 @@ import {
   snapshotLocalBundle,
 } from "./authoring.js";
 import { builtinContent, resolveReservedBuiltinApp } from "./builtins.js";
+import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { openBrowserSessionUrl } from "./daemon.js";
 import { ExplorerHost } from "./explorer-host.js";
+import { exportFsTarget } from "./fs-export.js";
 import { HubClient } from "./hub-client.js";
 import { accountIdentity } from "./identity.js";
 import {
@@ -43,9 +45,13 @@ import {
 } from "./system-console.js";
 import {
   IPAB_MCP_CHANNEL_NAME,
+  isSessionTerminal,
   type OpenSessionMetadataReportInput,
   type PreparedOpenTarget,
   type ResolvedOpenTarget,
+  type SessionDetail,
+  type SessionStatus,
+  type SessionStatusReason,
 } from "./daemon-session-registry.js";
 import type { OpenTargetDescriptor, SaveOpenTargetResult } from "./context.js";
 type BuiltinContent = Awaited<ReturnType<typeof builtinContent>>;
@@ -77,7 +83,6 @@ export {
   type EncodedBytes,
 };
 import { HostError, message, object, syntax } from "./errors.js";
-import { getBundle } from "./get.js";
 import {
   filters,
   listHistory,
@@ -87,6 +92,7 @@ import {
   runOutputPath,
   saveHistory,
   selectedIds,
+  timestamp,
   type StoreFactory,
 } from "./history.js";
 import { ContextHandler, ContextServer } from "./ipc.js";
@@ -106,7 +112,6 @@ import {
   type SwarmFsNodeKind,
   type SwarmFsStatResult,
 } from "./swarm-fs-core.js";
-import { pinDetails, unpin } from "./pins.js";
 import {
   commitSwarmPaths,
   listDirectCidPath,
@@ -122,8 +127,6 @@ import {
   artifactValue,
   bindPublicationSource,
   inspectSwarmStatus,
-  pinNameSubscription,
-  pinReference,
   removeSwarmAssociation,
   removeSwarmSkill,
   removeSwarmTemplate,
@@ -757,7 +760,7 @@ export class DaemonService {
         return Boolean(active && !active.finished);
       },
       currentBuiltinConsoleCid: () =>
-        this.builtins.appCids.get("system-console") ?? null,
+        this.builtins.appCids.get("console") ?? null,
       listActiveRuns: (): readonly ActiveRunSnapshot[] =>
         [...this.activeRuns.values()].map((item) => ({
           id: item.id,
@@ -841,7 +844,7 @@ export class DaemonService {
     const builtins = await builtinContent();
     const state =
       options.state ??
-      new State(stateDir, builtins.pins, env, (db) =>
+      new State(stateDir, builtins.apps, env, (db) =>
         telemetry.wrapDatabase(db, "state"),
       );
     const ownsStore = !options.store;
@@ -1274,96 +1277,6 @@ export class DaemonService {
           this.handleStoreExport(body, signal, diagnostic),
       };
     }
-    if (method === "GET" && pathname === "/v1/store/pins") {
-      return {
-        pattern: "/v1/store/pins",
-        params: {},
-        handler: () => ({
-          pins: this.state.contentPins(),
-          archived: this.state.archivedPins(),
-          builtins: this.state.pins().map(pinDetails),
-        }),
-      };
-    }
-    if (method === "POST" && pathname === "/v1/store/pins") {
-      return {
-        pattern: "/v1/store/pins",
-        params: {},
-        handler: ({ body, diagnostic }) =>
-          this.handleStorePinAdd(body, diagnostic),
-      };
-    }
-    if (pathname.startsWith("/v1/store/pins/")) {
-      const ref = decodePathSegment(pathname.slice("/v1/store/pins/".length));
-      if (!ref) return null;
-      if (method === "GET") {
-        return {
-          pattern: "/v1/store/pins/:ref",
-          params: { ref },
-          handler: ({ searchParams }) => {
-            const details = searchParams.get("details") === "true";
-            const swarm = searchParams.get("swarm") ?? undefined;
-            if (details) {
-              const builtin = ref.startsWith("builtin:")
-                ? this.state.pin(ref)
-                : undefined;
-              const canonical = builtin
-                ? undefined
-                : pinReference(this.state, ref, swarm);
-              const pin = canonical
-                ? this.state.contentPin(canonical.reference)
-                : undefined;
-              const archived = canonical
-                ? this.state
-                    .archivedPins()
-                    .filter((entry) => entry.cid === canonical.reference)
-                : [];
-              if (!pin && !builtin && !archived.length) {
-                throw new HostError(
-                  `Pin "${ref}" does not exist. Run ipab pin list.`,
-                  1,
-                  "NOT_FOUND",
-                  "store",
-                );
-              }
-              return builtin
-                ? pinDetails(builtin)
-                : {
-                    pin: pin ?? null,
-                    roots: pin ? this.state.hold(pin.owner)?.roots : [],
-                    archived,
-                  };
-            }
-            const pin = this.state.contentPin(ref);
-            if (pin) return pin;
-            const builtin = this.state.pin(ref);
-            if (builtin) return builtin;
-            throw new HostError(
-              `Pin "${ref}" not found.`,
-              1,
-              "NOT_FOUND",
-              "store",
-            );
-          },
-        };
-      }
-      if (method === "DELETE") {
-        return {
-          pattern: "/v1/store/pins/:ref",
-          params: { ref },
-          handler: async ({ searchParams }) => {
-            const swarm = searchParams.get("swarm") ?? undefined;
-            const canonical = pinReference(this.state, ref, swarm);
-            const store = await this.getStore();
-            return unpin(
-              this.state,
-              canonical.reference,
-              storeFactoryFor(store),
-            );
-          },
-        };
-      }
-    }
     if (method === "GET" && pathname === "/v1/store/usage") {
       return {
         pattern: "/v1/store/usage",
@@ -1442,36 +1355,30 @@ export class DaemonService {
         },
       };
     }
-    if (method === "POST" && pathname === "/v1/swarms/set") {
+    if (method === "GET" && pathname === "/v1/daemon/status") {
       return {
-        pattern: "/v1/swarms/set",
+        pattern: "/v1/daemon/status",
         params: {},
-        handler: ({ body }) => {
-          const alias = requireString(body, "alias");
-          const url = requireString(body, "url");
-          let expectedTarget: string | null;
-          if ("expectedTarget" in body) {
-            if (
-              body.expectedTarget !== null &&
-              typeof body.expectedTarget !== "string"
-            ) {
-              syntax('Field "expectedTarget" must be a string or null.');
-            }
-            expectedTarget = body.expectedTarget;
-          } else {
-            const previous = this.state
-              .swarms()
-              .find((entry) => entry.alias === alias);
-            expectedTarget = previous?.cid ?? null;
-          }
-          const entry = this.state.setSwarm(alias, url, expectedTarget);
-          this.onSwarmChange?.(entry.cid);
+        handler: () => {
+          const allSessions = this.sessionRegistry.snapshotSessions({
+            includeFinished: true,
+          });
+          const activeSessions = allSessions.filter(
+            (s) => !isSessionTerminal(s.status),
+          ).length;
+          const startedAtMs = Date.parse(this.startedAt);
           return {
-            configUrl: entry.cid,
-            alias: entry.alias,
-            savedCurrent:
-              this.state.config({ includeSecrets: false })["swarm.default"] ??
-              null,
+            running: true,
+            pid: process.pid,
+            port: this.daemonPort ?? 0,
+            stateDir: this.stateDir,
+            startedAt: this.startedAt,
+            uptimeMs: Number.isFinite(startedAtMs)
+              ? Math.max(0, Date.now() - startedAtMs)
+              : 0,
+            activeSessions,
+            totalSessions: allSessions.length,
+            swarmsCount: this.state.allSwarms().length,
           };
         },
       };
@@ -1566,11 +1473,60 @@ export class DaemonService {
             includeSecrets: false,
           });
           try {
-            return await inspectSwarmStatus(ctx, url, refresh ?? false);
+            const status = await inspectSwarmStatus(ctx, url, refresh ?? false);
+            let meta: unknown = null;
+            try {
+              const header = await swarmHeader(ctx, url, false);
+              meta = await swarmMeta(ctx, header);
+            } catch {
+              meta = null;
+            }
+            return { ...status, meta };
           } finally {
             await this.finishSwarmContext(ctx);
           }
         },
+      };
+    }
+    if (method === "POST" && pathname === "/v1/swarms/sync") {
+      return {
+        pattern: "/v1/swarms/sync",
+        params: {},
+        handler: async ({ body, diagnostic }) => {
+          const rawSwarm = optionalString(body, "swarm");
+          const url = this.resolveDefaultSwarm(rawSwarm);
+          const ctx = await this.createSwarmContext(diagnostic, {
+            forceRefresh: true,
+            includeSecrets: false,
+          });
+          try {
+            let previousHeadCid: string | null = null;
+            try {
+              const before = await swarmHeader(ctx, url, false);
+              previousHeadCid = before.head.root;
+            } catch {
+              // Ignore if not cached yet.
+            }
+            const after = await swarmHeader(ctx, url, true);
+            const headCid = after.head.root;
+            return {
+              swarm: url,
+              previousHeadCid,
+              headCid,
+              updated: previousHeadCid !== headCid,
+            };
+          } finally {
+            await this.finishSwarmContext(ctx);
+          }
+        },
+      };
+    }
+    if (method === "POST" && pathname === "/v1/swarms/bindings/resolve") {
+      return {
+        pattern: "/v1/swarms/bindings/resolve",
+        params: {},
+        handler: ({ body, diagnostic }) =>
+          this.handleBindingResolve(body, diagnostic),
       };
     }
     if (method === "POST" && pathname === "/v1/swarms/update") {
@@ -1731,7 +1687,6 @@ export class DaemonService {
           return {
             items,
             saved: this.state.config({ includeSecrets: false }),
-            legacyPinCount: this.state.legacyPinCount,
             legacyRegistrationCount: this.state.legacyRegistrationCount,
             stateDir: this.state.directory,
           };
@@ -1859,18 +1814,46 @@ export class DaemonService {
         pattern: "/v1/sessions",
         params: {},
         handler: ({ searchParams }) => {
+          const all = searchParams.get("all") === "true";
+          const includeArchived =
+            searchParams.get("includeArchived") === "true" || all;
           const includeCrashed = searchParams.get("includeCrashed") !== "false";
           const status = searchParams.get("status");
           if (status !== null && !isSessionStatus(status))
             syntax(`Invalid Session status "${status}".`);
-          return {
-            sessionStatusVersion: 2,
-            sessions: this.sessionRegistry.listSessions({
-              includeCrashed,
-              ...(isSessionStatus(status) ? { status } : {}),
-            }),
-          };
+          const app = searchParams.get("app") ?? undefined;
+          const since = searchParams.get("since") ?? undefined;
+          const until = searchParams.get("until") ?? undefined;
+          const before = searchParams.get("before") ?? undefined;
+          const limitParam = searchParams.get("limit");
+          let limit: number | undefined;
+          if (limitParam !== null) {
+            const parsedLimit = Number(limitParam);
+            if (!Number.isSafeInteger(parsedLimit) || parsedLimit <= 0) {
+              syntax('Query parameter "limit" must be a positive integer.');
+            }
+            limit = parsedLimit;
+          }
+          return this.listUnifiedSessions({
+            all,
+            includeArchived,
+            includeCrashed,
+            ...(isSessionStatus(status) ? { status } : {}),
+            ...(app !== undefined ? { app } : {}),
+            ...(since !== undefined ? { since } : {}),
+            ...(until !== undefined ? { until } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(before !== undefined ? { before } : {}),
+          });
         },
+      };
+    }
+    if (method === "POST" && pathname === "/v1/sessions/rm") {
+      return {
+        pattern: "/v1/sessions/rm",
+        params: {},
+        handler: ({ body, diagnostic }) =>
+          this.handleSessionsRemove(body, diagnostic),
       };
     }
     if (method === "POST" && pathname === "/v1/sessions/open") {
@@ -1980,7 +1963,7 @@ export class DaemonService {
         return {
           pattern: "/v1/sessions/:id",
           params: { id },
-          handler: () => this.sessionRegistry.inspectSession(id),
+          handler: () => this.inspectUnifiedSession(id),
         };
       }
       if (parts.length === 2 && method === "GET") {
@@ -2094,6 +2077,68 @@ export class DaemonService {
             },
           };
         }
+        if (sub === "kill") {
+          return {
+            pattern: "/v1/sessions/:id/kill",
+            params: { id },
+            handler: () => this.sessionRegistry.killSession(id),
+          };
+        }
+        if (sub === "view") {
+          return {
+            pattern: "/v1/sessions/:id/view",
+            params: { id },
+            handler: async ({ body }) => {
+              const viewUri = optionalString(body, "viewUri");
+              const viewed = await this.sessionRegistry.viewSession(
+                id,
+                viewUri,
+              );
+              const inspected = await this.sessionRegistry.inspectSession(id);
+              return {
+                ...viewed,
+                browserHostPath:
+                  this.sessionRegistry.getSessionBrowserHostPath(id),
+                views: inspected.views,
+              };
+            },
+          };
+        }
+        if (sub === "call") {
+          return {
+            pattern: "/v1/sessions/:id/call",
+            params: { id },
+            handler: async ({ body }) => {
+              const tool = requireString(body, "tool");
+              let args: Record<string, unknown> = {};
+              if (body.arguments !== undefined) {
+                if (
+                  typeof body.arguments !== "object" ||
+                  body.arguments === null ||
+                  Array.isArray(body.arguments)
+                ) {
+                  syntax('Field "arguments" must be a JSON object.');
+                }
+                args = body.arguments as Record<string, unknown>;
+              }
+              const called = await this.sessionRegistry.callTool(
+                id,
+                tool,
+                args,
+                { caller: "model" },
+              );
+              return {
+                sessionId: id,
+                tool,
+                isError: Boolean(called.result.isError),
+                content: called.result.content,
+                ...(called.result.structuredContent !== undefined
+                  ? { structuredContent: called.result.structuredContent }
+                  : {}),
+              };
+            },
+          };
+        }
       }
     }
 
@@ -2121,11 +2166,10 @@ export class DaemonService {
   ): Promise<unknown> {
     const ref = requireString(body, "ref");
     const swarm = optionalString(body, "swarm");
-    const builtinSource = this.state.pin(ref);
-    const targetRef =
-      builtinSource?.builtin && builtinSource.metadata?.kind === "bundle"
-        ? builtinSource.cid
-        : ref;
+    const builtinSource = isBuiltinReference(ref)
+      ? this.state.builtinApp(parseBuiltinUri(ref)!.uri)
+      : undefined;
+    const targetRef = builtinSource ? builtinSource.cid : ref;
     const named = parseNameReference(targetRef);
     if (named) {
       if (!named.swarm && !swarm) {
@@ -2251,11 +2295,10 @@ export class DaemonService {
     }
     const path = requireString(body, "path");
     if (mode === "build") {
-      const builtinSource = this.state.pin(path);
-      const source =
-        builtinSource?.builtin && builtinSource.metadata?.kind === "bundle"
-          ? builtinSource.cid
-          : path;
+      const builtinSource = isBuiltinReference(path)
+        ? this.state.builtinApp(parseBuiltinUri(path)!.uri)
+        : undefined;
+      const source = builtinSource ? builtinSource.cid : path;
       const schemaOnly = optionalBoolean(body, "schemaOnly");
       const output = optionalString(body, "output");
       const outputDir =
@@ -2409,33 +2452,91 @@ export class DaemonService {
       }
     }
 
-    const ref = requireString(body, "ref");
+    const target = optionalString(body, "target") ?? requireString(body, "ref");
     const destination = optionalString(body, "destination");
     const raw = optionalBoolean(body, "raw") ?? false;
-    const named = parseNameReference(ref);
-    if (named && !named.swarm && !swarm) {
-      syntax(
-        "Explicit swarm parameter is required when exporting a name reference without an embedded swarm.",
-      );
-    }
-    const localCid = /^(ipab|name):/i.test(ref)
-      ? undefined
-      : this.state.resolve(ref);
-    const builtin = this.builtins.pins.find((pin) => pin.cid === localCid);
+
     const ctx = await this.createSwarmContext(diagnostic, {
       forceRefresh: refresh,
     });
     try {
-      const selected = builtin
-        ? { cid: builtin.cid, targetCid: builtin.cid }
-        : await resolveReference(
-            ctx,
-            ref,
-            swarm ? this.state.resolveSwarm(swarm) : undefined,
-            (localRef) => this.state.resolve(localRef),
-            raw,
-            "local-first",
+      let targetCid: string;
+      let resolvedSwarm = swarm ?? "local";
+      let sourcePath: string | undefined;
+
+      if (isBuiltinReference(target)) {
+        const parsed = parseBuiltinUri(target)!;
+        if (parsed.kind === "app") {
+          const builtinApp = this.builtins.apps.find(
+            (a) => a.name === parsed.name,
           );
+          if (!builtinApp) {
+            throw new HostError(
+              `Unknown built-in App "${target}".`,
+              1,
+              "NOT_FOUND",
+              "store",
+            );
+          }
+          targetCid = builtinApp.cid;
+          sourcePath = builtinApp.name;
+          resolvedSwarm = "builtin";
+        } else {
+          targetCid = schemaAlias(parsed.uri);
+          sourcePath = parsed.name;
+          resolvedSwarm = "builtin";
+        }
+      } else {
+        let bareCid: string | undefined;
+        try {
+          bareCid = CID.parse(target).toV1().toString();
+        } catch {
+          bareCid = undefined;
+        }
+        if (bareCid) {
+          targetCid = bareCid;
+        } else {
+          const fsReq = this.resolveFsReadRequest(
+            { target, ...(swarm !== undefined ? { swarm } : {}) },
+            { allowTrailingSlash: true, allowEmpty: false },
+          );
+          if (fsReq.mode === "cid") {
+            const st = await statDirectCidPath(
+              ctx,
+              fsReq.rootCid,
+              fsReq.subpath,
+              fsReq.swarmHint ? { swarmHint: fsReq.swarmHint } : undefined,
+            );
+            if (!st.cid) {
+              throw new HostError(
+                `Target "${target}" could not be resolved to a CID.`,
+                1,
+                "NOT_FOUND",
+                "store",
+              );
+            }
+            targetCid = st.cid;
+            sourcePath = fsReq.subpath || undefined;
+            resolvedSwarm = fsReq.swarmHint ?? "ipfs";
+          } else {
+            const st = await statSwarmFsPath(ctx, fsReq.url, fsReq.path, {
+              forceRefresh: refresh ?? false,
+            });
+            if (!st.cid) {
+              throw new HostError(
+                `Target "${target}" could not be resolved to a CID.`,
+                1,
+                "NOT_FOUND",
+                "store",
+              );
+            }
+            targetCid = st.cid;
+            sourcePath = fsReq.path || undefined;
+            resolvedSwarm = fsReq.url;
+          }
+        }
+      }
+
       const source = IpfsStore.fromClient(
         {
           block: {
@@ -2452,40 +2553,461 @@ export class DaemonService {
         },
         ctx.store.limits,
       );
-      let directory: string;
       try {
-        directory = await getBundle(source, selected.cid, destination);
+        const exported = await exportFsTarget(source, targetCid, {
+          ...(destination !== undefined ? { output: destination } : {}),
+          raw,
+          ...(sourcePath !== undefined ? { sourcePath } : {}),
+          signal,
+        });
+        return {
+          target,
+          swarm: resolvedSwarm,
+          ...exported,
+          directory: exported.destination,
+        };
       } finally {
         await source.close();
       }
-      return { ...selected, directory, destination: directory };
     } finally {
       await this.finishSwarmContext(ctx);
     }
   }
 
-  private async handleStorePinAdd(
+  private async handleBindingResolve(
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
-  ): Promise<unknown> {
-    const ref = requireString(body, "ref");
-    const swarm = optionalString(body, "swarm");
-    const refresh = optionalBoolean(body, "refresh");
-    const named = parseNameReference(ref);
-    if (named && !named.swarm && !swarm) {
-      syntax(
-        "Explicit swarm parameter is required when pinning a name reference without an embedded swarm.",
-      );
-    }
+  ): Promise<{
+    readonly target: string | null;
+    readonly schemaCid: string;
+    readonly appCid: string;
+    readonly source: string;
+    readonly builtinDefault: boolean;
+  }> {
+    const targetOrSchema = requireString(body, "targetOrSchema");
+    const rawSwarm = optionalString(body, "swarm");
+    const refresh = optionalBoolean(body, "refresh") ?? false;
+    const url = this.resolveDefaultSwarm(rawSwarm);
+
     const ctx = await this.createSwarmContext(diagnostic, {
       forceRefresh: refresh,
+      includeSecrets: false,
     });
     try {
-      const selectedSwarm = swarm ? this.state.resolveSwarm(swarm) : undefined;
-      return await pinNameSubscription(ctx, ref, selectedSwarm);
+      let schemaCid: string | undefined;
+      let target: string | null = null;
+
+      try {
+        schemaCid = this.state.resolve(schemaAlias(targetOrSchema), true);
+      } catch {
+        schemaCid = undefined;
+      }
+
+      if (!schemaCid) {
+        target = targetOrSchema;
+        let bundleCid: string;
+        if (isBuiltinReference(targetOrSchema)) {
+          bundleCid = this.state.resolve(targetOrSchema);
+        } else {
+          const resolved = await resolveReference(
+            ctx,
+            targetOrSchema,
+            url,
+            (localRef) => this.state.resolve(localRef),
+            false,
+            refresh ? "active" : "local-first",
+          );
+          bundleCid = resolved.cid;
+        }
+        const bundle = await openBundle(CID.parse(bundleCid), {
+          resolveCid: (key, options) =>
+            this.resolveCidWithBuiltins(key, options, ctx.store),
+          shallow: true,
+        });
+        schemaCid = bundle.schemaKey;
+      }
+
+      const association = await swarmAssociation(
+        ctx,
+        url,
+        schemaCid,
+        refresh ? "active" : "local-first",
+      );
+      if (association) {
+        return {
+          target,
+          schemaCid,
+          appCid: association.appCid,
+          source: url,
+          builtinDefault: false,
+        };
+      }
+      const builtinAppCid = this.builtins.defaults.get(schemaCid);
+      if (builtinAppCid) {
+        return {
+          target,
+          schemaCid,
+          appCid: builtinAppCid,
+          source: "builtin",
+          builtinDefault: true,
+        };
+      }
+      throw new HostError(
+        `No App binding found for Schema ${schemaCid} in Swarm ${url}.`,
+        1,
+        "NOT_FOUND",
+        "validation",
+      );
     } finally {
       await this.finishSwarmContext(ctx);
     }
+  }
+
+  private mapRunRecordToUnifiedSession(
+    record: RunRecord,
+  ): Record<string, unknown> {
+    let status: SessionStatus;
+    let reasonCode: SessionStatusReason["code"];
+    if (record.status === "succeeded") {
+      status = "finished";
+      reasonCode = "completed";
+    } else if (record.status === "cancelled") {
+      status = "interrupted";
+      reasonCode = "user_cancelled";
+    } else {
+      status = "crashed";
+      reasonCode =
+        record.appExitCode !== null && record.appExitCode !== 0
+          ? "app_exit_nonzero"
+          : "app_error";
+    }
+    return {
+      sessionId: record.id,
+      runId: record.id,
+      archived: true,
+      mode: record.origin,
+      status,
+      reason: {
+        code: reasonCode,
+        source: "daemon",
+        observedAt: record.endedAt,
+        exitCode: record.appExitCode,
+        signal: null,
+      },
+      appCid: record.appCid,
+      argv: record.argv,
+      target: record.argv[0] ?? null,
+      bundleCid: null,
+      pid: null,
+      webUrl: null,
+      openedAt: record.startedAt,
+      startedAt: record.startedAt,
+      endedAt: record.endedAt,
+      updatedAt: record.endedAt,
+      exitCode: record.appExitCode,
+      outputCid: record.outputCid,
+      outputPath: record.outputPath ?? null,
+      error: record.error?.message ?? null,
+      retention: record.retention,
+    };
+  }
+
+  listUnifiedSessions(
+    query: {
+      readonly all?: boolean;
+      readonly includeArchived?: boolean;
+      readonly includeCrashed?: boolean;
+      readonly status?: SessionStatus;
+      readonly app?: string;
+      readonly since?: string;
+      readonly until?: string;
+      readonly limit?: number;
+      readonly before?: string;
+    } = {},
+  ): {
+    readonly sessionStatusVersion: 2;
+    readonly sessions: readonly Record<string, unknown>[];
+    readonly nextBefore: string | null;
+  } {
+    const shouldMergeArchived = Boolean(
+      query.all ||
+        query.includeArchived ||
+        query.status === "finished" ||
+        query.since !== undefined ||
+        query.until !== undefined ||
+        query.before !== undefined,
+    );
+    const includeCrashed = query.includeCrashed ?? true;
+    const sinceMs =
+      query.since !== undefined ? timestamp(query.since) : undefined;
+    const untilMs =
+      query.until !== undefined ? timestamp(query.until) : undefined;
+    if (
+      sinceMs !== undefined &&
+      untilMs !== undefined &&
+      sinceMs >= untilMs
+    ) {
+      syntax("--since must be earlier than --until.");
+    }
+    let resolvedAppCid: string | undefined;
+    if (query.app !== undefined) {
+      try {
+        resolvedAppCid = this.state.resolve(query.app);
+      } catch {
+        resolvedAppCid = query.app;
+      }
+    }
+
+    const runsById = new Map<string, RunRecord>();
+    for (const r of this.state.runs()) {
+      runsById.set(r.id, r);
+    }
+
+    const activeRaw = this.sessionRegistry.snapshotSessions({
+      includeFinished: shouldMergeArchived || query.status === "finished",
+    });
+    const seenRunIds = new Set<string>();
+    const combined: Record<string, unknown>[] = [];
+
+    for (const s of activeRaw) {
+      if (!shouldMergeArchived && s.status === "finished") continue;
+      if (!includeCrashed && s.status === "crashed") continue;
+      const run = s.runId ? runsById.get(s.runId) : undefined;
+      if (s.runId) seenRunIds.add(s.runId);
+      combined.push({
+        ...s,
+        archived: false,
+        ...(run
+          ? {
+              startedAt: run.startedAt,
+              endedAt: s.endedAt ?? run.endedAt,
+              appExitCode: run.appExitCode,
+              outputPath: run.outputPath ?? null,
+              retention: run.retention,
+            }
+          : {}),
+      });
+    }
+
+    if (shouldMergeArchived) {
+      for (const run of runsById.values()) {
+        if (seenRunIds.has(run.id)) continue;
+        const mapped = this.mapRunRecordToUnifiedSession(run);
+        if (!includeCrashed && mapped.status === "crashed") continue;
+        combined.push(mapped);
+      }
+    }
+
+    const sessionTime = (item: Record<string, unknown>): string => {
+      for (const candidate of [item.updatedAt, item.endedAt, item.openedAt]) {
+        if (typeof candidate === "string") return candidate;
+      }
+      return "";
+    };
+    const sessionKey = (item: Record<string, unknown>): string =>
+      typeof item.sessionId === "string" ? item.sessionId : "";
+
+    let filtered = combined.filter((item) => {
+      if (query.status !== undefined && item.status !== query.status)
+        return false;
+      if (resolvedAppCid !== undefined && item.appCid !== resolvedAppCid)
+        return false;
+      const sortTime = sessionTime(item);
+      const ms = Date.parse(sortTime);
+      if (sinceMs !== undefined && (!Number.isFinite(ms) || ms < sinceMs))
+        return false;
+      if (untilMs !== undefined && (!Number.isFinite(ms) || ms > untilMs))
+        return false;
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      const ta = sessionTime(a);
+      const tb = sessionTime(b);
+      if (ta !== tb) return ta > tb ? -1 : 1;
+      const ia = sessionKey(a);
+      const ib = sessionKey(b);
+      return ia > ib ? -1 : ia < ib ? 1 : 0;
+    });
+
+    if (query.before !== undefined) {
+      const idx = filtered.findIndex(
+        (item) =>
+          item.sessionId === query.before || item.runId === query.before,
+      );
+      if (idx >= 0) {
+        filtered = filtered.slice(idx + 1);
+      }
+    }
+
+    let nextBefore: string | null = null;
+    if (query.limit !== undefined && filtered.length > query.limit) {
+      filtered = filtered.slice(0, query.limit);
+      const last = filtered.at(-1);
+      nextBefore = last ? String(last.sessionId) : null;
+    }
+
+    return {
+      sessionStatusVersion: 2,
+      sessions: filtered,
+      nextBefore,
+    };
+  }
+
+  async inspectUnifiedSession(id: string): Promise<{
+    readonly session: SessionDetail | Record<string, unknown>;
+    readonly tools: readonly unknown[];
+    readonly views: readonly unknown[];
+    readonly run?: RunRecord;
+  }> {
+    const detail = this.sessionRegistry.getSessionDetail(id);
+    if (detail) {
+      const inspected = await this.sessionRegistry.inspectSession(
+        detail.sessionId,
+      );
+      let run: RunRecord | undefined;
+      if (detail.runId) {
+        try {
+          run = this.state.run(detail.runId);
+        } catch {
+          run = undefined;
+        }
+      }
+      return {
+        ...inspected,
+        ...(run ? { run } : {}),
+      };
+    }
+    try {
+      const runId = this.state.resolveRunId(id);
+      const run = this.state.run(runId);
+      return {
+        session: this.mapRunRecordToUnifiedSession(run),
+        tools: [],
+        views: [],
+        run,
+      };
+    } catch {
+      throw new HostError(
+        `Session "${id}" not found.`,
+        1,
+        "SESSION_NOT_FOUND",
+        "daemon",
+      );
+    }
+  }
+
+  private async handleSessionsRemove(
+    body: Record<string, unknown>,
+    diagnostic: (text: string, progress?: boolean) => void,
+  ): Promise<{
+    readonly removedSessions: string[];
+    readonly removedRuns: string[];
+    readonly deletedOutputs: string[];
+    readonly failed: Array<{ readonly id: string; readonly error: string }>;
+  }> {
+    const explicitIds = optionalStringArray(body, "ids");
+    const deleteOutput = optionalBoolean(body, "deleteOutput") ?? false;
+    const rawFilters =
+      body.filters &&
+      typeof body.filters === "object" &&
+      !Array.isArray(body.filters)
+        ? (body.filters as Record<string, unknown>)
+        : undefined;
+
+    if (
+      explicitIds &&
+      explicitIds.length > 0 &&
+      rawFilters &&
+      Object.keys(rawFilters).length > 0
+    ) {
+      syntax("Specify either explicit session IDs or filters, not both.");
+    }
+
+    let targetIds: string[];
+    if (explicitIds && explicitIds.length > 0) {
+      targetIds = [...new Set(explicitIds)];
+    } else if (rawFilters && Object.keys(rawFilters).length > 0) {
+      const app = optionalString(rawFilters, "app");
+      const statusRaw = optionalString(rawFilters, "status");
+      if (statusRaw !== undefined && !isSessionStatus(statusRaw)) {
+        syntax(`Invalid Session status "${statusRaw}".`);
+      }
+      const since = optionalString(rawFilters, "since");
+      const until = optionalString(rawFilters, "until");
+      const listed = this.listUnifiedSessions({
+        all: true,
+        includeArchived: true,
+        ...(app !== undefined ? { app } : {}),
+        ...(statusRaw !== undefined && isSessionStatus(statusRaw)
+          ? { status: statusRaw }
+          : {}),
+        ...(since !== undefined ? { since } : {}),
+        ...(until !== undefined ? { until } : {}),
+      });
+      targetIds = listed.sessions.map((s) => String(s.sessionId));
+    } else {
+      syntax("session rm requires at least one SESSION_ID or filter.");
+    }
+
+    const removedSessions: string[] = [];
+    const runIdsToRemove: string[] = [];
+    const failed: Array<{ readonly id: string; readonly error: string }> = [];
+
+    for (const id of targetIds) {
+      const detail = this.sessionRegistry.getSessionDetail(id);
+      if (detail) {
+        try {
+          const res = await this.sessionRegistry.removeSession(
+            detail.sessionId,
+          );
+          if (res.removed) {
+            removedSessions.push(detail.sessionId);
+            if (res.runId) runIdsToRemove.push(res.runId);
+          }
+        } catch (cause) {
+          failed.push({ id, error: message(cause) });
+        }
+        continue;
+      }
+      try {
+        const runId = this.state.resolveRunId(id);
+        runIdsToRemove.push(runId);
+      } catch (cause) {
+        failed.push({ id, error: message(cause) });
+      }
+    }
+
+    let removedRuns: string[] = [];
+    let deletedOutputs: string[] = [];
+    const uniqueRunIds = [...new Set(runIdsToRemove)].filter((runId) => {
+      try {
+        this.state.run(runId);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+
+    if (uniqueRunIds.length > 0) {
+      const runResult = (await this.handleRunsRemove(
+        { ids: uniqueRunIds, deleteOutput },
+        diagnostic,
+      )) as {
+        removed?: string[];
+        unmountedPaths?: string[];
+        failed?: Array<{ id: string; error: string }>;
+      };
+      removedRuns = runResult.removed ?? [];
+      deletedOutputs = runResult.unmountedPaths ?? [];
+      if (runResult.failed) {
+        for (const item of runResult.failed) {
+          failed.push({ id: item.id, error: item.error });
+        }
+      }
+    }
+
+    return { removedSessions, removedRuns, deletedOutputs, failed };
   }
 
   // ---- Swarm domain handlers ----
@@ -3655,7 +4177,7 @@ export class DaemonService {
         } else if (
           !appCid &&
           !named &&
-          !effectiveTarget.startsWith("builtin:")
+          !isBuiltinReference(effectiveTarget)
         ) {
           resolvedTargetCid = this.state.resolve(effectiveTarget);
           localDefaultProbe = true;
@@ -4655,9 +5177,9 @@ export class DaemonService {
       rawBefore !== undefined ? this.state.resolveRunId(rawBefore) : undefined;
     const page = listHistory(this.state, filter, limit, before);
     const pinNames: Record<string, string> = {};
-    for (const pin of this.state.pins()) {
-      if (pin.status === "ready" && !pinNames[pin.cid]) {
-        pinNames[pin.cid] = pin.name;
+    for (const app of this.state.builtinApps()) {
+      if (!pinNames[app.cid]) {
+        pinNames[app.cid] = app.uri;
       }
     }
     return {
@@ -4957,7 +5479,7 @@ export class DaemonService {
           probeSession,
           { signal, diagnostic: noopDiagnostic },
         );
-      } else if (!appCid && !named && !effectiveTarget.startsWith("builtin:")) {
+      } else if (!appCid && !named && !isBuiltinReference(effectiveTarget)) {
         resolvedTargetCid = this.state.resolve(effectiveTarget);
         localDefaultProbe = true;
       } else {
@@ -5725,44 +6247,6 @@ export class DaemonService {
         return { items, swarm: url };
       },
 
-      fsPin: async ({ action, ref, swarm }) => {
-        if (action === "list") {
-          return {
-            pins: this.state.contentPins(),
-            archived: this.state.archivedPins(),
-            builtins: this.state.pins().map(pinDetails),
-          };
-        }
-        if (!ref) {
-          throw new SessionRegistryError(
-            "VALIDATION_ERROR",
-            `Parameter "ref" is required for fs_pin action "${action}".`,
-            { field: "ref" },
-            2,
-          );
-        }
-        if (action === "pin") {
-          const added = (await this.handleStorePinAdd(
-            {
-              ref,
-              ...(swarm !== undefined
-                ? { swarm: this.resolveDefaultSwarm(swarm) }
-                : {}),
-            },
-            noopDiagnostic,
-          )) as Record<string, unknown>;
-          return { ref, cid: added.cid ?? ref, pinned: true, details: added };
-        }
-        const canonical = pinReference(
-          this.state,
-          ref,
-          swarm !== undefined ? this.resolveDefaultSwarm(swarm) : undefined,
-        );
-        const store = await this.getStore();
-        await unpin(this.state, canonical.reference, storeFactoryFor(store));
-        return { ref, cid: canonical.reference, pinned: false };
-      },
-
       fsHistory: ({ limit, target, status }) => {
         const result = this.handleRunsList({
           ...(limit !== undefined ? { limit } : {}),
@@ -5789,6 +6273,18 @@ export class DaemonService {
             ...(r.endedAt ? { finishedAt: r.endedAt } : {}),
           })),
         });
+      },
+
+      sessionListUnified: (params) => this.listUnifiedSessions(params),
+
+      sessionInspectUnified: async (sessionId) => {
+        const detail = await this.inspectUnifiedSession(sessionId);
+        return {
+          session: detail.session as Record<string, unknown>,
+          tools: detail.tools,
+          views: detail.views,
+          ...(detail.run !== undefined ? { run: detail.run } : {}),
+        };
       },
 
       // ---- 4. Profile ----

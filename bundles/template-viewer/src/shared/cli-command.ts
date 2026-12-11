@@ -31,7 +31,7 @@ export function buildRenderCommand(
     const projectName = inputs.name?.trim() || "my-project";
     const args = [
       "ipab",
-      "templates",
+      "template",
       "render",
       quoteShell(templateSelector, shell),
       quoteShell(projectName, shell),

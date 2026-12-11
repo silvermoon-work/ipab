@@ -1,12 +1,13 @@
 import { CID } from "multiformats/cid";
 import { encodeSchema } from "@ipab/bundle";
+import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { HostError, object } from "./errors.js";
 import {
   templateBuiltinAlias,
   templateSchemaCid,
 } from "./template-definition.js";
 
-export const appBuiltinAlias = "builtin:node-app.v1";
+export const appBuiltinAlias = "builtin://schema/node-app.v1";
 export const appSchema = {
   contentType: "application/json",
   schema: {
@@ -66,9 +67,21 @@ export async function builtinAppSchema() {
   return block;
 }
 export function schemaAlias(source: string): string {
-  if (!source.startsWith("builtin:")) return source;
-  const cid = builtinTypes.get(source);
-  if (!cid) throw new HostError(`Unknown builtin type alias: ${source}.`);
+  if (!isBuiltinReference(source)) return source;
+  const parsed = parseBuiltinUri(source);
+  if (!parsed || parsed.kind !== "schema")
+    throw new HostError(
+      `Invalid builtin schema URI: ${source}. Use builtin://schema/<name>.`,
+      2,
+      "INVALID_BUILTIN_URI",
+    );
+  const cid = builtinTypes.get(parsed.uri);
+  if (!cid)
+    throw new HostError(
+      `Unknown builtin schema URI: ${source}.`,
+      2,
+      "INVALID_BUILTIN_URI",
+    );
   return cid;
 }
 

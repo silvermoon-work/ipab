@@ -151,9 +151,8 @@ Member creates a self-contained Request without needing private-network access:
 
 ```sh
 ipab profile --name Wei
-ipab swarm set work CONFIG_URL
-ipab swarm request work > request.json
-# Or write directly to a new file:
+ipab swarm join HUB_URL --owner OWNER_PUBKEY --alias work
+```
 ipab swarm request work --output request.json
 ipab --swarm work swarm export --output request-again.json
 ```
@@ -178,10 +177,9 @@ unregistered targets, use the explicit configuration URL for subsequent
 operations; use `swarm set` separately to include them in local lists and
 default selection.
 
-Local registration is independent of membership. Use
-`ipab swarm set work CONFIG_URL` to save a local alias, even before requesting
-membership or receiving approval. This command requires no network or account
-identity, does not start a node, and does not request or grant membership.
+Local registration is saved when you run
+`ipab swarm join HUB_URL --owner OWNER_PUBKEY --alias work` or
+`ipab swarm connect HUB_URL --owner OWNER_PUBKEY --alias work`.
 Operations requiring membership still check authorization. The first
 registration becomes the saved default only when no default exists. Setting the
 same mapping is idempotent. Each URL has at most one alias; setting a different
@@ -219,12 +217,12 @@ verifies exact Request/Owner/identity/resource bindings, decrypts, configures
 its private Kubo node and continues:
 
 ```sh
-ipab --swarm work swarm status --refresh
-ipab get ipab://work/notes/hello
-ipab --swarm work fs set notes/new --source CONTENT_CID
+ipab swarm status --refresh --swarm work
+ipab fs get ipab://work/notes/hello
+ipab fs set notes/new --source CONTENT_CID --swarm work
 ipab profile --name Wei --description "Developer"
-ipab --swarm work swarm members --refresh
-ipab --swarm work swarm profile --address /ip4/192.168.1.12/tcp/PORT/p2p/PEER_ID
+ipab swarm member list --refresh --swarm work
+ipab --swarm work profile --name "Wei (Work)"
 ```
 
 `swarm status` and `swarm members` default to protected inspection caches, with
@@ -301,9 +299,8 @@ name, not the Owner's personal name. The old `swarm request --name` and
 `swarm profile --address` and `--pivot true|false` configure this member's
 network hints and Pivot role, not personal data.
 
-`ipab --swarm work swarm members` lists every member including the Owner, with
-name, description, owner/member role, one PIVOT column, and full public key for
-`swarm exclude`. JSON is
+`ipab swarm member list --swarm work` lists every member including the Owner, with
+name, description, owner/member role, and full public key. JSON is
 `{configUrl, cache, local, members: [{publicKey, role, name, description, pivot, localStatus, peerId, updatedAt}]}`
 in Config directory order. Config/Member/Profile reads use batches of at most 16
 and fail the command on any invalid/unavailable record, after in-flight reads

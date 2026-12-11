@@ -34,8 +34,9 @@ import {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
 } from "./daemon-mcp-shell.js";
-import { builtinApps } from "./builtin-apps.js";
+import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { HostError } from "./host-error.js";
+import { killProcessTree } from "./process-kill.js";
 import type {
   ContextServer,
   KernelChannelEndpoint,
@@ -349,6 +350,14 @@ export interface SessionCloseResult {
   readonly published?: { readonly target: string; readonly cid: string } | null;
 }
 
+export interface SessionKillResult {
+  readonly sessionId: string;
+  readonly status: SessionStatus;
+  readonly pid: number | null;
+  readonly killed: boolean;
+  readonly reason: SessionStatusReason | null;
+}
+
 export interface SessionViewResult {
   readonly sessionId: string;
   readonly mode: SessionMode;
@@ -486,6 +495,7 @@ export interface ManagedDaemonApp {
     readonly cancel?: boolean;
     readonly reason?: string;
   }): Promise<void>;
+  kill?(reason?: string): Promise<void>;
 }
 
 export interface SessionRunHost {
@@ -678,10 +688,6 @@ interface InternalSession {
   exitCode: number | null;
   exitWaiters: Set<(result: SessionWaitResult) => void>;
 }
-
-const RESERVED_BUILTIN_APP_NAMES = new Set(
-  builtinApps.filter((entry) => entry.reserved).map((entry) => entry.name),
-);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1790,6 +1796,38 @@ function startInProcessManagedApp(
         : undefined;
       terminateChild(cancel, cancel ? reason : undefined);
       await exited;
+    },
+    async kill(reasonText?: string) {
+      cancellation = 137;
+      const err = new HostError(
+        reasonText ?? "Killed by user.",
+        137,
+        "CANCELLED",
+        "execution",
+      );
+      for (const req of ipcRequests.values()) req.abort(err);
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
+      if (!childExited) {
+        if (child.pid !== undefined) {
+          killProcessTree(child.pid, child);
+        } else {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process already exited.
+          }
+        }
+      }
+      await Promise.race([
+        exited,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1000);
+          t.unref();
+        }),
+      ]);
     },
   };
 }
@@ -3401,12 +3439,20 @@ export class SessionRegistry {
     let handedOff = false;
     try {
       const normalizedApp = params.app.trim();
-      const bareReserved = normalizedApp.startsWith("builtin:app.")
-        ? normalizedApp.slice("builtin:app.".length)
-        : normalizedApp;
-      const resolvedApp = RESERVED_BUILTIN_APP_NAMES.has(bareReserved)
-        ? normalizedApp
-        : await this.resolveTarget(params.app);
+      let resolvedApp: string;
+      if (isBuiltinReference(normalizedApp)) {
+        const parsed = parseBuiltinUri(normalizedApp)!;
+        if (parsed.kind !== "app") {
+          throw new HostError(
+            `Expected a builtin App URI (builtin://<app>), got "${normalizedApp}".`,
+            2,
+            "INVALID_BUILTIN_URI",
+          );
+        }
+        resolvedApp = parsed.uri;
+      } else {
+        resolvedApp = await this.resolveTarget(params.app);
+      }
       prepared = await this.runHost.prepareRun({
         origin: "exec",
         appCid: resolvedApp,
@@ -4898,6 +4944,118 @@ export class SessionRegistry {
       candidateOutputCid,
       error: "Waiting for CLI process to acknowledge close and unregister.",
     };
+  }
+
+  findSessionByRunId(runId: string): SessionDetail | undefined {
+    for (const session of this.sessions.values()) {
+      if (session.runId === runId) {
+        return this.toDetail(session);
+      }
+    }
+    return undefined;
+  }
+
+  getSessionDetail(idOrRunId: string): SessionDetail | undefined {
+    const direct = this.sessions.get(idOrRunId);
+    if (direct) return this.toDetail(direct);
+    return this.findSessionByRunId(idOrRunId);
+  }
+
+  async killSession(sessionId: string): Promise<SessionKillResult> {
+    const session = this.requireSession(sessionId);
+    if (
+      isSessionTerminal(session.status) &&
+      (session.pid === null || !this.isProcessAlive(session.pid))
+    ) {
+      return {
+        sessionId: session.sessionId,
+        status: session.status,
+        pid: session.pid,
+        killed: false,
+        reason: session.reason ?? null,
+      };
+    }
+
+    session.unsubChannelClose?.();
+    session.unsubChannelClose = undefined;
+    session.channelEndpoint = undefined;
+    session.attachedViewports.clear();
+
+    const client = session.downstreamClient;
+    session.downstreamClient = undefined;
+    await client?.close().catch(() => {});
+
+    let killed = false;
+    if (session.managedApp) {
+      const app = session.managedApp;
+      session.managedApp = undefined;
+      if (app.kill) {
+        await app.kill("Killed by user.");
+        killed = true;
+      } else if (session.pid !== null) {
+        killed = killProcessTree(session.pid).killed;
+      }
+    } else if (session.pid !== null) {
+      killed = killProcessTree(session.pid).killed;
+    }
+
+    if (session.runId && this.runHost) {
+      await this.runHost
+        .cancelRun(session.runId, {
+          exitCode: 137,
+          reason: "Killed by user.",
+        })
+        .catch(() => {});
+    }
+
+    this.setStatus(
+      session,
+      "interrupted",
+      "user_cancelled",
+      "daemon",
+      "Killed by user.",
+      { code: null, signal: "SIGKILL" },
+    );
+    session.saved = false;
+    await this.persist();
+    this.emitSessionState(session);
+
+    return {
+      sessionId: session.sessionId,
+      status: session.status,
+      pid: session.pid,
+      killed,
+      reason: session.reason ?? null,
+    };
+  }
+
+  async removeSession(
+    sessionId: string,
+  ): Promise<{ readonly removed: boolean; readonly runId: string | null }> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { removed: false, runId: null };
+    if (!isSessionTerminal(session.status)) {
+      if (
+        session.status === "disconnected" &&
+        session.pid !== null &&
+        this.isProcessAlive(session.pid)
+      ) {
+        throw new SessionRegistryError(
+          "SESSION_PROCESS_ALIVE",
+          `Session "${sessionId}" is disconnected with a live process (pid ${String(session.pid)}). Kill it with "ipab session kill ${sessionId}" before removing.`,
+        );
+      }
+      if (session.status !== "disconnected") {
+        throw new SessionRegistryError(
+          "SESSION_ACTIVE",
+          `Session "${sessionId}" is ${session.status}. Close or kill it before removing.`,
+        );
+      }
+    }
+    const runId = session.runId;
+    this.sessions.delete(sessionId);
+    await this.persist();
+    return { removed: true, runId };
   }
 
   async shutdown(): Promise<void> {

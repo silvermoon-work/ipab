@@ -306,16 +306,8 @@ export class ExplorerHost {
           reason,
           closure:
             "IPLD links only; Artifact value and previous are separate objects",
-          builtin: this.builtins.pins.some((pin) => pin.cid === cid),
-          pins: this.state
-            .contentPins()
-            .filter((pin) => pin.cid === cid || pin.targetCid === cid)
-            .map((pin) => ({
-              owner: pin.owner,
-              status: pin.status,
-              backend: "local-store",
-              lifecycle: "persistent-record",
-            })),
+          builtin: this.builtins.apps.some((app) => app.cid === cid),
+          pins: [],
           holds: this.state
             .holds()
             .filter((hold) => hold.roots.includes(cid))

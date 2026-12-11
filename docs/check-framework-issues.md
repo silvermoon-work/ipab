@@ -20,7 +20,7 @@ Check 套件初次迁移与本项目 onboarding 实操后，暴露出的 6 个�
   - `bundles/silvermoon-commit-check`（2 个 Checkpoints，输入
     `{ repoRoot, snapshot, allowDelete? }`）
   - `templates/silvermoon-idea`（Project Template Bundle，通过
-    `ipab templates render` 渲染新 Idea）
+    `ipab template render` 渲染新 Idea）
   - `skills/silvermoon`（IPAB Agent Skill Bundle）
   - `templates/check`（新版统一 Check Bundle 源码工程模板）
 

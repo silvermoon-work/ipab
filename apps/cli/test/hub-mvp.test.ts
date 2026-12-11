@@ -227,7 +227,7 @@ describe(
     it("Explorer keeps local-only reads offline and separates verified HEAD, metadata fetch and retention records", async () => {
       const { root, owner, server } = await startTestHub();
       const builtins = await builtinContent();
-      const state = new State(join(root, "explorer-state"), builtins.pins);
+      const state = new State(join(root, "explorer-state"), builtins.apps);
       let gatewayRequests = 0;
       const gateway = createServer((_request, response) => {
         gatewayRequests++;
@@ -324,7 +324,7 @@ describe(
             signal,
           ),
         ).rejects.toThrow("Verify");
-        const builtin = builtins.pins[0]!;
+        const builtin = builtins.apps[0]!;
         expect(
           await explorer.handle(
             { operation: "status", cid: builtin.cid },
@@ -4562,10 +4562,9 @@ describe(
         runHubCommand(
           {
             flags: { json: false },
-            path: "hub authority update",
+            path: "swarm authority update",
             positional: [],
             options: { url: hub.url, owner: hub.engine.owner },
-            hubKeys: [],
           },
           ownerState,
           makeIo().io,

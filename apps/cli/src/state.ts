@@ -3,6 +3,9 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import type { StoreConfiguration } from "@ipab/ipfs-store";
+import { builtinTypes } from "./app-definition.js";
+import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
+import type { BuiltinAppEntry } from "./builtins.js";
 import {
   LOCAL_SWARM_ALIAS,
   LOCAL_SWARM_URL,
@@ -106,7 +109,16 @@ export interface SearchIndexQueryResult {
 }
 const projectionVersion = 2;
 export function swarmAlias(value: string): void {
-  pinName(value);
+  if (isBuiltinReference(value))
+    syntax("Built-in names are reserved and cannot be used as a Swarm alias.");
+  if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(value))
+    syntax("Invalid Swarm alias.");
+  try {
+    CID.parse(value);
+  } catch {
+    return;
+  }
+  syntax("A Swarm alias must not itself be a CID.");
 }
 export interface RunRecord {
   id: string;
@@ -135,38 +147,6 @@ export interface Hold {
   session: string | null;
   recordId: string | null;
 }
-export type PinMetadata =
-  | { kind: "bundle"; title: string; schemaCid: string }
-  | { kind: "schema"; title: string; schemaCid: string }
-  | { kind: "content"; title: null; schemaCid: null };
-export interface NamedPin {
-  name: string;
-  cid: string;
-  owner: string;
-  status: "pending" | "ready" | "deleting";
-  metadata: PinMetadata | null;
-  builtin?: true;
-}
-export interface ContentPin {
-  reference: string;
-  owner: string;
-  cid: string | null;
-  targetCid: string | null;
-  swarm: string | null;
-  name: string | null;
-  status: "pending" | "ready" | "deleting";
-  freshness: "current" | "stale" | "missing";
-  error: string | null;
-}
-export function bundlePinMetadata(pin: NamedPin) {
-  if (pin.status !== "ready" || !pin.metadata)
-    throw new HostError(
-      `Packaged reference "${pin.name}" is ${pin.status}; reinstall a verified CLI package before using it.`,
-    );
-  if (pin.metadata.kind !== "bundle")
-    throw new HostError(`Packaged reference "${pin.name}" is not a Bundle.`);
-  return pin.metadata;
-}
 
 export function exactCid(value: string, schema = false): string {
   let cid: CID;
@@ -178,23 +158,6 @@ export function exactCid(value: string, schema = false): string {
   if (schema && (cid.code !== 0x71 || cid.multihash.code !== 0x12))
     syntax("Schema must be a DAG-CBOR SHA-256 block CID.");
   return cid.toString();
-}
-
-export function pinName(value: string, builtin = false): void {
-  if (value.startsWith("builtin:")) {
-    if (builtin && /^builtin:[A-Za-z][A-Za-z0-9._-]*$/.test(value)) return;
-    syntax(
-      "Built-in pins are read-only and cannot be added, deleted or renamed.",
-    );
-  }
-  if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(value))
-    syntax("Invalid pin name; builtin names are reserved.");
-  try {
-    CID.parse(value);
-  } catch {
-    return;
-  }
-  syntax("A pin name must not itself be a CID.");
 }
 
 function persistedHold(value: string, owner: string): Hold {
@@ -260,10 +223,9 @@ export class State {
   readonly identity: string;
   readonly directory: string;
   readonly legacyRegistrationCount: number;
-  readonly legacyPinCount: number;
   constructor(
     directory: string,
-    private readonly builtins: readonly NamedPin[] = [],
+    private readonly builtins: readonly BuiltinAppEntry[] = [],
     env: NodeJS.ProcessEnv = process.env,
     wrapDb?: (db: DatabaseSync) => DatabaseSync,
   ) {
@@ -285,14 +247,13 @@ export class State {
         const legacyTables = new Set(
           this.db
             .prepare(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('aliases','named_pins','registrations','legacy_user_registrations')",
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('aliases','registrations','legacy_user_registrations')",
             )
             .all()
             .map((row) => String(row.name)),
         );
         if (
           !legacyTables.has("aliases") &&
-          !legacyTables.has("named_pins") &&
           !legacyTables.has("registrations")
         ) {
           identityRow = this.db.prepare("SELECT id FROM identity").get();
@@ -310,7 +271,6 @@ export class State {
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       DROP TABLE IF EXISTS aliases;
-      CREATE TABLE IF NOT EXISTS content_pins (reference TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS swarms (cid TEXT PRIMARY KEY, alias TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS swarm_headers (account TEXT NOT NULL, swarm TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (account,swarm));
       CREATE TABLE IF NOT EXISTS swarm_projection_checkpoints (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, state_cid TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (account,swarm));
@@ -324,28 +284,6 @@ export class State {
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS local_swarm (id INTEGER PRIMARY KEY CHECK (id = 1), head_cid TEXT NOT NULL, value_cid TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
         this.transaction(() => {
-          if (
-            this.db
-              .prepare(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='named_pins'",
-              )
-              .get()
-          ) {
-            if (
-              this.db
-                .prepare(
-                  "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_named_pins'",
-                )
-                .get()
-            )
-              throw new HostError(
-                "Both named_pins and legacy_named_pins exist; preserve both and resolve the archive conflict before retrying.",
-              );
-            this.db.exec("ALTER TABLE named_pins RENAME TO legacy_named_pins");
-          }
-          this.db.exec(
-            "CREATE TABLE IF NOT EXISTS legacy_named_pins (name TEXT PRIMARY KEY, owner TEXT UNIQUE NOT NULL, value TEXT NOT NULL)",
-          );
           if (
             this.db
               .prepare(
@@ -382,11 +320,6 @@ export class State {
         );
         identityRow = this.db.prepare("SELECT id FROM identity").get();
       }
-      this.legacyPinCount = Number(
-        this.db
-          .prepare("SELECT COUNT(*) AS count FROM legacy_named_pins")
-          .get()!.count,
-      );
       this.legacyRegistrationCount = hasLegacyUserRegistrations
         ? Number(
             this.db
@@ -1015,150 +948,46 @@ export class State {
       try {
         CID.parse(value);
       } catch {
-        const pin = value.startsWith("builtin:") ? this.pin(value) : undefined;
-        if (pin) {
-          const metadata = bundlePinMetadata(pin);
-          if (schema) return metadata.schemaCid;
-          return exactCid(pin.cid, schema);
+        if (isBuiltinReference(value)) {
+          const parsed = parseBuiltinUri(value)!;
+          if (parsed.kind === "app") {
+            const entry = this.builtinApp(parsed.uri);
+            if (entry) {
+              if (schema) return entry.schemaCid;
+              return exactCid(entry.cid, schema);
+            }
+          } else {
+            const schemaCid = builtinTypes.get(parsed.uri);
+            if (schemaCid) return exactCid(schemaCid, schema);
+          }
         }
         throw new HostError(
-          `Unknown CID or packaged builtin reference "${value}". Local content aliases are unsupported; use an exact CID or a Swarm IPAB URI.`,
+          `Unknown CID or packaged builtin reference "${value}". Local content aliases are unsupported; use an exact CID, builtin://<app>, builtin://schema/<name>, or a Swarm IPAB URI.`,
         );
       }
       throw error;
     }
   }
-  pins(): NamedPin[] {
+  builtinApps(): BuiltinAppEntry[] {
     return [...this.builtins];
   }
-  pin(name: string): NamedPin | undefined {
-    const builtin = this.builtins.find((pin) => pin.name === name);
-    if (builtin) return builtin;
-    return undefined;
-  }
-  private readPin(name: string, owner: string, value: string): NamedPin {
-    const data = object(JSON.parse(value) as unknown, "named pin");
-    if (
-      data.name !== name ||
-      data.owner !== owner ||
-      typeof data.cid !== "string" ||
-      (data.status !== "pending" &&
-        data.status !== "ready" &&
-        data.status !== "deleting")
-    )
-      throw new HostError("Invalid persisted named pin; recovery is blocked.");
-    exactCid(data.cid);
-    let metadata: PinMetadata | null = null;
-    if (data.metadata !== null) {
-      const value = object(data.metadata, "pin type metadata");
-      if (value.kind === "content") {
-        if (value.title !== null || value.schemaCid !== null)
-          throw new HostError("Invalid persisted pin type metadata.");
-        metadata = { kind: "content", title: null, schemaCid: null };
-      } else {
-        if (
-          (value.kind !== "bundle" && value.kind !== "schema") ||
-          typeof value.title !== "string" ||
-          !value.title.trim() ||
-          typeof value.schemaCid !== "string"
-        )
-          throw new HostError("Invalid persisted pin type metadata.");
-        metadata = {
-          kind: value.kind,
-          title: value.title,
-          schemaCid: exactCid(value.schemaCid, true),
-        };
-      }
-    } else if (data.status === "ready")
-      throw new HostError("Ready pin is missing type metadata.");
-    return {
-      name,
-      cid: data.cid,
-      owner,
-      status: data.status,
-      metadata,
-    };
-  }
-  archivedPins(): NamedPin[] {
-    return this.db
-      .prepare("SELECT name,owner,value FROM legacy_named_pins ORDER BY name")
-      .all()
-      .map((row) =>
-        this.readPin(String(row.name), String(row.owner), String(row.value)),
-      );
-  }
-  contentPins(): ContentPin[] {
-    return this.db
-      .prepare(
-        "SELECT reference,owner,value FROM content_pins ORDER BY reference",
-      )
-      .all()
-      .map((row) => {
-        const pin = JSON.parse(String(row.value)) as ContentPin;
-        if (
-          pin.reference !== row.reference ||
-          pin.owner !== row.owner ||
-          !["pending", "ready", "deleting"].includes(pin.status) ||
-          !["current", "stale", "missing"].includes(pin.freshness) ||
-          (pin.error !== null && typeof pin.error !== "string") ||
-          (pin.cid !== null && typeof pin.cid !== "string") ||
-          (pin.targetCid !== null && typeof pin.targetCid !== "string") ||
-          (pin.swarm !== null && typeof pin.swarm !== "string") ||
-          (pin.name !== null && typeof pin.name !== "string")
-        )
-          throw new HostError(
-            "Invalid persisted content pin; recovery is blocked.",
-          );
-        if (pin.cid) exactCid(pin.cid);
-        if (pin.targetCid) exactCid(pin.targetCid);
-        if (pin.swarm) swarmUrl(pin.swarm);
-        if (
-          (pin.swarm === null) !== (pin.name === null) ||
-          (pin.swarm === null &&
-            (exactCid(pin.reference) !== pin.reference ||
-              (pin.cid !== null && pin.cid !== pin.reference))) ||
-          (pin.swarm !== null &&
-            (!pin.reference.startsWith("ipab://") ||
-              (pin.name === "" &&
-                !/^ipab:\/\/[^/]+\/$/u.test(pin.reference)))) ||
-          (pin.status === "ready" && (!pin.cid || !pin.targetCid))
-        )
-          throw new HostError(
-            "Invalid persisted pin reference/version binding; recovery is blocked.",
-          );
-        return pin;
-      });
-  }
-  contentPin(reference: string): ContentPin | undefined {
-    return this.contentPins().find((pin) => pin.reference === reference);
-  }
-  saveContentPin(pin: ContentPin): void {
-    if (
-      !this.db
-        .prepare(
-          "INSERT INTO content_pins VALUES (?,?,?) ON CONFLICT(reference) DO UPDATE SET value=excluded.value WHERE owner=excluded.owner",
-        )
-        .run(pin.reference, pin.owner, JSON.stringify(pin)).changes
-    )
-      throw new HostError("Content pin reference is occupied.");
-  }
-  deleteContentPin(reference: string): void {
-    this.db
-      .prepare("DELETE FROM content_pins WHERE reference=?")
-      .run(reference);
-  }
-  isPinOwner(owner: string): boolean {
-    return Boolean(
-      this.db
-        .prepare(
-          "SELECT 1 FROM content_pins WHERE owner=? UNION ALL SELECT 1 FROM legacy_named_pins WHERE owner=?",
-        )
-        .get(owner, owner),
+  builtinApp(uriOrName: string): BuiltinAppEntry | undefined {
+    return this.builtins.find(
+      (entry) => entry.uri === uriOrName || entry.name === uriOrName,
     );
   }
-  deletePin(name: string): void {
-    pinName(name);
-    this.db.prepare("DELETE FROM legacy_named_pins WHERE name=?").run(name);
+  isLegacyPinHoldOwner(owner: string): boolean {
+    return (
+      owner.startsWith(`ipab:${this.identity}:pin:`) ||
+      /^ipab:[^:]+:pin:/i.test(owner)
+    );
+  }
+  dropLegacyPinTables(): void {
+    this.db.exec(`
+      DROP TABLE IF EXISTS content_pins;
+      DROP TABLE IF EXISTS legacy_named_pins;
+      DROP TABLE IF EXISTS named_pins;
+    `);
   }
   runs(): RunRecord[] {
     return this.db

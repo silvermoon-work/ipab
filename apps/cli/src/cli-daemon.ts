@@ -14,6 +14,7 @@ import {
 } from "@ipab/app-sdk/protocol";
 import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { CID } from "multiformats/cid";
+import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import {
   isLocalSwarm,
   LOCAL_SWARM_URL,
@@ -121,7 +122,6 @@ export async function openCliClient(
                 JSON.stringify({
                   items,
                   saved,
-                  legacyPinCount: state.legacyPinCount,
                   legacyRegistrationCount: state.legacyRegistrationCount,
                   stateDir: state.directory,
                 }),
@@ -240,7 +240,10 @@ export async function openCliClient(
 export async function resolveLocalPathIfPresent(
   input: string,
 ): Promise<string> {
-  if (/^ipab:\/\//i.test(input) || input.startsWith("builtin:")) return input;
+  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
+  if (isBuiltinReference(input)) {
+    return parseBuiltinUri(input)!.uri;
+  }
   if (parseNameReference(input)) return input;
   try {
     CID.parse(input);
@@ -269,6 +272,66 @@ export async function resolveLocalPathIfPresent(
   }
 }
 
+export async function resolveOpenOrExecTarget(
+  input: string,
+  explicitSwarm?: string,
+): Promise<string> {
+  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
+  if (isBuiltinReference(input)) {
+    return parseBuiltinUri(input)!.uri;
+  }
+  if (parseNameReference(input)) return input;
+  try {
+    CID.parse(input);
+    return input;
+  } catch {
+    /* Not a CID. */
+  }
+  const candidate = resolve(input);
+  if (
+    input.toLowerCase().endsWith(".car") ||
+    input.startsWith("./") ||
+    input.startsWith("../") ||
+    input.startsWith(".\\") ||
+    input.startsWith("..\\") ||
+    input === "." ||
+    input === ".." ||
+    (isAbsolute(input) && !(input.startsWith("/") && !input.startsWith("//")))
+  ) {
+    try {
+      await lstat(candidate);
+    } catch {
+      throw new HostError(
+        `Local path does not exist: ${candidate}.`,
+        1,
+        "ENOENT",
+      );
+    }
+    return candidate;
+  }
+  if (input.startsWith("/") && !input.startsWith("//")) {
+    try {
+      await lstat(candidate);
+      return candidate;
+    } catch {
+      if (!explicitSwarm) {
+        throw new HostError(
+          `Local path does not exist: ${candidate}. To target a Swarm path, use ipab://<swarm>${input} or pass --swarm.`,
+          1,
+          "ENOENT",
+        );
+      }
+      return input.replace(/^\/+/, "");
+    }
+  }
+  try {
+    await lstat(candidate);
+    return candidate;
+  } catch {
+    return input;
+  }
+}
+
 export function resolveSwarmFromList(
   swarms: readonly RegisteredSwarm[],
   reference: string,
@@ -286,7 +349,7 @@ export function resolveSwarmFromList(
     /* Fall through to unknown swarm error. */
   }
   throw new HostError(
-    `Unknown Swarm "${reference}". Run ipab swarm list or register it with ipab swarm set ALIAS CONFIG_URL.`,
+    `Unknown Swarm "${reference}". Run ipab swarm list or register it with ipab swarm connect.`,
   );
 }
 

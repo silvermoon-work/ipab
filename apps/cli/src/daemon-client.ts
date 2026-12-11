@@ -12,12 +12,8 @@ import {
 } from "./daemon-protocol.js";
 import { HostError } from "./host-error.js";
 import type { ConfigItem, ConfigKey, ConfigValue } from "./config.js";
-import type {
-  ContentPin,
-  NamedPin,
-  RegisteredSwarm,
-  RunRecord,
-} from "./state.js";
+import type { RegisteredSwarm, RunRecord } from "./state.js";
+import type { FsExportKind } from "./fs-export.js";
 import type {
   RemoveSwarmFsPathResult,
   SetSwarmFsPathResult,
@@ -34,8 +30,10 @@ import type {
   SessionCloseRequestSignal,
   SessionCloseResult,
   SessionDetail,
+  SessionKillResult,
   SessionStatus,
   SessionSummary,
+  SessionViewResult,
   SessionWaitResult,
   UnregisterCliSessionParams,
 } from "./daemon-session-registry.js";
@@ -765,6 +763,7 @@ export class DaemonClient {
     export: (
       params: {
         mode?: "get" | "render-template";
+        target?: string | undefined;
         ref?: string | undefined;
         destination?: string | undefined;
         swarm?: string | undefined;
@@ -776,69 +775,19 @@ export class DaemonClient {
       },
       options?: DaemonRequestOptions,
     ) =>
-      this.request<{ cid: string; destination: string; directory?: string }>(
-        "POST",
-        "/v1/store/export",
-        params,
-        options,
-      ),
-
-    listPins: (options?: DaemonRequestOptions) =>
       this.request<{
-        pins: ContentPin[];
-        archived: NamedPin[];
-        builtins: Record<string, unknown>[];
-      }>("GET", "/v1/store/pins", undefined, options),
-
-    getPin: (
-      ref: string,
-      params: {
-        swarm?: string | undefined;
-        details?: boolean | undefined;
-      } = {},
-      options?: DaemonRequestOptions,
-    ) => {
-      const qs = new URLSearchParams();
-      if (params.swarm) qs.set("swarm", params.swarm);
-      if (params.details) qs.set("details", "true");
-      const suffix = qs.size ? `?${qs.toString()}` : "";
-      return this.request<ContentPin | NamedPin | Record<string, unknown>>(
-        "GET",
-        `/v1/store/pins/${encodeURIComponent(ref)}${suffix}`,
-        undefined,
-        options,
-      );
-    },
-
-    addPin: (
-      params: {
-        ref: string;
-        swarm?: string | undefined;
-        refresh?: boolean | undefined;
-      },
-      options?: DaemonRequestOptions,
-    ) => this.request<ContentPin>("POST", "/v1/store/pins", params, options),
-
-    removePin: (
-      ref: string,
-      params: { swarm?: string | undefined } = {},
-      options?: DaemonRequestOptions,
-    ) => {
-      const qs = new URLSearchParams();
-      if (params.swarm) qs.set("swarm", params.swarm);
-      const suffix = qs.size ? `?${qs.toString()}` : "";
-      return this.request<{
-        reference: string;
-        releasedOwners: string[];
-        retentionClaimsReleased: boolean;
-        garbageCollectionGuaranteed: boolean;
-      }>(
-        "DELETE",
-        `/v1/store/pins/${encodeURIComponent(ref)}${suffix}`,
-        undefined,
-        options,
-      );
-    },
+        target?: string;
+        swarm?: string;
+        targetCid?: string;
+        cid: string;
+        kind?: FsExportKind;
+        unwrapped?: boolean;
+        raw?: boolean;
+        destination: string;
+        directory?: string;
+        filesWritten?: number;
+        bytesWritten?: number;
+      }>("POST", "/v1/store/export", params, options),
 
     usage: (options?: DaemonRequestOptions) =>
       this.request<{ cachedBytes: number; pinnedBytes: number }>(
@@ -882,16 +831,6 @@ export class DaemonClient {
         undefined,
         options,
       ),
-
-    set: (
-      params: { alias: string; url: string; expectedTarget?: string | null },
-      options?: DaemonRequestOptions,
-    ) =>
-      this.request<{
-        configUrl: string;
-        alias: string | null;
-        savedCurrent: string | null;
-      }>("POST", "/v1/swarms/set", params, options),
 
     remove: (params: { swarm: string }, options?: DaemonRequestOptions) =>
       this.request<{ removed: string; savedCurrent: string | null }>(
@@ -1010,6 +949,33 @@ export class DaemonClient {
       params: { swarm: string; refresh?: boolean | undefined },
       options?: DaemonRequestOptions,
     ) => this.request("POST", "/v1/swarms/status", params, options),
+
+    sync: (
+      params: { swarm?: string | undefined } = {},
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        swarm: string;
+        previousHeadCid: string | null;
+        headCid: string;
+        updated: boolean;
+      }>("POST", "/v1/swarms/sync", params, options),
+
+    resolveBinding: (
+      params: {
+        targetOrSchema: string;
+        swarm?: string | undefined;
+        refresh?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        target: string | null;
+        schemaCid: string;
+        appCid: string;
+        source: string;
+        builtinDefault: boolean;
+      }>("POST", "/v1/swarms/bindings/resolve", params, options),
 
     governance: (
       action: "profile",
@@ -1429,21 +1395,37 @@ export class DaemonClient {
 
   readonly sessions = {
     list: (
-      params: { includeCrashed?: boolean; status?: SessionStatus } = {},
+      params: {
+        all?: boolean;
+        includeArchived?: boolean;
+        includeCrashed?: boolean;
+        status?: SessionStatus;
+        app?: string;
+        since?: string;
+        until?: string;
+        limit?: number;
+        before?: string;
+      } = {},
       options?: DaemonRequestOptions,
     ) => {
       const qs = new URLSearchParams();
+      if (params.all) qs.set("all", "true");
+      if (params.includeArchived) qs.set("includeArchived", "true");
       if (params.includeCrashed === false) {
         qs.set("includeCrashed", "false");
       }
       if (params.status !== undefined) qs.set("status", params.status);
+      if (params.app !== undefined) qs.set("app", params.app);
+      if (params.since !== undefined) qs.set("since", params.since);
+      if (params.until !== undefined) qs.set("until", params.until);
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params.before !== undefined) qs.set("before", params.before);
       const suffix = qs.size ? `?${qs.toString()}` : "";
-      return this.request<{ sessions: SessionSummary[] }>(
-        "GET",
-        `/v1/sessions${suffix}`,
-        undefined,
-        options,
-      );
+      return this.request<{
+        sessionStatusVersion: 2;
+        sessions: Array<SessionSummary & Record<string, unknown>>;
+        nextBefore: string | null;
+      }>("GET", `/v1/sessions${suffix}`, undefined, options);
     },
 
     inspect: (sessionId: string, options?: DaemonRequestOptions) =>
@@ -1451,6 +1433,7 @@ export class DaemonClient {
         session: SessionDetail;
         tools: AppToolSpec[];
         views: AppViewSpec[];
+        run?: RunRecord;
       }>(
         "GET",
         `/v1/sessions/${encodeURIComponent(sessionId)}`,
@@ -1563,11 +1546,87 @@ export class DaemonClient {
         params,
         options,
       ),
+
+    kill: (sessionId: string, options?: DaemonRequestOptions) =>
+      this.request<SessionKillResult>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/kill`,
+        {},
+        options,
+      ),
+
+    view: (
+      sessionId: string,
+      params: { viewUri?: string } = {},
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<
+        SessionViewResult & {
+          browserHostPath: string | null;
+          views: AppViewSpec[];
+        }
+      >(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/view`,
+        params,
+        options,
+      ),
+
+    call: (
+      sessionId: string,
+      params: { tool: string; arguments?: Record<string, unknown> },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        sessionId: string;
+        tool: string;
+        isError: boolean;
+        content: unknown[];
+        structuredContent?: Record<string, unknown>;
+      }>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/call`,
+        params,
+        options,
+      ),
+
+    rm: (
+      params: {
+        ids?: string[];
+        filters?: {
+          app?: string;
+          status?: SessionStatus;
+          since?: string;
+          until?: string;
+        };
+        deleteOutput?: boolean;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        removedSessions: string[];
+        removedRuns: string[];
+        deletedOutputs: string[];
+        failed: Array<{ id: string; error: string }>;
+      }>("POST", "/v1/sessions/rm", params, options),
   };
 
   // ---- 6. /v1/daemon/* ----
 
   readonly daemon = {
+    status: (options?: DaemonRequestOptions) =>
+      this.request<{
+        running: true;
+        pid: number;
+        port: number;
+        stateDir: string;
+        startedAt: string;
+        uptimeMs: number;
+        activeSessions: number;
+        totalSessions: number;
+        swarmsCount: number;
+      }>("GET", "/v1/daemon/status", undefined, options),
+
     shutdown: async (options?: DaemonRequestOptions): Promise<{ ok: true }> => {
       const result = await this.request<{ ok: true }>(
         "POST",

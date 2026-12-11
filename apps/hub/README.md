@@ -22,9 +22,9 @@ ipab-hub serve
 - `ipab-hub serve [--dir DIR] [--listen HOST:PORT] [--trust-proxy] [--join-code CODE | --no-join-requests] [--json]`
 - Global flags: `-h`/`--help`, `-v`/`--version`, `--json`
 
-> Owner remote administration (`ipab hub ui`, `request`, `member`, `authority`)
-> lives in `@ipab/cli` (`ipab`), so Owner private keys never need to stay on the
-> Hub host after `init`.
+> Owner remote administration (`ipab swarm member`, `ipab swarm request`,
+> `ipab swarm authority`) lives in `@ipab/cli` (`ipab`), so Owner private keys
+> never need to stay on the Hub host after `init`.
 
 ## Environment Variables
 

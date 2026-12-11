@@ -1,17 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, realpath, rmdir, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import { blockLength, headerLength } from "@ipld/car/buffer-writer";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
-import { bundleLimits, openBundle } from "@ipab/bundle";
+import { openBundle } from "@ipab/bundle";
 import { IpfsStore, type IpfsClient } from "@ipab/ipfs-store";
-import { nodeError, scaffoldFiles } from "./authoring.js";
 import { HostError } from "./errors.js";
-import { getBundle } from "./get.js";
+import { exportFsTarget, type FsExportResult } from "./fs-export.js";
 import {
   DEFAULT_HUB_LIMITS,
   MAX_CLIENT_BATCH_BYTES,
@@ -55,7 +53,6 @@ import {
 } from "./hub-store.js";
 import type { Identity } from "./identity.js";
 import { publicationSource } from "./publish-source.js";
-import { relativePath } from "./space.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   decodeUnixfsDirectory,
@@ -410,35 +407,6 @@ function validateHubLimits(raw: unknown): HubLimits {
     maxBatchBytes: check("maxBatchBytes", MAX_CLIENT_BATCH_BYTES),
     maxMutationOps: check("maxMutationOps", MAX_CLIENT_MUTATION_OPS),
   };
-}
-
-function assertSafeChildSegment(name: string): void {
-  if (
-    !name ||
-    name === "." ||
-    name === ".." ||
-    name.includes("/") ||
-    name.includes("\\") ||
-    name.includes(":") ||
-    name.includes("\u0000")
-  ) {
-    throw new HostError(
-      `Unsafe export path segment "${name}" rejected to prevent path traversal.`,
-    );
-  }
-}
-
-function assertPathInsideRoot(rootDir: string, relativeTarget: string): void {
-  const resolvedRoot = resolve(rootDir);
-  const resolvedTarget = resolve(resolvedRoot, relativeTarget);
-  if (
-    resolvedTarget !== resolvedRoot &&
-    !resolvedTarget.startsWith(`${resolvedRoot}${sep}`)
-  ) {
-    throw new HostError(
-      `Export target "${relativeTarget}" escapes output directory.`,
-    );
-  }
 }
 
 export class HubClient {
@@ -1487,21 +1455,30 @@ export class HubClient {
   async exportTarget(
     target: { path?: string; cid?: string },
     outputDir?: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<{ cid: string; directory: string; seq: number; headCid: string }> {
+    options?: { raw?: boolean; signal?: AbortSignal },
+  ): Promise<
+    FsExportResult & {
+      directory: string;
+      seq: number;
+      headCid: string;
+    }
+  > {
     const { info, snapshot } = await this.fetchVerifiedInfo({
       ...(options?.signal ? { signal: options.signal } : {}),
     });
     const { store } = this.createHubStore();
     try {
       let targetCid: CID;
+      let sourcePath: string | undefined;
       if (target.cid) {
         targetCid = CID.parse(target.cid).toV1();
+        sourcePath = target.path;
       } else {
         const normalized = normalizeSwarmFsPath(target.path ?? "", {
           allowRoot: true,
           allowTrailingSlash: true,
         });
+        sourcePath = normalized.path;
         const resolved = normalized.isRoot
           ? snapshot.fsRootCid.toV1()
           : await resolveUnixfsPath(
@@ -1519,141 +1496,18 @@ export class HubClient {
         targetCid = resolved.toV1();
       }
 
-      // Check if target is a valid IPAB Content Bundle first.
-      let isBundle = false;
-      try {
-        await openBundle(targetCid, {
-          resolveCid: (cid) => store.block.get(cid.toString()),
-        });
-        isBundle = true;
-      } catch {
-        isBundle = false;
-      }
-
-      if (isBundle) {
-        const directory = await getBundle(
-          store,
-          targetCid.toString(),
-          outputDir,
-        );
-        return {
-          cid: targetCid.toString(),
-          directory,
-          seq: info.seq,
-          headCid: info.headCid,
-        };
-      }
-
-      // Plain UnixFS file or directory fallback with strict traversal/symlink/budget enforcement.
-      const files = new Map<string, Uint8Array>();
-      let totalBytes = 0;
-      const node = await store.read(targetCid, {
+      const exported = await exportFsTarget(store, targetCid.toString(), {
+        ...(outputDir !== undefined ? { output: outputDir } : {}),
+        ...(options?.raw !== undefined ? { raw: options.raw } : {}),
+        ...(sourcePath !== undefined ? { sourcePath } : {}),
         ...(options?.signal ? { signal: options.signal } : {}),
       });
-      if (node.type === "directory") {
-        const collectDir = async (
-          root: CID,
-          rel: string,
-          depth: number,
-        ): Promise<void> => {
-          if (depth > bundleLimits.depth || files.size > bundleLimits.files) {
-            throw new HostError("Download tree exceeds Bundle limits.");
-          }
-          const entry = await store.read(root, {
-            ...(options?.signal ? { signal: options.signal } : {}),
-          });
-          if (entry.type === "directory") {
-            for await (const child of entry.entries()) {
-              assertSafeChildSegment(child.name);
-              const nextRel = rel ? `${rel}/${child.name}` : child.name;
-              relativePath(nextRel);
-              await collectDir(child.cid, nextRel, depth + 1);
-            }
-          } else {
-            if (files.size >= bundleLimits.files) {
-              throw new HostError("Download tree exceeds file count limit.");
-            }
-            const chunks: Uint8Array[] = [];
-            let size = 0;
-            for await (const chunk of entry.content()) {
-              totalBytes += chunk.byteLength;
-              size += chunk.byteLength;
-              if (totalBytes > bundleLimits.bytes) {
-                throw new HostError("Download exceeds byte budget.");
-              }
-              chunks.push(chunk);
-            }
-            const buf = new Uint8Array(size);
-            let offset = 0;
-            for (const chunk of chunks) {
-              buf.set(chunk, offset);
-              offset += chunk.byteLength;
-            }
-            files.set(rel, buf);
-          }
-        };
-        await collectDir(targetCid, "", 0);
-      } else {
-        const chunks: Uint8Array[] = [];
-        let size = 0;
-        for await (const chunk of node.content()) {
-          totalBytes += chunk.byteLength;
-          size += chunk.byteLength;
-          if (totalBytes > bundleLimits.bytes) {
-            throw new HostError("Download exceeds byte budget.");
-          }
-          chunks.push(chunk);
-        }
-        const buf = new Uint8Array(size);
-        let offset = 0;
-        for (const chunk of chunks) {
-          buf.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        const candidateName =
-          target.path?.split("/").filter(Boolean).at(-1) ??
-          targetCid.toString();
-        assertSafeChildSegment(candidateName);
-        relativePath(candidateName);
-        files.set(candidateName, buf);
-      }
-
-      const directory =
-        outputDir === undefined
-          ? await mkdtemp(join(await realpath(tmpdir()), "ipab-hub-get-"))
-          : resolve(outputDir);
-      try {
-        for (let current = directory; ; current = dirname(current)) {
-          try {
-            const infoStat = await lstat(current);
-            if (infoStat.isSymbolicLink() || !infoStat.isDirectory()) {
-              throw new HostError(
-                "Download destination must not cross a symlink or file.",
-              );
-            }
-          } catch (cause) {
-            if (!nodeError(cause, "ENOENT") && !nodeError(cause, "ENOTDIR")) {
-              throw cause;
-            }
-          }
-          if (dirname(current) === current) break;
-        }
-        for (const relTarget of files.keys()) {
-          assertPathInsideRoot(directory, relTarget);
-        }
-        const writtenDir = await scaffoldFiles(directory, files);
-        return {
-          cid: targetCid.toString(),
-          directory: writtenDir,
-          seq: info.seq,
-          headCid: info.headCid,
-        };
-      } catch (cause) {
-        if (outputDir === undefined) {
-          await rmdir(directory).catch(() => {});
-        }
-        throw cause;
-      }
+      return {
+        ...exported,
+        directory: exported.destination,
+        seq: info.seq,
+        headCid: info.headCid,
+      };
     } finally {
       await store.close();
     }

@@ -6,15 +6,29 @@ import {
   builtinAppSchema,
 } from "./app-definition.js";
 import { builtinApps } from "./builtin-apps.js";
+import {
+  formatBuiltinAppUri,
+  isBuiltinReference,
+  parseBuiltinUri,
+} from "./builtin-uri.js";
 import { readCar } from "./authoring.js";
 import { bytes } from "./space.js";
 import { relativePath } from "./space-path.js";
 import { readSupportedSchemas } from "./supported-schemas.js";
 import { builtinTemplateSchema } from "./template-definition.js";
-import type { NamedPin } from "./state.js";
+
+export interface BuiltinAppEntry {
+  readonly name: string;
+  readonly uri: string;
+  readonly cid: string;
+  readonly owner: string;
+  readonly title: string;
+  readonly schemaCid: string;
+  readonly reserved?: boolean;
+}
 
 export interface BuiltinContentSnapshot {
-  readonly pins: readonly NamedPin[];
+  readonly apps: readonly BuiltinAppEntry[];
   readonly blocks: ReadonlyMap<string, Uint8Array>;
   readonly defaults: ReadonlyMap<string, string>;
   readonly appCids: ReadonlyMap<string, string>;
@@ -24,13 +38,13 @@ export interface BuiltinContentSnapshot {
 export async function loadBuiltinApps(
   entries: readonly { name: string; url: URL; reserved?: boolean }[],
 ): Promise<{
-  pins: readonly NamedPin[];
+  apps: readonly BuiltinAppEntry[];
   blocks: ReadonlyMap<string, Uint8Array>;
   defaults: ReadonlyMap<string, string>;
   appCids: ReadonlyMap<string, string>;
   reservedAppNames: ReadonlySet<string>;
 }> {
-  const pins: NamedPin[] = [];
+  const apps: BuiltinAppEntry[] = [];
   const blocks = new Map<string, Uint8Array>();
   const defaults = new Map<string, string>();
   const appCids = new Map<string, string>();
@@ -56,6 +70,7 @@ export async function loadBuiltinApps(
       throw new Error(`Built-in ${name} has an invalid Node entry.`);
     await bytes(await bundle.readFile(entry), 8 * 1024 * 1024);
     const cid = car.root.toV1().toString();
+    const uri = formatBuiltinAppUri(name);
     appCids.set(name, cid);
     if (reserved) reservedAppNames.add(name);
     if (description.supportedSchemas) {
@@ -74,21 +89,18 @@ export async function loadBuiltinApps(
         defaults.set(schema, cid);
       }
     }
-    pins.push({
-      name: `builtin:app.${name}`,
+    apps.push({
+      name,
+      uri,
       cid,
-      owner: `builtin:app.${name}`,
-      status: "ready",
-      builtin: true,
-      metadata: {
-        kind: "bundle",
-        title: bundle.manifest.title,
-        schemaCid: bundle.schemaKey,
-      },
+      owner: uri,
+      title: bundle.manifest.title,
+      schemaCid: bundle.schemaKey,
+      ...(reserved ? { reserved: true } : {}),
     });
     for (const [key, value] of car.blocks) blocks.set(key, value);
   }
-  return { pins, blocks, defaults, appCids, reservedAppNames };
+  return { apps, blocks, defaults, appCids, reservedAppNames };
 }
 
 export function resolveReservedBuiltinApp(
@@ -96,14 +108,14 @@ export function resolveReservedBuiltinApp(
   builtins: Pick<BuiltinContentSnapshot, "appCids" | "reservedAppNames">,
 ): string | null {
   const normalized = reference.trim();
-  const bareName = normalized.startsWith("builtin:app.")
-    ? normalized.slice("builtin:app.".length)
-    : normalized;
-  if (!builtins.reservedAppNames.has(bareName)) return null;
-  const cid = builtins.appCids.get(bareName);
+  if (!isBuiltinReference(normalized)) return null;
+  const parsed = parseBuiltinUri(normalized);
+  if (!parsed || parsed.kind !== "app") return null;
+  if (!builtins.reservedAppNames.has(parsed.name)) return null;
+  const cid = builtins.appCids.get(parsed.name);
   if (!cid) {
     throw new Error(
-      `Built-in App "${bareName}" is missing or corrupted in this @ipab/cli installation.`,
+      `Built-in App "${parsed.name}" is missing or corrupted in this @ipab/cli installation.`,
     );
   }
   return cid;

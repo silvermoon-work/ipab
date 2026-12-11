@@ -47,7 +47,7 @@ The CLI ships a precompiled, self-contained `app.swarm-explorer.car`. No Kubo,
 remote Swarm installation or separate Explorer import is required:
 
 ```sh
-ipab exec builtin:app.swarm-explorer STATE_CID
+ipab exec builtin://swarm-explorer STATE_CID
 ipab open STATE_CID
 ```
 
@@ -82,7 +82,7 @@ The State and inspected content must be available locally. Missing blocks fail
 explicitly; they do not enable a gateway fallback. The Node application runs
 with your permissions; IPAB is not a sandbox. To customize `open`, associate
 each desired exact State type with this App through the existing
-`register set TYPE_CID APP_CID` command. Neither building nor running creates
+`binding set TYPE_CID APP_CID` command. Neither building nor running creates
 those associations. With a CLI supporting root references, use
 `ipab open ipab:///` for the selected Swarm or `ipab open ipab://ALIAS/` for an
 explicit Swarm. The empty Name resolves to its exact root State, not the

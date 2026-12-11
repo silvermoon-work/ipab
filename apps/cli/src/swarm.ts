@@ -72,13 +72,6 @@ export {
   type BoundHead,
 };
 import {
-  failedPin,
-  pinCid,
-  refreshPinClaim,
-  reservePin,
-  retainPin,
-} from "./pins.js";
-import {
   formalName,
   parseNameReference,
   formatNameReference,
@@ -429,7 +422,6 @@ async function readLocalSwarmHeader(
     verifiedAt: record.updatedAt,
     localSourceReady: true,
   };
-  await refreshNamePins(context, LOCAL_SWARM_URL, header);
   return header;
 }
 
@@ -801,7 +793,7 @@ export async function swarmDaemon(
       const builtins = ownsDaemonState ? await builtinContent() : undefined;
       const daemonState =
         context.state ??
-        new State(context.stateDir, builtins?.pins ?? [], context.env, (db) =>
+        new State(context.stateDir, builtins?.apps ?? [], context.env, (db) =>
           telemetry.wrapDatabase(db, "state"),
         );
       const daemonStore = new IpfsStore({
@@ -1686,67 +1678,6 @@ export async function artifactValue(
   }
   return cid;
 }
-export function pinReference(
-  state: State,
-  reference: string,
-  selected?: string,
-): { reference: string; swarm?: string; name?: string } {
-  const shared = parseNameReference(reference);
-  if (!shared) return { reference: exactCid(reference) };
-  const swarm = shared.swarm ? state.resolveSwarm(shared.swarm) : selected;
-  if (!swarm)
-    throw new HostError(
-      "Pinning a shared Name requires --swarm or swarm use, or a Swarm authority in the IPAB URI.",
-    );
-  return {
-    reference: formatNameReference(swarm, shared.name),
-    swarm,
-    name: shared.name,
-  };
-}
-export async function pinNameSubscription(
-  context: SwarmContext,
-  reference: string,
-  selected?: string,
-) {
-  const canonical = withState(context, (state) =>
-    pinReference(state, reference, selected),
-  );
-  if (!canonical.swarm || canonical.name === undefined) {
-    let roots: string[];
-    try {
-      roots = [
-        ...(await currentDependencies(context.store, canonical.reference)),
-      ];
-    } catch (cause) {
-      if (!selected || !missingContent(cause)) throw cause;
-      const swarm = withState(context, (state) => state.resolveSwarm(selected));
-      if (isLocalSwarm(swarm)) throw cause;
-      throw retiredLegacySwarmError("pinning remote CID");
-    }
-    return withStateAsync(context, (state) =>
-      pinCid(state, canonical.reference, context.store, roots),
-    );
-  }
-  const resolved = await resolveReference(
-    context,
-    canonical.reference,
-    canonical.swarm,
-    exactCid,
-    false,
-    "local-first",
-  );
-  const roots = await currentDependencies(context.store, resolved.targetCid);
-  const pin = withState(context, (state) =>
-    reservePin(state, canonical.reference, context.store.configuration, {
-      swarm: canonical.swarm!,
-      name: canonical.name!,
-    }),
-  );
-  return withStateAsync(context, (state) =>
-    retainPin(state, pin, context.store, { ...resolved, roots: [...roots] }),
-  );
-}
 async function withStateAsync<T>(
   context: SwarmContext,
   operation: (state: State) => Promise<T>,
@@ -1758,76 +1689,6 @@ async function withStateAsync<T>(
   } finally {
     state.close();
   }
-}
-export async function refreshNamePins(
-  context: SwarmContext,
-  url: string,
-  header: Pick<SwarmHeader, "snapshot" | "stateCid">,
-): Promise<void> {
-  const pins = withState(context, (state) =>
-    state
-      .contentPins()
-      .filter((pin) => pin.swarm === url && pin.status !== "deleting"),
-  );
-  const failures: string[] = [];
-  for (const saved of pins) {
-    const target =
-      saved.name === ""
-        ? header.stateCid
-        : (
-            await resolveSnapshotName(
-              context.store,
-              header.snapshot,
-              saved.name!,
-            )
-          )?.toString();
-    if (!target) {
-      withState(context, (state) => {
-        failedPin(
-          state,
-          saved.reference,
-          new Error(
-            "Shared Name is missing; keeping its last verified version.",
-          ),
-          true,
-        );
-      });
-      context.diagnostic?.(
-        `Pin ${saved.reference} is missing; its last verified version remains retained.`,
-      );
-      continue;
-    }
-    let claimed = false;
-    try {
-      // A cached HEAD can differ from the saved subscription after publication or a failed refresh.
-      if (
-        saved.targetCid === target &&
-        saved.status === "ready" &&
-        saved.freshness === "current"
-      )
-        continue;
-      const pin = withState(context, (state) => refreshPinClaim(state, saved));
-      if (!pin) continue;
-      claimed = true;
-      const cid = await artifactValue(context.store, target);
-      const roots = [...(await currentDependencies(context.store, target))];
-      await withStateAsync(context, (state) =>
-        retainPin(state, pin, context.store, { cid, targetCid: target, roots }),
-      );
-    } catch (cause) {
-      if (claimed)
-        withState(context, (state) => {
-          failedPin(state, saved.reference, cause);
-        });
-      failures.push(`${saved.reference}: ${message(cause)}`);
-    }
-  }
-  if (failures.length)
-    throw new HostError(
-      `Name subscription refresh failed; prior verified versions remain retained:\n${failures.join("\n")}`,
-      1,
-      "PIN_STALE",
-    );
 }
 async function currentDependencies(
   store: IpfsStore,
@@ -3498,9 +3359,6 @@ export async function bindPublicationSource(
       await retainPublicationRoots(operation, [...roots]);
       options.signal?.throwIfAborted();
       const currentRoots = await currentDependencies(context.store, contentCid);
-      await withStateAsync(context, (state) =>
-        pinCid(state, contentCid, context.store, [...currentRoots]),
-      );
       options.signal?.throwIfAborted();
       const result = await swarmFs.setSwarmFsPath(
         context,
@@ -3550,11 +3408,7 @@ async function publishContent(
   operation.signal?.throwIfAborted();
   const roots = await dependencies(context.store, content);
   await retainPublicationRoots(operation, [...roots]);
-  const currentRoots = [...(await currentDependencies(context.store, content))];
   operation.signal?.throwIfAborted();
-  await withStateAsync(context, (state) =>
-    pinCid(state, content, context.store, currentRoots),
-  );
   let name = formalName(options.name);
   let resolvedName: string | undefined;
   const expected = options.expect

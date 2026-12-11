@@ -8,9 +8,7 @@
 `.github/workflows/publish-npm.yaml`）。`@ipab/cli` 运行期仅依赖
 `@ipab/hub-protocol` 而不依赖 `@ipab/hub`（仅在 `devDependencies` 引用
 `@ipab/hub`
-用于跨包集成测试），保留客户端与 Owner 远程管理命令（`ipab hub ui|request|member|authority`），对旧
-`ipab hub init|serve` 返回退出码 `2` 的
-迁移引导；`@ipab/hub` 与 `@ipab/hub-protocol` 保持最小依赖，不包含客户端/构建
+用于跨包集成测试），客户端与 Owner 远程管理命令统一归入 `ipab swarm`（`swarm member|request|authority`）；`@ipab/hub` 与 `@ipab/hub-protocol` 保持最小依赖，不包含客户端/构建
 宿主重依赖（`@modelcontextprotocol/sdk`、`esbuild`、`react`、`vite` 等），且
 `ipab-hub serve` 运行期永不读取 Owner 私钥、不挂载 Web UI。此条优先于下文旧 8
 包、7 包与 5 包交付清单的历史记录。
@@ -169,8 +167,7 @@ seed／冻结恢复／显式 pin State 的完整闭包语义不变。旧 v2/v3/v
 `pointers.apiKey` 或 daemon token。前端零外部依赖、3 秒自动轮询（可暂停／手动
 刷新），展示各已登记 Swarm 角色、Pivot Receipt RPC 监听状态、HEAD/State 及
 Skills/Templates/Registry 同步状态、Pivot 探活与 cooldown、Kubo 连接和内存环形
-脱敏诊断日志（200 条）。新增 `ipab daemon ui [--open]`（支持 `--json`，不触发
-daemon 启动）。
+脱敏诊断日志（200 条）。系统控制台统一通过 `ipab exec builtin://console` 打开，本机 Daemon 生命周期由 `ipab daemon start|stop|restart|run|status` 管理。
 
 2026-12-02 daemon 全域管理与周期同步：`ipab daemon` 始终管理当前 state-dir 的
 全部已登记 Swarm，不再接受 `--swarm`。核心职责三项（运行状态、就绪端点与诊断日志
@@ -294,8 +291,8 @@ skillPath；显式识别旧／新两个准确类型，旧 v5 的模板／Registr
 publish 新三字段准确 Meta --expect 准确旧 target CID；旧双字段类型继续可读。
 新 Swarm 首个 HEAD 同时播种普通 ipab/skills/global/ipab，完整 retain/provide 后成功；
 creation journal 固定准确 CAR/root，恢复不读取新 CLI seed。
-包内 Skill 是 seed-only，移除 builtin:skill.ipab 的运行时 pin/source/export。
-skills list/sync 单域选择（--swarm > 保存默认值，无 --all），同验证快照发现
+包内 Skill 是 seed-only（无运行时 builtin Skill 引用）。
+`skill list/sync` 单域选择（--swarm > 保存默认值，无 --all），同验证快照发现
 Meta.skillPath 下扁平、准确 Skill 类型、根 SKILL.md；frontmatter name 作为
 安装身份，重复身份错误。官方 skills@1.9.1 公开 API 检测 Agents／目录，
 通过精确版本 npx 全局 --copy 安装，重复 --agent，缺省仅选择 universal
@@ -721,8 +718,8 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   --no-import 关闭导入；Node／Web App 模板声明已发布的准确 @ipab/cli 开发依赖，
   pnpm-workspace.yaml 仅允许 esbuild 安装脚本，安装后可直接构建；
   未发布 CLI 开发仍可显式替换为本地链接。输出限项目 dist/ 内或项目外，不穿过符号链接。
-  builtin:node-app.v1 离线解析完整 appSchema；register
-  set/remove 可接受此只读 builtin 快捷名，
+  `builtin://schema/node-app.v1` 离线解析完整 appSchema；`binding set/rm/resolve`
+  可接受此只读 builtin URI，
   持久化准确 CID，不能用作任意 App 执行目标。App 定义集中在 app-definition.ts，
   name/version/entry 必填，description 默认空，author/license/icon/i18n 可选；
   supportedSchemas 可选路径声明单个 resources/ 普通 CAR，省略没有 open 支持类型；
@@ -799,7 +796,7 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   框架保留的 App 参数 --no-open 优先禁止打开，打开失败报告 URL 并保留服务。
   不替换 IPAB 输出最终提交规则。协议与限制见 docs/reference.md 和框架 README。
 - Template 新契约是专用 Content Bundle 数据，不是 App。完整 templateSchema
-  用 encodeSchema 编码，离线类型 alias builtin:project-template.v1 对应
+  用 encodeSchema 编码，离线类型 URI `builtin://schema/project-template.v1` 对应
   bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u；
   入口由 manifest.entry 指定，数据固定 version:1/root:project/render.suffix:.liquid。
   显式 node 通过所选 Swarm

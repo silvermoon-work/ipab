@@ -14,7 +14,7 @@ canonical type CID
   `boolean`, `json`) in the browser and renders `.liquid` files in real time
   using the same restricted Liquid tag/filter allowlist as the IPAB CLI.
   Supports **Rendered**, **Source**, and **Split** views.
-- **Copyable CLI command**: generates a shell-quoted `ipab templates render`
+- **Copyable CLI command**: generates a shell-quoted `ipab template render`
   command in PowerShell or POSIX syntax reflecting the current parameter values.
 - **Local folder preview**: open a local template directory via
   `ipab open <folder>` which snapshots the directory to a content CID and opens
@@ -22,7 +22,7 @@ canonical type CID
 - **Rendered export**: packages rendered output into an uncompressed `.zip`
   archive or single file for browser download. (When running inside IPAB's
   sandboxed iframe where browser downloads are restricted, use the copyable
-  `ipab templates render` command to materialize files on disk.)
+  `ipab template render` command to materialize files on disk.)
 
 It is read-only and never installs dependencies, writes to the filesystem, or
 executes template code.

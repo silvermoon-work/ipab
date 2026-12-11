@@ -10,7 +10,7 @@ The five distinct stages are:
    Template type from `templates/check/.bundle-type.yaml`.
 2. **Template Bundle**: `dist/template/` and `dist/template.car`, assembled with
    `@ipab/bundle-builder`. No import, registration or publication.
-3. **Test source workspace**: the existing `ipab templates render` renders that
+3. **Test source workspace**: the existing `ipab template render` renders that
    CAR into `test/<name>`. Rendering only writes files: no hooks, install, build
    or Docker. This is a private monorepo package, not a standalone npm project;
    it deliberately uses root tooling, catalog and workspace links.

@@ -152,46 +152,33 @@ for (const name of names) {
             dataDir: join(stateDir, "blocks"),
           }),
         );
-        const pins = spawnSync(
-          process.execPath,
-          [
-            join("node_modules", name, entry),
-            "--state-dir",
-            join(stateDir, "state"),
-            "--json",
-            "pin",
-            "list",
-          ],
-          {
-            encoding: "utf8",
-            shell: false,
-            timeout: 30_000,
-            env: { ...process.env, TASK_CONTENT_CONFIG: storeConfig },
-          },
-        );
-        if (pins.error) throw pins.error;
-        assert.equal(pins.status, 0, pins.stderr);
-        const builtins = JSON.parse(pins.stdout).builtins;
-        assert.deepEqual(
-          builtins.map((item) => ({
-            name: item.name,
-            kind: item.kind,
-            builtin: item.builtin,
-          })),
-          [
+        for (const builtinUri of [
+          "builtin://swarm-explorer",
+          "builtin://console",
+        ]) {
+          const inspected = spawnSync(
+            process.execPath,
+            [
+              join("node_modules", name, entry),
+              "--state-dir",
+              join(stateDir, "state"),
+              "bundle",
+              "inspect",
+              builtinUri,
+              "--json",
+            ],
             {
-              name: "builtin:app.swarm-explorer",
-              kind: "bundle",
-              builtin: true,
+              encoding: "utf8",
+              shell: false,
+              timeout: 30_000,
+              env: { ...process.env, TASK_CONTENT_CONFIG: storeConfig },
             },
-            {
-              name: "builtin:app.system-console",
-              kind: "bundle",
-              builtin: true,
-            },
-          ],
-        );
-        for (const item of builtins) assert.match(item.cid, /^bafy/);
+          );
+          if (inspected.error) throw inspected.error;
+          assert.equal(inspected.status, 0, inspected.stderr);
+          const payload = JSON.parse(inspected.stdout);
+          assert.match(payload.cid, /^bafy/);
+        }
         const { readCar } = await import(
           new URL(
             "./dist/authoring.js",

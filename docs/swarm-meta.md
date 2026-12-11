@@ -183,16 +183,14 @@ succeeds only after normal complete content retention/provision. Existing
 journals without the v6 marker retain their original allocation order, saved
 CAR/root and exact State type. No Worker API expansion is needed.
 
-`templates render TEMPLATE NAME [DIR]` requires an explicit template; `node`
+`template render TEMPLATE NAME [DIR]` requires an explicit template; `node`
 resolves the selected Swarm's Meta and `${templatePath}/node` from one verified
 HEAD. Selection, HEAD TTL, forced refresh, missing-Name refresh and lazy
 retrieval follow the ordinary Swarm rules. Explicit local Bundle directories,
 self-contained CARs and available exact CIDs remain usable without a selected
 Swarm. Explicit IPAB URIs use the existing resolver, including their explicit
-Swarm priority. There is no `builtin:template.*` lookup or fallback. Packaged
-template CARs are only initialization seeds. The packaged IPAB Skill CAR is
-likewise seed-only: `builtin:skill.ipab` is removed from runtime resolution, pin
-lists and export. Explicit cached `get CID` remains available offline.
+Swarm priority. Packaged template CARs and the IPAB Skill CAR are initialization
+seeds only. Explicit cached `fs get CID` remains available offline.
 
 ## Skills
 
@@ -200,7 +198,7 @@ Under `${skillPath}` (default `ipab/skills`), Skills are organized into two flat
 subdirectories without changing `registryPath` or the Swarm Root Schema:
 
 - `${skillPath}/global/<skill-name>`: global general-purpose Skills synchronized
-  to local Agents by `skills sync` and the daemon. New Swarms and the built-in
+  to local Agents by `skill sync` and the daemon. New Swarms and the built-in
   `local` Swarm seed `ipab/skills/global/ipab` as a direct Skill Bundle CID.
   Reads unwrap Artifact wrappers for compatibility, validate the exact
   repository Skill type CID and root `SKILL.md` (including `name` and
@@ -219,24 +217,24 @@ reading `global/` or `types/`; there is no automatic migration. Devices whose
 local `.ipab/skills/installations.json` ledger still records the legacy
 `ipab/skills/ipab` path will hit the existing cross-source collision guard on
 first sync and should migrate manually (clear the old install directory or pass
-`--override-existing` on `skills sync`).
+`--replace` on `skill sync`).
 
-`skills list` shows both Global Skills (with local installation status) and Type
+`skill list` shows both Global Skills (with local installation status) and Type
 Skills (`TYPE CID`, `SKILL NAME`, `SKILL CID`), and adds `typeSkills` and
-`description` to `--json`. `skills show SCHEMA_OR_CONTENT` resolves an exact
+`description` to `--json`. `skill show SCHEMA_OR_CONTENT` resolves an exact
 schema CID, content Bundle CID (unwrapping Artifacts), Swarm URI (URI Swarm
 takes precedence over `--swarm` and default Swarm), or local `.car`/Bundle
 directory, returning the associated Skill's identity, CID and description (or
 exiting with code `1` / `SKILL_NOT_FOUND` when unassociated).
-`skills set SKILL [--global] [--type SCHEMA]... [--replace]` and
-`skills remove [--global NAME] [--type SCHEMA]...` commit all requested targets
-atomically in a single HEAD CAS; `skills set` writes direct Skill Bundle CIDs,
+`skill set SKILL [--global] [--type SCHEMA]... [--replace]` and
+`skill rm [NAME] [--type SCHEMA]...` commit all requested targets
+atomically in a single HEAD CAS; `skill set` writes direct Skill Bundle CIDs,
 returns exit code `3` (`EDIT_CONFLICT`) on occupied conflicting targets without
-`--replace`, and is idempotent when all targets already match. `skills show`,
-`skills set`, and `skills remove` do not invoke `skills@1.9.1` or its
+`--replace`, and is idempotent when all targets already match. `skill show`,
+`skill set`, and `skill rm` do not invoke `skills@1.9.1` or its
 Node >=22.20.0 gate.
 
-`skills sync [NAMES...]` scans `${skillPath}/global/*` only using one selected
+`skill sync [NAMES...]` scans `${skillPath}/global/*` only using one selected
 Swarm and one verified Meta/Names snapshot. Sync selectors accept short install
 identities (`ipab code-review`) as well as full shared Names
 (`ipab/skills/global/ipab`), resolved from that same snapshot. A missing
@@ -288,21 +286,20 @@ rather than inventing an unavailable public npm version.
 ### Managing templates
 
 ```sh
-ipab --swarm work templates list
-ipab --swarm work --json templates show team/node --refresh
-ipab --swarm work templates set team/node ./template.car
-ipab --swarm work templates set team/node TEMPLATE_CID --expect OLD_TARGET_CID
-ipab --swarm work templates remove team/node --expect OLD_TARGET_CID
+ipab template list --swarm work
+ipab template show team/node --refresh --swarm work --json
+ipab template set team/node ./template.car --swarm work
+ipab template set team/node TEMPLATE_CID --expect OLD_TARGET_CID --swarm work
+ipab template rm team/node --expect OLD_TARGET_CID --swarm work
 ```
 
-Bare `templates` shows help. These commands select exactly one Swarm: a single
-global `--swarm` before the command, otherwise the saved default; missing
-selection is an error. Repeated `--swarm`, command-local `--swarm`/`--json`,
-multiple Names and cross-Swarm fallback are not supported. `list`/`show` accept
-command-local `--refresh`/`--no-refresh` (legacy `--force`/`--no-force`
-aliases), using normal verified HEAD caching, missing-Name refresh and lazy
-private content retrieval. Meta and template Names come from the same verified
-snapshot; there is no hardcoded prefix or builtin fallback.
+Bare `template` shows help. These commands select exactly one Swarm: a single
+`--swarm` (before or after the command), otherwise the saved default; missing
+selection is an error. Repeated `--swarm`, multiple Names and cross-Swarm
+fallback are not supported. `list`/`show` accept `--refresh`/`--no-refresh`,
+using normal verified HEAD caching, missing-Name refresh and lazy content
+retrieval. Meta and template Names come from the same verified snapshot; there
+is no hardcoded prefix or builtin fallback.
 
 `NAME` is relative to Meta's actual `templatePath`; nested Names are allowed,
 subject to the normal safe Name rules and the complete 256-character path limit.
@@ -315,8 +312,8 @@ Name requires its exact old **target CID** (the Artifact CID when wrapped), not
 the unwrapped Template CID. Adding with `--expect` also requires that exact
 existing target; it is not an upsert bypass.
 
-`remove` requires `--expect` and reports a missing Name explicitly. It removes
-only that Name, never unpins, garbage-collects or deletes content, publication
+`rm` requires `--expect` and reports a missing Name explicitly. It removes
+only that Name, never garbage-collects or deletes content, publication
 history or App source dependencies. Writes resolve Meta from the actual mutation
 snapshot; a concurrent Meta path change causes a conflict rather than a retry
 under an obsolete path. Ordinary HEAD contention retries with exact target
@@ -325,7 +322,7 @@ checks.
 Text list output identifies the Swarm alias, configuration URL and template
 count, followed by selector, title and target/template CIDs; an empty list
 includes guidance for adding a template. JSON list uses `{ "items": [...] }`;
-human `show` presents location, a shell-quoted `templates render` example with
+human `show` presents location, a shell-quoted `template render` example with
 required inputs, a parameter table, a bounded output-file tree and versions. The
 tree strips file `.liquid` suffixes exactly as rendering does, without rendering
 project file contents or running hooks. It explicitly marks truncation (64
@@ -339,14 +336,12 @@ Template CID and usable reference, plus the Name target CID only when different,
 for `--expect`. Meta/type CIDs and raw declarations remain in JSON, not human
 text.
 
-`get` exports the raw Bundle, including its template control files.
-`templates render` validates supplied parameters/defaults and renders only
-`project/` into a new or empty directory. It supports the former explicit
-directory (including standalone legacy mapping), CAR, CID and IPAB URI inputs,
-`--description`, repeatable `--param` and command-local refresh flags. Root
-`init` and the old `--template` option are removed, without an alias.
-Local/CAR/available exact-CID rendering needs no selected Swarm. Render JSON
-retains the former `project-init` payload shape.
+`fs get` exports the raw Bundle, including its template control files.
+`template render` validates supplied parameters/defaults and renders only
+`project/` into a new or empty directory. It supports explicit
+directory, CAR, CID and IPAB URI inputs,
+`--description`, repeatable `--param` and `--refresh`/`--no-refresh` flags.
+Local/CAR/available exact-CID rendering needs no selected Swarm.
 
 `show` and `set` return a single item with `selector`, full `name`, stable
 `reference`, `swarm`, `metaCid`, `templatePath`, `targetCid`, `templateCid`,
@@ -359,32 +354,25 @@ report the mutation's basis snapshot.
 ## Registry and publishing
 
 The Name `${registryPath}/${exactTypeCid}` directly links the chosen App Bundle
-CID. `register list/set/remove` is a convenience view/writer for those Names,
+CID. `binding list/resolve/set/rm` is a convenience view/writer for those Names,
 using the same Names publication/CAS machinery and HEAD write permissions. There
 is no second authoritative registration index. `--replace` is required for a
-different existing App; equal registrations are idempotent.
+different existing App; equal bindings are idempotent.
 
-`publish NAME SOURCE` now creates an Artifact for every valid Content Bundle,
+`fs publish NAME SOURCE` creates an Artifact for every valid Content Bundle,
 including App and Meta. Iteration uses `--expect EXACT_OLD_TARGET_CID`; that
 exact Artifact or direct Bundle becomes `previous`, with no synthetic baseline.
 For direct binding use `fs set NAME --source SOURCE` or `fs set NAME CID`.
-`--snapshot` fails early with exit 2; FS permits same-target no-op rather than
-the former initial-only snapshot contract. App/Meta Publish emits an explicit
-stderr migration diagnostic. Registry and Type Skill bindings remain direct;
-Template set remains versioned. Legacy direct Meta cannot be maintained through
-Artifact Publish: create a new v7 Swarm and transfer reviewed paths explicitly.
-Current payload protection is an ordinary pin, while exact previous Bundle/App
-source history has independent durable owners, including local GC/reopen.
-Superseded State snapshots are not linked by new HEADs; existing independent
-Store owners and Kubo pins remain untouched.
+App/Meta Publish emits an explicit stderr migration diagnostic. Registry and
+Type Skill bindings remain direct; Template set remains versioned. Legacy direct
+Meta cannot be maintained through Artifact Publish: create a new v7 Swarm and
+transfer reviewed paths explicitly.
 
 Open resolves Meta and the registry Name from the same verified snapshot, using
 the content URI's Swarm, then explicit `--swarm`, then the saved default. It
 validates the exact `supportedSchemas` before running the App with one argument:
-the content CID. Custom association argv and `-- TEMPLATE...` are explicitly
-rejected; adapt the App or use `exec APP_CID ARGS`. No missing entry,
-unsupported type or execution failure falls back to another App, another Swarm
-or old registrations.
+the content CID. No missing entry, unsupported type or execution failure falls
+back to another App, another Swarm or old registrations.
 
 ## Existing Swarms and migration
 
@@ -422,9 +410,9 @@ registryPath, and choose skillPath explicitly. Build it normally, then
 compare-and-swap it:
 
 ```sh
-ipab --swarm work publish ipab ./reviewed-meta --expect EXACT_OLD_META_TARGET_CID
-ipab --swarm work skills set ./reviewed-skill --global
-ipab --swarm work skills list --refresh
+ipab fs publish ipab ./reviewed-meta --expect EXACT_OLD_META_TARGET_CID --swarm work
+ipab skill set ./reviewed-skill --global --swarm work
+ipab skill list --refresh --swarm work
 ```
 
 Use the chosen skillPath rather than the example prefix if different. Existing

@@ -354,20 +354,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       expect(republished.code, republished.err).toBe(0);
       const artifactCidV2 = (JSON.parse(republished.out) as { cid: string })
         .cid;
-
-      const stateAfterUpdate = new State(work.stateDir);
-      try {
-        const updatedPin = stateAfterUpdate
-          .contentPins()
-          .find((p) => p.swarm === LOCAL_SWARM_URL && p.name === "notes/hello");
-        expect(updatedPin).toMatchObject({
-          cid: noteV2.root,
-          targetCid: artifactCidV2,
-          freshness: "current",
-        });
-      } finally {
-        stateAfterUpdate.close();
-      }
+      expect(artifactCidV2).not.toBe(artifactCid);
 
       // 6. search and search --all both hit local Swarm content
       for (const args of [
@@ -661,7 +648,6 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       const fast = new State(work.stateDir);
       try {
         expect(fast.identity).toBe(originalIdentity);
-        expect(fast.legacyPinCount).toBe(1);
         expect(fast.legacyRegistrationCount).toBe(1);
       } finally {
         fast.close();
@@ -670,17 +656,16 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       first.db.exec("ROLLBACK");
     }
 
-    // Legacy user_version=0 DB runs full migration and upgrades user_version to 1.
+    // Legacy user_version=0 DB runs full migration and upgrades user_version to 2.
     first.db.exec("PRAGMA user_version = 0");
     first.close();
     const migrated = new State(work.stateDir);
     try {
       expect(migrated.identity).toBe(originalIdentity);
-      expect(migrated.legacyPinCount).toBe(1);
       expect(migrated.legacyRegistrationCount).toBe(1);
       expect(
         migrated.db.prepare("PRAGMA user_version").get()?.user_version,
-      ).toBe(1);
+      ).toBe(2);
     } finally {
       migrated.close();
     }

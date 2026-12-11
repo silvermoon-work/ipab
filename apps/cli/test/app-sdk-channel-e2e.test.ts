@@ -28,7 +28,7 @@ describe(
 
     beforeEach(async () => {
       work = await fixture();
-      state = new State(work.stateDir, (await builtinContent()).pins);
+      state = new State(work.stateDir, (await builtinContent()).apps);
       owner = await Ownership.create(state, work.store, "e2e-abi", "e2e-stage");
       output = new OutputSpace(work.store, owner, "e2e-stage");
     });

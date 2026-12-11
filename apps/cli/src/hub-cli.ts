@@ -1,6 +1,5 @@
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
-import { openLoopbackUrl } from "./daemon.js";
 import { HubClient } from "./hub-client.js";
 import {
   HubError,
@@ -21,11 +20,6 @@ import {
   setDefaultHubSwarmAlias,
   type HubSwarmEntry,
 } from "./hub-store.js";
-import {
-  readLocalHubDirMetadata,
-  startHubOwnerUiServer,
-  type HubOwnerUiSnapshot,
-} from "./hub-ui.js";
 import { HostError, syntax } from "./host-error.js";
 import { accountIdentity } from "./identity.js";
 import { parseNameReference } from "./name-reference.js";
@@ -52,7 +46,6 @@ export interface HubCliParsed {
   path: string;
   positional: string[];
   options: Record<string, string | boolean>;
-  hubKeys?: string[];
 }
 
 function hubCacheDir(stateDir: string): string {
@@ -138,6 +131,9 @@ async function resolveAdminTarget(
       syntax(
         "Specify both --url and --owner, or select a Hub Swarm with --swarm.",
       );
+    }
+    if (parsed.flags.swarm !== undefined) {
+      syntax("--url/--owner cannot be combined with --swarm.");
     }
     return { url: normalizeHubUrl(optUrl), owner: optOwner };
   }
@@ -271,192 +267,7 @@ export async function runHubCommand(
 
   try {
     switch (parsed.path) {
-      case "hub ui": {
-        const portRaw =
-          typeof parsed.options.port === "string"
-            ? parsed.options.port.trim()
-            : "0";
-        if (!/^\d+$/.test(portRaw)) {
-          syntax(`Invalid --port "${portRaw}". Expected integer 0..65535.`);
-        }
-        const port = Number(portRaw);
-        if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
-          syntax(`--port must be between 0 and 65535 (got ${portRaw}).`);
-        }
-
-        const openBrowser = Boolean(parsed.options.open);
-        const readOnly = Boolean(parsed.options["read-only"]);
-        const hubDirOpt =
-          typeof parsed.options["hub-dir"] === "string"
-            ? resolve(parsed.options["hub-dir"])
-            : undefined;
-        const optOwner =
-          typeof parsed.options.owner === "string"
-            ? parsed.options.owner.trim()
-            : undefined;
-
-        const positionalUrl = parsed.positional[0];
-        const flagUrl =
-          typeof parsed.options["hub-url"] === "string"
-            ? parsed.options["hub-url"]
-            : undefined;
-        if (positionalUrl && flagUrl && positionalUrl !== flagUrl) {
-          syntax(
-            "Pass Hub URL either as a positional argument or via --hub-url, not both with different values.",
-          );
-        }
-        const explicitUrl = positionalUrl ?? flagUrl;
-
-        const optSwarm =
-          typeof parsed.options.swarm === "string"
-            ? parsed.options.swarm
-            : undefined;
-        if (optSwarm && parsed.flags.swarm && optSwarm !== parsed.flags.swarm) {
-          syntax("Conflicting --swarm options specified.");
-        }
-        const swarmRef = optSwarm ?? parsed.flags.swarm;
-
-        const hubDirMeta = hubDirOpt
-          ? await readLocalHubDirMetadata(hubDirOpt)
-          : undefined;
-
-        const identity = await accountIdentity(env, false);
-
-        let targetHubUrl: string;
-        let expectedOwner: string;
-        let targetSource: "static" | "swarm-config" = "static";
-        let alias: string | undefined;
-        let swarmId: string | undefined = hubDirMeta?.swarmId;
-        let knownAuthorityEpoch: number | undefined;
-
-        if (explicitUrl) {
-          targetHubUrl = normalizeHubUrl(explicitUrl);
-          expectedOwner = optOwner ?? hubDirMeta?.owner ?? identity.publicKey;
-          targetSource = "static";
-        } else if (swarmRef) {
-          const entry = await resolveHubSwarm(stateDir, swarmRef);
-          if (!entry) {
-            throw new HostError(
-              `Unknown Hub Swarm "${swarmRef}". Connect first with ipab swarm connect <hub-url> --owner <owner-pubkey> --alias <alias>.`,
-            );
-          }
-          targetHubUrl = entry.url;
-          expectedOwner = optOwner ?? entry.owner;
-          targetSource = "swarm-config";
-          alias = entry.alias;
-          swarmId = entry.swarmId ?? swarmId;
-          knownAuthorityEpoch = entry.knownAuthorityEpoch;
-        } else if (hubDirOpt) {
-          throw new HostError(
-            `--hub-dir requires an explicit Hub URL for the running local Hub (e.g. ipab hub ui --hub-dir ${hubDirOpt} --hub-url http://127.0.0.1:8787).`,
-            2,
-            "INVALID_ARGUMENT",
-          );
-        } else {
-          const defaultAlias = await getDefaultHubSwarmAlias(stateDir);
-          const defaultEntry = defaultAlias
-            ? await getHubSwarm(stateDir, defaultAlias)
-            : undefined;
-          if (defaultEntry && defaultEntry.owner === identity.publicKey) {
-            targetHubUrl = defaultEntry.url;
-            expectedOwner = optOwner ?? defaultEntry.owner;
-            targetSource = "swarm-config";
-            alias = defaultEntry.alias;
-            swarmId = defaultEntry.swarmId;
-            knownAuthorityEpoch = defaultEntry.knownAuthorityEpoch;
-          } else {
-            throw new HostError(
-              [
-                "Unable to resolve target Hub for ipab hub ui.",
-                "Examples:",
-                "  ipab hub ui https://hub.example.com --owner <owner-pubkey>",
-                "  ipab hub ui --swarm <alias>",
-                "  ipab hub ui --hub-dir ./hub-data --hub-url http://127.0.0.1:8787",
-              ].join("\n"),
-              2,
-              "INVALID_ARGUMENT",
-            );
-          }
-        }
-
-        const server = await startHubOwnerUiServer({
-          identity,
-          hubUrl: targetHubUrl,
-          expectedOwner,
-          targetSource,
-          ...(alias ? { alias } : {}),
-          ...(swarmId ? { swarmId } : {}),
-          ...(knownAuthorityEpoch !== undefined ? { knownAuthorityEpoch } : {}),
-          ...(hubDirOpt ? { hubDir: hubDirOpt } : {}),
-          port,
-          readOnly,
-        });
-
-        try {
-          let initialSnapshot: HubOwnerUiSnapshot | undefined;
-          try {
-            const res = await fetch(`${server.url}api/snapshot`, {
-              headers: { host: `127.0.0.1:${server.port}` },
-            });
-            if (res.ok) {
-              initialSnapshot = (await res.json()) as HubOwnerUiSnapshot;
-            }
-          } catch {
-            // Non-fatal: startup summary still works if remote Hub is momentarily unreachable.
-          }
-
-          const effectiveSwarmId =
-            initialSnapshot?.info?.swarmId ?? swarmId ?? null;
-          const effectiveName =
-            initialSnapshot?.info?.name ?? hubDirMeta?.name ?? alias ?? null;
-          const effectiveWritable =
-            initialSnapshot?.session.writable ??
-            (!readOnly && identity.publicKey === expectedOwner);
-
-          if (openBrowser) {
-            openLoopbackUrl(server.url);
-          }
-
-          const swarmLabel =
-            effectiveSwarmId && effectiveName
-              ? ` (swarm ${effectiveSwarmId} · ${effectiveName})`
-              : effectiveSwarmId
-                ? ` (swarm ${effectiveSwarmId})`
-                : "";
-          const idPrefix = `${identity.publicKey.slice(0, 12)}…`;
-
-          emit(
-            {
-              url: server.url,
-              hubUrl: targetHubUrl,
-              swarmId: effectiveSwarmId,
-              mode: server.mode,
-              writable: effectiveWritable,
-            },
-            [
-              `IPAB Hub Owner UI listening on ${server.url}`,
-              `Target Hub: ${targetHubUrl}${swarmLabel}`,
-              `Owner Identity: ${idPrefix} (${effectiveWritable ? "writable" : "read-only"})`,
-              "Press Ctrl+C to stop.",
-            ].join("\n"),
-          );
-
-          await new Promise<void>((resolveStop) => {
-            const stop = () => {
-              process.removeListener("SIGINT", stop);
-              process.removeListener("SIGTERM", stop);
-              resolveStop();
-            };
-            process.once("SIGINT", stop);
-            process.once("SIGTERM", stop);
-          });
-        } finally {
-          await server.close();
-        }
-        return 0;
-      }
-
-      case "hub request list": {
+      case "swarm request list": {
         const target = await resolveAdminTarget(stateDir, parsed);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
@@ -475,41 +286,51 @@ export async function runHubCommand(
         return 0;
       }
 
-      case "hub request review": {
+      case "swarm request approve": {
         const target = await resolveAdminTarget(stateDir, parsed);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
         const requestId = parsed.positional[0]!;
-        const decision = parsed.options.approve ? "approve" : "reject";
-        const permissions =
-          decision === "approve"
-            ? parsePermissionsOption(
-                typeof parsed.options.permissions === "string"
-                  ? parsed.options.permissions
-                  : undefined,
-              )
-            : undefined;
+        const permissions = parsePermissionsOption(
+          typeof parsed.options.permissions === "string"
+            ? parsed.options.permissions
+            : undefined,
+        );
         const result = await client.reviewRequest(
           requestId,
-          decision,
+          "approve",
           permissions,
         );
         emit(
           result,
-          decision === "approve"
-            ? `Approved request ${requestId} (seq ${(result as { seq: number }).seq}, HEAD ${(result as { headCid: string }).headCid}).`
-            : `Rejected request ${requestId}.`,
+          `Approved request ${requestId} (seq ${(result as { seq: number }).seq}, HEAD ${(result as { headCid: string }).headCid}).`,
         );
         return 0;
       }
 
-      case "hub member list": {
+      case "swarm request reject": {
         const target = await resolveAdminTarget(stateDir, parsed);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
+        const requestId = parsed.positional[0]!;
+        const result = await client.reviewRequest(requestId, "reject");
+        emit(result, `Rejected request ${requestId}.`);
+        return 0;
+      }
+
+      case "swarm member list": {
+        const target = await resolveAdminTarget(stateDir, parsed);
+        const identity = await accountIdentity(env, false);
+        const client = makeHubClient(stateDir, target, identity);
+        await client.fetchVerifiedInfo();
         const result = await client.listMembers();
         emit(
-          result,
+          {
+            swarm: target.url,
+            ...(target.entry ? { alias: target.entry.alias } : {}),
+            mode: "hub",
+            members: result.members,
+          },
           result.members.length === 0
             ? "No members."
             : result.members
@@ -522,7 +343,7 @@ export async function runHubCommand(
         return 0;
       }
 
-      case "hub member add": {
+      case "swarm member set": {
         const target = await resolveAdminTarget(stateDir, parsed);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
@@ -539,12 +360,12 @@ export async function runHubCommand(
         });
         emit(
           result,
-          `Added/updated member ${publicKey} [${permissions.join(",")}] (seq ${result.seq}, HEAD ${result.headCid}).`,
+          `Updated member ${publicKey} [${permissions.join(",")}] (seq ${result.seq}, HEAD ${result.headCid}).`,
         );
         return 0;
       }
 
-      case "hub member remove": {
+      case "swarm member rm": {
         const target = await resolveAdminTarget(stateDir, parsed);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
@@ -557,13 +378,13 @@ export async function runHubCommand(
         return 0;
       }
 
-      case "hub authority update": {
+      case "swarm authority update": {
         const target = await resolveAdminTarget(stateDir, parsed);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
-        const keys = [...(parsed.hubKeys ?? []), ...parsed.positional];
+        const keys = parsed.positional;
         if (keys.length === 0) {
-          syntax("hub authority update requires at least one Hub public key.");
+          syntax("swarm authority update requires at least one Hub public key.");
         }
         const result = await client.updateAuthority(keys);
         if (target.entry) {
@@ -611,7 +432,7 @@ export async function runHubCommand(
         const existing = await getHubSwarm(stateDir, alias);
         if (existing && existing.owner !== owner) {
           throw new HostError(
-            `Hub Swarm alias "${alias}" is already bound to a different Owner (${existing.owner}). Remove it first with "ipab swarm remove ${alias}" or choose a different --alias.`,
+            `Hub Swarm alias "${alias}" is already bound to a different Owner (${existing.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
             1,
             "ALIAS_CONFLICT",
           );
@@ -673,7 +494,7 @@ export async function runHubCommand(
         const existing = await getHubSwarm(stateDir, alias);
         if (existing && existing.owner !== owner) {
           throw new HostError(
-            `Hub Swarm alias "${alias}" is already bound to a different Owner (${existing.owner}). Remove it first with "ipab swarm remove ${alias}" or choose a different --alias.`,
+            `Hub Swarm alias "${alias}" is already bound to a different Owner (${existing.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
             1,
             "ALIAS_CONFLICT",
           );
@@ -740,7 +561,7 @@ export async function runHubSwarmOperation(
   };
 
   try {
-    if (parsed.path === "swarm remove") {
+    if (parsed.path === "swarm rm") {
       const removed = await removeHubSwarm(stateDir, entry.alias);
       emit(
         { removed: removed?.alias ?? entry.alias, hub: true },
@@ -774,6 +595,37 @@ export async function runHubSwarmOperation(
     switch (parsed.path) {
       case "swarm status": {
         const verified = await client.fetchVerifiedInfo();
+        let meta: {
+          templatePath?: string;
+          registryPath?: string;
+          skillPath?: string;
+        } | null = null;
+        try {
+          const metaCat = await client.catTarget({ path: ".ipab/meta" });
+          const parsedMeta: unknown = JSON.parse(
+            new TextDecoder("utf-8").decode(metaCat.bytes),
+          );
+          if (
+            typeof parsedMeta === "object" &&
+            parsedMeta !== null &&
+            !Array.isArray(parsedMeta)
+          ) {
+            const record = parsedMeta as Record<string, unknown>;
+            meta = {
+              ...(typeof record.templatePath === "string"
+                ? { templatePath: record.templatePath }
+                : {}),
+              ...(typeof record.registryPath === "string"
+                ? { registryPath: record.registryPath }
+                : {}),
+              ...(typeof record.skillPath === "string"
+                ? { skillPath: record.skillPath }
+                : {}),
+            };
+          }
+        } catch {
+          meta = null;
+        }
         const payload = {
           mode: "hub",
           alias: entry.alias,
@@ -787,6 +639,7 @@ export async function runHubSwarmOperation(
           headCid: verified.info.headCid,
           fsRootCid: verified.snapshot.fsRootCid.toV1().toString(),
           limits: verified.info.limits,
+          meta,
         };
         emit(
           payload,
@@ -802,62 +655,137 @@ export async function runHubSwarmOperation(
             `  Authority Epoch: ${verified.authority.authorityEpoch}`,
             `  HEAD (seq ${verified.info.seq}): ${verified.info.headCid}`,
             `  FS Root: ${payload.fsRootCid}`,
+            ...(meta
+              ? [
+                  "",
+                  "Meta",
+                  ...(meta.templatePath
+                    ? [`  Template Path: ${meta.templatePath}`]
+                    : []),
+                  ...(meta.registryPath
+                    ? [`  Registry Path: ${meta.registryPath}`]
+                    : []),
+                  ...(meta.skillPath
+                    ? [`  Skill Path: ${meta.skillPath}`]
+                    : []),
+                ]
+              : []),
           ].join("\n"),
         );
         return 0;
       }
 
-      case "swarm members": {
-        await client.fetchVerifiedInfo();
-        const result = await client.listMembers();
+      case "swarm sync": {
+        const previousHeadCid = entry.lastHeadCid ?? null;
+        const verified = await client.fetchVerifiedInfo();
+        const updated = previousHeadCid !== verified.info.headCid;
+        const payload = {
+          mode: "hub",
+          swarm: entry.url,
+          alias: entry.alias,
+          previousHeadCid,
+          headCid: verified.info.headCid,
+          seq: verified.info.seq,
+          updated,
+        };
         emit(
-          { mode: "hub", alias: entry.alias, url: entry.url, ...result },
-          result.members.length === 0
-            ? "No members."
-            : result.members
-                .map(
-                  (m) =>
-                    `${m.profile?.name ?? "-"}\t${m.permissions.join(",")}\t${m.publicKey}`,
-                )
-                .join("\n"),
+          payload,
+          updated
+            ? `Synced Hub Swarm "${entry.alias}": ${previousHeadCid ?? "(none)"} -> ${verified.info.headCid} (seq ${verified.info.seq}).`
+            : `Hub Swarm "${entry.alias}" is already up to date at ${verified.info.headCid} (seq ${verified.info.seq}).`,
         );
         return 0;
       }
 
-      case "swarm profile": {
-        const name =
+      case "profile": {
+        const nameOpt =
           typeof parsed.options.name === "string"
             ? parsed.options.name
             : undefined;
-        const description =
+        const descriptionOpt =
           typeof parsed.options.description === "string"
             ? parsed.options.description
             : undefined;
-        if (!name) {
+        if (nameOpt === undefined && descriptionOpt === undefined) {
+          const membersResult = await client.listMembers();
+          const self = membersResult.members.find(
+            (m) => m.publicKey === identity.publicKey,
+          );
+          const name = self?.profile?.name ?? "";
+          const description = self?.profile?.description ?? "";
+          emit(
+            {
+              scope: "swarm",
+              swarm: entry.url,
+              alias: entry.alias,
+              publicKey: identity.publicKey,
+              name,
+              description,
+            },
+            [
+              `Swarm: ${entry.alias} (${entry.url})`,
+              `Name: ${name}`,
+              `Description: ${description}`,
+              `Public key: ${identity.publicKey}`,
+            ].join("\n"),
+          );
+          return 0;
+        }
+        let resolvedName = nameOpt;
+        if (!resolvedName) {
+          const membersResult = await client.listMembers();
+          const self = membersResult.members.find(
+            (m) => m.publicKey === identity.publicKey,
+          );
+          resolvedName = self?.profile?.name;
+        }
+        if (!resolvedName) {
           syntax(
-            "Hub Swarm profile update requires --name NAME (and optional --description TEXT).",
+            "Hub Swarm profile update requires --name NAME when no existing member name is set.",
           );
         }
         const receipt = await client.updateProfile({
-          name,
-          ...(description !== undefined ? { description } : {}),
+          name: resolvedName,
+          ...(descriptionOpt !== undefined
+            ? { description: descriptionOpt }
+            : {}),
         });
         emit(
           {
-            mode: "hub",
+            scope: "swarm",
+            swarm: entry.url,
             alias: entry.alias,
-            url: entry.url,
-            name,
-            ...(description !== undefined ? { description } : {}),
+            publicKey: identity.publicKey,
+            name: resolvedName,
+            ...(descriptionOpt !== undefined
+              ? { description: descriptionOpt }
+              : {}),
             seq: receipt.seq,
             headCid: receipt.headCid,
           },
-          `Updated Hub profile "${name}" (seq ${receipt.seq}, HEAD ${receipt.headCid}).`,
+          `Updated Hub profile "${resolvedName}" on ${entry.alias} (seq ${receipt.seq}, HEAD ${receipt.headCid}).`,
         );
         return 0;
       }
 
       case "fs ls": {
+        const parsedTarget = parseFsReadTarget(first, {
+          allowRoot: true,
+          allowTrailingSlash: true,
+          allowEmpty: true,
+        });
+        if (
+          parsedTarget.mode === "swarm" &&
+          parsedTarget.swarm !== undefined &&
+          parsed.flags.swarm !== undefined
+        ) {
+          const flagHub = await resolveHubSwarm(stateDir, parsed.flags.swarm);
+          if (!flagHub || flagHub.url !== entry.url) {
+            syntax(
+              `Target URI selects Swarm "${parsedTarget.swarm}" which conflicts with --swarm "${parsed.flags.swarm}".`,
+            );
+          }
+        }
         const result = await client.ls(first, {
           all: Boolean(parsed.options.all),
           recursive: Boolean(parsed.options.recursive),
@@ -875,6 +803,22 @@ export async function runHubSwarmOperation(
       }
 
       case "fs stat": {
+        const parsedTarget = parseFsReadTarget(first, {
+          allowRoot: true,
+          allowTrailingSlash: true,
+        });
+        if (
+          parsedTarget.mode === "swarm" &&
+          parsedTarget.swarm !== undefined &&
+          parsed.flags.swarm !== undefined
+        ) {
+          const flagHub = await resolveHubSwarm(stateDir, parsed.flags.swarm);
+          if (!flagHub || flagHub.url !== entry.url) {
+            syntax(
+              `Target URI selects Swarm "${parsedTarget.swarm}" which conflicts with --swarm "${parsed.flags.swarm}".`,
+            );
+          }
+        }
         const result = await client.stat(first!);
         const lines = [
           `Path: ${result.path || "/"}`,
@@ -916,9 +860,9 @@ export async function runHubSwarmOperation(
           typeof parsed.options.offset === "string"
             ? Number(parsed.options.offset)
             : undefined;
-        const limit =
-          typeof parsed.options.limit === "string"
-            ? Number(parsed.options.limit)
+        const bytes =
+          typeof parsed.options.bytes === "string"
+            ? Number(parsed.options.bytes)
             : undefined;
         const catTarget =
           parsedTarget.mode === "cid"
@@ -931,39 +875,9 @@ export async function runHubSwarmOperation(
             : { path: parsedTarget.path };
         const result = await client.catTarget(catTarget, {
           ...(offset !== undefined ? { offset } : {}),
-          ...(limit !== undefined ? { limit } : {}),
+          ...(bytes !== undefined ? { limit: bytes } : {}),
           raw,
         });
-
-        if (parsed.flags.json) {
-          const binary = isBinaryBuffer(result.bytes, !result.truncated);
-          const buf = Buffer.from(
-            result.bytes.buffer,
-            result.bytes.byteOffset,
-            result.bytes.byteLength,
-          );
-          io.out(
-            JSON.stringify({
-              cid: result.cid,
-              path: result.path,
-              swarm: entry.url,
-              alias: entry.alias,
-              kind: result.kind,
-              size: result.size,
-              offset: result.offset,
-              bytesRead: result.bytes.byteLength,
-              truncated: result.truncated,
-              encoding: binary ? "base64" : "utf8",
-              content: binary ? buf.toString("base64") : buf.toString("utf8"),
-              seq: result.seq,
-              headCid: result.headCid,
-              ...(result.entryPath !== undefined
-                ? { entryPath: result.entryPath }
-                : {}),
-            }),
-          );
-          return 0;
-        }
 
         const stdoutIsTty = io.stdoutIsTty ?? io.tty ?? false;
         if (!raw && stdoutIsTty && result.bytes.byteLength > 0) {
@@ -1025,7 +939,7 @@ export async function runHubSwarmOperation(
         return 0;
       }
 
-      case "publish": {
+      case "fs publish": {
         const named = parseNameReference(first!);
         const targetPath = named ? named.name : first!;
         const sourcePath = (() => {
@@ -1045,25 +959,61 @@ export async function runHubSwarmOperation(
         return 0;
       }
 
-      case "get": {
+      case "fs get": {
         const destination =
           typeof parsed.options.output === "string"
             ? resolve(parsed.options.output)
             : undefined;
-        const named = parseNameReference(first!);
         let target: { path?: string; cid?: string };
-        if (named) {
-          target = { path: named.name };
-        } else {
-          try {
-            CID.parse(first!);
-            target = { cid: first! };
-          } catch {
-            target = { path: first! };
+        try {
+          CID.parse(first!);
+          target = { cid: first! };
+        } catch {
+          const parsedTarget = parseFsReadTarget(first, {
+            allowRoot: true,
+            allowTrailingSlash: true,
+          });
+          if (
+            parsedTarget.mode === "swarm" &&
+            parsedTarget.swarm !== undefined &&
+            parsed.flags.swarm !== undefined
+          ) {
+            const flagHub = await resolveHubSwarm(stateDir, parsed.flags.swarm);
+            if (!flagHub || flagHub.url !== entry.url) {
+              syntax(
+                `Target URI selects Swarm "${parsedTarget.swarm}" which conflicts with --swarm "${parsed.flags.swarm}".`,
+              );
+            }
           }
+          target =
+            parsedTarget.mode === "cid"
+              ? {
+                  cid: parsedTarget.rootCid,
+                  ...(parsedTarget.subpath
+                    ? { path: parsedTarget.subpath }
+                    : {}),
+                }
+              : { path: parsedTarget.path };
         }
-        const result = await client.exportTarget(target, destination);
-        emit(result, result.directory);
+        const result = await client.exportTarget(target, destination, {
+          raw: Boolean(parsed.options.raw),
+        });
+        const payload = {
+          target: first!,
+          swarm: entry.alias,
+          targetCid: result.targetCid,
+          cid: result.cid,
+          kind: result.kind,
+          unwrapped: result.unwrapped,
+          raw: result.raw,
+          destination: result.destination,
+          filesWritten: result.filesWritten,
+          bytesWritten: result.bytesWritten,
+        };
+        emit(
+          payload,
+          `Exported ${result.kind} (${result.filesWritten} file(s), ${result.bytesWritten} bytes) to ${result.destination}`,
+        );
         return 0;
       }
 

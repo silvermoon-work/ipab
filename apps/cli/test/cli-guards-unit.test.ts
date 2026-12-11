@@ -14,13 +14,6 @@ import { buildChain } from "../src/app-prebuild.js";
 import { daemonEndpoint, openLoopbackUrl, serveDaemon } from "../src/daemon.js";
 import { ContextServer } from "../src/ipc.js";
 import { ExecutionLogs, logFiles, removeLogs } from "../src/logs.js";
-import {
-  failedPin,
-  pinDetails,
-  refreshPinClaim,
-  reservePin,
-  retainPin,
-} from "../src/pins.js";
 import { appTemplate, renderTemplate } from "../src/app-templates.js";
 import { builtinTemplateSchema } from "../src/template-definition.js";
 import {
@@ -111,109 +104,6 @@ describe("ExecutionLogs edge cases", { tags: ["unit"] }, () => {
       await logs.close();
     }
     await removeLogs(work, "exec-1");
-  });
-});
-
-describe("pins state and claim guards", { tags: ["mock"] }, () => {
-  const noteType = {
-    contentType: "application/json",
-    schema: { type: "object" },
-  } as const;
-  let work: string;
-  let state: State;
-  let store: IpfsStore;
-
-  beforeEach(async () => {
-    await mkdir(resolve(".test-work"), { recursive: true });
-    work = await mkdtemp(join(resolve(".test-work"), "pins-unit-"));
-    state = new State(join(work, "state"));
-    store = new IpfsStore({
-      backend: "local",
-      dataDir: join(work, "blocks"),
-    });
-  });
-
-  afterEach(async () => {
-    await store.close();
-    state.close();
-    await rm(work, { recursive: true, force: true });
-  });
-
-  it("formats pinDetails for builtin and user pins and guards claims, failures, and root checks", async () => {
-    const cid = await jsonBundle(store, noteType, { n: 1 });
-    const metadata = {
-      kind: "bundle" as const,
-      title: "Demo",
-      schemaCid: cid,
-    };
-    expect(
-      pinDetails({
-        name: "demo",
-        cid,
-        owner: "owner-1",
-        status: "ready",
-        metadata,
-        builtin: true,
-      }),
-    ).toMatchObject({ name: "demo", cid, builtin: true });
-    expect(
-      pinDetails({
-        name: "user",
-        cid,
-        owner: "owner-2",
-        status: "ready",
-        metadata,
-      }),
-    ).not.toHaveProperty("builtin");
-
-    // failedPin on absent reference is a no-op
-    failedPin(state, "absent-ref", new Error("boom"));
-
-    const pin = reservePin(state, cid, store.configuration);
-    // Active pid blocks re-reserving
-    expect(() => reservePin(state, cid, store.configuration)).toThrow(
-      "active operation",
-    );
-
-    // failedPin with missing=true preserves pid; missing=false clears pid
-    failedPin(state, cid, new Error("gone"), true);
-    expect(state.contentPin(cid)?.freshness).toBe("missing");
-    expect(state.hold(pin.owner)?.pid).toBe(process.pid);
-    failedPin(state, cid, new Error("stale"), false);
-    expect(state.contentPin(cid)?.freshness).toBe("stale");
-    expect(state.hold(pin.owner)?.pid).toBeNull();
-
-    // refreshPinClaim succeeds when idle, returns undefined on mismatch or deleting
-    expect(refreshPinClaim(state, pin)?.reference).toBe(cid);
-    expect(
-      refreshPinClaim(state, { ...pin, owner: "wrong-owner" }),
-    ).toBeUndefined();
-    state.saveContentPin({ ...pin, status: "deleting" });
-    expect(refreshPinClaim(state, pin)).toBeUndefined();
-    expect(() => reservePin(state, cid, store.configuration)).toThrow(
-      "Pin deletion is incomplete",
-    );
-
-    // Missing hold metadata blocks claim
-    state.saveContentPin({ ...pin, status: "pending" });
-    state.deleteHold(pin.owner);
-    expect(() => reservePin(state, cid, store.configuration)).toThrow(
-      "Pin retention metadata is missing",
-    );
-
-    // retainPin rejects roots missing the payload/target CID
-    const otherCid = CID.createV1(
-      0x55,
-      await sha256.digest(new Uint8Array([9, 9, 9])),
-    ).toString();
-    const pin2 = reservePin(state, otherCid, store.configuration);
-    await expect(
-      retainPin(state, pin2, store, {
-        cid,
-        targetCid: otherCid,
-        roots: [cid],
-      }),
-    ).rejects.toThrow("exact payload and target version");
   });
 });
 

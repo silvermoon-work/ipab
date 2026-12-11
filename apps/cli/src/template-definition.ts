@@ -58,7 +58,7 @@ export const templateSchema = {
   },
 } as const;
 
-export const templateBuiltinAlias = "builtin:project-template.v1";
+export const templateBuiltinAlias = "builtin://schema/project-template.v1";
 export const templateSchemaCid = CID.parse(
   "bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u",
 );

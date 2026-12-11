@@ -383,7 +383,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     ])
       await expect(bundle.readFile(path)).rejects.toThrow();
   }, 60_000);
-  it("executes a built App by exact CID before and after releasing its independent pin", async () => {
+  it("executes a built App by exact CID repeatedly without pinning", async () => {
     await initApp("hello", project);
     await projectTools(project);
     const response = await projectToolBuild(work.stateDir, project);
@@ -391,14 +391,11 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     const storeConfig = join(work.root, "store.json");
     expect(work.store.pins()).toEqual([]);
     const cid = String(result(response.out).cid);
-    const pinned = await cli(work.stateDir, ["pin", cid]);
-    expect(pinned.code, pinned.err).toBe(0);
     const executed = await work.subprocess(
       ["--state-dir", work.stateDir, "exec", "--wait", "--log", cid],
       storeConfig,
     );
     expect(executed.code, executed.stderr).toBe(0);
-    expect((await cli(work.stateDir, ["unpin", cid])).code).toBe(0);
     const again = await work.subprocess(
       ["--state-dir", work.stateDir, "exec", "--wait", "--log", cid],
       storeConfig,
@@ -415,7 +412,6 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
           "Hello from your IPAB App.",
         );
       }
-      expect(state.contentPin(cid)).toBeUndefined();
     } finally {
       state.close();
     }

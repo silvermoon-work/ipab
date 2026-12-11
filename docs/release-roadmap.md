@@ -135,9 +135,9 @@ Apps，保留 Web 回退）：
   1. `2026121014442dc4`（`retire-variables-worker-and-legacy-p2p`）：退役
      `bundles/variables-worker` 并彻底清理 CLI 旧 `pointers.service` / Scope
      Variable / Pivot / managed Kubo 路径；
-  2. `20261210144423ea`（`split-hub-app`，**实现中 / 已完成拆包与交付链路接入**）：将自托管 Hub 服务端拆分为独立无头 App（`@ipab/hub`，`ipab-hub init`
+  2. `20261210144423ea`（`split-hub-app`，**已完成拆包与交付链路接入**）：将自托管 Hub 服务端拆分为独立无头 App（`@ipab/hub`，`ipab-hub init`
      / `ipab-hub serve`）与共享协议包（`@ipab/hub-protocol`），`@ipab/cli`
-     保留客户端与 Owner 远程管理命令（`ipab hub ui|request|member|authority`），核心仓 npm 交付包调整为 10 个。
+     客户端与 Owner 远程管理命令统一归入 `ipab swarm`（`member|request|authority`），核心仓 npm 交付包调整为 10 个。
 
 核心仓 `bba7bd962244e786a5fec7dd29ad44d815592882`
 已通过 [CI](https://github.com/silvermoon-work/ipab/actions/runs/48152852612) 与

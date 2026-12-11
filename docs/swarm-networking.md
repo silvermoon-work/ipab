@@ -132,9 +132,9 @@ explicit unsupported-endpoint failure.
 ## Local Pivot visibility
 
 ```sh
-ipab --swarm work swarm members
-ipab --swarm work swarm members --refresh
-ipab --json --swarm work swarm status --refresh
+ipab swarm member list --swarm work
+ipab swarm member list --refresh --swarm work
+ipab swarm status --refresh --swarm work --json
 ```
 
 Both inspection commands prefer protected local caches, including stale

@@ -248,7 +248,7 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
       await Promise.resolve();
     });
     expect(writeText).toHaveBeenCalledWith(
-      expect.stringContaining("ipab templates render"),
+      expect.stringContaining("ipab template render"),
     );
 
     // Trigger ZIP and single-file download

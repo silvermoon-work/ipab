@@ -18,12 +18,12 @@ The sole business input is one **exact content Bundle CID**. IPAB resolves a
 Name or shared URI before invoking the App. `ipab open .`, a `.car` file or a
 quoted relative or absolute directory path snapshots a valid local Content
 Bundle into the local Store first, then uses the selected Swarm's exact-type
-registration and passes only that snapshot CID. `ipab exec` and
-`ipab register set` accept local App `.car` files or assembled App Bundle
+binding and passes only that snapshot CID. `ipab exec` and
+`ipab binding set` accept local App `.car` files or assembled App Bundle
 directories in the same way. Local directory snapshots honor `.bundle-ignore`
 and validate the metadata, type and entry using the normal Bundle encoder. They
 do not compile source, generate a CAR in the source directory, publish (except
-explicit `register set`), automatically pin or write App edits back to the
+explicit `binding set`), or write App edits back to the
 directory. Temporary ownership protects the snapshot through execution or
 registration and is then released; existing history retention rules apply.
 `--raw` has no additional effect on a local snapshot; refresh flags still
@@ -153,10 +153,10 @@ ends. On Finish, the final Bundle transfers to execution history retention if
 history is enabled before temporary ownership is released. With history disabled
 there is no durable final-result retention promise. Cancel/Close release
 execution-owned Checkpoints; their blocks can remain as unprotected cache until
-explicit GC. Use an independent ordinary `ipab pin CID` while the Session is
-live if a Checkpoint must outlive cancellation, history deletion or disabled
-history. Pin ownership is not removed by Session cleanup. No automatic GC runs
-here. A custom storage adapter must document its retention/release policy and
+explicit GC. Bind the Checkpoint CID to a path in your local Swarm via
+`ipab fs set <path> <CID>` while the Session is live if a Checkpoint must
+outlive cancellation, history deletion or disabled history. Path bindings are
+not removed by Session cleanup. No automatic GC runs here. A custom storage adapter must document its retention/release policy and
 complete retention before reporting a Checkpoint. Checkpoints restore document
 content, not cursor positions, tabs or a suspended process image.
 
@@ -205,7 +205,7 @@ exit never imply Finish. Forced termination may lose uncheckpointed memory
 edits.
 
 When opened from the CLI (`ipab open <target>`, `ipab exec <app>`,
-`ipab explore`, `ipab console`), both `ipab open` and `ipab exec` delegate to
+`ipab exec builtin://swarm-explorer`, `ipab exec builtin://console`), both `ipab open` and `ipab exec` delegate to
 the IPAB Daemon and **return immediately (exit code 0)** once the managed
 Session is ready (printing `sessionId`, `webUrl`, `reused`, etc. and opening the
 browser unless `--no-open`). Pass `--wait` to block until the managed Session
@@ -254,7 +254,7 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   without saving or stopping their Apps; completion remains explicit.
 - Launches the built-in interactive System Console (runs, sessions, connections,
   storage, diagnostics) via
-  `session_exec({ app: "builtin:app.system-console", openBrowser: false })`
+  `session_exec({ app: "builtin://console", openBrowser: false })`
   inside the embedded MCP Apps UI (`daemon_status` returns read-only status data
   only).
 - Presents App views through `ui://ipab/session-host`. The Shell forwards UI

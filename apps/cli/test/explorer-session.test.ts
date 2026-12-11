@@ -77,7 +77,8 @@ describe("real packaged Explorer session", { tags: ["release-e2e"] }, () => {
         expect(JSON.stringify(called)).toContain(state);
         const inspected = await harness.client.sessions.inspect(sessionId);
         expect(inspected.session.appCid).toBe(
-          (await builtinContent()).pins[0]!.cid,
+          (await builtinContent()).apps.find((a) => a.name === "swarm-explorer")!
+            .cid,
         );
         expect(inspected.session.webUrl).toBeNull();
         const hostPath = harness.registry.getSessionBrowserHostPath(sessionId);
@@ -470,18 +471,7 @@ describe(
               [],
             );
 
-            // status includes recorded content pins and holds, and reads builtin block
-            state.saveContentPin({
-              reference: plainCid,
-              owner: "pin:plain",
-              cid: plainCid,
-              targetCid: plainCid,
-              swarm: null,
-              name: null,
-              status: "ready",
-              freshness: "current",
-              error: null,
-            });
+            // status includes recorded holds, and reads builtin block
             state.saveHold({
               owner: "hold:exec",
               backend: f.store.configuration,
@@ -505,14 +495,12 @@ describe(
               pins: { owner: string }[];
               holds: { lifecycle: string }[];
             };
-            expect(pinnedStatus.pins.some((p) => p.owner === "pin:plain")).toBe(
-              true,
-            );
+            expect(pinnedStatus.pins).toEqual([]);
             expect(pinnedStatus.holds.map((h) => h.lifecycle).sort()).toEqual([
               "execution",
               "history-record",
             ]);
-            const builtinCid = builtins.pins[0]!.cid;
+            const builtinCid = builtins.apps[0]!.cid;
             const builtinBlock = (await host.handle(
               { operation: "block", cid: builtinCid },
               signal,

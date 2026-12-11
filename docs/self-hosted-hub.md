@@ -13,8 +13,8 @@ IPAB 将**服务端**与**客户端**拆分为两个独立包：
   API 服务端，部署在服务器、NAS 或常开主机上，永不挂载 Web
   UI，也不包含 MCP/esbuild/React 等客户端依赖。
 - **`@ipab/cli`（命令：`ipab`）**：安装在每台协作设备上的客户端与 Owner 远程管理工具（包含
-  `ipab swarm`、`ipab publish` / `get`、`ipab hub request` / `member` /
-  `authority` / `ui`）。
+  `ipab swarm`、`ipab fs publish` / `fs get`、`ipab swarm request` / `member` /
+  `authority`）。
 
 Node.js 版本要求：`>= 22.20.0`。
 
@@ -68,12 +68,12 @@ ipab-hub serve
   `IPAB_HUB_OWNER_KEY_FILE`
   指定已有公钥对应密钥），随后**从服务器上删除 Owner 私钥文件**。
 - **远程管理**：日常审批、成员增删与 Hub 密钥轮换全部在你的个人设备上通过
-  `@ipab/cli` 远程签名完成：
-  - `ipab hub ui https://hub.example.com --open`（本机回环 Web 控制台，私钥留在个人设备）
-  - `ipab hub request list --url https://hub.example.com`
-  - `ipab hub request review <REQUEST_ID> --approve --url https://hub.example.com`
-  - `ipab hub member list|add|remove --url https://hub.example.com`
-  - `ipab hub authority update <HUB_PUBLIC_KEY> --url https://hub.example.com`
+  `@ipab/cli` 远程签名完成（支持 `--swarm <ALIAS>` 或直连 `--url <HUB_URL> --owner <OWNER_PUBKEY>`）：
+  - `ipab swarm request list --url https://hub.example.com --owner <OWNER_PUBKEY>`
+  - `ipab swarm request approve <REQUEST_ID> --permissions read,write --url https://hub.example.com --owner <OWNER_PUBKEY>`
+  - `ipab swarm request reject <REQUEST_ID> --url https://hub.example.com --owner <OWNER_PUBKEY>`
+  - `ipab swarm member list|set|rm --url https://hub.example.com --owner <OWNER_PUBKEY>`
+  - `ipab swarm authority update <HUB_PUBLIC_KEY> --url https://hub.example.com --owner <OWNER_PUBKEY>`
 
 ## 4. 三种推荐 HTTPS 接入方案
 
@@ -199,24 +199,24 @@ sudo systemctl status ipab-hub
 以下演示新设备（设备 B）接入自托管 Hub 并与设备 A 协作的完整流程：
 
 ```sh
-# 1. 设备 B：准备本机身份并提交入群申请（如启用口令可加 --join-code）
+# 1. 设备 B：准备本机身份并提交入群申请（如启用口令可加 --code）
 ipab doctor --fix --yes
-ipab swarm join https://hub.example.com --alias team --join-code "my-secret-code"
+ipab swarm join https://hub.example.com --owner <OWNER_PUBKEY> --alias team --code "my-secret-code"
 
-# 2. Owner 设备：查看并批准申请（也可直接运行 `ipab hub ui https://hub.example.com --open`）
-ipab hub request list --url https://hub.example.com
-ipab hub request review <REQUEST_ID> --approve --url https://hub.example.com
+# 2. Owner 设备：查看并批准申请
+ipab swarm request list --url https://hub.example.com --owner <OWNER_PUBKEY>
+ipab swarm request approve <REQUEST_ID> --permissions read,write --url https://hub.example.com --owner <OWNER_PUBKEY>
 
 # 3. 设备 B：完成连接并设为默认 Swarm
-ipab swarm connect https://hub.example.com --alias team
+ipab swarm connect https://hub.example.com --owner <OWNER_PUBKEY> --alias team
 ipab swarm use team
 
 # 4. 跨设备读写与迭代
-ipab publish notes/hello ./hello.md
-ipab get ipab://team/notes/hello
+ipab fs publish notes/hello ./hello.md
+ipab fs get ipab://team/notes/hello
 ```
 
-> 写入必须在线连接 Hub；离线时仅支持只读本机已缓存或已 Pin 的内容。不同路径的并发发布会自动合并，同路径并发冲突会返回
+> 写入必须在线连接 Hub；离线时仅支持只读本机已缓存的内容。不同路径的并发发布会自动合并，同路径并发冲突会返回
 > `PATH_CONFLICT`。
 
 ## 7. 未来演进：多 Hub P2P 同步与异地灾备
@@ -229,5 +229,5 @@ ipab get ipab://team/notes/hello
   DAG 块到本地 `<dir>/blocks`（标准内容寻址 CID 块）；
 - 通过 Hub 间 P2P 同步持续追平主 Hub 的 `HEAD` 与新增块；
 - 故障切主时，Owner 在个人设备上使用既有
-  `ipab hub authority update <NEW_HUB_PUBLIC_KEY>` 递增 `authorityEpoch`
+  `ipab swarm authority update <NEW_HUB_PUBLIC_KEY> --swarm team` 递增 `authorityEpoch`
   即可无脑裂接管，客户端自动校验新授权无缝切换。

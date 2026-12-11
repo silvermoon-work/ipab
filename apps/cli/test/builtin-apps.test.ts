@@ -17,7 +17,7 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
   it("uses the immutable State Registry before the local default, and never hides a corrupt Registry", async () => {
     const work = await fixture();
     const builtins = await builtinContent();
-    const state = new State(work.stateDir, builtins.pins);
+    const state = new State(work.stateDir, builtins.apps);
     const host = new ExplorerHost(state, work.store, builtins, {});
     const signal = new AbortController().signal;
     try {
@@ -124,26 +124,24 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
   });
   it("loads the self-contained App and exact type defaults without runtime template or Skill pins", async () => {
     const builtins = await builtinContent();
-    const pin = builtins.pins.find(
-      (pin) => pin.name === "builtin:app.swarm-explorer",
-    )!;
-    expect(pin).toMatchObject({
-      builtin: true,
-      status: "ready",
-      metadata: { kind: "bundle", schemaCid: appSchemaCid.toString() },
+    const app = builtins.apps.find((entry) => entry.name === "swarm-explorer")!;
+    expect(app).toMatchObject({
+      name: "swarm-explorer",
+      uri: "builtin://swarm-explorer",
+      schemaCid: appSchemaCid.toString(),
     });
     expect(builtins.defaults.size).toBe(4);
     expect([...builtins.defaults.values()]).toEqual(
-      Array<string>(4).fill(pin.cid),
+      Array<string>(4).fill(app.cid),
     );
-    expect(builtins.blocks.has(pin.cid)).toBe(true);
-    expect(builtins.pins.some((pin) => /template|skill/.test(pin.name))).toBe(
+    expect(builtins.blocks.has(app.cid)).toBe(true);
+    expect(builtins.apps.some((entry) => /template|skill/.test(entry.name))).toBe(
       false,
     );
     const work = await fixture();
-    const state = new State(work.stateDir, builtins.pins);
+    const state = new State(work.stateDir, builtins.apps);
     try {
-      expect(state.resolve(pin.name)).toBe(pin.cid);
+      expect(state.resolve(app.uri)).toBe(app.cid);
     } finally {
       state.close();
       await work.cleanup();

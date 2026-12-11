@@ -516,7 +516,7 @@ export function classifyOwner(ownerId: string): {
   readonly category: OwnerCategory;
   readonly lifecycle: string;
 } {
-  if (ownerId.startsWith("builtin:")) {
+  if (ownerId.startsWith("builtin://") || ownerId.startsWith("builtin:")) {
     return { category: "builtin", lifecycle: "host-builtin-readonly" };
   }
   if (ownerId.startsWith("pin:")) {

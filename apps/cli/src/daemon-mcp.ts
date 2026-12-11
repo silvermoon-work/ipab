@@ -24,6 +24,7 @@ import {
   SessionRegistryError,
   isSessionStatus,
   type SessionRegistry,
+  type SessionStatus,
 } from "./daemon-session-registry.js";
 import { HostError } from "./host-error.js";
 
@@ -89,16 +90,26 @@ export interface DaemonMcpBackend {
     readonly swarm?: string;
     readonly limit?: number;
   }): Promise<Record<string, unknown>>;
-  fsPin(params: {
-    readonly action: "list" | "pin" | "unpin";
-    readonly ref?: string;
-    readonly swarm?: string;
-  }): Promise<Record<string, unknown>>;
   fsHistory(params: {
     readonly limit?: number;
     readonly target?: string;
     readonly status?: string;
   }): Promise<Record<string, unknown>>;
+  sessionListUnified?(params: {
+    readonly includeArchived?: boolean;
+    readonly includeCrashed?: boolean;
+    readonly status?: SessionStatus;
+  }): {
+    readonly sessionStatusVersion: 2;
+    readonly sessions: readonly Record<string, unknown>[];
+    readonly nextBefore: string | null;
+  };
+  sessionInspectUnified?(sessionId: string): Promise<{
+    readonly session: Record<string, unknown>;
+    readonly tools: readonly unknown[];
+    readonly views: readonly unknown[];
+    readonly run?: unknown;
+  }>;
 
   // Profile & Host
   profileGet(): Promise<Record<string, unknown>>;
@@ -338,13 +349,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "fs_get",
     description:
-      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI or CID. For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
+      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI, CID, or builtin:// URI. For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
     inputSchema: {
       type: "object",
       properties: {
         target: {
           type: "string",
-          description: "Bundle CID, ipab://<swarm>/<path>, or builtin alias.",
+          description:
+            "Bundle CID, ipab://<swarm>/<path>, ipfs://<CID>, or builtin://<name> URI.",
         },
         filePath: {
           type: "string",
@@ -422,27 +434,6 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     annotations: { readOnlyHint: true },
   },
   {
-    name: "fs_pin",
-    description: "Manage persistent local pins (list, pin, or unpin).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: ["list", "pin", "unpin"],
-          description: "Pin operation.",
-        },
-        ref: {
-          type: "string",
-          description: "CID or ipab:// reference (required for pin/unpin).",
-        },
-        swarm: { type: "string", description: "Optional Swarm alias or URL." },
-      },
-      required: ["action"],
-      additionalProperties: false,
-    },
-  },
-  {
     name: "fs_history",
     description: "Query execution run history and output CIDs.",
     inputSchema: {
@@ -507,14 +498,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_exec",
     description:
-      'Run a standalone App Bundle as an active Session with embedded MCP Apps UI (openBrowser defaults to false). Built-in Apps include "builtin:app.system-console" for the interactive System Console (runs, sessions, connections, storage, diagnostics).',
+      'Run a standalone App Bundle as an active Session with embedded MCP Apps UI (openBrowser defaults to false). Built-in Apps include "builtin://console" for the interactive System Console (runs, sessions, connections, storage, diagnostics).',
     inputSchema: {
       type: "object",
       properties: {
         app: {
           type: "string",
           description:
-            'App CID, ipab:// URI, local path, or builtin alias (e.g. "builtin:app.system-console" for the System Console: runs, sessions, connections, storage, diagnostics).',
+            'App CID, ipab:// URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console: runs, sessions, connections, storage, diagnostics).',
         },
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         argv: {
@@ -540,7 +531,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_list",
     description:
-      "List active, detached, disconnected, interrupted and optionally crashed Sessions. Disconnected does not imply process exit; interrupted does not confirm App failure.",
+      "List active, detached, disconnected, interrupted and optionally crashed or archived Sessions. Disconnected does not imply process exit; interrupted does not confirm App failure.",
     inputSchema: {
       type: "object",
       properties: {
@@ -556,13 +547,17 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
             "interrupted",
             "crashed",
           ],
-          description:
-            "Filter by lifecycle status (finished sessions are normally available through history).",
+          description: "Filter by lifecycle status.",
         },
         includeCrashed: {
           type: "boolean",
           description:
             "Include crashed sessions awaiting explicit cleanup (default: true).",
+        },
+        includeArchived: {
+          type: "boolean",
+          description:
+            "Include archived finished/historical runs merged with SessionStatus v2 (default: false).",
         },
       },
       additionalProperties: false,
@@ -572,11 +567,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_inspect",
     description:
-      "Inspect a Session's detailed state, checkpoints, views, and full App tool inputSchemas.",
+      "Inspect a Session's (or archived run's) detailed state, checkpoints, views, and full App tool inputSchemas.",
     inputSchema: {
       type: "object",
       properties: {
-        sessionId: { type: "string", description: "Session ID (e.g. s1)." },
+        sessionId: {
+          type: "string",
+          description: "Session ID (e.g. s1) or archived Run ID.",
+        },
       },
       required: ["sessionId"],
       additionalProperties: false,
@@ -635,6 +633,19 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           type: "string",
           description: "Optional Swarm target URI to publish saved output CID.",
         },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "session_kill",
+    description:
+      "Forcefully terminate a running, detached, or disconnected Session process tree without saving.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Session ID to kill." },
       },
       required: ["sessionId"],
       additionalProperties: false,
@@ -767,7 +778,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "daemon_status",
     description:
-      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). For the interactive Daemon status panel / System Console (runs, sessions, connections, storage, diagnostics), call session_exec with app "builtin:app.system-console" (openBrowser: false).',
+      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). For the interactive Daemon status panel / System Console (runs, sessions, connections, storage, diagnostics), call session_exec with app "builtin://console" (openBrowser: false).',
     inputSchema: {
       type: "object",
       properties: {},
@@ -800,7 +811,11 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           type: "string",
           description: "Target Bundle CID or ipab:// URI.",
         },
-        schemaCid: { type: "string", description: "Explicit Schema CID." },
+        schemaCid: {
+          type: "string",
+          description:
+            'Explicit Schema CID or builtin://schema/<name> URI (e.g. "builtin://schema/node-app.v1").',
+        },
         swarm: { type: "string", description: "Swarm alias or URL." },
       },
       additionalProperties: false,
@@ -818,7 +833,11 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           enum: ["set", "remove"],
           description: "Association action.",
         },
-        schemaCid: { type: "string", description: "Schema CID or alias." },
+        schemaCid: {
+          type: "string",
+          description:
+            'Schema CID or builtin://schema/<name> URI (e.g. "builtin://schema/node-app.v1").',
+        },
         appRef: {
           type: "string",
           description: "App CID or reference (required for set).",
@@ -1443,25 +1462,6 @@ export class DaemonMcpServer {
           data,
         );
       }
-      case "fs_pin": {
-        const action = strArg(args, "action", true);
-        if (action !== "list" && action !== "pin" && action !== "unpin") {
-          throw new SessionRegistryError(
-            "VALIDATION_ERROR",
-            'Parameter "action" must be "list", "pin", or "unpin".',
-            { field: "action" },
-            2,
-          );
-        }
-        const ref = strArg(args, "ref");
-        const swarm = strArg(args, "swarm");
-        const data = await backend.fsPin({
-          action,
-          ...(ref !== undefined ? { ref } : {}),
-          ...(swarm !== undefined ? { swarm } : {}),
-        });
-        return okResult(`Pin action "${action}" completed.`, data);
-      }
       case "fs_history": {
         const limit = numArg(args, "limit");
         const target = strArg(args, "target");
@@ -1551,11 +1551,29 @@ export class DaemonMcpServer {
       }
       case "session_list": {
         const includeCrashed = boolArg(args, "includeCrashed");
+        const includeArchived = boolArg(args, "includeArchived");
         const status = strArg(args, "status");
         if (status !== undefined && !isSessionStatus(status)) {
           throw new SessionRegistryError(
             "VALIDATION_ERROR",
             `Invalid session status "${status}".`,
+          );
+        }
+        if (backend.sessionListUnified) {
+          const unified = backend.sessionListUnified({
+            ...(includeArchived !== undefined ? { includeArchived } : {}),
+            ...(includeCrashed !== undefined ? { includeCrashed } : {}),
+            ...(isSessionStatus(status) ? { status } : {}),
+          });
+          return okResult(
+            unified.sessions.length === 0
+              ? "No matching sessions."
+              : `Found ${unified.sessions.length} session(s): ${unified.sessions.map((s) => `${String(s.sessionId)}(${String(s.mode)},${String(s.status)})`).join(", ")}.`,
+            {
+              sessions: unified.sessions,
+              sessionStatusVersion: 2,
+              nextBefore: unified.nextBefore,
+            },
           );
         }
         const sessions = registry.listSessions({
@@ -1571,6 +1589,18 @@ export class DaemonMcpServer {
       }
       case "session_inspect": {
         const sessionId = strArg(args, "sessionId", true);
+        if (backend.sessionInspectUnified) {
+          const detail = await backend.sessionInspectUnified(sessionId);
+          return okResult(
+            `Session ${String(detail.session.sessionId)} (${String(detail.session.mode)}, ${String(detail.session.status)}): ${detail.tools.length} tool(s), ${detail.views.length} view(s).`,
+            {
+              session: detail.session,
+              tools: detail.tools,
+              views: detail.views,
+              ...(detail.run !== undefined ? { run: detail.run } : {}),
+            },
+          );
+        }
         const detail = await registry.inspectSession(sessionId);
         return okResult(
           `Session ${detail.session.sessionId} (${detail.session.mode}, ${detail.session.status}, origin=${detail.session.origin}): ${detail.tools.length} tool(s), ${detail.views.length} view(s).`,
@@ -1643,6 +1673,22 @@ export class DaemonMcpServer {
             ...(closed.published !== undefined
               ? { published: closed.published }
               : {}),
+          },
+        );
+      }
+      case "session_kill": {
+        const sessionId = strArg(args, "sessionId", true);
+        const killed = await registry.killSession(sessionId);
+        return okResult(
+          killed.killed
+            ? `Killed session ${killed.sessionId} (status=${killed.status}).`
+            : `Session ${killed.sessionId} was already terminated (status=${killed.status}).`,
+          {
+            sessionId: killed.sessionId,
+            status: killed.status,
+            pid: killed.pid,
+            killed: killed.killed,
+            reason: killed.reason,
           },
         );
       }

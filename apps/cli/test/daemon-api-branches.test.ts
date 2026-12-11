@@ -1134,28 +1134,6 @@ describe(
       });
       expect((searchRes.items as unknown[]).length).toBeGreaterThanOrEqual(1);
 
-      // fsPin: list, missing ref error, pin, unpin
-      const pinList = await backend.fsPin({ action: "list" });
-      expect(Array.isArray(pinList.builtins)).toBe(true);
-
-      await expect(backend.fsPin({ action: "pin" })).rejects.toMatchObject({
-        code: "VALIDATION_ERROR",
-      });
-
-      const pinned = await backend.fsPin({
-        action: "pin",
-        ref: doc.root,
-        swarm: "local",
-      });
-      expect(pinned.pinned).toBe(true);
-
-      const unpinned = await backend.fsPin({
-        action: "unpin",
-        ref: doc.root,
-        swarm: "local",
-      });
-      expect(unpinned.pinned).toBe(false);
-
       // fsRm with expectCid
       const rmRes = await backend.fsRm({
         target: "ipab://local/docs/greeting",
@@ -1751,20 +1729,6 @@ describe(
       });
       expect(searchRes.swarm).toBe(LOCAL_SWARM_URL);
       expect(Array.isArray(searchRes.items)).toBe(true);
-
-      // fsPin list / pin / unpin / validation error
-      const pinList = await mcp.fsPin({ action: "list" });
-      expect(Array.isArray(pinList.pins)).toBe(true);
-      await expect(mcp.fsPin({ action: "pin" })).rejects.toThrow(/ref/i);
-      await expect(mcp.fsPin({ action: "unpin" })).rejects.toThrow(/ref/i);
-      const pinnedBundle = await content(env.store);
-      const pinned = await mcp.fsPin({ action: "pin", ref: pinnedBundle.root });
-      expect(pinned).toBeDefined();
-      const unpinned = await mcp.fsPin({
-        action: "unpin",
-        ref: pinnedBundle.root,
-      });
-      expect(unpinned).toBeDefined();
 
       // fsRm with expectCid
       const rmRes = await mcp.fsRm({

@@ -623,7 +623,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           }),
         ).rejects.toThrow("Swarm not ready.");
         expect(pointerFailSpy).toHaveBeenCalledTimes(1);
-        expect(env.state.contentPins()).toHaveLength(0);
+        expect(env.state.holds()).toHaveLength(0);
         pointerFailSpy.mockRestore();
 
         // Prepare remote v7 swarm with docs/note -> expectedArtifact and apps/direct -> appCid

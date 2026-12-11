@@ -39,11 +39,11 @@ Bootstrap／Relay 配置。普通成员按需发现和连接，不建立全员�
 ## 2. CLI 契约
 
 ```sh
-ipab --swarm work swarm members
-ipab --swarm work swarm status
-ipab --swarm work swarm members --refresh
-ipab --swarm work swarm status --refresh
-ipab --json --swarm work swarm status
+ipab swarm member list --swarm work
+ipab swarm status --swarm work
+ipab swarm member list --refresh --swarm work
+ipab swarm status --refresh --swarm work
+ipab swarm status --swarm work --json
 ```
 
 选择 Swarm 继续使用命令前的全局 `--swarm URL_OR_ALIAS`，否则使用保存的默认值；

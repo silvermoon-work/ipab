@@ -4,7 +4,6 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../src/shared/ConsoleApp.js";
-import { createWebConsoleClient } from "../src/web/main.js";
 import { createMcpConsoleClient } from "../src/web/mcp-view.js";
 import type {
   ConsoleClientPort,
@@ -1006,27 +1005,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
     }
   });
 
-  it("maps Web and MCP console client adapters to identical domain calls", async () => {
-    const webRequest = vi.fn(() => Promise.resolve({ ok: true }));
-    const webClient = createWebConsoleClient(webRequest);
-    const sig = new AbortController().signal;
-    await webClient.overview(sig);
-    await webClient.runs({ scope: "history" }, sig);
-    await webClient.session("s1");
-    await webClient.connections();
-    await webClient.storage();
-    await webClient.diagnostics();
-    await webClient.log({ runId: "r1", stream: "stderr" });
-    await webClient.refresh();
-    await webClient.closePreview({ sessionId: "s1", action: "close" });
-    await webClient.closeCommit({
-      ticket: "t1",
-      expectedControlVersion: "cv1",
-      confirmed: true,
-    });
-    await webClient.closeStatus("op1");
-    expect(webRequest).toHaveBeenCalledTimes(11);
-
+  it("maps MCP console client adapter to domain tool calls", async () => {
     const mcpCall = vi.fn(() =>
       Promise.resolve({ structuredContent: { ok: true } }),
     );

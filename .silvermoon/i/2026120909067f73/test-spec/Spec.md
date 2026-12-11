@@ -1,24 +1,34 @@
-# 测试规格（索引）
-
-> 本文件是 `test-spec`
-> 阶段的测试用例索引模板（非机器强制），每条测试用例请单独建立一个文件（例如
-> `cases/<case-id>.md`，参考
-> [cases/TC-01.md](./cases/TC-01.md)），在各自文件内写明前置条件、操作步骤与预期结果。默认
-> `delegated`：允许 Agent 在真实评审后完成接受，但仍须依次记录 `submit` 与
-> `accept`；若项目配置为 `consensus`，则由用户接受。
+# 测试规格（索引）：Phase 3 — 既有 App SDK 收敛、Open 单轨化与本地浏览器 MCP App Host
 
 ## 公共测试环境与前置条件
 
-<!-- 可选：记录多条用例共享的环境、测试数据或依赖前提。 -->
+- Node.js 版本符合根目录 `.node-version`，依赖通过 `pnpm install` 安装；
+- Phase 1（`@ipab/app-sdk`）与 Phase 2（`@ipab/mcp-apps-sdk`、`ContextServer`
+  `"ipab.mcp"` 子通道、`Session Shell`）已合入基线；
+- 自动化测试通过 Vitest 单次运行（`pnpm test` /
+  `pnpm check`），真实进程端到端测试在隔离临时 `state-dir` 中运行。
 
 ## 实现测试（自动化）
 
-<!-- 承接 test-scope 的分组结构，逐条链接到独立用例文件。 -->
-
-- **模块 / 场景 A**
-  - [TC-01：用例名称](./cases/TC-01.md)
+- **`@ipab/open-sdk` 单轨重构与 Layer 0/1 收敛**
+  - [TC-01：@ipab/open-sdk 依赖收敛与 Layer 0 上下文／目录遍历存储重构](./cases/TC-01.md)
+  - [TC-02：@ipab/open-sdk/mcp-apps 零端口接入、服务端委托与 /view 纯重导出](./cases/TC-02.md)
+  - [TC-03：Open 生命周期响应排空、取消竞态与保存重试语义](./cases/TC-03.md)
+- **`@ipab/web-app-sdk` Layer 0 向后兼容对齐**
+  - [TC-04：@ipab/web-app-sdk Layer 0 IpabAppContext 对齐与旧 WebAppContext 向后兼容](./cases/TC-04.md)
+- **`IPAB Daemon` 本地浏览器伪 Agent Host 与 CLI `ipab open`**
+  - [TC-05：Daemon Browser Host 页面渲染、per-session uiToken 与安全边界校验](./cases/TC-05.md)
+  - [TC-06：Daemon Browser Host 协议桥接与 tools/call、resources/read 转发](./cases/TC-06.md)
+  - [TC-07：CLI ipab open 浏览器打开、关页不终止会话与 MCP Host 共享状态](./cases/TC-07.md)
+- **`@ipab/bundle-viewer-sdk` 与 `templates/bundle-viewer` 下线清理**
+  - [TC-08：@ipab/bundle-viewer-sdk 与 templates/bundle-viewer 移除及清单同步](./cases/TC-08.md)
+- **内置 Workspace Bundles 单轨迁移回归**
+  - [TC-09：bundles/open-note 单轨 MCP App 迁移与完整编辑生命周期回归](./cases/TC-09.md)
+  - [TC-10：bundles/swarm-explorer 与 bundles/system-console 单轨迁移回归](./cases/TC-10.md)
+  - [TC-11：bundles/testcase-viewer 与 bundles/template-viewer 迁移及本地目录预览回归](./cases/TC-11.md)
 
 ## 部署测试（端到端／手工）
 
-- **部署场景 B**
-  - <!-- [TC-02：用例名称](./cases/TC-02.md) -->
+- **本地浏览器伪 Agent Host 端到端与全仓交付门禁**
+  - [TC-12：CLI 本地浏览器伪 Agent Host 与 MCP Host 跨端协作端到端验证](./cases/TC-12.md)
+  - [TC-13：全仓 pnpm check、lint-package（8 包冒烟）与文档同步验证](./cases/TC-13.md)

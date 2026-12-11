@@ -1,8 +1,11 @@
-import { createElement } from "react";
-import { renderToString } from "react-dom/server";
+import { IpabAbiError, type IpabAppContext } from "@ipab/app-sdk";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { encodeSchema } from "@ipab/bundle/data";
+import {
+  createIpabChannelTransport,
+  IPAB_MCP_CHANNEL_NAME,
+} from "@ipab/mcp-apps-sdk";
 import {
   createOpenSession,
   defineAction,
@@ -10,8 +13,6 @@ import {
   defineFormat,
   defineModel,
   defineOpenApp,
-  readOpenFile,
-  startOpenApp,
   type OpenStorage,
 } from "@ipab/open-sdk";
 import {
@@ -19,11 +20,6 @@ import {
   createMcpAppServer,
   defineMcpApp,
 } from "@ipab/open-sdk/mcp-apps";
-import {
-  defineWebAppMethod,
-  type JsonValue,
-  type WebAppMethod,
-} from "@ipab/web-app-sdk";
 import { z } from "zod";
 import {
   CONSOLE_VIEW_URI,
@@ -35,7 +31,6 @@ import {
   type ConnectionsResponse,
   type ConsoleConfig,
   type DiagnosticsResponse,
-  type InitialConsoleBootstrap,
   type LogPageResponse,
   type OverviewResponse,
   type RefreshResponse,
@@ -43,7 +38,6 @@ import {
   type SessionDetailResponse,
   type StorageResponse,
 } from "../shared/model.js";
-import { ConsoleApp } from "../shared/ConsoleApp.js";
 import {
   requireSystemConsolePort,
   type SystemConsoleHostContext,
@@ -114,14 +108,10 @@ export async function loadConsoleConfig(
   context: SystemConsoleHostContext,
   signal?: AbortSignal,
 ): Promise<{ readonly config: ConsoleConfig; readonly configCid: string }> {
-  const bytes = await readOpenFile(
-    await context.readFile(
-      context.appCid,
-      "resources/console-config.json",
-      optSignal(signal),
-    ),
-    64 * 1024,
-    signal,
+  const readAsset = createAppAssetReader(context, { maxBytes: 64 * 1024 });
+  const bytes = await readAsset(
+    "resources/console-config.json",
+    optSignal(signal),
   );
   const raw = JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(bytes),
@@ -272,123 +262,27 @@ export function formatOverviewSummary(
   return lines.join("\n");
 }
 
-const anyJsonParser = {
-  parse(value: unknown): JsonValue {
-    return value as JsonValue;
-  },
-};
-
 function optObj(input: unknown): unknown {
   return input ?? {};
 }
 
-export function createWebHandlers(
-  service: ReturnType<typeof createConsoleService>,
-): Record<string, WebAppMethod> {
-  return {
-    overview: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (_input, { signal }) =>
-        (await service.overview(signal)) as unknown as JsonValue,
-    }),
-    runs: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.runs(
-          runsInput.parse(optObj(input)),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    session: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.session(
-          sessionInput.parse(input),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    connections: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.connections(
-          pagedInput.parse(optObj(input)),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    storage: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.storage(
-          pagedInput.parse(optObj(input)),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    diagnostics: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.diagnostics(
-          pagedInput.parse(optObj(input)),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    log: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.log(
-          logInput.parse(input),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    refresh: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.refresh(
-          refreshInput.parse(optObj(input)),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    closePreview: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.closePreview(
-          closePreviewInput.parse(input),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    closeCommit: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.closeCommit(
-          closeCommitInput.parse(input),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-    closeStatus: defineWebAppMethod({
-      request: anyJsonParser,
-      response: anyJsonParser,
-      handle: async (input, { signal }) =>
-        (await service.closeStatus(
-          closeStatusInput.parse(input),
-          signal,
-        )) as unknown as JsonValue,
-    }),
-  };
-}
-
 export async function startSystemConsole(
   context: SystemConsoleHostContext,
-  options: { readonly openBrowser: boolean; readonly signal?: AbortSignal },
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<void> {
+  if (context.abiVersion < 1) {
+    throw new IpabAbiError(
+      "ABI_UNSUPPORTED",
+      `IPAB ABI version ${String(context.abiVersion)} is below required minimum version 1 for System Console.`,
+    );
+  }
+  if (!context.capabilities.has("channels")) {
+    throw new IpabAbiError(
+      "CHANNEL_UNSUPPORTED",
+      'IPAB runtime does not support the "channels" capability required for System Console.',
+    );
+  }
+
   const port = requireSystemConsolePort(context);
   const service = createConsoleService(port);
   const { config, configCid } = await loadConsoleConfig(
@@ -425,7 +319,6 @@ export async function startSystemConsole(
   });
 
   const readAsset = createAppAssetReader(context);
-  let webUrl: string | undefined;
 
   const mcp = defineMcpApp<
     ConsoleConfig,
@@ -466,7 +359,7 @@ export async function startSystemConsole(
             content: [
               {
                 type: "text",
-                text: formatOverviewSummary(overview, webUrl),
+                text: formatOverviewSummary(overview),
               },
             ],
             structuredContent: overview as unknown as Record<string, unknown>,
@@ -741,60 +634,46 @@ export async function startSystemConsole(
     lifecycleTools: { exposeWriteLifecycle: false },
   });
 
-  const webHandlers = createWebHandlers(service);
+  const server = createMcpAppServer(mcp, session, { readAppAsset: readAsset });
+  let channel: Awaited<ReturnType<IpabAppContext["openChannel"]>> | undefined;
+  let unsubClose: (() => void) | undefined;
+  let onStop: (() => void) | undefined;
+
   try {
-    const running = await startOpenApp({
-      context,
-      bundleCid: configCid,
-      ...optSignal(options.signal),
-      mcp: () => createMcpAppServer(mcp, session),
-      web: {
-        frontendRoot: "resources/web",
-        openBrowser: options.openBrowser,
-        handlers: webHandlers,
-        async renderFrontend({ signal }) {
-          const templateBytes = await readOpenFile(
-            await context.readFile(context.appCid, "resources/web/index.html", {
-              signal,
-            }),
-            512 * 1024,
-            signal,
-          );
-          const template = new TextDecoder("utf-8", { fatal: true }).decode(
-            templateBytes,
-          );
-          let initialOverview: OverviewResponse | null = null;
-          let initialError: string | null = null;
-          try {
-            initialOverview = await service.overview(signal);
-          } catch (cause) {
-            initialError =
-              cause instanceof Error ? cause.message : String(cause);
-          }
-          const bootstrap: InitialConsoleBootstrap = {
-            config,
-            overview: initialOverview,
-            error: initialError,
-          };
-          const serialized = JSON.stringify(bootstrap)
-            .replace(/</gu, "\\u003c")
-            .replace(/\u2028/gu, "\\u2028")
-            .replace(/\u2029/gu, "\\u2029");
-          return template
-            .replace("<!--ipab:console-->", () =>
-              renderToString(createElement(ConsoleApp, { initial: bootstrap })),
-            )
-            .replace(
-              "<!--ipab:state-->",
-              () =>
-                `<script id="console-state" type="application/json">${serialized}</script>`,
-            );
-        },
-      },
+    channel = await context.openChannel(
+      IPAB_MCP_CHANNEL_NAME,
+      optSignal(options.signal),
+    );
+    const transport = createIpabChannelTransport(channel);
+    await server.connect(transport);
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      onStop = finish;
+      unsubClose = channel!.onClose(finish);
+      process.on("SIGINT", finish);
+      process.on("SIGTERM", finish);
+      options.signal?.addEventListener("abort", finish, { once: true });
+      if (channel!.closed || options.signal?.aborted) {
+        finish();
+      }
     });
-    webUrl = running.descriptor.interfaces.web?.url;
-    await running.closed;
   } finally {
-    await session.close();
+    if (onStop) {
+      process.removeListener("SIGINT", onStop);
+      process.removeListener("SIGTERM", onStop);
+      options.signal?.removeEventListener("abort", onStop);
+    }
+    unsubClose?.();
+    await Promise.allSettled([
+      server.close(),
+      channel && !channel.closed ? channel.close("closed") : Promise.resolve(),
+      session.close(),
+    ]);
   }
 }

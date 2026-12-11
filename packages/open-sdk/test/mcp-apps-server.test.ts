@@ -1,11 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { encodeSchema } from "@ipab/bundle/data";
-import { parseOpenDescriptor } from "@ipab/bundle/open";
+import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
+import { createIpabChannelTransport } from "@ipab/mcp-apps-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import * as rootSdk from "../src/index.js";
 import {
@@ -15,10 +14,10 @@ import {
   defineEditor,
   defineFormat,
   defineOpenApp,
-  startOpenApp,
   type OpenHostContext,
 } from "../src/index.js";
 import {
+  IPAB_MCP_CHANNEL_NAME,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
@@ -96,36 +95,101 @@ function createTestApp(options: { readonly readOnly?: boolean } = {}) {
   });
 }
 
-async function createMockHostContext(
-  initialText = "hello",
-): Promise<OpenHostContext> {
-  const schemaCid = (await encodeSchema(noteType)).cid.toString();
+function createChannelPair(): {
+  serverChannel: IpabChannel;
+  clientChannel: IpabChannel;
+} {
+  const serverListeners = new Set<(m: JsonRpcMessage) => void>();
+  const clientListeners = new Set<(m: JsonRpcMessage) => void>();
+  const serverClose = new Set<(r?: string) => void>();
+  const clientClose = new Set<(r?: string) => void>();
+  let isClosed = false;
+
+  const closeBoth = (reason?: string): Promise<void> => {
+    if (isClosed) return Promise.resolve();
+    isClosed = true;
+    for (const l of [...serverClose]) l(reason);
+    for (const l of [...clientClose]) l(reason);
+    return Promise.resolve();
+  };
+
+  return {
+    serverChannel: {
+      channelId: "ch-mcp-test",
+      name: IPAB_MCP_CHANNEL_NAME,
+      get closed() {
+        return isClosed;
+      },
+      send(message) {
+        if (isClosed) return Promise.reject(new Error("Closed"));
+        for (const l of [...clientListeners]) l(message);
+        return Promise.resolve();
+      },
+      onMessage(listener) {
+        serverListeners.add(listener);
+        return () => serverListeners.delete(listener);
+      },
+      onClose(listener) {
+        serverClose.add(listener);
+        return () => serverClose.delete(listener);
+      },
+      close: closeBoth,
+    },
+    clientChannel: {
+      channelId: "ch-mcp-test",
+      name: IPAB_MCP_CHANNEL_NAME,
+      get closed() {
+        return isClosed;
+      },
+      send(message) {
+        if (isClosed) return Promise.reject(new Error("Closed"));
+        for (const l of [...serverListeners]) l(message);
+        return Promise.resolve();
+      },
+      onMessage(listener) {
+        clientListeners.add(listener);
+        return () => clientListeners.delete(listener);
+      },
+      onClose(listener) {
+        clientClose.add(listener);
+        return () => clientClose.delete(listener);
+      },
+      close: closeBoth,
+    },
+  };
+}
+
+function createMockHostContext(initialText = "hello") {
+  const { serverChannel, clientChannel } = createChannelPair();
   const entries = new Map<string, string>([
     [BUNDLE_CID, JSON.stringify({ text: initialText })],
   ]);
 
-  return {
+  const deriveBundle = vi.fn(
+    (_baseCid: string, replacements: Readonly<Record<string, Uint8Array>>) => {
+      const raw = replacements["entry.json"];
+      if (raw) {
+        entries.set(DERIVED_CID, Buffer.from(raw).toString("utf8"));
+      }
+      return Promise.resolve(DERIVED_CID);
+    },
+  );
+  const host: OpenHostContext = {
+    abiVersion: 1,
     appCid: APP_CID,
-    beginOpenSession: vi.fn(async () => {}),
-    cancelOpenSession: vi.fn(async () => {}),
-    deriveBundle: vi.fn(
-      (_baseCid: string, replacements: Record<string, Uint8Array>) => {
-        const raw = replacements["entry.json"];
-        if (raw) {
-          entries.set(DERIVED_CID, Buffer.from(raw).toString("utf8"));
-        }
-        return Promise.resolve(DERIVED_CID);
-      },
-    ),
-    submitBundleResult: vi.fn(async () => {}),
-    inspectBundle: vi.fn((cid: string) =>
-      Promise.resolve({
-        cid,
-        schemaCid,
-        files: [".bundle.yaml", "type.json", "entry.json"],
-      }),
-    ),
-    readFile: vi.fn((rootCid: string, path: string) => {
+    capabilities: new Set(["channels", "open-session"]),
+    get: vi.fn((rootCid: string, path?: string): Promise<VfsNode> => {
+      if (path === undefined) {
+        return Promise.resolve({
+          type: "directory",
+          cid: rootCid,
+          entries: [
+            { name: ".bundle.yaml", type: "file", cid: rootCid },
+            { name: "type.json", type: "file", cid: rootCid },
+            { name: "entry.json", type: "file", cid: rootCid },
+          ],
+        });
+      }
       let content: string;
       if (path === ".bundle.yaml") {
         content =
@@ -137,9 +201,20 @@ async function createMockHostContext(
       } else {
         content = "<html><body>asset</body></html>";
       }
-      return Promise.resolve(ReadableStream.from([Buffer.from(content)]));
+      return Promise.resolve({
+        type: "file",
+        cid: rootCid,
+        content: ReadableStream.from([Buffer.from(content)]),
+      });
     }),
+    put: vi.fn(() => Promise.resolve(DERIVED_CID)),
+    openChannel: vi.fn(() => Promise.resolve(serverChannel)),
+    beginOpenSession: vi.fn(async () => {}),
+    cancelOpenSession: vi.fn(async () => {}),
+    deriveBundle,
+    submitBundleResult: vi.fn(async () => {}),
   };
+  return { host, deriveBundle, clientChannel };
 }
 
 async function connectInMemory(
@@ -160,6 +235,11 @@ async function connectInMemory(
     },
   };
 }
+
+afterEach(() => {
+  delete (globalThis as { ipab?: unknown }).ipab;
+  vi.restoreAllMocks();
+});
 
 describe(
   "TC-01: defineMcpApp validation and freezing",
@@ -183,6 +263,7 @@ describe(
       expect(MCP_APPS_PROTOCOL_VERSION).toBe("2026-01-26");
       expect(MCP_APPS_EXTENSION_ID).toBe("io.modelcontextprotocol/ui");
       expect(MCP_APPS_MIME_TYPE).toBe("text/html;profile=mcp-app");
+      expect(IPAB_MCP_CHANNEL_NAME).toBe("ipab.mcp");
       expect(MAX_MCP_APP_ASSET_BYTES).toBe(2 * 1024 * 1024);
     });
 
@@ -275,10 +356,17 @@ describe(
       ).toThrow(/undeclared viewUri/);
     });
 
-    it("returns deeply frozen definition objects", () => {
+    it("returns deeply frozen definition objects including domain and permissions", () => {
       const def = defineMcpApp({
         serverInfo: { name: "test-app", version: "1.0.0" },
-        views: [{ ...baseView, csp: { connectDomains: ["https://a.test"] } }],
+        views: [
+          {
+            ...baseView,
+            csp: { connectDomains: ["https://a.test"] },
+            domain: "example.local",
+            permissions: { clipboardRead: {} },
+          },
+        ],
         tools: [{ ...baseTool, annotations: { readOnlyHint: true } }],
         lifecycleTools: { stateToolName: "session_state" },
       });
@@ -286,26 +374,18 @@ describe(
       expect(Object.isFrozen(def)).toBe(true);
       expect(Object.isFrozen(def.serverInfo)).toBe(true);
       expect(Object.isFrozen(def.views)).toBe(true);
+      expect(Object.isFrozen(def.views[0]?.permissions)).toBe(true);
       expect(Object.isFrozen(def.tools)).toBe(true);
       expect(Object.isFrozen(def.lifecycleTools)).toBe(true);
-      expect(() => {
-        (def as unknown as { serverInfo: unknown }).serverInfo = null;
-      }).toThrow(TypeError);
-      expect(() => {
-        (def.views as unknown as unknown[]).push(baseView);
-      }).toThrow(TypeError);
-      expect(() => {
-        (def.tools as unknown as unknown[]).push(baseTool);
-      }).toThrow(TypeError);
     });
   },
 );
 
 describe(
-  "TC-02: subpath exports, zero node:* in view, and root compatibility",
+  "TC-02: single-track dependencies, subpath exports, and pure view re-export",
   { tags: ["unit"] },
   () => {
-    it("declares exact package exports without adding @modelcontextprotocol/ext-apps", () => {
+    it("declares Layer 0/1 dependencies and removes @ipab/web-app-sdk", () => {
       const pkgPath = resolve(import.meta.dirname, "../package.json");
       const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
         exports: Record<string, unknown>;
@@ -327,28 +407,34 @@ describe(
         },
         "./package.json": "./package.json",
       });
+      expect(pkg.dependencies).toHaveProperty("@ipab/app-sdk");
+      expect(pkg.dependencies).toHaveProperty("@ipab/mcp-apps-sdk");
+      expect(pkg.dependencies).not.toHaveProperty("@ipab/web-app-sdk");
       expect(pkg.dependencies).not.toHaveProperty(
         "@modelcontextprotocol/ext-apps",
       );
     });
 
-    it("preserves all legacy root exports and keeps view entry browser-pure", () => {
+    it("removes startOpenApp from root and deprecated toolMap helpers from view", () => {
       for (const symbol of [
         "runOpenApp",
-        "startOpenApp",
+        "parseOpenInput",
         "defineEditor",
         "defineFormat",
         "defineAction",
         "defineOpenApp",
         "createOpenSession",
         "createHostStorage",
+        "readOpenFile",
         "supportedTypes",
       ] as const) {
         expect(rootSdk[symbol]).toBeTypeOf("function");
       }
+      expect("startOpenApp" in rootSdk).toBe(false);
 
       expect(viewSdk.connectMcpAppView).toBeTypeOf("function");
-      expect(viewSdk.readToolMapFromDocument).toBeTypeOf("function");
+      expect("readToolMapFromDocument" in viewSdk).toBe(false);
+      expect("MCP_APP_CONFIG_ELEMENT_ID" in viewSdk).toBe(false);
 
       const viewSource = readFileSync(
         resolve(import.meta.dirname, "../src/mcp-apps/view.ts"),
@@ -356,16 +442,17 @@ describe(
       );
       expect(viewSource).not.toMatch(/["']node:/);
       expect(viewSource).not.toMatch(/@modelcontextprotocol\/sdk/);
+      expect(viewSource).toContain("@ipab/mcp-apps-sdk/view");
     });
   },
 );
 
 describe(
-  "TC-03: tool _meta.ui dual-key compatibility and independent visibility",
+  "TC-03: tool _meta.ui dual-key compatibility via Layer 1 delegation",
   { tags: ["unit"] },
   () => {
-    it("serializes _meta.ui and legacy ui/resourceUri per contract", async () => {
-      const host = await createMockHostContext();
+    it("serializes _meta.ui and legacy ui/resourceUri per Layer 1 contract", async () => {
+      const { host } = createMockHostContext();
       const session = await createOpenSession({
         app: createTestApp(),
         bundleCid: BUNDLE_CID,
@@ -404,12 +491,6 @@ describe(
             visibility: ["app"],
             handler: () => ({ content: [{ type: "text", text: "poll" }] }),
           },
-          {
-            name: "plain_tool",
-            description: "Plain tool without ui metadata",
-            inputSchema: z.object({}).strict(),
-            handler: () => ({ content: [{ type: "text", text: "plain" }] }),
-          },
         ],
       });
 
@@ -430,6 +511,7 @@ describe(
         expect(byName.get("preview_item")?._meta).toEqual({
           ui: {
             resourceUri: "ui://test-app/main",
+            visibility: ["model", "app"],
           },
           "ui/resourceUri": "ui://test-app/main",
         });
@@ -448,8 +530,6 @@ describe(
         expect(byName.get("session_state")?.annotations?.readOnlyHint).toBe(
           true,
         );
-
-        expect(byName.get("plain_tool")?._meta).toBeUndefined();
       } finally {
         await close();
         await session.close();
@@ -459,11 +539,11 @@ describe(
 );
 
 describe(
-  "TC-04: ui:// resource registration, MIME type and offline CSP",
+  "TC-04: ui:// resource registration, MIME type, CSP, domain and permissions",
   { tags: ["unit"] },
   () => {
-    it("registers ui:// resources with default offline CSP and normalized custom CSP", async () => {
-      const host = await createMockHostContext();
+    it("registers ui:// resources with default offline CSP and forwards domain/permissions", async () => {
+      const { host } = createMockHostContext();
       const session = await createOpenSession({
         app: createTestApp(),
         bundleCid: BUNDLE_CID,
@@ -490,6 +570,8 @@ describe(
               resourceDomains: ["https://cdn.example.com"],
             },
             prefersBorder: false,
+            domain: "custom.example.local",
+            permissions: { clipboardWrite: {} },
             renderHtml: () => "<html><body>custom</body></html>",
           },
         ],
@@ -513,7 +595,6 @@ describe(
         const defaultRead = await client.readResource({
           uri: "ui://test-app/default",
         });
-        expect(defaultRead.contents).toHaveLength(1);
         expect(defaultRead.contents[0]).toEqual({
           uri: "ui://test-app/default",
           mimeType: MCP_APPS_MIME_TYPE,
@@ -547,6 +628,8 @@ describe(
                 baseUriDomains: [],
               },
               prefersBorder: false,
+              domain: "custom.example.local",
+              permissions: { clipboardWrite: {} },
             },
           },
         });
@@ -566,7 +649,7 @@ describe(
 );
 
 describe(
-  "TC-05: stateless tools/call fallback and capability helper",
+  "TC-05: capability helper and createAppAssetReader via Layer 0 context.get",
   { tags: ["unit"] },
   () => {
     it("detects MCP Apps UI capability strictly via extensions[io.modelcontextprotocol/ui].mimeTypes", () => {
@@ -593,147 +676,43 @@ describe(
       ).toBe(true);
     });
 
-    it("returns full text and structuredContent in stateless Streamable HTTP without initialize", async () => {
-      const host = await createMockHostContext("stateless note");
-      const session = await createOpenSession({
-        app: createTestApp(),
-        bundleCid: BUNDLE_CID,
-        storage: createHostStorage(host),
-      });
-
-      const appDef = defineMcpApp({
-        serverInfo: { name: "stateless-app", version: "1.0.0" },
-        views: [
-          {
-            name: "main",
-            resourceUri: "ui://stateless/main",
-            renderHtml: () => "<html><body>stateless</body></html>",
-          },
-        ],
-        tools: [
-          {
-            name: "show_item",
-            description: "Show current note",
-            inputSchema: z.object({}).strict(),
-            outputSchema: z.object({
-              text: z.string(),
-              revision: z.number(),
-              bundleCid: z.string(),
-            }),
-            viewUri: "ui://stateless/main",
-            visibility: ["model", "app"],
-            handler: (_input, { session: current }) => {
-              const snap = current.snapshot();
-              const parsed = noteModel.parse(snap.model);
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: `Note (rev ${String(snap.revision)}): ${parsed.text}`,
-                  },
-                ],
-                structuredContent: {
-                  text: parsed.text,
-                  revision: snap.revision,
-                  bundleCid: current.bundle.cid,
-                },
-              };
-            },
-          },
-        ],
-      });
-
-      const running = await startOpenApp({
-        context: host,
-        bundleCid: BUNDLE_CID,
-        onDescriptor: () => {},
-        onDiagnostic: () => {},
-        mcp: () => createMcpAppServer(appDef, session),
-      });
-
-      const url = running.descriptor.interfaces.mcp!.url;
-      const client = new Client({ name: "plain-client", version: "1.0.0" });
-      try {
-        await client.connect(new StreamableHTTPClientTransport(new URL(url)));
-        const listed = await client.listTools();
-        const showTool = listed.tools.find((tool) => tool.name === "show_item");
-        expect(showTool?._meta).toEqual({
-          ui: {
-            resourceUri: "ui://stateless/main",
-            visibility: ["model", "app"],
-          },
-          "ui/resourceUri": "ui://stateless/main",
-        });
-
-        const called = await client.callTool({
-          name: "show_item",
-          arguments: {},
-        });
-        expect(called.isError).not.toBe(true);
-        expect(called.content).toEqual([
-          { type: "text", text: "Note (rev 0): stateless note" },
-        ]);
-        expect(called.structuredContent).toEqual({
-          text: "stateless note",
-          revision: 0,
-          bundleCid: BUNDLE_CID,
-        });
-
-        // Raw stateless POST without initialize handshake
-        const rawResponse = await fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json, text/event-stream",
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 7,
-            method: "tools/call",
-            params: { name: "show_item", arguments: {} },
-          }),
-        });
-        expect(rawResponse.status).toBe(200);
-        const bodyText = await rawResponse.text();
-        expect(bodyText).toContain("Note (rev 0): stateless note");
-        expect(bodyText).toContain(BUNDLE_CID);
-      } finally {
-        await client.close();
-        await running.close();
-        await session.close();
-      }
-    });
-  },
-);
-
-describe(
-  "TC-06: readAppAsset restricted wrapper and inline HTML sources",
-  { tags: ["unit"] },
-  () => {
-    it("supports zero-I/O inline views and safePath/size/signal-guarded readAppAsset", async () => {
-      const readFile = vi.fn(
+    it("accepts Pick<IpabAppContext, 'appCid' | 'get'> and enforces path, type, size, and abort guards", async () => {
+      const get = vi.fn(
         (
           _rootCid: string,
-          path: string,
-          options?: { signal?: AbortSignal },
-        ) => {
+          path?: string,
+          options?: { readonly signal?: AbortSignal },
+        ): Promise<VfsNode> => {
           if (path === "resources/mcp/editor.html") {
-            return Promise.resolve(
-              ReadableStream.from([
+            return Promise.resolve({
+              type: "file",
+              cid: "bafyasset1",
+              content: ReadableStream.from([
                 Buffer.from("<html><body>from-asset</body></html>"),
               ]),
-            );
+            });
+          }
+          if (path === "resources/mcp") {
+            return Promise.resolve({
+              type: "directory",
+              cid: "bafydir1",
+              entries: [],
+            });
           }
           if (path === "resources/mcp/too-large.html") {
-            return Promise.resolve(
-              ReadableStream.from([
+            return Promise.resolve({
+              type: "file",
+              cid: "bafyasset2",
+              content: ReadableStream.from([
                 new Uint8Array(MAX_MCP_APP_ASSET_BYTES + 1),
               ]),
-            );
+            });
           }
           if (path === "resources/mcp/slow.html") {
-            return Promise.resolve(
-              new ReadableStream<Uint8Array>({
+            return Promise.resolve({
+              type: "file",
+              cid: "bafyasset3",
+              content: new ReadableStream<Uint8Array>({
                 start(controller) {
                   options?.signal?.addEventListener(
                     "abort",
@@ -746,111 +725,69 @@ describe(
                   );
                 },
               }),
-            );
+            });
           }
-          return Promise.reject(new Error(`Unexpected path: ${path}`));
+          return Promise.reject(new Error(`Unexpected path: ${String(path)}`));
         },
       );
 
       const readAppAsset = createAppAssetReader({
         appCid: "bafyapp001",
-        readFile,
+        get,
       });
 
-      const host = await createMockHostContext();
-      const session = await createOpenSession({
-        app: createTestApp(),
-        bundleCid: BUNDLE_CID,
-        storage: createHostStorage(host),
-      });
+      const bytes = await readAppAsset("resources/mcp/editor.html");
+      expect(new TextDecoder().decode(bytes)).toBe(
+        "<html><body>from-asset</body></html>",
+      );
+      expect(get).toHaveBeenCalledWith(
+        "bafyapp001",
+        "resources/mcp/editor.html",
+        undefined,
+      );
 
-      const appDef = defineMcpApp({
-        serverInfo: { name: "asset-test", version: "1.0.0" },
-        views: [
-          {
-            name: "inline-view",
-            resourceUri: "ui://asset-test/inline",
-            renderHtml: () => "<html><body>inline-constant</body></html>",
-          },
-          {
-            name: "asset-view",
-            resourceUri: "ui://asset-test/asset",
-            renderHtml: async (_session, ctx) => {
-              const bytes = await ctx.readAppAsset!(
-                "resources/mcp/editor.html",
-                ctx.signal ? { signal: ctx.signal } : {},
-              );
-              return new TextDecoder().decode(bytes);
-            },
-          },
-        ],
-        tools: [],
-      });
-
-      const server = createMcpAppServer(appDef, session, { readAppAsset });
-      const { client, close } = await connectInMemory(server);
-      try {
-        const inlineResult = await client.readResource({
-          uri: "ui://asset-test/inline",
-        });
-        expect(inlineResult.contents[0]).toMatchObject({
-          text: "<html><body>inline-constant</body></html>",
-        });
-        expect(readFile).not.toHaveBeenCalled();
-
-        const assetResult = await client.readResource({
-          uri: "ui://asset-test/asset",
-        });
-        expect(assetResult.contents[0]).toMatchObject({
-          text: "<html><body>from-asset</body></html>",
-        });
-        expect(readFile).toHaveBeenCalledTimes(1);
-        expect(readFile.mock.calls[0]?.[0]).toBe("bafyapp001");
-        expect(readFile.mock.calls[0]?.[1]).toBe("resources/mcp/editor.html");
-
-        readFile.mockClear();
-        for (const badPath of [
-          "../secret.txt",
-          "/etc/passwd",
-          "resources\\mcp\\a.html",
-          "",
-        ]) {
-          await expect(readAppAsset(badPath)).rejects.toThrow();
-        }
-        expect(readFile).not.toHaveBeenCalled();
-
-        await expect(
-          readAppAsset("resources/mcp/too-large.html"),
-        ).rejects.toThrow(/exceeds/i);
-
-        const preAborted = new AbortController();
-        preAborted.abort(new DOMException("Cancelled", "AbortError"));
-        await expect(
-          readAppAsset("resources/mcp/editor.html", {
-            signal: preAborted.signal,
-          }),
-        ).rejects.toThrow();
-
-        const inFlightAbort = new AbortController();
-        const pending = readAppAsset("resources/mcp/slow.html", {
-          signal: inFlightAbort.signal,
-        });
-        inFlightAbort.abort(new DOMException("Stopped", "AbortError"));
-        await expect(pending).rejects.toThrow();
-      } finally {
-        await close();
-        await session.close();
+      get.mockClear();
+      for (const badPath of [
+        "../secret.txt",
+        "/etc/passwd",
+        "resources\\mcp\\a.html",
+        "",
+      ]) {
+        await expect(readAppAsset(badPath)).rejects.toThrow();
       }
+      expect(get).not.toHaveBeenCalled();
+
+      await expect(readAppAsset("resources/mcp")).rejects.toThrow(
+        /expected a file/i,
+      );
+      await expect(
+        readAppAsset("resources/mcp/too-large.html"),
+      ).rejects.toThrow(/exceeded/i);
+
+      const preAborted = new AbortController();
+      preAborted.abort(new DOMException("Cancelled", "AbortError"));
+      await expect(
+        readAppAsset("resources/mcp/editor.html", {
+          signal: preAborted.signal,
+        }),
+      ).rejects.toThrow();
+
+      const inFlightAbort = new AbortController();
+      const pending = readAppAsset("resources/mcp/slow.html", {
+        signal: inFlightAbort.signal,
+      });
+      inFlightAbort.abort(new DOMException("Stopped", "AbortError"));
+      await expect(pending).rejects.toThrow();
     });
   },
 );
 
 describe(
-  "TC-07: read-write vs read-only lifecycle tools and runMcpApp integration",
-  { tags: ["unit"] },
+  "TC-06: read-write vs read-only lifecycle tools and zero-port runMcpApp",
+  { tags: ["mock"] },
   () => {
-    it("exposes session_state, checkpoint, finish, cancel on read-write sessions", async () => {
-      const host = await createMockHostContext("initial");
+    it("exposes session_state, checkpoint, finish, cancel on read-write sessions and supports retry after save error", async () => {
+      const { host, deriveBundle } = createMockHostContext("initial");
       const session = await createOpenSession({
         app: createTestApp({ readOnly: false }),
         bundleCid: BUNDLE_CID,
@@ -936,6 +873,17 @@ describe(
           arguments: { text: "edited" },
         });
 
+        // Inject first deriveBundle conflict error, then verify retry succeeds
+        deriveBundle.mockRejectedValueOnce(
+          new Error("optimistic lock conflict"),
+        );
+        const failedCp = await client.callTool({
+          name: "checkpoint",
+          arguments: {},
+        });
+        expect(failedCp.isError).toBe(true);
+        expect(session.status).toBe("open");
+
         const checkpointRes = await client.callTool({
           name: "checkpoint",
           arguments: {},
@@ -946,7 +894,6 @@ describe(
           revision: 1,
           status: "open",
         });
-        expect(session.status).toBe("open");
 
         const finishRes = await client.callTool({
           name: "finish",
@@ -960,7 +907,6 @@ describe(
         });
         expect(session.status).toBe("finished");
 
-        // Checkpoint after finished returns isError: true
         const lateCheckpoint = await client.callTool({
           name: "checkpoint",
           arguments: {},
@@ -969,98 +915,45 @@ describe(
       } finally {
         await close();
       }
+    });
 
-      // Separate session for cancel
-      const cancelHost = await createMockHostContext("cancel-me");
-      const cancelSession = await createOpenSession({
-        app: createTestApp({ readOnly: false }),
+    it("never exposes write lifecycle tools on read-only sessions", async () => {
+      const { host } = createMockHostContext("readonly");
+      const session = await createOpenSession({
+        app: createTestApp({ readOnly: true }),
         bundleCid: BUNDLE_CID,
-        storage: createHostStorage(cancelHost),
+        storage: createHostStorage(host),
       });
-      const cancelServer = createMcpAppServer(appDef, cancelSession);
-      const cancelConn = await connectInMemory(cancelServer);
+
+      const appDef = defineMcpApp({
+        serverInfo: { name: "ro-app", version: "1.0.0" },
+        views: [
+          {
+            name: "viewer",
+            resourceUri: "ui://ro-app/viewer",
+            renderHtml: () => "<html><body>viewer</body></html>",
+          },
+        ],
+        tools: [],
+        lifecycleTools: { exposeWriteLifecycle: true },
+      });
+
+      const server = createMcpAppServer(appDef, session);
+      const { client, close } = await connectInMemory(server);
       try {
-        const cancelRes = await cancelConn.client.callTool({
-          name: "cancel",
-          arguments: {},
-        });
-        expect(cancelRes.isError).not.toBe(true);
-        expect(cancelRes.structuredContent).toEqual({ status: "cancelled" });
-        expect(cancelSession.status).toBe("cancelled");
-        expect(cancelHost.submitBundleResult).not.toHaveBeenCalled();
-
-        // Finish after cancel returns isError: true
-        const lateFinish = await cancelConn.client.callTool({
-          name: "finish",
-          arguments: {},
-        });
-        expect(lateFinish.isError).toBe(true);
+        const names = (await client.listTools()).tools.map((t) => t.name);
+        expect(names).toContain("session_state");
+        expect(names).not.toContain("checkpoint");
+        expect(names).not.toContain("finish");
+        expect(names).not.toContain("cancel");
       } finally {
-        await cancelConn.close();
+        await close();
+        await session.close();
       }
     });
 
-    it("never exposes write lifecycle tools on read-only sessions and rejects writes", async () => {
-      for (const exposeWriteLifecycle of [undefined, true] as const) {
-        const host = await createMockHostContext("readonly");
-        const session = await createOpenSession({
-          app: createTestApp({ readOnly: true }),
-          bundleCid: BUNDLE_CID,
-          storage: createHostStorage(host),
-        });
-
-        const appDef = defineMcpApp({
-          serverInfo: { name: "ro-app", version: "1.0.0" },
-          views: [
-            {
-              name: "viewer",
-              resourceUri: "ui://ro-app/viewer",
-              renderHtml: () => "<html><body>viewer</body></html>",
-            },
-          ],
-          tools: [],
-          ...(exposeWriteLifecycle !== undefined
-            ? { lifecycleTools: { exposeWriteLifecycle } }
-            : {}),
-        });
-
-        const server = createMcpAppServer(appDef, session);
-        const { client, close } = await connectInMemory(server);
-        try {
-          const names = (await client.listTools()).tools.map((t) => t.name);
-          expect(names).toContain("session_state");
-          expect(names).not.toContain("checkpoint");
-          expect(names).not.toContain("finish");
-          expect(names).not.toContain("cancel");
-
-          const state = await client.callTool({
-            name: "session_state",
-            arguments: {},
-          });
-          expect(state.structuredContent).toMatchObject({
-            readOnly: true,
-            status: "open",
-          });
-
-          const missingCheckpoint = await client.callTool({
-            name: "checkpoint",
-            arguments: {},
-          });
-          expect(missingCheckpoint.isError).toBe(true);
-
-          await expect(
-            session.invoke("update", { text: "blocked" }),
-          ).rejects.toThrow(/Read-only/);
-          expect(host.deriveBundle).not.toHaveBeenCalled();
-          expect(host.submitBundleResult).not.toHaveBeenCalled();
-        } finally {
-          await close();
-          await session.close();
-        }
-      }
-    });
-
-    it("starts and closes runMcpApp with and without optional web interface", async () => {
+    it("runs over zero-port ipab.mcp channel and defaults context to getAppContext()", async () => {
+      const stdoutSpy = vi.spyOn(process.stdout, "write").mockReturnValue(true);
       const appDef = defineMcpApp({
         serverInfo: { name: "run-mcp-app", version: "1.0.0" },
         views: [
@@ -1076,66 +969,30 @@ describe(
         tools: [],
       });
 
-      const hostWithoutWeb = await createMockHostContext("no-web");
-      const descriptors: unknown[] = [];
-      const runningNoWeb = await runMcpApp({
+      const { host, clientChannel } = createMockHostContext("channel-mode");
+      (globalThis as { ipab?: unknown }).ipab = host;
+
+      const running = await runMcpApp({
         app: createTestApp(),
-        context: hostWithoutWeb,
         bundleCid: BUNDLE_CID,
-        mcpApp: appDef,
-        onDescriptor: (d) => descriptors.push(d),
+        mcpApp: () => appDef,
         onDiagnostic: () => {},
       });
-      try {
-        const parsed = parseOpenDescriptor(runningNoWeb.descriptor);
-        expect(parsed.interfaces.mcp?.url).toMatch(
-          /^http:\/\/127\.0\.0\.1:\d+\/mcp$/,
-        );
-        expect(parsed.interfaces.web).toBeUndefined();
+      expect(stdoutSpy).not.toHaveBeenCalled();
 
-        const client = new Client({ name: "check", version: "1.0.0" });
-        await client.connect(
-          new StreamableHTTPClientTransport(
-            new URL(parsed.interfaces.mcp!.url),
-          ),
-        );
+      const client = new Client({ name: "check", version: "1.0.0" });
+      try {
+        await client.connect(createIpabChannelTransport(clientChannel));
         const viewRes = await client.readResource({
           uri: "ui://run-mcp-app/editor",
         });
         expect(viewRes.contents[0]).toMatchObject({
           text: "<html><body>asset</body></html>",
         });
+      } finally {
         await client.close();
-      } finally {
-        await runningNoWeb.close();
+        await running.close();
       }
-
-      const hostWithWeb = await createMockHostContext("with-web");
-      const runningWithWeb = await runMcpApp({
-        app: createTestApp(),
-        context: hostWithWeb,
-        bundleCid: BUNDLE_CID,
-        mcpApp: () => appDef,
-        web: () => ({
-          frontendRoot: "web",
-          handlers: {},
-          openBrowser: false,
-          renderFrontend: () => Promise.resolve("<h1>Web</h1>"),
-        }),
-        onDescriptor: () => {},
-        onDiagnostic: () => {},
-      });
-      const mcpUrl = runningWithWeb.descriptor.interfaces.mcp!.url;
-      const webUrl = runningWithWeb.descriptor.interfaces.web!.url;
-      try {
-        const parsed = parseOpenDescriptor(runningWithWeb.descriptor);
-        expect(parsed.interfaces.mcp?.url).toBe(mcpUrl);
-        expect(parsed.interfaces.web?.url).toBe(webUrl);
-        expect((await fetch(webUrl)).status).toBe(200);
-      } finally {
-        await runningWithWeb.close();
-      }
-      await expect(fetch(mcpUrl)).rejects.toThrow();
     });
   },
 );

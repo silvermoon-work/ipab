@@ -1,17 +1,17 @@
+import { getAppContext, type IpabAppContext } from "@ipab/app-sdk";
 import { startExplorer } from "./app.js";
-import type { OpenHostContext } from "@ipab/open-sdk";
 import type { ExplorerHostContext } from "./host.js";
-
-declare const ipab: ExplorerHostContext & OpenHostContext;
 
 void (async () => {
   const args = process.argv.slice(2).filter((arg) => arg !== "--no-open");
   if (args.length !== 1) throw new Error("Expected one Swarm State Bundle CID");
-  if (typeof ipab.inspectBundle !== "function")
+  const context = getAppContext({ minAbiVersion: 1 }) as IpabAppContext &
+    ExplorerHostContext;
+  if (typeof context.explorerRead !== "function")
     throw new Error(
-      "Swarm Explorer requires host context.inspectBundle support",
+      "Swarm Explorer requires host context.explorerRead support",
     );
-  await startExplorer(ipab, args[0]!, !process.argv.includes("--no-open"));
+  await startExplorer(context, args[0]!);
 })().catch((cause: unknown) => {
   console.error(cause);
   process.exitCode = 1;

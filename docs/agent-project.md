@@ -1,13 +1,16 @@
 # Project Guidelines
 
-2026-12-10 核心仓 npm 交付包扩展为 9 个：新增 Layer 0 内核 ABI 包
-`@ipab/app-sdk`（`packages/app-sdk`）与 Layer 1 零端口 MCP Apps SDK 包
-`@ipab/mcp-apps-sdk`（`packages/mcp-apps-sdk`），与既有 7 包（`@ipab/ipfs-store`、
-`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/web-app-sdk`、
-`@ipab/bundle-viewer-sdk`、`@ipab/open-sdk`、`@ipab/cli`）共同构成核心仓 9 个
-npm 交付项（见 `docs/release-roadmap.md`、`scripts/package-smoke.mjs` 与
-`.github/workflows/publish-npm.yaml`）。此条优先于下文旧 7 包与 5 包交付清单的
-历史记录。
+2026-12-10 Phase 3 SDK 分层收口与 8 包交付清单：核心仓 npm 交付包收敛为 **8
+个**——内核与 CLI（`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、
+`@ipab/cli`）与 App SDK（Layer 0 `@ipab/app-sdk`、Layer 1
+`@ipab/mcp-apps-sdk`、Layer 2 纯单轨 `@ipab/open-sdk`、独立本地 Web App SDK
+`@ipab/web-app-sdk`）。`@ipab/open-sdk` 彻底移除双轨 Web UI、回环 HTTP `/mcp`
+与 `stdout OpenDescriptor`，统一经 `openChannel("ipab.mcp")` 承载；CLI
+`ipab open` 通过 Daemon 本地浏览器伪 Agent Host（`daemon-browser-host.ts`）渲染
+同一套 `ui://` View。下线并移除 `@ipab/bundle-viewer-sdk` 与
+`templates/bundle-viewer`；`apps/cli` 内置 seed 模板收敛为 `node` 与 `web-app`
+（见 `docs/release-roadmap.md`、`scripts/package-smoke.mjs` 与
+`.github/workflows/publish-npm.yaml`）。此条优先于下文历史记录。
 
 2026-12-06 核心仓瘦身、独立生态拆仓与 `-sdk` 交付包统一：将领域扩展与上层生态
 拆至 3 个独立 Public 仓库（`silvermoon-work/silvermoon` 承接 Check 生态与

@@ -1,9 +1,16 @@
 # Standard Open App v1
 
 Open App is a protocol, not an SDK monopoly. Any trusted App implementing it can
-be registered for an exact Bundle type. The recommended private
-[`@ipab/open-sdk`](../packages/open-sdk/README.md) implementation builds on the
-existing Node App context, Web bridge and official MCP SDK.
+be registered for an exact Bundle type. The recommended
+[`@ipab/open-sdk`](../packages/open-sdk/README.md) implementation is a Layer 2
+Open document domain framework built on Layer 0
+[`@ipab/app-sdk`](../packages/app-sdk/README.md) and Layer 1
+[`@ipab/mcp-apps-sdk`](../packages/mcp-apps-sdk/README.md). Open Apps run
+single-track over the zero-port `openChannel("ipab.mcp")` IPC channel—with no
+self-hosted loopback HTTP `/mcp` server, no `stdout OpenDescriptor`, and no
+duplicate Web UI. Both MCP Agent Hosts (`ipab mcp`) and CLI users (`ipab open`
+via the Daemon local browser pseudo Agent Host) share the exact same `ui://`
+View and `OpenSession`.
 
 ## Input and registration
 
@@ -48,11 +55,11 @@ runtime-validated before commit. Failed or cancelled writes do not leak partial
 model changes. External side effects in author Actions cannot be rolled back by
 the SDK and must not be treated as part of this model transaction.
 
-Web and MCP invoke these same Actions. MCP exposure is opt-in: no automatic
-filesystem, environment, identity, Store or host-tool proxy. A per-request MCP
-server is a transport instance, not a document Session. UI can subscribe to
-revision changes or poll a shared read Action; the Note example polls and warns
-about remote edits while the user's local form is dirty.
+MCP tools and the `ui://` MCP App View invoke these same Actions. MCP exposure
+is opt-in: no automatic filesystem, environment, identity, Store or host-tool
+proxy. UI can subscribe to revision changes or poll a shared read Action; the
+Note example polls and warns about remote edits while the user's local form is
+dirty.
 
 A Format without `save` is read-only. By default the opened Format is also the
 saved Format. Old-type load into a modern model does **not** upgrade content.
@@ -89,35 +96,19 @@ here. A custom storage adapter must document its retention/release policy and
 complete retention before reporting a Checkpoint. Checkpoints restore document
 content, not cursor positions, tabs or a suspended process image.
 
-## Two separate host protocols
+## Host protocols: zero-port `ipab.mcp` and final result
 
-### Discovery
+### Zero-port MCP transport (`openChannel("ipab.mcp")`)
 
-After **all requested interfaces** are listening, emit one v1 Open Descriptor:
-
-```json
-{
-  "version": 1,
-  "appCid": "<exact App Bundle CID>",
-  "bundleCid": "<exact input content Bundle CID>",
-  "interfaces": {
-    "web": { "url": "http://127.0.0.1:<port>/" },
-    "mcp": {
-      "transport": "streamable-http",
-      "url": "http://127.0.0.1:<port>/mcp"
-    }
-  }
-}
-```
-
-The independent `@ipab/bundle/open` parser validates the Descriptor. It is an
-expiring Session entrance, not a final result, content address, persistence
-claim or browser-hydration guarantee. An explicitly single-interface App is
-permitted; the standard Note App starts both. Diagnostics go to stderr.
+Open Apps obtain their Layer 0 context via `getAppContext()` (requiring the
+`open-session` extension) and connect their `McpServer` over the zero-port
+`openChannel("ipab.mcp")` IPC channel via `@ipab/mcp-apps-sdk` (`startMcpApp` /
+`runMcpApp`). The App process opens no TCP ports and does not emit an
+`OpenDescriptor` on `stdout`; diagnostics go to `stderr`.
 
 ### Final result
 
-The Node host context provides these explicit IPC operations:
+The Node host `IpabOpenSessionExtension` provides these explicit IPC operations:
 
 - `beginOpenSession(inputCid, { supportedTypes?, signal? })`: opt into explicit
   completion, validate input and (when supplied) equality with declared types.
@@ -134,30 +125,33 @@ cancellation is not a successful result. Once opted in, exiting without Finish
 is cancellation rather than an empty output-directory result. Different repeated
 result submissions and mixing the final-Bundle protocol with ordinary output
 writes are rejected. Ordinary Apps that do not opt in retain existing arbitrary
-argv/stdin/stdout and output-space behavior; lower-level `startOpenApp` remains
-available without silently changing that contract.
+argv/stdin/stdout and output-space behavior.
 
-## Lifecycle and network boundary
+## Lifecycle and browser host boundary
 
 Finish stops admitting writes, drains accepted operations, saves and validates,
-submits the exact Bundle CID, flushes the initiating HTTP reply and closes both
-interfaces. Save or submission failure is not completion: state remains
-retryable. Cancel and Close have distinct non-success Session outcomes; neither
-submits a result. Closing a browser tab does not finish or stop MCP.
-SIGINT/SIGTERM, startup failures and exceptional exit never imply Finish. Forced
-termination may lose uncheckpointed memory edits.
+submits the exact Bundle CID, flushes the initiating JSON-RPC reply over the
+`ipab.mcp` channel, and closes the channel. Save or submission failure is not
+completion: state remains retryable. Cancel and Close have distinct non-success
+Session outcomes; neither submits a result. Closing a browser tab does not
+finish or stop the Session. SIGINT/SIGTERM, startup failures and exceptional
+exit never imply Finish. Forced termination may lose uncheckpointed memory
+edits.
 
-Listeners bind random loopback ports. Web uses the existing opaque iframe
-bridge, strict typed handlers and Host/Origin checks. MCP uses the official
-stateless Streamable HTTP transport with fresh request handlers, bounded request
-bodies and concurrency, Host/Origin protection and disconnect cancellation. No
-remote identity/authentication system is implied; local clients share the user's
-trust boundary. IPAB Node Apps are **not a sandbox**: only run trusted Apps.
+When opened from the CLI (`ipab open <target>`, `ipab explore`, `ipab console`),
+the IPAB Daemon serves a local loopback **Standalone MCP App Host** (pseudo
+Agent Host) on `127.0.0.1` protected by Host/Origin checks and a per-session
+`uiToken` (stripped from the URL via `history.replaceState` after establishing a
+scoped `HttpOnly; SameSite=Strict` cookie). The App's `ui://` View runs inside a
+sandboxed `<iframe sandbox="allow-scripts" srcdoc="...">` communicating over
+postMessage and same-origin `/ui/sessions/<sessionId>/rpc`, which forwards
+directly to the Session's `ipab.mcp` channel. No remote identity/authentication
+system is implied; local clients share the user's trust boundary. IPAB Node Apps
+are **not a sandbox**: only run trusted Apps.
 
 ## MCP Apps and `ipab mcp` stdio bridge
 
-Open Apps may optionally expose interactive chat UIs using the MCP Apps
-(`2026-01-26`) extension alongside their existing Web and plain MCP interfaces:
+Open Apps expose interactive UIs using the MCP Apps (`2026-01-26`) extension:
 
 - **`ui://` resources**: views are registered as `ui://...` resources with MIME
   type `text/html;profile=mcp-app`, self-contained inline HTML/JS/CSS assets
@@ -166,14 +160,13 @@ Open Apps may optionally expose interactive chat UIs using the MCP Apps
   `visibility`: `model` / `app`) and emit legacy `_meta["ui/resourceUri"]` for
   host compatibility. Read-only Sessions omit write lifecycle tools
   (`checkpoint`, `finish`, `cancel`).
-- **Stateless plain-text fallback**: every tool still returns complete
-  plain-text `content` (and optional `structuredContent`) over stateless
-  Streamable HTTP, so hosts without MCP Apps UI support work without loss of
-  functionality.
+- **Plain-text fallback**: every tool still returns complete plain-text
+  `content` (and optional `structuredContent`), so hosts without MCP Apps UI
+  support work without loss of functionality.
 - **Lifecycle decoupling**: `ui/resource-teardown` only cleans up view timers
-  and listeners. Closing a chat panel or tearing down a view never triggers
-  `finish` or `cancel`; authoritative completion remains explicit via `finish`,
-  `cancel`, or closing the Session.
+  and listeners. Closing a chat panel, closing a browser tab, or tearing down a
+  view never triggers `finish` or `cancel`; authoritative completion remains
+  explicit via `finish`, `cancel`, or closing the Session.
 
 For chat hosts that expect a fixed stdio MCP server (such as VS Code
 `.vscode/mcp.json`), `ipab mcp` runs a fixed stdio bridge:
@@ -194,20 +187,21 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
 - Presents App views through `ui://ipab/session-host`. The Shell forwards UI
   calls through app-only `session_ui_call`, preserving downstream results and
   app-only tools such as `session_state`; model calls use `session_call`.
-- Offers a local Web UI link while loading. An iframe error, blocked `srcdoc`,
-  or missing App initialization within 10 seconds displays a fallback prompt.
-  Without a valid loopback `webUrl`, the prompt directs users to `session_call`.
-  This fallback does not require network access from the embedded frame.
+- An iframe error, blocked `srcdoc`, or missing App initialization within 10
+  seconds displays a fallback prompt directing users to `session_call` or the
+  Daemon local browser host URL when available. This fallback does not require
+  network access from the embedded frame.
 
 ## Example and verification
 
-[Open Note](../bundles/open-note/README.md) is a runnable two-format Editor with
-Web edits, Agent edits, Checkpoint, Finish and Cancel. Its build produces App,
-source and both Note Content CARs, without importing, registering or publishing.
-SDK unit tests cover exact dispatch, duplicate rejection, isolated Sessions,
-transaction ordering, consistent snapshots, read-only formats and retry. Real
-HTTP and App Bundle tests exercise shared actions, result selection and cleanup;
-these are `release-e2e`, not disguised as daily unit tests.
+[Open Note](../bundles/open-note/README.md) is a runnable single-track
+two-format Editor with one MCP App View, Agent tools, Checkpoint, Finish and
+Cancel. Its build produces App, source and both Note Content CARs, without
+importing, registering or publishing. SDK unit tests cover exact dispatch,
+duplicate rejection, isolated Sessions, transaction ordering, consistent
+snapshots, read-only formats, channel drain and retry. Real App Bundle tests
+exercise shared actions, result selection and cleanup; these are `release-e2e`,
+not disguised as daily unit tests.
 
 ```sh
 pnpm exec turbo run build typecheck test --filter=@ipab/open-sdk --filter=@ipab/open-note

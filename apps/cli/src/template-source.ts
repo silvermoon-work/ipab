@@ -13,7 +13,7 @@ import { readCar, selectedTree, type AuthoringOptions } from "./authoring.js";
 import { HostError } from "./errors.js";
 import { builtinTemplateSchema } from "./template-definition.js";
 
-export const seedTemplateNames = ["node", "web-app", "bundle-viewer"] as const;
+export const seedTemplateNames = ["node", "web-app"] as const;
 
 export async function seedTemplateSource(
   selector: (typeof seedTemplateNames)[number],

@@ -1,4 +1,4 @@
-import { spawn, execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   cp,
   mkdir,
@@ -149,8 +149,10 @@ export async function explorerFixture() {
       join(work, `${name}.car`),
     ]);
   }
-  let child: ReturnType<typeof spawn> | undefined;
-  let closed: Promise<number | null> | undefined;
+  let sessionId: string | undefined;
+  let endpoint: FixtureDaemonEndpoint | null = null;
+  let daemonProc: ReturnType<typeof spawn> | undefined;
+  let daemonClosed: Promise<number | null> | undefined;
   try {
     const target = await bundle(
       "Field notes",
@@ -181,60 +183,157 @@ export async function explorerFixture() {
       "import",
       join(root, "dist", "app.car"),
     ]);
-    child = spawn(
+
+    const stateDir = join(work, "state");
+    daemonProc = spawn(
       process.execPath,
-      [
-        cli,
-        "--state-dir",
-        join(work, "state"),
-        "exec",
-        app,
-        state,
-        "--no-open",
-      ],
+      [cli, "--state-dir", stateDir, "daemon"],
       { env, stdio: ["ignore", "pipe", "pipe"] },
     );
-    closed = new Promise<number | null>((resolve, reject) => {
-      child!.once("error", reject);
-      child!.once("close", resolve);
+    let daemonStderr = "";
+    daemonProc.stderr!.on("data", (bytes: Buffer) => {
+      daemonStderr += bytes.toString();
     });
-    let stderr = "";
-    const url = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`Explorer startup timeout: ${stderr}`));
-      }, 25_000);
-      child!.stderr!.on("data", (bytes: Buffer) => {
-        stderr += bytes.toString();
-        const match = /http:\/\/127\.0\.0\.1:\d+/u.exec(stderr);
-        if (match) {
-          clearTimeout(timer);
-          resolve(match[0]);
-        }
+    daemonClosed = new Promise<number | null>((resolve, reject) => {
+      daemonProc!.once("error", reject);
+      daemonProc!.once("close", resolve);
+    });
+    let daemonExit: number | null | undefined;
+    void daemonClosed.then((code) => {
+      daemonExit = code;
+    });
+
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      if (daemonExit !== undefined) {
+        throw new Error(
+          `Fixture daemon exited ${String(daemonExit)}: ${daemonStderr}`,
+        );
+      }
+      endpoint = await readDaemonEndpoint(stateDir);
+      if (endpoint) break;
+      await delay(50);
+    }
+    if (!endpoint) {
+      throw new Error(`Fixture daemon startup timeout: ${daemonStderr}`);
+    }
+
+    const baseUrl = `http://127.0.0.1:${String(endpoint.port)}`;
+    const execRes = await fetch(`${baseUrl}/v1/sessions/exec`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${endpoint.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        app,
+        argv: [state, "--no-open"],
+        openBrowser: false,
+      }),
+    });
+    if (!execRes.ok) {
+      throw new Error(
+        `Daemon session exec failed (${String(execRes.status)}): ${await execRes.text()}`,
+      );
+    }
+    const execBody = (await execRes.json()) as {
+      session: { sessionId: string };
+      browserHostPath: string | null;
+    };
+    sessionId = execBody.session.sessionId;
+    const uiPath = execBody.browserHostPath;
+    if (!uiPath) {
+      throw new Error("Daemon session did not expose a browserHostPath");
+    }
+
+    const url = `${baseUrl}${uiPath}`;
+    const hostPageRes = await fetch(url);
+    if (!hostPageRes.ok) {
+      throw new Error(
+        `Browser host page failed with status ${String(hostPageRes.status)}`,
+      );
+    }
+    const setCookie = hostPageRes.headers.get("set-cookie") ?? "";
+    const cookie = setCookie.split(";")[0] ?? "";
+    const rpcUrl = `${baseUrl}/ui/sessions/${encodeURIComponent(sessionId)}/rpc`;
+    let rpcSeq = 1;
+
+    async function rpc(method: string, params: Record<string, unknown>) {
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          "x-ipab-ui-rpc": "1",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpcSeq++, method, params }),
       });
-      void closed!.then((code) => {
-        clearTimeout(timer);
-        reject(new Error(`Explorer exited ${code}: ${stderr}`));
-      }, reject);
-    });
-    const running = child;
-    const ended = closed;
+      if (!res.ok) {
+        throw new Error(`MCP RPC failed with status ${String(res.status)}`);
+      }
+      const data = (await res.json()) as {
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (data.error) {
+        throw new Error(data.error.message ?? "MCP RPC error");
+      }
+      return data.result ?? {};
+    }
+
+    const activeSessionId = sessionId;
+    const activeEndpoint = endpoint;
+    const activeDaemon = daemonProc;
+    const activeDaemonClosed = daemonClosed;
     return {
       url,
+      sessionId: activeSessionId,
       state,
       target,
-      closed: ended,
+      callTool: (name: string, args: Record<string, unknown> = {}) =>
+        rpc("tools/call", { name, arguments: args }),
+      readResource: (uri: string) => rpc("resources/read", { uri }),
+      closed: activeDaemonClosed,
       async close() {
-        if (running.exitCode === null && running.signalCode === null)
-          running.kill("SIGTERM");
-        await ended;
+        await fetch(
+          `http://127.0.0.1:${String(activeEndpoint.port)}/v1/sessions/${encodeURIComponent(activeSessionId)}/close`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${activeEndpoint.token}`,
+              "content-type": "application/json",
+            },
+            body: "{}",
+          },
+        ).catch(() => undefined);
         await cleanup();
+        if (activeDaemon.exitCode === null && activeDaemon.signalCode === null)
+          activeDaemon.kill("SIGTERM");
+        await activeDaemonClosed;
       },
     };
   } catch (cause) {
-    if (child && child.exitCode === null && child.signalCode === null)
-      child.kill("SIGTERM");
-    await closed;
+    if (sessionId && endpoint) {
+      await fetch(
+        `http://127.0.0.1:${String(endpoint.port)}/v1/sessions/${encodeURIComponent(sessionId)}/close`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        },
+      ).catch(() => undefined);
+    }
     await cleanup();
+    if (
+      daemonProc &&
+      daemonProc.exitCode === null &&
+      daemonProc.signalCode === null
+    )
+      daemonProc.kill("SIGTERM");
+    await daemonClosed;
     throw cause;
   }
 }

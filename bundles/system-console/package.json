@@ -16,9 +16,10 @@
     "test-coverage": "node scripts/test-coverage.mjs"
   },
   "dependencies": {
+    "@ipab/app-sdk": "workspace:*",
     "@ipab/bundle": "workspace:*",
+    "@ipab/mcp-apps-sdk": "workspace:*",
     "@ipab/open-sdk": "workspace:*",
-    "@ipab/web-app-sdk": "workspace:*",
     "multiformats": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",

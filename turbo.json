@@ -61,10 +61,6 @@
       "dependsOn": ["build"],
       "outputs": []
     },
-    "@ipab/bundle-viewer-sdk#lint-package": {
-      "dependsOn": ["build"],
-      "outputs": []
-    },
     "@ipab/mcp-apps-sdk#lint-package": {
       "dependsOn": ["build"],
       "outputs": []

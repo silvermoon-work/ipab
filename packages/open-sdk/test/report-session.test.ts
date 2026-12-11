@@ -189,16 +189,18 @@ describe("OpenSession metadata reporting", { tags: ["mock"] }, () => {
   it("forwards optional reportOpenSession in createHostStorage when present", async () => {
     const received: OpenSessionReport[] = [];
     const context: OpenHostContext = {
+      abiVersion: 1,
       appCid: "app-cid",
-      readFile: () => Promise.reject(new Error("unused")),
+      capabilities: new Set(["channels", "open-session"]),
+      get: () => Promise.reject(new Error("unused")),
+      put: () => Promise.reject(new Error("unused")),
+      openChannel: () => Promise.reject(new Error("unused")),
       beginOpenSession: () => Promise.resolve(),
       cancelOpenSession: () => Promise.resolve(),
       deriveBundle: () => Promise.resolve("derived"),
       submitBundleResult: () => Promise.resolve(),
-      inspectBundle: () =>
-        Promise.resolve({ cid: "x", schemaCid: "y", files: [] }),
       reportOpenSession: (report) => {
-        received.push(report);
+        received.push(report as OpenSessionReport);
         return Promise.resolve();
       },
     };

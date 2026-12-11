@@ -1,6 +1,6 @@
 # Swarm Explorer：需求与设计
 
-## M3：自托管 Hub、宿主内置 App 与双形态 Session
+## M3：自托管 Hub、宿主内置 App 与单轨 MCP App Session
 
 Explorer 保持独立标准 App Bundle。CLI 构建时使用通用内置 App 声明，
 预编译至 `apps/cli/dist/builtins/app.swarm-explorer.car`；宿主提供只读
@@ -13,14 +13,17 @@ ipab exec builtin:app.swarm-explorer STATE_CID
 ipab open STATE_CID
 ```
 
-应用基于已落地的 `@ipab/open-sdk/mcp-apps`，通过 Daemon 的
-`session_open`／`session_exec` 和通用 `ui://ipab/session-host` 容器提供
-原生 MCP App UI，同时保留独立 Web UI 和文本工具。三种界面共享 Session
-导航状态。视口卸载、页面断连和取消单次请求不等于结束 Session；结束须显式
-调用宿主 Session close。Daemon 不包含 Explorer 专属 UI。在 MCP App 视图中，
-当前浏览目录与选中条目的只读焦点元数据会通过 `ui/update-model-context`
-（`[IPAB Focus Context]`）经防抖与去重同步给宿主，切换目录、取消选中、
-切换根快照或卸载视口时即时更新/清空，全过程零网络访问且不影响独立 Web UI。
+应用基于单轨 `@ipab/open-sdk/mcp-apps`（底层经零端口 `openChannel("ipab.mcp")`
+通信，不自建独立 Web Server），在 MCP Agent Host 中通过 Daemon 的
+`session_open`／`session_exec` 和通用 `ui://ipab/session-host` 容器渲染，在
+CLI（`ipab open` / `ipab explore`）中通过 Daemon 本地浏览器伪 Agent Host
+（Standalone MCP App Host）渲染同一套 `ui://` MCP App UI，并同时提供文本工具。
+所有入口共享同一 Session 导航状态。视口卸载、关闭浏览器标签页和取消单次请求
+不等于结束 Session；结束须显式调用宿主 Session close 或退出 CLI。Daemon 不包
+含 Explorer 专属 UI。在 MCP App 视图中，当前浏览目录与选中条目的只读焦点元数据
+会通过 `ui/update-model-context`（`[IPAB Focus Context]`）经防抖与去重同步给
+宿主，切换目录、取消选中、切换根快照或卸载视口时即时更新/清空，全过程零网络
+访问。
 
 ### 自托管 Hub 与旧 Scope 协议不能混用
 

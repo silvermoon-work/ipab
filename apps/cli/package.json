@@ -71,7 +71,6 @@
     "zod": "catalog:"
   },
   "devDependencies": {
-    "@ipab/bundle-viewer-sdk": "workspace:*",
     "@tailwindcss/vite": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",

@@ -1,5 +1,4 @@
-import { createElement, useState } from "react";
-import type { BundleViewer } from "@ipab/bundle-viewer-sdk/browser";
+import { useState } from "react";
 import {
   parseCopyUri,
   type CaseStep,
@@ -370,6 +369,3 @@ export function CaseViewer({
     </main>
   );
 }
-
-export const viewer: BundleViewer = ({ data }) =>
-  createElement(CaseViewer, data as CaseViewData);

@@ -1,5 +1,3 @@
-import { createElement } from "react";
-import { renderToString } from "react-dom/server";
 import { parseData } from "@ipab/bundle/data";
 import {
   defineAction,
@@ -8,34 +6,17 @@ import {
   defineModel,
   defineOpenApp,
   readOpenFile,
-  type OpenHostContext,
-  type OpenSession,
-  type OpenWebInterface,
 } from "@ipab/open-sdk";
-import {
-  createAppAssetReader,
-  createMcpAppServer,
-  defineMcpApp,
-  type ReadAppAsset,
-} from "@ipab/open-sdk/mcp-apps";
+import { createMcpAppServer, defineMcpApp } from "@ipab/open-sdk/mcp-apps";
 import { testcaseType } from "@ipab/testlab/case";
-import { defineWebAppMethod, type JsonValue } from "@ipab/web-app-sdk";
 import { z } from "zod";
-import {
-  CASE_WEB_STATE_ID,
-  CASE_WEB_VIEWER_PREFIX,
-  type CaseViewData,
-} from "../shared/model.js";
-import { CaseViewer } from "../shared/viewer.js";
+import type { CaseViewData } from "../shared/model.js";
 import { prepareCase } from "./prepare.js";
 
 export { supportedTypes } from "@ipab/open-sdk";
 
 export const VIEWER_RESOURCE_URI = "ui://ipab-testcase-viewer/viewer" as const;
 export const MCP_VIEWER_ASSET_PATH = "resources/mcp/viewer.html" as const;
-const WEB_TEMPLATE_ASSET_PATH = "resources/web/index.html" as const;
-const VIEWER_MARKER = "<!--ipab:viewer-->";
-const STATE_MARKER = "<!--ipab:state-->";
 const MAX_ENTRY_BYTES = 1024 * 1024;
 
 const retrySchema = z
@@ -272,71 +253,6 @@ export const testcaseMcpApp = defineMcpApp<
     exposeWriteLifecycle: false,
   },
 });
-
-export function escapeJsonForHtml(source: string): string {
-  return source
-    .replaceAll("<", "\\u003c")
-    .replaceAll(">", "\\u003e")
-    .replaceAll("&", "\\u0026");
-}
-
-export function renderCaseDocument(
-  templateHtml: string,
-  data: CaseViewData,
-): string {
-  if (
-    templateHtml.split(VIEWER_MARKER).length !== 2 ||
-    templateHtml.split(STATE_MARKER).length !== 2
-  ) {
-    throw new Error("Frontend requires exactly one viewer and state marker");
-  }
-  const markup = renderToString(createElement(CaseViewer, data), {
-    identifierPrefix: CASE_WEB_VIEWER_PREFIX,
-  });
-  const stateTag = `<script id="${CASE_WEB_STATE_ID}" type="application/json">${escapeJsonForHtml(JSON.stringify(data))}</script>`;
-  return templateHtml
-    .replace(STATE_MARKER, () => stateTag)
-    .replace(VIEWER_MARKER, () => markup);
-}
-
-export function testcaseWeb(
-  session: OpenSession<CaseViewData, { readonly read_case: typeof readCase }>,
-  options: { readonly readAppAsset: ReadAppAsset } | OpenHostContext,
-): OpenWebInterface {
-  const readAppAsset: ReadAppAsset =
-    "readAppAsset" in options
-      ? options.readAppAsset
-      : createAppAssetReader(options);
-  return {
-    frontendRoot: "resources/web",
-    handlers: {
-      read_case: defineWebAppMethod({
-        request: z.null(),
-        response: {
-          parse: (value) =>
-            caseViewDataModel.parse(value) as unknown as JsonValue,
-        },
-        handle: async (_input, { signal }) =>
-          (await session.invoke(
-            "read_case",
-            {},
-            signal,
-          )) as unknown as JsonValue,
-      }),
-    },
-    async renderFrontend({ signal }) {
-      const [templateBytes, data] = await Promise.all([
-        readAppAsset(WEB_TEMPLATE_ASSET_PATH, { signal }),
-        session.invoke("read_case", {}, signal),
-      ]);
-      signal.throwIfAborted();
-      const template = new TextDecoder("utf-8", { fatal: true }).decode(
-        templateBytes,
-      );
-      return renderCaseDocument(template, data);
-    },
-  };
-}
 
 export const testcaseEditor = defineEditor({
   id: "testcase",

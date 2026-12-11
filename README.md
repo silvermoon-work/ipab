@@ -38,17 +38,27 @@ Test Case Content Bundle → 显式交给 `@ipab/testlab` 执行。首个真实�
 
 ## 安装
 
-### rc.20 与新 SDK 交付包准备（2026-12-10）
+### rc.20 与新 SDK 分层收敛准备（2026-12-10）
 
-核心仓 npm 交付包扩展为 9 个，新增 Layer 0 内核 ABI 包 `@ipab/app-sdk` 与 Layer
-1
-零端口 MCP Apps SDK 包 `@ipab/mcp-apps-sdk`。本轮发布目标按依赖顺序为：
-`@ipab/app-sdk@0.1.0-rc.0` → `@ipab/mcp-apps-sdk@0.1.0-rc.0` 与
-`@ipab/cli@0.1.0-rc.20`（其余 6 包保持复用既有 RC；仅更新 `rc` 通道，不修改
-`latest`，消费者最低 Node 仍为 22.20.0）。
+核心仓 npm 交付包收敛为 **8 个**，确立三层 App SDK 分层体系与独立本地 Web App
+SDK：
 
-本轮新增与补齐能力：
+- **Layer 0** `@ipab/app-sdk`：最小内核 ABI 原语与薄入口；
+- **Layer 1** `@ipab/mcp-apps-sdk`：基于 `openChannel("ipab.mcp")` 的零端口
+  MCP Apps 服务端与浏览器 View 客户端；
+- **Layer 2** `@ipab/open-sdk`：构建在 `@ipab/app-sdk` + `@ipab/mcp-apps-sdk`
+  之上的纯单轨 Open 文档领域框架（彻底移除双轨 Web UI、回环 HTTP `/mcp` 与
+  `stdout OpenDescriptor`）；
+- **独立本地 Web App SDK** `@ipab/web-app-sdk`：与 MCP 无关的独立本地 Web App
+  SDK，平滑对齐 Layer 0 `@ipab/app-sdk`；
+- 移除 `@ipab/bundle-viewer-sdk` 与 `templates/bundle-viewer`（只读查看 Content
+  Bundle 统一走 `@ipab/open-sdk` 单轨 MCP App）。
 
+本轮新增与收敛能力：
+
+- **Daemon 本地浏览器伪 Agent Host（Standalone MCP App Host）**：`ipab open`、
+  `ipab explore` 与 `ipab console` 直接通过 Daemon 托管的本地回环浏览器宿主
+  渲染纯 MCP App 的 `ui://` View，与 Agent Host 共享同一套 UI 与会话状态；
 - `ipab fs cat` 文件/原始块流式读取（`--offset`/`--limit`/`--raw`、禁 `--json`、
   TTY 二进制保护）与 `ipfs://<CID>[/<subpath>]` 不可变内容直读（覆盖 `fs ls` /
   `fs stat` / `fs cat` 及 MCP `fs_ls` / `fs_stat` / `fs_cat`）；
@@ -703,7 +713,7 @@ Open 只查询内容 URI 的 Swarm，其次显式 `--swarm`，最后保存的默
 `templatePath: ipab/templates`、`registryPath: ipab/registry`、`skillPath: ipab/skills`
 根配置，
 不需要特殊 Name `ipab`；同名用户内容不会覆盖根配置。
-四个默认模板 node、web-app、check、bundle-viewer 都是该 Swarm 内的普通 Bundle，
+默认模板 `node`、`web-app` 都是该 Swarm 内的普通 Bundle，
 `templates render TEMPLATE NAME [DIR]`
 的显式选择器通过 Meta 解析；没有默认模板，显式目录／CAR／可用 CID 仍支持离线。
 注册表只是 `${registryPath}/${exactTypeCid}` 到准确 App CID 的 Names 映射，
@@ -792,14 +802,19 @@ ipab --help
   pin、发布、应用关联、配置、历史与隐私。
 - [创建应用](docs/reference.md#app-开发上层-node-profile)：Node / Web
   App 模板与构建。
-- [React Bundle Viewer](templates/bundle-viewer)：用一个同构组件封装内容查看器，
-  提供真实内容 SSR 与浏览器 hydration。
+- [App SDK 分层](docs/design-overview.md#app-sdk-分层)：Layer 0
+  [`@ipab/app-sdk`](packages/app-sdk)、Layer 1
+  [`@ipab/mcp-apps-sdk`](packages/mcp-apps-sdk)、Layer 2
+  [`@ipab/open-sdk`](packages/open-sdk) 与独立本地
+  [`@ipab/web-app-sdk`](packages/web-app-sdk)。
 - [标准 Open App 协议](docs/open-app.md) 与
-  [Open SDK](packages/open-sdk)：以一个
-  准确 Bundle CID 创建隔离编辑 Session，Web／官方 MCP 共享领域 Actions，支持
-  保留原格式的 Checkpoint 和显式最终 Bundle 提交；
-  [Open Note 双格式示例](bundles/open-note) 包含可编辑 UI、Agent 工具、真实
-  App／Content CAR 及隔离 Store 的试用说明。
+  [Open SDK](packages/open-sdk)：构建在 `@ipab/app-sdk` + `@ipab/mcp-apps-sdk`
+  之上的单轨 MCP App Open 框架，以一个准确 Bundle CID 创建隔离编辑 Session，
+  通过零端口 `openChannel("ipab.mcp")` 同时服务 MCP Agent
+  Host 与 Daemon 本地浏览
+  器伪 Agent Host，支持保留原格式的 Checkpoint 和显式最终 Bundle 提交；
+  [Open Note 双格式示例](bundles/open-note) 包含单一 MCP App View、Agent 工具、
+  真实 App／Content CAR 及隔离 Store 的试用说明。
 - [正式版路线图与仓库拆分](docs/release-roadmap.md)：核心仓与独立扩展仓边界、M0–M4 里程碑与验收口径。
 - [Test Case Viewer](bundles/testcase-viewer)：只读查看 Testlab 用例的重叠网络、
   命令步骤、自然语言预期与断言源码；支持本地目录预览和准确 Bundle CID，

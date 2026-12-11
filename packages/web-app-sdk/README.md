@@ -3,20 +3,24 @@
 `0.1.0-rc.0` is published on the `rc` channel (renamed from `@ipab/web-app`,
 whose last published `rc` was `0.1.0-rc.7`). Node >=22.20.0 is unchanged.
 
-A small local browser bridge for **trusted Node IPAB Apps**. This is not a Node
-sandbox and does not make an untrusted application safe. The browser author page
-runs in an opaque `sandbox="allow-scripts allow-forms"` iframe; the framework
-host never imports author modules. Only explicitly named backend methods are
-exposed. `allow-forms` enables JavaScript-managed `submit` events and
-`preventDefault()`; the iframe CSP retains `form-action 'none'` to prohibit
-network form navigation.
+A standalone local Web App SDK for **trusted Node IPAB Apps** that need a
+self-hosted local browser UI independent of MCP or Open workflows. It aligns
+with Layer 0 [`@ipab/app-sdk`](../app-sdk) while keeping full backward
+compatibility with legacy `WebAppContext` callers.
+
+This is not a Node sandbox and does not make an untrusted application safe. The
+browser author page runs in an opaque `sandbox="allow-scripts allow-forms"`
+iframe; the framework host never imports author modules. Only explicitly named
+backend methods are exposed. `allow-forms` enables JavaScript-managed `submit`
+events and `preventDefault()`; the iframe CSP retains `form-action 'none'` to
+prohibit network form navigation.
 
 An optional `renderFrontend({ signal }): Promise<string>` hook replaces only
 `/frame/index.html` with dynamically rendered HTML (maximum 8 MiB, `no-store`).
 It retains the opaque iframe and asset CSP; static assets remain immutable.
 Failures produce HTTP 500 and a backend diagnostic. The default static path is
-unchanged. [React Bundle viewers](../bundle-viewer-sdk) use this hook for
-content SSR and hydration, rather than rendering only the host shell.
+unchanged. Apps that need dynamic HTML or SSR can use this hook rather than
+rendering only the static shell.
 
 ```ts
 import { defineWebAppMethod, runWebApp } from "@ipab/web-app-sdk";
@@ -29,7 +33,8 @@ const text = {
 };
 
 await runWebApp({
-  context, // { appCid, readFile(rootCid, path, {signal}?) }
+  // Optional: omit to use globalThis.ipab via @ipab/app-sdk getAppContext(),
+  // or pass an IpabAppContext or legacy WebAppContext ({ appCid, readFile }).
   frontendRoot: "resources/web",
   handlers: {
     greet: defineWebAppMethod({
@@ -109,9 +114,10 @@ Optional service-owner hooks leave all defaults above unchanged:
 `onListening(url)` runs after the listener is available (not after hydration);
 `closeOnLastDisconnect: false` keeps the server alive after the last tab/lease;
 `handleSignals: false` lets an enclosing owner manage process signals instead.
-That owner must provide cancellation and await cleanup. The
-[optional Open SDK](../open-sdk) uses these hooks so a browser tab cannot end an
-independently useful MCP interface.
+That owner must provide cancellation and await cleanup. For MCP or Open Apps
+that participate in Agent Host workflows, use
+[`@ipab/mcp-apps-sdk`](../mcp-apps-sdk) or [`@ipab/open-sdk`](../open-sdk)
+instead.
 
 Only safe relative paths below the configured bundle frontend root are read.
 `/frame/index.html` and relative `./assets/*` work without rewriting Vite

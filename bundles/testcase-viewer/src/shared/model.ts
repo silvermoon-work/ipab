@@ -15,9 +15,6 @@ export interface CaseFocusRegion {
   readonly excerpt: string;
 }
 
-export const CASE_WEB_STATE_ID = "ipab-case-state" as const;
-export const CASE_WEB_VIEWER_PREFIX = "ipab-case-" as const;
-
 export function formatFocusContext(options: {
   readonly appName: string;
   readonly bundleCid: string;

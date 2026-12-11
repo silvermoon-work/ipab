@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MCP_APP_CONFIG_ELEMENT_ID } from "@ipab/open-sdk/mcp-apps/view";
 import {
   formatFocusContext,
   isSessionEndedError,
@@ -125,20 +124,6 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     document.head.replaceChildren();
     document.body.replaceChildren();
     document.documentElement.removeAttribute("data-theme");
-
-    const config = document.createElement("script");
-    config.id = MCP_APP_CONFIG_ELEMENT_ID;
-    config.type = "application/json";
-    config.textContent = JSON.stringify({
-      toolMap: {
-        session_state: "s1__session_state",
-        update_note: "s1__update_note",
-        checkpoint: "s1__checkpoint",
-        finish: "s1__finish",
-        cancel: "s1__cancel",
-      },
-    });
-    document.head.appendChild(config);
   });
 
   afterEach(() => {
@@ -165,10 +150,10 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     const updateCalls: Array<Record<string, unknown>> = [];
     let forceConflictOnce = false;
 
-    host.toolHandlers.set("s1__session_state", () => ({
+    host.toolHandlers.set("session_state", () => ({
       structuredContent: remoteState,
     }));
-    host.toolHandlers.set("s1__update_note", (args) => {
+    host.toolHandlers.set("update_note", (args) => {
       updateCalls.push(args);
       if (forceConflictOnce && args["force"] !== true) {
         forceConflictOnce = false;
@@ -197,13 +182,13 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
         },
       };
     });
-    host.toolHandlers.set("s1__checkpoint", () => ({
+    host.toolHandlers.set("checkpoint", () => ({
       structuredContent: {
         bundleCid: "bafy-checkpoint-cid",
         revision: remoteState.revision,
       },
     }));
-    host.toolHandlers.set("s1__finish", () => ({
+    host.toolHandlers.set("finish", () => ({
       structuredContent: { status: "finished", bundleCid: "bafy-final-cid" },
     }));
 
@@ -347,7 +332,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     expect(conflictBannerEl.classList.contains("visible")).toBe(true);
     expect(conflictBannerEl.textContent).toContain("rev 4");
 
-    // Step 5A: click "保留本地并强制应用" -> calls s1__update_note with force: true, clears conflict.
+    // Step 5A: click "保留本地并强制应用" -> calls update_note with force: true, clears conflict.
     root.querySelector<HTMLButtonElement>("#conflict-keep-local")!.click();
     await flushMicrotasks();
 
@@ -408,7 +393,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
 
   it("supports cancel, error reporting, JSON content fallback, and dispose", async () => {
     const host = createHostHarness();
-    host.toolHandlers.set("s1__session_state", () => ({
+    host.toolHandlers.set("session_state", () => ({
       content: [
         {
           type: "text",
@@ -422,10 +407,10 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
         },
       ],
     }));
-    host.toolHandlers.set("s1__update_note", () => ({
+    host.toolHandlers.set("update_note", () => ({
       content: [{ type: "text", text: "not-json" }],
     }));
-    host.toolHandlers.set("s1__cancel", () => ({
+    host.toolHandlers.set("cancel", () => ({
       structuredContent: { status: "cancelled" },
     }));
 
@@ -484,7 +469,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
       },
     };
     let shouldThrow = false;
-    host.toolHandlers.set("s1__session_state", () => {
+    host.toolHandlers.set("session_state", () => {
       if (shouldThrow) throw new Error("poll failed");
       return pollResponse;
     });
@@ -551,7 +536,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     );
 
     // Non-matching update response payload.
-    host.toolHandlers.set("s1__update_note", () => ({
+    host.toolHandlers.set("update_note", () => ({
       structuredContent: {
         status: "unknown",
         model: { title: "a", text: "b" },
@@ -567,7 +552,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     );
 
     // Checkpoint without bundleCid falls back to "saved".
-    host.toolHandlers.set("s1__checkpoint", () => ({ content: [] }));
+    host.toolHandlers.set("checkpoint", () => ({ content: [] }));
     root2.querySelector<HTMLButtonElement>("#checkpoint")!.click();
     await flushMicrotasks();
     expect(root2.querySelector("#status")!.textContent).toContain("saved");
@@ -578,7 +563,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
   it("reports isError tool failures for checkpoint, finish, and cancel without terminating and allows retry", async () => {
     const host = createHostHarness();
     let pollCount = 0;
-    host.toolHandlers.set("s1__session_state", () => {
+    host.toolHandlers.set("session_state", () => {
       pollCount += 1;
       return {
         structuredContent: {
@@ -593,7 +578,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
 
     // --- 1. checkpoint fails with isError, then succeeds on retry ---
     let checkpointAttempt = 0;
-    host.toolHandlers.set("s1__checkpoint", () => {
+    host.toolHandlers.set("checkpoint", () => {
       checkpointAttempt += 1;
       if (checkpointAttempt === 1) {
         return {
@@ -614,7 +599,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
 
     // --- 2. finish fails with isError, then succeeds on retry ---
     let finishAttempt = 0;
-    host.toolHandlers.set("s1__finish", () => {
+    host.toolHandlers.set("finish", () => {
       finishAttempt += 1;
       if (finishAttempt === 1) {
         return {
@@ -695,7 +680,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
 
     // --- 3. cancel fails with isError, then succeeds on retry ---
     let cancelAttempt = 0;
-    host.toolHandlers.set("s1__cancel", () => {
+    host.toolHandlers.set("cancel", () => {
       cancelAttempt += 1;
       if (cancelAttempt === 1) {
         return {
@@ -755,11 +740,11 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     expect(
       isSessionEndedError(
         new Error(
-          "Request session.mcp.apps.callTool failed with message: MCP tool not found on ipab-m2: s1__session_state",
+          "Request session.mcp.apps.callTool failed with message: MCP tool not found on ipab-m2: session_state",
         ),
       ),
     ).toBe(true);
-    expect(isSessionEndedError("Unknown tool: s1__session_state")).toBe(true);
+    expect(isSessionEndedError("Unknown tool: session_state")).toBe(true);
     expect(isSessionEndedError(new Error("Session s1 is closed"))).toBe(true);
     expect(isSessionEndedError(new Error("Session s1 does not exist"))).toBe(
       true,
@@ -778,10 +763,10 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
 
     const host = createHostHarness();
     let sessionRemoved = false;
-    host.toolHandlers.set("s1__session_state", () => {
+    host.toolHandlers.set("session_state", () => {
       if (sessionRemoved) {
         throw new Error(
-          "Request session.mcp.apps.callTool failed with message: MCP tool not found on ipab-m2: s1__session_state",
+          "Request session.mcp.apps.callTool failed with message: MCP tool not found on ipab-m2: session_state",
         );
       }
       return {
@@ -862,7 +847,7 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
     view.dispose();
 
     // Manual refresh hitting isError session-ended payload also transitions to read-only snapshot.
-    host.toolHandlers.set("s1__session_state", () => ({
+    host.toolHandlers.set("session_state", () => ({
       isError: true,
       content: [{ type: "text", text: "Open session is closed" }],
     }));
@@ -901,21 +886,21 @@ describe("open-note MCP Apps view (TC-21)", { tags: ["unit"] }, () => {
 
   it("uses default mount options, handles action session-ended errors, empty themes, and default status", async () => {
     const host = createHostHarness();
-    host.toolHandlers.set("s1__session_state", () => ({
+    host.toolHandlers.set("session_state", () => ({
       structuredContent: {
         model: { title: "Default Mount", text: "Hello" },
         revision: 1,
         readOnly: false,
       },
     }));
-    host.toolHandlers.set("s1__update_note", () => ({
+    host.toolHandlers.set("update_note", () => ({
       structuredContent: {
         status: "updated",
         model: null,
         revision: 2,
       },
     }));
-    host.toolHandlers.set("s1__checkpoint", () => ({
+    host.toolHandlers.set("checkpoint", () => ({
       isError: true,
       content: [{ type: "text", text: "Open session is closed" }],
     }));

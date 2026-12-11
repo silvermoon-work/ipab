@@ -1,5 +1,4 @@
 import { build as buildEsbuild } from "esbuild";
-import { build as buildWeb } from "vite";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
@@ -20,10 +19,6 @@ await buildEsbuild({
   target: "node22.20",
   bundle: true,
   alias: reactAlias,
-});
-await buildWeb({
-  configFile: "vite.config.mjs",
-  build: { outDir: join(output, "web"), emptyOutDir: false },
 });
 
 const mcpBundle = await buildEsbuild({

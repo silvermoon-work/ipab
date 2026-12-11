@@ -1,10 +1,15 @@
 import { parseTestCase } from "@ipab/testlab/case";
-import type { RunBundleViewerOptions } from "@ipab/bundle-viewer-sdk";
 import type { CaseViewData } from "../shared/model.js";
 
-export const prepareCase: NonNullable<
-  RunBundleViewerOptions["prepareData"]
-> = async (data, context): Promise<CaseViewData> => {
+export interface PrepareCaseContext {
+  readonly signal: AbortSignal;
+  readonly readFile: (path: string) => Promise<ReadableStream<Uint8Array>>;
+}
+
+export async function prepareCase(
+  data: unknown,
+  context: PrepareCaseContext,
+): Promise<CaseViewData> {
   const { signal } = context;
   const testcase = await parseTestCase(data);
   signal.throwIfAborted();
@@ -34,4 +39,4 @@ export const prepareCase: NonNullable<
     testcase,
     assertionSource: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
   };
-};
+}

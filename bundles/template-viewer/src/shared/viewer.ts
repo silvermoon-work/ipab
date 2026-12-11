@@ -1,9 +1,12 @@
-import { createElement } from "react";
-import type { BundleViewer } from "@ipab/bundle-viewer-sdk/browser";
+import { createElement, type ReactElement } from "react";
 import { isTemplateBundleViewData } from "./model.js";
 import { TemplateViewer } from "./TemplateViewer.js";
 
-export const viewer: BundleViewer = ({ data }) => {
+export type TemplateViewerComponent = (props: {
+  readonly data: unknown;
+}) => ReactElement;
+
+export const viewer: TemplateViewerComponent = ({ data }) => {
   if (!isTemplateBundleViewData(data)) {
     return createElement(
       "p",

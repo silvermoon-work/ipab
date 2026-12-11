@@ -3,11 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import {
-  buildTopologyRegion,
-  CaseViewer,
-  viewer,
-} from "../src/shared/viewer.js";
+import { buildTopologyRegion, CaseViewer } from "../src/shared/viewer.js";
 import { formatFocusContext } from "../src/shared/model.js";
 import type { TestCase } from "@ipab/testlab/case";
 
@@ -68,11 +64,9 @@ afterEach(() => {
 describe("case review interface", { tags: ["unit"] }, () => {
   test("SSR shows overlap, ordered commands and intent, while escaping code", () => {
     const html = renderToString(
-      createElement(viewer, {
-        data: {
-          testcase: value(),
-          assertionSource: "<script>throw new Error('never execute')</script>",
-        },
+      createElement(CaseViewer, {
+        testcase: value(),
+        assertionSource: "<script>throw new Error('never execute')</script>",
       }),
     );
     expect(html).toContain("Network and native shell");

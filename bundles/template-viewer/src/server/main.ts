@@ -1,26 +1,12 @@
-import { runBundleViewer } from "@ipab/bundle-viewer-sdk";
-import schema from "../../schemas/template.json" with { type: "json" };
-import { viewer } from "../shared/viewer.js";
-import {
-  createTemplatePreparer,
-  resolveTemplateSource,
-  type TemplateViewerContext,
-} from "./load.js";
+import { runMcpApp } from "@ipab/open-sdk/mcp-apps";
+import { templateApp, templateMcpApp } from "./app.js";
 
-declare const ipab: TemplateViewerContext &
-  Parameters<typeof runBundleViewer>[0]["context"];
-
-void (async () => {
-  const source = await resolveTemplateSource(process.argv.slice(2));
-  await runBundleViewer({
-    context: ipab,
-    ...source,
-    schema,
-    viewer,
-    prepareData: createTemplatePreparer(source, ipab),
-    frontendRoot: "resources/web",
+void runMcpApp({
+  app: templateApp,
+  mcpApp: templateMcpApp,
+})
+  .then((app) => app.closed)
+  .catch((error: unknown) => {
+    console.error(error);
+    process.exitCode = 1;
   });
-})().catch((error: unknown) => {
-  console.error(error);
-  process.exitCode = 1;
-});

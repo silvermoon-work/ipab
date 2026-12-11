@@ -3,7 +3,7 @@
   "version": "0.1.0-rc.2",
   "private": false,
   "type": "module",
-  "description": "Optional local Web UI and official MCP interfaces for IPAB Open apps.",
+  "description": "IPAB Open document domain framework built on @ipab/app-sdk and @ipab/mcp-apps-sdk.",
   "license": "MIT",
   "files": [
     "dist",
@@ -50,9 +50,11 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
+    "@ipab/app-sdk": "workspace:*",
     "@ipab/bundle": "workspace:*",
-    "@ipab/web-app-sdk": "workspace:*",
+    "@ipab/mcp-apps-sdk": "workspace:*",
     "@modelcontextprotocol/sdk": "catalog:",
+    "multiformats": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {

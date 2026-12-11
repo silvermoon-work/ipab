@@ -4,6 +4,17 @@
 
 Layer 0 minimal kernel ABI types and thin runtime entry for IPAB applications.
 
+Part of the IPAB App SDK hierarchy:
+
+- **Layer 0** `@ipab/app-sdk` (this package): minimal kernel ABI primitives.
+- **Layer 1** [`@ipab/mcp-apps-sdk`](../mcp-apps-sdk/README.md): zero-port MCP
+  Apps server and browser view client over `openChannel("ipab.mcp")`.
+- **Layer 2** [`@ipab/open-sdk`](../open-sdk/README.md): single-track Open
+  document domain framework (sessions, formats, checkpoints, finish/cancel).
+- **Standalone local Web App SDK**
+  [`@ipab/web-app-sdk`](../web-app-sdk/README.md): self-hosted local Web App SDK
+  for non-MCP workflows, aligned with `@ipab/app-sdk`.
+
 ## Installation
 
 ```sh

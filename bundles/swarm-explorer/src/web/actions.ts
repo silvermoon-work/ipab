@@ -1,4 +1,3 @@
-import type { JsonValue } from "@ipab/web-app-sdk";
 import {
   parseCurrent,
   parseDirectory,
@@ -11,7 +10,7 @@ import {
 export function explorerActions(
   request: (
     method: string,
-    input: JsonValue,
+    input: unknown,
     signal: AbortSignal,
   ) => Promise<unknown>,
 ): Actions {

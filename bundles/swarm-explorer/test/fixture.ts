@@ -187,7 +187,7 @@ export async function explorerFixture() {
     const stateDir = join(work, "state");
     daemonProc = spawn(
       process.execPath,
-      [cli, "--state-dir", stateDir, "daemon"],
+      [cli, "--state-dir", stateDir, "daemon", "run"],
       { env, stdio: ["ignore", "pipe", "pipe"] },
     );
     let daemonStderr = "";

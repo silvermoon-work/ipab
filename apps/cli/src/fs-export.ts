@@ -241,7 +241,8 @@ export async function exportFsTarget(
     try {
       outputStat = await lstat(resolvedOutput);
     } catch (cause) {
-      if (!nodeError(cause, "ENOENT")) throw cause;
+      if (!nodeError(cause, "ENOENT") && !nodeError(cause, "ENOTDIR"))
+        throw cause;
     }
     if (outputStat?.isSymbolicLink()) {
       throw new HostError(

@@ -1978,23 +1978,43 @@ describe(
           });
           expect(badFsSetValidator.status).toBe(400);
 
-          // binding list (empty), binding set failure with builtin schema, and binding resolve --refresh builtin schema
+          // binding list (empty), binding resolve --refresh (unbound), binding set + duplicate failure, resolve + rm
           const bindLsEmpty = await cli(harness.stateDir, ["binding", "list"]);
           expect(bindLsEmpty.code, bindLsEmpty.err).toBe(0);
+          const bindBuiltinMissing = await cli(harness.stateDir, [
+            "binding",
+            "resolve",
+            "--refresh",
+            "builtin://schema/node-app.v1",
+          ]);
+          expect(bindBuiltinMissing.code).toBe(1);
           const bindSetBuiltin = await cli(harness.stateDir, [
             "binding",
             "set",
             "builtin://schema/node-app.v1",
             "builtin://console",
           ]);
-          expect(bindSetBuiltin.code).toBe(1);
-          const bindBuiltin = await cli(harness.stateDir, [
+          expect(bindSetBuiltin.code, bindSetBuiltin.err).toBe(0);
+          const bindSetConflict = await cli(harness.stateDir, [
+            "binding",
+            "set",
+            "builtin://schema/node-app.v1",
+            "builtin://swarm-explorer",
+          ]);
+          expect(bindSetConflict.code).toBe(1);
+          const bindBuiltinResolved = await cli(harness.stateDir, [
             "binding",
             "resolve",
             "--refresh",
             "builtin://schema/node-app.v1",
           ]);
-          expect(bindBuiltin.code).toBe(1);
+          expect(bindBuiltinResolved.code, bindBuiltinResolved.err).toBe(0);
+          const bindRmBuiltin = await cli(harness.stateDir, [
+            "binding",
+            "rm",
+            "builtin://schema/node-app.v1",
+          ]);
+          expect(bindRmBuiltin.code, bindRmBuiltin.err).toBe(0);
 
           // Launch console session -> inspect, view, call with --args-file, call returning error (human + json), close, kill already-stopped
           const launched = await cli(harness.stateDir, [

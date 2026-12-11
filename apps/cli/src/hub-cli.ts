@@ -354,14 +354,14 @@ export async function runHubCommand(
 
       case "swarm authority update": {
         const target = await resolveAdminTarget(stateDir, parsed, env);
-        const identity = await accountIdentity(env, false);
-        const client = makeHubClient(stateDir, target, identity);
         const keys = parsed.positional;
         if (keys.length === 0) {
           syntax(
             "swarm authority update requires at least one Hub public key.",
           );
         }
+        const identity = await accountIdentity(env, false);
+        const client = makeHubClient(stateDir, target, identity);
         const result = await client.updateAuthority(keys);
         if (target.entry) {
           await saveHubSwarm(stateDir, {

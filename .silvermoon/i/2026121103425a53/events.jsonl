@@ -2,3 +2,5 @@
 {"alias":"open-session-reuse-uri-save","at":"2026-12-11T04:03:27.662Z","type":"setAlias"}
 {"at":"2026-12-11T04:03:28.662Z","object":"requirements","revision":"72c6a5b0cd6112891fe83f2cae7e4f0590acd692","type":"submit","upstream":null}
 {"at":"2026-12-11T04:03:29.662Z","authority":"user","object":"requirements","revision":"72c6a5b0cd6112891fe83f2cae7e4f0590acd692","type":"accept","upstream":null}
+{"at":"2026-12-11T04:14:55.159Z","object":"research-scope","revision":"4ba33e719690340985988d3d10a2b0b7db92141f","type":"submit","upstream":"72c6a5b0cd6112891fe83f2cae7e4f0590acd692"}
+{"at":"2026-12-11T04:14:56.159Z","authority":"user","object":"research-scope","revision":"4ba33e719690340985988d3d10a2b0b7db92141f","type":"accept","upstream":"72c6a5b0cd6112891fe83f2cae7e4f0590acd692"}

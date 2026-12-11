@@ -1,14 +1,14 @@
-# 调研范围
-
-> 本文件是 `research-scope`
-> 阶段的主入口模板（非机器强制），可按需调整或在本目录增设支撑文档。默认
-> `consensus`：只列出需要调研的关键问题列表（不写技术风险、不确定点或调研结论），提交后请用户逐项确认是否关注，并补充用户关注的其他问题。
+# 调研范围：将自托管 Hub 服务端拆分为独立 App（`@ipab/hub`）
 
 ## 待调研关键问题
 
-<!-- 在“用户关注”列标记 [x]（用户关注）或 [ ]（Agent 补充调研），用户可直接勾选或追加新行。 -->
-
-| 用户关注 | 调研问题        |
-| -------- | --------------- |
-| [ ]      | <!-- 问题 1 --> |
-| [ ]      | <!-- 问题 2 --> |
+| 用户关注 | 调研问题                                                                                                                                                                                                                                                                                                                   |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [x]      | **拆分后两个程序（`ipab` 与 `ipab-hub`）的 CLI 命令面与参数变化**：原 `@ipab/cli`（`ipab`）会减少哪些子命令与参数？对已移除的 `ipab hub init` / `ipab hub serve` 是直接移除还是返回迁移引导错误？保留的 Owner 远程管理命令（`hub request` / `hub member` / `hub authority` / `hub ui`）及参数是否保持不变？                |
+| [x]      | **新增 Hub Service（`@ipab/hub` / `ipab-hub`）的子命令与启动参数**：`ipab-hub` 提供哪些子命令（如 `init` / `serve` / `--help` / `--version`）以及完整启动参数清单（监听地址/端口、数据目录、Swarm/公开地址、JSON 输出、环境变量与优雅关闭行为）？                                                                          |
+| [ ]      | **共享协议与 UnixFS mutation 核心层的归属形态**：原 `apps/cli/src/hub-protocol.ts`、`swarm-fs-core.ts`、`swarm-fs-path.ts` 及相关签名/错误辅助应新建独立共享包还是并入既有 `@ipab/bundle` 子路径导出？对外 npm 发布范围与包数量如何收敛？                                                                                  |
+| [ ]      | **Hub 存储布局与既有实例兼容性**：`hub-store.ts` 与块存储迁入 `apps/hub` 后，数据目录与状态文件格式如何保证与现有已初始化 Hub 实例 100% 向后兼容、零迁移切换？                                                                                                                                                             |
+| [ ]      | **`@ipab/hub` 的依赖隔离与 npm Trusted Publishing 交付配置**：`apps/hub` 的最小运行时依赖清单、`package.json`（`bin`/`exports`/`files`/`engines`）、`deliverable.yaml`、`publint`、`publish-gate` 与 `.github/workflows/publish-npm.yaml`（`@ipab/hub@*`）如何配置？                                                       |
+| [ ]      | **核心仓构建、门禁与 Package Smoke 接入**：`apps/hub` 如何接入 `turbo.json`、`eslint.config.js`、四项测试覆盖率门槛、`scripts/package-smoke.mjs`（独立安装验证 `ipab-hub`）、`ci.yaml` 三环境矩阵与 `release-validation.yaml`？                                                                                            |
+| [ ]      | **CLI 与 Hub 跨包集成测试的依赖组织**：拆分后 `apps/cli` 现有 Hub 集成测试、Swarm Explorer 与相关 E2E 测试如何在不引入循环依赖的前提下启动独立 `@ipab/hub` 进行联调验证？                                                                                                                                                  |
+| [ ]      | **单人多设备（Agent Team）自托管 Hub 文档与 Skill 同步**：自托管 Hub 安装、初始化、推荐 HTTPS 接入方案（Cloudflare Tunnel / Tailscale / 反向代理）及客户端对接文档应落在哪些文档入口（`apps/hub/README.md`、`docs/`、`README.md`、`skills/ipab`），以及 `docs/release-roadmap.md` / `docs/agent-project.md` 如何同步更新？ |

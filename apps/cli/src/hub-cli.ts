@@ -140,6 +140,7 @@ function makeHubClient(
     ...(target.entry?.swarmId ? { swarmId: target.entry.swarmId } : {}),
     knownAuthorityEpoch: target.entry?.knownAuthorityEpoch ?? 1,
     onObservation: (obs) => {
+      if (!existsSync(stateDir)) return;
       const now = new Date().toISOString();
       recordDiagnosticEvent(stateDir, {
         observedAt: now,
@@ -296,7 +297,6 @@ export async function runHubCommand(
         const target = await resolveAdminTarget(stateDir, parsed, env);
         const identity = await accountIdentity(env, false);
         const client = makeHubClient(stateDir, target, identity);
-        await client.fetchVerifiedInfo();
         const result = await client.listMembers();
         emit(
           {
@@ -358,7 +358,9 @@ export async function runHubCommand(
         const client = makeHubClient(stateDir, target, identity);
         const keys = parsed.positional;
         if (keys.length === 0) {
-          syntax("swarm authority update requires at least one Hub public key.");
+          syntax(
+            "swarm authority update requires at least one Hub public key.",
+          );
         }
         const result = await client.updateAuthority(keys);
         if (target.entry) {

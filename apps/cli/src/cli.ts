@@ -28,12 +28,7 @@ import {
 } from "./config.js";
 import { getDefaultHubSwarmAlias } from "./hub-store.js";
 import { HostError, object, syntax } from "./host-error.js";
-import {
-  exactCid,
-  State,
-  type Association,
-  type RunRecord,
-} from "./state.js";
+import { exactCid, State, type Association, type RunRecord } from "./state.js";
 import type {
   inspectSwarmStatus,
   removeSwarmSkill,
@@ -137,7 +132,10 @@ export const processIO: IO = {
   },
   async confirm(text, signal) {
     if (!process.stdin.isTTY || !process.stderr.isTTY) return false;
-    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    const rl = createInterface({
+      input: process.stdin,
+      output: process.stderr,
+    });
     try {
       const answer = await rl.question(`${text} [y/N] `, {
         ...(signal ? { signal } : {}),
@@ -391,7 +389,11 @@ function parseJsonObject(
       `Invalid JSON in ${sourceLabel}: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
   }
-  if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) {
+  if (
+    typeof decoded !== "object" ||
+    decoded === null ||
+    Array.isArray(decoded)
+  ) {
     syntax(`${sourceLabel} must be a JSON object.`);
   }
   return decoded as Record<string, unknown>;
@@ -504,21 +506,13 @@ export function parse(argv: readonly string[]): Parsed {
   if (TOP_LEVEL_LEAVES.has(firstWord)) {
     path = firstWord;
   } else if (Object.hasOwn(TOP_LEVEL_GROUPS, firstWord)) {
-    if (
-      tokens.length === 0 ||
-      tokens[0] === "-h" ||
-      tokens[0] === "--help"
-    ) {
+    if (tokens.length === 0 || tokens[0] === "-h" || tokens[0] === "--help") {
       return makeEmpty(firstWord, true, false);
     }
     const secondWord = tokens.shift()!;
     const twoLevel = `${firstWord} ${secondWord}`;
     if (Object.hasOwn(SUBGROUPS, twoLevel)) {
-      if (
-        tokens.length === 0 ||
-        tokens[0] === "-h" ||
-        tokens[0] === "--help"
-      ) {
+      if (tokens.length === 0 || tokens[0] === "-h" || tokens[0] === "--help") {
         return makeEmpty(twoLevel, true, false);
       }
       const thirdWord = tokens.shift()!;
@@ -882,7 +876,9 @@ export function parse(argv: readonly string[]): Parsed {
         (!hasFilters && result.positional.length === 0) ||
         (hasFilters && result.positional.length > 0)
       ) {
-        syntax("session rm requires explicit SESSION_IDs OR filters, not both.");
+        syntax(
+          "session rm requires explicit SESSION_IDs OR filters, not both.",
+        );
       }
       break;
     }
@@ -926,7 +922,9 @@ export function parse(argv: readonly string[]): Parsed {
     }
     case "skill set": {
       if (!result.options.global && !(result.types?.length ?? 0)) {
-        syntax("skill set requires --global and/or at least one --type SCHEMA.");
+        syntax(
+          "skill set requires --global and/or at least one --type SCHEMA.",
+        );
       }
       for (const schema of result.types ?? []) {
         validateSchemaRef(schema);
@@ -954,7 +952,9 @@ export function parse(argv: readonly string[]): Parsed {
     case "bundle build":
     case "bundle assemble": {
       if (result.options.output === "-") {
-        syntax("CAR output requires a file path; binary stdout is not supported.");
+        syntax(
+          "CAR output requires a file path; binary stdout is not supported.",
+        );
       }
       break;
     }
@@ -970,7 +970,11 @@ export function parse(argv: readonly string[]): Parsed {
         }
       }
       if (path === "config set") {
-        parseValue(configKey(result.positional[0]!), result.positional[1], true);
+        parseValue(
+          configKey(result.positional[0]!),
+          result.positional[1],
+          true,
+        );
       }
       break;
     }
@@ -1404,7 +1408,10 @@ async function performCli(
         (parsed.options.url !== undefined ||
           parsed.options.owner !== undefined))
     ) {
-      if (parsed.flags.swarm && isLocalSwarm(parsed.flags.swarm)) {
+      if (
+        parsed.flags.swarm &&
+        (parsed.flags.swarm === "local" || isLocalSwarm(parsed.flags.swarm))
+      ) {
         throw new HostError(
           `Local Swarm does not support "${parsed.path}". Select a Hub Swarm with --swarm or pass --url and --owner.`,
           2,
@@ -1800,9 +1807,7 @@ async function performCli(
           parsed.flags.swarm,
           resolveSwarm,
         );
-        const swarm = named?.swarm
-          ? resolveSwarm(named.swarm)
-          : selectedSwarm;
+        const swarm = named?.swarm ? resolveSwarm(named.swarm) : selectedSwarm;
         const resolved = await client.swarms.resolveBinding(
           {
             targetOrSchema,
@@ -2349,7 +2354,10 @@ async function performCli(
 
       case "swarm sync": {
         const cid = requireSwarm();
-        const result = await client.swarms.sync({ swarm: cid }, { ndjson: true });
+        const result = await client.swarms.sync(
+          { swarm: cid },
+          { ndjson: true },
+        );
         emit(
           result,
           result.updated
@@ -2731,10 +2739,7 @@ async function performCli(
             ...(typeof parsed.options.kind === "string"
               ? {
                   kind: parsed.options.kind as
-                    | "all"
-                    | "bundle"
-                    | "dir"
-                    | "file",
+                    "all" | "bundle" | "dir" | "file",
                 }
               : {}),
             ...(typeof parsed.options.schema === "string"
@@ -3179,9 +3184,7 @@ async function performCli(
           if ("output" in result) {
             const importing = Boolean(result.imported);
             const validation = result.validation as
-              | { status?: string }
-              | null
-              | undefined;
+              { status?: string } | null | undefined;
             emit(
               result,
               `CID: ${String(result.cid)}\nSchema CID: ${String(result.schemaCid)}\nCAR: ${String(result.output)}${validation !== undefined ? `\nEntry validation: ${validation?.status ?? "not-applicable"}` : ""}\nStore: ${importing ? "imported" : "not imported (--no-import)"}`,
@@ -3189,9 +3192,7 @@ async function performCli(
           } else if (result.kind === "bundle-import") {
             const source = String(result.source);
             const validation = result.validation as
-              | { status?: string }
-              | null
-              | undefined;
+              { status?: string } | null | undefined;
             emit(
               result,
               `Imported CID: ${String(result.cid)}\nSchema CID: ${String(result.schemaCid)}\nBlocks: ${String(result.blocks)}\n${source.toLowerCase().endsWith(".car") ? "CAR" : "Source"}: ${source}\nEntry validation: ${validation?.status ?? "not-applicable"}`,
@@ -3221,8 +3222,7 @@ async function performCli(
             }
           } else {
             const manifest = result.manifest as
-              | { title: string; entry: string; type: string }
-              | undefined;
+              { title: string; entry: string; type: string } | undefined;
             const type = result.type as { contentType: string };
             const validation = result.validation as {
               storage: string;
@@ -3355,8 +3355,8 @@ async function performCli(
           `App CID: ${s.appCid}`,
           ...(s.target ? [`Target: ${s.target}`] : []),
           ...(s.webUrl ? [`Web URL: ${s.webUrl}`] : []),
-          `Revision: ${s.revision}`,
-          `Checkpoints: ${s.checkpoints.length}`,
+          `Revision: ${String(s.revision ?? 0)}`,
+          `Checkpoints: ${String(Array.isArray(s.checkpoints) ? s.checkpoints.length : 0)}`,
         ];
         if (detail.views.length > 0) {
           lines.push(
@@ -3498,44 +3498,66 @@ async function performCli(
         const deleteOutput = Boolean(parsed.options["delete-output"]);
         const isFilterMode = parsed.positional.length === 0;
         const needsConfirm = deleteOutput || isFilterMode;
+        const filterObj = {
+          ...(typeof parsed.options.app === "string"
+            ? { app: parsed.options.app }
+            : {}),
+          ...(typeof parsed.options.status === "string"
+            ? { status: parsed.options.status as SessionStatus }
+            : {}),
+          ...(typeof parsed.options.since === "string"
+            ? { since: parsed.options.since }
+            : {}),
+          ...(typeof parsed.options.until === "string"
+            ? { until: parsed.options.until }
+            : {}),
+        };
+        let frozenIds: string[] | undefined;
         if (needsConfirm && !parsed.options.yes) {
           if (!io.tty) {
             syntax(
               "Non-interactive session rm with filters or --delete-output requires --yes.",
             );
           }
-          const targetDesc = isFilterMode
-            ? `sessions matching ${JSON.stringify(parsed.options)}`
-            : `${parsed.positional.length} session(s)`;
+          if (isFilterMode) {
+            const preview = await client.sessions.list({
+              all: true,
+              ...filterObj,
+            });
+            frozenIds = preview.sessions.map((s) => s.sessionId);
+            if (frozenIds.length === 0) {
+              const emptyResult = {
+                removedSessions: [] as string[],
+                removedRuns: [] as string[],
+                deletedOutputs: [] as string[],
+                failed: [] as Array<{ id: string; error: string }>,
+              };
+              emit(emptyResult, "Removed 0 session(s) and 0 run record(s).");
+              break;
+            }
+          }
+          const count = frozenIds ? frozenIds.length : parsed.positional.length;
           const promptText = deleteOutput
-            ? `Remove ${targetDesc} and unmount recorded outputs from local Swarm?`
-            : `Remove ${targetDesc}?`;
+            ? `Remove ${count} session(s) and unmount recorded outputs from local Swarm?`
+            : `Remove ${count} session(s)? Mounted outputs in local Swarm are kept unless --delete-output is passed.`;
           if (!(await io.confirm(promptText))) {
             throw new HostError("Session removal cancelled.");
           }
         }
-        const rmParams = isFilterMode
+        const rmParams = frozenIds
           ? {
-              filters: {
-                ...(typeof parsed.options.app === "string"
-                  ? { app: parsed.options.app }
-                  : {}),
-                ...(typeof parsed.options.status === "string"
-                  ? { status: parsed.options.status as SessionStatus }
-                  : {}),
-                ...(typeof parsed.options.since === "string"
-                  ? { since: parsed.options.since }
-                  : {}),
-                ...(typeof parsed.options.until === "string"
-                  ? { until: parsed.options.until }
-                  : {}),
-              },
+              ids: frozenIds,
               deleteOutput,
             }
-          : {
-              ids: parsed.positional,
-              deleteOutput,
-            };
+          : isFilterMode
+            ? {
+                filters: filterObj,
+                deleteOutput,
+              }
+            : {
+                ids: parsed.positional,
+                deleteOutput,
+              };
         const result = await client.sessions.rm(rmParams, { ndjson: true });
         const summary = [
           `Removed ${result.removedSessions.length} session(s) and ${result.removedRuns.length} run record(s).`,
@@ -3793,9 +3815,13 @@ async function performCli(
     }
     return 0;
   } catch (error) {
+    if (error instanceof HostError) {
+      io.err(`Error: ${error.message}`);
+      return error.exitCode;
+    }
     const { message } = await import("./errors.js");
     io.err(`Error: ${message(error)}`);
-    return error instanceof HostError ? error.exitCode : 1;
+    return 1;
   } finally {
     try {
       await cliHandle?.close();
@@ -3813,8 +3839,12 @@ export async function runCli(
   try {
     return await performCli(argv, io, env);
   } catch (error) {
+    if (error instanceof HostError) {
+      io.err(`Error: ${error.message}`);
+      return error.exitCode;
+    }
     const { message } = await import("./errors.js");
     io.err(`Error: ${message(error)}`);
-    return error instanceof HostError ? error.exitCode : 1;
+    return 1;
   }
 }

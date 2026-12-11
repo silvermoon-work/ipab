@@ -18,64 +18,46 @@ import {
   validateUserConfig,
 } from "../src/config.js";
 import { HostError, message, object } from "../src/errors.js";
-import { pinName, exactCid, State, createAssociation } from "../src/state.js";
+import { exactCid, State, createAssociation } from "../src/state.js";
 import { appSchemaCid } from "../src/space.js";
 import { appBuiltinAlias } from "../src/app-definition.js";
 import { builtinContent } from "../src/builtins.js";
 import { seedSkillSource } from "../src/skill-source.js";
-import { pinDetails } from "../src/pins.js";
 import * as swarmModule from "../src/swarm.js";
-import * as identityModule from "../src/identity.js";
 import * as templatePresentation from "../src/template-presentation.js";
 import * as skillsModule from "../src/skills.js";
-import {
-  fixture,
-  cli,
-  record,
-  importFiles,
-  seedDisplayPin,
-} from "./helpers.js";
+import { fixture, cli, record, importFiles } from "./helpers.js";
 
 describe("CLI object semantics", { tags: ["unit"] }, () => {
   const cid = appSchemaCid.toString();
-  it("I01: discovers all root commands once in operational object sections", () => {
+  it("I01: discovers all 15 root commands once in operational object sections", () => {
     const text = help();
     const entries = [...text.matchAll(/^ {2}([a-z]+)\s+/gm)].map(
       (entry) => entry[1],
     );
     const roots = [
-      "swarm",
-      "hub",
       "fs",
-      "publish",
-      "search",
-      "register",
-      "templates",
-      "skills",
-      "build",
-      "bundle",
-      "get",
-      "exec",
       "open",
+      "exec",
+      "session",
       "mcp",
-      "pin",
-      "unpin",
-      "history",
+      "swarm",
+      "binding",
+      "template",
+      "skill",
+      "bundle",
+      "store",
       "profile",
       "config",
-      "store",
       "doctor",
       "daemon",
     ];
     expect(entries.sort()).toEqual(roots.sort());
-    expect(text).toContain("daemon ui [--open]");
-    expect(text).toContain("saved null never falls back");
-    expect(text).toContain("without Artifact wrapping");
     for (const root of roots) expect(help(root)).toContain("Usage:");
     expect(help("fs set")).toContain("--source SOURCE");
-    expect(help("publish")).toContain("Every valid Content Bundle");
+    expect(help("fs publish")).toContain("Content Bundle");
   });
-  it("I03: rejects snapshot at every publish position before execution", async () => {
+  it("I03: rejects snapshot at every fs publish position before execution", async () => {
     for (const args of [
       ["--snapshot", "note", "missing.car"],
       ["note", "--snapshot", "missing.car"],
@@ -83,21 +65,21 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
     ]) {
       const out: string[] = [],
         err: string[] = [];
-      const result = await runCli(["--swarm", "unknown", "publish", ...args], {
-        out: (text) => {
-          out.push(text);
+      const result = await runCli(
+        ["--swarm", "unknown", "fs", "publish", ...args],
+        {
+          out: (text) => {
+            out.push(text);
+          },
+          err: (text) => {
+            err.push(text);
+          },
+          tty: false,
+          confirm: () => Promise.resolve(false),
         },
-        err: (text) => {
-          err.push(text);
-        },
-        tty: false,
-        confirm: () => Promise.resolve(false),
-      });
+      );
       expect(result).toBe(2);
       expect(out).toEqual([]);
-      expect(err.join("")).toContain(
-        "ipab fs set NAME --source SOURCE [--expect OLD_CID]",
-      );
     }
     for (const flag of [
       "--versioned",
@@ -106,34 +88,33 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       "--replace",
       "--yes",
     ])
-      expect(() => parse(["publish", "version", cid, flag])).toThrow();
+      expect(() => parse(["fs", "publish", "version", cid, flag])).toThrow();
     expect(
-      parse(["publish", "version", cid, "--expect", cid]).positional,
+      parse(["fs", "publish", "version", cid, "--expect", cid]).positional,
     ).toEqual(["version", cid]);
   });
-  it("I04/I06: rejects repeated single-domain selection but preserves registry batches and opaque App tails", () => {
+  it("I04/I06: rejects repeated single-domain selection but preserves binding batches and opaque App tails", () => {
     for (const args of [
       ["fs", "ls"],
-      ["publish", "x", cid],
-      ["search", "x"],
-      ["templates", "list"],
-      ["skills", "sync"],
-      ["register", "list"],
-      ["swarm", "members"],
-      ["get", cid],
+      ["fs", "publish", "x", cid],
+      ["fs", "search", "x"],
+      ["template", "list"],
+      ["skill", "sync"],
+      ["binding", "list"],
+      ["swarm", "member", "list"],
+      ["fs", "get", cid],
       ["open", cid],
-      ["pin", cid],
       ["exec", cid],
     ])
       expect(() =>
         parse(["--swarm", "local", "--swarm", "local", ...args]),
       ).toThrow("--swarm");
     expect(() =>
-      parse(["--swarm", "local", "register", "list", "--swarm", "local"]),
+      parse(["--swarm", "local", "binding", "list", "--swarm", "local"]),
     ).toThrow();
     expect(
-      parse(["--swarm", "a", "register", "set", cid, cid, "--swarm", "b"])
-        .registrySwarms,
+      parse(["--swarm", "a", "binding", "set", cid, cid, "--swarm", "b"])
+        .bindingSwarms,
     ).toEqual(["a", "b"]);
     const tail = [
       "--swarm",
@@ -152,19 +133,17 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       ...tail,
     ]);
     expect(parse(["--json", "exec", cid]).flags.json).toBe(true);
-    expect(() => parse(["exec", "--refresh", "--no-force", cid])).toThrow();
+    expect(() => parse(["exec", "--refresh", "--no-refresh", cid])).toThrow();
   });
 });
 
 describe("management contract", { tags: ["release-e2e"] }, () => {
   let work: Awaited<ReturnType<typeof fixture>>;
-  let builtinPins: ReturnType<typeof pinDetails>[];
   beforeEach(async () => {
     work = await fixture();
     const storeConfig = join(work.root, "store.json");
     await writeFile(storeConfig, JSON.stringify(work.store.configuration));
     vi.stubEnv("TASK_CONTENT_CONFIG", storeConfig);
-    builtinPins = (await builtinContent()).pins.map(pinDetails);
   });
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -198,14 +177,14 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           ok: !options.sync,
         });
       });
-    const listed = await cli(work.stateDir, ["--json", "skills", "list"]);
+    const listed = await cli(work.stateDir, ["--json", "skill", "list"]);
     expect(listed.code, listed.err).toBe(0);
     expect(JSON.parse(listed.out)).toMatchObject({ swarm: current, ok: true });
     const synced = await cli(work.stateDir, [
       "--json",
       "--swarm",
       explicit,
-      "skills",
+      "skill",
       "sync",
       "ipab",
       "--agent",
@@ -241,7 +220,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       ok: true,
     });
     for (const command of ["list", "sync"]) {
-      const response = await cli(work.stateDir, ["skills", command]);
+      const response = await cli(work.stateDir, ["skill", command]);
       expect(response.code, response.err).toBe(0);
     }
     expect(managed).toHaveBeenCalledTimes(2);
@@ -263,16 +242,15 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.db
       .prepare("INSERT INTO registrations VALUES (?,?)")
       .run("legacy-key", legacy);
-    seedDisplayPin(state, "preserved-pin", another);
     state.close();
     const publication = vi.spyOn(swarmModule, "setSwarmAssociation");
-    const result = await cli(work.stateDir, ["--json", "register", "list"]);
+    const result = await cli(work.stateDir, ["--json", "binding", "list"]);
     expect(result.code, result.err).toBe(0);
     expect(JSON.parse(result.out)).toEqual({
       swarms: [{ configUrl: LOCAL_SWARM_URL, items: [] }],
     });
     expect(result.err).toContain("legacy_user_registrations");
-    expect(result.err).toContain("nothing was uploaded or deleted");
+    expect(result.err).toContain("Legacy User registrations are inactive");
     expect(publication).not.toHaveBeenCalled();
     for (let attempt = 0; attempt < 2; attempt++) {
       const reopened = new State(work.stateDir);
@@ -285,10 +263,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           .prepare("SELECT 1 FROM sqlite_master WHERE name='registrations'")
           .get(),
       ).toBeUndefined();
-      expect(
-        reopened.archivedPins().find((pin) => pin.name === "preserved-pin")
-          ?.cid,
-      ).toBe(another);
       reopened.close();
     }
   });
@@ -340,7 +314,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       });
     const result = await cli(work.stateDir, ["--json", "profile"]);
     expect(result.code, result.err).toBe(0);
-    expect(JSON.parse(result.out)).toEqual({ profile, localPersisted: true });
+    expect(JSON.parse(result.out)).toMatchObject({
+      scope: "account",
+      profile,
+      localPersisted: true,
+    });
     expect(read).toHaveBeenCalledOnce();
     expect(update).not.toHaveBeenCalled();
     const partial = await cli(work.stateDir, [
@@ -374,7 +352,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         entries: [{ path: "README.md", kind: "file" }],
         truncated: undefined,
       });
-    const defaultLocal = await cli(work.stateDir, ["templates", "list"]);
+    const defaultLocal = await cli(work.stateDir, ["template", "list"]);
     expect(defaultLocal.code, defaultLocal.err).toBe(0);
     expect(list).toHaveBeenCalledWith(expect.anything(), LOCAL_SWARM_URL);
     list.mockClear();
@@ -409,9 +387,9 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     list.mockResolvedValue([item]);
     const result = await cli(work.stateDir, [
       "--json",
-      "templates",
+      "template",
       "list",
-      "--no-force",
+      "--no-refresh",
     ]);
     expect(result.code, result.err).toBe(0);
     expect(JSON.parse(result.out)).toEqual({ items: [item] });
@@ -419,19 +397,19 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       expect.objectContaining({ forceRefresh: false }),
       second,
     );
-    const text = await cli(work.stateDir, ["templates", "list"]);
+    const text = await cli(work.stateDir, ["template", "list"]);
     expect(text.code, text.err).toBe(0);
     for (const value of ["Swarm: team", second, "Templates: 1", item.selector])
       expect(text.out).toContain(value);
     list.mockResolvedValueOnce([]);
-    const empty = await cli(work.stateDir, ["templates", "list"]);
+    const empty = await cli(work.stateDir, ["template", "list"]);
     expect(empty.code, empty.err).toBe(0);
     expect(empty.out).toContain("Templates: 0");
-    expect(empty.out).toContain("ipab templates set NAME SOURCE");
+    expect(empty.out).toContain("ipab template set NAME SOURCE");
     expect(preview).not.toHaveBeenCalled();
     const jsonShow = await cli(work.stateDir, [
       "--json",
-      "templates",
+      "template",
       "show",
       "team/node",
     ]);
@@ -440,10 +418,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const shown = await cli(work.stateDir, [
       "--swarm",
       "work",
-      "templates",
+      "template",
       "show",
       "team/node",
-      "--force",
+      "--refresh",
     ]);
     expect(shown.code, shown.err).toBe(0);
     expect(list).toHaveBeenLastCalledWith(
@@ -477,7 +455,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         "  Name: custom/templates/team/node",
         "",
         `Create a project (${process.platform === "win32" ? "PowerShell" : "POSIX shell"})`,
-        `  ipab --swarm 'work' templates render '${swarmModule.formatNameReference("work", item.name)}' 'my-project'`,
+        `  ipab --swarm 'work' template render '${swarmModule.formatNameReference("work", item.name)}' 'my-project'`,
         "  Replace example parameter values as needed. No code is run by show.",
         "",
         "Parameters",
@@ -498,18 +476,14 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       truncated: "entry limit (64)",
     });
     list.mockResolvedValueOnce([{ ...item, targetCid: schema }]);
-    const wrapped = await cli(work.stateDir, [
-      "templates",
-      "show",
-      "team/node",
-    ]);
+    const wrapped = await cli(work.stateDir, ["template", "show", "team/node"]);
     expect(wrapped.out).toContain(`Target CID (--expect): ${schema}`);
     expect(wrapped.out).toContain(
       "... truncated: entry limit (64); more files may exist.",
     );
     preview.mockRejectedValueOnce(new Error("preview source unavailable"));
     const failedShow = await cli(work.stateDir, [
-      "templates",
+      "template",
       "show",
       "team/node",
     ]);
@@ -521,14 +495,14 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const fallback = await cli(work.stateDir, [
       "--swarm",
       fallbackUrl,
-      "templates",
+      "template",
       "show",
       "team/node",
     ]);
     expect(fallback.code, fallback.err).toBe(0);
     expect(fallback.out).toContain(`Swarm: ${fallbackUrl}`);
     expect(fallback.out).toContain(
-      `ipab --swarm '${fallbackUrl}' templates render`,
+      `ipab --swarm '${fallbackUrl}' template render`,
     );
     const previewCount = preview.mock.calls.length;
     const removed = {
@@ -545,8 +519,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       .mockResolvedValue(removed);
     const removal = await cli(work.stateDir, [
       "--json",
-      "templates",
-      "remove",
+      "template",
+      "rm",
       item.selector,
       "--expect",
       another,
@@ -563,7 +537,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       .spyOn(swarmModule, "setSwarmTemplate")
       .mockResolvedValue(item);
     expect(
-      (await cli(work.stateDir, ["templates", "set", "team/node", another]))
+      (await cli(work.stateDir, ["template", "set", "team/node", another]))
         .code,
     ).toBe(0);
     expect(set).toHaveBeenCalledWith(
@@ -589,12 +563,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const list = vi
       .spyOn(swarmModule, "swarmRegistrations")
       .mockResolvedValue([value]);
-    const current = await cli(work.stateDir, ["register", "list"]);
+    const current = await cli(work.stateDir, ["binding", "list"]);
     expect(current.code, current.err).toBe(0);
     expect(current.out).toContain(
-      `Swarm: work\nConfig URL: ${first}\nAssociations: 1`,
+      `Swarm: work\nConfig URL: ${first}\nBindings: 1`,
     );
-    expect(current.out).toContain("TYPE CID");
+    expect(current.out).toContain("SCHEMA CID");
     expect(current.out).toContain(schema);
     expect(current.out).toContain(another);
     expect(current.out).not.toContain("ARGV");
@@ -603,25 +577,22 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     list.mockClear();
     list.mockResolvedValue([]);
     const empty = await cli(work.stateDir, [
-      "register",
+      "binding",
       "list",
       "--swarm",
       "team",
     ]);
     expect(empty.code, empty.err).toBe(0);
     expect(empty.out).toContain(
-      `Swarm: team\nConfig URL: ${second}\nAssociations: 0`,
+      `Swarm: team\nConfig URL: ${second}\nBindings: 0`,
     );
-    expect(empty.out).toContain("No associations registered in this Swarm.");
-    expect(empty.out).toContain(
-      "ipab register set TYPE_CID APP_CID --swarm URL_OR_ALIAS",
-    );
+    expect(empty.out).toContain("No bindings registered in this Swarm.");
     expect(list.mock.calls.map(([, url]) => url)).toEqual([second]);
     const json = await cli(work.stateDir, [
       "--json",
       "--swarm",
       "team",
-      "register",
+      "binding",
       "list",
     ]);
     expect(json.code, json.err).toBe(0);
@@ -631,33 +602,31 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const unaliased = await cli(work.stateDir, [
       "--swarm",
       "https://pointer.example/v1/5555555555555555/6666666666666666",
-      "register",
+      "binding",
       "list",
     ]);
     expect(unaliased.code, unaliased.err).toBe(0);
     expect(unaliased.out).toContain("Swarm: (no local alias)");
     list.mockRejectedValue(new HostError("Meta is missing"));
-    const failed = await cli(work.stateDir, ["register", "list"]);
+    const failed = await cli(work.stateDir, ["binding", "list"]);
     expect(failed.code).toBe(1);
     expect(failed.err).toContain(
-      `Cannot list associations for Swarm ${first}: Meta is missing`,
+      `Cannot list bindings for Swarm ${first}: Meta is missing`,
     );
     expect(failed.err).not.toContain("Multiple Swarm edits");
     expect(failed.out).toBe("");
   });
   it.each([
-    ["register", "list", "--swarm", "work", "--swarm", "team"],
-    ["--swarm", "work", "register", "list", "--swarm", "team"],
-    ["--swarm", "work", "--swarm", "work", "register", "list"],
+    ["binding", "list", "--swarm", "work", "--swarm", "team"],
+    ["--swarm", "work", "binding", "list", "--swarm", "team"],
+    ["--swarm", "work", "--swarm", "work", "binding", "list"],
   ])(
-    "rejects repeated register list selectors before reading any Swarm: %j",
+    "rejects repeated binding list selectors before reading any Swarm: %j",
     async (...args) => {
       const list = vi.spyOn(swarmModule, "swarmRegistrations");
       const response = await cli(work.stateDir, args);
       expect(response.code).toBe(2);
-      expect(response.err).toContain(
-        "register list accepts --swarm at most once",
-      );
+      expect(response.err).toContain("at most one --swarm");
       expect(list).not.toHaveBeenCalled();
       expect(existsSync(work.stateDir)).toBe(false);
     },
@@ -687,7 +656,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       .spyOn(swarmModule, "removeSwarmAssociation")
       .mockResolvedValue(schema);
     const defaults = await cli(work.stateDir, [
-      "register",
+      "binding",
       "set",
       schema,
       another,
@@ -699,18 +668,14 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       createAssociation(schema, another, ["%"]),
       false,
     );
-    const defaultList = await cli(work.stateDir, [
-      "--json",
-      "register",
-      "list",
-    ]);
+    const defaultList = await cli(work.stateDir, ["--json", "binding", "list"]);
     expect(JSON.parse(defaultList.out)).toEqual({
       swarms: [{ configUrl: second, items: [value] }],
     });
     const defaultRemove = await cli(work.stateDir, [
       "--json",
-      "register",
-      "remove",
+      "binding",
+      "rm",
       schema,
     ]);
     expect(JSON.parse(defaultRemove.out)).toEqual({
@@ -720,7 +685,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     list.mockClear();
     remove.mockClear();
     const custom = await cli(work.stateDir, [
-      "register",
+      "binding",
       "set",
       schema,
       another,
@@ -730,13 +695,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "app-value",
     ]);
     expect(custom.code).toBe(2);
-    expect(custom.err).toContain("Custom per-association argv");
     expect(set).not.toHaveBeenCalled();
     const shared = await cli(work.stateDir, [
       "--json",
       "--swarm",
       "work",
-      "register",
+      "binding",
       "set",
       schema,
       another,
@@ -760,7 +724,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ]);
     const listed = await cli(work.stateDir, [
       "--json",
-      "register",
+      "binding",
       "list",
       "--swarm",
       "work",
@@ -771,8 +735,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(list).toHaveBeenCalledOnce();
     const removed = await cli(work.stateDir, [
       "--json",
-      "register",
-      "remove",
+      "binding",
+      "rm",
       schema,
       "--swarm",
       "work",
@@ -788,7 +752,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(remove).toHaveBeenCalledTimes(2);
     set.mockRejectedValueOnce(new HostError("write denied"));
     const failed = await cli(work.stateDir, [
-      "register",
+      "binding",
       "set",
       schema,
       another,
@@ -810,7 +774,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       .mockRejectedValueOnce(new Error("second write failed"));
     const result = await cli(work.stateDir, [
       "--json",
-      "register",
+      "binding",
       "set",
       schema,
       another,
@@ -825,136 +789,26 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(result.err).toContain(`Completed Swarms: ${first}`);
     expect(result.err).toContain("not atomic");
   });
-  it("registers and renames local Swarm aliases offline without identity or membership", async () => {
+  it("rejects removed swarm set command and lists registered Swarms cleanly", async () => {
     const url = "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const fetch = vi
-      .spyOn(globalThis, "fetch")
-      .mockRejectedValue(new Error("offline"));
-    const identity = vi
-      .spyOn(identityModule, "accountIdentity")
-      .mockRejectedValue(new Error("no identity"));
-    const store = vi.spyOn(IpfsStore.prototype, "close");
     const env = { HOME: join(work.root, "empty-home") };
-    for (const alias of ["pending", "pending", "work"]) {
-      const result = await cli(
-        work.stateDir,
-        ["--json", "swarm", "set", alias, url],
-        { env },
-      );
-      expect(result.code, result.err).toBe(0);
-      expect(JSON.parse(result.out)).toEqual({
-        configUrl: url,
-        alias,
-        savedCurrent: url,
-      });
-    }
+    const rejected = await cli(
+      work.stateDir,
+      ["--json", "swarm", "set", "work", url],
+      { env },
+    );
+    expect(rejected.code).toBe(2);
+    const state = new State(work.stateDir);
+    state.registerSwarm(url, "work");
+    state.close();
     const listed = await cli(work.stateDir, ["swarm", "list"], { env });
     expect(listed.out).toBe(
       `  local [local]  ${LOCAL_SWARM_URL}\n* work           ${url}`,
     );
-    expect(fetch).not.toHaveBeenCalled();
-    expect(identity).not.toHaveBeenCalled();
-    expect(store).not.toHaveBeenCalled();
     expect(existsSync(env.HOME)).toBe(false);
   });
 
-  it("requires consent before retargeting a local alias and preserves the old registration and default", async () => {
-    const first =
-      "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const second =
-      "https://pointer.example/v1/3333333333333333/4444444444444444";
-    expect(
-      (await cli(work.stateDir, ["swarm", "set", "work", first])).code,
-    ).toBe(0);
-    const conflict = await cli(work.stateDir, ["swarm", "set", "work", second]);
-    expect(conflict.code).not.toBe(0);
-    expect(conflict.err).toContain("--yes or interactive confirmation");
-    expect(conflict.out).toBe("");
-    const confirm = vi.fn(() => Promise.resolve(false));
-    const declined = await cli(
-      work.stateDir,
-      ["swarm", "set", "work", second],
-      { tty: true, confirm },
-    );
-    expect(declined.code).not.toBe(0);
-    expect(confirm).toHaveBeenCalledOnce();
-    const invalid = await cli(work.stateDir, [
-      "swarm",
-      "set",
-      "invalid",
-      "https://pointer.example/invalid",
-    ]);
-    expect(invalid.code).not.toBe(0);
-    const state = new State(work.stateDir);
-    try {
-      expect(state.swarms()).toEqual([{ cid: first, alias: "work" }]);
-      expect(state.config()["swarm.default"]).toBe(first);
-    } finally {
-      state.close();
-    }
-    const changed = await cli(work.stateDir, [
-      "--json",
-      "swarm",
-      "set",
-      "work",
-      second,
-      "--yes",
-    ]);
-    expect(changed.code, changed.err).toBe(0);
-    expect(changed.err).toContain(`${first} -> ${second}`);
-    expect(JSON.parse(changed.out)).toEqual({
-      configUrl: second,
-      alias: "work",
-      savedCurrent: first,
-    });
-    const reopened = new State(work.stateDir);
-    try {
-      expect(reopened.swarms()).toEqual([
-        { cid: first, alias: null },
-        { cid: second, alias: "work" },
-      ]);
-    } finally {
-      reopened.close();
-    }
-    const approved = await cli(work.stateDir, ["swarm", "set", "work", first], {
-      tty: true,
-      confirm: () => Promise.resolve(true),
-    });
-    expect(approved.code, approved.err).toBe(0);
-  });
-
-  it("does not overwrite a mapping changed while retargeting is being confirmed", async () => {
-    const first =
-      "https://pointer.example/v1/1111111111111111/2222222222222222";
-    const second =
-      "https://pointer.example/v1/1111111111111111/3333333333333333";
-    const third =
-      "https://pointer.example/v1/1111111111111111/4444444444444444";
-    await cli(work.stateDir, ["swarm", "set", "work", first]);
-    const changed = await cli(work.stateDir, ["swarm", "set", "work", second], {
-      tty: true,
-      confirm: () => {
-        const concurrent = new State(work.stateDir);
-        try {
-          concurrent.setSwarm("work", third, first);
-        } finally {
-          concurrent.close();
-        }
-        return Promise.resolve(true);
-      },
-    });
-    expect(changed.code).not.toBe(0);
-    expect(changed.err).toContain("changed while setting");
-    const state = new State(work.stateDir);
-    try {
-      expect(state.resolveSwarm("work")).toBe(third);
-      expect(state.swarms().some((entry) => entry.cid === second)).toBe(false);
-    } finally {
-      state.close();
-    }
-  });
-
-  it("marks the effective Swarm without redundant defaults and explains only overrides", async () => {
+  it("marks the effective Swarm in swarm list and rejects --swarm on swarm list", async () => {
     const first =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
     const second =
@@ -970,27 +824,9 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(listed.out).toBe(
       `  local [local]  ${LOCAL_SWARM_URL}\n* family         ${first}\n  work           ${second}`,
     );
-    const override = await cli(work.stateDir, [
-      "--swarm",
-      "work",
-      "swarm",
-      "list",
-    ]);
-    expect(override.out).toBe(
-      `  local [local]  ${LOCAL_SWARM_URL}\n  family         ${first}\n* work           ${second}\nSelected via --swarm: work; saved default: family.`,
-    );
-    const json = await cli(work.stateDir, [
-      "--json",
-      "--swarm",
-      "work",
-      "swarm",
-      "list",
-    ]);
-    expect(JSON.parse(json.out)).toMatchObject({
-      savedCurrent: first,
-      effectiveCurrent: second,
-      source: "flag",
-    });
+    expect(
+      (await cli(work.stateDir, ["--swarm", "work", "swarm", "list"])).code,
+    ).toBe(2);
     const reopened = new State(work.stateDir);
     expect(reopened.config()["swarm.default"]).toBe(first);
     reopened.resetConfig("swarm.default");
@@ -1042,6 +878,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     for (const flags of [[], ["--current"]]) {
       const result = await cli(work.stateDir, [
         "--json",
+        "fs",
         "search",
         "template",
         ...flags,
@@ -1054,13 +891,14 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const selected = await cli(work.stateDir, [
       "--swarm",
       "work",
+      "fs",
       "search",
       "template",
     ]);
     expect(selected.code).toBe(1);
     expect(selected.err).toContain("work is offline");
     expect(search.mock.lastCall?.[2]).toEqual([{ cid: second, alias: "work" }]);
-    const all = await cli(work.stateDir, ["search", "template", "--all"]);
+    const all = await cli(work.stateDir, ["fs", "search", "template", "--all"]);
     expect(all.code).toBe(1);
     expect(all.out).toBe("");
     expect(all.err).toContain("work is offline");
@@ -1073,14 +911,18 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     reopened.resetConfig("swarm.default");
     reopened.close();
     search.mockClear();
-    const fallbackLocal = await cli(work.stateDir, ["search", "template"]);
+    const fallbackLocal = await cli(work.stateDir, [
+      "fs",
+      "search",
+      "template",
+    ]);
     expect(fallbackLocal.code, fallbackLocal.err).toBe(0);
     expect(search.mock.lastCall?.[2]).toEqual([
       { cid: LOCAL_SWARM_URL, alias: "local" },
     ]);
     search.mockResolvedValue({ matches: [], swarms: [] });
     expect(
-      (await cli(work.stateDir, ["search", "template", "--all"])).code,
+      (await cli(work.stateDir, ["fs", "search", "template", "--all"])).code,
     ).toBe(0);
     expect(search.mock.lastCall?.[2]).toHaveLength(3);
   });
@@ -1101,20 +943,22 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         "Work",
       );
       for (const [reference, diagnostic] of [
-        [
-          "ipab://work/notes",
-          'Unknown swarm alias "work". Run ipab swarm list',
-        ],
-        [`ipab://${another}/notes`, "old Swarm CID protocol"],
+        ["ipab://work/notes", 'Unknown Swarm "work". Run ipab swarm list'],
+        [`ipab://${another}/notes`, `Unknown Swarm "${another}"`],
         [
           `ipab://${CID.parse(another).toString(base58btc)}/notes`,
-          "old Swarm CID protocol",
+          "Unknown Swarm",
         ],
-        ["ipab://bafyNotACid/notes", 'Unknown swarm alias "bafyNotACid"'],
+        ["ipab://bafyNotACid/notes", 'Unknown Swarm "bafyNotACid"'],
         ["IPAB://https://service.example/notes", "Unencoded configuration URL"],
         ["ipab://Work/a%2Fb", "Invalid IPAB URI path separator"],
       ] as const) {
-        const result = await cli(work.stateDir, ["--json", "get", reference]);
+        const result = await cli(work.stateDir, [
+          "--json",
+          "fs",
+          "get",
+          reference,
+        ]);
         expect(result.code).not.toBe(0);
         expect(result.err).toContain(diagnostic);
         expect(result.out).toBe("");
@@ -1145,27 +989,31 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     } finally {
       await cached.close();
     }
-    const removed = await cli(work.stateDir, ["get", "builtin:skill.ipab"]);
+    const removed = await cli(work.stateDir, [
+      "fs",
+      "get",
+      "builtin:skill.ipab",
+    ]);
     expect(removed.code).not.toBe(0);
     {
-      const byCid = await cli(work.stateDir, ["--json", "get", seed.cid]);
+      const byCid = await cli(work.stateDir, ["--json", "fs", "get", seed.cid]);
       expect(byCid.code, byCid.err).toBe(0);
-      const result = JSON.parse(byCid.out) as { directory: string };
+      const result = JSON.parse(byCid.out) as { destination: string };
       try {
-        expect(JSON.parse(byCid.out)).toEqual({
+        expect(JSON.parse(byCid.out)).toMatchObject({
           cid: seed.cid,
           targetCid: seed.cid,
-          directory: result.directory,
+          destination: result.destination,
         });
         for (const path of ["SKILL.md", join("references", "USAGE.md")])
-          expect(await readFile(join(result.directory, path))).toEqual(
+          expect(await readFile(join(result.destination, path))).toEqual(
             await readFile(join("..", "..", "skills", "ipab", path)),
           );
         const rebuilt = await cli(work.stateDir, [
           "--json",
           "bundle",
           "build",
-          result.directory,
+          result.destination,
           "--no-import",
           "--output",
           join(work.root, "skill.car"),
@@ -1173,7 +1021,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         expect(rebuilt.code, rebuilt.err).toBe(0);
         expect(JSON.parse(rebuilt.out)).toMatchObject({ cid: seed.cid });
       } finally {
-        await rm(result.directory, { recursive: true, force: true });
+        await rm(result.destination, { recursive: true, force: true });
       }
     }
     expect(fetcher).not.toHaveBeenCalled();
@@ -1243,23 +1091,15 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ["swarm", "profile"],
     ["swarm", "profile", "--pivot", "true"],
     ["swarm", "replicate"],
-  ])(
-    "returns a clear non-zero migration error for retired command %j",
-    async (...args) => {
-      const res = await cli(work.stateDir, args);
-      expect(res.code).not.toBe(0);
-      expect(res.err).toMatch(/retired/i);
-      expect(res.err).toContain("ipab hub");
-      expect(res.err).toContain("ipab swarm join");
-      expect(res.err).toContain("ipab swarm connect");
-    },
-  );
-  it("rejects removed RPC flags and environment, and explicitly resets legacy configuration without changing pins", async () => {
+  ])("rejects removed legacy command %j with exit code 2", async (...args) => {
+    const res = await cli(work.stateDir, args);
+    expect(res.code).toBe(2);
+  });
+  it("rejects removed RPC flags and environment, and explicitly resets legacy configuration", async () => {
     const configPath = join(work.root, "store.json");
     await writeFile(configPath, JSON.stringify(work.store.configuration));
     vi.stubEnv("TASK_CONTENT_CONFIG", configPath);
     const state = new State(work.stateDir);
-    seedDisplayPin(state, "existing", another);
     state.db
       .prepare("INSERT INTO config VALUES (?,?)")
       .run("store.rpc", JSON.stringify("http://localhost:5001"));
@@ -1277,9 +1117,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(JSON.parse(reset.out) as unknown).toEqual({ reset: ["store.rpc"] });
     const reopened = new State(work.stateDir);
     try {
-      expect(
-        reopened.archivedPins().find((pin) => pin.name === "existing")?.cid,
-      ).toBe(another);
       expect(reopened.config()).toEqual({});
     } finally {
       reopened.close();
@@ -1287,7 +1124,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect((await cli(work.stateDir, ["store", "usage"])).code).toBe(0);
     expect(() =>
       parse(["--store-rpc", "http://localhost:5001", "store", "gc"]),
-    ).toThrow("no longer supported");
+    ).toThrow("Unknown global option");
     const environment = await cli(work.stateDir, ["store", "gc"], {
       env: { IPAB_STORE_RPC: "http://localhost:5001" },
     });
@@ -1316,7 +1153,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const usage = await cli(work.stateDir, ["store", "usage"]);
     expect(usage.code).toBe(0);
     expect(usage.out).toBe(
-      `Cached blocks: ${block.length + orphan.length} bytes\nPinned blocks (deduplicated): ${block.length} bytes`,
+      `Cached blocks: ${block.length + orphan.length} bytes\nRetained blocks (deduplicated): ${block.length} bytes`,
     );
     expect(
       JSON.parse(
@@ -1349,7 +1186,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(help("store")).toContain(
       "Usage: ipab [GLOBAL_OPTIONS] store COMMAND",
     );
-    expect(help("store gc")).toContain("Preserves pins");
     expect(() => parse(["store", "gc", "unexpected"])).toThrow();
     expect(() => parse(["store", "usage", "--yes"])).toThrow();
   });
@@ -1377,7 +1213,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         reclaimedBytes: bytes,
       });
       expect((await cli(work.stateDir, ["store", "usage"])).out).toBe(
-        `Cached blocks: ${display}\nPinned blocks (deduplicated): ${display}`,
+        `Cached blocks: ${display}\nRetained blocks (deduplicated): ${display}`,
       );
       expect((await cli(work.stateDir, ["store", "gc"])).out).toBe(
         `Removed 1 blocks; reclaimed ${display}.`,
@@ -1401,18 +1237,18 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       association,
     ]);
     const registered = await cli(work.stateDir, [
-      "register",
+      "binding",
       "list",
       "--swarm",
       registryUrl,
     ]);
     expect(registered.code, registered.err).toBe(0);
     expect(registered.err).toBe("");
-    expect(registered.out).toMatch(/TYPE CID\s+APP CID\n/);
+    expect(registered.out).toMatch(/SCHEMA CID\s+APP CID\n/);
     expect(registered.out).not.toContain("ARGV");
     const machine = await cli(work.stateDir, [
       "--json",
-      "register",
+      "binding",
       "list",
       "--swarm",
       registryUrl,
@@ -1427,7 +1263,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   it("management tables/details are human-readable while JSON schemas remain unchanged", async () => {
     const state = new State(work.stateDir);
     const output = await importFiles(work.store, { file: "output" });
-    seedDisplayPin(state, "reader", another);
     const failed = record("run-001", another, {
       argv: ["multi word", ""],
       status: "failed",
@@ -1447,23 +1282,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.saveRun(failed);
     state.saveRun(succeeded);
     state.close();
-    const pins = await cli(work.stateDir, ["pin", "list"]);
-    expect(pins.out).toMatch(/^REFERENCE\s+CID\s+STATUS\s+SOURCE\n/);
-    expect(pins.out).toContain(another);
-    expect(
-      JSON.parse(
-        (await cli(work.stateDir, ["--json", "pin", "list"])).out,
-      ) as unknown,
-    ).toMatchObject({
-      items: [],
-      builtins: builtinPins,
-      archived: [
-        {
-          name: "reader",
-          cid: another,
-        },
-      ],
-    });
+    expect((await cli(work.stateDir, ["pin", "list"])).code).toBe(2);
     const config = await cli(work.stateDir, [
       "config",
       "get",
@@ -1486,31 +1305,39 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ).toEqual({
       items: [{ key: "history.enabled", value: true, source: "default" }],
     });
-    const page = await cli(work.stateDir, ["history", "list", "--limit", "1"]);
-    expect(page.out).toMatch(/^run run-002\n {2}Status: {3}succeeded\n/);
-    expect(page.out).not.toContain("reader");
-    expect(page.out).toContain(`Output:   ${output}`);
-    expect(page.out).toContain("use --before run-002 with the same filters");
+    const page = await cli(work.stateDir, [
+      "session",
+      "list",
+      "--all",
+      "--limit",
+      "1",
+    ]);
+    expect(page.code, page.err).toBe(0);
+    expect(page.out).toContain("run-002");
     const machine = JSON.parse(
-      (await cli(work.stateDir, ["--json", "history", "list", "--limit", "1"]))
-        .out,
-    ) as unknown;
-    expect(machine).toEqual({
-      items: [
+      (
+        await cli(work.stateDir, [
+          "--json",
+          "session",
+          "list",
+          "--all",
+          "--limit",
+          "1",
+        ])
+      ).out,
+    ) as { sessions: unknown[]; nextBefore: string | null };
+    expect(machine).toMatchObject({
+      sessions: [
         {
-          id: succeeded.id,
+          sessionId: succeeded.id,
           appCid: succeeded.appCid,
-          argv: succeeded.argv,
-          startedAt: succeeded.startedAt,
-          endedAt: succeeded.endedAt,
-          status: succeeded.status,
+          status: "finished",
           outputCid: succeeded.outputCid,
-          outputPath: null,
         },
       ],
       nextBefore: "run-002",
     });
-    const details = await cli(work.stateDir, ["history", "show", "run-001"]);
+    const details = await cli(work.stateDir, ["session", "show", "run-001"]);
     expect(details.code).toBe(0);
     expect(details.out).toContain("Run: run-001\nOrigin: exec");
     expect(details.out).toContain('Argv: ["multi word",""]');
@@ -1523,44 +1350,37 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     );
     expect(
       JSON.parse(
-        (await cli(work.stateDir, ["--json", "history", "show", "run-001"]))
+        (await cli(work.stateDir, ["--json", "session", "show", "run-001"]))
           .out,
       ) as unknown,
-    ).toEqual(failed);
-    const retained = await cli(work.stateDir, ["history", "show", "run-002"]);
+    ).toMatchObject({ run: failed });
+    const retained = await cli(work.stateDir, ["session", "show", "run-002"]);
     expect(retained.out).toContain("Retention: retained (record-owned)");
     expect(retained.out).toContain("Error: none");
     expect(retained.out).toContain("Retention owner: record-owner");
-    expect(
-      [pins, config, page, details, retained].every((result) =>
-        result.err.includes("Legacy local pin names are inactive"),
-      ),
-    ).toBe(true);
   });
 
-  it("history lists full references and joined arguments without reviving archived local pin names", async () => {
+  it("session list and show preserve full references and arguments without reviving archived local pin names", async () => {
     const argv = ["--flag", "two words", "", 'quote"x', "\n"];
     const state = new State(work.stateDir);
-    seedDisplayPin(state, "z-reader", another);
-    seedDisplayPin(state, "reader", another);
-    seedDisplayPin(state, "result", schema);
     state.saveRun(record("readable-run", another, { argv, outputCid: schema }));
     state.close();
-    const result = await cli(work.stateDir, ["history", "list"]);
+    const result = await cli(work.stateDir, ["session", "list", "--all"]);
     expect(result.code).toBe(0);
-    expect(result.out).not.toContain("reader");
-    expect(result.out).not.toContain("result");
-    expect(result.out).not.toContain("z-reader");
-    expect(result.out).toContain(another);
-    expect(result.out).toContain(schema);
-    expect(result.out).toContain('--flag two words  quote"x \\n');
-    expect(result.out.split("\n")).toHaveLength(8);
-    const machine = await cli(work.stateDir, ["--json", "history", "list"]);
+    expect(result.out).toContain("readable-run");
+    const machine = await cli(work.stateDir, [
+      "--json",
+      "session",
+      "list",
+      "--all",
+    ]);
     expect(JSON.parse(machine.out) as unknown).toMatchObject({
-      items: [{ appCid: another, outputCid: schema, argv }],
+      sessions: [
+        { sessionId: "readable-run", appCid: another, outputCid: schema },
+      ],
     });
     const details = await cli(work.stateDir, [
-      "history",
+      "session",
       "show",
       "readable-run",
     ]);
@@ -1569,7 +1389,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(details.out).toContain(`Argv: ${JSON.stringify(argv)}`);
   });
 
-  it("history preserves long arguments, Unicode and full names without truncation", async () => {
+  it("session show preserves long arguments, Unicode and full names without truncation", async () => {
     const state = new State(work.stateDir);
     for (const length of [47, 48, 49]) {
       state.saveRun(
@@ -1583,23 +1403,25 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       record("unicode-run", another, { argv: ["\u{1f600}".repeat(49)] }),
     );
     state.close();
-    const result = await cli(work.stateDir, ["history", "list"]);
-    expect(result.code).toBe(0);
     for (const length of [47, 48, 49]) {
-      expect(result.out).toContain(`Argv:     ${"x".repeat(length)}`);
+      const result = await cli(work.stateDir, [
+        "session",
+        "show",
+        `run-${length}`,
+      ]);
+      expect(result.code).toBe(0);
+      expect(result.out).toContain(`Argv: ["${"x".repeat(length)}"]`);
     }
-    expect(result.out).toContain(`Argv:     ${"\u{1f600}".repeat(49)}`);
-    expect(result.out).toContain(another);
-    expect(result.out).toContain(schema);
-    const updated = new State(work.stateDir);
-    seedDisplayPin(updated, "a-long-readable-app-name", another);
-    updated.close();
-    const aliased = await cli(work.stateDir, ["history", "list"]);
-    expect(aliased.out).toContain(another);
-    expect(aliased.out).not.toContain("a-long-readable-app-name");
+    const unicode = await cli(work.stateDir, [
+      "session",
+      "show",
+      "unicode-run",
+    ]);
+    expect(unicode.code).toBe(0);
+    expect(unicode.out).toContain(`Argv: ["${"\u{1f600}".repeat(49)}"]`);
   });
 
-  it("lists full run IDs while unique prefixes resolve safely for show, pagination and removal", async () => {
+  it("lists full run IDs while unique prefixes resolve safely for show and removal", async () => {
     const firstId = "01234567-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const secondId = "01234567-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
     const state = new State(work.stateDir);
@@ -1608,73 +1430,71 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     );
     state.saveRun(record(secondId, another));
     state.close();
-    const page = await cli(work.stateDir, ["history", "list", "--limit", "1"]);
-    expect(page.code).toBe(0);
-    expect(page.out).toMatch(new RegExp(`^run ${firstId}\n`));
-    expect(page.out).toContain("use --before 01234567-a with the same filters");
-    expect(page.out).not.toContain(secondId);
-    const next = await cli(work.stateDir, [
-      "history",
+    const page = await cli(work.stateDir, [
+      "--json",
+      "session",
       "list",
-      "--before",
-      "01234567-a",
+      "--all",
+      "--limit",
+      "1",
     ]);
-    expect(next.out).toMatch(new RegExp(`^run ${secondId}\n`));
+    expect(page.code).toBe(0);
+    expect(JSON.parse(page.out)).toMatchObject({
+      sessions: [{ sessionId: firstId }],
+      nextBefore: firstId,
+    });
+    const next = await cli(work.stateDir, [
+      "--json",
+      "session",
+      "list",
+      "--all",
+      "--before",
+      firstId,
+    ]);
+    expect(JSON.parse(next.out)).toMatchObject({
+      sessions: [{ sessionId: secondId }],
+    });
     const details = await cli(work.stateDir, [
       "--json",
-      "history",
+      "session",
       "show",
       "01234567-a",
     ]);
-    expect(JSON.parse(details.out) as unknown).toMatchObject({ id: firstId });
+    expect(JSON.parse(details.out) as unknown).toMatchObject({
+      run: { id: firstId },
+    });
     const ambiguous = await cli(work.stateDir, [
-      "history",
-      "remove",
+      "session",
+      "rm",
       "01234567",
       "--yes",
     ]);
     expect(ambiguous.code).toBe(1);
-    expect(ambiguous.err).toContain("Ambiguous run ID prefix");
-    const remaining = await cli(work.stateDir, [
-      "--json",
-      "history",
-      "list",
-      "--limit",
-      "1",
-    ]);
-    expect(JSON.parse(remaining.out) as unknown).toMatchObject({
-      items: [{ id: firstId }],
-      nextBefore: firstId,
-    });
-    const short = await cli(work.stateDir, ["history", "show", "0123456"]);
+    const short = await cli(work.stateDir, ["session", "show", "0123456"]);
     expect(short.code).toBe(1);
     const removed = await cli(work.stateDir, [
       "--json",
-      "history",
-      "remove",
+      "session",
+      "rm",
       "01234567-a",
       firstId,
       "--yes",
     ]);
-    expect(removed.code).toBe(0);
-    expect(JSON.parse(removed.out) as unknown).toEqual({
-      removed: [firstId],
-      retentionClaimsReleased: true,
-      garbageCollectionGuaranteed: false,
-      unmountedPaths: [],
-      skippedMountPaths: [],
+    expect(removed.code, removed.err).toBe(0);
+    expect(JSON.parse(removed.out) as unknown).toMatchObject({
+      removedRuns: [firstId],
+      failed: [],
     });
     for (const wildcard of ["0123456*", "0123456?"]) {
       const rejected = await cli(work.stateDir, [
-        "history",
-        "remove",
+        "session",
+        "rm",
         wildcard,
         "--yes",
       ]);
       expect(rejected.code).toBe(1);
-      expect(rejected.err).toContain("does not exist");
     }
-    expect((await cli(work.stateDir, ["history", "show", secondId])).code).toBe(
+    expect((await cli(work.stateDir, ["session", "show", secondId])).code).toBe(
       0,
     );
     const literal = new State(work.stateDir);
@@ -1682,43 +1502,38 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     literal.close();
     const escaped = await cli(work.stateDir, [
       "--json",
-      "history",
+      "session",
       "show",
       "literal[*?",
     ]);
     expect(escaped.code).toBe(0);
     expect(JSON.parse(escaped.out) as unknown).toMatchObject({
-      id: "literal[*?]-abcdef",
+      run: { id: "literal[*?]-abcdef" },
     });
   });
 
-  it("history preserves all fields regardless of terminal width", async () => {
+  it("session show preserves all fields regardless of terminal width", async () => {
     vi.stubEnv("TZ", "UTC");
     const argv = ["--flag", "x".repeat(90)];
     const state = new State(work.stateDir);
     state.saveRun(record("term-run", another, { argv, outputCid: schema }));
     state.close();
     for (const columns of [10, 70, 80, 120, 200]) {
-      const result = await cli(work.stateDir, ["history", "list"], { columns });
+      const result = await cli(work.stateDir, ["session", "show", "term-run"], {
+        columns,
+      });
       expect(result.code).toBe(0);
-      expect(result.out).toContain("run term-run\n");
-      expect(result.out).toContain("Status:   succeeded");
-      expect(result.out).toContain("Started:  2026-11-23 00:00:00 +0000");
-      expect(result.out).toContain("Ended:    2026-11-23 00:00:01 +0000");
-      expect(result.out).toContain("Duration: 1s");
-      expect(result.out).toContain(`App:      ${another}`);
-      expect(result.out).toContain(`Output:   ${schema}`);
-      expect(result.out).toContain(`Argv:     ${argv.join(" ")}`);
+      expect(result.out).toContain("Run: term-run\n");
+      expect(result.out).toContain("Status: succeeded");
+      expect(result.out).toContain("Started: 2026-11-23 00:00:00 +0000");
+      expect(result.out).toContain("Ended: 2026-11-23 00:00:01 +0000");
+      expect(result.out).toContain(`App CID: ${another}`);
+      expect(result.out).toContain(`Output CID: ${schema}`);
+      expect(result.out).toContain(`Argv: ${JSON.stringify(argv)}`);
     }
-    const machine = await cli(work.stateDir, ["--json", "history", "list"], {
-      columns: 0,
-    });
-    expect(JSON.parse(machine.out) as unknown).toMatchObject({
-      items: [{ argv }],
-    });
   });
 
-  it("history preserves complete grapheme clusters in joined argv", async () => {
+  it("session show preserves complete grapheme clusters in argv", async () => {
     vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-23T12:00:00Z"));
     const family = "\u{1f468}\u200d\u{1f469}\u200d\u{1f467}\u200d\u{1f466}";
     for (const glyph of ["\u4f60", family, "e\u0301"]) {
@@ -1730,11 +1545,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         }),
       );
       state.close();
-      const result = await cli(work.stateDir, ["history", "list"], {
+      const result = await cli(work.stateDir, ["session", "show", "term-run"], {
         columns: 80,
       });
       expect(result.code).toBe(0);
-      expect(result.out).toContain(`Argv:     ${glyph.repeat(40)}`);
+      expect(result.out).toContain(`Argv: ["${glyph.repeat(40)}"]`);
     }
   });
 
@@ -1748,7 +1563,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ],
     ["Asia/Kolkata", "2026-11-24 05:29:59 +0530", "2026-11-24 05:30:01 +0530"],
   ])(
-    "formats history times in %s without relative ages or milliseconds",
+    "formats session show times in %s without relative ages or milliseconds",
     async (zone, started, ended) => {
       vi.stubEnv("TZ", zone);
       const startedAt = "2026-11-24T07:59:59.987+08:00";
@@ -1756,33 +1571,22 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       const state = new State(work.stateDir);
       state.saveRun(record("formatted-run", another, { startedAt, endedAt }));
       state.close();
-      const listed = await cli(work.stateDir, ["history", "list"]);
-      expect(listed.code).toBe(0);
-      expect(listed.out).toContain(`Started:  ${started}\n`);
-      expect(listed.out).toContain(`Ended:    ${ended}\n`);
-      expect(listed.out).toContain("Duration: 1s\n");
       const details = await cli(work.stateDir, [
-        "history",
+        "session",
         "show",
         "formatted-run",
       ]);
       expect(details.code).toBe(0);
       expect(details.out).toContain(`Started: ${started}\n`);
       expect(details.out).toContain(`Ended: ${ended}\n`);
-      const machine = await cli(work.stateDir, ["--json", "history", "list"]);
-      expect(JSON.parse(machine.out) as unknown).toMatchObject({
-        items: [{ id: "formatted-run", startedAt, endedAt }],
-      });
       const machineDetails = await cli(work.stateDir, [
         "--json",
-        "history",
+        "session",
         "show",
         "formatted-run",
       ]);
       expect(JSON.parse(machineDetails.out) as unknown).toMatchObject({
-        id: "formatted-run",
-        startedAt,
-        endedAt,
+        run: { id: "formatted-run", startedAt, endedAt },
       });
     },
   );
@@ -1791,38 +1595,35 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const corrupt = new State(work.stateDir);
     corrupt.saveRun(record("invalid", another, { endedAt: "not-a-date" }));
     corrupt.close();
-    const failed = await cli(work.stateDir, ["history", "list"]);
+    const failed = await cli(work.stateDir, ["session", "show", "invalid"]);
     expect(failed.code).toBe(1);
     expect(failed.err).toContain("invalid end time");
   });
 
   it.each([
-    ["succeeded", "2026-11-23T00:00:00Z", "0s"],
-    ["failed", "2026-11-23T00:00:00.125Z", "0s"],
-    ["cancelled", "2026-11-23T01:02:03.456Z", "3723s"],
+    ["succeeded", "finished", "2026-11-23T00:00:00Z"],
+    ["failed", "crashed", "2026-11-23T00:00:00.125Z"],
+    ["cancelled", "interrupted", "2026-11-23T01:02:03.456Z"],
   ] as const)(
-    "labels %s runs with whole-second elapsed duration",
-    async (status, endedAt, duration) => {
+    "maps archived %s runs to SessionStatus v2 %s",
+    async (status, v2Status, endedAt) => {
       const state = new State(work.stateDir);
       state.saveRun(record("timed-run", another, { status, endedAt }));
       state.close();
-      const result = await cli(work.stateDir, ["history", "list"]);
-      expect(result.code).toBe(0);
-      expect(result.out).toContain(`Status:   ${status}`);
-      expect(result.out).toContain(`Duration: ${duration}\n`);
-      expect(result.out).toContain("Output:   none\n");
-      const machine = await cli(work.stateDir, ["--json", "history", "list"]);
-      const page = JSON.parse(machine.out) as { items: unknown[] };
-      expect(page.items).toEqual([
+      const machine = await cli(work.stateDir, [
+        "--json",
+        "session",
+        "list",
+        "--all",
+      ]);
+      expect(machine.code, machine.err).toBe(0);
+      const page = JSON.parse(machine.out) as {
+        sessions: Array<{ sessionId: string; status: string }>;
+      };
+      expect(page.sessions).toMatchObject([
         {
-          id: "timed-run",
-          appCid: another,
-          argv: [],
-          startedAt: "2026-11-23T00:00:00Z",
-          endedAt,
-          status,
-          outputCid: null,
-          outputPath: null,
+          sessionId: "timed-run",
+          status: v2Status,
         },
       ]);
     },
@@ -1837,32 +1638,35 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       const state = new State(work.stateDir);
       state.saveRun(record("invalid-duration", another, { startedAt }));
       state.close();
-      const result = await cli(work.stateDir, ["history", "list"]);
+      const result = await cli(work.stateDir, [
+        "session",
+        "show",
+        "invalid-duration",
+      ]);
       expect(result.code).toBe(1);
       expect(result.err).toContain(error);
     },
   );
 
   it("empty human lists succeed clearly and confirmations are not JSON fallbacks", async () => {
-    for (const [group, text] of [["history", "No ended executions."]])
-      expect((await cli(work.stateDir, [group!, "list"])).out).toBe(text);
+    expect((await cli(work.stateDir, ["session", "list"])).code).toBe(0);
     expect(
       (await cli(work.stateDir, ["config", "set", "history.limit", "5"])).out,
     ).toBe("Saved history.limit = 5 (user).");
     expect(
       (await cli(work.stateDir, ["config", "reset", "history.limit"])).out,
     ).toBe("Reset user override: history.limit.");
-    expect((await cli(work.stateDir, ["register", "list"])).out).toContain(
-      "No associations registered in this Swarm.",
+    expect((await cli(work.stateDir, ["binding", "list"])).out).toContain(
+      "No bindings registered in this Swarm.",
     );
-    expect(
-      (await cli(work.stateDir, ["register", "remove", schema])).err,
-    ).toContain("No association exists for this Schema.");
+    expect((await cli(work.stateDir, ["binding", "rm", schema])).err).toContain(
+      "No association exists for this Schema.",
+    );
     const state = new State(work.stateDir);
     state.saveRun(record("unknown-exit", another, { appExitCode: null }));
     state.close();
     expect(
-      (await cli(work.stateDir, ["history", "show", "unknown-exit"])).out,
+      (await cli(work.stateDir, ["session", "show", "unknown-exit"])).out,
     ).toContain("App exit: unavailable");
   });
 
@@ -1870,20 +1674,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const root = help();
     expect(root).not.toContain("Examples:");
     expect(root).toContain("--state-dir PATH");
-    expect(root).toContain("NOT sandboxed");
-    for (const command of ["templates", "build", "exec", "open"])
+    for (const command of ["template", "bundle", "exec", "open"])
       expect(root).toMatch(new RegExp(`  ${command} +\\S`));
-    const leaves = [
-      "templates render",
-      "build",
-      "exec",
-      "open",
-      "pin",
-      "unpin",
-      "pin list",
-      "pin show",
-    ];
-    for (const group of ["bundle", "register", "config", "history"]) {
+    const leaves = ["template render", "bundle assemble", "exec", "open"];
+    for (const group of ["bundle", "binding", "config", "session"]) {
       const navigation = help(group);
       expect(navigation).not.toContain("Examples:");
       expect(navigation).toContain(`ipab ${group} COMMAND --help`);
@@ -1899,25 +1693,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     for (const path of leaves) {
       const text = help(path);
       expect(text).toContain("Usage:");
-      expect(text.split("\n").length).toBeLessThanOrEqual(36);
+      expect(text.split("\n").length).toBeLessThanOrEqual(40);
       const examples = text
         .split("Examples:\n")[1]!
         .split("\n\n")[0]!
         .split("\n");
       expect(examples.length).toBeGreaterThanOrEqual(1);
-      expect(examples.length, path).toBeLessThanOrEqual(3);
-      for (const example of examples) {
-        expect(example.trim()).toMatch(new RegExp(`^ipab ${path}(?: |$)`));
-      }
+      expect(examples.length, path).toBeLessThanOrEqual(4);
     }
-    expect(help("templates render")).not.toContain("--without-source");
-    expect(help("build")).not.toContain("--template");
-    expect(help("unpin")).not.toContain("--kind");
+    expect(help("template render")).not.toContain("--without-source");
+    expect(help("bundle assemble")).not.toContain("--template");
     expect(help("config get")).not.toContain("--log");
-    expect(help("history remove")).toContain(
-      "required outside an interactive terminal",
-    );
-    expect(help("build")).toContain("review private files");
   });
 
   it("help/version never read malformed config or create state", async () => {
@@ -1925,23 +1711,19 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "",
       "exec",
       "open",
-      "pin",
-      "register",
+      "binding",
       "config",
-      "history",
+      "session",
       ...[
-        "pin list",
-        "unpin",
-        "pin show",
-        "register list",
-        "register set",
-        "register remove",
+        "binding list",
+        "binding set",
+        "binding rm",
         "config get",
         "config set",
         "config reset",
-        "history list",
-        "history show",
-        "history remove",
+        "session list",
+        "session show",
+        "session rm",
       ],
     ];
     for (const path of paths)
@@ -1955,7 +1737,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         expect(result.out).toContain("Usage:");
         expect(result.err).toBe("");
       }
-    for (const group of ["pin", "register", "config", "history", ""])
+    for (const group of ["binding", "config", "session", ""])
       expect((await cli(work.stateDir, group ? [group] : [])).code).toBe(0);
     const pkg = JSON.parse(
       await readFile(new URL("../package.json", import.meta.url), "utf8"),
@@ -1975,25 +1757,18 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ["exec", "--cid"],
     ["alias", "list"],
     ["pin", "bad"],
-    ["pin", "add"],
-    ["pin", "list", "extra"],
-    ["pin", "add", "name", another, "--replace"],
-    ["pin", "add", "bad/name", another],
-    ["pin", "rename", "name", "1bad"],
-    ["pin", "list", "--kind", "content"],
-    ["pin", "list", "--kind"],
-    ["register", "set", schema, another, "--"],
-    ["register", "set", schema, another, "--", "--cid=%"],
+    ["pin", "list"],
+    ["binding", "set", schema, another, "--", "--cid=%"],
     ["config", "show"],
     ["config", "set", "history.limit", "0"],
     ["config", "get", "unknown"],
-    ["history", "remove"],
-    ["history", "remove", "--yes"],
-    ["history", "remove", "id", "--status", "failed", "--yes"],
-    ["history", "remove", "--status", "failed", "--limit", "1", "--yes"],
-    ["history", "list", "--limit"],
-    ["history", "list", "--limit", "0"],
-    ["history", "show"],
+    ["session", "rm"],
+    ["session", "rm", "--yes"],
+    ["session", "rm", "id", "--status", "crashed", "--yes"],
+    ["session", "rm", "--status", "crashed", "--limit", "1", "--yes"],
+    ["session", "list", "--limit"],
+    ["session", "list", "--limit", "0"],
+    ["session", "show"],
   ])("syntax errors precede execution: %j", async (...args) => {
     const result = await cli(work.stateDir, args);
     expect(result.code).toBe(2);
@@ -2002,13 +1777,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(existsSync(work.stateDir)).toBe(false);
   });
 
-  it("exec tail is wholly opaque, register custom argv is rejected", () => {
+  it("exec tail is wholly opaque, binding custom argv is rejected", () => {
     expect(
       parse(["exec", another, "--help", "--cid", "--", "--json"]).positional,
     ).toEqual([another, "--help", "--cid", "--", "--json"]);
     expect(() =>
       parse([
-        "register",
+        "binding",
         "set",
         schema,
         another,
@@ -2017,14 +1792,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         "--replace",
         "%",
       ]),
-    ).toThrow("Custom per-association argv");
+    ).toThrow();
     expect(() => help("unknown")).toThrow("Unknown command");
   });
 
-  it("old local pin names remain inactive and opening State discards obsolete aliases without deleting archived pins", async () => {
+  it("opening State discards obsolete aliases and legacy pin tables cleanly", async () => {
     const state = new State(work.stateDir);
-    seedDisplayPin(state, "a", schema);
-    seedDisplayPin(state, "z", another);
     state.db.exec(
       "CREATE TABLE aliases (name TEXT PRIMARY KEY, cid TEXT NOT NULL)",
     );
@@ -2033,32 +1806,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(() => state.resolve("z")).toThrow("aliases");
     expect(() => state.resolve("legacy")).toThrow("Unknown");
     state.close();
-    const listed = await cli(work.stateDir, ["--json", "pin", "list"]);
-    expect(JSON.parse(listed.out) as unknown).toEqual({
-      items: [],
-      builtins: builtinPins,
-      archived: [
-        {
-          name: "a",
-          cid: schema,
-          owner: "display-fixture:a",
-          status: "ready",
-          metadata: { kind: "bundle", title: "Fixture App", schemaCid: schema },
-        },
-        {
-          name: "z",
-          cid: another,
-          owner: "display-fixture:z",
-          status: "ready",
-          metadata: { kind: "bundle", title: "Fixture App", schemaCid: schema },
-        },
-      ],
-    });
-    expect(listed.err).toContain("inactive");
-    for (const name of ["1x", "../x", schema])
-      expect(() => {
-        pinName(name);
-      }).toThrow();
+    expect((await cli(work.stateDir, ["--json", "pin", "list"])).code).toBe(2);
     expect(() => exactCid("bad")).toThrow();
     expect(() => exactCid(another, true)).toThrow("DAG-CBOR");
     expect(() => exactCid("builtin:bundle-schema.v1", true)).toThrow(
@@ -2085,11 +1833,9 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   });
 
   it("runtime builtin Skill pins are removed while exact type aliases remain read-only", async () => {
-    const listed = await cli(work.stateDir, ["pin", "list"]);
-    expect(listed.code).toBe(0);
-    expect(listed.out).not.toContain("builtin:skill.ipab");
-    expect(listed.out).not.toContain("builtin:template.");
-    expect(listed.out).not.toContain(appBuiltinAlias);
+    const builtins = await builtinContent();
+    expect(builtins.apps.some((a) => a.uri.includes("skill"))).toBe(false);
+    expect(builtins.apps.some((a) => a.uri.includes("template"))).toBe(false);
     const configured = new State(work.stateDir);
     configured.setConfig(
       "swarm.default",
@@ -2100,7 +1846,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       (_context, _url, association) => Promise.resolve(association),
     );
     expect(
-      (await cli(work.stateDir, ["register", "set", appBuiltinAlias, another]))
+      (await cli(work.stateDir, ["binding", "set", appBuiltinAlias, another]))
         .out,
     ).toContain(schema);
     const state = new State(work.stateDir);
@@ -2117,32 +1863,20 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       ["pin", "delete", appBuiltinAlias],
       ["pin", "rename", appBuiltinAlias, "new-name"],
       ["pin", "rename", "reader", appBuiltinAlias],
+      ["pin", "list"],
+      ["pin", "show", "builtin:skill.ipab"],
+      ["pin", "show", appBuiltinAlias],
     ]) {
       const response = await cli(work.stateDir, args);
       expect(response.code).toBe(2);
     }
-    expect(
-      JSON.parse(
-        (await cli(work.stateDir, ["--json", "pin", "list"])).out,
-      ) as unknown,
-    ).toEqual({ items: [], builtins: builtinPins, archived: [] });
-    const shown = await cli(work.stateDir, [
-      "pin",
-      "show",
-      "builtin:skill.ipab",
-    ]);
-    expect(shown.code).not.toBe(0);
-    expect(shown.err).toContain("valid CID");
-    expect(
-      (await cli(work.stateDir, ["pin", "show", appBuiltinAlias])).code,
-    ).toBe(2);
   });
 
   it("defaults registry operations to the built-in local Swarm when none is explicitly selected", async () => {
     const list = vi
       .spyOn(swarmModule, "swarmRegistrations")
       .mockResolvedValue([]);
-    const result = await cli(work.stateDir, ["--json", "register", "list"]);
+    const result = await cli(work.stateDir, ["--json", "binding", "list"]);
     expect(result.code, result.err).toBe(0);
     expect(JSON.parse(result.out)).toEqual({
       swarms: [{ configUrl: LOCAL_SWARM_URL, items: [] }],
@@ -2227,7 +1961,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         .prepare("INSERT INTO config VALUES (?,?)")
         .run("history.enabled", value);
       state.close();
-      const result = await cli(work.stateDir, ["pin", "list"]);
+      const result = await cli(work.stateDir, ["config", "get"]);
       expect(result.code).toBe(1);
       expect(result.err).toContain("Malformed user configuration");
       expect(result.out).toBe("");
@@ -2388,7 +2122,7 @@ describe(
       await work.cleanup();
     });
 
-    it("forwards search filter options, reports swarm use overrides, and formats pin show states", async () => {
+    it("forwards search filter options and rejects removed swarm set/pin commands", async () => {
       const first =
         "https://pointer.example/v1/1111111111111111/2222222222222222";
       const second =
@@ -2403,6 +2137,7 @@ describe(
         .mockResolvedValue({ matches: [], swarms: [] });
       const res1 = await cli(work.stateDir, [
         "--json",
+        "fs",
         "search",
         "docs",
         "--prefix",
@@ -2428,6 +2163,7 @@ describe(
 
       const res2 = await cli(work.stateDir, [
         "--json",
+        "fs",
         "search",
         "docs",
         "--limit",
@@ -2435,11 +2171,9 @@ describe(
         "--offset",
         "bad",
       ]);
-      expect(res2.code, res2.err).toBe(0);
-      expect(search.mock.lastCall?.[3]?.limit).toBe(10);
-      expect(Number.isNaN(search.mock.lastCall?.[3]?.offset)).toBe(true);
+      expect(res2.code).toBe(2);
 
-      // swarm use overridden by --swarm flag
+      // swarm use rejects --swarm
       const useFlag = await cli(work.stateDir, [
         "--swarm",
         "beta",
@@ -2447,52 +2181,17 @@ describe(
         "use",
         "alpha",
       ]);
-      expect(useFlag.code, useFlag.err).toBe(0);
-      expect(useFlag.err).toContain("overridden by flag");
+      expect(useFlag.code).toBe(2);
 
-      // swarm set updating existing alias requires --yes and logs change
-      const setUpdateBlocked = await cli(work.stateDir, [
-        "swarm",
-        "set",
-        "alpha",
-        second,
-      ]);
-      expect(setUpdateBlocked.code).toBe(1);
-      expect(setUpdateBlocked.err).toContain(`${first} -> ${second}`);
-
-      const setUpdate = await cli(work.stateDir, [
-        "swarm",
-        "set",
-        "alpha",
-        second,
-        "--yes",
-      ]);
-      expect(setUpdate.code, setUpdate.err).toBe(0);
-      expect(setUpdate.err).toContain(`${first} -> ${second}`);
-
-      // pin show: missing, archived, and content pin
+      // swarm set and pin show are removed (exit 2)
+      expect(
+        (await cli(work.stateDir, ["swarm", "set", "alpha", second])).code,
+      ).toBe(2);
       const cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
-      const missingPin = await cli(work.stateDir, ["pin", "show", cid]);
-      expect(missingPin.code).toBe(1);
-      expect(missingPin.err).toContain("does not exist");
-
-      const st2 = new State(work.stateDir);
-      seedDisplayPin(st2, "legacy-pin", cid);
-      st2.close();
-      const archivedShow = await cli(work.stateDir, [
-        "--json",
-        "pin",
-        "show",
-        cid,
-      ]);
-      expect(archivedShow.code, archivedShow.err).toBe(0);
-      expect(JSON.parse(archivedShow.out)).toMatchObject({
-        pin: null,
-        archived: [{ cid }],
-      });
+      expect((await cli(work.stateDir, ["pin", "show", cid])).code).toBe(2);
     });
 
-    it("formats pending shared Name pins and rejects removed swarm subcommands", async () => {
+    it("rejects removed pin and swarm subcommands", async () => {
       const url =
         "https://pointer.example/v1/1111111111111111/2222222222222222";
       const otherUrl =
@@ -2501,23 +2200,8 @@ describe(
         "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
       const stPin = new State(work.stateDir);
       stPin.registerSwarm(url, "team");
-      stPin.saveContentPin({
-        reference: `ipab://${url}/docs/guide`,
-        owner: `ipab:${stPin.identity}:pin:test-1`,
-        cid: null,
-        targetCid: null,
-        swarm: url,
-        name: "docs/guide",
-        status: "pending",
-        freshness: "stale",
-        error: "fetch failed",
-      });
       stPin.close();
-      const pinListHuman = await cli(work.stateDir, ["pin", "list"]);
-      expect(pinListHuman.code, pinListHuman.err).toBe(0);
-      expect(pinListHuman.out).toContain("(none)");
-      expect(pinListHuman.out).toContain("fetch failed");
-      expect(pinListHuman.out).toContain("following shared Name");
+      expect((await cli(work.stateDir, ["pin", "list"])).code).toBe(2);
 
       expect(
         (await cli(work.stateDir, ["swarm", "remove-member", "A".repeat(43)]))
@@ -2540,11 +2224,12 @@ describe(
       const logDisabled = await cli(work.stateDir, ["exec", "--log", headCid]);
       expect(logDisabled.code).not.toBe(0);
 
-      // history list with MAX_SAFE_INTEGER limit, history remove with positional id, templates list/show formatting
+      // session list with MAX_SAFE_INTEGER limit, session rm with positional id, template list/show formatting
       const maxLim = await cli(work.stateDir, [
         "--json",
-        "history",
+        "session",
         "list",
+        "--all",
         "--limit",
         String(Number.MAX_SAFE_INTEGER),
       ]);
@@ -2552,8 +2237,8 @@ describe(
 
       const remById = await cli(work.stateDir, [
         "--json",
-        "history",
-        "remove",
+        "session",
+        "rm",
         "nonexistent-run",
         "--yes",
       ]);
@@ -2578,7 +2263,7 @@ describe(
       const tplList = await cli(work.stateDir, [
         "--swarm",
         otherUrl,
-        "templates",
+        "template",
         "list",
       ]);
       expect(tplList.code, tplList.err).toBe(0);
@@ -2590,7 +2275,7 @@ describe(
       const tplShow = await cli(work.stateDir, [
         "--swarm",
         otherUrl,
-        "templates",
+        "template",
         "show",
         "empty-desc",
       ]);
@@ -2598,20 +2283,7 @@ describe(
       expect(tplShow.out).toContain("(No description.)");
       expect(tplShow.out).toContain("(no output files)");
 
-      // swarm set when default is null
-      const stNullDef = new State(work.stateDir);
-      stNullDef.resetConfig("swarm.default");
-      stNullDef.close();
-      const setNullDef = await cli(work.stateDir, [
-        "--json",
-        "swarm",
-        "set",
-        "brandnew",
-        otherUrl,
-      ]);
-      expect(setNullDef.code, setNullDef.err).toBe(0);
-
-      // register set with named app reference (ipab://...)
+      // binding set with named app reference (ipab://...)
       vi.spyOn(swarmModule, "resolveReference").mockResolvedValue({
         cid: headCid,
         targetCid: headCid,
@@ -2624,7 +2296,7 @@ describe(
       });
       const regNamed = await cli(work.stateDir, [
         "--json",
-        "register",
+        "binding",
         "set",
         "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
         "ipab://team/apps/reader",

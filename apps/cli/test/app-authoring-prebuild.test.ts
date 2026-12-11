@@ -300,8 +300,8 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
           scripts: {
             ...scripts,
             build: String(scripts.build).replace(
-              "node node_modules/@ipab/cli/dist/main.js build ",
-              `node ${JSON.stringify(resolve("dist", "main.js"))} --state-dir ${JSON.stringify(work.stateDir)} --json build `,
+              "node node_modules/@ipab/cli/dist/main.js bundle assemble ",
+              `node ${JSON.stringify(resolve("dist", "main.js"))} --state-dir ${JSON.stringify(work.stateDir)} --json bundle assemble `,
             ),
           },
         }),
@@ -354,7 +354,7 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
         JSON.stringify({
           ...pkg,
           scripts: {
-            "ipab-prebuild": `node ${JSON.stringify(resolve("dist", "main.js"))} --state-dir ${JSON.stringify(work.stateDir)} build --no-import`,
+            "ipab-prebuild": `node ${JSON.stringify(resolve("dist", "main.js"))} --state-dir ${JSON.stringify(work.stateDir)} bundle assemble --no-import`,
           },
         }),
       );

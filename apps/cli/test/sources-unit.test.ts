@@ -43,7 +43,7 @@ describe("getBundle edge cases", { tags: ["mock"] }, () => {
     await writeFile(filePath, "file");
     await expect(
       getBundle(store, cid, join(filePath, "nested")),
-    ).rejects.toThrow("symlink or file");
+    ).rejects.toThrow(/symlink|cross a file/i);
 
     const realDir = join(work, "real-dir");
     await mkdir(realDir);
@@ -55,10 +55,10 @@ describe("getBundle edge cases", { tags: ["mock"] }, () => {
     );
     await expect(
       getBundle(store, cid, join(linkDir, "nested")),
-    ).rejects.toThrow("symlink or file");
+    ).rejects.toThrow(/symbolic link|symlink|cross a file/i);
   });
 
-  it("throws AggregateError when both export and temporary directory cleanup fail", async () => {
+  it("cleans up temporary directory when export fails", async () => {
     const cid = await jsonBundle(store, noteType, { ok: true });
     let tempDir = "";
     vi.spyOn(authoring, "scaffoldFiles").mockImplementationOnce(
@@ -70,8 +70,12 @@ describe("getBundle edge cases", { tags: ["mock"] }, () => {
     );
     try {
       await expect(getBundle(store, cid)).rejects.toThrow(
-        "temporary directory cleanup also failed",
+        "Simulated scaffold failure",
       );
+      expect(tempDir).toBeTruthy();
+      await expect(
+        import("node:fs").then((fs) => fs.existsSync(tempDir)),
+      ).resolves.toBe(false);
     } finally {
       if (tempDir) await rm(tempDir, { recursive: true, force: true });
     }

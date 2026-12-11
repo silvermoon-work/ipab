@@ -33,6 +33,7 @@ import {
   MAX_OPEN_DESCRIPTOR_LINE_BYTES,
   openCliClient,
   resolveLocalPathIfPresent,
+  resolveOpenOrExecTarget,
   resolveSwarmFromList,
   runPreparedApp,
   startManagedPreparedApp,
@@ -316,8 +317,11 @@ describe("resolveLocalPathIfPresent", { tags: ["unit"] }, () => {
     expect(await resolveLocalPathIfPresent("ipab://local/notes/a")).toBe(
       "ipab://local/notes/a",
     );
-    expect(await resolveLocalPathIfPresent("builtin:markdown")).toBe(
-      "builtin:markdown",
+    expect(await resolveLocalPathIfPresent("builtin://console")).toBe(
+      "builtin://console",
+    );
+    await expect(resolveLocalPathIfPresent("builtin:markdown")).rejects.toThrow(
+      "Invalid builtin URI",
     );
     expect(await resolveLocalPathIfPresent(SAMPLE_CID)).toBe(SAMPLE_CID);
   });
@@ -1699,5 +1703,47 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       );
       expect(code).toBe(save ? 0 : 130);
     }
+  });
+
+  it("covers resolveLocalPathIfPresent, resolveOpenOrExecTarget, and resolveSwarmFromList edge branches", async () => {
+    // resolveLocalPathIfPresent with name reference
+    expect(await resolveLocalPathIfPresent("local:docs/readme")).toBe(
+      "local:docs/readme",
+    );
+
+    // resolveOpenOrExecTarget with name reference, leading-slash path without/with explicitSwarm, and absolute nonexistent path
+    expect(await resolveOpenOrExecTarget("local:docs/readme")).toBe(
+      "local:docs/readme",
+    );
+    await expect(
+      resolveOpenOrExecTarget("/definitely-nonexistent-ipab-path-xyz"),
+    ).rejects.toThrow(/To target a Swarm path/i);
+    expect(
+      await resolveOpenOrExecTarget(
+        "/definitely-nonexistent-ipab-path-xyz",
+        "local",
+      ),
+    ).toBe("definitely-nonexistent-ipab-path-xyz");
+    await expect(
+      resolveOpenOrExecTarget(
+        resolve("definitely-nonexistent-abs-ipab-target-xyz"),
+      ),
+    ).rejects.toThrow(/Local path does not exist/i);
+
+    // resolveSwarmFromList: byTrimmedUrl and bySwarmId
+    const swarms = [
+      {
+        cid: "http://127.0.0.1:8787",
+        alias: "my-hub",
+        local: false,
+        swarmId: "sw-id-999",
+      },
+    ];
+    expect(resolveSwarmFromList(swarms, "http://127.0.0.1:8787/")).toBe(
+      "http://127.0.0.1:8787",
+    );
+    expect(resolveSwarmFromList(swarms, "sw-id-999")).toBe(
+      "http://127.0.0.1:8787",
+    );
   });
 });

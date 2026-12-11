@@ -361,5 +361,35 @@ describe("DaemonClient stream and error branches", { tags: ["unit"] }, () => {
     await expect(
       client.requestStream("/v1/swarms/fs/cat-404", { target: "missing" }),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    // sessions.list with includeArchived: true (daemon-client L1486)
+    const fetchList = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ items: [], nextBefore: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const listClient = new DaemonClient({
+      stateDir: "/tmp/unused",
+      autoStart: false,
+      endpoint: {
+        port: addr.port,
+        token: "tok",
+        pid: 1,
+        url: `http://127.0.0.1:${addr.port}`,
+        stateDir: "/tmp/unused",
+      },
+      fetch: fetchList,
+    });
+    await listClient.sessions.list({ includeArchived: true, all: true });
+    expect(String(fetchList.mock.calls[0]?.[0])).toContain(
+      "includeArchived=true",
+    );
+
+    // Non-OK empty body fallback (daemon-client L478)
+    fetchList.mockResolvedValueOnce(new Response("", { status: 502 }));
+    await expect(
+      listClient.requestStream("/v1/swarms/fs/cat", { target: "empty-err" }),
+    ).rejects.toThrow(/HTTP 502/);
   });
 });

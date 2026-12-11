@@ -166,11 +166,11 @@ describe(
       let owned: DaemonClient | undefined;
       try {
         const rejected = await run(
-          ["publish", "reject", "missing.car", "--snapshot"],
+          ["fs", "publish", "reject", "missing.car", "--snapshot"],
           2,
         );
         expect(rejected.stdout).toBe("");
-        expect(rejected.stderr).toContain("fs set NAME --source SOURCE");
+        expect(rejected.stderr).toContain('Unknown option "--snapshot"');
         await expect(stat(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
         const note = join(root, "note.car"),
           app = join(root, "app.car"),
@@ -256,6 +256,7 @@ describe(
         });
         const appVersion = await run([
           "--json",
+          "fs",
           "publish",
           "versions/app",
           app,
@@ -271,6 +272,7 @@ describe(
         expect(version.cid).not.toBe(actualAppCid);
         const metaVersion = await run([
           "--json",
+          "fs",
           "publish",
           "versions/meta",
           meta,
@@ -301,12 +303,12 @@ describe(
         expect(execResult.status).toBe("finished");
         expect(execResult.exitCode).toBe(0);
         const execHistory = JSON.parse(
-          (await run(["--json", "history", "show", execResult.runId])).stdout,
-        ) as { argv: string[] };
-        expect(execHistory.argv).toEqual(tail);
+          (await run(["--json", "session", "show", execResult.runId])).stdout,
+        ) as { run: { argv: string[] } };
+        expect(execHistory.run.argv).toEqual(tail);
         await run(["--json", "fs", "set", "notes/x", "--source", note]);
         await run([
-          "register",
+          "binding",
           "set",
           schema.cid.toString(),
           "ipab://local/versions/app",
@@ -324,6 +326,7 @@ describe(
           (
             await run([
               "--json",
+              "fs",
               "get",
               "ipab://local/versions/app",
               "--output",
@@ -336,6 +339,7 @@ describe(
           targetCid: version.cid,
         });
         await run([
+          "fs",
           "get",
           "ipab://local/versions/app",
           "--raw",
@@ -350,6 +354,7 @@ describe(
           (
             await run([
               "--json",
+              "fs",
               "publish",
               "apps/tool",
               app,
@@ -360,6 +365,7 @@ describe(
         ) as { cid: string };
         const oldDir = join(root, "adopted");
         await run([
+          "fs",
           "get",
           "ipab://local/apps/tool",
           "--raw",
@@ -369,7 +375,10 @@ describe(
         expect(
           JSON.parse(await readFile(join(oldDir, "entry.json"), "utf8")),
         ).toMatchObject({ previous: actualAppCid });
-        await run(["publish", "apps/tool", app, "--expect", actualAppCid], 3);
+        await run(
+          ["fs", "publish", "apps/tool", app, "--expect", actualAppCid],
+          3,
+        );
         expect(
           (
             await owned.swarms.fsStat({
@@ -1201,13 +1210,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         path: "sources/old",
         expect: sourcePin.cid,
       });
-      for (const cid of [
-        oldCid,
-        sourcePin.cid,
-        first.contentCid,
-        last.contentCid,
-      ])
-        await client.store.removePin(cid);
       await store!.gc();
       const metadata = new DatabaseSync(
         join(storeDir, "retention/retention.sqlite"),
@@ -1771,25 +1773,12 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(inspected.kind).toBe("content-bundle");
     expect(inspected.cid).toBe(fixtureContent.root);
 
-    const pinned = await client.store.addPin({ ref: fixtureContent.root });
-    expect(pinned.cid).toBe(fixtureContent.root);
-    expect(pinned.status).toBe("ready");
-
-    const pins = await client.store.listPins();
-    expect(pins.pins.some((p) => p.cid === fixtureContent.root)).toBe(true);
-
-    const singlePin = await client.store.getPin(fixtureContent.root);
-    expect("cid" in singlePin && singlePin.cid).toBe(fixtureContent.root);
-
     const exportDir = join(workDir, "exported");
     const exported = await client.store.export({
       ref: fixtureContent.root,
       destination: exportDir,
     });
     expect(exported.cid).toBe(fixtureContent.root);
-
-    const unpinned = await client.store.removePin(fixtureContent.root);
-    expect(unpinned.retentionClaimsReleased).toBe(true);
 
     const usage = await client.store.usage();
     expect(typeof usage.cachedBytes).toBe("number");
@@ -3052,7 +3041,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
 
       const badEncoding = await rawRequest({
         port: endpoint.port,
-        path: "/v1/store/pins/%E0%A4%A",
+        path: "/v1/sessions/%E0%A4%A",
         headers: authHeaders,
       });
       expect(badEncoding.status).toBe(400);
@@ -3075,19 +3064,15 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         legacyReset: true,
       });
 
-      // Swarm set without expectedTarget & with invalid expectedTarget type
+      // /v1/swarms/set was removed
       const swarmUrl =
         "https://pointer.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb";
-      await expect(
-        client.swarms.set({ alias: "alpha", url: swarmUrl }),
-      ).resolves.toMatchObject({ alias: "alpha", configUrl: swarmUrl });
       await expect(
         client.request("POST", "/v1/swarms/set", {
           alias: "alpha",
           url: swarmUrl,
-          expectedTarget: 123,
         }),
-      ).rejects.toMatchObject({ exitCode: 2 });
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
 
       // Field validation helpers (non-string, non-boolean, non-number, non-array)
       await expect(
@@ -3129,35 +3114,21 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         }),
       ).rejects.toMatchObject({ exitCode: 2 });
 
-      // Pins: missing pin 404 (details=false and details=true), add + get + remove pin
+      // Pins endpoints were removed (404)
       const sample = await makeContentBundle(store!);
-      await expect(client.store.getPin("nonexistent")).rejects.toMatchObject({
-        code: "NOT_FOUND",
-      });
       await expect(
-        client.store.getPin(sample.root, { details: true }),
+        client.request("GET", "/v1/store/pins"),
       ).rejects.toMatchObject({ code: "NOT_FOUND" });
-      await client.store.addPin({ ref: sample.root });
-      await expect(client.store.getPin(sample.root)).resolves.toMatchObject({
-        reference: sample.root,
-        cid: sample.root,
-      });
       await expect(
-        client.store.getPin(sample.root, { details: true }),
-      ).resolves.toMatchObject({
-        pin: { reference: sample.root },
-      });
-      await client.store.removePin(sample.root);
+        client.request("POST", "/v1/store/pins", { ref: sample.root }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
 
-      // Store inspect / import / export / pin validation branches
+      // Store inspect / import / export validation branches
       await expect(
         client.store.inspect({ ref: "ipab:///notes/a" }),
       ).rejects.toMatchObject({ exitCode: 2 });
       await expect(
         client.store.export({ ref: "ipab:///notes/a" }),
-      ).rejects.toMatchObject({ exitCode: 2 });
-      await expect(
-        client.store.addPin({ ref: "ipab:///notes/a" }),
       ).rejects.toMatchObject({ exitCode: 2 });
       await expect(
         client.store.import({
@@ -3377,7 +3348,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     const { client } = await mountDaemon();
     const swarmUrl =
       "https://pointer.example/v1/1212121212121212/3434343434343434";
-    await client.swarms.set({ alias: "beta", url: swarmUrl });
+    service!.state.registerSwarm(swarmUrl, "beta");
 
     // 1. /v1/swarms/replicate is retired
     await expect(
@@ -3556,7 +3527,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     const { client } = await mountDaemon();
     const swarmUrl =
       "https://pointer.example/v1/5656565656565656/7878787878787878";
-    await client.swarms.set({ alias: "gamma", url: swarmUrl });
+    service!.state.registerSwarm(swarmUrl, "gamma");
 
     // 1. openCliClient reuses an already-running live daemon
     const reused = await openCliClient(stateDir, {}, { json: false }, () => {});
@@ -3641,11 +3612,11 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     });
 
     skillSpy.mockResolvedValueOnce(makeSkillResult(false, []));
-    const failedSync = await cli(stateDir, ["skills", "sync"], { tty: true });
+    const failedSync = await cli(stateDir, ["skill", "sync"], { tty: true });
     expect(failedSync.code).toBe(1);
 
     skillSpy.mockResolvedValueOnce(makeSkillResult(true, []));
-    const emptySync = await cli(stateDir, ["skills", "sync"], { tty: true });
+    const emptySync = await cli(stateDir, ["skill", "sync"], { tty: true });
     expect(emptySync.code, emptySync.err).toBe(0);
 
     const demoSkillPath = join(workDir, "demo-skill");
@@ -3661,7 +3632,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       problems: [],
     };
     skillSpy.mockResolvedValueOnce(makeSkillResult(true, [pendingItem]));
-    const declined = await cli(stateDir, ["skills", "sync", "demo"], {
+    const declined = await cli(stateDir, ["skill", "sync", "demo"], {
       tty: true,
       confirm: () => Promise.resolve(false),
     });
@@ -3681,7 +3652,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           },
         ],
       });
-    const confirmed = await cli(stateDir, ["skills", "sync", "demo"], {
+    const confirmed = await cli(stateDir, ["skill", "sync", "demo"], {
       tty: true,
       confirm: () => Promise.resolve(true),
     });
@@ -3738,18 +3709,12 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     const sample = await makeContentBundle(customStore);
     const customStateDir = join(workDir, "pin-state");
     const seededPin = {
-      name: "builtin:sample-bundle",
+      name: "sample-bundle",
+      uri: "builtin://sample-bundle",
       owner: "builtin:sample-bundle",
       cid: sample.root,
-      status: "ready" as const,
-      builtin: true as const,
-      metadata: {
-        kind: "bundle" as const,
-        schemaCid: sample.schema,
-        title: "Sample",
-        entry: "data.json",
-        contentType: "application/json",
-      },
+      title: "Sample",
+      schemaCid: sample.schema,
     };
     const customState = new State(customStateDir, [seededPin], {});
     extraCleanups.push(() => {
@@ -3778,18 +3743,8 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       "content-type": "application/json",
     };
 
-    // Named builtin pin lookup (details=false and details=true) & runs/list pinNames
-    await expect(
-      customClient.store.getPin("builtin:sample-bundle"),
-    ).resolves.toMatchObject({ name: "builtin:sample-bundle" });
-    await expect(
-      customClient.store.getPin("builtin:sample-bundle", { details: true }),
-    ).resolves.toMatchObject({
-      name: "builtin:sample-bundle",
-      builtin: true,
-    });
     await expect(customClient.runs.list()).resolves.toMatchObject({
-      pinNames: { [sample.root]: "builtin:sample-bundle" },
+      pinNames: { [sample.root]: "builtin://sample-bundle" },
     });
 
     // Route 404 edge cases (empty segments & wrong methods)

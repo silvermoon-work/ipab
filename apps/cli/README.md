@@ -10,7 +10,8 @@ Node >=22.20.0 is required.
 All command groups use singular nouns and all removal actions use `rm`. Global
 options (`--swarm`, `--json`, `--state-dir`, `--store-gateway`, `-h/--help`,
 `--version`) may appear before or after the command (except `exec`, where IPAB
-option parsing stops at `APP` so all subsequent arguments pass through verbatim):
+option parsing stops at `APP` so all subsequent arguments pass through
+verbatim):
 
 - **Layer 1 — Shared Filesystem (`fs`)**:
   `fs ls|stat|cat|get|search|set|publish|rm`
@@ -29,13 +30,14 @@ option parsing stops at `APP` so all subsequent arguments pass through verbatim)
 - **Layer 2 — Processes & Sessions (`open`, `exec`, `session`, `mcp`)**:
   - `ipab open CONTENT [--app APP] [--new] [--wait] [--open | --no-open] [--log] [--raw]`
   - `ipab exec [--wait] [--open | --no-open] [--log] APP [APP_ARGS...]`
-  - `ipab session list [--all] | show | view | call | close | kill | rm`
-    unifies live sessions and archived run history under the 8-state
-    SessionStatus v2 model (`starting`, `active`, `detached`, `disconnected`,
-    `closing`, `finished`, `interrupted`, `crashed`).
+  - `ipab session list [--all] | show | view | call | close | kill | rm` unifies
+    live sessions and archived run history under the 8-state SessionStatus v2
+    model (`starting`, `active`, `detached`, `disconnected`, `closing`,
+    `finished`, `interrupted`, `crashed`).
   - `ipab exec` and `ipab open` outputs are automatically mounted under
-    `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`. `ipab session rm --delete-output`
-    unmounts matching outputs with overwrite protection.
+    `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`.
+    `ipab session rm --delete-output` unmounts matching outputs with overwrite
+    protection.
   - `ipab mcp` proxies stdio to the authenticated loopback Daemon `/mcp`
     endpoint with symmetric `fs_*` and `session_*` tools, unified
     `ui://ipab/session-host` MCP Apps hosting, and zero-port `ipab.mcp` channel
@@ -59,8 +61,8 @@ option parsing stops at `APP` so all subsequent arguments pass through verbatim)
     `--swarm <hub>` for a Hub Swarm member profile)
   - `config get|set|reset`
   - `doctor [--fix [--yes]]`
-  - `daemon start|stop|restart|run|status` (bare `ipab daemon` prints help;
-    open the System Console with `ipab exec builtin://console`)
+  - `daemon start|stop|restart|run|status` (bare `ipab daemon` prints help; open
+    the System Console with `ipab exec builtin://console`)
 
 Built-in URIs use `builtin://<app>` (`builtin://console`,
 `builtin://swarm-explorer`) and `builtin://schema/<name>`

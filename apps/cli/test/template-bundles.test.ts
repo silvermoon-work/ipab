@@ -29,7 +29,6 @@ import { object } from "../src/errors.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { State } from "../src/state.js";
 import { builtinContent } from "../src/builtins.js";
-import { pinDetails } from "../src/pins.js";
 import * as swarm from "../src/swarm.js";
 import { cli, fixture } from "./helpers.js";
 
@@ -107,7 +106,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
         fileURLToPath(new URL("../dist/main.js", import.meta.url)),
         "--state-dir",
         work.stateDir,
-        "templates",
+        "template",
         "render",
         "local-template",
         "demo",
@@ -148,7 +147,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       description: 'Plain <text> with "quotes"',
       scripts: {
         build:
-          "node scripts/prepare.mjs && node node_modules/@ipab/cli/dist/main.js build dist/prepared-app --output dist/app.car --replace",
+          "node scripts/prepare.mjs && node node_modules/@ipab/cli/dist/main.js bundle assemble dist/prepared-app --output dist/app.car --replace",
         "ipab-prebuild": "node scripts/ipab-prebuild.mjs",
       },
     });
@@ -291,42 +290,24 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       expect(rendered.files.get("package.json")).toBe('"moved"\n');
     }
   });
-  it("keeps packaged seeds out of runtime builtin pins and rejects removed builtin references", async () => {
+  it("keeps packaged seeds out of runtime builtin apps and rejects removed builtin references", async () => {
     const builtins = await builtinContent();
+    expect(builtins.apps.every((app) => app.uri.startsWith("builtin://"))).toBe(
+      true,
+    );
     expect(
-      builtins.pins.every((pin) => pin.name.startsWith("builtin:app.")),
-    ).toBe(true);
-    expect(
-      builtins.pins.some(
-        (pin) =>
-          pin.name.startsWith("builtin:template.") ||
-          pin.name.startsWith("builtin:skill."),
+      builtins.apps.some(
+        (app) => app.uri.includes("template") || app.uri.includes("skill"),
       ),
     ).toBe(false);
     const offline = ["--store-gateway", "http://127.0.0.1:1", "--json"];
-    const listed = await cli(work.stateDir, [...offline, "pin", "list"]);
-    expect(listed.code, listed.err).toBe(0);
-    expect(JSON.parse(listed.out) as unknown).toEqual({
-      items: [],
-      builtins: builtins.pins.map(pinDetails),
-      archived: [],
-    });
     for (const args of [
-      ["pin", "show", "builtin:skill.ipab"],
-      ["get", "builtin:skill.ipab"],
+      ["fs", "get", "builtin:skill.ipab"],
       ["bundle", "inspect", "builtin:skill.ipab"],
     ])
       expect((await cli(work.stateDir, [...offline, ...args])).code).not.toBe(
         0,
       );
-    const filtered = await cli(work.stateDir, [
-      ...offline,
-      "pin",
-      "list",
-      "--type",
-      "builtin:template.node",
-    ]);
-    expect(filtered.code).toBe(2);
     const inspected = await cli(work.stateDir, [
       ...offline,
       "bundle",
@@ -337,7 +318,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     const project = join(work.root, "builtin-web");
     const created = await cli(work.stateDir, [
       ...offline,
-      "templates",
+      "template",
       "render",
       "builtin:template.web-app",
       "builtin-web",
@@ -345,7 +326,6 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     ]);
     expect(created.code).not.toBe(0);
     const reopened = new State(work.stateDir);
-    expect(reopened.pins()).toEqual([]);
     expect(reopened.holds()).toEqual([]);
     reopened.close();
   });
@@ -413,8 +393,6 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       built.output,
     ]);
     expect(imported.code, imported.err).toBe(0);
-    const pinned = await cli(work.stateDir, ["pin", built.cid]);
-    expect(pinned.code, pinned.err).toBe(0);
     for (const [index, selector] of [
       source,
       built.output,
@@ -424,7 +402,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       const target = join(work.root, `document-${index}`);
       const created = await cli(work.stateDir, [
         "--json",
-        "templates",
+        "template",
         "render",
         selector,
         "My Document",
@@ -462,7 +440,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       });
     }
     const human = await cli(work.stateDir, [
-      "templates",
+      "template",
       "render",
       source,
       "Other Document",
@@ -481,10 +459,9 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     expect(
       (await cli(work.stateDir, ["bundle", "import", built.output])).code,
     ).toBe(0);
-    expect((await cli(work.stateDir, ["pin", built.cid])).code).toBe(0);
     const selected = await cli(work.stateDir, [
       "--json",
-      "templates",
+      "template",
       "render",
       built.cid,
       "demo",
@@ -495,7 +472,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     expect(selected.code, selected.err).toBe(0);
     expect(JSON.parse(selected.out)).toMatchObject({ templateCid: built.cid });
     const duplicateDescription = await cli(work.stateDir, [
-      "templates",
+      "template",
       "render",
       built.cid,
       "duplicate",
@@ -508,7 +485,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     expect(duplicateDescription.code).not.toBe(0);
     expect(duplicateDescription.err).toContain("Duplicate template parameter");
     const pending = await cli(work.stateDir, [
-      "templates",
+      "template",
       "render",
       "pending-template",
       "demo",
@@ -521,7 +498,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     expect(
       (
         await cli(work.stateDir, [
-          "templates",
+          "template",
           "render",
           "node",
           "demo",
@@ -549,7 +526,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       try {
         const fromUri = await cli(work.stateDir, [
           "--json",
-          "templates",
+          "template",
           "render",
           uri,
           "uri-app",
@@ -577,12 +554,12 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
           "--swarm",
           url,
           "--json",
-          "templates",
+          "template",
           "render",
           selector,
           "demo",
           target,
-          "--force",
+          "--refresh",
         ]);
         expect(created.code, created.err).toBe(0);
         expect(JSON.parse(created.out)).toMatchObject({
@@ -601,7 +578,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       const missing = await cli(work.stateDir, [
         "--swarm",
         url,
-        "templates",
+        "template",
         "render",
         "node",
         "demo",
@@ -614,7 +591,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       resolve.mockRestore();
     }
     expect(
-      (await cli(work.stateDir, ["templates", "render", "--help"])).out,
+      (await cli(work.stateDir, ["template", "render", "--help"])).out,
     ).toContain("--param");
   });
   it("rejects wrong Bundle types, missing Store and incomplete CAR without writing output", async () => {

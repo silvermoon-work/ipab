@@ -388,6 +388,21 @@ describe(
             r.error?.includes("SQLITE_CONSTRAINT"),
           ),
         ).toBe(true);
+
+        // Cover parseBooleanFlag ("true") and non-function property access on wrapped db/stmt proxies
+        const { resolveTelemetryThresholds } =
+          await import("../src/daemon-telemetry.js");
+        expect(
+          resolveTelemetryThresholds({
+            env: { IPAB_DAEMON_TRACE_SQL: "true" },
+          }).traceSql,
+        ).toBe(true);
+        expect(typeof (db as unknown as { isOpen?: unknown }).isOpen).toBe(
+          "boolean",
+        );
+        expect(
+          typeof (sel as unknown as { sourceSQL?: unknown }).sourceSQL,
+        ).toBe("string");
       } finally {
         db.close();
       }

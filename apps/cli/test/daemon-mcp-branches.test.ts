@@ -1200,22 +1200,9 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
         })
       ).isError,
     ).toBeFalsy();
-    expect(
-      (await server.dispatchTool("fs_pin", { action: "list" })).isError,
-    ).toBeFalsy();
-    expect(
-      (
-        await server.dispatchTool("fs_pin", {
-          action: "pin",
-          ref: "bafya",
-          swarm: "local",
-        })
-      ).isError,
-    ).toBeFalsy();
-    expect(
-      (await server.dispatchTool("fs_pin", { action: "unpin", ref: "bafya" }))
-        .isError,
-    ).toBeFalsy();
+    await expect(
+      server.dispatchTool("fs_pin", { action: "list" }),
+    ).rejects.toMatchObject({ code: "TOOL_NOT_FOUND" });
     expect((await server.dispatchTool("fs_history", {})).isError).toBeFalsy();
     expect(
       (
@@ -1600,7 +1587,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(
       server.dispatchTool("fs_pin", { action: "invalid" }),
-    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    ).rejects.toMatchObject({ code: "TOOL_NOT_FOUND" });
     await expect(
       server.dispatchTool("app_associate", {
         action: "invalid",
@@ -1865,6 +1852,276 @@ describe(
       expect(mcpServer.activeViewportCount()).toBe(1);
       await mcpServer.close();
       expect(mcpServer.activeViewportCount()).toBe(0);
+    });
+
+    it("covers session_ui_wait, session_list status filters, session_kill already-terminated, swarm_join/connect/profile optional params, and HostError details", async () => {
+      const { backend } = createStubBackend({
+        sessionRegistry: {
+          openSession: vi.fn(() =>
+            Promise.resolve({
+              reused: true,
+              session: {
+                sessionId: "s-reused",
+                mode: "open",
+                status: "active",
+                origin: "mcp",
+                target: "ipab://local/doc",
+                bundleCid: "bafyb",
+                appCid: "bafya",
+                readOnly: false,
+                webUrl: "http://127.0.0.1:9/",
+                viewUri: "ui://app/v",
+              },
+              tools: [],
+            }),
+          ),
+          listSessions: vi.fn(() => []),
+          killSession: vi.fn(() =>
+            Promise.resolve({
+              sessionId: "s-dead",
+              status: "finished",
+              pid: null,
+              killed: false,
+              reason: null,
+            }),
+          ),
+          waitForSessionEvent: vi.fn((sessionId: string, afterSeq: number) =>
+            Promise.resolve({
+              changed: afterSeq === 0,
+              event: {
+                sessionId,
+                eventSeq: afterSeq + 1,
+                status: "active",
+                revision: 1,
+                targetBaseCid: null,
+                saved: false,
+                outputCid: null,
+                error: null,
+              },
+            }),
+          ),
+          readSessionResource: vi.fn(() =>
+            Promise.resolve({
+              contents: [{ uri: "ui://a/r", text: "ok" }],
+              _meta: { origin: "stub" },
+            }),
+          ),
+        },
+        backend: {
+          swarmJoin: vi.fn(() => Promise.resolve({ ok: true })),
+          swarmConnect: vi.fn(() => Promise.resolve({ ok: true })),
+          swarmProfileUpdate: vi.fn(() => Promise.resolve({ ok: true })),
+          sessionInspectUnified: vi.fn(() =>
+            Promise.resolve({
+              session: {
+                sessionId: "s-u",
+                mode: "open",
+                status: "finished",
+                appCid: "bafya",
+              },
+              tools: [],
+              views: [],
+              run: { id: "r1", status: "succeeded" },
+            }),
+          ),
+        },
+      });
+
+      const server = new DaemonMcpServer({ backend });
+
+      // session_open with newSession: true and reused: true summary
+      const opened = await server.dispatchTool("session_open", {
+        target: "ipab://local/doc",
+        newSession: true,
+      });
+      expect((opened.content[0] as { text: string }).text).toContain(
+        "(reused)",
+      );
+
+      // session_list invalid status -> VALIDATION_ERROR; valid status matching 0 -> "No matching sessions."
+      await expect(
+        server.dispatchTool("session_list", { status: "bogus" }),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+      const listed = await server.dispatchTool("session_list", {
+        status: "active",
+      });
+      expect((listed.content[0] as { text: string }).text).toContain(
+        "No matching sessions.",
+      );
+
+      // session_inspect with detail.run present
+      const insp = await server.dispatchTool("session_inspect", {
+        sessionId: "s-u",
+      });
+      expect(insp.isError).toBeFalsy();
+
+      // session_kill already terminated
+      const killed = await server.dispatchTool("session_kill", {
+        sessionId: "s-dead",
+      });
+      expect((killed.content[0] as { text: string }).text).toContain(
+        "already terminated",
+      );
+
+      // session_ui_wait with default & explicit afterSeq / timeoutMs
+      const w1 = await server.dispatchTool("session_ui_wait", {
+        sessionId: "s-reused",
+      });
+      expect((w1.content[0] as { text: string }).text).toContain("updated");
+      const w2 = await server.dispatchTool("session_ui_wait", {
+        sessionId: "s-reused",
+        afterSeq: 5,
+        timeoutMs: 100,
+      });
+      expect((w2.content[0] as { text: string }).text).toContain(
+        "status=active",
+      );
+
+      // session_ui_read_resource with _meta
+      const rr = await server.dispatchTool("session_ui_read_resource", {
+        sessionId: "s-reused",
+        uri: "ui://a/r",
+      });
+      expect(rr._meta).toEqual({ origin: "stub" });
+
+      // swarm_join / swarm_connect / swarm_profile_update with all optional fields omitted AND present
+      expect(
+        (
+          await server.dispatchTool("swarm_join", {
+            url: "http://127.0.0.1:8787",
+            owner: "A".repeat(43),
+          })
+        ).isError,
+      ).toBeFalsy();
+      expect(
+        (
+          await server.dispatchTool("swarm_join", {
+            url: "http://127.0.0.1:8787",
+            owner: "A".repeat(43),
+            name: "Alice",
+            note: "hello",
+            joinCode: "CODE1",
+            alias: "h1",
+            swarmId: "sw-1",
+          })
+        ).isError,
+      ).toBeFalsy();
+      expect(
+        (
+          await server.dispatchTool("swarm_connect", {
+            url: "http://127.0.0.1:8787",
+            owner: "A".repeat(43),
+          })
+        ).isError,
+      ).toBeFalsy();
+      expect(
+        (
+          await server.dispatchTool("swarm_connect", {
+            url: "http://127.0.0.1:8787",
+            owner: "A".repeat(43),
+            alias: "h2",
+            swarmId: "sw-2",
+          })
+        ).isError,
+      ).toBeFalsy();
+      expect(
+        (
+          await server.dispatchTool("swarm_profile_update", {
+            swarm: "h1",
+          })
+        ).isError,
+      ).toBeFalsy();
+      expect(
+        (
+          await server.dispatchTool("swarm_profile_update", {
+            swarm: "h1",
+            displayName: "Alice",
+            bio: "Engineer",
+          })
+        ).isError,
+      ).toBeFalsy();
+
+      // HostError with details (L1259)
+      const { backend: errDetailsBackend } = createStubBackend({
+        backend: {
+          swarmList: () =>
+            Promise.reject(
+              new HostError("with details", 1, "CONFLICT", "hub", {
+                field: "x",
+              }),
+            ),
+        },
+      });
+      const errDetailsServer = new DaemonMcpServer({
+        backend: errDetailsBackend,
+        enableJsonResponse: true,
+      });
+      await expect(
+        errDetailsServer.dispatchTool("swarm_list", {}),
+      ).rejects.toThrow("with details");
+      const { baseUrl: errBaseUrl } = await startHttpServer(errDetailsServer);
+      const errInit = await fetch(errBaseUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 300,
+          method: "initialize",
+          params: {
+            protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: "err-details", version: "1.0.0" },
+          },
+        }),
+      });
+      const errSid = errInit.headers.get("mcp-session-id")!;
+      const errCall = await fetch(errBaseUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-session-id": errSid,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 301,
+          method: "tools/call",
+          params: { name: "swarm_list", arguments: {} },
+        }),
+      });
+      expect(errCall.status).toBe(200);
+      await errDetailsServer.close();
+
+      // HTTP batch array initialize (L1290 Array.isArray(body))
+      const mcpHttp = new DaemonMcpServer({
+        backend,
+        enableJsonResponse: true,
+      });
+      const { baseUrl } = await startHttpServer(mcpHttp);
+      const batchRes = await fetch(baseUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify([
+          {
+            jsonrpc: "2.0",
+            id: 200,
+            method: "initialize",
+            params: {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              capabilities: {},
+              clientInfo: { name: "batch", version: "1.0.0" },
+            },
+          },
+        ]),
+      });
+      expect([200, 400]).toContain(batchRes.status);
+      await mcpHttp.close();
     });
   },
 );

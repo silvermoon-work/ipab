@@ -773,29 +773,29 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     ).toBeLessThanOrEqual(DIAGNOSTICS_MAX_ENTRY_BYTES);
   });
 
-  it("resolves reserved built-in app names exclusively and throws when missing", async () => {
+  it("resolves reserved built-in app URIs exclusively and throws when missing", async () => {
     const cid = await fakeCid("console-app");
-    const resolved = resolveReservedBuiltinApp("system-console", {
-      appCids: new Map([["system-console", cid]]),
-      reservedAppNames: new Set(["system-console"]),
+    const resolved = resolveReservedBuiltinApp("builtin://console", {
+      appCids: new Map([["console", cid]]),
+      reservedAppNames: new Set(["console"]),
     });
     expect(resolved).toBe(cid);
-    expect(
+    expect(() =>
       resolveReservedBuiltinApp("builtin:app.system-console", {
-        appCids: new Map([["system-console", cid]]),
-        reservedAppNames: new Set(["system-console"]),
+        appCids: new Map([["console", cid]]),
+        reservedAppNames: new Set(["console"]),
       }),
-    ).toBe(cid);
+    ).toThrow(/Invalid builtin URI/i);
     expect(
-      resolveReservedBuiltinApp("ipab://remote/system-console", {
-        appCids: new Map([["system-console", cid]]),
-        reservedAppNames: new Set(["system-console"]),
+      resolveReservedBuiltinApp("ipab://remote/console", {
+        appCids: new Map([["console", cid]]),
+        reservedAppNames: new Set(["console"]),
       }),
     ).toBeNull();
     expect(() =>
-      resolveReservedBuiltinApp("system-console", {
+      resolveReservedBuiltinApp("builtin://console", {
         appCids: new Map(),
-        reservedAppNames: new Set(["system-console"]),
+        reservedAppNames: new Set(["console"]),
       }),
     ).toThrow(/missing or corrupted/i);
   });
@@ -2485,17 +2485,17 @@ describe(
   "System Console real persistence, log redaction, and built-in CAR (release-e2e)",
   { tags: ["release-e2e"] },
   () => {
-    it("loads packaged built-in app.system-console.car with reserved name and read-only pin (TC-13 & TC-19)", async () => {
+    it("loads packaged built-in app.console.car with reserved name and builtin://console URI (TC-13 & TC-19)", async () => {
       const builtins = await builtinContent();
-      const cid = builtins.appCids.get("system-console");
+      const cid = builtins.appCids.get("console");
       expect(cid).toBeTruthy();
-      expect(builtins.reservedAppNames.has("system-console")).toBe(true);
-      expect(resolveReservedBuiltinApp("system-console", builtins)).toBe(cid);
-      const pin = builtins.pins.find(
-        (p) => p.name === "builtin:app.system-console",
+      expect(builtins.reservedAppNames.has("console")).toBe(true);
+      expect(resolveReservedBuiltinApp("builtin://console", builtins)).toBe(
+        cid,
       );
-      expect(pin?.builtin).toBe(true);
-      expect(pin?.cid).toBe(cid);
+      const entry = builtins.apps.find((a) => a.uri === "builtin://console");
+      expect(entry?.reserved).toBe(true);
+      expect(entry?.cid).toBe(cid);
       expect(builtins.blocks.has(cid!)).toBe(true);
     });
 
@@ -2633,11 +2633,11 @@ describe(
         try {
           await service.sessionRegistry.init();
           const started = await service.sessionRegistry.execSession({
-            app: "system-console",
+            app: "builtin://console",
             openBrowser: false,
           });
           expect(started.session.appCid).toBe(
-            service.builtins.appCids.get("system-console"),
+            service.builtins.appCids.get("console"),
           );
           expect(
             started.views.some((v) => v.uri === "ui://ipab/system-console"),
@@ -2888,6 +2888,96 @@ describe(
           sig,
         ),
       ).rejects.toThrow(/not found/i);
+
+      // Additional system-console branch coverage: null builtinCid, non-Error throws, TimeoutError, linked reason, history log query
+      expect(
+        createConsoleGrant({
+          runId: "r-null",
+          appCid: cCid,
+          currentBuiltinConsoleCid: null,
+          generation: "gen-1",
+        }),
+      ).toBeNull();
+
+      const reasonSession = sampleSession({
+        sessionId: "sess-reason",
+        runId: "run-reason",
+        reason: {
+          code: "app_error",
+          source: "app_exit",
+          observedAt: "2026-12-08T00:05:00.000Z",
+        },
+      });
+      const histNoLog: RunRecord = {
+        id: "run-hist-nolog",
+        origin: "exec",
+        appCid: cCid,
+        argv: [],
+        startedAt: "2026-12-08T00:00:00.000Z",
+        endedAt: "2026-12-08T00:01:00.000Z",
+        status: "succeeded",
+        outputCid: null,
+        appExitCode: 0,
+        error: null,
+        retention: { owned: false, state: "none" },
+      };
+      const timeoutErr = new Error("timed out");
+      timeoutErr.name = "TimeoutError";
+      const { host: errHost } = makeMockHost(
+        {
+          listHubSwarms: () =>
+            Promise.resolve([
+              {
+                alias: "hub-str",
+                url: "https://hstr.example.invalid",
+                owner: "ed25519:o1",
+                knownAuthorityEpoch: 1,
+              },
+              {
+                alias: "hub-to",
+                url: "https://hto.example.invalid",
+                owner: "ed25519:o2",
+                knownAuthorityEpoch: 1,
+              },
+            ]),
+          probeHub: (entry: { alias: string }) =>
+            entry.alias === "hub-str"
+              ? // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+                Promise.reject("raw-string-probe-err")
+              : Promise.reject(timeoutErr),
+          closeSessionVerified: () =>
+            // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+            Promise.reject("raw-string-close-err"),
+        },
+        {
+          sessions: [reasonSession],
+          history: [histNoLog],
+        },
+      );
+      await errHost.query(grant, { kind: "runs", scope: "history" }, sig);
+      await errHost.query(
+        grant,
+        { kind: "log", runId: "run-hist-nolog", stream: "stdout" },
+        sig,
+      );
+      const refErr = await errHost.refresh(grant, {}, sig);
+      expect(refErr.failed).toBe(2);
+      const prevClose = await errHost.closePreview(
+        grant,
+        { sessionId: "sess-reason", action: "save" },
+        sig,
+      );
+      await errHost
+        .closeCommit(
+          grant,
+          {
+            ticket: prevClose.ticket,
+            expectedControlVersion: prevClose.controlVersion,
+            confirmed: true,
+          },
+          sig,
+        )
+        .catch(() => undefined);
     });
   },
 );

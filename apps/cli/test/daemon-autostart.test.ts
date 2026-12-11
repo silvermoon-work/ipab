@@ -139,18 +139,23 @@ describe(
       expect(live).not.toBeNull();
       spawnedPids.push(live!.pid);
 
-      // 3. `daemon ui` connects to the same running daemon and emits its loopback URL.
-      const uiRes = await runDistCli(
+      // 3. `daemon status` connects to the same running daemon, while removed `daemon ui` exits 2.
+      const removedUi = await runDistCli(
         ["--state-dir", stateDir, "--json", "daemon", "ui"],
         env,
       );
-      expect(uiRes.code, uiRes.stderr).toBe(0);
-      expect(JSON.parse(uiRes.stdout)).toEqual({
+      expect(removedUi.code).toBe(2);
+
+      const statusRes = await runDistCli(
+        ["--state-dir", stateDir, "--json", "daemon", "status"],
+        env,
+      );
+      expect(statusRes.code, statusRes.stderr).toBe(0);
+      expect(JSON.parse(statusRes.stdout)).toMatchObject({
+        running: true,
         pid: live!.pid,
         port: live!.port,
-        url: live!.url,
         stateDir: live!.stateDir,
-        opened: false,
       });
 
       // 4. Authenticated POST /v1/daemon/shutdown cleanly stops the daemon and removes endpoint.json.
@@ -167,7 +172,7 @@ describe(
       expect(await daemonClientEndpoint(stateDir)).toBeNull();
     }, 30_000);
 
-    it("auto-starts background daemon when invoking `daemon ui` on a fresh stateDir", async () => {
+    it("starts background daemon when invoking `daemon start` on a fresh stateDir", async () => {
       const env: NodeJS.ProcessEnv = {
         ...process.env,
         IPAB_DAEMON_IDLE_TIMEOUT_MS: "30000",
@@ -177,26 +182,25 @@ describe(
       const endpointPath = join(stateDir, "swarm-daemon", "endpoint.json");
       expect(existsSync(endpointPath)).toBe(false);
 
-      const uiRes = await runDistCli(
-        ["--state-dir", stateDir, "--json", "daemon", "ui"],
+      const startRes = await runDistCli(
+        ["--state-dir", stateDir, "--json", "daemon", "start"],
         env,
       );
-      expect(uiRes.code, uiRes.stderr).toBe(0);
-      const ui = JSON.parse(uiRes.stdout) as {
+      expect(startRes.code, startRes.stderr).toBe(0);
+      const started = JSON.parse(startRes.stdout) as {
+        status: string;
         pid: number;
         port: number;
-        url: string;
         stateDir: string;
-        opened: boolean;
       };
-      spawnedPids.push(ui.pid);
-      expect(ui.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
-      expect(ui.opened).toBe(false);
+      spawnedPids.push(started.pid);
+      expect(started.status).toBe("started");
+      expect(started.port).toBeGreaterThan(0);
       expect(existsSync(endpointPath)).toBe(true);
 
       const live = await daemonClientEndpoint(stateDir);
       expect(live).not.toBeNull();
-      expect(live!.pid).toBe(ui.pid);
+      expect(live!.pid).toBe(started.pid);
 
       const client = new DaemonClient({
         stateDir,

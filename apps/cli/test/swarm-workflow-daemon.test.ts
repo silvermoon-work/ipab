@@ -217,14 +217,11 @@ describe("swarmDaemon lifecycle on local Swarm", { tags: ["unit"] }, () => {
         expect(synchronize).not.toHaveBeenCalled();
         const url =
           "https://scope.example/v1/1111111111111111/2222222222222222";
-        await client.swarms.set({ alias: "wake-test", url });
+        wf.state.registerSwarm(url, "wake-test");
+        await client.swarms.remove({ swarm: "wake-test" });
         await vi.waitFor(() => {
           expect(synchronize).toHaveBeenCalledTimes(1);
           expect(getStatus?.().swarms[0]?.sync.status).toBe("ok");
-        });
-        await client.swarms.remove({ swarm: "wake-test" });
-        await vi.waitFor(() => {
-          expect(synchronize).toHaveBeenCalledTimes(2);
         });
         expect(getStatus?.().syncInterval).toBe(60);
         await client.request("POST", "/v1/daemon/shutdown", {});

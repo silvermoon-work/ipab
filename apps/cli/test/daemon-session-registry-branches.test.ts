@@ -2454,5 +2454,389 @@ describe(
 
       await reg.shutdown();
     });
+
+    it("covers validateJsonSchema edge cases, accessors, waitForSessionChange/Exit aborts, killSession/removeSession, and legacy ui/resourceUri", async () => {
+      // 1. validateJsonSchema: null-prototype object & missing required property
+      const nullProtoObj = Object.create(null) as Record<string, unknown>;
+      nullProtoObj.a = "ok";
+      expect(
+        validateJsonSchema(nullProtoObj, {
+          type: "object",
+          required: ["a", "missingKey"],
+          properties: { a: { type: "string" } },
+        }),
+      ).not.toBeNull();
+
+      const dir = await makeTempDir("dsr-edge-misc");
+      const runHost = new FakeSessionRunHost();
+
+      // 2. startManagedApp without runHost throws
+      const noRunHostReg = new SessionRegistry({
+        stateDir: dir,
+        resolveTarget: (x) => Promise.resolve(x),
+      });
+      await expect(
+        noRunHostReg.openSession({ target: FAKE_BUNDLE_CID }),
+      ).rejects.toThrow();
+
+      // 3. Unknown session accessors & helpers
+      expect(noRunHostReg.verifySessionUiToken("missing", "tok")).toBe(false);
+      expect(noRunHostReg.getSessionUiToken("missing")).toBeNull();
+      expect(noRunHostReg.getSessionBrowserHostPath("missing")).toBeNull();
+      expect(noRunHostReg.getPreferredViewUri("missing")).toBeNull();
+      expect(noRunHostReg.getSessionBrowserSnapshot("missing")).toBeNull();
+      expect(noRunHostReg.getSessionStateEvent("missing")).toBeNull();
+      expect(await noRunHostReg.removeSession("missing")).toEqual({
+        removed: false,
+        runId: null,
+      });
+
+      // 4. Legacy _meta["ui/resourceUri"] tool discovery + resource without mimeType + detached health summary
+      const legacyClient: DownstreamMcpClient = {
+        listTools: () =>
+          Promise.resolve({
+            tools: [
+              {
+                name: "legacy_tool",
+                inputSchema: { type: "object", properties: {} },
+                _meta: { "ui/resourceUri": "ui://legacy/view" },
+              },
+            ],
+          }),
+        listResources: () =>
+          Promise.resolve({
+            resources: [{ uri: "ui://legacy/view", name: "Legacy" }],
+          }),
+        callTool: () =>
+          Promise.resolve({ content: [{ type: "text", text: "ok" }] }),
+        readResource: () =>
+          Promise.resolve({
+            contents: [
+              { uri: "ui://legacy/view", text: "<html>legacy</html>" },
+            ],
+          }),
+        close: () => Promise.resolve(),
+      };
+      type FakeExit2 = {
+        code: number | null;
+        exitCode: number;
+        signal: NodeJS.Signals | null;
+        cancelled: boolean;
+        outputCid: string | null;
+        error?: string;
+      };
+      let resolveExitCancelled: ((v: FakeExit2) => void) | undefined;
+      let resolveExitExternal: ((v: FakeExit2) => void) | undefined;
+      let resolveExitSigabrt: ((v: FakeExit2) => void) | undefined;
+      let startIdx = 0;
+
+      const reg = new SessionRegistry({
+        stateDir: dir,
+        graceMs: 50,
+        runHost,
+        resolveTarget: (x) => Promise.resolve(x),
+        isProcessAlive: (pid) => pid === 77777,
+        createDownstreamClient: () => Promise.resolve(legacyClient),
+        startManagedApp: () => {
+          startIdx += 1;
+          const idx = startIdx;
+          const exited = new Promise<FakeExit2>((res) => {
+            if (idx === 1) resolveExitCancelled = res;
+            else if (idx === 2) resolveExitExternal = res;
+            else if (idx === 3) resolveExitSigabrt = res;
+          });
+          // Intentionally omit `kill` on idx === 4 to exercise killProcessTree fallback
+          return {
+            pid:
+              idx === 1
+                ? 77771
+                : idx === 2
+                  ? 77772
+                  : idx === 3
+                    ? 77773
+                    : 999999999,
+            ready: Promise.resolve({
+              version: 1 as const,
+              appCid: FAKE_APP_CID,
+              bundleCid: FAKE_BUNDLE_CID,
+              interfaces: {
+                mcp: {
+                  transport: "streamable-http" as const,
+                  url: `http://127.0.0.1:${4100 + idx}/mcp`,
+                },
+              },
+            }),
+            exited,
+            close: () => Promise.resolve(),
+          };
+        },
+      });
+
+      const s1 = (
+        await reg.openSession({ target: FAKE_BUNDLE_CID }, "vp-legacy")
+      ).session;
+      expect(reg.getPreferredViewUri(s1.sessionId)).toBe("ui://legacy/view");
+      expect(
+        reg.listSessions({ status: "active" }).length,
+      ).toBeGreaterThanOrEqual(1);
+      expect(reg.listSessions({ status: "crashed" })).toHaveLength(0);
+
+      // Detach s1 so counts() tracks detachedSessions
+      await reg.onViewportDisconnected("vp-legacy");
+      expect(reg.counts().detachedSessions).toBeGreaterThanOrEqual(1);
+
+      // reportOpenSessionMetadata: revision regression rejected, targetBaseCid + finished accepted
+      const runId1 = s1.runId!;
+      expect(
+        reg.reportOpenSessionMetadata(runId1, {
+          sequence: 1,
+          revision: 3,
+          status: "open",
+          inputCid: FAKE_BUNDLE_CID,
+          targetBaseCid: FAKE_BUNDLE_CID,
+          lastSavedRevision: 3,
+          dirty: false,
+          changedFromInput: true,
+        }),
+      ).toBe(true);
+      expect(
+        reg.reportOpenSessionMetadata(runId1, {
+          sequence: 2,
+          revision: 1, // regression < 3
+          status: "open",
+          inputCid: FAKE_BUNDLE_CID,
+          lastSavedRevision: 1,
+          dirty: false,
+          changedFromInput: false,
+        }),
+      ).toBe(false);
+      expect(
+        reg.reportOpenSessionMetadata(runId1, {
+          sequence: 3,
+          revision: 4,
+          status: "finished",
+          inputCid: FAKE_BUNDLE_CID,
+          lastSavedRevision: 4,
+          dirty: false,
+          changedFromInput: true,
+          outcome: {
+            status: "finished",
+            bundleCid: FAKE_BUNDLE_CID,
+            revision: 4,
+          },
+        }),
+      ).toBe(true);
+
+      // waitForSessionEvent / waitForSessionExit with pre-aborted & mid-wait aborted signals (Error & non-Error reason)
+      const preAbortErr = new AbortController();
+      preAbortErr.abort(new Error("pre-abort-err"));
+      await expect(
+        reg.waitForSessionEvent(s1.sessionId, 9999, 5000, preAbortErr.signal),
+      ).resolves.toMatchObject({ changed: false });
+      await expect(
+        reg.waitForSessionExit(s1.sessionId, preAbortErr.signal),
+      ).rejects.toThrow("pre-abort-err");
+
+      const preAbortStr = new AbortController();
+      preAbortStr.abort("non-error-reason");
+      await expect(
+        reg.waitForSessionExit(s1.sessionId, preAbortStr.signal),
+      ).rejects.toThrow(/Wait aborted/i);
+
+      const midAbort = new AbortController();
+      const midWaitP = reg.waitForSessionExit(s1.sessionId, midAbort.signal);
+      setTimeout(() => {
+        midAbort.abort(new Error("mid-abort"));
+      }, 10);
+      await expect(midWaitP).rejects.toThrow("mid-abort");
+
+      const midAbortStr = new AbortController();
+      const midWaitStrP = reg.waitForSessionExit(
+        s1.sessionId,
+        midAbortStr.signal,
+      );
+      setTimeout(() => {
+        midAbortStr.abort("mid-str");
+      }, 10);
+      await expect(midWaitStrP).rejects.toThrow(/Wait aborted/i);
+
+      // Finalize s1 as cancelled, s2 as external interruption (SIGTERM), s3 as SIGABRT
+      resolveExitCancelled?.({
+        code: null,
+        exitCode: 130,
+        signal: "SIGINT",
+        cancelled: true,
+        outputCid: null,
+      });
+      const s2 = (await reg.openSession({ target: FAKE_BUNDLE_CID })).session;
+      resolveExitExternal?.({
+        code: null,
+        exitCode: 143,
+        signal: "SIGTERM",
+        cancelled: false,
+        outputCid: null,
+      });
+      const s3 = (await reg.openSession({ target: FAKE_BUNDLE_CID })).session;
+      resolveExitSigabrt?.({
+        code: 134,
+        exitCode: 134,
+        signal: "SIGABRT",
+        cancelled: false,
+        outputCid: null,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(["finished", "interrupted"]).toContain(
+        reg.snapshotSession(s1.sessionId)?.status,
+      );
+      expect(reg.snapshotSession(s2.sessionId)?.status).toBe("interrupted");
+      expect(reg.snapshotSession(s3.sessionId)?.status).toBe("crashed");
+
+      // killSession on managedApp without .kill (falls back to killProcessTree)
+      const s4 = (await reg.openSession({ target: FAKE_BUNDLE_CID })).session;
+      const killed4 = await reg.killSession(s4.sessionId);
+      expect(killed4.status).toBe("interrupted");
+
+      // removeSession on disconnected with live pid (SESSION_PROCESS_ALIVE) vs dead pid (removed: true) vs active (SESSION_ACTIVE)
+      const sLiveDisc = await reg.registerCliSession({
+        mode: "open",
+        pid: 77777,
+        mcpUrl: "http://127.0.0.1:4201/mcp",
+      });
+      await reg.disconnectSession(sLiveDisc.sessionId, "disconnected");
+      await expect(
+        reg.removeSession(sLiveDisc.sessionId),
+      ).rejects.toMatchObject({ code: "SESSION_PROCESS_ALIVE" });
+
+      const sDeadDisc = await reg.registerCliSession({
+        mode: "open",
+        pid: 88888,
+        mcpUrl: "http://127.0.0.1:4202/mcp",
+      });
+      await reg.disconnectSession(sDeadDisc.sessionId, "disconnected");
+      expect(await reg.removeSession(sDeadDisc.sessionId)).toMatchObject({
+        removed: true,
+      });
+
+      const sActiveRm = await reg.registerCliSession({
+        mode: "open",
+        pid: 88889,
+        mcpUrl: "http://127.0.0.1:4203/mcp",
+      });
+      await expect(
+        reg.removeSession(sActiveRm.sessionId),
+      ).rejects.toMatchObject({ code: "SESSION_ACTIVE" });
+
+      // 5. closeSessionVerified save exit variants: cancelled, external interruption (SIGTERM), non-zero crash
+      for (const exitVariant of [
+        {
+          code: 130,
+          exitCode: 130,
+          signal: null,
+          cancelled: true,
+          outputCid: null,
+        },
+        {
+          code: null,
+          exitCode: 143,
+          signal: "SIGTERM" as const,
+          cancelled: false,
+          outputCid: null,
+        },
+        {
+          code: 1,
+          exitCode: 1,
+          signal: null,
+          cancelled: false,
+          outputCid: null,
+        },
+      ]) {
+        const triggers: Array<() => void> = [];
+        const finishApp = new FakeDownstreamApp()
+          .addTool({
+            name: "finish",
+            inputSchema: { type: "object", properties: {} },
+            handler: () => {
+              setTimeout(() => {
+                for (const t of triggers) t();
+              }, 10);
+              return {
+                content: [{ type: "text", text: "ok" }],
+                structuredContent: { bundleCid: FAKE_BUNDLE_CID },
+              };
+            },
+          })
+          .addView({
+            uri: "ui://meta/v",
+            html: "<html>meta</html>",
+          });
+        const regVar = new SessionRegistry({
+          stateDir: dir,
+          graceMs: 50,
+          runHost,
+          resolveTarget: (x) => Promise.resolve(x),
+          createDownstreamClient: () => {
+            const base = finishApp.asClient();
+            return Promise.resolve({
+              ...base,
+              readResource: async (params: { uri: string }) => {
+                const res = await base.readResource(params);
+                return {
+                  ...res,
+                  _meta: { ui: { prefersBorder: true } },
+                  contents: res.contents.map((c) => ({
+                    ...c,
+                    _meta: { ui: { prefersBorder: false } },
+                  })),
+                };
+              },
+            });
+          },
+          startManagedApp: () => ({
+            pid: 66000,
+            ready: Promise.resolve({
+              version: 1 as const,
+              appCid: FAKE_APP_CID,
+              bundleCid: FAKE_BUNDLE_CID,
+              interfaces: {
+                mcp: {
+                  transport: "streamable-http" as const,
+                  url: "http://127.0.0.1:4399/mcp",
+                },
+              },
+            }),
+            exited: new Promise((res) => {
+              triggers.push(() => {
+                res(exitVariant);
+              });
+            }),
+            close: () => Promise.resolve(),
+          }),
+        });
+        const sv = (
+          await regVar.openSession({ target: FAKE_BUNDLE_CID }, "vp-v")
+        ).session.sessionId;
+        if (exitVariant.cancelled) {
+          // Exercise fetchViewHtml with both result._meta and entry._meta
+          const htmlRes = await regVar.fetchViewHtml(sv, "ui://meta/v");
+          expect(htmlRes.meta).toBeDefined();
+          // Detach then reuse detached session with viewportId + openBrowser
+          await regVar.onViewportDisconnected("vp-v");
+          const reused = await regVar.openSession(
+            { target: FAKE_BUNDLE_CID, openBrowser: false },
+            "vp-v2",
+          );
+          expect(reused.session).toBeDefined();
+        }
+        const closedVar = await regVar.closeSessionVerified({
+          sessionId: sv,
+          action: "save",
+          waitTimeoutMs: 500,
+        });
+        expect(closedVar.status).toBe("failed");
+        await regVar.shutdown();
+      }
+
+      await reg.shutdown();
+    });
   },
 );

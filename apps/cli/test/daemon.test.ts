@@ -129,6 +129,7 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       "--state-dir",
       stateDir,
       "daemon",
+      "run",
     ]);
     expect(mocks.spawn.mock.calls[0]?.[2]).toMatchObject({
       detached: true,
@@ -216,7 +217,7 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       },
     });
     const base = `http://127.0.0.1:${boundPort}`;
-    expect((await fetch(`${base}/`, { method: "HEAD" })).status).toBe(200);
+    expect((await fetch(`${base}/`, { method: "HEAD" })).status).toBe(403);
     expect((await fetch(`${base}/api/status`, { method: "HEAD" })).status).toBe(
       200,
     );

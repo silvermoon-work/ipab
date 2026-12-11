@@ -102,7 +102,7 @@ describe(
       return dir;
     };
 
-    it("TC-L1: parses skills grammar, validates arguments (exit code 2), and exposes discoverable help", async () => {
+    it("TC-L1: parses skill grammar, validates arguments (exit code 2), and exposes discoverable help", async () => {
       const schemaCid = (await encodeSchema(NOTE_TYPE)).cid.toString();
 
       expect(
@@ -110,7 +110,7 @@ describe(
           "--json",
           "--swarm",
           "work",
-          "skills",
+          "skill",
           "sync",
           "ipab/skills/global/ipab",
           "--agent",
@@ -118,29 +118,29 @@ describe(
           "--agent",
           "claude-code",
           "--dry-run",
-          "--override-existing",
+          "--replace",
           "--yes",
-          "--no-force",
+          "--no-refresh",
         ]),
       ).toMatchObject({
-        path: "skills sync",
+        path: "skill sync",
         flags: { json: true, swarm: "work" },
         positional: ["ipab/skills/global/ipab"],
         agents: ["github-copilot", "claude-code"],
         options: {
           "dry-run": true,
-          "override-existing": true,
+          replace: true,
           yes: true,
-          "no-force": true,
+          "no-refresh": true,
         },
       });
-      expect(parse(["skills", "list", "--force"])).toMatchObject({
-        path: "skills list",
-        options: { force: true },
+      expect(parse(["skill", "list", "--refresh"])).toMatchObject({
+        path: "skill list",
+        options: { refresh: true },
       });
       expect(
         parse([
-          "skills",
+          "skill",
           "set",
           "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
           "--global",
@@ -149,60 +149,52 @@ describe(
           "--replace",
         ]),
       ).toMatchObject({
-        path: "skills set",
+        path: "skill set",
         types: [schemaCid],
         options: { global: true, replace: true },
       });
       expect(
-        parse([
-          "skills",
-          "remove",
-          "--global",
-          "my-skill",
-          "--type",
-          schemaCid,
-        ]),
+        parse(["skill", "rm", "my-skill", "--type", schemaCid]),
       ).toMatchObject({
-        path: "skills remove",
+        path: "skill rm",
+        positional: ["my-skill"],
         types: [schemaCid],
-        options: { global: "my-skill" },
       });
-      expect(
-        parse(["skills", "show", schemaCid, "--no-refresh"]),
-      ).toMatchObject({
-        path: "skills show",
-        positional: [schemaCid],
-        options: { "no-refresh": true },
-      });
+      expect(parse(["skill", "show", schemaCid, "--no-refresh"])).toMatchObject(
+        {
+          path: "skill show",
+          positional: [schemaCid],
+          options: { "no-refresh": true },
+        },
+      );
 
       for (const args of [
-        ["skills", "sync", "--all"],
-        ["skills", "sync", "--agent"],
-        ["skills", "list", "unexpected"],
-        ["skills", "list", "--agent", "github-copilot"],
-        ["skills", "list", "--override-existing"],
-        ["skills", "sync", "--override-existing", "--override-existing"],
-        ["--swarm", "one", "--swarm", "two", "skills", "list"],
-        ["skills", "sync", "--swarm", "work"],
-        ["skills", "list", "--force", "--no-force"],
+        ["skill", "sync", "--all"],
+        ["skill", "sync", "--agent"],
+        ["skill", "list", "unexpected"],
+        ["skill", "list", "--agent", "github-copilot"],
+        ["skill", "list", "--replace"],
+        ["skill", "sync", "--replace", "--replace"],
+        ["--swarm", "one", "--swarm", "two", "skill", "list"],
+        ["skill", "list", "--refresh", "--no-refresh"],
         [
-          "skills",
+          "skill",
           "set",
           "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
         ],
-        ["skills", "remove"],
-        ["skills", "remove", "--global", "a", "--global", "b"],
-        ["skills", "remove", "--global", "Bad_Name"],
+        ["skill", "rm"],
+        ["skill", "rm", "a", "b"],
+        ["skill", "rm", "Bad_Name"],
         [
-          "skills",
+          "skill",
           "set",
           "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
           "--type",
           "not-a-cid",
         ],
-        ["skills", "show"],
-        ["skills", "show", schemaCid, "extra"],
-        ["skills", "show", schemaCid, "--refresh", "--no-refresh"],
+        ["skill", "show"],
+        ["skill", "show", schemaCid, "extra"],
+        ["skill", "show", schemaCid, "--refresh", "--no-refresh"],
       ])
         expect(() => parse(args)).toThrow(
           expect.objectContaining({
@@ -212,19 +204,15 @@ describe(
           }),
         );
 
-      expect(help()).toContain("skills");
-      const groupHelp = help("skills");
-      for (const sub of ["list", "show", "set", "remove", "sync"])
+      expect(help()).toContain("skill");
+      const groupHelp = help("skill");
+      for (const sub of ["list", "show", "set", "rm", "sync"])
         expect(groupHelp).toContain(sub);
-      expect(help("skills sync")).toContain("--dry-run");
-      expect(help("skills sync")).toContain("--override-existing");
-      expect(help("skills sync")).toContain("~/.agents/skills");
-      expect(help("skills sync")).toContain("skills@1.9.1");
-      expect(help("skills sync")).toContain("Node >=22.20.0");
-      expect(help("skills list")).toContain("no --all");
-      expect(help("skills show")).toContain("SCHEMA_OR_CONTENT");
-      expect(help("skills set")).toContain("--replace");
-      expect(help("skills remove")).toContain("--global");
+      expect(help("skill sync")).toContain("--dry-run");
+      expect(help("skill sync")).toContain("--replace");
+      expect(help("skill show")).toContain("SCHEMA_OR_CONTENT");
+      expect(help("skill set")).toContain("--replace");
+      expect(help("skill rm")).toContain("--type");
     });
 
     it(
@@ -298,7 +286,7 @@ describe(
         // Reject bare SKILL.md directory without .bundle.yaml
         const bareRes = captureIo();
         const bareCode = await runCli(
-          ["--state-dir", stateDir, "skills", "set", bareDir, "--global"],
+          ["--state-dir", stateDir, "skill", "set", bareDir, "--global"],
           bareRes.io,
           env,
         );
@@ -311,7 +299,7 @@ describe(
             "--state-dir",
             stateDir,
             "--json",
-            "skills",
+            "skill",
             "set",
             skillACar,
             "--global",
@@ -344,7 +332,7 @@ describe(
           [
             "--state-dir",
             stateDir,
-            "skills",
+            "skill",
             "set",
             skillACid,
             "--global",
@@ -365,7 +353,7 @@ describe(
           [
             "--state-dir",
             stateDir,
-            "skills",
+            "skill",
             "set",
             skillBDir,
             "--type",
@@ -382,7 +370,7 @@ describe(
           [
             "--state-dir",
             stateDir,
-            "skills",
+            "skill",
             "set",
             skillBDir,
             "--type",
@@ -396,10 +384,10 @@ describe(
         expect(replaceRes.stdout).toContain("Skill: doc-helper");
         expect(replaceRes.stdout).toContain("(updated)");
 
-        // TC-L4: skills show by exact schemaCid, local content .car, Swarm URI, content CID, and unmapped schemaCid
+        // TC-L4: skill show by exact schemaCid, local content .car, Swarm URI, content CID, and unmapped schemaCid
         const showSchemaRes = captureIo();
         const showSchemaCode = await runCli(
-          ["--state-dir", stateDir, "--json", "skills", "show", noteSchemaCid],
+          ["--state-dir", stateDir, "--json", "skill", "show", noteSchemaCid],
           showSchemaRes.io,
           env,
         );
@@ -424,7 +412,7 @@ describe(
         });
         const showLocalRes = captureIo();
         const showLocalCode = await runCli(
-          ["--state-dir", stateDir, "--json", "skills", "show", noteCar],
+          ["--state-dir", stateDir, "--json", "skill", "show", noteCar],
           showLocalRes.io,
           env,
         );
@@ -439,7 +427,7 @@ describe(
         // Publish content Bundle (Artifact-wrapped) to local Swarm and show by Swarm URI and by content CID
         const pubRes = captureIo();
         const pubCode = await runCli(
-          ["--state-dir", stateDir, "publish", "docs/note", noteCar],
+          ["--state-dir", stateDir, "fs", "publish", "docs/note", noteCar],
           pubRes.io,
           env,
         );
@@ -451,7 +439,7 @@ describe(
             "--state-dir",
             stateDir,
             "--json",
-            "skills",
+            "skill",
             "show",
             "ipab://local/docs/note",
           ],
@@ -469,7 +457,7 @@ describe(
 
         const showCidRes = captureIo();
         const showCidCode = await runCli(
-          ["--state-dir", stateDir, "--json", "skills", "show", noteCid],
+          ["--state-dir", stateDir, "--json", "skill", "show", noteCid],
           showCidRes.io,
           env,
         );
@@ -488,7 +476,7 @@ describe(
             "--state-dir",
             stateDir,
             "--json",
-            "skills",
+            "skill",
             "show",
             unmappedSchemaCid,
           ],
@@ -499,14 +487,11 @@ describe(
         expect(unmappedRes.stderr).toContain(
           `No Skill associated with Schema ${unmappedSchemaCid}`,
         );
-        expect(unmappedRes.stderr).toContain(
-          `ipab skills set SKILL --type ${unmappedSchemaCid}`,
-        );
 
-        // TC-L5: skills list shows dual tables & typeSkills + description in --json
+        // TC-L5: skill list shows dual tables & typeSkills + description in --json
         const listTextRes = captureIo();
         const listTextCode = await runCli(
-          ["--state-dir", stateDir, "skills", "list"],
+          ["--state-dir", stateDir, "skill", "list"],
           listTextRes.io,
           env,
         );
@@ -517,7 +502,7 @@ describe(
 
         const listJsonRes = captureIo();
         const listJsonCode = await runCli(
-          ["--state-dir", stateDir, "--json", "skills", "list"],
+          ["--state-dir", stateDir, "--json", "skill", "list"],
           listJsonRes.io,
           env,
         );
@@ -542,15 +527,14 @@ describe(
           }),
         ]);
 
-        // TC-L3: skills remove removes both targets atomically and errors with SKILL_NOT_FOUND on repeat
+        // TC-L3: skill rm removes both targets atomically and errors with SKILL_NOT_FOUND on repeat
         const remRes = captureIo();
         const remCode = await runCli(
           [
             "--state-dir",
             stateDir,
-            "skills",
-            "remove",
-            "--global",
+            "skill",
+            "rm",
             "doc-helper",
             "--type",
             noteSchemaCid,
@@ -567,8 +551,8 @@ describe(
             "--state-dir",
             stateDir,
             "--json",
-            "skills",
-            "remove",
+            "skill",
+            "rm",
             "--type",
             noteSchemaCid,
           ],

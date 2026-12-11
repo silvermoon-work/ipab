@@ -787,7 +787,7 @@ describe(
       const ownerMembers = await runMemberCli(
         [
           "--json",
-          "hub",
+          "swarm",
           "member",
           "list",
           "--url",
@@ -861,7 +861,12 @@ describe(
         alias: "work",
       });
 
-      const membersCli = await runMemberCli(["--json", "swarm", "members"]);
+      const membersCli = await runMemberCli([
+        "--json",
+        "swarm",
+        "member",
+        "list",
+      ]);
       expect(membersCli.code, membersCli.err).toBe(0);
       expect(JSON.parse(membersCli.out)).toMatchObject({ mode: "hub" });
 
@@ -1276,13 +1281,13 @@ describe(
       const diag = queryDiagnosticEvents(memberState, { limit: 50 });
       expect(diag.items.some((ev) => ev.source === "daemon-hub")).toBe(true);
 
-      const consoleCid = service.builtins.appCids.get("system-console")!;
+      const consoleCid = service.builtins.appCids.get("console")!;
       const preparedConsoleRun = await client.request<{ runId: string }>(
         "POST",
         "/v1/runs/prepare",
         {
           origin: "exec",
-          appCid: "builtin:app.system-console",
+          appCid: "builtin://console",
           history: false,
           retain: false,
         },

@@ -1,31 +1,48 @@
 # IPAB 操作参考
 
-IPAB CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均为单数名词，所有删除动词统一为 `rm`：
+IPAB
+CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均为单数名词，所有删除动词统一为
+`rm`：
 
-- **Layer 1（共享文件系统）**：`fs`（`ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`）
-- **Layer 2（进程、应用与会话）**：`open`、`exec`、`session`（`list`、`show`、`view`、`call`、`close`、`kill`、`rm`）、`mcp`
-- **Layer 3（共享域）**：`swarm`（`list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list|set|rm`、`request list|approve|reject`、`authority update`）
-- **Layer 4（绑定、模板、Skill、打包与本机运维）**：`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon`
+- **Layer
+  1（共享文件系统）**：`fs`（`ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`）
+- **Layer
+  2（进程、应用与会话）**：`open`、`exec`、`session`（`list`、`show`、`view`、`call`、`close`、`kill`、`rm`）、`mcp`
+- **Layer
+  3（共享域）**：`swarm`（`list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list|set|rm`、`request list|approve|reject`、`authority update`）
+- **Layer
+  4（绑定、模板、Skill、打包与本机运维）**：`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon`
 
 内置引用统一使用 `builtin://` URI：
+
 - 内置 App：`builtin://console`（系统控制台）、`builtin://swarm-explorer`（Swarm 浏览器）
 - 内置 Schema：`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`
 
 ## 全局选项与参数位置规则
 
-全局选项包括 `--swarm URL_OR_ALIAS`、`--json`、`--state-dir PATH`、`--store-gateway URL`、`-h/--help`、`--version`。
+全局选项包括
+`--swarm URL_OR_ALIAS`、`--json`、`--state-dir PATH`、`--store-gateway URL`、`-h/--help`、`--version`。
 
-- **前后置自由**：除 `exec` 外，所有命令均支持将全局选项放在命令之前或命令之后（也可混合放置）。例如 `ipab --swarm work fs ls` 与 `ipab fs ls --swarm work --json` 等价。
-- **`exec` 例外**：`ipab exec` 在遇到第一个位置参数 `APP` 后立即停止解析 IPAB 选项，并将后续所有参数（包括 `--json`、`--swarm`、`--help`）原样透传给 App；IPAB 自身选项必须放在 `APP` 之前。
-- **多域重复**：仅 `binding set` 与 `binding rm` 允许重复传入多个 `--swarm`；其他接受 `--swarm` 的命令重复传入会报参数错误（退出码 `2`）。
-- **URI 与 `--swarm` 冲突**：当 `ipab://<swarm>/<path>` 中的 Swarm 与显式 `--swarm` 指向不同 Swarm 时，直接报参数冲突（退出码 `2`）。
-- **`--json` 限制**：`fs cat`、`mcp`、`daemon run` 将 stdout 保留给原始字节流或协议流，不支持 `--json`。
+- **前后置自由**：除 `exec`
+  外，所有命令均支持将全局选项放在命令之前或命令之后（也可混合放置）。例如
+  `ipab --swarm work fs ls` 与 `ipab fs ls --swarm work --json` 等价。
+- **`exec` 例外**：`ipab exec` 在遇到第一个位置参数 `APP`
+  后立即停止解析 IPAB 选项，并将后续所有参数（包括
+  `--json`、`--swarm`、`--help`）原样透传给 App；IPAB 自身选项必须放在 `APP`
+  之前。
+- **多域重复**：仅 `binding set` 与 `binding rm` 允许重复传入多个
+  `--swarm`；其他接受 `--swarm` 的命令重复传入会报参数错误（退出码 `2`）。
+- **URI 与 `--swarm` 冲突**：当 `ipab://<swarm>/<path>` 中的 Swarm 与显式
+  `--swarm` 指向不同 Swarm 时，直接报参数冲突（退出码 `2`）。
+- **`--json` 限制**：`fs cat`、`mcp`、`daemon run`
+  将 stdout 保留给原始字节流或协议流，不支持 `--json`。
 
 ## Swarm 与内容定位
 
 Swarm 是人与 Agents 共同的信息共享域。IPAB 支持两种 Swarm 形态：
 内置单机 `local` Swarm（未显式设置默认 Swarm 时默认使用，无需外部服务即可使用
-`fs`、`open`、`exec`、`binding`、`template`、`skill`）与自托管 Hub Swarm（零 Kubo
+`fs`、`open`、`exec`、`binding`、`template`、`skill`）与自托管 Hub
+Swarm（零 Kubo
 客户端通过稳定 HTTPS URL 直连自托管 Hub，用于跨设备协作）。
 不同 Swarm 的同名路径可以指向不同内容。本机别名只是选择 Swarm 的快捷方式，不是跨设备身份；
 保留别名 `local` 不可分配给远端 Swarm，也不可删除。
@@ -42,24 +59,30 @@ ipab fs search hello --json
 ipab fs search hello --all
 ```
 
-`doctor` 只读检查本机状态、HOME 身份、Swarm 登记与随包 IPAB Skill（完全零 Kubo）；
-`doctor --fix --yes` 经授权补齐缺失的本机状态或身份组件，并全局安装或更新随包 IPAB
+`doctor` 只读检查本机状态、HOME 身份、Swarm 登记与随包 IPAB
+Skill（完全零 Kubo）；
+`doctor --fix --yes`
+经授权补齐缺失的本机状态或身份组件，并全局安装或更新随包 IPAB
 Skill（无需先加入 Swarm，不覆盖自定义内容或 Swarm 管理的 Skill）。
 
-`fs search QUERY` 要求必填关键字（1..256 字符），默认检索当前 Swarm（未保存默认时为
-`local`；匹配路径及 Bundle `title`/`description`，非正文全文搜索）；`--all` 检索所有
+`fs search QUERY`
+要求必填关键字（1..256 字符），默认检索当前 Swarm（未保存默认时为
+`local`；匹配路径及 Bundle `title`/`description`，非正文全文搜索）；`--all`
+检索所有
 已登记 Swarm，不能与 `--swarm` 或 `--current` 同用。支持 `--prefix PATH`、
 `--kind all|bundle|dir|file`、`--schema CID`（支持 `builtin://schema/<name>`）、
 `--limit N`（1..100）、`--offset N` 及 `--refresh` / `--no-refresh`。
 
 `ipab://work/notes/hello` 使用本机别名，`ipab:///notes/hello` 使用显式 `--swarm`
-或当前默认 Swarm；空路径 `ipab:///` 或 `ipab://work/` 解析到该 Swarm 已验证的根状态
+或当前默认 Swarm；空路径 `ipab:///` 或 `ipab://work/`
+解析到该 Swarm 已验证的根状态
 （可用 `fs get` 或 `open` 查看）。跨设备传递引用时使用 `--json` 返回的
 `matches[].reference` 完整 URI。
 
 ### 创建、接入与管理自托管 Hub Swarm
 
-客户端统一使用 `ipab swarm` 管理 Swarm（无论 Member 还是 Owner 视角）；Hub 服务端
+客户端统一使用 `ipab swarm`
+管理 Swarm（无论 Member 还是 Owner 视角）；Hub 服务端
 运维位于独立包 `@ipab/hub`（`ipab-hub`）。
 
 ```sh
@@ -88,8 +111,10 @@ ipab swarm sync --swarm work
 Hub 管理子命令（`swarm member`、`swarm request`、`swarm authority`）可通过
 `--swarm <ALIAS_OR_URL>`（或默认 Swarm）定位，也支持直连模式同时传入
 `--url <HUB_URL> --owner <PUBKEY>`（不可与 `--swarm` 混用）。
-本地遗忘某个远端 Swarm 登记用 `ipab swarm rm work`（不撤销远端成员资格，不可删除 `local`）。
-`swarm status` 展示当前 Swarm 的 HEAD、身份与 Meta 摘要；`swarm sync` 显式拉取并校验最新 HEAD。
+本地遗忘某个远端 Swarm 登记用 `ipab swarm rm work`（不撤销远端成员资格，不可删除
+`local`）。
+`swarm status` 展示当前 Swarm 的 HEAD、身份与 Meta 摘要；`swarm sync`
+显式拉取并校验最新 HEAD。
 
 个人账号资料与单域成员资料统一由 `profile` 管理：
 
@@ -119,21 +144,30 @@ ipab fs cat ipfs://<CID> --raw > output.bin
 ```
 
 `fs ls` / `fs stat` / `fs cat` 支持 Swarm 路径、`ipab://<swarm>/<path>` URI 以及
-不可变内容直读 `ipfs://<CID>[/<subpath>]`（直接按 CID 读取时须带 `ipfs://` 前缀）。
+不可变内容直读 `ipfs://<CID>[/<subpath>]`（直接按 CID 读取时须带 `ipfs://`
+前缀）。
 `fs cat` 将文件内容或原始 IPLD 块字节流式输出到 stdout：支持 `--offset N`、
-`--bytes N`（1..67108864）、`--raw`（允许在 TTY 输出二进制内容及读取 `dag-cbor` 等非
-UnixFS 原始块）与 `--refresh` / `--no-refresh`；不支持 `--json`（退出码 `2`），且向终端
+`--bytes N`（1..67108864）、`--raw`（允许在 TTY 输出二进制内容及读取 `dag-cbor`
+等非
+UnixFS 原始块）与 `--refresh` / `--no-refresh`；不支持 `--json`（退出码
+`2`），且向终端
 （TTY）输出二进制内容时默认拒绝（需重定向、管道或显式 `--raw`）。
 
 `fs get` 通用导出本地副本，支持普通 UnixFS 文件/目录（如 `runs/.../output`）、
-Bundle/Artifact（默认验证并解包，`--raw` 导出原始 Artifact 节点）、`ipfs://` CID 与
-`builtin://<app>`。带 `--swarm work` 获取裸 CID 时，可从指定远端 Swarm 拉取本机缺失块。
-不指定 `-o` / `--output` 时创建独立临时目录并在 stdout 输出绝对路径；指定输出目录时须为
-新目录或空目录。JSON 结果的 `cid` 是实际内容，`targetCid` 是原始目标（指向 Artifact 时
+Bundle/Artifact（默认验证并解包，`--raw` 导出原始 Artifact 节点）、`ipfs://`
+CID 与
+`builtin://<app>`。带 `--swarm work`
+获取裸 CID 时，可从指定远端 Swarm 拉取本机缺失块。
+不指定 `-o` / `--output`
+时创建独立临时目录并在 stdout 输出绝对路径；指定输出目录时须为
+新目录或空目录。JSON 结果的 `cid` 是实际内容，`targetCid`
+是原始目标（指向 Artifact 时
 两者不同，迭代时保留 `targetCid` 作为 `--expect` 基线）。
 
-`bundle inspect` 接受目录、CAR、CID 或 `ipab://` URI；其返回的 `schemaCid`（文本输出中的
-`Type CID`）即 `binding set` 所需的 `SCHEMA`。`bundle import` 将本地 CAR 导入本地 Store。
+`bundle inspect` 接受目录、CAR、CID 或 `ipab://` URI；其返回的
+`schemaCid`（文本输出中的
+`Type CID`）即 `binding set` 所需的 `SCHEMA`。`bundle import`
+将本地 CAR 导入本地 Store。
 
 ## 保存、共享与迭代
 
@@ -157,7 +191,8 @@ contentType: text/markdown
 ```
 
 创建 `note.md` 后构建；`bundle build` 默认在源目录下写出 `dist/bundle.car`（可用
-`-o` 指定路径，覆盖已有文件用 `--replace`）并导入本地 Store（可用 `--no-import` 跳过）：
+`-o` 指定路径，覆盖已有文件用 `--replace`）并导入本地 Store（可用 `--no-import`
+跳过）：
 
 ```sh
 ipab bundle build ./note --json
@@ -165,10 +200,13 @@ ipab fs publish notes/hello CONTENT_CID --swarm work
 ipab fs publish notes/hello NEXT_CONTENT_CID --expect OLD_TARGET_CID --swarm work
 ```
 
-`fs publish NAME SOURCE` 为有效 Content Bundle（含 App 与 Meta）建立 Artifact 版本；
-名称须未占用，迭代须提供准确旧目标 CID（同名或 CAS 冲突退出码 `3`，冲突后须重新获取
+`fs publish NAME SOURCE` 为有效 Content
+Bundle（含 App 与 Meta）建立 Artifact 版本；
+名称须未占用，迭代须提供准确旧目标 CID（同名或 CAS 冲突退出码
+`3`，冲突后须重新获取
 当前版本处理差异，不直接覆盖）。注意 JSON 字段区分：`ipab fs get --json` 返回
-`{ cid, targetCid }`（`targetCid` 是目标/Artifact CID），而 `ipab fs publish --json`
+`{ cid, targetCid }`（`targetCid` 是目标/Artifact CID），而
+`ipab fs publish --json`
 返回 `{ cid, contentCid }`（这里的 `cid` 即新目标/Artifact CID，可直接作为下次
 `--expect` 的值）。
 
@@ -181,11 +219,12 @@ ipab fs set notes/raw RAW_CID --replace
 ipab fs rm notes/raw --expect RAW_CID
 ```
 
-内容保留由 UnixFS 树与 GC Roots（`local` 树、Session 输出挂载、Artifact 版本历史、Swarm
+内容保留由 UnixFS 树与 GC Roots（`local`
+树、Session 输出挂载、Artifact 版本历史、Swarm
 同步缓存）统一保障，无需手动 pin/unpin；清理未引用块使用 `ipab store gc`。
 
-`bundle build` 直接打包单目录内容 Bundle；`bundle assemble [SOURCE]` 按 `ipab.yaml` /
-`ipab.build.yaml` 组装多来源配方（不负责代码编译）。应用开发可从
+`bundle build` 直接打包单目录内容 Bundle；`bundle assemble [SOURCE]` 按
+`ipab.yaml` / `ipab.build.yaml` 组装多来源配方（不负责代码编译）。应用开发可从
 `ipab template render --help` 与 `ipab bundle assemble --help` 开始。
 
 ## 应用执行、运行态 Session 与 MCP
@@ -210,20 +249,28 @@ ipab session kill s1
 ipab session rm s1 --delete-output --yes
 ```
 
-- `open` 与 `exec` 默认由本机 Daemon 托管后台 Session 并在浏览器打开 UI（默认 `--open`，
-  传 `--no-open` 禁用自动弹浏览器，传 `--wait` 等待退出，Ctrl-C 仅分离不杀进程，传 `--log`
+- `open` 与 `exec` 默认由本机 Daemon 托管后台 Session 并在浏览器打开 UI（默认
+  `--open`，
+  传 `--no-open` 禁用自动弹浏览器，传 `--wait`
+  等待退出，Ctrl-C 仅分离不杀进程，传 `--log`
   记录日志）。`exec` 在 `APP` 之后的所有参数原样透传给 App（无需 `--`）。
-- 产出自动挂载到 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，可用 `session show`
+- 产出自动挂载到 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，可用
+  `session show`
   查看挂载路径，并用 `fs ls` / `fs stat` / `fs cat` / `fs get` 读取或导出。
-- `session` 统一覆盖运行态与历史终态（8 种 SessionStatus v2 状态：`starting`、`active`、
+- `session` 统一覆盖运行态与历史终态（8 种 SessionStatus
+  v2 状态：`starting`、`active`、
   `detached`、`disconnected`、`closing`、`finished`、`interrupted`、`crashed`）：
-  - `session list` 默认列出活跃及未清理的非终态/中断/崩溃会话，`--all` 包含已归档 `finished` 会话；
+  - `session list` 默认列出活跃及未清理的非终态/中断/崩溃会话，`--all`
+    包含已归档 `finished` 会话；
   - `session show` 查看活跃态视图/工具 Schema 或终态退出码/耗时/日志/输出挂载；
   - `session view` 重新打开或获取会话 UI URL；
-  - `session call` 调用活跃会话暴露的领域工具（`--args JSON` 或 `--args-file PATH`）；
-  - `session close` 优雅关闭会话（可编辑会话显式传 `--save`、`--discard` 或 `--publish TARGET`）；
+  - `session call` 调用活跃会话暴露的领域工具（`--args JSON` 或
+    `--args-file PATH`）；
+  - `session close` 优雅关闭会话（可编辑会话显式传 `--save`、`--discard` 或
+    `--publish TARGET`）；
   - `session kill` 跨平台强杀卡死进程树（不保存，归因为 `interrupted`）；
-  - `session rm` 清理已结束/中断/崩溃记录，传入 `--delete-output` 连带卸载输出挂载（非 TTY 需 `--yes`）。
+  - `session rm` 清理已结束/中断/崩溃记录，传入 `--delete-output`
+    连带卸载输出挂载（非 TTY 需 `--yes`）。
 - `ipab mcp` 启动 stdio → Daemon Streamable HTTP MCP 代理。
 
 ## 类型绑定、模板与 Skill
@@ -239,9 +286,12 @@ ipab binding set SCHEMA_CID ipab:///apps/reader --swarm work --swarm team --repl
 ipab binding rm SCHEMA_CID --swarm work
 ```
 
-`binding` 管理 Swarm 中的 Schema → App 默认关联（省略 `--swarm` 时使用默认 Swarm）。
-`SCHEMA` 支持精确 Schema CID 或 `builtin://schema/<name>`；`APP` 支持 App CID、Swarm URI、
-本地 CAR、已组装目录或 `builtin://<app>`。`binding resolve` 预检给定 Schema 或 Bundle
+`binding` 管理 Swarm 中的 Schema → App 默认关联（省略 `--swarm`
+时使用默认 Swarm）。
+`SCHEMA` 支持精确 Schema CID 或 `builtin://schema/<name>`；`APP` 支持 App
+CID、Swarm URI、
+本地 CAR、已组装目录或 `builtin://<app>`。`binding resolve`
+预检给定 Schema 或 Bundle
 会解析到哪个 App。替换已有绑定须加 `--replace`。
 
 ### 项目模板（`template`）
@@ -255,19 +305,25 @@ ipab template render node hello
 ipab template render web-app dashboard --param webAppDependency=0.1.0-rc.2
 ```
 
-`template list` / `show` / `render` 通过所选 Swarm 根配置的 `templatePath` 解析模板。
-`template render TEMPLATE NAME [DIR]` 省略 `DIR` 时默认输出到 `./NAME`（须为新目录或空目录），
-只渲染 `project/`，支持 `--description TEXT` 和重复 `--param KEY=VALUE`，不运行 hooks 或安装依赖。
+`template list` / `show` / `render` 通过所选 Swarm 根配置的 `templatePath`
+解析模板。
+`template render TEMPLATE NAME [DIR]` 省略 `DIR` 时默认输出到
+`./NAME`（须为新目录或空目录），
+只渲染 `project/`，支持 `--description TEXT` 和重复
+`--param KEY=VALUE`，不运行 hooks 或安装依赖。
 
 ### Skill 管理与同步（`skill`）
 
 标准 Skill Bundle 包含根 `SKILL.md` 和它引用的资源。Swarm 在 `<skillPath>`（默认
 `ipab/skills`）下分为两个扁平子目录：
 
-- `<skillPath>/global/<skill-name>`：全局通用 Skill，随 `skill sync` 同步安装到本机 Agent；
-  新 Swarm 与内置 `local` Swarm 的首个 HEAD 包含 `ipab/skills/global/ipab`（随包 Skill 同时用于
+- `<skillPath>/global/<skill-name>`：全局通用 Skill，随 `skill sync`
+  同步安装到本机 Agent；
+  新 Swarm 与内置 `local` Swarm 的首个 HEAD 包含
+  `ipab/skills/global/ipab`（随包 Skill 同时用于
   `doctor --fix` 的 Agent 引导安装，来源标记为 `bundled:ipab`）。
-- `<skillPath>/types/<schemaCid>`：按 Bundle 类型 1:1 关联的专用 Skill Bundle CID，供 Agent
+- `<skillPath>/types/<schemaCid>`：按 Bundle 类型 1:1 关联的专用 Skill Bundle
+  CID，供 Agent
   按类型通过 `skill show` 发现。
 
 ```sh
@@ -282,9 +338,12 @@ ipab skill sync ipab code-review --agent github-copilot --yes
 ipab skill sync ipab --replace --yes
 ```
 
-`skill rm [NAME] [--type SCHEMA]...` 使用位置参数 `NAME` 删除全局 Skill，使用 `--type` 删除
-类型关联 Skill（至少提供其一）。`skill sync` 仅扫描 `<skillPath>/global/*`；省略 `--agent`
-默认安装到 `universal`（`~/.agents/skills`）；非交互须 `--yes`（仅跳过确认，绝不隐含覆写），
+`skill rm [NAME] [--type SCHEMA]...` 使用位置参数 `NAME` 删除全局 Skill，使用
+`--type` 删除
+类型关联 Skill（至少提供其一）。`skill sync` 仅扫描 `<skillPath>/global/*`；省略
+`--agent`
+默认安装到 `universal`（`~/.agents/skills`）；非交互须
+`--yes`（仅跳过确认，绝不隐含覆写），
 覆写已有文件或本地修改须显式传 `--replace`；`--dry-run` 仅预览不修改文件。
 
 ## 本机存储、配置与守护进程
@@ -302,11 +361,14 @@ ipab daemon stop
 ipab daemon run
 ```
 
-- 裸 `ipab daemon` 仅显示帮助，前台运行使用 `ipab daemon run`，后台生命周期对称提供
-  `start`（幂等）、`stop`（优雅排干退出）、`restart`、`status`（只读不自动拉起，未运行时返回退出码 `1`）。
+- 裸 `ipab daemon` 仅显示帮助，前台运行使用
+  `ipab daemon run`，后台生命周期对称提供
+  `start`（幂等）、`stop`（优雅排干退出）、`restart`、`status`（只读不自动拉起，未运行时返回退出码
+  `1`）。
 - 系统控制台（查看 runs、sessions、connections、storage、diagnostics）：CLI 运行
   `ipab exec builtin://console`；MCP 宿主通过
   `session_exec({ app: "builtin://console", openBrowser: false })` 打开。
-- **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop` 未运行、`session call` 返回工具错误），
+- **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
+  未运行、`session call` 返回工具错误），
   `2` 参数/语法/用法错误，`3` CAS 或命名冲突，`130`/`143` 信号中断。
   按需查看 `ipab --help` 及各命令 `--help`。

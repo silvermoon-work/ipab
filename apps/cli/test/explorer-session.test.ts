@@ -58,7 +58,7 @@ describe("real packaged Explorer session", { tags: ["release-e2e"] }, () => {
           arguments:
             mode === "session_exec"
               ? {
-                  app: "builtin:app.swarm-explorer",
+                  app: "builtin://swarm-explorer",
                   argv: [state],
                   openBrowser: false,
                 }
@@ -77,8 +77,9 @@ describe("real packaged Explorer session", { tags: ["release-e2e"] }, () => {
         expect(JSON.stringify(called)).toContain(state);
         const inspected = await harness.client.sessions.inspect(sessionId);
         expect(inspected.session.appCid).toBe(
-          (await builtinContent()).apps.find((a) => a.name === "swarm-explorer")!
-            .cid,
+          (await builtinContent()).apps.find(
+            (a) => a.name === "swarm-explorer",
+          )!.cid,
         );
         expect(inspected.session.webUrl).toBeNull();
         const hostPath = harness.registry.getSessionBrowserHostPath(sessionId);

@@ -572,7 +572,7 @@ describe("proxy helpers", { tags: ["unit"] }, () => {
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { name: "fs_pin", arguments: { action: "list" } },
+        params: { name: "session_list", arguments: { includeArchived: true } },
       }),
     ).toBe(true);
     expect(
@@ -580,7 +580,7 @@ describe("proxy helpers", { tags: ["unit"] }, () => {
         jsonrpc: "2.0",
         id: 5,
         method: "tools/call",
-        params: { name: "fs_pin", arguments: { action: "pin" } },
+        params: { name: "session_kill", arguments: { sessionId: "s1" } },
       }),
     ).toBe(false);
     expect(
@@ -1750,6 +1750,76 @@ describe(
       expect(
         (frames.find((f) => f.id === 2) as { result?: unknown }).result,
       ).toEqual({ ok: true });
+    });
+
+    it("covers resolveEndpoint returning null, notification without id, default env/registerSignals, and reconnect error formatting", async () => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const frames = collectFrames(stdout);
+
+      // resolveEndpoint returns null -> DAEMON_UNAVAILABLE error for request and silent for notification
+      const proxyNull = new McpStdioProxy({
+        resolveEndpoint: () =>
+          Promise.resolve(null as unknown as DaemonClientEndpointInfo),
+        stdin,
+        stdout,
+        stderr,
+        shutdownTimeoutMs: 50,
+      });
+      const runNull = proxyNull.run();
+      stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/test" })}\n`,
+      );
+      stdin.write(toolsListLine(42));
+      await waitFor(() => frames.some((f) => f.id === 42));
+      stdin.end();
+      await runNull;
+      expect(frames.some((f) => f.id === 42 && "error" in f)).toBe(true);
+
+      // Reconnect failure with HTTP 503 (firstResponse status branch)
+      const stdin2 = new PassThrough();
+      const stdout2 = new PassThrough();
+      const stderr2 = new PassThrough();
+      const frames2 = collectFrames(stdout2);
+      let callNum = 0;
+      const proxy503 = new McpStdioProxy({
+        resolveEndpoint: () => Promise.resolve(stubEndpoint()),
+        fetch: (_input, init) => {
+          callNum += 1;
+          const body = parseInitBody(init);
+          if (body.method === "initialize" && callNum === 1) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+                {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    "mcp-session-id": "s-503",
+                  },
+                },
+              ),
+            );
+          }
+          return Promise.resolve(
+            new Response("session not found", { status: 404 }),
+          );
+        },
+        stdin: stdin2,
+        stdout: stdout2,
+        stderr: stderr2,
+        registerSignals: false,
+        shutdownTimeoutMs: 50,
+      });
+      const run503 = proxy503.run();
+      stdin2.write(initializeLine(1));
+      await waitFor(() => frames2.some((f) => f.id === 1));
+      stdin2.write(toolsListLine(2));
+      await waitFor(() => frames2.some((f) => f.id === 2));
+      stdin2.end();
+      await run503;
+      expect(frames2.some((f) => f.id === 2 && "error" in f)).toBe(true);
     });
   },
 );

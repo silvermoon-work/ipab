@@ -130,7 +130,7 @@ export function templateRenderExample(
     "ipab",
     "--swarm",
     quote(swarm),
-    "templates",
+    "template",
     "render",
     quote(selector),
     quote("my-project"),

@@ -163,6 +163,22 @@ describe("executable entry contracts", () => {
         createInterface: () => ({ question, close }),
       }));
       vi.resetModules();
+      const origStdinTty = Object.getOwnPropertyDescriptor(
+        process.stdin,
+        "isTTY",
+      );
+      const origStderrTty = Object.getOwnPropertyDescriptor(
+        process.stderr,
+        "isTTY",
+      );
+      Object.defineProperty(process.stdin, "isTTY", {
+        value: true,
+        configurable: true,
+      });
+      Object.defineProperty(process.stderr, "isTTY", {
+        value: true,
+        configurable: true,
+      });
       try {
         const { processIO } = await import("../src/cli.js");
         const stdout = vi
@@ -181,6 +197,12 @@ describe("executable entry contracts", () => {
         );
         expect(close).toHaveBeenCalledTimes(2);
       } finally {
+        if (origStdinTty)
+          Object.defineProperty(process.stdin, "isTTY", origStdinTty);
+        else delete (process.stdin as { isTTY?: boolean }).isTTY;
+        if (origStderrTty)
+          Object.defineProperty(process.stderr, "isTTY", origStderrTty);
+        else delete (process.stderr as { isTTY?: boolean }).isTTY;
         vi.doUnmock("node:readline/promises");
       }
     },

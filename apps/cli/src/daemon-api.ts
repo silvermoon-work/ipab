@@ -644,7 +644,9 @@ function errorToPayload(cause: unknown): {
       cause.code === "SYNTAX" ||
       cause.code === "INVALID_ARGUMENT"
         ? 400
-        : cause.code === "NOT_FOUND" || cause.code === "SWARM_NOT_FOUND"
+        : cause.code === "NOT_FOUND" ||
+            cause.code === "SWARM_NOT_FOUND" ||
+            cause.code === "SESSION_NOT_FOUND"
           ? 404
           : cause.code === "UNAUTHORIZED"
             ? 401
@@ -3052,31 +3054,23 @@ export class DaemonService {
   } {
     const shouldMergeArchived = Boolean(
       query.all ||
-        query.includeArchived ||
-        query.status === "finished" ||
-        query.since !== undefined ||
-        query.until !== undefined ||
-        query.before !== undefined,
+      query.includeArchived ||
+      query.status === "finished" ||
+      query.since !== undefined ||
+      query.until !== undefined ||
+      query.before !== undefined,
     );
     const includeCrashed = query.includeCrashed ?? true;
     const sinceMs =
       query.since !== undefined ? timestamp(query.since) : undefined;
     const untilMs =
       query.until !== undefined ? timestamp(query.until) : undefined;
-    if (
-      sinceMs !== undefined &&
-      untilMs !== undefined &&
-      sinceMs >= untilMs
-    ) {
+    if (sinceMs !== undefined && untilMs !== undefined && sinceMs >= untilMs) {
       syntax("--since must be earlier than --until.");
     }
     let resolvedAppCid: string | undefined;
     if (query.app !== undefined) {
-      try {
-        resolvedAppCid = this.state.resolve(query.app);
-      } catch {
-        resolvedAppCid = query.app;
-      }
+      resolvedAppCid = this.state.resolve(query.app);
     }
 
     const runsById = new Map<string, RunRecord>();
@@ -3137,7 +3131,7 @@ export class DaemonService {
       const ms = Date.parse(sortTime);
       if (sinceMs !== undefined && (!Number.isFinite(ms) || ms < sinceMs))
         return false;
-      if (untilMs !== undefined && (!Number.isFinite(ms) || ms > untilMs))
+      if (untilMs !== undefined && (!Number.isFinite(ms) || ms >= untilMs))
         return false;
       return true;
     });
@@ -4773,11 +4767,7 @@ export class DaemonService {
               resolvedTargetCid = resolved.cid;
             }
           }
-        } else if (
-          !appCid &&
-          !named &&
-          !isBuiltinReference(effectiveTarget)
-        ) {
+        } else if (!appCid && !named && !isBuiltinReference(effectiveTarget)) {
           resolvedTargetCid = this.state.resolve(effectiveTarget);
           localDefaultProbe = true;
         } else {
@@ -5105,8 +5095,7 @@ export class DaemonService {
       const consoleGrant = createConsoleGrant({
         runId: id,
         appCid,
-        currentBuiltinConsoleCid:
-          this.builtins.appCids.get("system-console") ?? null,
+        currentBuiltinConsoleCid: this.builtins.appCids.get("console") ?? null,
         generation: this.generation,
       });
       const consoleHandlers = consoleGrant

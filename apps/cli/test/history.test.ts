@@ -17,13 +17,7 @@ import {
   timestamp,
 } from "../src/history.js";
 import { appSchemaCid } from "../src/space.js";
-import {
-  fixture,
-  importFiles,
-  record,
-  cli,
-  seedDisplayPin,
-} from "./helpers.js";
+import { fixture, importFiles, record, cli } from "./helpers.js";
 
 describe("run output date grouping", { tags: ["unit"] }, () => {
   afterEach(() => {
@@ -80,7 +74,6 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
         status: "failed",
       }),
     );
-    seedDisplayPin(state, "app", cid);
     const first = listHistory(
       state,
       filters(state, {
@@ -170,38 +163,42 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
     );
     const result = await cli(work.stateDir, [
       "--json",
-      "history",
-      "remove",
+      "session",
+      "rm",
       "--status",
-      "failed",
+      "crashed",
       "--since",
       "2026-11-23T00:00:01Z",
       "--until",
       "2026-11-23T00:00:02Z",
       "--yes",
     ]);
-    expect(result.code).toBe(0);
+    expect(result.code, result.err).toBe(0);
     expect(
-      (JSON.parse(result.out) as { removed: string[] }).removed,
+      (JSON.parse(result.out) as { removedRuns: string[] }).removedRuns,
     ).toHaveLength(26);
     expect(state.runs().map((record) => record.id)).toEqual(["outside"]);
     expect(
-      (
-        await cli(work.stateDir, [
-          "--json",
-          "history",
-          "remove",
-          "--status",
-          "succeeded",
-          "--yes",
-        ])
-      ).out,
-    ).toBe(
-      '{"removed":[],"retentionClaimsReleased":true,"garbageCollectionGuaranteed":false,"unmountedPaths":[],"skippedMountPaths":[]}',
-    );
+      JSON.parse(
+        (
+          await cli(work.stateDir, [
+            "--json",
+            "session",
+            "rm",
+            "--status",
+            "finished",
+            "--yes",
+          ])
+        ).out,
+      ),
+    ).toEqual({
+      removedSessions: [],
+      removedRuns: [],
+      deletedOutputs: [],
+      failed: [],
+    });
     expect(
-      (await cli(work.stateDir, ["history", "remove", "missing", "--yes"]))
-        .code,
+      (await cli(work.stateDir, ["session", "rm", "missing", "--yes"])).code,
     ).toBe(1);
   });
 
@@ -209,30 +206,31 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
     state.saveRun(record("one", cid));
     const cancelled = await cli(
       work.stateDir,
-      ["history", "remove", "--status", "succeeded"],
+      ["session", "rm", "--status", "finished"],
       { tty: true },
     );
     expect(cancelled.code).toBe(1);
     expect(state.runs()).toHaveLength(1);
     const result = await cli(
       work.stateDir,
-      ["--json", "history", "remove", "--status", "succeeded"],
+      ["--json", "session", "rm", "--status", "finished"],
       {
         tty: true,
         confirm: (text) => {
-          expect(text).toContain("1 ended records");
+          expect(text).toContain("1 session(s)");
           expect(text).toContain("Mounted outputs in local Swarm are kept");
           state.saveRun(record("new", cid));
           return Promise.resolve(true);
         },
       },
     );
-    expect(result.code).toBe(0);
-    expect(result.out).toContain('"removed":["one"]');
+    expect(result.code, result.err).toBe(0);
+    expect(result.out).toContain('"removedRuns":["one"]');
     expect(state.runs().map((record) => record.id)).toEqual(["new"]);
-    expect((await cli(work.stateDir, ["history", "remove", "new"])).code).toBe(
-      2,
-    );
+    expect(
+      (await cli(work.stateDir, ["session", "rm", "--status", "finished"]))
+        .code,
+    ).toBe(2);
   });
 
   it("invalid shared filters fail before deletion; show failed records succeeds offline", async () => {
@@ -250,8 +248,8 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
       ["--until", "2026-11-23"],
     ]) {
       const result = await cli(work.stateDir, [
-        "history",
-        "remove",
+        "session",
+        "rm",
         ...args,
         "--yes",
       ]);
@@ -262,24 +260,26 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
       "--store-gateway",
       "http://localhost:1",
       "--json",
-      "history",
+      "session",
       "show",
       "failed",
     ]);
-    expect(shown.code).toBe(0);
+    expect(shown.code, shown.err).toBe(0);
     expect(shown.out).toContain('"appExitCode":7');
     expect(shown.out).not.toContain("contentCid");
-    expect(
-      (
-        await cli(work.stateDir, [
-          "--json",
-          "history",
-          "list",
-          "--status",
-          "cancelled",
-        ])
-      ).out,
-    ).toBe('{"items":[],"nextBefore":null}');
+    const cancelledList = await cli(work.stateDir, [
+      "--json",
+      "session",
+      "list",
+      "--all",
+      "--status",
+      "interrupted",
+    ]);
+    expect(cancelledList.code, cancelledList.err).toBe(0);
+    expect(JSON.parse(cancelledList.out)).toMatchObject({
+      sessions: [],
+      nextBefore: null,
+    });
   });
 
   it("shared roots survive removal of one owner; backend identity ignores current configuration", async () => {
@@ -307,8 +307,8 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
           "--store-gateway",
           "http://localhost:1",
           "--json",
-          "history",
-          "remove",
+          "session",
+          "rm",
           "first",
           "--yes",
         ])

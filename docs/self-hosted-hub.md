@@ -68,7 +68,8 @@ ipab-hub serve
   `IPAB_HUB_OWNER_KEY_FILE`
   指定已有公钥对应密钥），随后**从服务器上删除 Owner 私钥文件**。
 - **远程管理**：日常审批、成员增删与 Hub 密钥轮换全部在你的个人设备上通过
-  `@ipab/cli` 远程签名完成（支持 `--swarm <ALIAS>` 或直连 `--url <HUB_URL> --owner <OWNER_PUBKEY>`）：
+  `@ipab/cli` 远程签名完成（支持 `--swarm <ALIAS>` 或直连
+  `--url <HUB_URL> --owner <OWNER_PUBKEY>`）：
   - `ipab swarm request list --url https://hub.example.com --owner <OWNER_PUBKEY>`
   - `ipab swarm request approve <REQUEST_ID> --permissions read,write --url https://hub.example.com --owner <OWNER_PUBKEY>`
   - `ipab swarm request reject <REQUEST_ID> --url https://hub.example.com --owner <OWNER_PUBKEY>`
@@ -229,5 +230,6 @@ ipab fs get ipab://team/notes/hello
   DAG 块到本地 `<dir>/blocks`（标准内容寻址 CID 块）；
 - 通过 Hub 间 P2P 同步持续追平主 Hub 的 `HEAD` 与新增块；
 - 故障切主时，Owner 在个人设备上使用既有
-  `ipab swarm authority update <NEW_HUB_PUBLIC_KEY> --swarm team` 递增 `authorityEpoch`
+  `ipab swarm authority update <NEW_HUB_PUBLIC_KEY> --swarm team` 递增
+  `authorityEpoch`
   即可无脑裂接管，客户端自动校验新授权无缝切换。

@@ -153,9 +153,11 @@ Member creates a self-contained Request without needing private-network access:
 ipab profile --name Wei
 ipab swarm join HUB_URL --owner OWNER_PUBKEY --alias work
 ```
-ipab swarm request work --output request.json
-ipab --swarm work swarm export --output request-again.json
-```
+
+ipab swarm request work --output request.json ipab --swarm work swarm export
+--output request-again.json
+
+````
 
 No Owner fingerprint input or confirmation is required to create the Request.
 The command prints the Owner fingerprint and a verification reminder on stderr;
@@ -199,7 +201,7 @@ confirm the applicant's real identity, using IM or an in-person second channel:
 ipab --swarm work swarm approve request.json --yes
 # Or read JSON from stdin:
 ipab --swarm work swarm approve - --yes < request.json
-```
+````
 
 In PowerShell, use
 `Get-Content -Raw request.json | ipab --swarm work swarm approve - --yes`. Stdin
@@ -299,8 +301,8 @@ name, not the Owner's personal name. The old `swarm request --name` and
 `swarm profile --address` and `--pivot true|false` configure this member's
 network hints and Pivot role, not personal data.
 
-`ipab swarm member list --swarm work` lists every member including the Owner, with
-name, description, owner/member role, and full public key. JSON is
+`ipab swarm member list --swarm work` lists every member including the Owner,
+with name, description, owner/member role, and full public key. JSON is
 `{configUrl, cache, local, members: [{publicKey, role, name, description, pivot, localStatus, peerId, updatedAt}]}`
 in Config directory order. Config/Member/Profile reads use batches of at most 16
 and fail the command on any invalid/unavailable record, after in-flight reads

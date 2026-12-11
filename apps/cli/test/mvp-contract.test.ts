@@ -27,7 +27,7 @@ describe(
       expect(help("profile")).toContain(
         "profile [--name NAME] [--description TEXT]",
       );
-      expect(() => parse(["setup", "--yes"])).toThrow("ipab doctor");
+      expect(() => parse(["setup", "--yes"])).toThrow("Unknown command");
     });
     it("prints local alias commands while preserving cross-device JSON references", () => {
       const name = "issues/Hello #1!'()";
@@ -39,13 +39,13 @@ describe(
       ];
       const json = JSON.stringify({ matches });
       expect(formatSearchResults(matches)).toBe(
-        `Work${" ".repeat(url.length - 4 + 2)}${name}  ${cid}\n  ipab get ipab://Work/${path}\n` +
-          `${url}  ${name}  ${cid}\n  ipab get ${reference}`,
+        `Work${" ".repeat(url.length - 4 + 2)}${name}  ${cid}\n  ipab fs get ipab://Work/${path}\n` +
+          `${url}  ${name}  ${cid}\n  ipab fs get ${reference}`,
       );
       expect(JSON.stringify({ matches })).toBe(json);
       expect(
         parseNameReference(
-          formatSearchResults(matches.slice(0, 1)).split("ipab get ")[1]!,
+          formatSearchResults(matches.slice(0, 1)).split("ipab fs get ")[1]!,
         ),
       ).toEqual({ swarm: "Work", name });
       expect(formatSearchResults([])).toBe("No matching Names.");
@@ -69,7 +69,7 @@ describe(
       expect(rows.filter((_, index) => index % 2 === 1)).toEqual(
         matches.map(
           (match) =>
-            `  ipab get ipab://${encodeURIComponent(match.alias)}/${encodeURIComponent(match.name)}`,
+            `  ipab fs get ipab://${encodeURIComponent(match.alias)}/${encodeURIComponent(match.name)}`,
         ),
       );
     });
@@ -78,18 +78,21 @@ describe(
         parse(["--swarm", cid, "exec", "ipab:///apps/hello", "--raw"])
           .positional,
       ).toEqual(["ipab:///apps/hello", "--raw"]);
-      expect(() => parse(["exec", "--raw", cid])).toThrow("Expected APP");
+      expect(() => parse(["exec", "--raw", cid])).toThrow("Unknown option");
       expect(
-        parse(["get", "--raw", "ipab:///apps/hello", "-o", "work"]).options,
+        parse(["fs", "get", "--raw", "ipab:///apps/hello", "-o", "work"])
+          .options,
       ).toEqual({ raw: true, output: "work" });
       expect(parse(["open", "--raw", "ipab:///apps/hello"]).options.raw).toBe(
         true,
       );
-      expect(() => parse(["build", "--with-source"])).toThrow("Unknown option");
-      for (const path of ["swarm profile", "swarm status", "get", "publish"])
+      expect(() => parse(["bundle", "assemble", "--with-source"])).toThrow(
+        "Unknown option",
+      );
+      for (const path of ["profile", "swarm status", "fs get", "fs publish"])
         expect(help(path)).toContain("Examples:");
       expect(() => parse(["--owner", "key", "swarm", "status"])).toThrow(
-        "Unknown global",
+        "Unknown",
       );
     });
     it("round-trips stored swarm settings and honors flag precedence", () => {
@@ -114,114 +117,97 @@ describe(
         validateUserConfig({ "swarm.default": "not-a-cid" }),
       ).toThrow("Malformed");
     });
-    it("uses global selection only for existing Swarms and keeps personal profiles independent", () => {
-      for (const command of ["status", "profile", "members"]) {
-        expect(() => parse(["swarm", command, "work"])).toThrow(
-          "--swarm URL_OR_ALIAS",
-        );
-        expect(parse(["--swarm", "work", "swarm", command]).flags.swarm).toBe(
-          "work",
-        );
-      }
+    it("uses global selection for Swarm commands and dual-scope profile", () => {
+      expect(() => parse(["swarm", "status", "work"])).toThrow();
+      expect(parse(["--swarm", "work", "swarm", "status"]).flags.swarm).toBe(
+        "work",
+      );
+      expect(
+        parse(["--swarm", "work", "swarm", "member", "list"]).flags.swarm,
+      ).toBe("work");
       expect(
         parse(["profile", "--name", "Wei", "--description", ""]).options,
       ).toEqual({ name: "Wei", description: "" });
-      expect(() => parse(["--swarm", "work", "profile"])).toThrow(
-        "account-wide",
-      );
-      expect(parse(["swarm", "profile", "--name", "Wei"]).options).toEqual({
-        name: "Wei",
-      });
-      expect(() =>
-        parse([
-          "swarm",
-          "profile",
-          "--address",
-          "/ip4/192.168.1.2/tcp/4001/p2p/PEER",
-        ]),
-      ).toThrow(/retired/i);
-      expect(parse(["swarm", "set", "work", url, "--yes"]).options).toEqual({
-        yes: true,
+      expect(
+        parse(["--swarm", "work", "profile", "--name", "Wei"]),
+      ).toMatchObject({
+        flags: { swarm: "work" },
+        path: "profile",
+        options: { name: "Wei" },
       });
       for (const command of [
+        "set",
         "create",
-        "request",
         "approve",
         "exclude",
         "pivot",
         "replicate",
         "add",
+        "profile",
+        "members",
       ])
-        expect(() => parse(["swarm", command, url])).toThrow(/retired/i);
-      for (const command of ["use", "remove"])
+        expect(() => parse(["swarm", command, url])).toThrow();
+      for (const command of ["use", "rm"])
         expect(parse(["swarm", command, url]).positional).toEqual([url]);
     });
-    it("keeps force options before exec's App boundary and parses swarm management/search", () => {
+    it("keeps refresh options before exec's App boundary and parses swarm management/search", () => {
       expect(
-        parse(["--swarm", "work", "swarm", "status", "--local"]).options,
+        parse(["--swarm", "work", "swarm", "status", "--no-refresh"]).options,
       ).toEqual({
-        local: true,
+        "no-refresh": true,
       });
-      expect(() => parse(["swarm", "status", "--local", "--local"])).toThrow(
-        "Duplicate",
-      );
+      expect(() =>
+        parse(["swarm", "status", "--no-refresh", "--no-refresh"]),
+      ).toThrow("Duplicate");
       expect(help("swarm status")).toContain("--refresh");
       expect(
         parse([
           "--swarm",
           "work",
           "exec",
-          "--force",
+          "--refresh",
           "--log",
           "ipab:///apps/hello",
-          "--force",
+          "--refresh",
         ]).options,
-      ).toEqual({ force: true, log: true });
+      ).toEqual({ refresh: true, log: true });
       expect(
-        parse(["exec", "--force", "ipab:///apps/hello", "--force"]).positional,
-      ).toEqual(["ipab:///apps/hello", "--force"]);
-      for (const command of ["get", "open", "search"])
-        expect(parse([command, "--force", "hello"]).options.force).toBe(true);
-      for (const command of ["exec", "get", "open", "search"])
-        expect(() =>
-          parse([command, "--force", "--no-force", "hello"]),
-        ).toThrow("mutually exclusive");
-      expect(() =>
-        parse(["--swarm", "work", "search", "--current", "hello"]),
-      ).toThrow("mutually exclusive");
-      expect(parse(["search", "hello", "--all", "--force"]).options).toEqual({
-        all: true,
-        force: true,
-      });
+        parse(["exec", "--refresh", "ipab:///apps/hello", "--refresh"])
+          .positional,
+      ).toEqual(["ipab:///apps/hello", "--refresh"]);
       for (const args of [
-        ["search", "hello", "--all", "--current"],
-        ["--swarm", "work", "search", "hello", "--all"],
+        ["fs", "get", "--refresh", "hello"],
+        ["open", "--refresh", "hello"],
+        ["fs", "search", "--refresh", "hello"],
+      ])
+        expect(parse(args).options.refresh).toBe(true);
+      for (const args of [
+        ["exec", "--refresh", "--no-refresh", "hello"],
+        ["fs", "get", "--refresh", "--no-refresh", "hello"],
+        ["open", "--refresh", "--no-refresh", "hello"],
+        ["fs", "search", "--refresh", "--no-refresh", "hello"],
       ])
         expect(() => parse(args)).toThrow("mutually exclusive");
-      expect(parse(["swarm", "set", "work", url]).positional).toEqual([
-        "work",
-        url,
-      ]);
-      for (const flag of ["-h", "--help"])
-        expect(parse(["swarm", "set", flag]).help).toBe(true);
-      expect(() => parse(["swarm", "set"])).toThrow(
-        "swarm set ALIAS CONFIG_URL",
-      );
-      expect(() => parse(["swarm", "set", "work"])).toThrow(
-        "swarm set ALIAS CONFIG_URL",
-      );
-      for (const path of [
-        "swarm list",
-        "swarm set",
-        "swarm use",
-        "swarm remove",
-        "search",
+      expect(() =>
+        parse(["--swarm", "work", "fs", "search", "--current", "hello"]),
+      ).toThrow("mutually exclusive");
+      expect(
+        parse(["fs", "search", "hello", "--all", "--refresh"]).options,
+      ).toEqual({
+        all: true,
+        refresh: true,
+      });
+      for (const args of [
+        ["fs", "search", "hello", "--all", "--current"],
+        ["--swarm", "work", "fs", "search", "hello", "--all"],
       ])
+        expect(() => parse(args)).toThrow("mutually exclusive");
+      for (const path of ["swarm list", "swarm use", "swarm rm", "fs search"])
         expect(help(path)).toContain("Examples:");
-      expect(parse(["search", "--help"]).help).toBe(true);
+      expect(parse(["fs", "search", "--help"]).help).toBe(true);
       expect(() =>
         parse(["--swarm", "work", "swarm", "update", "--name", "Team"]),
-      ).toThrow(/retired/i);
+      ).toThrow();
     });
     it("validates the daemon sync interval and applies environment precedence", () => {
       expect(parseValue("swarm.syncInterval", "default", true)).toBe(60);
@@ -383,85 +369,68 @@ describe(
 
     it("enforces parse() syntax guards for mutual exclusions, skills, fs cat bounds, and legacy target forms", () => {
       // Missing value or unexpected flag for value option
-      expect(() => parse(["get", "--output"])).toThrow("needs a value");
-      expect(() => parse(["get", "--output", "--raw"])).toThrow(
+      expect(() => parse(["fs", "get", "--output"])).toThrow("needs a value");
+      expect(() => parse(["fs", "get", "--output", "--raw"])).toThrow(
         "needs a value",
       );
-      expect(() => parse(["get", "--output", ""])).toThrow("needs a value");
-      expect(() => parse(["search", "q", "--unknown-flag"])).toThrow(
+      expect(() => parse(["fs", "get", "--output", ""])).toThrow(
+        "needs a value",
+      );
+      expect(() => parse(["fs", "search", "q", "--unknown-flag"])).toThrow(
         "Unknown option",
       );
 
-      // Search and register mutual exclusions
+      // Search and binding mutual exclusions
       expect(() =>
-        parse(["--swarm", "work", "search", "q", "--current"]),
+        parse(["--swarm", "work", "fs", "search", "q", "--current"]),
       ).toThrow("mutually exclusive");
-      expect(() => parse(["search", "q", "--all", "--current"])).toThrow(
-        "mutually exclusive",
-      );
-      expect(() => parse(["--swarm", "work", "search", "q", "--all"])).toThrow(
+      expect(() => parse(["fs", "search", "q", "--all", "--current"])).toThrow(
         "mutually exclusive",
       );
       expect(() =>
-        parse(["--swarm", "a", "--swarm", "b", "register", "list"]),
-      ).toThrow("at most once");
+        parse(["--swarm", "work", "fs", "search", "q", "--all"]),
+      ).toThrow("mutually exclusive");
+      expect(() =>
+        parse(["--swarm", "a", "--swarm", "b", "binding", "list"]),
+      ).toThrow("at most one");
 
-      // Skills set/remove validation
-      expect(() => parse(["skills", "set", "src"])).toThrow(
+      // Skill set/rm validation
+      expect(() => parse(["skill", "set", "src"])).toThrow(
         "--global and/or at least one --type",
       );
       expect(() =>
-        parse(["skills", "set", "src", "--type", "not-a-cid"]),
+        parse(["skill", "set", "src", "--type", "not-a-cid"]),
       ).toThrow();
-      expect(() => parse(["skills", "remove"])).toThrow(
-        "--global NAME and/or at least one --type",
-      );
-      expect(() => parse(["skills", "remove", "--global", "Bad_Name"])).toThrow(
+      expect(() => parse(["skill", "rm"])).toThrow();
+      expect(() => parse(["skill", "rm", "Bad_Name"])).toThrow(
         "Invalid global Skill name",
       );
-      expect(() =>
-        parse(["skills", "remove", "--type", "not-a-cid"]),
-      ).toThrow();
+      expect(() => parse(["skill", "rm", "--type", "not-a-cid"])).toThrow();
 
-      // Profile --swarm and legacy swarm positionals
-      expect(() => parse(["--swarm", "work", "profile"])).toThrow(
-        "account-wide",
-      );
-      expect(() => parse(["swarm", "status", "work"])).toThrow(
-        "no longer supported",
-      );
+      // Session rm and template rm guards
+      expect(() => parse(["swarm", "status", "work"])).toThrow();
       expect(() =>
-        parse(["history", "remove", "id-1", "--status", "failed"]),
+        parse(["session", "rm", "id-1", "--status", "crashed"]),
       ).toThrow("not both");
-      expect(() => parse(["history", "remove"])).toThrow("not both");
+      expect(() => parse(["session", "rm"])).toThrow();
+      expect(() => parse(["template", "rm", "my-tpl"])).toThrow("--expect");
 
-      // Builtin pin/unpin guard and templates remove --expect guard
-      expect(() => parse(["pin", "builtin:swarm-explorer"])).toThrow(
-        "read-only",
-      );
-      expect(() => parse(["unpin", "builtin:swarm-explorer"])).toThrow(
-        "read-only",
-      );
-      expect(() => parse(["templates", "remove", "my-tpl"])).toThrow(
-        "--expect",
-      );
-
-      // fs cat --offset and --limit bounds
+      // fs cat --offset and --bytes bounds
       expect(() => parse(["fs", "cat", "docs/a", "--offset", "abc"])).toThrow(
         "Invalid --offset",
       );
       expect(() =>
         parse(["fs", "cat", "docs/a", "--offset", "99999999999999999999"]),
       ).toThrow("Invalid --offset");
-      expect(() => parse(["fs", "cat", "docs/a", "--limit", "abc"])).toThrow(
-        "Invalid --limit",
+      expect(() => parse(["fs", "cat", "docs/a", "--bytes", "abc"])).toThrow(
+        "Invalid --bytes",
       );
-      expect(() => parse(["fs", "cat", "docs/a", "--limit", "0"])).toThrow(
-        "Invalid --limit",
+      expect(() => parse(["fs", "cat", "docs/a", "--bytes", "0"])).toThrow(
+        "Invalid --bytes",
       );
       expect(() =>
-        parse(["fs", "cat", "docs/a", "--limit", "99999999999999999999"]),
-      ).toThrow("Invalid --limit");
+        parse(["fs", "cat", "docs/a", "--bytes", "99999999999999999999"]),
+      ).toThrow("Invalid --bytes");
     });
   },
 );

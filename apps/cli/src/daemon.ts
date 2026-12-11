@@ -907,7 +907,8 @@ export async function stopDaemon(
       stateDir: resolved,
     };
   }
-  const response = await fetch(`${info.url}/v1/daemon/shutdown`, {
+  const baseUrl = info.url.replace(/\/+$/, "");
+  const response = await fetch(`${baseUrl}/v1/daemon/shutdown`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${info.token}`,
@@ -979,7 +980,8 @@ export async function daemonStatus(
   if (!info) {
     return { running: false, stateDir: resolved };
   }
-  const response = await fetch(`${info.url}/v1/daemon/status`, {
+  const baseUrl = info.url.replace(/\/+$/, "");
+  const response = await fetch(`${baseUrl}/v1/daemon/status`, {
     method: "GET",
     headers: {
       authorization: `Bearer ${info.token}`,

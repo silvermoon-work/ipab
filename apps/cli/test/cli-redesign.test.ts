@@ -1,0 +1,1216 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { encodeSchema } from "@ipab/bundle";
+import { initHub, startHubServer } from "@ipab/hub";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import { help, parse } from "../src/cli.js";
+import { COMMAND_SPECS, SESSION_STATUSES } from "../src/cli-spec.js";
+import {
+  BUILTIN_SCHEMA_CIDS,
+  isBuiltinReference,
+  isBuiltinUri,
+  parseBuiltinUri,
+} from "../src/builtin-uri.js";
+import { builtinContent, resolveReservedBuiltinApp } from "../src/builtins.js";
+import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
+import { serveDaemon } from "../src/daemon.js";
+import { accountIdentity } from "../src/identity.js";
+import { isProcessAlive, killProcessTree } from "../src/process-kill.js";
+import { State } from "../src/state.js";
+import { seedSkillSource } from "../src/skill-source.js";
+import { startHarness } from "./daemon-mcp-harness.js";
+import {
+  cli,
+  content,
+  fixture,
+  importFiles,
+  record,
+  app,
+  schemaCar,
+} from "./helpers.js";
+
+describe(
+  "CLI Redesign Unit Contracts (I01–I08, I27, I29–I30, I41)",
+  { tags: ["unit"] },
+  () => {
+    const cid = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
+
+    it("I01: exposes exactly 15 top-level entries and bare group invocations return help", () => {
+      const rootHelp = help();
+      const entries = [...rootHelp.matchAll(/^ {2}([a-z]+)\s+/gm)].map(
+        (m) => m[1],
+      );
+      expect(entries.sort()).toEqual([
+        "binding",
+        "bundle",
+        "config",
+        "daemon",
+        "doctor",
+        "exec",
+        "fs",
+        "mcp",
+        "open",
+        "profile",
+        "session",
+        "skill",
+        "store",
+        "swarm",
+        "template",
+      ]);
+
+      for (const group of [
+        "fs",
+        "session",
+        "swarm",
+        "binding",
+        "template",
+        "skill",
+        "bundle",
+        "store",
+        "config",
+        "daemon",
+      ]) {
+        const parsed = parse([group]);
+        expect(parsed.help, `bare '${group}' should print help`).toBe(true);
+        expect(help(group)).toContain("Usage:");
+      }
+
+      for (const sub of ["swarm member", "swarm request", "swarm authority"]) {
+        const parsed = parse(sub.split(" "));
+        expect(parsed.help, `bare '${sub}' should print help`).toBe(true);
+        expect(help(sub)).toContain("Usage:");
+      }
+
+      // Every registered leaf spec renders valid help
+      for (const specPath of Object.keys(COMMAND_SPECS)) {
+        const leafHelp = help(specPath);
+        expect(leafHelp, specPath).toContain("Usage:");
+        expect(leafHelp, specPath).toContain("Examples:");
+      }
+    });
+
+    it("I02: rejects all removed legacy commands and dead flags with exit code 2", () => {
+      const removedInvocations: string[][] = [
+        ["get", cid],
+        ["search", "hello"],
+        ["publish", "docs/a", cid],
+        ["pin", cid],
+        ["pin", "list"],
+        ["unpin", cid],
+        ["history", "list"],
+        ["history", "show", "r1"],
+        ["history", "remove", "r1"],
+        ["register", "list"],
+        ["templates", "list"],
+        ["skills", "list"],
+        ["build", "."],
+        ["hub", "member", "list"],
+        ["hub", "ui"],
+        ["daemon", "ui"],
+        ["swarm", "set", "work", "https://example.com/v1/a/b"],
+        ["swarm", "remove", "work"],
+        ["swarm", "members"],
+        ["swarm", "profile"],
+        ["setup"],
+        ["init", "my-app"],
+        // Dead flags
+        ["fs", "cat", "docs/a", "--limit", "10"],
+        ["fs", "ls", "--force"],
+        ["fs", "ls", "--no-force"],
+        ["skill", "sync", "--override-existing"],
+        ["skill", "rm", "--global", "my-skill"],
+        ["swarm", "request", "review", "req-1", "--approve"],
+      ];
+
+      for (const argv of removedInvocations) {
+        expect(() => parse(argv), JSON.stringify(argv)).toThrow(
+          expect.objectContaining({ exitCode: 2 }),
+        );
+      }
+    });
+
+    it("I03: parses global options before, after, mixed, and with --flag=value syntax", () => {
+      const cases = [
+        ["--swarm", "team", "--json", "fs", "ls", "docs/"],
+        ["fs", "ls", "docs/", "--swarm", "team", "--json"],
+        ["--swarm=team", "fs", "ls", "--json", "docs/"],
+        [
+          "--state-dir=/tmp/st",
+          "fs",
+          "ls",
+          "docs/",
+          "--store-gateway=http://127.0.0.1:8080",
+        ],
+      ];
+      for (const argv of cases) {
+        const parsed = parse(argv);
+        expect(parsed.path).toBe("fs ls");
+        expect(parsed.positional).toEqual(["docs/"]);
+      }
+      expect(parse(cases[0]!).flags).toMatchObject({
+        swarm: "team",
+        json: true,
+      });
+      expect(parse(cases[1]!).flags).toMatchObject({
+        swarm: "team",
+        json: true,
+      });
+      expect(parse(cases[2]!).flags).toMatchObject({
+        swarm: "team",
+        json: true,
+      });
+      expect(parse(cases[3]!).flags).toMatchObject({
+        stateDir: "/tmp/st",
+        storeGateway: "http://127.0.0.1:8080/",
+      });
+    });
+
+    it("I04/I27: enforces --swarm cardinality, forbidden-swarm commands, and --url/--owner pairing", () => {
+      // binding set/rm allow multiple --swarm before or after
+      const multi = parse([
+        "--swarm",
+        "local",
+        "binding",
+        "set",
+        cid,
+        cid,
+        "--swarm=team",
+      ]);
+      expect(multi.bindingSwarms).toEqual(["local", "team"]);
+
+      const multiRm = parse([
+        "binding",
+        "rm",
+        cid,
+        "--swarm",
+        "local",
+        "--swarm",
+        "team",
+      ]);
+      expect(multiRm.bindingSwarms).toEqual(["local", "team"]);
+
+      // Single-domain commands reject multiple --swarm
+      expect(() => parse(["--swarm", "a", "--swarm", "b", "fs", "ls"])).toThrow(
+        expect.objectContaining({ exitCode: 2 }),
+      );
+
+      // Commands with acceptsSwarm: "none" reject --swarm
+      for (const argv of [
+        ["--swarm", "local", "session", "list"],
+        ["--swarm", "local", "swarm", "list"],
+        ["--swarm", "local", "swarm", "use", "local"],
+        ["--swarm", "local", "swarm", "rm", "team"],
+        ["--swarm", "local", "bundle", "inspect", cid],
+        ["--swarm", "local", "store", "usage"],
+        ["--swarm", "local", "config", "get"],
+        ["--swarm", "local", "doctor"],
+        ["--swarm", "local", "daemon", "status"],
+        ["--swarm", "local", "mcp"],
+      ]) {
+        expect(() => parse(argv), JSON.stringify(argv)).toThrow(
+          expect.objectContaining({ exitCode: 2 }),
+        );
+      }
+
+      // --url / --owner must be paired and cannot combine with --swarm
+      expect(() =>
+        parse(["swarm", "member", "list", "--url", "https://hub.example"]),
+      ).toThrow(expect.objectContaining({ exitCode: 2 }));
+      expect(() =>
+        parse(["swarm", "member", "list", "--owner", "A".repeat(43)]),
+      ).toThrow(expect.objectContaining({ exitCode: 2 }));
+      expect(() =>
+        parse([
+          "--swarm",
+          "team",
+          "swarm",
+          "member",
+          "list",
+          "--url",
+          "https://hub.example",
+          "--owner",
+          "A".repeat(43),
+        ]),
+      ).toThrow(expect.objectContaining({ exitCode: 2 }));
+    });
+
+    it("I05/I06/I08: enforces --json bans, exec first-positional pass-through, and switch mutual exclusions", () => {
+      // --json forbidden on fs cat and mcp
+      expect(() => parse(["--json", "fs", "cat", "docs/a"])).toThrow(
+        expect.objectContaining({ exitCode: 2 }),
+      );
+      expect(() => parse(["fs", "cat", "docs/a", "--json"])).toThrow(
+        expect.objectContaining({ exitCode: 2 }),
+      );
+      expect(() => parse(["--json", "mcp"])).toThrow(
+        expect.objectContaining({ exitCode: 2 }),
+      );
+
+      // exec stops option parsing immediately at APP
+      const execParsed = parse([
+        "--json",
+        "--swarm",
+        "local",
+        "exec",
+        "--wait",
+        "--no-open",
+        "builtin://console",
+        "--json",
+        "--swarm",
+        "other",
+        "--help",
+        "-h",
+        "--unknown",
+      ]);
+      expect(execParsed.flags).toMatchObject({ json: true, swarm: "local" });
+      expect(execParsed.options).toMatchObject({ wait: true, "no-open": true });
+      expect(execParsed.help).toBe(false);
+      expect(execParsed.positional).toEqual([
+        "builtin://console",
+        "--json",
+        "--swarm",
+        "other",
+        "--help",
+        "-h",
+        "--unknown",
+      ]);
+
+      // Refresh & browser switch mutual exclusions
+      expect(() => parse(["open", cid, "--open", "--no-open"])).toThrow(
+        expect.objectContaining({ exitCode: 2 }),
+      );
+      expect(() => parse(["open", cid, "--refresh", "--no-refresh"])).toThrow(
+        expect.objectContaining({ exitCode: 2 }),
+      );
+      expect(() =>
+        parse(["session", "view", "s1", "--open", "--no-open"]),
+      ).toThrow(expect.objectContaining({ exitCode: 2 }));
+    });
+
+    it("I29/I30: parses builtin:// URIs and rejects legacy builtin: prefixes", async () => {
+      expect(isBuiltinUri("builtin://console")).toBe(true);
+      expect(isBuiltinUri("builtin://swarm-explorer")).toBe(true);
+      expect(isBuiltinUri("builtin://schema/node-app.v1")).toBe(true);
+      expect(isBuiltinUri("builtin://schema/project-template.v1")).toBe(true);
+
+      expect(parseBuiltinUri("builtin://console")).toEqual({
+        kind: "app",
+        name: "console",
+        uri: "builtin://console",
+      });
+      expect(parseBuiltinUri("builtin://schema/node-app.v1")).toEqual({
+        kind: "schema",
+        name: "node-app.v1",
+        uri: "builtin://schema/node-app.v1",
+      });
+
+      expect(BUILTIN_SCHEMA_CIDS.get("builtin://schema/node-app.v1")).toBe(cid);
+      expect(
+        BUILTIN_SCHEMA_CIDS.get("builtin://schema/project-template.v1"),
+      ).toBeTruthy();
+
+      const builtins = await builtinContent();
+      expect(resolveReservedBuiltinApp("builtin://console", builtins)).toBe(
+        builtins.appCids.get("console"),
+      );
+
+      // Legacy builtin: prefixes are recognized as builtin references and rejected with INVALID_BUILTIN_URI
+      for (const legacy of [
+        "builtin:app.system-console",
+        "builtin:app.swarm-explorer",
+        "builtin:node-app.v1",
+        "builtin:project-template.v1",
+        "builtin:skill.ipab",
+      ]) {
+        expect(isBuiltinReference(legacy)).toBe(true);
+        expect(isBuiltinUri(legacy)).toBe(false);
+        expect(() => parseBuiltinUri(legacy)).toThrow(
+          expect.objectContaining({ exitCode: 2, code: "INVALID_BUILTIN_URI" }),
+        );
+      }
+    });
+
+    it("I41: bundled skill.ipab.car seed is valid and free of removed legacy CLI entries", async () => {
+      const seed = await seedSkillSource();
+      expect(seed.cid).toBeTruthy();
+      expect(seed.blocks.size).toBeGreaterThan(0);
+
+      const skillMd = await readFile(
+        join("..", "..", "skills", "ipab", "SKILL.md"),
+        "utf8",
+      );
+      const usageMd = await readFile(
+        join("..", "..", "skills", "ipab", "references", "USAGE.md"),
+        "utf8",
+      );
+      const combined = `${skillMd}\n${usageMd}`;
+      for (const forbidden of [
+        "ipab history ",
+        "ipab pin ",
+        "ipab unpin",
+        "ipab register ",
+        "ipab templates ",
+        "ipab skills ",
+        "ipab hub ",
+        "ipab daemon ui",
+        "builtin:app.",
+        "builtin:node-app.v1",
+        "builtin:project-template.v1",
+      ]) {
+        expect(combined).not.toContain(forbidden);
+      }
+      expect(combined).toContain("builtin://console");
+      expect(combined).toContain("ipab fs get");
+      expect(combined).toContain("ipab session list");
+    });
+  },
+);
+
+describe(
+  "CLI Redesign Integration (I09–I12, I16–I18, I23, I33–I38)",
+  { tags: ["release-e2e"] },
+  () => {
+    let work: Awaited<ReturnType<typeof fixture>>;
+
+    beforeEach(async () => {
+      work = await fixture();
+      const storeConfig = join(work.root, "store.json");
+      await writeFile(storeConfig, JSON.stringify(work.store.configuration));
+      vi.stubEnv("TASK_CONTENT_CONFIG", storeConfig);
+    });
+
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await work.cleanup();
+    });
+
+    it("I09–I12: fs get exports plain UnixFS dir/file, Artifact unwrap vs --raw, builtin://console, and enforces safety", async () => {
+      // 1. Plain UnixFS directory (e.g. runs/.../output)
+      const dirCid = await importFiles(work.store, {
+        "report.txt": "hello output",
+        "sub/data.json": '{"ok":true}',
+      });
+      const setDir = await cli(work.stateDir, [
+        "fs",
+        "set",
+        "runs/2026-12-11/r1/output",
+        dirCid,
+      ]);
+      expect(setDir.code, setDir.err).toBe(0);
+
+      const dirOut = join(work.root, "plain-dir-out");
+      const gotDir = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "get",
+        "runs/2026-12-11/r1/output",
+        "-o",
+        dirOut,
+      ]);
+      expect(gotDir.code, gotDir.err).toBe(0);
+      expect(JSON.parse(gotDir.out)).toMatchObject({
+        kind: "directory",
+        unwrapped: false,
+        raw: false,
+        destination: dirOut,
+        filesWritten: 2,
+      });
+      expect(await readFile(join(dirOut, "report.txt"), "utf8")).toBe(
+        "hello output",
+      );
+      expect(await readFile(join(dirOut, "sub", "data.json"), "utf8")).toBe(
+        '{"ok":true}',
+      );
+
+      // 2. Single plain raw UnixFS file to explicit path and to existing empty directory
+      const rawBytes = new TextEncoder().encode("single file content");
+      const rawFileCid = CID.createV1(0x55, await sha256.digest(rawBytes));
+      await work.store.put(rawFileCid, rawBytes);
+      const fileCid = rawFileCid.toString();
+      const setFile = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "set",
+        "notes/hello.txt",
+        fileCid,
+      ]);
+      expect(setFile.code, setFile.err).toBe(0);
+
+      const explicitFileOut = join(work.root, "copied.txt");
+      const gotFile = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "get",
+        "notes/hello.txt",
+        "-o",
+        explicitFileOut,
+      ]);
+      expect(gotFile.code, gotFile.err).toBe(0);
+      expect(await readFile(explicitFileOut, "utf8")).toBe(
+        "single file content",
+      );
+
+      const emptyExistingDir = join(work.root, "existing-empty");
+      mkdirSync(emptyExistingDir);
+      const gotIntoDir = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "get",
+        "notes/hello.txt",
+        "-o",
+        emptyExistingDir,
+      ]);
+      expect(gotIntoDir.code, gotIntoDir.err).toBe(0);
+      expect(await readFile(join(emptyExistingDir, "hello.txt"), "utf8")).toBe(
+        "single file content",
+      );
+
+      // 3. I11: Non-empty destination directory is rejected
+      const nonEmptyDir = join(work.root, "non-empty");
+      mkdirSync(nonEmptyDir);
+      writeFileSync(join(nonEmptyDir, "existing.txt"), "keep");
+      const conflictDir = await cli(work.stateDir, [
+        "fs",
+        "get",
+        "runs/2026-12-11/r1/output",
+        "-o",
+        nonEmptyDir,
+      ]);
+      expect(conflictDir.code).toBe(1);
+
+      // 4. I11: Symlink destination is rejected
+      const linkTarget = join(work.root, "symlink-target");
+      mkdirSync(linkTarget);
+      const symlinkDest = join(work.root, "symlink-dest");
+      symlinkSync(linkTarget, symlinkDest, "junction");
+      expect(lstatSync(symlinkDest).isSymbolicLink()).toBe(true);
+      const symReject = await cli(work.stateDir, [
+        "fs",
+        "get",
+        "runs/2026-12-11/r1/output",
+        "-o",
+        symlinkDest,
+      ]);
+      expect(symReject.code).toBe(1);
+
+      // 5. I10: Artifact default unwrap vs --raw
+      const note = await content(work.store, { text: "payload-v1" });
+      const pub = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "publish",
+        "docs/article",
+        note.root,
+      ]);
+      expect(pub.code, pub.err).toBe(0);
+      const artCid = (JSON.parse(pub.out) as { cid: string }).cid;
+
+      const unwrapDir = join(work.root, "art-unwrap");
+      const gotUnwrap = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "get",
+        "docs/article",
+        "-o",
+        unwrapDir,
+      ]);
+      expect(gotUnwrap.code, gotUnwrap.err).toBe(0);
+      expect(JSON.parse(gotUnwrap.out)).toMatchObject({
+        targetCid: artCid,
+        cid: note.root,
+        unwrapped: true,
+        raw: false,
+      });
+
+      const rawDir = join(work.root, "art-raw");
+      const gotRaw = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "get",
+        "docs/article",
+        "--raw",
+        "-o",
+        rawDir,
+      ]);
+      expect(gotRaw.code, gotRaw.err).toBe(0);
+      expect(JSON.parse(gotRaw.out)).toMatchObject({
+        targetCid: artCid,
+        cid: artCid,
+        unwrapped: false,
+        raw: true,
+      });
+
+      // 6. I12: Export builtin://console
+      const consoleOut = join(work.root, "builtin-console-out");
+      const gotConsole = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "get",
+        "builtin://console",
+        "-o",
+        consoleOut,
+      ]);
+      expect(gotConsole.code, gotConsole.err).toBe(0);
+      expect(existsSync(join(consoleOut, ".bundle.yaml"))).toBe(true);
+
+      // 7. I09 step 5: ipfs://<fileCid> export
+      const ipfsOut = join(work.root, "ipfs-out");
+      const gotIpfs = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "get",
+        `ipfs://${fileCid}`,
+        "-o",
+        ipfsOut,
+      ]);
+      expect(gotIpfs.code, gotIpfs.err).toBe(0);
+    });
+
+    it("I33/I34: cleans legacy content_pins/pin: holds on State open and preserves published Artifacts across store gc", async () => {
+      // Seed legacy content_pins, legacy_named_pins, and pin: hold into SQLite
+      const initial = new State(work.stateDir);
+      initial.db.exec(`
+      CREATE TABLE content_pins (reference TEXT PRIMARY KEY, owner TEXT NOT NULL, value TEXT NOT NULL);
+      INSERT INTO content_pins VALUES ('bafyold', 'ipab:test:pin:old', '{}');
+      CREATE TABLE legacy_named_pins (name TEXT PRIMARY KEY, owner TEXT NOT NULL, value TEXT NOT NULL);
+      INSERT INTO legacy_named_pins VALUES ('old-name', 'ipab:test:pin:old2', '{}');
+    `);
+      initial.saveHold({
+        owner: `ipab:${initial.identity}:pin:legacy-hold`,
+        roots: ["bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"],
+        pid: null,
+        backend: work.store.configuration,
+        session: null,
+        recordId: null,
+      });
+      initial.close();
+
+      // Triggering store gc reconciles holds and drops legacy pin tables and pin: holds
+      const gcCleanup = await cli(work.stateDir, ["--json", "store", "gc"]);
+      expect(gcCleanup.code, gcCleanup.err).toBe(0);
+      const reopened = new State(work.stateDir);
+      try {
+        expect(
+          reopened.db
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('content_pins','legacy_named_pins')",
+            )
+            .all(),
+        ).toEqual([]);
+        expect(reopened.holds().some((h) => h.owner.includes(":pin:"))).toBe(
+          false,
+        );
+      } finally {
+        reopened.close();
+      }
+
+      // I34: Publish Artifact to local Swarm (without pin), run store gc, verify payload is intact
+      const note = await content(work.store, { important: "must-survive-gc" });
+      const pub = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "publish",
+        "important/doc",
+        note.root,
+      ]);
+      expect(pub.code, pub.err).toBe(0);
+
+      const gc = await cli(work.stateDir, ["--json", "store", "gc"]);
+      expect(gc.code, gc.err).toBe(0);
+
+      const afterGcDir = join(work.root, "after-gc");
+      const got = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "get",
+        "important/doc",
+        "-o",
+        afterGcDir,
+      ]);
+      expect(got.code, got.err).toBe(0);
+      expect(
+        JSON.parse(await readFile(join(afterGcDir, "data.json"), "utf8")),
+      ).toEqual({ important: "must-survive-gc" });
+    });
+
+    it("I16/I17/I23: session list supports all 8 SessionStatus v2 values, --all merges archived runs, and session rm --delete-output unmounts outputs", async () => {
+      expect(SESSION_STATUSES).toEqual([
+        "starting",
+        "active",
+        "detached",
+        "disconnected",
+        "closing",
+        "finished",
+        "interrupted",
+        "crashed",
+      ]);
+
+      const appCid =
+        "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+      const outCid = await importFiles(work.store, { "res.txt": "output" });
+      const mounted = await cli(work.stateDir, [
+        "fs",
+        "set",
+        "runs/2026-12-11/r-fin/output",
+        outCid,
+      ]);
+      expect(mounted.code, mounted.err).toBe(0);
+
+      const st = new State(work.stateDir);
+      st.saveRun(
+        record("r-fin", appCid, {
+          status: "succeeded",
+          outputCid: outCid,
+          outputPath: "runs/2026-12-11/r-fin/output",
+        }),
+      );
+      st.saveRun(
+        record("r-crash", appCid, { status: "failed", appExitCode: 2 }),
+      );
+      st.saveRun(record("r-int", appCid, { status: "cancelled" }));
+      st.close();
+
+      // Default session list excludes finished archived runs
+      const defList = await cli(work.stateDir, ["--json", "session", "list"]);
+      expect(defList.code, defList.err).toBe(0);
+      const defJson = JSON.parse(defList.out) as {
+        sessionStatusVersion: number;
+        sessions: Array<{ sessionId: string; status: string }>;
+      };
+      expect(defJson.sessionStatusVersion).toBe(2);
+      expect(defJson.sessions.some((s) => s.sessionId === "r-fin")).toBe(false);
+
+      // --all includes all archived runs mapped to v2 statuses
+      const allList = await cli(work.stateDir, [
+        "--json",
+        "session",
+        "list",
+        "--all",
+      ]);
+      expect(allList.code, allList.err).toBe(0);
+      const allSessions = (
+        JSON.parse(allList.out) as {
+          sessions: Array<{ sessionId: string; status: string }>;
+        }
+      ).sessions;
+      expect(allSessions.find((s) => s.sessionId === "r-fin")?.status).toBe(
+        "finished",
+      );
+      expect(allSessions.find((s) => s.sessionId === "r-crash")?.status).toBe(
+        "crashed",
+      );
+      expect(allSessions.find((s) => s.sessionId === "r-int")?.status).toBe(
+        "interrupted",
+      );
+
+      // --status filters each v2 status
+      const crashedOnly = await cli(work.stateDir, [
+        "--json",
+        "session",
+        "list",
+        "--all",
+        "--status",
+        "crashed",
+      ]);
+      expect(
+        (
+          JSON.parse(crashedOnly.out) as {
+            sessions: Array<{ sessionId: string }>;
+          }
+        ).sessions.map((s) => s.sessionId),
+      ).toEqual(["r-crash"]);
+
+      // I23: session rm --delete-output unmounts recorded outputPath from local Swarm
+      const rmRes = await cli(work.stateDir, [
+        "--json",
+        "session",
+        "rm",
+        "r-fin",
+        "--delete-output",
+        "--yes",
+      ]);
+      expect(rmRes.code, rmRes.err).toBe(0);
+      expect(JSON.parse(rmRes.out)).toMatchObject({
+        removedRuns: ["r-fin"],
+        deletedOutputs: ["runs/2026-12-11/r-fin/output"],
+        failed: [],
+      });
+      const statAfter = await cli(work.stateDir, [
+        "--json",
+        "fs",
+        "stat",
+        "runs/2026-12-11/r-fin/output",
+      ]);
+      expect(statAfter.code).not.toBe(0);
+    });
+
+    it("I24/I28/I35/I38: binding resolve, swarm sync, local swarm admin guard, and profile scope", async () => {
+      // I24: local Swarm rejects hub-only member set/rm, request, authority
+      for (const argv of [
+        ["--swarm", "local", "swarm", "member", "set", "A".repeat(43)],
+        ["--swarm", "local", "swarm", "member", "rm", "A".repeat(43)],
+        ["--swarm", "local", "swarm", "request", "list"],
+        ["--swarm", "local", "swarm", "request", "approve", "req-1"],
+        ["--swarm", "local", "swarm", "request", "reject", "req-1"],
+        ["--swarm", "local", "swarm", "authority", "update", "A".repeat(43)],
+      ]) {
+        const res = await cli(work.stateDir, argv);
+        expect(res.code, JSON.stringify(argv)).toBe(2);
+      }
+
+      // I28: swarm sync works on local Swarm
+      const synced = await cli(work.stateDir, ["--json", "swarm", "sync"]);
+      expect(synced.code, synced.err).toBe(0);
+
+      // I35: binding set & binding resolve by Schema CID and Bundle target
+      const note = await content(work.store, { hello: "binding" });
+      const schema = await encodeSchema(note.definition);
+      const appCid = await app(
+        work.store,
+        "process.exit(0);",
+        schemaCar([schema.cid], [schema]),
+      );
+      const setBinding = await cli(work.stateDir, [
+        "--json",
+        "binding",
+        "set",
+        note.schema,
+        appCid,
+      ]);
+      expect(setBinding.code, setBinding.err).toBe(0);
+
+      const resolvedBySchema = await cli(work.stateDir, [
+        "--json",
+        "binding",
+        "resolve",
+        note.schema,
+      ]);
+      expect(resolvedBySchema.code, resolvedBySchema.err).toBe(0);
+      expect(JSON.parse(resolvedBySchema.out)).toMatchObject({
+        schemaCid: note.schema,
+        appCid,
+      });
+
+      const resolvedByTarget = await cli(work.stateDir, [
+        "--json",
+        "binding",
+        "resolve",
+        note.root,
+      ]);
+      expect(resolvedByTarget.code, resolvedByTarget.err).toBe(0);
+      expect(JSON.parse(resolvedByTarget.out)).toMatchObject({
+        schemaCid: note.schema,
+        appCid,
+      });
+
+      // I38: --swarm local profile is rejected (local Swarm has no Hub member profile)
+      const localProfile = await cli(work.stateDir, [
+        "--swarm",
+        "local",
+        "profile",
+        "--name",
+        "Nope",
+      ]);
+      expect(localProfile.code).not.toBe(0);
+
+      // I01: bare `ipab daemon` prints help and never creates stateDir
+      const freshRoot = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-bare-daemon-"),
+      );
+      try {
+        const freshState = join(freshRoot, "state");
+        const bareDaemon = await cli(freshState, ["daemon"]);
+        expect(bareDaemon.code).toBe(0);
+        expect(bareDaemon.out).toContain("Usage:");
+        expect(bareDaemon.out).toContain("start");
+        expect(bareDaemon.out).toContain("run");
+        expect(existsSync(freshState)).toBe(false);
+      } finally {
+        await rm(freshRoot, { recursive: true, force: true });
+      }
+    });
+
+    it("I22 (unit/real): isProcessAlive and killProcessTree handle invalid PIDs, exited PIDs, and live child trees", async () => {
+      expect(isProcessAlive(0)).toBe(false);
+      expect(isProcessAlive(-5)).toBe(false);
+      expect(isProcessAlive(1.5)).toBe(false);
+      expect(isProcessAlive(process.pid)).toBe(true);
+      expect(killProcessTree(99999999)).toEqual({
+        killed: false,
+        method: "already_exited",
+      });
+
+      const child = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 1000)"],
+        { stdio: "ignore", windowsHide: true },
+      );
+      expect(child.pid).toBeGreaterThan(0);
+      expect(isProcessAlive(child.pid!)).toBe(true);
+      const exited = new Promise<void>((resolve) => {
+        child.once("exit", () => {
+          resolve();
+        });
+      });
+      const res = killProcessTree(child.pid!, child);
+      expect(res.killed).toBe(true);
+      await exited;
+      expect(isProcessAlive(child.pid!)).toBe(false);
+    });
+
+    it(
+      "I18–I22/I40: active session show/view/call/close/kill via CLI and MCP session_kill + session_list(includeArchived)",
+      { timeout: 30_000 },
+      async () => {
+        const harness = await startHarness();
+        const closeServer = await serveDaemon(harness.stateDir, {
+          port: 0,
+          publishEndpoint: true,
+          onEndpoint: (info) => {
+            harness.service.setDaemonPort(info.port);
+          },
+          apiHandler: createDaemonApiHandler(harness.service),
+        });
+        try {
+          // 1. Launch builtin://console via CLI exec --no-open --json
+          const launched = await cli(harness.stateDir, [
+            "--json",
+            "exec",
+            "--no-open",
+            "builtin://console",
+          ]);
+          expect(launched.code, launched.err).toBe(0);
+          const sessionId = (JSON.parse(launched.out) as { sessionId: string })
+            .sessionId;
+          expect(sessionId).toBeTruthy();
+
+          // 2. session list (human & json)
+          const listHuman = await cli(harness.stateDir, ["session", "list"]);
+          expect(listHuman.code, listHuman.err).toBe(0);
+          expect(listHuman.out).toContain(sessionId);
+
+          // 3. session show (human & json)
+          const showHuman = await cli(harness.stateDir, [
+            "session",
+            "show",
+            sessionId,
+          ]);
+          expect(showHuman.code, showHuman.err).toBe(0);
+          expect(showHuman.out).toContain(`Session: ${sessionId}`);
+          expect(showHuman.out).toContain("Tools:");
+          expect(showHuman.out).toContain("Views:");
+
+          // 4. session view --no-open (human & json)
+          const viewHuman = await cli(harness.stateDir, [
+            "session",
+            "view",
+            sessionId,
+            "--no-open",
+          ]);
+          expect(viewHuman.code, viewHuman.err).toBe(0);
+          const viewJson = await cli(harness.stateDir, [
+            "--json",
+            "session",
+            "view",
+            sessionId,
+            "--no-open",
+          ]);
+          expect(viewJson.code, viewJson.err).toBe(0);
+
+          // 5. session call with --args and --args-file
+          const callRes = await cli(harness.stateDir, [
+            "--json",
+            "session",
+            "call",
+            sessionId,
+            "console_overview",
+            "--args",
+            "{}",
+          ]);
+          expect(callRes.code, callRes.err).toBe(0);
+
+          const argsFile = join(work.root, "call-args.json");
+          await writeFile(argsFile, "{}", "utf8");
+          const callFileRes = await cli(harness.stateDir, [
+            "session",
+            "call",
+            sessionId,
+            "console_overview",
+            "--args-file",
+            argsFile,
+          ]);
+          expect(callFileRes.code, callFileRes.err).toBe(0);
+
+          // 6. session close --discard (human)
+          const closeRes = await cli(harness.stateDir, [
+            "session",
+            "close",
+            sessionId,
+            "--discard",
+          ]);
+          expect(closeRes.code, closeRes.err).toBe(0);
+
+          // 7. Launch a second session and kill it via CLI `session kill`
+          const launched2 = await cli(harness.stateDir, [
+            "--json",
+            "exec",
+            "--no-open",
+            "builtin://console",
+          ]);
+          expect(launched2.code, launched2.err).toBe(0);
+          const sessionId2 = (
+            JSON.parse(launched2.out) as { sessionId: string }
+          ).sessionId;
+          const killRes = await cli(harness.stateDir, [
+            "--json",
+            "session",
+            "kill",
+            sessionId2,
+          ]);
+          expect(killRes.code, killRes.err).toBe(0);
+          expect(JSON.parse(killRes.out)).toMatchObject({
+            sessionId: sessionId2,
+          });
+
+          // 8. MCP session_kill & session_list(includeArchived: true)
+          const mcpClient = await harness.connectClient({ name: "i40-test" });
+          const launched3 = await mcpClient.callTool({
+            name: "session_exec",
+            arguments: { app: "builtin://console", openBrowser: false },
+          });
+          expect(launched3.isError).toBeFalsy();
+          const sessionId3 = (
+            launched3.structuredContent as { sessionId: string }
+          ).sessionId;
+          const killed3 = await mcpClient.callTool({
+            name: "session_kill",
+            arguments: { sessionId: sessionId3 },
+          });
+          expect(killed3.isError).toBeFalsy();
+          const listedMcp = await mcpClient.callTool({
+            name: "session_list",
+            arguments: { includeArchived: true },
+          });
+          expect(listedMcp.isError).toBeFalsy();
+        } finally {
+          await closeServer();
+          await harness.close();
+        }
+      },
+    );
+
+    it(
+      "I39: daemon status/stop when stopped, then start/status/restart/stop full lifecycle",
+      { timeout: 30_000 },
+      async () => {
+        const dRoot = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-daemon-life-"),
+        );
+        const dState = join(dRoot, "state");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          IPAB_DAEMON_IDLE_TIMEOUT_MS: "30000",
+        };
+        delete env.VITEST;
+        try {
+          // Not running yet
+          const stBefore = await cli(dState, ["daemon", "status"], { env });
+          expect(stBefore.code).toBe(1);
+          expect(stBefore.out).toContain("Daemon is not running");
+
+          const stopBefore = await cli(dState, ["--json", "daemon", "stop"], {
+            env,
+          });
+          expect(stopBefore.code).toBe(1);
+          expect(JSON.parse(stopBefore.out)).toMatchObject({
+            running: false,
+            stopped: false,
+          });
+
+          // Start
+          const started = await cli(dState, ["--json", "daemon", "start"], {
+            env,
+          });
+          expect(started.code, started.err).toBe(0);
+          const pid1 = (JSON.parse(started.out) as { pid: number }).pid;
+          expect(pid1).toBeGreaterThan(0);
+
+          // Idempotent start -> already_running
+          const already = await cli(dState, ["daemon", "start"], { env });
+          expect(already.code, already.err).toBe(0);
+          expect(already.out).toContain("already running");
+
+          // Status human
+          const stRunning = await cli(dState, ["daemon", "status"], { env });
+          expect(stRunning.code, stRunning.err).toBe(0);
+          expect(stRunning.out).toContain("Daemon is running");
+
+          // Restart -> new PID
+          const restarted = await cli(dState, ["--json", "daemon", "restart"], {
+            env,
+          });
+          expect(restarted.code, restarted.err).toBe(0);
+          const pid2 = (
+            JSON.parse(restarted.out) as { pid: number; previousPid: number }
+          ).pid;
+          expect(pid2).toBeGreaterThan(0);
+          expect(pid2).not.toBe(pid1);
+
+          // Stop
+          const stopped = await cli(dState, ["daemon", "stop"], { env });
+          expect(stopped.code, stopped.err).toBe(0);
+          expect(stopped.out).toContain("Stopped daemon");
+        } finally {
+          await cli(dState, ["daemon", "stop"], { env }).catch(() => {});
+          await rm(dRoot, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "I12/I24: hub-cli diagnostics recording with initialized stateDir and daemon-hub offline fs cat/get",
+      { timeout: 30_000 },
+      async () => {
+        const hRoot = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-hub-off-"),
+        );
+        const ownerHome = join(hRoot, "owner-home");
+        const memberState = join(hRoot, "member-state");
+        const hubDir = join(hRoot, "hub-data");
+        const ownerEnv: NodeJS.ProcessEnv = {
+          HOME: ownerHome,
+          USERPROFILE: ownerHome,
+        };
+        let hubClose: (() => Promise<void>) | undefined;
+        let closeDaemon: (() => Promise<void>) | undefined;
+        let service: DaemonService | undefined;
+        try {
+          const ownerId = await accountIdentity(ownerEnv, true);
+          const init = await initHub({
+            hubDir,
+            name: "Offline Hub",
+            ownerIdentity: ownerId,
+          });
+          const hub = await startHubServer({
+            hubDir,
+            host: "127.0.0.1",
+            port: 0,
+          });
+          hubClose = () => hub.close();
+
+          // Initialize stateDir first so hub-cli onObservation records diagnostics + health
+          service = await DaemonService.create({
+            stateDir: memberState,
+            env: ownerEnv,
+          });
+          closeDaemon = await serveDaemon(memberState, {
+            port: 0,
+            env: ownerEnv,
+            publishEndpoint: true,
+            onEndpoint: (info) => {
+              service!.setDaemonPort(info.port);
+            },
+            apiHandler: createDaemonApiHandler(service),
+          });
+
+          // Connect as owner, publish a file, read it while online to populate cache
+          const conn = await cli(
+            memberState,
+            [
+              "--json",
+              "swarm",
+              "connect",
+              hub.url,
+              "--owner",
+              init.owner,
+              "--alias",
+              "offhub",
+            ],
+            { env: ownerEnv },
+          );
+          expect(conn.code, conn.err).toBe(0);
+
+          // Exercise hub-cli onObservation with initialized stateDir
+          const mems = await cli(
+            memberState,
+            ["--swarm", "offhub", "swarm", "member", "list"],
+            { env: ownerEnv },
+          );
+          expect(mems.code, mems.err).toBe(0);
+
+          const srcFile = join(hRoot, "cached.txt");
+          await writeFile(srcFile, "cached-for-offline", "utf8");
+          const setRes = await cli(
+            memberState,
+            [
+              "--json",
+              "--swarm",
+              "offhub",
+              "fs",
+              "set",
+              "docs/cached.txt",
+              "--source",
+              srcFile,
+            ],
+            { env: ownerEnv },
+          );
+          expect(setRes.code, setRes.err).toBe(0);
+          const onlineCat = await cli(
+            memberState,
+            ["--swarm", "offhub", "fs", "cat", "docs/cached.txt"],
+            { env: ownerEnv },
+          );
+          expect(onlineCat.code, onlineCat.err).toBe(0);
+
+          // Stop Hub server -> verify offline fs cat & fs get succeed from verified cache!
+          await hubClose();
+          hubClose = undefined;
+
+          const offlineCat = await cli(
+            memberState,
+            ["--swarm", "offhub", "fs", "cat", "docs/cached.txt"],
+            { env: ownerEnv },
+          );
+          expect(offlineCat.code, offlineCat.err).toBe(0);
+
+          const offlineOut = join(hRoot, "offline-export");
+          const offlineGet = await cli(
+            memberState,
+            [
+              "--json",
+              "--swarm",
+              "offhub",
+              "fs",
+              "get",
+              "docs/cached.txt",
+              "-o",
+              offlineOut,
+            ],
+            { env: ownerEnv },
+          );
+          expect(offlineGet.code, offlineGet.err).toBe(0);
+          expect(await readFile(join(offlineOut, "cached.txt"), "utf8")).toBe(
+            "cached-for-offline",
+          );
+        } finally {
+          if (closeDaemon) await closeDaemon();
+          if (service) await service.close();
+          if (hubClose) await hubClose();
+          await rm(hRoot, { recursive: true, force: true });
+        }
+      },
+    );
+  },
+);

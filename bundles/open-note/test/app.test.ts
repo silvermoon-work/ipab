@@ -81,7 +81,7 @@ describe(
         await writeFile(config, JSON.stringify(work.store.configuration));
         vi.stubEnv("TASK_CONTENT_CONFIG", config);
 
-        const state = new State(work.stateDir, (await builtinContent()).pins);
+        const state = new State(work.stateDir, (await builtinContent()).apps);
         const owner = await Ownership.create(
           state,
           work.store,
@@ -290,7 +290,7 @@ describe(
           const outputCid = await output.finalize();
           expect(outputCid).not.toBe(bundleCid);
           const exported = join(work.root, "exported");
-          await command(["get", outputCid, "--output", exported]);
+          await command(["fs", "get", outputCid, "--output", exported]);
           expect(
             JSON.parse(await readFile(join(exported, "note.json"), "utf8")),
           ).toEqual(
@@ -329,7 +329,7 @@ describe(
       await writeFile(config, JSON.stringify(work.store.configuration));
       vi.stubEnv("TASK_CONTENT_CONFIG", config);
 
-      const state = new State(work.stateDir, (await builtinContent()).pins);
+      const state = new State(work.stateDir, (await builtinContent()).apps);
       const owner = await Ownership.create(
         state,
         work.store,

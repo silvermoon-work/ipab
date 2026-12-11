@@ -15,8 +15,10 @@ IPAB 使用 Node 子进程运行 App Bundle，保留应用的命令行参数和�
   - **L2 进程与会话**：`ipab open`、`ipab exec`、`ipab session`（`list`、`show`、`view`、`call`、`close`、`kill`、`rm`）、`ipab mcp`
   - **L3 共享域管理**：`ipab swarm`（`list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member`、`request`、`authority`）
   - **L4 绑定、模板、Skill、打包与本机运维**：`ipab binding`、`ipab template`、`ipab skill`、`ipab bundle`、`ipab store`、`ipab profile`、`ipab config`、`ipab doctor`、`ipab daemon`
-- **开箱即用的内置单机 `local` Swarm**：无需外部服务或 Kubo，CLI 按需拉起本机单实例
-  Daemon，默认即可使用 `fs`、`open`、`exec`、`binding`、`template` 与 `skill`，详见
+- **开箱即用的内置单机 `local`
+  Swarm**：无需外部服务或 Kubo，CLI 按需拉起本机单实例
+  Daemon，默认即可使用 `fs`、`open`、`exec`、`binding`、`template` 与
+  `skill`，详见
   [内置单机 Local Swarm 设计](docs/local-swarm.md)。
 - **零 Kubo 自托管 Hub 协作**：独立无头服务端 `@ipab/hub`（`ipab-hub`）与客户端
   `ipab swarm` 配合，支持跨设备与 Agent Team 协同。
@@ -61,8 +63,10 @@ ipab --version
 
 ### 自托管 Hub 服务端（`@ipab/hub`）
 
-核心仓 npm 交付包为 **10 个**，其中共享协议包 `@ipab/hub-protocol` 与独立无头自托管
-Hub 服务端 `@ipab/hub`（命令 `ipab-hub`）用于跨设备协作；客户端与 Owner 远程管理命令
+核心仓 npm 交付包为 **10 个**，其中共享协议包 `@ipab/hub-protocol`
+与独立无头自托管
+Hub 服务端 `@ipab/hub`（命令
+`ipab-hub`）用于跨设备协作；客户端与 Owner 远程管理命令
 统一在 `@ipab/cli`（`ipab swarm`）中提供：
 
 ```sh
@@ -72,22 +76,26 @@ ipab-hub init --name "My Team"
 ipab-hub serve
 ```
 
-HTTPS 接入方案（Cloudflare Tunnel / Tailscale Serve / Caddy / Nginx）、Owner 私钥冷存
+HTTPS 接入方案（Cloudflare Tunnel / Tailscale Serve / Caddy /
+Nginx）、Owner 私钥冷存
 分离与 `systemd` 保活示例见 [自托管 Hub 指南](docs/self-hosted-hub.md)。
 
 ### 本机 Store 与 Daemon
 
-始终使用本地内容 Store，**无需安装 Kubo**。可选择一个上游 HTTP Gateway 获取本地缺失的
+始终使用本地内容 Store，**无需安装 Kubo**。可选择一个上游 HTTP
+Gateway 获取本地缺失的
 内容，例如局域网存储节点提供的 Gateway：
 
 ```sh
 ipab config set store.gateway http://127.0.0.1:8080
 ```
 
-内容保留由 UnixFS 树与 GC Roots（`local` 树、Session 输出挂载、Artifact 版本历史与
+内容保留由 UnixFS 树与 GC Roots（`local`
+树、Session 输出挂载、Artifact 版本历史与
 Swarm 缓存）统一保障；清理未引用块运行 `ipab store gc`。
 
-CLI 常规命令通过受鉴权的 `127.0.0.1` `/v1/*` 回环 API 按需拉起并复用同 state-dir 的
+CLI 常规命令通过受鉴权的 `127.0.0.1` `/v1/*`
+回环 API 按需拉起并复用同 state-dir 的
 本机 Daemon。也可显式控制 Daemon 生命周期并打开内置系统控制台：
 
 ```sh
@@ -108,8 +116,10 @@ ipab doctor
 ipab doctor --fix --yes
 ```
 
-`doctor` 只读检查本机状态、身份、Swarm 登记与随包 IPAB Skill；`doctor --fix --yes`
-经授权补齐缺失状态并全局安装或更新随包 IPAB Skill（来源标记 `bundled:ipab`，不覆盖
+`doctor` 只读检查本机状态、身份、Swarm 登记与随包 IPAB
+Skill；`doctor --fix --yes`
+经授权补齐缺失状态并全局安装或更新随包 IPAB Skill（来源标记
+`bundled:ipab`，不覆盖
 自定义内容或 Swarm 管理的 Skill）。
 
 ### 共享域（Swarm）与个人资料
@@ -149,7 +159,8 @@ ipab --swarm work profile --name "Wei (Work)"      # 更新 work Hub Swarm 成�
 
 ### 文件读写、搜索、导出与发布（`fs`）
 
-全局选项（`--swarm`、`--json`、`--state-dir`、`--store-gateway`）除 `exec` 外均可
+全局选项（`--swarm`、`--json`、`--state-dir`、`--store-gateway`）除 `exec`
+外均可
 放在命令之前或之后：
 
 ```sh
@@ -168,10 +179,12 @@ ipab fs publish notes/readme ./NEXT.md --expect OLD_TARGET_CID --swarm work
 ipab fs rm notes/draft --expect OLD_CID --swarm work
 ```
 
-- `fs publish NAME SOURCE` 为有效 Content Bundle（含 App 与 Meta）创建 Artifact 版本，
+- `fs publish NAME SOURCE` 为有效 Content
+  Bundle（含 App 与 Meta）创建 Artifact 版本，
   重名或 CAS 冲突返回退出码 `3`。
 - `fs set PATH (CID | --source SOURCE)` 直接绑定原始路径，不包装/解包 Artifact。
-- `fs get` 支持导出普通 UnixFS 文件/目录（如 `runs/.../output`）、Bundle/Artifact
+- `fs get` 支持导出普通 UnixFS 文件/目录（如
+  `runs/.../output`）、Bundle/Artifact
   （默认解包，`--raw` 导出原始节点）、`ipfs://` CID 与 `builtin://<app>`。
 
 ### 运行应用与管理会话（`open` / `exec` / `session`）
@@ -200,10 +213,13 @@ ipab session kill s1
 ipab session rm s1 --delete-output --yes
 ```
 
-- `open` 与 `exec` 默认由 Daemon 托管后台 Session 并在浏览器打开 UI（默认 `--open`，
+- `open` 与 `exec` 默认由 Daemon 托管后台 Session 并在浏览器打开 UI（默认
+  `--open`，
   传 `--no-open` 抑制弹浏览器，传 `--wait` 等待退出，传 `--log` 记录日志）。
-- `exec` 在 `APP` 之后的所有参数原样透传给 App（IPAB 自身选项必须放在 `APP` 之前）。
-- 产出自动挂载至 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，`session rm --delete-output`
+- `exec` 在 `APP` 之后的所有参数原样透传给 App（IPAB 自身选项必须放在 `APP`
+  之前）。
+- 产出自动挂载至
+  `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，`session rm --delete-output`
   带防覆盖误删守卫连带卸载挂载。
 
 ### 模板、Skill 与 Bundle 工具
@@ -262,7 +278,8 @@ ipab --help
   Tunnel / Tailscale / Caddy / Nginx HTTPS 接入与客户端闭环。
 - [Swarm onboarding](docs/onboarding.md)：内置单机 `local` Swarm 与自托管 Hub
   Swarm 的接入、审批与管理说明。
-- [IPAB Testlab](packages/testlab)：private Docker 开发工具；声明客户端与重叠网络，
+- [IPAB Testlab](packages/testlab)：private
+  Docker 开发工具；声明客户端与重叠网络，
   在离线 Linux 客户端中执行任意命令／真实 IPAB。
 - [命令参考](docs/reference.md)：15 顶层入口完整命令手册、全局选项规则、会话管理、
   Swarm、绑定、模板、Skill、配置与退出码。
@@ -272,11 +289,13 @@ ipab --help
   [`@ipab/open-sdk`](packages/open-sdk) 与独立本地
   [`@ipab/web-app-sdk`](packages/web-app-sdk)。
 - [标准 Open App 协议](docs/open-app.md) 与 [Open SDK](packages/open-sdk)：
-  单轨 MCP App Open 框架，通过零端口 `openChannel("ipab.mcp")` 同时服务 MCP Agent
-  Host 与 Daemon 本地浏览器伪 Agent Host；[Open Note 示例](bundles/open-note)。
+  单轨 MCP App Open 框架，通过零端口 `openChannel("ipab.mcp")` 同时服务 MCP
+  Agent Host 与 Daemon 本地浏览器伪 Agent
+  Host；[Open Note 示例](bundles/open-note)。
 - [正式版路线图与仓库拆分](docs/release-roadmap.md)：核心仓与独立扩展仓边界、M0–M4 里程碑与验收口径。
 - [Test Case Viewer](bundles/testcase-viewer)：只读查看 Testlab 用例。
-- [Swarm Explorer](bundles/swarm-explorer)：通过 `ipab exec builtin://swarm-explorer`
+- [Swarm Explorer](bundles/swarm-explorer)：通过
+  `ipab exec builtin://swarm-explorer`
   或 `ipab open ipab:///` 浏览 Swarm State 中的 Names、模板、绑定与 Skills，详见
   [需求与设计](docs/swarm-explorer.md)。
 - 外部领域仓库：[`silvermoon`](https://github.com/silvermoon-work/silvermoon)、
@@ -285,7 +304,8 @@ ipab --help
 - [问题反馈](https://github.com/silvermoon-work/ipab/issues) ·
   [参与贡献](CONTRIBUTING.md) · [设计概览](docs/design-overview.md)
 - [验证分层](CONTRIBUTING.md#ci-与交付)：日常 `pnpm check`／`pnpm check-ci`
-  只跑 unit/mock；发布前只读 `pnpm check-release` 保留完整测试、覆盖率与安装验证。
+  只跑 unit/mock；发布前只读 `pnpm check-release`
+  保留完整测试、覆盖率与安装验证。
 
 ## 许可证
 

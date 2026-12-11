@@ -113,5 +113,13 @@ describe("CAR content packaging", { tags: ["mock"] }, () => {
     );
     fakeBlock.mockRestore();
     await fakeStore.close();
+
+    // Cover contentCar with AbortSignal and dagPb recursion
+    const carWithSignal = await contentCar(
+      store,
+      [root],
+      AbortSignal.timeout(5_000),
+    );
+    expect(carWithSignal.byteLength).toBeGreaterThan(0);
   });
 });

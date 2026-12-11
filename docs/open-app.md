@@ -18,16 +18,15 @@ The sole business input is one **exact content Bundle CID**. IPAB resolves a
 Name or shared URI before invoking the App. `ipab open .`, a `.car` file or a
 quoted relative or absolute directory path snapshots a valid local Content
 Bundle into the local Store first, then uses the selected Swarm's exact-type
-binding and passes only that snapshot CID. `ipab exec` and
-`ipab binding set` accept local App `.car` files or assembled App Bundle
-directories in the same way. Local directory snapshots honor `.bundle-ignore`
-and validate the metadata, type and entry using the normal Bundle encoder. They
-do not compile source, generate a CAR in the source directory, publish (except
-explicit `binding set`), or write App edits back to the
-directory. Temporary ownership protects the snapshot through execution or
-registration and is then released; existing history retention rules apply.
-`--raw` has no additional effect on a local snapshot; refresh flags still
-control the Swarm registry lookup.
+binding and passes only that snapshot CID. `ipab exec` and `ipab binding set`
+accept local App `.car` files or assembled App Bundle directories in the same
+way. Local directory snapshots honor `.bundle-ignore` and validate the metadata,
+type and entry using the normal Bundle encoder. They do not compile source,
+generate a CAR in the source directory, publish (except explicit `binding set`),
+or write App edits back to the directory. Temporary ownership protects the
+snapshot through execution or registration and is then released; existing
+history retention rules apply. `--raw` has no additional effect on a local
+snapshot; refresh flags still control the Swarm registry lookup.
 
 Browser preferences and cancellation signals are runtime controls, not
 additional business inputs. Registration stays
@@ -156,9 +155,10 @@ execution-owned Checkpoints; their blocks can remain as unprotected cache until
 explicit GC. Bind the Checkpoint CID to a path in your local Swarm via
 `ipab fs set <path> <CID>` while the Session is live if a Checkpoint must
 outlive cancellation, history deletion or disabled history. Path bindings are
-not removed by Session cleanup. No automatic GC runs here. A custom storage adapter must document its retention/release policy and
-complete retention before reporting a Checkpoint. Checkpoints restore document
-content, not cursor positions, tabs or a suspended process image.
+not removed by Session cleanup. No automatic GC runs here. A custom storage
+adapter must document its retention/release policy and complete retention before
+reporting a Checkpoint. Checkpoints restore document content, not cursor
+positions, tabs or a suspended process image.
 
 ## Host protocols: zero-port `ipab.mcp` and final result
 
@@ -205,18 +205,19 @@ exit never imply Finish. Forced termination may lose uncheckpointed memory
 edits.
 
 When opened from the CLI (`ipab open <target>`, `ipab exec <app>`,
-`ipab exec builtin://swarm-explorer`, `ipab exec builtin://console`), both `ipab open` and `ipab exec` delegate to
-the IPAB Daemon and **return immediately (exit code 0)** once the managed
-Session is ready (printing `sessionId`, `webUrl`, `reused`, etc. and opening the
-browser unless `--no-open`). Pass `--wait` to block until the managed Session
-finishes and return its exit status and `outputCid` (Ctrl+C during `--wait` only
-detaches the CLI without terminating the shared Session). The Daemon serves a
-local loopback **Standalone MCP App Host** (pseudo Agent Host) on `127.0.0.1`
-protected by Host/Origin checks and a per-session `uiToken` (stripped from the
-URL via `history.replaceState` after establishing a scoped
-`HttpOnly; SameSite=Strict` cookie). The App's `ui://` View runs inside a
-sandboxed `<iframe sandbox="allow-scripts" srcdoc="...">` communicating over
-postMessage, same-origin `/ui/sessions/<sessionId>/rpc`, and same-origin SSE
+`ipab exec builtin://swarm-explorer`, `ipab exec builtin://console`), both
+`ipab open` and `ipab exec` delegate to the IPAB Daemon and **return immediately
+(exit code 0)** once the managed Session is ready (printing `sessionId`,
+`webUrl`, `reused`, etc. and opening the browser unless `--no-open`). Pass
+`--wait` to block until the managed Session finishes and return its exit status
+and `outputCid` (Ctrl+C during `--wait` only detaches the CLI without
+terminating the shared Session). The Daemon serves a local loopback **Standalone
+MCP App Host** (pseudo Agent Host) on `127.0.0.1` protected by Host/Origin
+checks and a per-session `uiToken` (stripped from the URL via
+`history.replaceState` after establishing a scoped `HttpOnly; SameSite=Strict`
+cookie). The App's `ui://` View runs inside a sandboxed
+`<iframe sandbox="allow-scripts" srcdoc="...">` communicating over postMessage,
+same-origin `/ui/sessions/<sessionId>/rpc`, and same-origin SSE
 `/ui/sessions/<sessionId>/events`, which connect directly to the Session's
 `ipab.mcp` channel and `SessionRegistry` event stream. No remote
 identity/authentication system is implied; local clients share the user's trust
@@ -254,9 +255,8 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   without saving or stopping their Apps; completion remains explicit.
 - Launches the built-in interactive System Console (runs, sessions, connections,
   storage, diagnostics) via
-  `session_exec({ app: "builtin://console", openBrowser: false })`
-  inside the embedded MCP Apps UI (`daemon_status` returns read-only status data
-  only).
+  `session_exec({ app: "builtin://console", openBrowser: false })` inside the
+  embedded MCP Apps UI (`daemon_status` returns read-only status data only).
 - Presents App views through `ui://ipab/session-host`. The Shell forwards UI
   calls through app-only `session_ui_call` and subscribes to live state changes
   via app-only `session_ui_wait`, forwarding `ui/notifications/session-updated`

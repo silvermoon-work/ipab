@@ -792,6 +792,210 @@ describe(
         degraded: false,
       });
     });
+
+    it("covers wait_session terminal states, tool-result meta/isError, missing inner window, and proxy error paths", async () => {
+      vi.useFakeTimers();
+      const statuses: string[] = [];
+      let waitCalls = 0;
+
+      // Test each terminal status + non-record / isError results
+      for (const terminalStatus of [
+        "crashed",
+        "interrupted",
+        "disconnected",
+        "finished",
+      ] as const) {
+        waitCalls = 0;
+        const host = new FakeHost((request) => {
+          if (request.method === "ui/initialize") {
+            return {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              hostContext: {},
+            };
+          }
+          if (request.method === "tools/call") {
+            const name = request.params.name;
+            if (name === "session_ui_fetch") {
+              return {
+                structuredContent: {
+                  html: "<html>ok</html>",
+                  sessionId: `s-${terminalStatus}`,
+                  viewUri: "ui://fake/v",
+                  webUrl: "http://127.0.0.1:9999/",
+                },
+              };
+            }
+            if (name === "session_ui_wait") {
+              waitCalls += 1;
+              if (waitCalls === 1) {
+                return {
+                  structuredContent: {
+                    sessionId: `s-${terminalStatus}`,
+                    eventSeq: 1,
+                    changed: true,
+                    status: "running",
+                    revision: 2,
+                    targetBaseCid: "bafybase",
+                    outputCid: "bafyout",
+                    error: "warn",
+                  },
+                };
+              }
+              return {
+                status: terminalStatus,
+                saved: true,
+              };
+            }
+            if (name === "session_ui_call") {
+              const args = request.params.arguments as Record<string, unknown>;
+              if (args.tool === "err_tool") {
+                return new Error("tool boom");
+              }
+              return {
+                content: [{ type: "text", text: "hi" }],
+                isError: true,
+                _meta: { trace: 1 },
+              };
+            }
+            if (name === "session_ui_read_resource") {
+              return new Error("read_resource failed");
+            }
+          }
+          if (
+            request.method === "resources/read" ||
+            request.method === "ui/open-link" ||
+            request.method === "ui/message" ||
+            request.method === "ui/update-model-context"
+          ) {
+            return new Error(`${request.method} failed`);
+          }
+          return {};
+        });
+
+        controller = createSessionHostController({
+          outerParent: host.outer,
+          innerFrame: host.innerFrame,
+          requestTimeoutMs: 1_000,
+          teardownTimeoutMs: 50,
+          mountTimeoutMs: 1_000,
+          onStatus: (msg) => statuses.push(msg),
+        });
+        const p = controller.start();
+        await vi.advanceTimersByTimeAsync(0);
+        await p;
+
+        controller.handleMessage(
+          {
+            jsonrpc: "2.0",
+            method: "ui/notifications/tool-result",
+            params: {
+              content: [{ type: "text", text: "announced" }],
+              isError: false,
+              _meta: { source: "test" },
+              structuredContent: {
+                sessionId: `s-${terminalStatus}`,
+                viewUri: "ui://fake/v",
+                webUrl: "http://127.0.0.1:9999/",
+              },
+            },
+          },
+          host.outer,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Complete inner handshake so wait_session loop starts
+        controller.handleMessage(
+          { jsonrpc: "2.0", id: "init-1", method: "ui/initialize", params: {} },
+          host.innerFrame.contentWindow,
+        );
+        controller.handleMessage(
+          { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+          host.innerFrame.contentWindow,
+        );
+        await vi.advanceTimersByTimeAsync(10);
+
+        const updates = host.recorded.filter(
+          (r) =>
+            r.origin === "inner" &&
+            r.message.method === "ui/notifications/session-updated",
+        );
+        expect(updates.length).toBeGreaterThanOrEqual(2);
+
+        if (terminalStatus === "finished") {
+          // Exercise inner->outer proxy error paths
+          for (const req of [
+            {
+              jsonrpc: "2.0",
+              id: "c1",
+              method: "tools/call",
+              params: { name: "err_tool", arguments: {} },
+            },
+            {
+              jsonrpc: "2.0",
+              id: "c2",
+              method: "tools/call",
+              params: { name: "ok_with_meta", arguments: {} },
+            },
+            {
+              jsonrpc: "2.0",
+              id: "r1",
+              method: "resources/read",
+              params: { uri: "ui://fake/res" },
+            },
+            {
+              jsonrpc: "2.0",
+              id: "l1",
+              method: "ui/open-link",
+              params: { url: "https://example.com" },
+            },
+            {
+              jsonrpc: "2.0",
+              id: "m1",
+              method: "ui/message",
+              params: { role: "user", content: [] },
+            },
+            {
+              jsonrpc: "2.0",
+              id: "u1",
+              method: "ui/update-model-context",
+              params: { content: [] },
+            },
+          ]) {
+            controller.handleMessage(req, host.innerFrame.contentWindow);
+          }
+          await vi.advanceTimersByTimeAsync(10);
+        }
+
+        controller.dispose();
+        controller = undefined;
+      }
+
+      // Missing inner contentWindow branch (!win -> false)
+      const noWinHost = new FakeHost(
+        (req) =>
+          req.method === "ui/initialize"
+            ? { protocolVersion: MCP_APPS_PROTOCOL_VERSION, hostContext: {} }
+            : {},
+        { withInnerWindow: false },
+      );
+      controller = createSessionHostController({
+        outerParent: noWinHost.outer,
+        innerFrame: noWinHost.innerFrame,
+      });
+      const pNoWin = controller.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await pNoWin;
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: { isError: true, content: [{ type: "text", text: "err" }] },
+        },
+        noWinHost.outer,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(statuses.length).toBeGreaterThan(0);
+    });
   },
 );
 

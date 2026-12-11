@@ -32,7 +32,7 @@ try {
   );
   for (const [command, input, output] of [
     [
-      ["build"],
+      ["bundle", "assemble"],
       join(root, "dist", "prepared-app"),
       join(root, "dist", "app.car"),
     ],

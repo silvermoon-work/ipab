@@ -187,7 +187,6 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       );
       expect(await sourceFiles()).toEqual(before);
       expect(state.holds()).toEqual([]);
-      expect(state.pins()).toEqual([]);
       await store.gc();
       const reader = new IpfsStore(store.configuration);
       try {
@@ -276,7 +275,6 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     const appFailure = await cli(state.directory, ["open", "--wait", source]);
     expect(appFailure.code).toBe(1);
     expect(state.holds()).toEqual([]);
-    expect(state.pins()).toEqual([]);
   });
 
   it("keeps CID, builtin and IPAB URI resolution and exec arguments on the existing path", async () => {
@@ -296,7 +294,7 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     });
     for (const reference of [
       input.root,
-      "builtin:app",
+      "builtin://console",
       "ipab://team/notes/example",
     ]) {
       const result = await cli(state.directory, [
@@ -380,7 +378,6 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     });
     expect(openedBundle.schemaKey).toBe(schema);
     expect(state.holds()).toEqual([]);
-    expect(state.pins()).toEqual([]);
 
     const rejected = await cli(state.directory, ["open", schemaCarPath]);
     expect(rejected.code).toBe(1);
@@ -444,7 +441,6 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       const runRecord = state.run(parsed.runId);
       executed.push({ appCid: parsed.appCid, argv: runRecord.argv });
       expect(state.holds()).toEqual([]);
-      expect(state.pins()).toEqual([]);
     }
     expect(references).not.toHaveBeenCalled();
     expect(executed).toHaveLength(2);
@@ -480,7 +476,7 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       snapshotSpy.mockClear();
       setAssociation.mockClear();
       const result = await cli(state.directory, [
-        "register",
+        "binding",
         "set",
         schema,
         target,
@@ -493,7 +489,6 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       expect(snapshotSpy).toHaveBeenCalledOnce();
       expect(setAssociation).toHaveBeenCalledTimes(2);
       expect(state.holds()).toEqual([]);
-      expect(state.pins()).toEqual([]);
     }
     expect(references).not.toHaveBeenCalled();
   });
@@ -518,6 +513,5 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     expect(bundle.manifest.title).toBe("Local note");
     expect(await sourceFiles()).toEqual(before);
     expect(state.holds()).toEqual([]);
-    expect(state.pins()).toEqual([]);
   });
 });

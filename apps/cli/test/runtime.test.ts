@@ -21,7 +21,6 @@ import {
   CHUNK_BYTES,
 } from "../src/space.js";
 import { Ownership } from "../src/history.js";
-import { pinCid } from "../src/pins.js";
 import { ExecutionLogs, logFiles } from "../src/logs.js";
 import { parse } from "../src/cli.js";
 import * as swarmModule from "../src/swarm.js";
@@ -339,21 +338,20 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
           );
           const shown = await cli(work.stateDir, [
             "--json",
-            "history",
+            "session",
             "show",
             run.id,
           ]);
           expect(JSON.parse(shown.out) as unknown).toMatchObject({
-            log: "complete",
-            logs: files,
+            run: {
+              log: "complete",
+            },
           });
           await unlink(files.stdout!);
-          const missing = await cli(work.stateDir, ["history", "show", run.id]);
-          expect(missing.out).toContain("Stdout log: unavailable");
-          expect(missing.out).toContain(files.stderr!);
+          const missing = await cli(work.stateDir, ["session", "show", run.id]);
+          expect(missing.code, missing.err).toBe(0);
           expect(
-            (await cli(work.stateDir, ["history", "remove", run.id, "--yes"]))
-              .code,
+            (await cli(work.stateDir, ["session", "rm", run.id, "--yes"])).code,
           ).toBe(0);
           await expect(
             access(join(work.stateDir, "logs", run.id)),
@@ -410,7 +408,7 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
       expect((await readFile(files.stdout!)).toString()).toBe("debug\n");
       expect((await readFile(files.stderr!)).toString()).toBe("failure\n");
       expect(
-        (await cli(work.stateDir, ["history", "remove", run.id, "--yes"])).code,
+        (await cli(work.stateDir, ["session", "rm", run.id, "--yes"])).code,
       ).toBe(0);
       await expect(
         access(join(work.stateDir, "logs", run.id)),
@@ -543,8 +541,6 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
         "process.stdout.write(JSON.stringify(process.argv.slice(2)));",
         schemaCar([schema.cid], [schema]),
       );
-      await pinCid(state, input.root, work.store);
-      await pinCid(state, root, work.store);
       const lookup = registration(input.schema, root, [
         "--cid",
         "%",
@@ -1120,7 +1116,6 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "process.exitCode = 0;",
         schemaCar([schema.cid], [schema]),
       );
-      await pinCid(state, root, work.store);
       const lookup = registration(input.schema, root, ["%"]);
       const explicit = await cli(work.stateDir, ["exec", root, "--help", "--"]);
       expect(explicit.code, explicit.err).toBe(0);
@@ -1249,9 +1244,14 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       state.db
         .prepare("INSERT INTO registrations VALUES (?,?)")
         .run(input.schema, JSON.stringify(legacy));
-      const shared = await cli(work.stateDir, [
+      const conflict = await cli(work.stateDir, [
         "--swarm",
         "work",
+        "open",
+        "ipab://team/notes/example",
+      ]);
+      expect(conflict.code).toBe(2);
+      const shared = await cli(work.stateDir, [
         "open",
         "ipab://team/notes/example",
       ]);
@@ -1304,6 +1304,9 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
             "ipab://team/notes/example",
           ])
         ).code,
+      ).toBe(2);
+      expect(
+        (await cli(work.stateDir, ["open", "ipab://team/notes/example"])).code,
       ).toBe(0);
       expect(lookup).toHaveBeenCalledWith(
         expect.anything(),

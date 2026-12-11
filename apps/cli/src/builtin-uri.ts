@@ -8,6 +8,17 @@ const BUILTIN_PREFIX_RE = /^builtin:/i;
 const BUILTIN_SCHEMA_RE = /^builtin:\/\/schema\/([a-z0-9][a-z0-9.-]*)$/i;
 const BUILTIN_APP_RE = /^builtin:\/\/([a-z][a-z0-9-]*)$/i;
 
+export const BUILTIN_SCHEMA_CIDS: ReadonlyMap<string, string> = new Map([
+  [
+    "builtin://schema/node-app.v1",
+    "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm",
+  ],
+  [
+    "builtin://schema/project-template.v1",
+    "bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u",
+  ],
+]);
+
 export function isBuiltinReference(input: string): boolean {
   return BUILTIN_PREFIX_RE.test(input);
 }

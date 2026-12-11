@@ -1846,4 +1846,71 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
     expect(cancelResult.exitCode).toBe(130);
     expect(cancelResult.saved).toBe(false);
   });
+
+  it("covers browser-host SSE method guard (405), terminal SSE immediate event, wrong-length token, and finished-with-output banner", async () => {
+    activeHarness = await startBrowserHostHarness();
+    const { service, endpoint } = activeHarness;
+    const registry = service.sessionRegistry;
+
+    const app = await createChannelMcpApp({ initialDoc: "sse-test" });
+    activeHarness.queueApp(app);
+
+    const opened = await registry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+    const sessionId = opened.session.sessionId;
+    const uiToken = registry.getSessionUiToken(sessionId)!;
+    const loopbackHost = `127.0.0.1:${endpoint.port}`;
+
+    // Wrong-length token (exercises a.length !== b.length)
+    const shortTok = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionId}?token=short`,
+      headers: { host: loopbackHost },
+    });
+    expect(shortTok.status).toBe(401);
+
+    // Non-GET on /events -> 405
+    const postEvents = await sendRawHttp({
+      port: endpoint.port,
+      method: "POST",
+      path: `/ui/sessions/${sessionId}/events`,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${uiToken}`,
+      },
+    });
+    expect(postEvents.status).toBe(405);
+
+    // Finish session with saved outputCid -> terminal SSE immediately closes & host page shows saved outputCid
+    await registry.closeSession({ sessionId, save: true });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const sseTerminal = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionId}/events`,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${uiToken}`,
+      },
+    });
+    expect(sseTerminal.status).toBe(200);
+    expect(sseTerminal.body).toContain("finished");
+
+    const savedPage = await sendRawHttp({
+      port: endpoint.port,
+      method: "GET",
+      path: `/ui/sessions/${sessionId}`,
+      headers: {
+        host: loopbackHost,
+        cookie: `${UI_SESSION_COOKIE_NAME}=${uiToken}`,
+      },
+    });
+    expect(savedPage.status).toBe(200);
+    expect(savedPage.body).toContain(FAKE_BUNDLE_CID);
+  });
 });

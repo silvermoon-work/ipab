@@ -227,7 +227,7 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
       path: "/",
       headers: { host: `127.0.0.1:${port}` },
     });
-    expect(rootResp.status).toBe(404);
+    expect(rootResp.status).toBe(403);
     expect(emptySyncState().typeSkills).toEqual({
       status: "skipped",
       count: 0,
@@ -240,7 +240,7 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
       path: "/",
       headers: { host: `localhost:${port}` },
     });
-    expect(headRoot.status).toBe(404);
+    expect(headRoot.status).toBe(403);
 
     const api = await rawRequest({
       port,

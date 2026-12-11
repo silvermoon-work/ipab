@@ -21,7 +21,8 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
 - **开箱即用、零外部依赖**：无需外部服务、无需 Kubo、无需手动配置远端 daemon、无需 HOME
   Ed25519 身份（CLI 常规命令统一经同 `state-dir` 按需拉起的本机单实例 daemon
   回环 API 执行，不安装系统／登录自启；`--help`/`--version`、`doctor`、前台
-  `daemon run`、`bundle assemble --no-import` 及纯本地 `.car` 的 `bundle inspect` 不拉起后台
+  `daemon run`、`bundle assemble --no-import` 及纯本地 `.car` 的
+  `bundle inspect` 不拉起后台
   daemon）。
 - **完全复用 v7 Swarm 协议与数据模型**：底层仍是标准 v7
   UnixFS 根树（`dag-pb`）和本机 Local
@@ -46,9 +47,11 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
     `swarm update` 修改）。
   - 不可创建第二个，不可删除（`swarm rm local` 显式拒绝）。
 - **保留冲突拦截**：
-  - `swarm join` / `swarm connect` / `registerSwarm` / `checkSwarmAlias` 拒绝将别名 `local`
+  - `swarm join` / `swarm connect` / `registerSwarm` / `checkSwarmAlias`
+    拒绝将别名 `local`
     分配给任何远端 Swarm。
-  - `swarm join` / `swarm connect` / `registerSwarm` 拒绝注册 `LOCAL_SWARM_URL` 或任意 `.invalid`
+  - `swarm join` / `swarm connect` / `registerSwarm` 拒绝注册 `LOCAL_SWARM_URL`
+    或任意 `.invalid`
     域名作为远端 Swarm。
 - **网络硬拦截**：
   - 所有远端控制面/网络操作在识别到 `isLocalSwarm(url)`（或 `.invalid`
@@ -65,7 +68,8 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
 - **与远端 Swarm 共存**：
   - 用户执行 `ipab swarm connect ... --alias <alias>` 时，如果
     `config` 表中尚未显式保存
-    `swarm.default`，可将其设为新注册的远端 Swarm（或通过 `ipab swarm use <alias>` 切换）；
+    `swarm.default`，可将其设为新注册的远端 Swarm（或通过
+    `ipab swarm use <alias>` 切换）；
   - 用户可随时通过 `ipab swarm use local` 显式切回 `local`，或通过
     `ipab config reset swarm.default` 恢复默认。
 
@@ -183,8 +187,10 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
        `mode: "local"`，成员仅为本机单用户（无公钥/PeerID 强制要求，不触发 HOME 身份生成）。
 
 5. **显式拒绝的命令**：
-   - 统一 helper `rejectLocalSwarm(url, action)`，对不适用于单机 `local` Swarm 的操作返回明确错误：
-     - `ipab --swarm local profile`（单机 `local` 直接使用账号级 `ipab profile`）
+   - 统一 helper `rejectLocalSwarm(url, action)`，对不适用于单机 `local`
+     Swarm 的操作返回明确错误：
+     - `ipab --swarm local profile`（单机 `local` 直接使用账号级
+       `ipab profile`）
      - `ipab swarm rm local`（已在 `State.removeSwarm` 层拦截）
      - Hub 远程管理操作（`swarm member set/rm`、`swarm request *`、`swarm authority update`）
 
@@ -211,7 +217,8 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
   `localHeader`/`swarmHeader`/`pointer`/`writeNamesHead`、`searchNames`
   本地索引路径、`inspectSwarmStatus`/`swarmMembers`
   本地路径、不适用命令拦截、`swarmDaemon` 跳过 `local`。
-- `apps/cli/src/cli.ts` / `apps/cli/src/cli-spec.ts`：`swarm list` 特殊显示、`fs search --all` 包含
+- `apps/cli/src/cli.ts` / `apps/cli/src/cli-spec.ts`：`swarm list`
+  特殊显示、`fs search --all` 包含
   `local`、`swarm status`/`swarm member list` 渲染适配、帮助文本更新。
 - `apps/cli/test/*`：补充完整单元与集成测试，并调整假设 `swarm.default === null`
   的存量测试。

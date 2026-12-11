@@ -557,7 +557,7 @@ describe(
         // Register app & bind note in local swarm via CLI
         const regRes = await cli(
           stateDir,
-          ["--swarm", "local", "register", "set", schemaCid, openAppCid],
+          ["--swarm", "local", "binding", "set", schemaCid, openAppCid],
           { env },
         );
         expect(regRes.code, regRes.err).toBe(0);

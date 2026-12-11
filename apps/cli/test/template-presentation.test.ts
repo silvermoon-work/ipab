@@ -53,7 +53,7 @@ describe("template show presentation", { tags: ["unit"] }, () => {
     expect(
       templateRenderExample("team/node", "work", definition, "posix"),
     ).toBe(
-      "ipab --swarm 'work' templates render 'team/node' 'my-project' --param 'input=VALUE'",
+      "ipab --swarm 'work' template render 'team/node' 'my-project' --param 'input=VALUE'",
     );
     expect(
       templateRenderExample(
@@ -63,7 +63,7 @@ describe("template show presentation", { tags: ["unit"] }, () => {
         "powershell",
       ),
     ).toBe(
-      "ipab --swarm 'https://example.test/a?x=''&b=$HOME' templates render 'team/a''$(whoami);`x' 'my-project' --param 'input=VALUE'",
+      "ipab --swarm 'https://example.test/a?x=''&b=$HOME' template render 'team/a''$(whoami);`x' 'my-project' --param 'input=VALUE'",
     );
     expect(
       templateRenderExample("team/a'b", "work", definition, "posix"),

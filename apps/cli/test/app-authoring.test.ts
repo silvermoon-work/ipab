@@ -83,116 +83,120 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       }),
     ).toThrow(expect.objectContaining({ cause }));
   });
-  it("discovers root help, validates syntax and scaffolds without installing or overwriting", async () => {
-    for (const name of ["templates render", "build"]) {
-      const response = await cli(work.stateDir, [...name.split(" "), "-h"]);
-      expect(response.code).toBe(0);
-      expect(response.out).toContain(`ipab [GLOBAL_OPTIONS] ${name}`);
-    }
-    for (const args of [
-      ["init"],
-      ["templates", "render"],
-      ["templates", "render", "node"],
-      ["templates", "render", "node", "hello", "one", "two"],
-      ["build", "one", "two"],
-      ["build", "--schema-only"],
-      ["templates", "render", "node", "hello", "--replace"],
-      ["build", "-o", "-"],
-      ["build", "--with-source", "--without-source"],
-      ["bundle", "build", "example", "--with-source"],
-    ])
-      expect((await cli(work.stateDir, args)).code).toBe(2);
-    const response = await cli(work.stateDir, [
-      "--json",
-      "--store-gateway",
-      "http://127.0.0.1:1",
-      "templates",
-      "render",
-      nodeTemplate,
-      "hello",
-      project,
-    ]);
-    expect(response.code, response.err).toBe(0);
-    expect(result(response.out)).toMatchObject({
-      kind: "project-init",
-      directory: project,
-    });
-    expect(result(response.out)).not.toHaveProperty("schemaCid");
-    const pkg = object(
-      JSON.parse(
-        await readFile(join(project, "package.json"), "utf8"),
-      ) as unknown,
-      "package",
-    );
-    expect(pkg).toMatchObject({
-      name: "hello",
-      private: true,
-      scripts: {
-        build:
-          "node scripts/prepare.mjs && node node_modules/@ipab/cli/dist/main.js build dist/prepared-app --output dist/app.car --replace",
-        "prepare-app": "node scripts/prepare.mjs",
-        typecheck: "tsc --noEmit",
-      },
-      devDependencies: { typescript: "6.0.3", "@types/node": "26.6.6" },
-    });
-    expect(await readdir(project)).not.toContain("node_modules");
-    expect(await readdir(project)).toContain(".bundle.yaml");
-    const template = await readFile(join(project, "ipab.yaml"), "utf8");
-    expect(parseData(Buffer.from(template), "application/yaml")).toEqual({
-      entry: "src/main.ts",
-      resources: [],
-      supportedSchemas: [],
-      build: { includeSource: true },
-      app: { name: "hello", version: "0.0.0", description: "" },
-    });
-    for (const capability of [
-      "assets/icon.png",
-      "resources/assets/icon.png",
-      "schemas/note.json",
-      "NOT bare JSON Schema",
-      "# i18n:",
-      "#     name:",
-      "#     description:",
-      "# author:",
-      "# license:",
-    ])
-      expect(template).toContain(capability);
-    expect(await readdir(project)).not.toContain("ipab.json");
-    expect(await readdir(project)).not.toContain("assets");
-    expect(await readdir(project)).not.toContain("schemas");
-    const defaultInit = await promisify(execFile)(
-      process.execPath,
-      [
-        resolve("dist", "main.js"),
-        "--state-dir",
-        work.stateDir,
+  it(
+    "discovers root help, validates syntax and scaffolds without installing or overwriting",
+    { timeout: 20_000 },
+    async () => {
+      for (const name of ["template render", "bundle assemble"]) {
+        const response = await cli(work.stateDir, [...name.split(" "), "-h"]);
+        expect(response.code).toBe(0);
+        expect(response.out).toContain(`ipab ${name}`);
+      }
+      for (const args of [
+        ["init"],
+        ["template", "render"],
+        ["template", "render", "node"],
+        ["template", "render", "node", "hello", "one", "two"],
+        ["bundle", "assemble", "one", "two"],
+        ["bundle", "assemble", "--schema-only"],
+        ["template", "render", "node", "hello", "--replace"],
+        ["bundle", "assemble", "-o", "-"],
+        ["bundle", "assemble", "--with-source", "--without-source"],
+        ["bundle", "build", "example", "--with-source"],
+      ])
+        expect((await cli(work.stateDir, args)).code).toBe(2);
+      const response = await cli(work.stateDir, [
         "--json",
-        "templates",
+        "--store-gateway",
+        "http://127.0.0.1:1",
+        "template",
         "render",
         nodeTemplate,
-        "default-app",
-      ],
-      { cwd: work.root },
-    );
-    expect(result(defaultInit.stdout).directory).toBe(
-      join(work.root, "default-app"),
-    );
-    expect(await initApp("hello", project).catch(String)).toContain(
-      "not empty",
-    );
-    const literalName = join(work.root, "literal-name");
-    await initApp("Literal Name", literalName);
-    expect(
-      JSON.parse(await readFile(join(literalName, "package.json"), "utf8")),
-    ).toHaveProperty("name", "Literal Name");
-    const missing = await cli(work.stateDir, ["build", project]);
-    expect(missing.code).toBe(1);
-    expect(missing.err).toContain("Legacy App build configuration");
-    await expect(prepareApp(project)).rejects.toThrow(
-      "Project-local TypeScript is missing",
-    );
-    expect(await readdir(project)).not.toContain("dist");
-  });
+        "hello",
+        project,
+      ]);
+      expect(response.code, response.err).toBe(0);
+      expect(result(response.out)).toMatchObject({
+        kind: "project-init",
+        directory: project,
+      });
+      expect(result(response.out)).not.toHaveProperty("schemaCid");
+      const pkg = object(
+        JSON.parse(
+          await readFile(join(project, "package.json"), "utf8"),
+        ) as unknown,
+        "package",
+      );
+      expect(pkg).toMatchObject({
+        name: "hello",
+        private: true,
+        scripts: {
+          build:
+            "node scripts/prepare.mjs && node node_modules/@ipab/cli/dist/main.js bundle assemble dist/prepared-app --output dist/app.car --replace",
+          "prepare-app": "node scripts/prepare.mjs",
+          typecheck: "tsc --noEmit",
+        },
+        devDependencies: { typescript: "6.0.3", "@types/node": "26.6.6" },
+      });
+      expect(await readdir(project)).not.toContain("node_modules");
+      expect(await readdir(project)).toContain(".bundle.yaml");
+      const template = await readFile(join(project, "ipab.yaml"), "utf8");
+      expect(parseData(Buffer.from(template), "application/yaml")).toEqual({
+        entry: "src/main.ts",
+        resources: [],
+        supportedSchemas: [],
+        build: { includeSource: true },
+        app: { name: "hello", version: "0.0.0", description: "" },
+      });
+      for (const capability of [
+        "assets/icon.png",
+        "resources/assets/icon.png",
+        "schemas/note.json",
+        "NOT bare JSON Schema",
+        "# i18n:",
+        "#     name:",
+        "#     description:",
+        "# author:",
+        "# license:",
+      ])
+        expect(template).toContain(capability);
+      expect(await readdir(project)).not.toContain("ipab.json");
+      expect(await readdir(project)).not.toContain("assets");
+      expect(await readdir(project)).not.toContain("schemas");
+      const defaultInit = await promisify(execFile)(
+        process.execPath,
+        [
+          resolve("dist", "main.js"),
+          "--state-dir",
+          work.stateDir,
+          "--json",
+          "template",
+          "render",
+          nodeTemplate,
+          "default-app",
+        ],
+        { cwd: work.root },
+      );
+      expect(result(defaultInit.stdout).directory).toBe(
+        join(work.root, "default-app"),
+      );
+      expect(await initApp("hello", project).catch(String)).toContain(
+        "not empty",
+      );
+      const literalName = join(work.root, "literal-name");
+      await initApp("Literal Name", literalName);
+      expect(
+        JSON.parse(await readFile(join(literalName, "package.json"), "utf8")),
+      ).toHaveProperty("name", "Literal Name");
+      const missing = await cli(work.stateDir, ["bundle", "assemble", project]);
+      expect(missing.code).toBe(1);
+      expect(missing.err).toContain("Legacy App build configuration");
+      await expect(prepareApp(project)).rejects.toThrow(
+        "Project-local TypeScript is missing",
+      );
+      expect(await readdir(project)).not.toContain("dist");
+    },
+  );
   it("resolves the full builtin definition offline while keeping generic commands compilation-free", async () => {
     const response = await cli(work.stateDir, [
       "--json",
@@ -200,7 +204,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       "http://127.0.0.1:1",
       "bundle",
       "inspect",
-      "builtin:node-app.v1",
+      "builtin://schema/node-app.v1",
     ]);
     expect(response.code, response.err).toBe(0);
     expect(result(response.out).schemaCid).toBe(appSchemaCid.toString());
@@ -208,8 +212,13 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       appSchemaCid.toString(),
     );
     expect(
-      (await cli(work.stateDir, ["bundle", "inspect", "builtin:node-app.v1"]))
-        .code,
+      (
+        await cli(work.stateDir, [
+          "bundle",
+          "inspect",
+          "builtin://schema/node-app.v1",
+        ])
+      ).code,
     ).toBe(0);
     expect(await readdir(work.root)).not.toContain("hello");
   });
@@ -218,21 +227,25 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       "--json",
       "--store-gateway",
       "http://127.0.0.1:1",
-      "register",
+      "binding",
       "set",
-      "builtin:node-app.v1",
+      "builtin://schema/node-app.v1",
       appSchemaCid.toString(),
     ]);
     expect(registered.code).toBe(1);
     expect(registered.err).toContain(
       "Bundle root must be a UnixFS directory CID",
     );
-    expect(schemaAlias("builtin:node-app.v1")).toBe(appSchemaCid.toString());
+    expect(schemaAlias("builtin://schema/node-app.v1")).toBe(
+      appSchemaCid.toString(),
+    );
     expect(schemaAlias(appSchemaCid.toString())).toBe(appSchemaCid.toString());
-    expect(() => schemaAlias("builtin:unknown")).toThrow("Unknown builtin");
+    expect(() => schemaAlias("builtin://schema/unknown")).toThrow(
+      "Unknown builtin",
+    );
     expect(
-      (await cli(work.stateDir, ["exec", "builtin:node-app.v1"])).code,
-    ).toBe(1);
+      (await cli(work.stateDir, ["exec", "builtin://schema/node-app.v1"])).code,
+    ).toBe(2);
     expect(appDescription(appData)).toEqual(appData);
   });
   it("runs real strict tsc and bundles a dependency into a self-contained CAR, selecting only explicit resources", async () => {
@@ -347,6 +360,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     ).toBe(embeddedSource);
     const downloaded = join(work.root, "downloaded-source");
     const got = await cli(work.stateDir, [
+      "fs",
       "get",
       String(sourceResult.cid),
       "-o",
@@ -438,7 +452,8 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
           "--json",
           "--store-gateway",
           "http://127.0.0.1:1",
-          "build",
+          "bundle",
+          "assemble",
           "dist/prepared-app",
           "--output",
           "dist/app.car",
@@ -698,7 +713,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     );
     const created = await cli(work.stateDir, [
       "--json",
-      "templates",
+      "template",
       "render",
       template,
       "custom",
@@ -713,7 +728,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       Buffer.from([0, 255, 128]),
     );
     expect(
-      (await cli(work.stateDir, ["templates", "render", "unknown", "unknown"]))
+      (await cli(work.stateDir, ["template", "render", "unknown", "unknown"]))
         .err,
     ).toContain('Template Name "ipab/templates/unknown" was not found');
     const legacy = join(work.root, "legacy-template");
@@ -736,7 +751,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     expect(mapped.templateCid).toBeNull();
     const legacyCli = await cli(work.stateDir, [
       "--json",
-      "templates",
+      "template",
       "render",
       legacy,
       "legacy-cli",

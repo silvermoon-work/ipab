@@ -100,17 +100,10 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       fileCid,
       { replace: true },
     );
-    const setOther = await cli(
-      ws.stateDir,
-      [
-        "swarm",
-        "set",
-        "other",
-        "https://other.example.com/v1/0123456789abcdef/fedcba9876543210",
-      ],
-      { env: ws.env },
+    ws.state.registerSwarm(
+      "https://other.example.com/v1/0123456789abcdef/fedcba9876543210",
+      "other",
     );
-    expect(setOther.code, setOther.err).toBe(0);
     const useLocal = await cli(ws.stateDir, ["swarm", "use", "local"], {
       env: ws.env,
     });
@@ -304,7 +297,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         `ipfs://${dirCid}/hex.txt`,
         "--offset",
         "4",
-        "--limit",
+        "--bytes",
         "6",
       ],
       { env: ws.env },
@@ -436,21 +429,23 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     expect(single.out).toContain(run.outputCid!);
 
-    // history list & show surface Mount / outputPath
-    const listJson = await cli(ws.stateDir, ["--json", "history", "list"], {
-      env: ws.env,
-    });
+    // session list & show surface Mount / outputPath
+    const listJson = await cli(
+      ws.stateDir,
+      ["--json", "session", "list", "--all"],
+      { env: ws.env },
+    );
     expect(listJson.code, listJson.err).toBe(0);
     expect(JSON.parse(listJson.out)).toMatchObject({
-      items: [
+      sessions: [
         expect.objectContaining({
-          id: run.id,
+          sessionId: run.id,
           outputPath,
         }),
       ],
     });
 
-    const showHuman = await cli(ws.stateDir, ["history", "show", run.id], {
+    const showHuman = await cli(ws.stateDir, ["session", "show", run.id], {
       env: ws.env,
     });
     expect(showHuman.code, showHuman.err).toBe(0);
@@ -552,17 +547,17 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       await saveHistory(ws.state, ws.store, legacyRecord, true);
       expect(ws.state.run("run-legacy").retention.owned).toBe(true);
 
-      // Step 1: default history remove keeps local mount intact
+      // Step 1: default session rm keeps local mount intact
       const rmDefault = await cli(
         ws.stateDir,
-        ["--json", "history", "remove", "run-1", "--yes"],
+        ["--json", "session", "rm", "run-1", "--yes"],
         { env: ws.env },
       );
       expect(rmDefault.code, rmDefault.err).toBe(0);
       expect(JSON.parse(rmDefault.out)).toMatchObject({
-        removed: ["run-1"],
-        unmountedPaths: [],
-        skippedMountPaths: [],
+        removedRuns: ["run-1"],
+        deletedOutputs: [],
+        failed: [],
       });
       const stillMounted = await cli(
         ws.stateDir,
@@ -577,8 +572,8 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         ws.stateDir,
         [
           "--json",
-          "history",
-          "remove",
+          "session",
+          "rm",
           "run-4",
           "run-2",
           "run-3",
@@ -589,12 +584,9 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       );
       expect(rmDelete.code, rmDelete.err).toBe(0);
       expect(JSON.parse(rmDelete.out)).toMatchObject({
-        removed: ["run-4", "run-2", "run-3"],
-        unmountedPaths: [datedPath],
-        skippedMountPaths: [
-          { path: "runs/run-2/output", reason: "missing" },
-          { path: "runs/run-3/output", reason: "modified" },
-        ],
+        removedRuns: ["run-4", "run-2", "run-3"],
+        deletedOutputs: [datedPath],
+        failed: [],
       });
       expect(rmDelete.err).toContain("modified");
 
@@ -616,7 +608,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       // Step 3: legacy record releases its old history hold
       const rmLegacy = await cli(
         ws.stateDir,
-        ["--json", "history", "remove", "run-legacy", "--yes"],
+        ["--json", "session", "rm", "run-legacy", "--yes"],
         { env: ws.env },
       );
       expect(rmLegacy.code, rmLegacy.err).toBe(0);
@@ -1126,28 +1118,27 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       ["swarm", "connect", "http://127.0.0.1:4100"],
       ["hub", "request", "review", "req-1"],
       ["hub", "request", "review", "req-1", "--approve", "--reject"],
-      ["hub", "authority", "update"],
+      ["swarm", "authority", "update"],
       ["doctor", "--yes"],
-      ["build", "--with-source", "--without-source"],
-      ["--swarm", "local", "profile"],
+      ["bundle", "assemble", "--with-source", "--without-source"],
       ["swarm", "status", "extra-positional"],
-      ["register", "set", fileCid, fileCid, "--", "--custom"],
-      ["--swarm", "local", "daemon"],
-      ["publish", "a/b", fileCid, "--snapshot"],
+      ["binding", "set", fileCid, fileCid, "--", "--custom"],
+      ["--swarm", "local", "daemon", "status"],
+      ["fs", "publish", "a/b", fileCid, "--snapshot"],
       ["fs", "set", "a/b", fileCid, "--source", "."],
-      ["history", "remove"],
-      ["history", "remove", "run-1", "--status", "failed"],
-      ["history", "list", "--limit", "0"],
-      ["--json", "daemon"],
-      ["history", "remove", "run-1"],
+      ["session", "rm"],
+      ["session", "rm", "run-1", "--status", "crashed"],
+      ["session", "list", "--limit", "0"],
+      ["--json", "mcp"],
+      ["session", "rm", "--status", "finished"],
     ]) {
       const r = await cli(ws.stateDir, badArgs, { env: ws.env });
       expect(r.code).toBe(2);
     }
     for (const helpArgs of [
-      ["hub", "request", "--help"],
-      ["hub", "member", "--help"],
-      ["hub", "authority", "--help"],
+      ["swarm", "request", "--help"],
+      ["swarm", "member", "--help"],
+      ["swarm", "authority", "--help"],
     ]) {
       const r = await cli(ws.stateDir, helpArgs, { env: ws.env });
       expect(r.code).toBe(0);
@@ -1198,7 +1189,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     );
     const rmGuard = await cli(
       ws.stateDir,
-      ["history", "remove", runId, "--delete-output"],
+      ["session", "rm", runId, "--delete-output"],
       {
         env: ws.env,
         tty: true,
@@ -1206,19 +1197,12 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       },
     );
     expect(rmGuard.code, rmGuard.err).toBe(0);
-    expect(rmGuard.out).toContain("skipped 1");
     expect(rmGuard.err).toContain("modified");
 
     // fs cat conflicting --swarm vs ipab:// URI and ipfs:// with --swarm
-    await cli(
-      ws.stateDir,
-      [
-        "swarm",
-        "set",
-        "other",
-        "https://other.example.com/v1/0123456789abcdef/fedcba9876543210",
-      ],
-      { env: ws.env },
+    ws.state.registerSwarm(
+      "https://other.example.com/v1/0123456789abcdef/fedcba9876543210",
+      "other",
     );
     const catConflict = await cli(
       ws.stateDir,
@@ -1234,13 +1218,13 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     );
     expect(catIpfsWithSwarm.code).toBe(0);
 
-    // swarm profile --name rejected on local Swarm (retired legacy command)
+    // swarm profile was removed (exit 2); --swarm local profile is rejected (exit 1)
     const swarmProfileName = await cli(
       ws.stateDir,
       ["swarm", "profile", "--name", "Alice"],
       { env: ws.env },
     );
-    expect(swarmProfileName.code).toBe(1);
+    expect(swarmProfileName.code).toBe(2);
 
     // processIO.outBytes / err / columns / requestInput / readSecret branches
     expect(processIO.outBytes!(new Uint8Array(0))).toBeUndefined();
@@ -1275,9 +1259,9 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         value: true,
         configurable: true,
       });
-      expect(() => processIO.requestInput!()).toThrow(/Pipe Request JSON/i);
+      expect(() => processIO.requestInput!()).toThrow(/Pipe input into stdin/i);
       await expect(processIO.readSecret!()).rejects.toThrow(
-        /Pipe the API key/i,
+        /Pipe secret input into stdin/i,
       );
     } finally {
       writeSpy.mockRestore();
@@ -1321,19 +1305,14 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       ["--swarm", "myhub", "--json", "swarm", "list"],
       { env: ws.env },
     );
-    expect(listFlagHub.code).toBe(0);
-    expect(JSON.parse(listFlagHub.out)).toMatchObject({ source: "flag" });
+    expect(listFlagHub.code).toBe(2);
 
     const listFlagLocal = await cli(
       hubOnlyStateDir,
       ["--swarm", "local", "--json", "swarm", "list"],
       { env: ws.env },
     );
-    expect(listFlagLocal.code).toBe(0);
-    expect(JSON.parse(listFlagLocal.out)).toMatchObject({
-      effectiveCurrent: LOCAL_SWARM_URL,
-      source: "flag",
-    });
+    expect(listFlagLocal.code).toBe(2);
 
     // Stateless bundle build --no-import (text + --json) and stateless bundle inspect on local .car
     const bundleDir = join(ws.root, "stateless-note");

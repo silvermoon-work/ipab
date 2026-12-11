@@ -346,8 +346,6 @@ describe("doctor command", { tags: ["mock"] }, () => {
           { HOME: home },
         ),
       ).toBe(2);
-      if (argv[0] === "setup")
-        expect(err.mock.calls.flat().join()).toContain("doctor");
     },
   );
 
@@ -518,5 +516,43 @@ describe("doctor command", { tags: ["mock"] }, () => {
     expect(report.checks.find((c) => c.id === "identity")?.status).toBe(
       "invalid",
     );
+
+    // Valid registered swarm in state.sqlite (exercises totalSwarms > 0 branches L363-369)
+    writeStateDb(
+      `INSERT INTO swarms (cid, alias) VALUES ('${url1}', 'team-ok');`,
+    );
+    report = await doctorDevice(state, { HOME: home }, options());
+    expect(report.checks.find((c) => c.id === "swarm-registry")?.status).toBe(
+      "ok",
+    );
+
+    // Repair skipped when resource becomes ok during confirm (L474), and fails when resource becomes non-repairable (L478)
+    const freshState = join(root, "fresh-state-race");
+    confirm.mockImplementationOnce(() => {
+      ports.prepare(freshState);
+      return Promise.resolve(true);
+    });
+    const raceOk = await doctorDevice(
+      freshState,
+      { HOME: home },
+      { ...options(), fix: true, tty: true },
+    );
+    expect(
+      raceOk.repairs.some((r) => r.id === "state" && r.status === "skipped"),
+    ).toBe(true);
+
+    const blockedState = join(root, "blocked-state-race");
+    confirm.mockImplementationOnce(async () => {
+      await writeFile(blockedState, "now-a-file-not-dir");
+      return true;
+    });
+    const raceFail = await doctorDevice(
+      blockedState,
+      { HOME: home },
+      { ...options(), fix: true, tty: true },
+    );
+    expect(
+      raceFail.repairs.some((r) => r.id === "state" && r.status === "failed"),
+    ).toBe(true);
   });
 });

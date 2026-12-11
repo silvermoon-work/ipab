@@ -89,11 +89,21 @@ describe("lightweight swarm list", { tags: ["mock"] }, () => {
       effectiveCurrent: configUrl,
       source: "user",
     });
-    const overridden = await list(["--swarm", "local"]);
-    expect(overridden).toContain("* local [local]");
-    expect(overridden).toContain(configUrl);
-    expect(overridden).toContain(
-      "Selected via --swarm: local; saved default: work.",
+    const human = await list([]);
+    expect(human).toContain("* work");
+    expect(human).toContain(configUrl);
+    const out: string[] = [];
+    const err: string[] = [];
+    const rejected = await runCli(
+      ["--state-dir", directory, "--swarm", "local", "swarm", "list"],
+      {
+        out: (t) => out.push(t),
+        err: (t) => err.push(t),
+        tty: false,
+        confirm: () => Promise.resolve(false),
+      },
+      {},
     );
+    expect(rejected).toBe(2);
   });
 });

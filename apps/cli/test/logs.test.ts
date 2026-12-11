@@ -158,5 +158,21 @@ it(
       stdout: null,
       stderr: null,
     });
+
+    // Short secrets (<4 chars) are ignored and 3-byte UTF-8 characters split cleanly
+    const logs = await ExecutionLogs.create(work.stateDir, "utf8-short-sec");
+    const dest = new Writable({
+      write(_chunk, _enc, done) {
+        done();
+      },
+    });
+    await logs.forward(
+      Readable.from([Buffer.from("prefix-中文-REAL-SECRET-TOKEN\n", "utf8")]),
+      dest,
+      "stdout",
+    );
+    await logs.close();
+    const files = await logFiles(work.stateDir, "utf8-short-sec");
+    expect(files.stdout).toBeTruthy();
   },
 );

@@ -5,7 +5,6 @@ import {
   bindPublicationSource,
   jsonBundle,
   localHeader,
-  pinNameSubscription,
   pointer,
   publish,
   resolveReference,
@@ -65,15 +64,6 @@ describe(
         true,
       );
       expect(resolvedRaw).toEqual({ targetCid: artifact1, cid: artifact1 });
-
-      // Pin following Name subscription
-      const pin = await pinNameSubscription(
-        wf.context,
-        "ipab:///docs/note",
-        LOCAL_SWARM_URL,
-      );
-      expect(pin.status).toBe("ready");
-      expect(pin.targetCid).toBe(artifact1);
 
       // Conflict when overwriting without --expect
       await expect(

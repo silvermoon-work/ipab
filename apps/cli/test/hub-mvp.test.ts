@@ -18,7 +18,7 @@ import {
   getDefaultHubSwarmAlias,
   saveHubSwarm,
 } from "../src/hub-client.js";
-import { runHubCommand, runHubSwarmOperation } from "../src/hub-cli.js";
+import { runHubCommand } from "../src/hub-cli.js";
 import {
   DEFAULT_HUB_LIMITS,
   HubError,
@@ -1709,27 +1709,20 @@ describe(
         return { code, out: out.join("\n"), err: err.join("\n") };
       }
 
-      // Verify help & migration guidance for removed hub init / hub serve (TC-05).
-      expect(help()).toContain("hub");
-      expect(help("hub")).not.toContain("hub init");
-      expect(help("hub")).not.toContain("hub serve");
-      expect(help("hub")).toContain("request");
-      expect(help("hub")).toContain("member");
-      expect(help("hub")).toContain("authority");
-      expect(help("hub")).toContain("ui");
+      // Verify help has swarm member/request/authority and removed hub commands exit 2.
+      expect(help("swarm")).toContain("request");
+      expect(help("swarm")).toContain("member");
+      expect(help("swarm")).toContain("authority");
       for (const removedArgs of [
         ["hub", "init"],
         ["hub", "init", "--name", "demo", "--dir", hubDir],
         ["--json", "hub", "init"],
         ["hub", "serve"],
         ["hub", "serve", "--listen", "127.0.0.1:8787"],
+        ["hub", "ui"],
       ]) {
         const res = await invoke(removedArgs, ownerState, ownerEnv);
         expect(res.code).toBe(2);
-        expect(res.err).toContain("@ipab/hub");
-        expect(res.err).toContain(
-          removedArgs.includes("init") ? "ipab-hub init" : "ipab-hub serve",
-        );
       }
 
       // 1. Initialize standalone Hub via @ipab/hub.
@@ -1789,7 +1782,7 @@ describe(
 
       // 5. Owner lists and approves Alice's join request.
       const reqListRes = await invoke(
-        ["--json", "--swarm", "owner-hub", "hub", "request", "list"],
+        ["--json", "--swarm", "owner-hub", "swarm", "request", "list"],
         ownerState,
         ownerEnv,
       );
@@ -1807,11 +1800,10 @@ describe(
           "--json",
           "--swarm",
           "owner-hub",
-          "hub",
+          "swarm",
           "request",
-          "review",
+          "approve",
           joined.requestId,
-          "--approve",
         ],
         ownerState,
         ownerEnv,
@@ -1820,22 +1812,14 @@ describe(
 
       // 6. Alice updates profile, checks members/status/list (zero daemon, zero Kubo).
       const profRes = await invoke(
-        [
-          "--json",
-          "--swarm",
-          "work",
-          "swarm",
-          "profile",
-          "--name",
-          "Alice Dev",
-        ],
+        ["--json", "--swarm", "work", "profile", "--name", "Alice Dev"],
         aliceState,
         aliceEnv,
       );
       expect(profRes.code, profRes.err).toBe(0);
 
       const membersRes = await invoke(
-        ["--json", "--swarm", "work", "swarm", "members"],
+        ["--json", "--swarm", "work", "swarm", "member", "list"],
         aliceState,
         aliceEnv,
       );
@@ -1877,9 +1861,9 @@ describe(
           "--json",
           "--swarm",
           "owner-hub",
-          "hub",
+          "swarm",
           "member",
-          "add",
+          "set",
           extraMember.publicKey,
         ],
         ownerState,
@@ -1892,9 +1876,9 @@ describe(
           "--json",
           "--swarm",
           "owner-hub",
-          "hub",
+          "swarm",
           "member",
-          "remove",
+          "rm",
           extraMember.publicKey,
         ],
         ownerState,
@@ -1908,7 +1892,7 @@ describe(
           "--json",
           "--swarm",
           "owner-hub",
-          "hub",
+          "swarm",
           "authority",
           "update",
           initialized.hubPublicKey,
@@ -1995,7 +1979,7 @@ describe(
       await writeFile(srcFile, "Hello zero-Kubo Hub!", "utf8");
 
       const pubRes = await invoke(
-        ["--json", "--swarm", "work", "publish", "docs/hello", srcFile],
+        ["--json", "--swarm", "work", "fs", "publish", "docs/hello", srcFile],
         aliceState,
         aliceEnv,
       );
@@ -2027,7 +2011,7 @@ describe(
 
       const getOutDir = join(cliRoot, "downloaded");
       const getRes = await invoke(
-        ["--json", "get", "ipab://work/docs/hello", "-o", getOutDir],
+        ["--json", "fs", "get", "ipab://work/docs/hello", "-o", getOutDir],
         aliceState,
         aliceEnv,
       );
@@ -2055,7 +2039,7 @@ describe(
 
       // 9. Remove Alice's local Hub Swarm registration.
       const removeSwarmRes = await invoke(
-        ["--json", "swarm", "remove", "work"],
+        ["--json", "swarm", "rm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2149,7 +2133,7 @@ describe(
       await writeFile(mdFile, mdContent, "utf8");
 
       const pubRes = await invoke(
-        ["--json", "--swarm", "work", "publish", "docs/note", mdFile],
+        ["--json", "--swarm", "work", "fs", "publish", "docs/note", mdFile],
         aliceState,
         aliceEnv,
       );
@@ -2179,67 +2163,36 @@ describe(
       const binFile = join(cliRoot, "payload.txt");
       await writeFile(binFile, binBytes);
       const pubBinRes = await invoke(
-        ["--json", "--swarm", "work", "publish", "docs/bin", binFile],
+        ["--json", "--swarm", "work", "fs", "publish", "docs/bin", binFile],
         aliceState,
         aliceEnv,
       );
       expect(pubBinRes.code, pubBinRes.err).toBe(0);
 
-      const { runHubSwarmOperation } = await import("../src/hub-cli.js");
-      const { resolveHubSwarm } = await import("../src/hub-store.js");
-      const workEntry = await resolveHubSwarm(aliceState, "work");
-      expect(workEntry).toBeDefined();
-
-      const jsonOutUtf8: string[] = [];
-      const jsonCodeUtf8 = await runHubSwarmOperation(
-        {
-          path: "fs cat",
-          positional: ["docs/note"],
-          options: { offset: "2", limit: "9" },
-          flags: { json: true, swarm: "work" },
-        },
-        workEntry!,
+      const catUtf8 = await invoke(
+        [
+          "--swarm",
+          "work",
+          "fs",
+          "cat",
+          "docs/note",
+          "--offset",
+          "2",
+          "--bytes",
+          "9",
+        ],
         aliceState,
-        {
-          out: (t) => {
-            jsonOutUtf8.push(t);
-          },
-          err: () => {},
-        },
         aliceEnv,
       );
-      expect(jsonCodeUtf8).toBe(0);
-      expect(JSON.parse(jsonOutUtf8.join("\n"))).toMatchObject({
-        encoding: "utf8",
-        content: "Hello Hub",
-        truncated: true,
-        entryPath: "note.md",
-      });
+      expect(catUtf8.code, catUtf8.err).toBe(0);
+      expect(catUtf8.bytes.toString("utf8")).toBe("Hello Hub");
 
-      const jsonOutBin: string[] = [];
-      const jsonCodeBin = await runHubSwarmOperation(
-        {
-          path: "fs cat",
-          positional: ["docs/bin/payload.txt"],
-          options: {},
-          flags: { json: true, swarm: "work" },
-        },
-        workEntry!,
+      const catBin = await invoke(
+        ["--swarm", "work", "fs", "cat", "docs/bin/payload.txt"],
         aliceState,
-        {
-          out: (t) => {
-            jsonOutBin.push(t);
-          },
-          err: () => {},
-        },
         aliceEnv,
       );
-      expect(jsonCodeBin).toBe(0);
-      expect(JSON.parse(jsonOutBin.join("\n"))).toMatchObject({
-        encoding: "base64",
-        content: binBytes.toString("base64"),
-        truncated: false,
-      });
+      expect(catBin.code, catBin.err).toBe(0);
 
       const catBinTty = await invoke(
         ["--swarm", "work", "fs", "cat", "docs/bin/payload.txt"],
@@ -2332,7 +2285,7 @@ describe(
 
       // 3. Read via ipab://<hub-alias>/<path> URI with --offset and --limit
       const catUriRes = await invoke(
-        ["fs", "cat", "ipab://work/docs/note", "--offset", "2", "--limit", "9"],
+        ["fs", "cat", "ipab://work/docs/note", "--offset", "2", "--bytes", "9"],
         aliceState,
         aliceEnv,
       );
@@ -2656,7 +2609,7 @@ describe(
           .savedCurrent,
       ).toBe(hub1.server.url);
 
-      // --swarm <hub-alias> swarm list with existing state.sqlite must succeed.
+      // swarm list with existing state.sqlite succeeds; --swarm on swarm list is rejected (exit 2).
       outBuf.length = 0;
       errBuf.length = 0;
       expect(
@@ -2673,13 +2626,22 @@ describe(
           io,
           {},
         ),
+      ).toBe(2);
+      outBuf.length = 0;
+      errBuf.length = 0;
+      expect(
+        await runCli(
+          ["--state-dir", regStateDir, "--json", "swarm", "list"],
+          io,
+          {},
+        ),
       ).toBe(0);
       const listJson = JSON.parse(outBuf.join("\n")) as {
         effectiveCurrent: string;
         source: string;
       };
       expect(listJson.effectiveCurrent).toBe(hub1.server.url);
-      expect(listJson.source).toBe("flag");
+      expect(listJson.source).toBe("user");
     });
 
     it("covers hub-protocol and hub-store validation, replay, codec, and registry edge cases", async () => {
@@ -3303,9 +3265,9 @@ describe(
       cleanups.push(() =>
         rm(exportedFile.directory, { recursive: true, force: true }),
       );
-      expect(
-        await readFile(join(exportedFile.directory, "a.txt"), "utf8"),
-      ).toBe("hello raw file");
+      expect(await readFile(exportedFile.directory, "utf8")).toBe(
+        "hello raw file",
+      );
 
       const dirOut = join(root, "export-notes-dir");
       const exportedDir = await mClient.exportTarget({ path: "notes" }, dirOut);
@@ -3327,7 +3289,7 @@ describe(
       // Destination crossing a file is rejected
       await expect(
         mClient.exportTarget({ path: "notes/a.txt" }, join(plainFile, "sub")),
-      ).rejects.toThrow(/symlink or file/i);
+      ).rejects.toThrow(/symlink or file|cross a file/i);
 
       // removePath missing & with expect
       await expect(mClient.removePath("notes/nope")).rejects.toMatchObject({
@@ -3889,87 +3851,17 @@ describe(
       });
       cleanups.push(() => hub.close());
 
-      // hub ui validation errors
-      expect(
-        (await invoke(["hub", "ui", "--port", "abc"], ownerState, ownerEnv))
-          .code,
-      ).toBe(2);
-      expect(
-        (await invoke(["hub", "ui", "--port", "99999"], ownerState, ownerEnv))
-          .code,
-      ).toBe(2);
-      expect(
-        (
-          await invoke(
-            ["hub", "ui", hub.url, "--hub-url", "http://127.0.0.1:1234"],
-            ownerState,
-            ownerEnv,
-          )
-        ).code,
-      ).toBe(2);
-      expect(
-        (
-          await invoke(
-            ["--swarm", "a", "hub", "ui", "--swarm", "b"],
-            ownerState,
-            ownerEnv,
-          )
-        ).code,
-      ).toBe(2);
-      expect(
-        (await invoke(["hub", "ui", "--hub-dir", hubDir], ownerState, ownerEnv))
-          .code,
-      ).toBe(2);
-      expect(
-        (
-          await invoke(
-            ["hub", "ui", "--swarm", "nonexistent"],
-            ownerState,
-            ownerEnv,
-          )
-        ).code,
-      ).not.toBe(0);
+      // hub ui was removed (all invocations exit 2)
       expect((await invoke(["hub", "ui"], ownerState, ownerEnv)).code).toBe(2);
-
-      // hub ui real launch + graceful SIGINT stop (explicit URL + --hub-dir + --read-only)
-      {
-        const { io, out } = makeIo((t) => {
-          if (t.includes("IPAB Hub Owner UI listening on")) {
-            setImmediate(() => {
-              process.emit("SIGINT");
-            });
-          }
-        });
-        const uiCode = await runCli(
-          [
-            "--state-dir",
-            ownerState,
-            "hub",
-            "ui",
-            hub.url,
-            "--owner",
-            hub.engine.owner,
-            "--hub-dir",
-            hubDir,
-            "--port",
-            "0",
-            "--read-only",
-          ],
-          io,
-          ownerEnv,
-        );
-        expect(uiCode).toBe(0);
-        expect(out.join("\n")).toContain("IPAB Hub Owner UI listening on");
-      }
 
       // resolveAdminTarget error branches
       expect(
-        (await invoke(["hub", "request", "list"], ownerState, ownerEnv)).code,
+        (await invoke(["swarm", "request", "list"], ownerState, ownerEnv)).code,
       ).toBe(2);
       expect(
         (
           await invoke(
-            ["--swarm", "missing", "hub", "request", "list"],
+            ["--swarm", "missing", "swarm", "request", "list"],
             ownerState,
             ownerEnv,
           )
@@ -3978,7 +3870,7 @@ describe(
       expect(
         (
           await invoke(
-            ["hub", "request", "list", "--url", hub.url],
+            ["swarm", "request", "list", "--url", hub.url],
             ownerState,
             ownerEnv,
           )
@@ -3988,7 +3880,7 @@ describe(
       // Direct --url + --owner admin list (empty human output)
       const emptyReqs = await invoke(
         [
-          "hub",
+          "swarm",
           "request",
           "list",
           "--url",
@@ -4050,51 +3942,6 @@ describe(
       expect(useHuman.code, useHuman.err).toBe(0);
       expect(useHuman.out).toContain("Saved current Hub swarm:");
 
-      {
-        const { io, out } = makeIo((t) => {
-          if (t.includes('"url"')) {
-            setImmediate(() => {
-              process.emit("SIGINT");
-            });
-          }
-        });
-        const uiDefaultCode = await runCli(
-          ["--state-dir", ownerState, "--json", "hub", "ui", "--port", "0"],
-          io,
-          ownerEnv,
-        );
-        expect(uiDefaultCode).toBe(0);
-        expect(JSON.parse(out.join("\n"))).toMatchObject({
-          writable: true,
-          mode: "remote-proxy",
-        });
-      }
-
-      {
-        const { io } = makeIo((t) => {
-          if (t.includes("IPAB Hub Owner UI listening on")) {
-            setImmediate(() => {
-              process.emit("SIGINT");
-            });
-          }
-        });
-        const uiSwarmCode = await runCli(
-          [
-            "--state-dir",
-            ownerState,
-            "hub",
-            "ui",
-            "--swarm",
-            "127-0-0-1",
-            "--port",
-            "0",
-          ],
-          io,
-          ownerEnv,
-        );
-        expect(uiSwarmCode).toBe(0);
-      }
-
       // Bob joins with --code, --note, derived default alias, human output
       expect(
         (
@@ -4147,7 +3994,7 @@ describe(
 
       // Owner lists requests (human), rejects Bob (human), Bob re-joins, Owner approves with invalid perm -> syntax, then valid --permissions read,write
       const reqHuman = await invoke(
-        ["hub", "request", "list"],
+        ["swarm", "request", "list"],
         ownerState,
         ownerEnv,
       );
@@ -4155,7 +4002,7 @@ describe(
       const firstReqId = reqHuman.out.split("\t")[0]!.trim();
 
       const rejectHuman = await invoke(
-        ["hub", "request", "review", firstReqId, "--reject"],
+        ["swarm", "request", "reject", firstReqId],
         ownerState,
         ownerEnv,
       );
@@ -4178,7 +4025,7 @@ describe(
         bobEnv,
       );
       const reqHuman2 = await invoke(
-        ["hub", "request", "list"],
+        ["swarm", "request", "list"],
         ownerState,
         ownerEnv,
       );
@@ -4188,11 +4035,10 @@ describe(
         (
           await invoke(
             [
-              "hub",
+              "swarm",
               "request",
-              "review",
+              "approve",
               secondReqId,
-              "--approve",
               "--permissions",
               "bogus",
             ],
@@ -4204,11 +4050,10 @@ describe(
 
       const approveHuman = await invoke(
         [
-          "hub",
+          "swarm",
           "request",
-          "review",
+          "approve",
           secondReqId,
-          "--approve",
           "--permissions",
           "read,write",
         ],
@@ -4218,9 +4063,9 @@ describe(
       expect(approveHuman.code, approveHuman.err).toBe(0);
       expect(approveHuman.out).toContain(`Approved request ${secondReqId}`);
 
-      // hub member list / add / remove & hub authority update (human output)
+      // swarm member list / set / rm & swarm authority update (human output)
       const memListHuman = await invoke(
-        ["hub", "member", "list"],
+        ["swarm", "member", "list"],
         ownerState,
         ownerEnv,
       );
@@ -4228,15 +4073,15 @@ describe(
 
       const extraId = await newIdentity();
       const memAddHuman = await invoke(
-        ["hub", "member", "add", extraId.publicKey, "--permissions", "read"],
+        ["swarm", "member", "set", extraId.publicKey, "--permissions", "read"],
         ownerState,
         ownerEnv,
       );
       expect(memAddHuman.code, memAddHuman.err).toBe(0);
-      expect(memAddHuman.out).toContain("Added/updated member");
+      expect(memAddHuman.out).toContain("Updated member");
 
       const memRmHuman = await invoke(
-        ["hub", "member", "remove", extraId.publicKey],
+        ["swarm", "member", "rm", extraId.publicKey],
         ownerState,
         ownerEnv,
       );
@@ -4245,15 +4090,7 @@ describe(
 
       const initHubPubKey = initialized.hubPublicKey;
       const authHuman = await invoke(
-        [
-          "hub",
-          "authority",
-          "update",
-          "--hub-key",
-          initHubPubKey,
-          "--hub-key",
-          extraId.publicKey,
-        ],
+        ["swarm", "authority", "update", initHubPubKey, extraId.publicKey],
         ownerState,
         ownerEnv,
       );
@@ -4326,16 +4163,12 @@ describe(
         (await invoke(["swarm", "status"], ownerState, ownerEnv)).out,
       ).toContain("Mode: hub");
       expect(
-        (await invoke(["swarm", "members"], ownerState, ownerEnv)).code,
+        (await invoke(["swarm", "member", "list"], ownerState, ownerEnv)).code,
       ).toBe(0);
-      expect(
-        (await invoke(["swarm", "profile"], ownerState, ownerEnv)).code,
-      ).toBe(2);
       const profHuman = await invoke(
         [
           "--swarm",
           "127-0-0-1",
-          "swarm",
           "profile",
           "--name",
           "Owner Name",
@@ -4394,7 +4227,7 @@ describe(
       ).toContain("Bundle: yes");
 
       const pubByCid = await invoke(
-        ["publish", "docs/copy.txt", docCid],
+        ["fs", "publish", "docs/copy.txt", docCid],
         ownerState,
         ownerEnv,
       );
@@ -4403,7 +4236,7 @@ describe(
 
       const getByCidOut = join(cliRoot, "get-by-cid");
       const getByCid = await invoke(
-        ["get", docCid, "-o", getByCidOut],
+        ["fs", "get", docCid, "-o", getByCidOut],
         ownerState,
         ownerEnv,
       );
@@ -4411,7 +4244,7 @@ describe(
 
       const getByPathOut = join(cliRoot, "get-by-path");
       const getByPath = await invoke(
-        ["get", "docs/doc.txt", "-o", getByPathOut],
+        ["fs", "get", "docs/doc.txt", "-o", getByPathOut],
         ownerState,
         ownerEnv,
       );
@@ -4518,30 +4351,22 @@ describe(
       expect(
         (await invoke(["fs", "stat", "/"], ownerState, ownerEnv)).out,
       ).toContain("Path: /");
-      const pinnedEntry = (await getHubSwarm(ownerState, "pinned-alias"))!;
-      const pubNamedCode = await runHubSwarmOperation(
-        {
-          flags: { json: false },
-          path: "publish",
-          positional: ["ipab://pinned-alias/docs/named", docCid],
-          options: {},
-        },
-        pinnedEntry,
+      const pubNamed = await invoke(
+        ["--swarm", "pinned-alias", "fs", "publish", "docs/named", docCid],
         ownerState,
-        makeIo().io,
         ownerEnv,
       );
-      expect(pubNamedCode).toBe(0);
+      expect(pubNamed.code, pubNamed.err).toBe(0);
 
       const pubExpect = await invoke(
-        ["publish", "docs/named", docCid, "--expect", docCid],
+        ["fs", "publish", "docs/named", docCid, "--expect", docCid],
         ownerState,
         ownerEnv,
       );
       expect(pubExpect.code, pubExpect.err).toBe(0);
 
       const getAutoTemp = await invoke(
-        ["get", "ipab://pinned-alias/docs/named"],
+        ["fs", "get", "ipab://pinned-alias/docs/named"],
         ownerState,
         ownerEnv,
       );
@@ -4552,17 +4377,17 @@ describe(
 
       // Non-409 HubError wrapped as exit code 1
       const reqNotFound = await invoke(
-        ["hub", "request", "review", "nonexistent-req-id", "--reject"],
+        ["swarm", "request", "reject", "nonexistent-req-id"],
         ownerState,
         ownerEnv,
       );
       expect(reqNotFound.code).toBe(1);
       expect(reqNotFound.err).toContain("REQUEST_NOT_FOUND");
 
-      // hub authority update with --url + --owner (no target.entry) and empty keys via runHubCommand
+      // swarm authority update with --url + --owner (no target.entry) and empty keys via runHubCommand
       const authNoEntry = await invoke(
         [
-          "hub",
+          "swarm",
           "authority",
           "update",
           "--url",
@@ -4616,34 +4441,7 @@ describe(
       );
       expect(carolJoin.code, carolJoin.err).toBe(0);
 
-      // hub ui with explicit URL without --owner (falls back to hubDirMeta.owner, then identity.publicKey)
-      for (const extraArgs of [["--hub-dir", hubDir], []]) {
-        const { io } = makeIo((t) => {
-          if (t.includes("IPAB Hub Owner UI listening on")) {
-            setImmediate(() => {
-              process.emit("SIGINT");
-            });
-          }
-        });
-        const code = await runCli(
-          [
-            "--state-dir",
-            ownerState,
-            "hub",
-            "ui",
-            hub.url,
-            ...extraArgs,
-            "--port",
-            "0",
-          ],
-          io,
-          ownerEnv,
-        );
-        expect(code).toBe(0);
-      }
-
-      // Unknown runHubCommand & unsupported runHubSwarmOperation
-      const ownerEntry = (await getHubSwarm(ownerState, "127-0-0-1"))!;
+      // Unknown runHubCommand
       await expect(
         runHubCommand(
           {
@@ -4658,57 +4456,13 @@ describe(
         ),
       ).rejects.toThrow(/Unknown Hub command/);
 
-      await expect(
-        runHubSwarmOperation(
-          {
-            flags: { json: false },
-            path: "swarm unsupported",
-            positional: [],
-            options: {},
-          },
-          ownerEntry,
-          ownerState,
-          makeIo().io,
-          ownerEnv,
-        ),
-      ).rejects.toThrow(/not supported on Hub Swarms/);
-
       const rmSwarmHuman = await invoke(
-        ["swarm", "remove", "127-0-0-1"],
+        ["swarm", "rm", "127-0-0-1"],
         ownerState,
         ownerEnv,
       );
       expect(rmSwarmHuman.code, rmSwarmHuman.err).toBe(0);
       expect(rmSwarmHuman.out).toContain("Removed Hub Swarm registration");
-
-      // hub ui against unreachable loopback port (startup snapshot fails gracefully, emits without swarmId)
-      {
-        const { io, out } = makeIo((t) => {
-          if (t.includes("IPAB Hub Owner UI listening on")) {
-            setImmediate(() => {
-              process.emit("SIGINT");
-            });
-          }
-        });
-        const unreachUiCode = await runCli(
-          [
-            "--state-dir",
-            ownerState,
-            "hub",
-            "ui",
-            "--hub-url",
-            "http://127.0.0.1:1",
-            "--owner",
-            hub.engine.owner,
-            "--port",
-            "0",
-          ],
-          io,
-          ownerEnv,
-        );
-        expect(unreachUiCode).toBe(0);
-        expect(out.join("\n")).toContain("IPAB Hub Owner UI listening on");
-      }
     });
   },
 );

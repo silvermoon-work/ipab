@@ -3,8 +3,11 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import type { StoreConfiguration } from "@ipab/ipfs-store";
-import { builtinTypes } from "./app-definition.js";
-import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
+import {
+  BUILTIN_SCHEMA_CIDS,
+  isBuiltinReference,
+  parseBuiltinUri,
+} from "./builtin-uri.js";
 import type { BuiltinAppEntry } from "./builtins.js";
 import {
   LOCAL_SWARM_ALIAS,
@@ -111,8 +114,7 @@ const projectionVersion = 2;
 export function swarmAlias(value: string): void {
   if (isBuiltinReference(value))
     syntax("Built-in names are reserved and cannot be used as a Swarm alias.");
-  if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(value))
-    syntax("Invalid Swarm alias.");
+  if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(value)) syntax("Invalid Swarm alias.");
   try {
     CID.parse(value);
   } catch {
@@ -957,7 +959,7 @@ export class State {
               return exactCid(entry.cid, schema);
             }
           } else {
-            const schemaCid = builtinTypes.get(parsed.uri);
+            const schemaCid = BUILTIN_SCHEMA_CIDS.get(parsed.uri);
             if (schemaCid) return exactCid(schemaCid, schema);
           }
         }

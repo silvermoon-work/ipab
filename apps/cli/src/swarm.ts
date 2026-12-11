@@ -375,9 +375,12 @@ async function ensureLocalSwarm(
   const valCid = await valueCid({ root });
   const now = new Date().toISOString();
 
+  const initRoots = context.store.supportsRetention
+    ? await collectLocalSwarmRetentionRoots(context.store, root)
+    : [root];
   if (context.store.supportsRetention) {
-    await context.store.retain(LOCAL_SWARM_HOLD_OWNER, [root]);
-    await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, [root]);
+    await context.store.retain(LOCAL_SWARM_HOLD_OWNER, initRoots);
+    await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, initRoots);
   }
   const { record, inserted } = withState(context, (state) =>
     state.initLocalSwarmHead({
@@ -388,13 +391,15 @@ async function ensureLocalSwarm(
     }),
   );
   if (context.store.supportsRetention) {
+    const finalRoots =
+      !inserted && record.headCid !== root
+        ? await collectLocalSwarmRetentionRoots(context.store, record.headCid)
+        : initRoots;
     if (!inserted && record.headCid !== root) {
-      await context.store.retain(LOCAL_SWARM_HOLD_OWNER, [record.headCid]);
-      await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, [
-        record.headCid,
-      ]);
+      await context.store.retain(LOCAL_SWARM_HOLD_OWNER, finalRoots);
+      await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, finalRoots);
     }
-    await context.store.reconcile(LOCAL_SWARM_HOLD_OWNER, [record.headCid]);
+    await context.store.reconcile(LOCAL_SWARM_HOLD_OWNER, finalRoots);
   }
   return record;
 }
@@ -425,6 +430,94 @@ async function readLocalSwarmHeader(
   return header;
 }
 
+async function collectLocalSwarmRetentionRoots(
+  store: IpfsStore,
+  headCid: string,
+): Promise<string[]> {
+  const roots = new Set<string>([headCid]);
+  const visited = new Set<string>();
+  const artifactSchemaKey = (await encodeSchema(artifactType)).cid.toString();
+
+  const inspectEntry = async (cidStr: string): Promise<void> => {
+    if (visited.has(cidStr)) return;
+    visited.add(cidStr);
+    let parsed: CID;
+    try {
+      parsed = CID.parse(cidStr);
+    } catch {
+      return;
+    }
+    if (parsed.code !== dagPb.code) {
+      try {
+        await store.block.get(cidStr);
+        roots.add(cidStr);
+      } catch {
+        // Optional missing block
+      }
+      return;
+    }
+    let shallow: Awaited<ReturnType<typeof openBundle>>;
+    try {
+      shallow = await openBundle(parsed, {
+        shallow: true,
+        resolveCid: (cid) => store.block.get(cid.toString()),
+      });
+    } catch {
+      return;
+    }
+    if (shallow.schemaKey === artifactSchemaKey) {
+      try {
+        const artifact = parseArtifact(
+          await typedJson(store, cidStr, artifactType),
+        );
+        try {
+          await store.block.get(artifact.value);
+          roots.add(artifact.value);
+          await inspectEntry(artifact.value);
+        } catch {
+          // Optional missing artifact payload
+        }
+      } catch {
+        // Ignore unreadable artifact payload
+      }
+      return;
+    }
+    if (shallow.schemaKey === appSchemaCid.toString()) {
+      try {
+        const app = object((await bundleJson(store, cidStr)).value, "App");
+        if (app.source) {
+          const source = object(app.source, "source");
+          if (typeof source.cid === "string") {
+            try {
+              await store.block.get(source.cid);
+              roots.add(source.cid);
+              await inspectEntry(source.cid);
+            } catch {
+              // Optional missing source block
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable app metadata
+      }
+    }
+  };
+
+  try {
+    const parsedHead = CID.parse(headCid);
+    const snapshot = await readV7Root(store, parsedHead);
+    const walked = await walkUnixfsNames(store, parsedHead, {
+      skipRootFiles: v7RootSkipFiles(snapshot),
+    });
+    for (const entry of walked.entries) {
+      await inspectEntry(entry.targetCid);
+    }
+  } catch {
+    // Fallback to headCid alone if root is unreadable
+  }
+  return [...roots];
+}
+
 function localSwarmPointer(context: SwarmContext): BoundHead {
   return {
     read: async () => {
@@ -439,9 +532,15 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
     write: async (root, expectedCid) => {
       const valCid = await valueCid({ root });
       const now = new Date().toISOString();
+      const retentionRoots = context.store.supportsRetention
+        ? await collectLocalSwarmRetentionRoots(context.store, root)
+        : [root];
       if (context.store.supportsRetention) {
-        await context.store.retain(LOCAL_SWARM_HOLD_OWNER, [root]);
-        await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, [root]);
+        await context.store.retain(LOCAL_SWARM_HOLD_OWNER, retentionRoots);
+        await context.store.confirmRetained(
+          LOCAL_SWARM_HOLD_OWNER,
+          retentionRoots,
+        );
       }
       const swapped = withState(context, (state) =>
         state.compareAndSwapLocalSwarmHead(expectedCid, {
@@ -453,8 +552,12 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
       if (!swapped) {
         const current = withState(context, (state) => state.localSwarmHead());
         if (context.store.supportsRetention && current) {
+          const currentRoots = await collectLocalSwarmRetentionRoots(
+            context.store,
+            current.headCid,
+          ).catch(() => [current.headCid]);
           await context.store
-            .reconcile(LOCAL_SWARM_HOLD_OWNER, [current.headCid])
+            .reconcile(LOCAL_SWARM_HOLD_OWNER, currentRoots)
             .catch(() => {});
         }
         throw new HostError(
@@ -465,7 +568,7 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
         );
       }
       if (context.store.supportsRetention) {
-        await context.store.reconcile(LOCAL_SWARM_HOLD_OWNER, [root]);
+        await context.store.reconcile(LOCAL_SWARM_HOLD_OWNER, retentionRoots);
       }
       return {
         value: { root },

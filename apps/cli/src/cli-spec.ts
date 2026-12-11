@@ -85,7 +85,8 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   },
   store: {
     path: "store",
-    summary: "Inspect local IPFS block storage usage and run garbage collection",
+    summary:
+      "Inspect local IPFS block storage usage and run garbage collection",
   },
   config: {
     path: "config",
@@ -364,7 +365,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "fs publish": {
     path: "fs publish",
     usage: "ipab fs publish NAME SOURCE [--expect OLD_TARGET_CID]",
-    summary: "Publish a Content Bundle as a versioned Artifact at a formal Name",
+    summary:
+      "Publish a Content Bundle as a versioned Artifact at a formal Name",
     booleans: [],
     values: ["expect"],
     repeatableValues: [],
@@ -505,7 +507,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "session show": {
     path: "session show",
     usage: "ipab session show SESSION_ID",
-    summary: "Show detailed status, views, tools, and run metadata for a session",
+    summary:
+      "Show detailed status, views, tools, and run metadata for a session",
     booleans: [],
     values: [],
     repeatableValues: [],
@@ -513,10 +516,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "none",
     acceptsJson: true,
     arguments: ["SESSION_ID  Session ID (e.g. s1) or archived Run ID"],
-    examples: [
-      "ipab session show s1",
-      "ipab session show s1 --json",
-    ],
+    examples: ["ipab session show s1", "ipab session show s1 --json"],
   },
   "session view": {
     path: "session view",
@@ -534,15 +534,11 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--open          Open the session URL in the browser (default: --open; pass --no-open to suppress browser launch)",
       "--no-open       Print the URL without launching a browser",
     ],
-    examples: [
-      "ipab session view s1",
-      "ipab session view s1 --no-open --json",
-    ],
+    examples: ["ipab session view s1", "ipab session view s1 --no-open --json"],
   },
   "session call": {
     path: "session call",
-    usage:
-      "ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]",
+    usage: "ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]",
     summary: "Invoke an MCP tool exposed by an active session",
     booleans: [],
     values: ["args", "args-file"],
@@ -559,7 +555,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--args-file PATH  Path to a JSON file containing a tool argument object",
     ],
     examples: [
-      'ipab session call s1 list_items --args \'{"limit":10}\'',
+      "ipab session call s1 list_items --args '{\"limit\":10}'",
       "ipab session call s1 save --args-file ./args.json --json",
     ],
   },
@@ -1071,9 +1067,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--refresh            Force refresh from remote Swarm",
       "--no-refresh         Use cached Swarm state without remote refresh",
     ],
-    examples: [
-      "ipab template render starter my-app --param author=Alice",
-    ],
+    examples: ["ipab template render starter my-app --param author=Alice"],
   },
   "skill list": {
     path: "skill list",
@@ -1094,7 +1088,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "skill show": {
     path: "skill show",
     usage: "ipab skill show SCHEMA_OR_CONTENT [--refresh | --no-refresh]",
-    summary: "Resolve and inspect the Skill associated with a Schema or content",
+    summary:
+      "Resolve and inspect the Skill associated with a Schema or content",
     booleans: ["refresh", "no-refresh"],
     values: [],
     repeatableValues: [],
@@ -1176,10 +1171,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--refresh      Force refresh from remote Swarm",
       "--no-refresh   Use cached Swarm state without remote refresh",
     ],
-    examples: [
-      "ipab skill sync --dry-run",
-      "ipab skill sync --yes --replace",
-    ],
+    examples: ["ipab skill sync --dry-run", "ipab skill sync --yes --replace"],
   },
   "bundle build": {
     path: "bundle build",
@@ -1207,9 +1199,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "bundle assemble": {
     path: "bundle assemble",
-    usage:
-      "ipab bundle assemble [SOURCE] [-o FILE] [--replace] [--no-import]",
-    summary: "Assemble a Bundle CAR from an ipab.yaml project without compiling",
+    usage: "ipab bundle assemble [SOURCE] [-o FILE] [--replace] [--no-import]",
+    summary:
+      "Assemble a Bundle CAR from an ipab.yaml project without compiling",
     booleans: ["replace", "no-import"],
     values: ["output"],
     repeatableValues: [],
@@ -1487,7 +1479,8 @@ export function renderHelp(path = ""): string {
       "",
       "Actions:",
       ...leaves.map(
-        (spec) => `  ${spec.path.slice(path.length + 1).padEnd(10)}${spec.summary}`,
+        (spec) =>
+          `  ${spec.path.slice(path.length + 1).padEnd(10)}${spec.summary}`,
       ),
       "",
       `Run 'ipab ${path} ACTION --help' for details.`,

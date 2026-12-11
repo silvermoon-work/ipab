@@ -248,12 +248,12 @@ describe(
       );
       expect(visible).toHaveLength(39);
       expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(9);
-      expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(9);
+      expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(8);
       expect(
         visible.filter(
           (n) => n.startsWith("session_") && !n.startsWith("session_ui_"),
         ),
-      ).toHaveLength(7);
+      ).toHaveLength(8);
       expect(
         visible.filter(
           (n) =>
@@ -297,7 +297,7 @@ describe(
       expect(afterClose.sort()).toEqual(namesA);
     });
 
-    it("documents builtin:app.system-console navigation on daemon_status and session_exec", async () => {
+    it("documents builtin://console navigation on daemon_status and session_exec", async () => {
       harness = await startHarness();
       const client = await harness.connectClient({
         name: "system-console-nav",
@@ -305,12 +305,12 @@ describe(
       const { tools } = await client.listTools();
 
       const daemonStatus = tools.find((tool) => tool.name === "daemon_status");
-      expect(daemonStatus?.description).toContain("builtin:app.system-console");
+      expect(daemonStatus?.description).toContain("builtin://console");
       expect(daemonStatus?.description).toContain("session_exec");
       expect(daemonStatus?.description).toContain("openBrowser: false");
 
       const sessionExec = tools.find((tool) => tool.name === "session_exec");
-      expect(sessionExec?.description).toContain("builtin:app.system-console");
+      expect(sessionExec?.description).toContain("builtin://console");
       expect(sessionExec?.description).toContain("openBrowser");
 
       const properties = (
@@ -318,9 +318,7 @@ describe(
           properties?: Record<string, { description?: string }>;
         }
       ).properties;
-      expect(properties?.app?.description).toContain(
-        "builtin:app.system-console",
-      );
+      expect(properties?.app?.description).toContain("builtin://console");
       expect(properties?.openBrowser?.description).toContain("false");
     });
   },
@@ -642,22 +640,8 @@ describe("TC-08: fs_search, fs_pin and fs_history", { tags: ["unit"] }, () => {
       name: "fs_pin",
       arguments: { action: "pin", ref: fixture.root },
     });
-    expect(pinned.isError, textOf(pinned)).toBeFalsy();
-
-    const pins = await client.callTool({
-      name: "fs_pin",
-      arguments: { action: "list" },
-    });
-    expect(pins.isError, textOf(pins)).toBeFalsy();
-    expect(
-      Array.isArray((pins.structuredContent as { pins?: unknown }).pins),
-    ).toBe(true);
-
-    const unpinned = await client.callTool({
-      name: "fs_pin",
-      arguments: { action: "unpin", ref: fixture.root },
-    });
-    expect(unpinned.isError, textOf(unpinned)).toBeFalsy();
+    expect(pinned.isError).toBe(true);
+    expect(textOf(pinned)).toContain("TOOL_NOT_FOUND");
 
     const history = await client.callTool({
       name: "fs_history",

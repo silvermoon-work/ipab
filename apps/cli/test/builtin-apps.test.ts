@@ -135,9 +135,9 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
       Array<string>(4).fill(app.cid),
     );
     expect(builtins.blocks.has(app.cid)).toBe(true);
-    expect(builtins.apps.some((entry) => /template|skill/.test(entry.name))).toBe(
-      false,
-    );
+    expect(
+      builtins.apps.some((entry) => /template|skill/.test(entry.name)),
+    ).toBe(false);
     const work = await fixture();
     const state = new State(work.stateDir, builtins.apps);
     try {

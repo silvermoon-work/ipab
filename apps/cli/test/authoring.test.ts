@@ -1031,7 +1031,7 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       );
       const response = await cli(work.stateDir, [
         "--json",
-        "templates",
+        "template",
         "render",
         resolve("..", "..", "templates", "node"),
         "cancelled",

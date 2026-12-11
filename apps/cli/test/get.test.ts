@@ -68,28 +68,39 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
     async () => {
       const payload = await jsonBundle(store, noteType, { text: "Temporary" });
       for (let attempt = 0; attempt < 2; attempt++) {
-        const result = await cli(stateDir, ["get", payload]);
+        const result = await cli(stateDir, ["fs", "get", payload]);
         expect(result.code, result.err).toBe(0);
-        exports.push(result.out);
-        expect(isAbsolute(result.out)).toBe(true);
-        expect(dirname(result.out)).toBe(await realpath(tmpdir()));
+        const match = /^Exported .+ to (.+)$/.exec(result.out);
+        expect(match, result.out).not.toBeNull();
+        const destination = match![1]!;
+        exports.push(destination);
+        expect(isAbsolute(destination)).toBe(true);
+        expect(dirname(destination)).toBe(await realpath(tmpdir()));
         expect(result.out).not.toContain("\n");
         expect(
-          JSON.parse(await readFile(join(result.out, "entry.json"), "utf8")),
+          JSON.parse(await readFile(join(destination, "entry.json"), "utf8")),
         ).toEqual({ text: "Temporary" });
       }
       expect(exports[0]).not.toBe(exports[1]);
       expect(existsSync(resolve(payload))).toBe(false);
-      const result = await cli(stateDir, ["--json", "get", payload]);
+      const result = await cli(stateDir, ["--json", "fs", "get", payload]);
       expect(result.code, result.err).toBe(0);
-      const downloaded = JSON.parse(result.out) as { directory: string };
-      exports.push(downloaded.directory);
-      expect(JSON.parse(result.out)).toEqual({
+      const downloaded = JSON.parse(result.out) as {
+        destination: string;
+        targetCid: string;
+        cid: string;
+        kind: string;
+      };
+      exports.push(downloaded.destination);
+      expect(downloaded).toMatchObject({
         targetCid: payload,
         cid: payload,
-        directory: downloaded.directory,
+        kind: "bundle",
+        unwrapped: false,
+        raw: false,
+        destination: downloaded.destination,
       });
-      await readFile(join(downloaded.directory, "entry.json"));
+      await readFile(join(downloaded.destination, "entry.json"));
     },
   );
   it("exports raw Artifacts to explicit directories containing spaces", async () => {
@@ -100,6 +111,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
     });
     const directory = join(work, "raw get");
     const result = await cli(stateDir, [
+      "fs",
       "get",
       "--raw",
       artifact,
@@ -107,7 +119,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       directory,
     ]);
     expect(result.code, result.err).toBe(0);
-    expect(result.out).toBe(directory);
+    expect(result.out).toContain(directory);
     expect(
       JSON.parse(await readFile(join(directory, "entry.json"), "utf8")),
     ).toMatchObject({ value: payload });
@@ -117,7 +129,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       "not-a-cid",
       "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
     ]) {
-      const result = await cli(stateDir, ["get", reference]);
+      const result = await cli(stateDir, ["fs", "get", reference]);
       expect(result.code).not.toBe(0);
       expect(result.out).toBe("");
       expect(result.err).toContain("Error:");
@@ -128,7 +140,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       directory = target;
       return Promise.reject(new Error("Export write failed"));
     });
-    const failed = await cli(stateDir, ["get", payload]);
+    const failed = await cli(stateDir, ["fs", "get", payload]);
     expect(failed.code).toBe(1);
     expect(failed.out).toBe("");
     expect(failed.err).toContain("Export write failed");
@@ -141,6 +153,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       new Error("Store close failed"),
     );
     const result = await cli(stateDir, [
+      "fs",
       "get",
       payload,
       "-o",

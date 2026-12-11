@@ -227,12 +227,11 @@ takes precedence over `--swarm` and default Swarm), or local `.car`/Bundle
 directory, returning the associated Skill's identity, CID and description (or
 exiting with code `1` / `SKILL_NOT_FOUND` when unassociated).
 `skill set SKILL [--global] [--type SCHEMA]... [--replace]` and
-`skill rm [NAME] [--type SCHEMA]...` commit all requested targets
-atomically in a single HEAD CAS; `skill set` writes direct Skill Bundle CIDs,
-returns exit code `3` (`EDIT_CONFLICT`) on occupied conflicting targets without
-`--replace`, and is idempotent when all targets already match. `skill show`,
-`skill set`, and `skill rm` do not invoke `skills@1.9.1` or its
-Node >=22.20.0 gate.
+`skill rm [NAME] [--type SCHEMA]...` commit all requested targets atomically in
+a single HEAD CAS; `skill set` writes direct Skill Bundle CIDs, returns exit
+code `3` (`EDIT_CONFLICT`) on occupied conflicting targets without `--replace`,
+and is idempotent when all targets already match. `skill show`, `skill set`, and
+`skill rm` do not invoke `skills@1.9.1` or its Node >=22.20.0 gate.
 
 `skill sync [NAMES...]` scans `${skillPath}/global/*` only using one selected
 Swarm and one verified Meta/Names snapshot. Sync selectors accept short install
@@ -312,12 +311,11 @@ Name requires its exact old **target CID** (the Artifact CID when wrapped), not
 the unwrapped Template CID. Adding with `--expect` also requires that exact
 existing target; it is not an upsert bypass.
 
-`rm` requires `--expect` and reports a missing Name explicitly. It removes
-only that Name, never garbage-collects or deletes content, publication
-history or App source dependencies. Writes resolve Meta from the actual mutation
-snapshot; a concurrent Meta path change causes a conflict rather than a retry
-under an obsolete path. Ordinary HEAD contention retries with exact target
-checks.
+`rm` requires `--expect` and reports a missing Name explicitly. It removes only
+that Name, never garbage-collects or deletes content, publication history or App
+source dependencies. Writes resolve Meta from the actual mutation snapshot; a
+concurrent Meta path change causes a conflict rather than a retry under an
+obsolete path. Ordinary HEAD contention retries with exact target checks.
 
 Text list output identifies the Swarm alias, configuration URL and template
 count, followed by selector, title and target/template CIDs; an empty list
@@ -338,10 +336,10 @@ text.
 
 `fs get` exports the raw Bundle, including its template control files.
 `template render` validates supplied parameters/defaults and renders only
-`project/` into a new or empty directory. It supports explicit
-directory, CAR, CID and IPAB URI inputs,
-`--description`, repeatable `--param` and `--refresh`/`--no-refresh` flags.
-Local/CAR/available exact-CID rendering needs no selected Swarm.
+`project/` into a new or empty directory. It supports explicit directory, CAR,
+CID and IPAB URI inputs, `--description`, repeatable `--param` and
+`--refresh`/`--no-refresh` flags. Local/CAR/available exact-CID rendering needs
+no selected Swarm.
 
 `show` and `set` return a single item with `selector`, full `name`, stable
 `reference`, `swarm`, `metaCid`, `templatePath`, `targetCid`, `templateCid`,

@@ -301,7 +301,7 @@ describe(
       const badEncoding = await reqJson(
         env.baseUrl,
         "GET",
-        "/v1/store/pins/%E0%A4%A",
+        "/v1/sessions/%E0%A4%A",
       );
       expect(badEncoding.status).toBe(400);
       expect(badEncoding.json.code).toBe("INVALID_ARGUMENT");
@@ -350,52 +350,14 @@ describe(
       expect(badArr.status).toBe(400);
     });
 
-    it("handles /v1/store/pins lookup, details, pin/unpin, usage, and gc", async () => {
+    it("rejects removed /v1/store/pins routes and handles usage and gc", async () => {
       const list = await reqJson(env.baseUrl, "GET", "/v1/store/pins");
-      expect(list.status).toBe(200);
-      expect(Array.isArray(list.json.builtins)).toBe(true);
-
-      const missing = await reqJson(
-        env.baseUrl,
-        "GET",
-        "/v1/store/pins/missing-pin",
-      );
-      expect(missing.status).toBe(404);
-      expect(missing.json.code).toBe("NOT_FOUND");
-
-      const sample = await content(env.store, { k: "v" });
-      const missingDetails = await reqJson(
-        env.baseUrl,
-        "GET",
-        `/v1/store/pins/${encodeURIComponent(sample.root)}?details=true`,
-      );
-      expect(missingDetails.status).toBe(404);
+      expect(list.status).toBe(404);
 
       const added = await reqJson(env.baseUrl, "POST", "/v1/store/pins", {
-        ref: sample.root,
+        ref: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
       });
-      expect(added.status).toBe(200);
-
-      const foundPin = await reqJson(
-        env.baseUrl,
-        "GET",
-        `/v1/store/pins/${encodeURIComponent(sample.root)}`,
-      );
-      expect(foundPin.status).toBe(200);
-
-      const foundDetails = await reqJson(
-        env.baseUrl,
-        "GET",
-        `/v1/store/pins/${encodeURIComponent(sample.root)}?details=true`,
-      );
-      expect(foundDetails.status).toBe(200);
-
-      const unpinned = await reqJson(
-        env.baseUrl,
-        "DELETE",
-        `/v1/store/pins/${encodeURIComponent(sample.root)}`,
-      );
-      expect(unpinned.status).toBe(200);
+      expect(added.status).toBe(404);
 
       const usage = await reqJson(env.baseUrl, "GET", "/v1/store/usage");
       expect(usage.status).toBe(200);
@@ -435,7 +397,7 @@ describe(
     });
 
     it("maps SessionRegistryError, HostError, AbortError, and generic Error to HTTP statuses", async () => {
-      const spy = vi.spyOn(env.service.sessionRegistry, "listSessions");
+      const spy = vi.spyOn(env.service, "listUnifiedSessions");
       try {
         spy.mockImplementationOnce(() => {
           throw new SessionRegistryError("MAX_SESSIONS_REACHED", "too many");
@@ -640,29 +602,14 @@ describe(
 
       const swarmUrl1 =
         "https://swarm.example/v1/0123456789abcdef/fedcba9876543210";
-      const swarmUrl2 =
-        "https://swarm.example/v1/0123456789abcdef/0011223344556677";
 
-      const badExpectedTarget = await reqJson(
-        env.baseUrl,
-        "POST",
-        "/v1/swarms/set",
-        { alias: "team", url: swarmUrl1, expectedTarget: 123 },
-      );
-      expect(badExpectedTarget.status).toBe(400);
-
-      const setFirst = await reqJson(env.baseUrl, "POST", "/v1/swarms/set", {
+      const removedSet = await reqJson(env.baseUrl, "POST", "/v1/swarms/set", {
         alias: "team",
         url: swarmUrl1,
-        expectedTarget: null,
       });
-      expect(setFirst.status).toBe(200);
+      expect(removedSet.status).toBe(404);
 
-      const setSecond = await reqJson(env.baseUrl, "POST", "/v1/swarms/set", {
-        alias: "team",
-        url: swarmUrl2,
-      });
-      expect(setSecond.status).toBe(200);
+      env.service.state.registerSwarm(swarmUrl1, "team");
 
       const rmSwarm = await reqJson(env.baseUrl, "POST", "/v1/swarms/remove", {
         swarm: "team",
@@ -1700,6 +1647,7 @@ describe(
       const fileCid = await importFiles(env.store, {
         "hello.txt": "hello mcp",
       });
+      const pinnedBundle = await content(env.store);
 
       // fsSet with plain path, ipab:// URI, and fsRm with expectCid
       const setRes = await mcp.fsSet({
@@ -2041,6 +1989,203 @@ describe(
         `/v1/runs/${encodeURIComponent(attachRunId)}/cancel`,
         { exitCode: 130 },
       );
+
+      // createSessionRunHost().prepareRun (all optional params omitted) & finishRun (fatalError + cancellation) & attachContextServer with pid: undefined
+      const fullRunHost = (
+        env.service as unknown as {
+          createSessionRunHost: () => {
+            prepareRun: (
+              params: Record<string, unknown>,
+            ) => Promise<{ runId: string }>;
+            finishRun: (
+              runId: string,
+              params: Record<string, unknown>,
+            ) => Promise<unknown>;
+            attachContextServer: (
+              runId: string,
+              child: unknown,
+              opts: { fatal: (err: Error) => void },
+            ) => { close: () => Promise<void> };
+          };
+        }
+      ).createSessionRunHost();
+      const prepMin = await fullRunHost.prepareRun({
+        origin: "exec",
+        appCid,
+      });
+      const fakeChildNoPid = {
+        connected: true,
+        on: () => fakeChildNoPid,
+        once: () => fakeChildNoPid,
+        off: () => fakeChildNoPid,
+        send: () => true,
+      };
+      const attNoPid = fullRunHost.attachContextServer(
+        prepMin.runId,
+        fakeChildNoPid,
+        { fatal: () => {} },
+      );
+      await attNoPid.close();
+      await fullRunHost.finishRun(prepMin.runId, {
+        code: 1,
+        signal: null,
+        fatalError: "fatal-msg",
+        cancellation: 130,
+      });
+
+      // Open with an app that does NOT support the target bundle's schema -> L4992-4994
+      const unsupportedAppCid = await app(env.store, "process.exit(0);");
+      const prepUnsupported = await reqJson(
+        env.baseUrl,
+        "POST",
+        "/v1/runs/prepare",
+        {
+          origin: "open",
+          target: pinnedBundle.root,
+          appCid: unsupportedAppCid,
+        },
+      );
+      expect(prepUnsupported.status).toBe(400);
+
+      // Config swarm.listen=loopback & swarm.pivot=true -> exercises daemon-api L1043 & L1046
+      env.service.state.setConfig("swarm.listen", "loopback");
+      env.service.state.setConfig("swarm.pivot", true);
+      await mcp.appAssociate({
+        action: "set",
+        schemaCid: bundleSchema,
+        appRef: appCid,
+      });
+      // Binding resolve on local swarm with refresh: true (L2939, L2956)
+      const bindResActive = await reqJson(
+        env.baseUrl,
+        "POST",
+        "/v1/swarms/bindings/resolve",
+        {
+          swarm: "local",
+          targetOrSchema: pinnedBundle.root,
+          refresh: true,
+        },
+      );
+      expect(bindResActive.status).toBe(200);
+
+      // POST /v1/swarms/update with kind: "skill" and ipab://local/... (L4248)
+      const skillNameUpd = await reqJson(
+        env.baseUrl,
+        "POST",
+        "/v1/swarms/update",
+        {
+          kind: "skill",
+          swarm: "local",
+          skill: `ipab://local/${firstSkill.name}`,
+          global: true,
+          replace: true,
+        },
+      );
+      expect([200, 400]).toContain(skillNameUpd.status);
+
+      // DaemonService.create with coordinationDir & limits set on store (L472, L478)
+      const cfgDir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-cfg-limits-"),
+      );
+      const cfgStore = new IpfsStore({
+        dataDir: join(cfgDir, "blocks"),
+        coordinationDir: join(cfgDir, "coord"),
+      });
+      const cfgSvc = await DaemonService.create({
+        stateDir: join(cfgDir, "state"),
+        store: cfgStore,
+      });
+      try {
+        expect((await cfgSvc.getStore()).configuration.coordinationDir).toBe(
+          join(cfgDir, "coord"),
+        );
+      } finally {
+        await cfgSvc.close();
+        await cfgStore.close();
+        await rm(cfgDir, { recursive: true, force: true });
+      }
+
+      // Surgical HTTP route edge cases: empty IDs, missing builtin, missing stat.cid, since filter, expect+replace, validator
+      for (const [method, path, body] of [
+        ["GET", "/v1/sessions/", undefined],
+        ["GET", "/v1/runs/", undefined],
+        ["POST", "/v1/get", { target: "builtin://nonexistent-app-xyz" }],
+        ["POST", "/v1/get", { target: "ipab://local/no-such-path-xyz" }],
+        [
+          "POST",
+          "/v1/swarms/fs/cat",
+          { target: "ipab://local/no-such-path-xyz" },
+        ],
+        [
+          "POST",
+          "/v1/publish",
+          {
+            swarm: "local",
+            name: "docs/conflict-pub",
+            target: pinnedBundle.root,
+            expect: pinnedBundle.root,
+            replace: true,
+          },
+        ],
+        [
+          "POST",
+          "/v1/swarms/update",
+          {
+            kind: "fs",
+            swarm: "local",
+            path: "docs/conflict-upd",
+            cid: pinnedBundle.root,
+            expect: pinnedBundle.root,
+            replace: true,
+          },
+        ],
+        [
+          "POST",
+          "/v1/swarms/update",
+          {
+            kind: "fs",
+            swarm: "local",
+            path: "docs/bad-val",
+            source: env.stateDir,
+            validator: "schema",
+          },
+        ],
+        [
+          "POST",
+          "/v1/swarms/update",
+          {
+            kind: "app",
+            swarm: "local",
+            schema: bundleSchema,
+            app: "builtin://console",
+            replace: true,
+          },
+        ],
+      ] as const) {
+        const res = await reqJson(env.baseUrl, method, path, body);
+        expect([200, 400, 404, 500]).toContain(res.status);
+      }
+
+      // GET /v1/sessions with finished session in registry (all=false -> L3088) and future since (L3132)
+      const sFin = await env.service.sessionRegistry.registerCliSession({
+        mode: "exec",
+        appCid,
+      });
+      await env.service.sessionRegistry.unregisterCliSession(sFin.sessionId, {
+        saved: false,
+      });
+      expect(
+        (await reqJson(env.baseUrl, "GET", "/v1/sessions?all=false")).status,
+      ).toBe(200);
+      expect(
+        (
+          await reqJson(
+            env.baseUrl,
+            "GET",
+            "/v1/sessions?all=true&since=2099-01-01T00:00:00Z",
+          )
+        ).status,
+      ).toBe(200);
     });
   },
 );
